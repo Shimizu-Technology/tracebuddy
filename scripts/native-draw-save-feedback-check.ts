@@ -12,6 +12,9 @@ import { mountCanvas } from './native-canvas-harness'
 import { blank, check, createDisk, mountEditor, openLibrary, relaunchRead, replacement, savedDrawing, settle, strokesOf } from './native-draw-save-fixtures'
 import { loadHookModule } from './paper-hook-harness'
 
+const loadSaveFeedback = (native: Record<string, unknown> = {}) =>
+  loadHookModule<typeof import('../mobile/src/features/draw/saveFeedback')>('mobile/src/features/draw/saveFeedback.ts', { 'react-native': native })
+
 const { editorSurface, saveActionPlacement } = await import('../mobile/src/features/draw/canvasFeedback')
 
 // A background autosave (or any save) can learn that Delete removed the drawing. From that moment the editor says so,
@@ -81,11 +84,9 @@ await check('a drawing deleted while open freezes at once, says so, and leaves w
 await check('a failed Save a copy shows one alert whose Try again saves the same copy once', async () => {
   const alerts: { title: string; buttons: { text: string; onPress?: () => void }[] }[] = []
   const announced: string[] = []
-  const feedback = loadHookModule<typeof import('../mobile/src/features/draw/saveFeedback')>('mobile/src/features/draw/saveFeedback.ts', {
-    'react-native': {
-      AccessibilityInfo: { announceForAccessibility: (text: string) => announced.push(text) },
-      Alert: { alert: (title: string, _message: string, buttons: { text: string; onPress?: () => void }[] = []) => alerts.push({ title, buttons }) },
-    },
+  const feedback = loadSaveFeedback({
+    AccessibilityInfo: { announceForAccessibility: (text: string) => announced.push(text) },
+    Alert: { alert: (title: string, _message: string, buttons: { text: string; onPress?: () => void }[] = []) => alerts.push({ title, buttons }) },
   })
   let again = 0
   feedback.reportSaveRetry('failed', true, () => { again += 1 })
@@ -161,7 +162,7 @@ await check('the save action keeps readable room inside the canvas area at small
       assert.ok(place.left >= gap - 0.5 && place.left + place.maxWidth <= area.width - gap + 0.5, `${name}: inside the area`)
       assert.ok(place.maxWidth >= Math.min(readable, area.width - gap * 2), `${name}: ${place.maxWidth} pt leaves room for its words`)
       if (area.height - place.top < 2 * target || place.maxWidth < readable) {
-        assert.ok(place.compact, `${name}: compact button has fixed height and single-line labels`)
+        assert.ok(place.compact, `${name}: compact button uses its short words`)
       }
       assert.ok(place.top >= 0 && place.top + (place.compact ? target : 2 * target) <= area.height + 0.5, `${name}: enough vertical room`)
       if (zoomed) {
@@ -171,4 +172,49 @@ await check('the save action keeps readable room inside the canvas area at small
       assert.deepEqual(saveActionPlacement(area, side, zoomed), place, `${name}: the same size every render`)
     }
   }
+})
+
+// At large text sizes the action grows with its words: no fixed height, no single-line cut-off or shrinking, and the
+// text cap rises with the room (the sizes in the check above).
+await check('the save action grows with large text instead of clipping or shrinking its words', async () => {
+  type Props = { style?: unknown; numberOfLines?: number; adjustsFontSizeToFit?: boolean; maxFontSizeMultiplier?: number; children?: unknown }
+  const styles: Record<string, unknown>[] = []
+  let texts: Props[] = []
+  const flatten = (style: unknown): Record<string, unknown> => Array.isArray(style) ? Object.assign({}, ...style.map(flatten)) : (style || {}) as Record<string, unknown>
+  const jsx = (type: unknown, props: Props) => {
+    if (type === 'PressTarget') styles.push(flatten(props.style))
+    if (type === 'Text') texts.push(props)
+    return null
+  }
+  const { SaveRetryButton } = loadHookModule<typeof import('../mobile/src/features/draw/SaveRetryButton')>('mobile/src/features/draw/SaveRetryButton.tsx', {
+    react: { useEffect: () => undefined },
+    'react/jsx-runtime': { jsx, jsxs: jsx },
+    'react-native': { AccessibilityInfo: {}, StyleSheet: { create: <T,>(value: T) => value }, View: 'View' },
+    '../../ui/Icon': { Icon: 'Icon' },
+    '../../ui/icons': {},
+    '../../ui/PressTarget': { PressTarget: 'PressTarget' },
+    '../../ui/Text': { Text: 'Text' },
+    '../../ui/theme': { theme },
+    './saveFeedback': loadSaveFeedback(),
+  })
+  const cap = (area: { width: number; height: number }) => {
+    const { compact, maxWidth, maxTextScale } = saveActionPlacement(area, Math.min(area.width, area.height), false)
+    texts = []
+    SaveRetryButton({ kind: 'retry', onPress: () => undefined, disabled: false, compact, maxWidth, maxTextScale, style: undefined })
+    const style = styles.at(-1)!
+    assert.equal(style.height, undefined, 'no fixed height')
+    assert.equal(style.minHeight, theme.target.child, 'still at least a child target')
+    assert.ok(Number(style.paddingVertical) > 0, 'with padding around the words')
+    assert.equal(texts.length, 2)
+    for (const text of texts) {
+      assert.equal(text.numberOfLines, undefined, 'words wrap rather than being cut off')
+      assert.equal(text.adjustsFontSizeToFit, undefined, 'and are never shrunk')
+      assert.equal(text.maxFontSizeMultiplier, maxTextScale)
+    }
+    return { compact, maxTextScale }
+  }
+  const phone = cap({ width: 390, height: 470 })
+  assert.equal(phone.compact, false)
+  assert.ok(phone.maxTextScale > 3, `a phone canvas lets the words reach about the largest text size (${phone.maxTextScale})`)
+  assert.deepEqual(cap({ width: 390, height: 120 }), { compact: true, maxTextScale: 1.6 }, 'a short row keeps the smaller cap')
 })
