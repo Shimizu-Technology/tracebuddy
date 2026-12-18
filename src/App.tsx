@@ -38,6 +38,7 @@ import { settleCurrentSave, type SaveOutcome } from './practice/saveCompletion'
 import { SurfaceChoice } from './finishFind/SurfaceChoice'
 import { StampIcon } from './finishFind/StampIcon'
 import { KeepsakeDialog } from './finishFind/KeepsakeDialog'
+import { FenceRejectedError, fenceAllows, fenceDeleted, fenceDropsSession, fenceRetireGeneration, writeThroughFence } from './workFence'
 import './App.css'
 
 type AppMode = 'welcome' | 'picker' | 'drawings' | 'together' | 'learn' | 'trace' | 'practice'
@@ -123,6 +124,10 @@ type PracticeSource = {
 type SavedPracticeSession = {
   stamp?: KeepsakeStamp
   revision?: number
+  // Random id of the save that produced this record (#143). Two saves can carry the
+  // same revision when a tab read an old copy; their writeIds still differ, so the
+  // overwritten tab notices. Older builds ignore the field and drop it on save.
+  writeId?: string
   clearGeneration?: string
   activityId?: string
   document?: PracticeDocumentSize
@@ -239,16 +244,35 @@ const activePracticeKey = 'tracebuddy.practice.active.v1'
 const pendingPracticePrefix = 'tracebuddy.work.pending.v1.'
 const clearGenerationKey = 'tracebuddy.work.clearGeneration.v1'
 class StaleDrawingError extends Error {}
+// Invariant (#143): two tabs editing the same drawing never silently lose strokes.
+// Every save either lands and every other tab with that drawing open learns of it,
+// or fails visibly (conflict notice, work still on screen, Save a copy), in WebKit
+// as well as Chromium. When unsure, show the conflict rather than overwrite.
+//
 // Web Locks serializes the revision check AND write across tabs, including Clear.
-// Fail closed where unavailable; never silently use an unsafe read/write pair.
+// In WebKit the lock alone is not enough: a tab's localStorage copy can still be a
+// few milliseconds old when it takes the lock, so every write also goes through the
+// IndexedDB fence in workFence.ts, which cannot be stale. Fail closed where either
+// is unavailable; never silently use an unsafe read/write pair.
 function withWorkLock<T>(action: () => T | Promise<T>): Promise<T> {
   if (!navigator.locks) return Promise.reject(new Error('Safe local saving is unavailable in this browser.'))
   return navigator.locks.request('tracebuddy.local-work', action)
 }
 function workGeneration() { return readLocalValue(clearGenerationKey) ?? '0' }
-function storedRevision(sessionId: string) {
+function createWriteId() {
+  return typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`
+}
+type StoredVersion = { revision: number; writeId?: string } | null
+function storedVersion(sessionId: string): StoredVersion {
   const raw = window.localStorage.getItem(previousWorkSessionKey(sessionId))
-  return raw ? (normalizeSavedPracticeSession(JSON.parse(raw))?.revision ?? 0) : null
+  const session = raw ? normalizeSavedPracticeSession(JSON.parse(raw)) : null
+  return raw ? { revision: session?.revision ?? 0, writeId: session?.writeId } : null
+}
+// The record this tab last loaded or wrote is still the stored one. Comparing the
+// writeId as well as the revision catches two tabs that both wrote revision N+1.
+function isStoredVersion(sessionId: string, revision: number | null, writeId: string | undefined) {
+  const stored = storedVersion(sessionId)
+  return stored === null ? revision === null : stored.revision === revision && stored.writeId === writeId
 }
 
 const activeLessonKey = 'tracebuddy.learning.active.v1'
@@ -685,6 +709,7 @@ function normalizeSavedPracticeSession(value: unknown): SavedPracticeSession | n
     stamp: normalizeStamp(session.stamp),
     sessionId: session.sessionId,
     revision: Number.isSafeInteger(session.revision) && session.revision! >= 0 ? session.revision : 0,
+    writeId: typeof session.writeId === 'string' ? session.writeId : undefined,
     clearGeneration: typeof session.clearGeneration === 'string' ? session.clearGeneration : '0',
     activityId: familyActivities.some((activity) => activity.id === session.activityId) ? session.activityId : undefined,
     title: typeof session.title === 'string' ? session.title : makePracticeSessionTitle(source),
@@ -739,26 +764,64 @@ async function hydrateUploadedImageSession(session: SavedPracticeSession) {
   }
 }
 
-function recoverPendingPracticeSaves() {
+// Call while holding the work lock. A journal is the last unsaved state of a tab
+// that closed before its save could take the lock. Apply it only onto the exact
+// record it was based on. If another tab saved since, keep the journal's strokes as
+// a separate drawing instead of discarding them or merging stale ink. Journals from
+// before Clear all, or for a drawing deleted since, are dropped.
+async function recoverPendingPracticeSaves() {
   const keys = Array.from({ length: window.localStorage.length }, (_, i) => window.localStorage.key(i)).filter((key): key is string => Boolean(key?.startsWith(pendingPracticePrefix)))
-  keys.forEach((key) => {
+  for (const key of keys) {
     try {
-      const journal = JSON.parse(window.localStorage.getItem(key) ?? 'null') as { session?: unknown; revision?: unknown; generation?: unknown } | null
+      const journal = JSON.parse(window.localStorage.getItem(key) ?? 'null') as { session?: unknown; revision?: unknown; writeId?: unknown; generation?: unknown } | null
       const session = normalizeSavedPracticeSession(journal?.session)
-      if (session && journal?.generation === workGeneration() && (journal.revision === null || Number.isSafeInteger(journal.revision)) && storedRevision(session.sessionId) === journal.revision) {
-        writePreviousWorkSession({ ...session, revision: (journal.revision as number | null ?? 0) + 1, clearGeneration: journal.generation })
-        window.localStorage.setItem(activePracticeKey, session.sessionId)
+      const generation = journal?.generation
+      const base = journal?.revision
+      if (session && typeof generation === 'string' && generation === workGeneration() && (base === null || Number.isSafeInteger(base))) {
+        const baseRevision = base as number | null
+        const rawStored = window.localStorage.getItem(previousWorkSessionKey(session.sessionId))
+        const stored = rawStored ? normalizeSavedPracticeSession(JSON.parse(rawStored)) : null
+        // Journals written by older builds carry no writeId; compare revisions only.
+        const sameBase = stored === null ? baseRevision === null : (stored.revision ?? 0) === baseRevision && (typeof journal?.writeId !== 'string' || stored.writeId === journal.writeId)
+        let recovered: SavedPracticeSession | null = null
+        if (sameBase) {
+          const next = { ...session, revision: (baseRevision ?? 0) + 1, writeId: createWriteId(), clearGeneration: generation }
+          try {
+            recovered = await writeThroughFence(generation, session.sessionId, baseRevision, next.revision, () => { writePreviousWorkSession(next); return next })
+          } catch (error) {
+            if (!(error instanceof FenceRejectedError)) throw error
+          }
+        }
+        // Not applied: another tab saved since (possibly not yet visible in this
+        // tab's storage copy). Keep the strokes as their own drawing, unless the
+        // drawing was deleted, Clear all retired this generation, or the stored
+        // record already holds exactly these strokes.
+        const deleted = stored === null && baseRevision !== null
+        const alreadySaved = stored !== null && makePracticeSaveSignature(stored) === makePracticeSaveSignature(session)
+        if (!recovered && !deleted && !alreadySaved && !await fenceDropsSession(generation, session.sessionId)) {
+          const now = new Date().toISOString()
+          const copy: SavedPracticeSession = { ...session, sessionId: createPracticeSessionId(), title: `${session.title} copy`, createdAt: now, updatedAt: now, revision: 1, writeId: createWriteId(), clearGeneration: generation }
+          recovered = await writeThroughFence(generation, copy.sessionId, null, 1, () => { writePreviousWorkSession(copy); return copy })
+        }
+        if (recovered) window.localStorage.setItem(activePracticeKey, recovered.sessionId)
       }
       window.localStorage.removeItem(key)
     } catch { /* Retain a valid journal if quota/storage prevents recovery. */ }
-  })
+  }
 }
 
 async function loadPreviousWorkSessions(isCurrentRequest: () => boolean) {
-  await withWorkLock(() => { migrateLegacyPracticeAutosaves(); recoverPendingPracticeSaves() })
+  await withWorkLock(async () => { migrateLegacyPracticeAutosaves(); await recoverPendingPracticeSaves() })
   const ids = await withWorkLock(() => {
     try {
-      return readPreviousWorkIds()
+      // A tab with an old copy of the index can write it back without a drawing
+      // another tab just added; list every saved record, not only indexed ones.
+      const indexed = readPreviousWorkIds()
+      const unindexed = Array.from({ length: window.localStorage.length }, (_, index) => window.localStorage.key(index))
+        .filter((key): key is string => Boolean(key?.startsWith(previousWorkSessionPrefix)))
+        .map((key) => key.slice(previousWorkSessionPrefix.length))
+        .filter((id) => !indexed.includes(id))
+      return [...indexed, ...unindexed]
     } catch {
       const recoveredIds = recoverPreviousWorkIdsFromSessions()
       try {
@@ -788,14 +851,17 @@ async function loadPreviousWorkSessions(isCurrentRequest: () => boolean) {
   if (!isCurrentRequest()) return hydratedSessions
   // Repair under the same lock, and only if the exact pre-hydration record
   // still exists. Never rewrite an index or a drawing from a stale snapshot.
-  await withWorkLock(() => {
+  await withWorkLock(async () => {
     if (!isCurrentRequest()) return
-    hydratedSessions.forEach((session) => {
+    for (const session of hydratedSessions) {
       const raw = window.localStorage.getItem(previousWorkSessionKey(session.sessionId))
-      if (raw && !JSON.parse(raw).document && storedRevision(session.sessionId) === (session.revision ?? 0)) {
-        window.localStorage.setItem(previousWorkSessionKey(session.sessionId), JSON.stringify({ ...session, source: serializePracticeSource(session.source) }))
+      if (raw && !JSON.parse(raw).document && isStoredVersion(session.sessionId, session.revision ?? 0, session.writeId)) {
+        try {
+          if (!await fenceAllows(workGeneration(), session.sessionId, session.revision ?? 0)) continue
+          window.localStorage.setItem(previousWorkSessionKey(session.sessionId), JSON.stringify({ ...session, source: serializePracticeSource(session.source) }))
+        } catch { /* The legacy record still loads; repair again next time. */ }
       }
-    })
+    }
   })
 
   return hydratedSessions
@@ -811,18 +877,24 @@ function writePreviousWorkSession(session: SavedPracticeSession) {
   window.localStorage.setItem(previousWorkSessionKey(session.sessionId), JSON.stringify(serializedSession))
 }
 
-async function savePreviousWorkSession(session: SavedPracticeSession, expectedRevision: number | null, generation: string, isCurrent: () => boolean = () => true) {
-  return withWorkLock(() => {
+// expectedRevision/expectedWriteId describe the record this tab last loaded or
+// wrote (null: none yet). The write happens only if both localStorage and the
+// fence still agree; otherwise StaleDrawingError, and the caller shows the conflict.
+async function savePreviousWorkSession(session: SavedPracticeSession, expectedRevision: number | null, expectedWriteId: string | undefined, generation: string, isCurrent: () => boolean = () => true) {
+  return withWorkLock(async () => {
     if (!isCurrent()) return null
-    if (workGeneration() !== generation || storedRevision(session.sessionId) !== expectedRevision) throw new StaleDrawingError()
-    const saved = { ...session, clearGeneration: generation, revision: (expectedRevision ?? 0) + 1 }
-    writePreviousWorkSession(saved)
-    return saved
+    if (workGeneration() !== generation || !isStoredVersion(session.sessionId, expectedRevision, expectedWriteId)) throw new StaleDrawingError()
+    const saved = { ...session, clearGeneration: generation, revision: (expectedRevision ?? 0) + 1, writeId: createWriteId() }
+    try {
+      return await writeThroughFence(generation, session.sessionId, expectedRevision, saved.revision, () => { writePreviousWorkSession(saved); return saved })
+    } catch (error) {
+      throw error instanceof FenceRejectedError ? new StaleDrawingError() : error
+    }
   })
 }
 
 async function deletePreviousWorkSession(sessionId: string, preserveImageId?: string) {
-  const deletedSession = await withWorkLock(() => {
+  const deletedSession = await withWorkLock(async () => {
   const rawSession = window.localStorage.getItem(previousWorkSessionKey(sessionId))
   const deletedSession = (() => {
     try {
@@ -835,6 +907,8 @@ async function deletePreviousWorkSession(sessionId: string, preserveImageId?: st
   window.localStorage.removeItem(previousWorkSessionKey(sessionId))
   if (readLocalValue(activePracticeKey) === sessionId) window.localStorage.removeItem(activePracticeKey)
   window.localStorage.setItem(previousWorkIndexKey, JSON.stringify({ version: 1, ids }))
+  // A tab whose localStorage copy still shows this drawing must not save it back.
+  await fenceDeleted(workGeneration(), sessionId)
   return deletedSession
   })
   const imageId = deletedSession?.source.uploadedImage?.imageId
@@ -843,7 +917,8 @@ async function deletePreviousWorkSession(sessionId: string, preserveImageId?: st
 }
 
 async function deleteAllPreviousWorkSessions() {
-  await withWorkLock(() => {
+  await withWorkLock(async () => {
+  const clearedGeneration = workGeneration()
   window.localStorage.setItem(clearGenerationKey, createPracticeSessionId())
   const ownedSessionKeys = Array.from({ length: window.localStorage.length }, (_, index) => window.localStorage.key(index))
     .filter((key): key is string => Boolean(key?.startsWith(previousWorkSessionPrefix)))
@@ -861,6 +936,8 @@ async function deleteAllPreviousWorkSessions() {
   window.localStorage.removeItem(parentSetupSeenKey)
   window.localStorage.removeItem(savedAlignmentKey)
   window.localStorage.removeItem(modePreferenceKey)
+  // A tab whose localStorage copy still shows the old generation must not save into it.
+  await fenceRetireGeneration(clearedGeneration)
   })
 
   try {
@@ -2183,7 +2260,7 @@ function App() {
     }
 
     try {
-      const savedCopy = await savePreviousWorkSession(copiedSession, null, workGeneration())
+      const savedCopy = await savePreviousWorkSession({ ...copiedSession, writeId: undefined }, null, undefined, workGeneration())
       if (!savedCopy) return
       setPreviousWorkSessions((current) => [savedCopy, ...current.filter((item) => item.sessionId !== copiedSession.sessionId)])
     } catch {
@@ -3947,6 +4024,7 @@ function PracticeScreen({
   const journalKeyRef = useRef(`${pendingPracticePrefix}${createPracticeSessionId()}`)
   const clearGenerationRef = useRef(workGeneration())
   const revisionRef = useRef<number | null>(initialSession ? initialSession.revision ?? 0 : null)
+  const writeIdRef = useRef<string | undefined>(initialSession?.writeId)
   const conflictRef = useRef(false)
   const sessionIdRef = useRef(initialSession?.sessionId ?? createPracticeSessionId())
   const sessionUpdatedAtRef = useRef(initialSession?.updatedAt ?? new Date().toISOString())
@@ -4027,6 +4105,7 @@ function PracticeScreen({
       persistedSessionRef.current = Boolean(initialSession)
       preserveEmptyDraftRef.current = false
       revisionRef.current = initialSession ? initialSession.revision ?? 0 : null
+      writeIdRef.current = initialSession?.writeId
       clearGenerationRef.current = workGeneration()
       conflictRef.current = false
       setStrokes(nextStrokes)
@@ -4052,8 +4131,10 @@ function PracticeScreen({
   }, [initialSession, sourceResetKey])
 
   useEffect(() => {
+    // Another tab saved, deleted or cleared this drawing: stop saving here and show
+    // the conflict. The writeId comparison also catches a save at the same revision.
     const check = () => {
-      if (workGeneration() !== clearGenerationRef.current || storedRevision(sessionIdRef.current) !== revisionRef.current) {
+      if (workGeneration() !== clearGenerationRef.current || !isStoredVersion(sessionIdRef.current, revisionRef.current, writeIdRef.current)) {
         conflictRef.current = true
         saveGenerationRef.current += 1
         if (autosaveTimeoutRef.current !== null) window.clearTimeout(autosaveTimeoutRef.current)
@@ -4077,7 +4158,7 @@ function PracticeScreen({
     return path ? { path, color, width, opacity, mode, dasharray } : null
   }, [])
 
-  const savePracticeSessionNow = useCallback((skipUploadedImageFlush = false, finishEmpty = false) => {
+  const savePracticeSessionNow = useCallback((skipUploadedImageFlush = false, finishEmpty = false, titleOverride?: string) => {
     const generation = saveGenerationRef.current
     // A replacement autosave must retain an explicitly finished empty page too.
     if (finishEmpty) preserveEmptyDraftRef.current = true
@@ -4105,7 +4186,7 @@ function PracticeScreen({
         version: 2,
         document: documentSizeRef.current,
         sessionId: nextSessionId,
-        title: sessionTitle,
+        title: titleOverride ?? sessionTitle,
         activityId,
         stamp: stampRef.current,
         source: practiceSource,
@@ -4136,8 +4217,8 @@ function PracticeScreen({
       // generation and base revision under the lock; it never merges stale ink.
       if (skipUploadedImageFlush) {
         try {
-          if (workGeneration() !== clearGenerationRef.current || storedRevision(nextSessionId) !== revisionRef.current) throw new StaleDrawingError()
-          window.localStorage.setItem(journalKeyRef.current, JSON.stringify({ session: savedSession, revision: revisionRef.current, generation: clearGenerationRef.current }))
+          if (workGeneration() !== clearGenerationRef.current || !isStoredVersion(nextSessionId, revisionRef.current, writeIdRef.current)) throw new StaleDrawingError()
+          window.localStorage.setItem(journalKeyRef.current, JSON.stringify({ session: savedSession, revision: revisionRef.current, writeId: writeIdRef.current, generation: clearGenerationRef.current }))
         } catch (error) {
           if (error instanceof StaleDrawingError) { conflictRef.current = true; setSaveStatus('conflict') }
           else setSaveStatus('error')
@@ -4149,8 +4230,8 @@ function PracticeScreen({
         if (generation !== saveGenerationRef.current || requestId !== saveRequestRef.current) return 'superseded'
         setSaveStatus('saving')
         const commit = commitQueueRef.current.catch(() => undefined).then(async () => {
-          const committed = await savePreviousWorkSession(savedSession, revisionRef.current, clearGenerationRef.current, () => !conflictRef.current && generation === saveGenerationRef.current && requestId === saveRequestRef.current)
-          if (committed) revisionRef.current = committed.revision
+          const committed = await savePreviousWorkSession(savedSession, revisionRef.current, writeIdRef.current, clearGenerationRef.current, () => !conflictRef.current && generation === saveGenerationRef.current && requestId === saveRequestRef.current)
+          if (committed) { revisionRef.current = committed.revision; writeIdRef.current = committed.writeId }
           return committed
         })
         commitQueueRef.current = commit
@@ -4607,6 +4688,27 @@ function PracticeScreen({
     }
   }
 
+  // The conflict's way out (#143): save the strokes on screen as a new drawing,
+  // detached from the one another tab changed. Nothing is merged or overwritten.
+  async function saveConflictCopy() {
+    if (!conflictRef.current) return
+    const now = new Date().toISOString()
+    const title = `${sessionTitle} copy`
+    sessionIdRef.current = createPracticeSessionId()
+    sessionCreatedAtRef.current = now
+    sessionUpdatedAtRef.current = now
+    revisionRef.current = null
+    writeIdRef.current = undefined
+    clearGenerationRef.current = workGeneration()
+    persistedSessionRef.current = false
+    lastSavedSignatureRef.current = ''
+    saveGenerationRef.current += 1
+    conflictRef.current = false
+    setSessionTitle(title)
+    await savePracticeSessionNow(false, true, title)
+  }
+  const conflictNotice = <>This drawing changed in another tab. <span className="save-conflict-actions"><button type="button" onClick={() => { void saveConflictCopy() }}>Save a copy</button><button type="button" onClick={() => window.location.reload()}>Reload</button></span></>
+
   async function finishDrawing() {
     if (finishing || conflictRef.current) return
     setFinishing(true)
@@ -4629,7 +4731,7 @@ function PracticeScreen({
 
   return (
     <section className="practice-screen coloring-studio">
-      {keepsakeOpen && <KeepsakeDialog title={sessionTitle} date={keepsakeDate} stamp={stamp} onStamp={pickStamp} saving={isExportingImage || visibleSaveStatus === 'saving'} onSave={() => { void savePracticeImage() }} onClose={closeKeepsake} onGallery={() => { setKeepsakeOpen(false); leavePractice(onMyDrawings) }} status={<p className="keepsake-save-status" role="status">{saveStatus === 'conflict' ? <>This drawing changed in another tab. <button type="button" onClick={() => window.location.reload()}>Reload</button></> : visibleSaveStatus === 'error' ? <>Not saved <button type="button" onClick={() => { void savePracticeSessionNow(false, true) }}>Retry</button></> : visibleSaveStatus === 'saving' ? 'Saving…' : 'Saved on this device'}</p>}>
+      {keepsakeOpen && <KeepsakeDialog title={sessionTitle} date={keepsakeDate} stamp={stamp} onStamp={pickStamp} saving={isExportingImage || visibleSaveStatus === 'saving'} onSave={() => { void savePracticeImage() }} onClose={closeKeepsake} onGallery={() => { setKeepsakeOpen(false); leavePractice(onMyDrawings) }} status={<p className="keepsake-save-status" role="status">{saveStatus === 'conflict' ? conflictNotice : visibleSaveStatus === 'error' ? <>Not saved <button type="button" onClick={() => { void savePracticeSessionNow(false, true) }}>Retry</button></> : visibleSaveStatus === 'saving' ? 'Saving…' : 'Saved on this device'}</p>}>
         <PracticeDocument size={documentSize} guide={overlaySrc} guideOpacity={guideOpacity} guideOnTop={guideOnTop} strokes={strokes} stamp={stamp} />
       </KeepsakeDialog>}
       <div className="practice-header">
@@ -4645,7 +4747,7 @@ function PracticeScreen({
           <div className="practice-status-strip">
             <span>{viewportLocked ? 'Draw' : 'Move page · drag or pinch'}</span>
             <span className={`practice-save-status ${visibleSaveStatus}`} role="status" aria-live="polite">
-              {saveStatus === 'conflict' ? <>This drawing changed in another tab. <button type="button" onClick={() => window.location.reload()}>Reload</button></> : visibleSaveStatus === 'saving' && 'Saving…'}
+              {saveStatus === 'conflict' ? conflictNotice : visibleSaveStatus === 'saving' && 'Saving…'}
               {visibleSaveStatus === 'saved' && 'Saved on this device'}
               {visibleSaveStatus === 'error' && (
                 <>Not saved <button type="button" onClick={() => { void savePracticeSessionNow() }}>Retry</button></>

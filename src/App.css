@@ -1863,6 +1863,31 @@ button.active:disabled {
   text-decoration: underline;
 }
 
+/* Another tab changed this drawing (#143): the strokes stay on screen and both
+   ways out stay reachable as full-size targets at any text size. */
+.practice-save-status.conflict {
+  background: #fff0ec;
+  color: #9f3f2e;
+  white-space: normal;
+}
+
+.save-conflict-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  vertical-align: middle;
+}
+
+.practice-save-status .save-conflict-actions button {
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 0.6rem;
+  border-radius: 999px;
+  background: #fffaf2;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+
 .practice-canvas {
   position: relative;
   overflow: hidden;
