@@ -158,16 +158,6 @@ export function isLegacyRowUpgrade(
   })
 }
 
-/**
- * Whether the legacy row `raw` at `legacyKey` is the drawing `record`. For a key that only shares its historical ID
- * with `record`: other rows can share that ID, so only proven content counts.
- */
-export function legacyRowIsRecord(record: SavedPracticeSession, legacyKey: string, raw: string, signature: (session: SavedPracticeSession) => string) {
-  let session: SavedPracticeSession | null = null
-  try { session = normalizeLegacyPracticeAutosave(JSON.parse(raw), legacyKey, { width: 1000, height: 1000 }) } catch { /* unreadable */ }
-  return session !== null && isLegacyRowUpgrade(record, session, raw, signature, legacyKey)
-}
-
 /** The deterministic ID of the visible second version an upgrade publishes for `session`: named from its content. */
 export function upgradeCopyId(session: SavedPracticeSession, signature: (session: SavedPracticeSession) => string) {
   return `${upgradeCopyPrefix}${digestReplayPayload(signature({ ...session, sessionId: upgradeCopyPrefix })).slice(0, 16)}`

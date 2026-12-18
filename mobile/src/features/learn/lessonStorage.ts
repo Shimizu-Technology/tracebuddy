@@ -37,8 +37,7 @@ export function saveLessonProgress(lesson: DrawingLesson, step: number, finished
     if (!isCurrent()) return false
     const progress = await readLessonProgressInQueue()
     if (!isCurrent()) return false
-    await writeLocalSettingInQueue(learningProgressKey, JSON.stringify(recordLessonProgress(progress, lesson, step, finished)))
-    return true
+    return writeLocalSettingInQueue(learningProgressKey, JSON.stringify(recordLessonProgress(progress, lesson, step, finished)), isCurrent)
   })
 }
 

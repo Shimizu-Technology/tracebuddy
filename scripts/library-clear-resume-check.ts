@@ -136,6 +136,19 @@ await test('a clear that never started keeps saving resume as before', async () 
   assert.equal(app.state.resumeWrites.length, 1, 'Persistence resumes after a proven precommit failure')
 })
 
+await test('an initial marker lookup failure never promises that Retry will delete drawings', async () => {
+  const app = screen()
+  let lookups = 0
+  app.h.faults.markerLookupFails = () => ++lookups === 1
+  await app.confirmClear()
+  assert.equal(app.h.replayFiles.size, 0)
+  assert.equal(app.state.sessions.length, 1)
+  assert.equal(app.state.alerts.length, 1)
+  assert.doesNotMatch(app.state.alerts[0].detail ?? '', /finish clearing/i)
+  assert.match(app.state.alerts[0].detail ?? '', /Nothing was removed/i)
+  assert.equal(app.state.resumeWrites.length, 1, 'a verified absent marker leaves the original editor intact')
+})
+
 await test('a damaged marker whose replacement fails gets truthful guidance and stays held through Try again', async () => {
   const app = screen()
   app.h.replayFiles.set('clear.json', '{')

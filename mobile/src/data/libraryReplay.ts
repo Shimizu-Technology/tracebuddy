@@ -410,7 +410,11 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
    */
   async function beginClear(clearId = `clear-${Date.now().toString(36)}`) {
     const fail = (message: string) => new LibraryReplayRepairError('clear-not-started', message)
-    const prior = await readClearMarker()
+    const prior = await readClearMarker().catch(async (error: unknown) => {
+      // No write has started. Only return a cached editor if a second lookup proves there is no earlier clear.
+      if (!await isClearPending().catch(() => true)) throw fail('Could not check for an earlier clear')
+      throw error
+    })
     if (prior === 'confirmed') return
     if (!safeOperationIdPattern.test(clearId)) throw fail('Invalid clear ID')
     let target = clearMarkerPath

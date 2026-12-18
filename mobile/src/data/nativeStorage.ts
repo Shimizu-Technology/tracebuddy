@@ -129,13 +129,14 @@ export function readLocalSetting(key: LocalSettingKey) {
 }
 
 export function writeLocalSetting(key: LocalSettingKey, serialize: () => string, isCurrent: OperationGuard) {
-  return queueSettingsOperation(() => writeIfCurrent(isCurrent, () => writeLocalSettingInQueue(key, serialize())))
+  return queueSettingsOperation(async () => isCurrent() && writeLocalSettingInQueue(key, serialize(), isCurrent))
 }
 
-export async function writeLocalSettingInQueue(key: LocalSettingKey, value: string) {
+export async function writeLocalSettingInQueue(key: LocalSettingKey, value: string, isCurrent: OperationGuard = () => true) {
   const held = await settingsHold()
   if (held) throw held
-  await AsyncStorage.setItem(key, value)
+  // The screen can close while the marker lookup is pending. Recheck just before handing off the value.
+  return writeIfCurrent(isCurrent, () => AsyncStorage.setItem(key, value))
 }
 
 /** Reading favorites can migrate them (a write), so they take the same admission as every other setting. */

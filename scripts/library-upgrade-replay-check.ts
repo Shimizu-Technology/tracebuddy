@@ -162,6 +162,65 @@ const longKey = `${legacyPracticeAutosavePrefix}${'X'.repeat(150)}b`
 const hist = historicalLegacyPracticeSessionId(longKey)!
 const canonicalId = legacyPracticeSessionId(longKey)
 
+await test('failed staging holds the older tile and stale Delete cannot erase unseen ink', async () => {
+  const key = `${legacyPracticeAutosavePrefix}a`
+  const id = legacyPracticeSessionId(key)
+  for (const date of [june1, june2]) {
+    const h = harness()
+    const raw = legacyRow(edited, date)
+    h.records.set(h.fileOf(id), JSON.stringify(drawing(id, original, june1)))
+    h.kv.set(key, raw)
+    h.faults.replayWriteFails = (path) => path.startsWith('staging/')
+    const first = await h.gallery(h.boot())
+    assert.ok(first.reports > 0)
+    assert.deepEqual(first.ids, [])
+    assert.equal(h.replayNames('intents').length, 0)
+    await assert.rejects(deleteSession(h, id), 'a stale menu also waits for reconciliation')
+    assert.equal(h.kv.get(key), raw)
+    assert.ok(h.records.has(h.fileOf(id)))
+    h.faults.replayWriteFails = undefined
+    assert.equal((await twice(h, 'after failed staging')).ids.length, date === june1 ? 2 : 1)
+    assert.ok((await pictures(h)).includes(`Butterfly:${edited}`))
+  }
+})
+
+for (const fault of ['alias', 'target', 'earlier intent'] as const) {
+  await test(`a blocked ${fault} before publication keeps Delete from reviving a two-point drawing`, async () => {
+    const h = harness()
+    const raw = legacyRow(original, june2)
+    const converted = normalizeLegacyPracticeAutosave(JSON.parse(raw), longKey, small)!
+    h.kv.set(previousWorkSessionKey(hist), JSON.stringify({ ...converted, sessionId: hist }))
+    h.records.set(h.fileOf('independent'), JSON.stringify(drawing('independent', edited, june3)))
+    const aKey = `${legacyPracticeAutosavePrefix}a`
+    const earlier = fault === 'earlier intent'
+    if (earlier) {
+      // Queue another row first. Its failed retirement prevents inspection of the two-point drawing.
+      h.kv.set(aKey, legacyRow(edited, june1, fish))
+      h.faults.aliasRemoveFails = (key) => key === aKey
+    }
+    h.kv.set(longKey, raw)
+    const failedKey = fault === 'alias' ? longKey : previousWorkSessionKey(hist)
+    let failed = false
+    h.faults.aliasReadFails = (key) => {
+      if (earlier || failed || key !== failedKey) return false
+      failed = true
+      return true
+    }
+    const first = await h.gallery(h.boot(), small)
+    assert.ok(first.reports > 0)
+    assert.equal(h.replayNames('intents').length, earlier ? 1 : 0)
+    if (earlier) {
+      assert.deepEqual((await h.gallery(h.boot(), small)).ids, ['independent'])
+      h.faults.aliasRemoveFails = undefined
+    } else assert.ok(failed)
+    assert.deepEqual(first.ids, ['independent'], 'only the possible alias waits for Retry')
+    assert.ok((await h.gallery(h.boot(), small)).ids.includes(hist))
+    assert.equal(h.kv.has(longKey), false)
+    await deleteSession(h, hist)
+    assert.deepEqual((await twice(h, 'after Retry and Delete', small)).ids, earlier ? ['independent', legacyPracticeSessionId(aKey)].sort() : ['independent'])
+  })
+}
+
 await test('a settled row whose alias removal fails holds its drawing until retirement verifies', async () => {
   assert.notEqual(hist, canonicalId)
   for (const fault of ['throws', 'ignored'] as const) {

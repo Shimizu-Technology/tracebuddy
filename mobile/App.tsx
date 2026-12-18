@@ -1225,13 +1225,13 @@ function TraceBuddyMobile() {
                 setMode('gallery')
                 Alert.alert('Could not clear local work', 'TraceBuddy can’t tell how far an earlier Clear all got on this device, so your drawings stay on hold. Nothing more was removed.')
               } else {
-                // Confirmed and partly done: the rest finishes on the next read. Nothing from before comes back.
+                // A failed lookup can also leave confirmation unknown. Retry checks the marker before acting.
                 // Try again lives in My drawings, so open it with Back leading only to the picker.
                 resetHousehold()
                 resumeRecoveryRef.current = true
                 navigationRef.current = { current: 'gallery', history: ['picker'] }
                 setMode('gallery')
-                Alert.alert('Could not clear local work', 'Use Try again in My drawings to finish clearing.')
+                Alert.alert('Could not clear local work', 'TraceBuddy couldn’t confirm whether Clear all finished. Check My drawings again to see what’s still on this device.')
               }
             })
             .finally(() => {

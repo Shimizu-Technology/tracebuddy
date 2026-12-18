@@ -7,7 +7,7 @@ import type { createDrawingRecords } from './drawingRecords'
 import { historicalLegacyPracticeSessionId, legacyIdBelongsToKeyAlone, legacyPracticeSessionId, normalizeLegacyPracticeAutosave } from './legacyPractice'
 import {
   asRepairError, barrierBlocksId, barrierError, createLegacyUpgradeReplay, damagedOperationScope, intentTouchesId, isLegacyRowUpgrade,
-  legacyRowIsRecord, legacyUpgradeOperationPrefix, legacyUpgradeScope, makeStagedImageSentinel, openBarrier,
+  legacyUpgradeOperationPrefix, legacyUpgradeScope, makeStagedImageSentinel, openBarrier,
 } from './legacyUpgradeReplay'
 import type { LibraryBarrier, StagedLegacyUpgradePayload } from './legacyUpgradeReplay'
 import { isLibraryReplayRepairError, LibraryReplayRepairError, safeReplayOperationId } from './libraryReplay'
@@ -372,24 +372,35 @@ export function createPreviousWorkStorage(
     noteRemoval(id)
   }
 
+  function parseLegacyRow(raw: string, key: string, size: { width: number; height: number }) {
+    let value: unknown
+    try { value = JSON.parse(raw) } catch (error) {
+      if (error instanceof SyntaxError) return null
+      throw error
+    }
+    return normalizeLegacyPracticeAutosave(value, key, size)
+  }
+
   async function removeSessionData(id: string) {
     // Keep the original AsyncStorage row during normal writes. Remove it first
     // on explicit deletion so it can never reappear underneath the newer file.
     const key = previousWorkSessionKey(id)
     if (id.startsWith('legacy-')) {
-      let deleted: SavedPracticeSession | null | undefined
       for (const legacyKey of await storage.getAllKeys()) {
         if (!legacyKey.startsWith(legacyPracticeAutosavePrefix)) continue
-        // A key that alone names this ID is this drawing's row, readable or not.
+        if (legacyPracticeSessionId(legacyKey) !== id && historicalLegacyPracticeSessionId(legacyKey) !== id) continue
+        const raw = await storage.getItem(legacyKey)
+        if (raw === null) continue
+        // A stale menu can outlive a failed upgrade. Only migration can reconcile readable versions at the
+        // household's canvas size. Never guess whether a short path is a resize or different artwork here.
+        if (parseLegacyRow(raw, legacyKey, { width: 1000, height: 1000 })) {
+          throw new LibraryReplayRepairError('pending-operation', 'Refresh My drawings before deleting this drawing')
+        }
+        // A malformed row can belong to another drawing if the ID was truncated or sanitized.
         if (legacyPracticeSessionId(legacyKey) === id && legacyIdBelongsToKeyAlone(legacyKey)) {
           await storage.removeItem(legacyKey)
-          continue
+          if (await storage.getItem(legacyKey) !== null) throw new Error('Legacy row could not be removed')
         }
-        if (legacyPracticeSessionId(legacyKey) !== id && historicalLegacyPracticeSessionId(legacyKey) !== id) continue
-        // Other legacy rows can share a long or sanitized ID. Retire one through it only when it is the drawing deleted.
-        deleted ??= await readRecordRawInQueue(id, false).catch(() => null)
-        const raw = await storage.getItem(legacyKey)
-        if (deleted && raw !== null && legacyRowIsRecord(deleted, legacyKey, raw, drawingSignature)) await storage.removeItem(legacyKey)
       }
     }
     if (await storage.getItem(key) !== null) await storage.removeItem(key)
@@ -444,36 +455,36 @@ export function createPreviousWorkStorage(
     requireWritable = false,
     onUnreadable?: UnreadableReport,
   ): Promise<Set<string>> {
-    /**
-     * Drawings this pass couldn't settle and that no pending intent holds: an already published drawing whose row
-     * couldn't be durably retired. Left out of this load (and reported) so a Delete can't remove a tile the row
-     * would bring back.
-     */
+    // Before an intent exists, a failed read can still leave an old row beside its published drawing.
+    // Hold both possible IDs for this load only. Retry can establish ownership at the actual canvas size.
     const held = new Set<string>()
+    const holdRow = (key: string) => legacyUpgradeScope(key).ids.forEach((id) => held.add(id))
     const reportOrThrow = (error: unknown) => {
       if (requireWritable) throw error
       onUnreadable?.(repairReason(error))
     }
-    // One operation at a time: while anything is pending or damaged, no new upgrade starts.
+    // No second upgrade starts while an intent is pending. Its unexamined siblings can also have aliases.
     const barrier = await settleInQueue()
     if (barrier.pending) {
       reportOrThrow(barrierError(barrier))
-      return held
+      if (barrier.all) return held
     }
-    const keys = await storage.getAllKeys()
-    for (const key of keys.filter((key) => key.startsWith(legacyPracticeAutosavePrefix))) {
+    const keys = (await storage.getAllKeys()).filter((key) => key.startsWith(legacyPracticeAutosavePrefix))
+    let blocked = barrier.pending
+    for (const key of keys) {
       if (!isCurrent()) return held
+      if (blocked) {
+        holdRow(key)
+        continue
+      }
       let raw: string | null
       try { raw = await storage.getItem(key) } catch (error) {
         reportOrThrow(error)
+        holdRow(key)
         continue
       }
       if (raw === null) continue
-      let value: unknown = null
-      try { value = JSON.parse(raw) } catch (error) {
-        if (!(error instanceof SyntaxError)) throw error
-      }
-      const session = normalizeLegacyPracticeAutosave(value, key, legacyCanvasSize)
+      const session = parseLegacyRow(raw, key, legacyCanvasSize)
       if (!session) {
         // Keep unreadable legacy bytes without blocking healthy drawings, and say that something couldn't open.
         onUnreadable?.()
@@ -490,9 +501,9 @@ export function createPreviousWorkStorage(
         historical = historicalId && historicalId !== session.sessionId ? await readRecordRawInQueue(historicalId, false) : null
       } catch (error) {
         reportOrThrow(error)
+        holdRow(key)
         continue
       }
-      const existing = [target, historical].filter((item): item is SavedPracticeSession => item !== null)
       const proven = (record: SavedPracticeSession) => isLegacyRowUpgrade(record, session, raw, drawingSignature, key)
       // Other legacy rows can share the historical ID, so a record there counts only when its content proves it is
       // this row. Two records for this row (its canonical and historical IDs), or an unproven one, go through
@@ -503,13 +514,15 @@ export function createPreviousWorkStorage(
         try {
           if (target === null && !(historical !== null && proven(historical)) && isCurrent()) await writeRecordInQueue(session)
           if (isCurrent()) await storage.removeItem(key)
-        } catch (error) { reportOrThrow(error) }
+        } catch (error) {
+          reportOrThrow(error)
+          holdRow(key)
+        }
         continue
       }
       // Even a row an earlier upgrade already published is retired through a durable intent, so a failed or silent
       // removal leaves the drawing held (not deletable and then brought back) until replay verifies the row is gone.
       // A different row goes through the same replay, which compares every version before anything is retired.
-      const settled = existing.length === 1 && proven(existing[0])
       const payload: StagedLegacyUpgradePayload = {
         kind: 'legacy-autosave-upgrade',
         legacyKey: key,
@@ -535,12 +548,11 @@ export function createPreviousWorkStorage(
       } catch (error) {
         // The legacy row and any published intent stay for replay. Nothing else starts while it is pending.
         reportOrThrow(error)
-        if (settled) scope.ids.forEach((id) => held.add(id))
-        const pending = await replay.listPending().then(
+        holdRow(key)
+        blocked = await replay.listPending().then(
           (state) => state.clear !== 'none' || state.operations.length > 0,
           () => true,
         )
-        if (pending) return held
       }
     }
     return held

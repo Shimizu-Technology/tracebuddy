@@ -18,6 +18,8 @@ type Faults = {
   aliasRemoveFails?: (key: string) => boolean
   /** An AsyncStorage removal that reports success but leaves the row. */
   aliasRemoveIgnored?: (key: string) => boolean
+  aliasReadFails?: (key: string) => boolean
+  markerLookupFails?: () => boolean
   markerReadFails?: boolean
   loseMarkerAck?: boolean
   replayWriteFails?: (path: string) => boolean
@@ -52,7 +54,10 @@ export function harness() {
       }
       return [...names]
     },
-    exists: async (path) => replayFiles.has(path) || [...replayFiles.keys()].some((key) => key.startsWith(`${path}/`)),
+    exists: async (path) => {
+      if (isMarker(path) && faults.markerLookupFails?.()) throw new Error('marker lookup failed')
+      return replayFiles.has(path) || [...replayFiles.keys()].some((key) => key.startsWith(`${path}/`))
+    },
     async read(path) {
       if (isMarker(path) && faults.markerReadFails) throw new Error('marker read failed')
       if (faults.replayReadThrows?.(path)) throw new Error(`injected EIO reading ${path}`)
@@ -102,7 +107,10 @@ export function harness() {
 
   const kvIO = {
     getAllKeys: async () => [...kv.keys()],
-    getItem: async (key: string) => kv.get(key) ?? null,
+    getItem: async (key: string) => {
+      if (faults.aliasReadFails?.(key)) throw new Error('alias read failed')
+      return kv.get(key) ?? null
+    },
     async setItem(key: string, value: string) { kv.set(key, value) },
     async removeItem(key: string) {
       if (faults.aliasRemoveFails?.(key)) throw new Error(`injected EIO removing ${key}`)

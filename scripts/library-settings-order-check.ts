@@ -109,6 +109,26 @@ await test('with an unfinished Clear, a toggle and a mixed restore run in call o
   assert.equal(JSON.parse(env.kv.get(artFavoritesKey)!).includes('owl'), false, 'Cleared favorites stay cleared')
 })
 
+await test('leaving during the final marker lookup stops the progress write', async () => {
+  const env = nativeEnv()
+  let active = true
+  let progressRead = false
+  const get = env.kv.get.bind(env.kv)
+  env.kv.get = (key) => {
+    if (key === learningProgressKey) progressRead = true
+    return get(key)
+  }
+  env.faults.readGate = (uri) => {
+    if (progressRead && uri.endsWith('/clear.json')) active = false
+    return undefined
+  }
+  const guard = env.lessons.lessonProgressGuard(() => active)
+  const saved = await withinTurns(env.lessons.saveLessonProgress(lesson, 2, false, guard), 'leave at write')
+  assert.equal(active, false, 'reached the last asynchronous check')
+  assert.equal(env.kv.has(learningProgressKey), false, 'no stale progress')
+  assert.equal(saved, false)
+})
+
 await test('an obsolete lesson action captured before Clear all writes no progress after it', async () => {
   const env = nativeEnv()
   const guard = env.lessons.lessonProgressGuard(() => true)
