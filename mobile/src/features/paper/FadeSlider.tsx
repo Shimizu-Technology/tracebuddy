@@ -13,10 +13,17 @@ import { createGestureSessionHost } from './gestureSession'
 import { fadeFromTrack, fadePercent, stepFade, trackFraction } from './paperModel'
 import { paperTheme } from './paperTheme'
 
+/**
+ * The fade a saved setup was just restored to. A shared value written from JS still reads as the old one until the
+ * UI thread applies the write, so a restore passes its fade here instead of having the slider read it back.
+ * `opacity` is null when nothing was restored since the last edit: the shared value is up to date then.
+ */
+export type FadeSync = { readonly key: number; readonly opacity: number | null }
+
 type Props<TEdit = unknown> = {
   opacity: SharedValue<number>
-  /** Changes when the fade is replaced from outside the slider, so the spoken value catches up. */
-  syncKey: number
+  /** A new key means the fade was replaced from outside the slider, so the spoken value catches up. */
+  fadeSync: FadeSync
   /** A drag started: the fade is being edited, so a flush before it ends (background, exit, turn) must save it. */
   onChangeStart?: () => TEdit
   onChangeEnd: (edit?: TEdit) => void
@@ -27,18 +34,18 @@ type Props<TEdit = unknown> = {
 const { fader } = paperTheme.size
 
 /** Picture fade: up for a stronger picture, down for a fainter one. Always on screen while unlocked. */
-export function FadeSlider<TEdit = unknown>({ opacity, syncKey, onChangeStart, onChangeEnd, onStep, style }: Props<TEdit>) {
+export function FadeSlider<TEdit = unknown>({ opacity, fadeSync, onChangeStart, onChangeEnd, onStep, style }: Props<TEdit>) {
   const trackHeight = useSharedValue(1)
   const sessionGen = useSharedValue(0)
   const nextGestureId = useSharedValue(0)
   const activeGestureId = useSharedValue(0)
   const activeGestureGen = useSharedValue(0)
   const [sessions] = useState(() => createGestureSessionHost<TEdit>())
-  const [percent, setPercent] = useState(() => fadePercent(opacity.get()))
-  const [syncedKey, setSyncedKey] = useState(syncKey)
-  if (syncedKey !== syncKey) {
-    setSyncedKey(syncKey)
-    setPercent(fadePercent(opacity.get()))
+  const [percent, setPercent] = useState(() => fadePercent(fadeSync.opacity ?? opacity.get()))
+  const [syncedKey, setSyncedKey] = useState(fadeSync.key)
+  if (syncedKey !== fadeSync.key) {
+    setSyncedKey(fadeSync.key)
+    if (fadeSync.opacity !== null) setPercent(fadePercent(fadeSync.opacity))
   }
 
   // Pair each drag's begin/finalize by (sessionGen, gestureSeq), and retire any open drag on unmount or
@@ -102,8 +109,9 @@ export function FadeSlider<TEdit = unknown>({ opacity, syncKey, onChangeStart, o
   function onAccessibilityAction(event: AccessibilityActionEvent) {
     if (!sessions.isAlive()) return
     const direction = event.nativeEvent.actionName === 'increment' ? 1 : -1
-    opacity.set(stepFade(opacity.get(), direction))
-    setPercent(fadePercent(opacity.get()))
+    const next = stepFade(opacity.get(), direction)
+    opacity.set(next)
+    setPercent(fadePercent(next))
     onStep?.()
   }
 

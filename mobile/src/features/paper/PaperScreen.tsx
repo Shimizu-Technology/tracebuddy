@@ -468,7 +468,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
       {controls ? (
         <FadeSlider
           opacity={opacity}
-          syncKey={setup.layoutKey}
+          fadeSync={setup.fadeSync}
           onChangeStart={beginEdit}
           onChangeEnd={finishEdit}
           onStep={persist}

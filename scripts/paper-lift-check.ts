@@ -36,7 +36,7 @@ await (async () => {
   let ended = 0
   let stepped = 0
   runtime.render(FadeSlider as never, {
-    opacity, syncKey: 0, onChangeStart: () => { started += 1 }, onChangeEnd: () => { ended += 1 },
+    opacity, fadeSync: { key: 0, opacity: null }, onChangeStart: () => { started += 1 }, onChangeEnd: () => { ended += 1 },
     onStep: () => { stepped += 1 },
   } as never)
   const pan = builders[builders.length - 1]
