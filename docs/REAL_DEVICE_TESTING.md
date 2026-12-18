@@ -286,6 +286,20 @@ On paper's ordinary preview and guide-free Snap now run on the native camera coo
 
 Pass if only one camera runs at a time, no stale frame or photo appears, every failure has Try again or a way back, and no cancelled photo or switch comes back.
 
+#### Cancelled placements in Stick to paper
+
+A cancelled placement must lose all authority on the phone and on the screen. The synthetic checks (`npm run check:paper-model`, `scripts/paper-placement-check.ts`) cover the orderings with the real JavaScript and the Swift placement ledger. These cases need a private development build with `EXPO_PUBLIC_PAPER_LOCK=1` on an AR-capable iPhone or iPad over real paper. For each case, start with the guide previewing on the paper, then:
+
+- **Placing gives up.** Lock, then at once point the phone away from the table or cover the camera so placing stops (the six-second timeout itself is covered by the synthetic check). Point back and confirm the guide is not shown locked where it was. Move the phone to a new position, wait for the guide to preview there, and Lock once: it locks at the new position.
+- **Done.** Lock, then press Done straight away (before "Locked. Time to trace!"). Choose Keep tracing. No locked guide remains, Lock waits for a fresh preview, and the next Lock places from where the phone is now.
+- **Reset.** Lock, then Start over. Repeat after unlocking from child mode. The old placement never returns.
+- **Leaving.** Lock and go back to On paper before it finishes, then open Stick to paper again. Nothing is locked on arrival.
+- **Losing the session.** In child mode and again after unlocking, open Control Center or background the app for a few seconds and come back. Child mode ends, the guide is no longer locked, and Lock places afresh.
+- **Late answer.** Lock with a slow, shaky hand so placing takes a moment, press Done, Keep tracing, move the phone and Lock again. Only the new position locks. The first attempt never takes over.
+- **Intentional unlock.** Lock, hold to unlock and Lock again without moving anything. Child mode returns with the guide where it was. Then unlock, cover the camera briefly, uncover it and Lock: it places afresh instead of reusing the old placement.
+
+Pass if no cancelled placement ever reappears or enters child mode, every waiting state says what to do next, and an intentional unlock and relock still works.
+
 ## Browser-specific notes
 
 ### iOS Safari

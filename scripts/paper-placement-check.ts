@@ -55,6 +55,9 @@ const source = (path: string) => readFileSync(new URL(`../${path}`, import.meta.
   assert.equal(unlocked.phase, 'adjusting')
   assert.equal(stickTransition(unlocked, lock({ attempt: 1, cancelled: 0 }, { placement: false, child: true })).state.phase, 'child',
     'an intentional unlock and relock reuses the still-valid placement')
+  // A new attempt instead of a relock supersedes the unlocked one: the phone is told to drop it.
+  const superseding = stickTransition(unlocked, lock({ attempt: 1, cancelled: 0 }, { placement: true, child: false })).state
+  assert.deepEqual([superseding.attempt, superseding.cancelledThrough], [2, 1], 'placing again cancels the earlier attempt')
   const afterDone = run([{ type: 'done' }, { type: 'keepTracing' }], unlocked)
   assert.equal(afterDone.cancelledThrough, 1, 'Done cancels the unlocked placement')
   assert.notEqual(stickTransition(afterDone, lock({ attempt: 1, cancelled: 1 }, { placement: false, child: true })).state.phase, 'child',
@@ -225,7 +228,7 @@ const source = (path: string) => readFileSync(new URL(`../${path}`, import.meta.
 if (process.platform === 'darwin') {
   const ledger = source('mobile/modules/tracebuddy-ar/ios/TraceBuddyARPlacement.swift')
   const swift = spawnSync('swift', ['-'], { encoding: 'utf8', input: ledger + `
-func expect(_ condition: Bool, _ message: String) { if !condition { print("FAILED: \(message)"); exit(1) } }
+func expect(_ condition: Bool, _ message: String) { if !condition { print("FAILED: \\(message)"); exit(1) } }
 
 // The final placement case in #52: Lock, time out, move the phone, retry once, then the old command arrives last.
 var phone = TraceBuddyPlacementLedger()
@@ -247,10 +250,14 @@ func superseded(cancelFirst: Bool) -> TraceBuddyPlacementLedger {
   _ = ledger.request(1, session: 1, now: 1)
   _ = ledger.lock(session: 1, observedAt: 1.1)
   if cancelFirst { _ = ledger.cancel(through: 1, now: 2); _ = ledger.request(2, session: 1, now: 2) }
-  else { _ = ledger.request(2, session: 1, now: 2); _ = ledger.cancel(through: 1, now: 2) }
-  expect(!ledger.holds(session: 1), "the old lock is gone (cancel first: \(cancelFirst))")
-  expect(ledger.pending == .init(attempt: 2, session: 1), "the new attempt waits (cancel first: \(cancelFirst))")
-  expect(ledger.lock(session: 1, observedAt: 1.9) == nil, "never with the old observation (cancel first: \(cancelFirst))")
+  else {
+    _ = ledger.request(2, session: 1, now: 2)
+    expect(!ledger.holds(session: 1), "a new attempt alone drops the earlier lock")
+    _ = ledger.cancel(through: 1, now: 2)
+  }
+  expect(!ledger.holds(session: 1), "the old lock is gone (cancel first: \\(cancelFirst))")
+  expect(ledger.pending == .init(attempt: 2, session: 1), "the new attempt waits (cancel first: \\(cancelFirst))")
+  expect(ledger.lock(session: 1, observedAt: 1.9) == nil, "never with the old observation (cancel first: \\(cancelFirst))")
   return ledger
 }
 var cancelFirst = superseded(cancelFirst: true), placeFirst = superseded(cancelFirst: false)
