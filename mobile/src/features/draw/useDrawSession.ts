@@ -100,7 +100,12 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     if (removed.current) return 'deleted'
     if (!isCurrent() || clearing.current) return 'failed'
     const target = revision.current
-    if (target <= savedRevision.current) return 'saved'
+    if (target <= savedRevision.current) {
+      // A failed stamp read can leave a retry visible even with no pending ink.
+      // Once the read succeeds, an unchanged stamp needs no extra write.
+      setSaveFailed(false)
+      return 'saved'
+    }
 
     let attempt = pending.current?.revision === target ? pending.current.save : null
     if (!attempt) {

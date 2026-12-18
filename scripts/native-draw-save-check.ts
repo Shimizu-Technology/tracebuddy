@@ -388,6 +388,36 @@ await check('a stamp read on return from Done is never overwritten by Back', asy
   editor.unmount()
 })
 
+await check('retry clears a failed stamp read even when the drawing and stamp are unchanged', async () => {
+  const { disk, io } = createDisk()
+  const { library } = openLibrary(io)
+  const first = blank()
+  const editor = mountEditor(library, first, false)
+  editor.stroke('a')
+  assert.equal(await editor.view.saveLatest(), 'saved')
+  editor.view.release()
+
+  let writes = 0
+  let failRead = true
+  disk.before = async (op, name) => {
+    if (op === 'write') writes++
+    if (failRead && op === 'read' && name === drawingRecordFileName(first.sessionId)) throw new Error('Read failed')
+  }
+  // Keep drawing without picking a stamp, then immediately press Back.
+  void editor.view.refreshStamp(first.sessionId)
+  assert.equal(await editor.view.saveLatest(), 'failed')
+  editor.view.release()
+  assert.equal(editor.render().saveFailed, true)
+
+  failRead = false
+  assert.equal(await editor.view.saveLatest(), 'saved')
+  editor.view.release()
+  assert.equal(editor.render().saveFailed, false, 'a successful read removes Save again')
+  assert.equal(writes, 0, 'the committed revision did not need another write')
+  assert.deepEqual(strokesOf(await relaunchRead(io, first.sessionId)), [1])
+  editor.unmount()
+})
+
 // A process stop between any two file operations reopens the last committed drawing, never nothing, never a mix.
 await check('an interrupted write reopens the last committed drawing', async () => {
   const first = blank()
