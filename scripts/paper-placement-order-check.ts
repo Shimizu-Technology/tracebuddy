@@ -33,7 +33,9 @@ let hz = 1.0 / 60
 // the delegate) and what the delegate delivers (deliver). The paper is what a raycast or the marker reads there.
 typealias Flow = TraceBuddyPlacementFlow<String>
 struct Phone {
-  var flow = Flow()
+  /// As the view: every change of the flow publishes its hold for JS's admission check (TraceBuddyPlacementHolds).
+  var holds: TraceBuddyPlacementHoldPublisher?
+  var flow = Flow() { didSet { holds?.publish(flow.ledger) } }
   var stream = Stream(lifetime: 0.5)
   var marker = false
   var now = 0.0
@@ -271,6 +273,69 @@ do {
   expect(!phone.flow.ledger.holdsLock && phone.flow.ledger.cancelledThrough == 2 && phone.log.contains("frames stopped"), "T2: its frame never arrived: refused, frames stopped")
 }
 
+// T3 (native side). The live hold registry JS asks at admission: exactly the view, AR session and attempt held now,
+// revoked by every loss and release before it is reported, and withdrawn with the view.
+do {
+  let registry = TraceBuddyPlacementHolds()
+  var publisher: TraceBuddyPlacementHoldPublisher? = TraceBuddyPlacementHoldPublisher(registry: registry)
+  var phone = lockedSession()
+  phone.holds = publisher
+  phone.flow.dropReading() // any mutation publishes
+  let session = phone.flow.ledger.session
+  expect(registry.holds(view: 1, session: session, attempt: 1), "T3: the hold is readable off the main actor")
+  expect(!registry.holds(view: 1, session: session, attempt: 2), "T3: not another attempt")
+  expect(!registry.holds(view: 2, session: session, attempt: 1), "T3: not another view")
+  expect(!registry.holds(view: 1, session: session + 1, attempt: 1), "T3: not another AR session")
+  phone.show(10 + hz)
+  relock(&phone)
+  expect(registry.holds(view: 1, session: session, attempt: 1) && !registry.holds(view: 1, session: session, attempt: 2), "T3: waiting: still attempt 1")
+  phone.show(10 + 2 * hz)
+  phone.deliver(10 + hz)
+  expect(registry.holds(view: 1, session: session, attempt: 2) && !registry.holds(view: 1, session: session, attempt: 1), "T3: the confirmed relock holds attempt 2")
+  phone.deliver(10 + 2 * hz, normal: false)
+  expect(!registry.holds(view: 1, session: session, attempt: 2) && phone.log.last == "lost", "T3: revoked by the loss it reports")
+  for release in ["cancel", "restart", "remount", "relock refused", "marker"] {
+    var other = release == "marker" ? lockedSession(marker: true) : lockedSession()
+    other.holds = publisher
+    other.flow.dropReading()
+    let held = other.flow.ledger.session
+    expect(registry.holds(view: 1, session: held, attempt: 1), "T3 \(release): held first")
+    switch release {
+    case "cancel": other.cancel(through: 1)
+    case "restart": _ = other.flow.ledger.sessionEnded(now: 10.1)
+    case "remount": _ = other.flow.ledger.setView(2, now: 10.1)
+    case "relock refused": other.place(.init(attempt: 2, origin: .init(view: 1, session: held + 1), relocks: 1))
+    default: other.show(10 + 2 * hz, paper: nil); other.deliver(10 + hz, tracked: false)
+    }
+    expect(!registry.holds(view: 1, session: held, attempt: 1), "T3 \(release): revoked")
+    expect(!registry.holds(view: other.flow.ledger.view, session: other.flow.ledger.session, attempt: 1), "T3 \(release): nothing under the new identity")
+  }
+  var placed = lockedSession()
+  placed.holds = publisher
+  placed.flow.dropReading()
+  expect(registry.holds(view: 1, session: placed.flow.ledger.session, attempt: 1), "T3: held again")
+  placed.holds = nil
+  phone.holds = nil
+  publisher = nil
+  expect(!registry.holds(view: 1, session: placed.flow.ledger.session, attempt: 1), "T3: withdrawn with the view")
+  let a = TraceBuddyPlacementHoldPublisher(registry: registry), b = TraceBuddyPlacementHoldPublisher(registry: registry)
+  var first = lockedSession()
+  var second = Ledger()
+  _ = second.setView(7, now: 0)
+  _ = second.sessionEnded(now: 1)
+  _ = second.request(1, origin: second.origin, now: 2)
+  _ = second.evaluate(observedAt: 3, found: true, canPlace: true, now: 3)
+  a.publish(first.flow.ledger)
+  b.publish(second)
+  let firstSession = first.flow.ledger.session
+  expect(registry.holds(view: 1, session: firstSession, attempt: 1), "T3: the first view's entry")
+  expect(registry.holds(view: 7, session: second.session, attempt: 1), "T3: the second view's own entry")
+  _ = first.flow.ledger.setView(8, now: 10.2)
+  a.publish(first.flow.ledger)
+  expect(!registry.holds(view: 1, session: firstSession, attempt: 1), "T3: a new key replaces the old one")
+  expect(registry.holds(view: 7, session: second.session, attempt: 1), "T3: and only its own")
+}
+
 // O1 (review of d782127). A relock confirms the hold only through the frame that is newest when it arrives.
 do {
   var phone = lockedSession()
@@ -493,6 +558,11 @@ const lock = (state: StickState, overrides: Partial<Extract<StickEvent, { type: 
   assert.match(update, /guard flow\.reading == nil, !isLocked, let reading = readNewestFrame\(\)/, 'T1: one reading at a time, so its target never moves')
   assert.match(body('readNewestFrame'), /evidence\.mayRead\(frame\.timestamp\),\s*\n\s*flow\.ledger\.isAfterInvalidation\(frame\.timestamp\)/, 'T1: nothing read across an undelivered gap')
   assert.match(body('settleReading'), /flow\.takeReading\(\{ continuity\(through: \$0\) \}\)/)
+  assert.match(view, /var flow = TraceBuddyPlacementFlow<simd_float4x4>\(\) \{ didSet \{ holdPublisher\.publish\(flow\.ledger\) \} \}/,
+    'T3: every ledger change publishes the hold before it is reported')
+  assert.match(source(`${ios}/TraceBuddyARModule.swift`), /Function\("holdsPlacement"\) \{ \(view: Int, session: Int, attempt: Int\) -> Bool in\s*\n\s*TraceBuddyPlacementHolds\.shared\.holds\(/,
+    'T3: JS reads it synchronously (a Function, not an AsyncFunction), never from the main thread')
+  assert.doesNotMatch(source(`${ios}/TraceBuddyPlacementHolds.swift`), /DispatchQueue\.main|MainActor/, 'T3: no main-thread wait')
   assert.doesNotMatch(source(`${ios}/TraceBuddyARViewPlacement.swift`) + source(`${ios}/TraceBuddyARPlacementFlow.swift`), /(var|let) \w+: ARFrame|\[ARFrame\]/, 'no ARFrame is kept')
   assert.match(body('consumeBreaks'), /guard placementMode == \.marker, let missedAt = breaks\.markerMissedAt/, 'O3: only marker mode has marker misses')
   assert.match(body('consumeBreaks'), /observe\(nil, observedAt: missedAt/, 'O3: a coalesced miss goes through the ledger')

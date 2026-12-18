@@ -18,7 +18,9 @@ final class TraceBuddyPlacementHolds: @unchecked Sendable {
   /// Whether the view with key `view` holds exactly `attempt`, placed in its AR session `session`, now.
   func holds(view: Int, session: Int, attempt: Int) -> Bool {
     lock.lock(); defer { lock.unlock() }
-    return entries[view]?.hold == .init(attempt: attempt, session: session)
+    // Compared field by field: no entry, or an entry without a hold, is never a match.
+    guard let hold = entries[view]?.hold else { return false }
+    return hold.attempt == attempt && hold.session == session
   }
 
   fileprivate func publish(_ hold: TraceBuddyPlacementLedger.Hold?, view: Int, replacing previous: Int?, owner: ObjectIdentifier) {
