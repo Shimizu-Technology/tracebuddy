@@ -119,17 +119,22 @@ The mobile app uses native camera, a local RealityKit Expo module, local image p
 npm run check
 ```
 
-Build first, then start a production preview in one terminal:
+The full web privacy check runs separately. It builds a temporary bundle with a dummy analytics key and starts its own local preview. It needs Chrome or Chromium. Set `CHECK_CHROME` to the browser executable if needed.
+
+```bash
+npm run check:privacy
+```
+
+For the other browser checks, build and start a production preview in one terminal.
 
 ```bash
 npm run build
 npm run preview
 ```
 
-In another terminal, run the browser checks against that preview:
+Run these checks against that preview in another terminal.
 
 ```bash
-npm run check:privacy
 CHECK_URL=http://127.0.0.1:4173 npm run check:viewports
 CHECK_URL=http://127.0.0.1:4173 npm run check:storage
 CHECK_URL=http://127.0.0.1:4173 npm run check:offline

@@ -1,3 +1,5 @@
+import assert from 'node:assert/strict'
+import { preview } from 'vite'
 import { execFileSync } from 'node:child_process'
 import { createServer } from 'node:http'
 import { existsSync } from 'node:fs'
@@ -12,23 +14,6 @@ import { browserLifecycle } from './browser-lifecycle.mjs'
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const staticOnly = process.argv.includes('--static')
 const DUMMY_ANALYTICS_KEY = 'phc_dummy_regression_key_0000'
-const MIME_TYPES = {
-  '.css': 'text/css; charset=utf-8',
-  '.html': 'text/html; charset=utf-8',
-  '.ico': 'image/x-icon',
-  '.js': 'text/javascript; charset=utf-8',
-  '.json': 'application/json; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
-  '.png': 'image/png',
-  '.svg': 'image/svg+xml; charset=utf-8',
-  '.txt': 'text/plain; charset=utf-8',
-  '.webmanifest': 'application/manifest+json; charset=utf-8',
-  '.woff2': 'font/woff2',
-}
-
-function assert(condition, message) {
-  if (!condition) throw new Error(message)
-}
 
 async function listFilesRecursive(dir) {
   const entries = await fs.readdir(dir, { withFileTypes: true })
@@ -88,12 +73,13 @@ async function drawStroke(page) {
 }
 
 async function reopenDrawing(page, expectedPath) {
+  assert.equal(await page.evaluate(() => getComputedStyle(document.documentElement).fontSize), '32px')
   await button(page, 'Resume').click()
   const path = await page.locator('.practice-document .practice-ink path').getAttribute('d')
   assert(path === expectedPath, 'Reopened drawing did not preserve the stroke')
 }
 
-function isForbiddenTelemetryUrl(rawUrl, previewOrigin, trapOrigin) {
+function isNonLocalOrTelemetryRequest(rawUrl, previewOrigin) {
   if (rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) return false
   let parsed
   try {
@@ -101,27 +87,13 @@ function isForbiddenTelemetryUrl(rawUrl, previewOrigin, trapOrigin) {
   } catch {
     return true
   }
-  if (parsed.origin === trapOrigin) return true
   if (parsed.origin !== previewOrigin) return true
   return /posthog|telemetry|analytics|session.?replay|\/decide|\/flags/i.test(
     `${parsed.hostname}${parsed.pathname}${parsed.search}`,
   )
 }
 
-const failures = []
-const trapRequests = []
-const forbiddenRequests = new Set()
-const pageErrors = []
-
-const tempBuildDir = staticOnly
-  ? null
-  : await fs.mkdtemp(path.join(os.tmpdir(), 'tracebuddy-privacy-build-'))
-let trapServer = null
-let previewServer = null
-let browserServer = null
-
-try {
-  // 1. Static dependency, source, and privacy notice checks
+async function checkSourceAndNotices(failures) {
   const packageJson = JSON.parse(await fs.readFile(path.join(rootDir, 'package.json'), 'utf8'))
   const allDeps = { ...packageJson.dependencies, ...packageJson.devDependencies }
   if ('posthog-js' in allDeps) {
@@ -146,122 +118,46 @@ try {
     privacyDoc.includes('do not include accounts, a backend, analytics, ads, or cloud uploads'),
     'docs/PRIVACY.md is missing the no-analytics statement',
   )
+}
 
-  const checkBuiltBundle = async (bundleDir, extraPatterns = []) => {
-    const builtFiles = await listFilesRecursive(bundleDir)
-    const patterns = [
-      ...extraPatterns,
-      { label: 'PostHog cloud host', pattern: /posthog\.com/i },
-      { label: 'PostHog SDK reference', pattern: /posthog-js|posthog\.init|__posthog/i },
-      { label: 'session recording config', pattern: /disable_session_recording|session_recording/i },
-    ]
-    for (const filePath of builtFiles) {
-      if (!/\.(html|js|mjs|css)$/i.test(filePath)) continue
-      const content = await fs.readFile(filePath, 'utf8')
-      const relPath = path.relative(bundleDir, filePath)
-      for (const { label, pattern } of patterns) {
-        if (pattern.test(content)) {
-          failures.push(`Built asset ${relPath} contains ${label}`)
-        }
+async function checkBuiltBundle(failures, bundleDir, extraPatterns = []) {
+  const builtFiles = await listFilesRecursive(bundleDir)
+  const patterns = [
+    ...extraPatterns,
+    { label: 'PostHog cloud host', pattern: /posthog\.com/i },
+    { label: 'PostHog SDK reference', pattern: /posthog-js|posthog\.init|__posthog/i },
+    { label: 'session recording config', pattern: /disable_session_recording|session_recording/i },
+  ]
+  for (const filePath of builtFiles) {
+    if (!/\.(html|js|mjs|css)$/i.test(filePath)) continue
+    const content = await fs.readFile(filePath, 'utf8')
+    const relPath = path.relative(bundleDir, filePath)
+    for (const { label, pattern } of patterns) {
+      if (pattern.test(content)) {
+        failures.push(`Built asset ${relPath} contains ${label}`)
       }
     }
   }
+}
 
-  if (staticOnly) {
-    const distDir = path.join(rootDir, 'dist')
-    assert(existsSync(path.join(distDir, 'index.html')), 'Run npm run build before check:privacy-static')
-    await checkBuiltBundle(distDir)
-    if (failures.length > 0) {
-      throw new Error(`Static privacy check failed:\n- ${failures.join('\n- ')}`)
-    }
-    console.log('Static privacy check passed: no analytics dependency, entry point, or bundle telemetry references found, and privacy notices match the family build.')
-    process.exit(0)
-  }
-
-  // 2. Start local telemetry trap server (safe local destination)
-  const trap = await startServer((req, res) => {
-    trapRequests.push({ method: req.method, url: req.url })
-    res.writeHead(204, {
-      'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Headers': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    })
-    res.end()
-  })
-  trapServer = trap.server
-
-  // 3. Build production bundle with a dummy analytics key and the local trap host
-  const viteBin = path.join(rootDir, 'node_modules/.bin/vite')
-  execFileSync(viteBin, ['build', '--outDir', tempBuildDir, '--emptyOutDir'], {
-    cwd: rootDir,
-    stdio: 'pipe',
-    env: {
-      ...process.env,
-      VITE_PUBLIC_POSTHOG_KEY: DUMMY_ANALYTICS_KEY,
-      VITE_PUBLIC_POSTHOG_HOST: trap.origin,
-      VITE_ENABLE_ANALYTICS_IN_DEV: 'true',
-    },
-  })
-
-  // 4. Inspect built bundle for any embedded telemetry key, host, or PostHog code
-  await checkBuiltBundle(tempBuildDir, [
-    { label: 'dummy analytics key', pattern: new RegExp(DUMMY_ANALYTICS_KEY) },
-    { label: 'trap telemetry host', pattern: new RegExp(trap.origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) },
-  ])
-
-  function recordRequest(method, url) {
-    if (isForbiddenTelemetryUrl(url, preview.origin, trap.origin)) {
-      forbiddenRequests.add(method + ' ' + url)
-    }
-  }
-
-  // 5. Serve built bundle locally
-  const preview = await startServer(async (req, res) => {
-    // Chromium can detach the page before reporting a final sendBeacon request.
-    const requestUrl = new URL(req.url || '/', preview.origin)
-    recordRequest(req.method, requestUrl.href)
-    const safePath = path.normalize(requestUrl.pathname).replace(/^(\.\.(\/|\\|$))+/, '')
-    let filePath = path.join(tempBuildDir, safePath === '/' ? 'index.html' : safePath)
-    if (!existsSync(filePath) || (await fs.stat(filePath)).isDirectory()) {
-      filePath = path.join(tempBuildDir, 'index.html')
-    }
-    const ext = path.extname(filePath).toLowerCase()
-    const body = await fs.readFile(filePath)
-    res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' })
-    res.end(body)
-  })
-  previewServer = preview.server
-
-  // Observe the whole Chromium context, including requests initiated by the service worker.
-  browserServer = await chromium.launchServer({ executablePath: findChromeExecutable(), headless: true })
-  browserLifecycle('claim', browserServer.process().pid)
-  const browser = await chromium.connect(browserServer.wsEndpoint())
-  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true })
-  context.setDefaultTimeout(8_000)
-  context.on('request', (request) => recordRequest(request.method(), request.url()))
-  const page = await context.newPage()
-  page.on('pageerror', (error) => pageErrors.push(error.message))
-  page.on('console', (message) => {
-    if (message.type() === 'error') pageErrors.push('console: ' + message.text())
-  })
-
+async function exerciseDrawingSession(page, origin, stopPreview) {
+  const context = page.context()
   // Mobile 390x844: home, service worker cache, privacy notice, draw, save, reload & reopen
-  await page.goto(preview.origin)
+  await page.goto(origin)
   await page.locator('.hero-screen').waitFor()
   const heroText = await page.evaluate(() => document.body.innerText)
   assert(!/sign in|log in|cookie consent|accept cookies/i.test(heroText), 'Home screen unexpectedly prompted for sign-in or cookie consent')
 
   await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller))
 
-  await page.goto(`${preview.origin}/privacy.html`)
+  await page.goto(`${origin}/privacy.html`)
   const privacyNoticeText = await page.evaluate(() => document.body.innerText)
   assert(
     privacyNoticeText.includes('no accounts, ads, analytics, or tracking'),
     'Served /privacy.html did not show the no-analytics family notice',
   )
 
-  await page.goto(preview.origin)
-  await page.addStyleTag({ content: 'html { font-size: 200% !important }' })
+  await page.goto(origin)
   await button(page, 'Practice on screen').click()
   const stroke = await drawStroke(page)
   await page.setViewportSize({ width: 844, height: 390 })
@@ -272,8 +168,7 @@ try {
 
   // Desktop activities and worksheet generation
   await page.setViewportSize({ width: 1280, height: 800 })
-  await page.goto(preview.origin)
-  await page.addStyleTag({ content: 'html { font-size: 200% !important }' })
+  await page.goto(origin)
   await button(page, 'Play together').click()
   await page.click('[data-family-activity-id="guam-memory-map"]')
   const activityTitle = await page.$eval('.family-feature h2', (node) => node.textContent?.trim())
@@ -300,40 +195,133 @@ try {
 
   // Offline reopen after initial caching at 390x844
   await page.setViewportSize({ width: 390, height: 844 })
-  await page.goto('about:blank')
+  // Flush pagehide with both listeners active, then remove the network fallback.
+  await page.goto('about:blank', { waitUntil: 'networkidle' })
+  await stopPreview()
   await context.setOffline(true)
-  await page.goto(preview.origin, { waitUntil: 'domcontentloaded' })
+  await page.goto(origin, { waitUntil: 'domcontentloaded' })
   await page.locator('.hero-screen').waitFor()
   await openGallery(page)
   await reopenDrawing(page, stroke)
-  await context.setOffline(false)
-
-  // Keep the observer and trap active through pagehide and unload.
-  await page.goto('about:blank', { waitUntil: 'networkidle' })
-  await context.close()
-  await browser.close()
-
-  if (trapRequests.length > 0) {
-    failures.push(`Local telemetry trap received ${trapRequests.length} request(s): ${JSON.stringify(trapRequests)}`)
-  }
-  if (forbiddenRequests.size > 0) {
-    failures.push(`Observed forbidden/external request(s): ${[...forbiddenRequests].join(' | ')}`)
-  }
-  if (pageErrors.length > 0) {
-    failures.push(`Browser journey emitted page errors: ${pageErrors.join(' | ')}`)
-  }
-
-  if (failures.length > 0) {
-    throw new Error(`Privacy regression check failed:\n- ${failures.join('\n- ')}`)
-  }
-
-  console.log('Privacy check passed: no telemetry or external requests observed with the dummy key across home, privacy notice, drawing, saving, reopening, family activities, worksheet printing, and offline reopening.')
-} finally {
-  if (browserServer) {
-    await browserServer.close()
-    browserLifecycle('release', browserServer.process().pid)
-  }
-  await closeServer(previewServer)
-  await closeServer(trapServer)
-  if (tempBuildDir) await fs.rm(tempBuildDir, { recursive: true, force: true })
+  await page.goto('about:blank')
 }
+
+async function checkBrowser(failures) {
+  const tempBuildDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tracebuddy-privacy-build-'))
+  const trapRequests = []
+  const forbiddenRequests = new Set()
+  const pageErrors = []
+  let trapServer
+  let previewServer
+  let browserServer
+  try {
+    // Only use a local receiver for the configured analytics host.
+    const trap = await startServer((req, res) => {
+      trapRequests.push({ method: req.method, url: req.url })
+      res.writeHead(204, {
+        'Access-Control-Allow-Origin': '*',
+        'Access-Control-Allow-Headers': '*',
+        'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      })
+      res.end()
+    })
+    trapServer = trap.server
+
+    // Build production bundle with a dummy analytics key and the local trap host
+    const viteBin = path.join(rootDir, 'node_modules/.bin/vite')
+    execFileSync(viteBin, ['build', '--outDir', tempBuildDir, '--emptyOutDir'], {
+      cwd: rootDir,
+      stdio: 'pipe',
+      env: {
+        ...process.env,
+        VITE_PUBLIC_POSTHOG_KEY: DUMMY_ANALYTICS_KEY,
+        VITE_PUBLIC_POSTHOG_HOST: trap.origin,
+        VITE_ENABLE_ANALYTICS_IN_DEV: 'true',
+      },
+    })
+
+    // Inspect built bundle for any embedded telemetry key, host, or PostHog code
+    await checkBuiltBundle(failures, tempBuildDir, [
+      { label: 'dummy analytics key', pattern: new RegExp(DUMMY_ANALYTICS_KEY) },
+      { label: 'trap telemetry host', pattern: new RegExp(trap.origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) },
+    ])
+
+    function recordRequest(method, url) {
+      if (isNonLocalOrTelemetryRequest(url, origin)) {
+        forbiddenRequests.add(method + ' ' + url)
+      }
+    }
+
+    // Serve the same temporary build we scanned.
+    previewServer = await preview({
+      configFile: false,
+      build: { outDir: tempBuildDir },
+      preview: { host: '127.0.0.1', port: 0, strictPort: true },
+    })
+    const origin = new URL(previewServer.resolvedUrls.local[0]).origin
+    // Chromium can detach the page before reporting a final sendBeacon request.
+    previewServer.httpServer.prependListener('request', (req) => {
+      recordRequest(req.method, new URL(req.url, origin).href)
+    })
+
+    // Observe the whole Chromium context, including requests initiated by the service worker.
+    browserServer = await chromium.launchServer({ executablePath: findChromeExecutable(), headless: true })
+    browserLifecycle('claim', browserServer.process().pid)
+    const browser = await chromium.connect(browserServer.wsEndpoint())
+    const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true })
+    context.setDefaultTimeout(8_000)
+    context.on('request', (request) => recordRequest(request.method(), request.url()))
+    await context.addInitScript(() => {
+      document.addEventListener('DOMContentLoaded', () => {
+        document.documentElement.style.setProperty('font-size', '200%', 'important')
+      }, { once: true })
+    })
+    const page = await context.newPage()
+    page.on('pageerror', (error) => pageErrors.push(error.message))
+    page.on('console', (message) => {
+      if (message.type() === 'error') pageErrors.push(message.location().url + ' ' + message.text())
+    })
+
+    await exerciseDrawingSession(page, origin, async () => {
+      await previewServer.close()
+      previewServer = undefined
+    })
+    await context.close()
+    await browser.close()
+
+    if (trapRequests.length > 0) {
+      failures.push(`Local telemetry trap received ${trapRequests.length} request(s): ${JSON.stringify(trapRequests)}`)
+    }
+    if (forbiddenRequests.size > 0) {
+      failures.push(`Observed forbidden/external request(s): ${[...forbiddenRequests].join(' | ')}`)
+    }
+    if (pageErrors.length > 0) {
+      failures.push(`Browser journey emitted page errors: ${pageErrors.join(' | ')}`)
+    }
+  } finally {
+    if (browserServer) {
+      await browserServer.close()
+      browserLifecycle('release', browserServer.process().pid)
+    }
+    await previewServer?.close()
+    await closeServer(trapServer)
+    await fs.rm(tempBuildDir, { recursive: true, force: true })
+  }
+}
+
+const failures = []
+await checkSourceAndNotices(failures)
+if (staticOnly) {
+  const distDir = path.join(rootDir, 'dist')
+  assert(existsSync(path.join(distDir, 'index.html')), 'Run npm run build before check:privacy-static')
+  await checkBuiltBundle(failures, distDir)
+} else {
+  await checkBrowser(failures)
+}
+
+if (failures.length > 0) {
+  throw new Error(`Privacy regression check failed:\n- ${failures.join('\n- ')}`)
+}
+console.log(staticOnly
+  ? 'Static web privacy checks passed for dependencies, source, notices and built assets.'
+  : 'Web privacy checks passed. No telemetry or external requests observed while drawing, reopening, generating a worksheet and reopening offline.')
