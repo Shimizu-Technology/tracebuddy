@@ -48,12 +48,16 @@ export type PhotoActionsNative = {
   /**
    * Android: watch the sheet's own window for this flow. Once that window has had focus, losing it (the notification
    * shade, another app's dialog) ends the flow, except for the module's own permission prompt for this flow. `order`
-   * increases with each flow, so a late call for an older one changes nothing. False while the view isn't mounted yet,
-   * or for an older or ended flow; without an accepted watch, open refuses.
+   * increases with each flow, so a late call for an older one changes nothing. True once watched and ready: the
+   * window has been seen focused and still is. False while the view isn't mounted or focused yet (ask again), or for
+   * an older or ended flow; without an accepted watch, open refuses.
    */
   watch?(flowId: string, surface: number | null, order: number): Promise<boolean>
-  /** Android: the watched flow was interrupted. Returns the unsubscribe. */
-  onInterrupted?(listener: (flowId: string) => void): () => void
+  /**
+   * Android: the watched flow was interrupted, once, with the reason: 'focus', 'paused', 'stopped', 'replaced', or
+   * 'expired' (the view left its window, which is also how the sheet's normal dismissal looks). Returns the unsubscribe.
+   */
+  onInterrupted?(listener: (flowId: string, reason: string) => void): () => void
 }
 
 export type PhotoStageContext = {
@@ -76,7 +80,8 @@ export type PhotoSaveState =
   | { step: 'unavailable' }
   /** Reserved while the drawing settles and saves, before the question. Cancel ends it. */
   | { step: 'preparing'; flowId: string }
-  | { step: 'challenge'; flowId: string; question: GrownUpQuestion; wrong: boolean }
+  /** `watched`: Android watches the sheet's window and it has had focus. Until then no answer counts. */
+  | { step: 'challenge'; flowId: string; question: GrownUpQuestion; wrong: boolean; watched: boolean }
   | { step: 'opening'; flowId: string }
   | { step: 'decide'; flowId: string; preview: PhotoPreview }
   | { step: 'working'; flowId: string; phase: 'access' | 'preparing' | 'saving' }
@@ -108,8 +113,12 @@ export type PhotoSaveFlowDeps = {
   admit?: (surface: string | undefined) => boolean
   /** The decision sheet's native view tag, if it has one. */
   surface?: () => number | null
-  /** Called as a flow opens its sheet, so the native module can watch that sheet's window (Android). */
+  /**
+   * Called as a flow opens its sheet, so the native module can watch that sheet's window (Android). With
+   * `awaitsWatch`, the question can't be answered until surfaceWatched reports that watch ready.
+   */
   watchSurface?: (flowId: string) => void
+  awaitsWatch?: boolean
   /** Android pauses the app (AppState background) for the system permission prompt; iOS makes it inactive. */
   accessPromptBackgrounds?: boolean
   random?: () => number
@@ -186,6 +195,13 @@ export class PhotoSaveFlow {
   private item: PhotoItem | null = null
   private reservedItemId: string | null = null
   private approval: string | null = null
+  private watchedFlow: string | null = null
+  /**
+   * The picture that may be in Photos after a flow ended while this screen wasn't showing it (another route covered
+   * it, or the item changed) once something was handed over: shown as maybe-saved when the screen comes back to that
+   * same item. `flowId` lets that flow's late save result clear it when nothing remained.
+   */
+  private handedOver: { itemId: string; flowId: string } | null = null
   private cleanups: (() => void)[] = []
   private readonly deps: PhotoSaveFlowDeps
 
@@ -226,6 +242,7 @@ export class PhotoSaveFlow {
     }
     const item = this.deps.currentItem()
     if (!item) return
+    this.handedOver = null
     this.generation += 1
     const flowId = `${this.generation}-${++this.flowCount}-${Math.floor(this.random()() * 1e9).toString(36)}`
     const beforeStart = this.deps.beforeStart
@@ -257,6 +274,32 @@ export class PhotoSaveFlow {
     return this.isFlow(flowId)
   }
 
+  /** Android: this flow's sheet is watched and has had focus, so its question may be answered. */
+  surfaceWatched(flowId: string) {
+    if (!this.isFlow(flowId)) return
+    this.watchedFlow = flowId
+    const state = this.state
+    if (state.step === 'challenge' && !state.watched) this.set({ ...state, watched: true })
+  }
+
+  /** Android: the sheet couldn't be watched. Nothing can be approved, so the flow stops. */
+  surfaceUnwatched(flowId: string) {
+    if (this.isFlow(flowId)) this.finish({ step: 'stopped' })
+  }
+
+  /**
+   * The screen is back (the app active again, or the route focused again) on `item`. If an interrupted flow had
+   * already handed this same picture over, say that it may be in Photos. Never for another drawing, and never while
+   * anything else shows.
+   */
+  returned() {
+    const pending = this.handedOver
+    if (!pending || this.state.step !== 'idle') return
+    if (this.deps.currentItem()?.itemId !== pending.itemId) return
+    this.handedOver = null
+    this.set({ step: 'maybe-saved' })
+  }
+
   /** Whether ending for `reason` now would leave the flow running: only its own Photos prompt does. */
   survives(reason: PhotoSaveEnd) {
     const state = this.state
@@ -277,7 +320,8 @@ export class PhotoSaveFlow {
     this.reservedItemId = null
     if (!item || item.itemId !== itemId) return this.finish({ step: 'stopped' })
     this.item = { ...item }
-    this.set({ step: 'challenge', flowId, question: createGrownUpQuestion(++this.questionCount, this.random()), wrong: false })
+    const watched = !this.deps.awaitsWatch || this.watchedFlow === flowId
+    this.set({ step: 'challenge', flowId, question: createGrownUpQuestion(++this.questionCount, this.random()), wrong: false, watched })
   }
 
   /**
@@ -292,7 +336,7 @@ export class PhotoSaveFlow {
   /** An answer counts only for the question on screen. A right answer shows the decision; it never saves. */
   async answer(questionId: number, value: number) {
     const state = this.state
-    if (state.step !== 'challenge' || state.question.id !== questionId) return
+    if (state.step !== 'challenge' || state.question.id !== questionId || !state.watched) return
     if (value !== state.question.answer) {
       this.set({ ...state, question: createGrownUpQuestion(++this.questionCount, this.random()), wrong: true })
       return
@@ -369,7 +413,12 @@ export class PhotoSaveFlow {
           result = await native.save(id, final, fileUri)
         },
       })
-      if (!isLive()) return
+      if (!isLive()) {
+        // Ended while saving. A result that says nothing remains takes back the interrupted flow's notice.
+        const late = result as PhotoSaveResult | null
+        if (late && late !== 'saved' && late !== 'uncertain' && this.handedOver?.flowId === flowId) this.handedOver = null
+        return
+      }
       if (result === 'saved') { this.approval = null; return this.finish({ step: 'saved' }) }
       if (result === 'denied') return this.finish({ step: 'denied' })
       if (result === 'failed') return this.finish({ step: 'failed' })
@@ -425,7 +474,12 @@ export class PhotoSaveFlow {
     const revoked = id ? this.revokeQuietly(id) : null
     // Native says whether Cancel won. If it can't say, a copy already handed over may be in Photos.
     const dispatched = revoked === 'dispatched' || (revoked === null && state.step === 'working' && state.phase === 'saving')
-    this.finish(reason === 'cancel' && dispatched ? { step: 'maybe-saved' } : { step: 'idle' }, revoked)
+    // The screen still shows this picture after the shade, another app or the background: say so now, so it is there
+    // on return. A covering route or another item can't show it now: keep it for this same item.
+    const inPlace = reason === 'cancel' || reason === 'interrupted' || reason === 'background' || reason === 'inactive'
+    const itemId = this.item?.itemId
+    if (dispatched && !inPlace && itemId && 'flowId' in state) this.handedOver = { itemId, flowId: state.flowId }
+    this.finish(inPlace && dispatched ? { step: 'maybe-saved' } : { step: 'idle' }, revoked)
   }
 
   /** Closes a result message. */

@@ -16,7 +16,10 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.view.View
 import android.view.ViewTreeObserver
+import android.view.WindowManager
 import android.webkit.MimeTypeMap
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleOwner
 import expo.modules.interfaces.permissions.PermissionsStatus
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.functions.Queues
@@ -55,13 +58,15 @@ import java.util.concurrent.RejectedExecutionException
 //   creation a Cancel hears "dispatched", and only a file this module removed again is reported as a failure.
 // - Only the live React host counts: OnActivityEntersForeground / Background, and onActivityStopped for that same
 //   activity. An older activity's late stop is ignored. An observed pause wins over a window that looks focused.
+//   Created after the host resumed (a late module start, a JavaScript reload), the host is unknown until adopted from
+//   the current activity's own lifecycle state, never from its window's focus (a dialog may hold that throughout).
 // - The sheet's own window is watched from the question on (watch), with an order JavaScript increases per flow. No
 //   approval without that live watch. Losing focus after having it, the view leaving its window, or a pause ends the
 //   flow (onSurfaceInterrupted). Only this module's permission prompt for that flow is exempt, for one interruption.
 class TraceBuddyActionsModule : Module() {
   private val gate = PhotoGate<Promise>(
     resolve = { promise, answer -> promise.resolve(answer) },
-    interrupted = { flowId -> sendEvent("onSurfaceInterrupted", mapOf("flowId" to flowId)) },
+    interrupted = { flowId, reason -> sendEvent("onSurfaceInterrupted", mapOf("flowId" to flowId, "reason" to reason)) },
   )
 
   // Main thread only.
@@ -101,11 +106,12 @@ class TraceBuddyActionsModule : Module() {
       app?.registerActivityLifecycleCallbacks(lifecycle)
       application = app
       context?.let { ctx -> io.execute { removeLeftovers(ctx) } }
-      // Created after the host already resumed: adopt a current activity whose window has focus, unless the host was
-      // seen pausing or resuming meanwhile (then that observation stands).
+      // Created after the host already resumed: adopt the current activity if its lifecycle is RESUMED, unless the
+      // host was seen pausing or resuming meanwhile (then that observation stands). Its window's focus doesn't count:
+      // a dialog (the 1.x keepsake after a JavaScript reload) can hold focus the whole time.
       main.post {
         val activity = appContext.currentActivity ?: return@post
-        if (activity.hasWindowFocus() && gate.hostResumed(adopt = true)) host = WeakReference(activity)
+        if (resumed(activity) && gate.hostResumed(adopt = true)) host = WeakReference(activity)
       }
     }
 
@@ -130,8 +136,9 @@ class TraceBuddyActionsModule : Module() {
 
     Function("isAvailable") { true }
 
-    // The flow's sheet is showing: watch that view's own window. False: not watched (not mounted yet, an older flow's
-    // late call, or a flow already ended), and then no answer for it can be approved.
+    // The flow's sheet is showing: watch that view's own window. True: watched and ready (its window has had focus and
+    // still has). False: not mounted or not focused yet (JavaScript asks again, and keeps the question unanswerable),
+    // an older flow's late call, or a flow already ended; no answer for it can be approved.
     AsyncFunction("watch") { flowId: String, surfaceTag: Int?, order: Double ->
       val view = surfaceTag?.let { runCatching { appContext.findView<View>(it) }.getOrNull() } ?: return@AsyncFunction false
       val number = order.toLong()
@@ -152,7 +159,8 @@ class TraceBuddyActionsModule : Module() {
         onWatchedView = tagged != null && tagged === surface && tagged.isAttachedToWindow,
         viewFocused = tagged?.hasWindowFocus() == true,
         activityIsHost = activity != null && activity === known,
-        activityFocused = activity?.hasWindowFocus() == true,
+        activityResumed = resumed(activity),
+        viewInActivity = tagged != null && activity != null && belongsTo(tagged, activity),
       ) ?: return@AsyncFunction null
       if (opened.second) host = WeakReference(activity)
       opened.first
@@ -209,7 +217,8 @@ class TraceBuddyActionsModule : Module() {
     unwatch()
     val focus = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus -> gate.focusChanged(order, hasFocus) }
     val attach = object : View.OnAttachStateChangeListener {
-      override fun onViewAttachedToWindow(v: View) = Unit
+      // No focus change arrives for a window that already had focus when the view attached: read it now.
+      override fun onViewAttachedToWindow(v: View) = gate.viewAttached(order, v.hasWindowFocus())
       override fun onViewDetachedFromWindow(v: View) = gate.watchExpired(order)
     }
     view.viewTreeObserver.addOnWindowFocusChangeListener(focus)
@@ -300,6 +309,19 @@ class TraceBuddyActionsModule : Module() {
     // is provably this app's own unfinished file.
     val journal = writeJournal(context, name, picture.bytes.size) ?: return gate.drop(approval, "failed")
     return publishLegacy(gate, approval, picture.bytes, FileLegacyTarget(target), FIRST_CHUNK, { journal.delete() }, { scanned(context, target, mime) })
+  }
+
+  // Main thread. The activity's own lifecycle: proof of a resume this module started too late to observe.
+  private fun resumed(activity: Activity?) =
+    (activity as? LifecycleOwner)?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true
+
+  // Main thread. The view's window is the activity's own or one of its dialogs: an application window added through
+  // the activity's window manager carries the activity's token.
+  private fun belongsTo(view: View, activity: Activity): Boolean {
+    if (!view.isAttachedToWindow) return false
+    val token = activity.window?.attributes?.token ?: return false
+    val root = view.rootView.layoutParams as? WindowManager.LayoutParams ?: return false
+    return root.token === token
   }
 
   private fun hasLegacyWrite(context: Context) =

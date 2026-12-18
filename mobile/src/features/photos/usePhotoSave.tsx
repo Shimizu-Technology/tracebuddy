@@ -87,7 +87,7 @@ export function usePhotoSave({ item, stage, title, renderPreview, beforeStart, s
     return () => session.setMounted(false)
   }, [session])
 
-  useEffect(() => traceBuddyPhotoActions?.onInterrupted?.((id) => session.interrupted(id)), [session])
+  useEffect(() => traceBuddyPhotoActions?.onInterrupted?.((id, reason) => session.interrupted(id, reason)), [session])
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (next) => session.appStateChanged(next))
@@ -124,7 +124,7 @@ export function usePhotoSave({ item, stage, title, renderPreview, beforeStart, s
     /** Ends any open flow. Call it before leaving the screen or closing the surface that shows the button. */
     end,
     busy: isPhotoSaveBusy(state),
-    /** Read at entry, before any render: a flow is reserved or running, or its sheet is still on screen. */
+    /** Read at entry, before any render: any step but idle, or its sheet still on screen until actually dismissed. */
     active: session.active,
     /** The sheet is showing (a step or a result). */
     sheetOpen: open,

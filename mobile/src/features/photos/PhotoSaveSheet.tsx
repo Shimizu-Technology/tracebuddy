@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ComponentRef, ReactNode, Ref } from 'react'
 import { AccessibilityInfo, ActivityIndicator, Linking, Modal, Platform, ScrollView, StyleSheet, View, findNodeHandle, useWindowDimensions } from 'react-native'
 import type { ModalProps, Text as NativeText, View as NativeView } from 'react-native'
@@ -11,6 +11,7 @@ import { theme } from '../../ui/theme'
 import { useReduceMotion } from '../../ui/useReduceMotion'
 import { isPhotoSaveBusy } from './photoSaveFlow'
 import type { PhotoSaveFlow, PhotoSaveState } from './photoSaveFlow'
+import { createSheetDismissal } from './sheetDismissal'
 
 const orientations: ModalProps['supportedOrientations'] = ['portrait', 'portrait-upside-down', 'landscape', 'landscape-left', 'landscape-right']
 
@@ -90,32 +91,21 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sh
     return () => cancelAnimationFrame(frame)
   }, [open, focusKey])
 
-  // Which presentation this Modal instance showed, reported once when it is gone: iOS onDismiss, elsewhere the frame
-  // after the close, or this instance unmounting first (the 1.x sheet moving into the keepsake), whose onDismiss
-  // would otherwise never arrive. An instance that never showed the current presentation reports it at once on close.
-  const shown = useRef<number | null>(null)
+  // Which presentations this Modal instance showed, each reported once when it is gone (sheetDismissal): iOS
+  // onDismiss, elsewhere the frame after the close, or this instance unmounting first (the 1.x sheet moving into the
+  // keepsake), whose onDismiss would otherwise never arrive. Bound at close, so a later presentation is never
+  // mistaken for one whose dismissal lands late.
   const dismissedTo = useRef(onDismissed)
   useEffect(() => { dismissedTo.current = onDismissed })
-  const gone = () => {
-    const token = shown.current
-    shown.current = null
-    if (token !== null) dismissedTo.current?.(token)
-  }
+  const [dismissal] = useState(createSheetDismissal)
+  const report = useCallback((token: number) => dismissedTo.current?.(token), [])
   useEffect(() => {
-    if (open) {
-      if (presentation !== null) shown.current = presentation
-      return
-    }
-    if (shown.current === null) {
-      if (presentation !== null) dismissedTo.current?.(presentation)
-      return
-    }
-    if (Platform.OS === 'ios') return
-    const frame = requestAnimationFrame(gone)
+    if (!dismissal.committed(open, presentation, Platform.OS === 'ios', report)) return
+    const frame = requestAnimationFrame(() => dismissal.frame(report))
     return () => cancelAnimationFrame(frame)
-  }, [open, presentation])
-  // Reads refs only; runs once, at unmount.
-  useEffect(() => () => gone(), [])
+  }, [dismissal, open, presentation, report])
+  useEffect(() => () => dismissal.unmounted(report), [dismissal, report])
+  const nativeDismissed = useCallback(() => dismissal.nativeDismissed(report), [dismissal, report])
 
   // Each replacement question is announced exactly once, by its id.
   const announced = useRef<number | null>(null)
@@ -155,10 +145,14 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sh
         <ActivityIndicator color={theme.colors.ink} />
         <Button label="Cancel" target="adult" variant="quiet" onPress={cancel} style={styles.quiet} />
       </>
-      case 'challenge': return <>
+      case 'challenge': {
+        // Android: until the sheet's window is watched with focus, the question isn't shown and no answer counts.
+        // The slots keep their place, so nothing moves when it appears.
+        const ready = state.watched
+        return <>
         <Text ref={heading} variant="heading" accessibilityRole="header">Grown-ups only</Text>
         <Text tone="muted">A grown-up answers this before a copy goes to Photos.</Text>
-        <Text variant="title" style={styles.question} accessibilityLabel={state.question.text.replace('+', 'plus')}>{state.question.text}</Text>
+        <Text variant="title" style={styles.question} accessibilityLabel={ready ? state.question.text.replace('+', 'plus') : 'Getting the question ready'}>{ready ? state.question.text : 'One moment…'}</Text>
         {/* Always laid out, shown only after a wrong answer, so the choices never move (announced above, not live). */}
         <Text style={[styles.wrong, !state.wrong && styles.reserved]} accessibilityElementsHidden={!state.wrong}
           importantForAccessibility={state.wrong ? 'auto' : 'no-hide-descendants'}>That isn’t right, so nothing was saved. Try this one.</Text>
@@ -168,14 +162,16 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sh
           {state.question.choices.map((choice, slot) => {
             const questionId = state.question.id
             // A slot of its own keeps each answer's width and place, whatever Button's own minimum is.
-            return <View key={`answer-${slot}`} style={styles.choiceSlot}>
-              <Button label={String(choice)} target="adult" variant="secondary" style={styles.choice}
+            return <View key={`answer-${slot}`} style={[styles.choiceSlot, !ready && styles.reserved]} accessibilityElementsHidden={!ready}
+              importantForAccessibility={ready ? 'auto' : 'no-hide-descendants'}>
+              <Button label={String(choice)} target="adult" variant="secondary" style={styles.choice} disabled={!ready}
                 onPress={() => void flow.answer(questionId, choice)} />
             </View>
           })}
         </View>
         <Button label="Cancel" target="adult" variant="quiet" onPress={cancel} style={styles.quiet} />
       </>
+      }
       case 'opening': return <>
         <Text ref={heading} variant="heading" accessibilityRole="header">One moment…</Text>
         <ActivityIndicator color={theme.colors.ink} />
@@ -252,7 +248,7 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sh
   return (
     <Modal visible={open} transparent animationType={reduceMotion ? 'none' : 'fade'} presentationStyle="overFullScreen" supportedOrientations={orientations}
       onRequestClose={escape} onShow={() => { lastFocusKey.current = focusKey; focusHeading() }}
-      onDismiss={Platform.OS === 'ios' ? gone : undefined}>
+      onDismiss={Platform.OS === 'ios' ? nativeDismissed : undefined}>
       <View style={[styles.backdrop, { paddingTop: insets.top, paddingBottom: insets.bottom, paddingLeft: insets.left, paddingRight: insets.right }]}>
         <View ref={sheetRef} collapsable={false} style={styles.sheet} accessibilityViewIsModal
           onAccessibilityEscape={escape}>

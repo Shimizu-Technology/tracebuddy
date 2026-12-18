@@ -34,8 +34,9 @@ private class Answer(val name: String)
 private class Harness(flowId: String = "flow-1") {
   val settled = ArrayList<Pair<String, String>>()
   val reported = ArrayList<String>()
+  val reasons = ArrayList<String>()
   private var ids = 0
-  val gate = PhotoGate<Answer>({ promise, answer -> settled.add(promise.name to answer) }, { reported.add(it) }, { "approval-${++ids}" })
+  val gate = PhotoGate<Answer>({ promise, answer -> settled.add(promise.name to answer) }, { flow, reason -> reported.add(flow); reasons.add(reason) }, { "approval-${++ids}" })
   var order = 0L
   val raw = binding(flowId)
 
@@ -47,10 +48,13 @@ private class Harness(flowId: String = "flow-1") {
   /** The sheet for this flow mounts and the module watches its window (already focused unless said otherwise). */
   fun watch(flowId: String = raw["flowId"] as String, focused: Boolean = true) = gate.watch(flowId, ++order, focused, sameView = false)
 
-  /** The right answer reaches open: the tag names the watched, focused view of the known host. */
+  /**
+   * The right answer reaches open: the tag names the watched, focused view of the known host. `activityResumed`: the
+   * current activity's lifecycle is RESUMED; `viewInActivity`: the watched view's window belongs to that activity.
+   */
   fun open(raw: Map<String, Any?> = this.raw, onWatchedView: Boolean = true, viewFocused: Boolean = true,
-    activityIsHost: Boolean = true, activityFocused: Boolean = true) =
-    gate.open(PhotoBinding.from(raw)!!, onWatchedView, viewFocused, activityIsHost, activityFocused)?.first
+    activityIsHost: Boolean = true, activityResumed: Boolean = true, viewInActivity: Boolean = true) =
+    gate.open(PhotoBinding.from(raw)!!, onWatchedView, viewFocused, activityIsHost, activityResumed, viewInActivity)?.first
 
   /** Host resumed, sheet watched, right answer, decided: ready to ask for access. */
   fun decided(): String {
@@ -105,13 +109,14 @@ private fun lifecycleCases() {
     h.watch()
     same(h.open(), null, "no open while paused")
   }
-  scenario("an unknown host is adopted only from a current, focused activity") {
+  scenario("an unknown host is adopted only from a resumed current activity that owns the watched view") {
     val h = Harness()
     h.watch()
-    same(h.open(activityFocused = false), null, "unfocused activity")
+    same(h.open(activityResumed = false), null, "activity not resumed")
+    same(h.open(viewInActivity = false), null, "the sheet's window belongs to another activity")
     val h2 = Harness()
     h2.watch()
-    val opened = h2.gate.open(PhotoBinding.from(h2.raw)!!, true, true, activityIsHost = false, activityFocused = true)
+    val opened = h2.gate.open(PhotoBinding.from(h2.raw)!!, true, true, activityIsHost = false, activityResumed = true, viewInActivity = true)
     check(opened != null && opened.second, "adopted")
     same(h2.gate.host, PhotoGate.Host.RESUMED, "host resumed")
     same(h2.gate.hostResumed(adopt = true), false, "a later delayed adoption changes nothing")
@@ -248,13 +253,14 @@ private fun watchCases() {
     h.watch("flow-0")
     same(h.open(), null, "a watch for another flow")
   }
-  scenario("ordinary delayed mount: watched unfocused first, then focused, opens") {
+  scenario("ordinary delayed mount: watched unfocused first (not ready), then focused (ready), opens") {
     val h = Harness()
     h.gate.hostResumed()
-    check(h.watch(focused = false), "watch accepted before focus")
+    same(h.watch(focused = false), false, "registered, but the question isn't actionable before focus")
     h.blur()
     same(h.reported, emptyList<String>(), "a loss before it ever had focus isn't an interruption")
     h.focus()
+    same(h.gate.watch("flow-1", h.order, false, sameView = true), true, "the retry hears it is ready once focus was seen")
     check(h.open() != null, "open once focused")
   }
   scenario("the tag must name the watched view, and its window must have focus now") {
@@ -420,7 +426,128 @@ private fun legacyCases() {
   }
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// Review-141 "Five review cases at 9803a39" and the added standards evidence.
+
+private fun reviewCases() {
+  scenario("case 1: created after resume, before the activity's window had focus; the dialog owns focus at open: adopted by lifecycle") {
+    // Expo creates the module after the host resumed, so neither OnActivityEntersForeground nor a focused window is
+    // seen. The sheet's dialog takes focus first; the activity's own window never has it while the sheet shows.
+    val h = Harness()
+    same(h.gate.host, PhotoGate.Host.UNKNOWN, "nothing observed")
+    check(h.watch(), "the dialog's window is watched and focused")
+    val opened = h.gate.open(PhotoBinding.from(h.raw)!!, onWatchedView = true, viewFocused = true, activityIsHost = false,
+      activityResumed = true, viewInActivity = true)
+    check(opened != null && opened.second, "adopted from the RESUMED lifecycle and the exact owned view")
+    same(h.gate.host, PhotoGate.Host.RESUMED, "host now known")
+  }
+  scenario("JS reload under the 1.x keepsake Modal: the activity never regains window focus, yet open adopts; a pause still wins") {
+    val h = Harness()
+    // OnCreate's delayed adoption: the activity's lifecycle says RESUMED (its window focus is irrelevant).
+    same(h.gate.hostResumed(adopt = true), true, "adopted at start from the lifecycle")
+    check(h.watch(), "watched")
+    check(h.open(activityIsHost = true) != null, "opens without the activity's window focus")
+    val p = Harness()
+    p.gate.hostPaused()
+    same(p.gate.hostResumed(adopt = true), false, "a known pause is never overridden at start")
+    p.watch()
+    same(p.open(activityIsHost = false, activityResumed = true, viewInActivity = true), null, "nor at open")
+    same(p.gate.host, PhotoGate.Host.PAUSED, "still paused")
+  }
+  scenario("watch registered before attachment to an already-focused dialog: the first shade is an interruption") {
+    val h = Harness()
+    h.gate.hostResumed()
+    // Not attached yet: no window, so no focus. Android sends no focus change when it attaches to a focused window.
+    same(h.watch(focused = false), false, "not ready")
+    h.gate.viewAttached(h.order, hasFocus = true)
+    // The shade comes down before JavaScript's next watch call.
+    h.blur()
+    same(h.reported, listOf("flow-1"), "the first shade ends the flow")
+    same(h.reasons, listOf("focus"), "as a focus loss")
+    same(h.gate.watch("flow-1", h.order, true, sameView = true), false, "the ended flow never becomes ready")
+    same(h.open(), null, "no approval")
+  }
+  scenario("case 2: the shade before the watch attaches leaves the question unready until focus returns, then counts") {
+    val h = Harness()
+    h.gate.hostResumed()
+    same(h.watch(focused = false), false, "shade down while the watch attaches: not actionable")
+    same(h.gate.watch("flow-1", h.order, false, sameView = true), false, "retries stay unready while the shade is down")
+    h.focus()
+    same(h.gate.watch("flow-1", h.order, true, sameView = true), true, "ready once the sheet has focus")
+    h.blur()
+    same(h.reported, listOf("flow-1"), "a shade after that ends it")
+  }
+  scenario("interruption reasons: focus, pause, stop, expiry and replacement are told apart") {
+    val f = Harness(); f.gate.hostResumed(); f.watch(); f.blur()
+    val p = Harness(); p.gate.hostResumed(); p.watch(); p.gate.hostPaused()
+    val s = Harness(); s.gate.hostResumed(); s.watch(); s.gate.hostStopped()
+    val e = Harness(); e.gate.hostResumed(); e.watch(); e.gate.watchExpired(e.order)
+    val r = Harness(); r.gate.hostResumed(); r.watch(); r.gate.watch("flow-1", r.order, true, sameView = false)
+    same(listOf(f, p, s, e, r).map { it.reasons }, listOf(listOf("focus"), listOf("paused"), listOf("stopped"), listOf("expired"), listOf("replaced")), "reasons")
+  }
+  scenario("case 2 at close: the flow ended in JavaScript (Cancel), the shade before dismissal is still reported once") {
+    val h = Harness()
+    val id = h.decided()
+    same(h.gate.revoke(id), "revoked", "Cancel")
+    h.blur()
+    same(h.reasons, listOf("focus"), "reported for the focus return")
+    h.gate.watchExpired(h.order)
+    same(h.reasons, listOf("focus"), "once")
+  }
+  scenario("case 5: the journal stays until the scanner acknowledges, through a missed, null or throwing scan") {
+    for (scan in listOf<() -> Boolean>({ false }, { throw IllegalStateException("scanner gone") })) {
+      val l = Legacy(FakeTarget())
+      same(publishLegacy(l.h.gate, l.approval, ByteArray(100), l.target, 10, { l.journal = false }, scan), "uncertain", "not indexed")
+      same(l.journal, true, "journal kept for the next start")
+      check(!l.target.deleted, "the complete picture stays")
+    }
+    val ok = Legacy(FakeTarget())
+    same(ok.run(), "saved", "acknowledged")
+    same(ok.journal, false, "journal dropped only after the acknowledgement")
+  }
+  scenario("case 5: recovery keeps the journal until a rescan is acknowledged, never copies, never removes complete art") {
+    class Found(val present: Boolean, val size: Long, val deletes: Boolean = true) : RecoveredFile {
+      var deleted = false
+      var scans = 0
+      override fun isFile() = present && !deleted
+      override fun length() = size
+      override fun delete(): Boolean { if (deletes) deleted = true; return deletes }
+    }
+    for (scan in listOf<() -> Boolean>({ false }, { throw IllegalStateException("stop") })) {
+      val complete = Found(true, 100)
+      var journal = true
+      recoverLegacyJournal(100L, complete, { complete.scans++; scan() }, { journal = false })
+      same(journal, true, "kept after an unacknowledged rescan")
+      check(!complete.deleted, "complete art stays")
+      same(complete.scans, 1, "one rescan, no copy")
+    }
+    val complete = Found(true, 100)
+    var journal = true
+    recoverLegacyJournal(100L, complete, { true }, { journal = false })
+    same(journal, false, "dropped once indexed")
+    val unreadable = Found(true, 7)
+    journal = true
+    recoverLegacyJournal(null, unreadable, { false }, { journal = false })
+    check(!unreadable.deleted, "an unreadable journal never removes art")
+    same(journal, true, "and stays")
+    val partial = Found(true, 40)
+    journal = true
+    recoverLegacyJournal(100L, partial, { error("never scanned") }, { journal = false })
+    check(partial.deleted, "an unfinished file is removed")
+    same(journal, false, "then the journal goes")
+    val stuck = Found(true, 40, deletes = false)
+    journal = true
+    recoverLegacyJournal(100L, stuck, { error("never scanned") }, { journal = false })
+    same(journal, true, "a failed removal keeps the journal")
+    val gone = Found(false, 0)
+    journal = true
+    recoverLegacyJournal(100L, gone, { error("never scanned") }, { journal = false })
+    same(journal, false, "nothing left to do")
+  }
+}
+
 fun main() {
+  reviewCases()
   lifecycleCases()
   promptCases()
   watchCases()

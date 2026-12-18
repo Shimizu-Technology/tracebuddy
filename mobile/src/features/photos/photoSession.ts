@@ -2,7 +2,7 @@
 // view, the Save button's view, the sheet's presence until its Modal is actually gone, and focus return. No React
 // Native imports (the platform comes in as `env`), so the scripts drive this exact session in Node.
 import { createFocusReturn } from './focusReturn'
-import { PhotoSaveFlow, isPhotoSaveBusy, samePhotoItem } from './photoSaveFlow'
+import { PhotoSaveFlow, samePhotoItem } from './photoSaveFlow'
 import type { PhotoActionsNative, PhotoItem, PhotoSaveState, PhotoStage } from './photoSaveFlow'
 
 export type PhotoSaveInputs = {
@@ -32,6 +32,8 @@ export type PhotoSessionEnv<V> = {
 // whichever screen asked. Seeded from the clock (microseconds, exact as a double) so it keeps increasing even if a
 // JavaScript reload kept the same native module.
 let watchOrder = Date.now() * 1000
+// About ten seconds of frames for the sheet's window to be watched with focus.
+const watchTries = 600
 
 /**
  * The sheet's Modal stays on screen from opening until its actual dismissal. Each opening gets its own token: only
@@ -78,6 +80,9 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
   let mounted = false
   let sheet: V | null = null
   let button: V | null = null
+  // The flow the native module watches now (Android), so an interruption that arrives after that flow ended (Cancel,
+  // then the shade before the Modal is gone) still cancels the focus return.
+  let watchedFlow: string | null = null
   const native = env.native
   const flow: PhotoSaveFlow = new PhotoSaveFlow({
     native,
@@ -85,25 +90,32 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
     stage: (context) => live.stage(context),
     beforeStart: (isCurrent) => live.beforeStart?.(isCurrent) ?? Promise.resolve(true),
     onChange,
-    // At entry: mounted, this route focused, the app active, the button enabled and on the surface showing now.
+    // At entry: mounted, this route focused, the app active, the button enabled and on the surface showing now, and no
+    // earlier sheet still on screen (a hold queued while it closes can't start a new presentation over its dismissal).
     admit: (surface) => mounted && focused && env.appState() === 'active' && live.enabled !== false && !!live.item
-      && (live.surface === undefined || surface === live.surface) && (live.canStart?.() ?? true),
+      && !presence.present && (live.surface === undefined || surface === live.surface) && (live.canStart?.() ?? true),
     surface: () => (sheet ? env.tagOf(sheet) : null),
-    // Android: the native module watches the sheet's own window. The Modal's content may mount a frame or two later;
-    // until a watch is accepted, no answer can be approved (the native open refuses). A rejected call stops trying.
+    // Android: the native module watches the sheet's own window. The Modal's content may mount a frame or two later,
+    // and the window may not have focus yet (the shade already down): the question stays unanswerable until the watch
+    // is ready, asked again each frame. No answer is approved without it (the native open refuses either way). A
+    // rejected call, or no ready watch within about ten seconds, stops the flow.
     watchSurface: (flowId) => {
       if (!native?.watch) return
       const order = ++watchOrder
+      watchedFlow = flowId
       let tries = 0
       const attempt = () => {
         if (!flow.owns(flowId)) return
         const tag = sheet ? env.tagOf(sheet) : null
-        void native.watch!(flowId, tag, order).then((watching) => {
-          if (!watching && ++tries < 30) env.frame(attempt)
-        }, () => undefined)
+        void native.watch!(flowId, tag, order).then((ready) => {
+          if (ready) flow.surfaceWatched(flowId)
+          else if (++tries < watchTries) env.frame(attempt)
+          else flow.surfaceUnwatched(flowId)
+        }, () => flow.surfaceUnwatched(flowId))
       }
       env.frame(attempt)
     },
+    awaitsWatch: !!native?.watch,
     accessPromptBackgrounds: env.platform === 'android',
   })
   // When the sheet closes on this screen, focus returns to the Save button that started it (see focusReturn).
@@ -126,9 +138,15 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
     updateInputs(next: PhotoSaveInputs) {
       const previous = live.item
       live = next
-      if (previous && !samePhotoItem(previous, next.item)) flow.itemChanged(next.item)
+      if (previous && !samePhotoItem(previous, next.item)) {
+        flow.itemChanged(next.item)
+        if (mounted && focused && env.appState() === 'active') flow.returned()
+      }
     },
-    setFocused(next: boolean) { focused = next },
+    setFocused(next: boolean) {
+      focused = next
+      if (next && env.appState() === 'active') flow.returned()
+    },
     /** The route lost focus (another screen covers it): no focus return, and the flow ends. */
     blurred() {
       focused = false
@@ -137,18 +155,24 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
     },
     /**
      * Android: the native watch ended this flow (notification shade, another window, the sheet's view gone, a pause).
-     * Only the current flow's event counts, and its close returns no focus behind whatever took it.
+     * Only the current flow's event counts, and its close returns no focus behind whatever took it. After that flow
+     * already ended (Cancel, then the shade before its Modal is gone) the event still cancels the pending focus
+     * return, except 'expired': the view leaving its window is how the sheet's own dismissal looks.
      */
-    interrupted(flowId: string) {
-      if (!flow.owns(flowId)) return
-      focusReturn.inactive()
-      flow.surfaceInterrupted(flowId)
+    interrupted(flowId: string, reason?: string) {
+      if (flow.owns(flowId)) {
+        focusReturn.inactive()
+        flow.surfaceInterrupted(flowId)
+        return
+      }
+      if (flowId === watchedFlow && presence.present && reason !== 'expired') focusReturn.inactive()
     },
     /** AppState changed. Only the prompt interruption the flow survives keeps the focus return. */
     appStateChanged(next: string) {
       const reason = next === 'background' ? 'background' : next === 'inactive' ? 'inactive' : null
       if (next !== 'active' && !(reason && flow.survives(reason))) focusReturn.inactive()
       if (reason) flow.end(reason)
+      if (next === 'active' && focused) flow.returned()
     },
     /** The open state committed (layout effect). */
     openChanged(open: boolean) {
@@ -166,8 +190,11 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
       focusReturn.dismissed({ focused, active: env.appState() === 'active', source: live.surface })
       return true
     },
-    /** Read at entry, before any render: a flow is reserved or running, or its sheet is still on screen. */
-    active: () => isPhotoSaveBusy(flow.current) || presence.present,
+    /**
+     * Read at entry, before any render: any step but idle (a flow, or a result such as unavailable that the sheet will
+     * show), or its sheet still on screen until actually dismissed. Competing actions such as Done stand down.
+     */
+    active: () => flow.current.step !== 'idle' || presence.present,
     sheetRef: (node: V | null) => { sheet = node },
     buttonRef: (node: V | null) => { button = node },
   }

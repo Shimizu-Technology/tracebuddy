@@ -62,11 +62,11 @@ internal object PhotoStorage {
 
   // Module executor only. Saved only once the media scanner says it indexed the file. No callback in time, a null
   // URI or a throw leave it uncertain: the complete file stays in DCIM, where the system scan finds it later.
-  fun scanned(context: Context, file: File, mime: String): Boolean {
+  fun scanned(context: Context, file: File, mime: String?): Boolean {
     val done = CountDownLatch(1)
     var indexed: Uri? = null
     val started = runCatching {
-      MediaScannerConnection.scanFile(context, arrayOf(file.path), arrayOf(mime)) { _, uri ->
+      MediaScannerConnection.scanFile(context, arrayOf(file.path), mime?.let { arrayOf(it) }) { _, uri ->
         indexed = uri
         done.countDown()
       }
@@ -104,20 +104,25 @@ internal object PhotoStorage {
     File(folder, name).also { it.writeText(length.toString()) }
   }.getOrNull()
 
-  // Module executor only. A journal names a DCIM file this module created and the length it was writing. Shorter
-  // means the write never finished: that file is removed. Complete, longer or unreadable means it may be the family's
-  // photo: it is kept and indexed. The journal goes once handled; a failed delete is retried at the next start.
+  // Journals whose rescan was already tried in this process. Each save first runs removeLeftovers; a scanner that never
+  // answers would otherwise hold every later save for the full wait. Unfinished files are still retried every time.
+  private val rescanned = HashSet<String>()
+
+  // Module executor only. A journal names a DCIM file this module created and the length it was writing; the
+  // decisions are recoverLegacyJournal's (LegacyPublication.kt). The journal stays until the scanner acknowledges the
+  // complete file, so the next start rescans it; nothing is copied and no complete file is removed.
   @Suppress("DEPRECATION")
   private fun finishJournal(context: Context, journal: File) {
     if (Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED) return
     val expected = runCatching { journal.readText().trim().toLong() }.getOrNull()
     val target = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM), journal.name)
-    if (expected != null && target.isFile && target.length() < expected) {
-      if (!target.delete()) return
-    } else if (target.isFile) {
-      MediaScannerConnection.scanFile(context, arrayOf(target.path), null, null)
+    val file = object : RecoveredFile {
+      override fun isFile() = target.isFile
+      override fun length() = target.length()
+      override fun delete() = target.delete()
     }
-    journal.delete()
+    val scan = { synchronized(rescanned) { rescanned.add(journal.name) } && scanned(context, target, null) }
+    recoverLegacyJournal(expected, file, scan) { journal.delete() }
   }
 
   // Module executor only: removes what this app itself left unpublished (after a crash, or a failed delete): its own

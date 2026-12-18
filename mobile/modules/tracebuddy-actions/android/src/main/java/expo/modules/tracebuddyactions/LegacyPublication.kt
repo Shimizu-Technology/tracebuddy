@@ -27,8 +27,10 @@ internal class FileLegacyTarget(private val file: File) : LegacyTarget {
 // record that something may be visible (before anything is written, so a Cancel is never told "nothing happened"
 // while a file exists), and write the first bytes. The rest is written outside the lock.
 //
-// The private journal (written before, kept by `discardJournal` only when this returns) names the file and its
-// length, so an unfinished file is removed at the next start and a complete one kept. Outcomes:
+// The private journal (written before) names the file and its length, so an unfinished file is removed at the next
+// start and a complete one kept and indexed. It is discarded only when nothing of this save remains, or once the media
+// scanner acknowledged the complete file; until then (a missed, null or throwing scan) the next start rescans it.
+// Outcomes:
 // - "revoked": the gate was closed; nothing was created.
 // - "failed": nothing of this save remains in shared storage (never created, or this module's own unfinished file
 //   was removed).
@@ -83,9 +85,33 @@ internal fun <P : Any> publishLegacy(
   }
   // Every byte was written. Unconfirmed on disk: kept, and left to the journal at the next start.
   if (!durable) return "uncertain"
+  // Not indexed (no answer in time, a null URI, a throw): the complete file stays, and so does the journal.
+  if (!runCatching(scanned).getOrDefault(false)) return "uncertain"
   runCatching(discardJournal)
-  return if (runCatching(scanned).getOrDefault(false)) "saved" else "uncertain"
+  return "saved"
 }
 // End legacy publication
+
+/** The DCIM file a journal names, as recovery sees it. */
+internal interface RecoveredFile {
+  fun isFile(): Boolean
+  fun length(): Long
+  fun delete(): Boolean
+}
+
+/**
+ * At the next start, one journal: `expected` is the length it recorded (null if unreadable). Shorter means the write
+ * never finished, so this module's own unfinished file is removed; anything else may be the family's picture, so it
+ * is kept and rescanned. The journal goes only once handled: removed, already gone, or acknowledged by the scanner.
+ * Never writes a copy and never removes a complete file.
+ */
+internal fun recoverLegacyJournal(expected: Long?, file: RecoveredFile, scan: () -> Boolean, discardJournal: () -> Unit) {
+  val handled = when {
+    !file.isFile() -> true
+    expected != null && file.length() < expected -> runCatching { file.delete() }.getOrDefault(false)
+    else -> runCatching(scan).getOrDefault(false)
+  }
+  if (handled) runCatching(discardJournal)
+}
 
 private enum class Handoff { NOT_CREATED, STARTED, BROKEN }

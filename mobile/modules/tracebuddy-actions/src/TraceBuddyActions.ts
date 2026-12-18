@@ -3,9 +3,9 @@ import { Platform } from 'react-native'
 
 import type { PhotoActionsNative, PhotoBinding, PhotoRevokeResult } from '../../../src/features/photos/photoSaveFlow'
 
-declare class TraceBuddyActionsModule extends NativeModule<{ onSurfaceInterrupted: (event: { flowId: string }) => void }> {
+declare class TraceBuddyActionsModule extends NativeModule<{ onSurfaceInterrupted: (event: { flowId: string; reason?: string }) => void }> {
   isAvailable(): boolean
-  /** Android only: watch the sheet's own window for this flow; `order` increases per flow. */
+  /** Android only: watch the sheet's own window for this flow; `order` increases per flow. True: watched and focused. */
   watch(flowId: string, surface: number | null, order: number): Promise<boolean>
   /** `surface`: the decision sheet's view tag (Android watches that window's focus; iOS ignores it). */
   open(binding: PhotoBinding, surface: number | null): Promise<string | null>
@@ -36,8 +36,9 @@ export const traceBuddyPhotoActions: PhotoActionsNative | null = module?.isAvail
   // Android watches the sheet's window (the notification shade over the question). iOS hears that as inactive.
   ...(Platform.OS === 'android' ? {
     watch: (flowId: string, surface: number | null, order: number) => module.watch(flowId, surface, order),
-    onInterrupted: (listener: (flowId: string) => void) => {
-      const subscription = module.addListener('onSurfaceInterrupted', ({ flowId }) => listener(flowId))
+    // `reason` tells the sheet's own dismissal ('expired') from an interruption; an older binary sends none.
+    onInterrupted: (listener: (flowId: string, reason: string) => void) => {
+      const subscription = module.addListener('onSurfaceInterrupted', ({ flowId, reason }) => listener(flowId, reason ?? 'unknown'))
       return () => subscription.remove()
     },
   } : {}),

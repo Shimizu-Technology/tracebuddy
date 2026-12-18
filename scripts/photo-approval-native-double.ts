@@ -90,7 +90,9 @@ export class NativeDouble {
   /** Android watch calls (kept out of `calls`, which records the approval protocol). */
   watches = 0
   interruptedFlow: string | null = null
-  private listeners = new Set<(flowId: string) => void>()
+  /** PhotoGate's reason for each report: focus, paused, stopped, expired or replaced. */
+  reasons: string[] = []
+  private listeners = new Set<(flowId: string, reason: string) => void>()
   private count = 0
   constructor(readonly platform: 'ios' | 'android' = 'ios', readonly queuedRevoke = false, readonly splitGate = false) {
     // Only the Kotlin module watches the sheet's window.
@@ -125,13 +127,21 @@ export class NativeDouble {
     return kept
   }
   /** Android (PhotoGate): an interruption ends the watched flow, unless its own prompt kept it. */
-  private report(kept: string | undefined, seenOnly: boolean) {
+  private report(kept: string | undefined, seenOnly: boolean, reason: string) {
     const watched = this.watching
     if (this.platform !== 'android' || !watched || watched.flowId === kept || this.ended.has(watched.flowId)) return
     if (seenOnly && !watched.seen) return
     this.ended.add(watched.flowId)
     this.interruptedFlow = watched.flowId
-    for (const listener of this.listeners) listener(watched.flowId)
+    this.reasons.push(reason)
+    for (const listener of this.listeners) listener(watched.flowId, reason)
+  }
+  /** Android: the watched view left its window (the sheet's Modal dismissed, or the view unmounted). */
+  expireWatch() {
+    this.windowFocused = false
+    this.revokeAll(false)
+    this.report(undefined, false, 'expired')
+    this.watching = null
   }
   /** Android (PhotoGate): a resume or a focus gain is a return from the prompt. */
   private returned() {
@@ -141,9 +151,9 @@ export class NativeDouble {
     }
   }
   /** iOS willResignActive / Android onPause (an observed pause also ends the watched flow there). */
-  interrupt() { this.active = false; this.report(this.revokeAll(true), false) }
+  interrupt() { this.active = false; this.report(this.revokeAll(true), false, 'paused') }
   /** iOS didEnterBackground / Android onStop. */
-  leave() { this.active = false; this.revokeAll(false); this.report(undefined, false) }
+  leave() { this.active = false; this.revokeAll(false); this.report(undefined, false, 'stopped') }
   /** iOS didBecomeActive / Android onResume. */
   resume() {
     this.active = true
@@ -167,7 +177,7 @@ export class NativeDouble {
    */
   blurSurface() {
     this.windowFocused = false
-    this.report(this.revokeAll(true), true)
+    this.report(this.revokeAll(true), true, 'focus')
   }
   /** Android: the decision sheet's window has focus (first shown, or back). */
   focusSurface() {
@@ -193,12 +203,17 @@ export class NativeDouble {
       if (surface === null) return false
       // PhotoGate: an older order never replaces a newer watch, and an ended flow is never watched again.
       if (this.watching && order < this.watching.order) return false
-      if (this.watching && order === this.watching.order) return this.watching.flowId === flowId && !this.ended.has(flowId)
+      // PhotoGate: ready (true) only once the sheet's window has been seen focused and still is.
+      if (this.watching && order === this.watching.order) {
+        if (this.watching.flowId !== flowId || this.ended.has(flowId)) return false
+        if (this.windowFocused) this.watching.seen = true
+        return this.watching.seen && this.windowFocused
+      }
       if (this.ended.has(flowId)) return false
       this.watching = { flowId, seen: this.windowFocused, order }
-      return true
+      return this.windowFocused
     },
-    onInterrupted: (listener: (flowId: string) => void) => {
+    onInterrupted: (listener: (flowId: string, reason: string) => void) => {
       this.listeners.add(listener)
       return () => { this.listeners.delete(listener) }
     },

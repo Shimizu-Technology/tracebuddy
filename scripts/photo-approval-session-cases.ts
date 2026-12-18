@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { createDrawingMenuChange } from '../mobile/src/features/drawings/drawingMenuChange.ts'
 import type { PhotoSaveInputs } from '../mobile/src/features/photos/photoSession.ts'
 import { createPhotoSession, createSheetPresence } from '../mobile/src/features/photos/photoSession.ts'
+import { createSheetDismissal } from '../mobile/src/features/photos/sheetDismissal.ts'
 import { NativeDouble, deferred, tick } from './photo-approval-native-double.ts'
 
 const results: string[] = []
@@ -22,7 +23,7 @@ async function scenario(name: string, run: () => Promise<void>) {
 type View = { tag: number }
 
 /** A mounted, focused surface with one Save button and its sheet, on `platform`. */
-function mount(platform: 'ios' | 'android', inputs: Partial<PhotoSaveInputs> = {}) {
+function mount(platform: 'ios' | 'android', inputs: Partial<PhotoSaveInputs> = {}, withNative = true) {
   const native = new NativeDouble(platform)
   let appState = 'active'
   const restored: number[] = []
@@ -34,7 +35,7 @@ function mount(platform: 'ios' | 'android', inputs: Partial<PhotoSaveInputs> = {
     stage: async ({ item: approved, handOff }) => { saved.push(approved.snapshot); await handOff('file') },
     ...inputs,
   }, () => undefined, {
-    native: native.api,
+    native: withNative ? native.api : null,
     platform,
     appState: () => appState,
     tagOf: (view) => view.tag,
@@ -45,7 +46,7 @@ function mount(platform: 'ios' | 'android', inputs: Partial<PhotoSaveInputs> = {
   session.buttonRef({ tag: 3 })
   session.setMounted(true)
   session.setFocused(true)
-  native.api.onInterrupted?.((id) => session.interrupted(id))
+  native.api.onInterrupted?.((id, reason) => session.interrupted(id, reason))
   const { flow } = session
   /** One animation frame: the callbacks queued so far run, then their native answers arrive. */
   const runFrames = async () => {
@@ -297,7 +298,10 @@ await scenario('watch: a delayed mount is retried until watched; a sheet never w
   never.flow.start()
   for (let frame = 0; frame < 40; frame += 1) await never.runFrames()
   await never.answer()
-  assert.equal(never.flow.current.step, 'failed', 'open refused: no watch')
+  assert.equal(never.flow.current.step, 'challenge', 'the answer counts for nothing while unwatched')
+  assert.ok(!never.native.calls.includes('open'), 'never asked to open')
+  for (let frame = 0; frame < 600; frame += 1) await never.runFrames()
+  assert.equal(never.flow.current.step, 'stopped', 'no ready watch in time: the flow stops')
   assert.equal(never.native.approvals.size, 0)
 
   const cancelled = mount('android')
@@ -321,6 +325,207 @@ await scenario('watch: a late watch for an older flow can’t take the module fr
   assert.equal(m.native.watching?.flowId, newer)
   await m.approve()
   assert.equal(m.native.saved.length, 1)
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+// Review-141 "Five review cases at 9803a39" and the added standards evidence, through the production session, flow
+// and sheetDismissal (the exact callbacks PhotoSaveSheet wires). React commits and the Modal are simulated.
+
+/**
+ * React Native's Modal (Libraries/Modal/Modal.js): onDismiss is delivered later, from a setState callback, and calls
+ * whatever onDismiss prop is current then. PhotoSaveSheet passes sheetDismissal.nativeDismissed on iOS.
+ */
+function sheetHarness(m: ReturnType<typeof mount>, platform: 'ios' | 'android') {
+  const dismissal = createSheetDismissal()
+  const report = (token: number) => { m.session.dismissed(token) }
+  const frames: (() => void)[] = []
+  /** The sheet's layout and passive effects for the current state. */
+  const commit = () => {
+    m.commitOpen()
+    if (dismissal.committed(m.flow.current.step !== 'idle', m.session.presence.token, platform === 'ios', report)) frames.push(() => dismissal.frame(report))
+  }
+  return {
+    commit,
+    /** iOS: the UIKit dismissal finally lands (the Modal's current onDismiss prop). Android: the frame after the close. */
+    dismissedNatively: () => { if (platform === 'ios') dismissal.nativeDismissed(report); else for (const frame of frames.splice(0)) frame() },
+    dismissal,
+  }
+}
+
+await scenario('case 3: A closes, a queued hold for B before A’s onDismiss starts nothing; A’s dismissal is bound to A', async () => {
+  const m = mount('ios')
+  const sheet = sheetHarness(m, 'ios')
+  m.flow.start()
+  sheet.commit()
+  const a = m.session.presence.token
+  m.flow.end('cancel')
+  sheet.commit()
+  assert.equal(m.session.active(), true, 'Done and outer Escape stand down until A is actually gone')
+  // The queued hold (or accessible activation) for B lands before UIKit's dismissal of A.
+  m.flow.start()
+  assert.equal(m.flow.current.step, 'idle', 'no reentry while A is closing')
+  assert.deepEqual(sheet.dismissal.pending, [a], 'A is bound at close')
+  sheet.dismissedNatively()
+  assert.equal(m.session.presence.present, false, 'A gone')
+  assert.deepEqual(m.restored, [3], 'focus back once, after A’s actual dismissal')
+  m.flow.start()
+  sheet.commit()
+  await tick()
+  assert.equal(m.flow.current.step, 'challenge', 'B starts after A is gone')
+  const b = m.session.presence.token
+  assert.notEqual(b, a)
+  sheet.dismissedNatively() // a stray, late dismissal while B shows
+  assert.equal(m.session.presence.token, b, 'B is untouched by a dismissal while it shows')
+  m.flow.end('cancel')
+  sheet.commit()
+  assert.equal(m.session.presence.present, true, 'B present until its own dismissal')
+  sheet.dismissedNatively()
+  assert.equal(m.session.presence.present, false)
+  assert.deepEqual(m.restored, [3, 3])
+})
+
+await scenario('case 3: even if B were presented before A’s dismissal, the late onDismiss reports A, never B', async () => {
+  const reported: number[] = []
+  const toA = (token: number) => { reported.push(token) }
+  const dismissal = createSheetDismissal()
+  dismissal.committed(true, 1, true, toA)
+  dismissal.committed(false, 1, true, toA)
+  dismissal.committed(true, 2, true, toA)
+  dismissal.nativeDismissed(toA)
+  assert.deepEqual(reported, [1], 'A’s callback reports A')
+  assert.equal(dismissal.showing, 2, 'B keeps its token')
+  dismissal.committed(false, 2, true, toA)
+  dismissal.nativeDismissed(toA)
+  assert.deepEqual(reported, [1, 2])
+  // Android: a cancelled frame is re-asked on the next commit, never lost.
+  const android: number[] = []
+  const toAndroid = (token: number) => { android.push(token) }
+  const d = createSheetDismissal()
+  d.committed(true, 5, false, toAndroid)
+  assert.equal(d.committed(false, 5, false, toAndroid), true, 'frame requested')
+  assert.equal(d.committed(false, 5, false, toAndroid), true, 'requested again after a re-render cancelled it')
+  d.frame(toAndroid)
+  assert.deepEqual(android, [5])
+  d.committed(true, 6, false, toAndroid)
+  d.unmounted(toAndroid)
+  assert.deepEqual(android, [5, 6], 'unmount reports what it showed')
+})
+
+await scenario('case 2: the Android question is not answerable until its window is watched with focus (shade before attach)', async () => {
+  const m = mount('android')
+  m.native.windowFocused = false // the shade came down after the question appeared, before the watch attached
+  m.flow.start()
+  m.commitOpen()
+  await m.runFrames()
+  assert.equal(m.flow.current.step, 'challenge')
+  assert.equal(m.flow.current.step === 'challenge' && m.flow.current.watched, false, 'not actionable')
+  await m.answer()
+  assert.equal(m.flow.current.step, 'challenge', 'an answer before the watch is ready counts for nothing')
+  assert.ok(!m.native.calls.includes('open'))
+  m.native.focusSurface() // the shade goes back up
+  await m.runFrames()
+  assert.equal(m.flow.current.step === 'challenge' && m.flow.current.watched, true, 'ready')
+  m.native.blurSurface() // a shade now
+  assert.equal(m.flow.current.step, 'idle', 'ends the flow')
+  await m.approve()
+  assert.equal(m.native.saved.length, 0)
+})
+
+await scenario('case 2 at close: Cancel, then the shade before the Modal is gone: no focus return; the normal dismissal still returns it', async () => {
+  for (const event of ['shade', 'dismissal'] as const) {
+    const m = mount('android')
+    const sheet = sheetHarness(m, 'android')
+    m.flow.start()
+    sheet.commit()
+    await m.runFrames()
+    m.flow.end('cancel')
+    assert.equal(m.flow.current.step, 'idle')
+    sheet.commit()
+    if (event === 'shade') m.native.blurSurface()
+    else m.native.expireWatch() // the sheet's own view leaving its window as the Modal goes
+    sheet.dismissedNatively()
+    assert.deepEqual(m.restored, event === 'shade' ? [] : [3], event)
+    assert.deepEqual(m.native.reasons, [event === 'shade' ? 'focus' : 'expired'])
+  }
+})
+
+await scenario('case 4: old Android, DCIM file created, then interrupted during a failed write and cleanup: possible publication is reported, on this drawing only', async () => {
+  for (const how of ['shade', 'covered-same', 'covered-other', 'covered-removed'] as const) {
+    const m = mount('android')
+    m.native.legacy = true
+    m.native.restFails = true
+    m.native.cleanupFails = how !== 'covered-removed'
+    m.native.holdRest = deferred<void>()
+    m.flow.start()
+    m.commitOpen()
+    await m.runFrames()
+    await m.answer()
+    m.flow.previewReady(m.flowId(), 'r1')
+    const deciding = m.flow.decide(m.flowId())
+    await tick()
+    assert.equal(m.native.shared.size, 1, `${how}: the DCIM file exists`)
+    if (how === 'shade') m.native.blurSurface() // AppState stays active, the route stays focused
+    else m.session.blurred() // another route covers this screen
+    assert.equal(m.flow.current.step, how === 'shade' ? 'maybe-saved' : 'idle', `${how}: at the interruption`)
+    m.native.holdRest.resolve()
+    await deciding
+    assert.equal(m.native.approvals.size, 0, `${how}: no approval revived`)
+    if (how === 'shade') {
+      m.native.focusSurface()
+      assert.equal(m.flow.current.step, 'maybe-saved', 'still shown when the shade goes')
+      continue
+    }
+    if (how === 'covered-other') m.session.updateInputs({ item: { itemId: 'drawing-b', revision: 'r9' }, stage: async () => undefined })
+    m.session.setFocused(true)
+    const expected = how === 'covered-same' ? 'maybe-saved' : 'idle'
+    assert.equal(m.flow.current.step, expected, `${how}: on return`)
+    if (how === 'covered-other') {
+      m.session.updateInputs({ item: { itemId: 'drawing-a', revision: 'r1', snapshot: 'old snapshot' }, stage: async () => undefined })
+      assert.equal(m.flow.current.step, 'maybe-saved', 'shown once that drawing is back')
+    }
+  }
+})
+
+await scenario('old binary without the module: start sets unavailable synchronously and Done is refused before any commit, until dismissed', async () => {
+  const m = mount('android', {}, false)
+  const sheet = sheetHarness(m, 'android')
+  assert.equal(m.session.active(), false)
+  m.flow.start('tools' as never)
+  assert.equal(m.flow.current.step, 'unavailable')
+  assert.equal(m.session.active(), true, 'a queued Done before the sheet commits stands down')
+  sheet.commit()
+  m.flow.dismiss()
+  sheet.commit()
+  assert.equal(m.session.active(), true, 'still on screen until dismissed')
+  sheet.dismissedNatively()
+  assert.equal(m.session.active(), false)
+})
+
+await scenario('every non-idle step blocks Done: results included', async () => {
+  for (const step of ['saved', 'denied', 'failed', 'stopped', 'maybe-saved'] as const) {
+    const m = mount('ios')
+    if (step === 'denied') m.native.status = 'denied'
+    if (step === 'failed') m.native.holdPhotos = (() => { const d = deferred<boolean>(); d.resolve(false); return d })()
+    m.flow.start()
+    await tick()
+    if (step === 'stopped') {
+      await m.answer()
+      m.flow.previewReady(m.flowId(), 'r1')
+      m.native.active = false // the native decision refuses: the flow stops by itself
+      await m.flow.decide(m.flowId())
+    } else if (step === 'maybe-saved') {
+      m.native.holdPhotos = deferred<boolean>()
+      await m.answer()
+      m.flow.previewReady(m.flowId(), 'r1')
+      const deciding = m.flow.decide(m.flowId())
+      await tick()
+      m.flow.end('cancel')
+      m.native.holdPhotos.resolve(true)
+      await deciding
+    } else await m.approve()
+    assert.equal(m.flow.current.step, step, step)
+    assert.equal(m.session.active(), true, `${step} blocks Done`)
+  }
 })
 
 for (const name of results) console.log(`  ok  ${name}`)

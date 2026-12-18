@@ -8,18 +8,23 @@ import java.util.UUID
 // interruptions reported only after it is released.
 //
 // - Host: unknown until the React host reports a resume or a pause. An observed pause or stop always wins over a window
-//   that still looks focused. Only an unknown host may be adopted, from a current activity whose window has focus.
+//   that still looks focused. Only an unknown host may be adopted: from the current activity's lifecycle (RESUMED), at
+//   module start or at open, and at open only for a watched view whose window belongs to that activity. The activity's
+//   own window needn't have focus (the sheet's dialog, or the 1.x keepsake Modal after a JavaScript reload, holds it).
 // - Watch: one sheet window at a time, named by JavaScript with an increasing order. An older order never replaces a
 //   newer one. A flow is approved only while its own watch is live: never watched, replaced, expired (the view left its
-//   window) or interrupted means no approval.
+//   window) or interrupted means no approval. A watch is ready (the question may be answered) only once its window has
+//   been seen focused, so a focus loss before the question is actionable can't go unnoticed.
+// - Every interruption is reported once with its reason: focus, paused, stopped, expired (the view left its window,
+//   which is also how a sheet's normal dismissal looks) or replaced.
 // - The permission prompt this module showed may take the app away once: a pause and a focus loss, in either order and
 //   repeated, are that one interruption. Any sign of return (a resume or a focus gain) ends it, and the next pause or
 //   focus loss revokes, whether or not the answer has arrived.
 internal class PhotoGate<P : Any>(
   /** Called after the lock is released. */
   private val resolve: (P, String) -> Unit,
-  /** Called after the lock is released: JavaScript ends this flow. */
-  private val interrupted: (String) -> Unit,
+  /** Called after the lock is released, with the flow and the reason: JavaScript ends this flow. */
+  private val interrupted: (String, String) -> Unit,
   private val newId: () -> String = { UUID.randomUUID().toString() },
 ) {
   enum class Stage { ISSUED, DECIDED, AWAITING_ACCESS, RETURNING, PUBLISHING }
@@ -47,14 +52,14 @@ internal class PhotoGate<P : Any>(
   // Everything to settle or report once the lock is released.
   private inner class Effects {
     val settle = ArrayList<Pair<P, String>>()
-    var report: String? = null
+    var report: Pair<String, String>? = null
   }
 
   private fun <T> locked(block: Effects.() -> T): T {
     val effects = Effects()
     val result = synchronized(this) { effects.block() }
     effects.settle.forEach { (promise, answer) -> resolve(promise, answer) }
-    effects.report?.let(interrupted)
+    effects.report?.let { (flowId, reason) -> interrupted(flowId, reason) }
     return result
   }
 
@@ -76,7 +81,7 @@ internal class PhotoGate<P : Any>(
 
   // An interruption: a pause, a focus loss, a stop or the watched view leaving. Keeps only an approval waiting on its
   // own prompt that hasn't come back from it yet; the watched flow, unless kept that way, is ended and reported.
-  private fun Effects.interrupt(keepPrompt: Boolean, report: Boolean) {
+  private fun Effects.interrupt(keepPrompt: Boolean, report: Boolean, reason: String) {
     var kept: String? = null
     for (approval in approvals.values.toList()) {
       if (keepPrompt && prompting(approval) && approval.prompt != Prompt.RETURNED) {
@@ -89,7 +94,7 @@ internal class PhotoGate<P : Any>(
     val flowId = watch?.flowId ?: return
     if (!report || flowId == kept || flowId in ended) return
     endFlow(flowId)
-    this.report = flowId
+    this.report = flowId to reason
   }
 
   // A sign of return from the prompt; then any grant that waited is released once fully back.
@@ -114,17 +119,19 @@ internal class PhotoGate<P : Any>(
 
   fun hostPaused(): Unit = locked {
     host = Host.PAUSED
-    interrupt(keepPrompt = true, report = true)
+    interrupt(keepPrompt = true, report = true, reason = "paused")
   }
 
   fun hostStopped(): Unit = locked {
     host = Host.PAUSED
-    interrupt(keepPrompt = false, report = true)
+    interrupt(keepPrompt = false, report = true, reason = "stopped")
   }
 
   /**
    * Watch the sheet's window for this flow. `order` increases with each new flow in JavaScript, so a late call for an
-   * older flow changes nothing. `sameView`: the module already watches this view for this order. False: not watched.
+   * older flow changes nothing. `sameView`: the module already watches this view for this order. True: watched and
+   * ready (its window has been seen focused and still is). False: not watched, or watched but not ready yet; JavaScript
+   * asks again next frame and keeps the question unanswerable meanwhile.
    */
   fun watch(flowId: String, order: Long, focusedNow: Boolean, sameView: Boolean): Boolean = locked {
     val current = watch
@@ -132,19 +139,33 @@ internal class PhotoGate<P : Any>(
     if (current != null && order == current.order) {
       if (flowId != current.flowId || !current.live || flowId in ended) return@locked false
       if (sameView) {
-        if (focusedNow) current.seen = true
-        return@locked true
+        if (focusedNow) {
+          current.seen = true
+          focused = true
+        }
+        return@locked current.seen && focused
       }
       // Another view for the same flow: focus changes on the old one may have been missed.
       current.live = false
       focused = false
-      interrupt(keepPrompt = false, report = true)
+      interrupt(keepPrompt = false, report = true, reason = "replaced")
       return@locked false
     }
     if (flowId in ended) return@locked false
     watch = Watch(flowId, order, seen = focusedNow, live = true)
     focused = focusedNow
-    true
+    focusedNow
+  }
+
+  /**
+   * The watched view attached to a window. Android sends no focus change when a view attaches to a window that already
+   * has focus (a watch registered before the dialog's content attached), so its focus is read here.
+   */
+  fun viewAttached(order: Long, hasFocus: Boolean): Unit = locked {
+    val current = watch
+    if (current == null || current.order != order || !current.live || !hasFocus) return@locked
+    current.seen = true
+    focused = true
   }
 
   /** The watched window gained or lost focus. Calls from an older watch are ignored. */
@@ -158,7 +179,7 @@ internal class PhotoGate<P : Any>(
     } else {
       focused = false
       // Its first presentation isn't an interruption: only a loss after it had focus ends the flow.
-      interrupt(keepPrompt = true, report = current.seen)
+      interrupt(keepPrompt = true, report = current.seen, reason = "focus")
     }
   }
 
@@ -168,23 +189,23 @@ internal class PhotoGate<P : Any>(
     if (current == null || current.order != order || !current.live) return@locked
     current.live = false
     focused = false
-    interrupt(keepPrompt = false, report = true)
+    interrupt(keepPrompt = false, report = true, reason = "expired")
   }
 
   /**
    * After the right answer, for the decision window. `onWatchedView`: the tag names the view this flow's live watch is
-   * on, and `viewFocused`: its window has focus now. `activityIsHost`: the current activity is the known host.
-   * `activityFocused`: the current activity's window has focus (only to adopt an unknown host). Returns the approval id
-   * and whether the host was adopted.
+   * on, and `viewFocused`: its window has focus now. `activityIsHost`: the current activity is the known host. Only to
+   * adopt an unknown host: `activityResumed`, the current activity's lifecycle is RESUMED, and `viewInActivity`, the
+   * watched view's window belongs to that activity. Returns the approval id and whether the host was adopted.
    */
-  fun open(binding: PhotoBinding, onWatchedView: Boolean, viewFocused: Boolean, activityIsHost: Boolean, activityFocused: Boolean): Pair<String, Boolean>? = locked {
-    interrupt(keepPrompt = false, report = false)
+  fun open(binding: PhotoBinding, onWatchedView: Boolean, viewFocused: Boolean, activityIsHost: Boolean, activityResumed: Boolean, viewInActivity: Boolean): Pair<String, Boolean>? = locked {
+    interrupt(keepPrompt = false, report = false, reason = "opened")
     val current = watch ?: return@locked null
     if (current.flowId != binding.flowId || !current.live || binding.flowId in ended) return@locked null
     if (!onWatchedView || !viewFocused) return@locked null
     val adopted = when (host) {
       Host.PAUSED -> return@locked null
-      Host.UNKNOWN -> if (activityFocused) true else return@locked null
+      Host.UNKNOWN -> if (activityResumed && viewInActivity) true else return@locked null
       Host.RESUMED -> if (activityIsHost) false else return@locked null
     }
     host = Host.RESUMED
@@ -293,7 +314,7 @@ internal class PhotoGate<P : Any>(
   }
 
   /** Every approval, including one waiting on its prompt. */
-  fun revokeAll(): Unit = locked { interrupt(keepPrompt = false, report = false) }
+  fun revokeAll(): Unit = locked { interrupt(keepPrompt = false, report = false, reason = "destroyed") }
 
   fun stage(id: String): Stage? = synchronized(this) { approvals[id]?.stage }
 }
