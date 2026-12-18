@@ -44,11 +44,11 @@ for (const emptyDraft of [false, true]) for (const replacementSucceeds of [false
     sessionCreatedAtRef: ref('2026-10-27T00:00:00Z'), guideOpacity: .26, guideOnTop: true,
     markerColor: '#123', markerWidth: 12, brushToolId: 'marker', persistedSessionRef: ref(false),
     lastSavedSignatureRef: ref(''), makePracticeSaveSignature: JSON.stringify,
-    revisionRef: ref<number | null>(null), clearGenerationRef: ref('same-generation'),
-    savePreviousWorkSession: async (snapshot: object, _revision: unknown, _generation: unknown, current: () => boolean) => {
+    revisionRef: ref<number | null>(null), writeIdRef: ref<string | undefined>(undefined), clearGenerationRef: ref('same-generation'),
+    savePreviousWorkSession: async (snapshot: object, _revision: unknown, _writeId: unknown, _generation: unknown, current: () => boolean) => {
       if (!current()) return null
       commits.push(snapshot)
-      return { ...snapshot, revision: 1, updatedAt: '2026-10-27T00:01:00Z' }
+      return { ...snapshot, revision: 1, writeId: 'fixture-write', updatedAt: '2026-10-27T00:01:00Z' }
     },
     window: { localStorage: { removeItem() {}, setItem() {} } }, journalKeyRef: ref('fixture-journal'), activePracticeKey: 'fixture-active',
     sessionUpdatedAtRef: ref(''), onSessionSaved() {}, StaleDrawingError: class extends Error {},

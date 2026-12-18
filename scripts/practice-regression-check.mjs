@@ -147,7 +147,8 @@ try {
         window.__restoreClearTransaction = () => { IDBDatabase.prototype.transaction = original }
         IDBDatabase.prototype.transaction = function (...args) {
           const tx = original.apply(this, args)
-          if (args[1] !== 'readwrite') return tx
+          // Hold the image-store clear only; the drawing save fence (#143) is not under test here.
+          if (args[1] !== 'readwrite' || ![].concat(args[0]).includes('uploaded-images')) return tx
           return new Proxy(tx, {
             get(target, property) {
               const value = Reflect.get(target, property, target)
@@ -263,7 +264,8 @@ try {
         const transaction = IDBDatabase.prototype.transaction
         IDBDatabase.prototype.transaction = function (...args) {
           const tx = transaction.apply(this, args)
-          if (args[1] === 'readwrite') Object.defineProperty(tx, 'oncomplete', { set(fn) {
+          // Delay uploaded-image writes only; the drawing save fence (#143) is not under test here.
+          if (args[1] === 'readwrite' && [].concat(args[0]).includes('uploaded-images')) Object.defineProperty(tx, 'oncomplete', { set(fn) {
             tx.addEventListener('complete', (event) => {
               const run = () => fn.call(tx, event)
               if (window.__holdWrites) window.__writes.push(run); else run()
