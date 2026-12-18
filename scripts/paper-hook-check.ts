@@ -119,18 +119,67 @@ await (async () => {
   }
 
   // Waiting starts after this focus began (iPad card: no native sheet, the screen keeps focus), then something
-  // else takes focus before AR opens. The camera must come back.
+  // else takes focus before AR opens. The camera must come back, and its late release opens nothing.
   {
     paperStore.set({ sheetOpen: false })
     const { screen, timers, opened } = load({ focused: true })
     screen.hook.start()
     screen.render()
     assert.equal(screen.hook.handedOff, true, 'the camera lets go')
+    const key = screen.hook.releaseKey
     screen.blur()
     assert.equal(screen.hook.handedOff, false, 'blur while waiting gives the camera back')
-    timers.advance(paperTheme.timing.cameraHandoffMs * 2)
-    assert.equal(opened.length, 0, 'and AR never opens')
+    screen.hook.released(key)
+    timers.advance(paperTheme.timing.cameraReleaseMs * 2)
+    assert.equal(opened.length, 0, 'and AR never opens, even when the old release arrives late')
     assert.equal(timers.pending(), 0)
+  }
+
+  // No timer opens AR: only the camera's stop for the current key does. Waiting too long offers Try again,
+  // and a stop for the key before the retry doesn't count.
+  {
+    paperStore.set({ sheetOpen: false })
+    const { screen, timers, opened } = load({ focused: true })
+    screen.hook.start()
+    screen.render()
+    const first = screen.hook.releaseKey
+    timers.advance(paperTheme.timing.cameraReleaseMs * 3)
+    screen.render()
+    assert.equal(opened.length, 0, 'the timer never opens AR')
+    assert.equal(screen.hook.stuck, true, 'it offers Try again and a way back')
+    assert.equal(screen.hook.handedOff, true, 'and the camera stays off while the old session may still run')
+    screen.hook.retry()
+    screen.render()
+    assert.notEqual(screen.hook.releaseKey, first, 'Try again asks under a new key')
+    assert.equal(screen.hook.stuck, false)
+    screen.hook.released(first)
+    assert.equal(opened.length, 0, 'a stop for the earlier key is stale')
+    screen.hook.released(screen.hook.releaseKey)
+    assert.equal(opened.length, 1, 'the current stop opens AR')
+    screen.hook.released(screen.hook.releaseKey)
+    assert.equal(opened.length, 1, 'once')
+  }
+
+  // A failed stop: the camera reports it couldn't stop. Offer Try again; Back gives the camera back and a
+  // later stop for that key does nothing.
+  {
+    paperStore.set({ sheetOpen: false })
+    const { screen, opened } = load({ focused: true })
+    screen.hook.start()
+    screen.render()
+    const key = screen.hook.releaseKey
+    screen.hook.blocked(key)
+    screen.render()
+    assert.equal(screen.hook.stuck, true)
+    screen.hook.cancel()
+    screen.render()
+    assert.equal(screen.hook.handedOff, false, 'Back gives the camera back')
+    assert.equal(screen.hook.stuck, false)
+    screen.hook.released(key)
+    assert.equal(opened.length, 0, 'a cancelled switch never revives')
+    screen.hook.blocked(key)
+    screen.render()
+    assert.equal(screen.hook.stuck, false, 'nor does its late failure')
   }
 
   // The timer fires while the screen isn't focused (no blur reached it first): it declines and resets.
@@ -140,27 +189,31 @@ await (async () => {
     const { screen, timers, opened } = load(focus)
     screen.hook.start()
     screen.render()
+    const key = screen.hook.releaseKey
     focus.focused = false
-    timers.advance(paperTheme.timing.cameraHandoffMs)
-    screen.render()
+    screen.hook.released(key)
     assert.equal(opened.length, 0, 'AR doesn\'t open over another screen')
+    timers.advance(paperTheme.timing.cameraReleaseMs)
+    screen.render()
+    assert.equal(opened.length, 0)
     assert.equal(screen.hook.handedOff, false, 'and the camera comes back')
     screen.hook.start()
     assert.equal(timers.pending(), 1, 'Stick to paper can be tried again')
   }
 
-  // The phone's native More sheet: the screen is blurred while More is open. Stick to paper waits for More to
-  // close, the screen gets focus back, and AR opens.
+  // The phone's native More sheet: the screen is blurred while More is open. Stick to paper waits for the
+  // camera's stop and for More to close, the screen gets focus back, and AR opens.
   {
     paperStore.set({ sheetOpen: true })
-    const { screen, timers, opened, restarted } = load({ focused: true })
+    const { screen, opened, restarted } = load({ focused: true })
     screen.blur() // More opened over it
     screen.hook.start()
     screen.render()
+    screen.hook.released(screen.hook.releaseKey)
+    assert.equal(opened.length, 0, 'not under More')
     paperStore.set({ sheetOpen: false }) // More closes...
+    assert.equal(opened.length, 0, 'not before this screen has focus')
     screen.focus() // ...and the screen is focused again: still waiting
-    assert.equal(screen.hook.handedOff, true)
-    timers.advance(paperTheme.timing.cameraHandoffMs)
     assert.equal(opened.length, 1, 'AR opens')
     screen.blur() // AR on top
     screen.focus() // back from AR

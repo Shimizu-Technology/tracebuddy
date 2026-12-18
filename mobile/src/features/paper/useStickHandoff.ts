@@ -9,15 +9,21 @@ import { paperTheme } from './paperTheme'
 type Pending = { timer?: ReturnType<typeof setTimeout>; unsubscribe?: () => void }
 
 /**
- * Stick to paper runs its own AR camera session, so the camera screen lets go of its camera first: it unmounts
- * the preview, waits for More to close and the camera session to stop, then opens AR. The timer and the sheet
- * subscription belong to this screen: leaving it, or anything else taking focus while it waits, cancels them,
- * and AR opens only if this is still the screen waiting for it. Coming back gives the camera back.
+ * Stick to paper runs its own AR camera session, so the camera screen lets go of its camera first. Each try
+ * has a release key: the preview stops for that key, and AR opens only after the camera reports that this
+ * key's session has stopped, More has closed and this screen is still the one waiting. No timer opens AR: if
+ * the camera hasn't confirmed in time, or reports that it couldn't stop, the screen offers Try again and a way
+ * back instead. Leaving the screen, or anything else taking focus while it waits, cancels the try, and a late
+ * confirmation for an older key does nothing. Coming back from AR gives the camera back.
  */
 export function useStickHandoff(params: PaperParams, photoUri: string | undefined, restartCamera: () => void) {
   const navigation = useNavigation()
   const [handedOff, setHandedOff] = useState(false)
+  const [stuck, setStuck] = useState(false)
+  const [releaseKey, setReleaseKey] = useState(0)
   const stage = useRef<'none' | 'waiting' | 'open'>('none')
+  const key = useRef(0)
+  const releasedKey = useRef(-1)
   const pending = useRef<Pending>({})
   const mounted = useRef(true)
 
@@ -31,7 +37,10 @@ export function useStickHandoff(params: PaperParams, photoUri: string | undefine
     clearPending()
     if (stage.current !== 'waiting') return
     stage.current = 'none'
+    key.current += 1
+    setReleaseKey(key.current)
     setHandedOff(false)
+    setStuck(false)
   }, [clearPending])
 
   useEffect(() => {
@@ -42,46 +51,85 @@ export function useStickHandoff(params: PaperParams, photoUri: string | undefine
     }
   }, [clearPending])
 
+  const tryOpen = useCallback(() => {
+    if (!mounted.current || stage.current !== 'waiting' || releasedKey.current !== key.current) return
+    if (paperStore.get().sheetOpen) {
+      if (pending.current.unsubscribe) return
+      pending.current.unsubscribe = paperStore.subscribe(() => {
+        if (paperStore.get().sheetOpen) return
+        pending.current.unsubscribe?.()
+        pending.current.unsubscribe = undefined
+        tryOpen()
+      })
+      return
+    }
+    // Closing the native More sheet focuses this screen again a moment later: the focus effect tries again.
+    if (!navigation.isFocused()) return
+    clearPending()
+    stage.current = 'open'
+    setStuck(false)
+    openStickToPaper(params, photoUri)
+  }, [clearPending, navigation, params, photoUri])
+
+  const armTimer = useCallback(() => {
+    if (pending.current.timer) clearTimeout(pending.current.timer)
+    pending.current.timer = setTimeout(() => {
+      pending.current.timer = undefined
+      if (!mounted.current || stage.current !== 'waiting') return
+      // Something else has the screen: don't open AR over it later, and give the camera back.
+      if (!navigation.isFocused() && !paperStore.get().sheetOpen) {
+        cancel()
+        return
+      }
+      setStuck(true)
+    }, paperTheme.timing.cameraReleaseMs)
+  }, [cancel, navigation])
+
   useFocusEffect(useCallback(() => {
     // Closing More on the way to AR focuses this screen again; that doesn't end the wait.
-    if (stage.current !== 'waiting') {
+    if (stage.current === 'waiting') tryOpen()
+    else {
       if (stage.current === 'open') restartCamera()
       stage.current = 'none'
       setHandedOff(false)
+      setStuck(false)
     }
     // Every focus period: losing focus while waiting (including a wait started after this focus) gives the
     // camera back.
     return () => { if (stage.current === 'waiting') cancel() }
-  }, [cancel, restartCamera]))
+  }, [cancel, restartCamera, tryOpen]))
 
   const start = useCallback(() => {
     if (!canStickToPaper || stage.current !== 'none') return
     stage.current = 'waiting'
+    key.current += 1
+    setReleaseKey(key.current)
     setHandedOff(true)
-    const open = () => {
-      pending.current.timer = setTimeout(() => {
-        pending.current = {}
-        if (!mounted.current || stage.current !== 'waiting') return
-        if (!navigation.isFocused()) {
-          // Something else took focus: don't open AR, and give the camera back.
-          cancel()
-          return
-        }
-        stage.current = 'open'
-        openStickToPaper(params, photoUri)
-      }, paperTheme.timing.cameraHandoffMs)
-    }
-    if (!paperStore.get().sheetOpen) {
-      open()
-      return
-    }
-    pending.current.unsubscribe = paperStore.subscribe(() => {
-      if (paperStore.get().sheetOpen) return
-      pending.current.unsubscribe?.()
-      pending.current.unsubscribe = undefined
-      open()
-    })
-  }, [cancel, navigation, params, photoUri])
+    setStuck(false)
+    armTimer()
+  }, [armTimer])
 
-  return { handedOff, start, cancel }
+  /** The camera stopped for this key. */
+  const released = useCallback((forKey: number) => {
+    if (stage.current !== 'waiting' || forKey !== key.current) return
+    releasedKey.current = forKey
+    tryOpen()
+  }, [tryOpen])
+
+  /** The camera couldn't stop for this key. */
+  const blocked = useCallback((forKey: number) => {
+    if (stage.current !== 'waiting' || forKey !== key.current) return
+    setStuck(true)
+  }, [])
+
+  /** Ask the camera to stop again, under a new key. */
+  const retry = useCallback(() => {
+    if (stage.current !== 'waiting') return
+    key.current += 1
+    setReleaseKey(key.current)
+    setStuck(false)
+    armTimer()
+  }, [armTimer])
+
+  return { handedOff, stuck, releaseKey, start, cancel, retry, released, blocked }
 }
