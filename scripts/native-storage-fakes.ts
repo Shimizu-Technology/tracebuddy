@@ -22,7 +22,7 @@ type DrawingBackup = typeof import('../mobile/src/data/drawingBackup')
 export function nativeEnv() {
   const kv = new Map<string, string>()
   const files = new Map<string, string>()
-  const faults: { removeFails?: (uri: string) => boolean } = {}
+  const faults: { removeFails?: (uri: string) => boolean; writeFails?: (uri: string) => boolean } = {}
   const children = (dir: string) => [...new Set([...files.keys()].filter((uri) => uri.startsWith(dir)).map((uri) => uri.slice(dir.length).split('/')[0]))]
   const isDir = (uri: string) => [...files.keys()].some((key) => key.startsWith(uri.endsWith('/') ? uri : `${uri}/`))
   const asyncStorage = {
@@ -47,7 +47,10 @@ export function nativeEnv() {
       if (!files.has(uri)) throw new Error(`No file ${uri}`)
       return files.get(uri)!
     },
-    writeAsStringAsync: async (uri: string, value: string) => { files.set(uri, value) },
+    async writeAsStringAsync(uri: string, value: string) {
+      if (faults.writeFails?.(uri)) throw new Error(`injected ENOSPC writing ${uri}`)
+      files.set(uri, value)
+    },
     makeDirectoryAsync: async () => undefined,
     async moveAsync({ from, to }: { from: string; to: string }) {
       for (const key of [...files.keys()]) {

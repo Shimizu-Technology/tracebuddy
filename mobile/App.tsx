@@ -1154,32 +1154,38 @@ function TraceBuddyMobile() {
           setPreviousWorkProblem(null)
           setActivePracticeSession(null)
           let clearFailed = false
+          // Once the marker is durable the clear will finish (now or on the next read), so everything this screen
+          // still holds from before it is stale: favorites, recents, progress, lesson, picture, setup and Back.
+          const resetHousehold = () => {
+            latestPracticeSessionRef.current = null
+            setActivePracticeSession(null)
+            setUploadedImage(null)
+            setSelectedDrawing(drawings[0])
+            drawingPreferencesInteractionRef.current = true
+            drawingPreferencesRef.current = { ...emptyDrawingPreferences }
+            setDrawingPreferences({ ...emptyDrawingPreferences })
+            setDrawingPreferencesMessage('')
+            learningProgressInteractionRef.current = true
+            learningProgressRef.current = { ...emptyLearningProgress, stepByLessonId: {} }
+            setLearningProgress({ ...emptyLearningProgress, stepByLessonId: {} })
+            setLearningProgressMessage('')
+            setSelectedLesson(guidedLessons[0])
+            activityInteractionRef.current = true
+            setSelectedActivityId(familyActivities[0].id)
+            setActivityStorageMessage('')
+            modeInteractionRef.current = true
+            setTraceSurfaceState('camera')
+            resumeSessionIdRef.current = null
+            navigationRef.current = { current: 'picker', history: [] }
+            parentSetupSeenRef.current = false
+            setCameraPromptAllowed(false)
+            setSavedAlignment(null)
+            setChildTraceMode(false)
+            setMode('picker')
+          }
           void deleteAllPreviousWorkSessions()
             .then(({ imageCleanupPending }) => {
-              latestPracticeSessionRef.current = null
-              setActivePracticeSession(null)
-              setUploadedImage(null)
-              drawingPreferencesInteractionRef.current = true
-              drawingPreferencesRef.current = { ...emptyDrawingPreferences }
-              setDrawingPreferences({ ...emptyDrawingPreferences })
-              setDrawingPreferencesMessage('')
-              learningProgressInteractionRef.current = true
-              learningProgressRef.current = { ...emptyLearningProgress, stepByLessonId: {} }
-              setLearningProgress({ ...emptyLearningProgress, stepByLessonId: {} })
-              setLearningProgressMessage('')
-              setSelectedLesson(guidedLessons[0])
-              activityInteractionRef.current = true
-              setSelectedActivityId(familyActivities[0].id)
-              setActivityStorageMessage('')
-              modeInteractionRef.current = true
-              setTraceSurfaceState('camera')
-              resumeSessionIdRef.current = null
-              navigationRef.current = { current: 'picker', history: [] }
-              parentSetupSeenRef.current = false
-              setCameraPromptAllowed(false)
-              setSavedAlignment(null)
-              setChildTraceMode(false)
-              setMode('picker')
+              resetHousehold()
               if (imageCleanupPending) Alert.alert('Drawings cleared', 'Saved drawings were removed, but TraceBuddy could not finish deleting one or more private image files. Use Clear local work again to retry cleanup.')
             })
             .catch((error: unknown) => {
@@ -1190,7 +1196,11 @@ function TraceBuddyMobile() {
                 // Nothing was removed: keep saving the current work as before.
                 resumePersistenceEnabledRef.current = resumePersistenceWasEnabled
                 Alert.alert('Could not clear local work', 'Nothing was removed. Check that there’s space on this device, then try Clear all again.')
-              } else Alert.alert('Could not clear local work', 'Try again in a moment.')
+              } else {
+                // Confirmed and partly done: the rest finishes on the next read. Nothing from before comes back.
+                resetHousehold()
+                Alert.alert('Could not clear local work', 'Try again in a moment.')
+              }
             })
             .finally(() => {
               drawingPreferencesClearInProgressRef.current = false

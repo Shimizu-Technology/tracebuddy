@@ -1,27 +1,11 @@
 // Drive the actual legacy gallery callbacks with a failed clear and a delayed automatic refresh.
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { runInNewContext } from 'node:vm'
-import ts from 'typescript'
 import type { SavedPracticeSession } from '../mobile/practiceStorageModel'
 import { newDrawing } from '../mobile/src/data/drawingSession'
 import { beginLegacyClear, clearRemovedNothing } from '../mobile/src/data/legacyClearSession'
+import * as shared from '../shared'
+import { callback, householdBindings } from './app-callback-harness'
 import { harness } from './library-storage-harness'
-
-const app = ts.createSourceFile('App.tsx', readFileSync('mobile/App.tsx', 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
-function callback(name: string, bindings: Record<string, unknown>) {
-  let source = ''
-  function visit(node: ts.Node) {
-    if (ts.isVariableDeclaration(node) && node.name.getText(app) === name && node.initializer && ts.isCallExpression(node.initializer)) {
-      source = node.initializer.arguments[0].getText(app)
-    }
-    ts.forEachChild(node, visit)
-  }
-  visit(app)
-  assert.ok(source, name)
-  const js = ts.transpileModule('const action = ' + source + '; action', { compilerOptions: { target: ts.ScriptTarget.ES2023 } })
-  return runInNewContext(js.outputText, { ...bindings })
-}
 
 const h = harness()
 const store = h.boot()
@@ -41,6 +25,9 @@ const bindings = {
   latestPracticeSessionRef: { current: stale }, beginLegacyClear, clearRemovedNothing,
   setWorkOperationGeneration: ignore, setDrawingPreferencesClearInProgress: ignore, setActivePracticeSession: ignore,
   setPreviousWorkProblem: ignore,
+  // The rest of the household state Clear all resets.
+  ...Object.fromEntries(Object.entries(householdBindings(shared).bindings).filter(([name]) => !(name in { previousWorkOperationGenerationRef: 1, drawingPreferencesClearInProgressRef: 1, resumePersistenceEnabledRef: 1 }))),
+  navigationRef: { current: { current: 'gallery', history: ['picker'] } },
   setPreviousWorkSessions: (next: SavedPracticeSession[] | ((rows: SavedPracticeSession[]) => SavedPracticeSession[])) => {
     gallery = typeof next === 'function' ? next(gallery) : next
   },
@@ -51,7 +38,9 @@ const bindings = {
   } },
   isWorkOperationCurrent: (id: number) => id === generation.current && !clearing.current,
   preparePracticeSessionForOpen: async () => stale, preparePracticeSourceForOpen: async () => stale.source,
-  applyPracticeSource: ignore, setMode: (mode: string) => opened.push(mode),
+  applyPracticeSource: ignore,
+  // The clear's own return to the picker isn't an action from an old tile.
+  setMode: (mode: string) => { if (mode !== 'picker') opened.push(mode) },
   createPracticeSessionId: () => 'late-copy', savePreviousWorkSession: store.savePreviousWorkSession,
 }
 const resume = callback('openPreviousWorkSession', bindings)
