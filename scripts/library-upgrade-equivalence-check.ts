@@ -95,6 +95,28 @@ await test('both directions and non-square sizes: a rescale is one drawing, any 
   }
 })
 
+await test('one canvas must explain every stroke width and the position of each pen lift', async () => {
+  const from = { width: 500, height: 800 }
+  const to = { width: 1000, height: 1000 }
+  const raw = JSON.stringify({
+    ...JSON.parse(legacyRow()),
+    strokes: [stroke(curve), stroke('M 10 10 L 20 40 35 70 M 50 20 L 80 60')],
+  })
+  for (const change of ['none', 'pen lift', 'width']) {
+    const h = harness()
+    const existing = normalizeLegacyPracticeAutosave(JSON.parse(raw), aKey, from)!
+    // Both source strokes have width 4. Rounding the coordinates cannot give them different widths.
+    if (change === 'width') existing.strokes[1].width += 0.0002
+    // Same command letters and coordinates, different line segments.
+    if (change === 'pen lift') existing.strokes[1].path = 'M 20 12.5 L 40 50 M 70 87.5 100 25 L 160 75'
+    h.records.set(h.fileOf(a), JSON.stringify(existing))
+    h.kv.set(aKey, raw)
+    const count = change === 'none' ? 1 : 2
+    assert.equal((await h.gallery(h.boot(), to)).ids.length, count, change)
+    assert.equal((await h.gallery(h.boot(), to)).ids.length, count, change + ' after relaunch')
+  }
+})
+
 /** The long key's two IDs: `canonical` in the record file, `historical` in the old AsyncStorage row. */
 function longKeyLibrary(canonical: SavedPracticeSession | null, historical: SavedPracticeSession | null, alias: string | null) {
   const h = harness()

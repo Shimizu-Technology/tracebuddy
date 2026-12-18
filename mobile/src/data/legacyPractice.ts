@@ -1,5 +1,5 @@
 import { createTextDrawing, drawingById } from '../../../shared'
-import { brushTools, defaultMarkerColor, makePracticeSessionTitle, normalizeSavedPracticeStroke, practiceStrokeWidth, undatedDrawingTime } from '../../practiceStorageModel'
+import { brushTools, defaultMarkerColor, makePracticeSessionTitle, maxPracticeStrokeWidth, normalizeSavedPracticeStroke, practiceStrokeWidth, undatedDrawingTime } from '../../practiceStorageModel'
 import type { BrushToolId, PracticeSource, PracticeStroke, SavedPracticeSession } from '../../practiceStorageModel'
 import { canUseDrawingRecordFile } from './drawingRecords'
 import { makePracticeSource } from './practiceSource'
@@ -80,19 +80,17 @@ function legacyPathParts(path: string) {
   const tokens = path.match(/[a-zA-Z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) ?? []
   let command = ''
   let index = 0
-  const letters: string[] = []
   const values: Array<{ axis: 'x' | 'y' | 'none'; value: number }> = []
   for (const token of tokens) {
     if (/^[a-zA-Z]$/.test(token)) {
       command = token
       index = 0
-      letters.push(token)
     } else {
       values.push({ axis: legacyPathAxisForCommand(command, index), value: Number(token) })
       index += 1
     }
   }
-  return { letters: letters.join(''), values }
+  return values
 }
 
 /** The scales `factor` can have when `raw` became `published` under the upgrade's rounding to hundredths. */
@@ -122,15 +120,18 @@ export function sameLegacyUpgradeAtAnotherScale(existing: SavedPracticeSession, 
   if (withoutGeometry(existing) !== withoutGeometry(upgraded)) return false
   const range = { x: [0, Number.POSITIVE_INFINITY], y: [0, Number.POSITIVE_INFINITY] }
   const distinct = { x: new Set<number>(), y: new Set<number>() }
+  let widthScale: number | undefined
   for (let i = 0; i < rawStrokes.length; i += 1) {
     const rawStroke = rawStrokes[i]
     if (!rawStroke) return false
+    const width = existing.strokes[i].width
+    if (width < maxPracticeStrokeWidth && width > Number.MIN_VALUE) widthScale ??= width / rawStroke.width
     const source = legacyPathParts(rawStroke.path)
     const published = legacyPathParts(existing.strokes[i].path)
-    if (source.letters !== published.letters || source.values.length !== published.values.length) return false
-    for (let j = 0; j < source.values.length; j += 1) {
-      const { axis, value } = source.values[j]
-      const result = published.values[j].value
+    if (source.length !== published.length) return false
+    for (let j = 0; j < source.length; j += 1) {
+      const { axis, value } = source[j]
+      const result = published[j].value
       if (!Number.isFinite(value) || !Number.isFinite(result)) return false
       if (axis === 'none') {
         if (Number(scaleLegacyPathValue(value, 'none', 1, 1)) !== result) return false
@@ -148,12 +149,20 @@ export function sameLegacyUpgradeAtAnotherScale(existing: SavedPracticeSession, 
   const low = Math.min(range.x[0], range.y[0])
   const high = Math.min(range.x[1], range.y[1])
   if (!(low > 0) || !Number.isFinite(high) || high - low > 0.01 * low) return false
-  return rawStrokes.every((rawStroke, i) => {
-    const width = existing.strokes[i].width
-    const least = practiceStrokeWidth(rawStroke!.width * low)
-    const most = practiceStrokeWidth(rawStroke!.width * high)
-    return width >= least * (1 - 1e-9) && width <= most * (1 + 1e-9)
-  })
+  // An uncapped width fixes the smaller scale. Try each axis as the smaller one and reproduce the complete
+  // paths, including command positions. Independent per-stroke bounds could discard an edit to just one line.
+  const smaller = widthScale ?? (low + high) / 2
+  if (!Number.isFinite(smaller) || smaller <= 0) return false
+  const otherScale = ([min, max]: number[]) => (Math.max(smaller, min) + max) / 2
+  function matches(x: number, y: number) {
+    return rawStrokes.every((stroke, i) => {
+      if (!stroke) return false
+      const scaled = scaleLegacyPracticeStroke(stroke, x, y)
+      const saved = existing.strokes[i]
+      return scaled.path === saved.path && Math.abs(scaled.width - saved.width) <= saved.width * Number.EPSILON * 4
+    })
+  }
+  return matches(smaller, otherScale(range.y)) || matches(otherScale(range.x), smaller)
 }
 
 function legacyPracticeSource(drawingId: string, drawingName: string, storageKey: string): PracticeSource {
