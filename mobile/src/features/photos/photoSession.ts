@@ -28,9 +28,10 @@ export type PhotoSessionEnv<V> = {
   frame: (callback: () => void) => void
 }
 
-// Increases with every flow in this JavaScript runtime, so the native module can tell a late watch for an older
-// question from the newest one, whichever screen asked.
-let watchOrder = 0
+// Increases with every flow, so the native module can tell a late watch for an older question from the newest one,
+// whichever screen asked. Seeded from the clock (microseconds, exact as a double) so it keeps increasing even if a
+// JavaScript reload kept the same native module.
+let watchOrder = Date.now() * 1000
 
 /**
  * The sheet's Modal stays on screen from opening until its actual dismissal. Each opening gets its own token: only
