@@ -1,24 +1,36 @@
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
-import { contentHash } from './photoSaveFlow'
+import { contentFingerprint } from './photoSaveFlow'
 import type { PhotoItem } from './photoSaveFlow'
 
-const revisions = new WeakMap<object, string>()
+type Identity = { content: string; revision: string }
+const identities = new WeakMap<object, Identity>()
 
 /**
- * The revision a saved drawing's approval is bound to. It covers every field of the session (ink, stickers and their
- * image references, the picture and any uploaded or paper photo reference, stamp, title, settings) plus its date,
- * so a replacement saved with the same date still gives a new revision. Sessions are immutable, so it's cached.
+ * The exact content of a saved drawing (every field: ink, stickers and their image references, the picture and any
+ * uploaded or paper photo reference, stamp, title, settings, date) and the revision derived from it. Sessions are
+ * immutable, so both are cached per object.
  */
-export function sessionExportRevision(session: SavedPracticeSession) {
-  let revision = revisions.get(session)
-  if (!revision) {
-    revision = `${session.updatedAt}#${contentHash(JSON.stringify(session))}`
-    revisions.set(session, revision)
+function sessionIdentity(session: SavedPracticeSession): Identity {
+  let identity = identities.get(session)
+  if (!identity) {
+    const content = JSON.stringify(session)
+    identity = { content, revision: `${session.updatedAt}#${contentFingerprint(content)}` }
+    identities.set(session, identity)
   }
-  return revision
+  return identity
 }
 
-/** The approval item for a saved drawing: its id, exact-content revision and the snapshot that gets exported. */
+/** The revision a saved drawing's approval is bound to: its date plus a fingerprint of its exact content. */
+export function sessionExportRevision(session: SavedPracticeSession) {
+  return sessionIdentity(session).revision
+}
+
+/**
+ * The approval item for a saved drawing: its id, revision, exact content (compared in full, so a fingerprint
+ * collision can't pass for the approved picture) and the snapshot that gets exported.
+ */
 export function drawingPhotoItem(session: SavedPracticeSession | null | undefined): (PhotoItem & { snapshot: SavedPracticeSession }) | null {
-  return session ? { itemId: session.sessionId, revision: sessionExportRevision(session), snapshot: session } : null
+  if (!session) return null
+  const { content, revision } = sessionIdentity(session)
+  return { itemId: session.sessionId, revision, content, snapshot: session }
 }

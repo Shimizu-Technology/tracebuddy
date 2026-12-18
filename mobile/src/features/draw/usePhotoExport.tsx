@@ -27,7 +27,7 @@ type Capture = {
  * Save to Photos for a saved drawing. The approval covers the exact saved contents (drawingPhotoItem), and the file is
  * made only after the grown-up decision, from that approved snapshot; any other drawing or revision on screen ends it.
  */
-export function usePhotoExport(session: SavedPracticeSession | null | undefined) {
+export function usePhotoExport(session: SavedPracticeSession | null | undefined, { enabled = true }: { enabled?: boolean } = {}) {
   const [capture, setCapture] = useState<Capture | null>(null)
   const node = useRef<View>(null)
   const pendingReadiness = useRef<ReturnType<typeof createCaptureReadiness> | null>(null)
@@ -87,6 +87,7 @@ export function usePhotoExport(session: SavedPracticeSession | null | undefined)
   const photos = usePhotoSave({
     item,
     stage,
+    enabled,
     title: session ? drawingTitle(session) : '',
     renderPreview: (side, events) => session ? <ApprovalPreview side={side} session={session} events={events} /> : null,
   })

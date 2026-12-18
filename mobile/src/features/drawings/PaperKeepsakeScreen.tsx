@@ -48,8 +48,8 @@ export default function PaperKeepsakeScreen() {
 
 function Keepsake({ session }: { session: PaperKeepsake }) {
   const insets = useSafeAreaInsets()
-  const { hold: photoSaveHold, saving, returnFocus, captureView } = usePhotoExport(session)
   const [failed, setFailed] = useState(false)
+  const { hold: photoSaveHold, saving, returnFocus, captureView } = usePhotoExport(session, { enabled: !failed })
   const { width, height } = useWindowDimensions()
   // Held sideways, the buttons move beside the photo so it keeps the full height.
   const wide = width > height

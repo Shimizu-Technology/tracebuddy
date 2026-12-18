@@ -8,7 +8,7 @@ import type { photoSaveHoldProps } from './usePhotoSave'
 
 /**
  * Save to Photos in the 2.0 screens: same icon, label and place as before, but it needs a hold. The label and its
- * “Hold to save” line stack as on HoldButton; the line hides while busy. Disabled or busy, it offers no press, hold
+ * “Hold to save” line stack as on HoldButton; the line keeps its space but hides while busy. Disabled or busy, it offers no press, hold
  * or accessible activate action at all.
  */
 export function PhotoSaveButton({ hold: holdProps, busy, disabled, primary, style, ref }: {
@@ -24,6 +24,6 @@ export function PhotoSaveButton({ hold: holdProps, busy, disabled, primary, styl
   const { onPress, ...hold } = photoSaveHoldWhen(holdProps, !unavailable)
   return (
     <CanvasButton ref={ref} glyph={DownloadSimpleIcon} label={busy ? 'Saving…' : 'Save to Photos'} showLabel primary={primary}
-      subLabel={busy ? undefined : 'Hold to save'} disabled={unavailable} onPress={onPress} hold={hold} style={style} />
+      subLabel="Hold to save" subLabelHidden={busy} disabled={unavailable} onPress={onPress} hold={hold} style={style} />
   )
 }

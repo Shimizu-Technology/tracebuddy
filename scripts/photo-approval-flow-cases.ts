@@ -138,8 +138,10 @@ await scenario('the earlier queued revoke loses that race (this is the bug the s
   assert.equal(native.saved.length, 1, 'with a queued revoke, the already-queued final block saved after Cancel')
 })
 
-await scenario('Cancel after Photos was called: one copy, no duplicate, and the grown-up is told it may be in Photos', async () => {
-  for (const platform of ['ios', 'android'] as const) {
+// iOS hands the copy to Photos and learns the result later. Android's publication is one step under the lock, so a
+// Cancel either wins before it or waits for its real outcome (photo-approval-repair-cases.ts).
+await scenario('iOS: Cancel after Photos was called: one copy, no duplicate, and the grown-up is told it may be in Photos', async () => {
+  for (const platform of ['ios'] as const) {
     const { flow, native, temps, toDecision, flowId } = setup({ platform })
     native.holdPhotos = deferred()
     await toDecision()

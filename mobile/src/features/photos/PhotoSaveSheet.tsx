@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
-import type { ComponentRef, ReactNode } from 'react'
+import type { ComponentRef, ReactNode, Ref } from 'react'
 import { AccessibilityInfo, ActivityIndicator, Linking, Modal, Platform, ScrollView, StyleSheet, View, findNodeHandle, useWindowDimensions } from 'react-native'
-import type { ModalProps, Text as NativeText } from 'react-native'
+import type { ModalProps, Text as NativeText, View as NativeView } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import KeepsakeEscape from '../../../KeepsakeEscape'
@@ -44,13 +44,17 @@ function PhotosSettings() {
 }
 
 /** The grown-up question, the decision with the actual picture and destination, and every outcome. */
-export function PhotoSaveSheet({ state, flow, title, revision, renderPreview }: {
+export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sheetRef, onDismissed }: {
   state: PhotoSaveState
   flow: PhotoSaveFlow
   title: string
   /** The revision on screen; the preview's readiness counts only for it. */
   revision: string | null
   renderPreview: (side: number, events: PhotoPreviewEvents) => ReactNode
+  /** The sheet's own view: Android watches the focus of the window it is in. */
+  sheetRef?: Ref<NativeView>
+  /** iOS: the Modal is actually gone, so focus can go back to the Save button. */
+  onDismissed?: () => void
 }) {
   const insets = useSafeAreaInsets()
   const { width, height } = useWindowDimensions()
@@ -63,14 +67,23 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview }: 
   // so an unchanged heading is not re-read and doesn't cut off the announcement below.
   const focusKey = state.step === 'working' ? state.phase : state.step === 'decide' && state.preview === 'failed' ? 'decide-failed' : state.step
 
-  // Move VoiceOver to each new step's heading so the grown-up hears where they are.
+  // Move VoiceOver to each new step's heading so the grown-up hears where they are: the first one once the Modal has
+  // actually been presented (onShow), each later one in the frame after it commits.
+  const focusHeading = () => requestAnimationFrame(() => {
+    const node = findNodeHandle(heading.current)
+    if (node) AccessibilityInfo.setAccessibilityFocus(node)
+  })
+  const lastFocusKey = useRef<string | null>(null)
   useEffect(() => {
-    if (!open) return
-    const timer = setTimeout(() => {
-      const node = findNodeHandle(heading.current)
-      if (node) AccessibilityInfo.setAccessibilityFocus(node)
-    }, 250)
-    return () => clearTimeout(timer)
+    if (!open) {
+      lastFocusKey.current = null
+      return
+    }
+    const previous = lastFocusKey.current
+    lastFocusKey.current = focusKey
+    if (previous === null || previous === focusKey) return
+    const frame = focusHeading()
+    return () => cancelAnimationFrame(frame)
   }, [open, focusKey])
 
   // Each replacement question is announced exactly once, by its id.
@@ -118,10 +131,12 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview }: 
         {/* Always laid out, shown only after a wrong answer, so the choices never move (announced above, not live). */}
         <Text style={[styles.wrong, !state.wrong && styles.reserved]} accessibilityElementsHidden={!state.wrong}
           importantForAccessibility={state.wrong ? 'auto' : 'no-hide-descendants'}>That isn’t right, so nothing was saved. Try this one.</Text>
+        {/* Four slots stay mounted across questions, so focus stays put; a press is checked against its question id,
+            so one that lands after the question changed is ignored. */}
         <View style={styles.choices}>
-          {state.question.choices.map((choice) => {
+          {state.question.choices.map((choice, slot) => {
             const questionId = state.question.id
-            return <Button key={`${questionId}-${choice}`} label={String(choice)} target="adult" variant="secondary" style={styles.choice}
+            return <Button key={`answer-${slot}`} label={String(choice)} target="adult" variant="secondary" style={styles.choice}
               onPress={() => void flow.answer(questionId, choice)} />
           })}
         </View>
@@ -202,9 +217,10 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview }: 
 
   return (
     <Modal visible={open} transparent animationType={reduceMotion ? 'none' : 'fade'} presentationStyle="overFullScreen" supportedOrientations={orientations}
-      onRequestClose={escape}>
+      onRequestClose={escape} onShow={() => { lastFocusKey.current = focusKey; focusHeading() }}
+      onDismiss={Platform.OS === 'ios' ? onDismissed : undefined}>
       <View style={[styles.backdrop, { paddingTop: insets.top, paddingBottom: insets.bottom, paddingLeft: insets.left, paddingRight: insets.right }]}>
-        <View style={styles.sheet} accessibilityViewIsModal
+        <View ref={sheetRef} collapsable={false} style={styles.sheet} accessibilityViewIsModal
           onAccessibilityEscape={escape}>
           {open ? <KeepsakeEscape onEscape={escape} /> : null}
           <ScrollView contentContainerStyle={styles.content} keyboardShouldPersistTaps="handled">{body()}</ScrollView>

@@ -17,8 +17,10 @@ export const photoAction = 'save-picture'
 /**
  * The picture as the screen sees it. `revision` must change with anything the exported picture shows (see
  * exportRevision). `snapshot` is the exact content the approval covers; the stage step exports that, never newer state.
+ * `content`, when given, is that snapshot's exact serialized form: two items are the same picture only if it matches,
+ * so a fingerprint collision in `revision` can never pass for the approved picture.
  */
-export type PhotoItem = { itemId: string; revision: string; snapshot?: unknown }
+export type PhotoItem = { itemId: string; revision: string; snapshot?: unknown; content?: string }
 export type PhotoBinding = { itemId: string; revision: string } & {
   destination: typeof photoDestination
   action: typeof photoAction
@@ -33,7 +35,8 @@ export type PhotoRevokeResult = 'revoked' | 'dispatched' | 'unknown'
 
 /** The native contract (modules/tracebuddy-actions). */
 export type PhotoActionsNative = {
-  open(binding: PhotoBinding): Promise<string | null>
+  /** `surface` names the decision sheet's native view, so Android can watch that window's focus. */
+  open(binding: PhotoBinding, surface: number | null): Promise<string | null>
   decide(id: string, binding: PhotoBinding): Promise<boolean>
   requestAccess(id: string, binding: PhotoBinding): Promise<PhotoAccessResult>
   check(id: string, binding: PhotoBinding): Promise<boolean>
@@ -87,6 +90,13 @@ export type PhotoSaveFlowDeps = {
    * False stops. A result that arrives after the flow ended is ignored.
    */
   beforeStart?: (isCurrent: () => boolean) => Promise<boolean>
+  /**
+   * Checked at entry, so a delayed hold or accessible activation counts only on the focused route, while the app is
+   * active, on the surface that is showing now and while its button is enabled.
+   */
+  admit?: (surface: string | undefined) => boolean
+  /** The decision sheet's native view tag, if it has one. */
+  surface?: () => number | null
   /** Android pauses the app (AppState background) for the system permission prompt; iOS makes it inactive. */
   accessPromptBackgrounds?: boolean
   random?: () => number
@@ -99,10 +109,11 @@ export function isPhotoSaveBusy(state: PhotoSaveState) {
 }
 
 export function samePhotoItem(a: PhotoItem | null, b: PhotoItem | null) {
-  return !!a && !!b && a.itemId === b.itemId && a.revision === b.revision
+  if (!a || !b || a.itemId !== b.itemId || a.revision !== b.revision) return false
+  return a.content === undefined || b.content === undefined || a.content === b.content
 }
 
-/** FNV-1a over a string, as 8 hex digits. Not security: it makes equal-date replacements give a new revision. */
+/** FNV-1a over a string, as 8 hex digits. Too short on its own for identity; see contentFingerprint. */
 export function contentHash(text: string) {
   let hash = 0x811c9dc5
   for (let index = 0; index < text.length; index += 1) {
@@ -110,6 +121,28 @@ export function contentHash(text: string) {
     hash = Math.imul(hash, 0x01000193)
   }
   return (hash >>> 0).toString(16).padStart(8, '0')
+}
+
+/** A 53-bit mix of a string (cyrb53), seeded. */
+function mix53(text: string, seed: number) {
+  let h1 = 0xdeadbeef ^ seed
+  let h2 = 0x41c6ce57 ^ seed
+  for (let index = 0; index < text.length; index += 1) {
+    const code = text.charCodeAt(index)
+    h1 = Math.imul(h1 ^ code, 2654435761)
+    h2 = Math.imul(h2 ^ code, 1597334677)
+  }
+  h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909)
+  h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909)
+  return (4294967296 * (2097151 & h2) + (h1 >>> 0)).toString(36)
+}
+
+/**
+ * A fingerprint for the revision string the native gate compares: the length plus two independently seeded 53-bit
+ * mixes. Exact identity is still checked in JavaScript (PhotoItem.content); this only keeps the string short.
+ */
+export function contentFingerprint(text: string) {
+  return `${text.length.toString(36)}-${mix53(text, 1)}-${mix53(text, 2)}`
 }
 
 /** Two-digit addition with four spaced choices. A child can't read or sum it at a glance; a grown-up can. */
@@ -167,9 +200,13 @@ export class PhotoSaveFlow {
     return () => this.generation === generation && 'flowId' in this.state && this.state.flowId === flowId
   }
 
-  /** Called by the deliberate hold or the accessible activate action. Opens the grown-up question only. */
-  start() {
+  /**
+   * Called by the deliberate hold or the accessible activate action of the button on `surface`. Opens the grown-up
+   * question only, and only if that surface is admitted right now (see PhotoSaveFlowDeps.admit).
+   */
+  start(surface?: string) {
     if (isPhotoSaveBusy(this.state)) return
+    if (this.deps.admit && !this.deps.admit(surface)) return
     if (!this.deps.native) {
       this.set({ step: 'unavailable' })
       return
@@ -225,7 +262,7 @@ export class PhotoSaveFlow {
     this.set({ step: 'opening', flowId })
     let id: string | null
     try {
-      id = await this.deps.native!.open(binding)
+      id = await this.deps.native!.open(binding, this.deps.surface?.() ?? null)
     } catch {
       id = null
     }

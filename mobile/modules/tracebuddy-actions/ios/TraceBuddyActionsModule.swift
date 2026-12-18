@@ -10,7 +10,7 @@ import UIKit
 // - Approvals live only in memory, behind one lock that is held only for in-memory checks and the non-blocking
 //   PHPhotoLibrary.performChanges submission. Neither the main queue nor the staging queue ever waits on the other.
 // - Each approval is bound to one item, revision, destination, action, generation and flow. Every call must
-//   present the same binding, so a changed or different picture is refused.
+//   present the same binding: a changed or different picture is refused, and the approval it named is invalidated.
 // - revoke is synchronous: it records the revocation under the lock before returning to JavaScript, so a final
 //   block already queued on the main queue can't overtake a Cancel. It reports which happened first: "revoked"
 //   (nothing will be written) or "dispatched" (Photos was already called).
@@ -94,8 +94,9 @@ public final class TraceBuddyActionsModule: Module {
 
     Function("isAvailable") { true }
 
-    // Issued after the right answer. Only one flow can hold an approval at a time.
-    AsyncFunction("open") { (raw: [String: Any]) -> String? in
+    // Issued after the right answer. Only one flow can hold an approval at a time. The surface tag is for Android,
+    // which watches the decision window's focus; on iOS, resigning active covers the same interruptions.
+    AsyncFunction("open") { (raw: [String: Any], _: Int?) -> String? in
       guard let binding = Binding(raw) else { return nil }
       let pending = self.revokeAll(keepAwaitingAccess: false)
       pending.forEach { $0.resolve("revoked") }
@@ -186,6 +187,7 @@ public final class TraceBuddyActionsModule: Module {
           let status = PHPhotoLibrary.authorizationStatus(for: .addOnly)
           // Final gate: validate, consume and call Photos under the lock that revoke takes, with nothing in between.
           let outcome: String? = self.locked {
+            _ = self.valid(id, raw, in: []) // invalidates the approval if this binding differs
             guard let current = self.approvals[id], current === approval, current.stage == .decided,
                   let binding = Binding(raw), binding == current.binding, self.appActive else { return "revoked" }
             guard status == .authorized || status == .limited else {
@@ -234,11 +236,17 @@ public final class TraceBuddyActionsModule: Module {
     return body()
   }
 
-  // Call with the lock held.
+  // Call with the lock held. A call naming this approval with another binding invalidates it, whatever its stage.
   private func valid(_ id: String, _ raw: [String: Any], in stages: [Stage]) -> Approval? {
-    guard let approval = approvals[id], stages.contains(approval.stage),
-          let binding = Binding(raw), binding == approval.binding else { return nil }
-    return approval
+    guard let approval = approvals[id] else { return nil }
+    guard let binding = Binding(raw), binding == approval.binding else {
+      approvals.removeValue(forKey: id)
+      // Resolving only posts to JavaScript; it never calls back into this module.
+      approval.access?.resolve("revoked")
+      approval.access = nil
+      return nil
+    }
+    return stages.contains(approval.stage) ? approval : nil
   }
 
   /** Removes approvals and returns their pending access promises, to resolve as revoked outside the lock. */

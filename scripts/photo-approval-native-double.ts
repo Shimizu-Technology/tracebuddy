@@ -47,12 +47,33 @@ export class NativeDouble {
   /** The final block, queued on the main queue after the copy, not yet delivered. */
   holdFinal: ReturnType<typeof deferred<void>> | null = null
   holdPhotos: ReturnType<typeof deferred<boolean>> | null = null
+  /** Android: the IS_PENDING update (or legacy rename) that makes the copy visible fails. */
+  publishFails = false
+  /** Android: the permission service throws synchronously (no activity, or another request in progress). */
+  promptThrows = false
+  /** The surface tag each open was given. */
+  surfaces: (number | null)[] = []
+  /** Android host activity callbacks: only the live host counts. */
+  host = 'main-1'
+  /**
+   * `splitGate` reproduces 7796ce8's Android gate: consume and record "dispatched" under the lock, release it, then
+   * make the entry visible. A Cancel in that window was told "dispatched" though nothing was visible yet.
+   */
+  holdVisible: ReturnType<typeof deferred<void>> | null = null
   private count = 0
-  constructor(readonly platform: 'ios' | 'android' = 'ios', readonly queuedRevoke = false) {}
+  constructor(readonly platform: 'ios' | 'android' = 'ios', readonly queuedRevoke = false, readonly splitGate = false) {}
 
+  /** A call naming this approval with a different binding invalidates it, whatever its stage. */
   private valid(id: string, binding: Binding, stage: Stage) {
     const approval = this.approvals.get(id)
-    return approval && approval.stage === stage && JSON.stringify(approval.binding) === JSON.stringify(binding) ? approval : null
+    if (!approval) return null
+    if (JSON.stringify(approval.binding) !== JSON.stringify(binding)) {
+      this.approvals.delete(id)
+      approval.access?.('revoked')
+      approval.access = undefined
+      return null
+    }
+    return approval.stage === stage ? approval : null
   }
   private revokeAll(keepAwaiting: boolean) {
     for (const [id, approval] of this.approvals) {
@@ -76,6 +97,14 @@ export class NativeDouble {
       access?.('granted')
     }
   }
+  /** Android: the decision surface's window lost focus (notification shade, another app's dialog, the prompt). */
+  blurSurface() { this.interrupt() }
+  /** Android: the decision surface's window has focus again. */
+  focusSurface() { this.resume() }
+  /** Android OnActivityEntersForeground for the React host: a new host replaces the old one. */
+  hostResumed(host: string) { this.host = host; this.resume() }
+  /** Android onActivityStopped: only the live host's stop revokes. */
+  activityStopped(activity: string) { if (activity === this.host) this.leave() }
   answerPrompt(answer: 'authorized' | 'denied') {
     const prompt = this.prompt!
     this.prompt = null
@@ -84,8 +113,9 @@ export class NativeDouble {
   }
 
   api: Native = {
-    open: async (binding) => {
+    open: async (binding, surface) => {
       this.calls.push('open')
+      this.surfaces.push(surface ?? null)
       if (binding.destination !== 'photos' || binding.action !== 'save-picture') return null
       this.revokeAll(false)
       this.dispatched.clear()
@@ -107,7 +137,16 @@ export class NativeDouble {
       if (this.status === 'authorized') return Promise.resolve('granted' as const)
       if (this.status === 'denied') { this.approvals.delete(id); return Promise.resolve('denied' as const) }
       approval.stage = 'awaitingAccess'
-      const result = new Promise<'granted' | 'denied' | 'revoked'>((resolve) => { approval.access = resolve })
+      let settled = 0
+      const result = new Promise<'granted' | 'denied' | 'revoked'>((resolve) => { approval.access = (answer) => { settled += 1; assert.equal(settled, 1, 'one answer'); resolve(answer) } })
+      if (this.promptThrows) {
+        // Kotlin: the synchronous throw takes the promise back under the lock, drops the approval and answers once.
+        this.approvals.delete(id)
+        const access = approval.access
+        approval.access = undefined
+        access?.('revoked')
+        return result
+      }
       this.prompt = deferred()
       void this.prompt.promise.then((answer) => {
         if (this.approvals.get(id) !== approval || approval.stage !== 'awaitingAccess') return
@@ -138,6 +177,22 @@ export class NativeDouble {
         // Final gate: under the lock revoke also takes. Consume and dispatch with nothing in between.
         if (!live() || !this.active) return 'revoked'
         if (this.status !== 'authorized') { this.approvals.delete(id); return 'denied' }
+        if (this.platform === 'android' && this.splitGate) {
+          this.approvals.delete(id)
+          this.dispatched.add(id)
+          if (this.holdVisible) await this.holdVisible.promise
+          if (this.publishFails) return 'failed'
+          this.saved.push({ file, binding })
+          return 'saved'
+        }
+        if (this.platform === 'android') {
+          // One decision under the lock: check, make the entry visible, then record the outcome. Revoke waits for it.
+          this.approvals.delete(id)
+          if (this.publishFails) return 'failed'
+          this.dispatched.add(id)
+          this.saved.push({ file, binding })
+          return 'saved'
+        }
         this.approvals.delete(id)
         this.dispatched.add(id)
         this.saved.push({ file, binding })
@@ -170,8 +225,13 @@ export class NativeDouble {
   }
 }
 
-export function setup(options: { native?: boolean; item?: Item | null; platform?: 'ios' | 'android'; queuedRevoke?: boolean; beforeStart?: (isCurrent: () => boolean) => Promise<boolean> } = {}) {
-  const native = new NativeDouble(options.platform ?? 'ios', options.queuedRevoke)
+export function setup(options: {
+  native?: boolean; item?: Item | null; platform?: 'ios' | 'android'; queuedRevoke?: boolean; splitGate?: boolean
+  beforeStart?: (isCurrent: () => boolean) => Promise<boolean>
+  admit?: (surface: string | undefined) => boolean
+  surface?: () => number | null
+} = {}) {
+  const native = new NativeDouble(options.platform ?? 'ios', options.queuedRevoke, options.splitGate)
   const temps = new Set<string>()
   const staged: { file: string; item: Item }[] = []
   const cleaned: string[] = []
@@ -183,6 +243,8 @@ export function setup(options: { native?: boolean; item?: Item | null; platform?
     native: options.native === false ? null : native.api,
     currentItem: () => item,
     beforeStart: options.beforeStart,
+    admit: options.admit,
+    surface: options.surface,
     accessPromptBackgrounds: options.platform === 'android',
     random: (() => { let seed = 7; return () => ((seed = (seed * 16807) % 2147483647) / 2147483647) })(),
     onChange: (state) => states.push(state),

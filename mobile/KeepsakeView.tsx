@@ -80,7 +80,7 @@ export default function KeepsakeView({ title, date, stamp, reduceMotion, saving,
               {keepsakeStamps.map((candidate) => <Pressable key={candidate} style={({ pressed }) => [styles.stamp, stamp === candidate && styles.selected, pressed && (reduceMotion ? styles.reducedPressed : styles.pressed)]} onPress={() => onStamp(candidate)} accessibilityRole="button" accessibilityLabel={`${candidate === 'smiley' ? 'Smiley' : candidate[0].toUpperCase() + candidate.slice(1)} stamp`} accessibilityHint="Tap again to remove" accessibilityState={{ selected: stamp === candidate }}><KeepsakeStampIcon stamp={candidate} size={42} /></Pressable>)}
             </View>
             {saveFailed && <Pressable style={styles.button} onPress={onRetry} accessibilityRole="button"><Text style={styles.buttonText}>Not saved · Retry</Text></Pressable>}
-            <Pressable style={({ pressed }) => [styles.button, styles.primary, saving && styles.disabled, pressed && (reduceMotion ? styles.reducedPressed : styles.pressed)]} ref={saveRef} {...hold} disabled={!saveEnabled} accessibilityRole="button" accessibilityLabel="Save picture to Photos"><Text style={styles.buttonText}>{saving ? 'Saving…' : 'Save picture'}</Text>{saving ? null : <Text style={styles.hint}>Hold to save</Text>}</Pressable>
+            <Pressable style={({ pressed }) => [styles.button, styles.primary, saving && styles.disabled, pressed && (reduceMotion ? styles.reducedPressed : styles.pressed)]} ref={saveRef} {...hold} disabled={!saveEnabled} accessibilityRole="button" accessibilityLabel="Save picture to Photos"><Text style={styles.buttonText}>{saving ? 'Saving…' : 'Save picture'}</Text><Text style={[styles.hint, saving && styles.hidden]} accessibilityElementsHidden={saving} importantForAccessibility={saving ? 'no-hide-descendants' : 'auto'}>Hold to save</Text></Pressable>
             <Pressable ref={keepRef} style={({ pressed }) => [styles.button, pressed && (reduceMotion ? styles.reducedPressed : styles.pressed)]} onPress={close} accessibilityRole="button"><Text style={styles.buttonText}>Keep drawing</Text></Pressable>
             <Pressable style={({ pressed }) => [styles.button, saving && styles.disabled, pressed && (reduceMotion ? styles.reducedPressed : styles.pressed)]} onPress={onGallery} disabled={saving} accessibilityState={{ disabled: saving, busy: saving }} accessibilityRole="button"><Text style={styles.buttonText}>My drawings</Text></Pressable>
           </View>
@@ -105,6 +105,7 @@ const styles = StyleSheet.create({
   button: { minHeight: 48, padding: 12, borderRadius: 18, borderWidth: 1, borderColor: '#D9E1E8', backgroundColor: '#FFFFFF', alignItems: 'center', justifyContent: 'center' },
   primary: { minHeight: 56, backgroundColor: '#FF795D', borderColor: '#FF795D' },
   buttonText: { color: '#18243A', fontSize: 16, fontWeight: '900', textAlign: 'center' },
+  hidden: { opacity: 0 },
   hint: { color: theme.colors.ink, fontSize: theme.type.small.fontSize, fontFamily: theme.fontFamily[theme.type.small.fontWeight], textAlign: 'center' },
   pressed: { opacity: 0.72, transform: [{ scale: 0.97 }] },
   reducedPressed: { opacity: 0.72 },

@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useFocusEffect } from 'expo-router'
 import { AccessibilityInfo, AppState, Platform, findNodeHandle } from 'react-native'
 import type { AccessibilityActionEvent, View } from 'react-native'
 
 import { traceBuddyPhotoActions } from '../../../modules/tracebuddy-actions/src/TraceBuddyActions'
+import { createFocusReturn } from './focusReturn'
 import { PhotoSaveFlow, isPhotoSaveBusy, samePhotoItem } from './photoSaveFlow'
 import type { PhotoItem, PhotoSaveState, PhotoStage } from './photoSaveFlow'
 import { PhotoSaveSheet } from './PhotoSaveSheet'
@@ -54,18 +55,36 @@ type PhotoSaveInputs = {
   stage: PhotoStage
   /** Runs inside a reserved flow before the question, for example to settle and save a drawing. */
   beforeStart?: (isCurrent: () => boolean) => Promise<boolean>
+  /** Where several buttons share one flow, the surface showing now. Only that surface's button can start. */
+  surface?: string
+  /** False while the screen's Save button is disabled; a delayed hold or activation then starts nothing. */
+  enabled?: boolean
 }
 
-// One flow per mounted surface. An in-flight decision only sees inputs from committed renders.
+// One flow per mounted surface. An in-flight decision only sees inputs from committed renders. The session also holds
+// what the gate and focus return read outside render: route focus, the sheet's view and the Save button's view.
 function createPhotoSession(initial: PhotoSaveInputs, onChange: (state: PhotoSaveState) => void) {
   let live = initial
+  // The route counts as focused only once React Navigation says so, and not after it blurs.
+  let focused = false
+  let sheet: View | null = null
+  let button: View | null = null
   const flow = new PhotoSaveFlow({
     native: traceBuddyPhotoActions,
     currentItem: () => live.item,
     stage: (context) => live.stage(context),
     beforeStart: (isCurrent) => live.beforeStart?.(isCurrent) ?? Promise.resolve(true),
     onChange,
+    // At entry: this route is focused, the app active, the button enabled and on the surface showing now.
+    admit: (surface) => focused && AppState.currentState === 'active' && live.enabled !== false && !!live.item
+      && (live.surface === undefined || surface === live.surface),
+    surface: () => (sheet ? findNodeHandle(sheet) : null),
     accessPromptBackgrounds: Platform.OS === 'android',
+  })
+  // When the sheet closes on this screen, focus returns to the Save button that started it (see focusReturn).
+  const focusReturn = createFocusReturn(() => {
+    const node = button ? findNodeHandle(button) : null
+    if (node) AccessibilityInfo.setAccessibilityFocus(node)
   })
 
   function updateInputs(next: PhotoSaveInputs) {
@@ -73,7 +92,13 @@ function createPhotoSession(initial: PhotoSaveInputs, onChange: (state: PhotoSav
     live = next
     if (previous && !samePhotoItem(previous, next.item)) flow.itemChanged(next.item)
   }
-  return { flow, updateInputs }
+  return {
+    flow, updateInputs, focusReturn,
+    setFocused: (next: boolean) => { focused = next },
+    dismissed: () => focusReturn.dismissed({ focused, active: AppState.currentState === 'active' }),
+    sheetRef: (node: View | null) => { sheet = node },
+    buttonRef: (node: View | null) => { button = node },
+  }
 }
 
 /**
@@ -82,18 +107,20 @@ function createPhotoSession(initial: PhotoSaveInputs, onChange: (state: PhotoSav
  * the decision, from the approved snapshot. `renderPreview` must call onReady once the picture has fully loaded (or
  * onError): the final Save stays disabled until then.
  */
-export function usePhotoSave({ item, stage, title, renderPreview, beforeStart }: PhotoSaveInputs & {
+export function usePhotoSave({ item, stage, title, renderPreview, beforeStart, surface, enabled }: PhotoSaveInputs & {
   title: string
   renderPreview: (side: number, events: PhotoPreviewEvents) => ReactNode
 }) {
   const [state, setState] = useState<PhotoSaveState>({ step: 'idle' })
-  const [{ flow, updateInputs }] = useState(() => createPhotoSession({ item, stage, beforeStart }, setState))
+  const [session] = useState(() => createPhotoSession({ item, stage, beforeStart, surface, enabled }, setState))
+  const { flow, updateInputs, focusReturn, setFocused, sheetRef, buttonRef } = session
   useLayoutEffect(() => {
-    updateInputs({ item, stage, beforeStart })
-  }, [beforeStart, item, stage, updateInputs])
+    updateInputs({ item, stage, beforeStart, surface, enabled })
+  }, [beforeStart, enabled, item, stage, surface, updateInputs])
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (next) => {
+      if (next !== 'active') focusReturn.inactive()
       if (next === 'background') flow.end('background')
       else if (next === 'inactive') flow.end('inactive')
     })
@@ -101,47 +128,49 @@ export function usePhotoSave({ item, stage, title, renderPreview, beforeStart }:
       subscription.remove()
       flow.end('left')
     }
-  }, [flow])
+  }, [flow, focusReturn])
 
   // Another route covering this screen (it stays mounted underneath) ends the flow, not just unmounting.
-  const focused = useRef(true)
   useFocusEffect(useCallback(() => {
-    focused.current = true
+    setFocused(true)
     return () => {
-      focused.current = false
+      setFocused(false)
+      focusReturn.blurred()
       flow.end('left')
     }
-  }, [flow]))
+  }, [flow, focusReturn, setFocused]))
 
-  // When the sheet closes on this screen, focus returns to the Save button that started it, if it's still there.
-  const returnFocus = useRef<View>(null)
   const open = state.step !== 'idle'
-  const wasOpen = useRef(open)
+  useLayoutEffect(() => {
+    if (open) focusReturn.opened()
+    else focusReturn.closed()
+  }, [focusReturn, open])
+  const onDismissed = session.dismissed
+  // iOS reports the Modal's actual dismissal (onDismissed). Elsewhere it is gone in the frame after the close commits.
   useEffect(() => {
-    const closed = wasOpen.current && !open
-    wasOpen.current = open
-    if (!closed || !focused.current || AppState.currentState !== 'active') return
-    const frame = requestAnimationFrame(() => {
-      const node = returnFocus.current ? findNodeHandle(returnFocus.current) : null
-      if (node) AccessibilityInfo.setAccessibilityFocus(node)
-    })
+    if (open || Platform.OS === 'ios') return
+    const frame = requestAnimationFrame(onDismissed)
     return () => cancelAnimationFrame(frame)
-  }, [open])
+  }, [onDismissed, open])
 
+  /** Hold props for the button on `on` (one of the surfaces passed as `surface`), or the only button. */
+  const holdFor = useCallback((on?: string) => photoSaveHoldProps(() => flow.start(on)), [flow])
+  const holdProps = useMemo(() => holdFor(), [holdFor])
   const start = useCallback(() => flow.start(), [flow])
-  const holdProps = useMemo(() => photoSaveHoldProps(start), [start])
   const end = useCallback(() => flow.end('left'), [flow])
 
   return {
     start,
     holdProps,
+    holdFor,
     /** Ends any open flow. Call it before leaving the screen or closing the surface that shows the button. */
     end,
     busy: isPhotoSaveBusy(state),
     /** The sheet is showing (a step or a result). Outer Escape and Back handlers stand down while it is. */
     sheetOpen: open,
-    /** Attach to the Save button so focus can return to it. */
-    returnFocus,
-    sheet: <PhotoSaveSheet state={state} flow={flow} title={title} revision={item?.revision ?? null} renderPreview={renderPreview} />,
+    /** Attach to the Save button so focus can return to it (a callback ref). */
+    returnFocus: buttonRef,
+    sheet: <PhotoSaveSheet state={state} flow={flow} title={title} revision={item?.revision ?? null} renderPreview={renderPreview}
+      sheetRef={sheetRef} onDismissed={onDismissed} />,
   }
 }

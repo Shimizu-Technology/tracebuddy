@@ -5,7 +5,8 @@ import type { PhotoActionsNative, PhotoBinding, PhotoRevokeResult } from '../../
 
 declare class TraceBuddyActionsModule extends NativeModule<Record<string, never>> {
   isAvailable(): boolean
-  open(binding: PhotoBinding): Promise<string | null>
+  /** `surface`: the decision sheet's view tag (Android watches that window's focus; iOS ignores it). */
+  open(binding: PhotoBinding, surface: number | null): Promise<string | null>
   decide(id: string, binding: PhotoBinding): Promise<boolean>
   requestAccess(id: string, binding: PhotoBinding): Promise<'granted' | 'denied' | 'revoked'>
   check(id: string, binding: PhotoBinding): Promise<boolean>
@@ -24,7 +25,7 @@ const module = Platform.OS === 'ios' || Platform.OS === 'android'
  * module). There is no fallback: without it, Save to Photos explains that it isn't available.
  */
 export const traceBuddyPhotoActions: PhotoActionsNative | null = module?.isAvailable() ? {
-  open: (binding) => module.open(binding),
+  open: (binding, surface) => module.open(binding, surface),
   decide: (id, binding) => module.decide(id, binding),
   requestAccess: (id, binding) => module.requestAccess(id, binding),
   check: (id, binding) => module.check(id, binding),

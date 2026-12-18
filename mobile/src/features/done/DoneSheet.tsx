@@ -57,7 +57,7 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
   const [stamping, setStamping] = useState(false)
   const stampWrite = useRef<Promise<boolean> | null>(null)
   const navigation = useNavigation()
-  const { hold: photoSaveHold, saving, returnFocus, captureView } = usePhotoExport(session)
+  const { hold: photoSaveHold, saving, returnFocus, captureView } = usePhotoExport(session, { enabled: !stamping })
   const reduceMotion = useReduceMotion()
   const { width, height, fontScale } = useWindowDimensions()
   const stacked = fontScale >= theme.layout.stackedHeaderFontScale

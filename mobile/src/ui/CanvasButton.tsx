@@ -24,10 +24,12 @@ type Props = {
   hold?: Pick<PressTargetProps, 'onLongPress' | 'delayLongPress' | 'accessibilityHint' | 'accessibilityActions' | 'onAccessibilityAction'>
   /** A short second line under the label, stacked as on HoldButton (for example “Hold to save”). */
   subLabel?: string
+  /** Keeps the second line's space but hides it (for example while busy), so the label doesn't jump. */
+  subLabelHidden?: boolean
   ref?: Ref<View>
 }
 
-export function CanvasButton({ glyph, label, onPress, selected, disabled, primary, showLabel, haptic, children, style, hold, subLabel, ref }: Props) {
+export function CanvasButton({ glyph, label, onPress, selected, disabled, primary, showLabel, haptic, children, style, hold, subLabel, subLabelHidden, ref }: Props) {
   return (
     <PressTarget
       {...hold}
@@ -42,7 +44,8 @@ export function CanvasButton({ glyph, label, onPress, selected, disabled, primar
       <Icon glyph={glyph} />
       {showLabel && (subLabel ? <View style={styles.stack}>
         <Text variant="body" style={styles.text}>{label}</Text>
-        <Text variant="small" tone={primary ? 'ink' : 'muted'} style={styles.sub}>{subLabel}</Text>
+        <Text variant="small" tone={primary ? 'ink' : 'muted'} style={[styles.sub, subLabelHidden && styles.hidden]}
+          accessibilityElementsHidden={subLabelHidden} importantForAccessibility={subLabelHidden ? 'no-hide-descendants' : 'auto'}>{subLabel}</Text>
       </View> : <Text variant="body" style={styles.text}>{label}</Text>)}
       {children}
     </PressTarget>
@@ -61,4 +64,5 @@ const styles = StyleSheet.create({
   text: { fontFamily: theme.fontFamily[800], flexShrink: 1, textAlign: 'center' },
   stack: { flexShrink: 1, alignItems: 'center' },
   sub: { flexShrink: 1, textAlign: 'center' },
+  hidden: { opacity: 0 },
 })

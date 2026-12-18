@@ -3340,6 +3340,9 @@ function PracticeScreen({
     item: { itemId: photoSessionId, revision: photoRevision },
     stage: stagePracticeImage,
     beforeStart: settlePracticeImage,
+    // Two buttons share this flow: the tools row, and the keepsake once it covers the drawing.
+    surface: keepsakeOpen ? 'keepsake' : 'tools',
+    enabled: !isSavingImage,
     title: sessionTitle,
     renderPreview: (side, events) => <LegacyApprovalPreview events={events} keys={captureImageKeys(uploadedImage?.uri, guideOnTop, stickers)}
       render={(onImageLoad, onImageError) => <PracticeDocument side={side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} stamp={stamp} idPrefix="approval" onImageLoad={onImageLoad} onImageError={onImageError} />} />,
@@ -3349,7 +3352,10 @@ function PracticeScreen({
   const endPracticePhotos = practicePhotos.end
   useEffect(() => { endPracticePhotosRef.current = endPracticePhotos }, [endPracticePhotos])
   useEffect(() => endPracticePhotos, [endPracticePhotos, keepsakeOpen])
-  const practicePhotoHold = photoSaveHoldWhen(practicePhotos.holdProps, !(practicePhotos.busy || isSavingImage))
+  const { holdFor: practicePhotoHoldFor } = practicePhotos
+  const toolsPhotoHold = useMemo(() => practicePhotoHoldFor('tools'), [practicePhotoHoldFor])
+  const keepsakePhotoHold = useMemo(() => practicePhotoHoldFor('keepsake'), [practicePhotoHoldFor])
+  const practicePhotoHold = photoSaveHoldWhen(toolsPhotoHold, !(practicePhotos.busy || isSavingImage))
   const practicePhotoBusy = practicePhotos.busy || isSavingImage
 
 
@@ -3398,7 +3404,7 @@ function PracticeScreen({
         </View>
       </View>}
       {!keepsakeOpen && practicePhotos.sheet}
-      {keepsakeOpen && <KeepsakeView title={sessionTitle} date={keepsakeDate} stamp={stamp} reduceMotion={reduceMotion} saving={practicePhotoBusy} saveFailed={saveStatus === 'error'} onClose={closeKeepsake} saveHold={practicePhotos.holdProps} saveRef={practicePhotos.returnFocus} photoSheet={practicePhotos.sheet} photoSheetOpen={practicePhotos.sheetOpen} onGallery={() => leavePractice(onGallery)} onStamp={chooseStamp} onRetry={() => void savePracticeSessionNow()} renderDocument={(side) => <PracticeDocument side={side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} stamp={stamp} idPrefix="keepsake" />} />}
+      {keepsakeOpen && <KeepsakeView title={sessionTitle} date={keepsakeDate} stamp={stamp} reduceMotion={reduceMotion} saving={practicePhotoBusy} saveFailed={saveStatus === 'error'} onClose={closeKeepsake} saveHold={keepsakePhotoHold} saveRef={practicePhotos.returnFocus} photoSheet={practicePhotos.sheet} photoSheetOpen={practicePhotos.sheetOpen} onGallery={() => leavePractice(onGallery)} onStamp={chooseStamp} onRetry={() => void savePracticeSessionNow()} renderDocument={(side) => <PracticeDocument side={side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} stamp={stamp} idPrefix="keepsake" />} />}
       <StatusBar style="dark" />
       <View style={[styles.practiceHeader, { paddingTop: insetsTop + (compact ? 2 : 8) }]}>
         <Pressable style={[styles.practiceHeaderButton, { minHeight: childTarget }]} onPress={() => leavePractice(onPicker)} disabled={isSavingImage} accessibilityState={{ disabled: isSavingImage, busy: isSavingImage }} accessibilityRole="button" accessibilityLabel={isSavingImage ? 'Saving picture. Please wait' : 'Go back'}>
@@ -3663,7 +3669,7 @@ function PracticeScreen({
         </Pressable>
         <Pressable ref={keepsakeOpen ? undefined : practicePhotos.returnFocus} style={[styles.practiceToolButton, practicePhotoBusy && styles.practiceToolButtonDisabled]} {...practicePhotoHold} disabled={practicePhotoBusy} accessibilityRole="button" accessibilityLabel="Save drawing image to Photos">
           <Text style={styles.practiceToolButtonText}>{practicePhotoBusy ? 'Saving' : 'Save image'}</Text>
-          {!practicePhotoBusy && <Text style={styles.practiceToolButtonHint}>Hold</Text>}
+          <Text style={[styles.practiceToolButtonHint, practicePhotoBusy && styles.practiceToolButtonHintHidden]} accessibilityElementsHidden={practicePhotoBusy} importantForAccessibility={practicePhotoBusy ? 'no-hide-descendants' : 'auto'}>Hold</Text>
         </Pressable>
         <Pressable style={[styles.practiceToolButton, styles.practiceToolButtonPrimary]} onPress={() => leavePractice(onCameraTrace)} disabled={isSavingImage} accessibilityState={{ disabled: isSavingImage }} accessibilityRole="button">
           <Text style={[styles.practiceToolButtonText, styles.practiceToolButtonPrimaryText]}>Camera</Text>
@@ -5175,6 +5181,9 @@ const styles = StyleSheet.create({
     color: theme.colors.ink,
     fontSize: theme.type.small.fontSize,
     fontFamily: theme.fontFamily[theme.type.small.fontWeight],
+  },
+  practiceToolButtonHintHidden: {
+    opacity: 0,
   },
   traceShell: {
     flex: 1,

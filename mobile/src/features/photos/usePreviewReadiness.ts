@@ -6,7 +6,7 @@ import type { PhotoPreviewEvents } from './PhotoSaveSheet'
 /**
  * Readiness for one decision preview, made when it mounts (the sheet keys each preview by flow and revision), so an
  * image that loads on its first frame still counts. Reports ready once every key loaded, or an error on a failed
- * image or after the readiness timeout.
+ * image or after the readiness timeout. It is disposed when the preview unmounts.
  */
 export function usePreviewReadiness(keys: readonly string[], events: PhotoPreviewEvents) {
   const [readiness] = useState(() => createCaptureReadiness(keys))
@@ -15,7 +15,11 @@ export function usePreviewReadiness(keys: readonly string[], events: PhotoPrevie
   useEffect(() => {
     let active = true
     readiness.ready.then(() => { if (active) latest.current.onReady() }, () => { if (active) latest.current.onError() })
-    return () => { active = false }
+    // Leaving the decision (Cancel, a new picture, closing) settles any wait and its timeout at once, silently.
+    return () => {
+      active = false
+      readiness.dispose()
+    }
   }, [readiness])
   return readiness
 }

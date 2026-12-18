@@ -23,7 +23,7 @@ export default function DrawingMenu() {
   const [busy, setBusy] = useState(false)
   const [closing, setClosing] = useState(false)
   const working = useRef(false)
-  const { hold: photoSaveHold, saving, returnFocus, captureView } = usePhotoExport(session)
+  const { hold: photoSaveHold, saving, returnFocus, captureView } = usePhotoExport(session, { enabled: !busy })
 
   useEffect(() => {
     let active = true
