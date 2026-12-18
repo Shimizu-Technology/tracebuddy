@@ -68,7 +68,7 @@ export function deleteDrawing(id: string, isCurrent = () => true) {
     if (!isCurrent()) return false
     const deleted = await previousWorkStorage.readSessionInQueue(id)
     if (!isCurrent()) return false
-    await previousWorkStorage.deleteSessionInQueue(id)
+    await previousWorkStorage.deleteSessionInQueue(id, deleted)
     await cleanupDrawingImagesInQueue(drawingImageUris(deleted))
     return isCurrent()
   })
@@ -81,7 +81,7 @@ export function deleteLeasedDrawing(lease: DrawingLease, isCurrent: OperationGua
     const { status, committed } = await previousWorkStorage.checkLeaseInQueue(lease)
     if (status !== 'current') return status
     if (!isCurrent()) return 'revoked'
-    await previousWorkStorage.deleteSessionInQueue(lease.id)
+    await previousWorkStorage.deleteSessionInQueue(lease.id, committed)
     leaseAfterOwnRemoval(lease)
     await cleanupDrawingImagesInQueue(drawingImageUris(committed))
     return isCurrent() ? 'saved' : 'revoked'

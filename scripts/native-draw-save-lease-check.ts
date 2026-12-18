@@ -1,7 +1,7 @@
 // One lease check in the queue for every writer of an existing record: stale editors, Start over and Draw again.
 import assert from 'node:assert/strict'
 import * as storageKeys from '../mobile/src/data/storageKeys'
-import type { DrawingLesson } from '../../shared/lessons/drawingLessons'
+import type { DrawingLesson } from '../shared/lessons/drawingLessons'
 import { settle, createDisk, asyncStorage, openLibrary, mountEditor, strokesOf, blank, relaunchRead, check, replacement, savedDrawing, loadLessonStorage } from './native-draw-save-fixtures'
 
 // The editor holds a lease on the record it opened. A restore or another editor that commits first wins, even when

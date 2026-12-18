@@ -182,7 +182,20 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
     })
   }
 
-  async function deleteSessionInQueue(id: string) {
+  async function deleteSessionInQueue(id: string, before?: SavedPracticeSession | null) {
+    // The queue excludes restore and other writers until this check finishes. A failed Start over
+    // must keep its editor writable only when we can verify the same committed drawing survived.
+    try {
+      await removeSessionData(id)
+    } catch (error) {
+      const remaining = before && await readSessionInQueue(id).catch(() => null)
+      if (!before || !remaining || drawingSignature(remaining) !== drawingSignature(before)) noteRemoval(id)
+      throw error
+    }
+    noteRemoval(id)
+  }
+
+  async function removeSessionData(id: string) {
     // Keep the original AsyncStorage row during normal writes. Remove it first
     // on explicit deletion so it can never reappear underneath the newer file.
     const key = previousWorkSessionKey(id)
@@ -194,8 +207,6 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
         }
       }
     }
-    // Counted before the first removal step, so a removal that stops partway still revokes older leases.
-    noteRemoval(id)
     if (await storage.getItem(key) !== null) await storage.removeItem(key)
     if (files && canUseDrawingRecordFile(id)) await files.remove(id)
   }

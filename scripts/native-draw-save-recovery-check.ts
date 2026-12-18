@@ -147,6 +147,38 @@ await check('a failed Start over keeps the drawing and never becomes a save retr
   editor.unmount()
 })
 
+await check('a failed removal keeps editing safe only if the original is still on disk', async () => {
+  for (const removed of [false, true]) {
+    const { disk, io } = createDisk()
+    const { library, storage } = openLibrary(io)
+    const base = await savedDrawing(library)
+    const editor = mountEditor(library, base, true)
+    const file = drawingRecordFileName(base.sessionId)
+    disk.before = async (op, name) => {
+      if (op !== 'remove' || name !== file) return
+      disk.before = async () => undefined
+      if (removed) disk.files.delete(name)
+      throw new Error('Removal interrupted')
+    }
+    if (removed) {
+      await assert.rejects(library.deleteDrawing(base.sessionId), /Removal interrupted/)
+      await storage.queuePreviousWorkWrite(() => storage.writeSessionInQueue(base))
+      editor.stroke('bb')
+      assert.equal(await editor.view.save(), 'changed', 'removal reached disk before failure and restore')
+      assert.deepEqual(strokesOf(await relaunchRead(io, base.sessionId)), [1])
+    } else {
+      editor.stroke('bb')
+      assert.equal(await editor.view.clear(), 'failed')
+      await settle()
+      assert.equal(await editor.view.saveLatest(), 'saved', 'failed Start over left the same drawing')
+      editor.view.release()
+      assert.equal(editor.render().changedElsewhere, false)
+      assert.deepEqual(strokesOf(await relaunchRead(io, base.sessionId)), [1, 2])
+    }
+    editor.unmount()
+  }
+})
+
 await check('an unreadable replacement stays untouched while the editor saves its marks as a copy', async () => {
   const { disk, io } = createDisk()
   const { library } = openLibrary(io)

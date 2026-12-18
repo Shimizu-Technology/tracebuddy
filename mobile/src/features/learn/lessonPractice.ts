@@ -36,7 +36,7 @@ export function undoLessonStroke(strokes: PracticeStroke[], step: number) {
 type LessonDrawingRecords = {
   readSessionInQueue: (id: string) => Promise<SavedPracticeSession | null>
   writeSessionInQueue: (drawing: SavedPracticeSession) => Promise<unknown>
-  deleteSessionInQueue: (id: string) => Promise<void>
+  deleteSessionInQueue: (id: string, before: SavedPracticeSession | null) => Promise<void>
 }
 
 export async function preserveLessonDrawing(
@@ -56,6 +56,6 @@ export async function preserveLessonDrawing(
   if (!isCurrent()) return false
   await resetProgress()
   if (!isCurrent()) return false
-  await records.deleteSessionInQueue(drawing.sessionId)
+  await records.deleteSessionInQueue(drawing.sessionId, latest)
   return isCurrent()
 }

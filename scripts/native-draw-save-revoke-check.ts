@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import type { SavedPracticeSession } from '../mobile/practiceStorageModel'
 import { drawingRecordFileName } from '../mobile/src/data/drawingRecords'
 import * as storageKeys from '../mobile/src/data/storageKeys'
-import type { DrawingLesson } from '../../shared/lessons/drawingLessons'
+import type { DrawingLesson } from '../shared/lessons/drawingLessons'
 import { asyncStorage, blank, check, createDisk, ink, loadLessonStorage, mountEditor, openLibrary, relaunchRead, savedDrawing, settle, strokesOf } from './native-draw-save-fixtures'
 import type { DrawingLibrary } from './native-draw-save-fixtures'
 
