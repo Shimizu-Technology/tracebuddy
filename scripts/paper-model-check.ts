@@ -4,13 +4,13 @@ import { normalizeTraceAlignment } from '../shared/setup'
 import { childExitHoldMs } from '../mobile/nativeSafetyModel'
 import {
   clampCenterOffset, clampScale, defaultGuideSetup, fadeFromTrack, fadePercent, fitArt, fitPage, handleTransform, hitHandle,
-  lightLinesSvg, normalizeDegrees, pageCorner, parseRememberedSetup, rotatePoint, screenOrientation, serializeRememberedSetup,
-  sheetCover, snapRotation, stepFade, trackFraction,
+  lightLinesSvg, normalizeDegrees, pageCorner, paperTopBarVisibility, parseRememberedSetup, rotatePoint, screenOrientation,
+  serializeRememberedSetup, sheetCover, snapRotation, stepFade, trackFraction,
 } from '../mobile/src/features/paper/paperModel'
 import type { GuideSetup } from '../mobile/src/features/paper/paperModel'
 import { paperTheme } from '../mobile/src/features/paper/paperTheme'
 import { paramsForPicture, resolvePicture } from '../mobile/src/data/catalog'
-import { pictureRouteParams, resolvePaperPicture } from '../mobile/src/features/paper/paperPicture'
+import { pictureRouteParams, resolvePaperPicture, stickHandoffIntent } from '../mobile/src/features/paper/paperPicture'
 
 const close = (actual: number, expected: number, message?: string) => assert.ok(Math.abs(actual - expected) < 1e-6, message ?? `${actual} ≈ ${expected}`)
 const phone = { width: 390, height: 844 }
@@ -66,6 +66,69 @@ const rest = { x: 195, y: 400 }
 const keep = paperTheme.size.keepVisible
 assert.deepEqual(clampCenterOffset({ x: 5000, y: -5000 }, rest, phone), { x: phone.width - keep - rest.x, y: keep - rest.y }, 'the guide\'s center stays on screen')
 assert.deepEqual(clampCenterOffset({ x: 10, y: -20 }, rest, phone), { x: 10, y: -20 })
+assert.deepEqual(clampCenterOffset({ x: 200, y: -200 }, { x: 40, y: 40 }, { width: 80, height: 80 }), { x: 0, y: 0 }, 'a tiny stage clamps safely to center instead of inverting bounds')
+
+// Top bar visibility: Close stays accessible on setup load/retry failure, never while locked or bypassing Done/Snap.
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: false, snapStep: null, cameraOn: true, hasCameraAccessPrompt: false, handedOff: false, controls: false }),
+  { visible: true, showMore: false },
+  'persistent setup read failure with camera and line ready still shows Close without More',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: false, snapStep: null, cameraOn: true, hasCameraAccessPrompt: false, handedOff: false, controls: true }),
+  { visible: true, showMore: true },
+  'hydrated ready state shows both Close and More',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: true, done: false, snapStep: null, cameraOn: false, hasCameraAccessPrompt: false, handedOff: false, controls: false }),
+  { visible: false, showMore: false },
+  'locked child mode never exposes TopBar even if camera stops',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: true, snapStep: null, cameraOn: true, hasCameraAccessPrompt: false, handedOff: false, controls: false }),
+  { visible: false, showMore: false },
+  'Done celebration is not bypassed by TopBar',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: true, snapStep: 'aim', cameraOn: true, hasCameraAccessPrompt: false, handedOff: false, controls: false }),
+  { visible: false, showMore: false },
+  'live Snap aim is not bypassed by TopBar',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: true, snapStep: 'aim', cameraOn: false, hasCameraAccessPrompt: true, handedOff: false, controls: false }),
+  { visible: true, showMore: false },
+  'camera loss during Snap aim keeps Close accessible over the permission card',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: true, snapStep: 'review', cameraOn: false, hasCameraAccessPrompt: false, handedOff: false, controls: false }),
+  { visible: false, showMore: false },
+  'Snap review is not bypassed by TopBar',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: true, snapStep: null, cameraOn: false, hasCameraAccessPrompt: true, handedOff: false, controls: false }),
+  { visible: true, showMore: false },
+  'permission lost under the celebration: Close is reachable beside the permission choices',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: true, snapStep: 'review', cameraOn: false, hasCameraAccessPrompt: true, handedOff: false, controls: false }),
+  { visible: true, showMore: false },
+  'and with a review that is being retired',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: false, snapStep: null, cameraOn: false, hasCameraAccessPrompt: true, handedOff: true, controls: false }),
+  { visible: true, showMore: false },
+  'and while a switch to Stick to paper is being cancelled',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: true, done: true, snapStep: null, cameraOn: false, hasCameraAccessPrompt: true, handedOff: false, controls: false }),
+  { visible: false, showMore: false },
+  'never in child mode',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: false, snapStep: null, cameraOn: true, hasCameraAccessPrompt: false, handedOff: true, controls: false }),
+  { visible: false, showMore: false },
+  'AR handoff hides TopBar while transitioning',
+)
 
 // Corner handles: hit testing follows size and turn; dragging a corner resizes and turns around the center.
 const page = { width: 200, height: 260 }
@@ -164,5 +227,17 @@ assert.deepEqual(
   'Draw and Stick to paper get the picture params, and nothing else',
 )
 assert.deepEqual(pictureRouteParams({ id: 'my-name', text: 'Leon' }), { id: 'my-name', text: 'Leon' })
+
+// The Stick to paper route's handoff intent (#93): On paper's positive intent, 0 for the dev kit's explicit route,
+// and -1 (never admitted) for anything else. Picture params never carry it on to other routes.
+{
+  assert.equal(stickHandoffIntent({ id: 'happy-crab', handoff: '7' }), 7)
+  assert.equal(stickHandoffIntent({ id: 'happy-crab', level: 'simple' }), 0, 'the dev kit route needs no handoff')
+  for (const bad of ['0', '-3', '1.5', 'x', '', ' 2', '9999999999999999']) {
+    assert.equal(stickHandoffIntent({ id: 'happy-crab', handoff: bad }), -1, `"${bad}" names no intent`)
+  }
+  assert.equal(stickHandoffIntent({ id: 'happy-crab', handoff: ['4', '5'] }), 4)
+  assert.equal(pictureRouteParams({ id: 'happy-crab', handoff: '7' }).handoff, undefined, 'Draw instead and redirects drop it')
+}
 
 console.log('Paper model checks passed.')

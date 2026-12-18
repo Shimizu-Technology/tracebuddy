@@ -1,20 +1,21 @@
-import { useCallback, useEffect, useMemo } from 'react'
+import { useCallback, useMemo } from 'react'
 import { StyleSheet, View } from 'react-native'
 import type { AccessibilityActionEvent } from 'react-native'
 import { Image } from 'expo-image'
 import { GestureDetector } from 'react-native-gesture-handler'
-import Animated, { useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated'
+import Animated, { useAnimatedStyle, withTiming } from 'react-native-reanimated'
 import type { SharedValue } from 'react-native-reanimated'
 import { SvgXml } from 'react-native-svg'
 
 import { theme } from '../../ui/theme'
 import { accessibilityPose, guideAccessibilityActions } from './guideMotion'
-import type { Band } from './guideMotion'
 import { fitArt, lightLinesSvg } from './paperModel'
 import type { Point, Size } from './paperModel'
 import type { PaperPicture } from './paperPicture'
 import { paperTheme } from './paperTheme'
+import type { SetupEdit } from './setupTracker'
 import { useGuideGesture } from './useGuideGesture'
+import type { SceneLiftValues } from './useSceneLift'
 
 const cameraLimits = paperTheme.scale
 
@@ -26,42 +27,28 @@ export type GuideValues = {
   opacity: SharedValue<number>
 }
 
-type Props = {
+type VisualProps = {
   picture: PaperPicture
   guideSvg: string
   values: GuideValues
+  /** Scale the picture is currently laid out at, so it redraws sharp after each gesture. */
+  renderScale: SharedValue<number>
   /** The fitted page at scale 1, and its resting center in stage coordinates. */
   page: Size
   center: Point
-  stage: Size
   locked: boolean
   lightLines: boolean
   mirror: boolean
   reduceMotion: boolean
-  /** Changes when the setup is replaced from outside a gesture (restored, page flip), so the picture is laid out again. */
-  layoutKey: number
-  gestureActive: SharedValue<number>
-  /** While More is open: the visible band the frame must stay in. */
-  band: SharedValue<Band | null>
-  onGestureStart: () => void
-  onGestureEnd: () => void
 }
 
-export function GuideLayer({ picture, guideSvg, values, page, center, stage, locked, lightLines, mirror, reduceMotion, layoutKey, gestureActive, band, onGestureStart, onGestureEnd }: Props) {
+/** Visual art and frame inside the lifted camera scene (pointer-events none). */
+export function GuideLayer({ picture, guideSvg, values, renderScale, page, center, locked, lightLines, mirror, reduceMotion }: VisualProps) {
   const { x, y, scale, rotation, opacity } = values
   const art = fitArt(page, picture.aspect)
-  // The picture is laid out at this scale and only transformed in between, so it is redrawn sharp after each gesture.
-  const renderScale = useSharedValue(scale.get())
-  useEffect(() => { renderScale.set(scale.get()) }, [layoutKey, renderScale, scale])
-
-  const onEnd = useCallback(() => {
-    renderScale.set(scale.get())
-    onGestureEnd()
-  }, [onGestureEnd, renderScale, scale])
-  const gesture = useGuideGesture({ values, rest: center, stage, handlePage: page, limits: cameraLimits, enabled: !locked, active: gestureActive, band, onStart: onGestureStart, onEnd })
 
   const artStyle = useAnimatedStyle(() => {
-    const laidOut = renderScale.get()
+    const laidOut = Math.max(paperTheme.scale.min, renderScale.get())
     const width = art.width * laidOut
     const height = art.height * laidOut
     const ratio = scale.get() / laidOut
@@ -101,31 +88,77 @@ export function GuideLayer({ picture, guideSvg, values, page, center, stage, loc
 
   const xml = useMemo(() => lightLines ? lightLinesSvg(guideSvg) : guideSvg, [guideSvg, lightLines])
 
+  return (
+    <View pointerEvents="none" style={StyleSheet.absoluteFill} collapsable={false}>
+      <Animated.View pointerEvents="none" style={[styles.art, artStyle]}>
+        {picture.kind === 'drawing'
+          ? <SvgXml xml={xml} width="100%" height="100%" />
+          : <Image source={{ uri: picture.uri }} contentFit="contain" style={styles.fill} />}
+      </Animated.View>
+      <Animated.View pointerEvents="none" style={[styles.frameBox, frameStyle, frameVisibility]}>
+        <View style={styles.frame} />
+        <View style={[styles.handle, styles.topLeft]} />
+        <View style={[styles.handle, styles.bottomRight]} />
+      </Animated.View>
+    </View>
+  )
+}
+
+type TouchProps = {
+  pictureName: string
+  values: GuideValues
+  renderScale: SharedValue<number>
+  page: Size
+  center: Point
+  stage: Size
+  locked: boolean
+  gestureActive: SharedValue<number>
+  lift: SceneLiftValues
+  onGestureStart: () => SetupEdit | null
+  onGestureEnd: (edit?: SetupEdit | null) => void
+  onAdjust: () => void
+}
+
+/**
+ * Full-screen touch and VoiceOver surface sitting above the lifted camera+guide scene and below chrome.
+ * Keeping the GestureDetector in unlifted screen space keeps corner handles and two-finger gestures
+ * reachable even when More temporarily scales the scene down, and avoids transform feedback loops.
+ */
+export function GuideTouchLayer({ pictureName, values, renderScale, page, center, stage, locked, gestureActive, lift, onGestureStart, onGestureEnd, onAdjust }: TouchProps) {
+  const { x, y, scale, rotation } = values
+  const onEnd = useCallback((edit?: SetupEdit | null) => {
+    renderScale.set(scale.get())
+    onGestureEnd(edit)
+  }, [onGestureEnd, renderScale, scale])
+  const gesture = useGuideGesture({
+    values,
+    rest: center,
+    stage,
+    handlePage: page,
+    limits: cameraLimits,
+    enabled: !locked,
+    active: gestureActive,
+    lift,
+    onStart: onGestureStart,
+    onEnd,
+  })
+
   function onAccessibilityAction(event: AccessibilityActionEvent) {
     if (locked) return
     const next = accessibilityPose({ x: x.get(), y: y.get(), scale: scale.get(), rotation: rotation.get() }, event.nativeEvent.actionName, cameraLimits)
     scale.set(next.scale)
     rotation.set(next.rotation)
-    onEnd()
+    renderScale.set(next.scale)
+    onAdjust()
   }
 
   return (
     <GestureDetector gesture={gesture}>
       <View style={StyleSheet.absoluteFill} collapsable={false}>
-        <Animated.View pointerEvents="none" style={[styles.art, artStyle]}>
-          {picture.kind === 'drawing'
-            ? <SvgXml xml={xml} width="100%" height="100%" />
-            : <Image source={{ uri: picture.uri }} contentFit="contain" style={styles.fill} />}
-        </Animated.View>
-        <Animated.View pointerEvents="none" style={[styles.frameBox, frameStyle, frameVisibility]}>
-          <View style={styles.frame} />
-          <View style={[styles.handle, styles.topLeft]} />
-          <View style={[styles.handle, styles.bottomRight]} />
-        </Animated.View>
         <View
           accessible
           accessibilityRole="adjustable"
-          accessibilityLabel={`${picture.name} picture`}
+          accessibilityLabel={`${pictureName} picture`}
           accessibilityHint={locked ? 'Locked.' : 'Drag to move, pinch to resize, twist to turn. Swipe up or down to change the size; more actions are in the actions rotor.'}
           accessibilityActions={locked ? [] : guideAccessibilityActions}
           onAccessibilityAction={onAccessibilityAction}

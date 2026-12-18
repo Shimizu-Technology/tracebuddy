@@ -1,22 +1,12 @@
 import assert from 'node:assert/strict'
-
 import * as paperModel from '../mobile/src/features/paper/paperModel'
 import { readRememberedSetup } from '../mobile/src/features/paper/paperModel'
 import type { GuideSetup, ScreenOrientation } from '../mobile/src/features/paper/paperModel'
-import { paperStore } from '../mobile/src/features/paper/paperStore'
-import * as paperStoreModule from '../mobile/src/features/paper/paperStore'
 import * as paperThemeModule from '../mobile/src/features/paper/paperTheme'
-import { paperTheme } from '../mobile/src/features/paper/paperTheme'
 import * as setupPersistence from '../mobile/src/features/paper/setupPersistence'
 import * as setupTracker from '../mobile/src/features/paper/setupTracker'
-import { createFakeTimers, createHookRuntime, loadHookModule } from './paper-hook-harness'
-
-const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
-const ticks = async (count = 6) => { for (let i = 0; i < count; i += 1) await tick() }
-const shared = (value: number) => {
-  let current = value
-  return { get: () => current, set: (next: number) => { current = next } }
-}
+import { createOperationQueue } from '../mobile/practiceOperations'
+import { tick, ticks, shared, createHookRuntime, loadHookModule } from './paper-hook-harness'
 
 // 1. useRememberedSetup itself: the app goes to the background in the middle of a gesture (fingers down, the
 //    gesture hasn't finished, so nothing has called persist). The AppState listener's flush saves the guide as
@@ -39,7 +29,8 @@ await (async () => {
       },
       '../../data/nativeStorage': {
         readLocalSetting: async () => { await tick(); return stored },
-        writeLocalSetting: async (_key: string, serialize: () => string) => { await tick(); stored = serialize(); return true },
+        writeLocalSettingInQueue: async (_key: string, raw: string) => { await tick(); stored = raw },
+        queueDrawingPreferencesOperation: createOperationQueue(),
       },
       '../../data/storageKeys': { savedAlignmentKey: 'tracebuddy.savedAlignment.v1' },
       './paperModel': paperModel,
@@ -58,7 +49,7 @@ await (async () => {
   assert.equal(hook.hydrated, true, 'loaded')
   assert.equal(appState.size, 1, 'listening to AppState')
 
-  hook.markDirty() // the gesture starts (useGuideGesture's onStart)
+  hook.beginEdit() // the gesture starts (useGuideGesture's onStart)
   values.x.set(33) // fingers move; the gesture never finishes
   values.y.set(-12)
   values.scale.set(1.3)
@@ -70,7 +61,7 @@ await (async () => {
   assert.equal(readRememberedSetup(stored, 'landscape')?.setup, undefined, 'for portrait only')
 
   // Leaving the screen flushes too.
-  hook.markDirty()
+  hook.beginEdit()
   values.x.set(40)
   runtime.unmount()
   await ticks()
@@ -78,101 +69,133 @@ await (async () => {
   assert.equal(appState.size, 0, 'and stops listening')
 })()
 
-// 2. useStickHandoff: the camera comes back whenever the hand-off to Stick to paper doesn't happen.
+// 3. useRememberedSetup through failed saves, turns, leaving and coming back (#52, #87). One module instance
+//    plays the app process: each mount gets a fresh component, the module-level state survives between them.
 await (async () => {
-  const load = (focus: { focused: boolean }) => {
-    const runtime = createHookRuntime()
-    const timers = createFakeTimers()
-    const opened: unknown[] = []
-    let restarted = 0
-    let focusEffect: (() => void | (() => void)) | null = null
-    let focusCleanup: void | (() => void)
-    const navigation = { isFocused: () => focus.focused }
-    const { useStickHandoff } = loadHookModule<typeof import('../mobile/src/features/paper/useStickHandoff')>(
-      'mobile/src/features/paper/useStickHandoff.ts',
-      {
-        react: runtime.React,
-        'expo-router': {
-          useNavigation: () => navigation,
-          useFocusEffect: (effect: () => void | (() => void)) => { focusEffect = effect },
+  type Setup = Partial<GuideSetup>
+  let stored: string | null = null
+  let failWrites = false
+  let readDelay = 1
+  const runtimes: ReturnType<typeof createHookRuntime>[] = []
+  const current = () => runtimes[runtimes.length - 1]
+  const react = new Proxy({}, { get: (_target, name) => (current().React as Record<string | symbol, unknown>)[name] })
+  const appState = new Set<(state: string) => void>()
+  const queue = createOperationQueue()
+  const writeRaw = async (raw: string) => {
+    await tick()
+    if (failWrites) throw new Error('disk full')
+    stored = raw
+  }
+  const nativeStorage = {
+    readLocalSetting: async () => { const value = stored; for (let i = 0; i < readDelay; i += 1) await tick(); return value },
+    writeLocalSetting: (_key: string, serialize: () => string, isCurrent: () => boolean) =>
+      queue(async () => { if (!isCurrent()) return false; await writeRaw(serialize()); return true }),
+    writeLocalSettingInQueue: (_key: string, raw: string) => writeRaw(raw),
+    queueDrawingPreferencesOperation: queue,
+  }
+  const hookModule = loadHookModule<typeof import('../mobile/src/features/paper/useRememberedSetup')>(
+    'mobile/src/features/paper/useRememberedSetup.ts',
+    {
+      react,
+      'react-native': {
+        AppState: {
+          addEventListener: (_type: string, listener: (state: string) => void) => {
+            appState.add(listener)
+            return { remove: () => appState.delete(listener) }
+          },
         },
-        './paperNavigation': { canStickToPaper: true, openStickToPaper: (...args: unknown[]) => { opened.push(args) } },
-        './paperStore': paperStoreModule,
-        './paperTheme': paperThemeModule,
       },
-      timers,
-    )
-    const params = { id: 'happy-crab' }
-    const restartCamera = () => { restarted += 1 }
-    const render = () => runtime.render(useStickHandoff, params, undefined, restartCamera)
-    const screen = {
-      hook: render(),
-      render() { screen.hook = render() },
-      focus() {
-        focus.focused = true
-        focusCleanup = focusEffect?.()
-        screen.render()
-      },
-      blur() {
-        focus.focused = false
-        if (typeof focusCleanup === 'function') focusCleanup()
-        focusCleanup = undefined
-        screen.render()
-      },
-    }
-    if (focus.focused) screen.focus()
-    return { screen, timers, opened, restarted: () => restarted, runtime }
+      '../../data/nativeStorage': nativeStorage,
+      '../../data/storageKeys': { savedAlignmentKey: 'tracebuddy.savedAlignment.v1' },
+      './paperModel': paperModel,
+      './paperTheme': paperThemeModule,
+      './setupPersistence': setupPersistence,
+      './setupTracker': setupTracker,
+    },
+  )
+  const values = { x: shared(0), y: shared(0), scale: shared(1), rotation: shared(0), opacity: shared(0.5) }
+  const geometry = { stage: { width: 390, height: 844 }, rest: { x: 195, y: 400 }, artWidth: 300 }
+  const mount = () => { runtimes.push(createHookRuntime()) }
+  const run = (orientation: ScreenOrientation) => current().render(hookModule.useRememberedSetup, orientation, values as never, geometry, false)
+  const background = () => { for (const listener of appState) listener('background') }
+  const edit = (hook: ReturnType<typeof run>, setup: Setup) => {
+    hook.beginEdit()
+    if (setup.x !== undefined) values.x.set(setup.x)
+    if (setup.opacity !== undefined) values.opacity.set(setup.opacity)
   }
+  const saved = (orientation: ScreenOrientation) => readRememberedSetup(stored, orientation)?.setup
 
-  // Waiting starts after this focus began (iPad card: no native sheet, the screen keeps focus), then something
-  // else takes focus before AR opens. The camera must come back.
-  {
-    paperStore.set({ sheetOpen: false })
-    const { screen, timers, opened } = load({ focused: true })
-    screen.hook.start()
-    screen.render()
-    assert.equal(screen.hook.handedOff, true, 'the camera lets go')
-    screen.blur()
-    assert.equal(screen.hook.handedOff, false, 'blur while waiting gives the camera back')
-    timers.advance(paperTheme.timing.cameraHandoffMs * 2)
-    assert.equal(opened.length, 0, 'and AR never opens')
-    assert.equal(timers.pending(), 0)
-  }
+  // Saved before: portrait x 5, landscape x -5.
+  stored = paperModel.serializeRememberedSetup(paperModel.serializeRememberedSetup(null, 'portrait', { ...paperModel.defaultGuideSetup, x: 5 }), 'landscape', { ...paperModel.defaultGuideSetup, x: -5 })
 
-  // The timer fires while the screen isn't focused (no blur reached it first): it declines and resets.
-  {
-    paperStore.set({ sheetOpen: false })
-    const focus = { focused: true }
-    const { screen, timers, opened } = load(focus)
-    screen.hook.start()
-    screen.render()
-    focus.focused = false
-    timers.advance(paperTheme.timing.cameraHandoffMs)
-    screen.render()
-    assert.equal(opened.length, 0, 'AR doesn\'t open over another screen')
-    assert.equal(screen.hook.handedOff, false, 'and the camera comes back')
-    screen.hook.start()
-    assert.equal(timers.pending(), 1, 'Stick to paper can be tried again')
-  }
+  mount()
+  run('portrait')
+  await ticks()
+  let hook = run('portrait')
+  assert.equal(values.x.get(), 5, 'portrait loads')
 
-  // The phone's native More sheet: the screen is blurred while More is open. Stick to paper waits for More to
-  // close, the screen gets focus back, and AR opens.
-  {
-    paperStore.set({ sheetOpen: true })
-    const { screen, timers, opened, restarted } = load({ focused: true })
-    screen.blur() // More opened over it
-    screen.hook.start()
-    screen.render()
-    paperStore.set({ sheetOpen: false }) // More closes...
-    screen.focus() // ...and the screen is focused again: still waiting
-    assert.equal(screen.hook.handedOff, true)
-    timers.advance(paperTheme.timing.cameraHandoffMs)
-    assert.equal(opened.length, 1, 'AR opens')
-    screen.blur() // AR on top
-    screen.focus() // back from AR
-    assert.equal(screen.hook.handedOff, false, 'coming back gives the camera back')
-    assert.equal(restarted(), 1, 'and restarts it')
-  }
+  // A fade drag and a move, interrupted by the background while the disk is full.
+  failWrites = true
+  edit(hook, { x: 30, opacity: 0.8 })
+  background()
+  await ticks()
+  assert.equal(saved('portrait')?.x, 5, 'the save failed')
+
+  // Turn away: landscape loads; its own edit also fails to save.
+  run('landscape')
+  await ticks(12)
+  hook = run('landscape')
+  assert.equal(hook.hydrated, true)
+  assert.equal(values.x.get(), -5, 'landscape shows its own setup')
+  edit(hook, { x: -40 })
+  hook.persist()
+  background()
+  await ticks()
+
+  // And back: portrait shows the newest edit, not the older stored record.
+  run('portrait')
+  await ticks(12)
+  hook = run('portrait')
+  assert.equal(hook.hydrated, true)
+  assert.deepEqual({ x: values.x.get(), opacity: values.opacity.get() }, { x: 30, opacity: 0.8 }, 'the failed portrait edit is not replaced by the stored one')
+
+  // Leave and open the screen again, still unable to save: both orientations keep their newest edit.
+  current().unmount()
+  await ticks()
+  mount()
+  run('portrait')
+  await ticks(12)
+  assert.equal(run('portrait').hydrated, true)
+  assert.equal(values.x.get(), 30, 'revisiting portrait keeps the newest edit')
+  run('landscape')
+  await ticks(12)
+  assert.equal(run('landscape').hydrated, true)
+  assert.equal(values.x.get(), -40, 'revisiting landscape keeps the newest edit')
+
+  // The disk recovers: the retry writes the newest setup for each orientation.
+  failWrites = false
+  background()
+  await ticks(12)
+  assert.deepEqual({ portrait: saved('portrait')?.x, opacity: saved('portrait')?.opacity, landscape: saved('landscape')?.x },
+    { portrait: 30, opacity: 0.8, landscape: -40 }, 'the retry saved the newest adjustment for each orientation')
+
+  // A slow read finishes after the screen has closed: it must not touch the guide.
+  current().unmount()
+  await ticks()
+  mount()
+  readDelay = 8
+  values.x.set(999)
+  run('portrait')
+  current().unmount()
+  await ticks(20)
+  assert.equal(values.x.get(), 999, 'a load that finishes after leaving applies nothing')
+  readDelay = 1
+  await ticks()
 })()
 
-console.log('Paper hook checks passed: background flush mid-gesture, Stick hand-off focus.')
+await import('./paper-handoff-check')
+await import('./paper-lift-check')
+await import('./paper-bridge-check')
+await import('./paper-exit-check')
+
+console.log('Paper hook checks passed: background flush, Stick hand-off, setup recovery, fade steps, delayed gesture identity, temporary More lift, edge restore, and exit safety.')

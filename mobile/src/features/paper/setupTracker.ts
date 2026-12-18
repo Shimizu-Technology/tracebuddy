@@ -1,13 +1,14 @@
 import type { GuideSetup, ScreenOrientation } from './paperModel'
-import type { SetupSnapshot } from './setupPersistence'
+import type { SetupStore } from './setupPersistence'
 
-type Persistence = {
-  save: (snapshot: SetupSnapshot) => Promise<void>
-  load: () => Promise<string | null>
+/** Identifies one active gesture/drag belonging to one loaded screen orientation instance. */
+export type SetupEdit = {
+  readonly instance: number
+  readonly id: number
 }
 
 type Deps = {
-  persistence: Persistence
+  store: Pick<SetupStore, 'record' | 'saveAll' | 'load' | 'generation'>
   /** The guide as it is on screen right now. */
   read: () => GuideSetup
   apply: (setup: GuideSetup) => void
@@ -15,63 +16,122 @@ type Deps = {
 }
 
 /**
- * The remembered setup's rules, without React:
+ * One screen's side of the remembered setup, without React:
  * - The values on screen belong to the orientation that was loaded (the owner) until another one loads.
- * - A gesture marks the setup dirty when it starts, so a flush in the middle of it (background, exit, turn)
- *   saves the transform as it is right then, for its owner.
- * - A save that fails stays pending for its orientation and is retried on the next flush, unless a newer save
- *   for that orientation has been made since; an older snapshot never overwrites a newer one.
+ * - Each successful load gets a fresh `instance` id, and each gesture/drag gets its own `SetupEdit` token
+ *   bound to that instance, so a delayed callback from an earlier gesture, orientation (including A→B→A),
+ *   reset or remount can never consume or dirty a newer edit.
+ * - A gesture or drag marks the setup dirty when it starts and stays dirty until it ends, so every flush in the
+ *   middle of it (background, exit, turn) records the transform as it is right then, for its owner.
+ * - A turn records the outgoing orientation before anything else, then gates the controls until the incoming
+ *   one loads. The store keeps unsaved edits per orientation, so a load shows the newest edit, never an older
+ *   stored record.
  * - A load that fails leaves nothing loaded (controls stay gated) and applies nothing, so an edit can't
- *   overwrite the real saved setup with defaults. Load again to retry.
+ *   overwrite the real saved setup with defaults. Load again to retry. A load that is cancelled, overtaken or
+ *   finishes after a reset applies nothing.
  */
-export function createSetupTracker({ persistence, read, apply, restore }: Deps) {
+export function createSetupTracker({ store, read, apply, restore }: Deps) {
   let owner: ScreenOrientation | null = null
+  let ownerGeneration = store.generation()
+  let nextInstance = 0
+  let activeInstance = 0
+  let nextEdit = 0
+  const activeEdits = new Set<number>()
+  let lastSetup: GuideSetup | null = null
   let dirty = false
-  let generation = 0
-  let sequence = 0
-  const latest = new Map<ScreenOrientation, number>()
-  const failed = new Map<ScreenOrientation, GuideSetup>()
+  let attempt = 0
 
-  function save(orientation: ScreenOrientation, setup: GuideSetup) {
-    const mine = ++sequence
-    latest.set(orientation, mine)
-    failed.delete(orientation)
-    return persistence.save({ orientation, setup }).then(() => true, () => {
-      if (latest.get(orientation) === mine) failed.set(orientation, setup)
-      return false
-    })
+  function clearOwner() {
+    owner = null
+    lastSetup = null
+    activeInstance = 0
+    activeEdits.clear()
+    dirty = false
+  }
+
+  // A reset may land between touch-down and the first save, or while a timer is pending.
+  function currentOwner() {
+    if (ownerGeneration !== store.generation()) clearOwner()
+    return owner
+  }
+
+  function matchesInstance(expectedInstance?: number) {
+    if (!currentOwner() || activeInstance === 0) return false
+    return expectedInstance === undefined || expectedInstance === activeInstance
+  }
+
+  /** Hands the owner's on-screen edit to the store. */
+  function snapshot() {
+    const orientation = currentOwner()
+    if (!orientation) return
+    // A turn, Close or background flush can beat both JS gesture callbacks.
+    // Sample the outgoing owner's shared values before releasing its instance.
+    const setup = read()
+    if (!dirty && lastSetup && setup.x === lastSetup.x && setup.y === lastSetup.y
+      && setup.scale === lastSetup.scale && setup.rotation === lastSetup.rotation
+      && setup.opacity === lastSetup.opacity && setup.page === lastSetup.page) return
+    store.record(orientation, setup, ownerGeneration)
+    lastSetup = setup
+    if (activeEdits.size === 0) dirty = false
   }
 
   function flush() {
-    const saves: Promise<boolean>[] = []
-    if (dirty && owner) {
-      dirty = false
-      saves.push(save(owner, read()))
-    }
-    for (const [orientation, setup] of [...failed]) saves.push(save(orientation, setup))
-    return Promise.all(saves)
+    snapshot()
+    return store.saveAll()
   }
 
   return {
-    owner: () => owner,
-    isDirty: () => dirty,
-    /** A gesture started or a value changed: the on-screen setup needs saving. */
-    markDirty() {
-      if (owner) dirty = true
+    owner: currentOwner,
+    /** Unique id for the currently loaded orientation instance, or 0 while unloaded/gated. */
+    instance: () => (currentOwner() ? activeInstance : 0),
+    isDirty: () => currentOwner() !== null && dirty,
+    /** A gesture or drag started: the setup stays dirty until this exact edit ends. */
+    begin(expectedInstance?: number): SetupEdit | null {
+      if (!matchesInstance(expectedInstance)) return null
+      const id = ++nextEdit
+      activeEdits.add(id)
+      dirty = true
+      return { instance: activeInstance, id }
+    },
+    /** Ends the exact gesture or drag returned by `begin`, only if its loaded instance is still current. */
+    end(edit?: SetupEdit | null, expectedInstance?: number): boolean {
+      if (!edit || !matchesInstance(expectedInstance)) return false
+      if (edit.instance !== activeInstance) return false
+      if (!activeEdits.delete(edit.id)) return false
+      dirty = true
+      return true
+    },
+    /** A discrete value changed (accessibility step, nudge, recenter, page flip): the setup needs saving. */
+    markDirty(expectedInstance?: number): boolean {
+      if (!matchesInstance(expectedInstance)) return false
+      dirty = true
+      return true
     },
     flush,
-    /** Loads after flushing the current owner's edits. Resolves true once applied, false if stale or failed. */
+    /** Loads after recording the current owner's edits. Resolves true once applied, false if stale or failed. */
     load(orientation: ScreenOrientation) {
       void flush()
-      owner = null
-      dirty = false
-      const current = ++generation
-      return persistence.load().then((raw) => {
-        if (current !== generation) return false
-        apply(restore(raw, orientation))
+      clearOwner()
+      const current = ++attempt
+      const generation = store.generation()
+      return store.load(orientation).then((raw) => {
+        if (current !== attempt || generation !== store.generation()) return false
+        lastSetup = restore(raw, orientation)
+        apply(lastSetup)
+        ownerGeneration = generation
         owner = orientation
+        activeInstance = ++nextInstance
         return true
       }, () => false)
+    },
+    /** The screen no longer wants a load in flight (it closed, or the effect that started it ended). */
+    cancelLoad() {
+      attempt += 1
+    },
+    /** The screen closed: cancel any pending load and disarm delayed callbacks. */
+    close() {
+      attempt += 1
+      clearOwner()
     },
   }
 }

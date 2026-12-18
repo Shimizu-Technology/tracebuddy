@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { StyleSheet, View } from 'react-native'
 import type { AccessibilityActionEvent, StyleProp, ViewStyle } from 'react-native'
 import { Gesture, GestureDetector } from 'react-native-gesture-handler'
@@ -9,22 +9,31 @@ import { scheduleOnRN } from 'react-native-worklets'
 import { Icon } from '../../ui/Icon'
 import { SunDimIcon, SunIcon } from '../../ui/icons'
 import { theme } from '../../ui/theme'
+import { createGestureSessionHost } from './gestureSession'
 import { fadeFromTrack, fadePercent, stepFade, trackFraction } from './paperModel'
 import { paperTheme } from './paperTheme'
 
-type Props = {
+type Props<TEdit = unknown> = {
   opacity: SharedValue<number>
   /** Changes when the fade is replaced from outside the slider, so the spoken value catches up. */
   syncKey: number
-  onChangeEnd: () => void
+  /** A drag started: the fade is being edited, so a flush before it ends (background, exit, turn) must save it. */
+  onChangeStart?: () => TEdit
+  onChangeEnd: (edit?: TEdit) => void
+  onStep?: () => void
   style?: StyleProp<ViewStyle>
 }
 
 const { fader } = paperTheme.size
 
 /** Picture fade: up for a stronger picture, down for a fainter one. Always on screen while unlocked. */
-export function FadeSlider({ opacity, syncKey, onChangeEnd, style }: Props) {
+export function FadeSlider<TEdit = unknown>({ opacity, syncKey, onChangeStart, onChangeEnd, onStep, style }: Props<TEdit>) {
   const trackHeight = useSharedValue(1)
+  const sessionGen = useSharedValue(0)
+  const nextGestureId = useSharedValue(0)
+  const activeGestureId = useSharedValue(0)
+  const activeGestureGen = useSharedValue(0)
+  const [sessions] = useState(() => createGestureSessionHost<TEdit>())
   const [percent, setPercent] = useState(() => fadePercent(opacity.get()))
   const [syncedKey, setSyncedKey] = useState(syncKey)
   if (syncedKey !== syncKey) {
@@ -32,17 +41,58 @@ export function FadeSlider({ opacity, syncKey, onChangeEnd, style }: Props) {
     setPercent(fadePercent(opacity.get()))
   }
 
-  const gesture = useMemo(() => {
-    const settle = () => {
-      setPercent(fadePercent(opacity.get()))
-      onChangeEnd()
+  // Pair each drag's begin/finalize by (sessionGen, gestureSeq), and retire any open drag on unmount or
+  // callback change so delayed bridge callbacks never update an unmounted slider or consume a newer drag.
+  useEffect(() => {
+    const gen = sessionGen.get() + 1
+    sessionGen.set(gen)
+    const retire = sessions.activate(gen, nextGestureId.get(), onChangeStart, onChangeEnd)
+    return () => {
+      const uiSeq = activeGestureId.get()
+      const hadUiDrag = uiSeq !== 0 && activeGestureGen.get() === gen
+      if (hadUiDrag) {
+        activeGestureId.set(0)
+        activeGestureGen.set(0)
+      }
+      retire(nextGestureId.get())
     }
+  }, [activeGestureGen, activeGestureId, nextGestureId, onChangeEnd, onChangeStart, sessionGen, sessions])
+
+  const handleStart = useCallback((gen: number, seq: number) => {
+    sessions.start(gen, seq)
+  }, [sessions])
+
+  const handleSettle = useCallback((gen: number, seq: number) => {
+    sessions.settle(gen, seq, () => setPercent(fadePercent(opacity.get())))
+  }, [opacity, sessions])
+
+  const gesture = useMemo(() => {
     return Gesture.Pan()
       .minDistance(0)
-      .onBegin((event) => { opacity.set(fadeFromTrack(event.y, trackHeight.get())) })
-      .onChange((event) => { opacity.set(fadeFromTrack(event.y, trackHeight.get())) })
-      .onFinalize(() => { scheduleOnRN(settle) })
-  }, [onChangeEnd, opacity, trackHeight])
+      .onBegin((event) => {
+        const previousSeq = activeGestureId.get()
+        const previousGen = activeGestureGen.get()
+        if (previousSeq !== 0) scheduleOnRN(handleSettle, previousGen, previousSeq)
+        const gen = sessionGen.get()
+        const seq = nextGestureId.get() + 1
+        nextGestureId.set(seq)
+        activeGestureId.set(seq)
+        activeGestureGen.set(gen)
+        opacity.set(fadeFromTrack(event.y, trackHeight.get()))
+        scheduleOnRN(handleStart, gen, seq)
+      })
+      .onChange((event) => {
+        if (activeGestureId.get() !== 0) opacity.set(fadeFromTrack(event.y, trackHeight.get()))
+      })
+      .onFinalize(() => {
+        const seq = activeGestureId.get()
+        const gen = activeGestureGen.get()
+        if (seq === 0) return
+        activeGestureId.set(0)
+        activeGestureGen.set(0)
+        scheduleOnRN(handleSettle, gen, seq)
+      })
+  }, [activeGestureGen, activeGestureId, handleSettle, handleStart, nextGestureId, opacity, sessionGen, trackHeight])
 
   const fillStyle = useAnimatedStyle(() => ({ height: `${trackFraction(opacity.get()) * 100}%` }))
   const knobStyle = useAnimatedStyle(() => ({
@@ -50,10 +100,11 @@ export function FadeSlider({ opacity, syncKey, onChangeEnd, style }: Props) {
   }))
 
   function onAccessibilityAction(event: AccessibilityActionEvent) {
+    if (!sessions.isAlive()) return
     const direction = event.nativeEvent.actionName === 'increment' ? 1 : -1
     opacity.set(stepFade(opacity.get(), direction))
     setPercent(fadePercent(opacity.get()))
-    onChangeEnd()
+    onStep?.()
   }
 
   return (

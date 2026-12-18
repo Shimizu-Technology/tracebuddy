@@ -261,6 +261,62 @@ Pass if export succeeds when allowed and denial has a clear recovery path.
 
 Pass if the app remains stable, saves correctly, and keeps essential controls reachable through every supported orientation.
 
+### 8. One camera owner on iOS (#93)
+
+On paper's ordinary preview and guide-free Snap now run on the native camera coordinator in `mobile/modules/tracebuddy-ar`, which also grants the camera to Stick to paper. These cases need a development build on hardware; the synthetic checks (`npm run check:paper-model`) cover the ordering rules only. Run the native ledger harness once with the command at the top of `mobile/modules/tracebuddy-ar/tests/CameraGrantLedgerCheck.swift`.
+
+- On an iPhone or iPad without ARKit world tracking, open On paper: the preview shows, Lock works, and Snap takes, retakes, keeps and skips a guide-free photo. In the Simulator the table stand-in still appears and Snap still works.
+- In a private build with `EXPO_PUBLIC_PAPER_LOCK=1`, switch between On paper and Stick to paper ten times quickly, including taps during the switch. Confirm the preview never freezes, no black screen remains, the subject and setup stay the same, and AR opens only after the preview stops. Close More mid-switch and confirm AR still waits for it.
+- Start Stick to paper and immediately go back, background the app, or open Control Center. Confirm the ordinary preview returns and AR doesn't open later by itself. If "The camera is still busy" appears, confirm Try again and Back to the camera both work.
+- Take a photo and, before review appears, background the app, pull down Notification Center, or receive a call. Confirm no review appears for that photo and that `Library/Caches/TraceBuddyCamera` holds no leftover file after returning.
+- Turn Camera off for TraceBuddy in Settings, return, and confirm On paper and Stick to paper show the camera card with Open Settings and Draw on the screen instead, and no system camera prompt appears without tapping Turn on camera. Turn it back on and confirm the preview resumes.
+- With "The camera is still busy" showing, turn Camera off in Settings and return. Confirm the camera card (Open Settings, Draw on the screen instead) and Close show straight away with no busy card over them, and that Stick to paper doesn't open later by itself. Do the same with the well-done card or a photo in review on screen.
+- Tap Keep it and immediately open Control Center. Confirm review closes back to aiming, no success or failure message appears for that photo when you return, and Snap takes a new photo normally.
+- Start the app for the first time held in landscape and open On paper. Confirm the first frames are already the right way up, also when you turn the device while the camera is still starting.
+- Start Stick to paper and, while "Getting Stick to paper ready" shows, pull down Control Center and dismiss it straight away (or lock and unlock quickly). Confirm Stick to paper does not open by itself afterwards, the ordinary preview or the busy card returns, and Try again then opens it normally.
+- Open the ordinary camera and pull down Control Center while the preview is still starting. Confirm no frames show behind it and the preview starts once you return.
+- Take a photo or leave one in review, then get a phone call or open Siri and dismiss it at once. Confirm review closes back to aiming and no late photo appears.
+- Hold the device in landscape on first launch and watch the first frames: no black preview stays up, and if the camera never shows frames the card offers Try again.
+- When "The camera didn’t start" shows, confirm Stick to paper doesn't start from a More sheet that was already open, and that Try again brings back only the ordinary preview.
+- In Stick to paper without camera permission, confirm Close returns to On paper with the same picture.
+- Tap Stick to paper and, the moment the screen changes, lock and unlock the device (or pull Control Center down and up). Confirm Stick to paper never starts its camera, returns to On paper with the same picture and the preview running, and doesn't start AR when you come back later. A new tap on Stick to paper then works.
+- Interrupt the ordinary camera repeatedly while it is starting (Control Center, a call, Siri), including on a cold start in landscape. Confirm the preview always ends showing frames or offering Try again, never a stuck black preview, and that switching to Stick to paper and back right afterwards also ends with a live preview.
+- Open the private dev kit's "Open Stick to paper" entry and confirm AR still starts there without going through On paper.
+- Repeat the switch and photo cases in landscape, with Larger Text at the largest accessibility size and with VoiceOver: the waiting, busy and camera cards scroll to their buttons, each card's title is announced once, and no locked control is reachable.
+
+Pass if only one camera runs at a time, no stale frame or photo appears, every failure has Try again or a way back, and no cancelled photo or switch comes back.
+
+#### Cancelled placements in Stick to paper
+
+A cancelled placement must lose all authority on the phone and on the screen. The synthetic checks (`npm run check:paper-model`, `scripts/paper-placement-check.ts`, `scripts/paper-placement-race-check.ts`, `scripts/paper-placement-order-check.ts`) cover the orderings, including events recorded on ARKit's delegate queue before the main thread sees them, with the real JavaScript and the Swift placement ledger. These cases need a private development build with `EXPO_PUBLIC_PAPER_LOCK=1` on an AR-capable iPhone or iPad over real paper. For each case, start with the guide previewing on the paper, then:
+
+- **Placing gives up.** Lock, then at once point the phone away from the table or cover the camera so placing stops (the six-second timeout itself is covered by the synthetic check). Point back and confirm the guide is not shown locked where it was. Move the phone to a new position, wait for the guide to preview there, and Lock once: it locks at the new position.
+- **Done.** Lock, then press Done straight away (before "Locked. Time to trace!"). Choose Keep tracing. No locked guide remains, Lock waits for a fresh preview, and the next Lock places from where the phone is now.
+- **Reset.** Lock, then Start over. Repeat after unlocking from child mode. The old placement never returns.
+- **Leaving.** Lock and go back to On paper before it finishes, then open Stick to paper again. Nothing is locked on arrival.
+- **Losing the session.** In child mode and again after unlocking, open Control Center or background the app for a few seconds and come back. Child mode ends, the guide is no longer locked, and Lock places afresh.
+- **Late answer.** Lock with a slow, shaky hand so placing takes a moment, press Done, Keep tracing, move the phone and Lock again. Only the new position locks. The first attempt never takes over.
+- **Intentional unlock.** Lock, hold to unlock and Lock again without moving anything. Child mode returns with the guide exactly where it was. Then unlock, cover the camera briefly, uncover it and Lock: child mode does not start, the status asks you to check the guide and lock again, and the next Lock places afresh instead of reusing the old placement.
+- **Tap during a miss.** With the guide previewing, press Lock while sweeping the phone off the paper and straight back. Nothing locks on the returning surface: Lock needs a new tap on the new preview.
+- **Frozen frames.** In child mode, cause a brief camera stall (for example, pull down Notification Center partway and release it at once). If the status says tracking frames stopped, the old guide does not come back on its own and Lock places afresh.
+- **Dev kit.** In the private Paper Lock (Beta) dev kit, try Marker Lock: press Lock to paper as the marker leaves view, then show it again. Nothing locks until you press Lock again. Then press Lock to paper twice quickly while the marker slips out of view for a moment: neither tap locks when it returns, the status asks for the marker, and one more Lock after it returns places.
+- **Relock straight after a stall.** Unlock, cover the camera for about a second, uncover it and Lock at once. Child mode never starts, not even for a moment: the status asks you to check the guide and lock again.
+- **Interruption that ends at once.** In child mode, open and close Control Center as fast as you can, several times. Each time the guide is no longer locked, the camera comes back on its own without Start over, and Lock places afresh. The status never stays stuck on tracking needs a moment once the camera is steady.
+- **Tracking breaks while locked.** In child mode and again after unlocking, cover the camera or shake the phone until the status says tracking needs a moment, then hold still. The old guide never comes back on its own: the status asks you to check the guide and lock again, and Lock places afresh.
+- **Without a preview.** Aim at a blank wall or the ceiling. Tap the dimmed Lock button and check that it repeats the current status without starting child mode.
+- **Losing the preview during Lock.** Start with the guide visible over a table. Press Lock as you move away. If the phone accepts the tap and the next observation misses the table, expect “Couldn’t find the paper. Try again.” If the preview expires before the tap reaches the phone, expect the reminder to check the guide and lock again. Neither case should lock automatically when you return to the table. Confirm the next tap works. The placement tests distinguish the two event orders when device timing makes them hard to separate.
+- **Camera permission returns.** Turn camera access off in Settings while Stick to paper is open, come back, allow access again from the card and Lock. It places without Start over.
+- **Close while placing.** Lock and press Close at once. The screen goes back to On paper, even if the guide finishes placing at the same moment. Child mode never starts.
+- **Lock right after a stall.** With the guide previewing, cover the camera for about a second and press Lock the instant you uncover it. The guide never locks for a moment and then drops: the status says tracking frames stopped, and that message stays while frames are stopped. Once frames resume with limited tracking, follow the current advice about movement or lighting. The next Lock on a fresh preview places.
+- **VoiceOver during Lock.** Interrupt tracking as you press Lock. Listen for the instruction to check the guide and lock again. Repeat with steady tracking and a genuine miss to hear the separate message about finding the paper. If the camera fails, check that its recovery instructions stay visible.
+- **Marker child controls.** In the private dev kit, hide the marker as you press Start child trace. Find it again and lock. The controls stay available until you explicitly start child tracing again.
+- **Steady relock.** Unlock and Lock again several times without moving anything, at a normal pace and quickly. Each relock is confirmed within a moment, the guide stays exactly where it was, and the status never sits on placing.
+- **Loss just after a confirmation.** Unlock, press Lock and cover the camera at the same moment, ten times. Child mode never starts without the guide on the paper: no "Locked. Time to trace!" message and no haptic tap is followed at once by a request to lock again.
+- **Marker guidance.** In the dev kit's Marker Lock, lock, then hide the marker and press Lock to paper while it is hidden. The status keeps asking for the marker until it is back.
+- **Tracking failure.** If ARKit reports that tracking stopped (Paper Lock could not start or a tracking-stopped message), nothing locks and child mode doesn't start, even if the camera picture looks normal. Start over restarts it and the next Lock places.
+
+Pass if no cancelled placement ever reappears or enters child mode, every waiting state says what to do next, and an intentional unlock and relock still works.
+
 ## Browser-specific notes
 
 ### iOS Safari

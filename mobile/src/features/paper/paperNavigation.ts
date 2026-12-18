@@ -32,9 +32,12 @@ export function drawOnScreenInstead(navigation: Navigation, params: PaperParams,
   appStack.dispatch(next.action)
 }
 
-/** The Stick to paper (Paper Lock) route for the same picture, over On paper. */
-export function openStickToPaper(params: PaperParams, photoUri?: string) {
+/**
+ * The Stick to paper (Paper Lock) route for the same picture, over On paper, carrying the native handoff intent
+ * the AR screen must admit at its camera start (see useStickHandoff).
+ */
+export function openStickToPaper(params: PaperParams, photoUri: string | undefined, handoff: number) {
   if (!canStickToPaper) return
   photoHandoff.handOff(photoUri)
-  router.push({ pathname: '/paper/stick/[id]', params: pictureRouteParams(params) })
+  router.push({ pathname: '/paper/stick/[id]', params: { ...pictureRouteParams(params), handoff: String(handoff) } })
 }

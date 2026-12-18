@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, BackHandler, Image, Platform, StyleSheet, useWindowDimensions, View } from 'react-native'
-import { CameraView } from 'expo-camera'
+import type { CameraView } from 'expo-camera'
 import * as Haptics from 'expo-haptics'
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake'
 import { router, useNavigation } from 'expo-router'
@@ -9,7 +9,8 @@ import Animated, { useSharedValue } from 'react-native-reanimated'
 import { captureRef } from 'react-native-view-shot'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
-import { isTraceBuddyARSupported } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
+import { canAuthorizeCameraRelease, hasTraceBuddyCamera, isTraceBuddyARSupported } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
+import type { TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
 import { devKitEnabled } from '../../devKit'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
 import { discardPaperShot, savePaperKeepsake } from '../../data/paperKeepsake'
@@ -26,21 +27,22 @@ import { useReduceMotion } from '../../ui/useReduceMotion'
 import { BottomCard } from './BottomCard'
 import { Celebration } from './Celebration'
 import { FadeSlider } from './FadeSlider'
-import { GuideLayer } from './GuideLayer'
+import { GuideLayer, GuideTouchLayer } from './GuideLayer'
 import { LockBadge } from './LockBadge'
 import { MoreContent } from './MoreSheet'
 import { BottomBar, Pill, TopBar } from './PaperControls'
-import { clampCenterOffset, fitArt, fitPage, screenOrientation, sheetCover } from './paperModel'
+import { clampCenterOffset, fitArt, fitPage, paperTopBarVisibility, screenOrientation, sheetCover } from './paperModel'
 import type { ScreenOrientation } from './paperModel'
 import { canDrawInstead, canStickToPaper, drawOnScreenInstead } from './paperNavigation'
 import { paperStore, usePaperOptions } from './paperStore'
 import type { PaperRequest } from './paperStore'
 import { paperTheme } from './paperTheme'
-import { PermissionCard } from './PermissionCard'
+import { PaperCamera } from './PaperCamera'
+import { CameraBusyCard, CameraSwitchingCard, PermissionCard } from './PermissionCard'
 import { resolvePaperPicture } from './paperPicture'
 import type { PaperParams, PaperPicture } from './paperPicture'
 import { SnapAim, SnapReview } from './SnapPhoto'
-import { createSnapShots } from './snapShots'
+import { captureShot, createSnapShots } from './snapShots'
 import { TableStandIn } from './TableStandIn'
 import { TipsCard } from './TipsCard'
 import { useCameraAccess } from './useCameraAccess'
@@ -48,6 +50,7 @@ import { useChildModeGuard } from './useChildModeGuard'
 import { usePhotoLease } from './usePhotoLease'
 import { useRememberedSetup } from './useRememberedSetup'
 import { useSceneLift } from './useSceneLift'
+import { useSnapRetirement } from './useSnapRetirement'
 import { useStickHandoff } from './useStickHandoff'
 
 const keepAwakeTag = 'tracebuddy-paper'
@@ -82,7 +85,10 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const reduceMotion = useReduceMotion()
   const options = usePaperOptions()
   const cameraRef = useRef<CameraView>(null)
-  const camera = useCameraAccess(cameraRef)
+  const nativeCameraRef = useRef<TraceBuddyCameraHandle>(null)
+  // iOS: the native camera, owned with Stick to paper by one coordinator. Elsewhere expo-camera.
+  const [nativeCamera] = useState(() => Platform.OS === 'ios' && hasTraceBuddyCamera())
+  const camera = useCameraAccess(nativeCamera ? undefined : cameraRef)
   const { restart: restartCamera } = camera
   const navigation = useNavigation()
   const [arSupported] = useState(() => Platform.OS === 'ios' && isTraceBuddyARSupported())
@@ -110,6 +116,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const x = useSharedValue(0)
   const y = useSharedValue(0)
   const scale = useSharedValue(1)
+  const renderScale = useSharedValue(1)
   const rotation = useSharedValue(0)
   const opacity = useSharedValue<number>(paperTheme.fade.initial)
   const gestureActive = useSharedValue(0)
@@ -126,11 +133,15 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const geometry = useMemo(() => ({ stage, rest: center, artWidth: fitArt(fitPage(stage, 'portrait', pageRoom)).width }), [center, pageRoom, stage])
   const setup = useRememberedSetup(orientation, values, geometry, locked)
   const page = useMemo(() => fitPage(stage, setup.page, pageRoom), [pageRoom, setup.page, stage])
+  useEffect(() => { renderScale.set(scale.get()) }, [renderScale, scale, setup.layoutKey])
 
   // Keep a photo's file while it is being traced, taking over the Picture sheet's hand-off.
   const photoUri = picture.kind === 'photo' ? picture.picture.uploadedImage?.uri : undefined
   usePhotoLease(photoUri)
-  const stick = useStickHandoff(params, photoUri, restartCamera)
+  // Losing camera permission, or the camera failing (its recovery card shows and the preview is gone), ends a
+  // pending switch and refuses new ones, including a stale request from More; the camera stopping for the
+  // switch doesn't. The recovery card's Try again then restarts only the ordinary preview.
+  const stick = useStickHandoff(params, photoUri, restartCamera, camera.granted && !camera.access)
   const { handedOff } = stick
 
   // The guide is hidden while snapping, so the photo is just the child's drawing.
@@ -139,7 +150,9 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   // Child mode keeps the locked alignment through a turn of the device, and hides it until the device turns back.
   const turnedAway = locked && !setup.hydrated
 
-  useEffect(() => paperStore.startPicture({ canUseLightLines: picture.kind === 'drawing', stickAvailable: canStickToPaper && arSupported }), [arSupported, picture.kind])
+  // Stick to paper needs the native camera's stop confirmation, and a native token for it, before AR may open.
+  const [releaseAuthority] = useState(() => nativeCamera && canAuthorizeCameraRelease())
+  useEffect(() => paperStore.startPicture({ canUseLightLines: picture.kind === 'drawing', stickAvailable: canStickToPaper && arSupported && releaseAuthority }), [arSupported, picture.kind, releaseAuthority])
 
   useEffect(() => {
     void activateKeepAwakeAsync(keepAwakeTag).catch(() => undefined)
@@ -173,7 +186,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
     void writeLocalSetting(parentSetupSeenKey, () => parentSetupSeenValue, () => true).catch(() => undefined)
   }, [])
 
-  const { persist, recenter, markDirty } = setup
+  const { persist, recenter, beginEdit, finishEdit } = setup
   const { start: startStick } = stick
   const onRequest = useCallback((request: PaperRequest) => {
     if (request === 'tips') setTips(true)
@@ -184,12 +197,12 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   // A gesture in progress is an unsaved edit: a flush now (background, exit, turn) must save it.
   const onGestureStart = useCallback(() => {
     setHint(false)
-    markDirty()
-  }, [markDirty])
+    return beginEdit()
+  }, [beginEdit])
 
-  // iPad floats native form sheets mid-screen, and a 40% sheet is tiny on a phone held sideways, so those
-  // show More as a bottom card instead. Its measured height drives the same lift.
-  const cardSheets = Platform.OS === 'ios' && (Platform.isPad || orientation === 'landscape')
+  // Keep More docked on iPad and landscape phones. Include the phone's safe area in the 40% cap.
+  const isPad = Platform.OS === 'ios' && Platform.isPad
+  const cardSheets = isPad || (Platform.OS === 'ios' && orientation === 'landscape')
   const openMore = useCallback(() => {
     if (!cardSheets) {
       router.push('/paper/more')
@@ -234,7 +247,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
     request: onRequest,
   }), [center, locked, onRequest, persist, stage, values])
 
-  const { style: sceneStyle, band } = useSceneLift({
+  const { style: sceneStyle, lift: sceneLift } = useSceneLift({
     open: options.sheetOpen,
     cover: sheetCover(stage.height, options.sheetTop),
     values,
@@ -294,10 +307,16 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const dropShot = useCallback(() => shots.drop(), [shots])
   useEffect(() => () => shots.close(), [shots])
 
-  const cameraLost = !camera.cameraOn || Boolean(camera.access)
-  useEffect(() => {
-    if (cameraLost) shots.invalidate()
-  }, [cameraLost, shots])
+  // Not showing frames (interrupted, stopped, failed), the app going inactive or another screen on top: a
+  // photo in flight no longer opens review, and an unkept review goes back to aiming. A Keep already copying
+  // holds its file until it settles and then reports nothing.
+  const cameraLost = !camera.cameraReady || Boolean(camera.access)
+  const retireSnap = useCallback(() => {
+    shots.invalidate()
+    dropShot()
+    setSnap((current) => (current?.step === 'review' ? { step: 'aim' } : current))
+  }, [dropShot, shots])
+  useSnapRetirement(retireSnap, cameraLost)
 
   const leaveSnap = useCallback(() => {
     shots.invalidate()
@@ -322,31 +341,20 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const shoot = useCallback(async () => {
     if (snapWorking.current || !camera.cameraReady) return
     snapWorking.current = true
-    const capture = shots.begin()
     setSnapBusy(true)
+    // The Simulator has no camera: the photo is of the table stand-in, so the whole flow can be tried.
+    const take = camera.camera === 'none'
+      ? async () => ({ uri: await captureRef(standInRef, { format: 'jpg', quality: 0.9, result: 'tmpfile' }) })
+      : async () => (nativeCamera ? nativeCameraRef.current?.takePhoto(0.85) : cameraRef.current?.takePictureAsync({ quality: 0.85, exif: false }))
     try {
-      let shot: PaperShot
-      if (camera.camera === 'none') {
-        // The Simulator has no camera: the photo is of the table stand-in, so the whole flow can be tried.
-        const uri = await captureRef(standInRef, { format: 'jpg', quality: 0.9, result: 'tmpfile' })
-        capture.own(uri)
-        shot = { uri, ...await imageSize(uri) }
-      } else {
-        const photo = await cameraRef.current?.takePictureAsync({ quality: 0.85, exif: false })
-        if (!photo) throw new Error('The camera is not ready')
-        capture.own(photo.uri)
-        shot = { uri: photo.uri, width: photo.width, height: photo.height }
-      }
-      if (capture.settle(true)) setSnap({ step: 'review', shot })
-    } catch {
-      const current = capture.current()
-      capture.settle(false)
-      if (current) setToast('That photo didn’t work. Try again.')
+      const outcome = await captureShot(shots, take, imageSize)
+      if (outcome.kind === 'review') setSnap({ step: 'review', shot: outcome.shot })
+      if (outcome.kind === 'failed') setToast('That photo didn’t work. Try again.')
     } finally {
       snapWorking.current = false
       if (shots.isOpen()) setSnapBusy(false)
     }
-  }, [camera.camera, camera.cameraReady, shots])
+  }, [camera.camera, camera.cameraReady, nativeCamera, shots])
 
   const keepShot = useCallback(async (shot: PaperShot) => {
     if (snapWorking.current || line.status !== 'ready') return
@@ -356,12 +364,13 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
     setSnapBusy(true)
     try {
       await savePaperKeepsake(picture.picture, line.xml, shot)
-      if (!shots.isOpen()) return
+      // Review was retired meanwhile (interruption, camera loss, leaving): no feedback for it now.
+      if (!shots.isReviewing(shot.uri)) return
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined)
       setKept(true)
       leaveSnap()
     } catch {
-      if (shots.isOpen()) Alert.alert('Couldn’t keep the photo', 'Try again in a moment.')
+      if (shots.isReviewing(shot.uri)) Alert.alert('Couldn’t keep the photo', 'Try again in a moment.')
     } finally {
       release()
       snapWorking.current = false
@@ -372,6 +381,16 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const sides = { left: insets.left + theme.space.lg, right: insets.right + theme.space.lg }
   const faderHeight = Math.min(paperTheme.size.fader.maxHeight, window.height * paperTheme.size.fader.heightFraction)
   const cameraShown = camera.cameraOn && !handedOff
+  const guideShown = showGuide && !turnedAway && line.status === 'ready'
+  const topBar = paperTopBarVisibility({
+    locked,
+    done,
+    snapStep: snap?.step ?? null,
+    cameraOn: camera.cameraOn,
+    hasCameraAccessPrompt: Boolean(camera.access),
+    handedOff,
+    controls,
+  })
   const drawInstead = canDrawInstead ? () => drawOnScreenInstead(navigation, params, photoUri) : undefined
 
   return (
@@ -383,57 +402,76 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
             <TableStandIn stage={stage} page={page} center={center} />
           </View>
         ) : null}
-        {cameraShown && camera.camera !== 'none' ? (
-          <CameraView
-            ref={cameraRef}
-            style={StyleSheet.absoluteFill}
-            facing="back"
-            autofocus="on"
+        {/* The native camera stays mounted while handed off, to confirm that its session stopped. */}
+        {(nativeCamera ? camera.cameraOn : cameraShown) && camera.camera !== 'none' ? (
+          <PaperCamera
+            native={nativeCamera}
+            wanted={!handedOff}
+            releaseKey={stick.releaseKey}
+            expoRef={cameraRef}
+            nativeRef={nativeCameraRef}
+            onCamera={camera.onNativeCamera}
+            onReleased={stick.released}
+            onBlocked={stick.blocked}
+            onCameraLost={retireSnap}
             onCameraReady={camera.onCameraReady}
             onMountError={camera.onMountError}
           />
         ) : null}
-        {showGuide && !turnedAway && line.status === 'ready' ? (
+        {guideShown ? (
           <GuideLayer
             picture={picture}
             guideSvg={line.xml}
             values={values}
+            renderScale={renderScale}
             page={page}
             center={center}
-            stage={stage}
             locked={locked}
             lightLines={options.lightLines && picture.kind === 'drawing'}
             mirror={options.mirror}
             reduceMotion={reduceMotion}
-            layoutKey={setup.layoutKey}
-            gestureActive={gestureActive}
-            band={band}
-            onGestureStart={onGestureStart}
-            onGestureEnd={persist}
           />
         ) : null}
       </Animated.View>
+      {guideShown ? (
+        <GuideTouchLayer
+          pictureName={picture.name}
+          values={values}
+          renderScale={renderScale}
+          page={page}
+          center={center}
+          stage={stage}
+          locked={locked}
+          gestureActive={gestureActive}
+          lift={sceneLift}
+          onGestureStart={onGestureStart}
+          onGestureEnd={finishEdit}
+          onAdjust={persist}
+        />
+      ) : null}
 
       {/* Nothing that leads away is on screen in child mode, even if the camera stops. */}
-      {!locked && (controls || !camera.cameraOn || line.status !== 'ready') ? (
+      {topBar.visible ? (
         <TopBar
           top={insets.top + theme.space.sm}
           {...sides}
           onClose={() => router.back()}
-          action={controls ? { glyph: DotsThreeIcon, label: 'More options', onPress: openMore } : undefined}
+          action={topBar.showMore ? { glyph: DotsThreeIcon, label: 'More options', onPress: openMore } : undefined}
         />
       ) : null}
       {showGuide && line.status !== 'ready' ? <Pill text={line.status === 'loading' ? 'Getting your picture ready…' : 'This picture couldn’t open.'}
         announce style={[styles.absolute, { top: topLimit + theme.space.sm }]} /> : null}
       {controls && hint ? <Pill text="Pinch to resize · twist to turn" style={[styles.absolute, { top: topLimit + theme.space.sm }]} /> : null}
       {turnedAway ? <Pill text="Turn the device back to keep tracing" announce style={[styles.absolute, { top: insets.top + theme.space.xl }]} /> : null}
-      {setup.loadFailed && !locked ? <Pill text="Couldn’t open your saved setup. Trying again…" announce style={[styles.absolute, { top: topLimit + theme.space.sm }]} /> : null}
+      {setup.loadFailed && !locked && !done && !snap && !handedOff ? <Pill text="Couldn’t open your saved setup. Trying again…" announce style={[styles.absolute, { top: topLimit + theme.space.sm }]} /> : null}
       {locked && !camera.cameraOn ? <Pill text="The camera stopped. Ask a grown-up to unlock." announce style={[styles.absolute, { top: insets.top + theme.space.xl }]} /> : null}
       {controls ? (
         <FadeSlider
           opacity={opacity}
           syncKey={setup.layoutKey}
-          onChangeEnd={persist}
+          onChangeStart={beginEdit}
+          onChangeEnd={finishEdit}
+          onStep={persist}
           style={[styles.absolute, { right: insets.right + theme.space.md, top: center.y - faderHeight / 2, height: faderHeight }]}
         />
       ) : null}
@@ -464,13 +502,17 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
           onDrawOnScreen={drawInstead}
         />
       ) : null}
+      {/* Permission choices come first: nothing below covers them. */}
+      {stick.stuck && !camera.access && !locked ? <CameraBusyCard reduceMotion={reduceMotion} onRetry={stick.retry} onBack={stick.cancel} /> : null}
+      {handedOff && !stick.stuck && !camera.access && !locked ? <CameraSwitchingCard reduceMotion={reduceMotion} onBack={stick.cancel} /> : null}
       {moreCardOpen && controls ? (
-        <BottomCard reduceMotion={reduceMotion} onDismiss={closeMore} onHeight={onMoreHeight} accessibilityLabel="More options">
+        <BottomCard reduceMotion={reduceMotion} onDismiss={closeMore} onHeight={onMoreHeight}
+          maxHeight={isPad ? undefined : Math.max(0, stage.height * paperTheme.moreSheetDetent - cardBottom)} accessibilityLabel="More options">
           <MoreContent onClose={closeMore} />
         </BottomCard>
       ) : null}
       {tips && controls && !moreCardOpen ? <TipsCard reduceMotion={reduceMotion} onClose={closeTips} /> : null}
-      {done && !snap ? (
+      {done && !snap && !camera.access ? (
         <Celebration
           picture={picture}
           reduceMotion={reduceMotion}
@@ -485,7 +527,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
         <SnapAim page={page} center={center} ready={camera.cameraReady} busy={snapBusy}
           onShoot={() => void shoot()} onBack={leaveSnap} />
       ) : null}
-      {snap?.step === 'review' ? (
+      {snap?.step === 'review' && !camera.access ? (
         <SnapReview shot={snap.shot} saving={snapBusy}
           onRetake={() => { dropShot(); setSnap({ step: 'aim' }) }}
           onKeep={() => void keepShot(snap.shot)} />

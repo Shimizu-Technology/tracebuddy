@@ -1,45 +1,45 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AppState } from 'react-native'
 
-import { readLocalSetting, writeLocalSetting } from '../../data/nativeStorage'
+import { queueDrawingPreferencesOperation, readLocalSetting, writeLocalSettingInQueue } from '../../data/nativeStorage'
 import { savedAlignmentKey } from '../../data/storageKeys'
 import type { GuideValues } from './GuideLayer'
 import { defaultGuideSetup, restoreSetup } from './paperModel'
 import type { GuideSetup, PageOrientation, RestoreGeometry, ScreenOrientation } from './paperModel'
 import { paperTheme } from './paperTheme'
-import { createSetupPersistence } from './setupPersistence'
-import type { OperationQueue } from './setupPersistence'
+import { createSetupStore } from './setupPersistence'
 import { createSetupTracker } from './setupTracker'
+import type { SetupEdit } from './setupTracker'
 
-// writeLocalSetting already runs on the shared settings queue, so this queue only orders this screen's steps.
-function createQueue(): OperationQueue {
-  let tail: Promise<unknown> = Promise.resolve()
-  return (operation) => {
-    const result = tail.then(operation, operation)
-    tail = result.then(() => undefined, () => undefined)
-    return result
-  }
-}
-
-const persistence = createSetupPersistence({
+// One store for the app, on the shared preferences queue: every read, merge and write is one turn of that queue
+// with in-queue calls, so there is no second writer and nothing re-enters the queue.
+const store = createSetupStore({
   read: () => readLocalSetting(savedAlignmentKey),
-  write: async (raw) => {
-    if (!await writeLocalSetting(savedAlignmentKey, () => raw, () => true)) throw new Error('The setup was not saved')
-  },
-}, createQueue())
+  write: (raw) => writeLocalSettingInQueue(savedAlignmentKey, raw),
+}, queueDrawingPreferencesOperation)
+
+/**
+ * For a reset of the library: forget every unsaved setup edit, and keep saves and loads that started before
+ * from writing or applying anything. Call it when the reset is admitted, before its own queued work runs.
+ */
+export function invalidateRememberedSetup() {
+  store.invalidate()
+}
 
 /**
  * Remembers the last position, size, turn, fade and page for each screen orientation, without Save or Resume
- * buttons (rules in setupTracker). Changes save shortly after they happen, and right away when the screen
- * closes, the app goes to the background or the device turns. While `frozen` (child mode) a turn doesn't load
+ * buttons (rules in setupTracker and setupPersistence). Changes save shortly after they happen, and right away
+ * when the screen closes, the app goes to the background or the device turns. While `frozen` (child mode) a turn doesn't load
  * another setup: the screen keeps the locked alignment and shows it again when the device turns back.
  */
 export function useRememberedSetup(orientation: ScreenOrientation, values: GuideValues, geometry: RestoreGeometry, frozen: boolean) {
   const [page, setPage] = useState<PageOrientation>(defaultGuideSetup.page)
   const [loaded, setLoaded] = useState<ScreenOrientation | null>(null)
+  const [loadedInstance, setLoadedInstance] = useState(0)
   const [loadFailed, setLoadFailed] = useState(false)
   const [layoutKey, setLayoutKey] = useState(0)
   const pageRef = useRef(page)
+  const mountedRef = useRef(true)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const retry = useRef<ReturnType<typeof setTimeout> | null>(null)
   const geometryRef = useRef(geometry)
@@ -49,7 +49,7 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
   const trackerRef = useRef<ReturnType<typeof createSetupTracker> | null>(null)
   const tracker = useCallback(() => {
     trackerRef.current ??= createSetupTracker({
-      persistence,
+      store,
       read: (): GuideSetup => ({
         x: values.x.get(),
         y: values.y.get(),
@@ -76,27 +76,50 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
   const flush = useCallback(() => {
     if (timer.current) clearTimeout(timer.current)
     timer.current = null
+    if (!mountedRef.current) return
     void tracker().flush()
   }, [tracker])
 
-  const markDirty = useCallback(() => tracker().markDirty(), [tracker])
-
-  /** A change finished: save it shortly. */
-  const persist = useCallback(() => {
-    tracker().markDirty()
+  const saveSoon = useCallback(() => {
+    if (!mountedRef.current) return
     if (timer.current) clearTimeout(timer.current)
     timer.current = setTimeout(flush, paperTheme.timing.saveDelayMs)
-  }, [flush, tracker])
+  }, [flush])
+
+  const beginEdit = useCallback((): SetupEdit | null => {
+    if (!mountedRef.current || !loadedInstance) return null
+    return tracker().begin(loadedInstance)
+  }, [loadedInstance, tracker])
+
+  /** A discrete change finished: save it shortly. */
+  const persist = useCallback(() => {
+    if (!mountedRef.current || !loadedInstance) return
+    if (!tracker().markDirty(loadedInstance)) return
+    saveSoon()
+  }, [loadedInstance, saveSoon, tracker])
+
+  /** A gesture or drag that started with beginEdit finished: save it shortly. */
+  const finishEdit = useCallback((edit?: SetupEdit | null) => {
+    if (!mountedRef.current || !loadedInstance) return
+    if (!tracker().end(edit, loadedInstance)) return
+    saveSoon()
+  }, [loadedInstance, saveSoon, tracker])
 
   useEffect(() => {
     if (frozen || tracker().owner() === orientation) return undefined
     let active = true
     const attempt = () => {
+      if (timer.current) clearTimeout(timer.current)
+      timer.current = null
+      if (retry.current) clearTimeout(retry.current)
+      retry.current = null
       setLoaded(null)
+      setLoadedInstance(0)
       void tracker().load(orientation).then((ok) => {
-        if (!active) return
+        if (!active || !mountedRef.current) return
         if (ok) {
           setLoaded(orientation)
+          setLoadedInstance(tracker().instance())
           setLoadFailed(false)
           return
         }
@@ -110,19 +133,29 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
     attempt()
     return () => {
       active = false
+      tracker().cancelLoad()
       if (retry.current) clearTimeout(retry.current)
+      retry.current = null
     }
   }, [frozen, orientation, tracker])
 
   useEffect(() => {
+    mountedRef.current = true
     const subscription = AppState.addEventListener('change', (state) => { if (state !== 'active') flush() })
     return () => {
       subscription.remove()
       flush()
+      mountedRef.current = false
+      if (timer.current) clearTimeout(timer.current)
+      timer.current = null
+      if (retry.current) clearTimeout(retry.current)
+      retry.current = null
+      tracker().close()
     }
-  }, [flush])
+  }, [flush, tracker])
 
   const changePage = useCallback((next: PageOrientation) => {
+    if (!mountedRef.current || !loadedInstance) return
     pageRef.current = next
     setPage(next)
     values.x.set(0)
@@ -131,15 +164,16 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
     values.rotation.set(0)
     setLayoutKey((key) => key + 1)
     persist()
-  }, [persist, values])
+  }, [loadedInstance, persist, values])
 
   /** Back to the middle of the screen, keeping size, turn and page. */
   const recenter = useCallback(() => {
+    if (!mountedRef.current || !loadedInstance) return
     values.x.set(0)
     values.y.set(0)
     setLayoutKey((key) => key + 1)
     persist()
-  }, [persist, values])
+  }, [loadedInstance, persist, values])
 
   return {
     page,
@@ -147,8 +181,9 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
     hydrated: loaded === orientation,
     loadFailed,
     layoutKey,
-    /** A gesture started: an edit is in progress and a flush now must save it. */
-    markDirty,
+    /** A gesture or drag started: an edit is in progress and every flush until finishEdit must save it. */
+    beginEdit,
+    finishEdit,
     persist,
     changePage,
     recenter,
