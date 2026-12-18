@@ -24,10 +24,11 @@ export const saveActionSpacing = {
   compact: { gap: theme.space.xs, left: theme.space.sm, right: theme.space.sm },
 }
 
-// Nunito, per point of type size: its line height, and the width of each letter in these words (the wider of the two
-// weights). The save feedback check compares both with the real font files.
+// Nunito, per point of type size: its line height (the taller of iOS's hhea and Android's OS/2 win metrics), and the
+// width of each letter in these words (the wider of the two weights). The save feedback check compares both with the
+// real font files.
 export const saveActionType = {
-  lineHeight: 1.364,
+  lineHeight: 1.38,
   letters: {
     i: 0.27, ' ': 0.28, l: 0.31, t: 0.41, r: 0.42, c: 0.48, s: 0.49, v: 0.54, y: 0.54, e: 0.55, a: 0.56, k: 0.56,
     h: 0.58, o: 0.59, d: 0.6, n: 0.6, b: 0.61, p: 0.61, T: 0.62, g: 0.62, S: 0.65, C: 0.69, B: 0.7, R: 0.7,
