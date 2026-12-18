@@ -1,24 +1,36 @@
 // The states of Stick to paper (Paper Lock). Placing, child mode and the Done celebration exclude each
-// other, and every placement request has its own attempt number. The native view reports which attempt it
-// last acted on, so an answer to a cancelled or older attempt can never start child mode.
+// other. Every placement request is bound to the screen's session (Reset starts a new one) and has its own,
+// increasing attempt number; cancelling sends "every attempt through N is void" to the native view, which
+// acknowledges it. The native view reports which attempt it last acted on and the highest attempt it has
+// voided, so an answer to a cancelled, superseded or older-session attempt can never start child mode, and
+// Lock waits for the acknowledgement and a later observation before placing again (#94).
+import type { ARNativeState } from '../ar/arTraceState'
 
 export type StickPhase = 'adjusting' | 'placing' | 'child' | 'celebrating'
 
 export type StickState = {
   phase: StickPhase
+  /** The placement session: starts at 0 and advances on Reset (sent to the native view as resetRevision). */
+  session: number
   /** The latest placement request sent to the native view. */
   attempt: number
   /** Every attempt up to this one was cancelled; its placement no longer counts. */
   cancelledThrough: number
 }
 
-export const initialStickState: StickState = { phase: 'adjusting', attempt: 0, cancelledThrough: 0 }
+export const initialStickState: StickState = { phase: 'adjusting', session: 0, attempt: 0, cancelledThrough: 0 }
 
 export type StickEvent =
-  /** nativeAttempt: the attempt the native view's current placement belongs to. */
-  | { type: 'lock'; placementReady: boolean; childModeReady: boolean; nativeAttempt: number }
+  /**
+   * nativeAttempt: the attempt the native view's current placement belongs to. nativeCancelled: the highest
+   * attempt the native view has acknowledged as void.
+   */
+  | { type: 'lock'; placementReady: boolean; childModeReady: boolean; nativeAttempt: number; nativeCancelled: number }
   /** trackingOk: the AR session runs with normal tracking. placement: what the native view reports. */
-  | { type: 'tracking'; childModeReady: boolean; trackingOk: boolean; placement: 'none' | 'preview' | 'locked'; nativeAttempt: number }
+  | {
+    type: 'tracking'; childModeReady: boolean; trackingOk: boolean; placement: 'none' | 'preview' | 'locked'
+    nativeSession: number; nativeAttempt: number; nativeCancelled: number
+  }
   /** A placement attempt went unanswered for too long. */
   | { type: 'placementTimeout'; attempt: number }
   | { type: 'done' }
@@ -30,35 +42,46 @@ export type StickEvent =
 /** What the screen should do after a transition. 'place' sends `state.attempt` to the native view. */
 export type StickEffect = 'place' | 'enterChild' | 'trackingLost' | 'waiting' | 'cancelled' | 'notFound' | null
 
-type Result = { state: StickState; effect: StickEffect }
+export type StickResult = { state: StickState; effect: StickEffect }
 
-function to(state: StickState, phase: StickPhase, effect: StickEffect): Result {
+function to(state: StickState, phase: StickPhase, effect: StickEffect): StickResult {
   return { state: { ...state, phase }, effect }
 }
 
-function cancel(state: StickState, effect: StickEffect, phase: StickPhase = 'adjusting'): Result {
+/** The latest attempt still counts: it was neither cancelled nor superseded. */
+function live(state: StickState) {
+  return state.attempt > state.cancelledThrough
+}
+
+function cancel(state: StickState, effect: StickEffect, phase: StickPhase = 'adjusting'): StickResult {
   return { state: { ...state, phase, cancelledThrough: state.attempt }, effect }
 }
 
-function place(state: StickState): Result {
-  return { state: { ...state, phase: 'placing', attempt: state.attempt + 1 }, effect: 'place' }
+/** A new attempt supersedes every earlier one, so the native view drops any lock it still holds. */
+function place(state: StickState): StickResult {
+  return { state: { ...state, phase: 'placing', cancelledThrough: state.attempt, attempt: state.attempt + 1 }, effect: 'place' }
 }
 
-export function stickTransition(state: StickState, event: StickEvent): Result {
+export function stickTransition(state: StickState, event: StickEvent): StickResult {
   const { phase } = state
   switch (event.type) {
   case 'lock': {
     if (phase !== 'adjusting') return to(state, phase, null)
-    // The guide is already held on the paper by the latest, uncancelled attempt (after an unlock).
-    const liveAttempt = event.nativeAttempt === state.attempt && state.attempt > state.cancelledThrough
-    if (event.childModeReady && liveAttempt) return to(state, 'child', 'enterChild')
-    // A placement left over from a cancelled attempt doesn't count: place again from what is on screen now.
-    if (event.placementReady || event.childModeReady) return place(state)
+    // The phone hasn't acknowledged the last cancellation yet: its old placement may still be there.
+    if (event.nativeCancelled < state.cancelledThrough) return to(state, phase, 'waiting')
+    // Relock after an intentional unlock: the same, uncancelled placement is still held with continuous evidence.
+    if (live(state) && event.nativeAttempt === state.attempt && event.childModeReady) return to(state, 'child', 'enterChild')
+    // Otherwise place again from a later observation (the native view requires one for every new attempt).
+    if (event.placementReady) return place(state)
     return to(state, phase, 'waiting')
   }
   case 'tracking': {
+    // Answers from an earlier session (before Reset) never count.
+    if (event.nativeSession !== state.session) return to(state, phase, null)
+    // The phone voided the current attempt on its own (its session was lost, interrupted or restarted).
+    const voided = live(state) && event.nativeCancelled >= state.attempt
     if (phase === 'placing') {
-      if (!event.trackingOk) return cancel(state, 'cancelled')
+      if (!event.trackingOk || voided) return cancel(state, 'cancelled')
       // Answers to older attempts are ignored; only the current request can finish placing.
       if (event.nativeAttempt !== state.attempt) return to(state, phase, null)
       if (event.childModeReady) return to(state, 'child', 'enterChild')
@@ -66,26 +89,46 @@ export function stickTransition(state: StickState, event: StickEvent): Result {
       if (event.placement === 'none') return cancel(state, 'notFound')
       return to(state, phase, null)
     }
-    // Never leave a child tracing over a guide that may have slipped.
-    if (phase === 'child' && !event.childModeReady) return to(state, 'adjusting', 'trackingLost')
+    if (!live(state) || (event.nativeAttempt < state.attempt && !voided)) return to(state, phase, null)
+    // Never leave a child tracing over a guide that may have slipped. Losing tracking is not an unlock: the
+    // placement is cancelled, so it can't come back even if tracking does.
+    if (phase === 'child' && (voided || !event.childModeReady)) return cancel(state, 'trackingLost')
+    // After an unlock, the placement stays eligible for relock only while its evidence is continuous.
+    if (phase === 'adjusting' && (voided || !event.childModeReady)) return cancel(state, null)
     return to(state, phase, null)
   }
   case 'placementTimeout':
     return phase === 'placing' && event.attempt === state.attempt ? cancel(state, 'notFound') : to(state, phase, null)
   case 'done':
-    if (phase === 'adjusting') return to(state, 'celebrating', null)
-    if (phase === 'placing') return cancel(state, 'cancelled', 'celebrating')
+    // Done ends any placement, placing or unlocked; Keep tracing starts over from a fresh one.
+    if (phase === 'adjusting' || phase === 'placing') return cancel(state, phase === 'placing' ? 'cancelled' : null, 'celebrating')
     return to(state, phase, null)
   case 'keepTracing':
     return to(state, phase === 'celebrating' ? 'adjusting' : phase, null)
   case 'unlock':
     return to(state, phase === 'child' ? 'adjusting' : phase, null)
-  case 'reset':
+  case 'reset': {
     if (phase === 'celebrating') return to(state, phase, null)
-    return cancel(state, phase === 'placing' ? 'cancelled' : null)
-  case 'blur':
-    return phase === 'placing' ? cancel(state, 'cancelled') : to(state, phase, null)
+    const result = cancel(state, phase === 'placing' ? 'cancelled' : null)
+    return { ...result, state: { ...result.state, session: state.session + 1 } }
   }
+  case 'blur':
+    // Leaving cancels a placement that hasn't finished and an unlocked one. Child mode keeps its own guard.
+    if (phase === 'placing') return cancel(state, 'cancelled')
+    return phase === 'adjusting' && live(state) ? cancel(state, null) : to(state, phase, null)
+  }
+}
+
+/**
+ * The native state the screen may act on. Until the native view acknowledges the latest cancellation, and for a
+ * lock that belongs to a cancelled or superseded attempt, it shows no placement: nothing stale is offered for
+ * Lock or shown as locked.
+ */
+export function trustedNativeState(native: ARNativeState, stick: StickState): ARNativeState {
+  const acknowledged = native.cancelRevision >= stick.cancelledThrough
+  const ownLock = native.placement !== 'locked' || (live(stick) && native.placeRevision === stick.attempt)
+  if (acknowledged && ownLock) return native
+  return { ...native, anchor: native.anchor === 'markerFound' || native.anchor === 'surfaceFound' ? native.anchor : 'none', placement: 'none', candidateFresh: false }
 }
 
 /** Gestures, nudges and the fade change the guide only while a grown-up is adjusting it. */

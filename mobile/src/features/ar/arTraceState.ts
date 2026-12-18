@@ -9,6 +9,8 @@ export type ARNativeState = {
   resetRevision: number
   /** The latest placement request the native view has acted on (-1 when unknown). */
   placeRevision: number
+  /** The highest placement attempt the native view has voided, acknowledging a cancellation (-1 when unknown). */
+  cancelRevision: number
   guideImageUri: string | null
   session: ARSessionState
   tracking: ARTrackingState
@@ -36,6 +38,7 @@ export type ARDisplayState =
 export const initialARNativeState: ARNativeState = {
   resetRevision: 0,
   placeRevision: -1,
+  cancelRevision: -1,
   guideImageUri: null,
   session: 'idle',
   tracking: 'unavailable',
@@ -68,7 +71,7 @@ export const arDisplayCopy: Record<ARDisplayState, { title: string; detail: stri
   locked: { title: 'Guide locked', detail: 'Check alignment before tracing. If it drifts, stop and reset.' },
   limited: { title: 'Tracking needs a moment', detail: 'Keep the phone still. Do not trace until the lock returns.' },
   relocalizing: { title: 'Return to the stand position', detail: 'TraceBuddy is looking for the paper again.' },
-  interrupted: { title: 'Tracking paused', detail: 'Come back to TraceBuddy, then wait for the lock.' },
+  interrupted: { title: 'Tracking paused', detail: 'Come back to TraceBuddy, then line up and lock the guide again.' },
   lost: { title: 'The paper lock was lost', detail: 'Reset and line up the guide again.' },
   failed: { title: 'Paper Lock could not start', detail: 'You can retry or use regular Camera Trace.' },
   unsupported: { title: 'Paper Lock is not available here', detail: 'Regular Camera Trace still works on this device.' },
@@ -135,6 +138,7 @@ export function normalizeARNativeState(value: unknown): ARNativeState {
   return {
     resetRevision: Number.isSafeInteger(candidate.resetRevision) && (candidate.resetRevision ?? -1) >= 0 ? candidate.resetRevision! : -1,
     placeRevision: Number.isSafeInteger(candidate.placeRevision) && (candidate.placeRevision ?? -1) >= 0 ? candidate.placeRevision! : -1,
+    cancelRevision: Number.isSafeInteger(candidate.cancelRevision) && (candidate.cancelRevision ?? -1) >= 0 ? candidate.cancelRevision! : -1,
     guideImageUri: typeof candidate.guideImageUri === 'string' ? candidate.guideImageUri : null,
     session: sessions.includes(candidate.session as ARSessionState) ? candidate.session as ARSessionState : 'failed',
     tracking: trackingStates.includes(candidate.tracking as ARTrackingState) ? candidate.tracking as ARTrackingState : 'unavailable',

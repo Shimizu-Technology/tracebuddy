@@ -55,6 +55,7 @@ assert.deepEqual(normalizeARNativeState(null), initialARNativeState)
 assert.deepEqual(normalizeARNativeState({ session: 'surprise', tracking: 'fast', reason: 'bad', anchor: 'screen', placement: 'floating' }), {
   resetRevision: -1,
   placeRevision: -1,
+  cancelRevision: -1,
   guideImageUri: null,
   session: 'failed',
   tracking: 'unavailable',
@@ -68,6 +69,7 @@ assert.equal(normalizeARNativeState({ ...locked, message: 'x'.repeat(300) }).mes
 assert.equal(normalizeARNativeState({ ...locked, placeRevision: 3 }).placeRevision, 3, 'the placement attempt comes through')
 assert.equal(normalizeARNativeState({ ...locked, placeRevision: -2 }).placeRevision, -1)
 assert.equal(normalizeARNativeState({ ...locked, placeRevision: undefined }).placeRevision, -1, 'an older native build reports no attempt')
+assert.equal(normalizeARNativeState({ ...locked, cancelRevision: undefined }).cancelRevision, -1, 'an older native build acknowledges no cancellation')
 assert.equal(clampARValue(Number.NaN, 0.1, 1), 0.1)
 assert.equal(clampARValue(Number.POSITIVE_INFINITY, 0.1, 1), 0.1)
 assert.equal(clampARValue(-4, 0.1, 1), 0.1)

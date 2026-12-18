@@ -32,7 +32,7 @@ protocol TraceBuddyARCameraHost: AnyObject {
   func arCameraStart(resume: Bool)
   /// Pause and detach the session. `announce` reports the interruption if it was running.
   func arCameraStop(announce: Bool)
-  /// The app is going inactive: pause, keeping placement for a resume.
+  /// The app is going inactive: pause. A placement never survives it (the view voids it on restart).
   func arCameraPauseForBackground()
   func arCameraUnavailable(_ problem: TraceBuddyARCameraProblem)
 }

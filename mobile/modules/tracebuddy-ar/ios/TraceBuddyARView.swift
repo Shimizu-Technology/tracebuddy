@@ -41,11 +41,13 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   private let candidateLifetime: TimeInterval = 0.5
   private var active = true
   private var sessionRunning = false
-  private var isLocked = false
   private var hasAppeared = false
-  private var placeRevision = 0
+  // Placement attempts and their cancellation (#94); isLocked only while this session's placement holds.
+  private var placements = TraceBuddyPlacementLedger()
+  private var isLocked: Bool { placements.holds(session: sessionGeneration) }
   private var resetRevision = 0
   private var lastPayload = ""
+  private var lastSessionName = "idle"
   private var sessionGeneration = 0
   private var trackingLossToken = ARDeadlineToken()
   private var freshnessToken = ARDeadlineToken()
@@ -122,7 +124,8 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
 
   func arCameraStart(resume: Bool) {
     arView.session.delegate = self
-    if resume { resumeFromBackground() } else { startSessionIfPossible(resetTracking: true) }
+    // A resume keeps ARKit's world map, but the restart still voids any placement (invalidateTracking).
+    startSessionIfPossible(resetTracking: !resume)
   }
 
   func arCameraUnavailable(_ problem: TraceBuddyARCameraProblem) {
@@ -193,10 +196,32 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     updateGuideAppearance()
   }
 
+  /// A new placement attempt. Superseded or cancelled attempts are refused. A held lock is dropped: the attempt
+  /// waits for an observation after the request, never reusing the earlier placement.
   func placeIfNeeded(_ revision: Int) {
-    guard revision > placeRevision else { return }
-    placeRevision = revision
-    lockCurrentPlacement()
+    let held = isLocked
+    guard placements.request(revision, session: sessionGeneration, now: CACurrentMediaTime()) else { return }
+    if held { releaseLock() }
+    // Re-query now: the last preview event is not authority to place a guide.
+    updatePlacement()
+  }
+
+  /// JS cancelled every attempt through `revision` (timeout, Done, Reset, leaving or losing tracking): drop
+  /// their pending or held placement, require a later observation and acknowledge with cancelRevision.
+  func cancelIfNeeded(_ revision: Int) {
+    guard placements.cancel(through: revision, now: CACurrentMediaTime()) else { return }
+    if !isLocked { releaseLock() }
+    // A newer attempt still waiting answers for itself: never report "no paper" for it here.
+    guard placements.pending == nil else { return }
+    emit(session: sessionRunning ? "running" : lastSessionName, tracking: sessionRunning ? cameraStateName : "unavailable",
+         reason: sessionRunning ? cameraReasonName : "none", anchor: isLocked ? "tracked" : "none", placement: isLocked ? "locked" : "none")
+  }
+
+  /// Hide a dropped placement and show the reticle; the next preview needs a later observation.
+  private func releaseLock() {
+    cancelTrackingLoss()
+    clearCandidate()
+    reticle.isHidden = false
   }
 
   func resetIfNeeded(_ revision: Int) {
@@ -282,7 +307,8 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     candidateTimestamp = nil
     markerTransform = nil
     markerIsTracked = false
-    isLocked = false
+    // A reset voids every placement, even if the session can't restart yet.
+    _ = placements.sessionEnded(now: CACurrentMediaTime())
     reticle.isHidden = false
     startSessionIfPossible(resetTracking: resetTracking)
   }
@@ -320,20 +346,19 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     cancelTrackingLoss()
     cameraTrackingState = .notAvailable
     clearCandidate()
+    // A lost, interrupted or restarted session voids its placements; the next emit acknowledges it to JS.
+    if placements.sessionEnded(now: CACurrentMediaTime()) { reticle.isHidden = false }
   }
 
-  private func lockCurrentPlacement() {
-    guard !isLocked, guideTexture != nil, cameraIsNormal else { return }
-    // Re-query now: the last preview event is not authority to place a guide.
-    updatePlacement()
-    guard candidateIsFresh else { return }
-    let transform = placementMode == .marker ? markerTransform : latestSurfaceTransform
-    guard let transform else { return }
-    isLocked = true
+  /// Lock the pending attempt with this fresh candidate, if it was observed after the last invalidation.
+  private func lockPendingPlacement(_ transform: simd_float4x4) -> Bool {
+    guard guideTexture != nil, candidateIsFresh,
+          placements.lock(session: sessionGeneration, observedAt: candidateTimestamp) != nil else { return false }
     reticle.isHidden = true
     guideRoot.setTransformMatrix(transform, relativeTo: nil)
     guideRoot.isEnabled = true
     emit(session: "running", tracking: "normal", reason: "none", anchor: "tracked", placement: "locked")
+    return true
   }
 
   private func setPreviewTransform(_ transform: simd_float4x4, anchorState: String) {
@@ -393,7 +418,9 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
       emit(session: "running", tracking: "normal", reason: "none", anchor: "tracked", placement: "locked")
       return
     }
-    guard arView.bounds.width > 0, arView.bounds.height > 0 else { return }
+    // Only an observation made after the last cancellation or lost session can preview or place the guide.
+    let observedAt = arView.session.currentFrame?.timestamp
+    guard arView.bounds.width > 0, arView.bounds.height > 0, placements.isAfterInvalidation(observedAt) else { return }
     let center = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
     let results = arView.raycast(from: center, allowing: .existingPlaneGeometry, alignment: .horizontal)
     let result = results.first ?? arView.raycast(from: center, allowing: .estimatedPlane, alignment: .horizontal).first
@@ -403,8 +430,8 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
       return
     }
     latestSurfaceTransform = result.worldTransform
-    candidateTimestamp = arView.session.currentFrame?.timestamp
-    setPreviewTransform(result.worldTransform, anchorState: "surfaceFound")
+    candidateTimestamp = observedAt
+    if !lockPendingPlacement(result.worldTransform) { setPreviewTransform(result.worldTransform, anchorState: "surfaceFound") }
   }
 
   func arCameraPauseForBackground() {
@@ -416,24 +443,19 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     emit(session: "interrupted", tracking: "unavailable", reason: "none", anchor: isLocked ? "stale" : "none", placement: isLocked ? "locked" : "none")
   }
 
-  private func resumeFromBackground() {
-    guard active, hasAppeared else { return }
-    startSessionIfPossible(resetTracking: false)
-    guard isLocked else { return }
-    emit(session: "running", tracking: "limited", reason: "relocalizing", anchor: "stale", placement: "locked")
-    scheduleTrackingLoss()
-  }
-
   private func emit(session: String, tracking: String, reason: String, anchor: String, placement: String, message: String? = nil, handoffExpired: Bool = false) {
     // Never let preview/anchor callbacks promote a limited camera to normal.
     let authoritativeTracking = tracking == "normal" && !cameraIsNormal ? cameraStateName : tracking
     let authoritativeReason = tracking == "normal" && !cameraIsNormal ? cameraReasonName : reason
     let fresh = session == "running" && candidateIsFresh
-    let payload = [String(resetRevision), String(placeRevision), guideImageUri ?? "", session, authoritativeTracking, authoritativeReason, anchor, placement, String(fresh), message ?? "", String(handoffExpired)].joined(separator: "|")
+    lastSessionName = session
+    let payload = [String(resetRevision), String(placements.requested), String(placements.cancelledThrough), guideImageUri ?? "", session, authoritativeTracking, authoritativeReason, anchor, placement, String(fresh), message ?? "", String(handoffExpired)].joined(separator: "|")
     guard payload != lastPayload else { return }
     lastPayload = payload
     // placeRevision: the latest placement request this view has acted on, so JS can ignore answers to older ones.
-    var event: [String: Any] = ["resetRevision": resetRevision, "placeRevision": placeRevision, "guideImageUri": guideImageUri ?? "", "session": session, "tracking": authoritativeTracking, "reason": authoritativeReason, "anchor": anchor, "placement": placement, "candidateFresh": fresh]
+    // cancelRevision: every attempt up to it is void here, acknowledging JS's cancellation or a lost session.
+    var event: [String: Any] = ["resetRevision": resetRevision, "placeRevision": placements.requested,
+                                "cancelRevision": placements.cancelledThrough, "guideImageUri": guideImageUri ?? "", "session": session, "tracking": authoritativeTracking, "reason": authoritativeReason, "anchor": anchor, "placement": placement, "candidateFresh": fresh]
     if let message { event["message"] = message }
     if handoffExpired { event["handoff"] = "expired" }
     onStateChange(event)
@@ -557,18 +579,21 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
       if isLocked { scheduleTrackingLoss() }
       return
     }
+    // Only an observation made after the last cancellation or lost session can preview or place the guide.
+    let observedAt = arView.session.currentFrame?.timestamp
+    guard isLocked || placements.isAfterInvalidation(observedAt) else { return }
     // ARImageAnchor and RealityKit's width/depth plane both use XZ, +Y normal.
     // Apply the anchor directly: an extra X rotation would stand the page up.
     let transform = traceBuddyMarkerPageBasis(imageAnchor.transform)
     markerTransform = transform
     markerIsTracked = true
-    candidateTimestamp = arView.session.currentFrame?.timestamp
+    candidateTimestamp = observedAt
     if isLocked {
       cancelTrackingLoss()
       guideRoot.setTransformMatrix(transform, relativeTo: nil)
       guideRoot.isEnabled = candidateIsFresh
       emit(session: "running", tracking: "normal", reason: "none", anchor: "tracked", placement: "locked")
-    } else {
+    } else if !lockPendingPlacement(transform) {
       setPreviewTransform(transform, anchorState: "markerFound")
     }
   }
@@ -583,7 +608,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   }
 
   nonisolated func sessionInterruptionEnded(_ session: ARSession) {
-    Task { @MainActor [weak self] in self?.resumeFromBackground() }
+    Task { @MainActor [weak self] in self?.startSessionIfPossible(resetTracking: false) }
   }
 
   nonisolated func session(_ session: ARSession, didFailWithError error: Error) {
