@@ -381,5 +381,32 @@ await (async () => {
     edgeRt().unmount()
   }
 
+  // The setup owner can flush before the child slider retires or either bridge
+  // callback arrives. Each event must preserve the outgoing portrait values.
+  const observed: (number | undefined)[] = []
+  for (const [event, opacity] of [['turn', 0.38], ['close', 0.73], ['background', 0.57]] as const) {
+    const slider = makeSlider()
+    slider.rt.render(slider.FadeSlider as never, {
+      opacity: values.opacity, syncKey: 0, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit,
+    } as never)
+    const pan = slider.builders[0]
+    pan.onBegin({ y: 0 } as never)
+    values.opacity.set(opacity)
+    pan.onFinalize()
+    assert.equal(bridgeQueue.length, 2)
+    if (event === 'turn') renderSetup('landscape')
+    else if (event === 'close') currentSetupRt().unmount()
+    else background()
+    await ticks()
+    observed.push(readRememberedSetup(stored, 'portrait')?.setup.opacity)
+    slider.rt.unmount()
+    drainBridge()
+    if (event === 'close') mountSetup()
+    renderSetup('portrait')
+    await ticks()
+    hook = renderSetup('portrait')
+  }
+  assert.deepEqual(observed, [0.38, 0.73, 0.57], 'turn, Close, and background preserve quick Fade edits before callbacks')
+
   currentSetupRt().unmount()
 })()

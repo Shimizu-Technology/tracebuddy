@@ -94,6 +94,24 @@ await (async () => {
   }
   const settle = async () => { for (let i = 0; i < 20; i += 1) await tick() }
 
+  // No JS gesture callbacks yet. Flush only changed values and keep the outgoing
+  // owner's last pose available even when the first write fails.
+  {
+    const backing = makeStore()
+    const { tracker, move, screen } = make(backing)
+    await tracker.load('portrait')
+    await tracker.flush()
+    assert.equal(backing.writes.length, 0, 'an untouched setup stays unwritten')
+    move({ x: 23, y: 41, rotation: 15, scale: 1.2 })
+    backing.failNextWrites(1)
+    await tracker.load('landscape')
+    assert.deepEqual(screen(), defaultGuideSetup)
+    await tracker.load('portrait')
+    assert.deepEqual(screen(), { ...defaultGuideSetup, x: 23, y: 41, rotation: 15, scale: 1.2 })
+    await tracker.flush()
+    assert.equal(backing.writes.length, 1, 'no extra writes for unchanged or default setups')
+  }
+
   for (const edit of ['begin', 'markDirty'] as const) {
     const backing = makeStore()
     const { tracker, move } = make(backing)

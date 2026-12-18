@@ -37,11 +37,13 @@ export function createSetupTracker({ store, read, apply, restore }: Deps) {
   let activeInstance = 0
   let nextEdit = 0
   const activeEdits = new Set<number>()
+  let lastSetup: GuideSetup | null = null
   let dirty = false
   let attempt = 0
 
   function clearOwner() {
     owner = null
+    lastSetup = null
     activeInstance = 0
     activeEdits.clear()
     dirty = false
@@ -61,8 +63,15 @@ export function createSetupTracker({ store, read, apply, restore }: Deps) {
   /** Hands the owner's on-screen edit to the store. */
   function snapshot() {
     const orientation = currentOwner()
-    if (!orientation || !dirty) return
-    store.record(orientation, read(), ownerGeneration)
+    if (!orientation) return
+    // A turn, Close or background flush can beat both JS gesture callbacks.
+    // Sample the outgoing owner's shared values before releasing its instance.
+    const setup = read()
+    if (!dirty && lastSetup && setup.x === lastSetup.x && setup.y === lastSetup.y
+      && setup.scale === lastSetup.scale && setup.rotation === lastSetup.rotation
+      && setup.opacity === lastSetup.opacity && setup.page === lastSetup.page) return
+    store.record(orientation, setup, ownerGeneration)
+    lastSetup = setup
     if (activeEdits.size === 0) dirty = false
   }
 
@@ -107,7 +116,8 @@ export function createSetupTracker({ store, read, apply, restore }: Deps) {
       const generation = store.generation()
       return store.load(orientation).then((raw) => {
         if (current !== attempt || generation !== store.generation()) return false
-        apply(restore(raw, orientation))
+        lastSetup = restore(raw, orientation)
+        apply(lastSetup)
         ownerGeneration = generation
         owner = orientation
         activeInstance = ++nextInstance
