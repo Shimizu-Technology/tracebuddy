@@ -5,6 +5,7 @@ import type { ArtLevel } from '../../data/catalog'
 import { Icon } from '../../ui/Icon'
 import { ArrowCounterClockwiseIcon, HeartIcon } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
+import { StableLabel } from '../../ui/StableLabel'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import type { Favorites } from '../home/useFavorites'
@@ -52,7 +53,8 @@ export function SubjectChoices({ id, level, levels, onLevel, favorites, stacked 
 }
 
 // The heart says what it will do only once the saved list is known. Before that it waits, disabled;
-// if the list could not be read it offers Try again rather than guessing.
+// if the list could not be read it offers Try again rather than guessing. Try again keeps its size while it
+// says Trying again, so the row around it doesn't reflow.
 function FavoriteButton({ id, favorites, style }: { id: string; favorites: Favorites; style?: StyleProp<ViewStyle> }) {
   const favorite = favorites.isFavorite(id)
   if (favorites.status === 'failed' || favorites.status === 'retrying') {
@@ -61,13 +63,15 @@ function FavoriteButton({ id, favorites, style }: { id: string; favorites: Favor
       <PressTarget accessibilityLabel={retrying ? 'Favorites, trying again' : 'Favorites could not load. Try again'}
         disabled={retrying} onPress={favorites.retry} style={[styles.heart, style]}>
         <Icon glyph={ArrowCounterClockwiseIcon} />
-        <Text style={[styles.bold, styles.heartText]}>{retrying ? 'Trying again' : 'Try again'}</Text>
+        <View style={styles.heartText}>
+          <StableLabel label={retrying ? 'Trying again' : 'Try again'} reserve="Trying again" style={styles.bold} />
+        </View>
       </PressTarget>
     )
   }
   return (
     <PressTarget accessibilityLabel="Favorite" selected={favorite === true}
-      disabled={favorite === undefined || favorites.isSaving(id)}
+      disabled={favorite === undefined || !favorites.canChange(id)}
       onPress={() => { if (favorite !== undefined) favorites.setFavorite(id, !favorite) }}
       style={[styles.heart, favorite && styles.hearted, style]}>
       <Icon glyph={HeartIcon} />

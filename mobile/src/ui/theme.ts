@@ -53,7 +53,8 @@ export const theme = {
     stackedHeaderFontScale: 2,
     // A phone held sideways is shorter than this; Home moves its bar to a side rail.
     compactLandscapeHeight: 500,
-    railLabelFontScale: 2,
+    // The side rail never takes more than this share of a sideways phone's width; its words wrap inside.
+    railMaxWidthShare: 0.3,
     threeColumns: 690,
     fourColumns: 1050,
     wordmarkMinWidth: 110,

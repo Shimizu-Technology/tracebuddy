@@ -7,7 +7,7 @@ import { theme } from '../../ui/theme'
 
 type Props = {
   message: string
-  /** While true the notice stays where it is with a disabled button, so focus and layout don't jump. */
+  /** While true the notice stays where it is with a disabled button of the same size, so focus and layout don't jump. */
   retrying: boolean
   onRetry: () => void
   card?: boolean
@@ -19,7 +19,8 @@ export function RetryNotice({ message, retrying, onRetry, card, style }: Props) 
   return (
     <View style={[styles.notice, card && styles.card, style]}>
       <Text variant="body" accessibilityLiveRegion="polite" style={card && styles.bold}>{message}</Text>
-      <Button label={retrying ? 'Trying again' : 'Try again'} target="adult" variant="secondary"
+      {/* The button keeps its size while it says Trying again, so nothing around it moves. */}
+      <Button label={retrying ? 'Trying again' : 'Try again'} reserveLabel="Trying again" target="adult" variant="secondary"
         disabled={retrying} onPress={onRetry} />
     </View>
   )

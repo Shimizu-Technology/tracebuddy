@@ -5,7 +5,7 @@ import { createArtFavoritePreference } from '../mobile/src/data/favoritePreferen
 import { artFavoritesKey } from '../mobile/src/data/storageKeys.ts'
 import { drawingLessonForPicture } from '../shared/lessons/drawingLessons.ts'
 import {
-  advanceLibraryRetry, featuredSubjectIds, homeStyle, idleRetry, recentWork, searchSubjects, startLibraryRetry, subjectsFor,
+  advanceLibraryRetry, featuredSubjectIds, homeStyle, idleRetry, layoutStyle, pictureOpening, wordsStyle, recentWork, searchSubjects, startLibraryRetry, subjectsFor,
   thumbnailSide,
 } from '../mobile/src/features/home/homeModel.ts'
 import { previewSide, styleChoice, styleLabel, subjectHasLesson } from '../mobile/src/features/picture/subjectModel.ts'
@@ -21,6 +21,35 @@ assert.equal(homeStyle({ status: 'ready', value: 'detailed' }), 'detailed')
 assert.equal(homeStyle({ status: 'loading' }), undefined)
 assert.equal(homeStyle({ status: 'failed' }), undefined)
 assert.equal(homeStyle({ status: 'retrying' }), undefined)
+
+// Coming back to a screen keeps the last confirmed style for layout only. It never routes from it.
+const checking = { status: 'loading', shown: { value: 'simple' } } as const
+assert.equal(homeStyle(checking), undefined, 'a refocus read in flight confirms nothing')
+assert.equal(layoutStyle(checking), 'simple', 'but the pictures keep their place')
+assert.equal(layoutStyle({ status: 'failed', shown: { value: null } }), 'simple')
+assert.equal(layoutStyle({ status: 'retrying', shown: { value: 'detailed' } }), 'detailed')
+assert.equal(layoutStyle({ status: 'loading' }), undefined, 'a first read has nothing to show')
+assert.equal(layoutStyle({ status: 'ready', value: 'detailed' }), 'detailed')
+// Picture tiles open only with a confirmed style. While a refocus read runs they wait in place; after a
+// failure they are disabled beside Retry.
+assert.equal(pictureOpening({ status: 'ready', value: null }), 'ready')
+assert.equal(pictureOpening(checking), 'pending')
+assert.equal(pictureOpening({ status: 'retrying', shown: { value: 'simple' } }), 'pending')
+assert.equal(pictureOpening({ status: 'failed', shown: { value: 'simple' } }), 'blocked')
+assert.equal(pictureOpening({ status: 'failed' }), 'blocked')
+
+// My words never submits Bubble on a guess. A deliberate choice works at once and outlasts any late read;
+// otherwise it needs a confirmed household style, or Home's confirmed style passed in.
+assert.equal(wordsStyle(undefined, undefined, { status: 'loading' }), undefined, 'no silent Bubble while unknown')
+assert.equal(wordsStyle(undefined, undefined, { status: 'failed' }), undefined)
+assert.equal(wordsStyle(undefined, undefined, checking), undefined, 'a shown style is not confirmation')
+assert.equal(wordsStyle(undefined, undefined, { status: 'ready', value: null }), 'simple', 'a confirmed new household is Bubble')
+assert.equal(wordsStyle(undefined, undefined, { status: 'ready', value: 'detailed' }), 'detailed')
+assert.equal(wordsStyle(undefined, 'detailed', { status: 'loading' }), 'detailed', 'Home’s confirmed style')
+assert.equal(wordsStyle('simple', undefined, { status: 'loading' }), 'simple', 'an explicit pick while unknown')
+assert.equal(wordsStyle('detailed', undefined, { status: 'failed' }), 'detailed', 'an explicit pick after a failure')
+assert.equal(wordsStyle('simple', undefined, { status: 'ready', value: 'detailed' }), 'simple', 'a late read never overrides the pick')
+assert.equal(wordsStyle('simple', 'detailed', { status: 'ready', value: 'detailed' }), 'simple')
 
 // Fresh Home shows real, recognizable subjects with Fish first, and every one resolves.
 assert.deepEqual(featured('simple'), ['fish:simple', 'puppy:simple', 'owl-doodle:detailed', 'rocket:simple', 't-rex:simple', 'butterfly:simple'])

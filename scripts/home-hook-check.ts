@@ -1,7 +1,9 @@
 // Home's preference hooks, run from their real source with delayed and failing storage (see paper-hook-harness).
-// Covers: a pending or failed read is never Simple, Retry, fresh and returning households, refocus and late
-// results, a choice made while a read is in flight, taps before favorites are known, a saved heart surviving a
-// relaunch, rapid and stale heart taps, and the library notice staying put while it retries.
+// Covers: a pending or failed read is never Simple, Retry, fresh and returning households, refocus after a
+// Grown-ups change (layout kept, nothing confirmed until the read answers, Retry after a rejected one), two
+// mounted readers (Home with a group, Home under the Picture sheet), late and stale results, a choice made
+// while a read is in flight, taps before favorites are known, a saved heart surviving a relaunch, rapid and
+// stale heart taps, and the library notice staying put while it retries and through a refocus reload.
 import assert from 'node:assert/strict'
 
 import { createOperationQueue } from '../mobile/practiceOperations.ts'
@@ -124,31 +126,87 @@ await (async () => {
   h.runtime.unmount()
 })()
 
-// Refocus keeps what the household already sees: no loading flash, and a failed refocus read keeps it too.
+// Refocus after a change in Grown-ups: the pictures keep their place (layout style), but nothing opens until
+// the new read confirms the style. A rejected refocus read offers Retry instead of quietly keeping the old one.
 await (async () => {
   const h = artistHarness()
   h.render()
-  h.reads[0].resolve('detailed')
+  h.reads[0].resolve('simple')
   await ticks()
-  h.render()
+  assert.equal(h.render().style, 'simple')
   h.focus.blur()
   h.render()
+  // Grown-ups saves Detailed while Home is covered; Home comes back and its read is slow.
   h.focus.focus()
   let hook = h.render()
   assert.equal(h.reads.length, 2, 'refocus reads again')
-  assert.equal(hook.style, 'detailed', 'still Detailed while the refocus read runs')
-  h.reads[1].reject(new Error('flaky'))
+  assert.equal(hook.reading.status, 'loading')
+  assert.equal(hook.style, undefined, 'no confirmed style while the refocus read runs, so Fish cannot open in Simple')
+  assert.equal(hook.layoutStyle, 'simple', 'the pictures keep their place while it checks')
+  assert.equal(hook.needsChoice, false)
+  h.reads[1].resolve('detailed')
   await ticks()
   hook = h.render()
-  assert.equal(hook.reading.status, 'ready')
-  assert.equal(hook.style, 'detailed', 'a failed refocus read keeps the known style')
-  assert.equal(hook.needsChoice, false)
-  // A refocus read that answers picks up a change made in Grown-ups.
+  assert.equal(hook.style, 'detailed', 'the late reply confirms the Grown-ups change')
+  assert.equal(hook.layoutStyle, 'detailed')
+
+  // The next refocus read is rejected: Retry, still no routing, layout kept.
   h.focus.blur(); h.render(); h.focus.focus(); h.render()
-  h.reads[2].resolve('simple')
+  h.reads[2].reject(new Error('flaky'))
+  await ticks()
+  hook = h.render()
+  assert.equal(hook.reading.status, 'failed', 'a rejected refocus read is not ready')
+  assert.equal(hook.style, undefined, 'and confirms nothing')
+  assert.equal(hook.layoutStyle, 'detailed', 'layout stays')
+  assert.equal(hook.needsChoice, false)
+  hook.retry()
+  hook = h.render()
+  assert.equal(hook.reading.status, 'retrying')
+  assert.equal(hook.layoutStyle, 'detailed', 'layout stays while retrying')
+  h.reads[3].resolve('simple')
   await ticks()
   assert.equal(h.render().style, 'simple')
+
+  // A refocus reply that lands after Home was covered again is ignored; the next focus reads afresh.
+  h.focus.blur(); h.render(); h.focus.focus(); h.render()
+  h.focus.blur(); h.render()
+  h.reads[4].resolve('detailed')
+  await ticks()
+  hook = h.render()
+  assert.equal(hook.style, undefined, 'a late reply after blur confirms nothing')
+  assert.equal(hook.layoutStyle, 'simple')
+  h.focus.focus(); h.render()
+  h.reads[5].resolve('detailed')
+  await ticks()
+  assert.equal(h.render().style, 'detailed')
   h.runtime.unmount()
+})()
+
+// Home and a picture group are two mounted readers of the same choice. Each confirms on its own refocus.
+await (async () => {
+  const home = artistHarness()
+  const group = artistHarness()
+  home.render(); group.render()
+  home.reads[0].resolve('simple'); group.reads[0].resolve('simple')
+  await ticks()
+  home.focus.blur(); home.render()
+  group.focus.blur(); group.render()
+  group.focus.focus(); home.render()
+  let groupHook = group.render()
+  assert.equal(groupHook.style, undefined, 'the group waits for its refocus read too')
+  assert.equal(groupHook.layoutStyle, 'simple')
+  group.reads[1].reject(new Error('down'))
+  await ticks()
+  groupHook = group.render()
+  assert.equal(groupHook.reading.status, 'failed', 'the group offers Retry')
+  assert.equal(groupHook.style, undefined)
+  home.focus.focus()
+  assert.equal(home.render().style, undefined, 'Home, back in front, confirms on its own read')
+  home.reads[1].resolve('detailed')
+  await ticks()
+  assert.equal(home.render().style, 'detailed')
+  assert.equal(group.render().style, undefined, 'the group still offers Retry')
+  home.runtime.unmount(); group.runtime.unmount()
 })()
 
 // A read that answers after blur is dropped; the next focus reads again.
@@ -233,7 +291,10 @@ await (async () => {
 function favoritesStore(initial: string[] | null) {
   const store = new Map<string, string>()
   if (initial) store.set(artFavoritesKey, JSON.stringify(initial))
-  const control = { failReads: false, failWrites: false, holdReads: null as null | ReturnType<typeof deferred<void>> }
+  const control = {
+    failReads: false, failWrites: false,
+    holdReads: null as null | ReturnType<typeof deferred<void>>, holdWrites: null as null | ReturnType<typeof deferred<void>>,
+  }
   const read = async (key: string) => {
     await tick()
     if (control.holdReads) await control.holdReads.promise
@@ -242,16 +303,22 @@ function favoritesStore(initial: string[] | null) {
   }
   const write = async (key: string, value: string) => {
     await tick()
+    if (control.holdWrites) await control.holdWrites.promise
     if (control.failWrites) throw new Error('write failed')
     store.set(key, value)
   }
   return { store, control, read, write, saved: () => JSON.parse(store.get(artFavoritesKey) ?? 'null') as string[] | null }
 }
 
-function favoritesHarness(storage: ReturnType<typeof favoritesStore>) {
+type FavoritePreference = ReturnType<typeof createArtFavoritePreference>
+
+function favoritesHarness(
+  storage: ReturnType<typeof favoritesStore>,
+  // Screens open at the same time share the app's one preference (and its queue), as in nativeStorage.
+  preference: FavoritePreference = createArtFavoritePreference(storage.read, storage.write, createOperationQueue()),
+) {
   const runtime = createHookRuntime()
   const focus = createFocus(runtime)
-  const preference = createArtFavoritePreference(storage.read, storage.write, createOperationQueue())
   const calls = { set: 0 }
   const alerts: string[] = []
   const { useFavorites } = loadHookModule<typeof import('../mobile/src/features/home/useFavorites')>(
@@ -341,7 +408,8 @@ await (async () => {
   h.runtime.unmount()
 })()
 
-// A heart saved here survives a relaunch, and a refocus read can't undo an edit made while it was queued.
+// A heart saved here survives a relaunch. While a refocus read runs the hearts show what was there but can't
+// change, so nothing is decided from a list that may be stale; once the read lands they work again.
 await (async () => {
   const storage = favoritesStore(null)
   const first = favoritesHarness(storage)
@@ -350,8 +418,20 @@ await (async () => {
   first.render().setFavorite('owl-doodle', true)
   await ticks()
   first.render()
+  storage.control.holdReads = deferred<void>()
   first.focus.blur(); first.render(); first.focus.focus()
-  first.render().setFavorite('fish', true) // queued behind the refocus read
+  let hook = first.render()
+  assert.equal(hook.status, 'loading')
+  assert.equal(hook.isFavorite('owl-doodle'), true, 'the heart keeps its place while checking')
+  assert.equal(hook.canChange('fish'), false, 'but no heart can change until the read lands')
+  hook.setFavorite('fish', true)
+  storage.control.holdReads.resolve()
+  storage.control.holdReads = null
+  await ticks()
+  hook = first.render()
+  assert.equal(first.calls.set, 1, 'the tap during the refocus read was ignored')
+  assert.equal(hook.canChange('fish'), true)
+  hook.setFavorite('fish', true)
   await ticks()
   assert.deepEqual(first.render().ids, ['owl-doodle', 'fish'])
   first.runtime.unmount()
@@ -359,10 +439,76 @@ await (async () => {
   const relaunched = favoritesHarness(storage)
   relaunched.render()
   await ticks()
-  const hook = relaunched.render()
+  hook = relaunched.render()
   assert.equal(hook.isFavorite('owl-doodle'), true, 'saved heart after relaunch')
   assert.equal(hook.isFavorite('fish'), true)
   relaunched.runtime.unmount()
+})()
+
+// Two mounted readers: Home stays mounted under the picture sheet. The sheet removes Fish, then Home's
+// refocus read fails. Home must not keep showing (or acting on) the old heart: it offers Retry instead.
+await (async () => {
+  const storage = favoritesStore(['fish', 'puppy'])
+  const preference = createArtFavoritePreference(storage.read, storage.write, createOperationQueue())
+  const home = favoritesHarness(storage, preference)
+  home.render()
+  await ticks()
+  assert.equal(home.render().isFavorite('fish'), true)
+  home.focus.blur(); home.render()
+
+  const sheet = favoritesHarness(storage, preference)
+  sheet.render()
+  await ticks()
+  sheet.render().setFavorite('fish', false)
+  await ticks()
+  assert.equal(sheet.render().isFavorite('fish'), false)
+  sheet.runtime.unmount()
+
+  storage.control.failReads = true
+  home.focus.focus()
+  home.render()
+  await ticks()
+  let hook = home.render()
+  assert.equal(hook.status, 'failed')
+  assert.equal(hook.isFavorite('fish'), undefined, 'no stale heart after the failed refocus')
+  assert.equal(hook.canChange('fish'), false, 'and no stale action')
+  assert.deepEqual(hook.ids, [], 'the Favorites shelf does not show the removed Fish')
+  hook.setFavorite('fish', false)
+  hook.setFavorite('fish', true)
+  await ticks()
+  assert.deepEqual(storage.saved(), ['puppy'], 'nothing was written from the stale list')
+  storage.control.failReads = false
+  hook.retry()
+  await ticks()
+  hook = home.render()
+  assert.equal(hook.status, 'ready')
+  assert.equal(hook.isFavorite('fish'), false, 'Retry shows the sheet’s change')
+  assert.equal(hook.isFavorite('puppy'), true)
+  home.runtime.unmount()
+})()
+
+// A heart saved on Home answers while Home's refocus read is queued behind another screen's change. The
+// save's answer must not cancel that read (or Home would hide the other screen's heart).
+await (async () => {
+  const storage = favoritesStore([])
+  const preference = createArtFavoritePreference(storage.read, storage.write, createOperationQueue())
+  const sheet = favoritesHarness(storage, preference)
+  const home = favoritesHarness(storage, preference)
+  sheet.render(); home.render()
+  await ticks()
+  storage.control.holdWrites = deferred<void>()
+  home.render().setFavorite('fish', true)   // 1. Home's save, held at the write
+  sheet.render().setFavorite('puppy', true) // 2. another screen's change, queued behind it
+  home.focus.blur(); home.render()
+  home.focus.focus(); home.render()         // 3. Home's refocus read, queued last
+  storage.control.holdWrites.resolve()
+  storage.control.holdWrites = null
+  await ticks(16)
+  const hook = home.render()
+  assert.equal(hook.status, 'ready')
+  assert.equal(hook.isFavorite('fish'), true)
+  assert.equal(hook.isFavorite('puppy'), true, 'the other screen’s change shows on Home')
+  sheet.runtime.unmount(); home.runtime.unmount()
 })()
 
 // A heart that fails to save says so, keeps the old state and can be tried again.
@@ -428,6 +574,34 @@ await (async () => {
   h.render(undefined, false)
   view = h.render([], false)
   assert.equal(view.notice, undefined, 'answered: an empty library adds no rows')
+  h.runtime.unmount()
+})()
+
+// After a failed Retry, leaving Home and coming back reloads the library (useDrawingLibrary clears `failed`
+// while it reads). The notice stays mounted, disabled, through that read instead of vanishing until it fails.
+await (async () => {
+  const h = retryHarness()
+  let view = h.render(undefined, true)
+  view.retry()
+  h.render(undefined, false)
+  view = h.render(undefined, true)
+  assert.deepEqual(view.notice, { kind: 'failed', retrying: false }, 'the retry failed')
+  view = h.render(undefined, false) // refocus: the library is reading again
+  assert.deepEqual(view.notice, { kind: 'failed', retrying: true }, 'the notice stays through the refocus read')
+  assert.equal(h.reloads(), 1, 'refocus is the library’s own read, not another Retry')
+  view = h.render(undefined, true)
+  assert.deepEqual(view.notice, { kind: 'failed', retrying: false }, 'and offers Try again when it fails again')
+  h.render(undefined, false)
+  view = h.render(['a'], false)
+  assert.equal(view.notice, undefined, 'a successful refocus read clears it')
+  // The same for a partial library: its drawings and notice stay while the refocus read runs.
+  const some = ['a']
+  view = h.render(some, true)
+  assert.deepEqual(view.notice, { kind: 'partial', retrying: false })
+  view = h.render(some, false)
+  assert.deepEqual(view.notice, { kind: 'partial', retrying: true })
+  view = h.render(['a', 'b'], false)
+  assert.equal(view.notice, undefined)
   h.runtime.unmount()
 })()
 

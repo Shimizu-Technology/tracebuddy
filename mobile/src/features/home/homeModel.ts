@@ -1,4 +1,5 @@
 import type { ArtLevel, Picture } from '../../data/catalog'
+import { shownValue } from './preferenceReader'
 import type { PreferenceReading } from './preferenceReader'
 
 // Familiar subjects shown at the top of Home in a fixed order, whatever else appears below.
@@ -12,6 +13,30 @@ export type ResolveSubject = (id: string, level: ArtLevel) => Picture | null
 // in the wrong version.
 export function homeStyle(reading: PreferenceReading<ArtLevel | null>): ArtLevel | undefined {
   return reading.status === 'ready' ? reading.value ?? 'simple' : undefined
+}
+
+// The style a screen lays its pictures out in: the confirmed one, or while a refocus read runs (or after it
+// failed) the last confirmed one, so nothing jumps. It never decides which version opens.
+export function layoutStyle(reading: PreferenceReading<ArtLevel | null>): ArtLevel | undefined {
+  const shown = shownValue(reading)
+  return shown ? shown.value ?? 'simple' : undefined
+}
+
+// Whether a picture tile may open. `pending`: a read is running, so a tap waits in place and does nothing.
+// `blocked`: the read failed; the tile is disabled beside Try again.
+export type PictureOpening = 'ready' | 'pending' | 'blocked'
+
+export function pictureOpening(reading: PreferenceReading<unknown>): PictureOpening {
+  if (reading.status === 'ready') return 'ready'
+  return reading.status === 'failed' ? 'blocked' : 'pending'
+}
+
+// My words' letter style. A pick made on the sheet wins at once and over any late read; otherwise Home's
+// confirmed style, otherwise the household's once its read confirms it. Never Bubble on a guess.
+export function wordsStyle(
+  chosen: ArtLevel | undefined, passed: ArtLevel | undefined, reading: PreferenceReading<ArtLevel | null>,
+): ArtLevel | undefined {
+  return chosen ?? passed ?? homeStyle(reading)
 }
 
 // Each id resolves to the household's style when that version exists, otherwise to the one it has.
@@ -82,6 +107,19 @@ export function advanceLibraryRetry<T>(retry: LibraryRetry<T>, drawings: readonl
   if (drawings !== retry.drawings) return idleRetry
   if (retry.phase === 'requested') return failed ? retry : { ...retry, phase: 'running' }
   return failed ? idleRetry : retry
+}
+
+// The library notice Home last showed, with the list it was showing for.
+export type ShownLibraryNotice<T> = { kind: 'failed' | 'partial'; drawings: readonly T[] | undefined }
+
+// Coming back to Home reloads the library, and useDrawingLibrary clears `failed` while it reads (after any
+// Retry). A notice that was showing stays, disabled, through that read, exactly as after a tap, until the
+// read answers with a new list or fails again. Returns `retry` itself when there is nothing to hold.
+export function holdLibraryNotice<T>(
+  retry: LibraryRetry<T>, shown: ShownLibraryNotice<T> | undefined, drawings: readonly T[] | undefined, failed: boolean,
+): LibraryRetry<T> {
+  if (retry.phase !== 'idle' || !shown || failed || drawings !== shown.drawings) return retry
+  return { phase: 'running', notice: shown.kind, drawings }
 }
 
 // Which library notice Home shows. A tapped notice stays, disabled, while its reload runs, even though the

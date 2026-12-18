@@ -51,9 +51,12 @@ export default function HomeScreen() {
   const photoPending = useRef(false)
   const homeFocused = useRef(false)
   const photoLease = useRef<(() => Promise<void>) | null>(null)
-  // Pictures wait for the stored style. Until it has been read, nothing can open in the wrong version.
+  // Pictures wait for the stored style. Until this visit's read confirms it, nothing can open in the wrong
+  // version: on a return (say from a change in Grown-ups) the pictures keep their place in the last confirmed
+  // style (`shown`) while tiles wait, and a failed check disables them beside Try again.
   const artist = useArtistLevel()
   const style = artist.style
+  const shown = artist.layoutStyle
   const favorites = useFavorites()
   const { drawings, failed, reload } = useDrawingLibrary()
   // A photo of a paper drawing is finished work, not something to keep going on.
@@ -68,6 +71,13 @@ export default function HomeScreen() {
     photoLease.current = null
     return () => { homeFocused.current = false }
   }, []))
+
+  // The search field sits above the list, so it is in view however far down the list was. A new query
+  // starts its results at the top; coming back from a result keeps the query and the scroll.
+  const normalizedQuery = query.trim().toLocaleLowerCase()
+  useEffect(() => {
+    grid.current?.scrollToOffset({ offset: 0, animated: false })
+  }, [normalizedQuery])
 
   useFocusEffect(useCallback(() => {
     if (lessons !== '1') return
@@ -103,20 +113,20 @@ export default function HomeScreen() {
     }
   }
 
-  const normalizedQuery = query.trim().toLocaleLowerCase()
-  const pictures = style ? catalogPictures(style) : []
-  // Hearts follow the subject, so a favorite from either style stays on the shelf.
-  const favoritePictures = style && favorites.status === 'ready' ? subjectsFor(favorites.ids, style, resolveSubject) : []
-  const featuredPictures = style ? subjectsFor(featuredSubjectIds, style, resolveSubject) : []
+  const pictures = shown ? catalogPictures(shown) : []
+  // Hearts follow the subject, so a favorite from either style stays on the shelf. `ids` is empty unless
+  // favorites were read (or are being checked again), so a failed read never shows a stale shelf.
+  const favoritePictures = shown ? subjectsFor(favorites.ids, shown, resolveSubject) : []
+  const featuredPictures = shown ? subjectsFor(featuredSubjectIds, shown, resolveSubject) : []
   const shelfWidth = Math.min(tileWidth, theme.layout.favoriteTileWidth)
   const sectionWidth = contentWidth - theme.space.lg * 2
-  const tiles: GridTile[] = !style ? [] : normalizedQuery
-    ? searchSubjects(normalizedQuery, pictures, catalogPictures(style === 'simple' ? 'detailed' : 'simple'))
+  const tiles: GridTile[] = !shown ? [] : normalizedQuery
+    ? searchSubjects(normalizedQuery, pictures, catalogPictures(shown === 'simple' ? 'detailed' : 'simple'))
       .map((picture) => ({ kind: 'picture', picture }))
     : groupsForPictures(pictures).map((group) => ({ kind: 'group', group }))
   const largeText = fontScale >= theme.layout.stackedHeaderFontScale
   const wordmarkInBar = !rail && !largeText && contentWidth >= theme.layout.threeColumns
-  const stylePending = artist.reading.status === 'loading'
+  const stylePending = artist.reading.status === 'loading' && !shown
   const styleFailed = artist.reading.status === 'failed' || artist.reading.status === 'retrying'
   const favoritesFailed = favorites.status === 'failed' || favorites.status === 'retrying'
 
@@ -126,74 +136,79 @@ export default function HomeScreen() {
         setSearching(!searching)
         if (searching) setQuery('')
       }} />
-      <FlatList
-        ref={grid}
-        key={columns}
-        style={styles.listFrame}
-        onLayout={({ nativeEvent }) => setListWidth(Math.round(nativeEvent.layout.width))}
-        data={tiles}
-        keyExtractor={(item) => item.kind === 'group' ? `group-${item.group.id}` : `picture-${item.picture.id}`}
-        numColumns={columns}
-        keyboardShouldPersistTaps="handled"
-        columnWrapperStyle={styles.row}
-        contentContainerStyle={styles.list}
-        ListHeaderComponent={
-          <View style={styles.header}>
-            {!wordmarkInBar && <Wordmark />}
-            {searching && (
-              <TextInput
-                accessibilityLabel="Search pictures" placeholder="Search pictures" placeholderTextColor={theme.colors.muted}
-                value={query} onChangeText={setQuery} autoFocus style={styles.search} returnKeyType="search"
-              />
-            )}
-            <Text variant="display" accessibilityRole="header" style={contentWidth < theme.layout.threeColumns && styles.phoneTitle}>What do you want to draw?</Text>
-            {styleFailed && (
-              <RetryNotice card message="Pictures could not load." retrying={artist.reading.status === 'retrying'} onRetry={artist.retry} />
-            )}
-            {!normalizedQuery && (
-              <>
-                {style && <PictureShelf title="Try a picture" pictures={featuredPictures} width={shelfWidth} favorites={favorites} />}
-                {stylePending && <PictureShelfPlaceholder title="Try a picture" width={shelfWidth} available={sectionWidth} />}
-                {artist.needsChoice && <ArtistChoice level={style ?? null} onPick={(value) => void artist.choose(value)} />}
-                <RecentWork state={recent} retrying={libraryRetry.retrying} onRetry={libraryRetry.retry} width={sectionWidth} />
-                {favoritesFailed && (
-                  <RetryNotice message="Favorites could not load." retrying={favorites.status === 'retrying'} onRetry={favorites.retry} />
-                )}
-                <PictureShelf title="Favorites" pictures={favoritePictures} width={shelfWidth} favorites={favorites} />
-                <LessonShelf width={shelfWidth} />
-                <View style={styles.row}>
-                  {makeYourOwn.map(({ id, label, icon, pastel }) => (
-                    <PressTarget key={id} style={styles.special} accessibilityLabel={label}
-                      onPress={id === 'photo' ? () => void choosePhoto() : () => router.push({
-                        // My words reads the stored style itself when Home doesn't know it yet.
-                        pathname: '/my-name', params: style ? { level: style } : {},
-                      })}>
-                      <View style={[styles.specialBadge, { backgroundColor: pastel }]}><Icon glyph={icon} /></View>
-                      <Text style={[styles.bold, styles.center]}>{label}</Text>
-                    </PressTarget>
-                  ))}
-                </View>
-              </>
-            )}
-          </View>
-        }
-        ListEmptyComponent={normalizedQuery && style ? <Text tone="muted">No pictures match.</Text> : null}
-        renderItem={({ item }) => item.kind === 'picture' ? (
-          <PictureTile picture={item.picture} width={tileWidth} favorites={favorites} />
-        ) : (
-          <PressTarget
-            style={[styles.group, {
-              width: tileWidth, minHeight: tileWidth + theme.space.xl,
-              backgroundColor: theme.pastels[picturePastel[item.group.id]],
-            }]}
-            accessibilityLabel={item.group.label}
-            onPress={() => router.push({ pathname: '/group/[id]', params: { id: item.group.id } })}
-          >
-            <PictureArt picture={item.group.cover} />
-            <Text variant="heading" style={[styles.bold, styles.center]}>{item.group.label}</Text>
-          </PressTarget>
+      <View style={styles.listFrame}>
+        {searching && (
+          <TextInput
+            accessibilityLabel="Search pictures" placeholder="Search pictures" placeholderTextColor={theme.colors.muted}
+            value={query} onChangeText={setQuery} autoFocus style={styles.search} returnKeyType="search"
+          />
         )}
-      />
+        <FlatList
+          ref={grid}
+          key={columns}
+          style={styles.listFrame}
+          onLayout={({ nativeEvent }) => setListWidth(Math.round(nativeEvent.layout.width))}
+          data={tiles}
+          keyExtractor={(item) => item.kind === 'group' ? `group-${item.group.id}` : `picture-${item.picture.id}`}
+          numColumns={columns}
+          keyboardShouldPersistTaps="handled"
+          columnWrapperStyle={styles.row}
+          contentContainerStyle={styles.list}
+          ListHeaderComponent={
+            <View style={styles.header}>
+              {!wordmarkInBar && <Wordmark />}
+              <Text variant="display" accessibilityRole="header" style={contentWidth < theme.layout.threeColumns && styles.phoneTitle}>What do you want to draw?</Text>
+              {styleFailed && (
+                <RetryNotice card message={shown ? 'Pictures could not update.' : 'Pictures could not load.'}
+                  retrying={artist.reading.status === 'retrying'} onRetry={artist.retry} />
+              )}
+              {/* Shown with search results too, so a query never hides the way to fix the hearts. */}
+              {favoritesFailed && (
+                <RetryNotice message="Favorites could not load." retrying={favorites.status === 'retrying'} onRetry={favorites.retry} />
+              )}
+              {!normalizedQuery && (
+                <>
+                  {shown && <PictureShelf title="Try a picture" pictures={featuredPictures} width={shelfWidth}
+                    favorites={favorites} opening={artist.opening} />}
+                  {stylePending && <PictureShelfPlaceholder title="Try a picture" width={shelfWidth} available={sectionWidth} />}
+                  {artist.needsChoice && <ArtistChoice level={shown ?? null} onPick={(value) => void artist.choose(value)} />}
+                  <RecentWork state={recent} retrying={libraryRetry.retrying} onRetry={libraryRetry.retry} width={sectionWidth} />
+                  <PictureShelf title="Favorites" pictures={favoritePictures} width={shelfWidth} favorites={favorites} opening={artist.opening} />
+                  <LessonShelf width={shelfWidth} />
+                  <View style={styles.row}>
+                    {makeYourOwn.map(({ id, label, icon, pastel }) => (
+                      <PressTarget key={id} style={styles.special} accessibilityLabel={label}
+                        onPress={id === 'photo' ? () => void choosePhoto() : () => router.push({
+                          // Only a confirmed style is passed; otherwise My words reads it, or asks, itself.
+                          pathname: '/my-name', params: style ? { level: style } : {},
+                        })}>
+                        <View style={[styles.specialBadge, { backgroundColor: pastel }]}><Icon glyph={icon} /></View>
+                        <Text style={[styles.bold, styles.center]}>{label}</Text>
+                      </PressTarget>
+                    ))}
+                  </View>
+                </>
+              )}
+            </View>
+          }
+          ListEmptyComponent={normalizedQuery && shown ? <Text tone="muted">No pictures match.</Text> : null}
+          renderItem={({ item }) => item.kind === 'picture' ? (
+            <PictureTile picture={item.picture} width={tileWidth} favorites={favorites} opening={artist.opening} />
+          ) : (
+            <PressTarget
+              style={[styles.group, {
+                width: tileWidth, minHeight: tileWidth + theme.space.xl,
+                backgroundColor: theme.pastels[picturePastel[item.group.id]],
+              }]}
+              accessibilityLabel={item.group.label}
+              onPress={() => router.push({ pathname: '/group/[id]', params: { id: item.group.id } })}
+            >
+              <PictureArt picture={item.group.cover} />
+              <Text variant="heading" style={[styles.bold, styles.center]}>{item.group.label}</Text>
+            </PressTarget>
+          )}
+        />
+      </View>
     </SafeAreaView>
   )
 }
@@ -207,7 +222,7 @@ const styles = StyleSheet.create({
   bold: { fontFamily: theme.fontFamily[800] },
   phoneTitle: { maxWidth: theme.layout.homeTitleWidth },
   search: {
-    minHeight: theme.target.child, borderRadius: theme.radius.tile, paddingHorizontal: theme.space.lg,
+    marginHorizontal: theme.space.lg, marginBottom: theme.space.md, minHeight: theme.target.child, borderRadius: theme.radius.tile, paddingHorizontal: theme.space.lg,
     backgroundColor: theme.colors.surface, color: theme.colors.ink, fontSize: theme.type.body.fontSize,
   },
   row: { flexDirection: 'row', gap: theme.space.md },

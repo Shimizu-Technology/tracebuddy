@@ -4,6 +4,7 @@ import type { Picture } from '../../data/catalog'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { PictureTile } from '../picture/PictureTile'
+import type { PictureOpening } from './homeModel'
 import type { Favorites } from './useFavorites'
 
 type Props = {
@@ -11,10 +12,11 @@ type Props = {
   pictures: readonly Picture[]
   width: number
   favorites: Favorites
+  opening: PictureOpening
 }
 
 // A titled row of catalog pictures. Hidden when it has nothing to show.
-export function PictureShelf({ title, pictures, width, favorites }: Props) {
+export function PictureShelf({ title, pictures, width, favorites, opening }: Props) {
   if (!pictures.length) return null
   return (
     <View style={styles.shelf}>
@@ -28,7 +30,7 @@ export function PictureShelf({ title, pictures, width, favorites }: Props) {
         contentContainerStyle={styles.row}
         keyboardShouldPersistTaps="handled"
         renderItem={({ item }) => (
-          <PictureTile picture={item} width={width} favorites={favorites} />
+          <PictureTile picture={item} width={width} favorites={favorites} opening={opening} />
         )}
       />
     </View>

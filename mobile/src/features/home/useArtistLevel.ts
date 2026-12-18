@@ -4,12 +4,14 @@ import { Alert } from 'react-native'
 
 import { readArtistLevel, writeArtistLevel } from '../../data/artistLevel'
 import type { ArtLevel } from '../../data/catalog'
-import { homeStyle } from './homeModel'
-import { createPreferenceReader, loadingReading } from './preferenceReader'
+import { homeStyle, layoutStyle, pictureOpening } from './homeModel'
+import { createPreferenceReader, loadingReading, shownValue } from './preferenceReader'
 import type { PreferenceReading } from './preferenceReader'
 
-// The household's Who's drawing choice, shared by Home and the picture groups. A screen only gets a
-// style once the stored choice has been read: a pending or failed read never stands in for Simple.
+// The household's Who's drawing choice, shared by Home, the picture groups and My words. A screen only gets a
+// `style` once the stored choice has been read on this visit: a pending or failed read never stands in for
+// Simple, and coming back (say from a change in Grown-ups) reads again before anything opens. `layoutStyle`
+// keeps the pictures in place meanwhile.
 export function useArtistLevel() {
   const [reading, setReading] = useState<PreferenceReading<ArtLevel | null>>(loadingReading)
   const [reader] = useState(() => createPreferenceReader(readArtistLevel, setReading))
@@ -38,7 +40,9 @@ export function useArtistLevel() {
   return {
     reading,
     style: homeStyle(reading),
-    needsChoice: reading.status === 'ready' && reading.value === null,
+    layoutStyle: layoutStyle(reading),
+    opening: pictureOpening(reading),
+    needsChoice: shownValue(reading)?.value === null,
     retry: reader.retry,
     choose,
   }

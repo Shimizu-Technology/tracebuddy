@@ -8,6 +8,7 @@ import { HeartIcon } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
+import type { PictureOpening } from '../home/homeModel'
 import type { Favorites } from '../home/useFavorites'
 import { PictureArt } from './PictureArt'
 import { picturePastel } from './picturePastel'
@@ -15,14 +16,16 @@ import { picturePastel } from './picturePastel'
 type Props = {
   picture: Picture
   width: number
-  favorites: Pick<Favorites, 'isFavorite' | 'isSaving' | 'setFavorite'>
+  favorites: Pick<Favorites, 'isFavorite' | 'canChange' | 'setFavorite'>
+  /** Whether the household's style is confirmed, so the tile opens the right version. Defaults to ready. */
+  opening?: PictureOpening
 }
 
-export function PictureTile({ picture, width, favorites }: Props) {
+export function PictureTile({ picture, width, favorites, opening = 'ready' }: Props) {
   const favorite = favorites.isFavorite(picture.id)
-  // Long-press and the VoiceOver action exist only once the saved list is known. Each asks for the
+  // Long-press and the VoiceOver action exist only once this visit's saved list is known. Each asks for the
   // opposite of the heart the person can see, so a repeat or a late tap can't flip it back.
-  const canChange = favorite !== undefined && !favorites.isSaving(picture.id)
+  const canChange = favorite !== undefined && favorites.canChange(picture.id)
   const change = () => { if (favorite !== undefined) favorites.setFavorite(picture.id, !favorite) }
   return (
     <PressTarget
@@ -32,7 +35,10 @@ export function PictureTile({ picture, width, favorites }: Props) {
       accessibilityActions={canChange ? [{ name: 'favorite', label: favorite ? 'Remove favorite' : 'Add favorite' }] : []}
       onAccessibilityAction={({ nativeEvent }) => { if (nativeEvent.actionName === 'favorite') change() }}
       onLongPress={canChange ? change : undefined}
-      onPress={() => router.push({ pathname: '/picture/[id]', params: paramsForPicture(picture) })}
+      // While the style is being checked again a tap waits in place (it would open the old style); after a
+      // failed check the tile is disabled beside Try again.
+      disabled={opening === 'blocked'}
+      onPress={() => { if (opening === 'ready') router.push({ pathname: '/picture/[id]', params: paramsForPicture(picture) }) }}
     >
       <PictureArt picture={picture} />
       {favorite && <View style={styles.favoriteMark}><Icon glyph={HeartIcon} /></View>}
