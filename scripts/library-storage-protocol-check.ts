@@ -2,15 +2,13 @@
 import assert from 'node:assert/strict'
 import { undatedDrawingTime } from '../mobile/practiceStorageModel'
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
-import { createDrawingRecords, drawingRecordFileName } from '../mobile/src/data/drawingRecords'
 import { newDrawing } from '../mobile/src/data/drawingSession'
 import { historicalLegacyPracticeSessionId, legacyPracticeSessionId, normalizeLegacyPracticeAutosave } from '../mobile/src/data/legacyPractice'
-import { createLibraryReplayStore } from '../mobile/src/data/libraryReplay'
-import type { LibraryReplayIO } from '../mobile/src/data/libraryReplay'
-import { createPracticeImageCleanup, drawingImageUris } from '../mobile/src/data/practiceImageCleanup'
 import { practiceImageFolder } from '../mobile/src/data/practiceSource'
-import { createPreviousWorkStorage, openDrawingLease, previousWorkSessionKey } from '../mobile/src/data/previousWork'
+import { openDrawingLease, previousWorkSessionKey } from '../mobile/src/data/previousWork'
 import { drawingPreferencesKey, legacyPracticeAutosavePrefix } from '../mobile/src/data/storageKeys'
+
+import { documents, harness } from './library-storage-harness'
 
 const passed: string[] = []
 const failed: string[] = []
@@ -24,8 +22,6 @@ async function test(name: string, run: () => Promise<void>) {
   }
 }
 
-const documents = 'file:///sandbox/Documents/'
-const canvas = { width: 1000, height: 1000 }
 const june1 = '2025-06-01T12:00:00.000Z'
 const june2 = '2025-06-02T12:00:00.000Z'
 const original = 'M 10 10 L 20 20'
@@ -50,121 +46,6 @@ function drawing(id: string, overrides: Partial<SavedPracticeSession> = {}): Sav
     strokes: [stroke(original)],
     ...overrides,
   }
-}
-
-type Faults = {
-  recordWriteFails?: (name: string) => boolean
-  recordReadThrows?: (name: string) => boolean
-  recordDamage?: (name: string) => boolean
-  recordRemoveFails?: boolean
-  aliasRemoveFails?: (key: string) => boolean
-  replayWriteFails?: (path: string) => boolean
-  replayMoveFails?: (to: string) => boolean
-  /** The write lands torn: only its first byte reaches the disk. */
-  replayWriteDamage?: (path: string) => boolean
-  /** A delete that reports success but leaves the file. */
-  recordRemoveIgnored?: boolean
-}
-
-function harness() {
-  const kv = new Map<string, string>()
-  const records = new Map<string, string>()
-  const replayFiles = new Map<string, string>()
-  const photos = new Set<string>()
-  const faults: Faults = {}
-  const intentCounts: number[] = []
-
-  const replayIO: LibraryReplayIO = {
-    async list(subdir) {
-      const prefix = subdir ? `${subdir}/` : ''
-      const names = new Set<string>()
-      for (const path of replayFiles.keys()) {
-        if (!path.startsWith(prefix)) continue
-        names.add(path.slice(prefix.length).split('/')[0])
-      }
-      return [...names]
-    },
-    exists: async (path) => replayFiles.has(path) || [...replayFiles.keys()].some((key) => key.startsWith(`${path}/`)),
-    read: async (path) => replayFiles.get(path) ?? null,
-    async write(path, value) {
-      if (faults.replayWriteFails?.(path)) throw new Error(`injected ENOSPC writing ${path}`)
-      replayFiles.set(path, faults.replayWriteDamage?.(path) ? value.slice(0, 1) : value)
-    },
-    async moveNoOverwrite(from, to) {
-      if (faults.replayMoveFails?.(to)) throw new Error(`injected EIO moving to ${to}`)
-      if (replayFiles.has(to)) throw new Error(`refusing to overwrite ${to}`)
-      replayFiles.set(to, replayFiles.get(from)!)
-      replayFiles.delete(from)
-      intentCounts.push([...replayFiles.keys()].filter((key) => key.startsWith('intents/')).length)
-    },
-    async remove(path) {
-      for (const key of [...replayFiles.keys()]) if (key === path || key.startsWith(`${path}/`)) replayFiles.delete(key)
-    },
-    getFreeDiskSpace: async () => 1e9,
-  }
-
-  const files = createDrawingRecords({
-    list: async () => [...records.keys()],
-    exists: async (name) => records.has(name),
-    async read(name) {
-      if (faults.recordReadThrows?.(name)) throw new Error(`injected EIO reading ${name}`)
-      return records.get(name) ?? null
-    },
-    async write(name, value) {
-      if (faults.recordWriteFails?.(name)) throw new Error(`injected ENOSPC writing ${name}`)
-      records.set(name, faults.recordDamage?.(name) ? JSON.stringify({ ...JSON.parse(value), strokes: [] }) : value)
-    },
-    async move(from, to) {
-      records.set(to, records.get(from)!)
-      records.delete(from)
-    },
-    async remove(name) {
-      if (faults.recordRemoveFails) throw new Error(`injected EIO removing ${name}`)
-      if (!faults.recordRemoveIgnored) records.delete(name)
-    },
-  })
-
-  const kvIO = {
-    getAllKeys: async () => [...kv.keys()],
-    getItem: async (key: string) => kv.get(key) ?? null,
-    async setItem(key: string, value: string) { kv.set(key, value) },
-    async removeItem(key: string) {
-      if (faults.aliasRemoveFails?.(key)) throw new Error(`injected EIO removing ${key}`)
-      kv.delete(key)
-    },
-  }
-
-  // Local settings that Clear all also removes. mobile/App.tsx passes them in through nativeStorage.
-  const clearSettingsInQueue = async () => { kv.delete(drawingPreferencesKey) }
-  const boot = () => createPreviousWorkStorage(kvIO, files, createLibraryReplayStore(replayIO), { clearSettingsInQueue })
-  type Store = ReturnType<typeof boot>
-  const cleanupFor = (store: Store) => createPracticeImageCleanup(documents, {
-    list: async (directory) => [...photos].filter((uri) => uri.startsWith(directory)).map((uri) => uri.slice(directory.length)),
-    readReferences: async () => (await store.readSessionsForImageCleanupInQueue()).flatMap(drawingImageUris),
-    remove: async (uri) => { photos.delete(uri) },
-  })
-  const replayNames = (folder: string) => [...replayFiles.keys()].filter((key) => key.startsWith(`${folder}/`))
-  const fileOf = (id: string) => drawingRecordFileName(id)
-  const strictUpgrade = (store: Store, size = canvas) =>
-    store.queuePreviousWorkWrite(() => store.migrateLegacyPracticeAutosavesInQueue(size, () => true, true))
-  async function gallery(store: Store, size = canvas) {
-    let reports = 0
-    const sessions = await store.loadPreviousWorkSessionsWithLegacyMigration(size, () => true, () => { reports += 1 })
-    return { ids: sessions.map((session) => session.sessionId).sort(), reports }
-  }
-  /** The storage steps of the confirmed Delete all in mobile/App.tsx: settings go through the same durable clear. */
-  function appDeleteAll(store: Store) {
-    return store.queuePreviousWorkWrite(() => store.clearAllSessionsInQueue())
-  }
-  async function damageIntent() {
-    const [path] = replayNames('intents')
-    assert.ok(path, 'An intent is pending')
-    const raw = replayFiles.get(path)!
-    const stage = replayFiles.get(JSON.parse(raw).stagedInputFile)!
-    replayFiles.set(path, `${raw}!`)
-    return { path, raw, stage, stagePath: JSON.parse(raw).stagedInputFile as string }
-  }
-  return { kv, records, replayFiles, photos, faults, intentCounts, boot, cleanupFor, replayNames, fileOf, strictUpgrade, gallery, appDeleteAll, damageIntent }
 }
 
 async function outcome<T>(promise: Promise<T>): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
@@ -514,6 +395,19 @@ await test('Delete all removes nothing when its clear marker cannot be made dura
   }
 })
 
+await test('a lost publish acknowledgement and read failure keep the clear pending for relaunch', async () => {
+  const h = harness()
+  h.records.set(h.fileOf(healthy), JSON.stringify(drawing(healthy)))
+  h.faults.loseMarkerAck = true
+  await assert.rejects(h.appDeleteAll(h.boot()))
+  assert.ok(h.replayFiles.has('clear.json'))
+  assert.ok(h.records.has(h.fileOf(healthy)), 'Nothing is removed until the confirmation can be verified')
+  h.faults.markerReadFails = false
+  assert.deepEqual((await h.gallery(h.boot())).ids, [])
+  assert.equal(h.records.size, 0)
+  assert.equal(h.replayFiles.has('clear.json'), false)
+})
+
 await test('a malformed clear marker never erases work; a confirmed marker retires only after verified removal', async () => {
   for (const marker of ['{', '{"version":1,"kind":"clear"', '{"version":1,"kind":"clear"}', '']) {
     const label = JSON.stringify(marker)
@@ -542,6 +436,11 @@ await test('a malformed clear marker never erases work; a confirmed marker retir
   assert.equal((await outcome(h.appDeleteAll(h.boot()))).ok, false, 'A delete that silently missed is not success')
   assert.ok(h.replayFiles.has('clear.json'), 'The confirmed marker stays')
   assert.deepEqual((await h.gallery(h.boot())).ids, [], 'The drawing stays hidden while the clear is unfinished')
+  const confirmed = h.replayFiles.get('clear.json')
+  h.faults.markerReadFails = true
+  await assert.rejects(h.appDeleteAll(h.boot()))
+  assert.equal(h.replayFiles.get('clear.json'), confirmed, 'A failed Retry must preserve the previous confirmation')
+  h.faults.markerReadFails = false
   h.faults.recordRemoveIgnored = undefined
   assert.deepEqual((await h.gallery(h.boot())).ids, [], 'The next launch finishes the clear')
   assert.equal(h.records.size, 0)

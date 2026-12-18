@@ -380,32 +380,32 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
   }
 
   /**
-   * Publishes the confirmed Delete all marker before anything is removed. It is staged, read back exactly and moved
-   * into place without overwriting, then read back again. Any failure leaves no marker and rejects with
-   * `clear-not-started`, so the caller removes nothing. A marker already confirmed is kept; a damaged one is replaced,
-   * because a grown-up has just confirmed the clear it may have meant.
+   * A retry can find a clear that already removed some drawings. Keep its marker until cleanup verifies.
+   * Report clear-not-started only when we know there is no published marker.
    */
   async function beginClear(clearId = `clear-${Date.now().toString(36)}`) {
     const fail = (message: string) => new LibraryReplayRepairError('clear-not-started', message)
+    const prior = await readClearMarker()
+    if (prior === 'confirmed') return
     if (!safeOperationIdPattern.test(clearId)) throw fail('Invalid clear ID')
     try {
-      if (await readClearMarker() === 'confirmed') return
       await io.remove(clearStagingPath)
-      await io.remove(clearMarkerPath)
       const marker = makeClearMarker(clearId)
       await io.write(clearStagingPath, marker)
       if (await io.read(clearStagingPath) !== marker) throw fail('Clear marker failed readback verification')
+      // Only a new confirmation can replace a damaged marker. Stage the replacement first.
+      if (prior === 'damaged') await io.remove(clearMarkerPath)
       await io.moveNoOverwrite(clearStagingPath, clearMarkerPath)
     } catch (error) {
-      // An ambiguous publish counts only if the exact marker is in place.
-      if (await readClearMarker().catch(() => 'damaged' as const) === 'confirmed') return
-      await io.remove(clearMarkerPath).catch(() => undefined)
+      // A move can succeed before reporting failure. A failed read must leave that decision intact.
+      const published = await readClearMarker()
+      if (published === 'confirmed') return
+      if (published === 'damaged') throw new LibraryReplayRepairError('corrupt-clear-marker', 'Unverified clear marker')
       await io.remove(clearStagingPath).catch(() => undefined)
       throw isLibraryReplayRepairError(error) ? error : fail(`Clear marker could not be saved: ${(error as Error).message}`)
     }
     if (await readClearMarker() !== 'confirmed') {
-      await io.remove(clearMarkerPath).catch(() => undefined)
-      throw fail('Clear marker failed readback verification')
+      throw new LibraryReplayRepairError('corrupt-clear-marker', 'Clear marker failed readback verification')
     }
   }
 
