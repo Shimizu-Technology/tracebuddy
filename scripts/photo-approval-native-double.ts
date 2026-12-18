@@ -84,7 +84,9 @@ export class NativeDouble {
   rows = new Map<string, 'pending' | 'visible'>()
   /** Android: the decision sheet's own window has focus. The watch counts focus loss only after it was focused. */
   windowFocused = true
-  watching: { flowId: string; seen: boolean } | null = null
+  watching: { flowId: string; seen: boolean; order: number } | null = null
+  /** Android (PhotoGate): flows ended by an interruption, never watched or approved again. */
+  ended = new Set<string>()
   /** Android watch calls (kept out of `calls`, which records the approval protocol). */
   watches = 0
   interruptedFlow: string | null = null
@@ -107,23 +109,49 @@ export class NativeDouble {
     }
     return approval.stage === stage ? approval : null
   }
+  /** Swift appActive; Kotlin active(): the host resumed and the sheet's window focused. */
+  private isActive() { return this.active && (this.platform !== 'android' || this.windowFocused) }
+  /** Returns the flow an approval waiting on its own prompt kept, if any. */
   private revokeAll(keepAwaiting: boolean) {
+    let kept: string | undefined
     for (const [id, approval] of this.approvals) {
-      // The prompt's one interruption is exempt; once the app is back from it, the next one revokes.
-      if (keepAwaiting && approval.stage === 'awaitingAccess' && !approval.promptReturned) { approval.promptAway = true; continue }
+      // The prompt's one interruption is exempt; once the app is back from it, the next one revokes. On Android
+      // (PhotoGate) a grant waiting for the return is still within the prompt too.
+      const prompting = approval.stage === 'awaitingAccess' || (this.platform === 'android' && approval.stage === 'returning')
+      if (keepAwaiting && prompting && !approval.promptReturned) { approval.promptAway = true; kept = approval.binding.flowId; continue }
       this.approvals.delete(id)
       approval.access?.('revoked')
     }
+    return kept
   }
-  /** iOS willResignActive / Android onPause. */
-  interrupt() { this.active = false; this.revokeAll(true) }
+  /** Android (PhotoGate): an interruption ends the watched flow, unless its own prompt kept it. */
+  private report(kept: string | undefined, seenOnly: boolean) {
+    const watched = this.watching
+    if (this.platform !== 'android' || !watched || watched.flowId === kept || this.ended.has(watched.flowId)) return
+    if (seenOnly && !watched.seen) return
+    this.ended.add(watched.flowId)
+    this.interruptedFlow = watched.flowId
+    for (const listener of this.listeners) listener(watched.flowId)
+  }
+  /** Android (PhotoGate): a resume or a focus gain is a return from the prompt. */
+  private returned() {
+    for (const approval of this.approvals.values()) {
+      const prompting = approval.stage === 'awaitingAccess' || approval.stage === 'returning'
+      if (prompting && approval.promptAway) approval.promptReturned = true
+    }
+  }
+  /** iOS willResignActive / Android onPause (an observed pause also ends the watched flow there). */
+  interrupt() { this.active = false; this.report(this.revokeAll(true), false) }
   /** iOS didEnterBackground / Android onStop. */
-  leave() { this.active = false; this.revokeAll(false) }
+  leave() { this.active = false; this.revokeAll(false); this.report(undefined, false) }
   /** iOS didBecomeActive / Android onResume. */
   resume() {
     this.active = true
-    // Android counts as back only once the host is resumed and the sheet's window focused (Kotlin active()).
-    if (this.platform === 'android' && !this.windowFocused) return
+    if (this.platform === 'android') {
+      this.returned()
+      // Released only once the host is resumed and the sheet's window focused (Kotlin active()).
+      if (!this.windowFocused) return
+    }
     for (const approval of this.approvals.values()) {
       if (approval.stage === 'awaitingAccess' && approval.promptAway) approval.promptReturned = true
       if (approval.stage !== 'returning') continue
@@ -139,18 +167,14 @@ export class NativeDouble {
    */
   blurSurface() {
     this.windowFocused = false
-    const watched = this.watching
-    const prompt = [...this.approvals.values()].some((a) => a.stage === 'awaitingAccess' && a.binding.flowId === watched?.flowId)
-    this.interrupt()
-    if (this.platform !== 'android' || !watched?.seen || prompt) return
-    this.interruptedFlow = watched.flowId
-    for (const listener of this.listeners) listener(watched.flowId)
+    this.report(this.revokeAll(true), true)
   }
   /** Android: the decision sheet's window has focus (first shown, or back). */
   focusSurface() {
     this.windowFocused = true
     if (this.watching) this.watching.seen = true
-    this.resume()
+    this.returned()
+    if (this.active) this.resume()
   }
   /** Android OnActivityEntersForeground for the React host: a new host replaces the old one. */
   hostResumed(host: string) { this.host = host; this.resume() }
@@ -164,11 +188,14 @@ export class NativeDouble {
   }
 
   private watchApi = {
-    watch: async (flowId: string, surface: number | null) => {
+    watch: async (flowId: string, surface: number | null, order: number) => {
       this.watches += 1
       if (surface === null) return false
-      this.watching = { flowId, seen: this.windowFocused }
-      if (this.interruptedFlow !== flowId) this.interruptedFlow = null
+      // PhotoGate: an older order never replaces a newer watch, and an ended flow is never watched again.
+      if (this.watching && order < this.watching.order) return false
+      if (this.watching && order === this.watching.order) return this.watching.flowId === flowId && !this.ended.has(flowId)
+      if (this.ended.has(flowId)) return false
+      this.watching = { flowId, seen: this.windowFocused, order }
       return true
     },
     onInterrupted: (listener: (flowId: string) => void) => {
@@ -182,11 +209,11 @@ export class NativeDouble {
       this.calls.push('open')
       this.surfaces.push(surface ?? null)
       if (binding.destination !== 'photos' || binding.action !== 'save-picture') return null
-      // Kotlin: the sheet's window must have focus, and a flow its watch saw interrupted is never approved.
-      if (this.platform === 'android' && (!this.windowFocused || this.interruptedFlow === binding.flowId)) return null
-      // Swift: never issued while inactive. Kotlin: only for the live host (see hostResumed / activityStopped).
+      // PhotoGate: only the flow its live watch names, never an ended one, with the sheet's window focused.
+      if (this.platform === 'android' && (this.watching?.flowId !== binding.flowId || this.ended.has(binding.flowId) || !this.windowFocused)) return null
+      // Swift: never issued while inactive. Kotlin: an observed pause wins (see hostResumed / activityStopped).
       if (!this.active) return null
-      if (this.platform === 'android' && this.watching?.flowId !== binding.flowId) this.watching = { flowId: binding.flowId, seen: true }
+      if (this.platform === 'android') this.watching!.seen = true
       this.revokeAll(false)
       this.dispatched.clear()
       const id = `approval-${++this.count}`
@@ -204,7 +231,7 @@ export class NativeDouble {
     },
     requestAccess: (id, binding) => {
       this.calls.push('requestAccess')
-      const approval = this.active ? this.valid(id, binding, 'decided') : null
+      const approval = this.isActive() ? this.valid(id, binding, 'decided') : null
       if (!approval) { this.approvals.delete(id); return Promise.resolve('revoked' as const) }
       if (this.status === 'authorized') return Promise.resolve('granted' as const)
       if (this.status === 'denied') { this.approvals.delete(id); return Promise.resolve('denied' as const) }
@@ -223,14 +250,14 @@ export class NativeDouble {
       void this.prompt.promise.then((answer) => {
         if (this.approvals.get(id) !== approval || approval.stage !== 'awaitingAccess') return
         if (answer !== 'authorized') { this.approvals.delete(id); approval.access?.('denied'); approval.access = undefined; return }
-        if (this.active) { approval.stage = 'decided'; approval.access?.('granted'); approval.access = undefined; return }
+        if (this.isActive()) { approval.stage = 'decided'; approval.access?.('granted'); approval.access = undefined; return }
         approval.stage = 'returning'
       })
       return result
     },
     check: async (id, binding) => {
       this.calls.push('check')
-      return this.active && !!this.valid(id, binding, 'decided')
+      return this.isActive() && !!this.valid(id, binding, 'decided')
     },
     save: async (id, binding, file) => {
       this.calls.push('save')
@@ -247,7 +274,7 @@ export class NativeDouble {
       try {
         if (this.holdFinal) await this.holdFinal.promise
         // Final gate: under the lock revoke also takes. Consume and dispatch with nothing in between.
-        if (!live() || !this.active) return 'revoked'
+        if (!live() || !this.isActive()) return 'revoked'
         if (this.status !== 'authorized') { this.approvals.delete(id); return 'denied' }
         if (this.platform === 'android' && this.splitGate) {
           this.approvals.delete(id)
@@ -324,6 +351,7 @@ export class NativeDouble {
   }
 }
 
+let watchOrder = 0
 export function setup(options: {
   native?: boolean; item?: Item | null; platform?: 'ios' | 'android'; queuedRevoke?: boolean; splitGate?: boolean
   beforeStart?: (isCurrent: () => boolean) => Promise<boolean>
@@ -349,7 +377,7 @@ export function setup(options: {
     accessPromptBackgrounds: options.platform === 'android',
     random: (() => { let seed = 7; return () => ((seed = (seed * 16807) % 2147483647) / 2147483647) })(),
     onChange: (state) => states.push(state),
-    watchSurface: (id) => { void native.api.watch?.(id, options.sheetTag ? options.sheetTag() : 1) },
+    watchSurface: (id) => { void native.api.watch?.(id, options.sheetTag ? options.sheetTag() : 1, ++watchOrder) },
     stage: async ({ item: approved, isCurrent, onEnd, handOff }) => {
       const file = `tmp-${++tempCount}.png`
       temps.add(file)

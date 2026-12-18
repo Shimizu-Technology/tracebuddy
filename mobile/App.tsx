@@ -3348,8 +3348,8 @@ function PracticeScreen({
     return isCurrent()
   }, [finishPracticeStroke, savePracticeSessionNow])
   const practicePhotoSurface = keepsakeOpen ? (keepsakeClosing ? 'none' : 'keepsake') : parentActionsOpen ? 'tools' : 'none'
-  // Leaving the drawing disarms at once, before any render.
-  const practicePhotoCanStart = useCallback(() => !leaveInProgressRef.current, [])
+  // Leaving the drawing or Done under way disarms at once, before any render (an old hold or a delayed activation).
+  const practicePhotoCanStart = useCallback(() => !leaveInProgressRef.current && !completingRef.current, [])
   const practicePhotos = usePhotoSave({
     item: { itemId: photoSessionId, revision: photoRevision },
     stage: stagePracticeImage,
@@ -3376,11 +3376,12 @@ function PracticeScreen({
   const keepsakePhotoHold = useMemo(() => practicePhotoHoldFor('keepsake'), [practicePhotoHoldFor])
   const practicePhotoHold = photoSaveHoldWhen(toolsPhotoHold, !(practicePhotos.busy || isSavingImage))
   const practicePhotoBusy = practicePhotos.busy || isSavingImage
-
-
+  const practicePhotosActive = practicePhotos.active
 
   const finishDrawing = useCallback(async () => {
-    if (completingRef.current || leaveInProgressRef.current || imageExportRef.current.readiness) return
+    // Done and Save to Photos exclude each other: a reserved or open flow, or its sheet until actually dismissed,
+    // refuses Done, and Done under way refuses a Photos start (practicePhotoCanStart).
+    if (completingRef.current || leaveInProgressRef.current || imageExportRef.current.readiness || practicePhotosActive()) return
     const token = ++finishLifetimeRef.current.token
     const sessionId = sessionIdRef.current
     const generation = saveGenerationRef.current
@@ -3405,7 +3406,7 @@ function PracticeScreen({
       completingRef.current = false
       if (finishLifetimeRef.current.mounted) setCompleting(false)
     }
-  }, [finishPracticeStroke, isWorkOperationCurrent, savePracticeSessionNow, workOperationGeneration])
+  }, [finishPracticeStroke, isWorkOperationCurrent, practicePhotosActive, savePracticeSessionNow, workOperationGeneration])
 
   const chooseStamp = useCallback((next: KeepsakeStamp) => {
     stampRef.current = toggleStamp(stampRef.current, next)
@@ -3419,7 +3420,8 @@ function PracticeScreen({
     <View style={[styles.practiceShell, { paddingLeft: safeInsets.left, paddingRight: safeInsets.right }]}>
       {isSavingImage && <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ position: 'absolute', left: -2000, top: 0 }}>
         <View ref={exportDocumentRef} collapsable={false}>
-          <PracticeDocument side={documentCapture.side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} activePath={activePath} activeStrokeRender={activeStrokeRender} stamp={stamp} idPrefix="export" onImageLoad={exportReadiness?.loaded} onImageError={exportReadiness?.failed} />
+          {/* The settled picture only, exactly as the approval preview shows it: never a stroke still in progress. */}
+          <PracticeDocument side={documentCapture.side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} stamp={stamp} idPrefix="export" onImageLoad={exportReadiness?.loaded} onImageError={exportReadiness?.failed} />
         </View>
       </View>}
       {!keepsakeOpen && practicePhotos.sheet}

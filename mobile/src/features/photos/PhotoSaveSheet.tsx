@@ -44,7 +44,7 @@ function PhotosSettings() {
 }
 
 /** The grown-up question, the decision with the actual picture and destination, and every outcome. */
-export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sheetRef, onDismissed }: {
+export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sheetRef, presentation = null, onDismissed }: {
   state: PhotoSaveState
   flow: PhotoSaveFlow
   title: string
@@ -53,8 +53,10 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sh
   renderPreview: (side: number, events: PhotoPreviewEvents) => ReactNode
   /** The sheet's own view: Android watches the focus of the window it is in. */
   sheetRef?: Ref<NativeView>
-  /** iOS: the Modal is actually gone, so focus can go back to the Save button. */
-  onDismissed?: () => void
+  /** The current presentation (usePhotoSave): reported back once this sheet's Modal for it is actually gone. */
+  presentation?: number | null
+  /** The Modal of presentation `token` is gone, so focus can go back to the Save button and outer handlers resume. */
+  onDismissed?: (token: number) => void
 }) {
   const insets = useSafeAreaInsets()
   const { width, height } = useWindowDimensions()
@@ -87,6 +89,33 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sh
     const frame = focusHeading()
     return () => cancelAnimationFrame(frame)
   }, [open, focusKey])
+
+  // Which presentation this Modal instance showed, reported once when it is gone: iOS onDismiss, elsewhere the frame
+  // after the close, or this instance unmounting first (the 1.x sheet moving into the keepsake), whose onDismiss
+  // would otherwise never arrive. An instance that never showed the current presentation reports it at once on close.
+  const shown = useRef<number | null>(null)
+  const dismissedTo = useRef(onDismissed)
+  useEffect(() => { dismissedTo.current = onDismissed })
+  const gone = () => {
+    const token = shown.current
+    shown.current = null
+    if (token !== null) dismissedTo.current?.(token)
+  }
+  useEffect(() => {
+    if (open) {
+      if (presentation !== null) shown.current = presentation
+      return
+    }
+    if (shown.current === null) {
+      if (presentation !== null) dismissedTo.current?.(presentation)
+      return
+    }
+    if (Platform.OS === 'ios') return
+    const frame = requestAnimationFrame(gone)
+    return () => cancelAnimationFrame(frame)
+  }, [open, presentation])
+  // Reads refs only; runs once, at unmount.
+  useEffect(() => () => gone(), [])
 
   // Each replacement question is announced exactly once, by its id.
   const announced = useRef<number | null>(null)
@@ -223,7 +252,7 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sh
   return (
     <Modal visible={open} transparent animationType={reduceMotion ? 'none' : 'fade'} presentationStyle="overFullScreen" supportedOrientations={orientations}
       onRequestClose={escape} onShow={() => { lastFocusKey.current = focusKey; focusHeading() }}
-      onDismiss={Platform.OS === 'ios' ? onDismissed : undefined}>
+      onDismiss={Platform.OS === 'ios' ? gone : undefined}>
       <View style={[styles.backdrop, { paddingTop: insets.top, paddingBottom: insets.bottom, paddingLeft: insets.left, paddingRight: insets.right }]}>
         <View ref={sheetRef} collapsable={false} style={styles.sheet} accessibilityViewIsModal
           onAccessibilityEscape={escape}>

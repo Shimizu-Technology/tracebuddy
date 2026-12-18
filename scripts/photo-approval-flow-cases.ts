@@ -298,7 +298,8 @@ await scenario('Android: leaving the app during the prompt revokes it; a late gr
   flow.end('background')
   native.leave()
   await deciding
-  assert.equal(flow.current.step, 'stopped')
+  // The stop revokes the prompt and (PhotoGate) reports the watched flow, which ends it at once: closed, not stopped.
+  assert.equal(flow.current.step, 'idle')
   native.answerPrompt('authorized')
   native.resume()
   await tick()

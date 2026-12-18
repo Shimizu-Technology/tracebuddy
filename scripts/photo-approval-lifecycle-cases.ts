@@ -24,8 +24,10 @@ type Harness = ReturnType<typeof setup>
 const away = ({ native, flow }: Harness, platform: 'ios' | 'android') => {
   if (platform === 'ios') { native.interrupt(); flow.end('inactive') } else { native.interrupt(); flow.end('background'); native.blurSurface() }
 }
+// Back: iOS becomes active; the Android host resumes and the sheet's window regains focus.
 const back = ({ native }: Harness, platform: 'ios' | 'android') => {
-  if (platform === 'ios') native.resume(); else native.focusSurface()
+  native.resume()
+  if (platform === 'android') native.focusSurface()
 }
 
 await scenario('the prompt’s exemption covers one interruption: after a real return, a second one revokes even before the answer', async () => {
@@ -68,7 +70,9 @@ await scenario('the prompt alone, with its answer before or after the return, st
   }
 })
 
-await scenario('Android: a pause and a focus loss from the same prompt count as one; half a return uses nothing', async () => {
+// Until d368ba9 this expected one save: a resume without focus didn't count as a return, so the second pause was
+// still exempt. Review-141 finding 2: any return ends the exemption (PhotoGate; the JVM cases run the Kotlin itself).
+await scenario('Android: a resume without focus is a return; the next pause revokes even before focus or the answer', async () => {
   const harness = setup({ platform: 'android' })
   const { flow, native, toDecision, flowId } = harness
   native.status = 'notDetermined'
@@ -76,12 +80,31 @@ await scenario('Android: a pause and a focus loss from the same prompt count as 
   const deciding = flow.decide(flowId())
   await tick()
   away(harness, 'android')
-  native.resume() // resumed, window not yet focused: not back yet
+  native.resume() // resumed, window not yet focused: already back from the prompt
   native.interrupt()
-  native.focusSurface()
   native.answerPrompt('authorized')
+  native.resume()
+  native.focusSurface()
+  await deciding
+  assert.equal(native.saved.length, 0)
+  assert.notEqual(flow.current.step, 'saved')
+})
+
+await scenario('Android: a pause and a focus loss from the same prompt, each twice, still count as one', async () => {
+  const harness = setup({ platform: 'android' })
+  const { flow, native, toDecision, flowId } = harness
+  native.status = 'notDetermined'
+  await toDecision()
+  const deciding = flow.decide(flowId())
+  await tick()
+  away(harness, 'android')
+  native.interrupt()
+  native.blurSurface()
+  native.answerPrompt('authorized')
+  back(harness, 'android')
   await deciding
   assert.equal(native.saved.length, 1)
+  assert.equal(flow.current.step, 'saved')
 })
 
 await scenario('a surface removed in a commit: ending at layout cleanup beats the held gate; the old passive timing saved', async () => {
@@ -135,9 +158,13 @@ await scenario('iOS and Android: no approval is issued or decided while inactive
     const opening = setup({ platform })
     opening.flow.start()
     await tick()
+    const asked = opening.flow.current
     opening.native.interrupt()
-    await opening.answerRight()
+    // Android (PhotoGate): the observed pause also ends the watched question at once. Its queued answer opens nothing.
+    if (platform === 'android') assert.equal(opening.flow.current.step, 'idle', 'android: the pause ended the question')
+    if (asked.step === 'challenge') await opening.flow.answer(asked.question.id, asked.question.answer)
     assert.notEqual(opening.flow.current.step, 'decide', `${platform}: open refused while inactive`)
+    assert.equal(opening.native.approvals.size, 0, `${platform}: nothing approved`)
 
     const deciding = setup({ platform })
     await deciding.toDecision()
@@ -154,9 +181,10 @@ const mobile = join(new URL('..', import.meta.url).pathname, 'mobile')
 const read = (path: string) => readFileSync(join(mobile, path), 'utf8')
 await scenario('sources: layout-commit teardown, admission, focus source, interruption wiring', async () => {
   const hook = read('src/features/photos/usePhotoSave.tsx')
-  assert.match(hook, /useLayoutEffect\(\(\) => \{\n\s+setMounted\(true\)\n\s+return \(\) => setMounted\(false\)/, 'armed and disarmed with the commit')
-  assert.match(hook, /if \(!next\) \{\n\s+focusReturn\.blurred\(\)\n\s+flow\.end\('left'\)/, 'disarming ends the flow at once')
-  assert.match(hook, /admit: \(surface\) => mounted && focused/)
+  const photoSession = read('src/features/photos/photoSession.ts')
+  assert.match(hook, /useLayoutEffect\(\(\) => \{\n\s+session\.setMounted\(true\)\n\s+return \(\) => session\.setMounted\(false\)/, 'armed and disarmed with the commit')
+  assert.match(photoSession, /if \(!next\) \{\n\s+focusReturn\.blurred\(\)\n\s+flow\.end\('left'\)/, 'disarming ends the flow at once')
+  assert.match(photoSession, /admit: \(surface\) => mounted && focused/)
   assert.match(hook, /return \(\) => \{\n\s+subscription\.remove\(\)\n\s+flow\.end\('left'\)/, 'the passive cleanup still runs')
   assert.match(hook, /focusReturn\.sourceChanged\(surface\)/)
 })

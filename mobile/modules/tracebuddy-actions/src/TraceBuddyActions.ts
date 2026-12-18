@@ -5,8 +5,8 @@ import type { PhotoActionsNative, PhotoBinding, PhotoRevokeResult } from '../../
 
 declare class TraceBuddyActionsModule extends NativeModule<{ onSurfaceInterrupted: (event: { flowId: string }) => void }> {
   isAvailable(): boolean
-  /** Android only: watch the sheet's own window for this flow. */
-  watch(flowId: string, surface: number | null): Promise<boolean>
+  /** Android only: watch the sheet's own window for this flow; `order` increases per flow. */
+  watch(flowId: string, surface: number | null, order: number): Promise<boolean>
   /** `surface`: the decision sheet's view tag (Android watches that window's focus; iOS ignores it). */
   open(binding: PhotoBinding, surface: number | null): Promise<string | null>
   decide(id: string, binding: PhotoBinding): Promise<boolean>
@@ -35,7 +35,7 @@ export const traceBuddyPhotoActions: PhotoActionsNative | null = module?.isAvail
   revoke: (id) => module.revoke(id),
   // Android watches the sheet's window (the notification shade over the question). iOS hears that as inactive.
   ...(Platform.OS === 'android' ? {
-    watch: (flowId: string, surface: number | null) => module.watch(flowId, surface),
+    watch: (flowId: string, surface: number | null, order: number) => module.watch(flowId, surface, order),
     onInterrupted: (listener: (flowId: string) => void) => {
       const subscription = module.addListener('onSurfaceInterrupted', ({ flowId }) => listener(flowId))
       return () => subscription.remove()

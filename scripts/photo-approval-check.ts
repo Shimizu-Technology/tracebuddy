@@ -62,11 +62,14 @@ assert.match(hook, /onPress: \(\) => \{ if \(Platform\.OS === 'web'\) start\(\) 
 assert.match(hook, /onLongPress: start/)
 assert.match(hook, /actionName === 'activate'\) start\(\)/)
 assert.match(hook, /delayLongPress: photoSaveHoldMs/)
-assert.match(hook, /next === 'background'\) flow\.end\('background'\)/)
-assert.match(hook, /next === 'inactive'\) flow\.end\('inactive'\)/)
+// The session (photoSession.ts) is driven in photo-approval-session-cases.ts; here, that the hook wires it.
+const photoSession = read('src/features/photos/photoSession.ts')
+assert.match(hook, /AppState\.addEventListener\('change', \(next\) => session\.appStateChanged\(next\)\)/)
+assert.match(photoSession, /if \(reason\) flow\.end\(reason\)/, 'background and inactive end the flow')
 assert.match(hook, /flow\.end\('left'\)/)
-assert.match(hook, /if \(previous && !samePhotoItem\(previous, next\.item\)\) flow\.itemChanged\(next\.item\)/)
-assert.match(hook, /useFocusEffect\(useCallback\(\(\) => \{[\s\S]{0,80}return \(\) => \{\n\s+setFocused\(false\)\n\s+focusReturn\.blurred\(\)\n\s+flow\.end\('left'\)/, 'a route covering the screen ends the flow')
+assert.match(photoSession, /if \(previous && !samePhotoItem\(previous, next\.item\)\) flow\.itemChanged\(next\.item\)/)
+assert.match(hook, /useFocusEffect\(useCallback\(\(\) => \{\n\s+session\.setFocused\(true\)\n\s+return \(\) => session\.blurred\(\)/, 'a route covering the screen ends the flow')
+assert.match(photoSession, /blurred\(\) \{\n\s+focused = false\n\s+focusReturn\.blurred\(\)\n\s+flow\.end\('left'\)/)
 assert.match(hook, /const holdFor = useCallback\(\(on\?: string\) => photoSaveHoldProps\(\(\) => flow\.start\(on\)\), \[flow\]\)/)
 const exportHook = read('src/features/draw/usePhotoExport.tsx')
 assert.match(exportHook, /hold: photos\.holdProps/)
@@ -120,31 +123,38 @@ assert.match(wrapper, /Platform\.OS === 'ios' \|\| Platform\.OS === 'android'/, 
 assert.match(wrapper, /requireOptionalNativeModule/, 'an older binary without the module still declines safely')
 const kotlinPath = 'modules/tracebuddy-actions/android/src/main/java/expo/modules/tracebuddyactions/TraceBuddyActionsModule.kt'
 let kotlin = ''
-try { kotlin = read(kotlinPath) + read(kotlinPath.replace('TraceBuddyActionsModule.kt', 'PhotoStorage.kt')) } catch { /* asserted next */ }
+const kotlinFile = (name: string) => read(kotlinPath.replace('TraceBuddyActionsModule.kt', name))
+let moduleKt = ''
+try { moduleKt = read(kotlinPath); kotlin = moduleKt + ['PhotoStorage.kt', 'PhotoGate.kt', 'LegacyPublication.kt'].map(kotlinFile).join('') } catch { /* asserted next */ }
 assert.ok(kotlin, `${kotlinPath} exists`)
 assert.match(kotlin, /^package expo\.modules\.tracebuddyactions$/m)
-assert.equal(kotlin.match(/AsyncFunction\("/g)?.length, 6, 'watch, open, decide, requestAccess, check and save')
-for (const name of ['watch', 'open', 'decide', 'requestAccess', 'check', 'save']) assert.match(kotlin, new RegExp(`AsyncFunction\\("${name}"\\)`))
-assert.match(kotlin, /Function\("revoke"\) \{ id: String ->\n\s+var access: Promise\? = null\n\s+val result = synchronized\(lock\) \{/, 'revoke is synchronous under the gate lock')
-assert.match(kotlin, /else if \(dispatched\.contains\(id\)\) "dispatched" else "unknown"/)
-assert.match(kotlin, /destination == "photos"/)
-assert.match(kotlin, /action == "save-picture"/)
-// State only under one lock; file work only on the module's own executor, never on the UI thread.
-assert.match(kotlin, /private val lock = Any\(\)/)
-assert.match(kotlin, /Executors\.newSingleThreadExecutor/)
-assert.match(kotlin, /io\.execute \{ promise\.resolve\(publish\(/, 'save copies and publishes on the module executor')
-assert.doesNotMatch(kotlin.slice(kotlin.indexOf('AsyncFunction("save")'), kotlin.indexOf('Function("revoke")')), /runOnQueue\(Queues\.MAIN\)/, 'save does no file work on the main thread')
+assert.equal(moduleKt.match(/AsyncFunction\("/g)?.length, 6, 'watch, open, decide, requestAccess, check and save')
+for (const name of ['watch', 'open', 'decide', 'requestAccess', 'check', 'save']) assert.match(moduleKt, new RegExp(`AsyncFunction\\("${name}"\\)`))
+// The decisions are PhotoGate's and LegacyPublication's, run on a JVM by scripts/android-photo-gate/check.sh. Here:
+// the module calls them, and nothing else holds approval state.
+assert.match(moduleKt, /Function\("revoke"\) \{ id: String -> gate\.revoke\(id\) \}/, 'revoke is synchronous, through the gate')
+assert.doesNotMatch(moduleKt, /AsyncFunction\("revoke"\)/)
+assert.doesNotMatch(moduleKt, /private val approvals|synchronized\(/, 'no approval state or lock outside the gate')
+const gateKt = kotlinFile('PhotoGate.kt')
+assert.match(gateKt, /id in dispatched -> "dispatched"\n\s+else -> "unknown"/)
+assert.match(gateKt, /destination == "photos"/)
+assert.match(gateKt, /action == "save-picture"/)
+assert.doesNotMatch(gateKt, /^import android/m, 'the gate is plain Kotlin')
+assert.doesNotMatch(kotlinFile('LegacyPublication.kt'), /^import android/m, 'so is the legacy publication')
+// File work only on the module's own executor, never on the UI thread.
+assert.match(moduleKt, /Executors\.newSingleThreadExecutor/)
+assert.match(moduleKt, /io\.execute \{ promise\.resolve\(publish\(/, 'save copies and publishes on the module executor')
+assert.doesNotMatch(moduleKt.slice(moduleKt.indexOf('AsyncFunction("save")'), moduleKt.indexOf('Function("revoke")')), /runOnQueue\(Queues\.MAIN\)/, 'save does no file work on the main thread')
 // Private until the gate: a pending entry only this app can see (Android 10+), or nothing in shared storage at all
 // (below). The gates, the journal and the scanner are asserted in photo-approval-android-cases.ts.
 assert.match(kotlin, /put\(MediaStore\.MediaColumns\.IS_PENDING, 1\)/)
 assert.match(kotlin, /finally \{\n(\s+\/\/[^\n]*\n)+\s+unpublished\?\.let \{ runCatching \{ if \(pendingState\(resolver, it\) == true\) resolver\.delete\(it, null, null\) \} \}/, 'an entry confirmed still pending is always deleted')
-assert.match(kotlin, /private fun gateOpen\(approval: Approval\) =\n\s+approvals\[approval\.id\] === approval && approval\.stage == Stage\.PUBLISHING && active\(\)/, 'no publication unless resumed and focused')
-assert.match(kotlin, /if \(!stillPublishing\(approval\)\) return "revoked"\n\s+val picture = readSource\(/, 'checked again before anything is decoded or written')
-// Lifecycle: pausing or focus loss keeps only the approval waiting on this module's own prompt; stopping ends all.
-assert.match(kotlin, /OnActivityEntersBackground \{\n\s+interrupted\(keepAwaitingAccess = true\)/)
-assert.match(kotlin, /if \(activity === host\?\.get\(\)\) interrupted\(keepAwaitingAccess = false\)/)
-assert.match(kotlin, /else -> approval\.stage = Stage\.RETURNING/, 'a grant that arrives while paused or unfocused waits')
-assert.match(kotlin, /accessPromise\?\.resolve\("revoked"\)|it\.resolve\("revoked"\)/, 'a revoked prompt resolves as revoked')
+assert.match(gateKt, /if \(approvals\[approval\.id\] !== approval \|\| approval\.stage != Stage\.PUBLISHING \|\| !active\(\)\) return@synchronized null/, 'no publication unless resumed and focused')
+assert.match(moduleKt, /if \(!gate\.stillPublishing\(approval\)\) return "revoked"\n\s+val picture = readSource\(/, 'checked again before anything is decoded or written')
+// Lifecycle wiring: the host's pause and the live host's stop go to the gate.
+assert.match(moduleKt, /OnActivityEntersBackground \{\n\s+gate\.hostPaused\(\)/)
+assert.match(moduleKt, /if \(activity === host\?\.get\(\)\) gate\.hostStopped\(\)/)
+assert.match(gateKt, /else -> approval\.stage = Stage\.RETURNING/, 'a grant that arrives while paused or unfocused waits')
 // Permissions: none from Android 10 (the app adds its own pictures); below it only legacy write, asked after the decision.
 assert.match(kotlin, /Build\.VERSION\.SDK_INT >= Build\.VERSION_CODES\.Q \|\| hasLegacyWrite\(ctx\)\) return@AsyncFunction promise\.resolve\("granted"\)/)
 assert.match(kotlin, /askForPermissions\(\{ result ->[\s\S]{0,600}\}, Manifest\.permission\.WRITE_EXTERNAL_STORAGE\)/)
@@ -155,7 +165,8 @@ const androidManifest = read('modules/tracebuddy-actions/android/src/main/Androi
 assert.equal(androidManifest.match(/uses-permission/g)?.length, 1)
 assert.match(androidManifest, /android\.permission\.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="32"/, 'matches expo-media-library’s existing declaration exactly, so nothing new is merged')
 assert.match(read('modules/tracebuddy-actions/android/build.gradle'), /namespace "expo\.modules\.tracebuddyactions"/)
-assert.match(hook, /accessPromptBackgrounds: Platform\.OS === 'android'/, 'Android pauses the app for its permission prompt')
+assert.match(photoSession, /accessPromptBackgrounds: env\.platform === 'android'/, 'Android pauses the app for its permission prompt')
+assert.match(hook, /platform: Platform\.OS,/)
 assert.match(read('src/features/photos/PhotoSaveSheet.tsx'), /Google Photos/, 'the decision names Android’s syncing library too')
 console.log('Android gate: registered and offered, executor file work, pending-entry final gate, pause/stop revocation, legacy-only write permission')
 
@@ -184,7 +195,19 @@ assert.match(read('App.tsx'), /photoSheetOpen=\{practicePhotos\.sheetPresent\}/,
 assert.match(read('App.tsx'), /if \(photoSheetPresentRef\.current\) return true\n\s+if \(keepsakeOpen\)/, 'Android Back belongs to the grown-up sheet until it is gone')
 assert.match(read('App.tsx'), /const practicePhotoSurface = keepsakeOpen \? \(keepsakeClosing \? 'none' : 'keepsake'\) : parentActionsOpen \? 'tools' : 'none'/, 'tools admit only while Parent actions shows the button')
 assert.match(read('App.tsx'), /useLayoutEffect\(\(\) => endPracticePhotos, \[endPracticePhotos, practicePhotoSurface\]\)/, 'the flow ends in the commit that hides its button')
-assert.match(read('App.tsx'), /const practicePhotoCanStart = useCallback\(\(\) => !leaveInProgressRef\.current, \[\]\)/, 'leaving disarms at once')
+// 1.x parity: the export is the settled picture the decision previewed. Only the export view ever took the live stroke.
+{
+  const app = read('App.tsx')
+  const props = (prefix: string) => {
+    const tag = app.match(new RegExp(`<PracticeDocument [^>]*idPrefix="${prefix}"[^>]*/>`))?.[0] ?? ''
+    return [...tag.matchAll(/ (\w+)=/g)].map((match) => match[1]).filter((name) => !['side', 'idPrefix', 'onImageLoad', 'onImageError'].includes(name)).sort()
+  }
+  assert.ok(props('export').length > 0 && props('approval').length > 0, 'both documents found')
+  assert.deepEqual(props('export'), props('approval'), 'the export shows exactly what the approval preview showed')
+  assert.ok(!props('export').includes('activePath') && !props('export').includes('activeStrokeRender'), 'never a stroke still in progress')
+}
+assert.match(read('App.tsx'), /const practicePhotoCanStart = useCallback\(\(\) => !leaveInProgressRef\.current && !completingRef\.current, \[\]\)/, 'leaving or Done under way disarms at once')
+assert.match(read('App.tsx'), /if \(completingRef\.current \|\| leaveInProgressRef\.current \|\| imageExportRef\.current\.readiness \|\| practicePhotosActive\(\)\) return/, 'Done refuses while a Photos flow or its sheet is present')
 assert.match(read('src/features/drawings/PaperKeepsakeScreen.tsx'), /<ScrollView style=\{wide \? styles\.side : styles\.actionsScroll\}/, 'the 240 pt side column scrolls')
 const sheet = read('src/features/photos/PhotoSaveSheet.tsx')
 assert.match(sheet, /const focusKey = state\.step === 'working' \? state\.phase : /, 'focus moves per heading, not per question')
@@ -195,7 +218,7 @@ assert.ok(decision.indexOf('accessibilityRole="header"') < decision.indexOf('ren
 assert.match(decision, /disabled=\{state\.preview !== 'ready'\}/)
 assert.match(sheet, /Linking\.openSettings\(\)\.catch\(\(\) => setSettingsHelp\(true\)\)/, 'directions when Settings can’t open')
 assert.match(sheet, /if \(Platform\.OS !== 'web' \|\| !open\) return/, 'web Escape reaches the sheet first')
-assert.match(hook, /focusReturn\.dismissed\(\{ focused, active: AppState\.currentState === 'active', source: live\.surface \}\)/, 'focus returns to the Save button only where still valid')
+assert.match(photoSession, /focusReturn\.dismissed\(\{ focused, active: env\.appState\(\) === 'active', source: live\.surface \}\)/, 'focus returns to the Save button only where still valid')
 console.log('Accessible UI: guarded activate on all five, stacked hint, fixed answer positions, one announcement per question, heading first, topmost Escape')
 
 // Behaviour in real event orders (native fixtures and cases live beside this entry point).
@@ -203,3 +226,4 @@ await import('./photo-approval-flow-cases.ts')
 await import('./photo-approval-repair-cases.ts')
 await import('./photo-approval-android-cases.ts')
 await import('./photo-approval-lifecycle-cases.ts')
+await import('./photo-approval-session-cases.ts')

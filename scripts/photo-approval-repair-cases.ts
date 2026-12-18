@@ -112,8 +112,10 @@ await scenario('Android: a new host’s resume then the old host’s stop does n
   await live.toDecision()
   live.native.activityStopped('another-activity')
   live.native.activityStopped('main-1')
+  // The live host's stop revokes and (PhotoGate) reports the watched flow, which ends it before the decision.
+  assert.equal(live.flow.current.step, 'idle')
   await live.flow.decide(live.flowId())
-  assert.equal(live.flow.current.step, 'stopped')
+  assert.equal(live.native.saved.length, 0)
 })
 
 await scenario('Android: a permission service that throws answers once, leaks no approval and nothing revives it', async () => {
@@ -233,8 +235,8 @@ const soft = {
 }
 const mobile = join(new URL('..', import.meta.url).pathname, 'mobile')
 const read = (path: string) => readFileSync(join(mobile, path), 'utf8')
-const kotlin = read('modules/tracebuddy-actions/android/src/main/java/expo/modules/tracebuddyactions/TraceBuddyActionsModule.kt')
-  + read('modules/tracebuddy-actions/android/src/main/java/expo/modules/tracebuddyactions/PhotoStorage.kt')
+const kotlin = ['TraceBuddyActionsModule.kt', 'PhotoStorage.kt', 'PhotoGate.kt', 'LegacyPublication.kt']
+  .map((name) => read(`modules/tracebuddy-actions/android/src/main/java/expo/modules/tracebuddyactions/${name}`)).join('')
 const between = (text: string, from: string, to: string) => {
   const start = text.indexOf(from)
   const end = text.indexOf(to, start + 1)
@@ -243,11 +245,11 @@ const between = (text: string, from: string, to: string) => {
 }
 
 const mediaGate = between(kotlin, '// Final gate (MediaStore)', '// End final gate (MediaStore)')
-soft.match(mediaGate, /synchronized\(lock\) \{[\s\S]*gateOpen\(approval\)[\s\S]*resolver\.update\(row[\s\S]*dispatched\.add\(approval\.id\)/,
+soft.match(mediaGate, /gate\.atGate\(approval\) \{ exposed ->[\s\S]*resolver\.update\(row[\s\S]*exposed\(\)/,
   'Android 10+: check, make the entry visible and record the outcome under the one lock revoke takes')
 const legacyGate = between(kotlin, '// Final gate (legacy)', '// End final gate (legacy)')
-soft.match(legacyGate, /synchronized\(lock\) \{[\s\S]*gateOpen\(approval\)[\s\S]*target\.createNewFile\(\)[\s\S]*stream\.write\(pixels, 0, first\)[\s\S]*dispatched\.add\(approval\.id\)/,
-  'Android 9 and earlier: check, create the DCIM file and write its first bytes under the lock (no rename across volumes)')
+soft.match(legacyGate, /gate\.atGate\(approval\) \{ exposed ->[\s\S]*target\.create\(\)[\s\S]*exposed\(\)[\s\S]*opened\.write\(pixels, 0, first\)/,
+  'Android 9 and earlier: check, create the DCIM file, record possible exposure, then write its first bytes under the lock (no rename across volumes)')
 soft.doesNotMatch(kotlin, /fun consume\(/, 'no consume that releases the lock before publication')
 soft.doesNotMatch(kotlin, /File\(folder, "\./, 'no hidden staging file in shared DCIM')
 soft.doesNotMatch(kotlin, /getExternalFilesDir|\.nomedia/, 'Android 9 and earlier stage nothing in app-specific external storage (readable by other apps there)')
@@ -255,7 +257,7 @@ soft.match(between(kotlin, 'private fun publish(', 'private fun publishToMediaSt
 soft.match(between(kotlin, 'fun removeLeftovers', '\n  }\n'), /finishJournal\(context, it\)/, 'unfinished journaled files are handled at start and before each publish')
 soft.doesNotMatch(between(kotlin, 'fun removeLeftovers', '\n  }\n'), /DIRECTORY_DCIM/, 'cleanup touches DCIM only through a journal proving the file is this app’s own')
 soft.match(kotlin, /try \{\n\s+permissions\.askForPermissions\(/, 'a synchronous throw from the permission service is caught')
-soft.match(between(kotlin, '} catch (error: Exception) {\n        // The prompt never showed', 'AsyncFunction("check")'), /accessPromise = null/, 'the throw takes the promise back once')
+soft.match(between(kotlin, '} catch (error: Exception) {\n        // The prompt never showed', 'AsyncFunction("check")'), /gate\.accessFailed\(approval, promise\)/, 'the throw takes the promise back once')
 soft.doesNotMatch(kotlin, /private var resumed = true/, 'the module does not assume the activity is resumed')
 soft.match(kotlin, /OnActivityEntersForeground \{/)
 soft.match(kotlin, /OnActivityEntersBackground \{/)
@@ -263,21 +265,23 @@ soft.match(kotlin, /override fun onActivityStopped\(activity: Activity\) \{\n\s+
 soft.doesNotMatch(kotlin, /onActivityPaused\(activity: Activity\) = paused|onActivityResumed\(activity: Activity\) = becameResumed/, 'old hosts’ callbacks are not trusted')
 soft.match(kotlin, /OnWindowFocusChangeListener/, 'the decision surface’s window focus is watched (notification shade)')
 soft.match(kotlin, /AsyncFunction\("open"\) \{ raw: Map<String, Any\?>, surfaceTag: Int\? ->/)
-soft.match(between(kotlin, 'private fun valid(', 'private fun drop('), /approvals\.remove\(id\)/, 'a mismatched binding invalidates the approval')
+soft.match(between(kotlin, 'private fun Effects.valid(', 'fun decide('), /PhotoBinding\.from\(raw\) != approval\.binding\) \{\n\s+remove\(approval\)/, 'a mismatched binding invalidates the approval')
 const swift = read('modules/tracebuddy-actions/ios/TraceBuddyActionsModule.swift')
 soft.match(between(swift, 'private func valid(', '/** Removes approvals'), /approvals\.removeValue\(forKey: id\)/, 'iOS: a mismatched binding invalidates the approval')
 soft.match(swift, /AsyncFunction\("open"\) \{ \(raw: \[String: Any\], _: Int\?\) -> String\? in/)
 
 soft.match(read('modules/tracebuddy-actions/src/TraceBuddyActions.ts'), /open: \(binding, surface\) => module\.open\(binding, surface\)/, 'the adapter passes the surface tag on')
 const hook = read('src/features/photos/usePhotoSave.tsx')
-soft.match(hook, /admit: \(surface\) =>/, 'start checks the route, app, surface and enabled state at entry')
-soft.match(hook, /createFocusReturn\(/)
+const photoSession = read('src/features/photos/photoSession.ts')
+soft.match(photoSession, /admit: \(surface\) =>/, 'start checks the route, app, surface and enabled state at entry')
+soft.match(photoSession, /createFocusReturn\(/)
 soft.match(hook, /onDismissed/, 'iOS returns focus from the Modal’s actual dismissal')
 const readiness = read('src/features/photos/usePreviewReadiness.ts')
 soft.match(readiness, /return \(\) => \{\n\s+active = false\n\s+readiness\.dispose\(\)/, 'the decision preview’s readiness is disposed on exit')
 const sheet = read('src/features/photos/PhotoSaveSheet.tsx')
 soft.match(sheet, /key=\{`answer-\$\{slot\}`\}/, 'answer slots stay mounted across questions')
-soft.match(sheet, /onDismiss=\{Platform\.OS === 'ios' \? onDismissed : undefined\}/)
+soft.match(sheet, /onDismiss=\{Platform\.OS === 'ios' \? gone : undefined\}/)
+soft.match(sheet, /useEffect\(\(\) => \(\) => gone\(\), \[\]\)/, 'an unmounted sheet reports its presentation gone (its onDismiss never comes)')
 soft.match(sheet, /onShow=\{/, 'first heading focus follows the actual presentation')
 soft.doesNotMatch(sheet, /setTimeout/, 'no timer guessing')
 soft.match(read('src/features/photos/PhotoSaveButton.tsx'), /subLabel="Hold to save" subLabelHidden=\{busy\}/, 'the hint keeps its space while busy')

@@ -47,10 +47,11 @@ export type PhotoActionsNative = {
   revoke(id: string): PhotoRevokeResult
   /**
    * Android: watch the sheet's own window for this flow. Once that window has had focus, losing it (the notification
-   * shade, another app's dialog) ends the flow, except for the module's own permission prompt for this flow. False
-   * while the view isn't mounted yet.
+   * shade, another app's dialog) ends the flow, except for the module's own permission prompt for this flow. `order`
+   * increases with each flow, so a late call for an older one changes nothing. False while the view isn't mounted yet,
+   * or for an older or ended flow; without an accepted watch, open refuses.
    */
-  watch?(flowId: string, surface: number | null): Promise<boolean>
+  watch?(flowId: string, surface: number | null, order: number): Promise<boolean>
   /** Android: the watched flow was interrupted. Returns the unsubscribe. */
   onInterrupted?(listener: (flowId: string) => void): () => void
 }
@@ -251,6 +252,18 @@ export class PhotoSaveFlow {
     return 'flowId' in this.state && this.state.flowId === flowId
   }
 
+  /** This flow is the one in progress. */
+  owns(flowId: string) {
+    return this.isFlow(flowId)
+  }
+
+  /** Whether ending for `reason` now would leave the flow running: only its own Photos prompt does. */
+  survives(reason: PhotoSaveEnd) {
+    const state = this.state
+    const promptInterruption = reason === 'inactive' || (reason === 'background' && !!this.deps.accessPromptBackgrounds)
+    return promptInterruption && state.step === 'working' && state.phase === 'access'
+  }
+
   /**
    * Android: the sheet's window lost focus to something else (the notification shade over the question or the
    * decision). Ends that flow, so its question and any answer still on the way count for nothing.
@@ -403,8 +416,7 @@ export class PhotoSaveFlow {
    */
   end(reason: PhotoSaveEnd) {
     const state = this.state
-    const promptInterruption = reason === 'inactive' || (reason === 'background' && !!this.deps.accessPromptBackgrounds)
-    if (promptInterruption && state.step === 'working' && state.phase === 'access') return
+    if (this.survives(reason)) return
     if (!isPhotoSaveBusy(state)) {
       if (state.step !== 'idle' && reason !== 'inactive') this.finish({ step: 'idle' })
       return
