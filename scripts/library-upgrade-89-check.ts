@@ -464,12 +464,14 @@ await test('corrupt intent or missing dependency surfaces repair error, never re
   await assert.rejects(h.makeCleanup(store).sweep(), isLibraryReplayRepairError)
   assert.ok(h.photoFiles.has(orphanPhoto), 'Cleanup skips deletion when replay has repair error')
 
-  // Corrupt intent JSON also blocks cleanup and surfaces repair in gallery without losing independent work
+  // A damaged intent whose scope can't be established blocks the whole library: nothing is shown as independent,
+  // nothing is written, and cleanup stays off.
   h.replayFiles.set('intents/op-corrupt.json', '{corrupt json')
   let unreadableCorrupt = 0
   const gallery2 = await store.loadPreviousWorkSessionsWithLegacyMigration({ width: 200, height: 400 }, () => true, () => { unreadableCorrupt += 1 })
   assert.equal(unreadableCorrupt >= 1, true)
-  assert.ok(gallery2.some((s) => s.sessionId === independent.sessionId))
+  assert.deepEqual(gallery2, [], 'Unknown damaged intent hides work whose independence is unknown')
+  await assert.rejects(store.readPreviousWorkSession(independent.sessionId), isLibraryReplayRepairError)
   await assert.rejects(h.makeCleanup(store).sweep(), isLibraryReplayRepairError)
   assert.ok(h.photoFiles.has(orphanPhoto))
 })
@@ -544,44 +546,48 @@ await test('duplicate legacy and deleted rows never create duplicates or revive 
   assert.equal(h.kv.has(legacyKey), false, 'Lingering duplicate legacy key removed')
 })
 
-await test('future durable clear intent takes precedence over pending non-clear intents', async () => {
+await test('a durable clear marker supersedes the sole pending intent, and a second intent is refused', async () => {
   const h = createHarness()
-  const clearOrder: string[] = []
-  const store = createLibraryReplayStore({
+  const replay = createLibraryReplayStore({
     async list(subdir) {
       const prefix = subdir ? `${subdir}/` : ''
-      return [...h.replayFiles.keys()].filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length))
+      return [...new Set([...h.replayFiles.keys()].filter((k) => k.startsWith(prefix)).map((k) => k.slice(prefix.length).split('/')[0]))]
     },
     exists: async (p) => h.replayFiles.has(p),
     read: async (p) => h.replayFiles.get(p) ?? null,
     write: async (p, v) => { h.replayFiles.set(p, v) },
     moveNoOverwrite: async (from, to) => { h.replayFiles.set(to, h.replayFiles.get(from)!); h.replayFiles.delete(from) },
-    remove: async (p) => { h.replayFiles.delete(p) },
+    remove: async (p) => { for (const k of [...h.replayFiles.keys()]) if (k === p || k.startsWith(`${p}/`)) h.replayFiles.delete(k) },
   })
-  const nonClearInput = JSON.stringify({ note: 'upgrade' })
-  const clearInput = JSON.stringify({ note: 'clear' })
-  await store.stageAndPublish({
+  await replay.stageAndPublish({
     operationId: 'op-aaa-upgrade',
     kind: 'legacy-autosave-upgrade',
     targetSessionIds: ['work-1'],
     targetStorageKeys: [],
     referencedImageUris: [],
-    payload: nonClearInput,
+    payload: JSON.stringify({ note: 'upgrade' }),
   })
-  await store.stageAndPublish({
-    operationId: 'op-zzz-clear',
-    kind: 'clear',
-    targetSessionIds: [],
+  await assert.rejects(replay.stageAndPublish({
+    operationId: 'op-bbb-upgrade',
+    kind: 'legacy-autosave-upgrade',
+    targetSessionIds: ['work-2'],
     targetStorageKeys: [],
     referencedImageUris: [],
-    payload: clearInput,
-  })
-  await store.replayPending({
-    async execute(intent) {
-      clearOrder.push(intent.kind)
-    },
-  })
-  assert.deepEqual(clearOrder, ['clear', 'legacy-autosave-upgrade'], 'Durable clear intent runs first regardless of operation ID order')
+    payload: JSON.stringify({ note: 'second' }),
+  }), isLibraryReplayRepairError, 'Only one intent can be published at a time')
+  await replay.beginClear()
+  assert.equal((await replay.listPending()).clearPending, true)
+  await assert.rejects(replay.stageAndPublish({
+    operationId: 'op-ccc-upgrade',
+    kind: 'legacy-autosave-upgrade',
+    targetSessionIds: ['work-3'],
+    targetStorageKeys: [],
+    referencedImageUris: [],
+    payload: JSON.stringify({ note: 'during clear' }),
+  }), isLibraryReplayRepairError, 'Nothing new is published while a clear is unfinished')
+  await replay.clearOperations()
+  await replay.endClear()
+  assert.deepEqual([...h.replayFiles.keys()], [], 'Clear removes the superseded intent and its staging')
 })
 
 if (failed.length) {

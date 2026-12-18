@@ -3,7 +3,7 @@ import type { SavedPracticeSession } from '../../practiceStorageModel'
 
 export const libraryReplayFolder = 'tracebuddy-library-ops-v1'
 
-export type LibraryReplayKind = 'legacy-autosave-upgrade' | 'lesson-restart' | 'snap-keep' | 'clear'
+export type LibraryReplayKind = 'legacy-autosave-upgrade' | 'lesson-restart' | 'snap-keep'
 
 export type LibraryReplayIntent = {
   version: 1
@@ -22,6 +22,8 @@ export type LibraryReplayRepairReason =
   | 'corrupt-staged-input'
   | 'insufficient-space'
   | 'unsupported-intent'
+  | 'pending-operation'
+  | 'changed-input'
 
 export class LibraryReplayRepairError extends Error {
   constructor(
@@ -62,13 +64,7 @@ export type StageReplayRequest = {
   payload: string
 }
 
-export type ReplayScope = {
-  all?: boolean
-  sessionId?: string
-  storageKey?: string
-}
-
-const validKinds = new Set<LibraryReplayKind>(['legacy-autosave-upgrade', 'lesson-restart', 'snap-keep', 'clear'])
+const validKinds = new Set<LibraryReplayKind>(['legacy-autosave-upgrade', 'lesson-restart', 'snap-keep'])
 const safeOperationIdPattern = /^[a-zA-Z0-9._-]{1,160}$/
 const minFreeSpaceBytes = 64 * 1024
 
@@ -164,19 +160,7 @@ function parseIntent(raw: string, fileName: string): LibraryReplayIntent {
   }
 }
 
-function intentConflicts(intent: LibraryReplayIntent, scope: ReplayScope) {
-  if (scope.all || intent.kind === 'clear') return true
-  if (scope.sessionId && intent.targetSessionIds.includes(scope.sessionId)) return true
-  if (scope.storageKey && intent.targetStorageKeys.includes(scope.storageKey)) return true
-  return false
-}
-
-function intentPriority(intent: LibraryReplayIntent) {
-  // Durable clear intents always take precedence over pending non-clear operations.
-  return intent.kind === 'clear' ? 0 : 1
-}
-
-function extractImageUrisFromStagedJson(raw: string): string[] {
+function stagedSessionImageUris(raw: string): string[] {
   const parsed = JSON.parse(raw) as {
     referencedImageUris?: unknown
     session?: Pick<SavedPracticeSession, 'source' | 'stickers' | 'paperPhoto'> | null
@@ -189,10 +173,58 @@ function extractImageUrisFromStagedJson(raw: string): string[] {
   return uris
 }
 
+/** One published intent file, read but not trusted beyond what parsed. */
+export type PendingLibraryOperation = {
+  fileName: string
+  operationId: string
+  /** Absent when the intent is damaged, unreadable or from a format this build cannot run. */
+  intent?: LibraryReplayIntent
+  damage?: LibraryReplayRepairError
+  /** The staged input bytes, unverified. Only used to find a damaged intent's scope. */
+  stagedRaw: string | null
+}
+
+const clearMarkerPath = 'clear.json'
+
 export function createLibraryReplayStore(io: LibraryReplayIO) {
-  async function listIntentFiles() {
-    const names = await io.list('intents')
-    return names.filter((name) => name.endsWith('.json')).sort()
+  async function listIntentNames() {
+    return (await io.list('intents')).sort()
+  }
+
+  async function isClearPending() {
+    return io.exists(clearMarkerPath)
+  }
+
+  /**
+   * Every file under intents/, damaged ones included. The order is stable. A listing or read failure rejects:
+   * nothing can be shown as settled while the journal itself is unreadable.
+   */
+  async function listPending(): Promise<{ clearPending: boolean; operations: PendingLibraryOperation[] }> {
+    const clearPending = await isClearPending()
+    const operations: PendingLibraryOperation[] = []
+    for (const fileName of await listIntentNames()) {
+      const operationId = fileName.endsWith('.json') ? fileName.slice(0, -'.json'.length) : fileName
+      const raw = await io.read(`intents/${fileName}`)
+      const stagedRaw = safeOperationIdPattern.test(operationId) ? await io.read(stagedInputPath(operationId)) : null
+      if (raw === null) {
+        operations.push({
+          fileName, operationId, stagedRaw,
+          damage: new LibraryReplayRepairError('corrupt-intent', `Pending library intent ${fileName} is unreadable`, operationId),
+        })
+        continue
+      }
+      try {
+        const intent = parseIntent(raw, fileName)
+        if (`${intent.operationId}.json` !== fileName) {
+          throw new LibraryReplayRepairError('corrupt-intent', `Pending library intent ${fileName} names another operation`, operationId)
+        }
+        operations.push({ fileName, operationId, intent, stagedRaw })
+      } catch (error) {
+        if (!isLibraryReplayRepairError(error)) throw error
+        operations.push({ fileName, operationId, stagedRaw, damage: error })
+      }
+    }
+    return { clearPending, operations }
   }
 
   async function stageAndPublish(request: StageReplayRequest): Promise<LibraryReplayIntent> {
@@ -213,6 +245,16 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
       inputDigest,
       stagedInputFile: inputPath,
     }
+    // Sole writer: one published intent at most, and never while a clear is unfinished. A damaged or unknown
+    // intent still counts, and its staged bytes are never touched here.
+    if (await isClearPending() || (await listIntentNames()).length > 0) {
+      throw new LibraryReplayRepairError(
+        'pending-operation',
+        'Another library operation is still pending',
+        request.operationId,
+        intent.targetSessionIds,
+      )
+    }
     const intentJson = JSON.stringify(intent)
     const requiredBytes = Math.max(minFreeSpaceBytes, (utf8ByteLength(request.payload) + utf8ByteLength(intentJson)) * 3)
     if (io.getFreeDiskSpace) {
@@ -227,6 +269,9 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
       }
     }
 
+    // Staging without a published intent never publishes. With no intent listed above, any leftover
+    // directory for this operation is an abandoned attempt and is replaced.
+    await io.remove(stagingDirPath(request.operationId))
     try {
       await io.write(inputPath, request.payload)
       const verifiedInput = await io.read(inputPath)
@@ -283,68 +328,50 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     return raw
   }
 
+  /** The intent goes first: staging without an intent can never publish, so a failed staging removal is harmless. */
   async function completeIntent(intent: LibraryReplayIntent) {
     await io.remove(intentFilePath(intent.operationId))
     await io.remove(stagingDirPath(intent.operationId)).catch(() => undefined)
   }
 
-  async function replayPending(options: {
-    scope?: ReplayScope
-    execute: (intent: LibraryReplayIntent, payload: string) => Promise<void>
-    onRepairError?: (error: LibraryReplayRepairError) => void
-  }): Promise<{ blockedSessionIds: Set<string>; hasRepairError: boolean }> {
-    const scope = options.scope ?? { all: true }
-    const files = await listIntentFiles()
-    const validIntents: LibraryReplayIntent[] = []
-    const blockedSessionIds = new Set<string>()
-    let hasRepairError = false
-
-    for (const fileName of files) {
-      const raw = await io.read(`intents/${fileName}`)
-      if (raw === null) continue
-      try {
-        const intent = parseIntent(raw, fileName)
-        if (intentConflicts(intent, scope)) validIntents.push(intent)
-      } catch (error) {
-        if (!isLibraryReplayRepairError(error)) throw error
-        hasRepairError = true
-        if (options.onRepairError) {
-          options.onRepairError(error)
-        } else if (scope.all) {
-          throw error
-        }
-      }
+  /**
+   * Keeps a version that replay chose not to publish (an older or displaced copy) for later repair. The name
+   * carries the content digest, so a retry never replaces a different retained copy. Readback must match.
+   */
+  async function retainForRepair(operationId: string, label: string, session: SavedPracticeSession) {
+    const value = JSON.stringify({ version: 1, operationId, label, session })
+    const path = `repair/${operationId}.${label}-${digestReplayPayload(value).slice(0, 16)}.json`
+    if (await io.read(path) === value) return
+    await io.write(path, value)
+    if (await io.read(path) !== value) {
+      throw new LibraryReplayRepairError('corrupt-staged-input', `Repair copy ${path} failed readback verification`, operationId)
     }
+  }
 
-    validIntents.sort((a, b) => {
-      const priorityDiff = intentPriority(a) - intentPriority(b)
-      return priorityDiff !== 0 ? priorityDiff : a.operationId.localeCompare(b.operationId)
-    })
+  /** Durable Clear all marker. Written before any removal, removed only after everything it covers is gone. */
+  async function beginClear() {
+    await io.write(clearMarkerPath, JSON.stringify({ version: 1, kind: 'clear' }))
+    if (!await isClearPending()) throw new Error('Clear marker failed readback')
+  }
 
-    for (const intent of validIntents) {
-      try {
-        const payload = await readVerifiedPayload(intent)
-        await options.execute(intent, payload)
-        await completeIntent(intent)
-      } catch (error) {
-        for (const id of intent.targetSessionIds) blockedSessionIds.add(id)
-        if (isLibraryReplayRepairError(error) && options.onRepairError) {
-          hasRepairError = true
-          options.onRepairError(error)
-          continue
-        }
-        throw error
-      }
-    }
+  /** Supersedes every pending operation: intents first, so no staged input can publish after this point. */
+  async function clearOperations() {
+    for (const fileName of await listIntentNames()) await io.remove(`intents/${fileName}`)
+    await io.remove('intents')
+    await io.remove('staging')
+    await io.remove('repair')
+    if ((await listIntentNames()).length > 0) throw new Error('Pending library operations could not be removed')
+  }
 
-    return { blockedSessionIds, hasRepairError }
+  async function endClear() {
+    await io.remove(clearMarkerPath)
   }
 
   async function collectReferencedImageUris(): Promise<string[]> {
     const uris: string[] = []
-    for (const fileName of await listIntentFiles()) {
+    for (const fileName of await listIntentNames()) {
       const raw = await io.read(`intents/${fileName}`)
-      if (raw === null) continue
+      if (raw === null) throw new LibraryReplayRepairError('corrupt-intent', `Pending library intent ${fileName} is unreadable`)
       const intent = parseIntent(raw, fileName)
       uris.push(...intent.referencedImageUris)
     }
@@ -354,9 +381,18 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
       const raw = await io.read(inputPath)
       if (raw === null) continue
       try {
-        uris.push(...extractImageUrisFromStagedJson(raw))
+        uris.push(...stagedSessionImageUris(raw))
       } catch {
         throw new LibraryReplayRepairError('corrupt-staged-input', `Staged input ${inputPath} is unreadable`, opDir)
+      }
+    }
+    for (const fileName of await io.list('repair')) {
+      const raw = await io.read(`repair/${fileName}`)
+      if (raw === null) continue
+      try {
+        uris.push(...stagedSessionImageUris(raw))
+      } catch {
+        throw new LibraryReplayRepairError('corrupt-staged-input', `Repair copy ${fileName} is unreadable`)
       }
     }
     return [...new Set(uris)]
@@ -364,9 +400,13 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
 
   return {
     stageAndPublish,
+    listPending,
     readVerifiedPayload,
     completeIntent,
-    replayPending,
+    retainForRepair,
+    beginClear,
+    clearOperations,
+    endClear,
     collectReferencedImageUris,
   }
 }

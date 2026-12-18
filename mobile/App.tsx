@@ -46,8 +46,8 @@ import type { OperationGuard } from './practiceOperations'
 import { createPracticeSessionId, drawingFromPracticeSource, makePracticeSource } from './src/data/practiceSource'
 import { makePracticeSaveSignature } from './src/data/previousWork'
 import {
-  drawingPreferencesKey, familyActivityKey, learningProgressKey, legacyPracticeAutosavePrefix,
-  localSettingKeys, modePreferenceKey, parentSetupSeenKey, previousWorkIndexKey, previousWorkSessionPrefix,
+  drawingPreferencesKey, familyActivityKey, learningProgressKey,
+  localSettingKeys, modePreferenceKey, parentSetupSeenKey,
   resumeContextKey, savedAlignmentKey,
 } from './src/data/storageKeys'
 import { previousWorkStorage, queueDrawingPreferencesOperation, readLocalSetting, writeLocalSetting } from './src/data/nativeStorage'
@@ -346,10 +346,9 @@ async function deletePreviousWorkSession(sessionId: string, preserveUris: string
 async function deleteAllPreviousWorkSessions() {
   return queuePreviousWorkWrite(async () => {
     await queueDrawingPreferencesOperation(() => AsyncStorage.multiRemove(localSettingKeys))
-    const keys = await AsyncStorage.getAllKeys()
-    const traceBuddyKeys = keys.filter((key) => localSettingKeys.some((settingKey) => settingKey === key) || key === previousWorkIndexKey || key.startsWith(previousWorkSessionPrefix) || key.startsWith(legacyPracticeAutosavePrefix))
-    if (traceBuddyKeys.length > 0) await AsyncStorage.multiRemove(traceBuddyKeys)
-    await previousWorkStorage.clearSessionFilesInQueue()
+    // The library clear writes a durable marker before removing drawings, legacy rows and pending upgrades, and
+    // the next launch finishes it before reading anything, so an interrupted Delete all can't bring work back.
+    await previousWorkStorage.clearAllSessionsInQueue()
     practicePreviewCache.clear()
     activeStoredImageUris.clear()
     try {
