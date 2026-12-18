@@ -4,7 +4,7 @@ import type { RefObject } from 'react'
 import {
   canEnterARChildMode, canLockARPlacement, initialARNativeState, isCurrentAREvent, normalizeARNativeState,
 } from '../ar/arTraceState'
-import type { ARNativeState } from '../ar/arTraceState'
+import type { ARNativeState, ARPlaceRequest } from '../ar/arTraceState'
 import { initialStickState, originOf, stickTransition, trustedNativeState } from './paperLockModel'
 import type { StickEvent, StickResult, StickState } from './paperLockModel'
 import { paperTheme } from './paperTheme'
@@ -13,7 +13,7 @@ export type StickTransitionHandler = (before: StickState, next: StickResult) => 
 
 // Every mounted AR view gets a new key, so a view created after the last one is never mistaken for it.
 let lastViewKey = 0
-/** A key for a newly mounted AR view (its viewKey prop). */
+/** A key for a newly mounted AR view (its viewKey prop), in Stick to paper and the private dev kit. */
 export function nextARViewKey() {
   lastViewKey += 1
   return lastViewKey
@@ -112,8 +112,8 @@ export function useStickPlacement(guideUri: string | null, onTransition: RefObje
     })
   }, [dispatch])
 
-  const { attempt, origin } = stick
-  const placeRequest = useMemo(() => ({ attempt, view: origin.view, session: origin.arSession }), [attempt, origin])
+  const { attempt, origin, relocks } = stick
+  const placeRequest = useMemo<ARPlaceRequest>(() => ({ attempt, view: origin.view, session: origin.arSession, relocks }), [attempt, origin, relocks])
   return {
     stick, stickRef, dispatch, current, placementReady, childModeReady, lock, receive, depart, attach,
     /** What the native view receives: the session, the latest attempt with its origin and every cancellation. */

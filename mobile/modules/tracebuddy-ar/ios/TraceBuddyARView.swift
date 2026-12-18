@@ -9,6 +9,9 @@ enum TraceBuddyARPlacementMode {
   case marker
 }
 
+/// How old a frame or candidate may be, and the longest gap between delivered frames, before evidence breaks.
+private let traceBuddyFrameLifetime: TimeInterval = 0.5
+
 @MainActor
 final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoachingOverlayViewDelegate, TraceBuddyARCameraHost, @unchecked Sendable {
   let onStateChange = EventDispatcher()
@@ -38,7 +41,10 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   private var sessionStartedAt: TimeInterval = 0
   private var cameraTrackingState: ARCamera.TrackingState = .notAvailable
   nonisolated private let frameUpdateGate = ARFrameUpdateGate()
-  private let candidateLifetime: TimeInterval = 0.5
+  private let candidateLifetime = traceBuddyFrameLifetime
+  // Every delivered frame, before the gate: a gap longer than the frame lifetime breaks the evidence (#94).
+  nonisolated private let frameStream = TraceBuddyFrameStreamMonitor(lifetime: traceBuddyFrameLifetime)
+  private let framesStoppedMessage = "Tracking frames stopped. Hold still, then lock the guide again."
   private var active = true
   private var sessionRunning = false
   private var hasAppeared = false
@@ -200,25 +206,29 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     emitPlacementState()
   }
 
-  /// Stick to paper's request: the attempt with the view and AR session of the preview it was based on. One
-  /// delayed across a restart, reset or remount is refused and acknowledged as void, before JS hears of it.
+  /// A placement request (Stick to paper and the private dev kit): the attempt with the view and AR session of
+  /// the preview it was based on. One delayed across a restart, reset, remount or a break in the evidence is
+  /// refused and acknowledged as void, before JS hears of it. A new attempt drops any held lock and waits for an
+  /// observation after the last invalidation; a relock confirms the same live hold, or is refused.
   func placeIfNeeded(_ request: TraceBuddyPlaceRequest?) {
     guard let request else { return }
-    place(request.attempt, origin: request.origin)
-  }
-
-  /// The private dev kit's integer request, bound to the session current when it arrives.
-  func placeIfNeeded(_ revision: Int) { place(revision, origin: nil) }
-
-  /// A new attempt drops any held lock: it waits for an observation after the last invalidation.
-  private func place(_ attempt: Int, origin: TraceBuddyPlacementOrigin?) {
+    // A frame gap the frame loop hasn't handled yet breaks the hold first: a relock never confirms across it.
+    if sessionRunning, frameStream.takeGap() { loseEvidence(message: framesStoppedMessage) }
     let held = isLocked
-    let outcome = placements.request(attempt, origin: origin, now: CACurrentMediaTime())
-    guard outcome != .ignored else { return }
-    if held { releaseLock() }
-    guard outcome == .accepted else { return emitPlacementState() }
-    // Re-query now: the last preview event is not authority to place a guide.
-    updatePlacement()
+    switch placements.request(request, now: CACurrentMediaTime()) {
+    case .ignored:
+      return
+    case .relocked:
+      // The same placement, exactly where it is: no raycast. JS enters child mode only on this answer.
+      emitPlacementState()
+    case .refused:
+      if held { releaseLock() }
+      emitPlacementState()
+    case .accepted:
+      if held { releaseLock() }
+      // Re-query now: the last preview event is not authority to place a guide.
+      updatePlacement()
+    }
   }
 
   /// JS cancelled every attempt through `revision` (timeout, Done, Reset, leaving or losing tracking): drop
@@ -268,6 +278,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
 
     invalidateTracking()
     sessionStartedAt = CACurrentMediaTime()
+    frameStream.restart(at: sessionStartedAt)
     let config = makeConfiguration()
     var options: ARSession.RunOptions = []
     if resetTracking { options = [.resetTracking, .removeExistingAnchors] }
@@ -430,6 +441,8 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     guard active, hasAppeared, sessionRunning else { return }
     // Re-arm on processed frames, independently of deduplicated bridge emits.
     // The locked Surface path also needs a watchdog if ARKit stops delivering.
+    // A gap in the delivered frames voids before a returning frame counts, even if the watchdog hasn't run.
+    if frameStream.takeGap() { return loseEvidence(message: framesStoppedMessage) }
     defer { if candidateIsFresh { armFreshnessDeadline() } }
     guard cameraIsNormal else { return loseEvidence() }
     if placementMode == .marker {
@@ -492,6 +505,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   }
 
   nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
+    frameStream.record(frame.timestamp)
     guard frameUpdateGate.begin() else { return }
     Task { @MainActor [weak self, frameUpdateGate] in
       defer { frameUpdateGate.end() }
@@ -538,7 +552,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
         // Tolerate an early timer firing; frame age, never bridge receipt time,
         // is authority. Healthy frames invalidate every prior deadline token.
         if self.candidateIsFresh { self.armFreshnessDeadline(); return }
-        self.loseEvidence(message: "Tracking frames stopped. Hold still, then lock the guide again.")
+        self.loseEvidence(message: self.framesStoppedMessage)
       }
     }
     freshnessTimer = timer

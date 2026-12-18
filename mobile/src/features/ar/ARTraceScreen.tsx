@@ -18,8 +18,11 @@ import { captureRef, releaseCapture } from 'react-native-view-shot'
 
 import type { Drawing } from '@tracebuddy/shared'
 import TraceBuddyARView from '../../../modules/tracebuddy-ar/src/TraceBuddyARView'
+import type { TraceBuddyARViewProps } from '../../../modules/tracebuddy-ar/src/TraceBuddyAR.types'
 import { isTraceBuddyARSupported } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
+import { nextARViewKey } from '../paper/useStickPlacement'
 import {
+  answersARPlaceRequest,
   arDisplayCopy,
   arPagePresets,
   arTrackingAdvice,
@@ -31,10 +34,12 @@ import {
   isCurrentAREvent,
   currentARGuide,
   arGuideGenerationKey,
+  nextARPlaceRequest,
+  noARPlaceRequest,
   normalizeARNativeState,
 } from './arTraceState'
 import { prepareARGuide } from './arGuideCapture'
-import type { ARGuideCapture, ARNativeState, ARPagePreset, ARPlacementMode } from './arTraceState'
+import type { ARGuideCapture, ARNativeState, ARPagePreset, ARPlaceRequest, ARPlacementMode } from './arTraceState'
 
 type UploadedGuide = { uri: string; name: string }
 
@@ -116,6 +121,13 @@ function GuideTexture({
   )
 }
 
+/** One mounted AR view with its own key, so every Lock tap names the view (and session) it was made on (#94). */
+function DevKitARView({ onView, ...props }: TraceBuddyARViewProps & { onView: (key: number) => void }) {
+  const [viewKey] = useState(nextARViewKey)
+  useLayoutEffect(() => { onView(viewKey) }, [onView, viewKey])
+  return <TraceBuddyARView {...props} viewKey={viewKey} />
+}
+
 export default function ARTraceScreen(props: Props) {
   // A different drawing starts a new capture/native generation, even if the
   // parent changes A → B → A before an earlier capture has completed.
@@ -153,7 +165,11 @@ function ARTraceSession(props: Props) {
   const [rotation, setRotation] = useState(0)
   const [offsetX, setOffsetX] = useState(0)
   const [offsetY, setOffsetY] = useState(0)
-  const [placeRevision, setPlaceRevision] = useState(0)
+  // The latest Lock tap, bound to the view and AR session of the preview it was made on: one delayed across a
+  // lost and recovered marker, a restart or a remount is refused by the native view (#94).
+  const [placeRequest, setPlaceRequest] = useState<ARPlaceRequest>(noARPlaceRequest)
+  const [mountedView, setMountedView] = useState(0)
+  const mountedViewRef = useRef(0)
   const [resetRevision, setResetRevision] = useState(0)
   const expectedResetRevision = useRef(0)
   const [controlsOpen, setControlsOpen] = useState(true)
@@ -165,12 +181,13 @@ function ARTraceSession(props: Props) {
   const guideUri = currentARGuide(guideCapture, guideKey)
   const expectedGuide = useRef({ key: guideKey, uri: guideUri })
   useLayoutEffect(() => { expectedGuide.current = { key: guideKey, uri: guideUri } }, [guideKey, guideUri])
-  const currentNativeState = isCurrentAREvent(nativeState, resetRevision, guideUri) ? nativeState : initialARNativeState
+  const currentNativeState = isCurrentAREvent(nativeState, resetRevision, guideUri) && nativeState.viewKey === mountedView ? nativeState : initialARNativeState
   const displayState = deriveARDisplayState(currentNativeState, placementMode)
   const displayCopy = arDisplayCopy[displayState]
   const trackingAdvice = arTrackingAdvice(currentNativeState)
   const placementReady = canLockARPlacement(currentNativeState, placementMode)
-  const childModeReady = canEnterARChildMode(currentNativeState)
+  // Only the answer to the latest tap counts as locked.
+  const childModeReady = canEnterARChildMode(currentNativeState) && answersARPlaceRequest(currentNativeState, placeRequest)
 
   const resetPlacement = useCallback(() => {
     // Advance synchronously, before native receives the prop or queued events.
@@ -179,6 +196,13 @@ function ARTraceSession(props: Props) {
     setNativeState(initialARNativeState)
     setChildMode(false)
     setControlsOpen(true)
+  }, [])
+
+  // A newly mounted native view: its own events from now on, and nothing from the one before.
+  const attachView = useCallback((key: number) => {
+    mountedViewRef.current = key
+    setMountedView(key)
+    setNativeState(initialARNativeState)
   }, [])
 
   const handleCaptureReady = useCallback(() => {
@@ -294,8 +318,9 @@ function ARTraceSession(props: Props) {
       <StatusBar style="light" hidden={childModeActive} />
       <GuideTexture key={guideKey} captureTarget={captureTarget} pagePreset={pagePreset} selectedDrawing={selectedDrawing} uploadedImage={uploadedImage} onReady={handleCaptureReady} onError={() => { if (expectedGuide.current.key === guideKey) setCaptureErrorKey(guideKey) }} />
       {guideUri ? (
-        <TraceBuddyARView
+        <DevKitARView
           key={guideUri}
+          onView={attachView}
           style={StyleSheet.absoluteFill}
           active
           // An explicit choice of this screen: no switch from the camera screen to admit.
@@ -309,13 +334,14 @@ function ARTraceSession(props: Props) {
           offsetYmeters={offsetY}
           paperWidthMeters={page.widthMeters}
           paperHeightMeters={page.heightMeters}
-          placeRevision={placeRevision}
+          placeRequest={placeRequest}
           resetRevision={resetRevision}
           onStateChange={(event) => {
             const nextState = normalizeARNativeState(event.nativeEvent)
+            if (nextState.viewKey !== mountedViewRef.current) return
             if (!isCurrentAREvent(nextState, expectedResetRevision.current, expectedGuide.current.uri)) return
             setNativeState(nextState)
-            if (childMode && !canEnterARChildMode(nextState)) {
+            if (childMode && !(canEnterARChildMode(nextState) && answersARPlaceRequest(nextState, placeRequest))) {
               setChildMode(false)
               setControlsOpen(true)
             }
@@ -363,7 +389,7 @@ function ARTraceSession(props: Props) {
               </View>
               <View style={styles.nudgeGroup}><Text style={styles.adjustLabel}>Precise nudge</Text><View style={styles.segmentRow}><ARControlButton label="Nudge left" onPress={() => setOffsetX((value) => clampARValue(value - 0.005, -0.25, 0.25))} /><ARControlButton label="Nudge up" onPress={() => setOffsetY((value) => clampARValue(value - 0.005, -0.25, 0.25))} /><ARControlButton label="Nudge down" onPress={() => setOffsetY((value) => clampARValue(value + 0.005, -0.25, 0.25))} /><ARControlButton label="Nudge right" onPress={() => setOffsetX((value) => clampARValue(value + 0.005, -0.25, 0.25))} /></View></View>
               <View style={styles.actionRow}>
-                <Pressable style={[styles.placeButton, !placementReady && styles.buttonDisabled]} disabled={!placementReady} accessibilityState={{ disabled: !placementReady }} onPress={() => setPlaceRevision((value) => value + 1)} accessibilityRole="button"><Text style={styles.placeButtonText}>Lock to paper</Text></Pressable>
+                <Pressable style={[styles.placeButton, !placementReady && styles.buttonDisabled]} disabled={!placementReady} accessibilityState={{ disabled: !placementReady }} onPress={() => setPlaceRequest((previous) => nextARPlaceRequest(previous, currentNativeState))} accessibilityRole="button"><Text style={styles.placeButtonText}>Lock to paper</Text></Pressable>
                 <Pressable style={styles.resetButton} onPress={resetPlacement} accessibilityRole="button"><Text style={styles.resetButtonText}>Reset</Text></Pressable>
               </View>
               <Pressable style={[styles.childButton, !childModeReady && styles.buttonDisabled]} disabled={!childModeReady} accessibilityState={{ disabled: !childModeReady }} onPress={() => { setControlsOpen(false); setChildMode(true) }} accessibilityRole="button"><Text style={[styles.childButtonText, !childModeReady && styles.disabledButtonText]}>Start child trace</Text></Pressable>

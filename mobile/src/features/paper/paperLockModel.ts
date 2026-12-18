@@ -6,6 +6,8 @@
 // Lock waits for the acknowledgement and a later observation before placing again (#94). Each attempt also
 // carries the origin of the preview it came from (the mounted view and its AR session): the native view refuses
 // a request from another view or session, and only an answer from that origin can finish or keep a placement.
+// Relock after an intentional Unlock is a new attempt too: the phone must confirm that it still holds the same
+// placement (`relocks`) before child mode starts, so a cached "ready" can never revive a hold the phone voided.
 import type { ARNativeState } from '../ar/arTraceState'
 
 export type StickPhase = 'adjusting' | 'placing' | 'child' | 'celebrating'
@@ -20,12 +22,14 @@ export type StickState = {
   cancelledThrough: number
   /** The view and AR session of the preview the latest attempt was based on. */
   origin: StickOrigin
+  /** For a relock, the held attempt the latest attempt asks the phone to confirm; 0 when it places afresh. */
+  relocks: number
 }
 
 /** The native view (viewKey) and AR session (arSession) a preview or answer came from. */
 export type StickOrigin = { view: number; arSession: number }
 
-export const initialStickState: StickState = { phase: 'adjusting', session: 0, attempt: 0, cancelledThrough: 0, origin: { view: 0, arSession: 0 } }
+export const initialStickState: StickState = { phase: 'adjusting', session: 0, attempt: 0, cancelledThrough: 0, origin: { view: 0, arSession: 0 }, relocks: 0 }
 
 export function originOf(native: Pick<ARNativeState, 'viewKey' | 'arSession'>): StickOrigin {
   return { view: native.viewKey, arSession: native.arSession }
@@ -77,7 +81,15 @@ function cancel(state: StickState, effect: StickEffect, phase: StickPhase = 'adj
 
 /** A new attempt supersedes every earlier one, so the native view drops any lock it still holds. */
 function place(state: StickState, origin: StickOrigin): StickResult {
-  return { state: { ...state, phase: 'placing', cancelledThrough: state.attempt, attempt: state.attempt + 1, origin }, effect: 'place' }
+  return { state: { ...state, phase: 'placing', cancelledThrough: state.attempt, attempt: state.attempt + 1, origin, relocks: 0 }, effect: 'place' }
+}
+
+/**
+ * Relock after an intentional unlock: a new attempt that asks the phone to confirm it still holds `state.attempt`.
+ * It cancels nothing, so the phone keeps the placement exactly where it is; child mode waits for its answer.
+ */
+function relock(state: StickState): StickResult {
+  return { state: { ...state, phase: 'placing', attempt: state.attempt + 1, relocks: state.attempt }, effect: 'place' }
 }
 
 export function stickTransition(state: StickState, event: StickEvent): StickResult {
@@ -87,9 +99,10 @@ export function stickTransition(state: StickState, event: StickEvent): StickResu
     if (phase !== 'adjusting') return to(state, phase, null)
     // The phone hasn't acknowledged the last cancellation yet: its old placement may still be there.
     if (event.nativeCancelled < state.cancelledThrough) return to(state, phase, 'waiting')
-    // Relock after an intentional unlock: the same, uncancelled placement is still held with continuous evidence.
+    // Relock after an intentional unlock: the same, uncancelled placement seems still held with continuous
+    // evidence. That is only what the screen last heard, so the phone confirms it before child mode.
     if (live(state) && event.nativeAttempt === state.attempt && sameOrigin(event.nativeOrigin, state.origin) && event.childModeReady) {
-      return to(state, 'child', 'enterChild')
+      return relock(state)
     }
     // Otherwise place again from a later observation (the native view requires one for every new attempt).
     if (event.placementReady) return place(state, event.nativeOrigin)
@@ -103,6 +116,8 @@ export function stickTransition(state: StickState, event: StickEvent): StickResu
     const voided = live(state) && (event.nativeCancelled >= state.attempt || !sameOrigin(event.nativeOrigin, state.origin))
     const answer = event.nativeAttempt === state.attempt && sameOrigin(event.nativeOrigin, state.origin)
     if (phase === 'placing') {
+      // The phone refused a relock: the hold it was to confirm is gone. Check the guide, then Lock places afresh.
+      if (state.relocks > 0 && voided) return cancel(state, 'trackingLost')
       // The first eligible frame found no paper (tracking itself is fine): back to adjusting, Lock can retry.
       if (event.trackingOk && answer && event.placement === 'none') return cancel(state, 'notFound')
       if (!event.trackingOk || voided) return cancel(state, 'cancelled')

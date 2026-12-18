@@ -25,6 +25,24 @@ export type ARNativeState = {
   message?: string
 }
 
+/**
+ * A placement request for the native view (`placeRequest`): the attempt, the view (`viewKey`) and AR session
+ * (`arSession`) of the preview it was based on, and for a relock the held attempt it confirms (0 otherwise).
+ */
+export type ARPlaceRequest = { attempt: number; view: number; session: number; relocks: number }
+
+export const noARPlaceRequest: ARPlaceRequest = { attempt: 0, view: 0, session: 0, relocks: 0 }
+
+/** The private dev kit's Lock tap: the next attempt, bound to the view and AR session of the preview shown. */
+export function nextARPlaceRequest(previous: ARPlaceRequest, preview: Pick<ARNativeState, 'viewKey' | 'arSession'>): ARPlaceRequest {
+  return { attempt: previous.attempt + 1, view: preview.viewKey, session: preview.arSession, relocks: 0 }
+}
+
+/** Whether a native state answers this request: its attempt, from the view and AR session it was sent to. */
+export function answersARPlaceRequest(state: Pick<ARNativeState, 'viewKey' | 'arSession' | 'placeRevision'>, request: ARPlaceRequest) {
+  return request.attempt > 0 && state.placeRevision === request.attempt && state.viewKey === request.view && state.arSession === request.session
+}
+
 export type ARDisplayState =
   | 'checkingSupport'
   | 'initializing'

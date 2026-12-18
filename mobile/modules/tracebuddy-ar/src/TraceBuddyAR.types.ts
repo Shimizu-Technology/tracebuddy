@@ -1,5 +1,5 @@
 import type { StyleProp, ViewStyle } from 'react-native';
-import type { ARNativeState, ARPlacementMode } from '../../../src/features/ar/arTraceState';
+import type { ARNativeState, ARPlaceRequest, ARPlacementMode } from '../../../src/features/ar/arTraceState';
 
 export type TraceBuddyARViewProps = {
   active?: boolean;
@@ -12,15 +12,14 @@ export type TraceBuddyARViewProps = {
   offsetYmeters: number;
   paperWidthMeters: number;
   paperHeightMeters: number;
-  /** The private dev kit's placement request, bound to the native session current when it arrives. */
-  placeRevision?: number;
   /**
-   * Stick to paper's placement request: the attempt with the `viewKey` and `arSession` of the preview it came from,
-   * in one object so prop order can't split them. A request from another view or session is refused and
-   * acknowledged as void (`cancelRevision`).
+   * The placement request (Stick to paper and the private dev kit): the attempt with the `viewKey` and `arSession`
+   * of the preview it came from, in one object so prop order can't split them. A request from another view or
+   * session is refused and acknowledged as void (`cancelRevision`). `relocks` asks the view to confirm it still
+   * holds that attempt's placement (after an intentional Unlock); if not, the relock is refused the same way.
    */
-  placeRequest?: { attempt: number; view: number; session: number };
-  /** This mounted view's identity, echoed as `viewKey` in every state event (Stick to paper). */
+  placeRequest?: ARPlaceRequest;
+  /** This mounted view's identity, echoed as `viewKey` in every state event. */
   viewKey?: number;
   resetRevision: number;
   /**

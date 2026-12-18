@@ -23,9 +23,8 @@ public final class TraceBuddyARModule: Module {
       Prop("paperWidthMeters") { (view, width: Double?) in view.setPaperWidth(width ?? 0.2159) }
       Prop("paperHeightMeters") { (view, height: Double?) in view.setPaperHeight(height ?? 0.2794) }
       Prop("viewKey") { (view, key: Int?) in view.setViewKey(key ?? 0) }
-      // Stick to paper: attempt, view and AR session in one object. The dev kit sends the integer placeRevision.
+      // Attempt, view, AR session and any relock in one object, from Stick to paper and the private dev kit.
       Prop("placeRequest") { (view, request: [String: Any]?) in view.placeIfNeeded(TraceBuddyPlaceRequest(request)) }
-      Prop("placeRevision") { (view, revision: Int?) in view.placeIfNeeded(revision ?? 0) }
       Prop("resetRevision") { (view, revision: Int?) in view.resetIfNeeded(revision ?? 0) }
       Prop("cancelRevision") { (view, revision: Int?) in view.cancelIfNeeded(revision ?? 0) }
       Prop("handoffIntent") { (view, intent: Int?) in view.setHandoffIntent(intent ?? 0) }

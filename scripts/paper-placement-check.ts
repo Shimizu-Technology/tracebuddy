@@ -1,7 +1,8 @@
 // #94 / #52: a cancelled Stick to paper placement loses all authority on the phone and on the screen.
 // Timeout, Done, Reset, leaving or losing the session invalidate it, including answers that arrive late; only
 // a fresh attempt from a later camera observation can lock again. An intentional Unlock alone may relock the
-// same placement while its evidence stays continuous. Synthetic events only; real ARKit needs a device.
+// same placement while its evidence stays continuous, once the phone confirms it still holds it. Synthetic
+// events only; real ARKit needs a device. The Swift ledger and the race orderings: paper-placement-race-check.ts.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 
@@ -53,8 +54,12 @@ const source = (path: string) => readFileSync(new URL(`../${path}`, import.meta.
   // Done after an intentional unlock: Done ends the placement, so Keep tracing then Lock can't jump back to it.
   const unlocked = run([lock({ attempt: 0, cancelled: 0 }), tracked({ attempt: 1, cancelled: 0 }), { type: 'unlock' }])
   assert.equal(unlocked.phase, 'adjusting')
-  assert.equal(stickTransition(unlocked, lock({ attempt: 1, cancelled: 0 }, { placement: false, child: true })).state.phase, 'child',
-    'an intentional unlock and relock reuses the still-valid placement')
+  // Relock asks the phone to confirm it still holds attempt 1 (scripts/paper-placement-race-check.ts, R3).
+  const relocking = stickTransition(unlocked, lock({ attempt: 1, cancelled: 0 }, { placement: false, child: true }))
+  assert.deepEqual([relocking.state.phase, relocking.state.attempt, relocking.state.relocks, relocking.state.cancelledThrough, relocking.effect],
+    ['placing', 2, 1, 0, 'place'], 'an intentional unlock and relock asks to keep the still-valid placement')
+  assert.equal(stickTransition(relocking.state, tracked({ attempt: 2, cancelled: 0 })).state.phase, 'child', 'and reuses it once confirmed')
+  assert.equal(stickTransition(relocking.state, tracked({ attempt: 1, cancelled: 0 })).state.phase, 'placing', 'the old lock is no confirmation')
   // A new attempt instead of a relock supersedes the unlocked one: the phone is told to drop it.
   const superseding = stickTransition(unlocked, lock({ attempt: 1, cancelled: 0 }, { placement: true, child: false })).state
   assert.deepEqual([superseding.attempt, superseding.cancelledThrough], [2, 1], 'placing again cancels the earlier attempt')
@@ -113,7 +118,7 @@ const source = (path: string) => readFileSync(new URL(`../${path}`, import.meta.
     session: 'running', tracking: 'normal', candidateFresh: true, ...overrides,
   })
   const oldLock = native({ anchor: 'tracked', placement: 'locked' })
-  const cancelled: StickState = { phase: 'adjusting', session: 0, attempt: 1, cancelledThrough: 1, origin: { view: 1, arSession: 1 } }
+  const cancelled: StickState = { phase: 'adjusting', session: 0, attempt: 1, cancelledThrough: 1, origin: { view: 1, arSession: 1 }, relocks: 0 }
   assert.equal(canEnterARChildMode(trustedNativeState(oldLock, cancelled)), false, 'a cancelled lock is not shown as locked')
   const unlocked: StickState = { ...cancelled, cancelledThrough: 0 }
   assert.equal(canEnterARChildMode(trustedNativeState(oldLock, unlocked)), true, 'an unlocked, still-valid lock is')
@@ -156,8 +161,8 @@ const source = (path: string) => readFileSync(new URL(`../${path}`, import.meta.
   let hook = view()
   hook.attach(1)
   hook = view()
-  const request = (attempt: number) => ({ attempt, view: 1, session: 1 })
-  assert.deepEqual(hook.revisions, { resetRevision: 0, placeRequest: { attempt: 0, view: 0, session: 0 }, cancelRevision: 0 })
+  const request = (attempt: number, relocks = 0) => ({ attempt, view: 1, session: 1, relocks })
+  assert.deepEqual(hook.revisions, { resetRevision: 0, placeRequest: { attempt: 0, view: 0, session: 0, relocks: 0 }, cancelRevision: 0 })
   hook.receive(preview())
   hook = view()
   assert.equal(hook.placementReady, true)
@@ -198,16 +203,21 @@ const source = (path: string) => readFileSync(new URL(`../${path}`, import.meta.
   assert.equal(hook.stick.phase, 'child', 'the fresh placement succeeds')
   assert.equal(hook.childModeReady, true)
 
-  // Intentional unlock and relock reuses it; Done then cancels it, and Keep tracing can't revive it.
+  // Intentional unlock and relock reuses it once the phone confirms; Done then cancels it, and Keep tracing can't
+  // revive it.
   hook.dispatch({ type: 'unlock' })
   hook = view()
-  assert.equal(hook.lock().effect, 'enterChild', 'relock after an intentional unlock')
+  assert.equal(hook.lock().effect, 'place', 'relock after an intentional unlock asks the phone')
   hook = view()
+  assert.deepEqual(hook.revisions, { resetRevision: 0, placeRequest: request(3, 2), cancelRevision: 1 }, 'to confirm attempt 2')
+  hook.receive(locked({ placeRevision: 3, cancelRevision: 1 }))
+  hook = view()
+  assert.equal(hook.stick.phase, 'child', 'the confirmed relock')
   hook.dispatch({ type: 'unlock' })
   hook = view()
   hook.dispatch({ type: 'done' })
   hook = view()
-  assert.deepEqual(hook.revisions, { resetRevision: 0, placeRequest: request(2), cancelRevision: 2 }, 'Done cancels the unlocked placement on the phone')
+  assert.deepEqual(hook.revisions, { resetRevision: 0, placeRequest: request(3, 2), cancelRevision: 3 }, 'Done cancels the unlocked placement on the phone')
   hook.dispatch({ type: 'keepTracing' })
   hook = view()
   assert.equal(hook.childModeReady, false, 'the old lock is not shown as locked after Done')
@@ -216,12 +226,12 @@ const source = (path: string) => readFileSync(new URL(`../${path}`, import.meta.
   assert.equal(hook.stick.phase, 'adjusting')
 
   // Reset starts a new session: answers tagged with the old one are dropped before they reach the model.
-  hook.receive(event({ placeRevision: 2, cancelRevision: 2 }))
+  hook.receive(event({ placeRevision: 3, cancelRevision: 3 }))
   hook = view()
   hook.dispatch({ type: 'reset' })
   hook = view()
-  assert.deepEqual(hook.revisions, { resetRevision: 1, placeRequest: request(2), cancelRevision: 2 })
-  hook.receive(locked({ resetRevision: 0, placeRevision: 3, cancelRevision: 2 }))
+  assert.deepEqual(hook.revisions, { resetRevision: 1, placeRequest: request(3, 2), cancelRevision: 3 })
+  hook.receive(locked({ resetRevision: 0, placeRevision: 4, cancelRevision: 3 }))
   hook = view()
   assert.equal(hook.current.placement, 'none', 'an old-session answer is ignored')
   assert.equal(timers.pending(), 0, 'no placement timer is left behind')

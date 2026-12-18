@@ -8,6 +8,11 @@
 //  4. An accepted exit cancels placement synchronously, before navigation is queued, so a late answer can't
 //     enter child mode and drop Back.
 // Also: an evaluated miss retires the pending attempt, so a later surface never locks without a new tap.
+// The review of #140 at 910065a (R1–R4):
+//  R1. A tap delayed across a normal-tracking miss: the miss retires the preview it came from, once per gap.
+//  R2. A frame gap is found from the delivered frames, even when fresh frames arrive before the watchdog.
+//  R3. Relock after Unlock waits for the phone to confirm the same live hold; stale confirmations never count.
+//  R4. The private dev kit binds each tap to its preview's view and session, like Stick to paper.
 // The Swift ledger runs for real (macOS); the hooks run from their sources with fake timers and navigation.
 import assert from 'node:assert/strict'
 import { spawnSync } from 'node:child_process'
@@ -113,12 +118,9 @@ for keyFirst in [true, false] {
   expect(fresh.cancelledThrough == 4 && fresh.pending == nil, "and acknowledged (key first: \(keyFirst))")
   expect(fresh.request(5, origin: origin(fresh), now: 0.4) == .accepted, "the new view's own request works (key first: \(keyFirst))")
 }
-// The dev kit's integer request (no origin) still binds to the current session.
-var devKit = Ledger()
-_ = devKit.sessionEnded(now: 0)
-expect(devKit.request(1, origin: nil, now: 1) == .accepted, "an integer request is accepted")
-expect(devKit.evaluate(observedAt: 1.1, found: true, canPlace: true, now: 1.1) == .locked(1), "and locks")
 expect(TraceBuddyPlaceRequest(["attempt": 3, "view": 2, "session": 5]) == .init(attempt: 3, origin: .init(view: 2, session: 5)), "the request object parses")
+expect(TraceBuddyPlaceRequest(["attempt": 3, "view": 2, "session": 5, "relocks": 2]) == .init(attempt: 3, origin: .init(view: 2, session: 5), relocks: 2), "with the attempt a relock confirms")
+expect(TraceBuddyPlaceRequest(["attempt": 3, "view": 2, "session": 5, "relocks": 0.5]) == nil, "never a fractional relock")
 expect(TraceBuddyPlaceRequest(["attempt": 3, "view": 2]) == nil && TraceBuddyPlaceRequest(nil) == nil, "an incomplete request is no request")
 expect(TraceBuddyPlaceRequest(["attempt": 1.5, "view": 2, "session": 5]) == nil, "nor a fractional one")
 
@@ -144,8 +146,10 @@ for cancelFirst in [true, false] {
 var miss = started()
 _ = miss.cancel(through: 0, now: 0)
 _ = miss.request(1, origin: origin(miss), now: 1)
+let missOrigin = origin(miss)
 expect(miss.evaluate(observedAt: 1.1, found: false, canPlace: false, now: 1.1) == .retired(1), "a miss retires attempt 1")
 expect(miss.cancelledThrough == 1 && miss.pending == nil, "acknowledged as void")
+expect(origin(miss) == missOrigin, "from the attempt's own origin, so the screen hears \"no paper\"")
 expect(miss.evaluate(observedAt: 1.2, found: true, canPlace: true, now: 1.2) == .preview, "the next surface doesn't lock without a tap")
 expect(miss.request(2, origin: origin(miss), now: 1.3) == .accepted, "a second tap")
 expect(miss.evaluate(observedAt: 1.4, found: true, canPlace: true, now: 1.4) == .locked(2), "places")
@@ -154,10 +158,111 @@ _ = stale.request(1, origin: origin(stale), now: 1)
 _ = stale.evaluate(observedAt: 1.1, found: true, canPlace: true, now: 1.1)
 _ = stale.cancel(through: 1, now: 5)
 _ = stale.request(2, origin: origin(stale), now: 5.1)
+let staleOrigin = origin(stale)
 expect(stale.evaluate(observedAt: 4.9, found: false, canPlace: false, now: 5.2) == .waiting, "an old frame's miss doesn't decide")
+expect(origin(stale) == staleOrigin, "nor retire anything")
 expect(stale.pending == .init(attempt: 2, session: stale.session), "the attempt keeps waiting")
 expect(stale.evaluate(observedAt: 5.3, found: true, canPlace: false, now: 5.3) == .preview && stale.pending != nil, "nor a frame it can't use yet")
 expect(stale.evaluate(observedAt: 5.4, found: true, canPlace: true, now: 5.4) == .locked(2), "the first eligible frame locks")
+
+// Review of #140 at 910065a.
+// R1. A tap delayed across a normal-tracking miss: the miss retires the preview it was based on (once per gap),
+//     even though the phone has no pending attempt yet, so the delayed tap is refused when the surface returns.
+var crossing = started()
+expect(crossing.evaluate(observedAt: 1, found: true, canPlace: true, now: 1) == .preview, "R1: ready before the tap")
+let tappedPreview = crossing.origin
+expect(crossing.evaluate(observedAt: 1.1, found: false, canPlace: false, now: 1.1) == .nothing, "R1: the raycast misses before the tap arrives")
+let afterMiss = crossing.origin
+expect(afterMiss != tappedPreview, "R1: the miss retires the preview the tap was based on")
+_ = crossing.evaluate(observedAt: 1.15, found: false, canPlace: false, now: 1.15)
+expect(crossing.origin == afterMiss, "R1: once per gap, not on every missed frame")
+expect(crossing.evaluate(observedAt: 1.2, found: true, canPlace: true, now: 1.2) == .preview, "R1: the surface returns")
+expect(crossing.request(1, origin: tappedPreview, now: 1.3) == .refused && crossing.cancelledThrough == 1, "R1: the delayed tap is refused and acknowledged")
+expect(crossing.evaluate(observedAt: 1.4, found: true, canPlace: true, now: 1.4) == .preview && !crossing.holdsLock, "R1: no lock without a fresh tap")
+expect(crossing.request(2, origin: origin(crossing), now: 1.5) == .accepted, "R1: the fresh preview takes a fresh tap")
+expect(crossing.evaluate(observedAt: 1.6, found: true, canPlace: true, now: 1.6) == .locked(2), "R1: which locks")
+var searching = started()
+let unseen = searching.origin
+_ = searching.evaluate(observedAt: 1, found: false, canPlace: false, now: 1)
+expect(searching.origin == unseen, "R1: a miss with no preview before it has nothing to retire")
+// The same for a marker that leaves and comes back (the dev kit's Marker Lock, R4).
+var marker = started()
+_ = marker.evaluate(observedAt: 1, found: true, canPlace: true, now: 1)
+let markerTap = TraceBuddyPlaceRequest(attempt: 1, origin: marker.origin)
+_ = marker.evaluate(observedAt: 1.1, found: false, canPlace: false, now: 1.1)
+_ = marker.evaluate(observedAt: 1.2, found: true, canPlace: true, now: 1.2)
+expect(marker.request(markerTap, now: 1.3) == .refused, "R4: a tap delayed across a lost marker is refused when it is recovered")
+
+// R2. The delivered frame stream: a gap longer than the frame lifetime is found from the frames themselves, even
+//     when fresh frames arrive before the watchdog runs; healthy frames are never a gap.
+var stream = TraceBuddyFrameStream(lifetime: 0.5)
+stream.restart(at: 10)
+stream.record(9.8)
+var t = 10.0
+while t < 12 { stream.record(t); t += 1.0 / 60 }
+expect(!stream.takeGap(), "R2: healthy 60 Hz frames are no gap")
+stream.record(t + 0.2)
+expect(!stream.takeGap(), "R2: a few dropped frames are no gap")
+stream.record(t + 0.7)
+expect(!stream.takeGap(), "R2: exactly the lifetime is still continuous")
+stream.record(t + 1.3)
+stream.record(t + 1.31)
+stream.record(t + 1.32)
+expect(stream.takeGap(), "R2: a 0.6 s gap is found, though fresh frames followed it")
+expect(!stream.takeGap(), "R2: and reported once")
+stream.record(t + 1.0)
+expect(!stream.takeGap(), "R2: an out-of-order older frame is no gap")
+stream.record(t + 2)
+stream.restart(at: t + 5)
+expect(!stream.takeGap(), "R2: a restart drops a gap from the previous run")
+stream.record(t + 4.9)
+stream.record(t + 5.6)
+expect(!stream.takeGap(), "R2: the first frame of a run, and frames from before it, are no gap")
+// The held Surface lock does not survive the gap, and the returning frames only preview.
+var gapped = started()
+_ = gapped.request(1, origin: origin(gapped), now: 1)
+_ = gapped.evaluate(observedAt: 1.1, found: true, canPlace: true, now: 1.1)
+expect(gapped.holdsLock, "R2: locked before the gap")
+expect(gapped.evidenceLost(now: 2) && !gapped.holdsLock && gapped.cancelledThrough == 1, "R2: the gap voids the held lock")
+expect(gapped.evaluate(observedAt: 2.1, found: true, canPlace: true, now: 2.1) == .preview, "R2: returning frames only preview")
+
+// R3. Relock after an intentional Unlock confirms the same live hold on the phone, as a new attempt that keeps
+//     the exact placement. Anything that broke the hold refuses it.
+func lockedLedger() -> Ledger {
+  var ledger = started()
+  _ = ledger.request(1, origin: origin(ledger), now: 1)
+  _ = ledger.evaluate(observedAt: 1.1, found: true, canPlace: true, now: 1.1)
+  return ledger
+}
+var relock = lockedLedger()
+let floor = relock.observationFloor
+expect(relock.request(.init(attempt: 2, origin: origin(relock), relocks: 1), now: 2) == .relocked, "R3: continuous: the phone confirms the hold")
+expect(relock.locked == .init(attempt: 2, session: relock.session) && relock.holdsLock && relock.requested == 2 && relock.cancelledThrough == 0,
+       "R3: the same placement, now held by attempt 2")
+expect(relock.observationFloor == floor && relock.pending == nil, "R3: kept as it is, without a new observation")
+expect(relock.request(.init(attempt: 3, origin: origin(relock), relocks: 2), now: 3) == .relocked, "R3: and again after another Unlock")
+expect(relock.request(.init(attempt: 3, origin: origin(relock), relocks: 1), now: 3.1) == .ignored, "R3: a duplicate is ignored")
+for broken in ["lost", "cancelled", "restarted", "remounted", "other hold", "other origin"] {
+  var phone = lockedLedger()
+  var from = origin(phone)
+  var relocks = 1
+  switch broken {
+  case "lost": _ = phone.evidenceLost(now: 1.5)
+  case "cancelled": _ = phone.cancel(through: 1, now: 1.5)
+  case "restarted": _ = phone.sessionEnded(now: 1.5)
+  case "remounted": _ = phone.setView(9, now: 1.5)
+  case "other hold": relocks = 2 // not the attempt the phone holds
+  default: from = .init(view: from.view, session: from.session + 1)
+  }
+  expect(phone.request(.init(attempt: 2, origin: from, relocks: relocks), now: 2) == .refused, "R3: \(broken): the relock is refused")
+  expect(!phone.holdsLock && phone.cancelledThrough >= 2 && phone.pending == nil, "R3: \(broken): nothing held, and acknowledged")
+  expect(phone.evaluate(observedAt: 2.1, found: true, canPlace: true, now: 2.1) == .preview, "R3: \(broken): only a new tap places")
+}
+var superseded = lockedLedger()
+_ = superseded.request(2, origin: origin(superseded), now: 2)
+_ = superseded.evaluate(observedAt: 2.1, found: true, canPlace: true, now: 2.1)
+expect(superseded.request(.init(attempt: 2, origin: origin(superseded), relocks: 1), now: 2.2) == .ignored, "R3: a stale relock after a new attempt is ignored")
+expect(superseded.locked?.attempt == 2, "R3: and leaves the new placement alone")
 print("Swift placement race checks passed.")
 ` })
   assert.equal(swift.status, 0, swift.stderr || swift.stdout)
@@ -177,7 +282,7 @@ print("Swift placement race checks passed.")
   assert.match(body('loseEvidence'), /placements\.evidenceLost/)
   assert.match(body('observe'), /placements\.evaluate\(/, 'surface and marker observations go through the ledger')
   assert.equal(view.match(/observe\(/g)?.length, 3, 'from both placement modes')
-  assert.match(body('place(_ attempt'), /placements\.request\(attempt, origin: origin/)
+  assert.match(body('placeIfNeeded'), /placements\.request\(request, now:/)
   assert.match(body('setViewKey'), /placements\.setView/)
   assert.match(body('invalidateTracking'), /placements\.sessionEnded/)
   assert.match(body('resetSession'), /invalidateTracking\(\)/, 'a reset starts a new generation even before the session restarts')
@@ -186,7 +291,25 @@ print("Swift placement race checks passed.")
   const module = source('mobile/modules/tracebuddy-ar/ios/TraceBuddyARModule.swift')
   assert.match(module, /Prop\("placeRequest"\) \{ \(view, request: \[String: Any\]\?\) in view\.placeIfNeeded\(TraceBuddyPlaceRequest\(request\)\) \}/)
   assert.match(module, /Prop\("viewKey"\)/)
-  assert.match(module, /Prop\("placeRevision"\)/, 'the dev kit keeps its integer request')
+  assert.doesNotMatch(module, /Prop\("placeRevision"\)/, 'R4: no originless request remains, not even for the dev kit')
+  assert.doesNotMatch(source('mobile/modules/tracebuddy-ar/ios/TraceBuddyARPlacement.swift'), /TraceBuddyPlacementOrigin\?/, 'R4: every request has an origin')
+  // R2: every delivered frame is recorded before the main-actor gate, and a gap is acted on before the next frame.
+  const didUpdate = view.slice(view.indexOf('didUpdate frame: ARFrame'), view.indexOf('cameraDidChangeTrackingState'))
+  assert.ok(didUpdate.indexOf('frameStream.record(frame.timestamp)') >= 0
+    && didUpdate.indexOf('frameStream.record(frame.timestamp)') < didUpdate.indexOf('frameUpdateGate.begin()'), 'R2: frames are recorded before the gate')
+  assert.match(body('updatePlacement'), /if frameStream\.takeGap\(\) \{ return loseEvidence\(/, 'R2: a gap voids before a returning frame counts')
+  assert.ok(body('updatePlacement').indexOf('frameStream.takeGap()') < body('updatePlacement').indexOf('cameraIsNormal'), 'R2: before anything else')
+  assert.match(body('startSessionIfPossible'), /frameStream\.restart\(at: sessionStartedAt\)/, 'R2: each run starts its own stream')
+  // R3: a relock is answered from the ledger's confirmation, after any pending gap, without a new raycast.
+  assert.match(body('placeIfNeeded'), /frameStream\.takeGap\(\)/, 'R3: a pending gap breaks the hold before a relock is confirmed')
+  assert.match(body('placeIfNeeded'), /case \.relocked:\s*\n\s*\/\/[^\n]*\n\s*emitPlacementState\(\)/, 'R3: the confirmed hold is reported as it is')
+  // R4: the private dev kit binds every tap to its preview's view and session, and accepts only its own answer.
+  const devKit = source('mobile/src/features/ar/ARTraceScreen.tsx')
+  assert.doesNotMatch(devKit, /placeRevision=/, 'R4: the dev kit sends no bare integer')
+  assert.match(devKit, /placeRequest=\{placeRequest\}/)
+  assert.match(devKit, /viewKey=\{viewKey\}/)
+  assert.match(devKit, /nextARPlaceRequest\(/)
+  assert.match(devKit, /answersARPlaceRequest\(/)
   const screen = source('mobile/src/features/paper/PaperLockScreen.tsx')
   assert.match(screen, /placeRequest=\{placement\.revisions\.placeRequest\}/)
   assert.match(screen, /attach=\{placement\.attach\}/)
@@ -254,7 +377,7 @@ const locked = (overrides: Partial<ARNativeState> = {}) => event({ anchor: 'trac
   hook = s.render()
   hook.lock()
   hook = s.render()
-  assert.deepEqual(hook.revisions.placeRequest, { attempt: 1, view: 1, session: 3 }, 'the request names its preview\'s view and AR session')
+  assert.deepEqual(hook.revisions.placeRequest, { attempt: 1, view: 1, session: 3, relocks: 0 }, 'the request names its preview\'s view and AR session')
   // The phone restarted (session 4) before it heard the request: an answer from there never counts.
   hook.receive(locked({ arSession: 4, placeRevision: 1 }))
   hook = s.render()
@@ -298,7 +421,7 @@ const locked = (overrides: Partial<ARNativeState> = {}) => event({ anchor: 'trac
   assert.equal(hook.placementReady, true, 'the new view\'s preview is offered for Lock')
   hook.lock()
   hook = s.render()
-  assert.deepEqual(hook.revisions.placeRequest, { attempt: 2, view: 2, session: 1 }, 'the retry is addressed to the new view')
+  assert.deepEqual(hook.revisions.placeRequest, { attempt: 2, view: 2, session: 1, relocks: 0 }, 'the retry is addressed to the new view')
   // The old view's delayed events never count, whatever they claim.
   hook.receive(locked({ viewKey: 1, placeRevision: 2, cancelRevision: 1 }))
   hook = s.render()
@@ -363,6 +486,126 @@ for (const route of ['Close', 'system removal', 'expiry']) {
   hook = s.render()
   assert.deepEqual([left, s.ended.length, hook.stick.phase, hook.stick.cancelledThrough], [false, 0, 'child', 0], 'child mode is untouched')
   s.done()
+}
+
+// R3. Relock after an intentional Unlock waits for the phone to confirm the same live hold. A cached "ready" is
+//     not enough: the phone may have voided it already. Stale confirmations never count.
+const unlockedScreen = () => {
+  const s = screen()
+  let hook = s.render()
+  const detach = hook.attach(1)
+  hook.receive(preview())
+  hook = s.render()
+  hook.lock()
+  hook.receive(locked({ placeRevision: 1 }))
+  hook = s.render()
+  assert.equal(hook.stick.phase, 'child')
+  hook.dispatch({ type: 'unlock' })
+  hook.receive(locked({ placeRevision: 1 }))
+  hook = s.render()
+  assert.equal(hook.childModeReady, true, 'the cached state says the hold is still there')
+  hook.lock()
+  hook = s.render()
+  return { s, hook, detach }
+}
+{
+  const unlocked = unlockedScreen()
+  const { s } = unlocked
+  let { hook } = unlocked
+  assert.equal(hook.stick.phase, 'placing', 'R3: relock asks the phone before child mode')
+  assert.equal(childModeState.has(s.owner), false, 'R3: child mode is not armed yet')
+  assert.deepEqual(hook.revisions, { resetRevision: 0, placeRequest: { attempt: 2, view: 1, session: 1, relocks: 1 }, cancelRevision: 0 },
+    'R3: a new attempt that confirms attempt 1, without cancelling it')
+  hook.receive(locked({ placeRevision: 1 }))
+  hook = s.render()
+  assert.equal(hook.stick.phase, 'placing', 'R3: the old attempt\'s lock is no confirmation')
+  hook.receive(locked({ placeRevision: 2 }))
+  hook = s.render()
+  assert.equal(hook.stick.phase, 'child', 'R3: the phone confirmed the same hold')
+  assert.equal(s.effects.at(-1), 'enterChild')
+  s.done()
+}
+{
+  // The phone lost the hold, but the loss hasn't reached the screen: the relock is refused.
+  const unlocked = unlockedScreen()
+  const { s } = unlocked
+  let { hook } = unlocked
+  hook.receive(event({ arSession: 2, placeRevision: 2, cancelRevision: 2 }))
+  hook = s.render()
+  assert.equal(hook.stick.phase, 'adjusting', 'R3: refused: back to adjusting')
+  assert.equal(s.effects.at(-1), 'trackingLost', 'R3: with the check-and-lock-again message')
+  hook.receive(event({ arSession: 2, placeRevision: 1, cancelRevision: 1 }))
+  hook.receive(locked({ placeRevision: 2 }))
+  hook = s.render()
+  assert.equal(hook.stick.phase, 'adjusting', 'R3: the late loss and a stale confirmation change nothing')
+  hook.receive(preview({ arSession: 2, placeRevision: 2, cancelRevision: 2 }))
+  hook = s.render()
+  hook.lock()
+  hook = s.render()
+  assert.deepEqual(hook.revisions.placeRequest, { attempt: 3, view: 1, session: 2, relocks: 0 }, 'R3: the next Lock places afresh')
+  hook.receive(locked({ placeRevision: 2 }))
+  hook = s.render()
+  assert.equal(hook.stick.phase, 'placing', 'R3: a confirmation of the refused relock can\'t finish the new attempt')
+  s.done()
+}
+for (const cancelBy of ['done', 'reset', 'timeout']) {
+  const unlocked = unlockedScreen()
+  const { s } = unlocked
+  let { hook } = unlocked
+  if (cancelBy === 'timeout') s.timers.advance(paperThemeModule.paperTheme.timing.placementTimeoutMs)
+  else hook.dispatch({ type: cancelBy as 'done' | 'reset' })
+  hook = s.render()
+  assert.equal(hook.revisions.cancelRevision, 2, `R3: ${cancelBy} cancels the relock on the phone`)
+  hook.receive(locked({ placeRevision: 2, resetRevision: hook.stick.session }))
+  hook = s.render()
+  assert.notEqual(hook.stick.phase, 'child', `R3: ${cancelBy}: a late confirmation can't start child mode`)
+  if (cancelBy === 'done') { hook.dispatch({ type: 'keepTracing' }); hook = s.render() }
+  assert.equal(hook.childModeReady, false, `R3: ${cancelBy}: nor show the old hold as locked`)
+  s.done()
+}
+{
+  // Close while the phone confirms: the confirmation arrives before Back runs.
+  const unlocked = unlockedScreen()
+  const { s } = unlocked
+  let { hook } = unlocked
+  let left = false
+  hook.exit(() => { left = true })
+  hook.receive(locked({ placeRevision: 2 }))
+  hook = s.render()
+  assert.deepEqual([left, hook.stick.phase, childModeState.has(s.owner), hook.revisions.cancelRevision], [true, 'adjusting', false, 2], 'R3: exit wins')
+  s.done()
+}
+{
+  // Camera permission returns mid-relock: the old view's confirmation is ignored and the new view has no hold.
+  const unlocked = unlockedScreen()
+  const { s, detach } = unlocked
+  let { hook } = unlocked
+  detach()
+  hook.attach(2)
+  hook = s.render()
+  hook.receive(locked({ viewKey: 1, placeRevision: 2 }))
+  hook = s.render()
+  assert.equal(hook.stick.phase, 'placing', 'R3: the old view\'s confirmation is ignored')
+  hook.receive(event({ viewKey: 2, arSession: 1, placeRevision: 2, cancelRevision: 2 }))
+  hook = s.render()
+  assert.equal(hook.stick.phase, 'adjusting', 'R3: the new view refuses the relock')
+  assert.equal(childModeState.has(s.owner), false)
+  s.done()
+}
+
+// R4. The private dev kit: each tap is bound to the view and AR session of the preview it was based on, and only
+//     the answer to that request can enable child mode.
+{
+  const { nextARPlaceRequest, answersARPlaceRequest, noARPlaceRequest } = arTraceState
+  const shown = arTraceState.normalizeARNativeState(preview({ viewKey: 4, arSession: 6 }))
+  const tap = nextARPlaceRequest(noARPlaceRequest, shown)
+  assert.deepEqual(tap, { attempt: 1, view: 4, session: 6, relocks: 0 }, 'R4: the tap names its preview')
+  assert.deepEqual(nextARPlaceRequest(tap, shown), { attempt: 2, view: 4, session: 6, relocks: 0 }, 'R4: each tap is a new attempt')
+  const answer = (overrides: Partial<ARNativeState>) => arTraceState.normalizeARNativeState(locked({ viewKey: 4, arSession: 6, placeRevision: 1, ...overrides }))
+  assert.equal(answersARPlaceRequest(answer({}), tap), true, 'R4: its own answer')
+  assert.equal(answersARPlaceRequest(answer({ arSession: 7 }), tap), false, 'R4: not one from a recovered or restarted session')
+  assert.equal(answersARPlaceRequest(answer({ viewKey: 5 }), tap), false, 'R4: nor from a remounted view')
+  assert.equal(answersARPlaceRequest(answer({ placeRevision: 0 }), tap), false, 'R4: nor an older attempt')
 }
 
 console.log('Paper placement race checks passed.')

@@ -7,15 +7,18 @@ struct TraceBuddyPlacementOrigin: Equatable {
   let session: Int
 }
 
-/// A placement request from Stick to paper's `placeRequest` prop. The attempt, view and session arrive as one
-/// object, so prop delivery order can never pair an attempt with another session.
+/// A placement request from the `placeRequest` prop (Stick to paper and the private dev kit). The attempt, view
+/// and session arrive as one object, so prop delivery order can never pair an attempt with another session.
+/// `relocks`: after an intentional Unlock, the attempt whose held placement this one confirms (0: place afresh).
 struct TraceBuddyPlaceRequest: Equatable {
   let attempt: Int
   let origin: TraceBuddyPlacementOrigin
+  let relocks: Int
 
-  init(attempt: Int, origin: TraceBuddyPlacementOrigin) {
+  init(attempt: Int, origin: TraceBuddyPlacementOrigin, relocks: Int = 0) {
     self.attempt = attempt
     self.origin = origin
+    self.relocks = relocks
   }
 
   init?(_ value: [String: Any]?) {
@@ -24,7 +27,9 @@ struct TraceBuddyPlaceRequest: Equatable {
       return number.intValue
     }
     guard let attempt = int("attempt"), let view = int("view"), let session = int("session") else { return nil }
-    self.init(attempt: attempt, origin: .init(view: view, session: session))
+    let relocks = value?["relocks"] == nil ? 0 : int("relocks")
+    guard let relocks else { return nil }
+    self.init(attempt: attempt, origin: .init(view: view, session: session), relocks: relocks)
   }
 }
 
@@ -44,7 +49,9 @@ struct TraceBuddyPlacementLedger {
     /// An old, superseded or already cancelled attempt: nothing changes.
     case ignored
     case accepted
-    /// From another view or session: void through it, so JS hears at once.
+    /// A relock the phone confirmed: its own, uncancelled hold is still there, kept exactly where it is.
+    case relocked
+    /// From another view or session, or a relock of a hold that is gone: void through it, so JS hears at once.
     case refused
   }
 
@@ -81,15 +88,27 @@ struct TraceBuddyPlacementLedger {
   /// Whether a placement holds the guide in the current session.
   var holdsLock: Bool { locked?.session == session }
 
-  /// A placement request. `origin` nil is the private dev kit's integer request, bound to the current session.
-  mutating func request(_ attempt: Int, origin: TraceBuddyPlacementOrigin?, now: Double) -> Request {
+  mutating func request(_ attempt: Int, origin: TraceBuddyPlacementOrigin, now: Double) -> Request {
+    request(.init(attempt: attempt, origin: origin), now: now)
+  }
+
+  /// A placement request, refused unless it comes from this view and AR session's latest preview. A relock is
+  /// confirmed only while this view and session still hold exactly the attempt it names; it then takes over
+  /// that placement as it is. Anything else that held is dropped: a new attempt needs its own, later observation.
+  mutating func request(_ request: TraceBuddyPlaceRequest, now: Double) -> Request {
+    let attempt = request.attempt
     guard attempt > requested, attempt > cancelledThrough else { return .ignored }
+    let held = locked
+    if request.relocks > 0, request.origin == origin, holdsLock, held?.attempt == request.relocks, requested == request.relocks {
+      requested = attempt
+      locked = Hold(attempt: attempt, session: session)
+      return .relocked
+    }
     requested = attempt
-    // A new attempt supersedes any earlier lock: it needs its own, later observation.
-    if locked != nil { observationFloor = max(observationFloor, now) }
+    if held != nil { observationFloor = max(observationFloor, now) }
     locked = nil
     pending = nil
-    guard origin == nil || origin == self.origin else {
+    guard request.relocks == 0, request.origin == origin else {
       voidThrough(attempt, now: now)
       return .refused
     }
@@ -114,10 +133,7 @@ struct TraceBuddyPlacementLedger {
   mutating func evidenceLost(now: Double) -> Bool {
     // A Lock from the last preview may still be in transit, before we have a pending attempt.
     // Rotate its generation once per gap, not on every limited frame.
-    if hasUsableObservation {
-      session += 1
-      hasUsableObservation = false
-    }
+    retirePreview()
     observationFloor = max(observationFloor, now)
     guard pending != nil || locked != nil else { return false }
     voidThrough(requested, now: now)
@@ -151,7 +167,15 @@ struct TraceBuddyPlacementLedger {
   mutating func evaluate(observedAt timestamp: Double?, found: Bool, canPlace: Bool, now: Double) -> Evaluation {
     guard isAfterInvalidation(timestamp) else { return .waiting }
     guard found else {
-      guard let held = pending else { return .nothing }
+      guard let held = pending else {
+        // A tap on the last preview may still be crossing the bridge: the miss ends that preview's authority,
+        // so the tap is refused even if the paper is found again before it arrives.
+        retirePreview()
+        return .nothing
+      }
+      // The tap arrived and its first eligible frame failed. It is the only one the preview could have sent
+      // (the screen waits for this answer), so the preview's origin stays and the screen hears "no paper".
+      hasUsableObservation = false
       voidThrough(held.attempt, now: now)
       return .retired(held.attempt)
     }
@@ -163,6 +187,14 @@ struct TraceBuddyPlacementLedger {
     return .locked(held.attempt)
   }
 
+  /// The last preview stops being authority for a tap: rotate the generation once per gap, so a tap still in
+  /// transit from it is refused, not on every limited or missed frame.
+  private mutating func retirePreview() {
+    guard hasUsableObservation else { return }
+    session += 1
+    hasUsableObservation = false
+  }
+
   private mutating func voidThrough(_ attempt: Int, now: Double) {
     pending = nil
     locked = nil
@@ -170,4 +202,50 @@ struct TraceBuddyPlacementLedger {
     cancelledThrough = max(cancelledThrough, attempt)
     observationFloor = max(observationFloor, now)
   }
+}
+
+/// The ARFrames the session delivers (#94). A gap between two of them longer than the frame lifetime breaks the
+/// evidence, even when the watchdog runs late and fresh frames arrive first. Frames are recorded as delivered,
+/// before the main-actor gate drops any, so a busy main thread is never mistaken for a gap.
+struct TraceBuddyFrameStream {
+  let lifetime: Double
+  private var startedAt = -Double.infinity
+  private var last: Double?
+  private var gap = false
+
+  init(lifetime: Double) { self.lifetime = lifetime }
+
+  /// A new run of the session: earlier frames and gaps no longer count.
+  mutating func restart(at time: Double) {
+    startedAt = time
+    last = nil
+    gap = false
+  }
+
+  mutating func record(_ timestamp: Double) {
+    guard timestamp >= startedAt else { return }
+    if let last {
+      guard timestamp > last else { return }
+      if timestamp - last > lifetime { gap = true }
+    }
+    last = timestamp
+  }
+
+  /// Whether a gap happened since the last call.
+  mutating func takeGap() -> Bool {
+    defer { gap = false }
+    return gap
+  }
+}
+
+/// TraceBuddyFrameStream shared between ARKit's delegate queue and the main actor.
+final class TraceBuddyFrameStreamMonitor: @unchecked Sendable {
+  private let lock = NSLock()
+  private var stream: TraceBuddyFrameStream
+
+  init(lifetime: Double) { stream = TraceBuddyFrameStream(lifetime: lifetime) }
+
+  func restart(at time: Double) { lock.lock(); stream.restart(at: time); lock.unlock() }
+  func record(_ timestamp: Double) { lock.lock(); stream.record(timestamp); lock.unlock() }
+  func takeGap() -> Bool { lock.lock(); defer { lock.unlock() }; return stream.takeGap() }
 }
