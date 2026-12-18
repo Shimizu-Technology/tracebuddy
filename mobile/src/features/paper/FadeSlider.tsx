@@ -62,7 +62,9 @@ export function FadeSlider<TEdit = unknown>({ opacity, fadeSync, onChangeStart, 
     return () => {
       scheduleOnUI(() => {
         'worklet'
-        if (activeGestureGen.get() !== gen) return
+        // A drag can begin before this session's generation reaches the UI thread, under generation 0. Only a newer
+        // session's drag is left alone: cleanup runs before the next sessionGen.set on the same UI queue.
+        if (activeGestureId.get() === 0 || activeGestureGen.get() > gen) return
         activeGestureId.set(0)
         activeGestureGen.set(0)
       })
