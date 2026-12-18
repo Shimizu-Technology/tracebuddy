@@ -14,6 +14,33 @@ export function isHistoricalLegacyPracticeSessionId(id: string) {
   return /^legacy-[a-zA-Z0-9._-]{1,150}$/.test(id)
 }
 
+/**
+ * Whether this key's drawing ID can't come from another legacy key. The short form replaces other characters with
+ * `_` and keeps only 150, so another key can share it unless this key has fewer than 150 safe characters and no `_`.
+ * Such an ID can belong to a different row, so a record there counts as this row's only when its content proves
+ * it. The long form ends in a hash of the whole key, which the existing ID scheme already relies on being this key's.
+ */
+export function legacyIdBelongsToKeyAlone(storageKey: string) {
+  if (!storageKey.startsWith(legacyPracticeAutosavePrefix)) return false
+  const historicalId = historicalLegacyPracticeSessionId(storageKey)
+  if (!historicalId) return false
+  if (!canUseDrawingRecordFile(historicalId)) return true
+  return /^[a-zA-Z0-9.-]{1,149}$/.test(storageKey.slice(legacyPracticeAutosavePrefix.length))
+}
+
+/**
+ * The previous app (before the hashed canonical form) gave a custom or uploaded picture the source ID
+ * `${historical ID}-source` and stored the record at the historical ID. That record is this row's upgrade with that
+ * one field changed. Null when the two forms are the same or the upgrade has no such source.
+ */
+export function previousAppLegacySource(upgraded: SavedPracticeSession, storageKey: string): SavedPracticeSession | null {
+  const historicalId = historicalLegacyPracticeSessionId(storageKey)
+  const canonicalId = legacyPracticeSessionId(storageKey)
+  if (!historicalId || historicalId === canonicalId) return null
+  if (upgraded.source.kind !== 'custom' || upgraded.source.drawingId !== `${canonicalId}-source`) return null
+  return { ...upgraded, sessionId: historicalId, source: { ...upgraded.source, drawingId: `${historicalId}-source` } }
+}
+
 export function legacyPracticeSessionId(storageKey: string) {
   const historicalId = historicalLegacyPracticeSessionId(storageKey)
   if (historicalId && canUseDrawingRecordFile(historicalId)) return historicalId

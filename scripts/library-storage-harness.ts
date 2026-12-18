@@ -16,6 +16,8 @@ type Faults = {
   recordDamage?: (name: string) => boolean
   recordRemoveFails?: boolean
   aliasRemoveFails?: (key: string) => boolean
+  /** An AsyncStorage removal that reports success but leaves the row. */
+  aliasRemoveIgnored?: (key: string) => boolean
   markerReadFails?: boolean
   loseMarkerAck?: boolean
   replayWriteFails?: (path: string) => boolean
@@ -104,7 +106,7 @@ export function harness() {
     async setItem(key: string, value: string) { kv.set(key, value) },
     async removeItem(key: string) {
       if (faults.aliasRemoveFails?.(key)) throw new Error(`injected EIO removing ${key}`)
-      kv.delete(key)
+      if (!faults.aliasRemoveIgnored?.(key)) kv.delete(key)
     },
   }
 

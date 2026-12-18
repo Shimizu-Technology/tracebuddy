@@ -4,7 +4,7 @@ import type { OperationGuard } from '../../practiceOperations'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { canUseDrawingRecordFile } from './drawingRecords'
 import type { createDrawingRecords } from './drawingRecords'
-import { historicalLegacyPracticeSessionId, legacyPracticeSessionId, normalizeLegacyPracticeAutosave } from './legacyPractice'
+import { historicalLegacyPracticeSessionId, legacyIdBelongsToKeyAlone, legacyPracticeSessionId, normalizeLegacyPracticeAutosave } from './legacyPractice'
 import {
   asRepairError, barrierBlocksId, barrierError, createLegacyUpgradeReplay, damagedOperationScope, intentTouchesId, isLegacyRowUpgrade,
   legacyRowIsRecord, legacyUpgradeOperationPrefix, legacyUpgradeScope, makeStagedImageSentinel, openBarrier,
@@ -179,6 +179,8 @@ export function createPreviousWorkStorage(
       noteRemoval(id)
       await files?.remove(id)
     }
+    // Abandoned staging has no committed name, so listIds skips it (and only tries to tidy it). Clear removes it too.
+    for (const name of await files?.listOwnedFiles() ?? []) await files?.removeOwnedFile(name)
   }
 
   function isLibraryKey(key: string) {
@@ -190,7 +192,7 @@ export function createPreviousWorkStorage(
     await options.clearSettingsInQueue?.()
     await clearLibraryDataInQueue()
     await options.clearImagesInQueue?.()
-    if ((await storage.getAllKeys()).some(isLibraryKey) || (await files?.listIds() ?? []).length > 0) {
+    if ((await storage.getAllKeys()).some(isLibraryKey) || (await files?.listOwnedFiles() ?? []).length > 0) {
       throw new Error('Some library data could not be removed')
     }
     await replay?.endClear()
@@ -368,12 +370,13 @@ export function createPreviousWorkStorage(
       let deleted: SavedPracticeSession | null | undefined
       for (const legacyKey of await storage.getAllKeys()) {
         if (!legacyKey.startsWith(legacyPracticeAutosavePrefix)) continue
-        if (legacyPracticeSessionId(legacyKey) === id) {
+        // A key that alone names this ID is this drawing's row, readable or not.
+        if (legacyPracticeSessionId(legacyKey) === id && legacyIdBelongsToKeyAlone(legacyKey)) {
           await storage.removeItem(legacyKey)
           continue
         }
-        if (historicalLegacyPracticeSessionId(legacyKey) !== id) continue
-        // Other legacy rows can share a historical ID. Retire one through it only when it is the drawing deleted.
+        if (legacyPracticeSessionId(legacyKey) !== id && historicalLegacyPracticeSessionId(legacyKey) !== id) continue
+        // Other legacy rows can share a long or sanitized ID. Retire one through it only when it is the drawing deleted.
         deleted ??= await readRecordRawInQueue(id, false).catch(() => null)
         const raw = await storage.getItem(legacyKey)
         if (deleted && raw !== null && legacyRowIsRecord(deleted, legacyKey, raw, drawingSignature)) await storage.removeItem(legacyKey)
@@ -430,17 +433,26 @@ export function createPreviousWorkStorage(
     isCurrent: OperationGuard,
     requireWritable = false,
     onUnreadable?: UnreadableReport,
-  ) {
+  ): Promise<Set<string>> {
+    /**
+     * Drawings this pass couldn't settle and that no pending intent holds: an already published drawing whose row
+     * couldn't be durably retired. Left out of this load (and reported) so a Delete can't remove a tile the row
+     * would bring back.
+     */
+    const held = new Set<string>()
     const reportOrThrow = (error: unknown) => {
       if (requireWritable) throw error
       onUnreadable?.(repairReason(error))
     }
     // One operation at a time: while anything is pending or damaged, no new upgrade starts.
     const barrier = await settleInQueue()
-    if (barrier.pending) return reportOrThrow(barrierError(barrier))
+    if (barrier.pending) {
+      reportOrThrow(barrierError(barrier))
+      return held
+    }
     const keys = await storage.getAllKeys()
     for (const key of keys.filter((key) => key.startsWith(legacyPracticeAutosavePrefix))) {
-      if (!isCurrent()) return
+      if (!isCurrent()) return held
       let raw: string | null
       try { raw = await storage.getItem(key) } catch (error) {
         reportOrThrow(error)
@@ -471,29 +483,23 @@ export function createPreviousWorkStorage(
         continue
       }
       const existing = [target, historical].filter((item): item is SavedPracticeSession => item !== null)
-      const proven = (record: SavedPracticeSession) => isLegacyRowUpgrade(record, session, raw, drawingSignature)
+      const proven = (record: SavedPracticeSession) => isLegacyRowUpgrade(record, session, raw, drawingSignature, key)
       // Other legacy rows can share the historical ID, so a record there counts only when its content proves it is
       // this row. Two records for this row (its canonical and historical IDs), or an unproven one, go through
       // replay, which reconciles them first. Without replay the canonical record alone settles it, as before.
-      const settled = legacyUpgrade
-        ? existing.length === 1 && proven(existing[0])
-        : target !== null || (historical !== null && proven(historical))
-      if (settled) {
-        // An earlier upgrade already published this row. Drop the leftover. A different row goes through replay,
-        // which compares both versions before anything is retired.
-        try {
-          if (isCurrent()) await storage.removeItem(key)
-        } catch (error) { reportOrThrow(error) }
-        continue
-      }
       if (!replay || !legacyUpgrade) {
-        // Without a replay store, a kill after the drawing write leaves the old autosave for the existing check above.
+        // Without a replay store the canonical record alone settles it, as before, and a kill after the drawing
+        // write leaves the old autosave for this check.
         try {
-          if (isCurrent()) await writeRecordInQueue(session)
+          if (target === null && !(historical !== null && proven(historical)) && isCurrent()) await writeRecordInQueue(session)
           if (isCurrent()) await storage.removeItem(key)
         } catch (error) { reportOrThrow(error) }
         continue
       }
+      // Even a row an earlier upgrade already published is retired through a durable intent, so a failed or silent
+      // removal leaves the drawing held (not deletable and then brought back) until replay verifies the row is gone.
+      // A different row goes through the same replay, which compares every version before anything is retired.
+      const settled = existing.length === 1 && proven(existing[0])
       const payload: StagedLegacyUpgradePayload = {
         kind: 'legacy-autosave-upgrade',
         legacyKey: key,
@@ -519,21 +525,23 @@ export function createPreviousWorkStorage(
       } catch (error) {
         // The legacy row and any published intent stay for replay. Nothing else starts while it is pending.
         reportOrThrow(error)
+        if (settled) scope.ids.forEach((id) => held.add(id))
         const pending = await replay.listPending().then(
           (state) => state.clear !== 'none' || state.operations.length > 0,
           () => true,
         )
-        if (pending) return
+        if (pending) return held
       }
     }
+    return held
   }
 
-  async function loadSessionsInQueue(isCurrent: OperationGuard, onUnreadable?: UnreadableReport) {
-    let unreadable = false
-    const sessions = await readSessionsInQueue(onUnreadable && ((reason) => {
+  async function loadSessionsInQueue(isCurrent: OperationGuard, onUnreadable?: UnreadableReport, held: ReadonlySet<string> = new Set()) {
+    let unreadable = held.size > 0
+    const sessions = (await readSessionsInQueue(onUnreadable && ((reason) => {
       unreadable = true
       onUnreadable(reason)
-    }))
+    }))).filter((session) => !held.has(session.sessionId))
     const index = serializePreviousWorkIndex(sessions.map(({ sessionId }) => sessionId))
     // Preserve the old cache for compatibility. Failure to refresh it is harmless.
     try {
@@ -570,8 +578,8 @@ export function createPreviousWorkStorage(
       queuePreviousWorkWrite(() => loadSessionsInQueue(isCurrent, onUnreadable)),
     loadPreviousWorkSessionsWithLegacyMigration: (size: { width: number; height: number }, isCurrent: OperationGuard = () => true, onUnreadable?: UnreadableReport) =>
       queuePreviousWorkWrite(async () => {
-        await migrateLegacyPracticeAutosaves(size, isCurrent, false, onUnreadable)
-        return loadSessionsInQueue(isCurrent, onUnreadable)
+        const held = await migrateLegacyPracticeAutosaves(size, isCurrent, false, onUnreadable)
+        return loadSessionsInQueue(isCurrent, onUnreadable, held)
       }),
     migrateLegacyPracticeAutosavesInQueue: migrateLegacyPracticeAutosaves,
     savePreviousWorkSession: (session: SavedPracticeSession, isCurrent: OperationGuard) =>

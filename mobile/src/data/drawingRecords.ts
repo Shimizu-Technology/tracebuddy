@@ -54,6 +54,17 @@ export function createDrawingRecords(io: DrawingFileIO) {
       }
       return [...new Set(names.map(drawingIdFromFile).filter((id): id is string => id !== undefined))]
     },
+    /**
+     * Every file a drawing record owns, committed, previous or staged. Clear all removes and verifies these, so an
+     * abandoned staging file can't keep ink after the marker retires. Ordinary reads use the tolerant listIds.
+     */
+    async listOwnedFiles() {
+      return (await io.list()).filter((name) => drawingIdFromFile(name.endsWith('.pending') ? name.slice(0, -'.pending'.length) : name) !== undefined)
+    },
+    /** Removes one file listOwnedFiles returned. Errors propagate. */
+    async removeOwnedFile(name: string) {
+      await io.remove(name)
+    },
     async read(id: string, copy: 'primary' | 'previous') {
       const file = drawingRecordFileName(id)
       return io.read(copy === 'primary' ? file : file + '.previous')

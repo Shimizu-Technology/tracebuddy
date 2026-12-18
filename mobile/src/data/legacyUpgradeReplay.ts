@@ -3,7 +3,8 @@
 import { undatedDrawingTime } from '../../practiceStorageModel'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import {
-  historicalLegacyPracticeSessionId, legacyPracticeSessionId, normalizeLegacyPracticeAutosave, sameLegacyUpgradeAtAnotherScale,
+  historicalLegacyPracticeSessionId, legacyIdBelongsToKeyAlone, legacyPracticeSessionId, normalizeLegacyPracticeAutosave,
+  previousAppLegacySource, sameLegacyUpgradeAtAnotherScale,
 } from './legacyPractice'
 import { digestReplayPayload, isLibraryReplayRepairError, LibraryReplayRepairError, safeReplayOperationId } from './libraryReplay'
 import type { LibraryReplayIntent, LibraryReplayStore, PendingLibraryOperation } from './libraryReplay'
@@ -141,15 +142,20 @@ function withGeneratedDates(existing: SavedPracticeSession, upgraded: SavedPract
 }
 
 /**
- * The legacy row `legacyRaw` (upgraded here as `upgraded`) is already `existing`, at this or another screen size.
- * The other size is judged against the raw row itself, never by comparing two upgrades. An undated row was given
- * its upgrade time as both dates by the previous app, so only that exact pair stands in for its dates.
+ * The legacy row `legacyRaw` at `legacyKey` (upgraded here as `upgraded`) is already `existing`, at this or another
+ * screen size. The other size is judged against the raw row itself, never by comparing two upgrades. An undated row
+ * was given its upgrade time as both dates by the previous app, so only that exact pair stands in for its dates. A
+ * record at the historical ID may carry the previous app's custom source ID, and only that one field may differ.
  */
 export function isLegacyRowUpgrade(
   existing: SavedPracticeSession, upgraded: SavedPracticeSession, legacyRaw: string, signature: (session: SavedPracticeSession) => string,
+  legacyKey: string,
 ) {
-  const atHome = withGeneratedDates(existing, { ...upgraded, sessionId: existing.sessionId })
-  return signature(existing) === signature(atHome) || sameLegacyUpgradeAtAnotherScale(existing, atHome, legacyRaw)
+  const previousApp = existing.sessionId === historicalLegacyPracticeSessionId(legacyKey) ? previousAppLegacySource(upgraded, legacyKey) : null
+  return [upgraded, ...(previousApp ? [previousApp] : [])].some((candidate) => {
+    const atHome = withGeneratedDates(existing, { ...candidate, sessionId: existing.sessionId })
+    return signature(existing) === signature(atHome) || sameLegacyUpgradeAtAnotherScale(existing, atHome, legacyRaw)
+  })
 }
 
 /**
@@ -159,7 +165,12 @@ export function isLegacyRowUpgrade(
 export function legacyRowIsRecord(record: SavedPracticeSession, legacyKey: string, raw: string, signature: (session: SavedPracticeSession) => string) {
   let session: SavedPracticeSession | null = null
   try { session = normalizeLegacyPracticeAutosave(JSON.parse(raw), legacyKey, { width: 1000, height: 1000 }) } catch { /* unreadable */ }
-  return session !== null && isLegacyRowUpgrade(record, session, raw, signature)
+  return session !== null && isLegacyRowUpgrade(record, session, raw, signature, legacyKey)
+}
+
+/** The deterministic ID of the visible second version an upgrade publishes for `session`: named from its content. */
+export function upgradeCopyId(session: SavedPracticeSession, signature: (session: SavedPracticeSession) => string) {
+  return `${upgradeCopyPrefix}${digestReplayPayload(signature({ ...session, sessionId: upgradeCopyPrefix })).slice(0, 16)}`
 }
 
 type ReplayDeps = {
@@ -182,8 +193,13 @@ export function createLegacyUpgradeReplay(deps: ReplayDeps) {
     return signature(left) === signature({ ...right, sessionId: left.sessionId })
   }
 
-  const alreadyUpgraded = (existing: SavedPracticeSession, upgraded: SavedPracticeSession, legacyRaw: string) =>
-    isLegacyRowUpgrade(existing, upgraded, legacyRaw, signature)
+  const alreadyUpgraded = (existing: SavedPracticeSession, upgraded: SavedPracticeSession, legacyRaw: string, legacyKey: string) =>
+    isLegacyRowUpgrade(existing, upgraded, legacyRaw, signature, legacyKey)
+
+  function visibleCopy(session: SavedPracticeSession) {
+    const id = upgradeCopyId(session, signature)
+    return { ...session, sessionId: id, title: `${session.title} (other version)` }
+  }
 
   function parse(intent: LibraryReplayIntent, payloadRaw: string): StagedLegacyUpgradePayload {
     try {
@@ -225,8 +241,8 @@ export function createLegacyUpgradeReplay(deps: ReplayDeps) {
 
   /** Publishes the losing side of a tie as its own drawing. Its ID comes from its content, so a retry reuses it. */
   async function publishVisibleCopy(intent: LibraryReplayIntent, session: SavedPracticeSession) {
-    const id = `${upgradeCopyPrefix}${digestReplayPayload(signature({ ...session, sessionId: upgradeCopyPrefix })).slice(0, 16)}`
-    const copy = { ...session, sessionId: id, title: `${session.title} (other version)` }
+    const copy = visibleCopy(session)
+    const id = copy.sessionId
     const existing = await deps.readRecord(id)
     if (existing && sameWork(existing, copy)) return
     if (existing) {
@@ -257,7 +273,8 @@ export function createLegacyUpgradeReplay(deps: ReplayDeps) {
       if (!alias) throw changed(`Legacy drawing ${payload.legacyKey} changed and can't be read`)
     }
     const rows: Array<[SavedPracticeSession, string]> = [[staged, payload.legacyRaw], ...(alias && aliasRaw ? [[alias, aliasRaw] as [SavedPracticeSession, string]] : [])]
-    const fromThisRow = (record: SavedPracticeSession) => rows.some(([session, raw]) => alreadyUpgraded(record, session, raw))
+    const key = payload.legacyKey
+    const fromThisRow = (record: SavedPracticeSession) => rows.some(([session, raw]) => alreadyUpgraded(record, session, raw, key))
 
     const target = await deps.readRecord(payload.targetSessionId)
     const historicalId = payload.historicalSessionId && payload.historicalSessionId !== payload.targetSessionId
@@ -265,7 +282,7 @@ export function createLegacyUpgradeReplay(deps: ReplayDeps) {
       : undefined
     let historical = historicalId ? await deps.readRecord(historicalId) : null
     if (target && historical && (sameWork(target, historical)
-      || rows.some(([session, raw]) => alreadyUpgraded(target, session, raw) && alreadyUpgraded(historical!, session, raw)))) {
+      || rows.some(([session, raw]) => alreadyUpgraded(target, session, raw, key) && alreadyUpgraded(historical!, session, raw, key)))) {
       // One version saved under both of this row's IDs, possibly at two screen sizes: the record file keeps its
       // saved copy. Only a proven equivalent goes, so a different drawing that happens to use the historical ID is
       // never touched. The intent stays until the removal reads back, so an interruption finishes here on relaunch.
@@ -276,15 +293,28 @@ export function createLegacyUpgradeReplay(deps: ReplayDeps) {
     // record there is this row's only when its content proves it. Otherwise it is someone's drawing: it stays as it
     // is, never competes by date, and makes this row's identity uncertain.
     const historicalIsThisRow = historical !== null && fromThisRow(historical)
-    const uncertain = historical !== null && !historicalIsThisRow
-    const existing = [target, historicalIsThisRow ? historical : null].filter((item): item is SavedPracticeSession => item !== null)
+    // The same holds for the canonical ID of a key that doesn't name it alone (a long or sanitized key): another row
+    // may have published there first.
+    const targetIsThisRow = target !== null && (legacyIdBelongsToKeyAlone(key) || fromThisRow(target))
+    const uncertain = (historical !== null && !historicalIsThisRow) || (target !== null && !targetIsThisRow)
+    const existing = [targetIsThisRow ? target : null, historicalIsThisRow ? historical : null]
+      .filter((item): item is SavedPracticeSession => item !== null)
     const publishedIn = (session: SavedPracticeSession, raw: string) =>
-      existing.some((item) => alreadyUpgraded(item, session, raw))
+      existing.some((item) => alreadyUpgraded(item, session, raw, key))
+    /** This operation's own visible copy of `session`, exactly as it publishes it. */
+    const copyPublished = async (session: SavedPracticeSession) => {
+      const copy = visibleCopy(session)
+      const found = await deps.readRecord(copy.sessionId)
+      return found !== null && sameWork(found, copy)
+    }
 
     if (aliasRaw === null) {
-      // The legacy row was consumed outside this operation: only an earlier app version can do that while the
-      // intent is pending. Whatever it left (nothing after a delete, or its own upgrade) is the current library.
-      if ((target || historical) && !publishedIn(staged, payload.legacyRaw)) await retain('staged', staged)
+      // The legacy row was consumed outside this operation: either this replay retired it after publishing (and
+      // stopped before completing), or an earlier app version did. What is on disk is the current library. The
+      // staged row needs a repair copy only when neither a record nor this operation's exact visible copy holds it.
+      if ((target || historical) && !publishedIn(staged, payload.legacyRaw) && !await copyPublished(staged)) {
+        await retain('staged', staged)
+      }
       return
     }
 
@@ -303,7 +333,7 @@ export function createLegacyUpgradeReplay(deps: ReplayDeps) {
     }
 
     if (!publishedIn(desired, desiredRaw)) {
-      if (existing.length === 0) {
+      if (existing.length === 0 && target === null) {
         // The canonical ID is free. An unrelated drawing at the historical ID stays beside it.
         await deps.writeVerified({ ...desired, sessionId: payload.targetSessionId })
       } else if (uncertain) {
