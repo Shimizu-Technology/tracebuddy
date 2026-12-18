@@ -1055,9 +1055,11 @@ function TraceBuddyMobile() {
     void writeLocalSetting(resumeContextKey, () => serialized, captureWorkOperation()).catch(() => undefined)
   }, [activePracticeSession?.sessionId, captureWorkOperation, mode, resumeHydrated, selectedDrawing, selectedLesson.id, uploadedImage])
 
+  // A tile belongs to the render that showed it. A delayed press must never borrow the generation
+  // of a later Clear all, even if the clear failed and the automatic refresh is still running.
   const openPreviousWorkSession = useCallback((session: SavedPracticeSession) => {
-    if (drawingPreferencesClearInProgressRef.current) return
-    const operationGeneration = previousWorkOperationGenerationRef.current
+    const operationGeneration = workOperationGeneration
+    if (!isWorkOperationCurrent(operationGeneration)) return
     void preparePracticeSessionForOpen(session).then((readySession) => {
       if (!readySession || operationGeneration !== previousWorkOperationGenerationRef.current || drawingPreferencesClearInProgressRef.current) return
       applyPracticeSource(readySession.source)
@@ -1065,11 +1067,11 @@ function TraceBuddyMobile() {
       setActivePracticeSession(readySession)
       setMode('practice')
     })
-  }, [applyPracticeSource, preparePracticeSessionForOpen])
+  }, [applyPracticeSource, isWorkOperationCurrent, preparePracticeSessionForOpen, workOperationGeneration])
 
   const startFreshFromPreviousWork = useCallback((session: SavedPracticeSession) => {
-    if (drawingPreferencesClearInProgressRef.current) return
-    const operationGeneration = previousWorkOperationGenerationRef.current
+    const operationGeneration = workOperationGeneration
+    if (!isWorkOperationCurrent(operationGeneration)) return
     void preparePracticeSourceForOpen(session.source).then((source) => {
       if (!source || operationGeneration !== previousWorkOperationGenerationRef.current || drawingPreferencesClearInProgressRef.current) return
       applyPracticeSource(source)
@@ -1077,11 +1079,11 @@ function TraceBuddyMobile() {
       setActivePracticeSession(null)
       setMode('practice')
     })
-  }, [applyPracticeSource, preparePracticeSourceForOpen])
+  }, [applyPracticeSource, isWorkOperationCurrent, preparePracticeSourceForOpen, workOperationGeneration])
 
   const duplicatePreviousWorkSession = useCallback((session: SavedPracticeSession) => {
-    if (drawingPreferencesClearInProgressRef.current) return
-    const operationGeneration = previousWorkOperationGenerationRef.current
+    const operationGeneration = workOperationGeneration
+    if (!isWorkOperationCurrent(operationGeneration)) return
     const now = new Date().toISOString()
     const copiedSession: SavedPracticeSession = {
       ...session,
@@ -1102,11 +1104,11 @@ function TraceBuddyMobile() {
       .catch(() => {
         if (operationGeneration === previousWorkOperationGenerationRef.current && !drawingPreferencesClearInProgressRef.current) Alert.alert('Could not duplicate work', 'Try again in a moment.')
       })
-  }, [isWorkOperationCurrent])
+  }, [isWorkOperationCurrent, workOperationGeneration])
 
   const deletePreviousWork = useCallback((session: SavedPracticeSession) => {
-    if (drawingPreferencesClearInProgressRef.current) return
-    const operationGeneration = previousWorkOperationGenerationRef.current
+    const operationGeneration = workOperationGeneration
+    if (!isWorkOperationCurrent(operationGeneration)) return
     Alert.alert('Delete previous work?', `Remove ${session.title} from this phone.`, [
       { text: 'Cancel', style: 'cancel' },
       {
@@ -1129,7 +1131,7 @@ function TraceBuddyMobile() {
         },
       },
     ])
-  }, [activePracticeSession?.sessionId, isWorkOperationCurrent, uploadedImage?.uri])
+  }, [activePracticeSession?.sessionId, isWorkOperationCurrent, uploadedImage?.uri, workOperationGeneration])
 
   const deleteAllPreviousWork = useCallback(() => {
     Alert.alert('Clear all local work?', 'This removes all drawings, stamps, favorites, recent picks, lesson progress, stored TraceBuddy images, and tracing preferences on this device. Images already saved to Photos stay there.', [
@@ -1147,12 +1149,12 @@ function TraceBuddyMobile() {
           resumePersistenceEnabledRef.current = false
           // The cached editor drawing is stale from here on. Only a proven precommit failure gives it back.
           const cachedEditor = beginLegacyClear(latestPracticeSessionRef)
+          setPreviousWorkSessions([])
+          setPreviousWorkProblem(null)
           setActivePracticeSession(null)
           let clearFailed = false
           void deleteAllPreviousWorkSessions()
             .then(({ imageCleanupPending }) => {
-              setPreviousWorkSessions([])
-              setPreviousWorkProblem(null)
               latestPracticeSessionRef.current = null
               setActivePracticeSession(null)
               setUploadedImage(null)
@@ -1181,6 +1183,7 @@ function TraceBuddyMobile() {
             })
             .catch((error: unknown) => {
               clearFailed = true
+              setPreviousWorkProblem({ reason: 'pending-operation' })
               setActivePracticeSession(cachedEditor.settle(error))
               if (clearRemovedNothing(error)) {
                 // Nothing was removed: keep saving the current work as before.
@@ -1353,7 +1356,7 @@ function TraceBuddyMobile() {
       <Text style={styles.previousWorkEmpty}>{legacyGalleryProblemText(previousWorkProblem.reason, orderedSessions.length > 0)}</Text>
       <Pressable style={styles.familyPrimaryAction} disabled={drawingPreferencesClearInProgress} onPress={refreshPreviousWork} accessibilityRole="button"><Text style={styles.familyPrimaryActionText}>Try again</Text></Pressable>
     </View>}
-    {orderedSessions.length === 0 && !previousWorkProblem && <View style={{ padding: 16, gap: 12 }}><Text style={styles.previousWorkEmpty}>Your drawings will appear here</Text><Pressable style={styles.familyPrimaryAction} onPress={() => setMode('picker')} accessibilityRole="button"><Text style={styles.familyPrimaryActionText}>Pictures</Text></Pressable></View>}
+    {orderedSessions.length === 0 && !previousWorkProblem && !drawingPreferencesClearInProgress && <View style={{ padding: 16, gap: 12 }}><Text style={styles.previousWorkEmpty}>Your drawings will appear here</Text><Pressable style={styles.familyPrimaryAction} onPress={() => setMode('picker')} accessibilityRole="button"><Text style={styles.familyPrimaryActionText}>Pictures</Text></Pressable></View>}
     <PreviousWorkSection grid sessions={orderedSessions} disabled={drawingPreferencesClearInProgress} onResume={openPreviousWorkSession} onStartFresh={startFreshFromPreviousWork} onDuplicate={duplicatePreviousWorkSession} onDelete={deletePreviousWork} onDeleteAll={deleteAllPreviousWork} />
   </View>
 
@@ -2176,7 +2179,7 @@ function SavedDrawingPreview({ session }: { session: SavedPracticeSession }) {
 /** This screen has no backup restore, so unreadable drawings get Try again and Back only. */
 function legacyGalleryProblemText(reason: LibraryReplayRepairReason | undefined, someShown: boolean) {
   const text = libraryRecoveryText(reason, someShown)
-  if (text.offerRestore) return `${text.title} ${someShown ? 'Your other drawings are safe.' : 'Nothing was removed.'} Try again in a moment, or go back.`
+  if (text.offerRestore) return `${text.title} Try again in a moment, or go back.`
   return `${text.title} ${text.detail}`
 }
 

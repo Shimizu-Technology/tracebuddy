@@ -10,7 +10,7 @@ export function libraryRecoveryText(reason: LibraryReplayRepairReason | undefine
   if (reason === 'corrupt-clear-marker') {
     return {
       title: someShown ? 'Some drawings are on hold.' : 'My drawings are on hold.',
-      detail: 'A Clear all on this device didn’t finish, so your drawings are kept safe and hidden for now. Nothing was removed. Try again in a moment, or go back.',
+      detail: 'We can’t tell how far Clear all got on this device. Your drawings are hidden for now. Try again in a moment, or go back.',
       offerRestore: false,
     }
   }
@@ -18,8 +18,8 @@ export function libraryRecoveryText(reason: LibraryReplayRepairReason | undefine
     return {
       title: someShown ? 'Some drawings are still updating.' : 'My drawings are still updating.',
       detail: someShown
-        ? 'Your other drawings are safe. The rest are kept safe and will show once their update finishes. Try again in a moment.'
-        : 'Your drawings are kept safe and will show once their update finishes. Try again in a moment, or go back.',
+        ? 'Some drawings can’t open until the update finishes. Try again in a moment.'
+        : 'We couldn’t finish checking your drawings. Try again in a moment, or go back.',
       offerRestore: false,
     }
   }

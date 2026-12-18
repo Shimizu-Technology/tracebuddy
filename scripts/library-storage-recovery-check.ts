@@ -286,7 +286,7 @@ await test('recovery text never points to Restore while library work is blocked,
     for (const someShown of [true, false]) {
       const text = module.libraryRecoveryText(reason, someShown)
       assert.equal(text.offerRestore, false, `${reason}: no restore while writes are blocked`)
-      assert.doesNotMatch(`${text.title} ${text.detail}`, /restore|backup/i)
+      assert.doesNotMatch(`${text.title} ${text.detail}`, /restore|backup|nothing was removed|kept safe/i)
       assert.match(text.detail, /try again/i, `${reason}: Try again stays available`)
     }
   }
