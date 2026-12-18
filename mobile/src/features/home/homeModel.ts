@@ -1,4 +1,5 @@
 import type { ArtLevel, Picture } from '../../data/catalog'
+import type { PreferenceReading } from './preferenceReader'
 
 // Familiar subjects shown at the top of Home in a fixed order, whatever else appears below.
 // Doodle Owl only exists in Detailed, so a Simple household still finds it here.
@@ -7,8 +8,10 @@ export const featuredSubjectIds = ['fish', 'puppy', 'owl-doodle', 'rocket', 't-r
 export type ResolveSubject = (id: string, level: ArtLevel) => Picture | null
 
 // A household that never chose a style draws Simple pictures. Nothing is written until someone picks.
-export function homeStyle(stored: ArtLevel | null | undefined): ArtLevel {
-  return stored ?? 'simple'
+// While the stored choice is loading or could not be read there is no style yet, so no picture can open
+// in the wrong version.
+export function homeStyle(reading: PreferenceReading<ArtLevel | null>): ArtLevel | undefined {
+  return reading.status === 'ready' ? reading.value ?? 'simple' : undefined
 }
 
 // Each id resolves to the household's style when that version exists, otherwise to the one it has.
@@ -32,21 +35,6 @@ export function searchSubjects(query: string, current: readonly Picture[], other
   return [...current.filter(matches), ...other.filter((picture) => !currentIds.has(picture.id) && matches(picture))]
 }
 
-export type StyleChoice =
-  | { kind: 'compare'; levels: readonly ArtLevel[] }
-  | { kind: 'only'; level: ArtLevel }
-  | { kind: 'none' }
-
-// Offer a comparison only when both styles really exist for this subject.
-export function styleChoice(levels: readonly ArtLevel[]): StyleChoice {
-  if (levels.includes('simple') && levels.includes('detailed')) return { kind: 'compare', levels: ['simple', 'detailed'] }
-  return levels.length === 1 ? { kind: 'only', level: levels[0] } : { kind: 'none' }
-}
-
-export function styleLabel(level: ArtLevel) {
-  return level === 'simple' ? 'Simple' : 'Detailed'
-}
-
 export const recentPreviewCount = 4
 
 export type RecentWork<T> =
@@ -64,4 +52,43 @@ export function recentWork<T>(
   if (!drawings) return failed ? { kind: 'failed' } : { kind: 'loading' }
   if (!drawings.length) return failed ? { kind: 'failed' } : { kind: 'empty' }
   return { kind: 'ready', keepGoing: keepGoing(drawings), preview: drawings.slice(0, previewCount), count: drawings.length, partial: failed }
+}
+
+// Thumbnails share one row: as large as the design allows, smaller when the card is narrow.
+export function thumbnailSide(available: number, count: number, gap: number, max: number) {
+  if (count < 1 || available <= 0) return max
+  return Math.max(1, Math.min(max, Math.floor((available - gap * (count - 1)) / count)))
+}
+
+// Try again on a library notice. useDrawingLibrary clears `failed` while it reloads, which would make the
+// notice vanish mid-retry, so the tapped notice stays (disabled) until that reload has answered.
+// `requested`: tapped, the reload hasn't started. `running`: the library cleared `failed` and is reading.
+export type LibraryRetry<T> =
+  | { phase: 'idle' }
+  | { phase: 'requested' | 'running'; notice: 'failed' | 'partial'; drawings: readonly T[] | undefined }
+
+export const idleRetry = { phase: 'idle' } as const
+
+export function startLibraryRetry<T>(state: RecentWork<T>, drawings: readonly T[] | undefined): LibraryRetry<T> {
+  if (state.kind === 'failed') return { phase: 'requested', notice: 'failed', drawings }
+  if (state.kind === 'ready' && state.partial) return { phase: 'requested', notice: 'partial', drawings }
+  return idleRetry
+}
+
+// Returns the same object when nothing changed, so a caller can keep it in state.
+export function advanceLibraryRetry<T>(retry: LibraryRetry<T>, drawings: readonly T[] | undefined, failed: boolean): LibraryRetry<T> {
+  if (retry.phase === 'idle') return retry
+  // A new list means the reload answered, whatever it found.
+  if (drawings !== retry.drawings) return idleRetry
+  if (retry.phase === 'requested') return failed ? retry : { ...retry, phase: 'running' }
+  return failed ? idleRetry : retry
+}
+
+// Which library notice Home shows. A tapped notice stays, disabled, while its reload runs, even though the
+// library reports loading (first read) or a full list (partial) in the meantime.
+export function libraryNotice<T>(state: RecentWork<T>, retrying: 'failed' | 'partial' | undefined) {
+  if (retrying) return { kind: retrying, retrying: true } as const
+  if (state.kind === 'failed') return { kind: 'failed', retrying: false } as const
+  if (state.kind === 'ready' && state.partial) return { kind: 'partial', retrying: false } as const
+  return undefined
 }

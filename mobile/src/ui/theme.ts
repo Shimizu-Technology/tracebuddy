@@ -51,6 +51,9 @@ export const theme = {
   sheet: { smallDetent: 0.32, drawDetent: 0.39, tabletClearance: 0.075 },
   layout: {
     stackedHeaderFontScale: 2,
+    // A phone held sideways is shorter than this; Home moves its bar to a side rail.
+    compactLandscapeHeight: 500,
+    railLabelFontScale: 2,
     threeColumns: 690,
     fourColumns: 1050,
     wordmarkMinWidth: 110,

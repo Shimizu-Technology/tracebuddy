@@ -49,7 +49,7 @@
     "check:finish-find": "node scripts/finish-find-check.mjs",
     "check:native-finish-find-model": "tsx scripts/native-finish-find-model-check.ts",
     "check:native-storage-model": "tsx scripts/native-storage-model-check.ts && tsx scripts/paper-keepsake-check.ts",
-    "check:home-model": "tsx scripts/home-model-check.ts",
+    "check:home-model": "tsx scripts/home-model-check.ts && tsx scripts/home-hook-check.ts",
     "check:drawing-backup": "tsx scripts/drawing-backup-check.ts",
     "art:generate": "tsx scripts/generate-art-index.ts",
     "art:check": "tsx scripts/generate-art-index.ts --check",

@@ -3,18 +3,24 @@ import { catalogPictures, paramsForPicture, pictureLevels, resolvePicture } from
 import type { ArtLevel } from '../mobile/src/data/catalog.ts'
 import { createArtFavoritePreference } from '../mobile/src/data/favoritePreference.ts'
 import { artFavoritesKey } from '../mobile/src/data/storageKeys.ts'
+import { drawingLessonForPicture } from '../shared/lessons/drawingLessons.ts'
 import {
-  featuredSubjectIds, homeStyle, recentWork, searchSubjects, styleChoice, styleLabel, subjectsFor,
+  advanceLibraryRetry, featuredSubjectIds, homeStyle, idleRetry, recentWork, searchSubjects, startLibraryRetry, subjectsFor,
+  thumbnailSide,
 } from '../mobile/src/features/home/homeModel.ts'
+import { previewSide, styleChoice, styleLabel, subjectHasLesson } from '../mobile/src/features/picture/subjectModel.ts'
 
 const resolve = (id: string, level: ArtLevel) => resolvePicture({ id, level })
 const featured = (level: ArtLevel) => subjectsFor(featuredSubjectIds, level, resolve).map(({ id, level: style }) => `${id}:${style}`)
 
-// A new household draws Simple; a stored choice is kept as it is.
-assert.equal(homeStyle(null), 'simple')
-assert.equal(homeStyle(undefined), 'simple')
-assert.equal(homeStyle('simple'), 'simple')
-assert.equal(homeStyle('detailed'), 'detailed')
+// A new household draws Simple once the read confirms there is no choice; a stored choice is kept as it is.
+assert.equal(homeStyle({ status: 'ready', value: null }), 'simple')
+assert.equal(homeStyle({ status: 'ready', value: 'simple' }), 'simple')
+assert.equal(homeStyle({ status: 'ready', value: 'detailed' }), 'detailed')
+// A pending, failed or retrying read is not Simple: there is no style yet.
+assert.equal(homeStyle({ status: 'loading' }), undefined)
+assert.equal(homeStyle({ status: 'failed' }), undefined)
+assert.equal(homeStyle({ status: 'retrying' }), undefined)
 
 // Fresh Home shows real, recognizable subjects with Fish first, and every one resolves.
 assert.deepEqual(featured('simple'), ['fish:simple', 'puppy:simple', 'owl-doodle:detailed', 'rocket:simple', 't-rex:simple', 'butterfly:simple'])
@@ -77,6 +83,11 @@ assert.deepEqual(searchSubjects('   ', catalogPictures('simple'), catalogPicture
 assert.ok(searchSubjects('fish', catalogPictures('detailed'), catalogPictures('simple')).every(({ level }) => level === 'detailed'))
 // Search still reaches letters and digits.
 assert.ok(searchSubjects('a', catalogPictures('simple'), catalogPictures('detailed')).some(({ category }) => category === 'letters'))
+for (const level of ['simple', 'detailed'] as const) {
+  const digits = searchSubjects('7', catalogPictures(level), catalogPictures(level === 'simple' ? 'detailed' : 'simple'))
+  assert.deepEqual(digits.map(({ id, level: style }) => `${id}:${style}`), [`number-7:${level}`], `a digit finds its ${level} picture`)
+  assert.equal(digits[0].category, 'letters')
+}
 
 // A heart survives a restart and a style change, and opens the real subject.
 const store = new Map<string, string>()
@@ -97,5 +108,52 @@ for (const level of ['simple', 'detailed'] as const) {
 }
 await relaunched.toggle('fish')
 assert.deepEqual((await createArtFavoritePreference(read, write).read()).value, ['owl-doodle'])
+
+// Hearts record what was asked for. An add for a heart already saved, or a remove for one that isn't, changes
+// nothing, so a repeated or late tap can't undo the first.
+await relaunched.set('fish', true)
+await relaunched.set('fish', true)
+assert.deepEqual((await createArtFavoritePreference(read, write).read()).value, ['owl-doodle', 'fish'])
+await relaunched.set('owl-doodle', false)
+await relaunched.set('owl-doodle', false)
+assert.deepEqual((await createArtFavoritePreference(read, write).read()).value, ['fish'])
+// The storage format is unchanged: the same key, a JSON list of subject ids.
+assert.equal(store.get(artFavoritesKey), JSON.stringify(['fish']))
+
+// The picture sheet sizes its preview from the subject. Fish has a lesson only in Simple, so both styles
+// get the same preview and the style switch doesn't move when pressed.
+const lessonFor = (id: string) => (level: ArtLevel | undefined) => Boolean(level && drawingLessonForPicture(id, level))
+assert.ok(drawingLessonForPicture('fish', 'simple'))
+assert.ok(!drawingLessonForPicture('fish', 'detailed'))
+const fishLevels = pictureLevels('fish')
+assert.equal(subjectHasLesson(fishLevels, lessonFor('fish'), 'simple'), subjectHasLesson(fishLevels, lessonFor('fish'), 'detailed'))
+assert.equal(previewSide(844, subjectHasLesson(fishLevels, lessonFor('fish'), 'simple'), 248),
+  previewSide(844, subjectHasLesson(fishLevels, lessonFor('fish'), 'detailed'), 248))
+assert.equal(subjectHasLesson(pictureLevels('owl-doodle'), lessonFor('owl-doodle'), 'detailed'), Boolean(drawingLessonForPicture('owl-doodle', 'detailed')))
+assert.equal(subjectHasLesson([], () => false, undefined), false)
+
+// Recent thumbnails share one row at 390 pt and on wider screens, never 3 + 1.
+const card = (width: number) => width - 16 * 2 - 12 * 2
+for (const width of [320, 390, 1280]) {
+  const side = thumbnailSide(card(width), 4, 8, 84)
+  assert.ok(side * 4 + 8 * 3 <= card(width), `four thumbnails fit at ${width}`)
+  assert.ok(side <= 84 && side > 0)
+}
+assert.equal(thumbnailSide(card(1280), 4, 8, 84), 84)
+
+// Try again on a library notice keeps the notice until the reload answers (see useLibraryRetry).
+const failedFirst = startLibraryRetry<string>({ kind: 'failed' }, undefined)
+assert.deepEqual(failedFirst, { phase: 'requested', notice: 'failed', drawings: undefined })
+const running = advanceLibraryRetry(failedFirst, undefined, false)
+assert.equal(running.phase, 'running')
+assert.equal(advanceLibraryRetry(failedFirst, undefined, true), failedFirst, 'unchanged until the reload starts')
+assert.equal(advanceLibraryRetry(running, undefined, false), running, 'still reading')
+assert.equal(advanceLibraryRetry(running, undefined, true), idleRetry, 'failed again: the notice comes back enabled')
+assert.equal(advanceLibraryRetry(running, ['a'], false), idleRetry, 'answered')
+const some = ['a']
+const partial = startLibraryRetry<string>({ kind: 'ready', preview: some, count: 1, partial: true }, some)
+assert.equal(partial.phase === 'requested' && partial.notice, 'partial')
+assert.equal(advanceLibraryRetry(advanceLibraryRetry(partial, some, false), ['a', 'b'], false), idleRetry)
+assert.equal(startLibraryRetry<string>({ kind: 'ready', preview: some, count: 1, partial: false }, some), idleRetry)
 
 console.log('home model check passed')

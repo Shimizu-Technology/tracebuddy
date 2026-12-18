@@ -8,25 +8,30 @@ import { HeartIcon } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
+import type { Favorites } from '../home/useFavorites'
 import { PictureArt } from './PictureArt'
 import { picturePastel } from './picturePastel'
 
 type Props = {
   picture: Picture
   width: number
-  favorite: boolean
-  toggleFavorite: (id: string) => void
+  favorites: Pick<Favorites, 'isFavorite' | 'isSaving' | 'setFavorite'>
 }
 
-export function PictureTile({ picture, width, favorite, toggleFavorite }: Props) {
+export function PictureTile({ picture, width, favorites }: Props) {
+  const favorite = favorites.isFavorite(picture.id)
+  // Long-press and the VoiceOver action exist only once the saved list is known. Each asks for the
+  // opposite of the heart the person can see, so a repeat or a late tap can't flip it back.
+  const canChange = favorite !== undefined && !favorites.isSaving(picture.id)
+  const change = () => { if (favorite !== undefined) favorites.setFavorite(picture.id, !favorite) }
   return (
     <PressTarget
       style={[styles.tile, { width, backgroundColor: theme.pastels[picturePastel[picture.category]] }]}
-      accessibilityLabel={picture.name}
-      accessibilityHint="Long-press to change favorite"
-      accessibilityActions={[{ name: 'favorite', label: favorite ? 'Remove favorite' : 'Add favorite' }]}
-      onAccessibilityAction={({ nativeEvent }) => { if (nativeEvent.actionName === 'favorite') toggleFavorite(picture.id) }}
-      onLongPress={() => toggleFavorite(picture.id)}
+      accessibilityLabel={favorite ? `${picture.name}, favorite` : picture.name}
+      accessibilityHint={canChange ? 'Long-press to change favorite' : undefined}
+      accessibilityActions={canChange ? [{ name: 'favorite', label: favorite ? 'Remove favorite' : 'Add favorite' }] : []}
+      onAccessibilityAction={({ nativeEvent }) => { if (nativeEvent.actionName === 'favorite') change() }}
+      onLongPress={canChange ? change : undefined}
       onPress={() => router.push({ pathname: '/picture/[id]', params: paramsForPicture(picture) })}
     >
       <PictureArt picture={picture} />

@@ -24,6 +24,7 @@ import { photoHandoff } from '../paper/usePhotoLease'
 import { useFavorites } from '../home/useFavorites'
 import { picturePastel } from './picturePastel'
 import { SubjectChoices } from './SubjectChoices'
+import { previewSide, subjectHasLesson } from './subjectModel'
 
 const modes = [
   { id: 'camera', label: 'On paper', pastel: theme.pastels.sky },
@@ -42,9 +43,13 @@ export default function PictureSheet() {
   const lesson = picture && drawingLessonForPicture(picture.id, picture.level)
   const levels = picture?.level ? pictureLevels(picture.id) : []
   const photoUri = picture?.uploadedImage?.uri
-  const { favorites, toggle } = useFavorites()
+  const favorites = useFavorites()
   // Hearts belong to catalog subjects, not to typed words or a chosen photo.
   const canFavorite = Boolean(picture?.level) && picture?.id !== 'my-name'
+  // Sized from the subject, so switching styles (Fish has a lesson only in Simple) never moves the switch.
+  const previewHasLesson = picture
+    ? subjectHasLesson(levels, (option) => Boolean(drawingLessonForPicture(picture.id, option)), picture.level)
+    : false
 
   // Start reading the guide while the sheet is open so Draw and Paper open straight to it.
   const line = picture?.line
@@ -100,18 +105,21 @@ export default function PictureSheet() {
   const stacked = fontScale >= theme.layout.stackedHeaderFontScale
   return (
     <ScrollView contentContainerStyle={styles.content}>
-      <View style={[styles.preview, { width: Math.min(theme.layout.picturePreviewMax, height * (lesson ? 0.19 : 0.255)), backgroundColor: theme.pastels[picturePastel[picture.category]] }]}>
+      <View style={[styles.preview, {
+        width: previewSide(height, previewHasLesson, theme.layout.picturePreviewMax),
+        backgroundColor: theme.pastels[picturePastel[picture.category]],
+      }]}>
         <PictureArt picture={picture} />
       </View>
       <Text accessibilityRole="header" variant="title" style={styles.title}>{picture.name}</Text>
-      <SubjectChoices level={picture.level} levels={levels} onLevel={setLevel} stacked={stacked}
-        favorite={favorites.includes(picture.id)} onFavorite={canFavorite ? () => toggle(picture.id) : undefined} />
+      <SubjectChoices id={picture.id} level={picture.level} levels={levels} onLevel={setLevel} stacked={stacked}
+        favorites={canFavorite ? favorites : undefined} />
       {!lesson && <Text tone="muted" style={styles.title}>How do you want to draw?</Text>}
       <View style={[styles.choices, stacked && styles.stacked]}>
         {modes.map(({ id, label, pastel }) => (
           <PressTarget key={id} onPress={() => void openMode(id)}
             accessibilityLabel={label} accessibilityHint={lastMode === id ? 'Last used' : undefined}
-            style={[styles.choice, lesson && styles.compactChoice, lastMode === id && styles.lastMode]}>
+            style={[styles.choice, lesson && styles.compactChoice, lastMode === id && styles.lastMode, stacked && styles.stackedChoice]}>
             <View style={[styles.modeIcon, { backgroundColor: pastel }]}>
               <PictureModeIllustration mode={id} height={lesson ? 60 : undefined} />
             </View>
@@ -119,7 +127,8 @@ export default function PictureSheet() {
           </PressTarget>
         ))}
         {lesson && (
-          <PressTarget accessibilityLabel="Learn to draw this" style={[styles.choice, styles.compactChoice, styles.lessonChoice]}
+          <PressTarget accessibilityLabel="Learn to draw this"
+            style={[styles.choice, styles.compactChoice, styles.lessonChoice, stacked && styles.stackedChoice]}
             onPress={() => {
               if (navigating.current) return
               navigating.current = true
@@ -141,6 +150,8 @@ const styles = StyleSheet.create({
   title: { textAlign: 'center', fontFamily: theme.fontFamily[800] },
   choices: { flexDirection: 'row', gap: theme.space.md },
   stacked: { flexDirection: 'column' },
+  // Stacked in the ScrollView, each choice takes its natural height instead of a collapsed 0 basis.
+  stackedChoice: { flexGrow: 0, flexShrink: 0, flexBasis: 'auto' },
   choice: {
     flex: 1, gap: theme.space.md, padding: theme.space.md, minHeight: theme.target.child,
     alignItems: 'center', justifyContent: 'center', borderRadius: theme.radius.tile,
