@@ -1,0 +1,122 @@
+// Return from the Done sheet: its stamp write and the editor reading it back.
+import assert from 'node:assert/strict'
+import { drawingRecordFileName } from '../mobile/src/data/drawingRecords'
+import { createDisk, openLibrary, mountEditor, strokesOf, blank, relaunchRead, check, replacement } from './native-draw-save-fixtures'
+
+// Returning from Done reads the stamp the Done sheet saved. Back (or any save) right then waits for that read, so
+// it can't write the old stamp over it, and a read that fails fails the save instead of reporting stale success.
+await check('a stamp read on return from Done is never overwritten by Back', async () => {
+  const { disk, io } = createDisk()
+  const { library, storage } = openLibrary(io)
+  const first = blank()
+  const editor = mountEditor(library, first, false)
+  editor.stroke('a')
+  assert.equal(await editor.view.saveLatest(), 'saved') // Done
+  editor.view.release()
+  await storage.savePreviousWorkSession({ ...editor.view.session, stamp: 'star' }, () => true) // the Done sheet
+  void editor.view.refreshStamp(first.sessionId) // focus on return, not awaited
+  editor.stroke('bb')
+  assert.equal(await editor.view.saveLatest(), 'saved') // Back at once
+  editor.view.release()
+  let saved = await relaunchRead(io, first.sessionId)
+  assert.equal(saved?.stamp, 'star', 'the Done stamp survives Back')
+  assert.deepEqual(strokesOf(saved), [1, 2], 'and so does the newest stroke')
+
+  await storage.savePreviousWorkSession({ ...editor.render().session, stamp: 'heart' }, () => true)
+  let failRead = true
+  disk.before = async (op, name) => { if (failRead && op === 'read' && name === drawingRecordFileName(first.sessionId)) throw new Error('Read failed') }
+  void editor.view.refreshStamp(first.sessionId)
+  editor.stroke('ccc')
+  assert.equal(await editor.view.saveLatest(), 'failed', 'an unknown stamp is not saved over')
+  editor.view.release()
+  assert.equal(editor.render().saveFailed, true, 'Save again is offered')
+  failRead = false
+  assert.equal((await relaunchRead(io, first.sessionId))?.stamp, 'heart', 'the failed save wrote nothing')
+  assert.equal(await editor.view.saveLatest(), 'saved', 'Save again reads the stamp, then saves')
+  editor.view.release()
+  saved = await relaunchRead(io, first.sessionId)
+  assert.equal(saved?.stamp, 'heart')
+  assert.deepEqual(strokesOf(saved), [1, 2, 3])
+  editor.unmount()
+})
+
+await check('retry clears a failed stamp read even when the drawing and stamp are unchanged', async () => {
+  const { disk, io } = createDisk()
+  const { library } = openLibrary(io)
+  const first = blank()
+  const editor = mountEditor(library, first, false)
+  editor.stroke('a')
+  assert.equal(await editor.view.saveLatest(), 'saved')
+  editor.view.release()
+
+  let writes = 0
+  let failRead = true
+  disk.before = async (op, name) => {
+    if (op === 'write') writes++
+    if (failRead && op === 'read' && name === drawingRecordFileName(first.sessionId)) throw new Error('Read failed')
+  }
+  // Keep drawing without picking a stamp, then immediately press Back.
+  void editor.view.refreshStamp(first.sessionId)
+  assert.equal(await editor.view.saveLatest(), 'failed')
+  editor.view.release()
+  assert.equal(editor.render().saveFailed, true)
+
+  failRead = false
+  assert.equal(await editor.view.saveLatest(), 'saved')
+  editor.view.release()
+  assert.equal(editor.render().saveFailed, false, 'a successful read removes Save again')
+  assert.equal(writes, 0, 'the committed revision did not need another write')
+  assert.deepEqual(strokesOf(await relaunchRead(io, first.sessionId)), [1])
+  editor.unmount()
+})
+
+// The Done sheet writes a stamp through its own lease on the record it read. Delete or another save ahead of it
+// wins, a failed read writes nothing, and the editor takes back a stamp-only change but nothing else.
+await check('a Done stamp lands only on the drawing the sheet read, and the editor takes it back', async () => {
+  for (const ahead of ['nothing', 'delete', 'another save', 'failed read'] as const) {
+    const { disk, io } = createDisk()
+    const { library, storage } = openLibrary(io)
+    const first = blank()
+    const editor = mountEditor(library, first, false)
+    editor.stroke('a')
+    assert.equal(await editor.view.saveLatest(), 'saved') // Done
+    editor.view.release()
+    const read = (await library.readDrawing(first.sessionId))!
+    const sheet = library.openDrawingLease(read.sessionId, read) // DoneSheet's lease on what it opened
+    if (ahead === 'delete') assert.equal(await library.deleteDrawing(first.sessionId), true)
+    if (ahead === 'another save') await storage.queuePreviousWorkWrite(() => storage.writeSessionInQueue(replacement(read)))
+    if (ahead === 'failed read') disk.before = async (op, name) => { if (op === 'read' && name === drawingRecordFileName(first.sessionId)) throw new Error('Read failed') }
+    const stamped = { ...read, stamp: 'star' as const, updatedAt: new Date(Date.parse(read.updatedAt) + 1000).toISOString() }
+    const outcome = await library.saveDrawing(stamped, sheet).catch(() => 'failed')
+    disk.before = async () => undefined
+    const onDisk = await relaunchRead(io, first.sessionId)
+    void editor.view.refreshStamp(first.sessionId) // Keep drawing
+    editor.stroke('bb')
+    const back = await editor.view.saveLatest()
+    editor.view.release()
+    const after = await relaunchRead(io, first.sessionId)
+    if (ahead === 'nothing') {
+      assert.equal(outcome, 'saved')
+      assert.equal(back, 'saved', 'the stamp-only change is taken in, not treated as a conflict')
+      assert.equal(after?.stamp, 'star')
+      assert.deepEqual(strokesOf(after), [1, 2])
+    } else if (ahead === 'delete') {
+      assert.equal(outcome, 'deleted', 'the stamp is refused')
+      assert.equal(onDisk, null, 'and does not bring the drawing back')
+      assert.equal(back, 'deleted')
+      assert.equal(after, null, 'nor does the editor')
+    } else if (ahead === 'another save') {
+      assert.equal(outcome, 'changed')
+      assert.equal(onDisk?.stamp, undefined)
+      assert.equal(back, 'changed', 'the editor does not adopt a different drawing')
+      assert.deepEqual(strokesOf(after), [4])
+    } else {
+      assert.equal(outcome, 'failed')
+      assert.deepEqual(strokesOf(onDisk), [1])
+      assert.equal(onDisk?.stamp, undefined, 'a failed read writes nothing')
+      assert.equal(back, 'saved')
+      assert.deepEqual(strokesOf(after), [1, 2])
+    }
+    editor.unmount()
+  }
+})
