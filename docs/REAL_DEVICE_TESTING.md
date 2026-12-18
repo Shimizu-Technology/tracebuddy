@@ -261,6 +261,19 @@ Pass if export succeeds when allowed and denial has a clear recovery path.
 
 Pass if the app remains stable, saves correctly, and keeps essential controls reachable through every supported orientation.
 
+### 8. One camera owner on iOS (#93)
+
+On paper's ordinary preview and guide-free Snap now run on the native camera coordinator in `mobile/modules/tracebuddy-ar`, which also grants the camera to Stick to paper. These cases need a development build on hardware; the synthetic checks (`npm run check:paper-model`) cover the ordering rules only. Run the native ledger harness once with the command at the top of `mobile/modules/tracebuddy-ar/tests/CameraGrantLedgerCheck.swift`.
+
+- On an iPhone or iPad without ARKit world tracking, open On paper: the preview shows, Lock works, and Snap takes, retakes, keeps and skips a guide-free photo. In the Simulator the table stand-in still appears and Snap still works.
+- In a private build with `EXPO_PUBLIC_PAPER_LOCK=1`, switch between On paper and Stick to paper ten times quickly, including taps during the switch. Confirm the preview never freezes, no black screen remains, the subject and setup stay the same, and AR opens only after the preview stops. Close More mid-switch and confirm AR still waits for it.
+- Start Stick to paper and immediately go back, background the app, or open Control Center. Confirm the ordinary preview returns and AR doesn't open later by itself. If "The camera is still busy" appears, confirm Try again and Back to the camera both work.
+- Take a photo and, before review appears, background the app, pull down Notification Center, or receive a call. Confirm no review appears for that photo and that `Library/Caches/TraceBuddyCamera` holds no leftover file after returning.
+- Turn Camera off for TraceBuddy in Settings, return, and confirm On paper and Stick to paper show the camera card with Open Settings and Draw on the screen instead, and no system camera prompt appears without tapping Turn on camera. Turn it back on and confirm the preview resumes.
+- Repeat the switch and photo cases in landscape, with Larger Text at the largest accessibility size and with VoiceOver: the busy card and camera card buttons are reachable and announced.
+
+Pass if only one camera runs at a time, no stale frame or photo appears, every failure has Try again or a way back, and no cancelled photo or switch comes back.
+
 ## Browser-specific notes
 
 ### iOS Safari
