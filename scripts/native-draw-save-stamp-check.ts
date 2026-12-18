@@ -198,3 +198,40 @@ await check('background and a trailing autosave while Done is open defer to its 
   assert.deepEqual(strokesOf(saved), [1, 2])
   editor.unmount()
 })
+
+// New picture dismisses Done and the editor together. The editor receives beforeRemove
+// without first regaining focus, so no refreshStamp callback has run.
+await check('New picture leaves directly from Done with the stamp and no duplicate', async () => {
+  for (const action of ['stamp', 'retry', 'replace', 'delete'] as const) {
+    const { disk, io } = createDisk()
+    const { library, storage } = openLibrary(io)
+    const first = blank()
+    const editor = mountEditor(library, first, false)
+    editor.stroke('a')
+    assert.equal(await editor.view.saveLatest(), 'saved')
+    editor.done.current = first.sessionId
+    editor.view.release()
+    const base = (await library.readDrawing(first.sessionId))!
+    const sheet = library.openDrawingLease(first.sessionId, base)
+    assert.equal(await library.saveDrawing({ ...base, stamp: 'star' }, sheet), 'saved')
+    if (action === 'replace') await storage.queuePreviousWorkWrite(() => storage.writeSessionInQueue(replacement(base)))
+    if (action === 'delete') await library.deleteDrawing(first.sessionId)
+    if (action === 'retry') {
+      disk.before = async (op) => { if (op === 'read') throw new Error('Unavailable') }
+      assert.equal(await editor.view.saveLatest(), 'failed')
+      editor.view.release()
+      disk.before = async () => undefined
+    }
+    const before = disk.log.filter((entry) => entry.startsWith('write ')).length
+    assert.equal(await editor.view.saveLatest(), action === 'delete' ? 'deleted' : action === 'replace' ? 'changed' : 'saved', action)
+    assert.equal(disk.log.filter((entry) => entry.startsWith('write ')).length, before)
+    const saved = await storage.loadPreviousWorkSessions()
+    assert.equal(saved.length, action === 'delete' ? 0 : 1)
+    if (action === 'stamp' || action === 'retry') {
+      assert.equal(editor.render().session.stamp, 'star')
+      assert.equal(saved[0].stamp, 'star')
+      assert.equal(editor.view.changedElsewhere, false)
+    }
+    editor.unmount()
+  }
+})

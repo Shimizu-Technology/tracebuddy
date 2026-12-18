@@ -105,7 +105,9 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
 
   /** Waits for a stamp read in progress and repeats one that failed. False while the stamp on disk is unknown. */
   const syncStamp = useCallback(() => {
-    const id = stampFrom.current
+    // New picture dismisses both routes. The editor can receive beforeRemove
+    // without regaining focus, so consult the open Done sheet here too.
+    const id = stampFrom.current ?? done?.current
     if (!id) return Promise.resolve(true)
     if (!stampRead.current) {
       const reading = readStamp().then((read) => {
@@ -116,7 +118,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
       stampRead.current = reading
     }
     return stampRead.current
-  }, [readStamp])
+  }, [done, readStamp])
 
   const refreshStamp = useCallback((id: string) => {
     stampFrom.current = id
