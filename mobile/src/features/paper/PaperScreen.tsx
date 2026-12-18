@@ -51,6 +51,7 @@ import { usePhotoLease } from './usePhotoLease'
 import { useRememberedSetup } from './useRememberedSetup'
 import { useSceneLift } from './useSceneLift'
 import { useSnapRetirement } from './useSnapRetirement'
+import { readPose, syncRenderScale, useSyncedValue } from './syncedValue'
 import { useStickHandoff } from './useStickHandoff'
 
 const keepAwakeTag = 'tracebuddy-paper'
@@ -113,14 +114,16 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const [moreCard, setMoreCard] = useState(false)
   const [moreTurn, setMoreTurn] = useState<ScreenOrientation | null>(null)
 
-  const x = useSharedValue(0)
-  const y = useSharedValue(0)
-  const scale = useSharedValue(1)
+  const x = useSyncedValue(0)
+  const y = useSyncedValue(0)
+  const scale = useSyncedValue(1)
+  const rotation = useSyncedValue(0)
+  const opacity = useSyncedValue(paperTheme.fade.initial)
   const renderScale = useSharedValue(1)
-  const rotation = useSharedValue(0)
-  const opacity = useSharedValue<number>(paperTheme.fade.initial)
   const gestureActive = useSharedValue(0)
-  const values = useMemo(() => ({ x, y, scale, rotation, opacity }), [opacity, rotation, scale, x, y])
+  // JS code reads and writes the guide through `guide`; `values` are the same shared values, for worklets only.
+  const guide = useMemo(() => ({ x, y, scale, rotation, opacity }), [opacity, rotation, scale, x, y])
+  const values = useMemo(() => ({ x: x.shared, y: y.shared, scale: scale.shared, rotation: rotation.shared, opacity: opacity.shared }), [opacity, rotation, scale, x, y])
 
   // Layout: the page sits in the space between the top buttons and the bottom bar.
   const orientation = screenOrientation(window)
@@ -131,9 +134,9 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   // 1.x setups had no page orientation, so they convert against the tall page.
   const pageRoom = bottomLimit - topLimit
   const geometry = useMemo(() => ({ stage, rest: center, artWidth: fitArt(fitPage(stage, 'portrait', pageRoom)).width }), [center, pageRoom, stage])
-  const setup = useRememberedSetup(orientation, values, geometry, locked)
+  const setup = useRememberedSetup(orientation, guide, geometry, locked)
   const page = useMemo(() => fitPage(stage, setup.page, pageRoom), [pageRoom, setup.page, stage])
-  useEffect(() => { renderScale.set(scale.get()) }, [renderScale, scale, setup.layoutKey])
+  useEffect(() => { syncRenderScale(renderScale, values.scale) }, [renderScale, setup.layoutKey, values])
 
   // Keep a photo's file while it is being traced, taking over the Picture sheet's hand-off.
   const photoUri = picture.kind === 'photo' ? picture.picture.uploadedImage?.uri : undefined
@@ -239,13 +242,14 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   useEffect(() => paperStore.connect({
     nudge: (dx, dy) => {
       if (locked) return
-      const next = clampCenterOffset({ x: values.x.get() + dx, y: values.y.get() + dy }, center, stage)
-      values.x.set(next.x)
-      values.y.set(next.y)
+      const now = readPose(guide)
+      const next = clampCenterOffset({ x: now.x + dx, y: now.y + dy }, center, stage)
+      guide.x.write(next.x)
+      guide.y.write(next.y)
       persist()
     },
     request: onRequest,
-  }), [center, locked, onRequest, persist, stage, values])
+  }), [center, guide, locked, onRequest, persist, stage])
 
   const { style: sceneStyle, lift: sceneLift } = useSceneLift({
     open: options.sheetOpen,
@@ -437,6 +441,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
         <GuideTouchLayer
           pictureName={picture.name}
           values={values}
+          guide={guide}
           renderScale={renderScale}
           page={page}
           center={center}
@@ -444,6 +449,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
           locked={locked}
           gestureActive={gestureActive}
           lift={sceneLift}
+          sceneStyle={sceneStyle}
           onGestureStart={onGestureStart}
           onGestureEnd={finishEdit}
           onAdjust={persist}

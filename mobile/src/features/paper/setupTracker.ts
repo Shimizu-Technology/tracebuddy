@@ -29,7 +29,14 @@ type Deps = {
  * - A load that fails leaves nothing loaded (controls stay gated) and applies nothing, so an edit can't
  *   overwrite the real saved setup with defaults. Load again to retry. A load that is cancelled, overtaken or
  *   finishes after a reset applies nothing.
+ * - `read` must observe `apply` at once (see syncedValue). A setup nobody marked edited counts as changed only if
+ *   its values are known to belong to this load, because a difference that is really the previous orientation's
+ *   leftover values would overwrite the right record.
  */
+function sameSetup(a: GuideSetup, b: GuideSetup) {
+  return a.x === b.x && a.y === b.y && a.scale === b.scale && a.rotation === b.rotation && a.opacity === b.opacity && a.page === b.page
+}
+
 export function createSetupTracker({ store, read, apply, restore }: Deps) {
   let owner: ScreenOrientation | null = null
   let ownerGeneration = store.generation()
@@ -39,6 +46,8 @@ export function createSetupTracker({ store, read, apply, restore }: Deps) {
   const activeEdits = new Set<number>()
   let lastSetup: GuideSetup | null = null
   let dirty = false
+  /** `read` has returned this load's own values at least once, so a later difference is a real change. */
+  let ownValues = false
   let attempt = 0
 
   function clearOwner() {
@@ -47,6 +56,7 @@ export function createSetupTracker({ store, read, apply, restore }: Deps) {
     activeInstance = 0
     activeEdits.clear()
     dirty = false
+    ownValues = false
   }
 
   // A reset may land between touch-down and the first save, or while a timer is pending.
@@ -67,9 +77,9 @@ export function createSetupTracker({ store, read, apply, restore }: Deps) {
     // A turn, Close or background flush can beat both JS gesture callbacks.
     // Sample the outgoing owner's shared values before releasing its instance.
     const setup = read()
-    if (!dirty && lastSetup && setup.x === lastSetup.x && setup.y === lastSetup.y
-      && setup.scale === lastSetup.scale && setup.rotation === lastSetup.rotation
-      && setup.opacity === lastSetup.opacity && setup.page === lastSetup.page) return
+    const unchanged = lastSetup !== null && sameSetup(setup, lastSetup)
+    if (unchanged) ownValues = true
+    if (!dirty && (unchanged || !ownValues)) return
     store.record(orientation, setup, ownerGeneration)
     lastSetup = setup
     if (activeEdits.size === 0) dirty = false
@@ -118,6 +128,7 @@ export function createSetupTracker({ store, read, apply, restore }: Deps) {
         if (current !== attempt || generation !== store.generation()) return false
         lastSetup = restore(raw, orientation)
         apply(lastSetup)
+        ownValues = sameSetup(read(), lastSetup)
         ownerGeneration = generation
         owner = orientation
         activeInstance = ++nextInstance

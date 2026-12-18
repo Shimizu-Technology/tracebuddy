@@ -112,6 +112,45 @@ await (async () => {
     assert.equal(backing.writes.length, 1, 'no extra writes for unchanged or default setups')
   }
 
+  // `read` is meant to observe `apply` at once (syncedValue.ts). If it ever lags, an untouched setup still must not
+  // take the previous orientation's values for an edit and save them over this one's record.
+  {
+    const backing = makeStore()
+    let onScreen: GuideSetup = { ...defaultGuideSetup, opacity: 0.25 }
+    let queued: GuideSetup | null = null
+    const tracker = createSetupTracker({
+      store: backing.store,
+      read: () => onScreen,
+      apply: (setup) => { queued = setup },
+      restore: () => ({ ...defaultGuideSetup, opacity: 0.6 }),
+    })
+    await tracker.load('landscape')
+    await tracker.flush()
+    assert.equal(backing.writes.length, 0, 'another load\'s values are never saved as an untouched setup\'s edit')
+    onScreen = queued!
+    await tracker.flush()
+    assert.equal(backing.writes.length, 0)
+    onScreen = { ...onScreen, x: 9 }
+    await tracker.flush()
+    assert.deepEqual(backing.saved('landscape'), { ...defaultGuideSetup, opacity: 0.6, x: 9 }, 'a change made after its own values arrived is saved')
+  }
+
+  // A read that fails after a reset is stale, like one that succeeds late. A failure of the current load stays itself.
+  {
+    const unreadable = new Error('disk unreadable')
+    let fail!: (error: Error) => void
+    const store = createSetupStore({ read: () => new Promise((_resolve, reject) => { fail = reject }), write: async () => undefined }, createOperationQueue())
+    const stale = assert.rejects(store.load('portrait'), StaleSetupError)
+    await tick()
+    store.invalidate()
+    fail(unreadable)
+    await stale
+    const current = assert.rejects(store.load('portrait'), (error) => error === unreadable)
+    await tick()
+    fail(unreadable)
+    await current
+  }
+
   for (const edit of ['begin', 'markDirty'] as const) {
     const backing = makeStore()
     const { tracker, move } = make(backing)

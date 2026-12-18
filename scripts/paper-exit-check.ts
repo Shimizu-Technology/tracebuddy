@@ -7,7 +7,7 @@ import { paperTheme } from '../mobile/src/features/paper/paperTheme'
 import * as setupPersistence from '../mobile/src/features/paper/setupPersistence'
 import * as setupTracker from '../mobile/src/features/paper/setupTracker'
 import { createOperationQueue } from '../mobile/practiceOperations'
-import { tick, ticks, shared, gestureHarness, createFakeTimers, createHookRuntime, loadHookModule } from './paper-hook-harness'
+import { tick, ticks, shared, runNow, gestureHarness, createFakeTimers, createHookRuntime, loadHookModule } from './paper-hook-harness'
 
 // 7. Persistent setup read failure keeps Close accessible without exposing navigation when locked or bypassing
 //    Done/Snap, and exiting cancels delayed retry/save callbacks.
@@ -266,7 +266,7 @@ for (const stop of ['disable', 'unmount']) {
           return ref.current
         },
       },
-      'react-native-worklets': { scheduleOnRN: (run: (...args: unknown[]) => void, ...args: unknown[]) => run(...args) },
+      'react-native-worklets': { scheduleOnUI: runNow, scheduleOnRN: (run: (...args: unknown[]) => void, ...args: unknown[]) => run(...args) },
       './gestureSession': gestureSession,
       './guideMotion': await import('../mobile/src/features/paper/guideMotion'),
       './paperModel': paperModel,

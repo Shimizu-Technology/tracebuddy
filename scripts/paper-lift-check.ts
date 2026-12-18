@@ -3,7 +3,7 @@ import * as gestureSession from '../mobile/src/features/paper/gestureSession'
 import * as paperModel from '../mobile/src/features/paper/paperModel'
 import * as paperThemeModule from '../mobile/src/features/paper/paperTheme'
 import { paperTheme } from '../mobile/src/features/paper/paperTheme'
-import { shared, gestureHarness, createHookRuntime, loadHookModule } from './paper-hook-harness'
+import { shared, runNow, gestureHarness, createHookRuntime, loadHookModule } from './paper-hook-harness'
 
 // 4. The fade slider marks the setup dirty when a drag starts, so backgrounding mid-drag still saves it.
 await (async () => {
@@ -22,7 +22,7 @@ await (async () => {
       'react-native': { StyleSheet: { create: (styles: unknown) => styles }, View: 'View' },
       'react-native-gesture-handler': { Gesture: { Pan: chain }, GestureDetector: 'GestureDetector' },
       'react-native-reanimated': { default: { View: 'Animated.View' }, useAnimatedStyle: () => ({}), useSharedValue: (value: number) => runtime.React.useRef(shared(value)).current },
-      'react-native-worklets': { scheduleOnRN: (run: (...args: unknown[]) => void, ...args: unknown[]) => run(...args) },
+      'react-native-worklets': { scheduleOnUI: runNow, scheduleOnRN: (run: (...args: unknown[]) => void, ...args: unknown[]) => run(...args) },
       '../../ui/Icon': { Icon: 'Icon' },
       '../../ui/icons': { SunIcon: 'SunIcon', SunDimIcon: 'SunDimIcon' },
       '../../ui/theme': await import('../mobile/src/ui/theme'),
@@ -36,7 +36,7 @@ await (async () => {
   let ended = 0
   let stepped = 0
   runtime.render(FadeSlider as never, {
-    opacity, fadeSync: { key: 0, opacity: null }, onChangeStart: () => { started += 1 }, onChangeEnd: () => { ended += 1 },
+    opacity, fadeSync: { key: 0, opacity: 0.5 }, onChangeStart: () => { started += 1 }, onChangeEnd: () => { ended += 1 },
     onStep: () => { stepped += 1 },
   } as never)
   const pan = builders[builders.length - 1]
@@ -114,7 +114,7 @@ await (async () => {
             return ref.current
           },
         },
-        'react-native-worklets': { scheduleOnRN: (run: (...args: unknown[]) => void, ...args: unknown[]) => run(...args) },
+        'react-native-worklets': { scheduleOnUI: runNow, scheduleOnRN: (run: (...args: unknown[]) => void, ...args: unknown[]) => run(...args) },
         './gestureSession': gestureSession,
         './guideMotion': guideMotion,
         './paperModel': paperModel,
