@@ -15,8 +15,10 @@ import UIKit
 //   block already queued on the main queue can't overtake a Cancel. It reports which happened first: "revoked"
 //   (nothing will be written) or "dispatched" (Photos was already called).
 // - The final gate validates, consumes and calls Photos under that lock, only while the app is active.
-// - Becoming inactive revokes everything except an approval waiting on the Photos prompt this module showed. If the
-//   prompt answers before the app is active again, the grant waits for didBecomeActive. Entering the background
+// - Becoming inactive revokes everything except an approval waiting on the Photos prompt this module showed, and that
+//   exemption covers the prompt's one interruption only: after didBecomeActive, a second one revokes it even if the
+//   answer hasn't arrived yet. If the prompt answers before the app is active again, the grant waits for
+//   didBecomeActive. Entering the background
 //   revokes everything, including a waiting prompt.
 // - Files are copied into a folder this module owns on a background queue, only after checking the approval is
 //   still live, and deleted after every outcome. A copy already handed to Photos can't be recalled.
@@ -29,6 +31,9 @@ public final class TraceBuddyActionsModule: Module {
     var stage: Stage = .issued
     /** The pending requestAccess promise while the prompt shows or the grant waits for the app to be active. */
     var access: Promise?
+    /** The prompt took the app away once (kept through that), and the app has since come back from it. */
+    var promptAway = false
+    var promptReturned = false
     init(id: String, binding: Binding) {
       self.id = id
       self.binding = binding
@@ -101,17 +106,25 @@ public final class TraceBuddyActionsModule: Module {
       let pending = self.revokeAll(keepAwaitingAccess: false)
       pending.forEach { $0.resolve("revoked") }
       let approval = Approval(id: UUID().uuidString, binding: binding)
-      self.locked {
+      // Never issued while the app is inactive (the shade or Control Center over the question).
+      let issued: Bool = self.locked {
+        guard self.appActive else { return false }
         self.dispatched.removeAll()
         self.approvals[approval.id] = approval
+        return true
       }
-      return approval.id
+      return issued ? approval.id : nil
     }.runOnQueue(.main)
 
     // The explicit decision. It succeeds once.
     AsyncFunction("decide") { (id: String, raw: [String: Any]) -> Bool in
       self.locked {
         guard let approval = self.valid(id, raw, in: [.issued]) else { return false }
+        // A decision while inactive counts for nothing, and the approval is spent.
+        guard self.appActive else {
+          self.approvals.removeValue(forKey: id)
+          return false
+        }
         approval.stage = .decided
         return true
       }
@@ -253,7 +266,13 @@ public final class TraceBuddyActionsModule: Module {
   private func revokeAll(keepAwaitingAccess: Bool) -> [Promise] {
     locked {
       var pending: [Promise] = []
-      for (id, approval) in approvals where !(keepAwaitingAccess && approval.stage == .awaitingAccess) {
+      for (id, approval) in approvals {
+        // The prompt's one interruption is exempt. Once the app is back from it, any later one revokes for good,
+        // even while the answer is still on its way.
+        if keepAwaitingAccess && approval.stage == .awaitingAccess && !approval.promptReturned {
+          approval.promptAway = true
+          continue
+        }
         approvals.removeValue(forKey: id)
         if let access = approval.access { pending.append(access) }
         approval.access = nil
@@ -303,7 +322,10 @@ public final class TraceBuddyActionsModule: Module {
           approval.access = nil
         }
         // An approval still awaiting its prompt answer stays: the answer can arrive after didBecomeActive, and then
-        // accessAnswered grants at once because the app is active.
+        // accessAnswered grants at once because the app is active. Its exemption is used up now.
+        for approval in self.approvals.values where approval.stage == .awaitingAccess && approval.promptAway {
+          approval.promptReturned = true
+        }
         return ready
       }
       granted.forEach { $0.resolve("granted") }

@@ -59,6 +59,8 @@ type PhotoSaveInputs = {
   surface?: string
   /** False while the screen's Save button is disabled; a delayed hold or activation then starts nothing. */
   enabled?: boolean
+  /** Read at entry, for state a render hasn't committed yet (for example the 1.x drawing already leaving). */
+  canStart?: () => boolean
 }
 
 // One flow per mounted surface. An in-flight decision only sees inputs from committed renders. The session also holds
@@ -67,6 +69,8 @@ function createPhotoSession(initial: PhotoSaveInputs, onChange: (state: PhotoSav
   let live = initial
   // The route counts as focused only once React Navigation says so, and not after it blurs.
   let focused = false
+  // Armed while this surface is committed: disarmed in the same commit that removes or replaces it.
+  let mounted = false
   let sheet: View | null = null
   let button: View | null = null
   const flow = new PhotoSaveFlow({
@@ -75,10 +79,25 @@ function createPhotoSession(initial: PhotoSaveInputs, onChange: (state: PhotoSav
     stage: (context) => live.stage(context),
     beforeStart: (isCurrent) => live.beforeStart?.(isCurrent) ?? Promise.resolve(true),
     onChange,
-    // At entry: this route is focused, the app active, the button enabled and on the surface showing now.
-    admit: (surface) => focused && AppState.currentState === 'active' && live.enabled !== false && !!live.item
-      && (live.surface === undefined || surface === live.surface),
+    // At entry: mounted, this route focused, the app active, the button enabled and on the surface showing now.
+    admit: (surface) => mounted && focused && AppState.currentState === 'active' && live.enabled !== false && !!live.item
+      && (live.surface === undefined || surface === live.surface) && (live.canStart?.() ?? true),
     surface: () => (sheet ? findNodeHandle(sheet) : null),
+    // Android: the native module watches the sheet's own window. The Modal's content may mount a frame or two later.
+    watchSurface: (flowId) => {
+      const native = traceBuddyPhotoActions
+      if (!native?.watch) return
+      let tries = 0
+      const attempt = () => {
+        const state = flow.current
+        if (!('flowId' in state) || state.flowId !== flowId) return
+        const tag = sheet ? findNodeHandle(sheet) : null
+        void native.watch!(flowId, tag).then((watching) => {
+          if (!watching && ++tries < 30) requestAnimationFrame(attempt)
+        }, () => undefined)
+      }
+      requestAnimationFrame(attempt)
+    },
     accessPromptBackgrounds: Platform.OS === 'android',
   })
   // When the sheet closes on this screen, focus returns to the Save button that started it (see focusReturn).
@@ -87,16 +106,26 @@ function createPhotoSession(initial: PhotoSaveInputs, onChange: (state: PhotoSav
     if (node) AccessibilityInfo.setAccessibilityFocus(node)
   })
 
+  /** Commit of this surface's layout effect (and its replay): arm. Its cleanup ends any flow and disarms at once. */
+  function setMounted(next: boolean) {
+    mounted = next
+    if (!next) {
+      focusReturn.blurred()
+      flow.end('left')
+    }
+  }
+
   function updateInputs(next: PhotoSaveInputs) {
     const previous = live.item
     live = next
     if (previous && !samePhotoItem(previous, next.item)) flow.itemChanged(next.item)
   }
   return {
-    flow, updateInputs, focusReturn,
+    flow, updateInputs, focusReturn, setMounted,
     setFocused: (next: boolean) => { focused = next },
-    dismissed: () => focusReturn.dismissed({ focused, active: AppState.currentState === 'active' }),
+    dismissed: () => focusReturn.dismissed({ focused, active: AppState.currentState === 'active', source: live.surface }),
     sheetRef: (node: View | null) => { sheet = node },
+    liveSurface: () => live.surface,
     buttonRef: (node: View | null) => { button = node },
   }
 }
@@ -107,20 +136,33 @@ function createPhotoSession(initial: PhotoSaveInputs, onChange: (state: PhotoSav
  * the decision, from the approved snapshot. `renderPreview` must call onReady once the picture has fully loaded (or
  * onError): the final Save stays disabled until then.
  */
-export function usePhotoSave({ item, stage, title, renderPreview, beforeStart, surface, enabled }: PhotoSaveInputs & {
+export function usePhotoSave({ item, stage, title, renderPreview, beforeStart, surface, enabled, canStart }: PhotoSaveInputs & {
   title: string
   renderPreview: (side: number, events: PhotoPreviewEvents) => ReactNode
 }) {
   const [state, setState] = useState<PhotoSaveState>({ step: 'idle' })
-  const [session] = useState(() => createPhotoSession({ item, stage, beforeStart, surface, enabled }, setState))
-  const { flow, updateInputs, focusReturn, setFocused, sheetRef, buttonRef } = session
+  const [session] = useState(() => createPhotoSession({ item, stage, beforeStart, surface, enabled, canStart }, setState))
+  const { flow, updateInputs, focusReturn, setFocused, setMounted, sheetRef, buttonRef } = session
   useLayoutEffect(() => {
-    updateInputs({ item, stage, beforeStart, surface, enabled })
-  }, [beforeStart, enabled, item, stage, surface, updateInputs])
+    updateInputs({ item, stage, beforeStart, surface, enabled, canStart })
+  }, [beforeStart, canStart, enabled, item, stage, surface, updateInputs])
+  // Another button showing now (the 1.x keepsake closing over the tools) gets no focus from this flow.
+  useLayoutEffect(() => { focusReturn.sourceChanged(surface) }, [focusReturn, surface])
+
+  // A screen that swaps this surface out (a new drawing id shows loading) removes it in one commit: the approval
+  // ends and a delayed hold is refused then, not at the later passive cleanup. Effect replay re-arms it.
+  useLayoutEffect(() => {
+    setMounted(true)
+    return () => setMounted(false)
+  }, [setMounted])
+
+  useEffect(() => traceBuddyPhotoActions?.onInterrupted?.((id) => flow.surfaceInterrupted(id)), [flow])
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (next) => {
-      if (next !== 'active') focusReturn.inactive()
+      // The system Photos prompt is the one interruption the flow survives; its return still gets focus back.
+      const prompt = flow.current.step === 'working' && flow.current.phase === 'access'
+      if (next !== 'active' && !prompt) focusReturn.inactive()
       if (next === 'background') flow.end('background')
       else if (next === 'inactive') flow.end('inactive')
     })
@@ -141,11 +183,20 @@ export function usePhotoSave({ item, stage, title, renderPreview, beforeStart, s
   }, [flow, focusReturn, setFocused]))
 
   const open = state.step !== 'idle'
+  const { liveSurface } = session
   useLayoutEffect(() => {
-    if (open) focusReturn.opened()
+    // The surface committed by updateInputs above, in this same commit.
+    if (open) focusReturn.opened(liveSurface())
     else focusReturn.closed()
-  }, [focusReturn, open])
-  const onDismissed = session.dismissed
+  }, [focusReturn, liveSurface, open])
+  // The sheet's Modal is on screen, from opening until its actual dismissal (not just until its content closes).
+  const [present, setPresent] = useState(false)
+  if (open && !present) setPresent(true)
+  const { dismissed } = session
+  const onDismissed = useCallback(() => {
+    setPresent(false)
+    dismissed()
+  }, [dismissed])
   // iOS reports the Modal's actual dismissal (onDismissed). Elsewhere it is gone in the frame after the close commits.
   useEffect(() => {
     if (open || Platform.OS === 'ios') return
@@ -166,8 +217,10 @@ export function usePhotoSave({ item, stage, title, renderPreview, beforeStart, s
     /** Ends any open flow. Call it before leaving the screen or closing the surface that shows the button. */
     end,
     busy: isPhotoSaveBusy(state),
-    /** The sheet is showing (a step or a result). Outer Escape and Back handlers stand down while it is. */
+    /** The sheet is showing (a step or a result). */
     sheetOpen: open,
+    /** The sheet's Modal is on screen until actually dismissed. Outer Escape and Back handlers stand down until then. */
+    sheetPresent: open || present,
     /** Attach to the Save button so focus can return to it (a callback ref). */
     returnFocus: buttonRef,
     sheet: <PhotoSaveSheet state={state} flow={flow} title={title} revision={item?.revision ?? null} renderPreview={renderPreview}

@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { PixelRatio, StyleSheet, View } from 'react-native'
+import { PixelRatio, Platform, StyleSheet, View } from 'react-native'
 import { captureRef, releaseCapture } from 'react-native-view-shot'
 
-import { captureImageKeys, capturePixelWidth, createCaptureReadiness, saveTemporaryCapture } from '../../../captureUtils'
+import { captureImageKeys, capturePixelWidth, createCaptureReadiness, photoCaptureResult, releaseFileCapture, saveTemporaryCapture } from '../../../captureUtils'
 import { documentCapture } from '../../../nativeSafetyModel'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { lineForSource } from '../../data/catalog'
@@ -39,7 +39,7 @@ export function usePhotoExport(session: SavedPracticeSession | null | undefined,
     // An earlier, cancelled capture stops here so it can't clear this one.
     pendingReadiness.current?.dispose()
     if (!approved || !isCurrent()) return
-    // A paper keepsake is already a photo: the native module copies it as it is into its own staging.
+    // A paper keepsake is already a photo in the app's internal storage: the native module reads it as it is.
     if (approved.paperPhoto) {
       await handOff(currentDrawingImageUri(approved.paperPhoto.uri))
       return
@@ -73,10 +73,10 @@ export function usePhotoExport(session: SavedPracticeSession | null | undefined,
       await saveTemporaryCapture(
         () => captureRef(node, {
           width: documentCapture.width, height: documentCapture.height,
-          format: 'png', quality: 1, result: 'tmpfile', useRenderInContext: true,
+          format: 'png', quality: 1, result: photoCaptureResult(Platform.OS), useRenderInContext: true,
         }),
         handOff,
-        releaseCapture,
+        releaseFileCapture(releaseCapture),
       )
     } finally {
       clear()

@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ComponentProps, ReactNode } from 'react'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import type { GestureResponderEvent, LayoutChangeEvent } from 'react-native'
@@ -58,7 +58,7 @@ import {
 
 import { createPracticePreviewCache } from './practicePreviewCache'
 
-import { captureImageKeys, createCaptureReadiness, saveTemporaryCapture } from './captureUtils'
+import { captureImageKeys, createCaptureReadiness, photoCaptureResult, releaseFileCapture, saveTemporaryCapture } from './captureUtils'
 import { isDismissedPrintSheet } from './printUtils'
 import KeepsakeView from './KeepsakeView'
 import { KeepsakeStampBadge } from './KeepsakeStamp'
@@ -2425,6 +2425,8 @@ function PracticeScreen({
   const childTarget = Math.min(windowWidth, windowHeight) >= 600 ? 56 : 48
   const reduceMotion = useReduceMotion()
   const [keepsakeOpen, setKeepsakeOpen] = useState(false)
+  // The keepsake's close animation has started: its Save picture no longer counts.
+  const [keepsakeClosing, setKeepsakeClosing] = useState(false)
   const [keepsakeDate, setKeepsakeDate] = useState(() => formatPreviousWorkDate(initialSession?.finishedAt ?? new Date().toISOString()))
   const [completing, setCompleting] = useState(false)
   const completingRef = useRef(false)
@@ -2465,6 +2467,7 @@ function PracticeScreen({
   const [exportReadiness, setExportReadiness] = useState<ReturnType<typeof createCaptureReadiness> | null>(null)
   // Ends any reserved or open Save to Photos flow (set below, once the flow exists).
   const endPracticePhotosRef = useRef<() => void>(() => undefined)
+  const photoSheetPresentRef = useRef(false)
   const [viewportLocked, setViewportLocked] = useState(true)
   const [viewport, setViewport] = useState<PracticeViewport>(defaultPracticeViewport)
   const canvasSizeRef = useRef(canvasSize)
@@ -2814,14 +2817,22 @@ function PracticeScreen({
   const closeKeepsake = useCallback(() => {
     endPracticePhotosRef.current()
     setKeepsakeOpen(false)
+    setKeepsakeClosing(false)
     requestAnimationFrame(() => {
       const handle = findNodeHandle(doneButtonRef.current)
       if (handle) AccessibilityInfo.setAccessibilityFocus(handle)
     })
   }, [])
 
+  const beginCloseKeepsake = useCallback(() => {
+    endPracticePhotosRef.current()
+    setKeepsakeClosing(true)
+  }, [])
+
   useEffect(() => {
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      // The grown-up sheet owns Back until it is actually gone.
+      if (photoSheetPresentRef.current) return true
       if (keepsakeOpen) { closeKeepsake(); return true }
       if (activePanel) { setActivePanel(null); return true }
       if (parentActionsOpen) { setParentActionsOpen(false); return true }
@@ -3314,9 +3325,9 @@ function PracticeScreen({
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
       if (!isLive()) return
       await saveTemporaryCapture(
-        () => captureRef(exportDocumentRef, { width: documentCapture.width, height: documentCapture.height, useRenderInContext: true, format: 'png', quality: 1, result: 'tmpfile' }),
+        () => captureRef(exportDocumentRef, { width: documentCapture.width, height: documentCapture.height, useRenderInContext: true, format: 'png', quality: 1, result: photoCaptureResult(Platform.OS) }),
         async (uri) => { if (isLive()) await handOff(uri) },
-        releaseCapture,
+        releaseFileCapture(releaseCapture),
       )
     } finally {
       release()
@@ -3336,13 +3347,18 @@ function PracticeScreen({
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
     return isCurrent()
   }, [finishPracticeStroke, savePracticeSessionNow])
+  const practicePhotoSurface = keepsakeOpen ? (keepsakeClosing ? 'none' : 'keepsake') : parentActionsOpen ? 'tools' : 'none'
+  // Leaving the drawing disarms at once, before any render.
+  const practicePhotoCanStart = useCallback(() => !leaveInProgressRef.current, [])
   const practicePhotos = usePhotoSave({
     item: { itemId: photoSessionId, revision: photoRevision },
     stage: stagePracticeImage,
     beforeStart: settlePracticeImage,
-    // Two buttons share this flow: the tools row, and the keepsake once it covers the drawing.
-    surface: keepsakeOpen ? 'keepsake' : 'tools',
+    // Two buttons share this flow: the tools row while Parent actions shows it, and the keepsake once it covers the
+    // drawing, until its close starts. With neither showing, no hold or activation starts anything.
+    surface: practicePhotoSurface,
     enabled: !isSavingImage,
+    canStart: practicePhotoCanStart,
     title: sessionTitle,
     renderPreview: (side, events) => <LegacyApprovalPreview events={events} keys={captureImageKeys(uploadedImage?.uri, guideOnTop, stickers)}
       render={(onImageLoad, onImageError) => <PracticeDocument side={side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} stamp={stamp} idPrefix="approval" onImageLoad={onImageLoad} onImageError={onImageError} />} />,
@@ -3351,7 +3367,10 @@ function PracticeScreen({
   // and so does the sheet moving between the drawing and the keepsake.
   const endPracticePhotos = practicePhotos.end
   useEffect(() => { endPracticePhotosRef.current = endPracticePhotos }, [endPracticePhotos])
-  useEffect(() => endPracticePhotos, [endPracticePhotos, keepsakeOpen])
+  const photoSheetPresent = practicePhotos.sheetPresent
+  useLayoutEffect(() => { photoSheetPresentRef.current = photoSheetPresent }, [photoSheetPresent])
+  // In the commit that hides the button (Parent actions closing, the keepsake opening or starting to close).
+  useLayoutEffect(() => endPracticePhotos, [endPracticePhotos, practicePhotoSurface])
   const { holdFor: practicePhotoHoldFor } = practicePhotos
   const toolsPhotoHold = useMemo(() => practicePhotoHoldFor('tools'), [practicePhotoHoldFor])
   const keepsakePhotoHold = useMemo(() => practicePhotoHoldFor('keepsake'), [practicePhotoHoldFor])
@@ -3404,7 +3423,7 @@ function PracticeScreen({
         </View>
       </View>}
       {!keepsakeOpen && practicePhotos.sheet}
-      {keepsakeOpen && <KeepsakeView title={sessionTitle} date={keepsakeDate} stamp={stamp} reduceMotion={reduceMotion} saving={practicePhotoBusy} saveFailed={saveStatus === 'error'} onClose={closeKeepsake} saveHold={keepsakePhotoHold} saveRef={practicePhotos.returnFocus} photoSheet={practicePhotos.sheet} photoSheetOpen={practicePhotos.sheetOpen} onGallery={() => leavePractice(onGallery)} onStamp={chooseStamp} onRetry={() => void savePracticeSessionNow()} renderDocument={(side) => <PracticeDocument side={side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} stamp={stamp} idPrefix="keepsake" />} />}
+      {keepsakeOpen && <KeepsakeView title={sessionTitle} date={keepsakeDate} stamp={stamp} reduceMotion={reduceMotion} saving={practicePhotoBusy} saveFailed={saveStatus === 'error'} onClose={closeKeepsake} onClosing={beginCloseKeepsake} saveHold={keepsakePhotoHold} saveRef={practicePhotos.returnFocus} photoSheet={practicePhotos.sheet} photoSheetOpen={practicePhotos.sheetPresent} onGallery={() => leavePractice(onGallery)} onStamp={chooseStamp} onRetry={() => void savePracticeSessionNow()} renderDocument={(side) => <PracticeDocument side={side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} stamp={stamp} idPrefix="keepsake" />} />}
       <StatusBar style="dark" />
       <View style={[styles.practiceHeader, { paddingTop: insetsTop + (compact ? 2 : 8) }]}>
         <Pressable style={[styles.practiceHeaderButton, { minHeight: childTarget }]} onPress={() => leavePractice(onPicker)} disabled={isSavingImage} accessibilityState={{ disabled: isSavingImage, busy: isSavingImage }} accessibilityRole="button" accessibilityLabel={isSavingImage ? 'Saving picture. Please wait' : 'Go back'}>

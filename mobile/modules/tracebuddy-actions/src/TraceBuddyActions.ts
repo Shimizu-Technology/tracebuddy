@@ -3,14 +3,16 @@ import { Platform } from 'react-native'
 
 import type { PhotoActionsNative, PhotoBinding, PhotoRevokeResult } from '../../../src/features/photos/photoSaveFlow'
 
-declare class TraceBuddyActionsModule extends NativeModule<Record<string, never>> {
+declare class TraceBuddyActionsModule extends NativeModule<{ onSurfaceInterrupted: (event: { flowId: string }) => void }> {
   isAvailable(): boolean
+  /** Android only: watch the sheet's own window for this flow. */
+  watch(flowId: string, surface: number | null): Promise<boolean>
   /** `surface`: the decision sheet's view tag (Android watches that window's focus; iOS ignores it). */
   open(binding: PhotoBinding, surface: number | null): Promise<string | null>
   decide(id: string, binding: PhotoBinding): Promise<boolean>
   requestAccess(id: string, binding: PhotoBinding): Promise<'granted' | 'denied' | 'revoked'>
   check(id: string, binding: PhotoBinding): Promise<boolean>
-  save(id: string, binding: PhotoBinding, fileUri: string): Promise<'saved' | 'denied' | 'revoked' | 'failed'>
+  save(id: string, binding: PhotoBinding, source: string): Promise<'saved' | 'denied' | 'revoked' | 'failed' | 'uncertain'>
   /** Synchronous: recorded natively before it returns. */
   revoke(id: string): PhotoRevokeResult
 }
@@ -29,6 +31,14 @@ export const traceBuddyPhotoActions: PhotoActionsNative | null = module?.isAvail
   decide: (id, binding) => module.decide(id, binding),
   requestAccess: (id, binding) => module.requestAccess(id, binding),
   check: (id, binding) => module.check(id, binding),
-  save: (id, binding, fileUri) => module.save(id, binding, fileUri),
+  save: (id, binding, source) => module.save(id, binding, source),
   revoke: (id) => module.revoke(id),
+  // Android watches the sheet's window (the notification shade over the question). iOS hears that as inactive.
+  ...(Platform.OS === 'android' ? {
+    watch: (flowId: string, surface: number | null) => module.watch(flowId, surface),
+    onInterrupted: (listener: (flowId: string) => void) => {
+      const subscription = module.addListener('onSurfaceInterrupted', ({ flowId }) => listener(flowId))
+      return () => subscription.remove()
+    },
+  } : {}),
 } : null

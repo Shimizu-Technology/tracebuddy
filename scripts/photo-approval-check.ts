@@ -120,11 +120,11 @@ assert.match(wrapper, /Platform\.OS === 'ios' \|\| Platform\.OS === 'android'/, 
 assert.match(wrapper, /requireOptionalNativeModule/, 'an older binary without the module still declines safely')
 const kotlinPath = 'modules/tracebuddy-actions/android/src/main/java/expo/modules/tracebuddyactions/TraceBuddyActionsModule.kt'
 let kotlin = ''
-try { kotlin = read(kotlinPath) } catch { /* asserted next */ }
+try { kotlin = read(kotlinPath) + read(kotlinPath.replace('TraceBuddyActionsModule.kt', 'PhotoStorage.kt')) } catch { /* asserted next */ }
 assert.ok(kotlin, `${kotlinPath} exists`)
 assert.match(kotlin, /^package expo\.modules\.tracebuddyactions$/m)
-assert.equal(kotlin.match(/AsyncFunction\("/g)?.length, 5, 'open, decide, requestAccess, check and save')
-for (const name of ['open', 'decide', 'requestAccess', 'check', 'save']) assert.match(kotlin, new RegExp(`AsyncFunction\\("${name}"\\)`))
+assert.equal(kotlin.match(/AsyncFunction\("/g)?.length, 6, 'watch, open, decide, requestAccess, check and save')
+for (const name of ['watch', 'open', 'decide', 'requestAccess', 'check', 'save']) assert.match(kotlin, new RegExp(`AsyncFunction\\("${name}"\\)`))
 assert.match(kotlin, /Function\("revoke"\) \{ id: String ->\n\s+var access: Promise\? = null\n\s+val result = synchronized\(lock\) \{/, 'revoke is synchronous under the gate lock')
 assert.match(kotlin, /else if \(dispatched\.contains\(id\)\) "dispatched" else "unknown"/)
 assert.match(kotlin, /destination == "photos"/)
@@ -134,13 +134,12 @@ assert.match(kotlin, /private val lock = Any\(\)/)
 assert.match(kotlin, /Executors\.newSingleThreadExecutor/)
 assert.match(kotlin, /io\.execute \{ promise\.resolve\(publish\(/, 'save copies and publishes on the module executor')
 assert.doesNotMatch(kotlin.slice(kotlin.indexOf('AsyncFunction("save")'), kotlin.indexOf('Function("revoke")')), /runOnQueue\(Queues\.MAIN\)/, 'save does no file work on the main thread')
-// The private copy: a pending entry only this app can see (Android 10+), or a file in its own storage (below). The
-// final gate itself (check, make visible, record) is asserted in photo-approval-repair-cases.ts.
+// Private until the gate: a pending entry only this app can see (Android 10+), or nothing in shared storage at all
+// (below). The gates, the journal and the scanner are asserted in photo-approval-android-cases.ts.
 assert.match(kotlin, /put\(MediaStore\.MediaColumns\.IS_PENDING, 1\)/)
-assert.match(kotlin, /finally \{\n\s+\/\/ A delete that fails here is retried[^\n]*\n\s+unpublished\?\.let \{ runCatching \{ resolver\.delete\(it, null, null\) \} \}/, 'an unpublished pending entry is always deleted')
-assert.match(kotlin, /finally \{\n\s+\/\/ A delete that fails here is retried[^\n]*\n\s+leftover\?\.delete\(\)/, 'an unpublished staged file is always deleted')
+assert.match(kotlin, /finally \{\n(\s+\/\/[^\n]*\n)+\s+unpublished\?\.let \{ runCatching \{ if \(pendingState\(resolver, it\) == true\) resolver\.delete\(it, null, null\) \} \}/, 'an entry confirmed still pending is always deleted')
 assert.match(kotlin, /private fun gateOpen\(approval: Approval\) =\n\s+approvals\[approval\.id\] === approval && approval\.stage == Stage\.PUBLISHING && active\(\)/, 'no publication unless resumed and focused')
-assert.match(kotlin, /if \(!stillPublishing\(approval\)\) return "revoked"/, 'checked again before any private copy is created')
+assert.match(kotlin, /if \(!stillPublishing\(approval\)\) return "revoked"\n\s+val picture = readSource\(/, 'checked again before anything is decoded or written')
 // Lifecycle: pausing or focus loss keeps only the approval waiting on this module's own prompt; stopping ends all.
 assert.match(kotlin, /OnActivityEntersBackground \{\n\s+interrupted\(keepAwaitingAccess = true\)/)
 assert.match(kotlin, /if \(activity === host\?\.get\(\)\) interrupted\(keepAwaitingAccess = false\)/)
@@ -150,7 +149,7 @@ assert.match(kotlin, /accessPromise\?\.resolve\("revoked"\)|it\.resolve\("revoke
 assert.match(kotlin, /Build\.VERSION\.SDK_INT >= Build\.VERSION_CODES\.Q \|\| hasLegacyWrite\(ctx\)\) return@AsyncFunction promise\.resolve\("granted"\)/)
 assert.match(kotlin, /askForPermissions\(\{ result ->[\s\S]{0,600}\}, Manifest\.permission\.WRITE_EXTERNAL_STORAGE\)/)
 assert.doesNotMatch(kotlin, /READ_MEDIA_IMAGES|READ_EXTERNAL_STORAGE|MANAGE_EXTERNAL_STORAGE|ACCESS_MEDIA_LOCATION/, 'no new read or broad access')
-assert.match(kotlin, /private fun ownedSource\(/, 'only files in the app’s own storage can be published')
+assert.match(kotlin, /fun readSource\(/, 'only an in-memory capture or a file in internal storage can be published')
 assert.match(kotlin, /io\.execute \{ removeLeftovers\(ctx\) \}/, 'owned leftovers from a crash are removed at start')
 const androidManifest = read('modules/tracebuddy-actions/android/src/main/AndroidManifest.xml')
 assert.equal(androidManifest.match(/uses-permission/g)?.length, 1)
@@ -168,7 +167,7 @@ const button = read('src/features/photos/PhotoSaveButton.tsx')
 assert.match(button, /const unavailable = !!disabled \|\| busy\n\s+const \{ onPress, \.\.\.hold \} = photoSaveHoldWhen\(holdProps, !unavailable\)/)
 assert.match(button, /subLabel="Hold to save" subLabelHidden=\{busy\}/, 'Hold to save stacks under the label and keeps its space while busy')
 assert.match(read('src/ui/CanvasButton.tsx'), /<View style=\{styles\.stack\}>/)
-for (const [path, disabled] of [['src/features/done/DoneSheet.tsx', 'stamping'], ['src/features/drawings/DrawingMenu.tsx', 'busy'], ['src/features/drawings/PaperKeepsakeScreen.tsx', 'failed']] as const) {
+for (const [path, disabled] of [['src/features/done/DoneSheet.tsx', 'stamping'], ['src/features/drawings/DrawingMenu.tsx', 'busy \\|\\| closing'], ['src/features/drawings/PaperKeepsakeScreen.tsx', 'failed']] as const) {
   assert.match(read(path), new RegExp(`<PhotoSaveButton ref=\\{returnFocus\\} hold=\\{photoSaveHold\\} busy=\\{saving\\}[^>]*disabled=\\{${disabled}\\}`), `${path}: disabled while ${disabled}, focus returns`)
 }
 assert.match(read('App.tsx'), /const practicePhotoHold = photoSaveHoldWhen\(toolsPhotoHold, !\(practicePhotos\.busy \|\| isSavingImage\)\)/)
@@ -178,8 +177,14 @@ assert.match(keepsake, /const hold = photoSaveHoldWhen\(saveHold, saveEnabled\)/
 assert.match(keepsake, /const escapeKeepsake = useCallback\(\(\) => \{ if \(!photoSheetOpen\) close\(\) \}, \[close, photoSheetOpen\]\)/, 'the first Escape belongs to the nested sheet')
 assert.match(keepsake, /if \(Platform\.OS !== 'web' \|\| photoSheetOpen\) return/, 'the web Escape handler stands down while the sheet is open')
 assert.match(keepsake, /onRequestClose=\{escapeKeepsake\}/)
-assert.match(keepsake, /\{photoSheetOpen \? null : <KeepsakeEscape key=\{escapeTarget\} onEscape=\{escapeKeepsake\} \/>\}/, 'remounted to reclaim keyboard focus')
-assert.match(read('App.tsx'), /photoSheetOpen=\{practicePhotos\.sheetOpen\}/)
+assert.match(keepsake, /\{photoSheetOpen \? null : <KeepsakeEscape onEscape=\{escapeKeepsake\} \/>\}/, 'mounted once, after the nested sheet is actually dismissed, to reclaim keyboard focus')
+assert.doesNotMatch(keepsake, /escapeTarget/, 'no extra remount before the nested dismissal')
+assert.match(keepsake, /const saveEnabled = !saving && !closingNow/, 'the keepsake’s hold is disarmed once its close starts')
+assert.match(read('App.tsx'), /photoSheetOpen=\{practicePhotos\.sheetPresent\}/, 'the keepsake stands down until the nested sheet is gone')
+assert.match(read('App.tsx'), /if \(photoSheetPresentRef\.current\) return true\n\s+if \(keepsakeOpen\)/, 'Android Back belongs to the grown-up sheet until it is gone')
+assert.match(read('App.tsx'), /const practicePhotoSurface = keepsakeOpen \? \(keepsakeClosing \? 'none' : 'keepsake'\) : parentActionsOpen \? 'tools' : 'none'/, 'tools admit only while Parent actions shows the button')
+assert.match(read('App.tsx'), /useLayoutEffect\(\(\) => endPracticePhotos, \[endPracticePhotos, practicePhotoSurface\]\)/, 'the flow ends in the commit that hides its button')
+assert.match(read('App.tsx'), /const practicePhotoCanStart = useCallback\(\(\) => !leaveInProgressRef\.current, \[\]\)/, 'leaving disarms at once')
 assert.match(read('src/features/drawings/PaperKeepsakeScreen.tsx'), /<ScrollView style=\{wide \? styles\.side : styles\.actionsScroll\}/, 'the 240 pt side column scrolls')
 const sheet = read('src/features/photos/PhotoSaveSheet.tsx')
 assert.match(sheet, /const focusKey = state\.step === 'working' \? state\.phase : /, 'focus moves per heading, not per question')
@@ -190,9 +195,11 @@ assert.ok(decision.indexOf('accessibilityRole="header"') < decision.indexOf('ren
 assert.match(decision, /disabled=\{state\.preview !== 'ready'\}/)
 assert.match(sheet, /Linking\.openSettings\(\)\.catch\(\(\) => setSettingsHelp\(true\)\)/, 'directions when Settings can’t open')
 assert.match(sheet, /if \(Platform\.OS !== 'web' \|\| !open\) return/, 'web Escape reaches the sheet first')
-assert.match(hook, /focusReturn\.dismissed\(\{ focused, active: AppState\.currentState === 'active' \}\)/, 'focus returns to the Save button only where still valid')
+assert.match(hook, /focusReturn\.dismissed\(\{ focused, active: AppState\.currentState === 'active', source: live\.surface \}\)/, 'focus returns to the Save button only where still valid')
 console.log('Accessible UI: guarded activate on all five, stacked hint, fixed answer positions, one announcement per question, heading first, topmost Escape')
 
 // Behaviour in real event orders (native fixtures and cases live beside this entry point).
 await import('./photo-approval-flow-cases.ts')
 await import('./photo-approval-repair-cases.ts')
+await import('./photo-approval-android-cases.ts')
+await import('./photo-approval-lifecycle-cases.ts')

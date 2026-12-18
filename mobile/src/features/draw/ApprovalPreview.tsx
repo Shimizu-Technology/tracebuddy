@@ -7,11 +7,15 @@ import { lineForSource } from '../../data/catalog'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
 import { usePictureLine } from '../../data/usePictureLine'
 import type { PhotoPreviewEvents } from '../photos/PhotoSaveSheet'
-import { usePreviewReadiness } from '../photos/usePreviewReadiness'
+import { usePreviewDeadline, usePreviewReadiness } from '../photos/usePreviewReadiness'
 import { DrawingDocument } from './DrawingDocument'
 
-/** The decision preview: the actual picture, reporting when every image in it has loaded. */
-export function ApprovalPreview({ side, session, events }: { side: number; session: SavedPracticeSession; events: PhotoPreviewEvents }) {
+/**
+ * The decision preview: the actual picture, reporting when every image in it has loaded. The whole wait (a paper
+ * photo's Image, the guide line fetch, then each image) is bounded: no answer in time is an error, with Cancel.
+ */
+export function ApprovalPreview({ side, session, events: shown }: { side: number; session: SavedPracticeSession; events: PhotoPreviewEvents }) {
+  const events = usePreviewDeadline(shown)
   if (session.paperPhoto) {
     return <Image accessibilityElementsHidden importantForAccessibility="no-hide-descendants" resizeMode="contain"
       source={{ uri: currentDrawingImageUri(session.paperPhoto.uri) }} style={{ width: side, height: side }}

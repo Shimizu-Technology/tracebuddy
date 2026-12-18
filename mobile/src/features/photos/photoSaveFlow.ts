@@ -29,7 +29,8 @@ export type PhotoBinding = { itemId: string; revision: string } & {
 }
 
 export type PhotoAccessResult = 'granted' | 'denied' | 'revoked'
-export type PhotoSaveResult = 'saved' | 'denied' | 'revoked' | 'failed'
+/** uncertain: the picture was handed to the system, but whether it is in Photos can't be told (Android). */
+export type PhotoSaveResult = 'saved' | 'denied' | 'revoked' | 'failed' | 'uncertain'
 /** revoked: Cancel won and nothing will be written. dispatched: Photos was already called. unknown: no such approval. */
 export type PhotoRevokeResult = 'revoked' | 'dispatched' | 'unknown'
 
@@ -40,9 +41,18 @@ export type PhotoActionsNative = {
   decide(id: string, binding: PhotoBinding): Promise<boolean>
   requestAccess(id: string, binding: PhotoBinding): Promise<PhotoAccessResult>
   check(id: string, binding: PhotoBinding): Promise<boolean>
-  save(id: string, binding: PhotoBinding, fileUri: string): Promise<PhotoSaveResult>
+  /** `source`: a file in the app's own internal storage, or (Android) the capture itself as a data: URI. */
+  save(id: string, binding: PhotoBinding, source: string): Promise<PhotoSaveResult>
   /** Synchronous: recorded at the native entry before it returns, under the same lock as the final gate. */
   revoke(id: string): PhotoRevokeResult
+  /**
+   * Android: watch the sheet's own window for this flow. Once that window has had focus, losing it (the notification
+   * shade, another app's dialog) ends the flow, except for the module's own permission prompt for this flow. False
+   * while the view isn't mounted yet.
+   */
+  watch?(flowId: string, surface: number | null): Promise<boolean>
+  /** Android: the watched flow was interrupted. Returns the unsubscribe. */
+  onInterrupted?(listener: (flowId: string) => void): () => void
 }
 
 export type PhotoStageContext = {
@@ -74,10 +84,10 @@ export type PhotoSaveState =
   | { step: 'failed' }
   /** The flow stopped by itself (the picture changed, or the app checked and refused). Nothing new was saved. */
   | { step: 'stopped' }
-  /** The grown-up cancelled after Photos was already called: the copy may be in Photos. */
+  /** Photos was already called and the result can't be known (a Cancel after it, or an unclear system answer). */
   | { step: 'maybe-saved' }
 
-export type PhotoSaveEnd = 'cancel' | 'changed' | 'left' | 'background' | 'inactive'
+export type PhotoSaveEnd = 'cancel' | 'changed' | 'left' | 'background' | 'inactive' | 'interrupted'
 
 export type PhotoSaveFlowDeps = {
   native: PhotoActionsNative | null
@@ -97,6 +107,8 @@ export type PhotoSaveFlowDeps = {
   admit?: (surface: string | undefined) => boolean
   /** The decision sheet's native view tag, if it has one. */
   surface?: () => number | null
+  /** Called as a flow opens its sheet, so the native module can watch that sheet's window (Android). */
+  watchSurface?: (flowId: string) => void
   /** Android pauses the app (AppState background) for the system permission prompt; iOS makes it inactive. */
   accessPromptBackgrounds?: boolean
   random?: () => number
@@ -216,10 +228,15 @@ export class PhotoSaveFlow {
     this.generation += 1
     const flowId = `${this.generation}-${++this.flowCount}-${Math.floor(this.random()() * 1e9).toString(36)}`
     const beforeStart = this.deps.beforeStart
-    if (!beforeStart) return this.openChallenge(flowId, item.itemId)
+    if (!beforeStart) {
+      this.openChallenge(flowId, item.itemId)
+      if (this.isFlow(flowId)) this.deps.watchSurface?.(flowId)
+      return
+    }
     // Reserve the flow first, so Cancel, leaving or a change can end it while the drawing settles.
     this.reservedItemId = item.itemId
     this.set({ step: 'preparing', flowId })
+    this.deps.watchSurface?.(flowId)
     const isLive = this.live(this.generation, flowId)
     let ready: Promise<boolean>
     try { ready = beforeStart(isLive) } catch { ready = Promise.resolve(false) }
@@ -228,6 +245,18 @@ export class PhotoSaveFlow {
       if (!ok) return this.finish({ step: 'idle' })
       this.openChallenge(flowId, item.itemId)
     }, () => { if (isLive()) this.finish({ step: 'failed' }) })
+  }
+
+  private isFlow(flowId: string) {
+    return 'flowId' in this.state && this.state.flowId === flowId
+  }
+
+  /**
+   * Android: the sheet's window lost focus to something else (the notification shade over the question or the
+   * decision). Ends that flow, so its question and any answer still on the way count for nothing.
+   */
+  surfaceInterrupted(flowId: string) {
+    if (this.isFlow(flowId)) this.end('interrupted')
   }
 
   private openChallenge(flowId: string, itemId: string) {
@@ -331,6 +360,8 @@ export class PhotoSaveFlow {
       if (result === 'saved') { this.approval = null; return this.finish({ step: 'saved' }) }
       if (result === 'denied') return this.finish({ step: 'denied' })
       if (result === 'failed') return this.finish({ step: 'failed' })
+      // Handed to the system, outcome unknown: the grown-up checks Photos.
+      if (result === 'uncertain') { this.approval = null; return this.finish({ step: 'maybe-saved' }) }
       return this.stop(isLive)
     } catch {
       if (isLive()) this.finish({ step: 'failed' })

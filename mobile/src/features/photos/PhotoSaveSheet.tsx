@@ -62,6 +62,8 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sh
   const heading = useRef<ComponentRef<typeof NativeText>>(null)
   const wide = width > height
   const preview = Math.max(120, Math.min(280, wide ? height * 0.5 : width - 96, wide ? width * 0.36 : height * 0.32))
+  // The picture sits inside the rounded frame, never clipped by it: every corner of the export shows.
+  const picture = preview - 2 * previewInset
   const open = state.step !== 'idle'
   // Focus moves only when the heading itself changes (a new step), never for a new question under the same heading,
   // so an unchanged heading is not re-read and doesn't cut off the announcement below.
@@ -136,8 +138,11 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sh
         <View style={styles.choices}>
           {state.question.choices.map((choice, slot) => {
             const questionId = state.question.id
-            return <Button key={`answer-${slot}`} label={String(choice)} target="adult" variant="secondary" style={styles.choice}
-              onPress={() => void flow.answer(questionId, choice)} />
+            // A slot of its own keeps each answer's width and place, whatever Button's own minimum is.
+            return <View key={`answer-${slot}`} style={styles.choiceSlot}>
+              <Button label={String(choice)} target="adult" variant="secondary" style={styles.choice}
+                onPress={() => void flow.answer(questionId, choice)} />
+            </View>
           })}
         </View>
         <Button label="Cancel" target="adult" variant="quiet" onPress={cancel} style={styles.quiet} />
@@ -161,7 +166,7 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sh
           <View accessible accessibilityRole="image" accessibilityLabel={failed ? 'The picture could not load' : `The picture to save: ${title}`}
             accessibilityState={{ busy: state.preview === 'loading' }} style={[styles.preview, { width: preview, height: preview }]}>
             {/* Keyed by flow and revision, so a new picture never inherits an earlier picture's readiness. */}
-            {failed ? null : <View key={`${flowId}-${shown}`}>{renderPreview(preview, events)}</View>}
+            {failed ? null : <View key={`${flowId}-${shown}`}>{renderPreview(picture, events)}</View>}
           </View>
           <View style={[styles.details, wide && styles.wideDetails]}>
             {failed ? <Text tone="muted">Nothing was saved. Cancel, then hold Save to Photos to try again. Your drawing stays in My drawings.</Text> : <>
@@ -230,6 +235,9 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sh
   )
 }
 
+// Border plus a padding past the rounded corner's curve (radius × (1 − 1/√2) ≈ 0.3 × radius), so nothing is clipped.
+const previewInset = theme.border.emphasis + Math.ceil(theme.radius.tile * 0.3)
+
 const styles = StyleSheet.create({
   backdrop: { flex: 1, backgroundColor: 'rgba(23,32,51,0.45)', justifyContent: 'center', alignItems: 'center' },
   sheet: { width: '100%', maxWidth: 720, maxHeight: '100%', padding: theme.space.md },
@@ -240,12 +248,13 @@ const styles = StyleSheet.create({
   wrong: { color: theme.colors.ink, fontFamily: theme.fontFamily[800], textAlign: 'center' },
   reserved: { opacity: 0 },
   choices: { flexDirection: 'row', flexWrap: 'wrap', gap: theme.space.sm, justifyContent: 'center' },
-  choice: { minWidth: 96, flexGrow: 1 },
+  choiceSlot: { flexBasis: 96, minWidth: 96, flexGrow: 1 },
+  choice: { alignSelf: 'stretch' },
   quiet: { borderColor: theme.colors.hairline, borderWidth: theme.border.emphasis },
   decision: { gap: theme.space.md },
   wideDecision: { flexDirection: 'row', alignItems: 'center' },
-  preview: { alignSelf: 'center', overflow: 'hidden', borderRadius: theme.radius.tile, backgroundColor: theme.colors.surface,
-    borderColor: theme.colors.hairline, borderWidth: theme.border.emphasis },
+  preview: { alignSelf: 'center', alignItems: 'center', justifyContent: 'center', borderRadius: theme.radius.tile,
+    backgroundColor: theme.colors.surface, borderColor: theme.colors.hairline, borderWidth: theme.border.emphasis },
   details: { gap: theme.space.md },
   wideDetails: { flex: 1 },
   facts: { gap: theme.space.xs },

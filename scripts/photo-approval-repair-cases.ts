@@ -72,13 +72,15 @@ await scenario('Android: a failed publication reports failure, and a Cancel afte
   assert.equal(native.dispatched.size, 0)
 })
 
-await scenario('Android: the shade on the decision screen revokes even if JavaScript never hears it; only the module’s own prompt survives focus loss', async () => {
+await scenario('Android: the shade on the decision screen revokes natively and ends the flow; only the module’s own prompt survives focus loss', async () => {
   const shade = setup({ platform: 'android' })
   await shade.toDecision()
+  const flowId = shade.flowId()
   shade.native.blurSurface()
+  assert.equal(shade.native.approvals.size, 0, 'revoked in the module, whether or not JavaScript hears it')
   shade.native.focusSurface()
-  await shade.flow.decide(shade.flowId())
-  assert.equal(shade.flow.current.step, 'stopped')
+  await shade.flow.decide(flowId)
+  assert.equal(shade.flow.current.step, 'idle', 'since 9bd0aa8 JavaScript hears it too (onSurfaceInterrupted) and ends the flow')
   assert.equal(shade.native.saved.length, 0)
 
   const prompt = setup({ platform: 'android' })
@@ -232,6 +234,7 @@ const soft = {
 const mobile = join(new URL('..', import.meta.url).pathname, 'mobile')
 const read = (path: string) => readFileSync(join(mobile, path), 'utf8')
 const kotlin = read('modules/tracebuddy-actions/android/src/main/java/expo/modules/tracebuddyactions/TraceBuddyActionsModule.kt')
+  + read('modules/tracebuddy-actions/android/src/main/java/expo/modules/tracebuddyactions/PhotoStorage.kt')
 const between = (text: string, from: string, to: string) => {
   const start = text.indexOf(from)
   const end = text.indexOf(to, start + 1)
@@ -243,15 +246,14 @@ const mediaGate = between(kotlin, '// Final gate (MediaStore)', '// End final ga
 soft.match(mediaGate, /synchronized\(lock\) \{[\s\S]*gateOpen\(approval\)[\s\S]*resolver\.update\(row[\s\S]*dispatched\.add\(approval\.id\)/,
   'Android 10+: check, make the entry visible and record the outcome under the one lock revoke takes')
 const legacyGate = between(kotlin, '// Final gate (legacy)', '// End final gate (legacy)')
-soft.match(legacyGate, /synchronized\(lock\) \{[\s\S]*gateOpen\(approval\)[\s\S]*staged\.renameTo\(target\)[\s\S]*dispatched\.add\(approval\.id\)/,
-  'Android 9 and earlier: the same, with one atomic rename')
+soft.match(legacyGate, /synchronized\(lock\) \{[\s\S]*gateOpen\(approval\)[\s\S]*target\.createNewFile\(\)[\s\S]*stream\.write\(pixels, 0, first\)[\s\S]*dispatched\.add\(approval\.id\)/,
+  'Android 9 and earlier: check, create the DCIM file and write its first bytes under the lock (no rename across volumes)')
 soft.doesNotMatch(kotlin, /fun consume\(/, 'no consume that releases the lock before publication')
 soft.doesNotMatch(kotlin, /File\(folder, "\./, 'no hidden staging file in shared DCIM')
-soft.match(kotlin, /getExternalFilesDir\(STAGING_FOLDER\)/, 'Android 9 and earlier stage in app-specific storage')
-soft.match(kotlin, /\.nomedia/, 'the staging folder is never media-scanned')
+soft.doesNotMatch(kotlin, /getExternalFilesDir|\.nomedia/, 'Android 9 and earlier stage nothing in app-specific external storage (readable by other apps there)')
 soft.match(between(kotlin, 'private fun publish(', 'private fun publishToMediaStore'), /removeLeftovers\(context\)/, 'each publish first retries cleanup of owned leftovers')
-soft.match(between(kotlin, 'private fun removeLeftovers', 'private companion object'), /stagingFolder\(context\)/, 'leftover staged files are removed')
-soft.doesNotMatch(between(kotlin, 'private fun removeLeftovers', 'private companion object'), /DIRECTORY_DCIM/, 'cleanup never touches shared files it can’t prove it owns')
+soft.match(between(kotlin, 'fun removeLeftovers', '\n  }\n'), /finishJournal\(context, it\)/, 'unfinished journaled files are handled at start and before each publish')
+soft.doesNotMatch(between(kotlin, 'fun removeLeftovers', '\n  }\n'), /DIRECTORY_DCIM/, 'cleanup touches DCIM only through a journal proving the file is this app’s own')
 soft.match(kotlin, /try \{\n\s+permissions\.askForPermissions\(/, 'a synchronous throw from the permission service is caught')
 soft.match(between(kotlin, '} catch (error: Exception) {\n        // The prompt never showed', 'AsyncFunction("check")'), /accessPromise = null/, 'the throw takes the promise back once')
 soft.doesNotMatch(kotlin, /private var resumed = true/, 'the module does not assume the activity is resumed')

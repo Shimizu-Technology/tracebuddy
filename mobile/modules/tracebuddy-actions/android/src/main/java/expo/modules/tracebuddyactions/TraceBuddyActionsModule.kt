@@ -4,12 +4,9 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Application
-import android.content.ContentResolver
-import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Context
 import android.content.pm.PackageManager
-import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -19,15 +16,20 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.view.View
 import android.view.ViewTreeObserver
-import android.view.inspector.WindowInspector
 import android.webkit.MimeTypeMap
 import expo.modules.interfaces.permissions.PermissionsStatus
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.functions.Queues
 import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
+import expo.modules.tracebuddyactions.PhotoStorage.NAME_PREFIX
+import expo.modules.tracebuddyactions.PhotoStorage.pendingState
+import expo.modules.tracebuddyactions.PhotoStorage.readSource
+import expo.modules.tracebuddyactions.PhotoStorage.removeLeftovers
+import expo.modules.tracebuddyactions.PhotoStorage.scanned
+import expo.modules.tracebuddyactions.PhotoStorage.writeJournal
 import java.io.File
-import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
 import java.lang.ref.WeakReference
 import java.util.UUID
@@ -40,27 +42,34 @@ import java.util.concurrent.Executors
 // - Approvals live only in memory, behind one lock. Each approval is bound to one item, revision, destination,
 //   action, generation and flow; a call naming it with any other binding invalidates it.
 // - revoke is synchronous: recorded under the lock before it returns to JavaScript. It reports "revoked" (nothing
-//   will be published) or "dispatched" (the picture is already visible in Photos).
-// - The picture is copied on this module's own executor into a private copy first: a pending MediaStore entry that no
-//   other app or gallery shows (Android 10+), or a file in this app's own storage, never media-scanned (Android 9
-//   and earlier). No file copy happens under the lock or on the main thread.
-// - The final gate is one decision under the lock: check the approval, the live host and the decision window's
-//   focus, make the copy visible (clear IS_PENDING, or one atomic rename into DCIM), and record the outcome. A revoke,
-//   pause or focus loss either lands before it (nothing is visible, and the copy is deleted) or waits for that one
-//   system call and then learns the real outcome. A failed publication is never reported as dispatched or saved.
+//   reached shared storage) or "dispatched" (pixels were already handed to it).
+// - Private until the handoff: the picture comes in memory (a data: URI from view-shot) or from a file in the app's
+//   internal storage, never from app-specific external storage, which other apps with storage permission can read on
+//   Android 9 and earlier. Decoding and writing run on this module's executor, never on the main thread.
+// - Android 10+: the bytes go into a pending MediaStore entry, which only this app can see. The final gate, under the
+//   lock, checks the approval, the live host and the decision window's focus, then clears IS_PENDING. An update that
+//   throws or reports nothing is checked with MediaStore, and an entry that may be visible is never deleted.
+// - Android 9 and earlier: nothing is written to shared storage before the gate. Under the lock the gate checks, then
+//   creates the DCIM file and writes its first bytes: that is the handoff. The rest is written outside the lock. A
+//   private journal (internal storage) names the file first, so a write cut short by a crash is removed at the next
+//   start and a complete one is kept. Saved is reported only once the media scanner has indexed the file; otherwise
+//   the result is uncertain, never a failure inviting a duplicate.
 // - Only the live React host counts: OnActivityEntersForeground / Background, and onActivityStopped for that same
 //   activity. An older activity's late stop is ignored. Nothing is assumed resumed until the host says so.
-// - The decision window's focus is watched too, so the notification shade or another app's dialog revokes as on iOS.
-//   Pausing or losing focus keeps only an approval waiting on the permission prompt this module showed; a grant that
-//   answers before the host is resumed and focused waits for both. Stopping the host revokes everything.
-// - Only files inside the app's own storage can be published. Owned leftovers (this app's pending entries and its
-//   own staged files) are removed at start and again before each publish, so a failed delete is retried.
+// - The sheet's own window is watched from the question on (watch). Once it has had focus, losing it (the
+//   notification shade, another app's dialog) revokes and tells JavaScript to end that flow. Its first presentation
+//   is not an interruption. The permission prompt this module showed for that flow is exempt for one interruption
+//   only: once the host is resumed and focused again, the next one revokes, even if the answer is still on its way.
+//   Stopping the host revokes everything.
 class TraceBuddyActionsModule : Module() {
   private enum class Stage { ISSUED, DECIDED, AWAITING_ACCESS, RETURNING, PUBLISHING }
 
   private class Approval(val id: String, val binding: Binding) {
     var stage = Stage.ISSUED
     var accessPromise: Promise? = null
+    // The prompt took the host away once (kept through that), and the host has since come back from it.
+    var promptAway = false
+    var promptReturned = false
   }
 
   private data class Binding(
@@ -93,10 +102,14 @@ class TraceBuddyActionsModule : Module() {
   private val dispatched = HashSet<String>()
   private var resumed = false
   private var surfaceFocused = false
+  // A flow whose sheet window lost focus after it had it: never approved.
+  private var interruptedFlow: String? = null
 
   // Main thread only.
   private var host: WeakReference<Activity>? = null
   private var surface: View? = null
+  private var watchedFlow: String? = null
+  private var watchedSeen = false
   private val focusListener = ViewTreeObserver.OnWindowFocusChangeListener { hasFocus -> surfaceFocusChanged(hasFocus) }
 
   private val main = Handler(Looper.getMainLooper())
@@ -122,6 +135,8 @@ class TraceBuddyActionsModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("TraceBuddyActions")
 
+    Events("onSurfaceInterrupted")
+
     OnCreate {
       val app = context as? Application
       app?.registerActivityLifecycleCallbacks(lifecycle)
@@ -143,19 +158,32 @@ class TraceBuddyActionsModule : Module() {
       application?.unregisterActivityLifecycleCallbacks(lifecycle)
       application = null
       revokeAll(keepAwaitingAccess = false)
-      main.post { watch(null) }
+      main.post { unwatch() }
       io.shutdown()
     }
 
     Function("isAvailable") { true }
 
+    // The flow's sheet is showing: watch that view's own window. Focus loss counts only after it was focused once.
+    AsyncFunction("watch") { flowId: String, surfaceTag: Int? ->
+      val view = surfaceTag?.let { runCatching { appContext.findView<View>(it) }.getOrNull() } ?: return@AsyncFunction false
+      watchView(view, flowId, view.hasWindowFocus())
+      true
+    }.runOnQueue(Queues.MAIN)
+
     // Issued after the right answer, for the decision window showing it. Only one flow can hold an approval.
     AsyncFunction("open") { raw: Map<String, Any?>, surfaceTag: Int? ->
       val binding = Binding.from(raw) ?: return@AsyncFunction null
       revokeAll(keepAwaitingAccess = false)
-      // The decision window must be the focused one now; its focus is then watched until the next open.
+      // The decision window must be the focused one now, and this flow never interrupted; it stays watched.
       val window = focusedSurface(surfaceTag) ?: return@AsyncFunction null
-      watch(window)
+      if (synchronized(lock) { interruptedFlow == binding.flowId }) return@AsyncFunction null
+      // The live host: created while the sheet had focus, this module may not have one yet; take the current
+      // activity then, so its stop revokes. Any other activity than the known host is refused.
+      val activity = appContext.currentActivity ?: return@AsyncFunction null
+      val known = host?.get()
+      if (known == null) host = WeakReference(activity) else if (known !== activity) return@AsyncFunction null
+      watchView(window, binding.flowId, true)
       val approval = Approval(UUID.randomUUID().toString(), binding)
       synchronized(lock) {
         dispatched.clear()
@@ -171,6 +199,11 @@ class TraceBuddyActionsModule : Module() {
     AsyncFunction("decide") { id: String, raw: Map<String, Any?> ->
       synchronized(lock) {
         val approval = valid(id, raw, Stage.ISSUED) ?: return@synchronized false
+        // A decision while paused or unfocused counts for nothing, and the approval is spent.
+        if (!active()) {
+          approvals.remove(id)
+          return@synchronized false
+        }
         approval.stage = Stage.DECIDED
         true
       }
@@ -217,12 +250,12 @@ class TraceBuddyActionsModule : Module() {
       synchronized(lock) { valid(id, raw, Stage.DECIDED) != null && active() }
     }
 
-    // Copies and publishes on the module executor; nothing here touches files on the main thread.
-    AsyncFunction("save") { id: String, raw: Map<String, Any?>, fileUri: String, promise: Promise ->
+    // Decodes, writes and publishes on the module executor; nothing here touches files on the main thread.
+    AsyncFunction("save") { id: String, raw: Map<String, Any?>, source: String, promise: Promise ->
       val approval = synchronized(lock) { valid(id, raw, Stage.DECIDED)?.also { it.stage = Stage.PUBLISHING } }
         ?: return@AsyncFunction promise.resolve("revoked")
       val ctx = context ?: return@AsyncFunction promise.resolve(drop(approval, "failed"))
-      io.execute { promise.resolve(publish(ctx, approval, fileUri)) }
+      io.execute { promise.resolve(publish(ctx, approval, source)) }
     }
 
     // Synchronous on the JavaScript thread: recorded before it returns. If the final gate is making the copy
@@ -269,7 +302,11 @@ class TraceBuddyActionsModule : Module() {
       val iterator = approvals.entries.iterator()
       while (iterator.hasNext()) {
         val approval = iterator.next().value
-        if (keepAwaitingAccess && approval.stage == Stage.AWAITING_ACCESS) continue
+        // The prompt's one interruption (a pause and a focus loss together) is exempt; after the return, none is.
+        if (keepAwaitingAccess && approval.stage == Stage.AWAITING_ACCESS && !approval.promptReturned) {
+          approval.promptAway = true
+          continue
+        }
         iterator.remove()
         approval.accessPromise?.let { pending.add(it) }
         approval.accessPromise = null
@@ -294,13 +331,24 @@ class TraceBuddyActionsModule : Module() {
     granted.forEach { it.resolve("granted") }
   }
 
-  // Main thread. The decision window gained or lost focus (the notification shade, another app's dialog, the prompt).
+  // Main thread. The watched sheet window gained or lost focus (the notification shade, another app's dialog, the
+  // prompt, or the sheet closing).
   private fun surfaceFocusChanged(hasFocus: Boolean) {
     if (!hasFocus) {
-      synchronized(lock) { surfaceFocused = false }
+      val flow = watchedFlow
+      val prompt = synchronized(lock) {
+        surfaceFocused = false
+        approvals.values.any { it.stage == Stage.AWAITING_ACCESS && !it.promptReturned && it.binding.flowId == flow }
+      }
       revokeAll(keepAwaitingAccess = true)
+      if (flow == null) return
+      if (watchedSeen && !prompt) {
+        synchronized(lock) { interruptedFlow = flow }
+        sendEvent("onSurfaceInterrupted", mapOf("flowId" to flow))
+      }
       return
     }
+    watchedSeen = true
     val granted = synchronized(lock) {
       surfaceFocused = true
       promoteReturning()
@@ -308,11 +356,13 @@ class TraceBuddyActionsModule : Module() {
     granted.forEach { it.resolve("granted") }
   }
 
-  // Call with the lock held. A grant that waited for the host and its window to be back.
+  // Call with the lock held. Back from the prompt: the host is resumed and its window focused. A grant that waited is
+  // released, and a prompt still unanswered has used its one interruption.
   private fun promoteReturning(): List<Promise> {
     if (!active()) return emptyList()
     val ready = ArrayList<Promise>()
     for (approval in approvals.values) {
+      if (approval.stage == Stage.AWAITING_ACCESS && approval.promptAway) approval.promptReturned = true
       if (approval.stage != Stage.RETURNING) continue
       approval.stage = Stage.DECIDED
       approval.accessPromise?.let { ready.add(it) }
@@ -321,20 +371,36 @@ class TraceBuddyActionsModule : Module() {
     return ready
   }
 
-  // Main thread. The window showing the decision: the one the JavaScript sheet names, or else the focused one.
+  // Main thread. The sheet's own view, named by JavaScript, if its window has focus. A missing or lost tag gives
+  // nothing: no other window stands in for it.
   private fun focusedSurface(tag: Int?): View? {
-    val tagged = tag?.let { runCatching { appContext.findView<View>(it) }.getOrNull()?.rootView }
-    if (tagged != null && tagged.hasWindowFocus()) return tagged
-    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) return WindowInspector.getGlobalWindowViews().firstOrNull { it.hasWindowFocus() }
-    return null
+    val tagged = tag?.let { runCatching { appContext.findView<View>(it) }.getOrNull() } ?: return null
+    return if (tagged.hasWindowFocus()) tagged else null
   }
 
-  // Main thread. Watches one decision window's focus at a time.
-  private fun watch(window: View?) {
-    if (surface === window) return
+  // Main thread. Watches one sheet view's window for one flow at a time. A view not yet attached registers on its
+  // floating observer, which Android merges into the window's when it attaches.
+  private fun watchView(view: View, flowId: String, seen: Boolean) {
+    if (surface !== view) {
+      unwatch()
+      surface = view
+      view.viewTreeObserver.addOnWindowFocusChangeListener(focusListener)
+    }
+    if (watchedFlow != flowId) {
+      watchedFlow = flowId
+      watchedSeen = seen
+    } else if (seen) watchedSeen = true
+    synchronized(lock) {
+      surfaceFocused = view.hasWindowFocus()
+      if (interruptedFlow != flowId) interruptedFlow = null
+    }
+  }
+
+  private fun unwatch() {
     surface?.viewTreeObserver?.let { if (it.isAlive) it.removeOnWindowFocusChangeListener(focusListener) }
-    surface = window
-    window?.viewTreeObserver?.addOnWindowFocusChangeListener(focusListener)
+    surface = null
+    watchedFlow = null
+    watchedSeen = false
   }
 
   // The permission prompt answered: a grant waits until the host is resumed and the window focused again.
@@ -372,26 +438,27 @@ class TraceBuddyActionsModule : Module() {
     approvals[approval.id] === approval && approval.stage == Stage.PUBLISHING && active()
 
   // Module executor only.
-  private fun publish(context: Context, approval: Approval, fileUri: String): String {
+  private fun publish(context: Context, approval: Approval, source: String): String {
     // Retry removing owned leftovers first. The executor is serial, so none of them belongs to a running publish.
     removeLeftovers(context)
-    val source = ownedSource(context, fileUri) ?: return drop(approval, "failed")
-    // A Cancel recorded while this waited in the queue stops it before any private copy exists.
+    // A Cancel recorded while this waited in the queue stops it before anything is decoded or written.
+    if (!stillPublishing(approval)) return "revoked"
+    val picture = readSource(context, source) ?: return drop(approval, "failed")
     if (!stillPublishing(approval)) return "revoked"
     if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !hasLegacyWrite(context)) return drop(approval, "denied")
-    val ext = extensionOf(source)
-    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "image/png"
-    val name = "$NAME_PREFIX${UUID.randomUUID()}.$ext"
+    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(picture.ext) ?: "image/png"
+    val name = "$NAME_PREFIX${UUID.randomUUID()}.${picture.ext}"
     return try {
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) publishToMediaStore(context, approval, source, name, mime)
-      else publishLegacy(context, approval, source, name, mime)
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) publishToMediaStore(context, approval, picture, name, mime)
+      else publishLegacy(context, approval, picture, name, mime)
     } catch (error: Exception) {
+      // Thrown before the gate: nothing reached shared storage. (Past the gate, each path returns its own outcome.)
       drop(approval, "failed")
     }
   }
 
   @SuppressLint("InlinedApi") // Called only from Android 10 (Q).
-  private fun publishToMediaStore(context: Context, approval: Approval, source: File, name: String, mime: String): String {
+  private fun publishToMediaStore(context: Context, approval: Approval, picture: Picture, name: String, mime: String): String {
     val resolver = context.contentResolver
     val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
     val values = ContentValues().apply {
@@ -405,118 +472,94 @@ class TraceBuddyActionsModule : Module() {
       val row = resolver.insert(collection, values) ?: return drop(approval, "failed")
       unpublished = row
       val output = resolver.openOutputStream(row, "w") ?: throw IOException("No output stream")
-      output.use { out -> FileInputStream(source).use { input -> input.copyTo(out) } }
+      output.use { it.write(picture.bytes) }
       // Final gate (MediaStore)
       val outcome = synchronized(lock) {
         if (!gateOpen(approval)) return@synchronized "revoked"
         approvals.remove(approval.id)
-        val visible = runCatching {
-          resolver.update(row, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null) == 1
-        }.getOrDefault(false)
-        if (visible) dispatched.add(approval.id)
-        if (visible) "saved" else "failed"
+        val updated = runCatching {
+          resolver.update(row, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+        }.getOrNull()
+        // Anything but a clear "1 row" (0, or a throw after the change applied) is checked with MediaStore.
+        val pending = if (updated == 1) false else pendingState(resolver, row)
+        when (pending) {
+          false -> { dispatched.add(approval.id); "saved" }
+          true -> "failed"
+          // Can't tell: it may be visible, so it counts as handed over and is never deleted.
+          null -> { dispatched.add(approval.id); "uncertain" }
+        }
       }
       // End final gate (MediaStore)
-      if (outcome == "saved") unpublished = null
+      if (outcome == "saved" || outcome == "uncertain") unpublished = null
       return outcome
     } finally {
-      // A delete that fails here is retried before the next publish and at the next start.
-      unpublished?.let { runCatching { resolver.delete(it, null, null) } }
+      // Only a row MediaStore confirms is still pending is deleted. One it can't confirm, or a failed delete, is left
+      // for removeLeftovers, which also deletes only this app's pending rows.
+      unpublished?.let { runCatching { if (pendingState(resolver, it) == true) resolver.delete(it, null, null) } }
     }
   }
 
   @Suppress("DEPRECATION")
-  private fun publishLegacy(context: Context, approval: Approval, source: File, name: String, mime: String): String {
+  private fun publishLegacy(context: Context, approval: Approval, picture: Picture, name: String, mime: String): String {
     val folder = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM)
     if (!folder.isDirectory && !folder.mkdirs()) return drop(approval, "failed")
-    // App-specific storage on the same volume as DCIM, so publication is one atomic rename.
-    val staging = stagingFolder(context) ?: return drop(approval, "failed")
-    val staged = File(staging, name)
     val target = File(folder, name)
-    var leftover: File? = staged
-    try {
-      FileInputStream(source).use { input -> staged.outputStream().use { input.copyTo(it) } }
-      // Final gate (legacy)
-      val outcome = synchronized(lock) {
-        if (!gateOpen(approval)) return@synchronized "revoked"
-        approvals.remove(approval.id)
-        val visible = staged.renameTo(target)
-        if (visible) dispatched.add(approval.id)
-        if (visible) "saved" else "failed"
+    val pixels = picture.bytes
+    val first = minOf(pixels.size, FIRST_CHUNK)
+    // In internal storage, before the DCIM file can exist: its name and full length, so a write cut short by a crash
+    // is provably this app's own unfinished file.
+    val journal = writeJournal(context, name, pixels.size) ?: return drop(approval, "failed")
+    var out: FileOutputStream? = null
+    // Final gate (legacy)
+    val gate = synchronized(lock) {
+      if (!gateOpen(approval)) return@synchronized "revoked"
+      approvals.remove(approval.id)
+      // A name that already exists isn't this module's: never written to, never removed.
+      if (!runCatching { target.createNewFile() }.getOrDefault(false)) return@synchronized "failed"
+      try {
+        val stream = FileOutputStream(target)
+        out = stream
+        stream.write(pixels, 0, first)
+        stream.flush()
+        // The first pixels are in shared storage: the handoff. A Cancel from here on is told "dispatched".
+        dispatched.add(approval.id)
+        "dispatched"
+      } catch (error: IOException) {
+        "unwritten"
       }
-      // End final gate (legacy)
-      if (outcome != "saved") return outcome
-      leftover = null
-      MediaScannerConnection.scanFile(context, arrayOf(target.path), arrayOf(mime), null)
-      return "saved"
-    } finally {
-      // A delete that fails here is retried before the next publish and at the next start.
-      leftover?.delete()
     }
+    // End final gate (legacy)
+    if (gate == "revoked" || gate == "failed") {
+      journal.delete()
+      return gate
+    }
+    val complete = gate == "dispatched" && runCatching {
+      out!!.use { stream ->
+        stream.write(pixels, first, pixels.size - first)
+        stream.fd.sync()
+      }
+    }.isSuccess
+    if (!complete) {
+      runCatching { out?.close() }
+      // This module created the file moments ago and it was never indexed: remove the unfinished picture.
+      if (target.delete() || !target.exists()) {
+        journal.delete()
+        return "failed"
+      }
+      // The journal stays, so the next start removes it. Until then a partial file may be visible.
+      synchronized(lock) { dispatched.add(approval.id) }
+      return "uncertain"
+    }
+    // Complete: from here on it is the family's photo, never removed by this module.
+    journal.delete()
+    return if (scanned(context, target, mime)) "saved" else "uncertain"
   }
-
-  // This app's own staging folder (Android 9 and earlier), never media-scanned. Null if storage isn't mounted.
-  private fun stagingFolder(context: Context): File? {
-    val staging = context.getExternalFilesDir(STAGING_FOLDER) ?: return null
-    if (!staging.isDirectory && !staging.mkdirs()) return null
-    runCatching { File(staging, ".nomedia").createNewFile() }
-    return staging
-  }
-
-  /** The file, if it is inside the app's own storage (documents, cache or external cache). */
-  private fun ownedSource(context: Context, fileUri: String): File? {
-    val uri = Uri.parse(fileUri)
-    if (uri.scheme != ContentResolver.SCHEME_FILE) return null
-    val file = File(uri.path ?: return null).canonicalFile
-    val roots = listOfNotNull(context.filesDir, context.cacheDir, context.externalCacheDir).map { it.canonicalFile }
-    if (roots.none { root -> file.path.startsWith(root.path + File.separator) }) return null
-    return if (file.isFile) file else null
-  }
-
-  private fun extensionOf(file: File): String {
-    val ext = file.extension.lowercase()
-    return if (ext in setOf("png", "jpg", "jpeg", "heic", "webp")) ext else "png"
-  }
+  // End legacy publication
 
   private fun hasLegacyWrite(context: Context) =
     context.checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
 
-  // Module executor only: removes what this app itself left unpublished (after a crash, or a failed delete): its own
-  // pending MediaStore entries and its own staged files. It never touches shared files it can't prove it owns.
-  @SuppressLint("InlinedApi")
-  private fun removeLeftovers(context: Context) {
-    runCatching {
-      val resolver = context.contentResolver
-      val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
-      val selection = "${MediaStore.MediaColumns.DISPLAY_NAME} LIKE ? AND ${MediaStore.MediaColumns.OWNER_PACKAGE_NAME} = ?"
-      val args = arrayOf("$NAME_PREFIX%", context.packageName)
-      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-        val query = Bundle().apply {
-          putInt(MediaStore.QUERY_ARG_MATCH_PENDING, MediaStore.MATCH_ONLY)
-          putString(ContentResolver.QUERY_ARG_SQL_SELECTION, selection)
-          putStringArray(ContentResolver.QUERY_ARG_SQL_SELECTION_ARGS, args)
-        }
-        resolver.query(collection, arrayOf(MediaStore.MediaColumns._ID), query, null)?.use { cursor ->
-          while (cursor.moveToNext()) resolver.delete(ContentUris.withAppendedId(collection, cursor.getLong(0)), null, null)
-        }
-      } else if (Build.VERSION.SDK_INT == Build.VERSION_CODES.Q) {
-        @Suppress("DEPRECATION")
-        val pending = MediaStore.setIncludePending(collection)
-        resolver.query(pending, arrayOf(MediaStore.MediaColumns._ID), "${MediaStore.MediaColumns.IS_PENDING} = 1 AND $selection", args, null)?.use { cursor ->
-          @Suppress("DEPRECATION")
-          while (cursor.moveToNext()) resolver.delete(MediaStore.setIncludePending(ContentUris.withAppendedId(collection, cursor.getLong(0))), null, null)
-        }
-      }
-    }
-    runCatching {
-      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
-        stagingFolder(context)?.listFiles { file -> file.name.startsWith(NAME_PREFIX) }?.forEach { it.delete() }
-      }
-    }
-  }
-
   private companion object {
-    const val NAME_PREFIX = "TraceBuddy-"
-    const val STAGING_FOLDER = "TraceBuddyActions"
+    const val FIRST_CHUNK = 64 * 1024
   }
 }

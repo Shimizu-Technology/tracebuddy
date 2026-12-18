@@ -99,6 +99,7 @@ for (const phase of ['cleanup', 'write'] as const) {
       autosaveReadyRef: ref(true), saveRequestRef: ref(0), saveGenerationRef: ref(0),
       workOperationGeneration: 7, isWorkOperationCurrent: () => currentWork,
       completingRef: ref(false), finishLifetimeRef: ref({ mounted: true, token: 0 }),
+      endPracticePhotosRef: ref(() => { events.push('photos-ended') }),
       leaveInProgressRef: ref(false), imageExportRef: ref({ token: 0, readiness: null }),
       sessionIdRef: ref('original'), sessionCreatedAtRef: ref('2026-10-27T10:00:00Z'),
       finishedAtRef: ref<string | undefined>(undefined), stampRef: ref<string | undefined>('heart'),
@@ -134,7 +135,11 @@ for (const phase of ['cleanup', 'write'] as const) {
     await flush()
     assert.ok(!events.includes('keepsake') && !events.includes('haptic'), 'Pending storage cannot finish')
     if (interruption === 'clear') await callback('clearPracticeStrokes', bindings)()
-    if (interruption === 'navigation') await callback('leavePractice', bindings)(() => { events.push('navigate') })
+    if (interruption === 'navigation') {
+      const beforeLeave = events.length
+      await callback('leavePractice', bindings)(() => { events.push('navigate') })
+      assert.equal(events[beforeLeave], 'photos-ended', 'Leaving ends Photos before navigating')
+    }
     if (interruption === 'parent-clear') currentWork = false
     if (interruption === 'session') (bindings.sessionIdRef as { current: string }).current = 'replacement'
     if (interruption === 'generation') (bindings.saveGenerationRef as { current: number }).current++

@@ -10,10 +10,12 @@ import { photoSaveHoldWhen } from './src/features/photos/usePhotoSave'
 import type { photoSaveHoldProps } from './src/features/photos/usePhotoSave'
 import { theme } from './src/ui/theme'
 
-export default function KeepsakeView({ title, date, stamp, reduceMotion, saving, saveFailed, renderDocument, onClose, saveHold, saveRef, photoSheet, photoSheetOpen, onGallery, onStamp, onRetry }: {
+export default function KeepsakeView({ title, date, stamp, reduceMotion, saving, saveFailed, renderDocument, onClose, onClosing, saveHold, saveRef, photoSheet, photoSheetOpen, onGallery, onStamp, onRetry }: {
   title: string; date: string; stamp?: KeepsakeStamp; reduceMotion: boolean; saving: boolean; saveFailed: boolean
   renderDocument: (side: number) => ReactNode
   onClose: () => void; onGallery: () => void; onStamp: (stamp: KeepsakeStamp) => void; onRetry: () => void
+  /** The close animation started: Save picture is gone from here on, so its flow ends and its hold is disarmed now. */
+  onClosing?: () => void
   /** Save picture needs the shared deliberate hold; it only opens the grown-up decision (photoSaveHoldProps). */
   saveHold: ReturnType<typeof photoSaveHoldProps>
   /** Focus returns to Save picture when the grown-up decision closes. */
@@ -21,7 +23,7 @@ export default function KeepsakeView({ title, date, stamp, reduceMotion, saving,
   /** The grown-up decision, shown inside this modal so it can present over it. */
   photoSheet: ReactNode
   /**
-   * The nested grown-up sheet is showing (any step or result). Only the topmost modal answers Escape, Back and the
+   * The nested grown-up sheet is on screen (any step or result, until its Modal is actually dismissed). Only the topmost modal answers Escape, Back and the
    * VoiceOver escape gesture, so this keepsake's own handlers stand down until it closes.
    */
   photoSheetOpen: boolean
@@ -38,11 +40,14 @@ export default function KeepsakeView({ title, date, stamp, reduceMotion, saving,
     motion.start()
     return () => motion.stop()
   }, [enter])
+  const [closingNow, setClosingNow] = useState(false)
   const close = useCallback(() => {
     if (closing.current) return
     closing.current = true
+    setClosingNow(true)
+    onClosing?.()
     Animated.timing(enter, { toValue: 0, duration: 120, easing: Easing.out(Easing.cubic), useNativeDriver: true }).start(({ finished }) => { if (finished) onClose() })
-  }, [enter, onClose])
+  }, [enter, onClose, onClosing])
   // Escape for this keepsake only while no nested sheet is open; the sheet answers it first.
   const escapeKeepsake = useCallback(() => { if (!photoSheetOpen) close() }, [close, photoSheetOpen])
   useEffect(() => {
@@ -51,14 +56,7 @@ export default function KeepsakeView({ title, date, stamp, reduceMotion, saving,
     document.addEventListener('keydown', escape)
     return () => document.removeEventListener('keydown', escape)
   }, [close, photoSheetOpen])
-  // Remount the keyboard escape target after the sheet closes so it becomes first responder again.
-  const [escapeTarget, setEscapeTarget] = useState(0)
-  const sheetWasOpen = useRef(photoSheetOpen)
-  useEffect(() => {
-    if (sheetWasOpen.current && !photoSheetOpen) setEscapeTarget((count) => count + 1)
-    sheetWasOpen.current = photoSheetOpen
-  }, [photoSheetOpen])
-  const saveEnabled = !saving
+  const saveEnabled = !saving && !closingNow
   const hold = photoSaveHoldWhen(saveHold, saveEnabled)
   return <Modal visible transparent animationType="none" onRequestClose={escapeKeepsake} onShow={() => {
     const node = findNodeHandle(keepRef.current)
@@ -66,7 +64,9 @@ export default function KeepsakeView({ title, date, stamp, reduceMotion, saving,
     AccessibilityInfo.announceForAccessibility('Your drawing. Save a picture, keep drawing, or open My drawings.')
   }}>
     <View style={[styles.backdrop, { paddingTop: insets.top, paddingBottom: insets.bottom, paddingLeft: insets.left, paddingRight: insets.right }]} accessibilityViewIsModal={!photoSheetOpen} onAccessibilityEscape={escapeKeepsake}>
-      {photoSheetOpen ? null : <KeepsakeEscape key={escapeTarget} onEscape={escapeKeepsake} />}
+      {/* photoSheetOpen stays true until the nested sheet is actually dismissed, so this mounts once, then, and becomes
+          the keyboard's first responder again. */}
+      {photoSheetOpen ? null : <KeepsakeEscape onEscape={escapeKeepsake} />}
       <Animated.View style={[styles.sheet, { opacity: enter, transform: reduceMotion ? [] : [{ scale: enter.interpolate({ inputRange: [0, 1], outputRange: [0.96, 1] }) }] }]}>
         <ScrollView contentContainerStyle={[styles.content, landscape && styles.landscape]} keyboardShouldPersistTaps="handled">
           <View style={{ width: side, alignItems: 'center', gap: 8 }}>

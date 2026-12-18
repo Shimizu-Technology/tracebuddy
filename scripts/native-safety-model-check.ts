@@ -59,7 +59,7 @@ for (const name of ['adjustOpacity', 'adjustScale', 'adjustRotation', 'nudgeOver
 }
 console.log('Eight App-level locked callers passed without loading a native runtime')
 
-const { captureImageKeys, createCaptureReadiness, saveTemporaryCapture } = await import('../mobile/captureUtils.ts')
+const { captureImageKeys, createCaptureReadiness, photoCaptureResult, releaseFileCapture, saveTemporaryCapture } = await import('../mobile/captureUtils.ts')
 const keys = captureImageKeys('file://guide.jpg', true, [{ kind: 'shape', stickerId: 'star' }, { kind: 'image', stickerId: 'photo', uri: 'file://piece.jpg' }])
 assert.deepEqual(keys, ['guide-base', 'guide-top', 'sticker-photo'])
 const images = createCaptureReadiness(keys, 100)
@@ -119,7 +119,7 @@ async function exportRun(phase: Phase, ending: Ending) {
     uploadedImage: { uri: 'guide.jpg' }, guideOnTop: false, stickers: [], captureImageKeys, createCaptureReadiness,
     setExportReadiness: update, setIsSavingImage: update, setSelectedStickerId: update,
     requestAnimationFrame: (callback: () => void) => { if (phase === 'frame') void held.then(callback); else queueMicrotask(callback) },
-    documentCapture, exportDocumentRef: { current: {} }, saveTemporaryCapture,
+    documentCapture, exportDocumentRef: { current: {} }, saveTemporaryCapture, photoCaptureResult, releaseFileCapture, Platform: { OS: 'ios' },
     captureRef: async () => { events.push('capture'); if (phase === 'capture') await held; return 'tmp.png' },
     releaseCapture: () => { events.push('release') },
   }) as import('../mobile/src/features/photos/photoSaveFlow.ts').PhotoStage

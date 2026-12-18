@@ -23,7 +23,11 @@ export function deferred<T>() {
 export const tick = async (times = 8) => { for (let i = 0; i < times; i += 1) await new Promise((resolve) => setImmediate(resolve)) }
 
 type Stage = 'issued' | 'decided' | 'awaitingAccess' | 'returning' | 'publishing'
-type Approval = { binding: Binding; stage: Stage; access?: (result: 'granted' | 'denied' | 'revoked') => void }
+type Approval = {
+  binding: Binding; stage: Stage; access?: (result: 'granted' | 'denied' | 'revoked') => void
+  /** The prompt took the app away once (exempt), and the app has since come back from it. */
+  promptAway?: boolean; promptReturned?: boolean
+}
 
 /**
  * Follows TraceBuddyActionsModule.swift (platform 'ios') and TraceBuddyActionsModule.kt (platform 'android'): state
@@ -60,8 +64,36 @@ export class NativeDouble {
    * make the entry visible. A Cancel in that window was told "dispatched" though nothing was visible yet.
    */
   holdVisible: ReturnType<typeof deferred<void>> | null = null
+  /**
+   * Android 9 and earlier (Kotlin publishLegacy): no private copy on shared storage. At the gate the module creates
+   * the DCIM file and writes the first bytes under the lock (the handoff), then writes the rest outside it.
+   */
+  legacy = false
+  /** Legacy: the writes after the first chunk, not yet done. */
+  holdRest: ReturnType<typeof deferred<void>> | null = null
+  /** Legacy: the rest of the write fails; `cleanupFails` also leaves the partial file undeletable. */
+  restFails = false
+  cleanupFails = false
+  /** Files in shared storage (DCIM), complete or partial. Nothing else ever reaches it. */
+  shared = new Map<string, 'partial' | 'complete'>()
+  /** Android ≤9: what the media scanner answers after a complete write. Only 'indexed' is reported as saved. */
+  scan: 'indexed' | 'null' | 'throw' | 'late' = 'indexed'
+  /** Android 10+: how the IS_PENDING update goes. 'throw-published': applied, then threw; 'throw-unknown': unknowable. */
+  update: 'ok' | 'zero' | 'throw-published' | 'throw-unknown' = 'ok'
+  /** Pending MediaStore rows this app still owns, and rows made visible. */
+  rows = new Map<string, 'pending' | 'visible'>()
+  /** Android: the decision sheet's own window has focus. The watch counts focus loss only after it was focused. */
+  windowFocused = true
+  watching: { flowId: string; seen: boolean } | null = null
+  /** Android watch calls (kept out of `calls`, which records the approval protocol). */
+  watches = 0
+  interruptedFlow: string | null = null
+  private listeners = new Set<(flowId: string) => void>()
   private count = 0
-  constructor(readonly platform: 'ios' | 'android' = 'ios', readonly queuedRevoke = false, readonly splitGate = false) {}
+  constructor(readonly platform: 'ios' | 'android' = 'ios', readonly queuedRevoke = false, readonly splitGate = false) {
+    // Only the Kotlin module watches the sheet's window.
+    if (platform === 'android') Object.assign(this.api, this.watchApi)
+  }
 
   /** A call naming this approval with a different binding invalidates it, whatever its stage. */
   private valid(id: string, binding: Binding, stage: Stage) {
@@ -77,7 +109,8 @@ export class NativeDouble {
   }
   private revokeAll(keepAwaiting: boolean) {
     for (const [id, approval] of this.approvals) {
-      if (keepAwaiting && approval.stage === 'awaitingAccess') continue
+      // The prompt's one interruption is exempt; once the app is back from it, the next one revokes.
+      if (keepAwaiting && approval.stage === 'awaitingAccess' && !approval.promptReturned) { approval.promptAway = true; continue }
       this.approvals.delete(id)
       approval.access?.('revoked')
     }
@@ -89,7 +122,10 @@ export class NativeDouble {
   /** iOS didBecomeActive / Android onResume. */
   resume() {
     this.active = true
+    // Android counts as back only once the host is resumed and the sheet's window focused (Kotlin active()).
+    if (this.platform === 'android' && !this.windowFocused) return
     for (const approval of this.approvals.values()) {
+      if (approval.stage === 'awaitingAccess' && approval.promptAway) approval.promptReturned = true
       if (approval.stage !== 'returning') continue
       approval.stage = 'decided'
       const access = approval.access
@@ -97,10 +133,25 @@ export class NativeDouble {
       access?.('granted')
     }
   }
-  /** Android: the decision surface's window lost focus (notification shade, another app's dialog, the prompt). */
-  blurSurface() { this.interrupt() }
-  /** Android: the decision surface's window has focus again. */
-  focusSurface() { this.resume() }
+  /**
+   * Android: the decision sheet's window lost focus (notification shade, another app's dialog, the prompt). After the
+   * sheet was focused once, this ends the watched flow, unless that flow is waiting on the module's own prompt.
+   */
+  blurSurface() {
+    this.windowFocused = false
+    const watched = this.watching
+    const prompt = [...this.approvals.values()].some((a) => a.stage === 'awaitingAccess' && a.binding.flowId === watched?.flowId)
+    this.interrupt()
+    if (this.platform !== 'android' || !watched?.seen || prompt) return
+    this.interruptedFlow = watched.flowId
+    for (const listener of this.listeners) listener(watched.flowId)
+  }
+  /** Android: the decision sheet's window has focus (first shown, or back). */
+  focusSurface() {
+    this.windowFocused = true
+    if (this.watching) this.watching.seen = true
+    this.resume()
+  }
   /** Android OnActivityEntersForeground for the React host: a new host replaces the old one. */
   hostResumed(host: string) { this.host = host; this.resume() }
   /** Android onActivityStopped: only the live host's stop revokes. */
@@ -112,11 +163,30 @@ export class NativeDouble {
     prompt.resolve(answer)
   }
 
+  private watchApi = {
+    watch: async (flowId: string, surface: number | null) => {
+      this.watches += 1
+      if (surface === null) return false
+      this.watching = { flowId, seen: this.windowFocused }
+      if (this.interruptedFlow !== flowId) this.interruptedFlow = null
+      return true
+    },
+    onInterrupted: (listener: (flowId: string) => void) => {
+      this.listeners.add(listener)
+      return () => { this.listeners.delete(listener) }
+    },
+  }
+
   api: Native = {
     open: async (binding, surface) => {
       this.calls.push('open')
       this.surfaces.push(surface ?? null)
       if (binding.destination !== 'photos' || binding.action !== 'save-picture') return null
+      // Kotlin: the sheet's window must have focus, and a flow its watch saw interrupted is never approved.
+      if (this.platform === 'android' && (!this.windowFocused || this.interruptedFlow === binding.flowId)) return null
+      // Swift: never issued while inactive. Kotlin: only for the live host (see hostResumed / activityStopped).
+      if (!this.active) return null
+      if (this.platform === 'android' && this.watching?.flowId !== binding.flowId) this.watching = { flowId: binding.flowId, seen: true }
       this.revokeAll(false)
       this.dispatched.clear()
       const id = `approval-${++this.count}`
@@ -127,6 +197,8 @@ export class NativeDouble {
       this.calls.push('decide')
       const approval = this.valid(id, binding, 'issued')
       if (!approval) return false
+      // Both modules: a decision while inactive (or, on Android, unfocused) is refused and spends the approval.
+      if (!this.active || (this.platform === 'android' && !this.windowFocused)) { this.approvals.delete(id); return false }
       approval.stage = 'decided'
       return true
     },
@@ -185,10 +257,35 @@ export class NativeDouble {
           this.saved.push({ file, binding })
           return 'saved'
         }
+        if (this.platform === 'android' && this.legacy) {
+          // Under the lock: consume, create the DCIM file and write its first bytes; that is the handoff.
+          this.approvals.delete(id)
+          if (this.publishFails) return 'failed'
+          this.shared.set(file, 'partial')
+          this.dispatched.add(id)
+          // Outside the lock: the rest. A failure removes the partial file this module created, if it can.
+          if (this.holdRest) await this.holdRest.promise
+          if (this.restFails) {
+            if (this.cleanupFails) return 'uncertain'
+            this.shared.delete(file)
+            return 'failed'
+          }
+          this.shared.set(file, 'complete')
+          // Complete: never removed. Saved only once the scanner confirms; otherwise uncertain.
+          if (this.scan !== 'indexed') return 'uncertain'
+          this.saved.push({ file, binding })
+          return 'saved'
+        }
         if (this.platform === 'android') {
           // One decision under the lock: check, make the entry visible, then record the outcome. Revoke waits for it.
           this.approvals.delete(id)
+          this.rows.set(copy, 'pending')
           if (this.publishFails) return 'failed'
+          const update = this.update
+          if (update === 'zero') return 'failed'
+          if (update === 'throw-unknown') { this.dispatched.add(id); this.rows.set(copy, 'visible'); return 'uncertain' }
+          // 'ok', or applied then threw: the module asks MediaStore whether the row is still pending.
+          this.rows.set(copy, 'visible')
           this.dispatched.add(id)
           this.saved.push({ file, binding })
           return 'saved'
@@ -202,6 +299,8 @@ export class NativeDouble {
       } finally {
         this.ownedCopies.delete(copy)
         this.pending.delete(copy)
+        // Only a row MediaStore confirms is still pending is deleted; a visible or unknown one stays.
+        if (this.rows.get(copy) === 'pending') this.rows.delete(copy)
       }
     },
     revoke: (id) => {
@@ -230,6 +329,8 @@ export function setup(options: {
   beforeStart?: (isCurrent: () => boolean) => Promise<boolean>
   admit?: (surface: string | undefined) => boolean
   surface?: () => number | null
+  /** Android: the sheet's native view tag the watch is given (null: not mounted yet). */
+  sheetTag?: () => number | null
 } = {}) {
   const native = new NativeDouble(options.platform ?? 'ios', options.queuedRevoke, options.splitGate)
   const temps = new Set<string>()
@@ -248,6 +349,7 @@ export function setup(options: {
     accessPromptBackgrounds: options.platform === 'android',
     random: (() => { let seed = 7; return () => ((seed = (seed * 16807) % 2147483647) / 2147483647) })(),
     onChange: (state) => states.push(state),
+    watchSurface: (id) => { void native.api.watch?.(id, options.sheetTag ? options.sheetTag() : 1) },
     stage: async ({ item: approved, isCurrent, onEnd, handOff }) => {
       const file = `tmp-${++tempCount}.png`
       temps.add(file)
@@ -262,6 +364,7 @@ export function setup(options: {
       }
     },
   })
+  native.api.onInterrupted?.((id) => flow.surfaceInterrupted(id))
   const answerRight = async () => {
     const state = flow.current
     assert.equal(state.step, 'challenge')
