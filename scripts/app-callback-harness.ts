@@ -60,10 +60,10 @@ export function householdBindings(shared: Record<string, unknown>, loaded: { pre
       toggleFavoriteDrawing: shared.toggleFavoriteDrawing, addRecentDrawing: shared.addRecentDrawing,
       drawingPreferencesRef: ref(loaded.preferences ?? shared.emptyDrawingPreferences),
       learningProgressRef: ref(loaded.progress ?? shared.emptyLearningProgress),
-      drawingPreferencesInteractionRef: ref(false), learningProgressInteractionRef: ref(false), activityInteractionRef: ref(false),
+      activityInteractionRef: ref(false),
       modeInteractionRef: ref(false), resumeSessionIdRef: ref<string | null>('old-session'), parentSetupSeenRef: ref(true),
       drawingPreferencesClearInProgressRef: ref(false), previousWorkOperationGenerationRef: ref(0), resumePersistenceEnabledRef: ref(true),
-      resumeRecoveryRef: ref(false), householdReloadRef: ref(false),
+      resumeRecoveryRef: ref(false), householdStatusRef: ref({ preferences: 'ready', progress: 'ready' }), galleryRequestRef: ref(0),
       // A module import in App.tsx the clear callbacks use.
       isLibraryReplayRepairError,
     },

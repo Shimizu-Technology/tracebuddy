@@ -10,7 +10,7 @@ import { beginLegacyClear, cachedWorkReachable, clearRemovedNothing } from '../m
 import { parseDrawingPreferences, parseLearningProgress } from '../mobile/src/data/localSettings'
 import { drawingFromPracticeSource } from '../mobile/src/data/practiceSource'
 import { drawingPreferencesKey, learningProgressKey, resumeContextKey } from '../mobile/src/data/storageKeys'
-import { callback, householdBindings } from './app-callback-harness'
+import { callback, effect, householdBindings } from './app-callback-harness'
 import { nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
 
 const passed: string[] = []
@@ -33,7 +33,7 @@ const loadedPreferences = shared.normalizeDrawingPreferences({ version: 1, favor
 const loadedProgress = shared.normalizeLearningProgress({ version: 1, completedLessonIds: [lesson.id], stepByLessonId: { [lesson.id]: 2 } })
 const uploaded = { uri: 'file:///sandbox/Documents/tracebuddy-uploads/old.jpg', name: 'Old photo', width: 800, height: 600 }
 
-async function screen(autoRefresh = false) {
+async function screen(autoRefresh = false, cold = false) {
   const env = nativeEnv()
   const store = env.native.previousWorkStorage
   const stale: SavedPracticeSession = {
@@ -45,6 +45,12 @@ async function screen(autoRefresh = false) {
   env.kv.set(drawingPreferencesKey, JSON.stringify(loadedPreferences))
   env.kv.set(learningProgressKey, JSON.stringify(loadedProgress))
   const { ui, bindings: household } = householdBindings(shared, { preferences: loadedPreferences, progress: loadedProgress })
+  if (cold) {
+    household.drawingPreferencesRef.current = shared.emptyDrawingPreferences
+    household.learningProgressRef.current = shared.emptyLearningProgress
+    // Use the actual useRef initializer, not an assumed ready state.
+    household.householdStatusRef.current = callback('householdStatusRef', {})
+  }
   const modes: string[] = []
   const alerts: string[] = []
   let confirm!: () => void
@@ -75,6 +81,9 @@ async function screen(autoRefresh = false) {
   bindings.captureWorkOperation = callback('captureWorkOperation', bindings)
   bindings.saveDrawingPreferences = callback('saveDrawingPreferences', bindings)
   const actions = {
+    launch: () => {
+      effect('refreshPreviousWork()', bindings)
+    },
     refresh: async () => { refresh(); await turns() },
     toggleFavorite: callback('toggleFavorite', bindings) as (id: string) => void,
     saveDrawingPreferences: bindings.saveDrawingPreferences as (next: unknown) => void,
@@ -239,6 +248,77 @@ await test('the failed lookups concealed a damaged marker: Retry holds settings 
   same(s.stored(drawingPreferencesKey), loadedPreferences)
   same(s.stored(learningProgressKey), loadedProgress)
   assert.equal(s.env.files.get(marker), '{')
+})
+
+for (const key of [drawingPreferencesKey, learningProgressKey]) {
+  await test(`cold launch: failed marker check for ${key} cannot turn the next edit into a replacement`, async () => {
+    const s = await screen(true, true)
+    // The first marker check in a settings turn probes for unfinished work. Fail the actual read's check.
+    const read = s.env.native.readLocalSetting
+    let faulted = false
+    let markerReads = 0
+    s.env.faults.readGate = async (uri) => {
+      if (uri !== `${replayRoot}clear.json`) return
+      markerReads++
+      if (markerReads === (key === drawingPreferencesKey ? 3 : 5)) {
+        faulted = true
+        throw new Error('cannot check the marker')
+      }
+    }
+    s.actions.launch()
+    await turns()
+    assert.ok(faulted, 'injected one lookup failure')
+    s.env.faults.readGate = undefined
+    s.actions.toggleFavorite(second.id)
+    s.actions.saveLearningProgress(shared.updateLearningStep(s.refs.learningProgressRef.current as never, shared.guidedLessons[0], 1))
+    await turns()
+    assert.deepEqual(JSON.parse((await read(key))!), key === drawingPreferencesKey ? loadedPreferences : loadedProgress)
+    const healthy = key === drawingPreferencesKey ? learningProgressKey : drawingPreferencesKey
+    const edited = key === drawingPreferencesKey
+      ? shared.updateLearningStep(loadedProgress, shared.guidedLessons[0], 1)
+      : shared.toggleFavoriteDrawing(loadedPreferences, second.id)
+    assert.deepEqual(s.stored(healthy), edited, 'the other list accepts edits')
+    assert.ok(s.ui.setPreviousWorkProblem, 'My drawings offers Try again')
+    await s.actions.refresh()
+    assert.equal(s.ui.setPreviousWorkProblem, null)
+    assert.deepEqual(s.stored(healthy), edited, 'Retry preserved the independent edit')
+    if (key === drawingPreferencesKey) s.actions.toggleFavorite(second.id)
+    else s.actions.saveLearningProgress(shared.updateLearningStep(s.refs.learningProgressRef.current as never, shared.guidedLessons[0], 1))
+    await turns()
+    assert.deepEqual(s.stored(drawingPreferencesKey), shared.toggleFavoriteDrawing(loadedPreferences, second.id))
+    assert.deepEqual(s.stored(learningProgressKey), shared.updateLearningStep(loadedProgress, shared.guidedLessons[0], 1))
+  })
+}
+
+await test('cold launch: an early heart and lesson step cannot write before the household arrives', async () => {
+  const s = await screen(true, true)
+  let release!: () => void
+  const wait = new Promise<void>((resolve) => { release = resolve })
+  s.env.faults.readGate = () => wait
+  s.actions.launch()
+  s.actions.toggleFavorite(second.id)
+  s.actions.saveLearningProgress(shared.updateLearningStep(shared.emptyLearningProgress, shared.guidedLessons[0], 1))
+  release()
+  await turns()
+  assert.deepEqual(s.stored(drawingPreferencesKey), loadedPreferences)
+  assert.deepEqual(s.stored(learningProgressKey), loadedProgress)
+  same(s.refs.drawingPreferencesRef.current, loadedPreferences)
+  same(s.refs.learningProgressRef.current, loadedProgress)
+})
+
+await test('overlapping Retry: an earlier read failure cannot cover a successful refresh', async () => {
+  const s = await screen(true, true)
+  let reads = 0
+  s.env.faults.readGate = async (uri) => {
+    if (uri === `${replayRoot}clear.json` && ++reads === 3) throw new Error('first read failed')
+  }
+  s.actions.launch()
+  await turns()
+  assert.ok(s.ui.setPreviousWorkProblem)
+  reads = 0
+  await Promise.all([s.actions.refresh(), s.actions.refresh()])
+  assert.equal(s.ui.setPreviousWorkProblem, null)
+  same(s.refs.drawingPreferencesRef.current, loadedPreferences)
 })
 
 if (failed.length) {
