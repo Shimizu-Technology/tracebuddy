@@ -197,6 +197,12 @@ export function createPreviousWorkStorage(
     signature: drawingSignature,
     readRecord: (id) => readRecordRawInQueue(id, false),
     writeVerified: writeVerifiedInQueue,
+    async removeRecordVerified(id) {
+      noteRemoval(id)
+      await storage.removeItem(previousWorkSessionKey(id))
+      if (files && canUseDrawingRecordFile(id)) await files.remove(id)
+      if (await readRecordRawInQueue(id, true) !== null) throw new Error(`Duplicate drawing ${id} could not be removed`)
+    },
   })
 
   /** Removes everything Clear all covers in this store. Idempotent, so an unfinished clear can run again. */
@@ -499,7 +505,8 @@ export function createPreviousWorkStorage(
         reportOrThrow(error)
         continue
       }
-      if (existing.length > 0 && (!legacyUpgrade || existing.some((item) => legacyUpgrade.alreadyUpgraded(item, session)))) {
+      // Two records for this row (its canonical and historical IDs) go through replay, which reconciles them first.
+      if (existing.length > 0 && (!legacyUpgrade || (existing.length === 1 && legacyUpgrade.alreadyUpgraded(existing[0], session, raw)))) {
         // An earlier upgrade already published this row. Drop the leftover. A different row goes through replay,
         // which compares both versions before anything is retired.
         try {

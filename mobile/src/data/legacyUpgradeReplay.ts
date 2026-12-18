@@ -141,6 +141,8 @@ type ReplayDeps = {
   readRecord: (id: string) => Promise<SavedPracticeSession | null>
   /** Writes a record whose staged bytes and published result must both read back exactly. */
   writeVerified: (session: SavedPracticeSession) => Promise<void>
+  /** Removes only this ID's own record (never a legacy row), and checks it is gone. */
+  removeRecordVerified: (id: string) => Promise<void>
 }
 
 export function createLegacyUpgradeReplay(deps: ReplayDeps) {
@@ -151,10 +153,13 @@ export function createLegacyUpgradeReplay(deps: ReplayDeps) {
     return signature(left) === signature({ ...right, sessionId: left.sessionId })
   }
 
-  /** The legacy row has already been upgraded into `existing`, at this or another screen size. */
-  function alreadyUpgraded(existing: SavedPracticeSession, upgraded: SavedPracticeSession) {
+  /**
+   * The legacy row `legacyRaw` (upgraded here as `upgraded`) is already in `existing`, at this or another screen
+   * size. The other size is judged against the raw row itself, never by comparing two upgrades.
+   */
+  function alreadyUpgraded(existing: SavedPracticeSession, upgraded: SavedPracticeSession, legacyRaw: string) {
     const atHome = { ...upgraded, sessionId: existing.sessionId }
-    return sameWork(existing, atHome) || sameLegacyUpgradeAtAnotherScale(existing, atHome)
+    return sameWork(existing, atHome) || sameLegacyUpgradeAtAnotherScale(existing, atHome, legacyRaw)
   }
 
   function parse(intent: LibraryReplayIntent, payloadRaw: string): StagedLegacyUpgradePayload {
@@ -226,21 +231,29 @@ export function createLegacyUpgradeReplay(deps: ReplayDeps) {
     const historicalId = payload.historicalSessionId && payload.historicalSessionId !== payload.targetSessionId
       ? payload.historicalSessionId
       : undefined
-    const historical = historicalId ? await deps.readRecord(historicalId) : null
-    const current = target ?? historical
+    let historical = historicalId ? await deps.readRecord(historicalId) : null
+    if (target && historical && sameWork(target, historical)) {
+      // One version saved under both of this row's IDs: the record file keeps it. Only that exact copy goes, so
+      // a different drawing that happens to use the historical ID is never touched. The intent stays until the
+      // removal reads back, so an interruption finishes here on the next launch.
+      await deps.removeRecordVerified(historicalId!)
+      historical = null
+    }
+    const existing = [target, historical].filter((item): item is SavedPracticeSession => item !== null)
     // Both IDs can hold a version: the work counts as published when either one already has it.
-    const publishedIn = (session: SavedPracticeSession) =>
-      [target, historical].some((existing) => existing !== null && alreadyUpgraded(existing, session))
+    const publishedIn = (session: SavedPracticeSession, raw: string) =>
+      existing.some((item) => alreadyUpgraded(item, session, raw))
 
     if (aliasRaw === null) {
       // The legacy row was consumed outside this operation: only an earlier app version can do that while the
       // intent is pending. Whatever it left (nothing after a delete, or its own upgrade) is the current library.
-      if (current && !publishedIn(staged)) await retain('staged', staged)
+      if (existing.length > 0 && !publishedIn(staged, payload.legacyRaw)) await retain('staged', staged)
       return
     }
 
     const copies: SavedPracticeSession[] = []
     let desired = staged
+    let desiredRaw = payload.legacyRaw
     if (aliasRaw !== payload.legacyRaw) {
       // An earlier app version saved this legacy row again after staging.
       let alias: SavedPracticeSession | null = null
@@ -251,22 +264,31 @@ export function createLegacyUpgradeReplay(deps: ReplayDeps) {
         if (order === 'incoming') await retain('alias', alias)
         else {
           desired = alias
+          desiredRaw = aliasRaw
           if (order === 'local') await retain('staged', staged)
           else copies.push(staged)
         }
       }
     }
 
-    const home = current?.sessionId ?? payload.targetSessionId
-    const result = { ...desired, sessionId: home }
-    if (!current) await deps.writeVerified(result)
-    else if (!publishedIn(result)) {
-      const order = versionOrder(current, result)
-      if (order === 'local') await retain('incoming', result)
-      else if (order === 'incoming') {
-        await retain('displaced', current)
-        await deps.writeVerified(result)
-      } else copies.push(result)
+    if (existing.length === 0) await deps.writeVerified({ ...desired, sessionId: payload.targetSessionId })
+    else if (!publishedIn(desired, desiredRaw)) {
+      if (existing.length === 1) {
+        const [current] = existing
+        const result = { ...desired, sessionId: current.sessionId }
+        const order = versionOrder(current, result)
+        if (order === 'local') await retain('incoming', result)
+        else if (order === 'incoming') {
+          await retain('displaced', current)
+          await deps.writeVerified(result)
+        } else copies.push(result)
+      } else {
+        // Two different versions are already visible, one at each ID. Neither is displaced: a strictly newer one
+        // keeps the row for repair, and otherwise the row shows as its own drawing beside them.
+        const result = { ...desired, sessionId: payload.targetSessionId }
+        if (existing.some((item) => versionOrder(item, result) === 'local')) await retain('incoming', result)
+        else copies.push(result)
+      }
     }
     for (const copy of copies) await publishVisibleCopy(intent, copy)
 
