@@ -306,6 +306,11 @@ A cancelled placement must lose all authority on the phone and on the screen. Th
 - **No paper at Lock.** Aim at a blank wall or the ceiling, then press Lock as the preview disappears. Couldn't find the paper shows, and pointing back at the table only previews: nothing locks until you press Lock again.
 - **Camera permission returns.** Turn camera access off in Settings while Stick to paper is open, come back, allow access again from the card and Lock. It places without Start over.
 - **Close while placing.** Lock and press Close at once. The screen goes back to On paper, even if the guide finishes placing at the same moment. Child mode never starts.
+- **Lock right after a stall.** With the guide previewing, cover the camera for about a second and press Lock the instant you uncover it. The guide never locks for a moment and then drops: the status says tracking frames stopped, and that message stays (it isn't replaced by a generic waiting message) until the guide previews again. The next Lock places.
+- **Steady relock.** Unlock and Lock again several times without moving anything, at a normal pace and quickly. Each relock is confirmed within a moment, the guide stays exactly where it was, and the status never sits on placing.
+- **Loss just after a confirmation.** Unlock, press Lock and cover the camera at the same moment, ten times. Child mode never starts without the guide on the paper: no "Locked. Time to trace!" message and no haptic tap is followed at once by a request to lock again.
+- **Marker guidance.** In the dev kit's Marker Lock, lock, then hide the marker and press Lock to paper while it is hidden. The status keeps asking for the marker until it is back.
+- **Tracking failure.** If ARKit reports that tracking stopped (Paper Lock could not start or a tracking-stopped message), nothing locks and child mode doesn't start, even if the camera picture looks normal. Start over restarts it and the next Lock places.
 
 Pass if no cancelled placement ever reappears or enters child mode, every waiting state says what to do next, and an intentional unlock and relock still works.
 
