@@ -7,6 +7,7 @@ import { goBack } from '../mobile/practiceModel'
 import { operationGuard } from '../mobile/practiceOperations'
 import { newDrawing } from '../mobile/src/data/drawingSession'
 import { beginLegacyClear, cachedWorkReachable, clearRemovedNothing } from '../mobile/src/data/legacyClearSession'
+import { parseDrawingPreferences, parseLearningProgress } from '../mobile/src/data/localSettings'
 import { drawingFromPracticeSource } from '../mobile/src/data/practiceSource'
 import { drawingPreferencesKey, learningProgressKey, resumeContextKey } from '../mobile/src/data/storageKeys'
 import { callback, householdBindings } from './app-callback-harness'
@@ -32,7 +33,7 @@ const loadedPreferences = shared.normalizeDrawingPreferences({ version: 1, favor
 const loadedProgress = shared.normalizeLearningProgress({ version: 1, completedLessonIds: [lesson.id], stepByLessonId: { [lesson.id]: 2 } })
 const uploaded = { uri: 'file:///sandbox/Documents/tracebuddy-uploads/old.jpg', name: 'Old photo', width: 800, height: 600 }
 
-async function screen() {
+async function screen(autoRefresh = false) {
   const env = nativeEnv()
   const store = env.native.previousWorkStorage
   const stale: SavedPracticeSession = {
@@ -56,6 +57,9 @@ async function screen() {
     setMode: (mode: string) => { modes.push(mode) },
     drawingPreferencesKey, learningProgressKey,
     writeLocalSetting: env.native.writeLocalSetting,
+    readLocalSetting: env.native.readLocalSetting, parseDrawingPreferences, parseLearningProgress,
+    legacyMigrationCompleteRef: { current: true }, loadPreviousWorkSessions: store.loadPreviousWorkSessions,
+    cleanupOrphanedStoredImages: () => undefined,
     deleteAllPreviousWorkSessions: () => store.queuePreviousWorkWrite(async () => {
       await env.native.queueDrawingPreferencesOperation(async () => undefined)
       await store.clearAllSessionsInQueue()
@@ -66,9 +70,12 @@ async function screen() {
       else alerts.push(title)
     } },
   }
+  const refresh = callback('refreshPreviousWork', bindings) as () => void
+  if (autoRefresh) bindings.refreshPreviousWork = refresh
   bindings.captureWorkOperation = callback('captureWorkOperation', bindings)
   bindings.saveDrawingPreferences = callback('saveDrawingPreferences', bindings)
   const actions = {
+    refresh: async () => { refresh(); await turns() },
     toggleFavorite: callback('toggleFavorite', bindings) as (id: string) => void,
     saveDrawingPreferences: bindings.saveDrawingPreferences as (next: unknown) => void,
     saveLearningProgress: callback('saveLearningProgress', bindings) as (next: unknown) => void,
@@ -160,6 +167,78 @@ await test('a clear that never became durable keeps the drawing, settings and th
   assert.equal(s.refs.resumePersistenceEnabledRef.current, true)
   s.env.faults.writeFails = undefined
   assert.deepEqual((await withinTurns(s.store.loadPreviousWorkSessions(), 'gallery')).map((item) => item.sessionId), ['stale-work'])
+})
+
+for (const fault of ['two lookups', 'staging and readback', 'persistent lookup'] as const) {
+  await test(`${fault}: after an unconfirmed Clear, new edits retain favorites, recents and other lessons`, async () => {
+    const s = await screen(true)
+    let reads = 0
+    if (fault === 'staging and readback') s.env.faults.writeFails = (uri) => uri === `${replayRoot}clear.pending`
+    s.env.faults.readGate = async (uri) => {
+      if (uri !== `${replayRoot}clear.json`) return
+      reads++
+      if (fault === 'persistent lookup' || reads === 2 || (reads === 1 && fault === 'two lookups')) throw new Error('lookup failed')
+    }
+    await s.actions.clearAll()
+    assert.ok(s.alerts.includes('Could not clear local work'))
+    assert.deepEqual(s.env.markers(), [])
+    assert.equal(s.refs.latestPracticeSessionRef.current, null, 'unknown outcome never restores a cached editor')
+    s.env.faults.readGate = undefined
+    if (fault === 'persistent lookup') {
+      // Even if I/O is back, a tap after Back cannot use the empty placeholders before Try again.
+      s.actions.navigateBack()
+      s.actions.toggleFavorite(second.id)
+      s.actions.saveLearningProgress(shared.updateLearningStep(s.refs.learningProgressRef.current as never, shared.guidedLessons[0], 1))
+      await turns()
+      same(s.stored(drawingPreferencesKey), loadedPreferences, 'blocked until reloaded')
+      same(s.stored(learningProgressKey), loadedProgress)
+      await s.actions.refresh()
+    }
+    s.actions.toggleFavorite(second.id)
+    s.actions.saveLearningProgress(shared.updateLearningStep(s.refs.learningProgressRef.current as never, shared.guidedLessons[0], 1))
+    await turns()
+    same(s.stored(drawingPreferencesKey), shared.toggleFavoriteDrawing(loadedPreferences, second.id), 'keep old favorites and recent picks')
+    assert.deepEqual(s.stored(learningProgressKey), shared.updateLearningStep(loadedProgress, shared.guidedLessons[0], 1), 'keep other lessons')
+  })
+}
+
+await test('the marker moved but its readback failed: recovery never reuses the old household', async () => {
+  const s = await screen(true)
+  let failedRead = false
+  s.env.faults.readGate = async (uri) => {
+    if (failedRead || uri !== `${replayRoot}clear.json` || !s.env.files.has(uri)) return
+    failedRead = true
+    throw new Error('lost confirmation')
+  }
+  await s.actions.clearAll()
+  assert.ok(failedRead && s.alerts.includes('Could not clear local work'))
+  assert.deepEqual(s.env.markers(), [])
+  assert.equal(s.stored(drawingPreferencesKey), null)
+  assert.equal(s.stored(learningProgressKey), null)
+  s.actions.toggleFavorite(second.id)
+  s.actions.saveLearningProgress(shared.updateLearningStep(s.refs.learningProgressRef.current as never, shared.guidedLessons[0], 1))
+  await turns()
+  assert.deepEqual(s.stored(drawingPreferencesKey), shared.toggleFavoriteDrawing(shared.emptyDrawingPreferences, second.id))
+  assert.deepEqual(s.stored(learningProgressKey), shared.updateLearningStep(shared.emptyLearningProgress, shared.guidedLessons[0], 1))
+})
+
+await test('the failed lookups concealed a damaged marker: Retry holds settings and leaves the marker untouched', async () => {
+  const s = await screen(true)
+  const marker = `${replayRoot}clear.json`
+  s.env.files.set(marker, '{')
+  let reads = 0
+  s.env.faults.readGate = async (uri) => {
+    if (uri === marker && ++reads <= 2) throw new Error('lookup failed')
+  }
+  await s.actions.clearAll()
+  await s.actions.refresh()
+  assert.equal((s.ui.setPreviousWorkProblem as { reason: string }).reason, 'corrupt-clear-marker')
+  s.actions.toggleFavorite(second.id)
+  await turns()
+  same(s.refs.drawingPreferencesRef.current, shared.emptyDrawingPreferences)
+  same(s.stored(drawingPreferencesKey), loadedPreferences)
+  same(s.stored(learningProgressKey), loadedProgress)
+  assert.equal(s.env.files.get(marker), '{')
 })
 
 if (failed.length) {

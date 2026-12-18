@@ -63,7 +63,7 @@ export function householdBindings(shared: Record<string, unknown>, loaded: { pre
       drawingPreferencesInteractionRef: ref(false), learningProgressInteractionRef: ref(false), activityInteractionRef: ref(false),
       modeInteractionRef: ref(false), resumeSessionIdRef: ref<string | null>('old-session'), parentSetupSeenRef: ref(true),
       drawingPreferencesClearInProgressRef: ref(false), previousWorkOperationGenerationRef: ref(0), resumePersistenceEnabledRef: ref(true),
-      resumeRecoveryRef: ref(false),
+      resumeRecoveryRef: ref(false), householdReloadRef: ref(false),
       // A module import in App.tsx the clear callbacks use.
       isLibraryReplayRepairError,
     },

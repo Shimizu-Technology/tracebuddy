@@ -530,6 +530,8 @@ function TraceBuddyMobile() {
   // Set while the screen shows the recovery My drawings that a stopped Clear all opened by itself. That gallery and
   // its Back to the picker were not chosen, so they never become the saved resume context. A deliberate session ends it.
   const resumeRecoveryRef = useRef(false)
+  // Favorites, recents and lesson steps replace whole records. Don't edit placeholders after an uncertain Clear.
+  const householdReloadRef = useRef(false)
   const isWorkOperationCurrent = useCallback((generation: number) => generation === previousWorkOperationGenerationRef.current && !drawingPreferencesClearInProgressRef.current, [])
   const captureWorkOperation = useCallback(() => {
     const allowed = !drawingPreferencesClearInProgressRef.current
@@ -593,8 +595,29 @@ function TraceBuddyMobile() {
         })
 
     void loadTask
-      .then((sessions) => {
-        if (operationGeneration !== previousWorkOperationGenerationRef.current || drawingPreferencesClearInProgressRef.current) return
+      .then(async (sessions) => {
+        if (!isCurrent()) return
+        if (householdReloadRef.current) {
+          try {
+            // These reads wait behind the library's marker check. A confirmed clear returns fresh defaults,
+            // an absent marker returns the surviving household, and a damaged marker keeps the hold.
+            const [preferences, progress] = await Promise.all([
+              readLocalSetting(drawingPreferencesKey).then(parseDrawingPreferences),
+              readLocalSetting(learningProgressKey).then(parseLearningProgress),
+            ])
+            if (!isCurrent() || !householdReloadRef.current) return
+            drawingPreferencesRef.current = preferences
+            learningProgressRef.current = progress
+            setDrawingPreferences(preferences)
+            setLearningProgress(progress)
+            setDrawingPreferencesMessage('')
+            setLearningProgressMessage('')
+            householdReloadRef.current = false
+          } catch (error) {
+            if (!isCurrent() || !householdReloadRef.current) return
+            onUnreadable(isLibraryReplayRepairError(error) ? error.reason : 'clear-unverified')
+          }
+        }
         setPreviousWorkSessions(sessions)
         setPreviousWorkProblem(problem)
         // Unfinished or unreadable work may still reference images: sweep only a complete library.
@@ -695,6 +718,10 @@ function TraceBuddyMobile() {
 
   const saveDrawingPreferences = useCallback((nextPreferences: DrawingPreferences) => {
     if (drawingPreferencesClearInProgressRef.current) return
+    if (householdReloadRef.current) {
+      setDrawingPreferencesMessage('Open My drawings and tap Try again before saving changes.')
+      return
+    }
     const normalizedPreferences = normalizeDrawingPreferences(nextPreferences)
     drawingPreferencesInteractionRef.current = true
     drawingPreferencesRef.current = normalizedPreferences
@@ -706,6 +733,10 @@ function TraceBuddyMobile() {
 
   const saveLearningProgress = useCallback((nextProgress: LearningProgress) => {
     if (drawingPreferencesClearInProgressRef.current) return
+    if (householdReloadRef.current) {
+      setLearningProgressMessage('Open My drawings and tap Try again before saving changes.')
+      return
+    }
     const normalizedProgress = normalizeLearningProgress(nextProgress)
     learningProgressInteractionRef.current = true
     learningProgressRef.current = normalizedProgress
@@ -1203,6 +1234,7 @@ function TraceBuddyMobile() {
           }
           void deleteAllPreviousWorkSessions()
             .then(({ imageCleanupPending }) => {
+              householdReloadRef.current = false
               resetHousehold()
               if (imageCleanupPending) Alert.alert('Drawings cleared', 'Saved drawings were removed, but TraceBuddy could not finish deleting one or more private image files. Use Clear local work again to retry cleanup.')
             })
@@ -1216,22 +1248,17 @@ function TraceBuddyMobile() {
                 // Nothing was removed: keep saving the current work as before.
                 resumePersistenceEnabledRef.current = resumePersistenceWasEnabled
                 Alert.alert('Could not clear local work', 'Nothing was removed. Check that there’s space on this device, then try Clear all again.')
-              } else if (damagedMarker) {
-                // This Clear all was never confirmed, and an earlier one can't be read: work stays on hold, nothing
-                // more is removed, and Try again only checks again. It is never presented as finishing the clear.
-                resetHousehold()
-                resumeRecoveryRef.current = true
-                navigationRef.current = { current: 'gallery', history: ['picker'] }
-                setMode('gallery')
-                Alert.alert('Could not clear local work', 'TraceBuddy can’t tell how far an earlier Clear all got on this device, so your drawings stay on hold. Nothing more was removed.')
               } else {
-                // A failed lookup can also leave confirmation unknown. Retry checks the marker before acting.
-                // Try again lives in My drawings, so open it with Back leading only to the picker.
+                // Only an ambiguous marker requires a fresh read of the household before its next edit.
+                // A later confirmed Clear supersedes any earlier recovery still in flight.
+                householdReloadRef.current = isLibraryReplayRepairError(error) && error.reason === 'clear-unverified'
                 resetHousehold()
                 resumeRecoveryRef.current = true
                 navigationRef.current = { current: 'gallery', history: ['picker'] }
                 setMode('gallery')
-                Alert.alert('Could not clear local work', 'TraceBuddy couldn’t confirm whether Clear all finished. Check My drawings again to see what’s still on this device.')
+                Alert.alert('Could not clear local work', damagedMarker
+                  ? 'TraceBuddy can’t tell how far an earlier Clear all got on this device, so your drawings stay on hold. Nothing more was removed.'
+                  : 'TraceBuddy couldn’t confirm whether Clear all finished. Check My drawings again to see what’s still on this device.')
               }
             })
             .finally(() => {
@@ -2221,6 +2248,7 @@ function SavedDrawingPreview({ session }: { session: SavedPracticeSession }) {
 
 /** This screen has no backup restore, so unreadable drawings get Try again and Back only. */
 function legacyGalleryProblemText(reason: LibraryReplayRepairReason | undefined, someShown: boolean) {
+  if (reason === 'clear-unverified') return 'We couldn’t check your saved favorites and lessons. Try again in a moment, or go back.'
   const text = libraryRecoveryText(reason, someShown)
   if (text.offerRestore) return `${text.title} Try again in a moment, or go back.`
   return `${text.title} ${text.detail}`

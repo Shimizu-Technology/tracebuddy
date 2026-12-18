@@ -26,6 +26,7 @@ export type LibraryReplayRepairReason =
   | 'changed-input'
   | 'corrupt-clear-marker'
   | 'clear-not-started'
+  | 'clear-unverified'
 
 export class LibraryReplayRepairError extends Error {
   constructor(

@@ -214,7 +214,13 @@ export function createPreviousWorkStorage(
   async function clearAllSessionsInQueue() {
     // Counted at the request, before the marker: work captured earlier is obsolete whether or not this one lands.
     clearsConfirmed += 1
-    await replay?.beginClear()
+    try {
+      await replay?.beginClear()
+    } catch (error) {
+      // A lookup can fail before publication or after a successful move. Only a later read can distinguish them.
+      if (repairReason(error) === 'clear-not-started' || repairReason(error) === 'corrupt-clear-marker') throw error
+      throw new LibraryReplayRepairError('clear-unverified', 'Could not verify the Clear all marker')
+    }
     await finishClearInQueue()
   }
 
