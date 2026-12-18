@@ -27,6 +27,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
   const [saveFailed, setSaveFailed] = useState(false)
   const [dirty, setDirty] = useState(false)
   const [changedElsewhere, setChangedElsewhere] = useState(false)
+  const [deleted, setDeleted] = useState(false)
   const current = useRef(initial)
   const generation = useRef(0)
   const revision = useRef(0)
@@ -44,9 +45,12 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
   // would write the old stamp back over it.
   const stampFrom = useRef<string | null>(null)
   const stampRead = useRef<Promise<boolean> | null>(null)
+  // A copy that failed to save keeps its ID, so Try again saves that same copy instead of a second one.
+  const pendingCopy = useRef<{ copy: SavedPracticeSession; lease: DrawingLease } | null>(null)
 
   const change = useCallback((update: Update) => {
-    if (clearing.current || held.current) return
+    // Once Delete removed the drawing, nothing more is taken: not a tool, not a stroke already queued by the canvas.
+    if (clearing.current || held.current || removed.current) return
     const next = update(current.current)
     if (next === current.current) return
     current.current = { ...next, updatedAt: new Date().toISOString(), guideOnTop: true }
@@ -59,6 +63,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
 
   const markRemoved = useCallback((): 'deleted' => {
     removed.current = true
+    setDeleted(true)
     setSaveFailed(false)
     setDirty(false)
     return 'deleted'
@@ -197,6 +202,24 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
   }, [markChanged, markRemoved, syncStamp])
 
   /**
+   * Focus return: learns about a Delete or replacement made on another screen without waiting for the next edit.
+   * A pending stamp read does the same check; otherwise the record is checked against the lease. Failures say nothing:
+   * the next save reports them.
+   */
+  const verify = useCallback(async () => {
+    if (removed.current || changed.current || clearing.current) return
+    if (stampFrom.current) { await syncStamp(); return }
+    if (!mayExist()) return
+    const token = generation.current
+    const held = lease.current!
+    let outcome: DrawingWriteOutcome
+    try { outcome = await checkDrawing(held) } catch { return }
+    if (clearing.current || generation.current !== token || lease.current !== held) return
+    if (outcome === 'deleted') markRemoved()
+    if (outcome === 'changed') markChanged()
+  }, [markChanged, markRemoved, syncStamp])
+
+  /**
    * Done, Back, Next and Save again. The canvas ends the stroke in progress and refuses new touches; ink it already
    * sent is kept, `lastUpdate` (Done's finish time) is applied, and later edits are refused until `release`, so the
    * revision saved is the newest one. Background saves use `save` and keep drawing open.
@@ -228,11 +251,15 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     held.current = true
     if (!changed.current) return save()
     if (clearing.current || removed.current) return 'failed'
-    const copy = drawingCopy(current.current)
-    const copyLease = openDrawingLease(copy.sessionId, null)
+    const fresh = drawingCopy(current.current)
+    const earlier = pendingCopy.current
+    const copy = earlier ? { ...fresh, sessionId: earlier.copy.sessionId, title: earlier.copy.title, createdAt: earlier.copy.createdAt } : fresh
+    const copyLease = earlier?.lease ?? openDrawingLease(copy.sessionId, null)
+    pendingCopy.current = { copy, lease: copyLease }
     let outcome: DrawingWriteOutcome | 'failed'
     try { outcome = await saveDrawing(copy, copyLease) } catch { outcome = 'failed' }
     if (outcome !== 'saved') return 'failed'
+    pendingCopy.current = null
     generation.current += 1 // Any write still queued for the replaced ID is no longer this editor's.
     pending.current = null
     current.current = copy
@@ -251,6 +278,16 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
   /** Start over. A failure keeps the drawing and its save state as they were; it never asks for a save retry. */
   const clear = useCallback(async (restartLesson?: RestartLesson): Promise<ClearOutcome> => {
     if (clearing.current) return 'failed'
+    // A stamp the Done sheet saved may not be read yet. Until it is, this editor's lease names the record before the
+    // stamp, and Start over would mistake its own stamped drawing for someone else's. Read it first (readStamp skips
+    // while clearing), keep everything as it is if the read still fails, and let the lease decide the rest.
+    // With no stamp pending this stays synchronous, so nothing can slip in before Clear's generation is taken.
+    if (stampFrom.current) {
+      if (!await syncStamp()) return 'failed'
+      if (removed.current) return 'deleted'
+      if (changed.current) return 'changed'
+      if (clearing.current) return 'failed'
+    }
     clearing.current = true
     const old = current.current
     const oldLease = lease.current!
@@ -289,6 +326,8 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
       removed.current = false
       changed.current = false
       stampFrom.current = null
+      pendingCopy.current = null
+      setDeleted(false)
       setChangedElsewhere(false)
       setSession(current.current)
       setDirty(false)
@@ -302,7 +341,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
       // Clear revoked any save in flight. The marks are still on screen, so save them again.
       if (!cleared && revision.current > savedRevision.current) void save()
     }
-  }, [markChanged, markRemoved, save])
+  }, [markChanged, markRemoved, save, syncStamp])
 
   useEffect(() => {
     if (!dirty || saveTimer.current !== null) return
@@ -321,5 +360,5 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     saveTimer.current = null
   }, [])
 
-  return { session, change, save, saveLatest, saveInBackground, saveCopy, release, clear, refreshStamp, saveFailed, changedElsewhere, dirty }
+  return { session, change, save, saveLatest, saveInBackground, saveCopy, release, clear, refreshStamp, verify, saveFailed, changedElsewhere, deleted, dirty }
 }

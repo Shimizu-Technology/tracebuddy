@@ -3,7 +3,7 @@ import { AccessibilityInfo, StyleSheet, View } from 'react-native'
 import type { StyleProp, ViewStyle } from 'react-native'
 
 import { Icon } from '../../ui/Icon'
-import { CopyIcon, FloppyDiskIcon } from '../../ui/icons'
+import { CaretLeftIcon, CopyIcon, FloppyDiskIcon } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
@@ -11,8 +11,8 @@ import { saveActionText } from './saveFeedback'
 import type { SaveActionKind } from './saveFeedback'
 
 /**
- * Floats over the picture's top-left corner and stops short of the top-right one, where Zoom out appears, so the
- * canvas and tools never move. Icon plus words, so a child or caregiver can read what went wrong and what to press.
+ * Floats at the top of the canvas area where `saveActionPlacement` puts it, clear of Zoom out, so the canvas and
+ * tools never move. Icon plus words, so a child or caregiver can read what went wrong and what to press.
  * A warm outline rather than the coral fill, which stays Done's.
  */
 export function SaveRetryButton({ kind, onPress, disabled, maxWidth, style }: {
@@ -25,7 +25,7 @@ export function SaveRetryButton({ kind, onPress, disabled, maxWidth, style }: {
   return (
     <PressTarget accessibilityLabel={action} accessibilityHint={`${status}. ${hint}`} haptic onPress={onPress} disabled={disabled}
       style={[styles.button, { maxWidth }, style]}>
-      <Icon glyph={kind === 'copy' ? CopyIcon : FloppyDiskIcon} />
+      <Icon glyph={kind === 'copy' ? CopyIcon : kind === 'deleted' ? CaretLeftIcon : FloppyDiskIcon} />
       <View style={styles.words}>
         <Text variant="small" maxFontSizeMultiplier={1.6}>{status}</Text>
         <Text variant="label" maxFontSizeMultiplier={1.6} style={styles.action}>{action}</Text>

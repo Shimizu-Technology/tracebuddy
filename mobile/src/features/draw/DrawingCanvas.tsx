@@ -17,6 +17,7 @@ import { prepareFillGuide, supportsFill } from './fillGuide'
 import { fillDocumentScale, floodFill } from './floodFill'
 import type { FillGuideIndex } from './floodFill'
 import type { LiveInk } from './inkTypes'
+import { saveActionPlacement } from './canvasFeedback'
 import { SaveRetryButton } from './SaveRetryButton'
 import type { SaveActionKind } from './saveFeedback'
 import { keepStrokeOnPinch, keepStrokeSample, pointDistance, roundedPoint, strokePath, unturnPoint, withFinalPoint } from './strokeGeometry'
@@ -53,9 +54,12 @@ type Props = {
   onStroke: (stroke: PracticeStroke) => void
   onFillHint?: (hint: string | null) => void
   onImageError?: (key: string) => void
-  /** Shown over the picture's corner after a failed save, so nothing around the canvas moves. */
-  /** A save that needs the child's or caregiver's next step: Save again, or Save a copy after a change elsewhere. */
-  saveAction?: { kind: SaveActionKind; onPress: () => void }
+  /**
+   * A save that needs the child's or caregiver's next step: Save again, Save a copy after a change elsewhere, or Go
+   * back from a deleted drawing. Floats in the canvas area, so nothing around the canvas moves. `disabled` defaults
+   * to the canvas's own; Go back passes false so it works while the canvas is frozen.
+   */
+  saveAction?: { kind: SaveActionKind; onPress: () => void; disabled?: boolean }
 }
 
 function touchTime() {
@@ -100,7 +104,9 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
   // `disabled` (busy, a sheet or picker) refuses new touches at once, but the recognizer stays on until the touch
   // under the finger is settled on the UI thread. Switching it off first would cancel that touch and lose a dot.
   const paused = useSharedValue(false)
-  const [recognizing, setRecognizing] = useState(!disabled)
+  const [settled, setSettled] = useState({ disabled, off: disabled })
+  if (settled.disabled !== disabled) setSettled({ disabled, off: false }) // Off only once the pause below has run.
+  const recognizing = !settled.off
   const [lastCommit, setLastCommit] = useState(0)
   const brush = coloringBrushTools.find(({ id }) => id === session.brushToolId) ?? coloringBrushTools[0]
   const filling = brush.id === 'fill'
@@ -228,7 +234,6 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
   // already asked for, so the touch in progress is committed once (as 'finish') before the recognizer can cancel it.
   useLayoutEffect(() => {
     if (!disabled) {
-      setRecognizing(true)
       scheduleOnUI(() => {
         'worklet'
         paused.set(false)
@@ -236,7 +241,9 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
       return
     }
     let current = true
-    void settle('pause').then(() => { if (current) setRecognizing(false) })
+    void settle('pause').then(() => {
+      if (current) setSettled((value) => value.disabled ? { ...value, off: true } : value)
+    })
     return () => { current = false }
   // eslint-disable-next-line react-hooks/exhaustive-deps -- settle only reads shared values and stable callbacks
   }, [disabled])
@@ -410,6 +417,9 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
       blockedUntilLift.set(false)
     })
 
+  const showZoomOut = zoomed && !disabled
+  const placement = saveActionPlacement(area, side, showZoomOut)
+
   return (
     <View style={{ width: area.width, height: area.height }}>
       <GestureDetector gesture={gesture}>
@@ -431,10 +441,9 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
         </View>
       </GestureDetector>
       {/* A sibling of the gesture area, so tapping it never leaves a dot on the picture. */}
-      {saveAction && <SaveRetryButton kind={saveAction.kind} onPress={saveAction.onPress} disabled={disabled}
-        maxWidth={Math.max(theme.target.child, side - theme.target.child - theme.space.sm * 3)}
-        style={[styles.floating, { top: offset.y + theme.space.sm, left: offset.x + theme.space.sm }]} />}
-      {zoomed && !disabled && (
+      {saveAction && <SaveRetryButton kind={saveAction.kind} onPress={saveAction.onPress} disabled={saveAction.disabled ?? disabled}
+        maxWidth={placement.maxWidth} style={[styles.floating, { top: placement.top, left: placement.left }]} />}
+      {showZoomOut && (
         <CanvasButton glyph={MagnifyingGlassMinusIcon} label="Zoom out" haptic onPress={zoomOut}
           style={[styles.floating, { top: offset.y + theme.space.sm, right: offset.x + theme.space.sm }]} />
       )}

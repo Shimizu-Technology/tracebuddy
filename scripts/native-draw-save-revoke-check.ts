@@ -7,7 +7,7 @@ import type { SavedPracticeSession } from '../mobile/practiceStorageModel'
 import { drawingRecordFileName } from '../mobile/src/data/drawingRecords'
 import * as storageKeys from '../mobile/src/data/storageKeys'
 import type { DrawingLesson } from '../../shared/lessons/drawingLessons'
-import { asyncStorage, blank, check, createDisk, loadLessonStorage, mountEditor, openLibrary, relaunchRead, savedDrawing, settle, strokesOf } from './native-draw-save-fixtures'
+import { asyncStorage, blank, check, createDisk, ink, loadLessonStorage, mountEditor, openLibrary, relaunchRead, savedDrawing, settle, strokesOf } from './native-draw-save-fixtures'
 import type { DrawingLibrary } from './native-draw-save-fixtures'
 
 type Disk = ReturnType<typeof createDisk>['disk']
@@ -194,8 +194,10 @@ await check('a readable row without dates stays the same record across reads as 
   const { disk, io } = createDisk()
   const { library } = openLibrary(io)
   const undated = (strokes: string[], title = 'Old cat') => {
-    const { createdAt: _created, updatedAt: _updated, ...rest } = { ...blank(), sessionId: 'work-undated', title, strokes: strokes.map((label) => ({ path: `M 0 0 L ${label.length} 1`, color: '#18243A', width: 9, opacity: 1, mode: 'draw' as const, dasharray: [label.length] })) }
-    return JSON.stringify(rest)
+    const row: Partial<SavedPracticeSession> = { ...blank(), sessionId: 'work-undated', title, strokes: strokes.map(ink) }
+    delete row.createdAt
+    delete row.updatedAt
+    return JSON.stringify(row)
   }
   const file = drawingRecordFileName('work-undated')
   disk.files.set(file, undated(['a']))

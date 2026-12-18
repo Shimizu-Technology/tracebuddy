@@ -32,7 +32,8 @@ import type { CanvasHandle } from './DrawingCanvas'
 import { BrushTray, ShadeFan } from './DrawingPickers'
 import { ColorRail, DrawTools } from './DrawTools'
 import { useDrawMore } from './drawMoreState'
-import { alertChangedElsewhere, alertSaveFailure, alertStartOverFailure, announceSaveRetry } from './saveFeedback'
+import { editorSurface } from './canvasFeedback'
+import { alertChangedElsewhere, alertSaveFailure, alertStartOverFailure, reportSaveRetry } from './saveFeedback'
 import { supportsFill } from './fillGuide'
 import { useDrawSession } from './useDrawSession'
 import type { SaveOutcome } from './useDrawSession'
@@ -89,7 +90,7 @@ function NewDrawing({ picture, guideSvg, params }: { picture: Picture; guideSvg:
 
 function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: SavedPracticeSession; guideSvg: string; wasSaved: boolean; params: Params }) {
   const canvas = useRef<CanvasHandle>(null)
-  const { session, change, saveLatest, saveInBackground, saveCopy, release, clear, refreshStamp, saveFailed, changedElsewhere } = useDrawSession(initial, wasSaved, canvas)
+  const { session, change, saveLatest, saveInBackground, saveCopy, release, clear, refreshStamp, verify, saveFailed, changedElsewhere, deleted } = useDrawSession(initial, wasSaved, canvas)
   const { setMore } = useDrawMore()
   const [busy, setBusy] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
@@ -144,12 +145,12 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
     if (returningFromDone.current) {
       void refreshStamp(returningFromDone.current)
       returningFromDone.current = null
-    }
+    } else void verify() // A Delete or restore made on another screen shows at once, not at the next stroke.
     const notice = afterMore.current
     afterMore.current = null
     if (notice === 'leave') navigation.goBack()
     if (notice === 'changed') alertChangedElsewhere(() => offerCopy.current())
-  }, [navigation, refreshStamp]))
+  }, [navigation, refreshStamp, verify]))
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
@@ -182,7 +183,7 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
   function retrySave(copy = changedElsewhere) {
     void transact(async () => {
       const outcome = copy ? await saveCopy() : await saveLatest()
-      announceSaveRetry(outcome, copy)
+      reportSaveRetry(outcome, copy, () => retrySave(copy))
       return outcome
     }).then(afterDelete)
   }
@@ -269,8 +270,14 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
     change((value) => ({ ...value, markerColor, brushToolId: lastBrush }))
   }
 
+  const surface = editorSurface({ busy, deleted, changedElsewhere, saveFailed })
+  const saveAction = surface.action && {
+    kind: surface.action.kind,
+    onPress: surface.action.kind === 'deleted' ? () => navigation.goBack() : surface.action.kind === 'copy' ? copyHere : () => retrySave(),
+    disabled: surface.actionDisabled,
+  }
   const tools = (
-    <DrawTools session={session} lastBrush={lastBrush} busy={busy}
+    <DrawTools session={session} lastBrush={lastBrush} busy={busy || deleted}
       compact={!tablet || fontScale >= theme.layout.stackedHeaderFontScale} vertical={sideTools}
       onBrushTray={() => setPicker({ kind: 'brushes' })}
       onSize={(markerWidth) => change((value) => ({ ...value, markerWidth }))}
@@ -279,7 +286,7 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
       onDone={finish}
     />
   )
-  const rail = (vertical = false) => <ColorRail selected={session.markerColor} choices={colorChoices} vertical={vertical} disabled={busy}
+  const rail = (vertical = false) => <ColorRail selected={session.markerColor} choices={colorChoices} vertical={vertical} disabled={busy || deleted}
     erasing={session.brushToolId === 'eraser'} onPick={pickColor} onShades={(index, x) => setPicker({ kind: 'shades', index, x })} />
   const pickerWidth = width - insets.left - insets.right - (sideTools ? sideToolsWidth + theme.space.xs : 0)
 
@@ -289,17 +296,16 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
         importantForAccessibility={picker ? 'no-hide-descendants' : 'auto'}>
         <PageHeader title={session.source.kind === 'upload' ? photoDrawingName : session.source.drawingName} centered
           trailing={<View style={styles.headerActions}>
-            <CanvasButton glyph={ArrowClockwiseIcon} label="Turn picture" haptic onPress={() => canvas.current?.turn()} disabled={busy || moreOpen} />
-            <CanvasButton glyph={DotsThreeIcon} label="More" onPress={openMore} disabled={busy || moreOpen} />
+            <CanvasButton glyph={ArrowClockwiseIcon} label="Turn picture" haptic onPress={() => canvas.current?.turn()} disabled={busy || moreOpen || deleted} />
+            <CanvasButton glyph={DotsThreeIcon} label="More" onPress={openMore} disabled={busy || moreOpen || deleted} />
           </View>} />
         {missingPhoto && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>A photo could not open. You can still keep drawing.</Text>}
         {fillHint && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>{fillHint}</Text>}
         <View style={styles.workspace}>
           <View style={styles.canvasArea} onLayout={({ nativeEvent: { layout } }) => setRoom((current) => (current.width === layout.width && current.height === layout.height) ? current : layout)}>
             {side > 0 && <DrawingCanvas ref={canvas} area={room} side={side} session={session} guideSvg={guideSvg}
-              disabled={busy || moreOpen || Boolean(picker)} onStroke={addStroke} onFillHint={setFillHint} onImageError={showMissingPhoto}
-              saveAction={changedElsewhere ? { kind: 'copy', onPress: copyHere }
-                : saveFailed ? { kind: 'retry', onPress: () => retrySave() } : undefined} />}
+              disabled={surface.canvasDisabled || moreOpen || Boolean(picker)} onStroke={addStroke} onFillHint={setFillHint} onImageError={showMissingPhoto}
+              saveAction={saveAction} />}
           </View>
           {(sideTools || portraitRail) && <View style={styles.sideRail}>{rail(true)}</View>}
           {sideTools && <ScrollView style={styles.sideTools} contentContainerStyle={styles.sideToolsContent}>{tools}</ScrollView>}

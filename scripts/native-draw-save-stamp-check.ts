@@ -1,7 +1,7 @@
 // Return from the Done sheet: its stamp write and the editor reading it back.
 import assert from 'node:assert/strict'
 import { drawingRecordFileName } from '../mobile/src/data/drawingRecords'
-import { createDisk, openLibrary, mountEditor, strokesOf, blank, relaunchRead, check, replacement } from './native-draw-save-fixtures'
+import { createDisk, deferred, openLibrary, settle, mountEditor, strokesOf, blank, relaunchRead, check, replacement } from './native-draw-save-fixtures'
 
 // Returning from Done reads the stamp the Done sheet saved. Back (or any save) right then waits for that read, so
 // it can't write the old stamp over it, and a read that fails fails the save instead of reporting stale success.
@@ -118,5 +118,58 @@ await check('a Done stamp lands only on the drawing the sheet read, and the edit
       assert.deepEqual(strokesOf(after), [1, 2])
     }
     editor.unmount()
+  }
+})
+
+// Start over right after returning from Done: the stamp read still in flight (or failed) decides what this editor
+// knows. Start over waits for it, so it removes or empties the stamped drawing that is this editor's own, and a read
+// that still fails leaves the drawing and its marks exactly as they were instead of claiming a fresh start.
+await check('Start over after return from Done waits for the stamp read, and a failing read leaves the drawing', async () => {
+  for (const kind of ['drawing', 'finished lesson'] as const) {
+    for (const read of ['delayed', 'failed'] as const) {
+      const label = `${kind}, ${read} read`
+      const { disk, io } = createDisk()
+      const { library, storage } = openLibrary(io)
+      const first = kind === 'drawing' ? blank() : { ...blank(), sessionId: 'lesson:simple/cat', lessonFinished: true as const }
+      const editor = mountEditor(library, first, false)
+      editor.stroke('a')
+      assert.equal(await editor.view.saveLatest(), 'saved', label) // Done
+      editor.view.release()
+      await storage.savePreviousWorkSession({ ...editor.view.session, stamp: 'star' }, () => true) // the Done sheet
+      const file = drawingRecordFileName(first.sessionId)
+      const gate = deferred()
+      let failing = read === 'failed'
+      disk.before = async (op, name) => {
+        if (op !== 'read' || name !== file) return
+        if (failing) throw new Error('Read failed')
+        await gate.promise
+      }
+      void editor.view.refreshStamp(first.sessionId) // focus on return, not awaited
+      editor.stroke('bb')
+      const clearing = editor.view.clear()
+      await settle()
+      gate.resolve()
+      const outcome = await clearing
+      disk.before = async () => undefined
+      await settle()
+      const slot = await relaunchRead(io, first.sessionId)
+      if (read === 'failed') {
+        assert.equal(outcome, 'failed', `${label}: Start over does not claim success`)
+        assert.deepEqual(strokesOf(editor.render().session), [1, 2], `${label}: the marks stay on screen`)
+        assert.equal(slot?.stamp, 'star', `${label}: the stamped drawing is untouched`)
+        assert.deepEqual(strokesOf(slot), [1], label)
+        failing = false
+        assert.equal(await editor.view.clear(), 'cleared', `${label}: once the read works, Start over goes ahead`)
+        await settle()
+      } else assert.equal(outcome, 'cleared', label)
+      const after = await relaunchRead(io, first.sessionId)
+      if (kind === 'drawing') assert.equal(after, null, `${label}: this editor's own stamped drawing is removed`)
+      else {
+        assert.deepEqual(strokesOf(after), [], `${label}: the lesson slot is emptied`)
+        assert.equal(after?.lessonFinished, true)
+      }
+      assert.equal(editor.render().changedElsewhere, false, `${label}: its own stamp is not someone else's change`)
+      editor.unmount()
+    }
   }
 })

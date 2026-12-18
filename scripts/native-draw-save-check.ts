@@ -12,6 +12,7 @@ await import('./native-draw-save-stamp-check')
 await import('./native-draw-save-recovery-check')
 await import('./native-draw-save-lease-check')
 await import('./native-draw-save-revoke-check')
+await import('./native-draw-save-feedback-check')
 
 if (failed.length) {
   console.error(`Native draw save: ${failed.length} failed\n- ${failed.join('\n- ')}`)

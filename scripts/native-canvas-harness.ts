@@ -9,6 +9,7 @@ import * as practiceStorageModel from '../mobile/practiceStorageModel'
 import type { CanvasHandle } from '../mobile/src/features/draw/DrawingCanvas'
 import * as strokeGeometry from '../mobile/src/features/draw/strokeGeometry'
 import * as watercolor from '../mobile/src/features/draw/watercolor'
+import * as canvasFeedback from '../mobile/src/features/draw/canvasFeedback'
 import { theme } from '../mobile/src/ui/theme'
 import { createHookRuntime, loadHookModule } from './paper-hook-harness'
 
@@ -63,6 +64,7 @@ export function mountCanvas(session: SavedPracticeSession, options: { fill?: boo
     '../../ui/CanvasButton': { CanvasButton: 'CanvasButton' },
     '../../ui/icons': { MagnifyingGlassMinusIcon: 'MagnifyingGlassMinusIcon' },
     '../../ui/theme': { theme },
+    './canvasFeedback': canvasFeedback,
     './DrawingDocument': { DrawingDocument: 'DrawingDocument' },
     './fillGuide': { prepareFillGuide: async () => ({}), supportsFill: () => Boolean(options.fill) },
     './floodFill': { fillDocumentScale: 1, floodFill: () => ({ status: 'filled', path: 'M 1 1 Z' }) },

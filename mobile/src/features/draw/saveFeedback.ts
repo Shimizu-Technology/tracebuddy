@@ -8,12 +8,13 @@ import type { SaveOutcome } from './useDrawSession'
 
 export const stillHere = 'Your drawing is still here.'
 
-export type SaveActionKind = 'retry' | 'copy'
+export type SaveActionKind = 'retry' | 'copy' | 'deleted'
 
 /** The words on the button over the picture, and what VoiceOver says. */
 export const saveActionText: Record<SaveActionKind, { status: string; action: string; hint: string }> = {
   retry: { status: 'Not saved yet', action: 'Save again', hint: stillHere },
   copy: { status: 'Changed somewhere else', action: 'Save a copy', hint: 'Your marks are still here. A copy keeps them without changing the other drawing.' },
+  deleted: { status: 'This drawing was deleted', action: 'Go back', hint: 'New marks can’t be kept here.' },
 }
 
 /** Done, Back or Next could not save. Try again repeats that same action once. */
@@ -34,6 +35,21 @@ export function alertChangedElsewhere(saveCopy: () => void) {
 
 export function alertStartOverFailure() {
   Alert.alert('Couldn’t start over', stillHere)
+}
+
+/**
+ * After Save again or Save a copy, once per press. A failed Save again keeps its button on the picture, so it is only
+ * announced. A failed copy gets one visible alert whose Try again repeats that same copy, and no announcement on top.
+ */
+export function reportSaveRetry(outcome: SaveOutcome, copied: boolean, again: () => void) {
+  if (outcome === 'failed' && copied) {
+    Alert.alert('Couldn’t save a copy yet', `${stillHere} Try again in a moment.`, [
+      { text: 'Keep drawing', style: 'cancel' },
+      { text: 'Try again', onPress: again },
+    ])
+    return
+  }
+  announceSaveRetry(outcome, copied)
 }
 
 /** After Save again or Save a copy. Deleted closes the screen and changed opens its own alert, so neither speaks here. */
