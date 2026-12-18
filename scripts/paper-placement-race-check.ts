@@ -64,6 +64,21 @@ var quiet = started()
 expect(!quiet.evidenceLost(now: 1) && quiet.cancelledThrough == 0, "a loss with nothing placed voids nothing")
 expect(quiet.evaluate(observedAt: 0.9, found: true, canPlace: true, now: 1.1) == .waiting, "but older frames stop counting")
 
+// A tap can still be crossing the bridge when tracking drops. ARKit may recover without a session restart.
+var delayed = started()
+expect(delayed.evaluate(observedAt: 1, found: true, canPlace: true, now: 1) == .preview, "ready before the tap")
+let tapped = delayed.origin
+_ = delayed.evidenceLost(now: 2)
+let lost = delayed.origin
+_ = delayed.evidenceLost(now: 2.1)
+expect(delayed.origin == lost, "repeated limited frames describe the same interruption")
+expect(delayed.evaluate(observedAt: 3, found: true, canPlace: true, now: 3) == .preview, "tracking recovered")
+expect(delayed.request(1, origin: tapped, now: 3.1) == .refused, "a delayed tap cannot cross a tracking gap")
+expect(delayed.cancelledThrough == 1 && !delayed.holdsLock, "acknowledge the old tap without placing")
+expect(delayed.evaluate(observedAt: 4, found: true, canPlace: true, now: 4) == .preview, "no lock without a new tap")
+expect(delayed.request(2, origin: origin(delayed), now: 4.1) == .accepted, "the new preview accepts a new tap")
+expect(delayed.evaluate(observedAt: 5, found: true, canPlace: true, now: 5) == .locked(2), "only the new tap locks")
+
 // The intentional Unlock and relock with continuous tracking: nothing invalidates it.
 var steady = started()
 _ = steady.request(1, origin: origin(steady), now: 1)

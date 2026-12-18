@@ -62,8 +62,9 @@ struct TraceBuddyPlacementLedger {
 
   /// The view's identity, from JS (`viewKey`). 0 until it arrives.
   private(set) var view = 0
-  /// The AR session generation: advances on every start, stop, interruption, failure and reset.
+  /// A placement generation spans only uninterrupted tracking within a single AR session.
   private(set) var session = 0
+  private var hasUsableObservation = false
   /// The latest placement request heard, reported to JS as `placeRevision`.
   private(set) var requested = 0
   /// Every attempt up to this one is void (cancelled, refused, failed or lost), reported as `cancelRevision`.
@@ -111,6 +112,12 @@ struct TraceBuddyPlacementLedger {
   /// pending or held survives it, even an intentionally unlocked placement: tracking that comes back needs a new
   /// observation and a new attempt. Returns whether a placement was voided.
   mutating func evidenceLost(now: Double) -> Bool {
+    // A Lock from the last preview may still be in transit, before we have a pending attempt.
+    // Rotate its generation once per gap, not on every limited frame.
+    if hasUsableObservation {
+      session += 1
+      hasUsableObservation = false
+    }
     observationFloor = max(observationFloor, now)
     guard pending != nil || locked != nil else { return false }
     voidThrough(requested, now: now)
@@ -120,6 +127,7 @@ struct TraceBuddyPlacementLedger {
   /// The AR session was lost, restarted or reset: a new generation, and nothing from the old one keeps authority.
   mutating func sessionEnded(now: Double) -> Bool {
     session += 1
+    hasUsableObservation = false
     return evidenceLost(now: now)
   }
 
@@ -147,7 +155,9 @@ struct TraceBuddyPlacementLedger {
       voidThrough(held.attempt, now: now)
       return .retired(held.attempt)
     }
-    guard canPlace, let held = pending, held.session == session, held.attempt > cancelledThrough else { return .preview }
+    guard canPlace else { return .preview }
+    hasUsableObservation = true
+    guard let held = pending, held.session == session, held.attempt > cancelledThrough else { return .preview }
     pending = nil
     locked = held
     return .locked(held.attempt)
