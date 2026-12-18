@@ -514,12 +514,14 @@ await (async () => {
 })()
 
 // Close, a system Back and the expired-intent callback can all arrive before the view unmounts.
-for (const routeExit of ['close', 'system Back']) {
+for (const routeExit of ['close', 'system Back', 'blocked New picture', 'expiry']) {
   const runtime = createHookRuntime()
   let beforeRemove: ((event: { defaultPrevented: boolean }) => void) | undefined
   let locked = true
+  let focused = true
   const calls: string[] = []
   const navigation = {
+    isFocused: () => focused,
     addListener: (event: string, listener: typeof beforeRemove) => {
       assert.equal(event, 'beforeRemove')
       beforeRemove = listener
@@ -541,11 +543,27 @@ for (const routeExit of ['close', 'system Back']) {
   locked = false
   beforeRemove!({ defaultPrevented: true })
   assert.deepEqual(calls, [], 'a blocked removal keeps the handoff')
-  if (routeExit === 'close') exit(back)
-  else beforeRemove!({ defaultPrevented: false })
-  assert.equal(calls[0], 'end 17', 'the grant is revoked before navigation or unmount')
-  exit(back) // late expiry
-  assert.deepEqual(calls, routeExit === 'close' ? ['end 17', 'back'] : ['end 17'])
+  if (routeExit === 'blocked New picture') {
+    // The underlying editor refuses dismissal when its save fails. Stick never loses focus.
+    const dismiss = () => {
+      calls.push('dismiss')
+      beforeRemove!({ defaultPrevented: false })
+    }
+    exit(dismiss)
+    exit(back, 'expired')
+    exit(dismiss)
+    exit(back)
+    assert.deepEqual(calls, ['end 17', 'dismiss', 'dismiss', 'back'], 'retry or close after a blocked dismissal')
+  } else {
+    if (routeExit === 'close') exit(back)
+    else if (routeExit === 'expiry') exit(back, 'expired')
+    else beforeRemove!({ defaultPrevented: false })
+    assert.equal(calls[0], 'end 17', 'the grant is revoked before navigation or unmount')
+    exit(back, 'expired')
+    assert.deepEqual(calls, routeExit === 'system Back' ? ['end 17'] : ['end 17', 'back'])
+  }
+  focused = false
+  exit(() => assert.fail('a departing screen must not navigate again'))
   runtime.unmount()
   assert.equal(beforeRemove, undefined)
 }

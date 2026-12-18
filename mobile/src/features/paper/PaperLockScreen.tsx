@@ -125,11 +125,12 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
   const [owner] = useState(() => ({}))
   const navigation = useNavigation()
   const exit = useStickExit(handoff, owner)
-  const close = useCallback(() => exit(() => {
+  const backToPaper = useCallback(() => {
     if (router.canGoBack()) router.back()
     else router.replace({ pathname: '/paper/[id]', params: pictureRouteParams(params) })
-  }), [exit, params])
-  useEffect(() => { if (handoff < 0) close() }, [handoff, close])
+  }, [params])
+  const close = () => exit(backToPaper)
+  useEffect(() => { if (handoff < 0) exit(backToPaper, 'expired') }, [handoff, exit, backToPaper])
   const [toast, setToast] = useState<string | null>(null)
   const [opacity, setOpacity] = useState<number>(paperTheme.fade.initial)
   const fade = useSharedValue<number>(paperTheme.fade.initial)
@@ -345,7 +346,7 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
               handoffIntent={handoff}
               onStateChange={(event) => {
                 if (event.nativeEvent.handoff === 'expired') {
-                  close()
+                  exit(backToPaper, 'expired')
                   return
                 }
                 const next = normalizeARNativeState(event.nativeEvent)

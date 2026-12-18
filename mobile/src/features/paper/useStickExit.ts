@@ -8,19 +8,22 @@ import { childModeState } from './childModeState'
  * The ensuing expiry event must not send a second Back to the picture underneath. */
 export function useStickExit(handoff: number, owner: object) {
   const navigation = useNavigation()
-  const leaving = useRef<number | null>(null)
-  const beginExit = useCallback(() => {
-    if (childModeState.has(owner) || leaving.current === handoff) return false
-    leaving.current = handoff
+  const revoked = useRef<number | null>(null)
+  const beginExit = useCallback((source: 'user' | 'expired') => {
+    if (childModeState.has(owner)) return false
+    // A lower screen can block dismissal (e.g. Draw failed to save). Only automatic expiry
+    // is one-shot. The user can still retry New picture or choose Close on this screen.
+    if (revoked.current === handoff) return source === 'user' && navigation.isFocused()
+    revoked.current = handoff
     endCameraHandoff(handoff)
     return true
-  }, [handoff, owner])
+  }, [handoff, navigation, owner])
 
   useEffect(() => navigation.addListener('beforeRemove', (event) => {
-    if (!event.defaultPrevented) beginExit()
+    if (!event.defaultPrevented) beginExit('user')
   }), [beginExit, navigation])
 
-  return useCallback((leave: () => void) => {
-    if (beginExit()) leave()
+  return useCallback((leave: () => void, source: 'user' | 'expired' = 'user') => {
+    if (beginExit(source)) leave()
   }, [beginExit])
 }
