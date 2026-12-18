@@ -4,13 +4,14 @@ import { AppState } from 'react-native'
 import { queueDrawingPreferencesOperation, readLocalSetting, writeLocalSettingInQueue } from '../../data/nativeStorage'
 import { savedAlignmentKey } from '../../data/storageKeys'
 import type { FadeSync } from './FadeSlider'
-import type { GuideValues } from './GuideLayer'
 import { defaultGuideSetup, restoreSetup } from './paperModel'
 import type { GuideSetup, PageOrientation, RestoreGeometry, ScreenOrientation } from './paperModel'
 import { paperTheme } from './paperTheme'
 import { createSetupStore } from './setupPersistence'
 import { createSetupTracker } from './setupTracker'
 import type { SetupEdit } from './setupTracker'
+import { readPose } from './syncedValue'
+import type { GuideSync } from './syncedValue'
 
 // One store for the app, on the shared preferences queue: every read, merge and write is one turn of that queue
 // with in-queue calls, so there is no second writer and nothing re-enters the queue.
@@ -33,13 +34,13 @@ export function invalidateRememberedSetup() {
  * when the screen closes, the app goes to the background or the device turns. While `frozen` (child mode) a turn doesn't load
  * another setup: the screen keeps the locked alignment and shows it again when the device turns back.
  */
-export function useRememberedSetup(orientation: ScreenOrientation, values: GuideValues, geometry: RestoreGeometry, frozen: boolean) {
+export function useRememberedSetup(orientation: ScreenOrientation, guide: GuideSync, geometry: RestoreGeometry, frozen: boolean) {
   const [page, setPage] = useState<PageOrientation>(defaultGuideSetup.page)
   const [loaded, setLoaded] = useState<ScreenOrientation | null>(null)
   const [loadedInstance, setLoadedInstance] = useState(0)
   const [loadFailed, setLoadFailed] = useState(false)
   const [layoutKey, setLayoutKey] = useState(0)
-  const [fadeSync, setFadeSync] = useState<FadeSync>({ key: 0, opacity: null })
+  const [fadeSync, setFadeSync] = useState<FadeSync>({ key: 0, opacity: paperTheme.fade.initial })
   const pageRef = useRef(page)
   const mountedRef = useRef(true)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -53,20 +54,16 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
     trackerRef.current ??= createSetupTracker({
       store,
       read: (): GuideSetup => ({
-        x: values.x.get(),
-        y: values.y.get(),
-        scale: values.scale.get(),
-        rotation: values.rotation.get(),
-        opacity: values.opacity.get(),
+        ...readPose(guide),
+        opacity: guide.opacity.read(),
         page: pageRef.current,
       }),
       apply: (setup) => {
-        values.x.set(setup.x)
-        values.y.set(setup.y)
-        values.scale.set(setup.scale)
-        values.rotation.set(setup.rotation)
-        values.opacity.set(setup.opacity)
-        // The UI thread applies these writes later, so the slider is told the fade rather than reading it back.
+        guide.x.write(setup.x)
+        guide.y.write(setup.y)
+        guide.scale.write(setup.scale)
+        guide.rotation.write(setup.rotation)
+        guide.opacity.write(setup.opacity)
         setFadeSync(({ key }) => ({ key: key + 1, opacity: setup.opacity }))
         pageRef.current = setup.page
         setPage(setup.page)
@@ -75,7 +72,14 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
       restore: (raw, owner) => restoreSetup(raw, owner, geometryRef.current),
     })
     return trackerRef.current
-  }, [values])
+  }, [guide])
+
+  // The fade for a slider that mounts later (Unlock). Kept in React state, because a shared value must not be
+  // read while rendering. The key stays, so a mounted slider keeps its own.
+  const noteFade = useCallback(() => {
+    const opacity = guide.opacity.read()
+    setFadeSync((sync) => sync.opacity === opacity ? sync : { key: sync.key, opacity })
+  }, [guide])
 
   const flush = useCallback(() => {
     if (timer.current) clearTimeout(timer.current)
@@ -86,29 +90,25 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
 
   const saveSoon = useCallback(() => {
     if (!mountedRef.current) return
+    noteFade()
     if (timer.current) clearTimeout(timer.current)
-    timer.current = setTimeout(flush, paperTheme.timing.saveDelayMs)
-  }, [flush])
-
-  // Once something is edited the restored fade may be out of date, and its write has long landed: a slider that
-  // mounts after that (Unlock) reads the shared value again. The key stays, so a mounted slider keeps its own.
-  const releaseFade = useCallback(() => {
-    setFadeSync((sync) => sync.opacity === null ? sync : { key: sync.key, opacity: null })
-  }, [])
+    timer.current = setTimeout(() => {
+      noteFade()
+      flush()
+    }, paperTheme.timing.saveDelayMs)
+  }, [flush, noteFade])
 
   const beginEdit = useCallback((): SetupEdit | null => {
     if (!mountedRef.current || !loadedInstance) return null
-    releaseFade()
     return tracker().begin(loadedInstance)
-  }, [loadedInstance, releaseFade, tracker])
+  }, [loadedInstance, tracker])
 
   /** A discrete change finished: save it shortly. */
   const persist = useCallback(() => {
     if (!mountedRef.current || !loadedInstance) return
     if (!tracker().markDirty(loadedInstance)) return
-    releaseFade()
     saveSoon()
-  }, [loadedInstance, releaseFade, saveSoon, tracker])
+  }, [loadedInstance, saveSoon, tracker])
 
   /** A gesture or drag that started with beginEdit finished: save it shortly. */
   const finishEdit = useCallback((edit?: SetupEdit | null) => {
@@ -170,22 +170,22 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
     if (!mountedRef.current || !loadedInstance) return
     pageRef.current = next
     setPage(next)
-    values.x.set(0)
-    values.y.set(0)
-    values.scale.set(1)
-    values.rotation.set(0)
+    guide.x.write(0)
+    guide.y.write(0)
+    guide.scale.write(1)
+    guide.rotation.write(0)
     setLayoutKey((key) => key + 1)
     persist()
-  }, [loadedInstance, persist, values])
+  }, [guide, loadedInstance, persist])
 
   /** Back to the middle of the screen, keeping size, turn and page. */
   const recenter = useCallback(() => {
     if (!mountedRef.current || !loadedInstance) return
-    values.x.set(0)
-    values.y.set(0)
+    guide.x.write(0)
+    guide.y.write(0)
     setLayoutKey((key) => key + 1)
     persist()
-  }, [loadedInstance, persist, values])
+  }, [guide, loadedInstance, persist])
 
   return {
     page,

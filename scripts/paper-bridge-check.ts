@@ -8,7 +8,7 @@ import { paperTheme } from '../mobile/src/features/paper/paperTheme'
 import * as setupPersistence from '../mobile/src/features/paper/setupPersistence'
 import * as setupTracker from '../mobile/src/features/paper/setupTracker'
 import { createOperationQueue } from '../mobile/practiceOperations'
-import { tick, ticks, shared, gestureHarness, createFakeTimers, createHookRuntime, loadHookModule } from './paper-hook-harness'
+import { tick, ticks, shared, runNow, gestureHarness, createFakeTimers, createHookRuntime, loadHookModule } from './paper-hook-harness'
 
 // 6. Delayed bridge delivery (real queued scheduleOnRN), repeat orientation (A->B->A), reset, remount,
 //    cancellation, Lock/Unlock, overlapping accessibility steps, and FadeSlider lifecycle edge cases.
@@ -68,7 +68,7 @@ await (async () => {
             return ref.current
           },
         },
-        'react-native-worklets': { scheduleOnRN: (fn: (...a: unknown[]) => void, ...a: unknown[]) => { bridgeQueue.push(() => fn(...a)) } },
+        'react-native-worklets': { scheduleOnUI: runNow, scheduleOnRN: (fn: (...a: unknown[]) => void, ...a: unknown[]) => { bridgeQueue.push(() => fn(...a)) } },
         './gestureSession': gestureSession,
         './guideMotion': guideMotion,
         './paperModel': paperModel,
@@ -102,7 +102,7 @@ await (async () => {
             return ref.current
           },
         },
-        'react-native-worklets': { scheduleOnRN: (fn: (...a: unknown[]) => void, ...a: unknown[]) => { bridgeQueue.push(() => fn(...a)) } },
+        'react-native-worklets': { scheduleOnUI: runNow, scheduleOnRN: (fn: (...a: unknown[]) => void, ...a: unknown[]) => { bridgeQueue.push(() => fn(...a)) } },
         '../../ui/Icon': { Icon: 'Icon' },
         '../../ui/icons': { SunIcon: 'SunIcon', SunDimIcon: 'SunDimIcon' },
         '../../ui/theme': themeModule,
@@ -121,17 +121,30 @@ await (async () => {
   const renderSetup = (o: ScreenOrientation, frozen = false) =>
     currentSetupRt().render(setupModule.useRememberedSetup, o, values as never, geometry, frozen)
 
+  // The tokens that reach beginEdit and finishEdit. Every flush saves what is on screen, so a saved pose alone
+  // doesn't prove which edit a callback started or ended.
+  const trackEdits = (h: Pick<ReturnType<typeof renderSetup>, 'beginEdit' | 'finishEdit'>) => {
+    const started: ReturnType<typeof h.beginEdit>[] = []
+    const ended: ReturnType<typeof h.beginEdit>[] = []
+    return {
+      started, ended,
+      beginEdit: () => { const edit = h.beginEdit(); started.push(edit); return edit },
+      finishEdit: (edit?: ReturnType<typeof h.beginEdit>) => { ended.push(edit ?? null); h.finishEdit(edit) },
+    }
+  }
+
   // 6a. Repeat orientation (A -> B -> A): queued old gesture end cannot consume a new drag on portrait.
   mountSetup()
   renderSetup('portrait')
   await ticks()
   let hook = renderSetup('portrait')
   const guide = makeGuide()
-  const renderGuide = (h: typeof hook, enabled = true) => guide.rt.render(guide.useGuideGesture, {
+  const renderGuide = (h: Pick<typeof hook, 'beginEdit' | 'finishEdit'>, enabled = true) => guide.rt.render(guide.useGuideGesture, {
     values: values as never, rest: geometry.rest, stage: geometry.stage, limits: paperTheme.scale,
     enabled, onStart: h.beginEdit, onEnd: h.finishEdit,
   })
-  renderGuide(hook)
+  const firstDrag = trackEdits(hook)
+  renderGuide(firstDrag)
   const g1 = guide.builders[guide.builders.length - 1]
   const manager = { activate() {}, end() {} }
   const touch = [{ id: 1, x: 100, y: 200 }]
@@ -143,13 +156,20 @@ await (async () => {
 
   renderSetup('landscape'); await ticks(); renderSetup('landscape')
   renderSetup('portrait'); await ticks(); hook = renderSetup('portrait')
-  renderGuide(hook)
+  const portraitAgain = trackEdits(hook)
+  renderGuide(portraitAgain)
+  assert.deepEqual(firstDrag.ended, firstDrag.started, 'the turn ended the old drag with its own token')
   const g2 = guide.builders[guide.builders.length - 1]
   g2.onTouchesDown({ allTouches: touch } as never, manager as never)
   drainBridge()
   values.x.set(30)
   // Deliver delayed old end AND an overlapping accessibility adjustment while new drag is still down!
   delayedOldEnd.forEach((fn) => fn())
+  assert.equal(portraitAgain.started.length, 1)
+  assert.ok(portraitAgain.started[0], 'the new drag has its own token')
+  assert.notDeepEqual(portraitAgain.started[0], firstDrag.started[0])
+  assert.deepEqual(portraitAgain.ended, [], 'the delayed old end does not end the new drag')
+  assert.equal(firstDrag.ended.length, 1, 'nor ends the old one twice')
   hook.persist()
   timers.advance(paperTheme.timing.saveDelayMs)
   await ticks()
@@ -161,6 +181,7 @@ await (async () => {
   assert.equal(readRememberedSetup(stored, 'portrait')?.setup.x, 85, 'delayed old end + accessibility step never consume the active drag across A->B->A and background flush')
 
   // 6b. Reset + remount: delayed end and delayed start from pre-reset gesture cannot touch the new drag.
+  assert.deepEqual(portraitAgain.ended, [], 'the accessibility step and the flushes left the drag open')
   g2.onTouchesCancelled({} as never, manager as never)
   const delayedPreResetEnd = bridgeQueue.splice(0)
   g2.onTouchesDown({ allTouches: touch } as never, manager as never)
@@ -173,10 +194,11 @@ await (async () => {
   renderSetup('portrait')
   await ticks()
   hook = renderSetup('portrait')
+  const afterReset = trackEdits(hook)
   const guide2 = makeGuide()
   guide2.rt.render(guide2.useGuideGesture, {
     values: values as never, rest: geometry.rest, stage: geometry.stage, limits: paperTheme.scale,
-    enabled: true, onStart: hook.beginEdit, onEnd: hook.finishEdit,
+    enabled: true, onStart: afterReset.beginEdit, onEnd: afterReset.finishEdit,
   })
   const g3 = guide2.builders[guide2.builders.length - 1]
   g3.onTouchesDown({ allTouches: touch } as never, manager as never)
@@ -184,6 +206,9 @@ await (async () => {
   values.x.set(18)
   delayedPreResetEnd.forEach((fn) => fn())
   delayedPreResetStart.forEach((fn) => fn())
+  assert.equal(afterReset.started.length, 1, 'only the new drag started an edit')
+  assert.ok(afterReset.started[0])
+  assert.deepEqual(afterReset.ended, [], 'callbacks from before the reset do not end it')
   background()
   await ticks()
   values.x.set(42)
@@ -192,6 +217,7 @@ await (async () => {
   assert.equal(readRememberedSetup(stored, 'portrait')?.setup.x, 42, 'post-reset drag survives pre-reset delayed start/end')
   guide2.rt.unmount()
   drainBridge()
+  assert.deepEqual(afterReset.ended, afterReset.started, 'leaving ends exactly that edit, once')
   await ticks()
 
   // A quick guide drag can finish in full before JS gets either bridge callback.
@@ -216,7 +242,7 @@ await (async () => {
   {
     const slider1 = makeSlider()
     slider1.rt.render(slider1.FadeSlider as never, {
-      opacity: values.opacity, fadeSync: { key: 0, opacity: null }, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit, onStep: hook.persist,
+      opacity: values.opacity, fadeSync: { key: 0, opacity: 0.5 }, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit, onStep: hook.persist,
     } as never)
     const pan1 = slider1.builders[0]
     ;(pan1.onBegin as (e: { y: number }) => void)({ y: 0 })
@@ -233,9 +259,10 @@ await (async () => {
     const staleSliderFinalize = bridgeQueue.splice(0)
 
     // Same-orientation Unlock remounts FadeSlider; user starts a new drag.
+    const fadeEdits = trackEdits(hook)
     const slider2 = makeSlider()
     slider2.rt.render(slider2.FadeSlider as never, {
-      opacity: values.opacity, fadeSync: { key: 0, opacity: null }, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit, onStep: hook.persist,
+      opacity: values.opacity, fadeSync: { key: 0, opacity: 0.5 }, onChangeStart: fadeEdits.beginEdit, onChangeEnd: fadeEdits.finishEdit, onStep: hook.persist,
     } as never)
     const pan2 = slider2.builders[0]
     ;(pan2.onBegin as (e: { y: number }) => void)({ y: 0.2 })
@@ -244,6 +271,9 @@ await (async () => {
     // Deliver late finalize from unmounted slider1: must not update unmounted state or consume slider2's drag!
     staleSliderFinalize.forEach((fn) => fn())
     assert.equal(slider1.rt.updatesAfterUnmount(), 0, 'unmounted FadeSlider never calls setPercent')
+    assert.equal(fadeEdits.started.length, 1)
+    assert.ok(fadeEdits.started[0])
+    assert.deepEqual(fadeEdits.ended, [], 'the late finalize does not end the new slider\'s drag')
 
     // Overlapping accessibility step during slider2's drag + double finalize check on an unrelated finalize.
     slider2.adjust()?.({ nativeEvent: { actionName: 'increment' } })
@@ -262,6 +292,9 @@ await (async () => {
     ;(pan2.onBegin as (e: { y: number }) => void)({ y: 0.5 })
     drainBridge() // drag 2 starts before drag 1's settle arrives
     drag1Settle.forEach((fn) => fn()) // drag 1's settle arrives while drag 2 is down
+    assert.equal(fadeEdits.started.length, 2)
+    assert.notDeepEqual(fadeEdits.started[1], fadeEdits.started[0], 'each drag has its own token')
+    assert.deepEqual(fadeEdits.ended, [fadeEdits.started[0]], 'drag 1\'s settle ends drag 1 only')
     values.opacity.set(0.75)
     background()
     await ticks()
@@ -270,11 +303,12 @@ await (async () => {
     await ticks()
     assert.equal(readRememberedSetup(stored, 'portrait')?.setup.opacity, 0.92, 'delayed settle from previous drag does not consume new drag on same slider')
     slider2.rt.unmount()
+    assert.deepEqual(fadeEdits.ended, fadeEdits.started, 'removing the slider ends drag 2 with its own token')
 
     // Unmount FadeSlider when onBegin ran on UI thread BEFORE scheduleOnRN(start) arrived on JS:
     const slider3 = makeSlider()
     slider3.rt.render(slider3.FadeSlider as never, {
-      opacity: values.opacity, fadeSync: { key: 0, opacity: null }, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit, onStep: hook.persist,
+      opacity: values.opacity, fadeSync: { key: 0, opacity: 0.5 }, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit, onStep: hook.persist,
     } as never)
     const pan3 = slider3.builders[0]
     ;(pan3.onBegin as (e: { y: number }) => void)({ y: 0 })
@@ -290,7 +324,7 @@ await (async () => {
     // JS is busy throughout a quick drag and release. Lock removes the slider before either callback arrives.
     const quick = makeSlider()
     quick.rt.render(quick.FadeSlider as never, {
-      opacity: values.opacity, fadeSync: { key: 0, opacity: null }, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit,
+      opacity: values.opacity, fadeSync: { key: 0, opacity: 0.5 }, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit,
     } as never)
     const quickPan = quick.builders[0]
     quickPan.onBegin({ y: 0 } as never)
@@ -308,7 +342,7 @@ await (async () => {
     const lockSlider = makeSlider()
     let lockEnded = 0
     lockSlider.rt.render(lockSlider.FadeSlider as never, {
-      opacity: values.opacity, fadeSync: { key: 0, opacity: null }, onChangeEnd: () => { lockEnded += 1 },
+      opacity: values.opacity, fadeSync: { key: 0, opacity: 0.5 }, onChangeEnd: () => { lockEnded += 1 },
     } as never)
     const lockPan = lockSlider.builders[0]
     ;(lockPan.onFinalize as () => void)() // finalize without begin
@@ -387,7 +421,7 @@ await (async () => {
   for (const [event, opacity] of [['turn', 0.38], ['close', 0.73], ['background', 0.57]] as const) {
     const slider = makeSlider()
     slider.rt.render(slider.FadeSlider as never, {
-      opacity: values.opacity, fadeSync: { key: 0, opacity: null }, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit,
+      opacity: values.opacity, fadeSync: { key: 0, opacity: 0.5 }, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit,
     } as never)
     const pan = slider.builders[0]
     pan.onBegin({ y: 0 } as never)
