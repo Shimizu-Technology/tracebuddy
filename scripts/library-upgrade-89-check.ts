@@ -576,7 +576,7 @@ await test('a durable clear marker supersedes the sole pending intent, and a sec
     payload: JSON.stringify({ note: 'second' }),
   }), isLibraryReplayRepairError, 'Only one intent can be published at a time')
   await replay.beginClear()
-  assert.equal((await replay.listPending()).clearPending, true)
+  assert.equal((await replay.listPending()).clear, 'confirmed')
   await assert.rejects(replay.stageAndPublish({
     operationId: 'op-ccc-upgrade',
     kind: 'legacy-autosave-upgrade',

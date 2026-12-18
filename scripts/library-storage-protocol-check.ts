@@ -1,15 +1,16 @@
 // Regression cases for the #139 review: one local storage protocol for library upgrades. Synthetic drawings only.
 import assert from 'node:assert/strict'
+import { undatedDrawingTime } from '../mobile/practiceStorageModel'
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
 import { createDrawingRecords, drawingRecordFileName } from '../mobile/src/data/drawingRecords'
 import { newDrawing } from '../mobile/src/data/drawingSession'
-import { legacyPracticeSessionId } from '../mobile/src/data/legacyPractice'
+import { historicalLegacyPracticeSessionId, legacyPracticeSessionId, normalizeLegacyPracticeAutosave } from '../mobile/src/data/legacyPractice'
 import { createLibraryReplayStore } from '../mobile/src/data/libraryReplay'
 import type { LibraryReplayIO } from '../mobile/src/data/libraryReplay'
 import { createPracticeImageCleanup, drawingImageUris } from '../mobile/src/data/practiceImageCleanup'
 import { practiceImageFolder } from '../mobile/src/data/practiceSource'
 import { createPreviousWorkStorage, openDrawingLease, previousWorkSessionKey } from '../mobile/src/data/previousWork'
-import { legacyPracticeAutosavePrefix, previousWorkIndexKey, previousWorkSessionPrefix } from '../mobile/src/data/storageKeys'
+import { drawingPreferencesKey, legacyPracticeAutosavePrefix } from '../mobile/src/data/storageKeys'
 
 const passed: string[] = []
 const failed: string[] = []
@@ -36,7 +37,7 @@ const a = legacyPracticeSessionId(aKey)
 const b = legacyPracticeSessionId(bKey)
 const healthy = 'healthy-drawing'
 
-function legacyRow(path = original, updatedAt = june1) {
+function legacyRow(path = original, updatedAt: string | undefined = june1) {
   return JSON.stringify({ drawingId: 'butterfly', drawingName: 'Butterfly', updatedAt, strokes: [stroke(path)] })
 }
 
@@ -58,6 +59,11 @@ type Faults = {
   recordRemoveFails?: boolean
   aliasRemoveFails?: (key: string) => boolean
   replayWriteFails?: (path: string) => boolean
+  replayMoveFails?: (to: string) => boolean
+  /** The write lands torn: only its first byte reaches the disk. */
+  replayWriteDamage?: (path: string) => boolean
+  /** A delete that reports success but leaves the file. */
+  recordRemoveIgnored?: boolean
 }
 
 function harness() {
@@ -82,9 +88,10 @@ function harness() {
     read: async (path) => replayFiles.get(path) ?? null,
     async write(path, value) {
       if (faults.replayWriteFails?.(path)) throw new Error(`injected ENOSPC writing ${path}`)
-      replayFiles.set(path, value)
+      replayFiles.set(path, faults.replayWriteDamage?.(path) ? value.slice(0, 1) : value)
     },
     async moveNoOverwrite(from, to) {
+      if (faults.replayMoveFails?.(to)) throw new Error(`injected EIO moving to ${to}`)
       if (replayFiles.has(to)) throw new Error(`refusing to overwrite ${to}`)
       replayFiles.set(to, replayFiles.get(from)!)
       replayFiles.delete(from)
@@ -113,7 +120,7 @@ function harness() {
     },
     async remove(name) {
       if (faults.recordRemoveFails) throw new Error(`injected EIO removing ${name}`)
-      records.delete(name)
+      if (!faults.recordRemoveIgnored) records.delete(name)
     },
   })
 
@@ -127,7 +134,9 @@ function harness() {
     },
   }
 
-  const boot = () => createPreviousWorkStorage(kvIO, files, createLibraryReplayStore(replayIO))
+  // Local settings that Clear all also removes. mobile/App.tsx passes them in through nativeStorage.
+  const clearSettingsInQueue = async () => { kv.delete(drawingPreferencesKey) }
+  const boot = () => createPreviousWorkStorage(kvIO, files, createLibraryReplayStore(replayIO), { clearSettingsInQueue })
   type Store = ReturnType<typeof boot>
   const cleanupFor = (store: Store) => createPracticeImageCleanup(documents, {
     list: async (directory) => [...photos].filter((uri) => uri.startsWith(directory)).map((uri) => uri.slice(directory.length)),
@@ -143,17 +152,9 @@ function harness() {
     const sessions = await store.loadPreviousWorkSessionsWithLegacyMigration(size, () => true, () => { reports += 1 })
     return { ids: sessions.map((session) => session.sessionId).sort(), reports }
   }
-  /** The storage steps of the confirmed Delete all in mobile/App.tsx at the revision under test. */
+  /** The storage steps of the confirmed Delete all in mobile/App.tsx: settings go through the same durable clear. */
   function appDeleteAll(store: Store) {
-    return store.queuePreviousWorkWrite(async () => {
-      const current = store as Store & { clearAllSessionsInQueue?: () => Promise<void> }
-      if (typeof current.clearAllSessionsInQueue === 'function') return current.clearAllSessionsInQueue()
-      // 765b54f: remove library keys, then the drawing files.
-      for (const key of [...kv.keys()]) {
-        if (key === previousWorkIndexKey || key.startsWith(previousWorkSessionPrefix) || key.startsWith(legacyPracticeAutosavePrefix)) kv.delete(key)
-      }
-      await store.clearSessionFilesInQueue()
-    })
+    return store.queuePreviousWorkWrite(() => store.clearAllSessionsInQueue())
   }
   async function damageIntent() {
     const [path] = replayNames('intents')
@@ -349,7 +350,7 @@ await test('a damaged intent of unknown scope blocks every drawing; one with a d
   assert.ok(h.records.has(h.fileOf(healthy)))
 })
 
-await test('Delete all supersedes an interrupted upgrade, even when interrupted itself or on a full disk', async () => {
+await test('Delete all supersedes an interrupted upgrade, even when interrupted itself; a full disk removes nothing', async () => {
   for (const variant of ['complete', 'interrupted', 'full disk'] as const) {
     const h = harness()
     h.kv.set(aKey, legacyRow())
@@ -359,23 +360,27 @@ await test('Delete all supersedes an interrupted upgrade, even when interrupted 
     assert.equal(h.replayNames('intents').length, 1, `${variant}: an upgrade is pending`)
     const store = h.boot()
     if (variant !== 'complete') h.records.set(h.fileOf(healthy), JSON.stringify(drawing(healthy)))
-    if (variant !== 'complete') h.faults.recordRemoveFails = true
+    if (variant === 'interrupted') h.faults.recordRemoveFails = true
     if (variant === 'full disk') h.faults.replayWriteFails = () => true
     const cleared = await outcome(h.appDeleteAll(store))
     assert.equal(cleared.ok, variant === 'complete', `${variant}: Delete all result`)
     h.faults.recordRemoveFails = undefined
     h.faults.replayWriteFails = undefined
+    if (variant === 'full disk') {
+      // Nothing was confirmed, so nothing was removed: the upgrade and the other drawing are still there.
+      assert.equal(h.kv.get(aKey), legacyRow(), 'The legacy row stays')
+      assert.equal(h.replayNames('intents').length, 1, 'The pending upgrade stays')
+      assert.ok(h.records.has(h.fileOf(healthy)), 'The other drawing stays')
+      await h.appDeleteAll(h.boot())
+    }
     const relaunched = await h.gallery(h.boot())
     assert.equal(relaunched.ids.includes(a), false, `${variant}: the cleared drawing never returns`)
     assert.equal(h.replayNames('intents').length, 0, `${variant}: no intent survives`)
     assert.equal(h.replayNames('staging').length, 0, `${variant}: no staging survives`)
     assert.equal(h.kv.has(aKey), false, `${variant}: the legacy row is gone`)
-    if (variant === 'interrupted') assert.deepEqual(relaunched.ids, [], 'The unfinished clear completes before anything shows')
-    if (variant === 'full disk') {
-      await h.appDeleteAll(h.boot())
-      assert.deepEqual((await h.gallery(h.boot())).ids, [])
-    }
+    assert.deepEqual(relaunched.ids, [], `${variant}: nothing shows after the clear`)
     assert.equal(h.records.size, 0, `${variant}: no drawing file is left`)
+    assert.equal(h.replayFiles.size, 0, `${variant}: no marker or repair copy is left`)
   }
 })
 
@@ -474,6 +479,145 @@ await test('queued public calls settle without nested queue deadlock while an up
   clearTimeout(timer)
   assert.equal(settled, true, 'Every queued call settles')
   assert.equal((await store.readPreviousWorkSession('other-drawing'))?.sessionId, 'other-drawing', 'Independent direct writes proceed')
+})
+
+await test('Delete all removes nothing when its clear marker cannot be made durable; an explicit retry clears', async () => {
+  for (const fault of ['marker write', 'marker publish', 'marker readback'] as const) {
+    const h = harness()
+    h.records.set(h.fileOf(healthy), JSON.stringify(drawing(healthy)))
+    h.kv.set(drawingPreferencesKey, '{"guideOpacity":0.3}')
+    h.kv.set(aKey, legacyRow())
+    h.faults.recordWriteFails = (name) => name.startsWith(h.fileOf(a))
+    await outcome(h.gallery(h.boot()))
+    h.faults.recordWriteFails = undefined
+    h.replayFiles.set('repair/kept.json', JSON.stringify({ version: 1, session: drawing('kept') }))
+    const before = { records: new Map(h.records), kv: new Map(h.kv), replay: new Map(h.replayFiles) }
+    assert.equal(h.replayNames('intents').length, 1, `${fault}: an upgrade is pending`)
+    if (fault === 'marker write') h.faults.replayWriteFails = (path) => path.startsWith('clear')
+    if (fault === 'marker publish') h.faults.replayMoveFails = (to) => to.startsWith('clear')
+    if (fault === 'marker readback') h.faults.replayWriteDamage = (path) => path.startsWith('clear')
+    const cleared = await outcome(h.appDeleteAll(h.boot()))
+    assert.equal(cleared.ok, false, `${fault}: Delete all reports failure`)
+    assert.deepEqual(h.records, before.records, `${fault}: every drawing file stays`)
+    assert.deepEqual(h.kv, before.kv, `${fault}: settings, legacy rows and the library stay`)
+    for (const [path, value] of before.replay) assert.equal(h.replayFiles.get(path), value, `${fault}: ${path} stays`)
+    assert.equal(h.replayFiles.has('clear.json'), false, `${fault}: no marker is left to erase work later`)
+    h.faults.replayWriteFails = undefined
+    h.faults.replayMoveFails = undefined
+    h.faults.replayWriteDamage = undefined
+    assert.deepEqual((await h.gallery(h.boot())).ids, [a, healthy].sort(), `${fault}: the next launch shows the work and finishes the upgrade`)
+    await h.appDeleteAll(h.boot())
+    assert.deepEqual((await h.gallery(h.boot())).ids, [], `${fault}: an explicit retry clears`)
+    assert.equal(h.kv.has(drawingPreferencesKey), false, `${fault}: settings are cleared by the confirmed retry`)
+    assert.equal(h.records.size, 0)
+    assert.equal(h.replayFiles.size, 0)
+  }
+})
+
+await test('a malformed clear marker never erases work; a confirmed marker retires only after verified removal', async () => {
+  for (const marker of ['{', '{"version":1,"kind":"clear"', '{"version":1,"kind":"clear"}', '']) {
+    const label = JSON.stringify(marker)
+    const h = harness()
+    h.records.set(h.fileOf(healthy), JSON.stringify(drawing(healthy)))
+    h.kv.set(drawingPreferencesKey, '{"guideOpacity":0.3}')
+    h.replayFiles.set('clear.json', marker)
+    const view = await h.gallery(h.boot())
+    assert.deepEqual(view.ids, [], `${label}: nothing shows as settled`)
+    assert.ok(view.reports > 0, `${label}: the library reports a problem`)
+    assert.ok(h.records.has(h.fileOf(healthy)), `${label}: the drawing is kept`)
+    assert.ok(h.kv.has(drawingPreferencesKey), `${label}: settings are kept`)
+    assert.equal(h.replayFiles.get('clear.json'), marker, `${label}: the uncertain marker stays for repair`)
+    const store = h.boot()
+    await assert.rejects(store.savePreviousWorkSession(drawing('new-drawing'), () => true), `${label}: writes wait`)
+    assert.equal(h.records.has(h.fileOf('new-drawing')), false)
+    await h.appDeleteAll(store)
+    assert.deepEqual((await h.gallery(h.boot())).ids, [], `${label}: a confirmed Delete all still clears`)
+    assert.equal(h.records.size, 0)
+    assert.equal(h.replayFiles.size, 0)
+  }
+
+  const h = harness()
+  h.records.set(h.fileOf(healthy), JSON.stringify(drawing(healthy)))
+  h.faults.recordRemoveIgnored = true
+  assert.equal((await outcome(h.appDeleteAll(h.boot()))).ok, false, 'A delete that silently missed is not success')
+  assert.ok(h.replayFiles.has('clear.json'), 'The confirmed marker stays')
+  assert.deepEqual((await h.gallery(h.boot())).ids, [], 'The drawing stays hidden while the clear is unfinished')
+  h.faults.recordRemoveIgnored = undefined
+  assert.deepEqual((await h.gallery(h.boot())).ids, [], 'The next launch finishes the clear')
+  assert.equal(h.records.size, 0)
+  assert.equal(h.replayFiles.has('clear.json'), false)
+})
+
+await test('a published drawing and a different legacy row are reconciled before the row is dropped, in both directions and on ties', async () => {
+  // Newer legacy edit over an older published drawing: the edit wins.
+  const newer = harness()
+  newer.records.set(newer.fileOf(a), JSON.stringify(drawing(a)))
+  newer.kv.set(aKey, legacyRow(edited, june2))
+  assert.deepEqual((await newer.gallery(newer.boot())).ids, [a])
+  const newerA = await newer.boot().readPreviousWorkSession(a)
+  assert.deepEqual(paths(newerA), [edited], 'The June 2 legacy edit wins')
+  assert.equal(newerA?.updatedAt, june2)
+  assert.equal(newer.kv.has(aKey), false)
+  assert.equal(newer.replayNames('intents').length, 0)
+
+  // Older legacy row under a newer published drawing: the drawing stays.
+  const older = harness()
+  older.records.set(older.fileOf(a), JSON.stringify(drawing(a, { strokes: [stroke(edited)], updatedAt: june2 })))
+  older.kv.set(aKey, legacyRow(original, june1))
+  assert.deepEqual((await older.gallery(older.boot())).ids, [a])
+  assert.deepEqual(paths(await older.boot().readPreviousWorkSession(a)), [edited])
+  assert.equal(older.kv.has(aKey), false)
+
+  // Equal or missing dates with different marks: keep the local drawing and show the other beside it.
+  for (const [label, localAt, rowAt] of [['equal', june1, june1], ['undated', undatedDrawingTime, undefined]] as const) {
+    const tie = harness()
+    tie.records.set(tie.fileOf(a), JSON.stringify(drawing(a, { strokes: [stroke(edited)], updatedAt: localAt, createdAt: localAt })))
+    tie.kv.set(aKey, legacyRow(original, rowAt))
+    const first = await tie.gallery(tie.boot())
+    assert.equal(first.ids.length, 2, `${label}: both versions are visible`)
+    assert.deepEqual(paths(await tie.boot().readPreviousWorkSession(a)), [edited], `${label}: the local drawing keeps its place`)
+    const other = first.ids.find((id) => id !== a)!
+    assert.deepEqual(paths(await tie.boot().readPreviousWorkSession(other)), [original], `${label}: the legacy version is kept as its own drawing`)
+    assert.equal(tie.kv.has(aKey), false)
+    assert.deepEqual((await tie.gallery(tie.boot())).ids, first.ids, `${label}: a relaunch adds nothing`)
+  }
+
+  // The same legacy row already upgraded at another screen size is not a second drawing.
+  const curve = 'M 10 10 L 20 40 L 35 70 L 50 20'
+  const resized = harness()
+  resized.records.set(resized.fileOf(a), JSON.stringify(normalizeLegacyPracticeAutosave(JSON.parse(legacyRow(curve)), aKey, { width: 500, height: 800 })))
+  resized.kv.set(aKey, legacyRow(curve))
+  assert.deepEqual((await resized.gallery(resized.boot())).ids, [a], 'No duplicate')
+  assert.equal(resized.kv.has(aKey), false)
+  assert.equal(resized.replayFiles.size, 0)
+
+  // The historical ID: a newer legacy edit updates that drawing in place, without a second copy.
+  const longKey = `${legacyPracticeAutosavePrefix}${'X'.repeat(100)}`
+  const historicalId = historicalLegacyPracticeSessionId(longKey)!
+  assert.notEqual(historicalId, legacyPracticeSessionId(longKey), 'The fixture uses a distinct historical ID')
+  const historical = harness()
+  historical.kv.set(previousWorkSessionKey(historicalId), JSON.stringify(drawing(historicalId)))
+  historical.kv.set(longKey, legacyRow(edited, june2))
+  assert.deepEqual((await historical.gallery(historical.boot())).ids, [historicalId])
+  assert.deepEqual(paths(await historical.boot().readPreviousWorkSession(historicalId)), [edited])
+  assert.equal(historical.kv.has(longKey), false)
+})
+
+await test('a same-time local edit made during a pending upgrade stays in place and the upgrade shows beside it', async () => {
+  const h = harness()
+  h.kv.set(aKey, legacyRow())
+  h.faults.recordWriteFails = (name) => name.startsWith(h.fileOf(a))
+  await assert.rejects(h.strictUpgrade(h.boot()), /injected ENOSPC/)
+  h.faults.recordWriteFails = undefined
+  h.records.set(h.fileOf(a), JSON.stringify(drawing(a, { strokes: [stroke(edited)] })))
+  const view = await h.gallery(h.boot())
+  assert.equal(view.ids.length, 2, 'Both versions are visible')
+  assert.deepEqual(paths(await h.boot().readPreviousWorkSession(a)), [edited], 'The local edit keeps its place')
+  const other = view.ids.find((id) => id !== a)!
+  assert.deepEqual(paths(await h.boot().readPreviousWorkSession(other)), [original], 'The staged upgrade is its own drawing')
+  assert.equal(h.kv.has(aKey), false)
+  assert.equal(h.replayNames('intents').length, 0)
+  assert.deepEqual((await h.gallery(h.boot())).ids, view.ids, 'A relaunch adds nothing')
 })
 
 if (failed.length) {

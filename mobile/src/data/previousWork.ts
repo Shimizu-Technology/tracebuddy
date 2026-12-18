@@ -6,8 +6,13 @@ import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { canUseDrawingRecordFile } from './drawingRecords'
 import type { createDrawingRecords } from './drawingRecords'
 import { historicalLegacyPracticeSessionId, legacyPracticeSessionId, normalizeLegacyPracticeAutosave } from './legacyPractice'
-import { isLibraryReplayRepairError, LibraryReplayRepairError, safeReplayOperationId } from './libraryReplay'
-import type { LibraryReplayIntent, LibraryReplayStore, PendingLibraryOperation } from './libraryReplay'
+import {
+  asRepairError, barrierBlocksId, barrierError, createLegacyUpgradeReplay, damagedOperationScope, legacyUpgradeOperationPrefix,
+  legacyUpgradeScope, makeStagedImageSentinel, openBarrier,
+} from './legacyUpgradeReplay'
+import type { LibraryBarrier, StagedLegacyUpgradePayload } from './legacyUpgradeReplay'
+import { LibraryReplayRepairError, safeReplayOperationId } from './libraryReplay'
+import type { LibraryReplayStore } from './libraryReplay'
 import { drawingImageUris } from './practiceImageCleanup'
 import { legacyPracticeAutosavePrefix, previousWorkIndexKey, previousWorkSessionPrefix } from './storageKeys'
 
@@ -117,159 +122,16 @@ export type LeaseStatus = 'current' | 'changed' | 'deleted'
 
 type PreviousWorkIO = Pick<typeof AsyncStorage, 'getAllKeys' | 'getItem' | 'setItem' | 'removeItem'>
 
-type StagedLegacyUpgradePayload = {
-  kind: 'legacy-autosave-upgrade'
-  legacyKey: string
-  /** The exact legacy row this upgrade was staged from. Replay compares it before publishing or removing anything. */
-  legacyRaw: string
-  legacyCanvasSize: { width: number; height: number }
-  targetSessionId: string
-  historicalSessionId?: string
-  session: SavedPracticeSession
-}
-
-function makeStagedImageSentinel(uris: readonly string[]): SavedPracticeSession {
-  return {
-    version: 2,
-    sessionId: '__staged-image-references__',
-    title: 'Staged',
-    source: { kind: 'custom', drawingId: '__staged__', drawingName: 'Staged', drawingTheme: 'Staged' },
-    createdAt: '1970-01-01T00:00:00.000Z',
-    updatedAt: '1970-01-01T00:00:00.000Z',
-    strokes: [],
-    stickers: uris.map((uri, index) => ({
-      stickerId: `staged-${index}`,
-      kind: 'image',
-      label: 'Staged',
-      x: 0,
-      y: 0,
-      width: 100,
-      height: 100,
-      rotation: 0,
-      opacity: 1,
-      uri,
-    })),
-    canvasWidth: 1000,
-    canvasHeight: 1000,
-    guideOpacity: 0.24,
-    guideOnTop: true,
-    markerColor: '#18243A',
-    markerWidth: 9,
-    brushToolId: 'marker',
-  }
-}
-
-const legacyUpgradeOperationPrefix = 'legacy-upgrade'
-const legacySessionPrefix = 'legacy-'
-
-/**
- * What unfinished library work blocks after a settle. `all`: the scope of something pending is unknown, so nothing
- * can be shown as independent. `legacy`: an upgrade of an unknown legacy row is pending, so every upgraded
- * drawing and legacy row waits.
- */
-type LibraryBarrier = {
-  all: boolean
-  legacy: boolean
-  ids: Set<string>
-  keys: Set<string>
-  pending: boolean
-  errors: LibraryReplayRepairError[]
-}
-
-function openBarrier(): LibraryBarrier {
-  return { all: false, legacy: false, ids: new Set(), keys: new Set(), pending: false, errors: [] }
-}
-
-function barrierBlocksId(barrier: LibraryBarrier, id: string) {
-  return barrier.all || barrier.ids.has(id) || (barrier.legacy && id.startsWith(legacySessionPrefix))
-}
-
-function barrierError(barrier: LibraryBarrier) {
-  return barrier.errors[0] ?? new LibraryReplayRepairError('pending-operation', 'A library operation is still pending')
-}
-
-function asRepairError(error: unknown, operationId?: string, targetSessionIds: readonly string[] = []) {
-  if (isLibraryReplayRepairError(error)) return error
-  const message = error instanceof Error ? error.message : String(error)
-  return new LibraryReplayRepairError('pending-operation', `Library operation ${operationId ?? ''} is still pending: ${message}`, operationId, targetSessionIds)
-}
-
-/** Legacy upgrade targets are a function of the legacy key alone, so the key settles which drawings can be affected. */
-function legacyUpgradeScope(legacyKey: string) {
-  const historicalId = historicalLegacyPracticeSessionId(legacyKey)
-  return {
-    ids: [legacyPracticeSessionId(legacyKey), ...(historicalId ? [historicalId] : [])],
-    keys: [legacyKey],
-  }
-}
-
-/**
- * A damaged intent cannot run, and its own fields can't be trusted. Its scope is certain only when the staged
- * input names a legacy key whose operation ID is exactly this intent's file name.
- */
-function damagedOperationScope(operation: PendingLibraryOperation): { all: true } | { legacy: true } | { ids: string[]; keys: string[] } {
-  if (operation.stagedRaw !== null) {
-    try {
-      const staged = JSON.parse(operation.stagedRaw) as Partial<StagedLegacyUpgradePayload>
-      if (staged?.kind === 'legacy-autosave-upgrade' && typeof staged.legacyKey === 'string'
-        && staged.legacyKey.startsWith(legacyPracticeAutosavePrefix)
-        && safeReplayOperationId(legacyUpgradeOperationPrefix, staged.legacyKey) === operation.operationId) {
-        return legacyUpgradeScope(staged.legacyKey)
-      }
-    } catch { /* Fall through to a wider scope. */ }
-  }
-  if (operation.operationId.startsWith(`${legacyUpgradeOperationPrefix}-`)) return { legacy: true }
-  return { all: true }
-}
-
-function parseStagedLegacyUpgrade(intent: LibraryReplayIntent, payloadRaw: string): StagedLegacyUpgradePayload {
-  try {
-    const parsed = JSON.parse(payloadRaw) as Partial<StagedLegacyUpgradePayload>
-    const session = normalizePreviousWorkSession(parsed.session)
-    const size = parsed.legacyCanvasSize
-    if (
-      parsed.kind !== 'legacy-autosave-upgrade'
-      || typeof parsed.legacyKey !== 'string'
-      || typeof parsed.legacyRaw !== 'string'
-      || !size || typeof size.width !== 'number' || typeof size.height !== 'number'
-      || typeof parsed.targetSessionId !== 'string'
-      || !session
-      || session.sessionId !== parsed.targetSessionId
-      || parsed.targetSessionId !== legacyPracticeSessionId(parsed.legacyKey)
-      || !intent.targetStorageKeys.includes(parsed.legacyKey)
-      || !intent.targetSessionIds.includes(parsed.targetSessionId)
-    ) {
-      throw new Error('Invalid staged legacy upgrade payload')
-    }
-    return {
-      kind: 'legacy-autosave-upgrade',
-      legacyKey: parsed.legacyKey,
-      legacyRaw: parsed.legacyRaw,
-      legacyCanvasSize: { width: size.width, height: size.height },
-      targetSessionId: parsed.targetSessionId,
-      historicalSessionId: typeof parsed.historicalSessionId === 'string' ? parsed.historicalSessionId : undefined,
-      session,
-    }
-  } catch {
-    throw new LibraryReplayRepairError(
-      'corrupt-staged-input',
-      `Staged legacy upgrade payload is unreadable for ${intent.operationId}`,
-      intent.operationId,
-      intent.targetSessionIds,
-    )
-  }
-}
-
-function isNewer(candidate: SavedPracticeSession, than: SavedPracticeSession) {
-  const a = Date.parse(candidate.updatedAt)
-  const b = Date.parse(than.updatedAt)
-  return Number.isFinite(a) && (!Number.isFinite(b) || a > b)
+export type PreviousWorkOptions = {
+  /** Local settings Clear all also removes, verified. Runs only once the clear is durably confirmed. */
+  clearSettingsInQueue?: () => Promise<void>
 }
 
 export function createPreviousWorkStorage(
   storage: PreviousWorkIO,
   files?: ReturnType<typeof createDrawingRecords>,
   replay?: LibraryReplayStore,
+  options: PreviousWorkOptions = {},
 ) {
   const queuePreviousWorkWrite = createOperationQueue()
 
@@ -296,7 +158,7 @@ export function createPreviousWorkStorage(
   }
 
   /** The write itself, for callers that already settled the barrier for this ID in the same queue turn. */
-  function writeRecordInQueue(session: SavedPracticeSession) {
+  function writeRecordInQueue(session: SavedPracticeSession, verifyStaged = false) {
     const value = JSON.stringify(session)
     const { sessionId } = session
     if (!files || !canUseDrawingRecordFile(sessionId)) return storage.setItem(previousWorkSessionKey(sessionId), value)
@@ -306,101 +168,33 @@ export function createPreviousWorkStorage(
         if (isUnreadableDrawingRecordError(error)) return false
         throw error
       }
-    })
+    }, verifyStaged)
   }
 
+  /** Staged bytes are verified before they replace anything, so a bad write never looks like another editor's work. */
   async function writeVerifiedInQueue(session: SavedPracticeSession) {
-    await writeRecordInQueue(session)
+    await writeRecordInQueue(session, true)
     const verified = await readRecordRawInQueue(session.sessionId, false)
     if (!verified || drawingSignature(verified) !== drawingSignature(session)) {
       throw new Error(`Upgraded drawing ${session.sessionId} failed readback verification`)
     }
   }
 
-  /**
-   * Replays one staged legacy upgrade. Every input is read again first: an older app run between attempts may
-   * have migrated, edited or deleted the drawing, or saved a newer legacy row. Nothing is retired until the
-   * published result reads back exactly, and a version that is not published is kept for repair.
-   */
-  async function executeLegacyUpgradeInQueue(intent: LibraryReplayIntent, payloadRaw: string) {
-    if (!replay) throw new Error('Library replay is unavailable')
-    if (intent.kind !== 'legacy-autosave-upgrade') {
-      throw new LibraryReplayRepairError(
-        'unsupported-intent',
-        `Unsupported pending library operation: ${intent.kind}`,
-        intent.operationId,
-        intent.targetSessionIds,
-      )
-    }
-    const payload = parseStagedLegacyUpgrade(intent, payloadRaw)
-    const retain = (label: string, session: SavedPracticeSession) => replay.retainForRepair(intent.operationId, label, session)
-    const staged = payload.session
-    const aliasRaw = await storage.getItem(payload.legacyKey)
-    const target = await readRecordRawInQueue(payload.targetSessionId, false)
-    const historical = payload.historicalSessionId && payload.historicalSessionId !== payload.targetSessionId
-      ? await readRecordRawInQueue(payload.historicalSessionId, false)
-      : null
-
-    if (aliasRaw === null) {
-      // The legacy row was consumed outside this operation: only an earlier app version can do that while the
-      // intent is pending. Whatever it left (nothing after a delete, or its own copy) is the current library.
-      const kept = target ?? historical
-      if (kept && drawingSignature(kept) !== drawingSignature(staged)) await retain('staged', staged)
-      return
-    }
-
-    let desired = staged
-    let retainedAlias: SavedPracticeSession | null = null
-    if (aliasRaw !== payload.legacyRaw) {
-      // An earlier app version saved this legacy row again after staging.
-      let aliasSession: SavedPracticeSession | null = null
-      try { aliasSession = normalizeLegacyPracticeAutosave(JSON.parse(aliasRaw), payload.legacyKey, payload.legacyCanvasSize) } catch { /* unreadable */ }
-      if (!aliasSession) {
-        throw new LibraryReplayRepairError(
-          'changed-input',
-          `Legacy drawing ${payload.legacyKey} changed and can't be read`,
-          intent.operationId,
-          intent.targetSessionIds,
-        )
-      }
-      if (isNewer(aliasSession, staged)) desired = aliasSession
-      else if (drawingSignature(aliasSession) !== drawingSignature(staged)) retainedAlias = aliasSession
-    }
-
-    const current = target ?? historical
-    if (current && drawingSignature(current) === drawingSignature(desired)) {
-      // Already published and verified.
-    } else if (historical || (current && isNewer(current, desired))) {
-      // Newer work, or a copy under the historical ID, stays. The upgrade result is kept for repair.
-      await retain('incoming', desired)
-    } else {
-      // Not newer: an unverified result of this same operation (for example a torn or damaged write).
-      if (current) await retain('displaced', current)
-      await writeVerifiedInQueue(desired)
-    }
-    if (retainedAlias) await retain('alias', retainedAlias)
-
-    // Recheck the input immediately before retiring it.
-    if (await storage.getItem(payload.legacyKey) !== aliasRaw) {
-      throw new LibraryReplayRepairError(
-        'changed-input',
-        `Legacy drawing ${payload.legacyKey} changed during upgrade`,
-        intent.operationId,
-        intent.targetSessionIds,
-      )
-    }
-    await storage.removeItem(payload.legacyKey)
-    if (await storage.getItem(payload.legacyKey) !== null) {
-      throw new Error(`Legacy drawing key ${payload.legacyKey} could not be removed`)
-    }
-  }
+  const legacyUpgrade = replay && createLegacyUpgradeReplay({
+    storage,
+    replay,
+    normalize: normalizePreviousWorkSession,
+    signature: drawingSignature,
+    readRecord: (id) => readRecordRawInQueue(id, false),
+    writeVerified: writeVerifiedInQueue,
+  })
 
   /** Removes everything Clear all covers in this store. Idempotent, so an unfinished clear can run again. */
   async function clearLibraryDataInQueue() {
     // Pending operations go first: nothing staged can publish over the clear.
     await replay?.clearOperations()
     for (const key of await storage.getAllKeys()) {
-      if (key === previousWorkIndexKey || key.startsWith(previousWorkSessionPrefix) || key.startsWith(legacyPracticeAutosavePrefix)) {
+      if (isLibraryKey(key)) {
         if (key.startsWith(previousWorkSessionPrefix)) noteRemoval(key.slice(previousWorkSessionPrefix.length))
         if (key.startsWith(legacyPracticeAutosavePrefix)) noteRemoval(legacyPracticeSessionId(key))
         await storage.removeItem(key)
@@ -412,15 +206,28 @@ export function createPreviousWorkStorage(
     }
   }
 
+  function isLibraryKey(key: string) {
+    return key === previousWorkIndexKey || key.startsWith(previousWorkSessionPrefix) || key.startsWith(legacyPracticeAutosavePrefix)
+  }
+
+  /** Settings, then library data, then an independent check that all of it is gone. The marker is retired last. */
+  async function finishClearInQueue() {
+    await options.clearSettingsInQueue?.()
+    await clearLibraryDataInQueue()
+    if ((await storage.getAllKeys()).some(isLibraryKey) || (await files?.listIds() ?? []).length > 0) {
+      throw new Error('Some library data could not be removed')
+    }
+    await replay?.endClear()
+  }
+
   /**
-   * The confirmed grown-up Delete all. A durable marker goes first, so an interruption at any later step finishes
-   * the clear before anything is read on the next launch. If the marker can't be written (a full disk), pending
-   * operations are still removed before any drawing, so nothing staged can bring a drawing back.
+   * The confirmed grown-up Delete all. Its marker is published and verified before anything is removed: if that
+   * fails, nothing is removed and the error (`clear-not-started`) says so. Once confirmed, an interruption at any
+   * later step finishes the clear before anything is read on the next launch.
    */
   async function clearAllSessionsInQueue() {
-    await replay?.beginClear().catch(() => undefined)
-    await clearLibraryDataInQueue()
-    await replay?.endClear()
+    await replay?.beginClear()
+    await finishClearInQueue()
   }
 
   /**
@@ -440,11 +247,12 @@ export function createPreviousWorkStorage(
     }
     let state: Awaited<ReturnType<LibraryReplayStore['listPending']>>
     try { state = await replay.listPending() } catch (error) { return blockAll(error) }
-    if (state.clearPending) {
-      try {
-        await clearLibraryDataInQueue()
-        await replay.endClear()
-      } catch (error) { return blockAll(error) }
+    if (state.clear === 'damaged') {
+      // Torn or unknown bytes never authorize removal. Keep everything and hold reads until a grown-up clears or repairs.
+      return blockAll(new LibraryReplayRepairError('corrupt-clear-marker', 'An unfinished Delete all could not be read'))
+    }
+    if (state.clear === 'confirmed') {
+      try { await finishClearInQueue() } catch (error) { return blockAll(error) }
       return barrier
     }
     for (const operation of state.operations) {
@@ -467,7 +275,7 @@ export function createPreviousWorkStorage(
       }
       try {
         const payload = await replay.readVerifiedPayload(intent)
-        await executeLegacyUpgradeInQueue(intent, payload)
+        await legacyUpgrade!.execute(intent, payload)
         await replay.completeIntent(intent)
       } catch (error) {
         barrier.pending = true
@@ -671,14 +479,15 @@ export function createPreviousWorkStorage(
         reportOrThrow(error)
         continue
       }
-      if (existing) {
-        // An earlier upgrade already published this drawing. Never overwrite it; drop the leftover row.
+      if (existing && (!legacyUpgrade || legacyUpgrade.alreadyUpgraded(existing, session))) {
+        // An earlier upgrade already published this row. Drop the leftover. A different row goes through replay,
+        // which compares both versions before anything is retired.
         try {
           if (isCurrent()) await storage.removeItem(key)
         } catch (error) { reportOrThrow(error) }
         continue
       }
-      if (!replay) {
+      if (!replay || !legacyUpgrade) {
         // Without a replay store, a kill after the drawing write leaves the old autosave for the existing check above.
         try {
           if (isCurrent()) await writeRecordInQueue(session)
@@ -706,13 +515,13 @@ export function createPreviousWorkStorage(
           referencedImageUris: drawingImageUris(session),
           payload: payloadRaw,
         })
-        await executeLegacyUpgradeInQueue(intent, payloadRaw)
+        await legacyUpgrade.execute(intent, payloadRaw)
         await replay.completeIntent(intent)
       } catch (error) {
         // The legacy row and any published intent stay for replay. Nothing else starts while it is pending.
         reportOrThrow(error)
         const pending = await replay.listPending().then(
-          (state) => state.clearPending || state.operations.length > 0,
+          (state) => state.clear !== 'none' || state.operations.length > 0,
           () => true,
         )
         if (pending) return

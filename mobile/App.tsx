@@ -1,6 +1,5 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ComponentProps, ReactNode } from 'react'
-import AsyncStorage from '@react-native-async-storage/async-storage'
 import type { GestureResponderEvent, LayoutChangeEvent } from 'react-native'
 import {
   AccessibilityInfo,
@@ -47,9 +46,10 @@ import { createPracticeSessionId, drawingFromPracticeSource, makePracticeSource 
 import { makePracticeSaveSignature } from './src/data/previousWork'
 import {
   drawingPreferencesKey, familyActivityKey, learningProgressKey,
-  localSettingKeys, modePreferenceKey, parentSetupSeenKey,
+  modePreferenceKey, parentSetupSeenKey,
   resumeContextKey, savedAlignmentKey,
 } from './src/data/storageKeys'
+import { isLibraryReplayRepairError } from './src/data/libraryReplay'
 import { previousWorkStorage, queueDrawingPreferencesOperation, readLocalSetting, writeLocalSetting } from './src/data/nativeStorage'
 import { withoutPaperKeepsakes } from './src/data/paperKeepsakeModel'
 import {
@@ -345,9 +345,11 @@ async function deletePreviousWorkSession(sessionId: string, preserveUris: string
 
 async function deleteAllPreviousWorkSessions() {
   return queuePreviousWorkWrite(async () => {
-    await queueDrawingPreferencesOperation(() => AsyncStorage.multiRemove(localSettingKeys))
-    // The library clear writes a durable marker before removing drawings, legacy rows and pending upgrades, and
-    // the next launch finishes it before reading anything, so an interrupted Delete all can't bring work back.
+    // Let settings writes already accepted finish first; later ones see the advanced generation.
+    await queueDrawingPreferencesOperation(async () => undefined)
+    // The library clear verifies a durable marker before removing settings, drawings, legacy rows or pending
+    // upgrades. If the marker can't be saved nothing is removed; once it is, the next launch finishes an
+    // interrupted clear before reading anything, so an interrupted Delete all can't bring work back.
     await previousWorkStorage.clearAllSessionsInQueue()
     practicePreviewCache.clear()
     activeStoredImageUris.clear()
@@ -1133,6 +1135,7 @@ function TraceBuddyMobile() {
           setDrawingPreferencesClearInProgress(true)
           previousWorkOperationGenerationRef.current += 1
           setWorkOperationGeneration(previousWorkOperationGenerationRef.current)
+          const resumePersistenceWasEnabled = resumePersistenceEnabledRef.current
           resumePersistenceEnabledRef.current = false
           let clearFailed = false
           void deleteAllPreviousWorkSessions()
@@ -1164,9 +1167,13 @@ function TraceBuddyMobile() {
               setMode('picker')
               if (imageCleanupPending) Alert.alert('Drawings cleared', 'Saved drawings were removed, but TraceBuddy could not finish deleting one or more private image files. Use Clear local work again to retry cleanup.')
             })
-            .catch(() => {
+            .catch((error: unknown) => {
               clearFailed = true
-              Alert.alert('Could not clear local work', 'Try again in a moment.')
+              if (isLibraryReplayRepairError(error) && error.reason === 'clear-not-started') {
+                // Nothing was removed: keep saving the current work as before.
+                resumePersistenceEnabledRef.current = resumePersistenceWasEnabled
+                Alert.alert('Could not clear local work', 'Nothing was removed. Check that there’s space on this device, then try Clear all again.')
+              } else Alert.alert('Could not clear local work', 'Try again in a moment.')
             })
             .finally(() => {
               drawingPreferencesClearInProgressRef.current = false

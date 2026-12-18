@@ -76,6 +76,60 @@ function scaleLegacyPracticeStroke(stroke: PracticeStroke, scaleX: number, scale
   }
 }
 
+function legacyPathParts(path: string) {
+  const tokens = path.match(/[a-zA-Z]|[-+]?(?:\d+\.?\d*|\.\d+)(?:e[-+]?\d+)?/gi) ?? []
+  let command = ''
+  let index = 0
+  const letters: string[] = []
+  const values: Array<{ axis: 'x' | 'y' | 'none'; value: number }> = []
+  for (const token of tokens) {
+    if (/^[a-zA-Z]$/.test(token)) {
+      command = token
+      index = 0
+      letters.push(token)
+    } else {
+      values.push({ axis: legacyPathAxisForCommand(command, index), value: Number(token) })
+      index += 1
+    }
+  }
+  return { letters: letters.join(''), values }
+}
+
+/**
+ * True when two drawings are the same legacy autosave upgraded at different screen sizes: every field matches except
+ * stroke coordinates and widths, and each axis scales by one factor. Needs several distinct coordinates per axis, so a
+ * different drawing is never mistaken for the same one (a wrong match would drop real work; a missed one keeps both).
+ */
+export function sameLegacyUpgradeAtAnotherScale(a: SavedPracticeSession, b: SavedPracticeSession) {
+  if (a.strokes.length === 0 || a.strokes.length !== b.strokes.length) return false
+  const withoutGeometry = (session: SavedPracticeSession) =>
+    JSON.stringify({ ...session, strokes: session.strokes.map((stroke) => ({ ...stroke, path: '', width: 0 })) })
+  if (withoutGeometry(a) !== withoutGeometry(b)) return false
+  const pairs = { x: [] as Array<[number, number]>, y: [] as Array<[number, number]> }
+  for (let i = 0; i < a.strokes.length; i += 1) {
+    const left = legacyPathParts(a.strokes[i].path)
+    const right = legacyPathParts(b.strokes[i].path)
+    if (left.letters !== right.letters || left.values.length !== right.values.length) return false
+    for (let j = 0; j < left.values.length; j += 1) {
+      const { axis, value } = left.values[j]
+      const other = right.values[j].value
+      if (!Number.isFinite(value) || !Number.isFinite(other)) return false
+      if (axis === 'none') {
+        if (value !== other) return false
+      } else pairs[axis].push([value, other])
+    }
+  }
+  return (['x', 'y'] as const).every((axis) => {
+    const list = pairs[axis]
+    if (new Set(list.map(([, other]) => other)).size < 3) return false
+    const [refValue, refOther] = list.reduce((best, pair) => Math.abs(pair[1]) > Math.abs(best[1]) ? pair : best)
+    const ratio = refValue / refOther
+    if (!Number.isFinite(ratio) || ratio <= 0) return false
+    // Upgraded coordinates are rounded to hundredths.
+    return list.every(([value, other]) => Math.abs(value - ratio * other) <= 0.02 * (1 + ratio))
+  })
+}
+
 function legacyPracticeSource(drawingId: string, drawingName: string, storageKey: string): PracticeSource {
   const libraryDrawing = !isLegacyUploadAutosaveKey(storageKey) ? drawingById(drawingId) : null
   if (libraryDrawing) return makePracticeSource(libraryDrawing, null)

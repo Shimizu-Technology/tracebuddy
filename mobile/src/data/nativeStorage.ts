@@ -7,6 +7,7 @@ import { createDrawingRecords, drawingRecordFolder } from './drawingRecords'
 import { createArtFavoritePreference } from './favoritePreference'
 import { createLibraryReplayStore, libraryReplayFolder } from './libraryReplay'
 import { createPreviousWorkStorage } from './previousWork'
+import { localSettingKeys } from './storageKeys'
 import type { LocalSettingKey } from './storageKeys'
 
 const directory = FileSystem.documentDirectory && `${FileSystem.documentDirectory}${drawingRecordFolder}/`
@@ -59,9 +60,22 @@ const libraryReplay = replayDirectory ? createLibraryReplayStore({
   getFreeDiskSpace: () => FileSystem.getFreeDiskStorageAsync(),
 }) : undefined
 
-export const previousWorkStorage = createPreviousWorkStorage(AsyncStorage, files, libraryReplay)
-
 export const queueDrawingPreferencesOperation = createOperationQueue()
+
+/**
+ * Delete all removes settings only after its marker is durable, and checks they are gone. It runs inside the library
+ * queue, sometimes already inside a preferences turn (a lesson restart or backup settles first), so it never
+ * re-enters the preferences queue. The confirmed Delete all drains that queue before it starts.
+ */
+async function clearLocalSettingsInQueue() {
+  await AsyncStorage.multiRemove(localSettingKeys)
+  const left = (await AsyncStorage.multiGet(localSettingKeys)).filter(([, value]) => value !== null)
+  if (left.length > 0) throw new Error('Some settings could not be removed')
+}
+
+export const previousWorkStorage = createPreviousWorkStorage(AsyncStorage, files, libraryReplay, {
+  clearSettingsInQueue: clearLocalSettingsInQueue,
+})
 
 export function readLocalSetting(key: LocalSettingKey) {
   return AsyncStorage.getItem(key)
