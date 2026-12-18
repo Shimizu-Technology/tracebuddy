@@ -1,4 +1,10 @@
-# TraceBuddy Roadmap
+# TraceBuddy roadmap
+
+**Current plan** · [Drawing, creative play and side-view paper tracing](DRAWING_PLAN.md) covers work after 2.0. See the [pilot protocol](DRAWING_PILOT.md) before testing hardware.
+
+## Earlier MVP and 1.3 planning notes
+
+The sections below preserve the original roadmap. Version 1.3 was never released. [Native 2.0](TRACEBUDDY_2_0.md) shipped with Paper Lock off.
 
 TraceBuddy should stay simple until real-device testing proves a more complex feature is needed.
 

@@ -1,28 +1,26 @@
 # TraceBuddy
 
-Kid-friendly camera overlay tracing helper built as a mobile-first React/Vite PWA with an Expo native mobile app.
+TraceBuddy helps families draw on a screen or trace on paper using a phone or tablet. The iPhone and iPad app uses Expo. The mobile web app uses React and Vite.
+
+## Where to start
+
+- [Drawing and paper tracing roadmap](docs/DRAWING_PLAN.md) covers the next build, open decisions and release criteria.
+- [Family and hardware test plan](docs/DRAWING_PILOT.md) explains how to evaluate side placement and record results.
+- [Native 2.0 design](docs/TRACEBUDDY_2_0.md) describes the current screen flows.
 
 ## Why we built it
 
-TraceBuddy came from a simple family use case: build a tracing app with a phone camera so Stassie can trace and draw whatever she wants.
+We wanted a child to be able to trace any picture with an ordinary pencil, a sheet of paper and a phone the family already owns.
 
-The first releases proved the fixed phone/iPad camera-overlay idea. Version 1.3 adds Paper Lock, an iOS RealityKit experience that keeps the selected guide anchored to a real table or printed marker while the device moves.
+## What ships in 2.0
 
-## What it does
+Pick a picture, word or photo. Draw and color on screen, or choose On paper to line up a guide over the live camera. Lock protects the controls. Keep the device and page still. The child sees the guide on the display. After tracing, unlock and use Done → Snap your drawing → Keep it to save a local photo. On-screen drawings save in My drawings.
 
-TraceBuddy lets a child or parent:
+The [production profile](mobile/eas.json) disables Paper Lock. The experimental 2.0 TestFlight profile can anchor to a table. The earlier 1.3 marker workflow was never released. The [paper experiment](docs/DRAWING_PILOT.md) explains what remains before we can offer tracking from the side.
 
-1. Pick a simple line-art drawing.
-2. Open trace mode.
-3. Choose Paper Lock, regular camera tracing, or on-screen practice.
-4. Anchor a semi-transparent drawing to a real surface, place it over paper with the regular camera, or trace directly with a finger/stylus.
-5. Follow the first-run parent setup check, then use paper detection or the manual alignment controls.
-6. Save a good portrait or landscape alignment and start the low-distraction child trace view.
-7. Unlock the digital canvas only when you want to pan or zoom in for detailed coloring.
+## Web and earlier native features
 
-The MVP is designed for Stassie-style drawing practice: simple, friendly, private, and usable on a phone or iPad with a stand.
-
-## Current features
+This inventory spans different versions. Use the links above for the current native app.
 
 - Mobile-first responsive interface
 - Clean, modern, kid-friendly visual design
@@ -60,18 +58,18 @@ The MVP is designed for Stassie-style drawing practice: simple, friendly, privat
 - Screen Wake Lock request where supported
 - PWA manifest metadata
 - Service worker app-shell caching
-- No account, backend, ads, analytics, or uploads
+- No account or drawing upload required
 
 ## Important boundaries
 
 TraceBuddy remains deliberately local-first.
 
-- Paper Lock uses native ARKit/RealityKit on supported iPhones and iPads and falls back to Camera Trace elsewhere.
+- Experimental Paper Lock uses native ARKit and RealityKit on supported iPhones and iPads. Regular camera tracing is available separately.
 - AR sessions, camera frames, anchors, and guide textures are processed on-device and are not persisted or uploaded.
-- No backend
+- No drawing backend. The [web analytics integration](src/lib/analytics.ts) can enable autocapture and allow session replay when configured. The public bundle checked on December 18, 2026 matched a build with analytics disabled after normalizing the build stamp. See the [privacy follow-up](docs/DRAWING_PLAN.md#1-protect-work-and-make-setup-trustworthy).
 - No image/video upload
 - No remote or server-side image processing
-- Camera frames stay local and are never recorded. Previous Work, practice strokes, custom words, selected images, favorites, recents, guided-lesson progress, parent-setup completion, and a saved alignment may persist in private browser/app storage until deleted.
+- Live preview frames stay local. Snap saves a still when requested. Previous Work, practice strokes, custom words, selected images, favorites, recents, guided-lesson progress, parent-setup completion, and a saved alignment may persist in private browser/app storage until deleted.
 
 For real tracing, use a phone/iPad stand or prop the device above the paper. Experimental paper tracking can follow small camera shifts when the page is clearly visible, but manual realignment may still be needed.
 
@@ -165,13 +163,6 @@ Generated files:
 - `/tmp/tracebuddy-06-trace-mobile.png`
 - `/tmp/tracebuddy-07-practice-mobile.png`
 
-## Suggested next steps
+## Next steps
 
-- Deploy to HTTPS for real iPad/phone camera testing
-- Test with a physical stand and real paper
-- Capture real-device notes in `docs/REAL_DEVICE_TESTING.md`
-- Test a development or TestFlight build on a real phone over paper and in on-screen practice mode
-- Expand the guided-learning library after family playtesting shows which instructions and subjects work best
-- Refine family activities and worksheet prompts after family playtesting
-- Prototype printable marker-based tracking if plain paper detection is not stable enough
-- Keep the development-build workflow documented as Expo SDK requirements change
+Start with the [drawing plan](docs/DRAWING_PLAN.md) and [paper setup issue #52](https://github.com/Shimizu-Technology/tracebuddy/issues/52).
