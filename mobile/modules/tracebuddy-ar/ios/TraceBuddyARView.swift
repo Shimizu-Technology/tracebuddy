@@ -146,11 +146,11 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
 
   func arCameraStop(announce: Bool) {
     interruptedRun = false
-    arView.session.pause()
-    arView.session.delegate = nil
     let wasRunning = sessionRunning
     sessionRunning = false
     invalidateTracking()
+    arView.session.pause()
+    arView.session.delegate = nil
     guard announce, wasRunning else { return }
     emit(session: "interrupted", tracking: "unavailable", reason: "none", anchor: "none", placement: "none")
   }
@@ -266,13 +266,13 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   }
 
   private func invalidateTracking() {
+    // Publish the loss before touching the guide or pausing ARKit. JS can check a queued answer during either.
+    let now = CACurrentMediaTime()
+    let released = flow.ledger.sessionEnded(now: now)
     cameraTrackingState = .notAvailable
     clearCandidate()
-    // A lost, interrupted or restarted session voids its placements and refuses a waiting relock; the next emit
-    // acknowledges it to JS.
-    let now = CACurrentMediaTime()
     flow.recovered()
-    if flow.ledger.sessionEnded(now: now) { reticle.isHidden = false }
+    if released { reticle.isHidden = false }
     if flow.refuseRelock(now: now) { emitPlacementState() }
   }
 
@@ -307,9 +307,9 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
 
   func arCameraPauseForBackground() {
     guard sessionRunning else { return }
-    arView.session.pause()
     sessionRunning = false
     invalidateTracking()
+    arView.session.pause()
     emit(session: "interrupted", tracking: "unavailable", reason: "none", anchor: "none", placement: "none")
   }
 

@@ -119,16 +119,21 @@ struct TraceBuddyEvidenceStream {
   /// have been taken (and acted on) first.
   func continuity(through target: Double, currentFrame: Double?, currentNormal: Bool, now: Double) -> Continuity {
     guard !failed, !interruption.active, let currentFrame, currentNormal, now - currentFrame <= lifetime, trackingNormal != false else { return .lost }
-    guard !breaks.any else { return .lost }
+    guard !breaks.any, !framesExpired(at: now) else { return .lost }
     if let lastFrame, lastFrame >= target, trackingNormal == true { return .continuous }
     // The target frame never reached the delegate within its lifetime: no evidence for it.
     return now - target > lifetime ? .lost : .unverified
   }
 
+  /// A new currentFrame does not make a delayed delegate callback fresh.
+  func framesExpired(at now: Double) -> Bool {
+    guard let lastFrame else { return false }
+    return now - lastFrame > lifetime
+  }
+
   /// A queued success cannot outlive a delegate loss or the frame deadline, even before the main task runs.
   func canAdmit(at now: Double) -> Bool {
-    guard let lastFrame, trackingNormal == true, !failed, !interruption.active, !breaks.any else { return false }
-    return now - lastFrame <= lifetime
+    lastFrame != nil && !framesExpired(at: now) && trackingNormal == true && !failed && !interruption.active && !breaks.any
   }
 
   /// Whether a frame captured at `timestamp` may be read now: the delegate has delivered a frame of this run within
@@ -198,5 +203,6 @@ final class TraceBuddyEvidenceMonitor<State>: @unchecked Sendable {
   func continuity(through target: Double, currentFrame: Double?, currentNormal: Bool, now: Double) -> TraceBuddyEvidenceStream.Continuity {
     locked { $0.continuity(through: target, currentFrame: currentFrame, currentNormal: currentNormal, now: now) }
   }
+  func framesExpired(at now: Double) -> Bool { locked { $0.framesExpired(at: now) } }
   func mayRead(_ timestamp: Double) -> Bool { locked { $0.mayRead(timestamp) } }
 }

@@ -30,7 +30,7 @@ extension TraceBuddyARView {
       return confirmRelock()
     }
     let held = isLocked
-    switch flow.ledger.request(request, now: CACurrentMediaTime()) {
+    switch flow.requestPlacement(request, now: CACurrentMediaTime()) {
     case .ignored:
       return
     case .relocked:
@@ -85,10 +85,11 @@ extension TraceBuddyARView {
     return evidence.continuity(through: target, currentFrame: frame.timestamp, currentNormal: normal, now: CACurrentMediaTime())
   }
 
-  /// A reading or relock couldn't be verified: void, saying the frames stopped when the newest one is too old.
+  /// Either the camera frame or the latest delegate delivery can be stale.
   func loseUnverified() {
-    let stale = arView.session.currentFrame.map { CACurrentMediaTime() - $0.timestamp > candidateLifetime } ?? true
-    loseEvidence(message: stale ? framesStoppedMessage : nil)
+    let now = CACurrentMediaTime()
+    let stale = arView.session.currentFrame.map { now - $0.timestamp > candidateLifetime } ?? true
+    loseEvidence(message: stale || evidence.framesExpired(at: now) ? framesStoppedMessage : nil)
   }
 
   /// Act on what the delegate recorded since the last look, in its order, before anything newer counts: the

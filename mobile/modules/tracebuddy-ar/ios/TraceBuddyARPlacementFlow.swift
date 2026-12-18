@@ -84,6 +84,14 @@ struct TraceBuddyPlacementFlow<Transform> {
     if let request = relock, request.attempt <= revision { relock = nil }
   }
 
+  /// A new Lock needs its own raycast or marker observation. A hit queued by the preview cannot
+  /// satisfy it, but a queued miss must still retire the preview. Repeated props keep the chosen frame.
+  mutating func requestPlacement(_ request: TraceBuddyPlaceRequest, now: Double) -> TraceBuddyPlacementLedger.Request {
+    let answer = ledger.request(request, now: now)
+    if answer == .accepted, reading?.transform != nil { dropReading() }
+    return answer
+  }
+
   /// Keep a reading of the newest frame until it is verified; one at a time, so its target never moves.
   mutating func hold(_ reading: Reading) {
     if self.reading == nil { self.reading = reading }

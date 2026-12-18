@@ -23,6 +23,7 @@ const ios = 'mobile/modules/tracebuddy-ar/ios'
 if (process.platform === 'darwin') {
   const swift = spawnSync('swift', ['-'], { encoding: 'utf8', input: source(`${ios}/TraceBuddyARPlacement.swift`) + source(`${ios}/TraceBuddyAREvidence.swift`) + source(`${ios}/TraceBuddyARPlacementFlow.swift`)
     + source(`${ios}/TraceBuddyPlacementHolds.swift`)
+    + source(`${ios}/../tests/PlacementFrameChecks.swift`)
     + source(`${ios}/../tests/PlacementAdmissionChecks.swift`) + String.raw`
 checkPlacementAdmission()
 func expect(_ condition: Bool, _ message: String) { if !condition { print("FAILED: \(message)"); exit(1) } }
@@ -82,7 +83,7 @@ struct Phone {
       flow.awaitRelock(request, through: current?.time ?? -.infinity)
       return confirmRelock()
     }
-    switch flow.ledger.request(request, now: now) {
+    switch flow.requestPlacement(request, now: now) {
     case .ignored: return
     case .relocked: log.append("relocked"); report(nil)
     case .refused: guide = nil; log.append("refused"); report(nil)
@@ -99,7 +100,7 @@ struct Phone {
   mutating func confirmRelock() {
     switch flow.takeRelock(check) {
     case nil, .waiting?: return
-    case .lost?: lose(stale ? "frames stopped" : "lost")
+    case .lost?: lose(stale || stream.framesExpired(at: now) ? "frames stopped" : "lost")
     case .ready(let request)?:
       let answer = flow.ledger.request(request, now: now)
       if answer == .relocked { flow.recovered() }
@@ -174,7 +175,7 @@ struct Phone {
   mutating func settle() {
     switch flow.takeReading(check) {
     case nil, .waiting?: return
-    case .lost?: lose(stale ? "frames stopped" : "lost")
+    case .lost?: lose(stale || stream.framesExpired(at: now) ? "frames stopped" : "lost")
     case .ready(let reading)?: observe(reading.transform, at: reading.observedAt)
     }
   }
@@ -207,6 +208,8 @@ func lockedSession(through last: Double = 10, marker: Bool = false) -> Phone {
 func relock(_ phone: inout Phone, attempt: Int = 2, held: Int = 1) {
   phone.place(.init(attempt: attempt, origin: phone.flow.ledger.origin, relocks: held))
 }
+
+checkPlacementFrames()
 
 // T1 (timing recheck at c563c21). First Lock waits for verified continuity. A preview at 10.0; a normal 10.6 frame
 // is current before the delegate or watchdog ran; the tap from 10.0 arrives. It never locks under the identity from
@@ -712,6 +715,11 @@ const lock = (state: StickState, overrides: Partial<Extract<StickEvent, { type: 
   assert.match(source(`${ios}/TraceBuddyARModule.swift`), /Function\("holdsPlacement"\) \{ \(view: Int, session: Int, attempt: Int\) -> Bool in\s*\n\s*TraceBuddyPlacementHolds\.shared\.holds\(/,
     'T3: JS reads it synchronously (a Function, not an AsyncFunction), never from the main thread')
   assert.doesNotMatch(source(`${ios}/TraceBuddyPlacementHolds.swift`), /DispatchQueue\.main|MainActor/, 'T3: no main-thread wait')
+  for (const stop of ['arCameraStop', 'arCameraPauseForBackground']) {
+    const steps = body(stop)
+    assert.ok(steps.indexOf('invalidateTracking()') >= 0 && steps.indexOf('invalidateTracking()') < steps.indexOf('arView.session.pause()'),
+      `${stop}: retire the hold before pausing the camera`)
+  }
   // F: the failure is recorded before the hop, and its task applies only this run's failure.
   const failure = between('didFailWithError', 'func applyFailure')
   assert.ok(failure.indexOf('evidence.recordFailure()') >= 0
