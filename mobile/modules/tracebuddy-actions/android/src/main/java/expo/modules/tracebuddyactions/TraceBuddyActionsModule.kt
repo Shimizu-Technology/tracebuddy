@@ -35,6 +35,7 @@ import java.lang.ref.WeakReference
 import java.util.UUID
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 
 // Grown-up approved actions that leave TraceBuddy, on Android. Today: one picture saved to Photos (DCIM, where
 // expo-media-library put it before). The same rules as the iOS module (ios/TraceBuddyActionsModule.swift):
@@ -255,7 +256,12 @@ class TraceBuddyActionsModule : Module() {
       val approval = synchronized(lock) { valid(id, raw, Stage.DECIDED)?.also { it.stage = Stage.PUBLISHING } }
         ?: return@AsyncFunction promise.resolve("revoked")
       val ctx = context ?: return@AsyncFunction promise.resolve(drop(approval, "failed"))
-      io.execute { promise.resolve(publish(ctx, approval, source)) }
+      try {
+        io.execute { promise.resolve(publish(ctx, approval, source)) }
+      } catch (_: RejectedExecutionException) {
+        // The module shut down between accepting Save and scheduling the read.
+        promise.resolve(drop(approval, "revoked"))
+      }
     }
 
     // Synchronous on the JavaScript thread: recorded before it returns. If the final gate is making the copy
@@ -439,16 +445,16 @@ class TraceBuddyActionsModule : Module() {
 
   // Module executor only.
   private fun publish(context: Context, approval: Approval, source: String): String {
-    // Retry removing owned leftovers first. The executor is serial, so none of them belongs to a running publish.
-    removeLeftovers(context)
-    // A Cancel recorded while this waited in the queue stops it before anything is decoded or written.
-    if (!stillPublishing(approval)) return "revoked"
-    val picture = readSource(context, source) ?: return drop(approval, "failed")
-    if (!stillPublishing(approval)) return "revoked"
-    if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !hasLegacyWrite(context)) return drop(approval, "denied")
-    val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(picture.ext) ?: "image/png"
-    val name = "$NAME_PREFIX${UUID.randomUUID()}.${picture.ext}"
     return try {
+      // Retry removing owned leftovers first. The executor is serial, so none of them belongs to a running publish.
+      removeLeftovers(context)
+      // A Cancel recorded while this waited in the queue stops it before anything is decoded or written.
+      if (!stillPublishing(approval)) return "revoked"
+      val picture = readSource(context, source) ?: return drop(approval, "failed")
+      if (!stillPublishing(approval)) return "revoked"
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q && !hasLegacyWrite(context)) return drop(approval, "denied")
+      val mime = MimeTypeMap.getSingleton().getMimeTypeFromExtension(picture.ext) ?: "image/png"
+      val name = "$NAME_PREFIX${UUID.randomUUID()}.${picture.ext}"
       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) publishToMediaStore(context, approval, picture, name, mime)
       else publishLegacy(context, approval, picture, name, mime)
     } catch (error: Exception) {

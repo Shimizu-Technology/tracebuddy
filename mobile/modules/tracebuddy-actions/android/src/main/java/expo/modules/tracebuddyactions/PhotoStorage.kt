@@ -11,6 +11,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.provider.MediaStore
 import android.util.Base64
+import java.io.DataInputStream
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
@@ -40,7 +41,7 @@ internal object PhotoStorage {
         else -> return null
       }
       val bytes = runCatching { Base64.decode(source.substring(comma + 1), Base64.DEFAULT) }.getOrNull() ?: return null
-      return if (bytes.isEmpty()) null else Picture(bytes, ext)
+      return if (bytes.size.toLong() in 1L..MAX_BYTES) Picture(bytes, ext) else null
     }
     val uri = Uri.parse(source)
     if (uri.scheme != ContentResolver.SCHEME_FILE) return null
@@ -48,8 +49,15 @@ internal object PhotoStorage {
     // Never app-specific external storage: on Android 9 and earlier other apps with storage permission can read it.
     val roots = listOfNotNull(context.filesDir, context.cacheDir).map { it.canonicalFile }
     if (roots.none { root -> file.path.startsWith(root.path + File.separator) }) return null
-    if (!file.isFile || file.length() > MAX_BYTES) return null
-    return Picture(file.readBytes(), extensionOf(file))
+    val size = file.length()
+    if (!file.isFile || size !in 1L..MAX_BYTES) return null
+    // A file can disappear or change size between the check and the read. Never publish a partial picture.
+    val bytes = ByteArray(size.toInt())
+    DataInputStream(file.inputStream()).use { input ->
+      input.readFully(bytes)
+      if (input.read() != -1) return null
+    }
+    return Picture(bytes, extensionOf(file))
   }
 
   // Module executor only. Saved only once the media scanner says it indexed the file. No callback in time, a null

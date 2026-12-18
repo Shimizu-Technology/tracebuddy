@@ -234,6 +234,13 @@ await scenario('sources: both Photos captures, the Kotlin source rules, the ≤9
   const source = between(kotlin, 'fun readSource(', '\n  }\n')
   assert.match(source, /startsWith\("data:image\/"\)/, 'reads an in-memory capture')
   assert.match(source, /context\.filesDir, context\.cacheDir/, 'or a file in internal storage only')
+  assert.match(source, /size !in 1L\.\.MAX_BYTES/, 'reject an empty or oversized paper photo before allocation')
+  assert.match(source, /input\.readFully\(bytes\)\s+if \(input\.read\(\) != -1\) return null/, 'reject a file that shrank or grew during the read')
+  const publish = between(kotlin, 'private fun publish(', 'private fun publishToMediaStore(')
+  assert.match(publish, /return try \{[\s\S]*readSource\(context, source\)[\s\S]*catch \(error: Exception\)[\s\S]*drop\(approval, "failed"\)/,
+    'a read error must retire the approval and return a result to the waiting Save')
+  assert.match(kotlin, /catch \(_: RejectedExecutionException\) \{[^}]*promise\.resolve\(drop\(approval, "revoked"\)\)/,
+    'shutdown before the read must also resolve Save')
   const legacy = between(kotlin, 'private fun publishLegacy(', '// End legacy publication')
   const gate = between(legacy, '// Final gate (legacy)', '// End final gate (legacy)')
   assert.match(gate, /if \(!gateOpen\(approval\)\) return@synchronized/, 'the approval is checked at the handoff')
