@@ -144,8 +144,10 @@ await check('a failed Save a copy shows one alert whose Try again saves the same
 const font = (file: string) => {
   const nunito = opentype.parse(Uint8Array.from(readFileSync(new URL(`../mobile/node_modules/@expo-google-fonts/nunito/${file}`, import.meta.url))).buffer)
   const { ascender, descender, lineGap } = nunito.tables.hhea
+  const { usWinAscent, usWinDescent } = nunito.tables.os2
   return {
-    lineHeight: (ascender - descender + lineGap) / nunito.unitsPerEm,
+    // iOS lays lines out from hhea, Android from the OS/2 win metrics: plan for the taller of the two.
+    lineHeight: Math.max(ascender - descender + lineGap, usWinAscent + usWinDescent) / nunito.unitsPerEm,
     width: (text: string) => [...text].reduce((sum, letter) => sum + (nunito.charToGlyph(letter).advanceWidth ?? 0), 0) / nunito.unitsPerEm,
   }
 }
