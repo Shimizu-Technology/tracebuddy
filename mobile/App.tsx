@@ -52,7 +52,7 @@ import {
 import { beginLegacyClear, cachedWorkReachable, clearRemovedNothing } from './src/data/legacyClearSession'
 import type { LibraryReplayRepairReason } from './src/data/libraryReplay'
 import { libraryRecoveryText } from './src/data/libraryRecoveryText'
-import { previousWorkStorage, queueDrawingPreferencesOperation, readLocalSetting, writeLocalSetting } from './src/data/nativeStorage'
+import { previousWorkStorage, queueDrawingPreferencesOperation, readLocalSetting, readLocalSettingInQueue, writeLocalSetting } from './src/data/nativeStorage'
 import { withoutPaperKeepsakes } from './src/data/paperKeepsakeModel'
 import {
   parentSetupSeenValue, parseDrawingPreferences, parseFamilyActivity, parseLearningProgress, parseModePreference,
@@ -262,7 +262,8 @@ function storedUploadedImageUrisFromSession(session: SavedPracticeSession | null
 }
 
 async function storedResumeImageUris() {
-  const raw = await readLocalSetting(resumeContextKey)
+  // Runs inside the library queue during image cleanup: never waits on a queue.
+  const raw = await readLocalSettingInQueue(resumeContextKey)
   const context = parseResumeContext(raw)
   const source = normalizePracticeSource(context?.source)
   return source?.uploadedImage?.uri ? [source.uploadedImage.uri] : []

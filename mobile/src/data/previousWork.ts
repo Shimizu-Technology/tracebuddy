@@ -572,8 +572,17 @@ export function createPreviousWorkStorage(
     return sessions
   }
 
+  /** Whole-library admission (backup restore): nothing pending, damaged or clearing anywhere. Throws the cause. */
+  async function admitLibraryInQueue() {
+    const barrier = await settleInQueue()
+    if (barrier.pending) throw barrierError(barrier)
+  }
+
   return {
     queuePreviousWorkWrite,
+    /** Finishes a confirmed Delete all and replays what it can. Blocked work stays held for its own admission. */
+    settleLibraryInQueue: async () => { await settleInQueue() },
+    admitLibraryInQueue,
     readSessionInQueue,
     readSessionsInQueue,
     readSessionsForImageCleanupInQueue: () => readSessionsInQueue(undefined, true),

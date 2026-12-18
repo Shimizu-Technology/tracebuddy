@@ -1,11 +1,11 @@
-import AsyncStorage from '@react-native-async-storage/async-storage'
-
 import type { DrawingLesson } from '../../../../shared/lessons/drawingLessons'
 import type { OperationGuard } from '../../../practiceOperations'
 import { parseLearningProgress } from '../../data/localSettings'
 import { leaseAfterOwnRemoval } from '../../data/previousWork'
 import type { DrawingLease, LeaseStatus } from '../../data/previousWork'
-import { previousWorkStorage, queueDrawingPreferencesOperation, readLocalSetting, writeLocalSetting } from '../../data/nativeStorage'
+import {
+  previousWorkStorage, queueDrawingPreferencesOperation, readLocalSetting, readLocalSettingInQueue, writeLocalSetting, writeLocalSettingInQueue,
+} from '../../data/nativeStorage'
 import { learningProgressKey, lessonMutedKey } from '../../data/storageKeys'
 import { preserveLessonDrawing, recordLessonProgress } from './lessonPractice'
 
@@ -13,10 +13,15 @@ export async function readLessonProgress() {
   return parseLearningProgress(await readLocalSetting(learningProgressKey))
 }
 
+/** Inside a queue. Like every setting, progress is neither read nor written while a Delete all is unfinished. */
+async function readLessonProgressInQueue() {
+  return parseLearningProgress(await readLocalSettingInQueue(learningProgressKey))
+}
+
 export function saveLessonProgress(lesson: DrawingLesson, step: number, finished = false) {
   return queueDrawingPreferencesOperation(async () => {
-    const progress = await readLessonProgress()
-    await AsyncStorage.setItem(learningProgressKey, JSON.stringify(recordLessonProgress(progress, lesson, step, finished)))
+    const progress = await readLessonProgressInQueue()
+    await writeLocalSettingInQueue(learningProgressKey, JSON.stringify(recordLessonProgress(progress, lesson, step, finished)))
   })
 }
 
@@ -26,8 +31,8 @@ export function saveLessonProgress(lesson: DrawingLesson, step: number, finished
  */
 export function restartSavedLesson(lesson: DrawingLesson, lease: DrawingLease, isCurrent: OperationGuard): Promise<LeaseStatus | 'revoked'> {
   const resetProgress = async () => {
-    const progress = await readLessonProgress()
-    await AsyncStorage.setItem(learningProgressKey, JSON.stringify(recordLessonProgress(progress, lesson, 0)))
+    const progress = await readLessonProgressInQueue()
+    await writeLocalSettingInQueue(learningProgressKey, JSON.stringify(recordLessonProgress(progress, lesson, 0)))
   }
   // Keep the finished picture in My drawings before resetting the reusable
   // lesson slot. A retry uses the same archive ID if the app stops mid-reset.

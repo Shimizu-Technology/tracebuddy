@@ -361,6 +361,8 @@ runInNewContext(restartJs, {
         previousWorkStorage: lessonDrawingStorage,
         queueDrawingPreferencesOperation: createOperationQueue(),
         readLocalSetting: nativeAdapter.getItem,
+        readLocalSettingInQueue: nativeAdapter.getItem,
+        writeLocalSettingInQueue: nativeAdapter.setItem,
       }
       case '../../data/previousWork': return previousWork
       case '../../data/storageKeys': return { learningProgressKey, lessonMutedKey }

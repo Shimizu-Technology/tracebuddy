@@ -5,7 +5,7 @@ import { createOperationQueue, writeIfCurrent } from '../../practiceOperations'
 import type { OperationGuard } from '../../practiceOperations'
 import { createDrawingRecords, drawingRecordFolder } from './drawingRecords'
 import { createArtFavoritePreference } from './favoritePreference'
-import { createLibraryReplayStore, libraryReplayFolder } from './libraryReplay'
+import { createLibraryReplayStore, LibraryReplayRepairError, libraryReplayFolder } from './libraryReplay'
 import { practiceImageFolder } from './practiceSource'
 import { createPreviousWorkStorage } from './previousWork'
 import { localSettingKeys } from './storageKeys'
@@ -91,7 +91,33 @@ export const previousWorkStorage = createPreviousWorkStorage(AsyncStorage, files
   clearImagesInQueue: clearStoredImagesInQueue,
 })
 
-export function readLocalSetting(key: LocalSettingKey) {
+/**
+ * Settings follow the library's Delete all. While any clear marker is present (a clear running, one that failed
+ * after it was confirmed, or a damaged marker) no setting is read or written in a queue: a cached choice can't be
+ * written back over the clear, and a damaged marker never lets anything through or authorizes removal.
+ */
+async function settingsHold() {
+  const state = libraryReplay ? await libraryReplay.readClearMarker() : 'none'
+  if (state === 'none') return null
+  return new LibraryReplayRepairError(state === 'damaged' ? 'corrupt-clear-marker' : 'pending-operation', 'Delete all is still finishing')
+}
+
+/** Outside the queues: a confirmed Delete all left unfinished finishes before any setting is read. */
+async function finishPendingClear() {
+  if (!await settingsHold()) return false
+  await previousWorkStorage.queuePreviousWorkWrite(() => previousWorkStorage.settleLibraryInQueue())
+  return true
+}
+
+/** For callers that already hold a queue. Never waits on either queue. */
+export async function readLocalSettingInQueue(key: LocalSettingKey) {
+  const held = await settingsHold()
+  if (held) throw held
+  return AsyncStorage.getItem(key)
+}
+
+export async function readLocalSetting(key: LocalSettingKey) {
+  if (await finishPendingClear()) return queueDrawingPreferencesOperation(() => readLocalSettingInQueue(key))
   return AsyncStorage.getItem(key)
 }
 
@@ -99,12 +125,23 @@ export function writeLocalSetting(key: LocalSettingKey, serialize: () => string,
   return queueDrawingPreferencesOperation(() => writeIfCurrent(isCurrent, () => writeLocalSettingInQueue(key, serialize())))
 }
 
-export function writeLocalSettingInQueue(key: LocalSettingKey, value: string) {
-  return AsyncStorage.setItem(key, value)
+export async function writeLocalSettingInQueue(key: LocalSettingKey, value: string) {
+  const held = await settingsHold()
+  if (held) throw held
+  await AsyncStorage.setItem(key, value)
 }
 
-export const artFavoritePreference = createArtFavoritePreference(
-  readLocalSetting,
-  writeLocalSettingInQueue,
-  queueDrawingPreferencesOperation,
-)
+const artFavorites = createArtFavoritePreference(readLocalSettingInQueue, writeLocalSettingInQueue, queueDrawingPreferencesOperation)
+
+/** Reading favorites can migrate them (a write), so a pending Delete all finishes first here too. */
+export const artFavoritePreference = {
+  readInQueue: artFavorites.readInQueue,
+  read: async () => {
+    await finishPendingClear()
+    return artFavorites.read()
+  },
+  toggle: async (id: string) => {
+    await finishPendingClear()
+    return artFavorites.toggle(id)
+  },
+}
