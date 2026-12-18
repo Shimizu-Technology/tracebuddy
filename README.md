@@ -66,7 +66,7 @@ TraceBuddy remains deliberately local-first.
 
 - Experimental Paper Lock uses native ARKit and RealityKit on supported iPhones and iPads. Regular camera tracing is available separately.
 - AR sessions, camera frames, anchors, and guide textures are processed on-device and are not persisted or uploaded.
-- No drawing backend. The [web analytics integration](src/lib/analytics.ts) can enable autocapture and allow session replay when configured. The public bundle checked on December 18, 2026 matched a build with analytics disabled after normalizing the build stamp. See the [privacy follow-up](docs/DRAWING_PLAN.md#1-protect-work-and-make-setup-trustworthy).
+- The web app has no drawing backend, analytics or session replay. `npm run check:privacy` checks the local web build against [the privacy policy](public/privacy.html) and monitors requests during a drawing session in Chromium. Native builds and the live site need separate checks.
 - No image/video upload
 - No remote or server-side image processing
 - Live preview frames stay local. Snap saves a still when requested. Previous Work, practice strokes, custom words, selected images, favorites, recents, guided-lesson progress, parent-setup completion, and a saved alignment may persist in private browser/app storage until deleted.
@@ -119,14 +119,20 @@ The mobile app uses native camera, a local RealityKit Expo module, local image p
 npm run check
 ```
 
-Build first, then start a production preview in one terminal:
+The full web privacy check runs separately. It builds a temporary bundle with a dummy analytics key and starts its own local preview. It needs Chrome or Chromium. Set `CHECK_CHROME` to the browser executable if needed.
+
+```bash
+npm run check:privacy
+```
+
+For the other browser checks, build and start a production preview in one terminal.
 
 ```bash
 npm run build
 npm run preview
 ```
 
-In another terminal, run the browser checks against that preview:
+Run these checks against that preview in another terminal.
 
 ```bash
 CHECK_URL=http://127.0.0.1:4173 npm run check:viewports
