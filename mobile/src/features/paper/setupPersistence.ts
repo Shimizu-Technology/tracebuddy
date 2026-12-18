@@ -61,7 +61,7 @@ export function createSetupStore(io: SetupIO, queue: OperationQueue) {
     },
     /**
      * The stored record with this orientation's unsaved edit merged in, read after every save queued before.
-     * Rejects with StaleSetupError when the setup was reset while it was reading.
+     * Rejects with StaleSetupError when the setup was reset while it was reading, whether or not the read worked.
      */
     load(orientation: ScreenOrientation) {
       const admitted = generation
@@ -69,6 +69,8 @@ export function createSetupStore(io: SetupIO, queue: OperationQueue) {
         if (admitted !== generation) throw new StaleSetupError()
         const latest = unsaved.get(orientation)
         return latest ? serializeRememberedSetup(raw, orientation, latest.setup) : raw
+      }, (error: unknown) => {
+        throw admitted === generation ? error : new StaleSetupError()
       })
     },
     invalidate() {

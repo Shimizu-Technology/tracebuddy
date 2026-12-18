@@ -1,10 +1,10 @@
 import { useCallback, useMemo } from 'react'
 import { StyleSheet, View } from 'react-native'
-import type { AccessibilityActionEvent } from 'react-native'
+import type { AccessibilityActionEvent, ViewStyle } from 'react-native'
 import { Image } from 'expo-image'
 import { GestureDetector } from 'react-native-gesture-handler'
 import Animated, { useAnimatedStyle, withTiming } from 'react-native-reanimated'
-import type { SharedValue } from 'react-native-reanimated'
+import type { AnimatedStyle, SharedValue } from 'react-native-reanimated'
 import { SvgXml } from 'react-native-svg'
 
 import { theme } from '../../ui/theme'
@@ -14,11 +14,14 @@ import type { Point, Size } from './paperModel'
 import type { PaperPicture } from './paperPicture'
 import { paperTheme } from './paperTheme'
 import type { SetupEdit } from './setupTracker'
+import { readPose, syncRenderScale } from './syncedValue'
+import type { GuideSync } from './syncedValue'
 import { useGuideGesture } from './useGuideGesture'
 import type { SceneLiftValues } from './useSceneLift'
 
 const cameraLimits = paperTheme.scale
 
+/** The guide's shared values, for worklets. JS code reads and writes them through GuideSync (syncedValue.ts). */
 export type GuideValues = {
   x: SharedValue<number>
   y: SharedValue<number>
@@ -107,6 +110,7 @@ export function GuideLayer({ picture, guideSvg, values, renderScale, page, cente
 type TouchProps = {
   pictureName: string
   values: GuideValues
+  guide: GuideSync
   renderScale: SharedValue<number>
   page: Size
   center: Point
@@ -114,6 +118,8 @@ type TouchProps = {
   locked: boolean
   gestureActive: SharedValue<number>
   lift: SceneLiftValues
+  /** The lift as a style, for the VoiceOver box. */
+  sceneStyle: AnimatedStyle<ViewStyle>
   onGestureStart: () => SetupEdit | null
   onGestureEnd: (edit?: SetupEdit | null) => void
   onAdjust: () => void
@@ -122,12 +128,13 @@ type TouchProps = {
 /**
  * Full-screen touch and VoiceOver surface sitting above the lifted camera+guide scene and below chrome.
  * Keeping the GestureDetector in unlifted screen space keeps corner handles and two-finger gestures
- * reachable even when More temporarily scales the scene down, and avoids transform feedback loops.
+ * reachable even when More temporarily scales the scene down, and avoids transform feedback loops. Only the
+ * VoiceOver box moves with the scene, so its focus ring stays on the guide.
  */
-export function GuideTouchLayer({ pictureName, values, renderScale, page, center, stage, locked, gestureActive, lift, onGestureStart, onGestureEnd, onAdjust }: TouchProps) {
-  const { x, y, scale, rotation } = values
+export function GuideTouchLayer({ pictureName, values, guide, renderScale, page, center, stage, locked, gestureActive, lift, sceneStyle, onGestureStart, onGestureEnd, onAdjust }: TouchProps) {
+  const { scale } = values
   const onEnd = useCallback((edit?: SetupEdit | null) => {
-    renderScale.set(scale.get())
+    syncRenderScale(renderScale, scale)
     onGestureEnd(edit)
   }, [onGestureEnd, renderScale, scale])
   const gesture = useGuideGesture({
@@ -145,26 +152,27 @@ export function GuideTouchLayer({ pictureName, values, renderScale, page, center
 
   function onAccessibilityAction(event: AccessibilityActionEvent) {
     if (locked) return
-    const next = accessibilityPose({ x: x.get(), y: y.get(), scale: scale.get(), rotation: rotation.get() }, event.nativeEvent.actionName, cameraLimits)
-    scale.set(next.scale)
-    rotation.set(next.rotation)
-    renderScale.set(next.scale)
+    const next = accessibilityPose(readPose(guide), event.nativeEvent.actionName, cameraLimits)
+    guide.scale.write(next.scale)
+    guide.rotation.write(next.rotation)
+    syncRenderScale(renderScale, scale)
     onAdjust()
   }
 
   return (
     <GestureDetector gesture={gesture}>
       <View style={StyleSheet.absoluteFill} collapsable={false}>
-        <View
-          accessible
-          accessibilityRole="adjustable"
-          accessibilityLabel={`${pictureName} picture`}
-          accessibilityHint={locked ? 'Locked.' : 'Drag to move, pinch to resize, twist to turn. Swipe up or down to change the size; more actions are in the actions rotor.'}
-          accessibilityActions={locked ? [] : guideAccessibilityActions}
-          onAccessibilityAction={onAccessibilityAction}
-          pointerEvents="none"
-          style={[styles.accessibilityBox, { left: center.x - page.width / 2, top: center.y - page.height / 2, width: page.width, height: page.height }]}
-        />
+        <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, sceneStyle]}>
+          <View
+            accessible
+            accessibilityRole="adjustable"
+            accessibilityLabel={`${pictureName} picture`}
+            accessibilityHint={locked ? 'Locked.' : 'Drag to move, pinch to resize, twist to turn. Swipe up or down to change the size; more actions are in the actions rotor.'}
+            accessibilityActions={locked ? [] : guideAccessibilityActions}
+            onAccessibilityAction={onAccessibilityAction}
+            style={[styles.accessibilityBox, { left: center.x - page.width / 2, top: center.y - page.height / 2, width: page.width, height: page.height }]}
+          />
+        </Animated.View>
       </View>
     </GestureDetector>
   )
