@@ -41,6 +41,7 @@ import { CameraPermissionScreen } from './PermissionCard'
 import { pictureRouteParams, resolvePaperPicture, stickHandoffIntent } from './paperPicture'
 import type { PaperParams, PaperPicture } from './paperPicture'
 import { useCameraAccess } from './useCameraAccess'
+import { useStickExit } from './useStickExit'
 import { useChildModeGuard } from './useChildModeGuard'
 import { useGuideGesture } from './useGuideGesture'
 import { usePhotoLease } from './usePhotoLease'
@@ -123,16 +124,12 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
   const livePose = useRef<ARPose | null>(null)
   const [owner] = useState(() => ({}))
   const navigation = useNavigation()
-  // The switch that opened this screen was interrupted before AR started (or the route names no valid one): go
-  // back to the same picture on the camera screen, which gives its camera back. Never a blank screen.
-  const leftExpired = useRef(false)
-  const leaveExpired = useCallback(() => {
-    if (leftExpired.current) return
-    leftExpired.current = true
+  const exit = useStickExit(handoff, owner)
+  const close = useCallback(() => exit(() => {
     if (router.canGoBack()) router.back()
     else router.replace({ pathname: '/paper/[id]', params: pictureRouteParams(params) })
-  }, [params])
-  useEffect(() => { if (handoff < 0) leaveExpired() }, [handoff, leaveExpired])
+  }), [exit, params])
+  useEffect(() => { if (handoff < 0) close() }, [handoff, close])
   const [toast, setToast] = useState<string | null>(null)
   const [opacity, setOpacity] = useState<number>(paperTheme.fade.initial)
   const fade = useSharedValue<number>(paperTheme.fade.initial)
@@ -312,8 +309,8 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
         reduceMotion={reduceMotion}
         onAllow={camera.retry}
         onOpenSettings={camera.openSettings}
-        onDrawOnScreen={canDrawInstead ? () => drawOnScreenInstead(navigation, params, photoUri) : undefined}
-        onClose={() => router.back()}
+        onDrawOnScreen={canDrawInstead ? () => exit(() => drawOnScreenInstead(navigation, params, photoUri)) : undefined}
+        onClose={close}
       />
     )
   }
@@ -348,7 +345,7 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
               handoffIntent={handoff}
               onStateChange={(event) => {
                 if (event.nativeEvent.handoff === 'expired') {
-                  leaveExpired()
+                  close()
                   return
                 }
                 const next = normalizeARNativeState(event.nativeEvent)
@@ -378,7 +375,7 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
         </View>
       </GestureDetector>
 
-      {controls ? <TopBar top={insets.top + theme.space.sm} {...sides} onClose={() => router.back()} action={{ glyph: ArrowCounterClockwiseIcon, label: 'Start over', onPress: reset }} /> : null}
+      {controls ? <TopBar top={insets.top + theme.space.sm} {...sides} onClose={close} action={{ glyph: ArrowCounterClockwiseIcon, label: 'Start over', onPress: reset }} /> : null}
       <Pill
         text={errorKey === guideKey || line.status === 'error' ? 'The picture couldn’t be prepared. Tap Page to try again.'
           : !guideUri ? 'Getting your picture ready…'
@@ -412,7 +409,7 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
         />
       ) : null}
       {phase === 'celebrating' ? (
-        <Celebration picture={picture} reduceMotion={reduceMotion} onKeepTracing={() => dispatch({ type: 'keepTracing' })} onNewPicture={() => router.dismissTo('/')} />
+        <Celebration picture={picture} reduceMotion={reduceMotion} onKeepTracing={() => dispatch({ type: 'keepTracing' })} onNewPicture={() => exit(() => router.dismissTo('/'))} />
       ) : null}
     </View>
   )

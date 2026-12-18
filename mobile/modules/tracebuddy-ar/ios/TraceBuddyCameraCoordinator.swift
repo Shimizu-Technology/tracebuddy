@@ -111,7 +111,7 @@ struct TraceBuddyShot: Sendable {
   let height: Int
 }
 
-/// The ordinary camera's AVCaptureSession. Everything here runs on one serial queue: configuration, start,
+/// The ordinary camera's AVCaptureSession. One serial queue handles configuration, start,
 /// stop, still capture and sampling the session for its notifications. Starting follows TraceBuddySessionCore,
 /// which this engine drives. Stopping bumps the capture epoch, so a still that finishes afterwards is deleted
 /// instead of returned, and the stop is reported only after every outstanding still has drained.
@@ -127,7 +127,6 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
   private var configured = false
   private var hasDevice = true
   private var liveGeneration: Int?
-  private var epoch = 0
   private var captures: [Int64: TraceBuddyPhotoCapture] = [:]
 
   private static var shotDirectory: URL {
@@ -161,7 +160,6 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
   }
 
   func beginRun(generation: Int) {
-    epoch += 1
     liveGeneration = generation
   }
 
@@ -169,7 +167,6 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
   func stop(completion: @escaping @Sendable (Bool) -> Void) {
     queue.async {
       self.liveGeneration = nil
-      self.epoch += 1
       self.runs.next()
       if self.session.isRunning { self.session.stopRunning() }
       self.drain.notify(queue: self.queue) { completion(!self.session.isRunning) }
@@ -178,16 +175,16 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
 
   /// An interruption or loss of focus: a still in flight is no longer wanted.
   func revokeStills() {
-    queue.async { self.epoch += 1 }
+    runs.revokeStills()
   }
 
-  func capture(generation: Int, quality: Double, orientation: AVCaptureVideoOrientation,
+  func capture(generation: Int, revision: Int, quality: Double, orientation: AVCaptureVideoOrientation,
                completion: @escaping @Sendable (Result<TraceBuddyShot, TraceBuddyCaptureError>) -> Void) {
     queue.async {
       guard self.liveGeneration == generation, self.session.isRunning, !self.session.isInterrupted else {
         return completion(.failure(.notRunning))
       }
-      let epoch = self.epoch
+      guard revision == self.runs.stillRevision else { return completion(.failure(.stale)) }
       if let connection = self.photoOutput.connection(with: .video), connection.isVideoOrientationSupported {
         connection.videoOrientation = orientation
       }
@@ -203,8 +200,12 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
             self.captures[id] = nil
             self.drain.leave()
           }
-          guard epoch == self.epoch, self.liveGeneration == generation else { return completion(.failure(.stale)) }
+          guard revision == self.runs.stillRevision, self.liveGeneration == generation else { return completion(.failure(.stale)) }
           guard let data, let shot = Self.write(data) else { return completion(.failure(.failed)) }
+          guard revision == self.runs.stillRevision else {
+            Self.discard(shot.uri)
+            return completion(.failure(.stale))
+          }
           completion(.success(shot))
         }
       }

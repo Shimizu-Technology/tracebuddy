@@ -512,3 +512,40 @@ await (async () => {
     assert.equal(opened.length, 1, 'a repeated stop never reopens it')
   }
 })()
+
+// Close, a system Back and the expired-intent callback can all arrive before the view unmounts.
+for (const routeExit of ['close', 'system Back']) {
+  const runtime = createHookRuntime()
+  let beforeRemove: ((event: { defaultPrevented: boolean }) => void) | undefined
+  let locked = true
+  const calls: string[] = []
+  const navigation = {
+    addListener: (event: string, listener: typeof beforeRemove) => {
+      assert.equal(event, 'beforeRemove')
+      beforeRemove = listener
+      return () => { beforeRemove = undefined }
+    },
+  }
+  const { useStickExit } = loadHookModule<typeof import('../mobile/src/features/paper/useStickExit')>(
+    'mobile/src/features/paper/useStickExit.ts', {
+      react: runtime.React,
+      'expo-router': { useNavigation: () => navigation },
+      './childModeState': { childModeState: { has: () => locked } },
+      '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { endCameraHandoff: (id: number) => calls.push('end ' + id) },
+    },
+  )
+  const exit = runtime.render(useStickExit, 17, {})
+  const back = () => calls.push('back')
+  beforeRemove!({ defaultPrevented: false })
+  exit(back)
+  locked = false
+  beforeRemove!({ defaultPrevented: true })
+  assert.deepEqual(calls, [], 'a blocked removal keeps the handoff')
+  if (routeExit === 'close') exit(back)
+  else beforeRemove!({ defaultPrevented: false })
+  assert.equal(calls[0], 'end 17', 'the grant is revoked before navigation or unmount')
+  exit(back) // late expiry
+  assert.deepEqual(calls, routeExit === 'close' ? ['end 17', 'back'] : ['end 17'])
+  runtime.unmount()
+  assert.equal(beforeRemove, undefined)
+}

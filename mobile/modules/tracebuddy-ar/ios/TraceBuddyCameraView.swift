@@ -347,12 +347,15 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
       promise.reject("ERR_CAMERA_NOT_READY", "The camera is not ready")
       return
     }
-    coordinator.engine.capture(generation: generation, quality: quality, orientation: videoOrientation) { result in
+    // Keep the original revision through file encoding and the final hop back to the main actor.
+    let runs = coordinator.engine.runs
+    let revision = runs.stillRevision
+    coordinator.engine.capture(generation: generation, revision: revision, quality: quality, orientation: videoOrientation) { result in
       Task { @MainActor [weak self] in
         switch result {
         case .success(let shot):
           // Still this view's live camera on screen? Otherwise the photo is deleted, never handed over.
-          guard let self, self.holding == generation, self.showingLiveFrames else {
+          guard let self, self.holding == generation, self.showingLiveFrames, revision == runs.stillRevision else {
             TraceBuddyCaptureEngine.discard(shot.uri)
             promise.reject("ERR_CAMERA_STALE", "The photo was cancelled")
             return

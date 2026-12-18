@@ -190,7 +190,6 @@ struct TraceBuddyStopCertificate: Equatable, Sendable {
 /// change revives it.
 struct TraceBuddyARAdmission: Equatable, Sendable {
   private(set) var intent: Int?
-  private(set) var admitted = false
   private(set) var expired = false
 
   /// The view may ask the camera coordinator for a grant.
@@ -200,26 +199,40 @@ struct TraceBuddyARAdmission: Equatable, Sendable {
   mutating func setIntent(_ value: Int) {
     guard intent != value else { return }
     intent = value
-    admitted = false
     if value < 0 { expired = true }
   }
 
   /// At the grant, right before the AR session runs. False expires the handoff.
   mutating func admit(_ authority: TraceBuddyHandoffAuthority) -> Bool {
     guard let intent, !expired else { return false }
-    if intent == 0 || admitted { return true }
-    admitted = authority.admit(intent)
-    expired = !admitted
-    return admitted
+    // The authority keeps an admitted screen valid across foregrounding, but only until it leaves.
+    if intent == 0 || authority.admit(intent) { return true }
+    expired = true
+    return false
   }
 }
 
 /// Numbers each run of the capture session. The engine bumps it on its queue whenever it starts or stops the
-/// session, and tags each session snapshot with it there; only the view's live run applies a snapshot
-/// (TraceBuddySessionAction).
+/// session. The notification thread records the run and revokes pending stills in one operation,
+/// before waiting behind configuration or photo encoding on the engine queue.
 final class TraceBuddyRunCounter: @unchecked Sendable {
   private let lock = NSLock()
   private var value = 0
+  private var revision = 0
+
+  var stillRevision: Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return revision
+  }
+
+  @discardableResult
+  func revokeStills() -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    revision += 1
+    return value
+  }
 
   var current: Int {
     lock.lock()
@@ -232,6 +245,7 @@ final class TraceBuddyRunCounter: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     value += 1
+    revision += 1
     return value
   }
 }

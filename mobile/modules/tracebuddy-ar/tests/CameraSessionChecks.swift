@@ -63,6 +63,7 @@ enum CameraSessionChecks {
     admission()
     startGate()
     startupOrdering()
+    delayedObservation()
     connectionProbe()
   }
 
@@ -221,6 +222,8 @@ enum CameraSessionChecks {
       var remount = TraceBuddyARAdmission()
       remount.setIntent(intent)
       expect(remount.admit(authority), "a new guide's AR view on the same screen")
+      authority.end(intent)
+      expect(!view.admit(authority), "a returning grant after Close cannot restart an admitted view")
     }
     do {
       let intent = authority.begin()!
@@ -234,6 +237,15 @@ enum CameraSessionChecks {
       expect(view.expired && !view.mayRequest, "and expires")
       view.setIntent(intent)
       expect(!view.mayRequest && !view.admit(authority), "nothing revives it")
+    }
+    do {
+      let intent = authority.begin()!
+      _ = authority.certifyStop(intent)
+      _ = authority.depart(intent)
+      var view = TraceBuddyARAdmission()
+      view.setIntent(intent)
+      authority.end(intent)
+      expect(!view.admit(authority), "Close before the first grant blocks admission before unmount")
     }
     do {
       var malformed = TraceBuddyARAdmission()
@@ -302,6 +314,42 @@ enum CameraSessionChecks {
       queue.sync {}
       expect(!(cancelled && racing.startCount > 0), "a revoked start never runs")
       expect(cancelled || racing.startCount == 1, "an unrevoked one does")
+    }
+  }
+
+  static func delayedObservation() {
+    let queue = DispatchQueue(label: "check.delayed.engine")
+    let deliver = DispatchQueue(label: "check.delayed.main")
+    let core = TraceBuddySessionCore(queue: queue, deliver: deliver)
+    let session = FakeSession()
+    let delivered = Delivered()
+    // A has stopped. Its error arrives after B is requested but before the engine starts B.
+    core.runs.next()
+    queue.suspend()
+    core.start(generation: 2, driver: session) { delivered.started($0) }
+    core.observe(.failed, driver: session) { delivered.snapshot($0) }
+    queue.resume()
+    queue.sync {}
+    deliver.sync {}
+    guard case .running(let run, _)? = delivered.result else { return expect(false, "B started") }
+    expect(delivered.events.allSatisfy { TraceBuddySessionAction.of($0, liveRun: run) == .ignore },
+           "a delayed error from A cannot stop B")
+
+    // A file write or the main-thread delivery can hold up notification handling. The photo must
+    // already be invalid before either queue resumes, even if the interruption has since ended.
+    for loss in [TraceBuddySessionSnapshot.Kind.interrupted, .failed] {
+      let shot = core.runs.stillRevision
+      queue.suspend()
+      deliver.suspend()
+      core.observe(loss, driver: session) { delivered.snapshot($0) }
+      core.observe(.interruptionEnded, driver: session) { delivered.snapshot($0) }
+      let invalidDuringWrite = core.runs.stillRevision != shot
+      queue.resume()
+      queue.sync {}
+      let invalidBeforeDelivery = core.runs.stillRevision != shot
+      deliver.resume()
+      deliver.sync {}
+      expect(invalidDuringWrite && invalidBeforeDelivery, "loss invalidates the photo before observers can run")
     }
   }
 

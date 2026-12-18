@@ -135,8 +135,10 @@ final class TraceBuddySessionCore: @unchecked Sendable {
   /// From any thread: an AVFoundation notification, sampled on the engine queue and delivered in order.
   func observe(_ kind: TraceBuddySessionSnapshot.Kind, driver: TraceBuddySessionDriver,
                handler: @escaping @Sendable (TraceBuddySessionSnapshot) -> Void) {
+    // Keep the originating run even if another start is already ahead of this read on the queue.
+    let run = kind == .interruptionEnded ? runs.current : runs.revokeStills()
     queue.async {
-      let snapshot = TraceBuddySessionSnapshot(run: self.runs.current, kind: kind, interrupted: driver.isInterrupted)
+      let snapshot = TraceBuddySessionSnapshot(run: run, kind: kind, interrupted: driver.isInterrupted)
       self.deliver.async { handler(snapshot) }
     }
   }
