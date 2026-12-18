@@ -1,5 +1,8 @@
 // Done, Back and Save again at the canvas input boundary: the real DrawingCanvas recognizer and the hook together.
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { runInNewContext } from 'node:vm'
+import ts from 'typescript'
 import type { PracticeStroke } from '../mobile/practiceStorageModel'
 import type { CanvasHandle } from '../mobile/src/features/draw/DrawingCanvas'
 import { mountCanvas } from './native-canvas-harness'
@@ -158,4 +161,85 @@ await check('switching the canvas off keeps a dot once, and still drops pinches,
     assert.equal(strokesOf(editor.render().session)?.length, 1, 'a fill tap after the canvas is back is applied')
     editor.unmount()
   }
+})
+
+// Exercise the screen's actual controls against the queued recognizer and library.
+// Holding navigation here lets us deliver another press after the write but before focus returns.
+function drawingActions({ editor, pen }: Awaited<ReturnType<typeof queuedCanvas>>) {
+  const source = readFileSync(new URL('../mobile/src/features/draw/DrawScreen.tsx', import.meta.url), 'utf8')
+  const ast = ts.createSourceFile('DrawScreen.tsx', source, ts.ScriptTarget.ES2023, true, ts.ScriptKind.TSX)
+  const declarations: string[] = []
+  let undo = ''
+  let focus = ''
+  function visit(node: ts.Node) {
+    if (ts.isFunctionDeclaration(node) && node.name && ['transact', 'finish', 'undo'].includes(node.name.text)) {
+      declarations.push(node.getText())
+    }
+    if (ts.isJsxAttribute(node) && node.name.getText() === 'onUndo' && node.initializer && ts.isJsxExpression(node.initializer)) {
+      undo = node.initializer.expression!.getText()
+    }
+    if (ts.isCallExpression(node) && node.expression.getText() === 'useFocusEffect' && ts.isCallExpression(node.arguments[0])) {
+      focus = node.arguments[0].arguments[0].getText()
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(ast)
+  assert.ok(undo && focus)
+  let pushes = 0
+  const code = ts.transpileModule(declarations.join('\n') + '\n;({ finish, undo: ' + undo + ', focus: ' + focus + ' })', {
+    compilerOptions: { target: ts.ScriptTarget.ES2023 },
+  }).outputText
+  const actions = runInNewContext(code, {
+    ...editor.view, canvas: { current: pen.handle }, running: { current: false }, returningFromDone: editor.done,
+    setBusy() {}, afterDelete() {}, setMoreOpen() {}, afterMore: { current: null },
+    router: { push() { pushes++ } },
+  })
+  return { ...actions, pushes: () => pushes }
+}
+
+await check('Undo waits for the last lifted stroke before removing it and Done saves the earlier stroke', async () => {
+  const canvas = await queuedCanvas()
+  const { io, first, pen, editor, drain } = canvas
+  pen.draw(1, 20)
+  await drain()
+  const original = editor.render().session.strokes[0].path
+  const actions = drawingActions(canvas)
+  pen.draw(2, 100)
+  assert.equal(pen.strokes.length, 1, 'the second commit is still queued for JS')
+  actions.undo()
+  await drain()
+  actions.finish()
+  await drain()
+  assert.equal(actions.pushes(), 1)
+  const saved = await relaunchRead(io, first.sessionId)
+  assert.deepEqual(saved?.strokes.map((stroke) => stroke.path), [original])
+  editor.unmount()
+})
+
+await check('Done owns one finish and one push until Keep drawing returns focus', async () => {
+  const canvas = await queuedCanvas()
+  const { disk, pen, editor, drain } = canvas
+  const actions = drawingActions(canvas)
+  const writes = () => disk.log.filter((entry) => entry.startsWith('write ')).length
+  pen.draw(1)
+  await drain()
+  actions.finish()
+  await drain()
+  assert.equal(actions.pushes(), 1)
+  pen.draw(3, 150)
+  actions.finish()
+  await drain()
+  assert.equal(actions.pushes(), 1, 'second press before navigation')
+  assert.equal(pen.strokes.length, 1, 'no extra marks while waiting for navigation')
+  assert.equal(writes(), 1, 'only one finish revision')
+  actions.focus()
+  await drain()
+  pen.draw(2)
+  await drain()
+  actions.finish()
+  await drain()
+  assert.equal(actions.pushes(), 2, 'a new finish works after returning')
+  assert.equal(writes(), 2)
+  assert.equal(editor.render().session.strokes.length, 2)
+  editor.unmount()
 })

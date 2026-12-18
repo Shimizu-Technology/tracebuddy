@@ -145,12 +145,14 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
     if (returningFromDone.current) {
       void refreshStamp(returningFromDone.current)
       returningFromDone.current = null
+      release()
+      setBusy(false)
     } else void verify() // A Delete or restore made on another screen shows at once, not at the next stroke.
     const notice = afterMore.current
     afterMore.current = null
     if (notice === 'leave') navigation.goBack()
     if (notice === 'changed') alertChangedElsewhere(() => offerCopy.current())
-  }, [navigation, refreshStamp, verify]))
+  }, [navigation, refreshStamp, release, verify]))
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
@@ -159,7 +161,7 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
     return () => subscription.remove()
   }, [saveInBackground])
 
-  /** One action at a time. Ends any hold `saveLatest` placed on the canvas, whatever the outcome. */
+  /** One action at a time. Done keeps its hold until the editor regains focus. */
   async function transact<Result>(action: () => Promise<Result>): Promise<Result | false> {
     if (running.current) return false
     running.current = true
@@ -167,9 +169,11 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
     try {
       return await action()
     } finally {
-      release()
       running.current = false
-      setBusy(false)
+      if (!returningFromDone.current) {
+        release()
+        setBusy(false)
+      }
     }
   }
 
@@ -246,7 +250,17 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
     change((value) => ({ ...value, strokes: [...value.strokes, stroke] }))
   }, [change])
 
+  function undo() {
+    if (returningFromDone.current) return
+    void transact(async () => {
+      // The last stroke may already be visible while its JS commit is still queued.
+      await canvas.current?.hold()
+      change((value) => value.strokes.length ? { ...value, strokes: value.strokes.slice(0, -1) } : value)
+    })
+  }
+
   function finish() {
+    if (returningFromDone.current) return
     void transact(async () => {
       const outcome = await saveLatest((value) => ({ ...value, finishedAt: new Date().toISOString() }))
       if (outcome === 'failed') alertSaveFailure(finish)
@@ -282,7 +296,7 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
       onBrushTray={() => setPicker({ kind: 'brushes' })}
       onSize={(markerWidth) => change((value) => ({ ...value, markerWidth }))}
       onTool={pickTool}
-      onUndo={() => change((value) => value.strokes.length ? { ...value, strokes: value.strokes.slice(0, -1) } : value)}
+      onUndo={undo}
       onDone={finish}
     />
   )
