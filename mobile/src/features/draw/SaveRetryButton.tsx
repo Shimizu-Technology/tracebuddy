@@ -7,12 +7,13 @@ import { CaretLeftIcon, CopyIcon, FloppyDiskIcon } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
+import { saveActionSpacing } from './canvasFeedback'
 import { saveActionText } from './saveFeedback'
 import type { SaveActionKind } from './saveFeedback'
 
 /**
- * Floats at the top of the canvas area where `saveActionPlacement` puts it, clear of Zoom out, so the canvas and
- * tools never move. Icon plus words, so a child or caregiver can read what went wrong and what to press.
+ * Floats inside the canvas area where `saveActionPlacement` puts it, clear of Zoom out, so the canvas and tools never
+ * move. Icon plus words, so a child or caregiver can read what went wrong and what to press.
  * A warm outline rather than the coral fill, which stays Done's.
  */
 export function SaveRetryButton({ kind, onPress, disabled, compact, maxWidth, maxTextScale, style }: {
@@ -36,12 +37,12 @@ export function SaveRetryButton({ kind, onPress, disabled, compact, maxWidth, ma
 
 const styles = StyleSheet.create({
   button: {
-    minHeight: theme.target.child, flexDirection: 'row', alignItems: 'center', gap: theme.space.sm,
-    paddingVertical: theme.space.xs, paddingLeft: theme.space.md, paddingRight: theme.space.lg,
+    minHeight: theme.target.child, flexDirection: 'row', alignItems: 'center', gap: saveActionSpacing.regular.gap,
+    paddingVertical: saveActionSpacing.vertical, paddingLeft: saveActionSpacing.regular.left, paddingRight: saveActionSpacing.regular.right,
     backgroundColor: theme.pastels.butter, borderColor: theme.colors.ink, borderWidth: theme.border.emphasis,
     borderRadius: theme.radius.tile,
   },
-  compact: { gap: theme.space.xs, paddingLeft: theme.space.sm, paddingRight: theme.space.sm },
+  compact: { gap: saveActionSpacing.compact.gap, paddingLeft: saveActionSpacing.compact.left, paddingRight: saveActionSpacing.compact.right },
   words: { flexShrink: 1 },
   action: { fontFamily: theme.fontFamily[800] },
 })
