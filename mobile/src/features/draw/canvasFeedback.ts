@@ -31,10 +31,12 @@ export function saveActionPlacement(area: { width: number; height: number }, sid
   const left = onPicture ? offset.x + gap : gap
   const width = onPicture ? side - gap * 2 : full
   const top = Math.max(0, offset.y + gap)
-  // On short rows use a fixed child target with two short, single-line labels.
-  const place = (y: number, maxWidth: number) => ({
-    top: y, left, maxWidth, compact: maxWidth < readable || area.height - y < 2 * target,
-  })
+  // Short rows use short words. Text can always grow 1.6 times, and more in proportion to the room, so a button at the
+  // largest text sizes is as big as its canvas allows.
+  const place = (y: number, maxWidth: number) => {
+    const room = Math.min(maxWidth / readable, (area.height - y) / (2 * target))
+    return { top: y, left, maxWidth, compact: room < 1, maxTextScale: 1.6 * Math.max(1, room) }
+  }
   if (!zoomed) return place(top, width)
   const zoomLeft = area.width - offset.x - gap - target
   const beside = Math.min(width, zoomLeft - gap - left)
