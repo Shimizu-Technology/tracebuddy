@@ -2,8 +2,8 @@ import AsyncStorage from '@react-native-async-storage/async-storage'
 
 import type { DrawingLesson } from '../../../../shared/lessons/drawingLessons'
 import type { OperationGuard } from '../../../practiceOperations'
-import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { parseLearningProgress } from '../../data/localSettings'
+import type { DrawingLease, LeaseStatus } from '../../data/previousWork'
 import { previousWorkStorage, queueDrawingPreferencesOperation, readLocalSetting, writeLocalSetting } from '../../data/nativeStorage'
 import { learningProgressKey, lessonMutedKey } from '../../data/storageKeys'
 import { preserveLessonDrawing, recordLessonProgress } from './lessonPractice'
@@ -19,16 +19,33 @@ export function saveLessonProgress(lesson: DrawingLesson, step: number, finished
   })
 }
 
-export function restartSavedLesson(lesson: DrawingLesson, drawing: SavedPracticeSession, isCurrent: OperationGuard) {
+/**
+ * Draw again. Acts only on the lesson drawing this player knows: one replaced by a restore or another screen, or
+ * deleted, is left alone and reported (`changed`, `deleted`) instead of being archived or reset.
+ */
+export function restartSavedLesson(lesson: DrawingLesson, lease: DrawingLease, isCurrent: OperationGuard): Promise<LeaseStatus | 'revoked'> {
+  const resetProgress = async () => {
+    const progress = await readLessonProgress()
+    await AsyncStorage.setItem(learningProgressKey, JSON.stringify(recordLessonProgress(progress, lesson, 0)))
+  }
   // Keep the finished picture in My drawings before resetting the reusable
   // lesson slot. A retry uses the same archive ID if the app stops mid-reset.
-  return previousWorkStorage.queuePreviousWorkWrite(() => queueDrawingPreferencesOperation(() => preserveLessonDrawing(
-    previousWorkStorage, drawing, isCurrent,
-    async () => {
-      const progress = await readLessonProgress()
-      await AsyncStorage.setItem(learningProgressKey, JSON.stringify(recordLessonProgress(progress, lesson, 0)))
-    },
-  )))
+  return previousWorkStorage.queuePreviousWorkWrite(() => queueDrawingPreferencesOperation(async () => {
+    if (!isCurrent()) return 'revoked'
+    const { status, committed } = await previousWorkStorage.checkLeaseInQueue(lease)
+    if (status !== 'current') return status
+    // Nothing readable to archive from a slot this player had saved: leave it for repair rather than lose it.
+    if (!committed && lease.base !== null) return 'revoked'
+    if (committed) {
+      if (!await preserveLessonDrawing(previousWorkStorage, committed, isCurrent, resetProgress)) return 'revoked'
+    } else {
+      await resetProgress()
+      if (!isCurrent()) return 'revoked'
+    }
+    lease.base = null
+    lease.unconfirmed = []
+    return 'current'
+  }))
 }
 
 export async function readLessonMuted() {

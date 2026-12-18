@@ -4,7 +4,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import type { DrawingLesson } from '../shared/lessons/drawingLessons'
 import { parseLearningProgress } from '../mobile/src/data/localSettings'
-import { createPreviousWorkStorage, previousWorkSessionKey, serializePreviousWorkIndex } from '../mobile/src/data/previousWork'
+import { createPreviousWorkStorage, openDrawingLease, previousWorkSessionKey, serializePreviousWorkIndex } from '../mobile/src/data/previousWork'
 import { learningProgressKey, lessonMutedKey, previousWorkIndexKey } from '../mobile/src/data/storageKeys'
 import { preserveLessonDrawing, recordLessonProgress } from '../mobile/src/features/learn/lessonPractice'
 import type { SavedPracticeSession } from '../mobile/practiceStorageModel.ts'
@@ -195,9 +195,29 @@ function mountDrawSession(io: {
       }
       if (name === '../../../practiceOperations') return { operationGuard, followLatestSave }
       assert.equal(name, '../../data/drawingLibrary')
+      // The library's lease API over these boolean stand-ins: a write that resolves reached disk (even when its
+      // guard was revoked meanwhile), so the lease moves to it as the real queue does.
+      type Lease = { id: string; base: string | null; unconfirmed: string[] }
       return {
-        ...io, hasDrawingContent: () => true, drawingWriteGuard: () => () => true,
+        hasDrawingContent: () => true,
         newDrawing: () => ({ ...initial, sessionId: 'after-clear' }),
+        drawingCopy: (session: SavedPracticeSession) => ({ ...session, sessionId: `${session.sessionId}-copy` }),
+        openDrawingLease: (id: string, committed: unknown): Lease => ({ id, base: committed ? 'opened' : null, unconfirmed: [] }),
+        checkDrawing: async () => 'saved',
+        async readStampChange(lease: Lease) {
+          const committed = await io.readDrawing(lease.id)
+          return { outcome: 'saved', stamped: committed }
+        },
+        async saveDrawing(session: SavedPracticeSession, lease: Lease, isCurrent: () => boolean = () => true) {
+          lease.unconfirmed.push('pending')
+          const saved = await io.saveDrawing(session, isCurrent)
+          lease.base = 'written'
+          lease.unconfirmed = []
+          return saved ? 'saved' : 'revoked'
+        },
+        async deleteLeasedDrawing(lease: Lease, isCurrent: () => boolean) {
+          return await io.deleteDrawing(lease.id, isCurrent) ? 'saved' : 'revoked'
+        },
       }
     },
   })
@@ -238,7 +258,7 @@ const clearing = clearingCanvas.hook.clear()
 assert.equal(deletedId, 'before-clear')
 assert.equal(await clearingCanvas.hook.save(), 'failed', 'An autosave during clear cannot reserve the old strokes under the new generation')
 waitingDelete.resolve()
-assert.ok(await clearing)
+assert.equal(await clearing, 'cleared')
 assert.equal(await clearingCanvas.hook.save(), 'saved', 'A clean empty canvas can leave without a write')
 assert.deepEqual(writesAfterClear, [])
 clearingCanvas.hook.change((session) => ({ ...session, markerWidth: 13 }))
@@ -265,7 +285,7 @@ const firstSave = freshWork.hook.save()
 const firstClear = freshWork.hook.clear()
 releaseFirstWrite.resolve()
 assert.equal(await firstSave, 'failed')
-assert.ok(await firstClear)
+assert.equal(await firstClear, 'cleared')
 assert.equal(freshRecords.size, 0, 'Clear removes a write that reached disk while the first save was being revoked')
 
 // Restart can be in progress when autosave fires. Failure must
@@ -279,21 +299,21 @@ const restarting = mountDrawSession({
 })
 restarting.hook.change((session) => ({ ...session, lessonFinished: true, stamp: 'heart' }))
 assert.equal(await restarting.hook.save(), 'saved')
-const resetFailed = restarting.hook.clear(async (original) => {
-  assert.equal(original.stamp, 'heart')
+const resetFailed = restarting.hook.clear(async (lease) => {
+  assert.equal(lease.id, restarting.initial.sessionId)
   await restartGate.promise
   throw new Error('Partial storage write')
 })
 assert.equal(await restarting.hook.save(), 'failed', 'Restart excludes autosave while its write is pending')
 restartGate.resolve()
-assert.equal(await resetFailed, false)
+assert.equal(await resetFailed, 'failed')
 assert.equal(await restarting.hook.save(), 'saved')
 assert.deepEqual(resumedDrawingWrites.map(({ stamp }) => stamp), ['heart'])
-assert.ok(await restarting.hook.clear(async (original) => {
-  assert.equal(original.sessionId, restarting.initial.sessionId)
-  assert.equal(original.stamp, 'heart')
-  return true
-}))
+assert.equal(await restarting.hook.clear(async (lease) => {
+  assert.equal(lease.id, restarting.initial.sessionId)
+  assert.equal(lease.base, 'written', 'the restart is checked against the record this editor last wrote')
+  return 'current'
+}), 'cleared')
 assert.equal(await restarting.hook.save(), 'saved')
 assert.equal(resumedDrawingWrites.length, 1, 'A successful restart leaves no empty drawing to autosave')
 
@@ -348,11 +368,12 @@ runInNewContext(restartJs, {
   },
 })
 assert.ok(restartExports.restartSavedLesson)
-await assert.rejects(() => restartExports.restartSavedLesson!(lesson, savedLesson, () => true), /Progress write failed/)
+const restartLease = () => openDrawingLease(savedLesson.sessionId, savedLesson)
+await assert.rejects(() => restartExports.restartSavedLesson!(lesson, restartLease(), () => true), /Progress write failed/)
 assert.ok(lessonRecords.has(lessonKey), 'The lesson slot survives a failed reset')
 assert.deepEqual(JSON.parse(lessonRecords.get(learningProgressKey)!), beforeProgress)
 failProgress = false
-assert.ok(await restartExports.restartSavedLesson(lesson, savedLesson, () => true))
+assert.equal(await restartExports.restartSavedLesson!(lesson, restartLease(), () => true), 'current')
 assert.equal(lessonRecords.has(lessonKey), false)
 const archived = await lessonDrawingStorage.loadPreviousWorkSessions()
 assert.equal(archived.length, 1, 'A retry reuses the archived drawing')
@@ -436,7 +457,7 @@ async function lessonWith(outcomes: string[], options: { clear?: boolean } = {})
     saveLessonProgress: async (_lesson: unknown, step: number) => { events.push(`progress ${step}`) },
     setReplay() {}, setStep() {}, setPhase() {}, setRoom() {}, lesson: {}, step: 1,
     canvas: { current: { hold: async () => { events.push('hold') } } },
-    clear: async () => { events.push('restart'); return options.clear ?? true },
+    clear: async () => { events.push('restart'); return options.clear === false ? 'failed' : 'cleared' },
     restartSavedLesson: async () => true,
   })
   const settled = () => new Promise<void>((resolve) => setImmediate(resolve))

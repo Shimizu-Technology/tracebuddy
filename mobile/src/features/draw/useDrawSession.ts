@@ -4,29 +4,40 @@ import type { RefObject } from 'react'
 import { operationGuard } from '../../../practiceOperations'
 import type { OperationGuard } from '../../../practiceOperations'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
-import { deleteDrawing, drawingWriteGuard, hasDrawingContent, newDrawing, readDrawing, saveDrawing } from '../../data/drawingLibrary'
+import { checkDrawing, deleteLeasedDrawing, drawingCopy, hasDrawingContent, newDrawing, openDrawingLease, readStampChange, saveDrawing } from '../../data/drawingLibrary'
+import type { DrawingLease, DrawingWriteOutcome } from '../../data/drawingLibrary'
 import type { CanvasHandle } from './DrawingCanvas'
 
 const autosaveMs = 120
 
-/** `deleted`: Delete removed this drawing while it was open. There is nothing left to save, and it stays deleted. */
-export type SaveOutcome = 'saved' | 'failed' | 'deleted'
+/**
+ * `deleted`: Delete removed this drawing while it was open. There is nothing left to save, and it stays deleted.
+ * `changed`: a restore or another screen replaced it while it was open. The marks here stay on screen; they are
+ * never written over the newer drawing, and `saveCopy` keeps them as a separate drawing.
+ */
+export type SaveOutcome = 'saved' | 'failed' | 'deleted' | 'changed'
+/** Start over. `cleared`: a fresh drawing is open. Anything else leaves the drawing as it was. */
+export type ClearOutcome = 'cleared' | 'failed' | 'deleted' | 'changed'
+/** Draw again for a lesson: archives and empties the slot only while it still holds what `lease` knew. */
+export type RestartLesson = (lease: DrawingLease, isCurrent: OperationGuard) => Promise<'current' | 'changed' | 'deleted' | 'revoked'>
 type Update = (session: SavedPracticeSession) => SavedPracticeSession
 
 export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean, canvas: RefObject<CanvasHandle | null>) {
   const [session, setSession] = useState(initial)
   const [saveFailed, setSaveFailed] = useState(false)
   const [dirty, setDirty] = useState(false)
+  const [changedElsewhere, setChangedElsewhere] = useState(false)
   const current = useRef(initial)
   const generation = useRef(0)
   const revision = useRef(0)
   const savedRevision = useRef(0)
-  const mayExist = useRef(wasSaved)
+  // What this editor knows is committed, taken from the very record it opened. Every write checks it in the queue.
+  const lease = useRef<DrawingLease>(null)
+  lease.current ??= openDrawingLease(initial.sessionId, wasSaved ? initial : null)
   const clearing = useRef(false)
   const held = useRef(false)
   const removed = useRef(false)
-  const writable = useRef<OperationGuard>(null)
-  writable.current ??= drawingWriteGuard(initial.sessionId)
+  const changed = useRef(false)
   const pending = useRef<{ revision: number; save: Promise<boolean> } | null>(null)
   const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   // After Done the record on disk can hold a stamp this editor hasn't read yet. Until a read succeeds, a save
@@ -44,32 +55,55 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     setDirty(true)
   }, [])
 
-  const readStamp = useCallback(async (id: string) => {
+  const mayExist = (held = lease.current!) => held.base !== null || held.unconfirmed.length > 0
+
+  const markRemoved = useCallback((): 'deleted' => {
+    removed.current = true
+    setSaveFailed(false)
+    setDirty(false)
+    return 'deleted'
+  }, [])
+
+  const markChanged = useCallback((): 'changed' => {
+    changed.current = true
+    setChangedElsewhere(true)
+    setSaveFailed(false)
+    return 'changed'
+  }, [])
+
+  /** Reads what the Done sheet left. Only a stamp-only change is taken in; anything else is someone else's work. */
+  const readStamp = useCallback(async () => {
     const version = revision.current
     const stamp = current.current.stamp
     const token = generation.current
-    let saved: SavedPracticeSession | null
+    const held = lease.current!
+    let result: Awaited<ReturnType<typeof readStampChange>>
     try {
-      saved = await readDrawing(id)
+      result = await readStampChange(held)
     } catch {
       return false
     }
-    if (!saved || clearing.current || generation.current !== token || current.current.sessionId !== id) return true
-    if (current.current.stamp !== stamp || saved.stamp === stamp) return true
-    const updatedAt = version === revision.current ? saved.updatedAt : current.current.updatedAt
-    current.current = { ...current.current, stamp: saved.stamp, updatedAt }
+    if (clearing.current || generation.current !== token || lease.current !== held) return true
+    if (result.outcome === 'deleted') markRemoved()
+    if (result.outcome === 'changed') markChanged()
+    const saved = result.stamped
+    if (!saved || current.current.stamp !== stamp) return true
+    // With nothing unsaved, the editor now matches the record exactly, so no write is needed.
+    const clean = version === revision.current && revision.current <= savedRevision.current
+    current.current = { ...current.current, stamp: saved.stamp, updatedAt: clean ? saved.updatedAt : current.current.updatedAt }
     revision.current += 1
+    if (clean) savedRevision.current = revision.current
+    else setDirty(true)
     setSession(current.current)
-    setDirty(true)
     return true
-  }, [])
+  }, [markChanged, markRemoved])
 
   /** Waits for a stamp read in progress and repeats one that failed. False while the stamp on disk is unknown. */
   const syncStamp = useCallback(() => {
     const id = stampFrom.current
     if (!id) return Promise.resolve(true)
     if (!stampRead.current) {
-      const reading = readStamp(id).then((read) => {
+      const reading = readStamp().then((read) => {
         if (stampRead.current === reading) stampRead.current = null
         if (read && stampFrom.current === id) stampFrom.current = null
         return read
@@ -91,6 +125,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
    */
   const save = useCallback(async (): Promise<SaveOutcome> => {
     if (removed.current) return 'deleted'
+    if (changed.current) return 'changed'
     if (clearing.current) return 'failed'
     const isCurrent = operationGuard(generation.current, () => generation.current)
     if (!await syncStamp()) {
@@ -98,9 +133,21 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
       return 'failed'
     }
     if (removed.current) return 'deleted'
+    if (changed.current) return 'changed'
     if (!isCurrent() || clearing.current) return 'failed'
     const target = revision.current
     if (target <= savedRevision.current) {
+      // Nothing new to write, but Next, Done or Back still mustn't call a deleted or replaced drawing saved.
+      let outcome: DrawingWriteOutcome
+      try {
+        outcome = await checkDrawing(lease.current!)
+      } catch {
+        if (isCurrent()) setSaveFailed(true)
+        return 'failed'
+      }
+      if (!isCurrent()) return 'failed'
+      if (outcome === 'deleted') return markRemoved()
+      if (outcome === 'changed') return markChanged()
       // A failed stamp read can leave a retry visible even with no pending ink.
       // Once the read succeeds, an unchanged stamp needs no extra write.
       setSaveFailed(false)
@@ -110,26 +157,19 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     let attempt = pending.current?.revision === target ? pending.current.save : null
     if (!attempt) {
       const snapshot = current.current
-      const ours = writable.current!
+      const ours = lease.current!
       const write = async () => {
-        let saved: boolean
+        let outcome: DrawingWriteOutcome | 'failed'
         try {
-          if (hasDrawingContent(snapshot) || mayExist.current) {
-            // A write may finish on disk just as Clear revokes this attempt.
-            // Clear must still remove that session if the first save was pending.
-            mayExist.current = true
-            saved = await saveDrawing(snapshot, () => isCurrent() && ours())
-          } else saved = true
+          // An empty drawing that was never written needs no record.
+          outcome = hasDrawingContent(snapshot) || mayExist(ours) ? await saveDrawing(snapshot, ours, isCurrent) : 'saved'
         } catch {
-          saved = false
+          outcome = 'failed'
         }
         if (!isCurrent()) return false
-        if (!saved && !ours()) {
-          removed.current = true
-          setSaveFailed(false)
-          setDirty(false)
-          return false
-        }
+        if (outcome === 'deleted') { markRemoved(); return false }
+        if (outcome === 'changed') { markChanged(); return false }
+        const saved = outcome === 'saved'
         if (saved) savedRevision.current = Math.max(savedRevision.current, target)
         if (target === revision.current) {
           setSaveFailed(!saved)
@@ -147,13 +187,14 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     for (;;) {
       await attempt
       if (removed.current) return 'deleted'
+      if (changed.current) return 'changed'
       if (!isCurrent()) return 'failed'
       if (savedRevision.current >= target) return 'saved'
       const newer: Promise<boolean> | null = pending.current?.save ?? null
       if (!newer || newer === attempt) return 'failed'
       attempt = newer
     }
-  }, [syncStamp])
+  }, [markChanged, markRemoved, syncStamp])
 
   /**
    * Done, Back, Next and Save again. The canvas ends the stroke in progress and refuses new touches; ink it already
@@ -178,11 +219,41 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     return save()
   }, [canvas, save])
 
+  /**
+   * After `changed`: keeps the marks on screen as a new drawing, leaving the newer one untouched, and goes on
+   * editing the copy. Holds the canvas like `saveLatest`; call `release` after.
+   */
+  const saveCopy = useCallback(async (): Promise<SaveOutcome> => {
+    await canvas.current?.hold()
+    held.current = true
+    if (!changed.current) return save()
+    if (clearing.current || removed.current) return 'failed'
+    const copy = drawingCopy(current.current)
+    const copyLease = openDrawingLease(copy.sessionId, null)
+    let outcome: DrawingWriteOutcome | 'failed'
+    try { outcome = await saveDrawing(copy, copyLease) } catch { outcome = 'failed' }
+    if (outcome !== 'saved') return 'failed'
+    generation.current += 1 // Any write still queued for the replaced ID is no longer this editor's.
+    pending.current = null
+    current.current = copy
+    lease.current = copyLease
+    revision.current += 1
+    savedRevision.current = revision.current
+    changed.current = false
+    stampFrom.current = null
+    setChangedElsewhere(false)
+    setSession(copy)
+    setDirty(false)
+    setSaveFailed(false)
+    return 'saved'
+  }, [canvas, save])
+
   /** Start over. A failure keeps the drawing and its save state as they were; it never asks for a save retry. */
-  const clear = useCallback(async (restartLesson?: (old: SavedPracticeSession, isCurrent: OperationGuard) => Promise<boolean>) => {
-    if (clearing.current) return false
+  const clear = useCallback(async (restartLesson?: RestartLesson): Promise<ClearOutcome> => {
+    if (clearing.current) return 'failed'
     clearing.current = true
     const old = current.current
+    const oldLease = lease.current!
     const token = ++generation.current
     const isCurrent = operationGuard(token, () => generation.current)
     pending.current = null
@@ -190,34 +261,48 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     try {
       const reset = newDrawing(old.source)
       let next = reset
-      if (restartLesson) {
-        if (!await restartLesson(old, isCurrent)) return false
-        next = { ...reset, sessionId: old.sessionId, title: old.title }
-      } else if (old.lessonFinished) {
-        next = { ...reset, sessionId: old.sessionId, lessonFinished: true }
-        if (!await saveDrawing(next, isCurrent)) return false
-      } else if (mayExist.current && !await deleteDrawing(old.sessionId, isCurrent)) {
-        return false
+      let nextLease = openDrawingLease(reset.sessionId, null)
+      if (restartLesson || old.lessonFinished) {
+        // The lesson slot is reused, so it is changed only while it still holds what this editor knew.
+        let outcome: DrawingWriteOutcome
+        if (restartLesson) {
+          const status = await restartLesson(oldLease, isCurrent)
+          outcome = status === 'current' ? 'saved' : status
+          next = { ...reset, sessionId: old.sessionId, title: old.title }
+        } else {
+          next = { ...reset, sessionId: old.sessionId, lessonFinished: true }
+          outcome = await saveDrawing(next, oldLease, isCurrent)
+        }
+        if (outcome === 'deleted') return markRemoved()
+        if (outcome === 'changed') return markChanged()
+        if (outcome !== 'saved') return 'failed'
+        nextLease = oldLease
+      } else if (mayExist() && await deleteLeasedDrawing(oldLease, isCurrent) === 'revoked') {
+        // A drawing deleted or replaced elsewhere isn't this editor's to remove: Start over just begins a new one.
+        return 'failed'
       }
       current.current = next
+      lease.current = nextLease
       revision.current += 1
       savedRevision.current = revision.current
-      mayExist.current = next.lessonFinished === true
-      if (next.sessionId !== old.sessionId) writable.current = drawingWriteGuard(next.sessionId)
+      // A fresh drawing starts with nothing deleted or replaced under it.
+      removed.current = false
+      changed.current = false
       stampFrom.current = null
+      setChangedElsewhere(false)
       setSession(current.current)
       setDirty(false)
       setSaveFailed(false)
       cleared = true
-      return true
+      return 'cleared'
     } catch {
-      return false
+      return 'failed'
     } finally {
       clearing.current = false
       // Clear revoked any save in flight. The marks are still on screen, so save them again.
       if (!cleared && revision.current > savedRevision.current) void save()
     }
-  }, [save])
+  }, [markChanged, markRemoved, save])
 
   useEffect(() => {
     if (!dirty || saveTimer.current !== null) return
@@ -236,5 +321,5 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     saveTimer.current = null
   }, [])
 
-  return { session, change, save, saveLatest, saveInBackground, release, clear, refreshStamp, saveFailed, dirty }
+  return { session, change, save, saveLatest, saveInBackground, saveCopy, release, clear, refreshStamp, saveFailed, changedElsewhere, dirty }
 }

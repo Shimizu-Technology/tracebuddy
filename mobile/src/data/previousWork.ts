@@ -63,6 +63,26 @@ function parseRecord(raw: string, id: string, allowTombstone: boolean) {
   return session
 }
 
+/**
+ * What an editor last knew to be committed for one drawing ID: the content it opened or last wrote (`base`, null
+ * for a drawing that isn't on disk yet), plus versions it started writing whose outcome it never learned. Memory
+ * only. A writer holding a lease may change the record only while the committed record is still one of these, so a
+ * late writer can't replace newer work or bring back a deleted ID, and nothing about deletions is stored.
+ */
+export type DrawingLease = { readonly id: string; base: string | null; unconfirmed: string[] }
+
+/** Content identity, not time: two different records with the same updatedAt still differ. */
+export function drawingSignature(session: SavedPracticeSession) {
+  return JSON.stringify(normalizePreviousWorkSession(JSON.parse(JSON.stringify(session))))
+}
+
+export function openDrawingLease(id: string, committed: SavedPracticeSession | null): DrawingLease {
+  return { id, base: committed && drawingSignature(committed), unconfirmed: [] }
+}
+
+/** `current`: the committed record is the lease's. `changed`: another writer replaced it. `deleted`: it is gone. */
+export type LeaseStatus = 'current' | 'changed' | 'deleted'
+
 type PreviousWorkIO = Pick<typeof AsyncStorage, 'getAllKeys' | 'getItem' | 'setItem' | 'removeItem'>
 
 export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: ReturnType<typeof createDrawingRecords>) {
@@ -143,6 +163,44 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
     if (files && canUseDrawingRecordFile(id)) await files.remove(id)
   }
 
+  /** Must run inside the queue, in the same turn as the write it permits. */
+  async function checkLeaseInQueue(lease: DrawingLease): Promise<{ status: LeaseStatus; committed: SavedPracticeSession | null }> {
+    let committed: SavedPracticeSession | null
+    try { committed = await readSessionInQueue(lease.id) } catch (error) {
+      if (!isUnreadableDrawingRecordError(error)) throw error
+      // Nothing readable is left. An editor that had a readable copy may write over it, as saves always could;
+      // one that never saw this record can't tell what it is, so leave it alone.
+      return { status: lease.base === null ? 'changed' : 'current', committed: null }
+    }
+    const signature = committed && drawingSignature(committed)
+    if (signature === lease.base) return { status: 'current', committed }
+    if (signature !== null && lease.unconfirmed.includes(signature)) {
+      // A write of ours that reported failure (or never reported) did reach disk.
+      lease.base = signature
+      lease.unconfirmed = []
+      return { status: 'current', committed }
+    }
+    return { status: committed ? 'changed' : 'deleted', committed }
+  }
+
+  /** Writes `session` only if the lease still holds, and moves the lease to it. */
+  async function writeLeasedInQueue(lease: DrawingLease, session: SavedPracticeSession, isCurrent: OperationGuard): Promise<LeaseStatus | 'revoked'> {
+    if (session.sessionId !== lease.id) throw new Error('A lease covers one drawing ID')
+    if (!isCurrent()) return 'revoked'
+    const { status, committed } = await checkLeaseInQueue(lease)
+    if (status !== 'current') return status
+    // A drawing without a paper photo never replaces a keepsake (a 1.x screen saving it back as ink would
+    // lose the photo, and the next sweep would delete its file).
+    if (committed?.paperPhoto && !session.paperPhoto) return 'changed'
+    if (!isCurrent()) return 'revoked'
+    const signature = drawingSignature(session)
+    if (!lease.unconfirmed.includes(signature)) lease.unconfirmed.push(signature)
+    await writeSessionInQueue(session)
+    lease.base = signature
+    lease.unconfirmed = []
+    return isCurrent() ? 'current' : 'revoked'
+  }
+
   async function migrateLegacyPracticeAutosaves(legacyCanvasSize: { width: number; height: number }, isCurrent: OperationGuard, requireWritable = false) {
     const keys = await storage.getAllKeys()
     for (const key of keys.filter((key) => key.startsWith(legacyPracticeAutosavePrefix))) {
@@ -198,6 +256,8 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
     readSessionsForImageCleanupInQueue: () => readSessionsInQueue(undefined, true),
     writeSessionInQueue,
     deleteSessionInQueue,
+    checkLeaseInQueue,
+    writeLeasedInQueue,
     async clearSessionFilesInQueue() {
       for (const id of await files?.listIds() ?? []) await files?.remove(id)
     },

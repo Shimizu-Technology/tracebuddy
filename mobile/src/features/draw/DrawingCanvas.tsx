@@ -18,6 +18,7 @@ import { fillDocumentScale, floodFill } from './floodFill'
 import type { FillGuideIndex } from './floodFill'
 import type { LiveInk } from './inkTypes'
 import { SaveRetryButton } from './SaveRetryButton'
+import type { SaveActionKind } from './saveFeedback'
 import { keepStrokeOnPinch, keepStrokeSample, pointDistance, roundedPoint, strokePath, unturnPoint, withFinalPoint } from './strokeGeometry'
 import { watercolorPigment } from './watercolor'
 
@@ -53,7 +54,8 @@ type Props = {
   onFillHint?: (hint: string | null) => void
   onImageError?: (key: string) => void
   /** Shown over the picture's corner after a failed save, so nothing around the canvas moves. */
-  onRetrySave?: () => void
+  /** A save that needs the child's or caregiver's next step: Save again, or Save a copy after a change elsewhere. */
+  saveAction?: { kind: SaveActionKind; onPress: () => void }
 }
 
 function touchTime() {
@@ -79,7 +81,7 @@ function boundTranslation(value: number, scale: number, side: number) {
   return Math.max(side * (1 - scale), Math.min(0, value))
 }
 
-export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, readOnly, disabled, onStroke, onFillHint, onImageError, onRetrySave }: Props) {
+export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, readOnly, disabled, onStroke, onFillHint, onImageError, saveAction }: Props) {
   const viewport = useSharedValue(fit)
   // Counts up so every turn spins clockwise; mapping only uses it modulo four. View only: ink stays upright.
   const turns = useSharedValue(0)
@@ -407,7 +409,8 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
         </View>
       </GestureDetector>
       {/* A sibling of the gesture area, so tapping it never leaves a dot on the picture. */}
-      {onRetrySave && <SaveRetryButton onPress={onRetrySave} disabled={disabled}
+      {saveAction && <SaveRetryButton kind={saveAction.kind} onPress={saveAction.onPress} disabled={disabled}
+        maxWidth={Math.max(theme.target.child, side - theme.target.child - theme.space.sm * 3)}
         style={[styles.floating, { top: offset.y + theme.space.sm, left: offset.x + theme.space.sm }]} />}
       {zoomed && !disabled && (
         <CanvasButton glyph={MagnifyingGlassMinusIcon} label="Zoom out" haptic onPress={zoomOut}

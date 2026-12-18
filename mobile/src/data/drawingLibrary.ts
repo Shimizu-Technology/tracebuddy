@@ -2,50 +2,90 @@ import { useFocusEffect } from 'expo-router'
 import { useCallback, useState } from 'react'
 import { useWindowDimensions } from 'react-native'
 
+import type { OperationGuard } from '../../practiceOperations'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { cleanupDrawingImagesInQueue, cleanupOrphanedDrawingImages } from './drawingImageFiles'
 import { previousWorkStorage } from './nativeStorage'
 import { drawingCopy } from './drawingSession'
+import { drawingSignature, openDrawingLease } from './previousWork'
+import type { DrawingLease, LeaseStatus } from './previousWork'
 import { drawingImageUris } from './practiceImageCleanup'
 
 export function readDrawing(sessionId: string) {
   return previousWorkStorage.readPreviousWorkSession(sessionId)
 }
 
-export function saveDrawing(session: SavedPracticeSession, isCurrent = () => true) {
-  return previousWorkStorage.savePreviousWorkSession(session, isCurrent)
-}
+/** `changed`: another writer replaced the record this lease knew. `revoked`: the caller's guard turned false. */
+export type DrawingWriteOutcome = 'saved' | 'changed' | 'deleted' | 'revoked'
 
-export { hasDrawingContent, newDrawing } from './drawingSession'
-
-export function copyDrawing(original: SavedPracticeSession) {
-  return saveDrawing(drawingCopy(original))
-}
-
-// Deletes this process has removed, by drawing ID. Memory only: nothing about a deleted drawing is kept on disk,
-// and a relaunch starts every editor from what the folder holds.
-const deletions = new Map<string, number>()
+const fromStatus = (status: LeaseStatus | 'revoked'): DrawingWriteOutcome => status === 'current' ? 'saved' : status
 
 /**
- * A guard for an editor that opened drawing `id`. It turns false once Delete removes that drawing, so a save the
- * editor queues afterwards (an autosave, Back, backgrounding) can't write it back. Take it when the editor opens:
- * a guard taken after the delete would allow the write.
+ * Every write to a drawing that may already exist goes through its lease: in the same queue turn as the write, the
+ * committed record must still be the one the writer last knew. A new drawing's lease expects no record at all.
  */
-export function drawingWriteGuard(id: string) {
-  const opened = deletions.get(id) ?? 0
-  return () => (deletions.get(id) ?? 0) === opened
+export function saveDrawing(session: SavedPracticeSession, lease: DrawingLease, isCurrent: OperationGuard = () => true) {
+  return previousWorkStorage.queuePreviousWorkWrite(async () => fromStatus(await previousWorkStorage.writeLeasedInQueue(lease, session, isCurrent)))
 }
 
+/** Saves a drawing under a fresh ID. */
+export async function saveNewDrawing(session: SavedPracticeSession) {
+  return await saveDrawing(session, openDrawingLease(session.sessionId, null)) === 'saved'
+}
+
+export { drawingCopy, hasDrawingContent, newDrawing } from './drawingSession'
+export { openDrawingLease } from './previousWork'
+export type { DrawingLease } from './previousWork'
+
+export function copyDrawing(original: SavedPracticeSession) {
+  return saveNewDrawing(drawingCopy(original))
+}
+
+/** For a writer with nothing new to save: is the record it knew still there and unchanged? */
+export function checkDrawing(lease: DrawingLease) {
+  return previousWorkStorage.queuePreviousWorkWrite(async () => fromStatus((await previousWorkStorage.checkLeaseInQueue(lease)).status))
+}
+
+/**
+ * Back from the Done sheet: a record that differs from the lease only by its stamp (and time) is the sheet's
+ * stamp, so the lease moves to it and `stamped` carries it. Any other difference stays a change made elsewhere.
+ */
+export function readStampChange(lease: DrawingLease) {
+  return previousWorkStorage.queuePreviousWorkWrite(async () => {
+    const { status, committed } = await previousWorkStorage.checkLeaseInQueue(lease)
+    if (status !== 'changed' || !committed || lease.base === null) return { outcome: fromStatus(status), stamped: null }
+    const base = JSON.parse(lease.base) as SavedPracticeSession
+    if (drawingSignature({ ...committed, stamp: base.stamp, updatedAt: base.updatedAt }) !== lease.base) return { outcome: fromStatus(status), stamped: null }
+    lease.base = drawingSignature(committed)
+    lease.unconfirmed = []
+    return { outcome: 'saved' as const, stamped: committed }
+  })
+}
+
+/** The gallery's Delete: an adult's explicit choice, so it removes whatever this ID holds now. */
 export function deleteDrawing(id: string, isCurrent = () => true) {
   return previousWorkStorage.queuePreviousWorkWrite(async () => {
     if (!isCurrent()) return false
     const deleted = await previousWorkStorage.readSessionInQueue(id)
     if (!isCurrent()) return false
     await previousWorkStorage.deleteSessionInQueue(id)
-    // In the queue, so any save already behind this delete sees it.
-    deletions.set(id, (deletions.get(id) ?? 0) + 1)
     await cleanupDrawingImagesInQueue(drawingImageUris(deleted))
     return isCurrent()
+  })
+}
+
+/** An editor's Start over: removes the record only while it is still the one the editor knew. */
+export function deleteLeasedDrawing(lease: DrawingLease, isCurrent: OperationGuard) {
+  return previousWorkStorage.queuePreviousWorkWrite(async (): Promise<DrawingWriteOutcome> => {
+    if (!isCurrent()) return 'revoked'
+    const { status, committed } = await previousWorkStorage.checkLeaseInQueue(lease)
+    if (status !== 'current') return status
+    if (!isCurrent()) return 'revoked'
+    await previousWorkStorage.deleteSessionInQueue(lease.id)
+    lease.base = null
+    lease.unconfirmed = []
+    await cleanupDrawingImagesInQueue(drawingImageUris(committed))
+    return isCurrent() ? 'saved' : 'revoked'
   })
 }
 

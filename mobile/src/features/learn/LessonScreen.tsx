@@ -27,7 +27,7 @@ import { useReduceMotion } from '../../ui/useReduceMotion'
 import { DrawingCanvas } from '../draw/DrawingCanvas'
 import type { CanvasHandle } from '../draw/DrawingCanvas'
 import { PracticeInk } from '../draw/PracticeInk'
-import { alertSaveFailure, alertStartOverFailure, announceSaveRetry } from '../draw/saveFeedback'
+import { alertChangedElsewhere, alertSaveFailure, alertStartOverFailure, announceSaveRetry } from '../draw/saveFeedback'
 import { useDrawSession } from '../draw/useDrawSession'
 import type { SaveOutcome } from '../draw/useDrawSession'
 import { LessonArt } from './LessonArt'
@@ -104,7 +104,7 @@ function leaveLesson() {
 
 function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesson }) {
   const canvas = useRef<CanvasHandle>(null)
-  const { session, change, saveLatest, saveInBackground, release, clear, saveFailed } = useDrawSession(data.initial, data.wasSaved, canvas)
+  const { session, change, saveLatest, saveInBackground, saveCopy, release, clear, saveFailed, changedElsewhere } = useDrawSession(data.initial, data.wasSaved, canvas)
   const [step, setStep] = useState(data.progress.step)
   const [phase, setPhase] = useState<Phase>(data.progress.finished ? 'finish' : 'watch')
   const [support, setSupport] = useState<Support>('trace')
@@ -169,9 +169,10 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
 
   /**
    * One action at a time. `failed` runs `onFailure`; `deleted` means Delete removed the lesson drawing while it was
-   * open, so the lesson closes without saving.
+   * open, so the lesson closes without saving; `changed` means a restore or another screen replaced it, so these
+   * marks are never written over it and can be kept as a copy instead. `onSaved` runs once the action has ended.
    */
-  async function transact(action: () => Promise<SaveOutcome>, onFailure: () => void = alertSaveFailure) {
+  async function transact(action: () => Promise<SaveOutcome>, onFailure: () => void = alertSaveFailure, onSaved?: () => void) {
     if (running.current) return
     running.current = true
     setBusy(true)
@@ -186,13 +187,26 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
       setBusy(false)
     }
     if (outcome === 'failed') onFailure()
+    if (outcome === 'changed') alertChangedElsewhere(saveCopyAndClose)
     if (outcome === 'deleted') leaveLesson()
+    if (outcome === 'saved') onSaved?.()
+  }
+
+  /** Keeps these marks as a new drawing in My drawings, then closes, so the lesson reopens on the newer drawing. */
+  function saveCopyAndClose() {
+    void transact(async () => {
+      const outcome = await saveCopy()
+      announceSaveRetry(outcome, true)
+      return outcome
+    }, () => alertSaveFailure(saveCopyAndClose), leaveLesson)
   }
 
   function leave(action: Parameters<typeof navigation.dispatch>[0]) {
     stop()
     void transact(async () => {
-      if (await saveLatest() === 'failed') return 'failed'
+      const outcome = await saveLatest()
+      // Never leave unsaved marks behind a drawing changed elsewhere: the alert offers a copy first.
+      if (outcome === 'failed' || outcome === 'changed') return outcome
       navigation.dispatch(action)
       return 'saved'
     }, () => alertSaveFailure(() => leave(action)))
@@ -203,6 +217,7 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   })
 
   function retrySave() {
+    if (changedElsewhere) { saveCopyAndClose(); return }
     void transact(async () => {
       const outcome = await saveLatest()
       announceSaveRetry(outcome)
@@ -240,7 +255,8 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     // A failed restart says so and offers no Try again: a save retry never repeats it.
     void transact(async () => {
       await canvas.current?.hold()
-      if (!await clear((drawing, isCurrent) => restartSavedLesson(lesson, drawing, isCurrent))) return 'failed'
+      const outcome = await clear((lease, isCurrent) => restartSavedLesson(lesson, lease, isCurrent))
+      if (outcome !== 'cleared') return outcome
       setRoom({ width: 0, height: 0 })
       setReplay((value) => value + 1)
       setStep(0)
@@ -336,7 +352,7 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
         )}>
           {side > 0 && (
             <DrawingCanvas ref={canvas} area={room} side={side} session={visibleSession} disabled={busy} readOnly={watch} onStroke={addStroke}
-              onRetrySave={saveFailed ? retrySave : undefined}
+              saveAction={changedElsewhere ? { kind: 'copy', onPress: retrySave } : saveFailed ? { kind: 'retry', onPress: retrySave } : undefined}
               guideLayer={watch
                 ? <WatchArt key={cueKey} lesson={lesson} step={step} side={side} still={reduceMotion} onStart={cueStep} onFinish={completeWatch} />
                 : !copy && <LessonArt lesson={lesson} step={step} guide />} />

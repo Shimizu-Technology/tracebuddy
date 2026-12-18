@@ -32,7 +32,7 @@ import type { CanvasHandle } from './DrawingCanvas'
 import { BrushTray, ShadeFan } from './DrawingPickers'
 import { ColorRail, DrawTools } from './DrawTools'
 import { useDrawMore } from './drawMoreState'
-import { alertSaveFailure, alertStartOverFailure, announceSaveRetry } from './saveFeedback'
+import { alertChangedElsewhere, alertSaveFailure, alertStartOverFailure, announceSaveRetry } from './saveFeedback'
 import { supportsFill } from './fillGuide'
 import { useDrawSession } from './useDrawSession'
 import type { SaveOutcome } from './useDrawSession'
@@ -89,7 +89,7 @@ function NewDrawing({ picture, guideSvg, params }: { picture: Picture; guideSvg:
 
 function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: SavedPracticeSession; guideSvg: string; wasSaved: boolean; params: Params }) {
   const canvas = useRef<CanvasHandle>(null)
-  const { session, change, saveLatest, saveInBackground, release, clear, refreshStamp, saveFailed } = useDrawSession(initial, wasSaved, canvas)
+  const { session, change, saveLatest, saveInBackground, saveCopy, release, clear, refreshStamp, saveFailed, changedElsewhere } = useDrawSession(initial, wasSaved, canvas)
   const { setMore } = useDrawMore()
   const [busy, setBusy] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
@@ -105,6 +105,8 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
   const [lastBrush, setLastBrush] = useState<BrushToolId>(session.brushToolId === 'eraser' ? 'marker' : session.brushToolId)
   const navigation = useNavigation()
   const returningFromDone = useRef<string | null>(null)
+  // What the More sheet left for this screen once it closes: leave a deleted drawing, or explain a changed one.
+  const afterMore = useRef<'leave' | 'changed' | null>(null)
   const { width, height, fontScale } = useWindowDimensions()
   const insets = useSafeAreaInsets()
   const tablet = Math.min(width, height) >= theme.layout.threeColumns
@@ -136,13 +138,18 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
     return () => { void release() }
   }, [source, stickers])
 
+  const offerCopy = useRef<() => void>(() => undefined)
   useFocusEffect(useCallback(() => {
     setMoreOpen(false)
     if (returningFromDone.current) {
       void refreshStamp(returningFromDone.current)
       returningFromDone.current = null
     }
-  }, [refreshStamp]))
+    const notice = afterMore.current
+    afterMore.current = null
+    if (notice === 'leave') navigation.goBack()
+    if (notice === 'changed') alertChangedElsewhere(() => offerCopy.current())
+  }, [navigation, refreshStamp]))
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
@@ -168,19 +175,26 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
   /** Delete removed this drawing while it was open: leave without saving, once the current action has ended. */
   function afterDelete(outcome: SaveOutcome | false) {
     if (outcome === 'deleted') navigation.goBack()
+    if (outcome === 'changed') alertChangedElsewhere(copyHere)
   }
 
-  function retrySave() {
+  /** Save again, or after a change elsewhere Save a copy: the marks become a new drawing and editing goes on there. */
+  function retrySave(copy = changedElsewhere) {
     void transact(async () => {
-      const outcome = await saveLatest()
-      announceSaveRetry(outcome)
+      const outcome = copy ? await saveCopy() : await saveLatest()
+      announceSaveRetry(outcome, copy)
       return outcome
     }).then(afterDelete)
   }
+  function copyHere() { retrySave(true) }
+  offerCopy.current = copyHere
 
-  function leave(action: Parameters<typeof navigation.dispatch>[0]) {
+  function leave(action: Parameters<typeof navigation.dispatch>[0], copy = false) {
     void transact(async () => {
-      if (await saveLatest() === 'failed') { alertSaveFailure(() => leave(action)); return false }
+      const outcome = copy ? await saveCopy() : await saveLatest()
+      if (outcome === 'failed') { alertSaveFailure(() => leave(action, copy)); return false }
+      // Never write over a drawing changed elsewhere: keep these marks as a copy first, or stay.
+      if (outcome === 'changed') { alertChangedElsewhere(() => leave(action, true)); return false }
       navigation.dispatch(action)
       return true
     })
@@ -199,19 +213,24 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
       onOpacity: (guideOpacity) => change((value) => ({ ...value, guideOpacity })),
       onFit: () => canvas.current?.fit(),
       onPaper: async () => {
-        const destination = await transact(async () => {
+        const result = await transact(async () => {
           const outcome = await saveLatest()
-          if (outcome === 'failed') alertSaveFailure()
-          if (outcome !== 'saved') return null
+          if (outcome === 'deleted') afterMore.current = 'leave'
+          if (outcome === 'changed') afterMore.current = 'changed'
+          if (outcome !== 'saved') return { next: outcome === 'failed' ? 'retry' as const : 'close' as const }
           await writeLocalSetting(modePreferenceKey, () => serializeModePreference('camera'), () => true).catch(() => undefined)
           const picture = params.sessionId ? paramsForSource(session.source) : params
-          return picture.photo ? { ...picture, photo: currentDrawingImageUri(picture.photo) } : picture
+          return { next: 'paper' as const, params: picture.photo ? { ...picture, photo: currentDrawingImageUri(picture.photo) } : picture }
         })
-        return destination || null
+        return result || { next: 'stay' as const }
       },
       onClear: () => transact(async () => {
         await canvas.current?.hold()
-        if (!await clear()) { alertStartOverFailure(); return false }
+        const outcome = await clear()
+        if (outcome === 'failed') { alertStartOverFailure(); return false }
+        if (outcome === 'deleted') afterMore.current = 'leave'
+        if (outcome === 'changed') afterMore.current = 'changed'
+        if (outcome !== 'cleared') return true // Close the sheet; this screen takes it from there.
         setLastBrush('marker')
         setFillHint(null)
         canvas.current?.fit()
@@ -279,7 +298,8 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
           <View style={styles.canvasArea} onLayout={({ nativeEvent: { layout } }) => setRoom((current) => (current.width === layout.width && current.height === layout.height) ? current : layout)}>
             {side > 0 && <DrawingCanvas ref={canvas} area={room} side={side} session={session} guideSvg={guideSvg}
               disabled={busy || moreOpen || Boolean(picker)} onStroke={addStroke} onFillHint={setFillHint} onImageError={showMissingPhoto}
-              onRetrySave={saveFailed ? retrySave : undefined} />}
+              saveAction={changedElsewhere ? { kind: 'copy', onPress: copyHere }
+                : saveFailed ? { kind: 'retry', onPress: () => retrySave() } : undefined} />}
           </View>
           {(sideTools || portraitRail) && <View style={styles.sideRail}>{rail(true)}</View>}
           {sideTools && <ScrollView style={styles.sideTools} contentContainerStyle={styles.sideToolsContent}>{tools}</ScrollView>}

@@ -4,8 +4,17 @@ import type { SaveOutcome } from './useDrawSession'
 
 // One save-failure language for the drawing editor and the lesson: the marks stay on screen, and one action saves
 // them again. A failed Start over is a different message with no Try again, so a save retry never repeats it.
+// A drawing changed elsewhere offers a copy instead, so a retry never writes over the newer drawing.
 
 export const stillHere = 'Your drawing is still here.'
+
+export type SaveActionKind = 'retry' | 'copy'
+
+/** The words on the button over the picture, and what VoiceOver says. */
+export const saveActionText: Record<SaveActionKind, { status: string; action: string; hint: string }> = {
+  retry: { status: 'Not saved yet', action: 'Save again', hint: stillHere },
+  copy: { status: 'Changed somewhere else', action: 'Save a copy', hint: 'Your marks are still here. A copy keeps them without changing the other drawing.' },
+}
 
 /** Done, Back or Next could not save. Try again repeats that same action once. */
 export function alertSaveFailure(again?: () => void) {
@@ -15,10 +24,20 @@ export function alertSaveFailure(again?: () => void) {
   ])
 }
 
+/** A restore or another screen replaced this drawing. Saving here would write over it, so offer a copy instead. */
+export function alertChangedElsewhere(saveCopy: () => void) {
+  Alert.alert('This drawing changed somewhere else', saveActionText.copy.hint, [
+    { text: 'Keep drawing', style: 'cancel' },
+    { text: 'Save a copy', onPress: saveCopy },
+  ])
+}
+
 export function alertStartOverFailure() {
   Alert.alert('Couldn’t start over', stillHere)
 }
 
-export function announceSaveRetry(outcome: SaveOutcome) {
-  AccessibilityInfo.announceForAccessibility(outcome === 'saved' ? 'Drawing saved' : `Still couldn’t save. ${stillHere}`)
+/** After Save again or Save a copy. Deleted closes the screen and changed opens its own alert, so neither speaks here. */
+export function announceSaveRetry(outcome: SaveOutcome, copied = false) {
+  if (outcome === 'saved') AccessibilityInfo.announceForAccessibility(copied ? 'Saved as a new drawing' : 'Drawing saved')
+  else if (outcome === 'failed') AccessibilityInfo.announceForAccessibility(`Still couldn’t save. ${stillHere}`)
 }
