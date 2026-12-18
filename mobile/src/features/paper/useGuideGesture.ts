@@ -59,7 +59,8 @@ export function useGuideGesture<TEdit = unknown>({ values, rest, stage, handlePa
   const touches = useSharedValue<TouchData[]>([])
   const turn = useSharedValue<Turn>({ raw: 0, snappedTo: Number.NaN })
   const handleStart = useSharedValue({ touch: { x: 0, y: 0 }, scale: 1, rotation: 0, liftDx: 0, liftDy: 0, liftScale: 1 })
-  const sessionGen = useSharedValue(0)
+  // Starts at the first session's number, so no gesture can begin under a generation that no session owns.
+  const sessionGen = useSharedValue(1)
   const nextGestureId = useSharedValue(0)
   const activeGestureId = useSharedValue(0)
   const activeGestureGen = useSharedValue(0)

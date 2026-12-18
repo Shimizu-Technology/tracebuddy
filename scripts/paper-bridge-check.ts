@@ -239,6 +239,20 @@ await (async () => {
   // 6c. FadeSlider: unmount mid-drag (Lock) without native finalize, same-orientation remount (Unlock),
   //     late start/settle on unmounted slider, double finalize, delayed callbacks during a new drag,
   //     overlapping accessibility step, and optional callbacks (PaperLockScreen shape).
+  // A finalize queued on the bridge while the drag is live, then delivered after the slider unmounts, updates nothing.
+  {
+    const slider0 = makeSlider()
+    slider0.rt.render(slider0.FadeSlider as never, { opacity: values.opacity, fadeSync: { key: 0, opacity: 0.5 }, onChangeEnd: () => {} } as never)
+    const pan0 = slider0.builders[0]
+    ;(pan0.onBegin as (e: { y: number }) => void)({ y: 0.3 })
+    drainBridge()
+    ;(pan0.onFinalize as () => void)()
+    const queued = bridgeQueue.splice(0)
+    assert.equal(queued.length, 1, 'the finalize is waiting on the bridge')
+    slider0.rt.unmount()
+    queued.forEach((deliver) => deliver())
+    assert.equal(slider0.rt.updatesAfterUnmount(), 0, 'a finalize queued before unmount updates nothing after it')
+  }
   {
     const slider1 = makeSlider()
     slider1.rt.render(slider1.FadeSlider as never, {

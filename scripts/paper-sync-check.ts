@@ -292,6 +292,26 @@ function recordGenerations(generations: number[]) {
   near(opacity.read(), before, 'a retired generation-0 drag no longer moves the fade')
 }
 
+// 8f3. A drag that begins and ends before the slider's first session reaches the UI thread still belongs to that
+//      session, so VoiceOver speaks the fade it left.
+{
+  const ui = createUIThread()
+  const runtime = createHookRuntime()
+  const harness = fakes(runtime, ui)
+  const { FadeSlider } = loadHookModule<typeof import('../mobile/src/features/paper/FadeSlider')>('mobile/src/features/paper/FadeSlider.tsx', stubbedModules(harness.modules))
+  const opacity = ui.synced(0.5)
+  const onChangeEnd = () => {}
+  const render = () => runtime.render(FadeSlider as never, { opacity, fadeSync: { key: 0, opacity: 0.5 }, onChangeEnd } as never)
+  render()
+  const pan = harness.builders.findLast((handlers) => handlers.onBegin)! as Record<string, (event?: { y: number }) => void>
+  pan.onBegin({ y: 0.2 })
+  pan.onFinalize()
+  ui.runUI()
+  render()
+  const spoken = (harness.find((element) => element.props.accessibilityRole === 'adjustable')!.props.accessibilityValue as { now: number }).now
+  assert.equal(spoken, paperModel.fadePercent(opacity.read()), 'the spoken fade follows a drag made before the first session landed')
+}
+
 // 8g. The guide's VoiceOver actions, its sharp-drawing size, and where its VoiceOver box sits.
 {
   const ui = createUIThread()
