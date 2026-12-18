@@ -679,8 +679,11 @@ export function createPreviousWorkStorage(
         continue
       }
       if (!replay) {
-        if (isCurrent()) await writeRecordInQueue(session)
-        if (isCurrent()) await storage.removeItem(key)
+        // Without a replay store, a kill after the drawing write leaves the old autosave for the existing check above.
+        try {
+          if (isCurrent()) await writeRecordInQueue(session)
+          if (isCurrent()) await storage.removeItem(key)
+        } catch (error) { reportOrThrow(error) }
         continue
       }
       const payload: StagedLegacyUpgradePayload = {
