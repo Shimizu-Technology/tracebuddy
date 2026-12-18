@@ -27,6 +27,7 @@ import { theme } from '../../ui/theme'
 import { useReduceMotion } from '../../ui/useReduceMotion'
 import { Celebration } from './Celebration'
 import { FadeSlider } from './FadeSlider'
+import type { FadeSync } from './FadeSlider'
 import { accessibilityPose, guideAccessibilityActions } from './guideMotion'
 import { LockBadge } from './LockBadge'
 import { BottomBar, Pill, TopBar } from './PaperControls'
@@ -56,6 +57,8 @@ const arOffsetLimit = 0.25
 const keepAwakeTag = 'tracebuddy-paper-lock'
 const barHeight = paperTheme.size.lockButton + theme.space.xxl + theme.space.xl
 const noop = () => undefined
+/** Nothing restores the fade here, so the slider never resyncs. */
+const noFadeSync: FadeSync = { key: 0, opacity: null }
 
 function waitForTwoFrames() {
   return new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
@@ -366,7 +369,7 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
       {controls ? (
         <FadeSlider
           opacity={fade}
-          syncKey={0}
+          fadeSync={noFadeSync}
           onChangeEnd={noop}
           style={[styles.absolute, { right: insets.right + theme.space.md, top: (window.height - faderHeight) / 2, height: faderHeight }]}
         />
