@@ -64,3 +64,98 @@ await check('Done holds the recognizer: the stroke in progress is saved, later t
     editor.unmount()
   }
 })
+
+// ── Review of c87289a: the recognizer can be switched off before a queued hold runs ──
+
+/** A canvas whose UI work waits for `runUI`, wired to an editor the way DrawScreen and LessonScreen wire it. */
+async function queuedCanvas(tool: 'marker' | 'fill' = 'marker') {
+  const { disk, io } = createDisk()
+  const { library } = openLibrary(io)
+  const first = { ...blank(), brushToolId: tool }
+  const handle: { current: CanvasHandle | null } = { current: null }
+  let addStroke: (stroke: PracticeStroke) => void = () => undefined
+  const pen = mountCanvas(first, { fill: tool === 'fill', ui: 'queued', onStroke: (stroke) => addStroke(stroke) })
+  handle.current = pen.handle
+  const editor = mountEditor(library, first, false, handle)
+  addStroke = (stroke) => editor.view.change((value) => ({ ...value, strokes: [...value.strokes, stroke] }))
+  pen.runUI()
+  await settle()
+  /** Lets every queued UI and JS step run, re-rendering the canvas after its own state changes. */
+  const drain = async () => {
+    for (let round = 0; round < 4; round += 1) {
+      pen.runUI()
+      await settle()
+      pen.render()
+    }
+    pen.runUI()
+  }
+  return { disk, io, first, pen, editor, drain }
+}
+
+// Done, Back and Save again set busy as they start, and busy reaches the recognizer as `disabled`. On device that
+// can switch the recognizer off, cancelling the touch, before the hold they queued on the UI thread runs. A single
+// unmoved touch (a dot) under the finger at that moment is still the child's mark: it is committed exactly once.
+await check('a dot under the finger is saved once when busy switches the recognizer off before the queued hold', async () => {
+  for (const action of ['Done', 'Back', 'Save again'] as const) {
+    const { io, first, pen, editor, drain } = await queuedCanvas()
+    pen.down({ id: 1, x: 50, y: 50 }) // A dot: the finger has not moved.
+    const leaving = editor.view.saveLatest(action === 'Done' ? (value) => ({ ...value, finishedAt: '2026-12-18T00:00:00.000Z' }) : undefined)
+    pen.setDisabled(true) // busy, before the hold has run on the UI thread
+    await drain()
+    pen.up({ id: 1, x: 50, y: 50 })
+    assert.equal(await leaving, 'saved', action)
+    assert.equal(pen.strokes.length, 1, `${action}: the dot is committed exactly once`)
+    assert.equal(pen.enabled, false, `${action}: the recognizer is off once the dot is in`)
+    assert.deepEqual((await relaunchRead(io, first.sessionId))?.strokes.length, 1, `${action}: and it is on disk`)
+    editor.view.release()
+    pen.setDisabled(false)
+    await drain()
+    pen.draw(2)
+    await drain()
+    assert.equal(strokesOf(editor.render().session)?.length, 2, `${action}: drawing goes on after release`)
+    editor.unmount()
+  }
+})
+
+// The same boundary without any save: a sheet or picker opening turns the canvas off too. Pinch rejection, a system
+// cancel of an unintentional touch and an unfinished fill tap keep their meaning.
+await check('switching the canvas off keeps a dot once, and still drops pinches, system cancels and unfinished fill taps', async () => {
+  {
+    const { pen, editor, drain } = await queuedCanvas()
+    pen.down({ id: 1, x: 50, y: 50 })
+    pen.setDisabled(true) // More or a picker opens
+    await drain()
+    assert.equal(pen.strokes.length, 1, 'the dot is kept once')
+    assert.equal(strokesOf(editor.render().session)?.length, 1)
+    editor.unmount()
+  }
+  {
+    const { pen, drain } = await queuedCanvas()
+    pen.pinch({ id: 1, x: 40, y: 40 }, { id: 2, x: 120, y: 120 })
+    pen.setDisabled(true)
+    await drain()
+    assert.equal(pen.strokes.length, 0, 'a quick pinch leaves no mark')
+  }
+  {
+    const { pen, drain } = await queuedCanvas()
+    pen.down({ id: 1, x: 50, y: 50 })
+    pen.cancel() // the system took the touch
+    await drain()
+    assert.equal(pen.strokes.length, 0, 'a cancelled unmoved touch is not a mark')
+  }
+  {
+    const { pen, editor, drain } = await queuedCanvas('fill')
+    pen.down({ id: 1, x: 40, y: 40 })
+    pen.setDisabled(true)
+    await drain()
+    pen.up({ id: 1, x: 40, y: 40 })
+    assert.equal(pen.strokes.length, 0, 'a fill tap still under the finger is not applied')
+    pen.setDisabled(false)
+    await drain()
+    pen.down({ id: 2, x: 60, y: 60 })
+    pen.up({ id: 2, x: 60, y: 60 })
+    await drain()
+    assert.equal(strokesOf(editor.render().session)?.length, 1, 'a fill tap after the canvas is back is applied')
+    editor.unmount()
+  }
+})

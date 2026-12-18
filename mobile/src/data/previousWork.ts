@@ -65,19 +65,48 @@ function parseRecord(raw: string, id: string, allowTombstone: boolean) {
 
 /**
  * What an editor last knew to be committed for one drawing ID: the content it opened or last wrote (`base`, null
- * for a drawing that isn't on disk yet), plus versions it started writing whose outcome it never learned. Memory
- * only. A writer holding a lease may change the record only while the committed record is still one of these, so a
- * late writer can't replace newer work or bring back a deleted ID, and nothing about deletions is stored.
+ * for a drawing that isn't on disk yet), plus versions it started writing whose outcome it never learned, and the
+ * ID's removal count when it read that content. Memory only. A writer holding a lease may change the record only
+ * while no removal has happened since and the committed record is still one of these, so a late writer can't
+ * replace newer work or bring back a deleted ID, even after a restore of identical bytes, and nothing about
+ * deletions is stored.
  */
-export type DrawingLease = { readonly id: string; base: string | null; unconfirmed: string[] }
+export type DrawingLease = { readonly id: string; base: string | null; unconfirmed: string[]; removals: number }
+
+// How many times each ID was removed in this run, and the count each record object was read at. Memory only: a
+// relaunch has no open editors to revoke. Module level so every queue over the library shares one count.
+const removalCounts = new Map<string, number>()
+const readAtRemoval = new WeakMap<SavedPracticeSession, number>()
+const removalsOf = (id: string) => removalCounts.get(id) ?? 0
+
+function noteRemoval(id: string) {
+  removalCounts.set(id, removalsOf(id) + 1)
+}
 
 /** Content identity, not time: two different records with the same updatedAt still differ. */
 export function drawingSignature(session: SavedPracticeSession) {
   return JSON.stringify(normalizePreviousWorkSession(JSON.parse(JSON.stringify(session))))
 }
 
+/**
+ * `committed` is the record exactly as a read returned it, so a Delete between that read and this call still revokes
+ * the lease. A copy of a read (or a drawing that isn't on disk yet) takes the count now.
+ */
 export function openDrawingLease(id: string, committed: SavedPracticeSession | null): DrawingLease {
-  return { id, base: committed && drawingSignature(committed), unconfirmed: [] }
+  const removals = committed ? readAtRemoval.get(committed) ?? removalsOf(id) : removalsOf(id)
+  return { id, base: committed && drawingSignature(committed), unconfirmed: [], removals }
+}
+
+/** True once the lease's ID was removed after the lease's read. Nothing on disk can make it current again. */
+export function leaseRevoked(lease: DrawingLease) {
+  return removalsOf(lease.id) !== lease.removals
+}
+
+/** For a lease holder that removed the record itself: what it knows now is the empty ID after its own removal. */
+export function leaseAfterOwnRemoval(lease: DrawingLease) {
+  lease.base = null
+  lease.unconfirmed = []
+  lease.removals = removalsOf(lease.id)
 }
 
 /** `current`: the committed record is the lease's. `changed`: another writer replaced it. `deleted`: it is gone. */
@@ -89,6 +118,12 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
   const queuePreviousWorkWrite = createOperationQueue()
 
   async function readSessionInQueue(id: string, forImageCleanup = false) {
+    const session = await readRecordInQueue(id, forImageCleanup)
+    if (session) readAtRemoval.set(session, removalsOf(id))
+    return session
+  }
+
+  async function readRecordInQueue(id: string, forImageCleanup: boolean) {
     let corrupt: UnreadableDrawingRecordError | undefined
     function tryRecord(raw: string | null, allowTombstone = false) {
       if (raw === null) return null
@@ -159,6 +194,8 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
         }
       }
     }
+    // Counted before the first removal step, so a removal that stops partway still revokes older leases.
+    noteRemoval(id)
     if (await storage.getItem(key) !== null) await storage.removeItem(key)
     if (files && canUseDrawingRecordFile(id)) await files.remove(id)
   }
@@ -171,6 +208,8 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
       // No readable fallback matched. Preserve the bytes for recovery and let the editor save a copy.
       return { status: 'changed', committed: null }
     }
+    // Removed since the lease's read: whatever is there now, even identical bytes, came from someone else.
+    if (leaseRevoked(lease)) return { status: committed ? 'changed' : 'deleted', committed }
     const signature = committed && drawingSignature(committed)
     if (signature === lease.base) return { status: 'current', committed }
     if (signature !== null && lease.unconfirmed.includes(signature)) {
@@ -258,7 +297,10 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
     checkLeaseInQueue,
     writeLeasedInQueue,
     async clearSessionFilesInQueue() {
-      for (const id of await files?.listIds() ?? []) await files?.remove(id)
+      for (const id of await files?.listIds() ?? []) {
+        noteRemoval(id)
+        await files?.remove(id)
+      }
     },
     readPreviousWorkSession: (id: string) => queuePreviousWorkWrite(() => readSessionInQueue(id)),
     loadPreviousWorkSessions: (isCurrent: OperationGuard = () => true) =>

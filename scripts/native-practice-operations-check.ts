@@ -4,6 +4,7 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import type { DrawingLesson } from '../shared/lessons/drawingLessons'
 import { parseLearningProgress } from '../mobile/src/data/localSettings'
+import * as previousWork from '../mobile/src/data/previousWork'
 import { createPreviousWorkStorage, openDrawingLease, previousWorkSessionKey, serializePreviousWorkIndex } from '../mobile/src/data/previousWork'
 import { learningProgressKey, lessonMutedKey, previousWorkIndexKey } from '../mobile/src/data/storageKeys'
 import { preserveLessonDrawing, recordLessonProgress } from '../mobile/src/features/learn/lessonPractice'
@@ -361,6 +362,7 @@ runInNewContext(restartJs, {
         queueDrawingPreferencesOperation: createOperationQueue(),
         readLocalSetting: nativeAdapter.getItem,
       }
+      case '../../data/previousWork': return previousWork
       case '../../data/storageKeys': return { learningProgressKey, lessonMutedKey }
       case './lessonPractice': return { preserveLessonDrawing, recordLessonProgress }
       default: throw new Error(`Unexpected import ${name}`)

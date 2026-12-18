@@ -7,7 +7,7 @@ import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { cleanupDrawingImagesInQueue, cleanupOrphanedDrawingImages } from './drawingImageFiles'
 import { previousWorkStorage } from './nativeStorage'
 import { drawingCopy } from './drawingSession'
-import { drawingSignature, openDrawingLease } from './previousWork'
+import { drawingSignature, leaseAfterOwnRemoval, leaseRevoked, openDrawingLease } from './previousWork'
 import type { DrawingLease, LeaseStatus } from './previousWork'
 import { drawingImageUris } from './practiceImageCleanup'
 
@@ -53,7 +53,7 @@ export function checkDrawing(lease: DrawingLease) {
 export function readStampChange(lease: DrawingLease) {
   return previousWorkStorage.queuePreviousWorkWrite(async () => {
     const { status, committed } = await previousWorkStorage.checkLeaseInQueue(lease)
-    if (status !== 'changed' || !committed || lease.base === null) return { outcome: fromStatus(status), stamped: null }
+    if (status !== 'changed' || !committed || lease.base === null || leaseRevoked(lease)) return { outcome: fromStatus(status), stamped: null }
     const base = JSON.parse(lease.base) as SavedPracticeSession
     if (drawingSignature({ ...committed, stamp: base.stamp, updatedAt: base.updatedAt }) !== lease.base) return { outcome: fromStatus(status), stamped: null }
     lease.base = drawingSignature(committed)
@@ -82,8 +82,7 @@ export function deleteLeasedDrawing(lease: DrawingLease, isCurrent: OperationGua
     if (status !== 'current') return status
     if (!isCurrent()) return 'revoked'
     await previousWorkStorage.deleteSessionInQueue(lease.id)
-    lease.base = null
-    lease.unconfirmed = []
+    leaseAfterOwnRemoval(lease)
     await cleanupDrawingImagesInQueue(drawingImageUris(committed))
     return isCurrent() ? 'saved' : 'revoked'
   })

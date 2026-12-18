@@ -3,6 +3,7 @@ import AsyncStorage from '@react-native-async-storage/async-storage'
 import type { DrawingLesson } from '../../../../shared/lessons/drawingLessons'
 import type { OperationGuard } from '../../../practiceOperations'
 import { parseLearningProgress } from '../../data/localSettings'
+import { leaseAfterOwnRemoval } from '../../data/previousWork'
 import type { DrawingLease, LeaseStatus } from '../../data/previousWork'
 import { previousWorkStorage, queueDrawingPreferencesOperation, readLocalSetting, writeLocalSetting } from '../../data/nativeStorage'
 import { learningProgressKey, lessonMutedKey } from '../../data/storageKeys'
@@ -42,8 +43,7 @@ export function restartSavedLesson(lesson: DrawingLesson, lease: DrawingLease, i
       await resetProgress()
       if (!isCurrent()) return 'revoked'
     }
-    lease.base = null
-    lease.unconfirmed = []
+    leaseAfterOwnRemoval(lease)
     return 'current'
   }))
 }

@@ -97,6 +97,10 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
   const pair = useSharedValue<Pair | null>(null)
   const blockedUntilLift = useSharedValue(false)
   const held = useSharedValue(false)
+  // `disabled` (busy, a sheet or picker) refuses new touches at once, but the recognizer stays on until the touch
+  // under the finger is settled on the UI thread. Switching it off first would cancel that touch and lose a dot.
+  const paused = useSharedValue(false)
+  const [recognizing, setRecognizing] = useState(!disabled)
   const [lastCommit, setLastCommit] = useState(0)
   const brush = coloringBrushTools.find(({ id }) => id === session.brushToolId) ?? coloringBrushTools[0]
   const filling = brush.id === 'fill'
@@ -194,21 +198,22 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
       turns.set(next)
       rotation.set(withSpring(next * 90, theme.motion.spring))
     }),
-    flush: () => settle(false),
-    hold: () => settle(true),
+    flush: () => settle('flush'),
+    hold: () => settle('hold'),
     release: () => scheduleOnUI(() => {
       'worklet'
       held.set(false)
     }),
   }))
 
-  function settle(hold: boolean) {
+  function settle(mode: 'flush' | 'hold' | 'pause') {
     return new Promise<void>((resolve) => {
       // The completion runs on the JS queue after every commit already sent
       // by the UI recognizer, including one finalized by this flush.
       scheduleOnUI(() => {
         'worklet'
-        if (hold) held.set(true)
+        if (mode === 'hold') held.set(true)
+        if (mode === 'pause') paused.set(true)
         if (active.get() || fillTap.get()) {
           finishStroke('finish')
           fillTap.set(null)
@@ -218,6 +223,23 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
       })
     })
   }
+
+  // The one input boundary for every reason the canvas turns off: the same settle as `hold`, queued behind any hold
+  // already asked for, so the touch in progress is committed once (as 'finish') before the recognizer can cancel it.
+  useLayoutEffect(() => {
+    if (!disabled) {
+      setRecognizing(true)
+      scheduleOnUI(() => {
+        'worklet'
+        paused.set(false)
+      })
+      return
+    }
+    let current = true
+    void settle('pause').then(() => { if (current) setRecognizing(false) })
+    return () => { current = false }
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- settle only reads shared values and stable callbacks
+  }, [disabled])
 
   useLayoutEffect(() => {
     const serial = lastCommit
@@ -271,7 +293,7 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
   })
 
   const gesture = Gesture.Manual()
-    .enabled(!disabled)
+    .enabled(recognizing)
     .shouldCancelWhenOutside(false)
     .onTouchesDown((event, manager) => {
       const [first, second] = event.allTouches
@@ -286,7 +308,7 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
         if (!pair.get()) pair.set({ ids: [first.id, second.id], ...pairPosition(squarePoint(first, offset), squarePoint(second, offset)), viewport: viewport.get() })
         return
       }
-      if (readOnly || held.get() || blockedUntilLift.get() || active.get()) return
+      if (readOnly || held.get() || paused.get() || blockedUntilLift.get() || active.get()) return
       // A new touch during the turn animation meets the picture where it is going, not where it is mid-spin.
       rotation.set(turns.get() * 90)
       manager.begin()

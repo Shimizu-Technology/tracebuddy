@@ -144,6 +144,7 @@ export function loadLessonStorage(rows: ReturnType<typeof asyncStorage>, storage
     '@react-native-async-storage/async-storage': { __esModule: true, default: rows },
     '../../data/localSettings': { parseLearningProgress },
     '../../data/nativeStorage': { previousWorkStorage: storage, queueDrawingPreferencesOperation: practiceOperations.createOperationQueue(), readLocalSetting: rows.getItem },
+    '../../data/previousWork': previousWork,
     '../../data/storageKeys': storageKeys,
     './lessonPractice': lessonPractice,
   })
