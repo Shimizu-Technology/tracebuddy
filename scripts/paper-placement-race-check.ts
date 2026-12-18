@@ -273,21 +273,22 @@ print("Swift placement race checks passed.")
 
 // The AR view uses the ledger for those decisions (ARKit itself can't run here).
 {
-  const view = source('mobile/modules/tracebuddy-ar/ios/TraceBuddyARView.swift')
+  // The view's placement lives in its own file (TraceBuddyARViewPlacement.swift), beside the session and rendering.
+  const view = source('mobile/modules/tracebuddy-ar/ios/TraceBuddyARView.swift') + source('mobile/modules/tracebuddy-ar/ios/TraceBuddyARViewPlacement.swift')
   const body = (name: string) => view.slice(view.indexOf(`func ${name}`), view.indexOf('\n  }\n', view.indexOf(`func ${name}`)))
   assert.match(body('updatePlacement'), /guard cameraIsNormal else \{ return loseEvidence\(\) \}/, 'a non-normal frame voids placements')
   assert.match(view, /if self\.cameraIsNormal \{ self\.updatePlacement\(\) \} else \{ self\.loseEvidence\(\) \}/, 'so does limited tracking')
   assert.match(body('armFreshnessDeadline'), /self\.loseEvidence\(/, 'and stale frames')
-  assert.match(body('updateMarkerPlacement'), /return loseEvidence\(message: message\)/, 'and an untracked marker under a lock')
-  assert.match(body('loseEvidence'), /placements\.evidenceLost/)
-  assert.match(body('observe'), /placements\.evaluate\(/, 'surface and marker observations go through the ledger')
-  assert.equal(view.match(/observe\(/g)?.length, 4, 'from both placement modes and a coalesced marker miss')
-  assert.match(body('placeIfNeeded'), /placements\.request\(request, now:/)
-  assert.match(body('setViewKey'), /placements\.setView/)
-  assert.match(body('invalidateTracking'), /placements\.sessionEnded/)
+  assert.match(body('followMarker'), /return loseEvidence\(message: markerMissMessage\)/, 'and an untracked marker under a lock')
+  assert.match(body('loseEvidence'), /flow\.ledger\.evidenceLost/)
+  assert.match(body('observe'), /flow\.ledger\.evaluate\(/, 'surface and marker observations go through the ledger')
+  assert.equal(view.match(/observe\(/g)?.length, 3, 'a verified reading (either placement mode) and a coalesced marker miss')
+  assert.match(body('placeIfNeeded'), /flow\.ledger\.request\(request, now:/)
+  assert.match(body('setViewKey'), /flow\.ledger\.setView/)
+  assert.match(body('invalidateTracking'), /flow\.ledger\.sessionEnded/)
   assert.match(body('resetSession'), /invalidateTracking\(\)/, 'a reset starts a new generation even before the session restarts')
   assert.doesNotMatch(view, /scheduleTrackingLoss|sessionGeneration \+=/, 'no lock waits out a loss, and only the ledger counts sessions')
-  assert.match(view, /"viewKey": placements\.view, "arSession": placements\.session/, 'every event carries its origin')
+  assert.match(view, /"viewKey": flow\.ledger\.view, "arSession": flow\.ledger\.session/, 'every event carries its origin')
   const module = source('mobile/modules/tracebuddy-ar/ios/TraceBuddyARModule.swift')
   assert.match(module, /Prop\("placeRequest"\) \{ \(view, request: \[String: Any\]\?\) in view\.placeIfNeeded\(TraceBuddyPlaceRequest\(request\)\) \}/)
   assert.match(module, /Prop\("viewKey"\)/)
@@ -303,7 +304,8 @@ print("Swift placement race checks passed.")
   assert.match(body('startSessionIfPossible'), /evidence\.restart\(at: sessionStartedAt/, 'R2: each run starts its own stream')
   // R3: a relock is answered from the ledger's confirmation, after any pending gap, without a new raycast.
   assert.match(body('placeIfNeeded'), /consumeBreaks\(\)/, 'R3: a pending gap breaks the hold before a relock is confirmed')
-  assert.match(body('placeIfNeeded'), /case \.relocked:\s*\n\s*\/\/[^\n]*\n\s*emitPlacementState\(\)/, 'R3: the confirmed hold is reported as it is')
+  assert.match(body('confirmRelock'), /case \.ready\(let request\)\?:\s*\n\s*if flow\.ledger\.request\(request, now: CACurrentMediaTime\(\)\) != \.ignored \{ emitPlacementState\(\) \}/,
+    'R3: the confirmed hold is reported as it is, without a raycast')
   // R4: the private dev kit binds every tap to its preview's view and session, and accepts only its own answer.
   const devKit = source('mobile/src/features/ar/ARTraceScreen.tsx')
   assert.doesNotMatch(devKit, /placeRevision=/, 'R4: the dev kit sends no bare integer')
@@ -331,9 +333,23 @@ function screen(focused = { value: true }) {
     isFocused: () => focused.value,
     addListener: (_event, listener) => { beforeRemove = listener; return () => { beforeRemove = undefined } },
   }
+  // The phone's live hold registry (TraceBuddyPlacementHolds), read synchronously at admission. By default it
+  // follows each event as it is received; queue() models events the phone emitted before JS ran any of them.
+  const native = { hold: null as null | { view: number; session: number; attempt: number }, asked: 0 }
+  const follow = (e: ReturnType<typeof event>) => {
+    native.hold = e.placement === 'locked' ? { view: e.viewKey, session: e.arSession, attempt: e.placeRevision } : null
+  }
+  const holdsARPlacement = (view: number, session: number, attempt: number) => {
+    native.asked += 1
+    const held = native.hold
+    return held !== null && held.view === view && held.session === session && held.attempt === attempt
+  }
   const { useStickPlacement } = loadHookModule<typeof import('../mobile/src/features/paper/useStickPlacement')>(
     'mobile/src/features/paper/useStickPlacement.ts',
-    { react, '../ar/arTraceState': arTraceState, './paperLockModel': paperLockModel, './paperTheme': paperThemeModule },
+    {
+      react, '../ar/arTraceState': arTraceState, './paperLockModel': paperLockModel, './paperTheme': paperThemeModule,
+      '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { holdsARPlacement },
+    },
     { setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout },
   )
   const ended: number[] = []
@@ -354,13 +370,20 @@ function screen(focused = { value: true }) {
       if ((before.phase === 'child') !== (next.state.phase === 'child')) childModeState.set(owner, next.state.phase === 'child')
     },
   }
+  let raw: ((e: unknown) => void) | undefined
   const useScreen = () => {
     const placement = useStickPlacement(guide, transition)
     const exit = useStickExit(17, owner, placement.stick.phase === 'child', placement.depart)
-    return { ...placement, exit }
+    raw = placement.receive
+    return { ...placement, receive: (e: ReturnType<typeof event>) => { follow(e); placement.receive(e) }, exit }
   }
   const render = () => rt.render(useScreen)
-  return { render, rt, timers, owner, ended, effects, removal: () => beforeRemove, done: () => { rt.unmount(); childModeState.set(owner, false) } }
+  /** Events the phone emitted in this order before JS ran any of them: its hold is already the last one's. */
+  const queue = (...events: ReturnType<typeof event>[]) => {
+    follow(events[events.length - 1])
+    for (const e of events) raw!(e)
+  }
+  return { render, rt, timers, owner, ended, effects, native, queue, removal: () => beforeRemove, done: () => { rt.unmount(); childModeState.set(owner, false) } }
 }
 const event = (overrides: Partial<ARNativeState>) => ({
   viewKey: 1, arSession: 1, resetRevision: 0, placeRevision: 0, cancelRevision: 0, guideImageUri: guide, session: 'running',
@@ -591,6 +614,101 @@ for (const cancelBy of ['done', 'reset', 'timeout']) {
   hook = s.render()
   assert.equal(hook.stick.phase, 'adjusting', 'R3: the new view refuses the relock')
   assert.equal(childModeState.has(s.owner), false)
+  s.done()
+}
+
+// T3 (timing recheck at c563c21). A success still queued after the phone already lost that exact hold: JS asks the
+//     phone's hold registry at admission, so child mode, its guard, the toast and the haptic never start. Nothing
+//     waits for the main thread, and a success the phone still holds enters child mode once.
+const enteredChild = (s: ReturnType<typeof screen>) => s.effects.filter((effect) => effect === 'enterChild').length
+for (const order of ['success then loss', 'loss then success'] as const) {
+  // Relock after an intentional Unlock.
+  const unlocked = unlockedScreen()
+  const { s } = unlocked
+  let { hook } = unlocked
+  s.effects.length = 0
+  const success = locked({ placeRevision: 2 })
+  const loss = event({ arSession: 2, placeRevision: 2, cancelRevision: 2 })
+  if (order === 'success then loss') s.queue(success, loss)
+  else s.queue(loss, success)
+  hook = s.render()
+  assert.equal(enteredChild(s), 0, `T3 relock, ${order}: no child mode from a hold the phone already lost`)
+  assert.equal(childModeState.has(s.owner), false, `T3 relock, ${order}: the child guard is never armed`)
+  assert.deepEqual([hook.stick.phase, hook.stick.cancelledThrough], ['adjusting', 2], `T3 relock, ${order}: back to adjusting, attempt 2 void`)
+  assert.deepEqual(s.effects, ['trackingLost'], `T3 relock, ${order}: one check-and-lock-again message`)
+  // Recovery: a fresh preview from the new AR session takes a fresh tap, which places afresh and enters once.
+  hook.receive(preview({ arSession: 2, placeRevision: 2, cancelRevision: 2 }))
+  hook = s.render()
+  hook.lock()
+  hook = s.render()
+  assert.deepEqual(hook.revisions.placeRequest, { attempt: 3, view: 1, session: 2, relocks: 0 }, `T3 relock, ${order}: a fresh tap places afresh`)
+  hook.receive(locked({ arSession: 2, placeRevision: 3, cancelRevision: 2 }))
+  hook = s.render()
+  assert.deepEqual([hook.stick.phase, enteredChild(s), childModeState.has(s.owner)], ['child', 1, true], `T3 relock, ${order}: recovers`)
+  s.done()
+}
+for (const order of ['success then loss', 'loss then success'] as const) {
+  // First Lock: the same schedule before any child mode.
+  const s = screen()
+  let hook = s.render()
+  hook.attach(1)
+  hook.receive(preview())
+  hook = s.render()
+  hook.lock()
+  hook = s.render()
+  const success = locked({ placeRevision: 1 })
+  const loss = event({ arSession: 2, placeRevision: 1, cancelRevision: 1, tracking: 'limited', reason: 'excessiveMotion' })
+  if (order === 'success then loss') s.queue(success, loss)
+  else s.queue(loss, success)
+  hook = s.render()
+  assert.equal(enteredChild(s), 0, `T3 first Lock, ${order}: no child mode`)
+  assert.equal(childModeState.has(s.owner), false, `T3 first Lock, ${order}: no guard`)
+  assert.deepEqual([hook.stick.phase, hook.stick.cancelledThrough], ['adjusting', 1], `T3 first Lock, ${order}: Lock comes back`)
+  hook.receive(preview({ arSession: 2, placeRevision: 1, cancelRevision: 1 }))
+  hook = s.render()
+  hook.lock()
+  hook.receive(locked({ arSession: 2, placeRevision: 2, cancelRevision: 1 }))
+  hook = s.render()
+  assert.deepEqual([hook.stick.phase, enteredChild(s)], ['child', 1], `T3 first Lock, ${order}: a fresh tap recovers`)
+  s.done()
+}
+{
+  // Accepted answers: the phone still holds them when JS admits them, first Lock and relock, each enters once.
+  const unlocked = unlockedScreen()
+  const { s } = unlocked
+  let { hook } = unlocked
+  assert.equal(enteredChild(s), 1, 'T3: the first Lock entered once')
+  s.queue(locked({ placeRevision: 2 }), locked({ placeRevision: 2 }))
+  hook = s.render()
+  assert.deepEqual([hook.stick.phase, enteredChild(s), childModeState.has(s.owner)], ['child', 2, true], 'T3: the held relock enters once')
+  // A stale success (the old attempt, another session, or after restart) is never admitted, even while some hold exists.
+  hook.dispatch({ type: 'unlock' })
+  hook = s.render()
+  hook.lock()
+  hook = s.render()
+  const asked = s.native.asked
+  s.queue(locked({ placeRevision: 2 }))
+  s.queue(locked({ arSession: 5, placeRevision: 3 }))
+  hook = s.render()
+  assert.deepEqual([hook.stick.phase, enteredChild(s)], ['adjusting', 2], 'T3: stale or restarted answers never enter')
+  assert.equal(s.native.asked, asked, 'T3: only a candidate admission asks the phone')
+  s.done()
+}
+for (const cancelBy of ['timeout', 'reset', 'exit', 'remount'] as const) {
+  // Cancelled on the screen first: the queued success, held or not on the phone, changes nothing.
+  const unlocked = unlockedScreen()
+  const { s, detach } = unlocked
+  let { hook } = unlocked
+  s.effects.length = 0
+  if (cancelBy === 'timeout') s.timers.advance(paperThemeModule.paperTheme.timing.placementTimeoutMs)
+  else if (cancelBy === 'reset') hook.dispatch({ type: 'reset' })
+  else if (cancelBy === 'exit') hook.exit(() => undefined)
+  else { detach(); hook.attach(2) }
+  hook = s.render()
+  s.queue(locked({ placeRevision: 2, resetRevision: hook.stick.session }))
+  hook = s.render()
+  assert.equal(enteredChild(s), 0, `T3: ${cancelBy}: a queued success never enters`)
+  assert.equal(childModeState.has(s.owner), false, `T3: ${cancelBy}: no guard`)
   s.done()
 }
 

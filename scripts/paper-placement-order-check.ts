@@ -21,95 +21,311 @@ const source = (path: string) => readFileSync(new URL(`../${path}`, import.meta.
 const ios = 'mobile/modules/tracebuddy-ar/ios'
 
 if (process.platform === 'darwin') {
-  const swift = spawnSync('swift', ['-'], { encoding: 'utf8', input: source(`${ios}/TraceBuddyARPlacement.swift`) + source(`${ios}/TraceBuddyAREvidence.swift`) + String.raw`
+  const swift = spawnSync('swift', ['-'], { encoding: 'utf8', input: source(`${ios}/TraceBuddyARPlacement.swift`) + source(`${ios}/TraceBuddyAREvidence.swift`) + source(`${ios}/TraceBuddyARPlacementFlow.swift`)
+    + source(`${ios}/TraceBuddyPlacementHolds.swift`) + String.raw`
 func expect(_ condition: Bool, _ message: String) { if !condition { print("FAILED: \(message)"); exit(1) } }
 typealias Ledger = TraceBuddyPlacementLedger
 typealias Stream = TraceBuddyEvidenceStream
 let hz = 1.0 / 60
 
-// A session locked on the frame at 9.9 (attempt 1), then unlocked by the grown-up: frames were delivered at 60 Hz.
-func lockedSession(through last: Double = 10, marker: Bool = false) -> (Ledger, Stream) {
-  var ledger = Ledger()
-  _ = ledger.setView(1, now: 0)
-  _ = ledger.sessionEnded(now: 9)
+// The AR view's placement steps (TraceBuddyARViewPlacement.swift), in the same order, on the production flow,
+// ledger and evidence stream: ARKit is replaced by the newest frame the session shows (show, possibly ahead of
+// the delegate) and what the delegate delivers (deliver). The paper is what a raycast or the marker reads there.
+typealias Flow = TraceBuddyPlacementFlow<String>
+struct Phone {
+  var flow = Flow()
   var stream = Stream(lifetime: 0.5)
-  stream.restart(at: 9, marker: marker)
-  var t = 9.5
-  while t <= last + 1e-9 { stream.record(frame: t, normal: true, markerTracked: true); t += hz }
-  _ = stream.takeBreaks()
-  _ = ledger.request(1, origin: ledger.origin, now: 9.8)
-  expect(ledger.evaluate(observedAt: 9.9, found: true, canPlace: true, now: 9.9) == .locked(1), "setup: locked")
-  return (ledger, stream)
-}
+  var marker = false
+  var now = 0.0
+  var current: (time: Double, normal: Bool, paper: String?)?
+  var guide: String?
+  var log: [String] = []
+  var everLocked: [Int] = []
 
-// What the AR view does with a relock (placeIfNeeded): breaks first, then continuity through the newest frame.
-func relock(_ ledger: inout Ledger, _ stream: inout Stream, currentFrame: Double?, currentNormal: Bool, now: Double) -> (Stream.Continuity, Ledger.Request?) {
-  if stream.takeBreaks().any { _ = ledger.evidenceLost(now: now) }
-  let request = TraceBuddyPlaceRequest(attempt: 2, origin: ledger.origin, relocks: 1)
-  let continuity = stream.continuity(currentFrame: currentFrame, currentNormal: currentNormal, now: now)
-  switch continuity {
-  case .unverified: return (continuity, nil)
-  case .lost: _ = ledger.evidenceLost(now: now)
-  case .continuous: break
+  init(marker: Bool = false) {
+    self.marker = marker
+    _ = flow.ledger.setView(1, now: 0)
+    _ = flow.ledger.sessionEnded(now: 9)
+    stream.restart(at: 9, marker: marker)
   }
-  return (continuity, ledger.request(request, now: now))
+  /// The session's currentFrame moves on before the delegate hears of it.
+  mutating func show(_ time: Double, normal: Bool = true, paper: String? = "page") {
+    current = (time, normal, paper)
+    now = max(now, time + 0.001)
+  }
+  /// ARKit's delegate delivers a frame: recorded first, then (as the gate allows) one frame task.
+  mutating func deliver(_ time: Double, normal: Bool = true, tracked: Bool = true, update run: Bool = true) {
+    stream.record(frame: time, normal: normal, markerTracked: tracked)
+    now = max(now, time + 0.001)
+    if run { update() }
+  }
+  func check(_ target: Double) -> Stream.Continuity {
+    stream.continuity(through: target, currentFrame: current?.time, currentNormal: current?.normal ?? false, now: now)
+  }
+  var stale: Bool { current.map { now - $0.time > 0.5 } ?? true }
+
+  // placeIfNeeded
+  mutating func place(_ request: TraceBuddyPlaceRequest) {
+    flow.dropRelock()
+    _ = consumeBreaks()
+    if flow.confirmsHold(request) {
+      flow.awaitRelock(request, through: current?.time ?? -.infinity)
+      return confirmRelock()
+    }
+    switch flow.ledger.request(request, now: now) {
+    case .ignored: return
+    case .relocked: log.append("relocked")
+    case .refused: guide = nil; log.append("refused")
+    case .accepted: update()
+    }
+  }
+  // cancelIfNeeded
+  mutating func cancel(through revision: Int) {
+    guard flow.ledger.cancel(through: revision, now: now) else { return }
+    flow.dropRelock(through: revision)
+    if !flow.ledger.holdsLock { guide = nil; flow.dropReading() }
+  }
+  mutating func confirmRelock() {
+    switch flow.takeRelock(check) {
+    case nil, .waiting?: return
+    case .lost?: lose(stale ? "frames stopped" : "lost")
+    case .ready(let request)?: if flow.ledger.request(request, now: now) != .ignored { log.append(flow.ledger.holdsLock ? "relocked" : "refused") }
+    }
+  }
+  mutating func consumeBreaks() -> Bool {
+    let breaks = stream.takeBreaks()
+    if breaks.gap || breaks.lost { lose(breaks.gap ? "frames stopped" : "lost"); return true }
+    guard marker, let missedAt = breaks.markerMissedAt else { return false }
+    if flow.ledger.holdsLock { lose("marker"); return true }
+    observe(nil, at: missedAt)
+    return false
+  }
+  mutating func lose(_ why: String) {
+    guide = nil
+    flow.dropReading()
+    _ = flow.ledger.evidenceLost(now: now)
+    _ = flow.refuseRelock(now: now)
+    log.append(why)
+  }
+  mutating func observe(_ paper: String?, at time: Double) {
+    guard flow.ledger.isAfterInvalidation(time) else { return }
+    switch flow.ledger.evaluate(observedAt: time, found: paper != nil, canPlace: paper != nil, now: now) {
+    case .waiting: return
+    case .nothing, .retired: guide = nil; flow.dropReading(); log.append("no paper")
+    case .preview: guide = paper; log.append("preview")
+    case .locked(let attempt): guide = paper; everLocked.append(attempt); log.append("locked \(attempt)")
+    }
+  }
+  // updatePlacement
+  mutating func update() {
+    if consumeBreaks() { return }
+    confirmRelock()
+    guard let frame = current, frame.normal, !stale else { return lose("lost") }
+    if flow.ledger.holdsLock {
+      if marker, frame.paper == nil { lose("marker") }
+      return
+    }
+    settle()
+    guard flow.reading == nil, !flow.ledger.holdsLock, stream.mayRead(frame.time), flow.ledger.isAfterInvalidation(frame.time) else { return }
+    flow.hold(.init(transform: frame.paper, observedAt: frame.time))
+    settle()
+  }
+  mutating func settle() {
+    switch flow.takeReading(check) {
+    case nil, .waiting?: return
+    case .lost?: lose(stale ? "frames stopped" : "lost")
+    case .ready(let reading)?: observe(reading.transform, at: reading.observedAt)
+    }
+  }
 }
 
-// O1. No frame returned since 10.0; the relock lands at 10.6, before the watchdog: no gap is recorded yet.
-do {
-  var (phone, stream) = lockedSession()
-  let (continuity, answer) = relock(&phone, &stream, currentFrame: 10, currentNormal: true, now: 10.6)
-  expect(continuity == .lost && answer == .refused, "O1: a relock 0.6 s after the last frame is refused")
-  expect(!phone.holdsLock && phone.cancelledThrough == 2 && phone.requested == 2, "O1: the hold is gone and the refusal acknowledged")
-  expect(phone.evaluate(observedAt: 10.7, found: true, canPlace: true, now: 10.7) == .preview, "O1: a returning frame only previews")
+/// Healthy 60 Hz frames ending exactly at last, each shown as it is delivered, previewing the paper.
+func running(through last: Double = 10, marker: Bool = false) -> Phone {
+  var phone = Phone(marker: marker)
+  let count = Int(((last - 9.5) / hz).rounded())
+  for i in 0...count {
+    let t = last - Double(count - i) * hz
+    phone.show(t)
+    phone.deliver(t)
+  }
+  return phone
 }
-// The current frame is already limited, but its delegate task hasn't run.
-do {
-  var (phone, stream) = lockedSession()
-  let (continuity, answer) = relock(&phone, &stream, currentFrame: 10 + hz, currentNormal: false, now: 10.02)
-  expect(continuity == .lost && answer == .refused && !phone.holdsLock, "O1: a limited current frame refuses the relock")
+/// Locked by attempt 1 on the frame at 9.9, then (the grown-up unlocked) frames continue through last.
+func lockedSession(through last: Double = 10, marker: Bool = false) -> Phone {
+  var phone = running(through: 9.9, marker: marker)
+  phone.place(.init(attempt: 1, origin: phone.flow.ledger.origin))
+  expect(phone.flow.ledger.locked?.attempt == 1 && phone.guide == "page", "setup: locked")
+  let count = Int(((last - 9.9) / hz).rounded())
+  for i in stride(from: 1, through: count, by: 1) {
+    let t = last - Double(count - i) * hz
+    phone.show(t)
+    phone.deliver(t)
+  }
+  return phone
 }
-// A limited tracking change reached the delegate, its main-actor task hasn't: the relock runs first.
-do {
-  var (phone, stream) = lockedSession()
-  stream.record(trackingNormal: false)
-  stream.record(trackingNormal: true)
-  stream.record(frame: 10 + hz, normal: true, markerTracked: true)
-  let (_, answer) = relock(&phone, &stream, currentFrame: 10 + hz, currentNormal: true, now: 10.02)
-  expect(answer == .refused && !phone.holdsLock, "O1: a loss recorded before the hop refuses a relock that overtakes it")
+func relock(_ phone: inout Phone, attempt: Int = 2, held: Int = 1) {
+  phone.place(.init(attempt: attempt, origin: phone.flow.ledger.origin, relocks: held))
 }
-// A recovered frame is visible in currentFrame before the delegate delivers it (or the limited one before it).
+
+// T1 (timing recheck at c563c21). First Lock waits for verified continuity. A preview at 10.0; a normal 10.6 frame
+// is current before the delegate or watchdog ran; the tap from 10.0 arrives. It never locks under the identity from
+// before the gap: the gap voids it once delivered, and a fresh tap on the recovered preview places.
 do {
-  var (phone, stream) = lockedSession()
-  var (continuity, answer) = relock(&phone, &stream, currentFrame: 10 + 2 * hz, currentNormal: true, now: 10.04)
-  expect(continuity == .unverified && answer == nil && phone.holdsLock && phone.requested == 1, "O1: an undelivered frame confirms nothing yet")
-  stream.record(frame: 10 + hz, normal: false, markerTracked: true)
-  stream.record(frame: 10 + 2 * hz, normal: true, markerTracked: true)
-  (continuity, answer) = relock(&phone, &stream, currentFrame: 10 + 2 * hz, currentNormal: true, now: 10.05)
-  expect(answer == .refused && !phone.holdsLock, "O1: once delivered, the limited frame between refuses it")
-  // The other order: the frames are delivered normal, and the deferred relock is confirmed.
-  var (steady, steadyStream) = lockedSession()
-  (continuity, answer) = relock(&steady, &steadyStream, currentFrame: 10 + hz, currentNormal: true, now: 10.02)
-  expect(continuity == .unverified, "O1: deferred")
-  steadyStream.record(frame: 10 + hz, normal: true, markerTracked: true)
-  (continuity, answer) = relock(&steady, &steadyStream, currentFrame: 10 + hz, currentNormal: true, now: 10.03)
-  expect(continuity == .continuous && answer == .relocked && steady.locked?.attempt == 2, "O1: confirmed once the delegate catches up")
+  var phone = running(through: 10)
+  expect(phone.log.last == "preview" && phone.guide == "page", "T1: a preview at 10.0")
+  let tap = TraceBuddyPlaceRequest(attempt: 1, origin: phone.flow.ledger.origin)
+  phone.show(10.6)
+  phone.place(tap)
+  expect(phone.everLocked.isEmpty && phone.flow.reading == nil, "T1: the recovered frame is not read before the delegate delivers the gap")
+  phone.deliver(10.6)
+  expect(phone.everLocked.isEmpty && !phone.flow.ledger.holdsLock, "T1: never locked on the frame after the gap")
+  expect(phone.flow.ledger.cancelledThrough == 1 && phone.log.contains("frames stopped"), "T1: attempt 1 retired and acknowledged, frames stopped")
+  expect(phone.flow.ledger.origin != tap.origin, "T1: the preview from before the gap is retired")
+  phone.place(tap)
+  expect(phone.everLocked.isEmpty, "T1: the same tap delivered again changes nothing")
+  phone.show(10.6 + 2 * hz)
+  phone.deliver(10.6 + hz)
+  phone.deliver(10.6 + 2 * hz)
+  expect(phone.log.last == "preview", "T1: recovery previews")
+  phone.place(.init(attempt: 2, origin: phone.flow.ledger.origin))
+  phone.show(10.6 + 3 * hz)
+  phone.deliver(10.6 + 3 * hz)
+  expect(phone.everLocked == [2] && phone.guide == "page", "T1: a fresh tap on the recovered preview locks")
 }
-// A real half-second gap, then fresh frames, before either the watchdog or the frame task ran.
+// A limited frame the delegate hasn't delivered sits between the preview and the newest frame (no visible gap).
 do {
-  var (phone, stream) = lockedSession()
-  stream.record(frame: 10.6, normal: true, markerTracked: true)
-  stream.record(frame: 10.6 + hz, normal: true, markerTracked: true)
-  let (_, answer) = relock(&phone, &stream, currentFrame: 10.6 + hz, currentNormal: true, now: 10.63)
-  expect(answer == .refused && !phone.holdsLock, "O1: a 0.6 s gap refuses the relock though fresh frames followed")
+  var phone = running(through: 10)
+  let tap = TraceBuddyPlaceRequest(attempt: 1, origin: phone.flow.ledger.origin)
+  phone.show(10 + 2 * hz)
+  phone.place(tap)
+  expect(phone.everLocked.isEmpty && phone.flow.reading?.observedAt == 10 + 2 * hz, "T1: the newest frame is read but waits for the delegate")
+  phone.deliver(10 + hz, normal: false, update: false)
+  phone.deliver(10 + 2 * hz)
+  expect(phone.everLocked.isEmpty && phone.flow.ledger.cancelledThrough == 1 && phone.flow.reading == nil, "T1: the limited frame between voids it unlocked")
 }
-// Continuous: a busy main thread dropped every frame task for 0.3 s, but delivery never paused.
+// Marker: a miss in a frame the gate skipped, between the preview and the newest (tracked) frame.
 do {
-  var (phone, stream) = lockedSession(through: 10.3)
-  let floor = phone.observationFloor
-  let (continuity, answer) = relock(&phone, &stream, currentFrame: stream.lastFrame, currentNormal: true, now: (stream.lastFrame ?? 0) + 0.01)
-  expect(continuity == .continuous && answer == .relocked, "O1: a continuous relock is confirmed")
-  expect(phone.locked?.attempt == 2 && phone.observationFloor == floor && phone.cancelledThrough == 0, "O1: the same placement, kept as it is")
+  var phone = running(through: 10, marker: true)
+  let tap = TraceBuddyPlaceRequest(attempt: 1, origin: phone.flow.ledger.origin)
+  phone.show(10 + 2 * hz)
+  phone.place(tap)
+  phone.deliver(10 + hz, tracked: false, update: false)
+  phone.deliver(10 + 2 * hz)
+  expect(phone.everLocked.isEmpty && phone.flow.ledger.cancelledThrough == 1 && phone.log.contains("no paper"), "T1 marker: the skipped miss retires the tap, unlocked")
+  phone.show(10 + 4 * hz)
+  phone.deliver(10 + 3 * hz)
+  phone.deliver(10 + 4 * hz)
+  expect(phone.flow.ledger.request(tap, now: phone.now) == .ignored, "T1 marker: the old tap can't come back")
+  phone.place(.init(attempt: 2, origin: phone.flow.ledger.origin))
+  phone.show(10 + 5 * hz)
+  phone.deliver(10 + 5 * hz)
+  expect(phone.everLocked == [2], "T1 marker: the next deliberate tap locks")
+}
+// Healthy, one frame behind: first Lock is verified on the next delivery, from the frame read when it arrived.
+for marker in [false, true] {
+  var phone = running(through: 10, marker: marker)
+  phone.show(10 + hz)
+  phone.place(.init(attempt: 1, origin: phone.flow.ledger.origin))
+  expect(phone.everLocked.isEmpty && phone.flow.reading?.observedAt == 10 + hz, "T1: waits for its frame (marker: \(marker))")
+  phone.show(10 + 2 * hz)
+  phone.deliver(10 + hz)
+  expect(phone.everLocked == [1] && phone.flow.ledger.locked?.attempt == 1, "T1: locks one frame later (marker: \(marker))")
+}
+
+// T2. A continuous hold at 10.0; relock while currentFrame is 10 + 1/60. For 365 frames the delegate delivers frame
+// i at 60 Hz while frame i+1 is current: the relock's frame is fixed, so it is confirmed as soon as it is delivered,
+// keeping the original pose; a loss while it waits refuses it, and it never confirms on a stale stream.
+do {
+  var phone = lockedSession()
+  let floor = phone.flow.ledger.observationFloor
+  phone.show(10 + hz)
+  relock(&phone)
+  expect(phone.flow.relock?.attempt == 2 && phone.flow.ledger.locked?.attempt == 1, "T2: waits for 10 + 1/60")
+  var confirmedAt: Int?
+  for i in 1...365 {
+    phone.show(10 + Double(i + 1) * hz)
+    phone.deliver(10 + Double(i) * hz)
+    if confirmedAt == nil, phone.flow.ledger.locked?.attempt == 2 { confirmedAt = i }
+  }
+  expect(confirmedAt == 1, "T2: confirmed when its frame is delivered (\(String(describing: confirmedAt)))")
+  expect(phone.flow.ledger.locked?.attempt == 2 && phone.flow.relock == nil && phone.log.last == "relocked", "T2: held by attempt 2 after six seconds")
+  expect(phone.guide == "page" && phone.flow.ledger.observationFloor == floor && phone.flow.ledger.cancelledThrough == 0, "T2: the same pose, no new observation")
+}
+do {
+  var phone = lockedSession()
+  phone.show(10 + 2 * hz)
+  relock(&phone)
+  phone.deliver(10 + hz, normal: false, update: false)
+  phone.deliver(10 + 2 * hz)
+  expect(!phone.flow.ledger.holdsLock && phone.flow.ledger.cancelledThrough == 2 && phone.flow.relock == nil, "T2: a loss before its frame refuses it")
+  phone.show(10.1)
+  phone.deliver(10.1)
+  expect(phone.everLocked == [1] && phone.log.last == "preview", "T2: recovery only previews")
+}
+do {
+  var phone = lockedSession()
+  phone.show(10 + hz)
+  relock(&phone)
+  phone.now = 10.7
+  phone.update()
+  expect(!phone.flow.ledger.holdsLock && phone.flow.ledger.cancelledThrough == 2 && phone.log.contains("frames stopped"), "T2: its frame never arrived: refused, frames stopped")
+}
+
+// O1 (review of d782127). A relock confirms the hold only through the frame that is newest when it arrives.
+do {
+  var phone = lockedSession()
+  phone.now = 10.6
+  relock(&phone)
+  expect(phone.flow.ledger.requested == 2 && phone.flow.ledger.cancelledThrough == 2 && !phone.flow.ledger.holdsLock, "O1: a relock 0.6 s after the last frame is refused")
+  phone.show(10.7)
+  phone.deliver(10.7)
+  expect(phone.log.last == "frames stopped" || phone.log.last == "preview", "O1: a returning frame only previews")
+  expect(phone.everLocked == [1], "O1: never locked again")
+}
+do {
+  var phone = lockedSession()
+  phone.show(10 + hz, normal: false)
+  relock(&phone)
+  expect(!phone.flow.ledger.holdsLock && phone.flow.ledger.cancelledThrough == 2, "O1: a limited current frame refuses the relock")
+}
+do {
+  var phone = lockedSession()
+  phone.stream.record(trackingNormal: false)
+  phone.stream.record(trackingNormal: true)
+  phone.stream.record(frame: 10 + hz, normal: true, markerTracked: true)
+  phone.show(10 + hz)
+  relock(&phone)
+  expect(!phone.flow.ledger.holdsLock && phone.flow.ledger.cancelledThrough == 2, "O1: a loss recorded before the hop refuses a relock that overtakes it")
+}
+do {
+  var phone = lockedSession()
+  phone.show(10.6)
+  phone.deliver(10.6, update: false)
+  phone.deliver(10.6 + hz, update: false)
+  phone.show(10.6 + hz)
+  relock(&phone)
+  expect(!phone.flow.ledger.holdsLock && phone.flow.ledger.cancelledThrough == 2, "O1: a 0.6 s gap refuses the relock though fresh frames followed")
+}
+do {
+  // A busy main thread dropped every frame task for 0.3 s, but delivery never paused.
+  var phone = lockedSession(through: 10)
+  var last = 10.0
+  for i in 1...18 { last = 10 + Double(i) * hz; phone.deliver(last, update: false) }
+  phone.show(last)
+  let floor = phone.flow.ledger.observationFloor
+  relock(&phone)
+  expect(phone.flow.ledger.locked?.attempt == 2 && phone.flow.ledger.observationFloor == floor && phone.flow.ledger.cancelledThrough == 0,
+         "O1: a continuous relock on a busy main thread is confirmed as it is")
+}
+// A cancellation while the relock waits drops it, and the hold with it.
+do {
+  var phone = lockedSession()
+  phone.show(10 + hz)
+  relock(&phone)
+  phone.cancel(through: 2)
+  phone.show(10 + 2 * hz)
+  phone.deliver(10 + hz)
+  expect(phone.flow.relock == nil && !phone.flow.ledger.holdsLock && phone.everLocked == [1], "O1: cancelled while waiting: never confirmed")
 }
 
 // O2. Tracking and interruption pairs applied in reverse: the main actor reads the latest recorded state, and the
@@ -245,7 +461,7 @@ const lock = (state: StickState, overrides: Partial<Extract<StickEvent, { type: 
 
 // The AR view records before it coalesces or hops, and acts on the records in order.
 {
-  const view = source(`${ios}/TraceBuddyARView.swift`)
+  const view = source(`${ios}/TraceBuddyARView.swift`) + source(`${ios}/TraceBuddyARViewPlacement.swift`)
   const body = (name: string) => view.slice(view.indexOf(`func ${name}`), view.indexOf('\n  }\n', view.indexOf(`func ${name}`)))
   const between = (from: string, to: string) => view.slice(view.indexOf(from), view.indexOf(to, view.indexOf(from)))
   const didUpdate = between('didUpdate frame: ARFrame', 'cameraDidChangeTrackingState')
@@ -262,14 +478,22 @@ const lock = (state: StickState, overrides: Partial<Extract<StickEvent, { type: 
   }
   assert.match(body('applyInterruption'), /evidence\.takeInterruption\(\)/)
   assert.match(body('startSessionIfPossible'), /evidence\.restart\(at: sessionStartedAt, marker: placementMode == \.marker\)/, 'O2: each run starts its own records')
+  // T1/T2/O1: recorded losses first; a relock waits for the frame that was newest when it arrived (a fixed target)
+  // and is confirmed from the ledger without a raycast; first Lock and previews wait for their own frame too.
   const place = body('placeIfNeeded')
-  assert.ok(place.indexOf('consumeBreaks()') >= 0 && place.indexOf('consumeBreaks()') < place.indexOf('evidence.continuity('), 'O1: recorded losses first')
-  assert.ok(place.indexOf('evidence.continuity(') < place.indexOf('placements.request(request'), 'O1: continuity before the ledger confirms')
-  assert.match(place, /case \.unverified:\s*\n\s*deferredRelock = request/, 'O1: an undelivered frame defers the relock')
-  assert.match(body('loseEvidence'), /refuseDeferredRelock\(\)/, 'O1: a loss refuses a deferred relock')
-  assert.match(body('invalidateTracking'), /refuseDeferredRelock\(\)/, 'O1: so does the end of a session')
+  assert.ok(place.indexOf('consumeBreaks()') >= 0 && place.indexOf('consumeBreaks()') < place.indexOf('flow.confirmsHold(request)'), 'O1: recorded losses first')
+  assert.match(place, /flow\.awaitRelock\(request, through: arView\.session\.currentFrame\?\.timestamp \?\? -\.infinity\)\s*\n\s*return confirmRelock\(\)/, 'T2: the target is fixed when the relock arrives')
+  assert.match(body('confirmRelock'), /flow\.takeRelock\(\{ continuity\(through: \$0\) \}\)/)
+  assert.match(body('continuity'), /evidence\.continuity\(through: target, currentFrame: frame\.timestamp/, 'T2: freshness of the newest frame is checked every time')
+  assert.match(body('loseEvidence'), /flow\.refuseRelock\(now: now\)/, 'O1: a loss refuses a waiting relock')
+  assert.match(body('invalidateTracking'), /flow\.refuseRelock\(now: now\)/, 'O1: so does the end of a session')
   const update = body('updatePlacement')
-  assert.ok(update.indexOf('deferredRelock') < update.indexOf('consumeBreaks()') && update.indexOf('consumeBreaks()') < update.indexOf('cameraIsNormal'), 'O1–O3: records are acted on before the newest frame')
+  const order = ['consumeBreaks()', 'confirmRelock()', 'cameraIsNormal', 'settleReading()', 'readNewestFrame()', 'flow.hold(reading)'].map((step) => update.indexOf(step))
+  assert.ok(order.every((at, index) => at >= 0 && (index === 0 || at > order[index - 1])), 'T1: breaks, relock, the waiting reading, then the newest frame')
+  assert.match(update, /guard flow\.reading == nil, !isLocked, let reading = readNewestFrame\(\)/, 'T1: one reading at a time, so its target never moves')
+  assert.match(body('readNewestFrame'), /evidence\.mayRead\(frame\.timestamp\),\s*\n\s*flow\.ledger\.isAfterInvalidation\(frame\.timestamp\)/, 'T1: nothing read across an undelivered gap')
+  assert.match(body('settleReading'), /flow\.takeReading\(\{ continuity\(through: \$0\) \}\)/)
+  assert.doesNotMatch(source(`${ios}/TraceBuddyARViewPlacement.swift`) + source(`${ios}/TraceBuddyARPlacementFlow.swift`), /(var|let) \w+: ARFrame|\[ARFrame\]/, 'no ARFrame is kept')
   assert.match(body('consumeBreaks'), /guard placementMode == \.marker, let missedAt = breaks\.markerMissedAt/, 'O3: only marker mode has marker misses')
   assert.match(body('consumeBreaks'), /observe\(nil, observedAt: missedAt/, 'O3: a coalesced miss goes through the ledger')
 }

@@ -9,6 +9,12 @@ public final class TraceBuddyARModule: Module {
       ARWorldTrackingConfiguration.isSupported
     }
 
+    // Synchronous on the JS thread, never waiting for the main thread: whether that mounted view still holds exactly
+    // this placement, checked before child mode starts on a placement answer (#94).
+    Function("holdsPlacement") { (view: Int, session: Int, attempt: Int) -> Bool in
+      TraceBuddyPlacementHolds.shared.holds(view: view, session: session, attempt: attempt)
+    }
+
     View(TraceBuddyARView.self) {
       Events("onStateChange")
 

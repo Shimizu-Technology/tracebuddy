@@ -5,6 +5,7 @@ import {
   canEnterARChildMode, canLockARPlacement, initialARNativeState, isCurrentAREvent, normalizeARNativeState,
 } from '../ar/arTraceState'
 import type { ARNativeState, ARPlaceRequest } from '../ar/arTraceState'
+import { holdsARPlacement } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
 import { initialStickState, originOf, stickTransition, trustedNativeState } from './paperLockModel'
 import type { StickEvent, StickResult, StickState } from './paperLockModel'
 import { paperTheme } from './paperTheme'
@@ -24,7 +25,7 @@ export function nextARViewKey() {
  * session, the latest attempt with its origin and the cancellation high-water mark to the native view, and
  * accepts native answers only from the mounted view (`attach`), for the current session and guide.
  * `onTransition` runs synchronously with every step, before the new state renders (child mode, freezing the
- * pose, toasts). `depart` cancels synchronously when the screen accepts an exit, before navigation is queued.
+ * pose, toasts). Child mode starts on an answer only if the phone still holds that placement at admission. `depart` cancels synchronously when the screen accepts an exit, before navigation is queued.
  */
 export function useStickPlacement(guideUri: string | null, onTransition: RefObject<StickTransitionHandler>) {
   const [stick, setStick] = useState<StickState>(initialStickState)
@@ -100,7 +101,7 @@ export function useStickPlacement(guideUri: string | null, onTransition: RefObje
     if (next.arSession < older.arSession || next.placeRevision < older.placeRevision || next.cancelRevision < older.cancelRevision) return
     latest.current = next
     setNativeState(next)
-    dispatch({
+    const tracking: StickEvent = {
       type: 'tracking',
       childModeReady: canEnterARChildMode(next),
       trackingOk: next.session === 'running' && next.tracking === 'normal',
@@ -109,7 +110,19 @@ export function useStickPlacement(guideUri: string | null, onTransition: RefObje
       nativeAttempt: next.placeRevision,
       nativeCancelled: next.cancelRevision,
       nativeOrigin: originOf(next),
-    })
+    }
+    // Admission: this answer may have been queued after the phone lost the hold. Ask the phone's live hold for
+    // exactly this view, AR session and attempt (synchronously, without waiting for its main thread) before
+    // anything enters child mode, arms the guard or gives feedback.
+    const admitted = stickTransition(stickRef.current, tracking)
+    if (admitted.effect === 'enterChild') {
+      const { origin, attempt } = admitted.state
+      if (!holdsARPlacement(origin.view, origin.arSession, attempt)) {
+        dispatch({ type: 'holdLost' })
+        return
+      }
+    }
+    dispatch(tracking)
   }, [dispatch])
 
   const { attempt, origin, relocks } = stick

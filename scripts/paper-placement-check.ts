@@ -138,6 +138,10 @@ const source = (path: string) => readFileSync(new URL(`../${path}`, import.meta.
   const guide = 'file:///synthetic-guide.png'
   const timers = createFakeTimers()
   const rt = createHookRuntime()
+  // The phone's live hold, as of the latest event it sent (TraceBuddyPlacementHolds), asked at admission.
+  let held: Partial<ARNativeState> = {}
+  const holdsARPlacement = (viewKey: number, arSession: number, attempt: number) =>
+    held.placement === 'locked' && held.viewKey === viewKey && held.arSession === arSession && held.placeRevision === attempt
   const { useStickPlacement } = loadHookModule<typeof import('../mobile/src/features/paper/useStickPlacement')>(
     'mobile/src/features/paper/useStickPlacement.ts',
     {
@@ -145,12 +149,16 @@ const source = (path: string) => readFileSync(new URL(`../${path}`, import.meta.
       '../ar/arTraceState': arTraceState,
       './paperLockModel': paperLockModel,
       './paperTheme': paperThemeModule,
+      '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { holdsARPlacement },
     },
     { setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout },
   )
   const effects: string[] = []
   const handler: { current: StickTransitionHandler } = { current: (_before, next) => { if (next.effect) effects.push(next.effect) } }
-  const view = () => rt.render(useStickPlacement, guide, handler)
+  const view = () => {
+    const hook = rt.render(useStickPlacement, guide, handler)
+    return { ...hook, receive: (e: Partial<ARNativeState>) => { held = e; hook.receive(e) } }
+  }
   const event = (overrides: Partial<ARNativeState>) => ({
     viewKey: 1, arSession: 1, resetRevision: 0, placeRevision: 0, cancelRevision: 0, guideImageUri: guide, session: 'running', tracking: 'normal',
     reason: 'none', anchor: 'none', placement: 'none', candidateFresh: false, ...overrides,

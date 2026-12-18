@@ -8,6 +8,8 @@
 // a request from another view or session, and only an answer from that origin can finish or keep a placement.
 // Relock after an intentional Unlock is a new attempt too: the phone must confirm that it still holds the same
 // placement (`relocks`) before child mode starts, so a cached "ready" can never revive a hold the phone voided.
+// An answer can also still be queued after the phone lost that hold: the screen asks the phone's live hold just
+// before admitting it (`holdLost` when it is gone), so child mode never starts on it.
 import type { ARNativeState } from '../ar/arTraceState'
 
 export type StickPhase = 'adjusting' | 'placing' | 'child' | 'celebrating'
@@ -55,6 +57,8 @@ export type StickEvent =
   }
   /** A placement attempt went unanswered for too long. */
   | { type: 'placementTimeout'; attempt: number }
+  /** The phone no longer holds the placement an answer was about to admit (checked at admission). */
+  | { type: 'holdLost' }
   | { type: 'done' }
   | { type: 'keepTracing' }
   | { type: 'unlock' }
@@ -139,6 +143,9 @@ export function stickTransition(state: StickState, event: StickEvent): StickResu
   }
   case 'placementTimeout':
     return phase === 'placing' && event.attempt === state.attempt ? cancel(state, 'notFound') : to(state, phase, null)
+  case 'holdLost':
+    // The answer is void: back to adjusting with the check-and-lock-again message; Lock places afresh.
+    return phase === 'placing' ? cancel(state, 'trackingLost') : to(state, phase, null)
   case 'done':
     // Done ends any placement, placing or unlocked; Keep tracing starts over from a fresh one.
     if (phase === 'adjusting' || phase === 'placing') return cancel(state, phase === 'placing' ? 'cancelled' : null, 'celebrating')

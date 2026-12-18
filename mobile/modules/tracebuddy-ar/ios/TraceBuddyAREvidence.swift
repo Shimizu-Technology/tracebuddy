@@ -18,10 +18,10 @@ struct TraceBuddyEvidenceStream {
     var any: Bool { gap || lost || markerMissedAt != nil }
   }
 
-  /// Whether the evidence through the newest frame the session shows is continuous, for a relock to confirm.
+  /// Whether the evidence through a given frame is continuous, for a reading or a relock to count.
   enum Continuity: Equatable {
     case continuous
-    /// The newest frame (or tracking change) hasn't reached the delegate yet: confirm nothing until it has.
+    /// That frame (or a tracking change) hasn't reached the delegate yet: confirm nothing until it has.
     case unverified
     /// The hold can't be trusted: no frame, a limited one, or none within the lifetime.
     case lost
@@ -93,13 +93,25 @@ struct TraceBuddyEvidenceStream {
     return interruption
   }
 
-  /// Whether a held placement may be confirmed as it is at `now`, given the newest frame the session shows
-  /// (`currentFrame`, possibly ahead of the delegate). Breaks must have been taken (and acted on) first.
-  func continuity(currentFrame: Double?, currentNormal: Bool, now: Double) -> Continuity {
+  /// Whether evidence is continuous through the frame captured at `target`: the frame a reading was taken from, or
+  /// the newest frame when a relock arrived. The target is fixed when the reading or relock is taken, so a delegate
+  /// that is always a frame behind the session still catches up with it (timing recheck of #140 at c563c21).
+  /// `currentFrame` is the newest frame the session shows now, which must still be fresh and normal. Breaks must
+  /// have been taken (and acted on) first.
+  func continuity(through target: Double, currentFrame: Double?, currentNormal: Bool, now: Double) -> Continuity {
     guard let currentFrame, currentNormal, now - currentFrame <= lifetime, trackingNormal != false else { return .lost }
     guard !breaks.any else { return .lost }
-    guard let lastFrame, lastFrame >= currentFrame, trackingNormal == true else { return .unverified }
-    return .continuous
+    if let lastFrame, lastFrame >= target, trackingNormal == true { return .continuous }
+    // The target frame never reached the delegate within its lifetime: no evidence for it.
+    return now - target > lifetime ? .lost : .unverified
+  }
+
+  /// Whether a frame captured at `timestamp` may be read now: the delegate has delivered a frame of this run within
+  /// the lifetime before it. A recovered frame after an undelivered gap is never read under the identity from
+  /// before the gap; the gap is acted on when it is delivered.
+  func mayRead(_ timestamp: Double) -> Bool {
+    guard let lastFrame else { return false }
+    return timestamp - lastFrame <= lifetime
   }
 }
 
@@ -136,7 +148,8 @@ final class TraceBuddyEvidenceMonitor<State>: @unchecked Sendable {
   func takeInterruption() -> TraceBuddyEvidenceStream.Interruption { locked { $0.takeInterruption() } }
   /// The latest tracking state delivered in this run, nil before the first.
   var latestState: State? { lock.lock(); defer { lock.unlock() }; return state }
-  func continuity(currentFrame: Double?, currentNormal: Bool, now: Double) -> TraceBuddyEvidenceStream.Continuity {
-    locked { $0.continuity(currentFrame: currentFrame, currentNormal: currentNormal, now: now) }
+  func continuity(through target: Double, currentFrame: Double?, currentNormal: Bool, now: Double) -> TraceBuddyEvidenceStream.Continuity {
+    locked { $0.continuity(through: target, currentFrame: currentFrame, currentNormal: currentNormal, now: now) }
   }
+  func mayRead(_ timestamp: Double) -> Bool { locked { $0.mayRead(timestamp) } }
 }

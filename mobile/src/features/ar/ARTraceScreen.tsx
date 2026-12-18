@@ -19,7 +19,7 @@ import { captureRef, releaseCapture } from 'react-native-view-shot'
 import type { Drawing } from '@tracebuddy/shared'
 import TraceBuddyARView from '../../../modules/tracebuddy-ar/src/TraceBuddyARView'
 import type { TraceBuddyARViewProps } from '../../../modules/tracebuddy-ar/src/TraceBuddyAR.types'
-import { isTraceBuddyARSupported } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
+import { holdsARPlacement, isTraceBuddyARSupported } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
 import { nextARViewKey } from '../paper/useStickPlacement'
 import {
   answersARPlaceRequest,
@@ -197,6 +197,13 @@ function ARTraceSession(props: Props) {
     setChildMode(false)
     setControlsOpen(true)
   }, [])
+
+  // Child trace starts only while the phone still holds this tap's placement: the loss may still be queued (#94).
+  const startChildTrace = useCallback(() => {
+    if (!holdsARPlacement(placeRequest.view, placeRequest.session, placeRequest.attempt)) return
+    setControlsOpen(false)
+    setChildMode(true)
+  }, [placeRequest])
 
   // A newly mounted native view: its own events from now on, and nothing from the one before.
   const attachView = useCallback((key: number) => {
@@ -392,7 +399,7 @@ function ARTraceSession(props: Props) {
                 <Pressable style={[styles.placeButton, !placementReady && styles.buttonDisabled]} disabled={!placementReady} accessibilityState={{ disabled: !placementReady }} onPress={() => setPlaceRequest((previous) => nextARPlaceRequest(previous, currentNativeState))} accessibilityRole="button"><Text style={styles.placeButtonText}>Lock to paper</Text></Pressable>
                 <Pressable style={styles.resetButton} onPress={resetPlacement} accessibilityRole="button"><Text style={styles.resetButtonText}>Reset</Text></Pressable>
               </View>
-              <Pressable style={[styles.childButton, !childModeReady && styles.buttonDisabled]} disabled={!childModeReady} accessibilityState={{ disabled: !childModeReady }} onPress={() => { setControlsOpen(false); setChildMode(true) }} accessibilityRole="button"><Text style={[styles.childButtonText, !childModeReady && styles.disabledButtonText]}>Start child trace</Text></Pressable>
+              <Pressable style={[styles.childButton, !childModeReady && styles.buttonDisabled]} disabled={!childModeReady} accessibilityState={{ disabled: !childModeReady }} onPress={startChildTrace} accessibilityRole="button"><Text style={[styles.childButtonText, !childModeReady && styles.disabledButtonText]}>Start child trace</Text></Pressable>
             </ScrollView>
           )}
         </View>
