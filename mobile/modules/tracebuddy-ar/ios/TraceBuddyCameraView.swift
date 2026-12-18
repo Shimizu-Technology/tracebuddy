@@ -109,6 +109,8 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     running = false
     interrupted = false
     previewLayer.session = coordinator.engine.session
+    // The new connection takes the current orientation at the next layout.
+    setNeedsLayout()
     emitState()
     coordinator.engine.start(generation: generation) { result in
       Task { @MainActor [weak self] in self?.started(generation, result) }
