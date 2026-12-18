@@ -1,4 +1,3 @@
-import { drawingTitle } from '../../data/practiceSource'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, FlatList, StyleSheet, TextInput, View } from 'react-native'
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
@@ -6,7 +5,7 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 
 import { continueDrawing } from '../../../finishFindModel'
 import { readArtistLevel, writeArtistLevel } from '../../data/artistLevel'
-import { catalogPictures } from '../../data/catalog'
+import { catalogPictures, resolvePicture } from '../../data/catalog'
 import type { ArtLevel, Picture } from '../../data/catalog'
 import { useDrawingLibrary } from '../../data/drawingLibrary'
 import { pickDrawingPhoto } from '../../data/drawingPhotos'
@@ -14,18 +13,20 @@ import { groupsForPictures } from '../../data/pictureGroups'
 import { CanvasButton } from '../../ui/CanvasButton'
 import { Icon } from '../../ui/Icon'
 import {
-  ImageIcon, ImagesSquareIcon, MagnifyingGlassIcon, PencilSimpleIcon, PlayIcon, TextAaIcon, UserIcon,
+  ImageIcon, ImagesSquareIcon, MagnifyingGlassIcon, PencilSimpleIcon, TextAaIcon, UserIcon,
 } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
-import { DrawingThumbnail } from '../drawings/DrawingThumbnail'
 import { LessonShelf } from '../learn/LessonShelf'
 import { PictureArt } from '../picture/PictureArt'
 import { PictureTile } from '../picture/PictureTile'
 import { picturePastel } from '../picture/picturePastel'
 import { usePictureGrid } from '../picture/usePictureGrid'
 import { ArtistChoice } from './ArtistChoice'
+import { featuredSubjectIds, homeStyle, recentWork, searchSubjects, subjectsFor } from './homeModel'
+import { PictureShelf } from './PictureShelf'
+import { RecentWork } from './RecentWork'
 import { useFavorites } from './useFavorites'
 
 type PictureGroup = ReturnType<typeof groupsForPictures>[number]
@@ -35,6 +36,8 @@ const makeYourOwn = [
   { id: 'photo', label: 'My photo', icon: ImageIcon, pastel: theme.pastels.sky },
   { id: 'words', label: 'My words', icon: TextAaIcon, pastel: theme.pastels.butter },
 ] as const
+
+const resolveSubject = (id: string, level: ArtLevel) => resolvePicture({ id, level })
 
 export default function HomeScreen() {
   const { contentWidth, fontScale, columns, tileWidth } = usePictureGrid()
@@ -47,10 +50,10 @@ export default function HomeScreen() {
   const homeFocused = useRef(false)
   const photoLease = useRef<(() => Promise<void>) | null>(null)
   const levelPending = useRef(false)
-  const { drawings } = useDrawingLibrary()
+  const { drawings, failed, reload } = useDrawingLibrary()
   const { favorites, toggle } = useFavorites()
   // A photo of a paper drawing is finished work, not something to keep going on.
-  const recent = continueDrawing((drawings ?? []).filter((drawing) => !drawing.paperPhoto))
+  const recent = recentWork(drawings, failed, (saved) => continueDrawing(saved.filter((drawing) => !drawing.paperPhoto)))
 
   useEffect(() => () => { void photoLease.current?.() }, [photoLease])
 
@@ -112,11 +115,15 @@ export default function HomeScreen() {
   }
 
   const normalizedQuery = query.trim().toLocaleLowerCase()
-  const pictures = catalogPictures(level ?? 'simple')
+  const style = homeStyle(level)
+  const pictures = catalogPictures(style)
   const favoriteIds = new Set(favorites)
-  const favoritePictures = pictures.filter((picture) => favoriteIds.has(picture.id))
+  // Hearts follow the subject, so a favorite from either style stays on the shelf.
+  const favoritePictures = subjectsFor(favorites, style, resolveSubject)
+  const featuredPictures = subjectsFor(featuredSubjectIds, style, resolveSubject)
+  const shelfWidth = Math.min(tileWidth, theme.layout.favoriteTileWidth)
   const tiles: GridTile[] = normalizedQuery
-    ? pictures.filter((picture) => picture.name.toLocaleLowerCase().includes(normalizedQuery))
+    ? searchSubjects(normalizedQuery, pictures, catalogPictures(style === 'simple' ? 'detailed' : 'simple'))
       .map((picture) => ({ kind: 'picture', picture }))
     : groupsForPictures(pictures).map((group) => ({ kind: 'group', group }))
   const count = drawings?.length ?? 0
@@ -144,7 +151,7 @@ export default function HomeScreen() {
                   setSearching(!searching)
                   if (searching) setQuery('')
                 }} />
-                <CanvasButton glyph={ImagesSquareIcon} label={`My drawings, ${count} saved`} onPress={() => router.push('/drawings')}>
+                <CanvasButton glyph={ImagesSquareIcon} label={drawings ? `My drawings, ${count} saved` : 'My drawings'} onPress={() => router.push('/drawings')}>
                   {!!count && <View style={styles.count}><Text variant="label" maxFontSizeMultiplier={1.3} style={styles.bold}>{count}</Text></View>}
                 </CanvasButton>
                 <CanvasButton glyph={UserIcon} label="Grown-ups" style={styles.adultButton} onPress={() => router.push('/grown-ups')} />
@@ -157,50 +164,22 @@ export default function HomeScreen() {
               />
             )}
             <Text variant="display" accessibilityRole="header" style={contentWidth < theme.layout.threeColumns && styles.phoneTitle}>What do you want to draw?</Text>
-            {level === null && <ArtistChoice level={level} onPick={(value) => void chooseArtist(value)} />}
-            {recent && (
-              <PressTarget
-                accessibilityLabel={`Keep going, ${drawingTitle(recent)}`}
-                onPress={() => router.push({ pathname: '/draw/[id]', params: { id: recent.source.drawingId, sessionId: recent.sessionId } })}
-                style={styles.keepGoing}
-              >
-                <View style={styles.thumbnail}><DrawingThumbnail session={recent} side={theme.layout.recentThumbnail} /></View>
-                <View style={styles.keepText}>
-                  <Text variant="heading" style={styles.bold}>Keep going</Text>
-                  <Text tone="muted">{drawingTitle(recent)}</Text>
-                </View>
-                <View style={styles.play}><Icon glyph={PlayIcon} /></View>
-              </PressTarget>
-            )}
             {!normalizedQuery && (
               <>
-                <LessonShelf width={Math.min(tileWidth, theme.layout.favoriteTileWidth)} />
+                <PictureShelf title="Try a picture" pictures={featuredPictures} width={shelfWidth} favoriteIds={favoriteIds} toggleFavorite={toggle} />
+                {level === null && <ArtistChoice level={style} onPick={(value) => void chooseArtist(value)} />}
+                <RecentWork state={recent} onRetry={reload} />
+                <PictureShelf title="Favorites" pictures={favoritePictures} width={shelfWidth} favoriteIds={favoriteIds} toggleFavorite={toggle} />
+                <LessonShelf width={shelfWidth} />
                 <View style={styles.row}>
                   {makeYourOwn.map(({ id, label, icon, pastel }) => (
                     <PressTarget key={id} style={styles.special} accessibilityLabel={label}
-                      onPress={id === 'photo' ? () => void choosePhoto() : () => router.push({ pathname: '/my-name', params: { level: level ?? 'simple' } })}>
+                      onPress={id === 'photo' ? () => void choosePhoto() : () => router.push({ pathname: '/my-name', params: { level: style } })}>
                       <View style={[styles.specialBadge, { backgroundColor: pastel }]}><Icon glyph={icon} /></View>
                       <Text style={[styles.bold, styles.center]}>{label}</Text>
                     </PressTarget>
                   ))}
                 </View>
-                {favoritePictures.length > 0 && (
-                  <View style={styles.shelf}>
-                    <Text variant="heading" accessibilityRole="header" style={styles.bold}>Favorites</Text>
-                    <FlatList
-                      horizontal
-                      alwaysBounceHorizontal={false}
-                      showsHorizontalScrollIndicator={false}
-                      data={favoritePictures}
-                      keyExtractor={(picture) => picture.id}
-                      contentContainerStyle={styles.row}
-                      keyboardShouldPersistTaps="handled"
-                      renderItem={({ item }) => (
-                        <PictureTile picture={item} width={Math.min(tileWidth, theme.layout.favoriteTileWidth)} favorite toggleFavorite={toggle} />
-                      )}
-                    />
-                  </View>
-                )}
               </>
             )}
           </View>
@@ -247,16 +226,7 @@ const styles = StyleSheet.create({
     minHeight: theme.target.child, borderRadius: theme.radius.tile, paddingHorizontal: theme.space.lg,
     backgroundColor: theme.colors.surface, color: theme.colors.ink, fontSize: theme.type.body.fontSize,
   },
-  keepGoing: {
-    minHeight: theme.target.child, flexDirection: 'row', alignItems: 'center', padding: theme.space.md,
-    gap: theme.space.md, backgroundColor: theme.colors.surface, borderRadius: theme.radius.tile, ...theme.floatingShadow,
-  },
-  thumbnail: { borderRadius: theme.space.lg, overflow: 'hidden' },
-  keepText: { flex: 1, gap: theme.space.xs },
-  play: { minHeight: theme.target.child, minWidth: theme.target.child, borderRadius: theme.radius.full,
-    alignItems: 'center', justifyContent: 'center', backgroundColor: theme.colors.coral },
   row: { flexDirection: 'row', gap: theme.space.md },
-  shelf: { gap: theme.space.sm },
   center: { textAlign: 'center' },
   group: {
     borderRadius: theme.radius.tile, paddingHorizontal: theme.space.sm, paddingTop: theme.space.sm,

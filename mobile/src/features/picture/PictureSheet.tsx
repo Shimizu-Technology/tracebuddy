@@ -21,7 +21,9 @@ import { keepDrawingImages } from '../../data/drawingImageFiles'
 import { readPictureLine } from '../../data/usePictureLine'
 import { lessonDestination } from '../learn/lessonPractice'
 import { photoHandoff } from '../paper/usePhotoLease'
+import { useFavorites } from '../home/useFavorites'
 import { picturePastel } from './picturePastel'
+import { SubjectChoices } from './SubjectChoices'
 
 const modes = [
   { id: 'camera', label: 'On paper', pastel: theme.pastels.sky },
@@ -40,6 +42,9 @@ export default function PictureSheet() {
   const lesson = picture && drawingLessonForPicture(picture.id, picture.level)
   const levels = picture?.level ? pictureLevels(picture.id) : []
   const photoUri = picture?.uploadedImage?.uri
+  const { favorites, toggle } = useFavorites()
+  // Hearts belong to catalog subjects, not to typed words or a chosen photo.
+  const canFavorite = Boolean(picture?.level) && picture?.id !== 'my-name'
 
   // Start reading the guide while the sheet is open so Draw and Paper open straight to it.
   const line = picture?.line
@@ -99,19 +104,8 @@ export default function PictureSheet() {
         <PictureArt picture={picture} />
       </View>
       <Text accessibilityRole="header" variant="title" style={styles.title}>{picture.name}</Text>
-      {levels.length === 2 && (
-        <View style={[styles.levels, stacked && styles.stacked]}>
-          {levels.map((option) => (
-            <PressTarget key={option} accessibilityLabel={option === 'simple' ? 'Simple' : 'Detailed'}
-              selected={picture.level === option} style={[styles.level, picture.level === option && styles.selectedLevel]}
-              onPress={() => setLevel(option)}>
-              <Text style={[styles.bold, picture.level === option && styles.selectedText]}>
-                {option === 'simple' ? 'Simple' : 'Detailed'}
-              </Text>
-            </PressTarget>
-          ))}
-        </View>
-      )}
+      <SubjectChoices level={picture.level} levels={levels} onLevel={setLevel} stacked={stacked}
+        favorite={favorites.includes(picture.id)} onFavorite={canFavorite ? () => toggle(picture.id) : undefined} />
       {!lesson && <Text tone="muted" style={styles.title}>How do you want to draw?</Text>}
       <View style={[styles.choices, stacked && styles.stacked]}>
         {modes.map(({ id, label, pastel }) => (
@@ -145,14 +139,6 @@ const styles = StyleSheet.create({
     width: '100%', maxWidth: theme.sample.maxContentWidth, alignSelf: 'center' },
   preview: { alignSelf: 'center', borderRadius: theme.radius.sheet },
   title: { textAlign: 'center', fontFamily: theme.fontFamily[800] },
-  bold: { fontFamily: theme.fontFamily[800], textAlign: 'center' },
-  levels: { flexDirection: 'row', padding: theme.space.xs, gap: theme.space.xs, borderRadius: theme.radius.tile, backgroundColor: theme.colors.background },
-  level: {
-    minHeight: theme.target.child, minWidth: theme.target.child, padding: theme.space.sm,
-    flex: 1, alignItems: 'center', justifyContent: 'center', borderRadius: theme.space.lg,
-  },
-  selectedLevel: { backgroundColor: theme.colors.ink },
-  selectedText: { color: theme.colors.surface },
   choices: { flexDirection: 'row', gap: theme.space.md },
   stacked: { flexDirection: 'column' },
   choice: {
