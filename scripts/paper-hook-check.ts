@@ -295,6 +295,7 @@ await (async () => {
 
 await import('./paper-lift-check')
 await import('./paper-bridge-check')
+await import('./paper-fade-check')
 await import('./paper-exit-check')
 
-console.log('Paper hook checks passed: background flush, Stick hand-off, setup recovery, fade steps, delayed gesture identity, temporary More lift, edge restore, and exit safety.')
+console.log('Paper hook checks passed: background flush, Stick hand-off, setup recovery, fade steps, spoken fade after a turn, delayed gesture identity, temporary More lift, edge restore, and exit safety.')

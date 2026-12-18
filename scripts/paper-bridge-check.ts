@@ -216,7 +216,7 @@ await (async () => {
   {
     const slider1 = makeSlider()
     slider1.rt.render(slider1.FadeSlider as never, {
-      opacity: values.opacity, syncKey: 0, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit, onStep: hook.persist,
+      opacity: values.opacity, fadeSync: { key: 0, opacity: null }, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit, onStep: hook.persist,
     } as never)
     const pan1 = slider1.builders[0]
     ;(pan1.onBegin as (e: { y: number }) => void)({ y: 0 })
@@ -235,7 +235,7 @@ await (async () => {
     // Same-orientation Unlock remounts FadeSlider; user starts a new drag.
     const slider2 = makeSlider()
     slider2.rt.render(slider2.FadeSlider as never, {
-      opacity: values.opacity, syncKey: 0, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit, onStep: hook.persist,
+      opacity: values.opacity, fadeSync: { key: 0, opacity: null }, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit, onStep: hook.persist,
     } as never)
     const pan2 = slider2.builders[0]
     ;(pan2.onBegin as (e: { y: number }) => void)({ y: 0.2 })
@@ -274,7 +274,7 @@ await (async () => {
     // Unmount FadeSlider when onBegin ran on UI thread BEFORE scheduleOnRN(start) arrived on JS:
     const slider3 = makeSlider()
     slider3.rt.render(slider3.FadeSlider as never, {
-      opacity: values.opacity, syncKey: 0, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit, onStep: hook.persist,
+      opacity: values.opacity, fadeSync: { key: 0, opacity: null }, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit, onStep: hook.persist,
     } as never)
     const pan3 = slider3.builders[0]
     ;(pan3.onBegin as (e: { y: number }) => void)({ y: 0 })
@@ -290,7 +290,7 @@ await (async () => {
     // JS is busy throughout a quick drag and release. Lock removes the slider before either callback arrives.
     const quick = makeSlider()
     quick.rt.render(quick.FadeSlider as never, {
-      opacity: values.opacity, syncKey: 0, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit,
+      opacity: values.opacity, fadeSync: { key: 0, opacity: null }, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit,
     } as never)
     const quickPan = quick.builders[0]
     quickPan.onBegin({ y: 0 } as never)
@@ -308,7 +308,7 @@ await (async () => {
     const lockSlider = makeSlider()
     let lockEnded = 0
     lockSlider.rt.render(lockSlider.FadeSlider as never, {
-      opacity: values.opacity, syncKey: 0, onChangeEnd: () => { lockEnded += 1 },
+      opacity: values.opacity, fadeSync: { key: 0, opacity: null }, onChangeEnd: () => { lockEnded += 1 },
     } as never)
     const lockPan = lockSlider.builders[0]
     ;(lockPan.onFinalize as () => void)() // finalize without begin
@@ -387,7 +387,7 @@ await (async () => {
   for (const [event, opacity] of [['turn', 0.38], ['close', 0.73], ['background', 0.57]] as const) {
     const slider = makeSlider()
     slider.rt.render(slider.FadeSlider as never, {
-      opacity: values.opacity, syncKey: 0, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit,
+      opacity: values.opacity, fadeSync: { key: 0, opacity: null }, onChangeStart: hook.beginEdit, onChangeEnd: hook.finishEdit,
     } as never)
     const pan = slider.builders[0]
     pan.onBegin({ y: 0 } as never)

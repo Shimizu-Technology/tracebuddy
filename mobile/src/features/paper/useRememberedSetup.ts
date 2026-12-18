@@ -3,6 +3,7 @@ import { AppState } from 'react-native'
 
 import { queueDrawingPreferencesOperation, readLocalSetting, writeLocalSettingInQueue } from '../../data/nativeStorage'
 import { savedAlignmentKey } from '../../data/storageKeys'
+import type { FadeSync } from './FadeSlider'
 import type { GuideValues } from './GuideLayer'
 import { defaultGuideSetup, restoreSetup } from './paperModel'
 import type { GuideSetup, PageOrientation, RestoreGeometry, ScreenOrientation } from './paperModel'
@@ -38,6 +39,7 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
   const [loadedInstance, setLoadedInstance] = useState(0)
   const [loadFailed, setLoadFailed] = useState(false)
   const [layoutKey, setLayoutKey] = useState(0)
+  const [fadeSync, setFadeSync] = useState<FadeSync>({ key: 0, opacity: null })
   const pageRef = useRef(page)
   const mountedRef = useRef(true)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -64,6 +66,8 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
         values.scale.set(setup.scale)
         values.rotation.set(setup.rotation)
         values.opacity.set(setup.opacity)
+        // The UI thread applies these writes later, so the slider is told the fade rather than reading it back.
+        setFadeSync(({ key }) => ({ key: key + 1, opacity: setup.opacity }))
         pageRef.current = setup.page
         setPage(setup.page)
         setLayoutKey((key) => key + 1)
@@ -86,17 +90,25 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
     timer.current = setTimeout(flush, paperTheme.timing.saveDelayMs)
   }, [flush])
 
+  // Once something is edited the restored fade may be out of date, and its write has long landed: a slider that
+  // mounts after that (Unlock) reads the shared value again. The key stays, so a mounted slider keeps its own.
+  const releaseFade = useCallback(() => {
+    setFadeSync((sync) => sync.opacity === null ? sync : { key: sync.key, opacity: null })
+  }, [])
+
   const beginEdit = useCallback((): SetupEdit | null => {
     if (!mountedRef.current || !loadedInstance) return null
+    releaseFade()
     return tracker().begin(loadedInstance)
-  }, [loadedInstance, tracker])
+  }, [loadedInstance, releaseFade, tracker])
 
   /** A discrete change finished: save it shortly. */
   const persist = useCallback(() => {
     if (!mountedRef.current || !loadedInstance) return
     if (!tracker().markDirty(loadedInstance)) return
+    releaseFade()
     saveSoon()
-  }, [loadedInstance, saveSoon, tracker])
+  }, [loadedInstance, releaseFade, saveSoon, tracker])
 
   /** A gesture or drag that started with beginEdit finished: save it shortly. */
   const finishEdit = useCallback((edit?: SetupEdit | null) => {
@@ -181,6 +193,8 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
     hydrated: loaded === orientation,
     loadFailed,
     layoutKey,
+    /** For FadeSlider: changes only when a saved setup is applied. Page flips and recentering leave the fade alone. */
+    fadeSync,
     /** A gesture or drag started: an edit is in progress and every flush until finishEdit must save it. */
     beginEdit,
     finishEdit,
