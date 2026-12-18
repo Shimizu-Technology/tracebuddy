@@ -441,7 +441,12 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
       if (published === 'damaged') throw new LibraryReplayRepairError('corrupt-clear-marker', 'Unverified clear marker')
       throw isLibraryReplayRepairError(error) ? error : fail(`Clear marker could not be saved: ${(error as Error).message}`)
     }
-    if (await readClearMarker() !== 'confirmed') {
+    const published = await readClearMarker()
+    if (published === 'none') {
+      // A successful move without a visible destination doesn't prove that either copy is authoritative.
+      throw new LibraryReplayRepairError('clear-unverified', 'Clear marker missing after publication')
+    }
+    if (published === 'damaged') {
       throw new LibraryReplayRepairError('corrupt-clear-marker', 'Clear marker failed readback verification')
     }
   }

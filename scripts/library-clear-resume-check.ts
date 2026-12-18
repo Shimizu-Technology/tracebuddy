@@ -9,7 +9,8 @@ import { shouldPersistResume } from '../mobile/practiceOperations'
 import { newDrawing } from '../mobile/src/data/drawingSession'
 import { beginLegacyClear, cachedWorkReachable, clearRemovedNothing } from '../mobile/src/data/legacyClearSession'
 import { isLibraryReplayRepairError } from '../mobile/src/data/libraryReplay'
-import { serializeResumeContext } from '../mobile/src/data/localSettings'
+import { drawingPreferencesKey, learningProgressKey } from '../mobile/src/data/storageKeys'
+import { parseDrawingPreferences, parseLearningProgress, serializeResumeContext } from '../mobile/src/data/localSettings'
 import * as shared from '../shared'
 import { callback, effect, householdBindings } from './app-callback-harness'
 import { harness } from './library-storage-harness'
@@ -58,6 +59,11 @@ function screen() {
     shouldPersistResume, serializeResumeContext, resumeContextKey: 'tracebuddy.resumeContext',
     makePracticeSource: () => ({ kind: 'drawing', drawingId: 'x', drawingName: 'X', drawingTheme: 'X' }),
     captureWorkOperation: () => () => true,
+    drawingPreferencesKey, learningProgressKey, parseDrawingPreferences, parseLearningProgress,
+    readLocalSetting: (key: string) => store.queuePreviousWorkWrite(async () => {
+      await store.admitLibraryInQueue()
+      return h.kv.get(key) ?? null
+    }),
     writeLocalSetting: async (_key: string, serialize: () => string) => { state.resumeWrites.push(serialize()); return true },
     deleteAllPreviousWorkSessions: () => h.appDeleteAll(store).then(() => ({ imageCleanupPending: false })),
     loadPreviousWorkSessions: store.loadPreviousWorkSessions,

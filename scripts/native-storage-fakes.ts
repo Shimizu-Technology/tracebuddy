@@ -27,6 +27,7 @@ export function nativeEnv() {
   const faults: {
     removeFails?: (uri: string) => boolean
     writeFails?: (uri: string) => boolean
+    skipMove?: (destination: string) => boolean
     /** Holds a file lookup (for example the clear marker read) until the returned promise settles. */
     readGate?: (uri: string) => Promise<void> | undefined
   } = {}
@@ -64,6 +65,7 @@ export function nativeEnv() {
     },
     makeDirectoryAsync: async () => undefined,
     async moveAsync({ from, to }: { from: string; to: string }) {
+      if (faults.skipMove?.(to)) return
       for (const key of [...files.keys()]) {
         if (key === from || key.startsWith(`${from}/`)) {
           files.set(to + key.slice(from.length), files.get(key)!)

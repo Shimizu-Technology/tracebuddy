@@ -7,9 +7,11 @@ import { goBack } from '../mobile/practiceModel'
 import { operationGuard } from '../mobile/practiceOperations'
 import { newDrawing } from '../mobile/src/data/drawingSession'
 import { beginLegacyClear, cachedWorkReachable, clearRemovedNothing } from '../mobile/src/data/legacyClearSession'
-import { parseDrawingPreferences, parseLearningProgress } from '../mobile/src/data/localSettings'
+import { parseDrawingPreferences, parseLearningProgress, parseModePreference, serializeModePreference } from '../mobile/src/data/localSettings'
+import { legacyGalleryProblemText } from '../mobile/src/data/libraryRecoveryText'
+import { normalizeModePreference } from '../mobile/finishFindModel'
 import { drawingFromPracticeSource } from '../mobile/src/data/practiceSource'
-import { drawingPreferencesKey, learningProgressKey, resumeContextKey } from '../mobile/src/data/storageKeys'
+import { drawingPreferencesKey, learningProgressKey, modePreferenceKey, resumeContextKey } from '../mobile/src/data/storageKeys'
 import { callback, effect, householdBindings } from './app-callback-harness'
 import { nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
 
@@ -61,7 +63,8 @@ async function screen(autoRefresh = false, cold = false) {
     beginLegacyClear, clearRemovedNothing, cachedWorkReachable, goBack, drawingFromPracticeSource, operationGuard,
     setPreviousWorkSessions: () => undefined, refreshPreviousWork: () => undefined,
     setMode: (mode: string) => { modes.push(mode) },
-    drawingPreferencesKey, learningProgressKey,
+    drawingPreferencesKey, learningProgressKey, modePreferenceKey, parseModePreference, serializeModePreference,
+    arSupported: false, normalizeModePreference, setModeHydrated: () => undefined,
     writeLocalSetting: env.native.writeLocalSetting,
     readLocalSetting: env.native.readLocalSetting, parseDrawingPreferences, parseLearningProgress,
     legacyMigrationCompleteRef: { current: true }, loadPreviousWorkSessions: store.loadPreviousWorkSessions,
@@ -84,6 +87,8 @@ async function screen(autoRefresh = false, cold = false) {
     launch: () => {
       effect('refreshPreviousWork()', bindings)
     },
+    restoreMode: () => effect('readLocalSetting(modePreferenceKey)', bindings),
+    chooseMode: callback('setTraceSurface', bindings) as (mode: string) => void,
     refresh: async () => { refresh(); await turns() },
     toggleFavorite: callback('toggleFavorite', bindings) as (id: string) => void,
     saveDrawingPreferences: bindings.saveDrawingPreferences as (next: unknown) => void,
@@ -319,6 +324,75 @@ await test('overlapping Retry: an earlier read failure cannot cover a successful
   await Promise.all([s.actions.refresh(), s.actions.refresh()])
   assert.equal(s.ui.setPreviousWorkProblem, null)
   same(s.refs.drawingPreferencesRef.current, loadedPreferences)
+})
+
+await test('a successful move with no marker on disk cannot make empty lists editable', async () => {
+  const s = await screen(true)
+  s.env.faults.skipMove = (to) => to === `${replayRoot}clear.json`
+  await s.actions.clearAll()
+  assert.ok(s.alerts.includes('Could not clear local work'))
+  assert.equal(s.env.files.has(`${replayRoot}clear.json`), false)
+  s.actions.toggleFavorite(second.id)
+  s.actions.saveLearningProgress(shared.updateLearningStep(s.refs.learningProgressRef.current as never, shared.guidedLessons[0], 1))
+  await turns()
+  assert.deepEqual(s.stored(drawingPreferencesKey), shared.toggleFavoriteDrawing(loadedPreferences, second.id))
+  assert.deepEqual(s.stored(learningProgressKey), shared.updateLearningStep(loadedProgress, shared.guidedLessons[0], 1))
+})
+
+await test('a damaged marker and failed replacement refuse edits until a fresh read', async () => {
+  const s = await screen(true)
+  const marker = `${replayRoot}clear.json`
+  s.env.files.set(marker, '{')
+  s.env.faults.skipMove = (to) => to.startsWith(`${replayRoot}clear-confirmations/`)
+  await s.actions.clearAll()
+  s.actions.navigateBack()
+  s.actions.toggleFavorite(second.id)
+  s.actions.saveLearningProgress(shared.updateLearningStep(shared.emptyLearningProgress, shared.guidedLessons[0], 1))
+  await turns()
+  same(s.refs.drawingPreferencesRef.current, shared.emptyDrawingPreferences)
+  same(s.refs.learningProgressRef.current, shared.emptyLearningProgress)
+  assert.match(String(s.ui.setDrawingPreferencesMessage), /My drawings.*Try again/)
+  assert.match(String(s.ui.setLearningProgressMessage), /My drawings.*Try again/)
+  assert.equal(s.env.files.get(marker), '{')
+  // Simulate the storage barrier lifting without removing any work.
+  s.env.files.delete(marker)
+  await s.actions.refresh()
+  same(s.refs.drawingPreferencesRef.current, loadedPreferences)
+  same(s.refs.learningProgressRef.current, loadedProgress)
+})
+
+await test('mode hydration and mode edits cannot replace the favorites recovery instructions', async () => {
+  const s = await screen(true, true)
+  s.env.files.set(`${replayRoot}clear.json`, '{')
+  s.actions.launch()
+  s.actions.restoreMode()
+  await turns()
+  assert.match(String(s.ui.setDrawingPreferencesMessage), /My drawings.*Try again/)
+  assert.match(String(s.ui.setTraceModeMessage), /tracing mode could not be restored/)
+  s.actions.chooseMode('screen')
+  await turns()
+  assert.match(String(s.ui.setTraceModeMessage), /tracing mode will last for this visit only/)
+  assert.match(String(s.ui.setDrawingPreferencesMessage), /My drawings.*Try again/)
+})
+
+await test('when drawings and settings both fail, keep both problems through Retry', async () => {
+  const s = await screen(true, true)
+  let lookups = 0
+  s.env.faults.readGate = async (uri) => {
+    if (uri.startsWith(recordRoot) || uri === `${replayRoot}clear.json` && ++lookups === 3) throw new Error('storage unavailable')
+  }
+  s.actions.launch()
+  await turns()
+  const problem = s.ui.setPreviousWorkProblem as { drawingsFailed?: boolean; settingsFailed?: boolean }
+  assert.ok(problem.drawingsFailed && problem.settingsFailed, JSON.stringify(problem))
+  for (const someShown of [true, false]) {
+    const message = legacyGalleryProblemText(problem, someShown)
+    assert.match(message, /drawings.*favorites.*lesson progress.*Try again/i)
+    assert.match(legacyGalleryProblemText({ ...problem, reason: 'corrupt-clear-marker' }, someShown), /Clear all.*hidden/)
+  }
+  s.env.faults.readGate = undefined
+  await s.actions.refresh()
+  assert.equal(s.ui.setPreviousWorkProblem, null)
 })
 
 if (failed.length) {

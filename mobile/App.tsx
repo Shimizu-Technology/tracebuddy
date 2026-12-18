@@ -52,7 +52,7 @@ import {
 import { beginLegacyClear, cachedWorkReachable, clearRemovedNothing } from './src/data/legacyClearSession'
 import type { LibraryReplayRepairReason } from './src/data/libraryReplay'
 import { isLibraryReplayRepairError } from './src/data/libraryReplay'
-import { libraryRecoveryText } from './src/data/libraryRecoveryText'
+import { legacyGalleryProblemText, type LegacyGalleryProblem } from './src/data/libraryRecoveryText'
 import { previousWorkStorage, queueDrawingPreferencesOperation, readLocalSetting, readLocalSettingInQueue, writeLocalSetting } from './src/data/nativeStorage'
 import { withoutPaperKeepsakes } from './src/data/paperKeepsakeModel'
 import {
@@ -481,6 +481,7 @@ function TraceBuddyMobile() {
   const [drawingQuery, setDrawingQuery] = useState('')
   const [favoritesOnly, setFavoritesOnly] = useState(false)
   const [drawingPreferences, setDrawingPreferences] = useState<DrawingPreferences>({ ...emptyDrawingPreferences })
+  const [traceModeMessage, setTraceModeMessage] = useState('')
   const [drawingPreferencesMessage, setDrawingPreferencesMessage] = useState('')
   const [drawingPreferencesClearInProgress, setDrawingPreferencesClearInProgress] = useState(false)
   const [learningProgress, setLearningProgress] = useState<LearningProgress>({ ...emptyLearningProgress, stepByLessonId: {} })
@@ -505,7 +506,7 @@ function TraceBuddyMobile() {
   const [customText, setCustomText] = useState('')
   const [previousWorkSessions, setPreviousWorkSessions] = useState<SavedPracticeSession[]>([])
   // Why the gallery is incomplete: never shown as an empty library. `reason` names unfinished library work.
-  const [previousWorkProblem, setPreviousWorkProblem] = useState<{ reason?: LibraryReplayRepairReason } | null>(null)
+  const [previousWorkProblem, setPreviousWorkProblem] = useState<LegacyGalleryProblem | null>(null)
   const [activePracticeSession, setActivePracticeSession] = useState<SavedPracticeSession | null>(null)
   const [transform, setTransform] = useState<OverlayTransform>(defaultTransform)
   const [overlayLocked, setOverlayLocked] = useState(false)
@@ -542,7 +543,10 @@ function TraceBuddyMobile() {
     const next = normalizeModePreference(surface, arSupported)
     modeInteractionRef.current = true
     setTraceSurfaceState(next)
-    void writeLocalSetting(modePreferenceKey, () => serializeModePreference(next), captureWorkOperation()).catch(() => setDrawingPreferencesMessage('This tracing mode will last for this visit only.'))
+    const isCurrent = captureWorkOperation()
+    void writeLocalSetting(modePreferenceKey, () => serializeModePreference(next), isCurrent)
+      .then(() => { if (isCurrent()) setTraceModeMessage('') })
+      .catch(() => { if (isCurrent()) setTraceModeMessage('This tracing mode will last for this visit only.') })
   }, [arSupported, captureWorkOperation])
   const worksheetActionInProgressRef = useRef(false)
   const legacyMigrationCanvasSizeRef = useRef({
@@ -587,8 +591,12 @@ function TraceBuddyMobile() {
     const operationGeneration = previousWorkOperationGenerationRef.current
     const isCurrent = () => request === galleryRequestRef.current
       && operationGeneration === previousWorkOperationGenerationRef.current && !drawingPreferencesClearInProgressRef.current
-    let problem: { reason?: LibraryReplayRepairReason } | null = null
-    const onUnreadable = (reason?: LibraryReplayRepairReason) => { problem = { reason: problem?.reason ?? reason } }
+    let problem: LegacyGalleryProblem | null = null
+    const report = (area: 'drawingsFailed' | 'settingsFailed', reason?: LibraryReplayRepairReason) => {
+      const priority = reason === 'corrupt-clear-marker' ? reason : problem?.reason ?? reason
+      problem = { ...problem, [area]: true, reason: priority }
+    }
+    const onUnreadable = (reason?: LibraryReplayRepairReason) => report('drawingsFailed', reason)
     const loadTask = legacyMigrationCompleteRef.current
       ? loadPreviousWorkSessions(isCurrent, onUnreadable)
       : loadPreviousWorkSessionsWithLegacyMigration(legacyMigrationCanvasSizeRef.current, isCurrent, onUnreadable).then((sessions) => {
@@ -611,7 +619,7 @@ function TraceBuddyMobile() {
         householdStatusRef.current[list] = 'ready'
       } catch (error) {
         if (!isCurrent()) return
-        onUnreadable(isLibraryReplayRepairError(error) ? error.reason : 'clear-unverified')
+        report('settingsFailed', isLibraryReplayRepairError(error) ? error.reason : undefined)
         householdStatusRef.current[list] = 'failed'
         message('Open My drawings and tap Try again before saving changes.')
       }
@@ -673,7 +681,7 @@ function TraceBuddyMobile() {
     void readLocalSetting(modePreferenceKey).then((preferredMode) => {
       if (cancelled || !isCurrent() || modeInteractionRef.current) return
       setTraceSurfaceState(parseModePreference(preferredMode, arSupported))
-    }).catch(() => { if (!cancelled && isCurrent()) setDrawingPreferencesMessage('The tracing mode could not be restored. You can choose one below.') }).finally(() => { if (!cancelled) setModeHydrated(true) })
+    }).catch(() => { if (!cancelled && isCurrent() && !modeInteractionRef.current) setTraceModeMessage('The tracing mode could not be restored. Choose a mode above.') }).finally(() => { if (!cancelled) setModeHydrated(true) })
     return () => { cancelled = true }
   }, [arSupported, captureWorkOperation])
 
@@ -1193,6 +1201,7 @@ function TraceBuddyMobile() {
             setActivityStorageMessage('')
             modeInteractionRef.current = true
             setTraceSurfaceState('camera')
+            setTraceModeMessage('')
             resumeSessionIdRef.current = null
             navigationRef.current = { current: 'picker', history: [] }
             parentSetupSeenRef.current = false
@@ -1218,9 +1227,10 @@ function TraceBuddyMobile() {
                 resumePersistenceEnabledRef.current = resumePersistenceWasEnabled
                 Alert.alert('Could not clear local work', 'Nothing was removed. Check that there’s space on this device, then try Clear all again.')
               } else {
-                // Only an ambiguous marker requires a fresh read of the household before its next edit.
-                // A later confirmed Clear supersedes any earlier recovery still in flight.
-                const status = isLibraryReplayRepairError(error) && error.reason === 'clear-unverified' ? 'loading' : 'ready'
+                // Empty lists are authoritative only after confirmation. If the marker is damaged or
+                // unverified, wait for a fresh read before editing either list, even after Back.
+                const needsRead = damagedMarker || (isLibraryReplayRepairError(error) && error.reason === 'clear-unverified')
+                const status = needsRead ? 'loading' : 'ready'
                 householdStatusRef.current = { preferences: status, progress: status }
                 resetHousehold()
                 resumeRecoveryRef.current = true
@@ -1393,7 +1403,7 @@ function TraceBuddyMobile() {
     <StatusBar style="dark" />
     <Pressable style={styles.familyBackButton} onPress={navigateBack} accessibilityRole="button"><Text style={styles.familyBackButtonText}>‹ Back</Text></Pressable>
     {previousWorkProblem && <View style={{ padding: 16, gap: 12 }} accessibilityLiveRegion="polite">
-      <Text style={styles.previousWorkEmpty}>{legacyGalleryProblemText(previousWorkProblem.reason, orderedSessions.length > 0)}</Text>
+      <Text style={styles.previousWorkEmpty}>{legacyGalleryProblemText(previousWorkProblem, orderedSessions.length > 0)}</Text>
       <Pressable style={styles.familyPrimaryAction} disabled={drawingPreferencesClearInProgress} onPress={refreshPreviousWork} accessibilityRole="button"><Text style={styles.familyPrimaryActionText}>Try again</Text></Pressable>
     </View>}
     {orderedSessions.length === 0 && !previousWorkProblem && !drawingPreferencesClearInProgress && <View style={{ padding: 16, gap: 12 }}><Text style={styles.previousWorkEmpty}>Your drawings will appear here</Text><Pressable style={styles.familyPrimaryAction} onPress={() => setMode('picker')} accessibilityRole="button"><Text style={styles.familyPrimaryActionText}>Pictures</Text></Pressable></View>}
@@ -1465,6 +1475,7 @@ function TraceBuddyMobile() {
                 <Text style={styles.heroTitle}>Pictures</Text>
 
                 <ARTraceSurfaceSelector value={traceSurface} onChange={setTraceSurface} />
+                {traceModeMessage ? <Text style={styles.preferenceMessage} accessibilityLiveRegion="polite">{traceModeMessage}</Text> : null}
                 <Pressable style={styles.familySecondaryAction} onPress={() => setSecondaryActionsOpen((open) => !open)} accessibilityRole="button" accessibilityState={{ expanded: secondaryActionsOpen }}><Text style={styles.familySecondaryActionText}>Write a name · Use a photo {secondaryActionsOpen ? '−' : '+'}</Text></Pressable>
                 {secondaryActionsOpen && <View>
                 <View style={styles.customTextCard}>
@@ -2214,14 +2225,6 @@ function SavedDrawingPreview({ session }: { session: SavedPracticeSession }) {
                 <KeepsakeStampBadge stamp={session.stamp} />
               </View>
   )
-}
-
-/** This screen has no backup restore, so unreadable drawings get Try again and Back only. */
-function legacyGalleryProblemText(reason: LibraryReplayRepairReason | undefined, someShown: boolean) {
-  if (reason === 'clear-unverified') return 'We couldn’t check your saved favorites and lessons. Try again in a moment, or go back.'
-  const text = libraryRecoveryText(reason, someShown)
-  if (text.offerRestore) return `${text.title} Try again in a moment, or go back.`
-  return `${text.title} ${text.detail}`
 }
 
 function PreviousWorkSection({

@@ -27,3 +27,22 @@ export function libraryRecoveryText(reason: LibraryReplayRepairReason | undefine
     ? { title: 'Some drawings couldn’t open.', detail: 'Your other drawings are safe. Try again, or restore a backup in Grown-ups.', offerRestore: true }
     : { title: 'My drawings couldn’t load.', detail: 'Check that there’s space on this device and try again, or restore a backup in Grown-ups.', offerRestore: true }
 }
+
+export type LegacyGalleryProblem = {
+  reason?: LibraryReplayRepairReason
+  drawingsFailed?: boolean
+  settingsFailed?: boolean
+}
+
+/** The 1.x gallery has Retry and Back. A failed settings read must not hide an unrelated drawing failure. */
+export function legacyGalleryProblemText(problem: LegacyGalleryProblem, someShown: boolean) {
+  const { reason, drawingsFailed, settingsFailed } = problem
+  const text = libraryRecoveryText(reason, someShown)
+  if (reason === 'corrupt-clear-marker') return `${text.title} ${text.detail}`
+  if (settingsFailed) {
+    const drawings = drawingsFailed ? `${text.title} ` : ''
+    return `${drawings}We couldn’t check all your favorites and lesson progress. Try again in a moment, or go back.`
+  }
+  if (text.offerRestore) return `${text.title} Try again in a moment, or go back.`
+  return `${text.title} ${text.detail}`
+}

@@ -45,7 +45,7 @@ export function householdBindings(shared: Record<string, unknown>, loaded: { pre
   const setter = (name: string) => (value: unknown) => { ui[name] = value }
   const setters = [
     'setUploadedImage', 'setSelectedDrawing', 'setDrawingPreferences', 'setDrawingPreferencesMessage', 'setLearningProgress',
-    'setLearningProgressMessage', 'setSelectedLesson', 'setSelectedActivityId', 'setActivityStorageMessage', 'setTraceSurfaceState',
+    'setLearningProgressMessage', 'setSelectedLesson', 'setSelectedActivityId', 'setActivityStorageMessage', 'setTraceSurfaceState', 'setTraceModeMessage',
     'setCameraPromptAllowed', 'setSavedAlignment', 'setChildTraceMode', 'setDrawingPreferencesClearInProgress', 'setWorkOperationGeneration',
     'setActivePracticeSession', 'setPreviousWorkProblem',
   ]
