@@ -3,6 +3,7 @@ import { createDrawingRecords, drawingRecordFileName } from '../mobile/src/data/
 import { createLibraryReplayStore } from '../mobile/src/data/libraryReplay'
 import type { LibraryReplayIO } from '../mobile/src/data/libraryReplay'
 import { createPracticeImageCleanup, drawingImageUris } from '../mobile/src/data/practiceImageCleanup'
+import { practiceImageFolder } from '../mobile/src/data/practiceSource'
 import { createPreviousWorkStorage } from '../mobile/src/data/previousWork'
 import { drawingPreferencesKey } from '../mobile/src/data/storageKeys'
 
@@ -21,9 +22,15 @@ type Faults = {
   replayMoveFails?: (to: string) => boolean
   /** The write lands torn: only its first byte reaches the disk. */
   replayWriteDamage?: (path: string) => boolean
+  replayReadThrows?: (path: string) => boolean
+  /** Clear all can't remove the stored images folder. */
+  imageRemoveFails?: boolean
   /** A delete that reports success but leaves the file. */
   recordRemoveIgnored?: boolean
 }
+
+/** clear.json or a replacement confirmation published beside a damaged one. */
+const isMarker = (path: string) => path === 'clear.json' || path.startsWith('clear-confirmations/')
 
 export function harness() {
   const kv = new Map<string, string>()
@@ -45,7 +52,8 @@ export function harness() {
     },
     exists: async (path) => replayFiles.has(path) || [...replayFiles.keys()].some((key) => key.startsWith(`${path}/`)),
     async read(path) {
-      if (path === 'clear.json' && faults.markerReadFails) throw new Error('marker read failed')
+      if (isMarker(path) && faults.markerReadFails) throw new Error('marker read failed')
+      if (faults.replayReadThrows?.(path)) throw new Error(`injected EIO reading ${path}`)
       return replayFiles.get(path) ?? null
     },
     async write(path, value) {
@@ -57,7 +65,7 @@ export function harness() {
       if (replayFiles.has(to)) throw new Error(`refusing to overwrite ${to}`)
       replayFiles.set(to, replayFiles.get(from)!)
       replayFiles.delete(from)
-      if (to === 'clear.json' && faults.loseMarkerAck) {
+      if (isMarker(to) && faults.loseMarkerAck) {
         faults.markerReadFails = true
         throw new Error('marker move acknowledgement lost')
       }
@@ -102,7 +110,13 @@ export function harness() {
 
   // Local settings that Clear all also removes. mobile/App.tsx passes them in through nativeStorage.
   const clearSettingsInQueue = async () => { kv.delete(drawingPreferencesKey) }
-  const boot = () => createPreviousWorkStorage(kvIO, files, createLibraryReplayStore(replayIO), { clearSettingsInQueue })
+  // The stored images folder Clear all removes, verified (nativeStorage clearStoredImagesInQueue).
+  const uploads = `${documents}${practiceImageFolder}/`
+  async function clearImagesInQueue() {
+    if (!faults.imageRemoveFails) for (const uri of [...photos]) if (uri.startsWith(uploads)) photos.delete(uri)
+    if ([...photos].some((uri) => uri.startsWith(uploads))) throw new Error('Stored images could not be removed')
+  }
+  const boot = () => createPreviousWorkStorage(kvIO, files, createLibraryReplayStore(replayIO), { clearSettingsInQueue, clearImagesInQueue })
   type Store = ReturnType<typeof boot>
   const cleanupFor = (store: Store) => createPracticeImageCleanup(documents, {
     list: async (directory) => [...photos].filter((uri) => uri.startsWith(directory)).map((uri) => uri.slice(directory.length)),

@@ -5,6 +5,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { useDrawingLibrary } from '../../data/drawingLibrary'
+import { libraryRecoveryText } from '../../data/libraryRecoveryText'
 import { Button } from '../../ui/Button'
 import { Icon } from '../../ui/Icon'
 import { ImagesSquareIcon } from '../../ui/icons'
@@ -23,7 +24,8 @@ function dateLabel(updatedAt: string) {
 }
 
 export default function DrawingsScreen() {
-  const { drawings, failed, reload } = useDrawingLibrary()
+  const { drawings, failed, blockedBy, reload } = useDrawingLibrary()
+  const recovery = libraryRecoveryText(blockedBy, Boolean(drawings?.length))
   const { width } = useWindowDimensions()
   const insets = useSafeAreaInsets()
   const contentWidth = width - insets.left - insets.right
@@ -52,21 +54,23 @@ export default function DrawingsScreen() {
         contentContainerStyle={styles.grid}
         ListHeaderComponent={failed && Boolean(drawings?.length) ? (
           <View style={styles.notice}>
-            <Text style={styles.label} accessibilityLiveRegion="polite">Some drawings couldn’t open.</Text>
-            <Text tone="muted">Your other drawings are safe. Try again, or restore a backup in Grown-ups.</Text>
+            <Text style={styles.label} accessibilityLiveRegion="polite">{recovery.title}</Text>
+            <Text tone="muted">{recovery.detail}</Text>
             <View style={styles.noticeActions}>
               <Button label="Try again" target="adult" variant="secondary" onPress={reload} />
-              <Button label="Grown-ups" target="adult" variant="quiet" onPress={() => router.push('/grown-ups')} />
+              {recovery.offerRestore && <Button label="Grown-ups" target="adult" variant="quiet" onPress={() => router.push('/grown-ups')} />}
             </View>
           </View>
         ) : null}
         ListEmptyComponent={failed ? (
           <View style={styles.empty}>
-            <Text variant="heading" style={styles.title} accessibilityLiveRegion="polite">My drawings couldn’t load.</Text>
-            <Text tone="muted" style={styles.title}>Check that there’s space on this device and try again, or restore a backup in Grown-ups.</Text>
+            <Text variant="heading" style={styles.title} accessibilityLiveRegion="polite">{recovery.title}</Text>
+            <Text tone="muted" style={styles.title}>{recovery.detail}</Text>
             <View style={styles.emptyActions}>
               <Button label="Try again" onPress={reload} />
-              <Button label="Grown-ups" target="adult" variant="secondary" onPress={() => router.push('/grown-ups')} />
+              {recovery.offerRestore
+                ? <Button label="Grown-ups" target="adult" variant="secondary" onPress={() => router.push('/grown-ups')} />
+                : <Button label="Go back" target="adult" variant="secondary" onPress={() => router.dismissTo('/')} />}
             </View>
           </View>
         ) : drawings ? (

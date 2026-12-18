@@ -10,6 +10,7 @@ import { drawingCopy, hasDrawingContent } from './drawingSession'
 import { drawingSignature, leaseAfterOwnRemoval, leaseRevoked, openDrawingLease } from './previousWork'
 import type { DrawingLease, LeaseStatus } from './previousWork'
 import { drawingImageUris } from './practiceImageCleanup'
+import type { LibraryReplayRepairReason } from './libraryReplay'
 
 export function readDrawing(sessionId: string) {
   return previousWorkStorage.readPreviousWorkSession(sessionId)
@@ -119,6 +120,8 @@ export function useDrawingLibrary() {
   const { width, height } = useWindowDimensions()
   const [drawings, setDrawings] = useState<SavedPracticeSession[]>()
   const [failed, setFailed] = useState(false)
+  // Set when unfinished library work holds drawings back, so the screen doesn't point to a restore that can't run.
+  const [blockedBy, setBlockedBy] = useState<LibraryReplayRepairReason>()
   const [reloadToken, setReloadToken] = useState(0)
 
   useFocusEffect(useCallback(() => {
@@ -127,18 +130,28 @@ export function useDrawingLibrary() {
     // Match the legacy migration's dimensions for pre-v2 pixel paths.
     const legacySize = { width: Math.max(1, width - 20), height: Math.max(430, height - 280) }
     let unreadable = false
-    void previousWorkStorage.loadPreviousWorkSessionsWithLegacyMigration(legacySize, () => current, () => { unreadable = true }).then((sessions) => {
+    let reason: LibraryReplayRepairReason | undefined
+    const onUnreadable = (cause?: LibraryReplayRepairReason) => {
+      unreadable = true
+      if (cause === 'corrupt-clear-marker' || !reason) reason = cause
+    }
+    void previousWorkStorage.loadPreviousWorkSessionsWithLegacyMigration(legacySize, () => current, onUnreadable).then((sessions) => {
       if (current) {
         setDrawings(sessions)
         setFailed(unreadable)
+        setBlockedBy(reason)
         if (!unreadable && !orphanSweepStarted) {
           orphanSweepStarted = true
           void cleanupOrphanedDrawingImages()
         }
       }
-    }).catch(() => { if (current) setFailed(true) })
+    }).catch(() => {
+      if (!current) return
+      setFailed(true)
+      setBlockedBy(reason)
+    })
     return () => { current = false }
   }, [width, height, reloadToken]))
 
-  return { drawings, failed, reload: () => setReloadToken((token) => token + 1) }
+  return { drawings, failed, blockedBy, reload: () => setReloadToken((token) => token + 1) }
 }

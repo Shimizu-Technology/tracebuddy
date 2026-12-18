@@ -23,7 +23,7 @@ export type StagedLegacyUpgradePayload = {
 export const legacyUpgradeOperationPrefix = 'legacy-upgrade'
 const legacySessionPrefix = 'legacy-'
 /** Visible second versions kept by an upgrade. Named from their content, so a retry finds the same one. */
-const upgradeCopyPrefix = 'upgrade-copy-'
+export const upgradeCopyPrefix = 'upgrade-copy-'
 
 export function makeStagedImageSentinel(uris: readonly string[]): SavedPracticeSession {
   return {
@@ -50,11 +50,13 @@ export function makeStagedImageSentinel(uris: readonly string[]): SavedPracticeS
 /**
  * What unfinished library work blocks after a settle. `all`: the scope of something pending is unknown, so nothing
  * can be shown as independent. `legacy`: an upgrade of an unknown legacy row is pending, so every upgraded
- * drawing and legacy row waits.
+ * drawing and legacy row waits. `copies`: an unfinished upgrade may still publish a visible second version, so
+ * every such copy waits too: deleting one now would let Retry bring it back.
  */
 export type LibraryBarrier = {
   all: boolean
   legacy: boolean
+  copies: boolean
   ids: Set<string>
   keys: Set<string>
   pending: boolean
@@ -62,11 +64,18 @@ export type LibraryBarrier = {
 }
 
 export function openBarrier(): LibraryBarrier {
-  return { all: false, legacy: false, ids: new Set(), keys: new Set(), pending: false, errors: [] }
+  return { all: false, legacy: false, copies: false, ids: new Set(), keys: new Set(), pending: false, errors: [] }
 }
 
 export function barrierBlocksId(barrier: LibraryBarrier, id: string) {
-  return barrier.all || barrier.ids.has(id) || (barrier.legacy && id.startsWith(legacySessionPrefix))
+  return barrier.all || barrier.ids.has(id)
+    || (barrier.legacy && id.startsWith(legacySessionPrefix))
+    || (barrier.copies && id.startsWith(upgradeCopyPrefix))
+}
+
+/** Whether a pending operation can still change this drawing: its targets, and for an upgrade any copy it may publish. */
+export function intentTouchesId(intent: LibraryReplayIntent, id: string) {
+  return intent.targetSessionIds.includes(id) || (intent.kind === 'legacy-autosave-upgrade' && id.startsWith(upgradeCopyPrefix))
 }
 
 export function barrierError(barrier: LibraryBarrier) {
@@ -217,13 +226,16 @@ export function createLegacyUpgradeReplay(deps: ReplayDeps) {
     const historicalId = payload.historicalSessionId && payload.historicalSessionId !== payload.targetSessionId
       ? payload.historicalSessionId
       : undefined
-    const historical = !target && historicalId ? await deps.readRecord(historicalId) : null
+    const historical = historicalId ? await deps.readRecord(historicalId) : null
     const current = target ?? historical
+    // Both IDs can hold a version: the work counts as published when either one already has it.
+    const publishedIn = (session: SavedPracticeSession) =>
+      [target, historical].some((existing) => existing !== null && alreadyUpgraded(existing, session))
 
     if (aliasRaw === null) {
       // The legacy row was consumed outside this operation: only an earlier app version can do that while the
       // intent is pending. Whatever it left (nothing after a delete, or its own upgrade) is the current library.
-      if (current && !alreadyUpgraded(current, staged)) await retain('staged', staged)
+      if (current && !publishedIn(staged)) await retain('staged', staged)
       return
     }
 
@@ -248,7 +260,7 @@ export function createLegacyUpgradeReplay(deps: ReplayDeps) {
     const home = current?.sessionId ?? payload.targetSessionId
     const result = { ...desired, sessionId: home }
     if (!current) await deps.writeVerified(result)
-    else if (!alreadyUpgraded(current, result)) {
+    else if (!publishedIn(result)) {
       const order = versionOrder(current, result)
       if (order === 'local') await retain('incoming', result)
       else if (order === 'incoming') {

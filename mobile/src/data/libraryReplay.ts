@@ -188,6 +188,11 @@ export type PendingLibraryOperation = {
 
 const clearMarkerPath = 'clear.json'
 const clearStagingPath = 'clear.pending'
+/**
+ * Replacement confirmations for a damaged clear.json. A damaged marker is never removed to make room: the new
+ * confirmation publishes beside it, so some marker holds the barrier at every step.
+ */
+const clearConfirmationFolder = 'clear-confirmations'
 
 /** The confirmed Delete all record. Its check covers every field, so torn or partial bytes never authorize removal. */
 function makeClearMarker(clearId: string) {
@@ -215,28 +220,41 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     return (await io.list('intents')).sort()
   }
 
+  /** Every marker path present: clear.json first, then replacement confirmations in a stable order. */
+  async function markerPaths() {
+    const paths = await io.exists(clearMarkerPath) ? [clearMarkerPath] : []
+    for (const name of (await io.list(clearConfirmationFolder)).sort()) paths.push(`${clearConfirmationFolder}/${name}`)
+    return paths
+  }
+
+  /** Confirmed when any marker reads back exactly. A listing or read error rejects: it never counts as none. */
   async function readClearMarker(): Promise<ClearMarkerState> {
-    if (!await io.exists(clearMarkerPath)) return 'none'
-    const raw = await io.read(clearMarkerPath)
-    return raw !== null && isValidClearMarker(raw) ? 'confirmed' : 'damaged'
+    const paths = await markerPaths()
+    for (const path of paths) {
+      const raw = await io.read(path)
+      if (raw !== null && isValidClearMarker(raw)) return 'confirmed'
+    }
+    return paths.length > 0 ? 'damaged' : 'none'
   }
 
   /** Any marker, valid or not, holds new operations back. */
   async function isClearPending() {
-    return io.exists(clearMarkerPath)
+    return (await markerPaths()).length > 0
   }
 
   /**
-   * Every file under intents/, damaged ones included. The order is stable. A listing or read failure rejects:
-   * nothing can be shown as settled while the journal itself is unreadable.
+   * Every file under intents/, damaged ones included. The order is stable. A listing failure rejects: nothing can be
+   * shown as settled while the journal itself can't be listed. A failed read of one intent or its staged input
+   * leaves that operation damaged, with the scope its name allows, so unrelated work can still be checked.
    */
-  async function listPending(): Promise<{ clear: ClearMarkerState; operations: PendingLibraryOperation[] }> {
-    const clear = await readClearMarker()
+  async function listOperations(): Promise<PendingLibraryOperation[]> {
     const operations: PendingLibraryOperation[] = []
     for (const fileName of await listIntentNames()) {
       const operationId = fileName.endsWith('.json') ? fileName.slice(0, -'.json'.length) : fileName
-      const raw = await io.read(`intents/${fileName}`)
-      const stagedRaw = safeOperationIdPattern.test(operationId) ? await io.read(stagedInputPath(operationId)) : null
+      const raw = await io.read(`intents/${fileName}`).catch(() => null)
+      const stagedRaw = safeOperationIdPattern.test(operationId)
+        ? await io.read(stagedInputPath(operationId)).catch(() => null)
+        : null
       if (raw === null) {
         operations.push({
           fileName, operationId, stagedRaw,
@@ -255,7 +273,13 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
         operations.push({ fileName, operationId, stagedRaw, damage: error })
       }
     }
-    return { clear, operations }
+    return operations
+  }
+
+  /** The clear decision is read first: a confirmed clear never waits on an unrelated intent. */
+  async function listPending(): Promise<{ clear: ClearMarkerState; operations: PendingLibraryOperation[] }> {
+    const clear = await readClearMarker()
+    return { clear, operations: clear === 'none' ? await listOperations() : [] }
   }
 
   async function stageAndPublish(request: StageReplayRequest): Promise<LibraryReplayIntent> {
@@ -381,27 +405,35 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
 
   /**
    * A retry can find a clear that already removed some drawings. Keep its marker until cleanup verifies.
-   * Report clear-not-started only when we know there is no published marker.
+   * Report clear-not-started only when we know there is no published marker. A damaged marker stays in place:
+   * its replacement publishes under its own name, so the barrier never lapses, even if the move fails.
    */
   async function beginClear(clearId = `clear-${Date.now().toString(36)}`) {
     const fail = (message: string) => new LibraryReplayRepairError('clear-not-started', message)
     const prior = await readClearMarker()
     if (prior === 'confirmed') return
     if (!safeOperationIdPattern.test(clearId)) throw fail('Invalid clear ID')
+    let target = clearMarkerPath
+    if (prior === 'damaged') {
+      const taken = new Set(await markerPaths())
+      let attempt = 0
+      do {
+        target = `${clearConfirmationFolder}/${clearId}${attempt ? `-${attempt}` : ''}.json`
+        attempt += 1
+      } while (taken.has(target))
+    }
     try {
       await io.remove(clearStagingPath)
       const marker = makeClearMarker(clearId)
       await io.write(clearStagingPath, marker)
       if (await io.read(clearStagingPath) !== marker) throw fail('Clear marker failed readback verification')
-      // Only a new confirmation can replace a damaged marker. Stage the replacement first.
-      if (prior === 'damaged') await io.remove(clearMarkerPath)
-      await io.moveNoOverwrite(clearStagingPath, clearMarkerPath)
+      await io.moveNoOverwrite(clearStagingPath, target)
     } catch (error) {
       // A move can succeed before reporting failure. A failed read must leave that decision intact.
       const published = await readClearMarker()
       if (published === 'confirmed') return
-      if (published === 'damaged') throw new LibraryReplayRepairError('corrupt-clear-marker', 'Unverified clear marker')
       await io.remove(clearStagingPath).catch(() => undefined)
+      if (published === 'damaged') throw new LibraryReplayRepairError('corrupt-clear-marker', 'Unverified clear marker')
       throw isLibraryReplayRepairError(error) ? error : fail(`Clear marker could not be saved: ${(error as Error).message}`)
     }
     if (await readClearMarker() !== 'confirmed') {
@@ -423,8 +455,17 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
 
   /** Retires a confirmed marker last, and only once its removal reads back. */
   async function endClear() {
-    await io.remove(clearMarkerPath)
-    if (await io.exists(clearMarkerPath)) throw new Error('Clear marker could not be removed')
+    // Damaged copies go first and a valid confirmation last, so an interruption still leaves a confirmed clear.
+    const paths = await markerPaths()
+    const valid: string[] = []
+    for (const path of paths) {
+      const raw = await io.read(path)
+      if (raw !== null && isValidClearMarker(raw)) valid.push(path)
+      else await io.remove(path)
+    }
+    for (const path of valid) await io.remove(path)
+    await io.remove(clearConfirmationFolder)
+    if ((await markerPaths()).length > 0) throw new Error('Clear marker could not be removed')
   }
 
   async function collectReferencedImageUris(): Promise<string[]> {

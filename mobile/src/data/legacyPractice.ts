@@ -1,5 +1,5 @@
 import { createTextDrawing, drawingById } from '../../../shared'
-import { brushTools, defaultMarkerColor, makePracticeSessionTitle, normalizeSavedPracticeStroke, practiceStrokeWidth, undatedDrawingTime } from '../../practiceStorageModel'
+import { brushTools, defaultMarkerColor, makePracticeSessionTitle, maxPracticeStrokeWidth, normalizeSavedPracticeStroke, practiceStrokeWidth, undatedDrawingTime } from '../../practiceStorageModel'
 import type { BrushToolId, PracticeSource, PracticeStroke, SavedPracticeSession } from '../../practiceStorageModel'
 import { canUseDrawingRecordFile } from './drawingRecords'
 import { makePracticeSource } from './practiceSource'
@@ -97,8 +97,10 @@ function legacyPathParts(path: string) {
 
 /**
  * True when two drawings are the same legacy autosave upgraded at different screen sizes: every field matches except
- * stroke coordinates and widths, and each axis scales by one factor. Needs several distinct coordinates per axis, so a
- * different drawing is never mistaken for the same one (a wrong match would drop real work; a missed one keeps both).
+ * stroke coordinates and widths, each axis scales by one factor, and every width scales by the one factor of an axis
+ * (upgrades scale widths by the smaller axis scale). Needs several distinct coordinates per axis, so a different
+ * drawing is never mistaken for the same one (a wrong match would drop real work; a missed one keeps both). A width
+ * that differs at the same scale, scales unevenly or reached the width limit is a different version.
  */
 export function sameLegacyUpgradeAtAnotherScale(a: SavedPracticeSession, b: SavedPracticeSession) {
   if (a.strokes.length === 0 || a.strokes.length !== b.strokes.length) return false
@@ -119,15 +121,26 @@ export function sameLegacyUpgradeAtAnotherScale(a: SavedPracticeSession, b: Save
       } else pairs[axis].push([value, other])
     }
   }
-  return (['x', 'y'] as const).every((axis) => {
+  const ratios: number[] = []
+  const axesScale = (['x', 'y'] as const).every((axis) => {
     const list = pairs[axis]
     if (new Set(list.map(([, other]) => other)).size < 3) return false
     const [refValue, refOther] = list.reduce((best, pair) => Math.abs(pair[1]) > Math.abs(best[1]) ? pair : best)
     const ratio = refValue / refOther
     if (!Number.isFinite(ratio) || ratio <= 0) return false
+    ratios.push(ratio)
     // Upgraded coordinates are rounded to hundredths.
     return list.every(([value, other]) => Math.abs(value - ratio * other) <= 0.02 * (1 + ratio))
   })
+  if (!axesScale) return false
+  const samePlace = pairs.x.every(([value, other]) => value === other) && pairs.y.every(([value, other]) => value === other)
+  const widths = a.strokes.map((stroke, i) => [stroke.width, b.strokes[i].width] as const)
+  if (widths.some(([left, right]) => !(left > 0) || !(right > 0) || left >= maxPracticeStrokeWidth || right >= maxPracticeStrokeWidth)) return false
+  // At the same size nothing scaled, so widths must match exactly.
+  if (samePlace) return widths.every(([left, right]) => left === right)
+  const widthRatio = widths[0][0] / widths[0][1]
+  const oneFactor = widths.every(([left, right]) => Math.abs(left / right - widthRatio) <= 1e-9 * widthRatio)
+  return oneFactor && ratios.some((ratio) => Math.abs(widthRatio - ratio) <= 0.01 * ratio)
 }
 
 function legacyPracticeSource(drawingId: string, drawingName: string, storageKey: string): PracticeSource {

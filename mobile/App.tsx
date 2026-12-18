@@ -49,7 +49,9 @@ import {
   modePreferenceKey, parentSetupSeenKey,
   resumeContextKey, savedAlignmentKey,
 } from './src/data/storageKeys'
-import { isLibraryReplayRepairError } from './src/data/libraryReplay'
+import { beginLegacyClear, cachedWorkReachable, clearRemovedNothing } from './src/data/legacyClearSession'
+import type { LibraryReplayRepairReason } from './src/data/libraryReplay'
+import { libraryRecoveryText } from './src/data/libraryRecoveryText'
 import { previousWorkStorage, queueDrawingPreferencesOperation, readLocalSetting, writeLocalSetting } from './src/data/nativeStorage'
 import { withoutPaperKeepsakes } from './src/data/paperKeepsakeModel'
 import {
@@ -350,15 +352,11 @@ async function deleteAllPreviousWorkSessions() {
     // The library clear verifies a durable marker before removing settings, drawings, legacy rows or pending
     // upgrades. If the marker can't be saved nothing is removed; once it is, the next launch finishes an
     // interrupted clear before reading anything, so an interrupted Delete all can't bring work back.
+    // Stored images are part of the same durable clear: the marker retires only once they are verifiably gone.
     await previousWorkStorage.clearAllSessionsInQueue()
     practicePreviewCache.clear()
     activeStoredImageUris.clear()
-    try {
-      if (uploadedWorkDirectory) await FileSystem.deleteAsync(uploadedWorkDirectory, { idempotent: true })
-      return { imageCleanupPending: false }
-    } catch {
-      return { imageCleanupPending: true }
-    }
+    return { imageCleanupPending: false }
   })
 }
 
@@ -495,6 +493,8 @@ function TraceBuddyMobile() {
   const [traceSurface, setTraceSurfaceState] = useState<TraceSurface>('camera')
   const [customText, setCustomText] = useState('')
   const [previousWorkSessions, setPreviousWorkSessions] = useState<SavedPracticeSession[]>([])
+  // Why the gallery is incomplete: never shown as an empty library. `reason` names unfinished library work.
+  const [previousWorkProblem, setPreviousWorkProblem] = useState<{ reason?: LibraryReplayRepairReason } | null>(null)
   const [activePracticeSession, setActivePracticeSession] = useState<SavedPracticeSession | null>(null)
   const [transform, setTransform] = useState<OverlayTransform>(defaultTransform)
   const [overlayLocked, setOverlayLocked] = useState(false)
@@ -535,6 +535,8 @@ function TraceBuddyMobile() {
   })
 
   const navigateBack = useCallback(() => {
+    // A confirmed Clear all is running: the cached drawing is stale, so Back waits rather than mount it.
+    if (!cachedWorkReachable(drawingPreferencesClearInProgressRef.current)) return
     const next = goBack(navigationRef.current)
     navigationRef.current = next
     if (next.current === 'practice' && latestPracticeSessionRef.current) {
@@ -567,10 +569,12 @@ function TraceBuddyMobile() {
   const refreshPreviousWork = useCallback(() => {
     const operationGeneration = previousWorkOperationGenerationRef.current
     const isCurrent = () => operationGeneration === previousWorkOperationGenerationRef.current && !drawingPreferencesClearInProgressRef.current
+    let problem: { reason?: LibraryReplayRepairReason } | null = null
+    const onUnreadable = (reason?: LibraryReplayRepairReason) => { problem = { reason: problem?.reason ?? reason } }
     const loadTask = legacyMigrationCompleteRef.current
-      ? loadPreviousWorkSessions(isCurrent)
-      : loadPreviousWorkSessionsWithLegacyMigration(legacyMigrationCanvasSizeRef.current, isCurrent).then((sessions) => {
-          if (isCurrent()) legacyMigrationCompleteRef.current = true
+      ? loadPreviousWorkSessions(isCurrent, onUnreadable)
+      : loadPreviousWorkSessionsWithLegacyMigration(legacyMigrationCanvasSizeRef.current, isCurrent, onUnreadable).then((sessions) => {
+          if (isCurrent() && !problem) legacyMigrationCompleteRef.current = true
           return sessions
         })
 
@@ -578,10 +582,14 @@ function TraceBuddyMobile() {
       .then((sessions) => {
         if (operationGeneration !== previousWorkOperationGenerationRef.current || drawingPreferencesClearInProgressRef.current) return
         setPreviousWorkSessions(sessions)
-        void cleanupOrphanedStoredImages()
+        setPreviousWorkProblem(problem)
+        // Unfinished or unreadable work may still reference images: sweep only a complete library.
+        if (!problem) void cleanupOrphanedStoredImages()
       })
       .catch(() => {
-        if (operationGeneration === previousWorkOperationGenerationRef.current && !drawingPreferencesClearInProgressRef.current) setPreviousWorkSessions([])
+        if (operationGeneration !== previousWorkOperationGenerationRef.current || drawingPreferencesClearInProgressRef.current) return
+        setPreviousWorkSessions([])
+        setPreviousWorkProblem({ reason: problem?.reason })
       })
   }, [])
 
@@ -1137,10 +1145,14 @@ function TraceBuddyMobile() {
           setWorkOperationGeneration(previousWorkOperationGenerationRef.current)
           const resumePersistenceWasEnabled = resumePersistenceEnabledRef.current
           resumePersistenceEnabledRef.current = false
+          // The cached editor drawing is stale from here on. Only a proven precommit failure gives it back.
+          const cachedEditor = beginLegacyClear(latestPracticeSessionRef)
+          setActivePracticeSession(null)
           let clearFailed = false
           void deleteAllPreviousWorkSessions()
             .then(({ imageCleanupPending }) => {
               setPreviousWorkSessions([])
+              setPreviousWorkProblem(null)
               latestPracticeSessionRef.current = null
               setActivePracticeSession(null)
               setUploadedImage(null)
@@ -1169,7 +1181,8 @@ function TraceBuddyMobile() {
             })
             .catch((error: unknown) => {
               clearFailed = true
-              if (isLibraryReplayRepairError(error) && error.reason === 'clear-not-started') {
+              setActivePracticeSession(cachedEditor.settle(error))
+              if (clearRemovedNothing(error)) {
                 // Nothing was removed: keep saving the current work as before.
                 resumePersistenceEnabledRef.current = resumePersistenceWasEnabled
                 Alert.alert('Could not clear local work', 'Nothing was removed. Check that there’s space on this device, then try Clear all again.')
@@ -1336,7 +1349,11 @@ function TraceBuddyMobile() {
   if (mode === 'gallery') return <View style={[styles.appShell, { paddingTop: insets.top + 8, paddingBottom: insets.bottom, paddingLeft: insets.left + 12, paddingRight: insets.right + 12 }]}>
     <StatusBar style="dark" />
     <Pressable style={styles.familyBackButton} onPress={navigateBack} accessibilityRole="button"><Text style={styles.familyBackButtonText}>‹ Back</Text></Pressable>
-    {orderedSessions.length === 0 && <View style={{ padding: 16, gap: 12 }}><Text style={styles.previousWorkEmpty}>Your drawings will appear here</Text><Pressable style={styles.familyPrimaryAction} onPress={() => setMode('picker')} accessibilityRole="button"><Text style={styles.familyPrimaryActionText}>Pictures</Text></Pressable></View>}
+    {previousWorkProblem && <View style={{ padding: 16, gap: 12 }} accessibilityLiveRegion="polite">
+      <Text style={styles.previousWorkEmpty}>{legacyGalleryProblemText(previousWorkProblem.reason, orderedSessions.length > 0)}</Text>
+      <Pressable style={styles.familyPrimaryAction} disabled={drawingPreferencesClearInProgress} onPress={refreshPreviousWork} accessibilityRole="button"><Text style={styles.familyPrimaryActionText}>Try again</Text></Pressable>
+    </View>}
+    {orderedSessions.length === 0 && !previousWorkProblem && <View style={{ padding: 16, gap: 12 }}><Text style={styles.previousWorkEmpty}>Your drawings will appear here</Text><Pressable style={styles.familyPrimaryAction} onPress={() => setMode('picker')} accessibilityRole="button"><Text style={styles.familyPrimaryActionText}>Pictures</Text></Pressable></View>}
     <PreviousWorkSection grid sessions={orderedSessions} disabled={drawingPreferencesClearInProgress} onResume={openPreviousWorkSession} onStartFresh={startFreshFromPreviousWork} onDuplicate={duplicatePreviousWorkSession} onDelete={deletePreviousWork} onDeleteAll={deleteAllPreviousWork} />
   </View>
 
@@ -2154,6 +2171,13 @@ function SavedDrawingPreview({ session }: { session: SavedPracticeSession }) {
                 <KeepsakeStampBadge stamp={session.stamp} />
               </View>
   )
+}
+
+/** This screen has no backup restore, so unreadable drawings get Try again and Back only. */
+function legacyGalleryProblemText(reason: LibraryReplayRepairReason | undefined, someShown: boolean) {
+  const text = libraryRecoveryText(reason, someShown)
+  if (text.offerRestore) return `${text.title} ${someShown ? 'Your other drawings are safe.' : 'Nothing was removed.'} Try again in a moment, or go back.`
+  return `${text.title} ${text.detail}`
 }
 
 function PreviousWorkSection({

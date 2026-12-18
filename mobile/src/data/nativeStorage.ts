@@ -6,6 +6,7 @@ import type { OperationGuard } from '../../practiceOperations'
 import { createDrawingRecords, drawingRecordFolder } from './drawingRecords'
 import { createArtFavoritePreference } from './favoritePreference'
 import { createLibraryReplayStore, libraryReplayFolder } from './libraryReplay'
+import { practiceImageFolder } from './practiceSource'
 import { createPreviousWorkStorage } from './previousWork'
 import { localSettingKeys } from './storageKeys'
 import type { LocalSettingKey } from './storageKeys'
@@ -73,8 +74,21 @@ async function clearLocalSettingsInQueue() {
   if (left.length > 0) throw new Error('Some settings could not be removed')
 }
 
+const storedImageDirectory = FileSystem.documentDirectory && `${FileSystem.documentDirectory}${practiceImageFolder}/`
+
+/**
+ * The stored TraceBuddy images Clear all has always removed. Part of the durable clear: the marker retires only after
+ * the folder is verifiably gone, so an interruption or failure retries on the next launch.
+ */
+async function clearStoredImagesInQueue() {
+  if (!storedImageDirectory) return
+  await FileSystem.deleteAsync(storedImageDirectory, { idempotent: true })
+  if ((await FileSystem.getInfoAsync(storedImageDirectory)).exists) throw new Error('Stored images could not be removed')
+}
+
 export const previousWorkStorage = createPreviousWorkStorage(AsyncStorage, files, libraryReplay, {
   clearSettingsInQueue: clearLocalSettingsInQueue,
+  clearImagesInQueue: clearStoredImagesInQueue,
 })
 
 export function readLocalSetting(key: LocalSettingKey) {

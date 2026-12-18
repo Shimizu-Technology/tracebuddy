@@ -7,12 +7,12 @@ import { canUseDrawingRecordFile } from './drawingRecords'
 import type { createDrawingRecords } from './drawingRecords'
 import { historicalLegacyPracticeSessionId, legacyPracticeSessionId, normalizeLegacyPracticeAutosave } from './legacyPractice'
 import {
-  asRepairError, barrierBlocksId, barrierError, createLegacyUpgradeReplay, damagedOperationScope, legacyUpgradeOperationPrefix,
-  legacyUpgradeScope, makeStagedImageSentinel, openBarrier,
+  asRepairError, barrierBlocksId, barrierError, createLegacyUpgradeReplay, damagedOperationScope, intentTouchesId,
+  legacyUpgradeOperationPrefix, legacyUpgradeScope, makeStagedImageSentinel, openBarrier,
 } from './legacyUpgradeReplay'
 import type { LibraryBarrier, StagedLegacyUpgradePayload } from './legacyUpgradeReplay'
-import { LibraryReplayRepairError, safeReplayOperationId } from './libraryReplay'
-import type { LibraryReplayStore } from './libraryReplay'
+import { isLibraryReplayRepairError, LibraryReplayRepairError, safeReplayOperationId } from './libraryReplay'
+import type { LibraryReplayRepairReason, LibraryReplayStore } from './libraryReplay'
 import { drawingImageUris } from './practiceImageCleanup'
 import { legacyPracticeAutosavePrefix, previousWorkIndexKey, previousWorkSessionPrefix } from './storageKeys'
 
@@ -125,7 +125,17 @@ type PreviousWorkIO = Pick<typeof AsyncStorage, 'getAllKeys' | 'getItem' | 'setI
 export type PreviousWorkOptions = {
   /** Local settings Clear all also removes, verified. Runs only once the clear is durably confirmed. */
   clearSettingsInQueue?: () => Promise<void>
+  /** Stored drawing images Clear all also removes, verified absent before the marker retires. */
+  clearImagesInQueue?: () => Promise<void>
 }
+
+/**
+ * Told when the gallery leaves work out. `reason` is set when unfinished library work is holding drawings back (so a
+ * backup restore can't run either); without it, single drawings couldn't be read.
+ */
+export type UnreadableReport = (reason?: LibraryReplayRepairReason) => void
+
+const repairReason = (error: unknown) => isLibraryReplayRepairError(error) ? error.reason : undefined
 
 export function createPreviousWorkStorage(
   storage: PreviousWorkIO,
@@ -214,6 +224,7 @@ export function createPreviousWorkStorage(
   async function finishClearInQueue() {
     await options.clearSettingsInQueue?.()
     await clearLibraryDataInQueue()
+    await options.clearImagesInQueue?.()
     if ((await storage.getAllKeys()).some(isLibraryKey) || (await files?.listIds() ?? []).length > 0) {
       throw new Error('Some library data could not be removed')
     }
@@ -267,9 +278,10 @@ export function createPreviousWorkStorage(
           damaged.ids.forEach((id) => barrier.ids.add(id))
           damaged.keys.forEach((key) => barrier.keys.add(key))
         }
+        if (!('all' in damaged)) barrier.copies = true
         continue
       }
-      if (scope && !intent.targetSessionIds.includes(scope.sessionId)) {
+      if (scope && !intentTouchesId(intent, scope.sessionId)) {
         barrier.pending = true // Independent of this drawing. It still blocks new operations and cleanup.
         continue
       }
@@ -282,6 +294,7 @@ export function createPreviousWorkStorage(
         barrier.errors.push(asRepairError(error, intent.operationId, intent.targetSessionIds))
         intent.targetSessionIds.forEach((id) => barrier.ids.add(id))
         intent.targetStorageKeys.forEach((key) => barrier.keys.add(key))
+        if (intent.kind === 'legacy-autosave-upgrade') barrier.copies = true
       }
     }
     return barrier
@@ -310,11 +323,11 @@ export function createPreviousWorkStorage(
    * With `onUnreadable` (the gallery) blocked and unreadable drawings are reported and left out while verified
    * independent work loads. Without it (export, image cleanup) anything unsettled rejects the whole read.
    */
-  async function readSessionsInQueue(onUnreadable?: () => void, forImageCleanup = false) {
+  async function readSessionsInQueue(onUnreadable?: UnreadableReport, forImageCleanup = false) {
     const barrier = await settleInQueue()
     if (barrier.pending && (forImageCleanup || !onUnreadable)) throw barrierError(barrier)
     if (barrier.pending) {
-      onUnreadable?.()
+      onUnreadable?.(barrierError(barrier).reason)
       if (barrier.all) return []
     }
     // The old index is only a cache. A missing entry or a failed index write
@@ -444,11 +457,11 @@ export function createPreviousWorkStorage(
     legacyCanvasSize: { width: number; height: number },
     isCurrent: OperationGuard,
     requireWritable = false,
-    onUnreadable?: () => void,
+    onUnreadable?: UnreadableReport,
   ) {
     const reportOrThrow = (error: unknown) => {
       if (requireWritable) throw error
-      onUnreadable?.()
+      onUnreadable?.(repairReason(error))
     }
     // One operation at a time: while anything is pending or damaged, no new upgrade starts.
     const barrier = await settleInQueue()
@@ -462,24 +475,31 @@ export function createPreviousWorkStorage(
         continue
       }
       if (raw === null) continue
-      let value: unknown
+      let value: unknown = null
       try { value = JSON.parse(raw) } catch (error) {
         if (!(error instanceof SyntaxError)) throw error
-        continue // Keep unreadable legacy bytes without blocking healthy drawings.
       }
       const session = normalizeLegacyPracticeAutosave(value, key, legacyCanvasSize)
-      if (!session || !isCurrent()) continue
+      if (!session) {
+        // Keep unreadable legacy bytes without blocking healthy drawings, and say that something couldn't open.
+        onUnreadable?.()
+        continue
+      }
+      if (!isCurrent()) continue
       const historicalId = historicalLegacyPracticeSessionId(key)
       // A torn or unreadable target, or a failed read, leaves this row in place for Retry. Others continue.
-      let existing: SavedPracticeSession | null
+      // Both IDs are read: either can hold an earlier upgrade, and neither one's own edits are dropped.
+      let existing: SavedPracticeSession[]
       try {
-        existing = await readRecordRawInQueue(session.sessionId, false)
-          ?? (historicalId && historicalId !== session.sessionId ? await readRecordRawInQueue(historicalId, false) : null)
+        existing = [
+          await readRecordRawInQueue(session.sessionId, false),
+          historicalId && historicalId !== session.sessionId ? await readRecordRawInQueue(historicalId, false) : null,
+        ].filter((item): item is SavedPracticeSession => item !== null)
       } catch (error) {
         reportOrThrow(error)
         continue
       }
-      if (existing && (!legacyUpgrade || legacyUpgrade.alreadyUpgraded(existing, session))) {
+      if (existing.length > 0 && (!legacyUpgrade || existing.some((item) => legacyUpgrade.alreadyUpgraded(item, session)))) {
         // An earlier upgrade already published this row. Drop the leftover. A different row goes through replay,
         // which compares both versions before anything is retired.
         try {
@@ -529,11 +549,11 @@ export function createPreviousWorkStorage(
     }
   }
 
-  async function loadSessionsInQueue(isCurrent: OperationGuard, onUnreadable?: () => void) {
+  async function loadSessionsInQueue(isCurrent: OperationGuard, onUnreadable?: UnreadableReport) {
     let unreadable = false
-    const sessions = await readSessionsInQueue(onUnreadable && (() => {
+    const sessions = await readSessionsInQueue(onUnreadable && ((reason) => {
       unreadable = true
-      onUnreadable()
+      onUnreadable(reason)
     }))
     const index = serializePreviousWorkIndex(sessions.map(({ sessionId }) => sessionId))
     // Preserve the old cache for compatibility. Failure to refresh it is harmless.
@@ -558,9 +578,9 @@ export function createPreviousWorkStorage(
     /** Kept for callers of the earlier name: the same durable Delete all. */
     clearSessionFilesInQueue: clearAllSessionsInQueue,
     readPreviousWorkSession: (id: string) => queuePreviousWorkWrite(() => readSessionInQueue(id)),
-    loadPreviousWorkSessions: (isCurrent: OperationGuard = () => true) =>
-      queuePreviousWorkWrite(() => loadSessionsInQueue(isCurrent)),
-    loadPreviousWorkSessionsWithLegacyMigration: (size: { width: number; height: number }, isCurrent: OperationGuard = () => true, onUnreadable?: () => void) =>
+    loadPreviousWorkSessions: (isCurrent: OperationGuard = () => true, onUnreadable?: UnreadableReport) =>
+      queuePreviousWorkWrite(() => loadSessionsInQueue(isCurrent, onUnreadable)),
+    loadPreviousWorkSessionsWithLegacyMigration: (size: { width: number; height: number }, isCurrent: OperationGuard = () => true, onUnreadable?: UnreadableReport) =>
       queuePreviousWorkWrite(async () => {
         await migrateLegacyPracticeAutosaves(size, isCurrent, false, onUnreadable)
         return loadSessionsInQueue(isCurrent, onUnreadable)
