@@ -59,7 +59,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     setDirty(true)
   }, [])
 
-  const mayExist = (held = lease.current!) => held.base !== null || held.unconfirmed.length > 0
+  const mayExist = (held = lease.current!) => held.base !== null || held.unconfirmed !== null
 
   const markRemoved = useCallback((): 'deleted' => {
     removed.current = true
@@ -136,8 +136,9 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     if (changed.current) return 'changed'
     if (clearing.current) return 'failed'
     const isCurrent = operationGuard(generation.current, () => generation.current)
+    const beforeStamp = revision.current
     if (!await syncStamp()) {
-      if (isCurrent()) setSaveFailed(true)
+      if (isCurrent() && beforeStamp === revision.current) setSaveFailed(true)
       return 'failed'
     }
     if (removed.current) return 'deleted'
@@ -145,12 +146,12 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     if (!isCurrent() || clearing.current) return 'failed'
     const target = revision.current
     if (target <= savedRevision.current) {
-      // Nothing new to write, but Next, Done or Back still mustn't call a deleted or replaced drawing saved.
+      // Next, Done and explicit retries must still check for a deleted or replaced drawing.
       let outcome: DrawingWriteOutcome
       try {
         outcome = await checkDrawing(lease.current!)
       } catch {
-        if (isCurrent()) setSaveFailed(true)
+        if (isCurrent() && target === revision.current) setSaveFailed(true)
         return 'failed'
       }
       if (!isCurrent()) return 'failed'
@@ -158,7 +159,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
       if (outcome === 'changed') return markChanged()
       // A failed stamp read can leave a retry visible even with no pending ink.
       // Once the read succeeds, an unchanged stamp needs no extra write.
-      setSaveFailed(false)
+      if (target === revision.current) setSaveFailed(false)
       return 'saved'
     }
 
@@ -226,12 +227,16 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
    * sent is kept, `lastUpdate` (Done's finish time) is applied, and later edits are refused until `release`, so the
    * revision saved is the newest one. Background saves use `save` and keep drawing open.
    */
-  const saveLatest = useCallback(async (lastUpdate?: Update) => {
+  const saveLatest = useCallback(async (lastUpdate?: Update | 'leave'): Promise<SaveOutcome> => {
     await canvas.current?.hold()
-    if (lastUpdate) change(lastUpdate)
+    if (typeof lastUpdate === 'function') change(lastUpdate)
     held.current = true
+    // Back can close clean work even if storage is down. Decide only after the final stroke arrives.
+    if (lastUpdate === 'leave' && revision.current === savedRevision.current && !pending.current
+      && !done?.current && !stampFrom.current && !stampRead.current && !clearing.current
+      && !removed.current && !changed.current) return 'saved'
     return save()
-  }, [canvas, change, save])
+  }, [canvas, change, done, save])
 
   const release = useCallback(() => {
     held.current = false
@@ -288,9 +293,11 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     // With no stamp pending this stays synchronous, so nothing can slip in before Clear's generation is taken.
     if (stampFrom.current) {
       if (!await syncStamp()) return 'failed'
+      if (clearing.current) return 'failed'
+    }
+    if (restartLesson || current.current.lessonFinished) {
       if (removed.current) return 'deleted'
       if (changed.current) return 'changed'
-      if (clearing.current) return 'failed'
     }
     clearing.current = true
     const old = current.current
@@ -318,7 +325,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
         if (outcome === 'changed') return markChanged()
         if (outcome !== 'saved') return 'failed'
         nextLease = oldLease
-      } else if (mayExist() && await deleteLeasedDrawing(oldLease, isCurrent) === 'revoked') {
+      } else if (!removed.current && !changed.current && mayExist() && await deleteLeasedDrawing(oldLease, isCurrent) === 'revoked') {
         // A drawing deleted or replaced elsewhere isn't this editor's to remove: Start over just begins a new one.
         return 'failed'
       }

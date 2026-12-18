@@ -274,3 +274,23 @@ await check('Keep drawing clears a failed New picture read only when no edits ar
     editor.unmount()
   }
 })
+
+await check('Start over during a stamp read opens a fresh drawing without touching a replacement or reusing a lesson slot', async () => {
+  for (const lessonFinished of [false, true]) for (const deleted of [false, true]) for (const pending of [false, true]) {
+    const { io } = createDisk()
+    const { library, storage } = openLibrary(io)
+    const editor = mountEditor(library, { ...blank(), lessonFinished }, false)
+    const first = editor.stroke('a').session
+    assert.equal(await editor.view.save(), 'saved')
+    if (deleted) await library.deleteDrawing(first.sessionId)
+    else await storage.savePreviousWorkSession(replacement(first), () => true)
+    const read = editor.view.refreshStamp(first.sessionId)
+    if (!pending) await read
+    const reset = await editor.view.clear()
+    await read
+    assert.equal(reset, lessonFinished ? (deleted ? 'deleted' : 'changed') : 'cleared')
+    assert.equal(editor.render().session.sessionId === first.sessionId, lessonFinished)
+    assert.deepEqual(strokesOf(await relaunchRead(io, first.sessionId)), deleted ? null : [4])
+    editor.unmount()
+  }
+})

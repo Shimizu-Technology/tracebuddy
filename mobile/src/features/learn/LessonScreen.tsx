@@ -208,7 +208,7 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   function leave(action: Parameters<typeof navigation.dispatch>[0]) {
     stop()
     void transact(async () => {
-      const outcome = await saveLatest()
+      const outcome = await saveLatest('leave')
       // Never leave unsaved marks behind a drawing changed elsewhere: the alert offers a copy first.
       if (outcome === 'failed' || outcome === 'changed') return outcome
       navigation.dispatch(action)

@@ -258,3 +258,18 @@ await check('a reset that publishes before throwing never leaves old marks marke
     editor.unmount()
   }
 })
+
+await check('repeated staging failures retain only the last uncertain write until the next read', async () => {
+  const { disk, io } = createDisk()
+  const { library } = openLibrary(io)
+  const first = await savedDrawing(library)
+  const lease = library.openDrawingLease(first.sessionId, first)
+  disk.before = async (op) => { if (op === 'write') throw new Error('Disk full') }
+  for (let i = 1; i <= 20; i++) {
+    await assert.rejects(library.saveDrawing({ ...first, strokes: Array(i).fill(first.strokes[0]) }, lease))
+    assert.equal(typeof lease.unconfirmed, 'string')
+    assert.equal(JSON.parse(lease.unconfirmed!).strokes.length, i)
+  }
+  assert.equal(await library.checkDrawing(lease), 'saved')
+  assert.equal(lease.unconfirmed, null)
+})

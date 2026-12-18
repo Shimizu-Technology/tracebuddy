@@ -16,8 +16,9 @@ import { createHookRuntime, loadHookModule } from './paper-hook-harness'
 type Finger = { id: number; x: number; y: number }
 type Callbacks = Partial<Record<'onTouchesDown' | 'onTouchesMove' | 'onTouchesUp' | 'onTouchesCancelled' | 'onFinalize', (event: never, manager: never) => void>>
 
-export function mountCanvas(session: SavedPracticeSession, options: { fill?: boolean; ui?: 'sync' | 'queued'; onStroke?: (stroke: PracticeStroke) => void } = {}) {
+export function mountCanvas(session: SavedPracticeSession, options: { fill?: boolean; readOnly?: boolean; ui?: 'sync' | 'queued'; onStroke?: (stroke: PracticeStroke) => void } = {}) {
   const runtime = createHookRuntime()
+  let zoomed: () => boolean = () => false
   const shared = <T,>(initial: T) => {
     const slot = runtime.React.useRef<{ get: () => T; set: (value: T) => void } | null>(null)
     if (!slot.current) {
@@ -56,7 +57,7 @@ export function mountCanvas(session: SavedPracticeSession, options: { fill?: boo
     'react-native-gesture-handler': { Gesture: { Manual: builder }, GestureDetector: 'GestureDetector' },
     'react-native-reanimated': {
       __esModule: true, default: { View: 'Animated.View' }, useSharedValue: shared, withSpring: <T,>(value: T) => value,
-      useAnimatedReaction: () => undefined, useAnimatedStyle: () => ({}),
+      useAnimatedReaction: (read: () => boolean) => { zoomed = read }, useAnimatedStyle: () => ({}),
     },
     'react-native-worklets': { scheduleOnUI, scheduleOnRN: jsQueue },
     '../../../practiceModel': practiceModel,
@@ -78,7 +79,7 @@ export function mountCanvas(session: SavedPracticeSession, options: { fill?: boo
   const ref: { current: CanvasHandle | null } = { current: null }
   const props: { disabled: boolean } & Record<string, unknown> = {
     ref, area: { width: 300, height: 300 }, side: 300, session, guideSvg: options.fill ? '<svg/>' : undefined,
-    disabled: false, onStroke: (stroke: PracticeStroke) => { strokes.push(stroke); options.onStroke?.(stroke) },
+    disabled: false, readOnly: options.readOnly, onStroke: (stroke: PracticeStroke) => { strokes.push(stroke); options.onStroke?.(stroke) },
   }
   const manager = { begin() {}, activate() {}, end() {}, fail() {} }
   const call = (name: keyof Callbacks, event: unknown) => { if (enabled) callbacks[name]?.(event as never, manager as never) }
@@ -96,6 +97,7 @@ export function mountCanvas(session: SavedPracticeSession, options: { fill?: boo
   render()
   return {
     strokes,
+    get zoomed() { return zoomed() },
     get handle() { return ref.current! },
     get enabled() { return enabled },
     /** The screen changes `disabled` (Done, Back, Save again busy, a sheet or picker open). */
@@ -109,6 +111,7 @@ export function mountCanvas(session: SavedPracticeSession, options: { fill?: boo
     down(finger: Finger) { if (enabled) down.add(finger.id); call('onTouchesDown', { allTouches: [finger] }) },
     move(finger: Finger) { call('onTouchesMove', { allTouches: [finger] }) },
     up(finger: Finger) { call('onTouchesUp', { changedTouches: [finger], allTouches: [finger] }); down.delete(finger.id) },
+    movePair(first: Finger, second: Finger) { call('onTouchesMove', { allTouches: [first, second] }) },
     pinch(first: Finger, second: Finger) { if (enabled) { down.add(first.id); down.add(second.id) }; call('onTouchesDown', { allTouches: [first, second] }) },
     /** A whole stroke: down, a few moves and up. */
     draw(id: number, from = 20) {

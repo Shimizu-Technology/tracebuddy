@@ -204,3 +204,49 @@ await check('Undo before any write leaves no new empty record', async () => {
   assert.equal(await relaunchRead(io, first.sessionId), null)
   editor.unmount()
 })
+
+await check('a failed clean check does not flag ink drawn during that check', async () => {
+  const { disk, io } = createDisk()
+  const { library } = openLibrary(io)
+  const editor = mountEditor(library, blank(), false)
+  editor.stroke('a')
+  assert.equal(await editor.view.save(), 'saved')
+  const gate = deferred()
+  let reading = false
+  disk.before = async (op) => {
+    if (op === 'read') { reading = true; await gate.promise; throw new Error('Read failed') }
+  }
+  const pending = editor.view.saveInBackground()
+  await settle()
+  assert.ok(reading)
+  editor.stroke('bb')
+  gate.resolve()
+  assert.equal(await pending, 'failed')
+  assert.equal(editor.render().saveFailed, false)
+  assert.equal(editor.view.dirty, true)
+  disk.before = async () => undefined
+  assert.equal(await editor.view.save(), 'saved')
+  assert.deepEqual(strokesOf(await relaunchRead(io, editor.view.session.sessionId)), [1, 2])
+  editor.unmount()
+})
+
+await check('Back can leave clean work during a read error but still protects ink and pending stamps', async () => {
+  const { disk, io } = createDisk()
+  const { library } = openLibrary(io)
+  const editor = mountEditor(library, blank(), false)
+  editor.stroke('a')
+  assert.equal(await editor.view.save(), 'saved')
+  disk.before = async (op) => { if (op === 'read') throw new Error('Read failed') }
+  assert.equal(await editor.view.saveLatest('leave'), 'saved')
+  editor.view.release()
+  assert.equal(await editor.view.saveLatest(), 'failed', 'Next still verifies the record')
+  editor.view.release()
+  editor.done.current = editor.view.session.sessionId
+  assert.equal(await editor.view.saveLatest('leave'), 'failed', 'Done still needs its stamp')
+  editor.done.current = null
+  editor.view.release()
+  editor.stroke('bb')
+  assert.equal(await editor.view.saveLatest('leave'), 'failed', 'Back cannot discard ink')
+  assert.equal(editor.render().dirty, true)
+  editor.unmount()
+})

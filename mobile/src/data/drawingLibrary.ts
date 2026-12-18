@@ -44,12 +44,11 @@ export function saveDrawing(
       // Start over changes the visible drawing only on success. A lost rename acknowledgement
       // must never let a later clean Back silently adopt a blank the editor did not display.
       const reset = drawingSignature(session)
-      if (!lease.unconfirmed.includes(reset)) throw error
-      lease.unconfirmed = lease.unconfirmed.filter((candidate) => candidate !== reset)
+      if (lease.unconfirmed !== reset) throw error
+      lease.unconfirmed = null
       const saved = await previousWorkStorage.readSessionInQueue(lease.id)
       if (!saved || drawingSignature(saved) !== reset) throw error
       lease.base = reset
-      lease.unconfirmed = []
       return isCurrent() ? 'saved' : 'revoked'
     }
   })
@@ -84,7 +83,6 @@ export function readStampChange(lease: DrawingLease) {
     const base = JSON.parse(lease.base) as SavedPracticeSession
     if (drawingSignature({ ...committed, stamp: base.stamp, updatedAt: base.updatedAt }) !== lease.base) return { outcome: fromStatus(status), stamped: null }
     lease.base = drawingSignature(committed)
-    lease.unconfirmed = []
     return { outcome: 'saved' as const, stamped: committed }
   })
 }

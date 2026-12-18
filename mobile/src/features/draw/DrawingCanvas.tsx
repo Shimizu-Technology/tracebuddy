@@ -220,11 +220,7 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
         'worklet'
         if (mode === 'hold') held.set(true)
         if (mode === 'pause') paused.set(true)
-        if (active.get() || fillTap.get()) {
-          finishStroke('finish')
-          fillTap.set(null)
-          blockedUntilLift.set(true)
-        }
+        settleFingers()
         scheduleOnRN(resolve)
       })
     })
@@ -303,6 +299,7 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
     .enabled(recognizing)
     .shouldCancelWhenOutside(false)
     .onTouchesDown((event, manager) => {
+      if (held.get() || paused.get()) return
       const [first, second] = event.allTouches
       if (!first) return
       if (second) {
@@ -315,7 +312,7 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
         if (!pair.get()) pair.set({ ids: [first.id, second.id], ...pairPosition(squarePoint(first, offset), squarePoint(second, offset)), viewport: viewport.get() })
         return
       }
-      if (readOnly || held.get() || paused.get() || blockedUntilLift.get() || active.get()) return
+      if (readOnly || blockedUntilLift.get() || active.get()) return
       // A new touch during the turn animation meets the picture where it is going, not where it is mid-spin.
       rotation.set(turns.get() * 90)
       manager.begin()
@@ -340,6 +337,7 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
       livePath.set(path)
     })
     .onTouchesMove(({ allTouches }) => {
+      if (held.get() || paused.get()) return
       const multi = pair.get()
       if (multi) {
         const first = allTouches.find(({ id }) => id === multi.ids[0])
@@ -442,7 +440,7 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
       </GestureDetector>
       {/* A sibling of the gesture area, so tapping it never leaves a dot on the picture. */}
       {saveAction && <SaveRetryButton kind={saveAction.kind} onPress={saveAction.onPress} disabled={saveAction.disabled ?? disabled}
-        maxWidth={placement.maxWidth} style={[styles.floating, { top: placement.top, left: placement.left }]} />}
+        compact={placement.compact} maxWidth={placement.maxWidth} style={[styles.floating, { top: placement.top, left: placement.left }]} />}
       {showZoomOut && (
         <CanvasButton glyph={MagnifyingGlassMinusIcon} label="Zoom out" haptic onPress={zoomOut}
           style={[styles.floating, { top: offset.y + theme.space.sm, right: offset.x + theme.space.sm }]} />

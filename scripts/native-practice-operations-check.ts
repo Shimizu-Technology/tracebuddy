@@ -198,22 +198,22 @@ function mountDrawSession(io: {
       assert.equal(name, '../../data/drawingLibrary')
       // The library's lease API over these boolean stand-ins: a write that resolves reached disk (even when its
       // guard was revoked meanwhile), so the lease moves to it as the real queue does.
-      type Lease = { id: string; base: string | null; unconfirmed: string[] }
+      type Lease = { id: string; base: string | null; unconfirmed: string | null }
       return {
         hasDrawingContent: () => true,
         newDrawing: () => ({ ...initial, sessionId: 'after-clear' }),
         drawingCopy: (session: SavedPracticeSession) => ({ ...session, sessionId: `${session.sessionId}-copy` }),
-        openDrawingLease: (id: string, committed: unknown): Lease => ({ id, base: committed ? 'opened' : null, unconfirmed: [] }),
+        openDrawingLease: (id: string, committed: unknown): Lease => ({ id, base: committed ? 'opened' : null, unconfirmed: null }),
         checkDrawing: async () => 'saved',
         async readStampChange(lease: Lease) {
           const committed = await io.readDrawing(lease.id)
           return { outcome: 'saved', stamped: committed }
         },
         async saveDrawing(session: SavedPracticeSession, lease: Lease, isCurrent: () => boolean = () => true) {
-          lease.unconfirmed.push('pending')
+          lease.unconfirmed = 'pending'
           const saved = await io.saveDrawing(session, isCurrent)
           lease.base = 'written'
-          lease.unconfirmed = []
+          lease.unconfirmed = null
           return saved ? 'saved' : 'revoked'
         },
         async deleteLeasedDrawing(lease: Lease, isCurrent: () => boolean) {
@@ -416,7 +416,7 @@ async function leaveWith(outcomes: string[]) {
   let again: (() => void) | undefined
   const bindings: Record<string, unknown> = {
     transact: (task: () => Promise<unknown>) => task(),
-    saveLatest: async () => { events.push('save latest'); return outcomes.shift() },
+    saveLatest: async (mode: unknown) => { assert.equal(mode, 'leave'); events.push('save latest'); return outcomes.shift() },
     alertSaveFailure: (retry: () => void) => { events.push('alert'); again = retry },
     navigation: { dispatch: (event: unknown) => { assert.equal(event, action); events.push('back') } },
   }
@@ -451,7 +451,7 @@ async function lessonWith(outcomes: string[], options: { clear?: boolean } = {})
   let again: (() => void) | undefined
   const actions = evaluateSource([...lessonActions.values()].join('\n'), '({ leave, goTo, finish, drawAgain })', {
     running: { current: false }, setBusy() {}, release() { events.push('release') }, stop() {},
-    saveLatest: async () => { events.push('save latest'); return outcomes.shift() },
+    saveLatest: async (mode: unknown) => { events.push(mode === 'leave' ? 'save on leave' : 'save latest'); return outcomes.shift() },
     alertSaveFailure: (retry?: () => void) => { events.push('save alert'); again = retry },
     alertStartOverFailure: () => { events.push('start over alert'); again = undefined },
     leaveLesson: () => { events.push('close lesson') },
@@ -469,9 +469,9 @@ async function lessonWith(outcomes: string[], options: { clear?: boolean } = {})
   const back = await lessonWith(['failed', 'saved'])
   back.actions.leave({ type: 'GO_BACK' })
   await back.settled()
-  assert.deepEqual(back.events, ['save latest', 'release', 'save alert'], 'a failed lesson Back stays')
+  assert.deepEqual(back.events, ['save on leave', 'release', 'save alert'], 'a failed lesson Back stays')
   await back.again()
-  assert.deepEqual(back.events.slice(3), ['save latest', 'back', 'release'], 'Try again saves, then leaves once')
+  assert.deepEqual(back.events.slice(3), ['save on leave', 'back', 'release'], 'Try again saves, then leaves once')
 
   const next = await lessonWith(['failed', 'saved'])
   next.actions.goTo(2)

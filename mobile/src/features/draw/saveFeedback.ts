@@ -11,10 +11,10 @@ export const stillHere = 'Your drawing is still here.'
 export type SaveActionKind = 'retry' | 'copy' | 'deleted'
 
 /** The words on the button over the picture, and what VoiceOver says. */
-export const saveActionText: Record<SaveActionKind, { status: string; action: string; hint: string }> = {
-  retry: { status: 'Not saved yet', action: 'Save again', hint: stillHere },
-  copy: { status: 'Changed somewhere else', action: 'Save a copy', hint: 'Your marks are still here. A copy keeps them without changing the other drawing.' },
-  deleted: { status: 'This drawing was deleted', action: 'Go back', hint: 'New marks can’t be kept here.' },
+export const saveActionText: Record<SaveActionKind, { status: string; action: string; hint: string; shortStatus: string; shortAction: string }> = {
+  retry: { shortStatus: 'Not saved', shortAction: 'Retry', status: 'Not saved yet', action: 'Save again', hint: stillHere },
+  copy: { shortStatus: 'Changed', shortAction: 'Copy', status: 'Changed somewhere else', action: 'Save a copy', hint: 'Your marks are still here. A copy keeps them without changing the other drawing.' },
+  deleted: { shortStatus: 'Deleted', shortAction: 'Back', status: 'This drawing was deleted', action: 'Go back', hint: 'New marks can’t be kept here.' },
 }
 
 /** Done, Back or Next could not save. Try again repeats that same action once. */

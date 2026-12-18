@@ -160,7 +160,10 @@ await check('the save action keeps readable room inside the canvas area at small
       const name = `${label}${zoomed ? ', zoomed' : ''}`
       assert.ok(place.left >= gap - 0.5 && place.left + place.maxWidth <= area.width - gap + 0.5, `${name}: inside the area`)
       assert.ok(place.maxWidth >= Math.min(readable, area.width - gap * 2), `${name}: ${place.maxWidth} pt leaves room for its words`)
-      assert.ok(place.top >= 0 && place.top + target <= area.height + 0.5, `${name}: its first line is inside the area`)
+      if (area.height - place.top < 2 * target || place.maxWidth < readable) {
+        assert.ok(place.compact, `${name}: compact button has fixed height and single-line labels`)
+      }
+      assert.ok(place.top >= 0 && place.top + (place.compact ? target : 2 * target) <= area.height + 0.5, `${name}: enough vertical room`)
       if (zoomed) {
         const besideZoom = place.top < zoomOut.bottom && place.left + place.maxWidth > zoomOut.left - 0.5
         assert.equal(besideZoom, false, `${name}: never under Zoom out`)

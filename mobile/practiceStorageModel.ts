@@ -216,8 +216,8 @@ export function normalizePaperPhoto(value: unknown): PaperPhoto | undefined {
 }
 
 /**
- * A row saved before dates were stored takes its missing date from the other one, or else from a fixed time before
- * any real drawing. Never "now": that would change the record each time it is read, so an editor that opened it
+ * A missing edit date stays unknown even when creation is dated. Restore cannot infer edit order from creation.
+ * Use a stable sentinel instead of "now": that would change the record each time it is read, so an editor that opened it
  * would see someone else's drawing, and it would jump to the top of the gallery on every load. Real dates are kept.
  */
 export const undatedDrawingTime = new Date(0).toISOString()
@@ -225,7 +225,7 @@ export const undatedDrawingTime = new Date(0).toISOString()
 function savedDates(session: Partial<SavedPracticeSession>) {
   const created = typeof session.createdAt === 'string' ? session.createdAt : undefined
   const updated = typeof session.updatedAt === 'string' ? session.updatedAt : undefined
-  return { createdAt: created ?? updated ?? undatedDrawingTime, updatedAt: updated ?? created ?? undatedDrawingTime }
+  return { createdAt: created ?? updated ?? undatedDrawingTime, updatedAt: updated ?? undatedDrawingTime }
 }
 
 export function normalizeSavedPracticeSession(value: unknown): SavedPracticeSession | null {

@@ -65,13 +65,13 @@ function parseRecord(raw: string, id: string, allowTombstone: boolean) {
 
 /**
  * What an editor last knew to be committed for one drawing ID: the content it opened or last wrote (`base`, null
- * for a drawing that isn't on disk yet), plus versions it started writing whose outcome it never learned, and the
+ * for a drawing that isn't on disk yet), plus the last write whose outcome is unknown, and the
  * ID's removal count when it read that content. Memory only. A writer holding a lease may change the record only
  * while no removal has happened since and the committed record is still one of these, so a late writer can't
  * replace newer work or bring back a deleted ID, even after a restore of identical bytes, and nothing about
  * deletions is stored.
  */
-export type DrawingLease = { readonly id: string; base: string | null; unconfirmed: string[]; removals: number }
+export type DrawingLease = { readonly id: string; base: string | null; unconfirmed: string | null; removals: number }
 
 // How many times each ID was removed in this run, and the count each record object was read at. Memory only: a
 // relaunch has no open editors to revoke. Module level so every queue over the library shares one count.
@@ -94,7 +94,7 @@ export function drawingSignature(session: SavedPracticeSession) {
  */
 export function openDrawingLease(id: string, committed: SavedPracticeSession | null): DrawingLease {
   const removals = committed ? readAtRemoval.get(committed) ?? removalsOf(id) : removalsOf(id)
-  return { id, base: committed && drawingSignature(committed), unconfirmed: [], removals }
+  return { id, base: committed && drawingSignature(committed), unconfirmed: null, removals }
 }
 
 /** True once the lease's ID was removed after the lease's read. Nothing on disk can make it current again. */
@@ -105,7 +105,7 @@ export function leaseRevoked(lease: DrawingLease) {
 /** For a lease holder that removed the record itself: what it knows now is the empty ID after its own removal. */
 export function leaseAfterOwnRemoval(lease: DrawingLease) {
   lease.base = null
-  lease.unconfirmed = []
+  lease.unconfirmed = null
   lease.removals = removalsOf(lease.id)
 }
 
@@ -219,14 +219,16 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
       // No readable fallback matched. Preserve the bytes for recovery and let the editor save a copy.
       return { status: 'changed', committed: null }
     }
+    // Once the committed record is known, no earlier candidate can still publish in this queue.
+    const uncertain = lease.unconfirmed
+    lease.unconfirmed = null
     // Removed since the lease's read: whatever is there now, even identical bytes, came from someone else.
     if (leaseRevoked(lease)) return { status: committed ? 'changed' : 'deleted', committed }
     const signature = committed && drawingSignature(committed)
-    if (signature === lease.base) return { status: 'current', committed }
-    if (signature !== null && lease.unconfirmed.includes(signature)) {
-      // A write of ours that reported failure (or never reported) did reach disk.
+    if (signature === lease.base || (signature !== null && signature === uncertain)) {
+      // The queue has settled the last write. Either it reached disk or the base survived.
+      // A read error above leaves the one uncertain signature available for retry.
       lease.base = signature
-      lease.unconfirmed = []
       return { status: 'current', committed }
     }
     return { status: committed ? 'changed' : 'deleted', committed }
@@ -243,10 +245,10 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
     if (committed?.paperPhoto && !session.paperPhoto) return 'changed'
     if (!isCurrent()) return 'revoked'
     const signature = drawingSignature(session)
-    if (!lease.unconfirmed.includes(signature)) lease.unconfirmed.push(signature)
+    lease.unconfirmed = signature
     await writeSessionInQueue(session)
     lease.base = signature
-    lease.unconfirmed = []
+    lease.unconfirmed = null
     return isCurrent() ? 'current' : 'revoked'
   }
 

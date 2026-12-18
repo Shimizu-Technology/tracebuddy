@@ -31,9 +31,13 @@ export function saveActionPlacement(area: { width: number; height: number }, sid
   const left = onPicture ? offset.x + gap : gap
   const width = onPicture ? side - gap * 2 : full
   const top = Math.max(0, offset.y + gap)
-  if (!zoomed) return { top, left, maxWidth: width }
+  // On short rows use a fixed child target with two short, single-line labels.
+  const place = (y: number, maxWidth: number) => ({
+    top: y, left, maxWidth, compact: maxWidth < readable || area.height - y < 2 * target,
+  })
+  if (!zoomed) return place(top, width)
   const zoomLeft = area.width - offset.x - gap - target
   const beside = Math.min(width, zoomLeft - gap - left)
-  if (beside >= Math.min(readable, full)) return { top, left, maxWidth: beside }
-  return { top: top + target + gap, left, maxWidth: width }
+  if (beside >= Math.min(readable, full)) return place(top, beside)
+  return place(top + target + gap, width)
 }

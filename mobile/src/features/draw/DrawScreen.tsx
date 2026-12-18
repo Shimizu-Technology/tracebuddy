@@ -196,7 +196,7 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
 
   function leave(action: Parameters<typeof navigation.dispatch>[0], copy = false) {
     void transact(async () => {
-      const outcome = copy ? await saveCopy() : await saveLatest()
+      const outcome = copy ? await saveCopy() : await saveLatest('leave')
       if (outcome === 'failed') { alertSaveFailure(() => leave(action, copy)); return false }
       // Never write over a drawing changed elsewhere: keep these marks as a copy first, or stay.
       if (outcome === 'changed') { alertChangedElsewhere(() => leave(action, true)); return false }

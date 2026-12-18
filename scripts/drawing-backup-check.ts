@@ -281,6 +281,18 @@ assert.deepEqual(restoredSettings.artFavorites, ['local-card', 'duck'])
 assert.deepEqual(restoredSettings.progress.completedLessonIds, ['easy-flower', 'simple/cat'])
 assert.equal(restoredSettings.progress.stepByLessonId['simple/cat'], 3)
 
+// A creation date alone cannot prove which same-ID drawing was edited last.
+for (const createdAt of [undefined, '2019-01-01T00:00:00.000Z']) {
+  const incoming = saved('unknown-edit-time')
+  const local = normalizePreviousWorkSession({ ...incoming, title: 'Keep local', createdAt, updatedAt: undefined })!
+  await put(local)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await store.queuePreviousWorkWrite(() => mergeDrawingBackup({ ...parsed, drawings: [incoming] }, toEmpty))
+    assert.equal(result.kept, 1, 'a backup must not replace work with an unknown edit date')
+    assert.equal((await store.readPreviousWorkSession(incoming.sessionId))?.title, 'Keep local')
+  }
+}
+
 files.clear()
 kv.clear()
 writes = 0

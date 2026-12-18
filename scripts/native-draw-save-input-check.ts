@@ -243,3 +243,26 @@ await check('Done owns one finish and one push until Keep drawing returns focus'
   assert.equal(editor.render().session.strokes.length, 2)
   editor.unmount()
 })
+
+await check('holding or pausing stops pinches before the recognizer turns off', async () => {
+  for (const mode of ['pause', 'hold']) for (const started of [false, true]) {
+    const pen = mountCanvas(blank(), { ui: 'queued', readOnly: started })
+    const a = { id: 1, x: 60, y: 100 }
+    const b = { id: 2, x: 130, y: 100 }
+    const spread = { ...b, x: 230 }
+    if (started) pen.pinch(a, b)
+    const holding = mode === 'hold' ? pen.handle.hold() : pen.setDisabled(true)
+    pen.runUI()
+    if (!started) pen.pinch(a, b)
+    pen.movePair(a, spread)
+    assert.equal(pen.zoomed, false, mode)
+    await holding
+    pen.cancel()
+    if (mode === 'hold') pen.handle.release()
+    else pen.setDisabled(false)
+    pen.runUI()
+    pen.pinch(a, b)
+    pen.movePair(a, spread)
+    assert.equal(pen.zoomed, true, 'a fresh pinch works after release')
+  }
+})
