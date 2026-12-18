@@ -368,6 +368,7 @@ const drawScreenAst = ts.createSourceFile('DrawScreen.tsx', drawScreenSource, ts
 const sourceCalls = new Map<string, ts.CallExpression>()
 function findDrawCallbacks(node: ts.Node) {
   if (ts.isCallExpression(node) && node.expression.getText() === 'usePreventRemove') sourceCalls.set('remove', node)
+  if (ts.isFunctionDeclaration(node) && node.name?.text === 'leave') sourceCalls.set('leave', node as unknown as ts.CallExpression)
   if (ts.isVariableDeclaration(node) && node.name.getText() === 'flushAndSave' && node.initializer && ts.isCallExpression(node.initializer)) {
     sourceCalls.set('flushAndSave', node.initializer)
   }
@@ -388,14 +389,39 @@ const flushAndSave = evaluateDrawCallback(sourceCalls.get('flushAndSave')!.argum
   canvas, save: async () => { departure.push('save'); return true },
 })
 const action = { type: 'GO_BACK' }
-evaluateDrawCallback(remove!.arguments[1].getText(), {
-  running: { current: false }, transact: (task: () => Promise<boolean>) => task(), flushAndSave,
+const leaveBindings: Record<string, unknown> = {
+  transact: (task: () => Promise<boolean>) => task(), flushAndSave,
+  showSaveFailure: () => { throw new Error('This leave saves') },
+  leave: (next: unknown) => leave(next),
   navigation: { dispatch: (event: unknown) => { assert.equal(event, action); departure.push('back') } },
-})({ data: { action } })
+}
+const leave = evaluateDrawCallback(sourceCalls.get('leave')!.getText().replace(/^function leave\(action: [^)]*\)/, '(action) =>'), leaveBindings)
+evaluateDrawCallback(remove!.arguments[1].getText(), { running: { current: false }, leave })({ data: { action } })
 assert.deepEqual(departure, ['flush'])
 endOfFlush.resolve()
 await new Promise<void>((resolve) => setImmediate(resolve))
 assert.deepEqual(departure, ['flush', 'save', 'back'])
+// A failed leave keeps the drawing open and its Try again repeats the same departure in one tap.
+{
+  let saves = 0
+  let again: (() => void) | undefined
+  const left: unknown[] = []
+  const bindings: Record<string, unknown> = {
+    transact: (task: () => Promise<boolean>) => task(),
+    flushAndSave: async () => ++saves > 1,
+    showSaveFailure: (retry: () => void) => { again = retry },
+    navigation: { dispatch: (event: unknown) => { left.push(event) } },
+    leave: (next: unknown) => failingLeave(next),
+  }
+  const failingLeave = evaluateDrawCallback(sourceCalls.get('leave')!.getText().replace(/^function leave\(action: [^)]*\)/, '(action) =>'), bindings)
+  failingLeave(action)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(left, [], 'a failed save never leaves')
+  assert.ok(again, 'the failure offers Try again')
+  again()
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.deepEqual(left, [action], 'Try again saves and then leaves once')
+}
 console.log('TraceBuddy 2.0: actual draw callbacks guard clear, invalidate old stamp saves, and flush before removal')
 
 const holdButtonSource = readFileSync(new URL('../mobile/src/ui/HoldButton.tsx', import.meta.url), 'utf8')
@@ -464,3 +490,6 @@ assert.equal(webCancel.state.destructiveCalls, 0, 'Cancelling the browser confir
 webCancel.press()
 assert.equal(webCancel.state.browserPrompts, 2, 'A cancelled web confirm does not block later attempts')
 console.log('TraceBuddy 2.0: actual HoldButton callbacks keep touch on hold-only, confirm accessibility activations once, and use the browser confirm on web')
+
+// The editor's save path end to end over real record files: ordering, failure, retry, interruption and delete.
+await import('./native-draw-save-check.ts')

@@ -2,7 +2,7 @@ import { photoDrawingName } from '../../data/practiceSource'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Redirect, router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router'
 import { usePreventRemove } from 'expo-router/react-navigation'
-import { Alert, AppState, BackHandler, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
+import { AccessibilityInfo, Alert, AppState, BackHandler, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { Gesture, GestureDetector } from 'react-native-gesture-handler'
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { scheduleOnRN } from 'react-native-worklets'
@@ -21,7 +21,7 @@ import { modePreferenceKey } from '../../data/storageKeys'
 import { usePictureLine } from '../../data/usePictureLine'
 import { Button } from '../../ui/Button'
 import { CanvasButton } from '../../ui/CanvasButton'
-import { ArrowClockwiseIcon, DotsThreeIcon } from '../../ui/icons'
+import { ArrowClockwiseIcon, ArrowCounterClockwiseIcon, DotsThreeIcon } from '../../ui/icons'
 import { PageHeader } from '../../ui/PageHeader'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
@@ -87,7 +87,7 @@ function NewDrawing({ picture, guideSvg, params }: { picture: Picture; guideSvg:
 }
 
 function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: SavedPracticeSession; guideSvg: string; wasSaved: boolean; params: Params }) {
-  const { session, change, save, clear, refreshStamp, saveFailed } = useDrawSession(initial, wasSaved)
+  const { session, change, save, retry, clear, refreshStamp, saveFailed } = useDrawSession(initial, wasSaved)
   const { setMore } = useDrawMore()
   const [busy, setBusy] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
@@ -167,18 +167,34 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
     }
   }
 
-  function showSaveFailure() {
-    Alert.alert('Could not save drawing', 'Your drawing is still open. Try saving again.')
+  /** The drawing stays on screen. `again` repeats the action that failed, in one tap. */
+  function showSaveFailure(again?: () => void) {
+    Alert.alert('Could not save drawing', 'Your drawing is still here. Try saving again.', again
+      ? [{ text: 'Keep drawing', style: 'cancel' }, { text: 'Try again', onPress: again }]
+      : undefined)
+  }
+
+  function retrySave() {
+    void transact(async () => {
+      await canvas.current?.flush()
+      const saved = await retry()
+      AccessibilityInfo.announceForAccessibility(saved ? 'Drawing saved' : 'Still could not save. Your drawing is still here.')
+      return saved
+    })
+  }
+
+  function leave(action: Parameters<typeof navigation.dispatch>[0]) {
+    void transact(async () => {
+      if (!await flushAndSave()) { showSaveFailure(() => leave(action)); return false }
+      navigation.dispatch(action)
+      return true
+    })
   }
 
   // The canvas can hold ink that has not reached the session yet.
   usePreventRemove(true, ({ data }) => {
     if (running.current) return
-    void transact(async () => {
-      if (!await flushAndSave()) { showSaveFailure(); return false }
-      navigation.dispatch(data.action)
-      return true
-    })
+    leave(data.action)
   })
 
   function openMore() {
@@ -221,7 +237,7 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
         returningFromDone.current = session.sessionId
         router.push({ pathname: '/done', params: { sessionId: session.sessionId } })
       })
-      if (!saved) showSaveFailure()
+      if (!saved) showSaveFailure(finish)
       return saved
     })
   }
@@ -261,7 +277,10 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
             <CanvasButton glyph={ArrowClockwiseIcon} label="Turn picture" haptic onPress={() => canvas.current?.turn()} disabled={busy || moreOpen} />
             <CanvasButton glyph={DotsThreeIcon} label="More" onPress={openMore} disabled={busy || moreOpen} />
           </View>} />
-        {saveFailed && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>Couldn’t save yet. Try Done again.</Text>}
+        {saveFailed && <View style={styles.failure}>
+          <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={[styles.status, styles.failureText]}>Couldn’t save yet. Your drawing is still here.</Text>
+          <CanvasButton glyph={ArrowCounterClockwiseIcon} label="Try again" showLabel onPress={retrySave} disabled={busy} />
+        </View>}
         {missingPhoto && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>A photo could not open. You can still keep drawing.</Text>}
         {fillHint && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>{fillHint}</Text>}
         <View style={styles.workspace}>
@@ -307,6 +326,8 @@ const styles = StyleSheet.create({
   canvasArea: { flex: 1, alignItems: 'center', justifyContent: 'center', minHeight: 1 },
   headerActions: { flexDirection: 'row', gap: theme.space.sm },
   status: { textAlign: 'center', paddingHorizontal: theme.space.lg },
+  failure: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center', gap: theme.space.sm, paddingHorizontal: theme.space.lg },
+  failureText: { flexShrink: 1, paddingHorizontal: 0 },
   sideRail: { width: theme.target.child + theme.space.sm, marginRight: theme.space.sm },
   sideTools: { width: sideToolsWidth, flexGrow: 0 },
   sideToolsContent: { flexGrow: 1, justifyContent: 'center', paddingVertical: theme.space.sm },

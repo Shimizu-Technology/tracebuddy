@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 
-import { followLatestSave, operationGuard } from '../../../practiceOperations'
+import { operationGuard } from '../../../practiceOperations'
 import type { OperationGuard } from '../../../practiceOperations'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { deleteDrawing, hasDrawingContent, newDrawing, readDrawing, saveDrawing } from '../../data/drawingLibrary'
@@ -30,40 +30,55 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean)
     setDirty(true)
   }, [])
 
+  /**
+   * Resolves true once the revision current at the call, or a newer one, is committed. A write for an older
+   * revision advances only its own baseline: it never clears a newer edit's dirty or failed state, and an older
+   * failure never flags newer work. Repeated calls for one revision share its write.
+   */
   const save = useCallback(async () => {
     if (clearing.current) return false
     const isCurrent = operationGuard(generation.current, () => generation.current)
-    const snapshot = current.current
-    const version = revision.current
-    if (pending.current?.revision === version) {
-      return followLatestSave(pending.current.save, () => pending.current?.save ?? null, isCurrent)
-    }
-    if (version === savedRevision.current) return true
+    const target = revision.current
+    if (target <= savedRevision.current) return true
 
-    const write = async () => {
-      try {
-        if (hasDrawingContent(snapshot) || mayExist.current) {
-          // A write may finish on disk just as Clear revokes this attempt.
-          // Clear must still remove that session if the first save was pending.
-          mayExist.current = true
-          if (!await saveDrawing(snapshot, isCurrent)) return false
+    let attempt = pending.current?.revision === target ? pending.current.save : null
+    if (!attempt) {
+      const snapshot = current.current
+      const write = async () => {
+        let saved: boolean
+        try {
+          if (hasDrawingContent(snapshot) || mayExist.current) {
+            // A write may finish on disk just as Clear revokes this attempt.
+            // Clear must still remove that session if the first save was pending.
+            mayExist.current = true
+            saved = await saveDrawing(snapshot, isCurrent)
+          } else saved = true
+        } catch {
+          saved = false
         }
         if (!isCurrent()) return false
-        if (version !== revision.current) return false
-        savedRevision.current = version
-        setSaveFailed(false)
-        setDirty(false)
-        return true
-      } catch {
-        if (isCurrent() && version === revision.current) setSaveFailed(true)
-        return false
+        if (saved) savedRevision.current = Math.max(savedRevision.current, target)
+        if (target === revision.current) {
+          setSaveFailed(!saved)
+          setDirty(!saved)
+        }
+        return saved
       }
+      attempt = write()
+      const started = attempt
+      pending.current = { revision: target, save: started }
+      void started.then(() => { if (pending.current?.save === started) pending.current = null })
     }
 
-    const attempt = write()
-    pending.current = { revision: version, save: attempt }
-    void attempt.then(() => { if (pending.current?.save === attempt) pending.current = null })
-    return followLatestSave(attempt, () => pending.current?.save ?? null, isCurrent)
+    // Follow newer writes until one covers the target. A failure with nothing newer pending stays false.
+    for (;;) {
+      await attempt
+      if (!isCurrent()) return false
+      if (savedRevision.current >= target) return true
+      const newer: Promise<boolean> | null = pending.current?.save ?? null
+      if (!newer || newer === attempt) return false
+      attempt = newer
+    }
   }, [])
 
   const clear = useCallback(async (restartLesson?: (old: SavedPracticeSession, isCurrent: OperationGuard) => Promise<boolean>) => {
@@ -138,5 +153,8 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean)
     saveTimer.current = null
   }, [])
 
-  return { session, change, save, clear, refreshStamp, saveFailed, dirty }
+  /** One action after a failure: saves the marks on screen again without needing another edit. */
+  const retry = save
+
+  return { session, change, save, retry, clear, refreshStamp, saveFailed, dirty }
 }
