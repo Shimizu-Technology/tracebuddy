@@ -6,8 +6,8 @@ import { canUseDrawingRecordFile } from './drawingRecords'
 import type { createDrawingRecords } from './drawingRecords'
 import { historicalLegacyPracticeSessionId, legacyPracticeSessionId, normalizeLegacyPracticeAutosave } from './legacyPractice'
 import {
-  asRepairError, barrierBlocksId, barrierError, createLegacyUpgradeReplay, damagedOperationScope, intentTouchesId,
-  legacyUpgradeOperationPrefix, legacyUpgradeScope, makeStagedImageSentinel, openBarrier,
+  asRepairError, barrierBlocksId, barrierError, createLegacyUpgradeReplay, damagedOperationScope, intentTouchesId, isLegacyRowUpgrade,
+  legacyRowIsRecord, legacyUpgradeOperationPrefix, legacyUpgradeScope, makeStagedImageSentinel, openBarrier,
 } from './legacyUpgradeReplay'
 import type { LibraryBarrier, StagedLegacyUpgradePayload } from './legacyUpgradeReplay'
 import { isLibraryReplayRepairError, LibraryReplayRepairError, safeReplayOperationId } from './libraryReplay'
@@ -365,11 +365,18 @@ export function createPreviousWorkStorage(
     // on explicit deletion so it can never reappear underneath the newer file.
     const key = previousWorkSessionKey(id)
     if (id.startsWith('legacy-')) {
+      let deleted: SavedPracticeSession | null | undefined
       for (const legacyKey of await storage.getAllKeys()) {
-        if (legacyKey.startsWith(legacyPracticeAutosavePrefix)
-          && (legacyPracticeSessionId(legacyKey) === id || historicalLegacyPracticeSessionId(legacyKey) === id)) {
+        if (!legacyKey.startsWith(legacyPracticeAutosavePrefix)) continue
+        if (legacyPracticeSessionId(legacyKey) === id) {
           await storage.removeItem(legacyKey)
+          continue
         }
+        if (historicalLegacyPracticeSessionId(legacyKey) !== id) continue
+        // Other legacy rows can share a historical ID. Retire one through it only when it is the drawing deleted.
+        deleted ??= await readRecordRawInQueue(id, false).catch(() => null)
+        const raw = await storage.getItem(legacyKey)
+        if (deleted && raw !== null && legacyRowIsRecord(deleted, legacyKey, raw, drawingSignature)) await storage.removeItem(legacyKey)
       }
     }
     if (await storage.getItem(key) !== null) await storage.removeItem(key)
@@ -454,18 +461,24 @@ export function createPreviousWorkStorage(
       const historicalId = historicalLegacyPracticeSessionId(key)
       // A torn or unreadable target, or a failed read, leaves this row in place for Retry. Others continue.
       // Both IDs are read: either can hold an earlier upgrade, and neither one's own edits are dropped.
-      let existing: SavedPracticeSession[]
+      let target: SavedPracticeSession | null
+      let historical: SavedPracticeSession | null
       try {
-        existing = [
-          await readRecordRawInQueue(session.sessionId, false),
-          historicalId && historicalId !== session.sessionId ? await readRecordRawInQueue(historicalId, false) : null,
-        ].filter((item): item is SavedPracticeSession => item !== null)
+        target = await readRecordRawInQueue(session.sessionId, false)
+        historical = historicalId && historicalId !== session.sessionId ? await readRecordRawInQueue(historicalId, false) : null
       } catch (error) {
         reportOrThrow(error)
         continue
       }
-      // Two records for this row (its canonical and historical IDs) go through replay, which reconciles them first.
-      if (existing.length > 0 && (!legacyUpgrade || (existing.length === 1 && legacyUpgrade.alreadyUpgraded(existing[0], session, raw)))) {
+      const existing = [target, historical].filter((item): item is SavedPracticeSession => item !== null)
+      const proven = (record: SavedPracticeSession) => isLegacyRowUpgrade(record, session, raw, drawingSignature)
+      // Other legacy rows can share the historical ID, so a record there counts only when its content proves it is
+      // this row. Two records for this row (its canonical and historical IDs), or an unproven one, go through
+      // replay, which reconciles them first. Without replay the canonical record alone settles it, as before.
+      const settled = legacyUpgrade
+        ? existing.length === 1 && proven(existing[0])
+        : target !== null || (historical !== null && proven(historical))
+      if (settled) {
         // An earlier upgrade already published this row. Drop the leftover. A different row goes through replay,
         // which compares both versions before anything is retired.
         try {

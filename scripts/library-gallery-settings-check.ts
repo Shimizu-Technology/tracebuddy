@@ -93,7 +93,8 @@ await test('a clear that fails after its marker resets the screen; nothing clear
   // The screen let go of everything it held from before.
   same(s.refs.drawingPreferencesRef.current, shared.emptyDrawingPreferences)
   same((s.refs.learningProgressRef.current as { completedLessonIds: string[] }).completedLessonIds, [])
-  same(s.refs.navigationRef.current, { current: 'picker', history: [] })
+  // My drawings holds Try again; Back from it leads only to the picker, never to the cleared drawing.
+  same(s.refs.navigationRef.current, { current: 'gallery', history: ['picker'] })
   assert.equal(s.refs.latestPracticeSessionRef.current, null)
   assert.equal(s.ui.setUploadedImage, null)
   assert.equal(s.ui.setSelectedDrawing, first)

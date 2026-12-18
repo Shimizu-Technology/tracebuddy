@@ -354,7 +354,16 @@ async function deleteAllPreviousWorkSessions() {
     // upgrades. If the marker can't be saved nothing is removed; once it is, the next launch finishes an
     // interrupted clear before reading anything, so an interrupted Delete all can't bring work back.
     // Stored images are part of the same durable clear: the marker retires only once they are verifiably gone.
-    await previousWorkStorage.clearAllSessionsInQueue()
+    try {
+      await previousWorkStorage.clearAllSessionsInQueue()
+    } catch (error) {
+      // Confirmed and stopped part way: cached previews and image references are already stale.
+      if (!clearRemovedNothing(error)) {
+        practicePreviewCache.clear()
+        activeStoredImageUris.clear()
+      }
+      throw error
+    }
     practicePreviewCache.clear()
     activeStoredImageUris.clear()
     return { imageCleanupPending: false }
@@ -1198,8 +1207,11 @@ function TraceBuddyMobile() {
                 Alert.alert('Could not clear local work', 'Nothing was removed. Check that there’s space on this device, then try Clear all again.')
               } else {
                 // Confirmed and partly done: the rest finishes on the next read. Nothing from before comes back.
+                // Try again lives in My drawings, so open it with Back leading only to the picker.
                 resetHousehold()
-                Alert.alert('Could not clear local work', 'Try again in a moment.')
+                navigationRef.current = { current: 'gallery', history: ['picker'] }
+                setMode('gallery')
+                Alert.alert('Could not clear local work', 'Use Try again in My drawings to finish clearing.')
               }
             })
             .finally(() => {

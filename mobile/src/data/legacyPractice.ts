@@ -1,5 +1,5 @@
 import { createTextDrawing, drawingById } from '../../../shared'
-import { brushTools, defaultMarkerColor, makePracticeSessionTitle, maxPracticeStrokeWidth, normalizeSavedPracticeStroke, practiceStrokeWidth, undatedDrawingTime } from '../../practiceStorageModel'
+import { brushTools, defaultMarkerColor, makePracticeSessionTitle, normalizeSavedPracticeStroke, practiceStrokeWidth, undatedDrawingTime } from '../../practiceStorageModel'
 import type { BrushToolId, PracticeSource, PracticeStroke, SavedPracticeSession } from '../../practiceStorageModel'
 import { canUseDrawingRecordFile } from './drawingRecords'
 import { makePracticeSource } from './practiceSource'
@@ -101,13 +101,23 @@ function scaleRange(raw: number, published: number): [number, number] | null {
   return raw > 0 ? [low, high] : [high, low]
 }
 
+/** Every whole-point canvas side whose scale (1000 / side) lies in `[low, high]`, or null when unbounded or too many. */
+function canvasSides([low, high]: number[]) {
+  if (!(low > 0) || !Number.isFinite(high)) return null
+  const from = Math.max(1, Math.ceil(1000 / high - 1e-9))
+  const to = Math.floor(1000 / low + 1e-9)
+  if (to < from || to - from > 50) return null
+  return Array.from({ length: to - from + 1 }, (_, index) => from + index)
+}
+
 /**
  * True when `existing` is the legacy row `legacyRaw` upgraded at some other screen size: every field matches the
  * upgrade `upgraded` except stroke coordinates and widths, and those are exactly what the upgrade rule gives from
- * the raw row at one canvas size. Each axis's possible scale is read from the raw coordinates (rounded to
- * hundredths); a width must then be the raw width times the smaller of the two axis scales, within the cap. Needs
- * several distinct raw coordinates per axis and a narrow scale, so a different drawing is never mistaken for the
- * same one (a wrong match would drop real work; a missed one keeps both). Anything ambiguous is a different version.
+ * the raw row at one canvas size. The upgrade divides 1000 by a whole number of points per axis (the window less
+ * fixed margins), so the raw coordinates narrow each axis to a few whole sizes. Each size that reproduces every
+ * path must also reproduce every width: unchanged or ambiguous geometry never explains a width away. Needs several
+ * distinct raw coordinates per axis, so a different drawing is never mistaken for the same one (a wrong match
+ * would drop real work; a missed one keeps both). Anything ambiguous is a different version.
  */
 export function sameLegacyUpgradeAtAnotherScale(existing: SavedPracticeSession, upgraded: SavedPracticeSession, legacyRaw: string) {
   let parsed: { strokes?: unknown }
@@ -118,14 +128,16 @@ export function sameLegacyUpgradeAtAnotherScale(existing: SavedPracticeSession, 
   const withoutGeometry = (session: SavedPracticeSession) =>
     JSON.stringify({ ...session, strokes: session.strokes.map((stroke) => ({ ...stroke, path: '', width: 0 })) })
   if (withoutGeometry(existing) !== withoutGeometry(upgraded)) return false
+  const sameWidth = (left: number, right: number) => Math.abs(left - right) <= right * Number.EPSILON * 4
+  // The same paths as this upgrade: the same size, so any other width is an edit.
+  if (existing.strokes.every((stroke, i) => stroke.path === upgraded.strokes[i].path)) {
+    return existing.strokes.every((stroke, i) => sameWidth(stroke.width, upgraded.strokes[i].width))
+  }
   const range = { x: [0, Number.POSITIVE_INFINITY], y: [0, Number.POSITIVE_INFINITY] }
   const distinct = { x: new Set<number>(), y: new Set<number>() }
-  let widthScale: number | undefined
   for (let i = 0; i < rawStrokes.length; i += 1) {
     const rawStroke = rawStrokes[i]
     if (!rawStroke) return false
-    const width = existing.strokes[i].width
-    if (width < maxPracticeStrokeWidth && width > Number.MIN_VALUE) widthScale ??= width / rawStroke.width
     const source = legacyPathParts(rawStroke.path)
     const published = legacyPathParts(existing.strokes[i].path)
     if (source.length !== published.length) return false
@@ -145,24 +157,20 @@ export function sameLegacyUpgradeAtAnotherScale(existing: SavedPracticeSession, 
     }
   }
   if (distinct.x.size < 3 || distinct.y.size < 3) return false
-  // The upgrade scales widths by the smaller axis scale. It lies between these bounds.
-  const low = Math.min(range.x[0], range.y[0])
-  const high = Math.min(range.x[1], range.y[1])
-  if (!(low > 0) || !Number.isFinite(high) || high - low > 0.01 * low) return false
-  // An uncapped width fixes the smaller scale. Try each axis as the smaller one and reproduce the complete
-  // paths, including command positions. Independent per-stroke bounds could discard an edit to just one line.
-  const smaller = widthScale ?? (low + high) / 2
-  if (!Number.isFinite(smaller) || smaller <= 0) return false
-  const otherScale = ([min, max]: number[]) => (Math.max(smaller, min) + max) / 2
-  function matches(x: number, y: number) {
-    return rawStrokes.every((stroke, i) => {
-      if (!stroke) return false
-      const scaled = scaleLegacyPracticeStroke(stroke, x, y)
-      const saved = existing.strokes[i]
-      return scaled.path === saved.path && Math.abs(scaled.width - saved.width) <= saved.width * Number.EPSILON * 4
-    })
+  const widths = canvasSides(range.x)
+  const heights = canvasSides(range.y)
+  if (!widths || !heights) return false
+  let explained = false
+  for (const width of widths) {
+    for (const height of heights) {
+      const scaled = rawStrokes.map((stroke) => scaleLegacyPracticeStroke(stroke!, 1000 / width, 1000 / height))
+      // Complete paths, including where each pen lift falls. Independent per-stroke bounds could hide an edit.
+      if (!scaled.every((stroke, i) => stroke.path === existing.strokes[i].path)) continue
+      if (!scaled.every((stroke, i) => sameWidth(stroke.width, existing.strokes[i].width))) return false
+      explained = true
+    }
   }
-  return matches(smaller, otherScale(range.y)) || matches(otherScale(range.x), smaller)
+  return explained
 }
 
 function legacyPracticeSource(drawingId: string, drawingName: string, storageKey: string): PracticeSource {

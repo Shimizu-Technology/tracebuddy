@@ -4,7 +4,8 @@ import { parseLearningProgress } from '../../data/localSettings'
 import { leaseAfterOwnRemoval } from '../../data/previousWork'
 import type { DrawingLease, LeaseStatus } from '../../data/previousWork'
 import {
-  previousWorkStorage, queueDrawingPreferencesOperation, readLocalSetting, readLocalSettingInQueue, writeLocalSetting, writeLocalSettingInQueue,
+  previousWorkStorage, queueDrawingPreferencesOperation, queueSettingsOperation, readLocalSetting, readLocalSettingInQueue, writeLocalSetting,
+  writeLocalSettingInQueue,
 } from '../../data/nativeStorage'
 import { learningProgressKey, lessonMutedKey } from '../../data/storageKeys'
 import { preserveLessonDrawing, recordLessonProgress } from './lessonPractice'
@@ -18,8 +19,9 @@ async function readLessonProgressInQueue() {
   return parseLearningProgress(await readLocalSettingInQueue(learningProgressKey))
 }
 
+/** Waits its turn with every other setting, after any unfinished Delete all, and reads progress fresh inside it. */
 export function saveLessonProgress(lesson: DrawingLesson, step: number, finished = false) {
-  return queueDrawingPreferencesOperation(async () => {
+  return queueSettingsOperation(async () => {
     const progress = await readLessonProgressInQueue()
     await writeLocalSettingInQueue(learningProgressKey, JSON.stringify(recordLessonProgress(progress, lesson, step, finished)))
   })

@@ -162,16 +162,11 @@ await test('an interrupted reconciliation finishes on relaunch without losing or
   }
 })
 
-await test('two different edits at the two IDs both stay visible; the alias is kept by date', async () => {
+await test('two different edits at the two IDs both stay visible, and so does a third version from the alias', async () => {
   const edits = { canonical: 'M 30 30 L 40 40', historical: 'M 60 60 L 70 75' }
-  const cases = [
-    // [canonical date, historical date, what happens to the June 2 alias]
-    [june1, june3, 'repair'],
-    [june3, june1, 'repair'],
-    [june1, june2, 'copy'],
-    [june2, june1, 'copy'],
-  ] as const
-  for (const [canonicalDate, historicalDate, expect] of cases) {
+  // Neither edit proves which drawing owns the shared historical ID, so dates never hide the alias (#139 eabe2a4).
+  const cases = [[june1, june3], [june3, june1], [june1, june2], [june2, june1]] as const
+  for (const [canonicalDate, historicalDate] of cases) {
     const label = `canonical ${canonicalDate.slice(5, 10)}, historical ${historicalDate.slice(5, 10)}`
     const h = longKeyLibrary(
       drawing(canonicalId, edits.canonical, canonicalDate),
@@ -183,12 +178,8 @@ await test('two different edits at the two IDs both stay visible; the alias is k
     assert.equal(JSON.parse(h.records.get(h.fileOf(canonicalId))!).strokes[0].path, edits.canonical, `${label}: canonical edit in place`)
     assert.equal(JSON.parse(h.kv.get(previousWorkSessionKey(historicalId))!).strokes[0].path, edits.historical, `${label}: historical edit in place`)
     assert.equal(h.kv.has(longKey), false, `${label}: alias retired`)
-    if (expect === 'repair') {
-      assert.equal(view.ids.length, 2, `${label}: the older alias is not shown`)
-      assert.equal(repairs(h).length, 1, `${label}: the alias is kept for repair`)
-    } else {
-      assert.equal(view.ids.length, 3, `${label}: the tied alias is its own drawing`)
-    }
+    assert.equal(view.ids.length, 3, `${label}: the alias is its own visible drawing`)
+    assert.deepEqual(repairs(h), [], `${label}: nothing hidden`)
     assert.deepEqual((await h.gallery(h.boot())).ids, view.ids, `${label}: relaunch is stable`)
   }
 })

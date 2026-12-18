@@ -1,6 +1,7 @@
 // Settings and backup restore against the library's Delete all, through the real nativeStorage.ts and
 // drawingBackup.ts over in-memory Expo and AsyncStorage fakes. Synthetic data only.
 import assert from 'node:assert/strict'
+import type { DrawingLesson } from '../shared/lessons/drawingLessons'
 import { newDrawing } from '../mobile/src/data/drawingSession'
 import { isLibraryReplayRepairError } from '../mobile/src/data/libraryReplay'
 import { artFavoritesKey, drawingPreferencesKey, learningProgressKey, modePreferenceKey } from '../mobile/src/data/storageKeys'
@@ -122,6 +123,57 @@ await test('normal restores still work, twice, with drawings and settings', asyn
   const second = await withinTurns(env.backupModule(json).pickAndRestoreDrawingBackup(), 'restore again')
   assert.deepEqual(second, { added: 0, updated: 0, kept: 1, missingPhotos: 0 })
   assert.deepEqual(JSON.parse(env.kv.get(artFavoritesKey)!), ['fish'])
+})
+
+const lesson = { id: 'simple/cat', steps: [{ say: 'Start' }, { say: 'Middle' }, { say: 'Finish' }] } as unknown as DrawingLesson
+
+await test('after a transient fault lifts, current choices and lesson progress save in call order; stale ones never return', async () => {
+  const env = await committedClearStopped()
+  const { native, lessons } = env
+  // While the fault lasts each call is held, and nothing lands.
+  await rejection(native.writeLocalSetting(modePreferenceKey, () => '"paper"', () => true), 'mode while failing')
+  await rejection(lessons.saveLessonProgress(lesson, 1), 'progress while failing')
+  assert.equal(env.kv.has(modePreferenceKey), false, 'Nothing written over the unfinished clear')
+  assert.equal(env.markers().length, 1)
+
+  // The fault lifts. No separate read happens first: the next calls themselves finish the clear.
+  env.faults.removeFails = undefined
+  const calls = [
+    native.writeLocalSetting(drawingPreferencesKey, () => oldPreferences, () => false), // Captured before Clear: stale.
+    native.writeLocalSetting(modePreferenceKey, () => '"paper"', () => true),
+    lessons.saveLessonProgress(lesson, 1),
+    native.writeLocalSetting(modePreferenceKey, () => '"camera"', () => true),
+    native.readLocalSetting(modePreferenceKey),
+  ]
+  const results = await withinTurns(Promise.all(calls), 'calls after the fault')
+  assert.equal(results[0], false, 'The stale write is skipped')
+  assert.equal(results[4], '"camera"', 'A read after two writes sees the later one')
+  assert.deepEqual(env.markers(), [], 'The clear completed')
+  assert.equal([...env.files.keys()].some((uri) => uri.startsWith(recordRoot)), false, 'The drawing is gone')
+  assert.equal(env.kv.get(modePreferenceKey), '"camera"', 'Writes landed in call order')
+  assert.equal(env.kv.has(drawingPreferencesKey), false, 'Cleared preferences stay cleared')
+  const progress = JSON.parse(env.kv.get(learningProgressKey)!)
+  assert.equal(progress.completedLessonIds?.includes?.('circle') ?? false, false, 'Old lesson progress is not revived')
+  assert.equal(progress.stepByLessonId?.circle, undefined)
+  assert.equal(progress.stepByLessonId?.[lesson.id], 1, 'The current lesson step saved')
+})
+
+await test('a clear that keeps failing holds every settings call and each one retries it', async () => {
+  const env = await committedClearStopped()
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    await rejection(env.native.writeLocalSetting(modePreferenceKey, () => '"paper"', () => true), `write ${attempt}`)
+    await rejection(env.lessons.saveLessonProgress(lesson, 2), `progress ${attempt}`)
+  }
+  assert.equal(env.markers().length, 1)
+  assert.equal(env.kv.has(learningProgressKey), false)
+  assert.equal(env.kv.has(modePreferenceKey), false)
+  // A damaged marker is never settled by a settings call.
+  const damaged = nativeEnv()
+  damaged.kv.set(learningProgressKey, oldProgress)
+  damaged.files.set(`${replayRoot}clear.json`, '{')
+  await rejection(damaged.lessons.saveLessonProgress(lesson, 1), 'progress on a damaged marker')
+  assert.equal(damaged.kv.get(learningProgressKey), oldProgress)
+  assert.deepEqual(damaged.markers(), [`${replayRoot}clear.json`])
 })
 
 if (failed.length) {

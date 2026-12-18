@@ -102,11 +102,28 @@ async function settingsHold() {
   return new LibraryReplayRepairError(state === 'damaged' ? 'corrupt-clear-marker' : 'pending-operation', 'Delete all is still finishing')
 }
 
-/** Outside the queues: a confirmed Delete all left unfinished finishes before any setting is read. */
+/** Outside the queues: a confirmed Delete all left unfinished finishes before any setting is read or written. */
 async function finishPendingClear() {
   if (!await settingsHold()) return false
   await previousWorkStorage.queuePreviousWorkWrite(() => previousWorkStorage.settleLibraryInQueue())
   return true
+}
+
+const settingsAdmission = createOperationQueue()
+
+/**
+ * Every standalone settings read or write, in call order. Each one first finishes a confirmed Delete all that a
+ * transient fault left behind (outside the preferences queue, never inside it), then joins the preferences queue in
+ * the same order, so a current choice recovers once the fault lifts. If the clear still can't finish, or the marker
+ * is damaged, the call's own hold rejects it and nothing is written. Callers already inside a queue use the InQueue
+ * functions instead.
+ */
+export function queueSettingsOperation<T>(operation: () => Promise<T>): Promise<T> {
+  let joined!: Promise<T>
+  return settingsAdmission(async () => {
+    await finishPendingClear().catch(() => undefined)
+    joined = queueDrawingPreferencesOperation(operation)
+  }).then(() => joined)
 }
 
 /** For callers that already hold a queue. Never waits on either queue. */
@@ -116,13 +133,12 @@ export async function readLocalSettingInQueue(key: LocalSettingKey) {
   return AsyncStorage.getItem(key)
 }
 
-export async function readLocalSetting(key: LocalSettingKey) {
-  if (await finishPendingClear()) return queueDrawingPreferencesOperation(() => readLocalSettingInQueue(key))
-  return AsyncStorage.getItem(key)
+export function readLocalSetting(key: LocalSettingKey) {
+  return queueSettingsOperation(() => readLocalSettingInQueue(key))
 }
 
 export function writeLocalSetting(key: LocalSettingKey, serialize: () => string, isCurrent: OperationGuard) {
-  return queueDrawingPreferencesOperation(() => writeIfCurrent(isCurrent, () => writeLocalSettingInQueue(key, serialize())))
+  return queueSettingsOperation(() => writeIfCurrent(isCurrent, () => writeLocalSettingInQueue(key, serialize())))
 }
 
 export async function writeLocalSettingInQueue(key: LocalSettingKey, value: string) {
@@ -131,17 +147,11 @@ export async function writeLocalSettingInQueue(key: LocalSettingKey, value: stri
   await AsyncStorage.setItem(key, value)
 }
 
-const artFavorites = createArtFavoritePreference(readLocalSettingInQueue, writeLocalSettingInQueue, queueDrawingPreferencesOperation)
+/** Reading favorites can migrate them (a write), so they take the same admission as every other setting. */
+const artFavorites = createArtFavoritePreference(readLocalSettingInQueue, writeLocalSettingInQueue, queueSettingsOperation)
 
-/** Reading favorites can migrate them (a write), so a pending Delete all finishes first here too. */
 export const artFavoritePreference = {
   readInQueue: artFavorites.readInQueue,
-  read: async () => {
-    await finishPendingClear()
-    return artFavorites.read()
-  },
-  toggle: async (id: string) => {
-    await finishPendingClear()
-    return artFavorites.toggle(id)
-  },
+  read: artFavorites.read,
+  toggle: artFavorites.toggle,
 }

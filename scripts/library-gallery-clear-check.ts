@@ -39,7 +39,6 @@ const bindings = {
   isWorkOperationCurrent: (id: number) => id === generation.current && !clearing.current,
   preparePracticeSessionForOpen: async () => stale, preparePracticeSourceForOpen: async () => stale.source,
   applyPracticeSource: ignore,
-  // The clear's own return to the picker isn't an action from an old tile.
   setMode: (mode: string) => { if (mode !== 'picker') opened.push(mode) },
   createPracticeSessionId: () => 'late-copy', savePreviousWorkSession: store.savePreviousWorkSession,
 }
@@ -53,6 +52,9 @@ callback('deleteAllPreviousWork', bindings)()
 confirm()
 await settle()
 assert.ok(refreshRequested && !clearing.current && h.replayFiles.has('clear.json'))
+// The failed clear itself opens My drawings, where Try again lives. That isn't an action from an old tile.
+assert.deepEqual(opened, ['gallery'])
+opened.length = 0
 const visibleDuringRetry = gallery.length
 // A press from the pre-clear render can reach JS even if the tiles were just hidden.
 h.faults.recordRemoveFails = false

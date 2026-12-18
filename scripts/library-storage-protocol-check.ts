@@ -490,15 +490,18 @@ await test('a published drawing and a different legacy row are reconciled before
   assert.equal(resized.kv.has(aKey), false)
   assert.equal(resized.replayFiles.size, 0)
 
-  // The historical ID: a newer legacy edit updates that drawing in place, without a second copy.
+  // The historical ID can be shared by other legacy rows, so a date never makes a different drawing there this
+  // row's: the newer legacy edit is published under its own ID and the drawing at the historical ID stays as it is.
   const longKey = `${legacyPracticeAutosavePrefix}${'X'.repeat(100)}`
   const historicalId = historicalLegacyPracticeSessionId(longKey)!
-  assert.notEqual(historicalId, legacyPracticeSessionId(longKey), 'The fixture uses a distinct historical ID')
+  const canonicalId = legacyPracticeSessionId(longKey)
+  assert.notEqual(historicalId, canonicalId, 'The fixture uses a distinct historical ID')
   const historical = harness()
   historical.kv.set(previousWorkSessionKey(historicalId), JSON.stringify(drawing(historicalId)))
   historical.kv.set(longKey, legacyRow(edited, june2))
-  assert.deepEqual((await historical.gallery(historical.boot())).ids, [historicalId])
-  assert.deepEqual(paths(await historical.boot().readPreviousWorkSession(historicalId)), [edited])
+  assert.deepEqual((await historical.gallery(historical.boot())).ids, [canonicalId, historicalId].sort())
+  assert.deepEqual(paths(await historical.boot().readPreviousWorkSession(historicalId)), [original])
+  assert.deepEqual(paths(await historical.boot().readPreviousWorkSession(canonicalId)), [edited])
   assert.equal(historical.kv.has(longKey), false)
 })
 

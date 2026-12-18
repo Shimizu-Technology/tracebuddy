@@ -1,6 +1,7 @@
 // The real mobile/src/data/nativeStorage.ts and drawingBackup.ts over in-memory AsyncStorage and Expo file APIs.
 // Synthetic data only. Faults model a failed record removal (a committed Delete all that stops part way).
 import * as practiceOperations from '../mobile/practiceOperations'
+import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
 import * as drawingBackupModel from '../mobile/src/data/drawingBackupModel'
 import * as drawingRecords from '../mobile/src/data/drawingRecords'
 import * as favoritePreference from '../mobile/src/data/favoritePreference'
@@ -18,6 +19,7 @@ export const recordRoot = `${docs}${drawingRecords.drawingRecordFolder}/`
 
 type NativeStorage = typeof import('../mobile/src/data/nativeStorage')
 type DrawingBackup = typeof import('../mobile/src/data/drawingBackup')
+type LessonStorage = typeof import('../mobile/src/features/learn/lessonStorage')
 
 export function nativeEnv() {
   const kv = new Map<string, string>()
@@ -102,8 +104,16 @@ export function nativeEnv() {
       './storageKeys': storageKeys,
     })
   }
+  /** The real lessonStorage.ts over the same storage. */
+  const lessons = loadHookModule<LessonStorage>('mobile/src/features/learn/lessonStorage.ts', {
+    '../../data/localSettings': localSettings,
+    '../../data/previousWork': previousWork,
+    '../../data/nativeStorage': native,
+    '../../data/storageKeys': storageKeys,
+    './lessonPractice': lessonPractice,
+  })
   const markers = () => [...files.keys()].filter((uri) => uri.startsWith(`${replayRoot}clear`))
-  return { kv, files, faults, native, backupModule, markers }
+  return { kv, files, faults, native, backupModule, lessons, markers }
 }
 
 /** A valid v1 backup as the app writes it. */

@@ -133,6 +133,35 @@ function versionOrder(local: SavedPracticeSession, incoming: SavedPracticeSessio
   return localTime > incomingTime ? 'local' : 'incoming'
 }
 
+/** An undated upgrade with the one pair of dates the previous app generated for it, when `existing` has such a pair. */
+function withGeneratedDates(existing: SavedPracticeSession, upgraded: SavedPracticeSession) {
+  if (upgraded.createdAt !== undatedDrawingTime || upgraded.updatedAt !== undatedDrawingTime) return upgraded
+  if (existing.createdAt !== existing.updatedAt || !Number.isFinite(Date.parse(existing.updatedAt))) return upgraded
+  return { ...upgraded, createdAt: existing.createdAt, updatedAt: existing.updatedAt }
+}
+
+/**
+ * The legacy row `legacyRaw` (upgraded here as `upgraded`) is already `existing`, at this or another screen size.
+ * The other size is judged against the raw row itself, never by comparing two upgrades. An undated row was given
+ * its upgrade time as both dates by the previous app, so only that exact pair stands in for its dates.
+ */
+export function isLegacyRowUpgrade(
+  existing: SavedPracticeSession, upgraded: SavedPracticeSession, legacyRaw: string, signature: (session: SavedPracticeSession) => string,
+) {
+  const atHome = withGeneratedDates(existing, { ...upgraded, sessionId: existing.sessionId })
+  return signature(existing) === signature(atHome) || sameLegacyUpgradeAtAnotherScale(existing, atHome, legacyRaw)
+}
+
+/**
+ * Whether the legacy row `raw` at `legacyKey` is the drawing `record`. For a key that only shares its historical ID
+ * with `record`: other rows can share that ID, so only proven content counts.
+ */
+export function legacyRowIsRecord(record: SavedPracticeSession, legacyKey: string, raw: string, signature: (session: SavedPracticeSession) => string) {
+  let session: SavedPracticeSession | null = null
+  try { session = normalizeLegacyPracticeAutosave(JSON.parse(raw), legacyKey, { width: 1000, height: 1000 }) } catch { /* unreadable */ }
+  return session !== null && isLegacyRowUpgrade(record, session, raw, signature)
+}
+
 type ReplayDeps = {
   storage: { getItem: (key: string) => Promise<string | null>; removeItem: (key: string) => Promise<void> }
   replay: LibraryReplayStore
@@ -153,14 +182,8 @@ export function createLegacyUpgradeReplay(deps: ReplayDeps) {
     return signature(left) === signature({ ...right, sessionId: left.sessionId })
   }
 
-  /**
-   * The legacy row `legacyRaw` (upgraded here as `upgraded`) is already in `existing`, at this or another screen
-   * size. The other size is judged against the raw row itself, never by comparing two upgrades.
-   */
-  function alreadyUpgraded(existing: SavedPracticeSession, upgraded: SavedPracticeSession, legacyRaw: string) {
-    const atHome = { ...upgraded, sessionId: existing.sessionId }
-    return sameWork(existing, atHome) || sameLegacyUpgradeAtAnotherScale(existing, atHome, legacyRaw)
-  }
+  const alreadyUpgraded = (existing: SavedPracticeSession, upgraded: SavedPracticeSession, legacyRaw: string) =>
+    isLegacyRowUpgrade(existing, upgraded, legacyRaw, signature)
 
   function parse(intent: LibraryReplayIntent, payloadRaw: string): StagedLegacyUpgradePayload {
     try {
@@ -215,8 +238,8 @@ export function createLegacyUpgradeReplay(deps: ReplayDeps) {
   /**
    * Replays one staged legacy upgrade. Every input is read again first: an older app run between attempts may
    * have migrated, edited or deleted the drawing, or saved a newer legacy row. A strictly older version of the same
-   * drawing is kept for repair. A tie keeps the local version in place and shows the other beside it. Nothing is
-   * retired until the published result reads back exactly.
+   * drawing is kept for repair. A tie, or any version whose identity is uncertain, stays visible as its own drawing.
+   * Nothing is retired until the published result reads back exactly.
    */
   async function execute(intent: LibraryReplayIntent, payloadRaw: string) {
     if (intent.kind !== 'legacy-autosave-upgrade') {
@@ -227,53 +250,67 @@ export function createLegacyUpgradeReplay(deps: ReplayDeps) {
     const changed = (message: string) => new LibraryReplayRepairError('changed-input', message, intent.operationId, intent.targetSessionIds)
     const staged = payload.session
     const aliasRaw = await storage.getItem(payload.legacyKey)
+    // An earlier app version may have saved this legacy row again after staging.
+    let alias: SavedPracticeSession | null = null
+    if (aliasRaw !== null && aliasRaw !== payload.legacyRaw) {
+      try { alias = normalizeLegacyPracticeAutosave(JSON.parse(aliasRaw), payload.legacyKey, payload.legacyCanvasSize) } catch { /* unreadable */ }
+      if (!alias) throw changed(`Legacy drawing ${payload.legacyKey} changed and can't be read`)
+    }
+    const rows: Array<[SavedPracticeSession, string]> = [[staged, payload.legacyRaw], ...(alias && aliasRaw ? [[alias, aliasRaw] as [SavedPracticeSession, string]] : [])]
+    const fromThisRow = (record: SavedPracticeSession) => rows.some(([session, raw]) => alreadyUpgraded(record, session, raw))
+
     const target = await deps.readRecord(payload.targetSessionId)
     const historicalId = payload.historicalSessionId && payload.historicalSessionId !== payload.targetSessionId
       ? payload.historicalSessionId
       : undefined
     let historical = historicalId ? await deps.readRecord(historicalId) : null
-    if (target && historical && sameWork(target, historical)) {
-      // One version saved under both of this row's IDs: the record file keeps it. Only that exact copy goes, so
-      // a different drawing that happens to use the historical ID is never touched. The intent stays until the
-      // removal reads back, so an interruption finishes here on the next launch.
+    if (target && historical && (sameWork(target, historical)
+      || rows.some(([session, raw]) => alreadyUpgraded(target, session, raw) && alreadyUpgraded(historical!, session, raw)))) {
+      // One version saved under both of this row's IDs, possibly at two screen sizes: the record file keeps its
+      // saved copy. Only a proven equivalent goes, so a different drawing that happens to use the historical ID is
+      // never touched. The intent stays until the removal reads back, so an interruption finishes here on relaunch.
       await deps.removeRecordVerified(historicalId!)
       historical = null
     }
-    const existing = [target, historical].filter((item): item is SavedPracticeSession => item !== null)
-    // Both IDs can hold a version: the work counts as published when either one already has it.
+    // The historical ID keeps only the first 150 safe characters of the key, so other legacy rows can share it. A
+    // record there is this row's only when its content proves it. Otherwise it is someone's drawing: it stays as it
+    // is, never competes by date, and makes this row's identity uncertain.
+    const historicalIsThisRow = historical !== null && fromThisRow(historical)
+    const uncertain = historical !== null && !historicalIsThisRow
+    const existing = [target, historicalIsThisRow ? historical : null].filter((item): item is SavedPracticeSession => item !== null)
     const publishedIn = (session: SavedPracticeSession, raw: string) =>
       existing.some((item) => alreadyUpgraded(item, session, raw))
 
     if (aliasRaw === null) {
       // The legacy row was consumed outside this operation: only an earlier app version can do that while the
       // intent is pending. Whatever it left (nothing after a delete, or its own upgrade) is the current library.
-      if (existing.length > 0 && !publishedIn(staged, payload.legacyRaw)) await retain('staged', staged)
+      if ((target || historical) && !publishedIn(staged, payload.legacyRaw)) await retain('staged', staged)
       return
     }
 
     const copies: SavedPracticeSession[] = []
     let desired = staged
     let desiredRaw = payload.legacyRaw
-    if (aliasRaw !== payload.legacyRaw) {
-      // An earlier app version saved this legacy row again after staging.
-      let alias: SavedPracticeSession | null = null
-      try { alias = normalizeLegacyPracticeAutosave(JSON.parse(aliasRaw), payload.legacyKey, payload.legacyCanvasSize) } catch { /* unreadable */ }
-      if (!alias) throw changed(`Legacy drawing ${payload.legacyKey} changed and can't be read`)
-      if (!sameWork(alias, staged)) {
-        const order = versionOrder(alias, staged)
-        if (order === 'incoming') await retain('alias', alias)
-        else {
-          desired = alias
-          desiredRaw = aliasRaw
-          if (order === 'local') await retain('staged', staged)
-          else copies.push(staged)
-        }
+    if (alias && aliasRaw && !sameWork(alias, staged)) {
+      const order = versionOrder(alias, staged)
+      if (order === 'incoming') await retain('alias', alias)
+      else {
+        desired = alias
+        desiredRaw = aliasRaw
+        if (order === 'local') await retain('staged', staged)
+        else copies.push(staged)
       }
     }
 
-    if (existing.length === 0) await deps.writeVerified({ ...desired, sessionId: payload.targetSessionId })
-    else if (!publishedIn(desired, desiredRaw)) {
-      if (existing.length === 1) {
+    if (!publishedIn(desired, desiredRaw)) {
+      if (existing.length === 0) {
+        // The canonical ID is free. An unrelated drawing at the historical ID stays beside it.
+        await deps.writeVerified({ ...desired, sessionId: payload.targetSessionId })
+      } else if (uncertain) {
+        // Which drawing this row continues can't be told: neither existing record is displaced, and the row shows
+        // as its own drawing.
+        copies.push({ ...desired, sessionId: payload.targetSessionId })
+      } else if (existing.length === 1) {
         const [current] = existing
         const result = { ...desired, sessionId: current.sessionId }
         const order = versionOrder(current, result)
