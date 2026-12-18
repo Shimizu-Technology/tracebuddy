@@ -66,7 +66,7 @@ TraceBuddy remains deliberately local-first.
 
 - Experimental Paper Lock uses native ARKit and RealityKit on supported iPhones and iPads. Regular camera tracing is available separately.
 - AR sessions, camera frames, anchors, and guide textures are processed on-device and are not persisted or uploaded.
-- No backend
+- No drawing backend. The [web analytics integration](src/lib/analytics.ts) can enable autocapture and allow session replay when configured. The public bundle checked on December 18, 2026 matched a build with analytics disabled after normalizing the build stamp. See the [privacy follow-up](docs/DRAWING_PLAN.md#1-protect-work-and-make-setup-trustworthy).
 - No image/video upload
 - No remote or server-side image processing
 - Live preview frames stay local. Snap saves a still when requested. Previous Work, practice strokes, custom words, selected images, favorites, recents, guided-lesson progress, parent-setup completion, and a saved alignment may persist in private browser/app storage until deleted.
@@ -165,4 +165,4 @@ Generated files:
 
 ## Next steps
 
-Start with the [drawing plan](docs/DRAWING_PLAN.md) and [open paper issues](https://github.com/Shimizu-Technology/tracebuddy/issues/52).
+Start with the [drawing plan](docs/DRAWING_PLAN.md) and [paper setup issue #52](https://github.com/Shimizu-Technology/tracebuddy/issues/52).

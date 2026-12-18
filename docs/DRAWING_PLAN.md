@@ -48,7 +48,7 @@ Keep child targets at least 64 points. Test recognizable illustrations with pre-
 
 First answer whether a child can follow the tip comfortably. Use the [four-corner experiment](DRAWING_PILOT.md) before investing in automatic detection. Keep the production flag off. Never advertise arbitrary angles or a phone lying flat beside the paper.
 
-If the experiment passes, give the grown-up one illustrated setup instruction at a time. Find and confirm the sheet, fit the art, adjust the fade and start. Distinguish “Controls locked” from “Following paper”. If the tip disappears or the sheet is uncertain, pause, hide the guide and highlight the missing corner. Retain art and adjustments. Require confirmation after a jump. Provide manual setup, draw on screen and a spoken copy-along lesson without camera permission. Keep Snap available after AR and save only the guide-free still the user chooses.
+If the experiment passes, give the grown-up one illustrated setup instruction at a time. Find and confirm the sheet, fit the art, adjust the fade and start. Distinguish “Controls locked” from “Following paper”. If the tip disappears or the sheet is uncertain, pause, hide the guide and highlight the missing corner. Retain art and adjustments. Require confirmation after a jump. Provide manual setup, draw on screen and a spoken copy-along lesson without camera permission. Today only the [regular camera](../mobile/src/features/paper/PaperScreen.tsx) offers Snap. Add it to the [experimental AR flow](../mobile/src/features/paper/PaperLockScreen.tsx) by handing the camera back after tracing. Save only the guide-free still the user chooses to keep.
 
 ## 5. Let their art become the reward
 
