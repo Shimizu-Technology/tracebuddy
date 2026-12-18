@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { Image, PixelRatio, StyleSheet, View } from 'react-native'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { PixelRatio, StyleSheet, View } from 'react-native'
 import { captureRef, releaseCapture } from 'react-native-view-shot'
 
 import { captureImageKeys, capturePixelWidth, createCaptureReadiness, saveTemporaryCapture } from '../../../captureUtils'
@@ -8,12 +8,11 @@ import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { lineForSource } from '../../data/catalog'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
 import { drawingTitle } from '../../data/practiceSource'
-import { readPictureLine, usePictureLine } from '../../data/usePictureLine'
+import { readPictureLine } from '../../data/usePictureLine'
 import { drawingPhotoItem } from '../photos/exportRevision'
 import type { PhotoStage } from '../photos/photoSaveFlow'
-import type { PhotoPreviewEvents } from '../photos/PhotoSaveSheet'
 import { usePhotoSave } from '../photos/usePhotoSave'
-import { usePreviewReadiness } from '../photos/usePreviewReadiness'
+import { ApprovalPreview } from './ApprovalPreview'
 import { DrawingDocument } from './DrawingDocument'
 import { createInkExport } from './createInkExport'
 
@@ -22,32 +21,6 @@ type Capture = {
   guideSvg: string
   inkUri?: string
   readiness: ReturnType<typeof createCaptureReadiness>
-}
-
-/** The decision preview: the actual picture, reporting when every image in it has loaded. */
-function ApprovalPreview({ side, session, events }: { side: number; session: SavedPracticeSession; events: PhotoPreviewEvents }) {
-  if (session.paperPhoto) {
-    return <Image accessibilityElementsHidden importantForAccessibility="no-hide-descendants" resizeMode="contain"
-      source={{ uri: currentDrawingImageUri(session.paperPhoto.uri) }} style={{ width: side, height: side }}
-      onLoad={events.onReady} onError={events.onError} />
-  }
-  return <InkPreview side={side} session={session} events={events} />
-}
-
-function InkPreview({ side, session, events }: { side: number; session: SavedPracticeSession; events: PhotoPreviewEvents }) {
-  const line = usePictureLine({ line: lineForSource(session.source) })
-  const failed = line.status === 'error'
-  const latest = useRef(events)
-  useLayoutEffect(() => { latest.current = events })
-  useEffect(() => { if (failed) latest.current.onError() }, [failed])
-  return <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ width: side, height: side }}>
-    {line.status === 'ready' ? <LoadedInkPreview side={side} session={session} guideSvg={line.xml} events={events} /> : null}
-  </View>
-}
-
-function LoadedInkPreview({ side, session, guideSvg, events }: { side: number; session: SavedPracticeSession; guideSvg: string; events: PhotoPreviewEvents }) {
-  const readiness = usePreviewReadiness(captureImageKeys(session.source.uploadedImage?.uri, false, session.stickers), events)
-  return <DrawingDocument side={side} session={session} guideSvg={guideSvg} onImageLoad={readiness.loaded} onImageError={readiness.failed} />
 }
 
 /**

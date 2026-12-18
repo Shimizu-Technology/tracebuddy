@@ -65,7 +65,7 @@ assert.match(hook, /delayLongPress: photoSaveHoldMs/)
 assert.match(hook, /next === 'background'\) flow\.end\('background'\)/)
 assert.match(hook, /next === 'inactive'\) flow\.end\('inactive'\)/)
 assert.match(hook, /flow\.end\('left'\)/)
-assert.match(hook, /if \(live\.setItem\(item\)\) flow\.itemChanged\(item\)/)
+assert.match(hook, /if \(previous && !samePhotoItem\(previous, next\.item\)\) flow\.itemChanged\(next\.item\)/)
 assert.match(hook, /useFocusEffect\(useCallback\(\(\) => \{[\s\S]{0,80}return \(\) => \{\n\s+focused\.current = false\n\s+flow\.end\('left'\)/, 'a route covering the screen ends the flow')
 assert.match(hook, /const holdProps = useMemo\(\(\) => photoSaveHoldProps\(start\), \[start\]\)/)
 const exportHook = read('src/features/draw/usePhotoExport.tsx')
@@ -169,7 +169,7 @@ assert.match(read('src/features/photos/PhotoSaveSheet.tsx'), /Google Photos/, 't
 console.log('Android gate: registered and offered, executor file work, pending-entry final gate, pause/stop revocation, legacy-only write permission')
 
 // The five entry points' accessible UI: guarded activate, stacked label, sheet feedback and focus, topmost Escape.
-const holdWhen = hook.slice(hook.indexOf('export function photoSaveHoldWhen'), hook.indexOf('class LiveInputs'))
+const holdWhen = hook.slice(hook.indexOf('export function photoSaveHoldWhen'), hook.indexOf('type PhotoSaveInputs'))
 assert.match(holdWhen, /if \(enabled\) return hold/)
 assert.match(holdWhen, /onLongPress: undefined,[\s\S]*accessibilityActions: \[\],/, 'disabled or busy: no hold and no activate action')
 const button = read('src/features/photos/PhotoSaveButton.tsx')

@@ -33,6 +33,16 @@ const working = {
   saving: 'Saving a copy to Photos…',
 } as const
 
+// Keep a failed Settings attempt local to this visit to the permission screen.
+function PhotosSettings() {
+  const [settingsHelp, setSettingsHelp] = useState(false)
+  return <>
+    <Button label="Open Settings" target="adult" variant="quiet" style={styles.quiet}
+      onPress={() => void Linking.openSettings().catch(() => setSettingsHelp(true))} />
+    {settingsHelp ? <Text accessibilityLiveRegion="polite">{settingsDirections}</Text> : null}
+  </>
+}
+
 /** The grown-up question, the decision with the actual picture and destination, and every outcome. */
 export function PhotoSaveSheet({ state, flow, title, revision, renderPreview }: {
   state: PhotoSaveState
@@ -52,7 +62,6 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview }: 
   // Focus moves only when the heading itself changes (a new step), never for a new question under the same heading,
   // so an unchanged heading is not re-read and doesn't cut off the announcement below.
   const focusKey = state.step === 'working' ? state.phase : state.step === 'decide' && state.preview === 'failed' ? 'decide-failed' : state.step
-  const [settingsHelp, setSettingsHelp] = useState(false)
 
   // Move VoiceOver to each new step's heading so the grown-up hears where they are.
   useEffect(() => {
@@ -63,7 +72,6 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview }: 
     }, 250)
     return () => clearTimeout(timer)
   }, [open, focusKey])
-  useEffect(() => { if (state.step !== 'denied') setSettingsHelp(false) }, [state.step])
 
   // Each replacement question is announced exactly once, by its id.
   const announced = useRef<number | null>(null)
@@ -167,9 +175,7 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview }: 
         <Text ref={heading} variant="heading" accessibilityRole="header">Photos access is off</Text>
         <Text tone="muted">TraceBuddy can’t save to Photos until a grown-up allows it in Settings. Nothing was saved, and your drawing is still in My drawings.</Text>
         {back}
-        <Button label="Open Settings" target="adult" variant="quiet" style={styles.quiet}
-          onPress={() => void Linking.openSettings().catch(() => setSettingsHelp(true))} />
-        {settingsHelp ? <Text accessibilityLiveRegion="polite">{settingsDirections}</Text> : null}
+        <PhotosSettings />
       </>
       case 'saved': return <>
         <Text ref={heading} variant="heading" accessibilityRole="header">Saved to Photos</Text>

@@ -14,7 +14,7 @@ export const photoSaveHoldMs = 1500
 
 /**
  * Every Save to Photos button uses these press props: a deliberate touch hold, or the accessible activate action
- * (VoiceOver, TalkBack, Switch Control, Switch Access, Full Keyboard Access). A tap only shows that it needs a hold.
+ * (VoiceOver, TalkBack, Switch Control, Switch Access, Full Keyboard Access). A native tap alone does nothing.
  * Either way it only opens the grown-up question.
  */
 export function photoSaveHoldProps(start: () => void) {
@@ -49,17 +49,31 @@ export function photoSaveHoldWhen(hold: ReturnType<typeof photoSaveHoldProps>, e
   }
 }
 
-class LiveInputs {
-  item: PhotoItem | null = null
+type PhotoSaveInputs = {
+  item: PhotoItem | null
   stage: PhotoStage
-  beforeStart: ((isCurrent: () => boolean) => Promise<boolean>) | undefined
-  constructor(stage: PhotoStage) { this.stage = stage }
-  /** True when a different item or revision replaced the one before. */
-  setItem(item: PhotoItem | null) {
-    const previous = this.item
-    this.item = item
-    return !!previous && !samePhotoItem(previous, this.item)
+  /** Runs inside a reserved flow before the question, for example to settle and save a drawing. */
+  beforeStart?: (isCurrent: () => boolean) => Promise<boolean>
+}
+
+// One flow per mounted surface. An in-flight decision only sees inputs from committed renders.
+function createPhotoSession(initial: PhotoSaveInputs, onChange: (state: PhotoSaveState) => void) {
+  let live = initial
+  const flow = new PhotoSaveFlow({
+    native: traceBuddyPhotoActions,
+    currentItem: () => live.item,
+    stage: (context) => live.stage(context),
+    beforeStart: (isCurrent) => live.beforeStart?.(isCurrent) ?? Promise.resolve(true),
+    onChange,
+    accessPromptBackgrounds: Platform.OS === 'android',
+  })
+
+  function updateInputs(next: PhotoSaveInputs) {
+    const previous = live.item
+    live = next
+    if (previous && !samePhotoItem(previous, next.item)) flow.itemChanged(next.item)
   }
+  return { flow, updateInputs }
 }
 
 /**
@@ -68,34 +82,15 @@ class LiveInputs {
  * the decision, from the approved snapshot. `renderPreview` must call onReady once the picture has fully loaded (or
  * onError): the final Save stays disabled until then.
  */
-export function usePhotoSave({ item, stage, title, renderPreview, beforeStart }: {
-  item: PhotoItem | null
-  stage: PhotoStage
+export function usePhotoSave({ item, stage, title, renderPreview, beforeStart }: PhotoSaveInputs & {
   title: string
   renderPreview: (side: number, events: PhotoPreviewEvents) => ReactNode
-  /** Runs after the hold, inside a reserved flow, before the question (for example to settle and save the drawing). */
-  beforeStart?: (isCurrent: () => boolean) => Promise<boolean>
 }) {
   const [state, setState] = useState<PhotoSaveState>({ step: 'idle' })
-  // The flow reads the live inputs through this holder, which only the layout effects below update.
-  const [live] = useState(() => new LiveInputs(stage))
-  const [flow] = useState(() => new PhotoSaveFlow({
-    native: traceBuddyPhotoActions,
-    currentItem: () => live.item,
-    stage: (context) => live.stage(context),
-    beforeStart: (isCurrent) => live.beforeStart ? live.beforeStart(isCurrent) : Promise.resolve(true),
-    onChange: setState,
-    accessPromptBackgrounds: Platform.OS === 'android',
-  }))
-
-  // Layout effects run right after the commit, before any native callback can resume the flow.
+  const [{ flow, updateInputs }] = useState(() => createPhotoSession({ item, stage, beforeStart }, setState))
   useLayoutEffect(() => {
-    live.stage = stage
-    live.beforeStart = beforeStart
-  }, [beforeStart, live, stage])
-  useLayoutEffect(() => {
-    if (live.setItem(item)) flow.itemChanged(item)
-  }, [flow, item, live])
+    updateInputs({ item, stage, beforeStart })
+  }, [beforeStart, item, stage, updateInputs])
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (next) => {
