@@ -69,7 +69,7 @@ import { isTraceBuddyARSupported } from './modules/tracebuddy-ar/src/TraceBuddyA
 import { adjustUnlocked, childExitHoldMs, documentCapture, holdProgress, parentModeHelp, placeholderColor } from './nativeSafetyModel'
 import ARTraceSurfaceSelector from './src/features/ar/ARTraceSurfaceSelector'
 import type { PhotoStage } from './src/features/photos/photoSaveFlow'
-import { photoSaveHoldProps, usePhotoSave } from './src/features/photos/usePhotoSave'
+import { usePhotoSave } from './src/features/photos/usePhotoSave'
 
 import {
   addRecentDrawing,
@@ -3266,6 +3266,7 @@ function PracticeScreen({
 
   // Save to Photos goes through the shared grown-up decision (src/features/photos). The picture is bound to this
   // drawing and to a revision that changes with anything the export shows, so any change ends an open save.
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- the listed state is what the export shows; each change is a new revision.
   const photoRevision = useMemo(() => nextLegacyPhotoRevision(), [practiceStrokes, stickers, stamp, guideOpacity, guideOnTop, uploadedImage, selectedDrawing, sessionTitle, photoSessionId])
   const stagePracticeImage = useCallback<PhotoStage>(async (isCurrent, handOff) => {
     if (imageExportRef.current.readiness || leaveInProgressRef.current || !isCurrent()) return
@@ -3297,25 +3298,25 @@ function PracticeScreen({
       }
     }
   }, [guideOnTop, stickers, uploadedImage])
-  const practicePhotos = usePhotoSave({
-    item: { itemId: photoSessionId, revision: photoRevision },
-    stage: stagePracticeImage,
-    title: sessionTitle,
-    renderPreview: (side) => <PracticeDocument side={side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} stamp={stamp} idPrefix="approval" />,
-  })
-  const startPracticePhotoSave = practicePhotos.start
-  // The hold (or accessible activate) settles the drawing, then opens the grown-up question.
-  const requestPracticeImage = useCallback(async () => {
-    if (imageExportRef.current.readiness || leaveInProgressRef.current) return
+  // The hold (or accessible activate) settles and saves the drawing, then opens the grown-up question.
+  const settlePracticeImage = useCallback(async () => {
+    if (imageExportRef.current.readiness || leaveInProgressRef.current) return false
     finishPracticeStroke()
     if (!await savePracticeSessionNow()) {
       Alert.alert('Could not save image', 'Your latest changes are not saved yet. Try again in a moment.')
-      return
+      return false
     }
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
-    startPracticePhotoSave()
-  }, [finishPracticeStroke, savePracticeSessionNow, startPracticePhotoSave])
-  const practicePhotoHold = photoSaveHoldProps(() => void requestPracticeImage())
+    return true
+  }, [finishPracticeStroke, savePracticeSessionNow])
+  const practicePhotos = usePhotoSave({
+    item: { itemId: photoSessionId, revision: photoRevision },
+    stage: stagePracticeImage,
+    beforeStart: settlePracticeImage,
+    title: sessionTitle,
+    renderPreview: (side) => <PracticeDocument side={side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} stamp={stamp} idPrefix="approval" />,
+  })
+  const practicePhotoHold = practicePhotos.holdProps
   const practicePhotoBusy = practicePhotos.busy || isSavingImage
 
 

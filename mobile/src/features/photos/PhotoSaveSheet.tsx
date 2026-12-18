@@ -1,17 +1,18 @@
 import { useEffect, useRef } from 'react'
 import type { ComponentRef, ReactNode } from 'react'
 import { AccessibilityInfo, ActivityIndicator, Linking, Modal, ScrollView, StyleSheet, View, findNodeHandle, useWindowDimensions } from 'react-native'
-import type { Text as NativeText } from 'react-native'
+import type { ModalProps, Text as NativeText } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import KeepsakeEscape from '../../../KeepsakeEscape'
 import { Button } from '../../ui/Button'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
+import { useReduceMotion } from '../../ui/useReduceMotion'
 import { isPhotoSaveBusy } from './photoSaveFlow'
 import type { PhotoSaveFlow, PhotoSaveState } from './photoSaveFlow'
 
-const orientations = ['portrait', 'portrait-upside-down', 'landscape', 'landscape-left', 'landscape-right'] as const
+const orientations: ModalProps['supportedOrientations'] = ['portrait', 'portrait-upside-down', 'landscape', 'landscape-left', 'landscape-right']
 
 const working = {
   access: 'Checking Photos access…',
@@ -28,6 +29,7 @@ export function PhotoSaveSheet({ state, flow, title, renderPreview }: {
 }) {
   const insets = useSafeAreaInsets()
   const { width, height } = useWindowDimensions()
+  const reduceMotion = useReduceMotion()
   const heading = useRef<ComponentRef<typeof NativeText>>(null)
   const wide = width > height
   const preview = Math.max(120, Math.min(280, wide ? height * 0.5 : width - 96, wide ? width * 0.36 : height * 0.32))
@@ -43,6 +45,11 @@ export function PhotoSaveSheet({ state, flow, title, renderPreview }: {
     }, 250)
     return () => clearTimeout(timer)
   }, [open, focusKey])
+
+  const wrongQuestion = state.step === 'challenge' && state.wrong ? state.question.text : null
+  useEffect(() => {
+    if (wrongQuestion) AccessibilityInfo.announceForAccessibility(`That isn’t right, so nothing was saved. ${wrongQuestion.replace('+', 'plus')}`)
+  }, [wrongQuestion])
 
   const cancel = () => flow.end('cancel')
   const close = () => flow.dismiss()
@@ -135,7 +142,7 @@ export function PhotoSaveSheet({ state, flow, title, renderPreview }: {
   }
 
   return (
-    <Modal visible={open} transparent animationType="fade" presentationStyle="overFullScreen" supportedOrientations={orientations}
+    <Modal visible={open} transparent animationType={reduceMotion ? 'none' : 'fade'} presentationStyle="overFullScreen" supportedOrientations={orientations}
       onRequestClose={escape}>
       <View style={[styles.backdrop, { paddingTop: insets.top, paddingBottom: insets.bottom, paddingLeft: insets.left, paddingRight: insets.right }]}>
         <View style={styles.sheet} accessibilityViewIsModal

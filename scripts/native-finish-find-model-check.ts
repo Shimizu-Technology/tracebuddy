@@ -107,7 +107,7 @@ for (const phase of ['cleanup', 'write'] as const) {
       activePathRef: ref(''), activePointsRef: ref([]), activePointCountRef: ref(0), lastPointRef: ref(null), drawingActiveRef: ref(false), touchOwnerRef: ref(null),
       practiceSource: loaded.source, sessionTitle: 'Flower', guideOpacity: 0.24, guideOnTop: true, markerColor: '#18243A', markerWidth: 9, brushToolId: 'marker', stickers: [],
       setSaveStatus: () => undefined, setCompleting: () => { events.push('completing') },
-      setKeepsakeDate: () => undefined, setActivePanel: () => undefined,
+      setKeepsakeDate: () => undefined, setActivePanel: () => undefined, setPhotoSessionId: () => undefined,
       setKeepsakeOpen: () => { events.push('keepsake') }, milestoneHaptic: () => { events.push('haptic') },
       finishPracticeStroke: () => undefined, materializeActivePracticeStroke: () => null,
       retryPendingImageCleanup: async () => { if (++cleanupCalls === 1 && phase === 'cleanup') await deferred },

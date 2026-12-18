@@ -31,7 +31,7 @@ Every 2.0 screen follows these. A PR that breaks one needs a written reason.
 3. **Keep the work visible.** Adjustment panels are short (40% of the screen at most on phones), swipe down to close, and leave the subject visible. Move the subject up when an adjustment panel needs room. The brush tray and shade fan are temporary pickers next to the tools. They keep the canvas framing fixed and close on an outside tap.
 4. **Works without reading.** Every child-facing control is recognizable from its icon. Text labels help adults but never carry the meaning alone. When read-aloud is on, prompts have a speaker button.
 5. **One main action per screen,** visibly larger and in the brand color. Everything else stays quiet.
-6. **Grown-up actions behind a gate.** Deleting, clearing, settings, printing, and the handwriting setup in Grown-ups (letter style, guide lines, practice sheets) need a parent gate. Typing a quick name or word, using a photo, and tracing do not, so children and adults are never blocked from drawing.
+6. **Grown-up actions behind a gate.** Deleting, clearing, settings, printing, saving to Photos, and the handwriting setup in Grown-ups (letter style, guide lines, practice sheets) need a parent gate. Typing a quick name or word, using a photo, and tracing do not, so children and adults are never blocked from drawing.
 7. **Feel native.** Native stack transitions, swipe back, native sheets with detents, spring motion, haptics on lock, unlock, undo, and done. Respect Reduce Motion and Dynamic Type.
 
 ## Visual system
@@ -110,6 +110,14 @@ Opens as a native sheet over Home or the current picture group. On iPad it opens
 - A short celebration: a confetti-lite burst or stamp drop, with a single success haptic. Reduce Motion gets a still version.
 - The finished picture shown big, with optional stamps (star, heart, sun, flower, smile).
 - Buttons: **Save to Photos**, **Keep drawing**, **New picture**. The work is already saved automatically before this opens.
+
+### Save to Photos (grown-up decision)
+
+- Every Save to Photos (Done, the My drawings menu, the paper keepsake photo, and the 1.x tools and keepsake) uses the same steps. A tap only shows "Hold to save". A 1.5-second hold, or the activate action in VoiceOver, Switch Control and Full Keyboard Access, opens a grown-up addition question with four answers. A wrong answer saves nothing and asks a new question.
+- The right answer only shows the decision: the actual picture, its name, "Goes to: Photos on this device", and a note that a synced library (such as iCloud Photos) can carry the copy off the device and that TraceBuddy can't take a copy back. **Save to Photos** there is the one explicit decision; **Cancel** returns to the same screen with the drawing untouched.
+- Earlier Photos permission never skips a step. If access is off, the sheet says nothing was saved and offers **Back to my drawing** first and **Open Settings** second.
+- The native `TraceBuddyActions` module (iOS) holds a one-use approval bound to the drawing, its revision, Photos, the action and this flow. It checks it before the picture file is made and again when it hands the copy to Photos, consuming it in the same main-queue step. Changing or leaving the drawing, cancelling, going to the background or any other interruption revokes it, and returning never revives it. Only the Photos permission prompt this flow asked for may briefly make the app inactive. Temporary files are deleted after every outcome.
+- Where the module isn't built in (Android, web, an older build), Save to Photos explains that it isn't available. There is no fallback.
 
 ### My drawings
 

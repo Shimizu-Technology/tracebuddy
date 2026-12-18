@@ -46,7 +46,7 @@ export default function PaperKeepsakeScreen() {
 
 function Keepsake({ session }: { session: PaperKeepsake }) {
   const insets = useSafeAreaInsets()
-  const { start: startPhotoSave, saving, captureView } = usePhotoExport(session)
+  const { hold: photoSaveHold, saving, captureView } = usePhotoExport(session)
   const [failed, setFailed] = useState(false)
   const { width, height } = useWindowDimensions()
   // Held sideways, the buttons move beside the photo so it keeps the full height.
@@ -85,7 +85,7 @@ function Keepsake({ session }: { session: PaperKeepsake }) {
           <CanvasButton glyph={XIcon} label="Close" onPress={() => router.back()} style={styles.close} />
           <Text variant="heading" accessibilityRole="header" numberOfLines={3} style={[styles.onDark, styles.sideTitle]}>{title}</Text>
         </> : null}
-        <PhotoSaveButton start={startPhotoSave} busy={saving} disabled={failed} style={!wide && styles.action} />
+        <PhotoSaveButton hold={photoSaveHold} busy={saving} disabled={failed} style={!wide && styles.action} />
         <Button label="Trace again" haptic accessibilityHint="Opens this picture on paper"
           onPress={() => router.push({ pathname: '/paper/[id]', params: paramsForSource(session.source) })} style={!wide && styles.action} />
       </View>

@@ -157,7 +157,7 @@ export class PhotoSaveFlow {
     const binding = this.binding(flowId)
     if (!binding) return this.end('changed')
     this.set({ step: 'opening', flowId })
-    let id: string | null = null
+    let id: string | null
     try {
       id = await this.deps.native!.open(binding)
     } catch {

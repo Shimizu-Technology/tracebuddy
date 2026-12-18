@@ -105,7 +105,7 @@ export function usePhotoExport(session: SavedPracticeSession | null | undefined)
     )}
   </>
 
-  return { start: photos.start, end: photos.end, saving: photos.busy, captureView }
+  return { hold: photos.holdProps, end: photos.end, saving: photos.busy, captureView }
 }
 
 const styles = StyleSheet.create({

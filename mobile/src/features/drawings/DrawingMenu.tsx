@@ -21,7 +21,7 @@ export default function DrawingMenu() {
   const [busy, setBusy] = useState(false)
   const [closing, setClosing] = useState(false)
   const working = useRef(false)
-  const { start: startPhotoSave, saving, captureView } = usePhotoExport(session)
+  const { hold: photoSaveHold, saving, captureView } = usePhotoExport(session)
 
   useEffect(() => {
     let active = true
@@ -67,7 +67,7 @@ export default function DrawingMenu() {
           <CanvasButton glyph={PencilSimpleIcon} label="Start fresh" showLabel disabled={busy || saving} style={styles.option}
             onPress={() => router.replace({ pathname: '/draw/[id]', params: { id: session.source.drawingId, sessionId, fresh: '1' } })} />
         </>}
-        <PhotoSaveButton start={startPhotoSave} busy={saving} disabled={busy} style={styles.option} />
+        <PhotoSaveButton hold={photoSaveHold} busy={saving} disabled={busy} style={styles.option} />
         <HoldButton glyph={TrashIcon} label="Delete" disabled={busy || saving} onConfirm={() => void change(() => deleteDrawing(sessionId))} />
       </ScrollView>
     </View>
