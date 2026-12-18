@@ -85,8 +85,10 @@ export function useRememberedSetup(orientation: ScreenOrientation, guide: GuideS
     if (timer.current) clearTimeout(timer.current)
     timer.current = null
     if (!mountedRef.current) return
+    // A background flush cancels the pending save timer, so refresh the spoken fade here too.
+    noteFade()
     void tracker().flush()
-  }, [tracker])
+  }, [noteFade, tracker])
 
   const saveSoon = useCallback(() => {
     if (!mountedRef.current) return
