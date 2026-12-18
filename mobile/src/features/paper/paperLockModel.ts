@@ -3,7 +3,9 @@
 // increasing attempt number; cancelling sends "every attempt through N is void" to the native view, which
 // acknowledges it. The native view reports which attempt it last acted on and the highest attempt it has
 // voided, so an answer to a cancelled, superseded or older-session attempt can never start child mode, and
-// Lock waits for the acknowledgement and a later observation before placing again (#94).
+// Lock waits for the acknowledgement and a later observation before placing again (#94). Each attempt also
+// carries the origin of the preview it came from (the mounted view and its AR session): the native view refuses
+// a request from another view or session, and only an answer from that origin can finish or keep a placement.
 import type { ARNativeState } from '../ar/arTraceState'
 
 export type StickPhase = 'adjusting' | 'placing' | 'child' | 'celebrating'
@@ -16,20 +18,36 @@ export type StickState = {
   attempt: number
   /** Every attempt up to this one was cancelled; its placement no longer counts. */
   cancelledThrough: number
+  /** The view and AR session of the preview the latest attempt was based on. */
+  origin: StickOrigin
 }
 
-export const initialStickState: StickState = { phase: 'adjusting', session: 0, attempt: 0, cancelledThrough: 0 }
+/** The native view (viewKey) and AR session (arSession) a preview or answer came from. */
+export type StickOrigin = { view: number; arSession: number }
+
+export const initialStickState: StickState = { phase: 'adjusting', session: 0, attempt: 0, cancelledThrough: 0, origin: { view: 0, arSession: 0 } }
+
+export function originOf(native: Pick<ARNativeState, 'viewKey' | 'arSession'>): StickOrigin {
+  return { view: native.viewKey, arSession: native.arSession }
+}
+
+function sameOrigin(a: StickOrigin, b: StickOrigin) {
+  return a.view === b.view && a.arSession === b.arSession
+}
 
 export type StickEvent =
   /**
    * nativeAttempt: the attempt the native view's current placement belongs to. nativeCancelled: the highest
    * attempt the native view has acknowledged as void.
    */
-  | { type: 'lock'; placementReady: boolean; childModeReady: boolean; nativeAttempt: number; nativeCancelled: number }
+  | {
+    type: 'lock'; placementReady: boolean; childModeReady: boolean; nativeAttempt: number; nativeCancelled: number
+    nativeOrigin: StickOrigin
+  }
   /** trackingOk: the AR session runs with normal tracking. placement: what the native view reports. */
   | {
     type: 'tracking'; childModeReady: boolean; trackingOk: boolean; placement: 'none' | 'preview' | 'locked'
-    nativeSession: number; nativeAttempt: number; nativeCancelled: number
+    nativeSession: number; nativeAttempt: number; nativeCancelled: number; nativeOrigin: StickOrigin
   }
   /** A placement attempt went unanswered for too long. */
   | { type: 'placementTimeout'; attempt: number }
@@ -58,8 +76,8 @@ function cancel(state: StickState, effect: StickEffect, phase: StickPhase = 'adj
 }
 
 /** A new attempt supersedes every earlier one, so the native view drops any lock it still holds. */
-function place(state: StickState): StickResult {
-  return { state: { ...state, phase: 'placing', cancelledThrough: state.attempt, attempt: state.attempt + 1 }, effect: 'place' }
+function place(state: StickState, origin: StickOrigin): StickResult {
+  return { state: { ...state, phase: 'placing', cancelledThrough: state.attempt, attempt: state.attempt + 1, origin }, effect: 'place' }
 }
 
 export function stickTransition(state: StickState, event: StickEvent): StickResult {
@@ -70,23 +88,27 @@ export function stickTransition(state: StickState, event: StickEvent): StickResu
     // The phone hasn't acknowledged the last cancellation yet: its old placement may still be there.
     if (event.nativeCancelled < state.cancelledThrough) return to(state, phase, 'waiting')
     // Relock after an intentional unlock: the same, uncancelled placement is still held with continuous evidence.
-    if (live(state) && event.nativeAttempt === state.attempt && event.childModeReady) return to(state, 'child', 'enterChild')
+    if (live(state) && event.nativeAttempt === state.attempt && sameOrigin(event.nativeOrigin, state.origin) && event.childModeReady) {
+      return to(state, 'child', 'enterChild')
+    }
     // Otherwise place again from a later observation (the native view requires one for every new attempt).
-    if (event.placementReady) return place(state)
+    if (event.placementReady) return place(state, event.nativeOrigin)
     return to(state, phase, 'waiting')
   }
   case 'tracking': {
     // Answers from an earlier session (before Reset) never count.
     if (event.nativeSession !== state.session) return to(state, phase, null)
-    // The phone voided the current attempt on its own (its session was lost, interrupted or restarted).
-    const voided = live(state) && event.nativeCancelled >= state.attempt
+    // The phone voided the current attempt on its own (refused it, found no paper for it, or lost its session or
+    // evidence), or the answer comes from another view or session than the attempt's preview.
+    const voided = live(state) && (event.nativeCancelled >= state.attempt || !sameOrigin(event.nativeOrigin, state.origin))
+    const answer = event.nativeAttempt === state.attempt && sameOrigin(event.nativeOrigin, state.origin)
     if (phase === 'placing') {
+      // The first eligible frame found no paper (tracking itself is fine): back to adjusting, Lock can retry.
+      if (event.trackingOk && answer && event.placement === 'none') return cancel(state, 'notFound')
       if (!event.trackingOk || voided) return cancel(state, 'cancelled')
       // Answers to older attempts are ignored; only the current request can finish placing.
-      if (event.nativeAttempt !== state.attempt) return to(state, phase, null)
+      if (!answer) return to(state, phase, null)
       if (event.childModeReady) return to(state, 'child', 'enterChild')
-      // The re-check after Lock found no paper (tracking itself is fine): back to adjusting, Lock can retry.
-      if (event.placement === 'none') return cancel(state, 'notFound')
       return to(state, phase, null)
     }
     if (!live(state) || (event.nativeAttempt < state.attempt && !voided)) return to(state, phase, null)
@@ -126,7 +148,8 @@ export function stickTransition(state: StickState, event: StickEvent): StickResu
  */
 export function trustedNativeState(native: ARNativeState, stick: StickState): ARNativeState {
   const acknowledged = native.cancelRevision >= stick.cancelledThrough
-  const ownLock = native.placement !== 'locked' || (live(stick) && native.placeRevision === stick.attempt)
+  const ownLock = native.placement !== 'locked'
+    || (live(stick) && native.placeRevision === stick.attempt && sameOrigin(originOf(native), stick.origin))
   if (acknowledged && ownLock) return native
   return { ...native, anchor: native.anchor === 'markerFound' || native.anchor === 'surfaceFound' ? native.anchor : 'none', placement: 'none', candidateFresh: false }
 }

@@ -210,14 +210,16 @@ await (async () => {
   }
   // nativeCancelled: the cancellations the native view has acknowledged (scripts/paper-placement-check.ts).
   const lock = (nativeAttempt = -1, placementReady = true, childModeReady = false, nativeCancelled = 0): Step =>
-    ({ type: 'lock', placementReady, childModeReady, nativeAttempt, nativeCancelled })
-  const native = { nativeSession: 0, nativeCancelled: 0 }
+    ({ type: 'lock', placementReady, childModeReady, nativeAttempt, nativeCancelled, nativeOrigin: origin })
+  // The view and AR session of the preview each attempt came from (scripts/paper-placement-race-check.ts).
+  const origin = { view: 1, arSession: 1 }
+  const native = { nativeSession: 0, nativeCancelled: 0, nativeOrigin: origin }
   const tracked = (nativeAttempt: number): Step => ({ type: 'tracking', childModeReady: true, trackingOk: true, placement: 'locked', nativeAttempt, ...native })
   const preview = (nativeAttempt: number): Step => ({ type: 'tracking', childModeReady: false, trackingOk: true, placement: 'preview', nativeAttempt, ...native })
   const noPaper = (nativeAttempt: number): Step => ({ type: 'tracking', childModeReady: false, trackingOk: true, placement: 'none', nativeAttempt, ...native })
   const lost: Step = { type: 'tracking', childModeReady: false, trackingOk: false, placement: 'none', nativeAttempt: 1, ...native }
 
-  assert.deepEqual(last([lock()]), { state: { phase: 'placing', session: 0, attempt: 1, cancelledThrough: 0 }, effect: 'place' })
+  assert.deepEqual(last([lock()]), { state: { phase: 'placing', session: 0, attempt: 1, cancelledThrough: 0, origin }, effect: 'place' })
   assert.equal(last([lock(), tracked(1)]).effect, 'enterChild')
   assert.equal(last([lock(), preview(1)]).state.phase, 'placing')
   assert.equal(last([lock(), tracked(0)]).state.phase, 'placing', 'an answer from before this request doesn\'t count')
@@ -226,20 +228,20 @@ await (async () => {
   assert.equal(last([lock(), lost]).effect, 'cancelled', 'tracking loss cancels a pending lock')
   // The reported escape: Lock, time out, Lock again (once the phone acknowledged), then the first attempt's late answer.
   const retried = run([lock(), { type: 'placementTimeout', attempt: 1 }, lock(-1, true, false, 1)])
-  assert.deepEqual(retried, { phase: 'placing', session: 0, attempt: 2, cancelledThrough: 1 })
+  assert.deepEqual(retried, { phase: 'placing', session: 0, attempt: 2, cancelledThrough: 1, origin })
   assert.equal(stickTransition(retried, tracked(1)).state.phase, 'placing', 'the cancelled attempt\'s answer is rejected')
   assert.equal(stickTransition(retried, { type: 'placementTimeout', attempt: 1 }).state.phase, 'placing', 'the old timeout can\'t cancel the new attempt')
   assert.equal(stickTransition(retried, tracked(2)).state.phase, 'child', 'only the current attempt finishes placing')
   // A placement left from a cancelled attempt never counts: Lock waits for a fresh preview, then places anew.
   const afterTimeout = run([lock(), { type: 'placementTimeout', attempt: 1 }])
   assert.deepEqual(last([lock(1, false, true, 1)], afterTimeout), { state: { ...afterTimeout, phase: 'adjusting' }, effect: 'waiting' })
-  assert.deepEqual(last([lock(1, true, false, 1)], afterTimeout), { state: { phase: 'placing', session: 0, attempt: 2, cancelledThrough: 1 }, effect: 'place' })
+  assert.deepEqual(last([lock(1, true, false, 1)], afterTimeout), { state: { phase: 'placing', session: 0, attempt: 2, cancelledThrough: 1, origin }, effect: 'place' })
   // After an unlock, the same live placement goes straight back to child mode.
   const unlocked = run([lock(), tracked(1), { type: 'unlock' }])
   assert.equal(last([lock(1, false, true)], unlocked).state.phase, 'child')
   // Lock, then Done before the acknowledgment: the late answer can't start child mode behind Done.
   const celebrating = run([lock(), { type: 'done' }])
-  assert.deepEqual(celebrating, { phase: 'celebrating', session: 0, attempt: 1, cancelledThrough: 1 })
+  assert.deepEqual(celebrating, { phase: 'celebrating', session: 0, attempt: 1, cancelledThrough: 1, origin })
   assert.equal(stickTransition(celebrating, tracked(1)).state.phase, 'celebrating')
   assert.equal(last([lock(), tracked(1), { type: 'done' }]).state.phase, 'child', 'Done does nothing in child mode')
   assert.equal(last([lock(), tracked(1), preview(1)]).effect, 'trackingLost')

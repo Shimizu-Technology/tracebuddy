@@ -15,6 +15,7 @@ import { captureRef, releaseCapture } from 'react-native-view-shot'
 import { scheduleOnRN } from 'react-native-worklets'
 
 import TraceBuddyARView from '../../../modules/tracebuddy-ar/src/TraceBuddyARView'
+import type { TraceBuddyARViewProps } from '../../../modules/tracebuddy-ar/src/TraceBuddyAR.types'
 import { endCameraHandoff, isTraceBuddyARSupported } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
 import { prepareARGuide } from '../ar/arGuideCapture'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
@@ -42,7 +43,7 @@ import { useStickExit } from './useStickExit'
 import { useChildModeGuard } from './useChildModeGuard'
 import { useGuideGesture } from './useGuideGesture'
 import { usePhotoLease } from './usePhotoLease'
-import { useStickPlacement } from './useStickPlacement'
+import { nextARViewKey, useStickPlacement } from './useStickPlacement'
 import type { StickTransitionHandler } from './useStickPlacement'
 
 const captureWidth = 720
@@ -92,6 +93,13 @@ export function PaperLockScreen({ params }: { params: PaperParams }) {
   useEffect(() => () => endCameraHandoff(handoff), [handoff])
   if (!picture || !supported) return <Redirect href={{ pathname: '/paper/[id]', params: pictureRouteParams(params) }} />
   return <PaperLockSession key={picture.key} picture={picture} params={params} handoff={handoff} />
+}
+
+/** One mounted AR view with its own key: the placement hook ignores every other view's events (#94). */
+function StickARView({ attach, ...props }: TraceBuddyARViewProps & { attach: (key: number) => () => void }) {
+  const [viewKey] = useState(nextARViewKey)
+  useLayoutEffect(() => attach(viewKey), [attach, viewKey])
+  return <TraceBuddyARView {...props} viewKey={viewKey} />
 }
 
 /**
@@ -153,7 +161,8 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
   }, [metersPerPoint, opacity, pose])
 
   const setChildMode = useChildModeGuard(owner, childMode, useCallback(() => setToast('Hold the lock to unlock first'), []))
-  const exit = useStickExit(handoff, owner, childMode)
+  // An accepted exit cancels placement at once, before navigation is queued (#94).
+  const exit = useStickExit(handoff, owner, childMode, placement.depart)
   const backToPaper = useCallback(() => {
     if (router.canGoBack()) router.back()
     else router.replace({ pathname: '/paper/[id]', params: pictureRouteParams(params) })
@@ -307,8 +316,9 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
       <GestureDetector gesture={gesture}>
         <View style={StyleSheet.absoluteFill}>
           {guideUri && handoff >= 0 ? (
-            <TraceBuddyARView
+            <StickARView
               key={guideUri}
+              attach={placement.attach}
               style={StyleSheet.absoluteFill}
               active
               guideImageUri={guideUri}
@@ -321,7 +331,7 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
               paperWidthMeters={page.widthMeters}
               paperHeightMeters={page.heightMeters}
               resetRevision={placement.revisions.resetRevision}
-              placeRevision={placement.revisions.placeRevision}
+              placeRequest={placement.revisions.placeRequest}
               cancelRevision={placement.revisions.cancelRevision}
               handoffIntent={handoff}
               onStateChange={(event) => {

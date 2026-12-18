@@ -6,6 +6,10 @@ export type ARAnchorState = 'none' | 'surfaceFound' | 'markerFound' | 'tracked' 
 export type ARPlacementState = 'none' | 'preview' | 'locked'
 
 export type ARNativeState = {
+  /** The mounted view this event came from (Stick to paper's viewKey; 0 when none was given, -1 when unknown). */
+  viewKey: number
+  /** The native AR session generation it was observed in (-1 when unknown). A placement request carries it back. */
+  arSession: number
   resetRevision: number
   /** The latest placement request the native view has acted on (-1 when unknown). */
   placeRevision: number
@@ -36,6 +40,8 @@ export type ARDisplayState =
   | 'unsupported'
 
 export const initialARNativeState: ARNativeState = {
+  viewKey: -1,
+  arSession: -1,
   resetRevision: 0,
   placeRevision: -1,
   cancelRevision: -1,
@@ -69,8 +75,8 @@ export const arDisplayCopy: Record<ARDisplayState, { title: string; detail: stri
   searchingMarker: { title: 'Show the Paper Lock marker', detail: 'Keep the whole square visible beside the paper.' },
   readyToPlace: { title: 'Ready to place', detail: 'Line up the guide, then lock it to the paper.' },
   locked: { title: 'Guide locked', detail: 'Check alignment before tracing. If it drifts, stop and reset.' },
-  limited: { title: 'Tracking needs a moment', detail: 'Keep the phone still. Do not trace until the lock returns.' },
-  relocalizing: { title: 'Return to the stand position', detail: 'TraceBuddy is looking for the paper again.' },
+  limited: { title: 'Tracking needs a moment', detail: 'Do not trace. Check the guide on the paper, then lock it again.' },
+  relocalizing: { title: 'Return to the stand position', detail: 'Do not trace. Check the guide on the paper, then lock it again.' },
   interrupted: { title: 'Tracking paused', detail: 'Come back to TraceBuddy, then line up and lock the guide again.' },
   lost: { title: 'The paper lock was lost', detail: 'Reset and line up the guide again.' },
   failed: { title: 'Paper Lock could not start', detail: 'You can retry or use regular Camera Trace.' },
@@ -135,7 +141,10 @@ export function normalizeARNativeState(value: unknown): ARNativeState {
   const anchors: ARAnchorState[] = ['none', 'surfaceFound', 'markerFound', 'tracked', 'stale']
   const placements: ARPlacementState[] = ['none', 'preview', 'locked']
 
+  const count = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0 ? value as number : -1
   return {
+    viewKey: count(candidate.viewKey),
+    arSession: count(candidate.arSession),
     resetRevision: Number.isSafeInteger(candidate.resetRevision) && (candidate.resetRevision ?? -1) >= 0 ? candidate.resetRevision! : -1,
     placeRevision: Number.isSafeInteger(candidate.placeRevision) && (candidate.placeRevision ?? -1) >= 0 ? candidate.placeRevision! : -1,
     cancelRevision: Number.isSafeInteger(candidate.cancelRevision) && (candidate.cancelRevision ?? -1) >= 0 ? candidate.cancelRevision! : -1,

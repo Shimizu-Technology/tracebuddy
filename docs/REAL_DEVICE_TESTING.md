@@ -288,7 +288,7 @@ Pass if only one camera runs at a time, no stale frame or photo appears, every f
 
 #### Cancelled placements in Stick to paper
 
-A cancelled placement must lose all authority on the phone and on the screen. The synthetic checks (`npm run check:paper-model`, `scripts/paper-placement-check.ts`) cover the orderings with the real JavaScript and the Swift placement ledger. These cases need a private development build with `EXPO_PUBLIC_PAPER_LOCK=1` on an AR-capable iPhone or iPad over real paper. For each case, start with the guide previewing on the paper, then:
+A cancelled placement must lose all authority on the phone and on the screen. The synthetic checks (`npm run check:paper-model`, `scripts/paper-placement-check.ts`, `scripts/paper-placement-race-check.ts`) cover the orderings with the real JavaScript and the Swift placement ledger. These cases need a private development build with `EXPO_PUBLIC_PAPER_LOCK=1` on an AR-capable iPhone or iPad over real paper. For each case, start with the guide previewing on the paper, then:
 
 - **Placing gives up.** Lock, then at once point the phone away from the table or cover the camera so placing stops (the six-second timeout itself is covered by the synthetic check). Point back and confirm the guide is not shown locked where it was. Move the phone to a new position, wait for the guide to preview there, and Lock once: it locks at the new position.
 - **Done.** Lock, then press Done straight away (before "Locked. Time to trace!"). Choose Keep tracing. No locked guide remains, Lock waits for a fresh preview, and the next Lock places from where the phone is now.
@@ -297,6 +297,10 @@ A cancelled placement must lose all authority on the phone and on the screen. Th
 - **Losing the session.** In child mode and again after unlocking, open Control Center or background the app for a few seconds and come back. Child mode ends, the guide is no longer locked, and Lock places afresh.
 - **Late answer.** Lock with a slow, shaky hand so placing takes a moment, press Done, Keep tracing, move the phone and Lock again. Only the new position locks. The first attempt never takes over.
 - **Intentional unlock.** Lock, hold to unlock and Lock again without moving anything. Child mode returns with the guide where it was. Then unlock, cover the camera briefly, uncover it and Lock: it places afresh instead of reusing the old placement.
+- **Tracking breaks while locked.** In child mode and again after unlocking, cover the camera or shake the phone until the status says tracking needs a moment, then hold still. The old guide never comes back on its own: the status asks you to check the guide and lock again, and Lock places afresh.
+- **No paper at Lock.** Aim at a blank wall or the ceiling, then press Lock as the preview disappears. Couldn't find the paper shows, and pointing back at the table only previews: nothing locks until you press Lock again.
+- **Camera permission returns.** Turn camera access off in Settings while Stick to paper is open, come back, allow access again from the card and Lock. It places without Start over.
+- **Close while placing.** Lock and press Close at once. The screen goes back to On paper, even if the guide finishes placing at the same moment. Child mode never starts.
 
 Pass if no cancelled placement ever reappears or enters child mode, every waiting state says what to do next, and an intentional unlock and relock still works.
 

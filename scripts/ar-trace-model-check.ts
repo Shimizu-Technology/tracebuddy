@@ -53,6 +53,8 @@ assert.equal(canEnterARChildMode({ ...locked, reason: 'relocalizing' }), false)
 
 assert.deepEqual(normalizeARNativeState(null), initialARNativeState)
 assert.deepEqual(normalizeARNativeState({ session: 'surprise', tracking: 'fast', reason: 'bad', anchor: 'screen', placement: 'floating' }), {
+  viewKey: -1,
+  arSession: -1,
   resetRevision: -1,
   placeRevision: -1,
   cancelRevision: -1,
