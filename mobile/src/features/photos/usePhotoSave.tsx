@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useFocusEffect } from 'expo-router'
-import { AppState, Platform } from 'react-native'
-import type { AccessibilityActionEvent } from 'react-native'
+import { AccessibilityInfo, AppState, Platform, findNodeHandle } from 'react-native'
+import type { AccessibilityActionEvent, View } from 'react-native'
 
 import { traceBuddyPhotoActions } from '../../../modules/tracebuddy-actions/src/TraceBuddyActions'
 import { PhotoSaveFlow, isPhotoSaveBusy, samePhotoItem } from './photoSaveFlow'
@@ -22,12 +22,30 @@ export function photoSaveHoldProps(start: () => void) {
     delayLongPress: photoSaveHoldMs,
     // Web has no native Photos gate, so a click there only explains that saving isn't available.
     onPress: () => { if (Platform.OS === 'web') start() },
-    onLongPress: start,
-    accessibilityHint: 'Hold to save a copy to Photos. A grown-up answers a question first.',
-    accessibilityActions: [{ name: 'activate' as const, label: 'Save to Photos' }],
+    onLongPress: start as (() => void) | undefined,
+    accessibilityHint: Platform.OS === 'web'
+      ? 'Explains that saving to Photos isn’t available in the browser.'
+      : 'Touch and hold, or activate, to start. A grown-up answers a question before anything is saved.',
+    accessibilityActions: [{ name: 'activate' as const, label: 'Save to Photos' }] as { name: 'activate'; label: string }[],
     onAccessibilityAction: ({ nativeEvent }: AccessibilityActionEvent) => {
       if (nativeEvent.actionName === 'activate') start()
     },
+  }
+}
+
+/**
+ * The same hold props, or none at all while the button is disabled or busy: no press, no hold and no accessible
+ * activate action, so VoiceOver, TalkBack, Switch Control and keyboards can't start what touch can't.
+ */
+export function photoSaveHoldWhen(hold: ReturnType<typeof photoSaveHoldProps>, enabled: boolean): ReturnType<typeof photoSaveHoldProps> {
+  if (enabled) return hold
+  return {
+    delayLongPress: hold.delayLongPress,
+    onPress: () => undefined,
+    onLongPress: undefined,
+    accessibilityHint: 'Not available right now.',
+    accessibilityActions: [],
+    onAccessibilityAction: () => undefined,
   }
 }
 
@@ -91,7 +109,29 @@ export function usePhotoSave({ item, stage, title, renderPreview, beforeStart }:
   }, [flow])
 
   // Another route covering this screen (it stays mounted underneath) ends the flow, not just unmounting.
-  useFocusEffect(useCallback(() => () => flow.end('left'), [flow]))
+  const focused = useRef(true)
+  useFocusEffect(useCallback(() => {
+    focused.current = true
+    return () => {
+      focused.current = false
+      flow.end('left')
+    }
+  }, [flow]))
+
+  // When the sheet closes on this screen, focus returns to the Save button that started it, if it's still there.
+  const returnFocus = useRef<View>(null)
+  const open = state.step !== 'idle'
+  const wasOpen = useRef(open)
+  useEffect(() => {
+    const closed = wasOpen.current && !open
+    wasOpen.current = open
+    if (!closed || !focused.current || AppState.currentState !== 'active') return
+    const frame = requestAnimationFrame(() => {
+      const node = returnFocus.current ? findNodeHandle(returnFocus.current) : null
+      if (node) AccessibilityInfo.setAccessibilityFocus(node)
+    })
+    return () => cancelAnimationFrame(frame)
+  }, [open])
 
   const start = useCallback(() => flow.start(), [flow])
   const holdProps = useMemo(() => photoSaveHoldProps(start), [start])
@@ -103,6 +143,10 @@ export function usePhotoSave({ item, stage, title, renderPreview, beforeStart }:
     /** Ends any open flow. Call it before leaving the screen or closing the surface that shows the button. */
     end,
     busy: isPhotoSaveBusy(state),
+    /** The sheet is showing (a step or a result). Outer Escape and Back handlers stand down while it is. */
+    sheetOpen: open,
+    /** Attach to the Save button so focus can return to it. */
+    returnFocus,
     sheet: <PhotoSaveSheet state={state} flow={flow} title={title} revision={item?.revision ?? null} renderPreview={renderPreview} />,
   }
 }

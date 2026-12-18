@@ -1,28 +1,29 @@
-import { StyleSheet } from 'react-native'
-import type { StyleProp, ViewStyle } from 'react-native'
+import type { Ref } from 'react'
+import type { StyleProp, View, ViewStyle } from 'react-native'
 
 import { CanvasButton } from '../../ui/CanvasButton'
 import { DownloadSimpleIcon } from '../../ui/icons'
-import { Text } from '../../ui/Text'
+import { photoSaveHoldWhen } from './usePhotoSave'
 import type { photoSaveHoldProps } from './usePhotoSave'
 
-/** Save to Photos in the 2.0 screens: same icon, label and place as before, but it needs a hold. */
-export function PhotoSaveButton({ hold: holdProps, busy, disabled, primary, style }: {
+/**
+ * Save to Photos in the 2.0 screens: same icon, label and place as before, but it needs a hold. The label and its
+ * “Hold to save” line stack as on HoldButton; the line hides while busy. Disabled or busy, it offers no press, hold
+ * or accessible activate action at all.
+ */
+export function PhotoSaveButton({ hold: holdProps, busy, disabled, primary, style, ref }: {
   hold: ReturnType<typeof photoSaveHoldProps>
   busy: boolean
   disabled?: boolean
   primary?: boolean
   style?: StyleProp<ViewStyle>
+  /** Focus returns here when the grown-up decision closes. */
+  ref?: Ref<View>
 }) {
-  const { onPress, ...hold } = holdProps
+  const unavailable = !!disabled || busy
+  const { onPress, ...hold } = photoSaveHoldWhen(holdProps, !unavailable)
   return (
-    <CanvasButton glyph={DownloadSimpleIcon} label={busy ? 'Saving…' : 'Save to Photos'} showLabel primary={primary}
-      disabled={disabled || busy} onPress={onPress} hold={hold} style={style}>
-      <Text variant="small" tone={primary ? 'ink' : 'muted'} style={styles.hint}>Hold to save</Text>
-    </CanvasButton>
+    <CanvasButton ref={ref} glyph={DownloadSimpleIcon} label={busy ? 'Saving…' : 'Save to Photos'} showLabel primary={primary}
+      subLabel={busy ? undefined : 'Hold to save'} disabled={unavailable} onPress={onPress} hold={hold} style={style} />
   )
 }
-
-const styles = StyleSheet.create({
-  hint: { flexShrink: 1 },
-})

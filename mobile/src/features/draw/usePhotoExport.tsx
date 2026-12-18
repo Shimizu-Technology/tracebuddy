@@ -130,7 +130,7 @@ export function usePhotoExport(session: SavedPracticeSession | null | undefined)
     )}
   </>
 
-  return { hold: photos.holdProps, end: photos.end, saving: photos.busy, captureView }
+  return { hold: photos.holdProps, end: photos.end, saving: photos.busy, returnFocus: photos.returnFocus, captureView }
 }
 
 const styles = StyleSheet.create({

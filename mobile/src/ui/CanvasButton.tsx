@@ -1,5 +1,5 @@
-import type { ReactNode } from 'react'
-import { StyleSheet } from 'react-native'
+import type { ReactNode, Ref } from 'react'
+import { StyleSheet, View } from 'react-native'
 import type { StyleProp, ViewStyle } from 'react-native'
 
 import { Icon } from './Icon'
@@ -22,12 +22,16 @@ type Props = {
   style?: StyleProp<ViewStyle>
   /** Press props for a deliberate hold (see photoSaveHoldProps). */
   hold?: Pick<PressTargetProps, 'onLongPress' | 'delayLongPress' | 'accessibilityHint' | 'accessibilityActions' | 'onAccessibilityAction'>
+  /** A short second line under the label, stacked as on HoldButton (for example “Hold to save”). */
+  subLabel?: string
+  ref?: Ref<View>
 }
 
-export function CanvasButton({ glyph, label, onPress, selected, disabled, primary, showLabel, haptic, children, style, hold }: Props) {
+export function CanvasButton({ glyph, label, onPress, selected, disabled, primary, showLabel, haptic, children, style, hold, subLabel, ref }: Props) {
   return (
     <PressTarget
       {...hold}
+      ref={ref}
       onPress={onPress}
       accessibilityLabel={label}
       selected={selected}
@@ -36,7 +40,10 @@ export function CanvasButton({ glyph, label, onPress, selected, disabled, primar
       style={[styles.button, primary && styles.primary, selected && styles.selected, showLabel && styles.label, style]}
     >
       <Icon glyph={glyph} />
-      {showLabel && <Text variant="body" style={styles.text}>{label}</Text>}
+      {showLabel && (subLabel ? <View style={styles.stack}>
+        <Text variant="body" style={styles.text}>{label}</Text>
+        <Text variant="small" tone={primary ? 'ink' : 'muted'} style={styles.sub}>{subLabel}</Text>
+      </View> : <Text variant="body" style={styles.text}>{label}</Text>)}
       {children}
     </PressTarget>
   )
@@ -52,4 +59,6 @@ const styles = StyleSheet.create({
   primary: { backgroundColor: theme.colors.coral },
   selected: { backgroundColor: theme.pastels.peach },
   text: { fontFamily: theme.fontFamily[800], flexShrink: 1, textAlign: 'center' },
+  stack: { flexShrink: 1, alignItems: 'center' },
+  sub: { flexShrink: 1, textAlign: 'center' },
 })

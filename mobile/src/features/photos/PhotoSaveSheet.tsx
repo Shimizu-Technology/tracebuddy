@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import type { ComponentRef, ReactNode } from 'react'
 import { AccessibilityInfo, ActivityIndicator, Linking, Modal, Platform, ScrollView, StyleSheet, View, findNodeHandle, useWindowDimensions } from 'react-native'
 import type { ModalProps, Text as NativeText } from 'react-native'
@@ -22,6 +22,11 @@ const syncNote = Platform.OS === 'android'
   ? 'If Google Photos or another photo app backs up this device’s photos, the copy can leave this device.'
   : 'If iCloud Photos or another photo app syncs this library, the copy can leave this device.'
 
+// Shown when Settings can't be opened from here.
+const settingsDirections = Platform.OS === 'android'
+  ? 'Settings didn’t open. Open the Settings app, then Apps, TraceBuddy, Permissions, and allow Photos and videos or Storage.'
+  : 'Settings didn’t open. Open the Settings app, scroll to TraceBuddy, tap Photos, and choose Add Photos Only.'
+
 const working = {
   access: 'Checking Photos access…',
   preparing: 'Getting the picture ready…',
@@ -44,8 +49,10 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview }: 
   const wide = width > height
   const preview = Math.max(120, Math.min(280, wide ? height * 0.5 : width - 96, wide ? width * 0.36 : height * 0.32))
   const open = state.step !== 'idle'
-  const focusKey = state.step === 'challenge' ? `${state.step}-${state.question.id}` : state.step === 'working' ? state.phase
-    : state.step === 'decide' && state.preview === 'failed' ? 'decide-failed' : state.step
+  // Focus moves only when the heading itself changes (a new step), never for a new question under the same heading,
+  // so an unchanged heading is not re-read and doesn't cut off the announcement below.
+  const focusKey = state.step === 'working' ? state.phase : state.step === 'decide' && state.preview === 'failed' ? 'decide-failed' : state.step
+  const [settingsHelp, setSettingsHelp] = useState(false)
 
   // Move VoiceOver to each new step's heading so the grown-up hears where they are.
   useEffect(() => {
@@ -56,17 +63,32 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview }: 
     }, 250)
     return () => clearTimeout(timer)
   }, [open, focusKey])
+  useEffect(() => { if (state.step !== 'denied') setSettingsHelp(false) }, [state.step])
 
-  const wrongQuestion = state.step === 'challenge' && state.wrong ? state.question.text : null
+  // Each replacement question is announced exactly once, by its id.
+  const announced = useRef<number | null>(null)
+  const question = state.step === 'challenge' ? state.question : null
+  const wrong = state.step === 'challenge' && state.wrong
   useEffect(() => {
-    if (wrongQuestion) AccessibilityInfo.announceForAccessibility(`That isn’t right, so nothing was saved. ${wrongQuestion.replace('+', 'plus')}`)
-  }, [wrongQuestion])
+    if (!question || !wrong || announced.current === question.id) return
+    announced.current = question.id
+    AccessibilityInfo.announceForAccessibility(`That isn’t right, so nothing was saved. Try this one: ${question.text.replace('+', 'plus')}`)
+  }, [question, wrong])
 
   const cancel = () => flow.end('cancel')
   const close = () => flow.dismiss()
   // Escape, the Android back button and the VoiceOver escape gesture cancel an open step or close a result.
   const escape = () => { if (isPhotoSaveBusy(state)) cancel(); else close() }
   const back = <Button label="Back to my drawing" target="adult" onPress={close} />
+  // Web: Escape answers the topmost sheet first (outer keepsake handlers stand down while it is open).
+  const latestEscape = useRef(escape)
+  useEffect(() => { latestEscape.current = escape })
+  useEffect(() => {
+    if (Platform.OS !== 'web' || !open) return
+    const onKey = (event: KeyboardEvent) => { if (event.key === 'Escape') latestEscape.current() }
+    document.addEventListener('keydown', onKey)
+    return () => document.removeEventListener('keydown', onKey)
+  }, [open])
 
   function body() {
     switch (state.step) {
@@ -85,7 +107,9 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview }: 
         <Text ref={heading} variant="heading" accessibilityRole="header">Grown-ups only</Text>
         <Text tone="muted">A grown-up answers this before a copy goes to Photos.</Text>
         <Text variant="title" style={styles.question} accessibilityLabel={state.question.text.replace('+', 'plus')}>{state.question.text}</Text>
-        {state.wrong ? <Text accessibilityLiveRegion="polite" style={styles.wrong}>That isn’t right, so nothing was saved. Try this one.</Text> : null}
+        {/* Always laid out, shown only after a wrong answer, so the choices never move (announced above, not live). */}
+        <Text style={[styles.wrong, !state.wrong && styles.reserved]} accessibilityElementsHidden={!state.wrong}
+          importantForAccessibility={state.wrong ? 'auto' : 'no-hide-descendants'}>That isn’t right, so nothing was saved. Try this one.</Text>
         <View style={styles.choices}>
           {state.question.choices.map((choice) => {
             const questionId = state.question.id
@@ -108,14 +132,15 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview }: 
           onError: () => flow.previewFailed(flowId),
         }
         const failed = state.preview === 'failed'
-        return <View style={[styles.decision, wide && styles.wideDecision]}>
+        return <View style={styles.decision}>
+          <Text ref={heading} variant="heading" accessibilityRole="header">{failed ? 'The picture didn’t load' : 'Save this picture to Photos?'}</Text>
+          <View style={[styles.decision, wide && styles.wideDecision]}>
           <View accessible accessibilityRole="image" accessibilityLabel={failed ? 'The picture could not load' : `The picture to save: ${title}`}
             accessibilityState={{ busy: state.preview === 'loading' }} style={[styles.preview, { width: preview, height: preview }]}>
             {/* Keyed by flow and revision, so a new picture never inherits an earlier picture's readiness. */}
             {failed ? null : <View key={`${flowId}-${shown}`}>{renderPreview(preview, events)}</View>}
           </View>
           <View style={[styles.details, wide && styles.wideDetails]}>
-            <Text ref={heading} variant="heading" accessibilityRole="header">{failed ? 'The picture didn’t load' : 'Save this picture to Photos?'}</Text>
             {failed ? <Text tone="muted">Nothing was saved. Cancel, then hold Save to Photos to try again. Your drawing stays in My drawings.</Text> : <>
               <View style={styles.facts}>
                 <Text><Text style={styles.strong}>Picture: </Text>{title}</Text>
@@ -130,6 +155,7 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview }: 
             </>}
             <Button label="Cancel" target="adult" variant="quiet" onPress={cancel} style={styles.quiet} />
           </View>
+          </View>
         </View>
       }
       case 'working': return <>
@@ -142,7 +168,8 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview }: 
         <Text tone="muted">TraceBuddy can’t save to Photos until a grown-up allows it in Settings. Nothing was saved, and your drawing is still in My drawings.</Text>
         {back}
         <Button label="Open Settings" target="adult" variant="quiet" style={styles.quiet}
-          onPress={() => void Linking.openSettings().catch(() => undefined)} />
+          onPress={() => void Linking.openSettings().catch(() => setSettingsHelp(true))} />
+        {settingsHelp ? <Text accessibilityLiveRegion="polite">{settingsDirections}</Text> : null}
       </>
       case 'saved': return <>
         <Text ref={heading} variant="heading" accessibilityRole="header">Saved to Photos</Text>
@@ -188,7 +215,8 @@ const styles = StyleSheet.create({
     gap: theme.space.md, padding: theme.space.xl, borderRadius: theme.radius.sheet, backgroundColor: theme.colors.background,
   },
   question: { textAlign: 'center' },
-  wrong: { color: theme.colors.ink, fontFamily: theme.fontFamily[800] },
+  wrong: { color: theme.colors.ink, fontFamily: theme.fontFamily[800], textAlign: 'center' },
+  reserved: { opacity: 0 },
   choices: { flexDirection: 'row', flexWrap: 'wrap', gap: theme.space.sm, justifyContent: 'center' },
   choice: { minWidth: 96, flexGrow: 1 },
   quiet: { borderColor: theme.colors.hairline, borderWidth: theme.border.emphasis },

@@ -57,7 +57,7 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
   const [stamping, setStamping] = useState(false)
   const stampWrite = useRef<Promise<boolean> | null>(null)
   const navigation = useNavigation()
-  const { hold: photoSaveHold, saving, captureView } = usePhotoExport(session)
+  const { hold: photoSaveHold, saving, returnFocus, captureView } = usePhotoExport(session)
   const reduceMotion = useReduceMotion()
   const { width, height, fontScale } = useWindowDimensions()
   const stacked = fontScale >= theme.layout.stackedHeaderFontScale
@@ -100,7 +100,7 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
             </PressTarget>
           ))}
         </View>
-        <PhotoSaveButton hold={photoSaveHold} busy={saving} primary disabled={stamping} />
+        <PhotoSaveButton ref={returnFocus} hold={photoSaveHold} busy={saving} primary disabled={stamping} />
         <View style={[styles.next, stacked && styles.stacked]}>
           <Button label="Keep drawing" variant="quiet" onPress={() => router.back()} style={styles.secondary} disabled={stamping} />
           <Button label="New picture" variant="quiet" onPress={() => router.dismissTo('/')} style={styles.secondary} disabled={stamping} />
