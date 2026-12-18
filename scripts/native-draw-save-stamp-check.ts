@@ -235,3 +235,42 @@ await check('New picture leaves directly from Done with the stamp and no duplica
     editor.unmount()
   }
 })
+
+// New picture could not read the saved record, then the child returned via Keep drawing
+// instead of retrying navigation. Focus alone must reconcile the status as well as the art.
+await check('Keep drawing clears a failed New picture read only when no edits are outstanding', async () => {
+  for (const mode of ['stamped', 'unchanged', 'unsaved'] as const) {
+    const { disk, io } = createDisk()
+    const { library, storage } = openLibrary(io)
+    const first = blank()
+    const editor = mountEditor(library, first, false)
+    editor.stroke('a')
+    assert.equal(await editor.view.saveLatest(), 'saved')
+    editor.done.current = first.sessionId
+    if (mode !== 'unchanged') await storage.savePreviousWorkSession({ ...editor.view.session, stamp: 'star' }, () => true)
+    disk.before = async (op) => { if (op === 'read') throw new Error('Read failed') }
+    assert.equal(await editor.view.saveLatest(), 'failed')
+    assert.equal(editor.render().saveFailed, true)
+
+    const gate = deferred()
+    disk.before = async (op) => { if (op === 'read') await gate.promise }
+    disk.log.length = 0
+    const focus = editor.view.refreshStamp(first.sessionId)
+    editor.done.current = null
+    editor.view.release()
+    if (mode === 'unsaved') editor.stroke('bb')
+    gate.resolve()
+    assert.equal(await focus, true)
+    const view = editor.render()
+    assert.equal(view.saveFailed, mode === 'unsaved', mode)
+    assert.equal(view.dirty, mode === 'unsaved')
+    assert.equal(view.session.stamp, mode === 'unchanged' ? undefined : 'star')
+    assert.equal(disk.log.some((op) => op.startsWith('write ')), false)
+    if (mode === 'unsaved') {
+      assert.equal(await view.saveLatest(), 'saved')
+      assert.deepEqual(strokesOf(await relaunchRead(io, first.sessionId)), [1, 2])
+      assert.equal(editor.render().saveFailed, false)
+    }
+    editor.unmount()
+  }
+})

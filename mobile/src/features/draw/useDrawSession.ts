@@ -91,10 +91,11 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     if (clearing.current || generation.current !== token || lease.current !== held) return true
     if (result.outcome === 'deleted') markRemoved()
     if (result.outcome === 'changed') markChanged()
+    // Focus can recover a failed read without another save, even if the stamp stayed the same.
+    const clean = version === revision.current && revision.current <= savedRevision.current
+    if (result.outcome === 'saved' && clean) setSaveFailed(false)
     const saved = result.stamped
     if (!saved || current.current.stamp !== stamp) return true
-    // With nothing unsaved, the editor now matches the record exactly, so no write is needed.
-    const clean = version === revision.current && revision.current <= savedRevision.current
     current.current = { ...current.current, stamp: saved.stamp, updatedAt: clean ? saved.updatedAt : current.current.updatedAt }
     revision.current += 1
     if (clean) savedRevision.current = revision.current
