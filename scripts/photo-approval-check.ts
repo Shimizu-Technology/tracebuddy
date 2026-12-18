@@ -129,6 +129,9 @@ try { moduleKt = read(kotlinPath); kotlin = moduleKt + ['PhotoStorage.kt', 'Phot
 assert.ok(kotlin, `${kotlinPath} exists`)
 assert.match(kotlin, /^package expo\.modules\.tracebuddyactions$/m)
 assert.equal(moduleKt.match(/AsyncFunction\("/g)?.length, 7, 'watch, whenFocused, open, decide, requestAccess, check and save')
+assert.match(moduleKt, /onViewDetachedFromWindow\(v: View\) \{\s*if \(focusWait === this\) endFocusWait\(false\)/, 'a detached opener retires only its own wait')
+assert.match(moduleKt, /wait\.observer\.removeOnWindowFocusChangeListener\(wait\)/, 'remove from the original window observer')
+assert.match(wrapper, /typeof module\.whenFocused === 'function'/, 'feature-detect the focus wait on older modules')
 // whenFocused only reads a window's focus for the focus return; it never touches an approval or storage.
 assert.doesNotMatch(moduleKt.slice(moduleKt.indexOf('AsyncFunction("whenFocused")'), moduleKt.indexOf('AsyncFunction("open")')), /gate\.|io\./, 'whenFocused changes no approval')
 for (const name of ['watch', 'open', 'decide', 'requestAccess', 'check', 'save']) assert.match(moduleKt, new RegExp(`AsyncFunction\\("${name}"\\)`))

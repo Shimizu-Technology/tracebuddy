@@ -134,6 +134,23 @@ await scenario('old binary without the module: unavailable closes on its frame a
   assert.equal(m.session.active(), false)
 })
 
+for (const change of ['button', 'drawing'] as const) {
+  await scenario(`the shade lifts after the opening ${change} was replaced: no focus jump`, async () => {
+    const { m, closeAndFrame } = await asking()
+    m.flow.end('cancel')
+    closeAndFrame()
+    if (change === 'button') {
+      m.session.buttonRef(null)
+      m.session.buttonRef({ tag: 4 })
+    } else {
+      m.session.updateInputs({ item: { itemId: 'drawing-b', revision: 'r2' }, stage: async () => undefined })
+    }
+    m.native.focusButtonWindow()
+    await tick()
+    assert.deepEqual(m.restored, [], 'the replacement did not open the sheet')
+  })
+}
+
 for (const name of results) console.log(`  ok  ${name}`)
 for (const failure of failures) console.log(`  FAIL  ${failure}`)
 assert.deepEqual(failures, [], `${failures.length} Photos close check(s) failed`)

@@ -151,12 +151,20 @@ internal fun recoveryCases() {
       same(journal.exists(), true, "a file that can't be read: journal kept")
       s.restore(file)
       same(file.length(), 40L, "not removed while unreadable")
+      s.revoke(journal)
+      var partialScans = 0
+      recoverJournal(journal, s.dcim) { partialScans++; true }
+      s.restore(journal)
+      same(partialScans, 0, "an unreadable length cannot authorize indexing a partial file")
+      recoverJournal(journal, s.dcim) { error("short file") }
+      same(file.exists(), false, "once verified short, clean up without indexing")
       val complete = s.file("TraceBuddy-complete.png", 100)
       val other = writeJournal(s.journals, complete.name, 100)!!
       s.revoke(other)
       var scans = 0
       recoverJournal(other, s.dcim) { scans++; true }
       s.restore(other)
+      same(scans, 0, "wait for the length before asking the media scanner")
       same(other.exists(), true, "an unreadable journal stays")
       same(complete.length(), 100L, "and never removes art")
       recoverJournal(other, s.dcim) { scans++; true }

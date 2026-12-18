@@ -136,8 +136,8 @@ internal fun recoverLegacyJournal(expected: Long?, file: RecoveredFile, scan: ()
     found !is Found.Present -> false
     expected != null && found.length < expected ->
       runCatching { file.delete() }.getOrDefault(false) || runCatching { file.probe() }.getOrDefault(Found.Unknown) is Found.Absent
-    // Complete, or a journal that couldn't be read: index what is there; only a known length lets the journal go.
-    else -> runCatching(scan).getOrDefault(false) && expected != null
+    // Until the length is known this could still be an incomplete image. Do not index it.
+    else -> expected != null && runCatching(scan).getOrDefault(false)
   }
   if (handled) runCatching(discardJournal)
 }
@@ -158,7 +158,7 @@ internal fun writeJournal(folder: File, name: String, length: Int): File? = runC
 
 /** At the next start, one journal for a file in `dcim`; `scan` asks the media scanner about it. */
 internal fun recoverJournal(journal: File, dcim: File, scan: (File) -> Boolean) {
-  val expected = runCatching { journal.readText().trim().toLong() }.getOrNull()
+  val expected = runCatching { journal.readText().trim().toLong().takeIf { it > 0 } }.getOrNull()
   val target = File(dcim, journal.name)
   recoverLegacyJournal(expected, FileRecoveredFile(target), { scan(target) }) { journal.delete() }
 }

@@ -73,8 +73,7 @@ class TraceBuddyActionsModule : Module() {
   private var focusListener: ViewTreeObserver.OnWindowFocusChangeListener? = null
   private var attachListener: View.OnAttachStateChangeListener? = null
   // The one wait for a Save button's window to have focus (focus return after the sheet closed), and its promise.
-  private var focusWait: Pair<View, ViewTreeObserver.OnWindowFocusChangeListener>? = null
-  private var focusPromise: Promise? = null
+  private var focusWait: ButtonFocusWait? = null
 
   private val main = Handler(Looper.getMainLooper())
   private val io = PhotoWorker("TraceBuddyActions")
@@ -157,10 +156,7 @@ class TraceBuddyActionsModule : Module() {
       val view = runCatching { appContext.findView<View>(tag) }.getOrNull()
       if (view == null || !view.isAttachedToWindow) return@AsyncFunction promise.resolve(false)
       if (view.hasWindowFocus()) return@AsyncFunction promise.resolve(true)
-      val listener = ViewTreeObserver.OnWindowFocusChangeListener { focused -> if (focused) endFocusWait(true) }
-      view.viewTreeObserver.addOnWindowFocusChangeListener(listener)
-      focusWait = view to listener
-      focusPromise = promise
+      focusWait = ButtonFocusWait(view, promise).also { it.start() }
     }.runOnQueue(Queues.MAIN)
 
     // Issued after the right answer, for the decision window showing it. Only one flow can hold an approval.
@@ -250,13 +246,33 @@ class TraceBuddyActionsModule : Module() {
     attachListener = null
   }
 
-  // Main thread.
+  // Main thread. After detach, view.viewTreeObserver can refer to a different tree.
+  private inner class ButtonFocusWait(val view: View, val promise: Promise) :
+    ViewTreeObserver.OnWindowFocusChangeListener, View.OnAttachStateChangeListener {
+    val observer = view.viewTreeObserver
+
+    fun start() {
+      view.addOnAttachStateChangeListener(this)
+      observer.addOnWindowFocusChangeListener(this)
+    }
+
+    override fun onWindowFocusChanged(focused: Boolean) {
+      if (focused && focusWait === this) endFocusWait(view.isAttachedToWindow && view.hasWindowFocus())
+    }
+
+    override fun onViewDetachedFromWindow(v: View) {
+      if (focusWait === this) endFocusWait(false)
+    }
+
+    override fun onViewAttachedToWindow(v: View) = Unit
+  }
+
   private fun endFocusWait(focused: Boolean) {
-    focusWait?.let { (view, listener) -> view.viewTreeObserver.let { if (it.isAlive) it.removeOnWindowFocusChangeListener(listener) } }
+    val wait = focusWait ?: return
     focusWait = null
-    val promise = focusPromise
-    focusPromise = null
-    promise?.resolve(focused)
+    wait.view.removeOnAttachStateChangeListener(wait)
+    if (wait.observer.isAlive) wait.observer.removeOnWindowFocusChangeListener(wait)
+    wait.promise.resolve(focused)
   }
 
   // Module executor only.

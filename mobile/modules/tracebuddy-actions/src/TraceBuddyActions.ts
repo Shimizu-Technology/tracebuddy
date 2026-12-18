@@ -38,7 +38,7 @@ export const traceBuddyPhotoActions: PhotoActionsNative | null = module?.isAvail
   // Android watches the sheet's window (the notification shade over the question). iOS hears that as inactive.
   ...(Platform.OS === 'android' ? {
     watch: (flowId: string, surface: number | null, order: number) => module.watch(flowId, surface, order),
-    whenFocused: (view: number) => module.whenFocused(view),
+    whenFocused: typeof module.whenFocused === 'function' ? (view: number) => module.whenFocused(view) : undefined,
     // `reason` tells the sheet's own dismissal ('expired') from an interruption; an older binary sends none.
     onInterrupted: (listener: (flowId: string, reason: string) => void) => {
       const subscription = module.addListener('onSurfaceInterrupted', ({ flowId, reason }) => listener(flowId, reason ?? 'unknown'))

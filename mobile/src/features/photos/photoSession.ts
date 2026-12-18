@@ -138,6 +138,7 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
     updateInputs(next: PhotoSaveInputs) {
       const previous = live.item
       live = next
+      if (previous?.itemId !== next.item?.itemId) focusReturn.blurred()
       if (previous && !samePhotoItem(previous, next.item)) {
         flow.itemChanged(next.item)
         if (mounted && focused && env.appState() === 'active') flow.returned()
@@ -203,6 +204,10 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
      */
     active: () => flow.current.step !== 'idle' || presence.present,
     sheetRef: (node: V | null) => { sheet = node },
-    buttonRef: (node: V | null) => { button = node },
+    buttonRef: (node: V | null) => {
+      // The window may regain focus long after dismissal. Only the original button can receive it.
+      if (button !== null && button !== node) focusReturn.blurred()
+      button = node
+    },
   }
 }
