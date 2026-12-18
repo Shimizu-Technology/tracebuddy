@@ -124,13 +124,6 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
   const livePose = useRef<ARPose | null>(null)
   const [owner] = useState(() => ({}))
   const navigation = useNavigation()
-  const exit = useStickExit(handoff, owner)
-  const backToPaper = useCallback(() => {
-    if (router.canGoBack()) router.back()
-    else router.replace({ pathname: '/paper/[id]', params: pictureRouteParams(params) })
-  }, [params])
-  const close = () => exit(backToPaper)
-  useEffect(() => { if (handoff < 0) exit(backToPaper, 'expired') }, [handoff, exit, backToPaper])
   const [toast, setToast] = useState<string | null>(null)
   const [opacity, setOpacity] = useState<number>(paperTheme.fade.initial)
   const fade = useSharedValue<number>(paperTheme.fade.initial)
@@ -165,6 +158,13 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
   }, [metersPerPoint, opacity, pose])
 
   const setChildMode = useChildModeGuard(owner, childMode, useCallback(() => setToast('Hold the lock to unlock first'), []))
+  const exit = useStickExit(handoff, owner, childMode)
+  const backToPaper = useCallback(() => {
+    if (router.canGoBack()) router.back()
+    else router.replace({ pathname: '/paper/[id]', params: pictureRouteParams(params) })
+  }, [params])
+  const close = () => exit(backToPaper)
+  useEffect(() => { if (handoff < 0) exit(backToPaper, 'expired') }, [handoff, exit, backToPaper])
   const dispatch = useCallback((event: StickEvent) => {
     const before = stickRef.current
     const next = stickTransition(before, event)

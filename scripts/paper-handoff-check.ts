@@ -530,17 +530,33 @@ for (const routeExit of ['close', 'system Back', 'blocked New picture', 'expiry'
   }
   const { useStickExit } = loadHookModule<typeof import('../mobile/src/features/paper/useStickExit')>(
     'mobile/src/features/paper/useStickExit.ts', {
-      react: runtime.React,
+      react: { ...runtime.React, useLayoutEffect: runtime.React.useEffect },
       'expo-router': { useNavigation: () => navigation },
       './childModeState': { childModeState: { has: () => locked } },
       '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { endCameraHandoff: (id: number) => calls.push('end ' + id) },
     },
   )
-  const exit = runtime.render(useStickExit, 17, {})
+  const owner = {}
   const back = () => calls.push('back')
+  // Lock is already armed even before the screen commits the locked UI.
+  const exitDuringLock = runtime.render(useStickExit, 17, owner, false)
   beforeRemove!({ defaultPrevented: false })
-  exit(back)
+  exitDuringLock(back)
+  assert.deepEqual(calls, [], 'no revocation while entering child mode')
+  const exitWhileLocked = runtime.render(useStickExit, 17, owner, true)
+  beforeRemove!({ defaultPrevented: false })
+  exitWhileLocked(back)
+  // Unlock updates the synchronous owner flag before React commits the unlocked screen.
+  // Exercise the tougher listener order: the exit listener sees the event *before* the
+  // still-locked navigation guard prevents it.
   locked = false
+  const event = { defaultPrevented: false }
+  const preventWhileLocked = (attempt: typeof event) => { attempt.defaultPrevented = true }
+  for (const listener of [beforeRemove!, preventWhileLocked]) listener(event)
+  assert.equal(event.defaultPrevented, true)
+  exitWhileLocked(back)
+  assert.deepEqual(calls, [], 'no revocation while unlock is still committing')
+  const exit = runtime.render(useStickExit, 17, owner, false)
   beforeRemove!({ defaultPrevented: true })
   assert.deepEqual(calls, [], 'a blocked removal keeps the handoff')
   if (routeExit === 'blocked New picture') {
