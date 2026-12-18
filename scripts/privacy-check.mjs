@@ -120,10 +120,9 @@ async function checkSourceAndNotices(failures) {
   )
 }
 
-async function checkBuiltBundle(failures, bundleDir, extraPatterns = []) {
+async function checkBuiltBundle(failures, bundleDir, env = process.env) {
   const builtFiles = await listFilesRecursive(bundleDir)
   const patterns = [
-    ...extraPatterns,
     { label: 'PostHog cloud host', pattern: /posthog\.com/i },
     { label: 'PostHog SDK reference', pattern: /posthog-js|posthog\.init|__posthog/i },
     { label: 'session recording config', pattern: /disable_session_recording|session_recording/i },
@@ -132,6 +131,11 @@ async function checkBuiltBundle(failures, bundleDir, extraPatterns = []) {
     if (!/\.(html|js|mjs|css)$/i.test(filePath)) continue
     const content = await fs.readFile(filePath, 'utf8')
     const relPath = path.relative(bundleDir, filePath)
+    // Keep configured values out of diagnostics. The static check may run with real build settings.
+    for (const name of ['VITE_PUBLIC_POSTHOG_KEY', 'VITE_PUBLIC_POSTHOG_HOST']) {
+      const value = env[name] || (name === 'VITE_PUBLIC_POSTHOG_KEY' ? DUMMY_ANALYTICS_KEY : undefined)
+      if (value && content.includes(value)) failures.push(`Built asset ${relPath} contains ${name}`)
+    }
     for (const { label, pattern } of patterns) {
       if (pattern.test(content)) {
         failures.push(`Built asset ${relPath} contains ${label}`)
@@ -206,14 +210,34 @@ async function exerciseDrawingSession(page, origin, stopPreview) {
   await page.goto('about:blank')
 }
 
+// Chromium can detach a page before Playwright sees a pagehide beacon. Inspect the
+// browser's network log after shutdown, restricting it to requests from this app.
+async function checkNetworkLog(file, origin, recordRequest) {
+  const { constants, events } = JSON.parse(await fs.readFile(file, 'utf8'))
+  const start = constants.logEventTypes.URL_REQUEST_START_JOB
+  const requests = events.filter(({ type, params }) => type === start && params?.initiator === origin)
+  assert(requests.length > 0, 'Chromium network log did not capture requests from the preview')
+  for (const { params } of requests) recordRequest(params.method, params.url)
+}
+
 async function checkBrowser(failures) {
-  const tempBuildDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tracebuddy-privacy-build-'))
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'tracebuddy-privacy-build-'))
+  const tempBuildDir = path.join(tempDir, 'dist')
+  const networkLog = path.join(tempDir, 'network.json')
   const trapRequests = []
   const forbiddenRequests = new Set()
   const pageErrors = []
   let trapServer
   let previewServer
   let browserServer
+  async function stopBrowser() {
+    if (!browserServer) return
+    const server = browserServer
+    browserServer = undefined
+    await server.close()
+    browserLifecycle('release', server.process().pid)
+  }
+
   try {
     // Only use a local receiver for the configured analytics host.
     const trap = await startServer((req, res) => {
@@ -229,22 +253,16 @@ async function checkBrowser(failures) {
 
     // Build production bundle with a dummy analytics key and the local trap host
     const viteBin = path.join(rootDir, 'node_modules/.bin/vite')
+    const env = {
+      ...process.env,
+      VITE_PUBLIC_POSTHOG_KEY: DUMMY_ANALYTICS_KEY,
+      VITE_PUBLIC_POSTHOG_HOST: trap.origin,
+      VITE_ENABLE_ANALYTICS_IN_DEV: 'true',
+    }
     execFileSync(viteBin, ['build', '--outDir', tempBuildDir, '--emptyOutDir'], {
-      cwd: rootDir,
-      stdio: 'pipe',
-      env: {
-        ...process.env,
-        VITE_PUBLIC_POSTHOG_KEY: DUMMY_ANALYTICS_KEY,
-        VITE_PUBLIC_POSTHOG_HOST: trap.origin,
-        VITE_ENABLE_ANALYTICS_IN_DEV: 'true',
-      },
+      cwd: rootDir, stdio: 'pipe', env,
     })
-
-    // Inspect built bundle for any embedded telemetry key, host, or PostHog code
-    await checkBuiltBundle(failures, tempBuildDir, [
-      { label: 'dummy analytics key', pattern: new RegExp(DUMMY_ANALYTICS_KEY) },
-      { label: 'trap telemetry host', pattern: new RegExp(trap.origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) },
-    ])
+    await checkBuiltBundle(failures, tempBuildDir, env)
 
     function recordRequest(method, url) {
       if (isNonLocalOrTelemetryRequest(url, origin)) {
@@ -265,12 +283,19 @@ async function checkBrowser(failures) {
     })
 
     // Observe the whole Chromium context, including requests initiated by the service worker.
-    browserServer = await chromium.launchServer({ executablePath: findChromeExecutable(), headless: true })
+    browserServer = await chromium.launchServer({
+      executablePath: findChromeExecutable(),
+      headless: true,
+      args: [`--log-net-log=${networkLog}`],
+    })
     browserLifecycle('claim', browserServer.process().pid)
     const browser = await chromium.connect(browserServer.wsEndpoint())
     const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true })
     context.setDefaultTimeout(8_000)
     context.on('request', (request) => recordRequest(request.method(), request.url()))
+    context.on('page', (page) => {
+      page.on('websocket', (socket) => recordRequest('WebSocket', socket.url()))
+    })
     await context.addInitScript(() => {
       document.addEventListener('DOMContentLoaded', () => {
         document.documentElement.style.setProperty('font-size', '200%', 'important')
@@ -288,6 +313,8 @@ async function checkBrowser(failures) {
     })
     await context.close()
     await browser.close()
+    await stopBrowser()
+    await checkNetworkLog(networkLog, origin, recordRequest)
 
     if (trapRequests.length > 0) {
       failures.push(`Local telemetry trap received ${trapRequests.length} request(s): ${JSON.stringify(trapRequests)}`)
@@ -299,13 +326,11 @@ async function checkBrowser(failures) {
       failures.push(`Browser journey emitted page errors: ${pageErrors.join(' | ')}`)
     }
   } finally {
-    if (browserServer) {
-      await browserServer.close()
-      browserLifecycle('release', browserServer.process().pid)
+    try {
+      await Promise.all([stopBrowser(), previewServer?.close(), closeServer(trapServer)])
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true })
     }
-    await previewServer?.close()
-    await closeServer(trapServer)
-    await fs.rm(tempBuildDir, { recursive: true, force: true })
   }
 }
 
