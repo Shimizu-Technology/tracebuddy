@@ -60,7 +60,7 @@ await (async () => {
         },
         'react-native-view-shot': { captureRef: async () => '' },
         'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 47, bottom: 34, left: 0, right: 0 }) },
-        '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { isTraceBuddyARSupported: () => false },
+        '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { isTraceBuddyARSupported: () => false, hasTraceBuddyCamera: () => false },
         '../../devKit': { devKitEnabled: false },
         '../../data/drawingPhotos': { currentDrawingImageUri: (u: string) => u },
         '../../data/paperKeepsake': { discardPaperShot: async () => {}, savePaperKeepsake: async () => {} },
@@ -87,7 +87,8 @@ await (async () => {
           usePaperOptions: () => ({ sheetOpen: false, sheetTop: null, lightLines: false, mirror: false, canUseLightLines: true, stickAvailable: false }),
         },
         './paperTheme': paperThemeModule,
-        './PermissionCard': { PermissionCard: 'PermissionCard' },
+        './PermissionCard': { PermissionCard: 'PermissionCard', CameraBusyCard: 'CameraBusyCard' },
+        './PaperCamera': { PaperCamera: 'PaperCamera' },
         './paperPicture': { resolvePaperPicture: () => ({ key: 'fish', kind: 'drawing', name: 'Fish', aspect: 1, picture: { id: 'fish' } }) },
         './SnapPhoto': { SnapAim: 'SnapAim', SnapReview: 'SnapReview' },
         './snapShots': { createSnapShots: () => ({ drop() {}, close() {}, invalidate() {}, begin() {}, hold() {}, isOpen: () => true }) },
@@ -98,7 +99,7 @@ await (async () => {
         './usePhotoLease': { usePhotoLease: () => {} },
         './useRememberedSetup': { useRememberedSetup: () => setupState },
         './useSceneLift': { useSceneLift: () => ({ style: {}, lift: { dx: shared(0), dy: shared(0), scale: shared(1) } }) },
-        './useStickHandoff': { useStickHandoff: () => ({ handedOff: false, start: () => {} }) },
+        './useStickHandoff': { useStickHandoff: () => ({ handedOff: false, stuck: false, releaseKey: 0, start: () => {}, cancel: () => {}, retry: () => {}, released: () => {}, blocked: () => {} }) },
       },
     )
     const wrapper = activeRt.render(PaperScreen as never, { params: { id: 'fish' } } as never) as { type: (props: Record<string, unknown>) => unknown; props: Record<string, unknown> }

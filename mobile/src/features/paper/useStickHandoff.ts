@@ -51,25 +51,31 @@ export function useStickHandoff(params: PaperParams, photoUri: string | undefine
     }
   }, [clearPending])
 
-  const tryOpen = useCallback(() => {
-    if (!mounted.current || stage.current !== 'waiting' || releasedKey.current !== key.current) return
-    if (paperStore.get().sheetOpen) {
-      if (pending.current.unsubscribe) return
-      pending.current.unsubscribe = paperStore.subscribe(() => {
-        if (paperStore.get().sheetOpen) return
-        pending.current.unsubscribe?.()
-        pending.current.unsubscribe = undefined
-        tryOpen()
-      })
-      return
-    }
+  const isReleased = () => mounted.current && stage.current === 'waiting' && releasedKey.current === key.current
+
+  const openIfReady = useCallback(() => {
     // Closing the native More sheet focuses this screen again a moment later: the focus effect tries again.
-    if (!navigation.isFocused()) return
+    if (!isReleased() || paperStore.get().sheetOpen || !navigation.isFocused()) return
     clearPending()
     stage.current = 'open'
     setStuck(false)
     openStickToPaper(params, photoUri)
   }, [clearPending, navigation, params, photoUri])
+
+  const tryOpen = useCallback(() => {
+    if (!isReleased()) return
+    if (!paperStore.get().sheetOpen) {
+      openIfReady()
+      return
+    }
+    if (pending.current.unsubscribe) return
+    pending.current.unsubscribe = paperStore.subscribe(() => {
+      if (paperStore.get().sheetOpen) return
+      pending.current.unsubscribe?.()
+      pending.current.unsubscribe = undefined
+      openIfReady()
+    })
+  }, [openIfReady])
 
   const armTimer = useCallback(() => {
     if (pending.current.timer) clearTimeout(pending.current.timer)

@@ -1,0 +1,39 @@
+import type { NativeCameraEvent } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
+import type { CameraState } from './useCameraAccess'
+
+export type NativeCameraReading =
+  | { kind: 'ignore' }
+  /** The camera stopped for this release key: Stick to paper may open. */
+  | { kind: 'released' }
+  /** The camera couldn't stop for this key: offer Try again and a way back. */
+  | { kind: 'blocked' }
+  | { kind: 'camera'; camera: CameraState; recheckPermission: boolean }
+
+/**
+ * What a native camera event means for On paper. An event for an earlier release key is stale. While the
+ * screen has let the camera go (`active` false) only the stop, or a failure to stop, matters; the preview's
+ * own state changes only while it is wanted.
+ */
+export function readNativeCamera(event: NativeCameraEvent, current: { active: boolean; releaseKey: number }): NativeCameraReading {
+  if (event.releaseKey !== current.releaseKey) return { kind: 'ignore' }
+  if (!current.active) {
+    if (event.state === 'stopped') return { kind: 'released' }
+    if (event.state === 'failed') return { kind: 'blocked' }
+    return { kind: 'ignore' }
+  }
+  switch (event.state) {
+    case 'live': return { kind: 'camera', camera: 'live', recheckPermission: false }
+    case 'none': return { kind: 'camera', camera: 'none', recheckPermission: false }
+    case 'failed':
+    case 'blocked': return { kind: 'camera', camera: 'error', recheckPermission: false }
+    // Permission went away behind the screen's back: read it again, and don't keep a preview that can't run.
+    case 'denied': return { kind: 'camera', camera: 'error', recheckPermission: true }
+    default: return { kind: 'camera', camera: 'starting', recheckPermission: false }
+  }
+}
+
+/** A camera that hasn't shown frames by now offers Try again. It never starts anything by itself. */
+export const nativeCameraStartMs = 10000
+
+/** Still waiting for frames (or for another camera to let go). */
+export const nativeCameraWaiting = (state: NativeCameraEvent['state'] | null) => state !== 'live' && state !== 'none'

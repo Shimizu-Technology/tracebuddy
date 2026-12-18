@@ -53,6 +53,29 @@ export function PermissionCard({ access, reduceMotion, onAllow, onOpenSettings, 
   )
 }
 
+/**
+ * Stick to paper waits for the ordinary camera to confirm it stopped. If it hasn't, offer Try again and the
+ * way back to the camera; nothing opens by itself.
+ */
+export function CameraBusyCard({ reduceMotion, onRetry, onBack }: { reduceMotion: boolean; onRetry: () => void; onBack: () => void }) {
+  const title = 'The camera is still busy'
+  return (
+    <BottomCard
+      reduceMotion={reduceMotion}
+      accessibilityLabel={title}
+      footer={(
+        <View style={styles.actions}>
+          <Button label="Try again" target="adult" onPress={onRetry} />
+          <Button label="Back to the camera" variant="quiet" target="adult" onPress={onBack} />
+        </View>
+      )}
+    >
+      <Text variant="heading" accessibilityRole="header">{title}</Text>
+      <Text tone="muted">Stick to paper opens once the camera has stopped. Your picture and setup stay as they are.</Text>
+    </BottomCard>
+  )
+}
+
 const styles = StyleSheet.create({
   actions: { gap: theme.space.sm },
 })
