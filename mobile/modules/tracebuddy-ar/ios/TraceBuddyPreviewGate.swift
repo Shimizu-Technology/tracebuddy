@@ -7,6 +7,9 @@ enum TraceBuddyPreviewStep: Equatable, Sendable {
   case hide
   /// Permission went away since the session started: hide, give the camera back and say so.
   case deny
+  /// Everything allows frames except that the preview connection doesn't exist yet: keep them hidden and look
+  /// again shortly (a bounded number of times), since the connection can appear without another layout pass.
+  case waitForConnection
   /// Turn the preview connection to the current interface orientation, then show the frames.
   case orientThenShow
 }
@@ -20,7 +23,8 @@ enum TraceBuddyPreviewGate {
                    appActive: Bool, authorized: Bool, connected: Bool) -> TraceBuddyPreviewStep {
     guard wanted, running else { return .hide }
     guard authorized else { return .deny }
-    guard appActive, !interrupted, !concealed, connected else { return .hide }
+    guard appActive, !interrupted, !concealed else { return .hide }
+    guard connected else { return .waitForConnection }
     return .orientThenShow
   }
 }

@@ -9,7 +9,7 @@ import Animated, { useSharedValue } from 'react-native-reanimated'
 import { captureRef } from 'react-native-view-shot'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
-import { hasTraceBuddyCamera, isTraceBuddyARSupported } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
+import { canAuthorizeCameraRelease, hasTraceBuddyCamera, isTraceBuddyARSupported } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
 import type { TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
 import { devKitEnabled } from '../../devKit'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
@@ -38,7 +38,7 @@ import { paperStore, usePaperOptions } from './paperStore'
 import type { PaperRequest } from './paperStore'
 import { paperTheme } from './paperTheme'
 import { PaperCamera } from './PaperCamera'
-import { CameraBusyCard, PermissionCard } from './PermissionCard'
+import { CameraBusyCard, CameraSwitchingCard, PermissionCard } from './PermissionCard'
 import { resolvePaperPicture } from './paperPicture'
 import type { PaperParams, PaperPicture } from './paperPicture'
 import { SnapAim, SnapReview } from './SnapPhoto'
@@ -138,8 +138,10 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   // Keep a photo's file while it is being traced, taking over the Picture sheet's hand-off.
   const photoUri = picture.kind === 'photo' ? picture.picture.uploadedImage?.uri : undefined
   usePhotoLease(photoUri)
-  // Losing camera permission ends a pending switch; the camera stopping for the switch doesn't.
-  const stick = useStickHandoff(params, photoUri, restartCamera, camera.granted)
+  // Losing camera permission, or the camera failing (its recovery card shows and the preview is gone), ends a
+  // pending switch and refuses new ones, including a stale request from More; the camera stopping for the
+  // switch doesn't. The recovery card's Try again then restarts only the ordinary preview.
+  const stick = useStickHandoff(params, photoUri, restartCamera, camera.granted && !camera.access)
   const { handedOff } = stick
 
   // The guide is hidden while snapping, so the photo is just the child's drawing.
@@ -148,8 +150,9 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   // Child mode keeps the locked alignment through a turn of the device, and hides it until the device turns back.
   const turnedAway = locked && !setup.hydrated
 
-  // Stick to paper needs the native camera's stop confirmation before AR may open.
-  useEffect(() => paperStore.startPicture({ canUseLightLines: picture.kind === 'drawing', stickAvailable: canStickToPaper && arSupported && nativeCamera }), [arSupported, nativeCamera, picture.kind])
+  // Stick to paper needs the native camera's stop confirmation, and a native token for it, before AR may open.
+  const [releaseAuthority] = useState(() => nativeCamera && canAuthorizeCameraRelease())
+  useEffect(() => paperStore.startPicture({ canUseLightLines: picture.kind === 'drawing', stickAvailable: canStickToPaper && arSupported && releaseAuthority }), [arSupported, picture.kind, releaseAuthority])
 
   useEffect(() => {
     void activateKeepAwakeAsync(keepAwakeTag).catch(() => undefined)
@@ -410,6 +413,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
             onCamera={camera.onNativeCamera}
             onReleased={stick.released}
             onBlocked={stick.blocked}
+            onCameraLost={retireSnap}
             onCameraReady={camera.onCameraReady}
             onMountError={camera.onMountError}
           />
@@ -499,7 +503,8 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
         />
       ) : null}
       {/* Permission choices come first: nothing below covers them. */}
-      {stick.stuck && !camera.access ? <CameraBusyCard reduceMotion={reduceMotion} onRetry={stick.retry} onBack={stick.cancel} /> : null}
+      {stick.stuck && !camera.access && !locked ? <CameraBusyCard reduceMotion={reduceMotion} onRetry={stick.retry} onBack={stick.cancel} /> : null}
+      {handedOff && !stick.stuck && !camera.access && !locked ? <CameraSwitchingCard reduceMotion={reduceMotion} onBack={stick.cancel} /> : null}
       {moreCardOpen && controls ? (
         <BottomCard reduceMotion={reduceMotion} onDismiss={closeMore} onHeight={onMoreHeight}
           maxHeight={isPad ? undefined : Math.max(0, stage.height * paperTheme.moreSheetDetent - cardBottom)} accessibilityLabel="More options">

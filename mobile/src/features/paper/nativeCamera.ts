@@ -3,8 +3,11 @@ import type { CameraState } from './useCameraAccess'
 
 export type NativeCameraReading =
   | { kind: 'ignore' }
-  /** The camera stopped for this release key: Stick to paper may open. */
-  | { kind: 'released' }
+  /**
+   * The camera stopped for this release key: Stick to paper may open if the native token is still valid when
+   * the screen consumes it (TraceBuddyReleaseAuthority). Older builds send no token and never open it.
+   */
+  | { kind: 'released'; token: number | undefined }
   /** The camera couldn't stop for this key: offer Try again and a way back. */
   | { kind: 'blocked' }
   | { kind: 'camera'; camera: CameraState; recheckPermission: boolean }
@@ -20,7 +23,7 @@ export function readNativeCamera(event: NativeCameraEvent, current: { active: bo
   if (!current.active) {
     // A stop reported while the app is inactive authorizes nothing; the screen ends that attempt when it hears
     // about the interruption, and Try again asks under a new key.
-    if (event.state === 'stopped') return event.foreground === false ? { kind: 'ignore' } : { kind: 'released' }
+    if (event.state === 'stopped') return event.foreground === false ? { kind: 'ignore' } : { kind: 'released', token: event.releaseToken }
     if (event.state === 'failed') return { kind: 'blocked' }
     return { kind: 'ignore' }
   }
@@ -37,6 +40,9 @@ export function readNativeCamera(event: NativeCameraEvent, current: { active: bo
 
 /** A camera that hasn't shown frames by now offers Try again. It never starts anything by itself. */
 export const nativeCameraStartMs = 10000
+
+/** Frames are showing, or there is no camera and the stand-in shows: Snap may be in progress. */
+export const nativeCameraReady = (state: NativeCameraEvent['state'] | null) => state === 'live' || state === 'none'
 
 /** Still waiting for frames (or for another camera to let go). */
 export const nativeCameraWaiting = (state: NativeCameraEvent['state'] | null) => state !== 'live' && state !== 'none'

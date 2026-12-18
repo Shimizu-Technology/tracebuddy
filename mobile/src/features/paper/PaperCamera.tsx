@@ -6,7 +6,7 @@ import { useNavigation } from 'expo-router'
 
 import TraceBuddyCameraView from '../../../modules/tracebuddy-ar/src/TraceBuddyCameraView'
 import type { NativeCameraState, TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
-import { nativeCameraStartMs, nativeCameraWaiting, readNativeCamera } from './nativeCamera'
+import { nativeCameraReady, nativeCameraStartMs, nativeCameraWaiting, readNativeCamera } from './nativeCamera'
 import type { CameraState } from './useCameraAccess'
 
 type Props = {
@@ -18,8 +18,13 @@ type Props = {
   expoRef: RefObject<CameraView | null>
   nativeRef: RefObject<TraceBuddyCameraHandle | null>
   onCamera: (camera: CameraState, recheckPermission: boolean) => void
-  onReleased: (releaseKey: number) => void
+  onReleased: (releaseKey: number, releaseToken: number | undefined) => void
   onBlocked: (releaseKey: number) => void
+  /**
+   * The wanted camera stopped showing frames (interrupted, starting again, failed, denied). Called from the
+   * native event itself, so a loss followed by "live" before React renders still retires Snap.
+   */
+  onCameraLost: () => void
   onCameraReady: () => void
   onMountError: () => void
 }
@@ -29,12 +34,14 @@ type Props = {
  * it can confirm that its session stopped. It runs only while On paper is the screen in front (or under its
  * own More sheet).
  */
-export function PaperCamera({ native, wanted, releaseKey, expoRef, nativeRef, onCamera, onReleased, onBlocked, onCameraReady, onMountError }: Props) {
+export function PaperCamera({ native, wanted, releaseKey, expoRef, nativeRef, onCamera, onReleased, onBlocked, onCameraLost, onCameraReady, onMountError }: Props) {
   const covered = useCoveredByScreen()
   const active = wanted && !covered
   const current = useRef({ active, releaseKey })
   useEffect(() => { current.current = { active, releaseKey } }, [active, releaseKey])
   const [state, setState] = useState<NativeCameraState | null>(null)
+  // The last delivered event for the wanted camera showed frames. Updated per event, not per render.
+  const showing = useRef(false)
 
   // Waiting too long for frames (or for another camera to let go) offers Try again; it never starts anything.
   const waiting = native && active && nativeCameraWaiting(state)
@@ -45,7 +52,11 @@ export function PaperCamera({ native, wanted, releaseKey, expoRef, nativeRef, on
   }, [onCamera, waiting])
 
   if (!native) {
-    return <CameraView ref={expoRef} style={StyleSheet.absoluteFill} facing="back" autofocus="on" onCameraReady={onCameraReady} onMountError={onMountError} />
+    return <CameraView ref={expoRef} style={StyleSheet.absoluteFill} facing="back" autofocus="on" onCameraReady={onCameraReady}
+      onMountError={() => {
+        onCameraLost()
+        onMountError()
+      }} />
   }
   return (
     <TraceBuddyCameraView
@@ -56,7 +67,12 @@ export function PaperCamera({ native, wanted, releaseKey, expoRef, nativeRef, on
       onCameraState={({ nativeEvent }) => {
         const reading = readNativeCamera(nativeEvent, current.current)
         if (nativeEvent.releaseKey === current.current.releaseKey) setState(nativeEvent.state)
-        if (reading.kind === 'released') onReleased(nativeEvent.releaseKey)
+        if (reading.kind === 'camera') {
+          const ready = nativeCameraReady(nativeEvent.state)
+          if (showing.current && !ready) onCameraLost()
+          showing.current = ready
+        } else if (!current.current.active) showing.current = false
+        if (reading.kind === 'released') onReleased(nativeEvent.releaseKey, reading.token)
         if (reading.kind === 'blocked') onBlocked(nativeEvent.releaseKey)
         if (reading.kind === 'camera') onCamera(reading.camera, reading.recheckPermission)
       }}

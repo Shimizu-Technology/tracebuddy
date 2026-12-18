@@ -90,6 +90,18 @@ await (async () => {
     let focusEffect: (() => void | (() => void)) | null = null
     let focusCleanup: void | (() => void)
     const navigation = { isFocused: () => focus.focused }
+    // TraceBuddyReleaseAuthority's contract: one valid token, used once, revoked when the app resigns active.
+    const authority = {
+      issued: 0,
+      valid: null as number | null,
+      certify() { authority.issued += 1; authority.valid = authority.issued; return authority.issued },
+      revokeAll() { authority.valid = null },
+      consume(token: number | undefined) {
+        if (token === undefined || token !== authority.valid) return false
+        authority.valid = null
+        return true
+      },
+    }
     const { useStickHandoff } = loadHookModule<typeof import('../mobile/src/features/paper/useStickHandoff')>(
       'mobile/src/features/paper/useStickHandoff.ts',
       {
@@ -99,6 +111,7 @@ await (async () => {
           useNavigation: () => navigation,
           useFocusEffect: (effect: () => void | (() => void)) => { focusEffect = effect },
         },
+        '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { consumeCameraRelease: (token: number | undefined) => authority.consume(token) },
         './paperNavigation': { canStickToPaper: true, openStickToPaper: (...args: unknown[]) => { opened.push(args) } },
         './paperStore': paperStoreModule,
         './paperTheme': paperThemeModule,
@@ -119,6 +132,8 @@ await (async () => {
         screen.render()
       },
       render() { screen.hook = render() },
+      /** The native preview reports its verified stop for `key`, with a fresh token. */
+      stop(key: number) { screen.hook.released(key, authority.certify()) },
       focus() {
         focus.focused = true
         focusCleanup = focusEffect?.()
@@ -132,7 +147,7 @@ await (async () => {
       },
     }
     if (focus.focused) screen.focus()
-    return { screen, timers, opened, restarted: () => restarted, runtime }
+    return { screen, timers, opened, restarted: () => restarted, runtime, authority }
   }
 
   // Waiting starts after this focus began (iPad card: no native sheet, the screen keeps focus), then something
@@ -146,7 +161,7 @@ await (async () => {
     const key = screen.hook.releaseKey
     screen.blur()
     assert.equal(screen.hook.handedOff, false, 'blur while waiting gives the camera back')
-    screen.hook.released(key)
+    screen.stop(key)
     timers.advance(paperTheme.timing.cameraReleaseMs * 2)
     assert.equal(opened.length, 0, 'and AR never opens, even when the old release arrives late')
     assert.equal(timers.pending(), 0)
@@ -169,11 +184,11 @@ await (async () => {
     screen.render()
     assert.notEqual(screen.hook.releaseKey, first, 'Try again asks under a new key')
     assert.equal(screen.hook.stuck, false)
-    screen.hook.released(first)
+    screen.stop(first)
     assert.equal(opened.length, 0, 'a stop for the earlier key is stale')
-    screen.hook.released(screen.hook.releaseKey)
+    screen.stop(screen.hook.releaseKey)
     assert.equal(opened.length, 1, 'the current stop opens AR')
-    screen.hook.released(screen.hook.releaseKey)
+    screen.stop(screen.hook.releaseKey)
     assert.equal(opened.length, 1, 'once')
   }
 
@@ -192,7 +207,7 @@ await (async () => {
     screen.render()
     assert.equal(screen.hook.handedOff, false, 'Back gives the camera back')
     assert.equal(screen.hook.stuck, false)
-    screen.hook.released(key)
+    screen.stop(key)
     assert.equal(opened.length, 0, 'a cancelled switch never revives')
     screen.hook.blocked(key)
     screen.render()
@@ -208,7 +223,7 @@ await (async () => {
     screen.render()
     const key = screen.hook.releaseKey
     focus.focused = false
-    screen.hook.released(key)
+    screen.stop(key)
     assert.equal(opened.length, 0, 'AR doesn\'t open over another screen')
     timers.advance(paperTheme.timing.cameraReleaseMs)
     screen.render()
@@ -226,7 +241,7 @@ await (async () => {
     screen.blur() // More opened over it
     screen.hook.start()
     screen.render()
-    screen.hook.released(screen.hook.releaseKey)
+    screen.stop(screen.hook.releaseKey)
     assert.equal(opened.length, 0, 'not under More')
     paperStore.set({ sheetOpen: false }) // More closes...
     assert.equal(opened.length, 0, 'not before this screen has focus')
@@ -248,7 +263,7 @@ await (async () => {
     paperStore.set({ sheetOpen: false })
     screen.focus()
     assert.equal(opened.length, 0, 'nothing opens before the stop')
-    screen.hook.released(screen.hook.releaseKey)
+    screen.stop(screen.hook.releaseKey)
     assert.equal(opened.length, 1, 'the stop opens AR once More is gone and the screen is in front')
   }
 
@@ -265,12 +280,12 @@ await (async () => {
     assert.equal(screen.hook.handedOff, false, 'interruption cancels the switch')
     assert.notEqual(screen.hook.releaseKey, key, 'and spends its key')
     screen.app('active')
-    screen.hook.released(key)
+    screen.stop(key)
     timers.advance(paperTheme.timing.cameraReleaseMs * 2)
     assert.equal(opened.length, 0, 'a late stop after foregrounding opens nothing')
     screen.hook.start()
     screen.render()
-    screen.hook.released(screen.hook.releaseKey)
+    screen.stop(screen.hook.releaseKey)
     assert.equal(opened.length, 1, 'an intentional retry opens AR')
   }
 
@@ -283,7 +298,7 @@ await (async () => {
     screen.render()
     const key = screen.hook.releaseKey
     screen.app('background', false)
-    screen.hook.released(key)
+    screen.stop(key)
     assert.equal(opened.length, 0, 'not while the app is inactive')
     screen.app('background')
     screen.app('active')
@@ -300,7 +315,7 @@ await (async () => {
     screen.blur()
     screen.hook.start()
     screen.render()
-    screen.hook.released(screen.hook.releaseKey)
+    screen.stop(screen.hook.releaseKey)
     screen.app('inactive')
     screen.app('active')
     paperStore.set({ sheetOpen: false })
@@ -324,7 +339,7 @@ await (async () => {
     assert.equal(screen.hook.stuck, false, 'no busy card over the permission choices')
     assert.equal(screen.hook.handedOff, false, 'the switch is cancelled')
     assert.notEqual(screen.hook.releaseKey, key)
-    screen.hook.released(key)
+    screen.stop(key)
     screen.app('inactive')
     screen.app('active')
     screen.blur()
@@ -337,7 +352,7 @@ await (async () => {
     screen.render()
     screen.hook.start()
     screen.render()
-    screen.hook.released(screen.hook.releaseKey)
+    screen.stop(screen.hook.releaseKey)
     assert.equal(opened.length, 1, 'with permission back, an intentional switch works')
   }
 
@@ -349,8 +364,76 @@ await (async () => {
     screen.render()
     screen.render()
     assert.equal(screen.hook.handedOff, true)
-    screen.hook.released(screen.hook.releaseKey)
+    screen.stop(screen.hook.releaseKey)
     assert.equal(opened.length, 1)
+  }
+  // #93 recheck: the native stop is delivered after the app already resigned active (the native side revoked its
+  // token on willResignActive) but before JavaScript's AppState hears anything. Both cached checks still pass,
+  // so only the token decides: nothing opens, and the attempt ends when AppState catches up.
+  {
+    paperStore.set({ sheetOpen: false })
+    const { screen, opened, authority } = load({ focused: true })
+    screen.hook.start()
+    screen.render()
+    const key = screen.hook.releaseKey
+    const token = authority.certify()
+    authority.revokeAll() // willResignActive, natively, before the event reaches JavaScript
+    screen.hook.released(key, token)
+    assert.equal(opened.length, 0, 'a stop from before the interruption opens nothing')
+    screen.app('inactive')
+    assert.equal(screen.hook.handedOff, false, 'the attempt ends when JavaScript hears')
+    screen.app('active')
+    screen.hook.released(key, token)
+    assert.equal(opened.length, 0, 'nor after coming back')
+  }
+
+  // The same with the app active again before delivery, and JavaScript never seeing "inactive" at all (the
+  // change was coalesced): still nothing, and the busy card's Try again asks the camera for a new stop.
+  {
+    paperStore.set({ sheetOpen: true })
+    const { screen, opened, authority, timers } = load({ focused: true })
+    screen.blur()
+    screen.hook.start()
+    screen.render()
+    const key = screen.hook.releaseKey
+    screen.stop(key) // a valid stop while More is open
+    authority.revokeAll() // resign and become active again, natively, while More is still open
+    paperStore.set({ sheetOpen: false })
+    screen.focus()
+    assert.equal(opened.length, 0, 'the stop was revoked before navigation: nothing opens')
+    timers.advance(paperTheme.timing.cameraReleaseMs)
+    screen.render()
+    assert.equal(screen.hook.stuck, true, 'the wait offers Try again and a way back')
+    screen.hook.retry()
+    screen.render()
+    screen.stop(screen.hook.releaseKey)
+    assert.equal(opened.length, 1, 'a fresh stop for the retry opens Stick to paper')
+  }
+
+  // An older native build sends "stopped" without a token: Stick to paper never opens on it.
+  {
+    paperStore.set({ sheetOpen: false })
+    const { screen, opened } = load({ focused: true })
+    screen.hook.start()
+    screen.render()
+    screen.hook.released(screen.hook.releaseKey, undefined)
+    assert.equal(opened.length, 0, 'no token, no Stick to paper')
+  }
+
+  // A token is used once: a repeated delivery of the same stop after coming back from AR opens nothing.
+  {
+    paperStore.set({ sheetOpen: false })
+    const { screen, opened, authority } = load({ focused: true })
+    screen.hook.start()
+    screen.render()
+    const key = screen.hook.releaseKey
+    const token = authority.certify()
+    screen.hook.released(key, token)
+    assert.equal(opened.length, 1)
+    screen.blur()
+    screen.focus()
+    screen.hook.released(key, token)
+    assert.equal(opened.length, 1, 'a repeated stop never reopens it')
   }
 })()
 

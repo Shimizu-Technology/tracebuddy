@@ -273,7 +273,13 @@ On paper's ordinary preview and guide-free Snap now run on the native camera coo
 - With "The camera is still busy" showing, turn Camera off in Settings and return. Confirm the camera card (Open Settings, Draw on the screen instead) and Close show straight away with no busy card over them, and that Stick to paper doesn't open later by itself. Do the same with the well-done card or a photo in review on screen.
 - Tap Keep it and immediately open Control Center. Confirm review closes back to aiming, no success or failure message appears for that photo when you return, and Snap takes a new photo normally.
 - Start the app for the first time held in landscape and open On paper. Confirm the first frames are already the right way up, also when you turn the device while the camera is still starting.
-- Repeat the switch and photo cases in landscape, with Larger Text at the largest accessibility size and with VoiceOver: the busy card and camera card buttons are reachable and announced.
+- Start Stick to paper and, while "Getting Stick to paper ready" shows, pull down Control Center and dismiss it straight away (or lock and unlock quickly). Confirm Stick to paper does not open by itself afterwards, the ordinary preview or the busy card returns, and Try again then opens it normally.
+- Open the ordinary camera and pull down Control Center while the preview is still starting. Confirm no frames show behind it and the preview starts once you return.
+- Take a photo or leave one in review, then get a phone call or open Siri and dismiss it at once. Confirm review closes back to aiming and no late photo appears.
+- Hold the device in landscape on first launch and watch the first frames: no black preview stays up, and if the camera never shows frames the card offers Try again.
+- When "The camera didn’t start" shows, confirm Stick to paper doesn't start from a More sheet that was already open, and that Try again brings back only the ordinary preview.
+- In Stick to paper without camera permission, confirm Close returns to On paper with the same picture.
+- Repeat the switch and photo cases in landscape, with Larger Text at the largest accessibility size and with VoiceOver: the waiting, busy and camera cards scroll to their buttons, each card's title is announced once, and no locked control is reachable.
 
 Pass if only one camera runs at a time, no stale frame or photo appears, every failure has Try again or a way back, and no cancelled photo or switch comes back.
 

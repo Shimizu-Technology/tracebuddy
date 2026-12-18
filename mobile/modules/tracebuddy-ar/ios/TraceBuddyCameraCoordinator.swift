@@ -49,6 +49,9 @@ final class TraceBuddyCameraCoordinator {
 
   func isHolder(_ generation: Int) -> Bool { ledger.holder?.generation == generation }
 
+  /// The client holds the camera under any generation: granted, still releasing, or stuck after a failed stop.
+  func holdsCamera(_ client: TraceBuddyCameraClient) -> Bool { ledger.holder?.client == ObjectIdentifier(client) }
+
   private func acknowledge(_ generation: Int, stopped: Bool) {
     deliver(ledger.acknowledge(generation, stopped: stopped))
   }
@@ -95,7 +98,8 @@ final class TraceBuddyCameraCoordinator {
 }
 
 enum TraceBuddyCaptureStart: Sendable {
-  case running
+  /// The session runs as `run` (TraceBuddyRunCounter); `interrupted` if it was already interrupted at start.
+  case running(run: Int, interrupted: Bool)
   case noDevice
   case denied
   case failed
@@ -118,6 +122,8 @@ struct TraceBuddyShot: Sendable {
 /// instead of returned, and the stop is reported only after every outstanding still has drained.
 final class TraceBuddyCaptureEngine: NSObject, @unchecked Sendable {
   let session = AVCaptureSession()
+  /// Bumped on the queue at every start and stop; session notifications read it on arrival.
+  let runs = TraceBuddyRunCounter()
   private let queue = DispatchQueue(label: "com.shimizutechnology.tracebuddy.camera")
   private let photoOutput = AVCapturePhotoOutput()
   private let drain = DispatchGroup()
@@ -138,8 +144,9 @@ final class TraceBuddyCaptureEngine: NSObject, @unchecked Sendable {
       guard self.configureIfNeeded() else { return completion(self.hasDevice ? .failed : .noDevice) }
       self.epoch += 1
       self.liveGeneration = generation
+      let run = self.runs.next()
       if !self.session.isRunning { self.session.startRunning() }
-      completion(self.session.isRunning ? .running : .failed)
+      completion(self.session.isRunning ? .running(run: run, interrupted: self.session.isInterrupted) : .failed)
     }
   }
 
@@ -148,6 +155,7 @@ final class TraceBuddyCaptureEngine: NSObject, @unchecked Sendable {
     queue.async {
       self.liveGeneration = nil
       self.epoch += 1
+      self.runs.next()
       if self.session.isRunning { self.session.stopRunning() }
       self.drain.notify(queue: self.queue) { completion(!self.session.isRunning) }
     }

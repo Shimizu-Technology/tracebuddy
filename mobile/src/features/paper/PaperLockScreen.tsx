@@ -37,7 +37,7 @@ import type { ARPose, ScreenPose, StickEvent, StickState } from './paperLockMode
 import { fitPage } from './paperModel'
 import { canDrawInstead, drawOnScreenInstead } from './paperNavigation'
 import { paperTheme } from './paperTheme'
-import { PermissionCard } from './PermissionCard'
+import { CameraPermissionScreen } from './PermissionCard'
 import { pictureRouteParams, resolvePaperPicture } from './paperPicture'
 import type { PaperParams, PaperPicture } from './paperPicture'
 import { useCameraAccess } from './useCameraAccess'
@@ -291,18 +291,17 @@ function PaperLockSession({ picture, params }: { picture: PaperPicture; params: 
   const livePoseNow = arPoseFor(pose, metersPerPoint, arOffsetLimit, opacity)
   const arPose = arPoseToSend(phase, livePoseNow, frozen)
 
-  // Never in child mode: the permission card leads away from the screen.
+  // Never in child mode: the permission card leads away from the screen. Close goes back to On paper.
   if (!camera.granted && camera.access && !childMode) {
     return (
-      <View style={styles.screen}>
-        <PermissionCard
-          access={camera.access}
-          reduceMotion={reduceMotion}
-          onAllow={camera.retry}
-          onOpenSettings={camera.openSettings}
-          onDrawOnScreen={canDrawInstead ? () => drawOnScreenInstead(navigation, params, photoUri) : undefined}
-        />
-      </View>
+      <CameraPermissionScreen
+        access={camera.access}
+        reduceMotion={reduceMotion}
+        onAllow={camera.retry}
+        onOpenSettings={camera.openSettings}
+        onDrawOnScreen={canDrawInstead ? () => drawOnScreenInstead(navigation, params, photoUri) : undefined}
+        onClose={() => router.back()}
+      />
     )
   }
 

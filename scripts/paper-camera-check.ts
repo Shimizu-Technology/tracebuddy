@@ -14,8 +14,9 @@ import { createFakeTimers, createHookRuntime, loadHookModule, ticks } from './pa
   const handedOff = { active: false, releaseKey: 2 }
   const wanted = { active: true, releaseKey: 2 }
   assert.deepEqual(readNativeCamera(event('stopped', 1), handedOff), { kind: 'ignore' }, 'a stop for an earlier key is stale')
-  assert.deepEqual(readNativeCamera(event('stopped'), handedOff), { kind: 'released' })
-  assert.deepEqual(readNativeCamera({ state: 'stopped', releaseKey: 2, foreground: true }, handedOff), { kind: 'released' })
+  assert.deepEqual(readNativeCamera(event('stopped'), handedOff), { kind: 'released', token: undefined }, 'an older build: no token, so nothing can open')
+  assert.deepEqual(readNativeCamera({ state: 'stopped', releaseKey: 2, foreground: true, releaseToken: 9 }, handedOff), { kind: 'released', token: 9 },
+    'the native token for this verified stop travels with it')
   assert.deepEqual(readNativeCamera({ state: 'stopped', releaseKey: 2, foreground: false }, handedOff), { kind: 'ignore' },
     'a stop reported while the app is inactive doesn\'t open Stick to paper')
   assert.deepEqual(readNativeCamera(event('failed'), handedOff), { kind: 'blocked' })
@@ -63,18 +64,23 @@ import { createFakeTimers, createHookRuntime, loadHookModule, ticks } from './pa
     },
     timers,
   )
-  const calls = { camera: [] as [string, boolean][], released: [] as number[], blocked: [] as number[] }
+  const calls = { camera: [] as [string, boolean][], released: [] as number[], tokens: [] as (number | undefined)[], blocked: [] as number[], lost: 0 }
   const onCamera = (camera: string, recheck: boolean) => { calls.camera.push([camera, recheck]) }
-  const onReleased = (key: number) => { calls.released.push(key) }
+  const onReleased = (key: number, token?: number) => { calls.released.push(key); calls.tokens.push(token) }
+  const onCameraLost = () => { calls.lost += 1 }
   const onBlocked = (key: number) => { calls.blocked.push(key) }
-  const props = { native: true, wanted: true, releaseKey: 1, expoRef: { current: null }, nativeRef: { current: null }, onCamera, onReleased, onBlocked, onCameraReady() {}, onMountError() {} }
+  const props = { native: true, wanted: true, releaseKey: 1, expoRef: { current: null }, nativeRef: { current: null }, onCamera, onReleased, onBlocked, onCameraLost, onCameraReady() {}, onMountError() {} }
   let element = runtime.render(PaperCamera as never, props as never) as Element
   const render = (next: Partial<typeof props>) => {
     Object.assign(props, next)
     element = runtime.render(PaperCamera as never, props as never) as Element
   }
-  const send = (state: NativeCameraState, releaseKey = props.releaseKey) => {
-    ;(element.props.onCameraState as (event: { nativeEvent: NativeCameraEvent }) => void)({ nativeEvent: { state, releaseKey } })
+  // Delivered without a render in between: React may batch several native events into one commit.
+  const deliver = (state: NativeCameraState, releaseKey = props.releaseKey, releaseToken?: number) => {
+    ;(element.props.onCameraState as (event: { nativeEvent: NativeCameraEvent }) => void)({ nativeEvent: { state, releaseKey, releaseToken } })
+  }
+  const send = (state: NativeCameraState, releaseKey = props.releaseKey, releaseToken?: number) => {
+    deliver(state, releaseKey, releaseToken)
     render({})
   }
 
@@ -98,8 +104,9 @@ import { createFakeTimers, createHookRuntime, loadHookModule, ticks } from './pa
   send('stopped', 1)
   send('stopping')
   assert.deepEqual(calls.released, [])
-  send('stopped')
+  send('stopped', 2, 41)
   assert.deepEqual(calls.released, [2])
+  assert.deepEqual(calls.tokens, [41], 'the screen gets the token to consume at navigation')
   timers.advance(nativeCameraStartMs * 2)
   assert.deepEqual(calls.camera, [], 'no watchdog and no preview state while handed off')
   send('failed')
@@ -118,6 +125,26 @@ import { createFakeTimers, createHookRuntime, loadHookModule, ticks } from './pa
   listeners.get('focus')?.()
   render({})
   assert.equal(element.props.active, true, 'and coming back asks again')
+
+  // Interrupted and live again before React renders (#93 recheck): Snap is retired on the loss event itself,
+  // not by an effect that a coalesced commit never runs. Once per loss, never for the handed-off camera.
+  render({ wanted: true, releaseKey: 4 })
+  send('live')
+  calls.lost = 0
+  deliver('interrupted')
+  deliver('live')
+  assert.equal(calls.lost, 1, 'the interruption retires Snap even though no render saw it')
+  render({})
+  deliver('starting')
+  deliver('waiting')
+  assert.equal(calls.lost, 2, 'a camera that stops showing frames retires Snap once')
+  deliver('live')
+  deliver('denied')
+  assert.equal(calls.lost, 3, 'losing permission too')
+  render({ wanted: false, releaseKey: 5 })
+  deliver('stopping')
+  deliver('stopped', 5, 42)
+  assert.equal(calls.lost, 3, 'the handed-off camera stopping is not a loss')
 
   // Without the native coordinator, expo-camera as before.
   render({ native: false })
@@ -254,6 +281,190 @@ await (async () => {
   assert.equal(appListeners.size, 0)
   assert.equal(navListeners.size, 0)
   assert.equal(new Set(deleted).size, deleted.length, 'every file deleted exactly once')
+})()
+
+// 4. The same coalesced delivery with Snap in progress (#93 recheck). PaperCamera's loss callback is wired to
+//    PaperScreen's retirement (end the attempt, drop the unkept photo, back to aiming). An open unkept review and
+//    a photo still being taken are both retired by "interrupted" then "live" with no render between them, and
+//    the late photo is deleted once instead of opening review.
+await (async () => {
+  const runtime = createHookRuntime()
+  const navigation = { addListener: () => () => {}, getState: () => ({ index: 0, routes: [{ name: '[id]' }] }) }
+  const NativeView = Symbol('TraceBuddyCameraView')
+  const { PaperCamera } = loadHookModule<typeof import('../mobile/src/features/paper/PaperCamera')>(
+    'mobile/src/features/paper/PaperCamera.tsx',
+    {
+      react: runtime.React,
+      'react/jsx-runtime': { jsx: (type: unknown, props: Record<string, unknown>) => ({ type, props }) },
+      'react-native': { StyleSheet: { absoluteFill: {} } },
+      'expo-camera': { CameraView: 'CameraView' },
+      'expo-router': { useNavigation: () => navigation },
+      '../../../modules/tracebuddy-ar/src/TraceBuddyCameraView': { __esModule: true, default: NativeView },
+      './nativeCamera': nativeCameraModule,
+    },
+    createFakeTimers(),
+  )
+  const deleted: string[] = []
+  const shots = createSnapShots((uri) => { deleted.push(uri) })
+  const screen = { review: null as string | null }
+  const retire = () => {
+    shots.invalidate()
+    shots.drop()
+    screen.review = null
+  }
+  const noop = () => {}
+  const props = { native: true, wanted: true, releaseKey: 0, expoRef: { current: null }, nativeRef: { current: null },
+    onCamera: noop, onReleased: noop, onBlocked: noop, onCameraLost: retire, onCameraReady: noop, onMountError: noop }
+  let element = runtime.render(PaperCamera as never, props as never) as { props: Record<string, unknown> }
+  const deliver = (state: NativeCameraState) =>
+    (element.props.onCameraState as (event: { nativeEvent: NativeCameraEvent }) => void)({ nativeEvent: { state, releaseKey: 0 } })
+  deliver('live')
+  element = runtime.render(PaperCamera as never, props as never) as { props: Record<string, unknown> }
+
+  // An unkept photo in review.
+  const reviewed = await captureShot(shots, async () => ({ uri: 'tmp/review.jpg', width: 4, height: 3 }), async () => ({ width: 1, height: 1 }))
+  assert.equal(reviewed.kind, 'review')
+  screen.review = 'tmp/review.jpg'
+  deliver('interrupted')
+  deliver('live')
+  assert.equal(screen.review, null, 'the unkept review is gone without a render')
+  assert.equal(shots.isReviewing('tmp/review.jpg'), false)
+  assert.deepEqual(deleted, ['tmp/review.jpg'], 'and its file deleted once')
+
+  // A photo in flight completes after the coalesced interruption.
+  element = runtime.render(PaperCamera as never, props as never) as { props: Record<string, unknown> }
+  let finish!: (photo: { uri: string; width: number; height: number }) => void
+  const late = captureShot(shots, () => new Promise((resolve) => { finish = resolve }), async () => ({ width: 1, height: 1 }))
+  deliver('interrupted')
+  deliver('live')
+  finish({ uri: 'tmp/late.jpg', width: 4, height: 3 })
+  assert.deepEqual(await late, { kind: 'stale' }, 'no review opens for it')
+  assert.equal(screen.review, null)
+  assert.deepEqual(deleted, ['tmp/review.jpg', 'tmp/late.jpg'], 'the late photo is deleted once')
+
+  // A new photo afterwards works.
+  element = runtime.render(PaperCamera as never, props as never) as { props: Record<string, unknown> }
+  assert.equal((await captureShot(shots, async () => ({ uri: 'tmp/next.jpg', width: 4, height: 3 }), async () => ({ width: 1, height: 1 }))).kind, 'review')
+  runtime.unmount()
+})()
+
+// 5. The recovery cards (#93 recheck). Their actions scroll with the text instead of sitting in a pinned footer,
+//    so at the largest text sizes in a short landscape card the exit is never pushed out of reach. Each card
+//    announces its title once. Stick to paper's permission screen has Close back to On paper.
+await (async () => {
+  type Node = { type: unknown; props: Record<string, unknown> }
+  const announced: string[] = []
+  const runtime = createHookRuntime()
+  const themeModule = await import('../mobile/src/ui/theme')
+  const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
+  const TopBar = Symbol('TopBar')
+  const cards = loadHookModule<typeof import('../mobile/src/features/paper/PermissionCard')>(
+    'mobile/src/features/paper/PermissionCard.tsx',
+    {
+      react: runtime.React,
+      'react/jsx-runtime': { jsx, jsxs: jsx },
+      'react-native': {
+        AccessibilityInfo: { announceForAccessibility: (text: string) => { announced.push(text) } },
+        StyleSheet: { create: (styles: unknown) => styles },
+        View: 'View',
+      },
+      'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0, bottom: 21, left: 47, right: 47 }) },
+      '../../ui/Button': { Button: 'Button' },
+      '../../ui/Text': { Text: 'Text' },
+      '../../ui/theme': themeModule,
+      './BottomCard': { BottomCard: 'BottomCard' },
+      './PaperControls': { TopBar },
+      './paperTheme': await import('../mobile/src/features/paper/paperTheme'),
+    },
+  )
+  const all = (node: unknown, found: Node[] = []): Node[] => {
+    if (Array.isArray(node)) node.forEach((child) => all(child, found))
+    else if (node && typeof node === 'object' && 'props' in node) {
+      found.push(node as Node)
+      all((node as Node).props.children, found)
+    }
+    return found
+  }
+  const buttons = (tree: Node) => all(tree.props.children).filter((node) => node.type === 'Button').map((node) => node.props.label)
+  const noop = () => {}
+
+  for (const access of ['ask', 'denied', 'unavailable'] as const) {
+    const card = runtime.render(cards.PermissionCard as never, { access, reduceMotion: true, onAllow: noop, onOpenSettings: noop, onDrawOnScreen: noop } as never) as Node
+    assert.equal(card.type, 'BottomCard')
+    assert.equal(card.props.footer, undefined, `${access}: no pinned footer`)
+    assert.equal(buttons(card).length, 2, `${access}: both actions scroll with the text`)
+    assert.ok(buttons(card).includes('Draw on the screen instead'))
+  }
+  const busy = runtime.render(cards.CameraBusyCard as never, { reduceMotion: true, onRetry: noop, onBack: noop } as never) as Node
+  assert.equal(busy.props.footer, undefined)
+  assert.deepEqual(buttons(busy), ['Try again', 'Back to the camera'], 'Try again first, then the way back, in reading order')
+  const switching = runtime.render(cards.CameraSwitchingCard as never, { reduceMotion: true, onBack: noop } as never) as Node
+  assert.equal(switching.props.footer, undefined)
+  assert.deepEqual(buttons(switching), ['Back to the camera'], 'the wait has a way back')
+  runtime.unmount()
+
+  // Announcements: once when a card appears, again only when its title changes.
+  const speech = createHookRuntime()
+  const speaking = loadHookModule<typeof import('../mobile/src/features/paper/PermissionCard')>(
+    'mobile/src/features/paper/PermissionCard.tsx',
+    {
+      react: speech.React,
+      'react/jsx-runtime': { jsx, jsxs: jsx },
+      'react-native': {
+        AccessibilityInfo: { announceForAccessibility: (text: string) => { announced.push(text) } },
+        StyleSheet: { create: (styles: unknown) => styles },
+        View: 'View',
+      },
+      'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
+      '../../ui/Button': { Button: 'Button' },
+      '../../ui/Text': { Text: 'Text' },
+      '../../ui/theme': themeModule,
+      './BottomCard': { BottomCard: 'BottomCard' },
+      './PaperControls': { TopBar },
+      './paperTheme': await import('../mobile/src/features/paper/paperTheme'),
+    },
+  )
+  announced.length = 0
+  speech.render(speaking.PermissionCard as never, { access: 'denied', reduceMotion: true, onAllow: noop, onOpenSettings: noop } as never)
+  speech.render(speaking.PermissionCard as never, { access: 'denied', reduceMotion: true, onAllow: noop, onOpenSettings: noop } as never)
+  assert.deepEqual(announced, ['The camera is off'], 'announced once, not on every render')
+  speech.render(speaking.PermissionCard as never, { access: 'ask', reduceMotion: true, onAllow: noop, onOpenSettings: noop } as never)
+  assert.deepEqual(announced, ['The camera is off', 'Use the camera'], 'a new situation is announced')
+  speech.unmount()
+
+  // Stick to paper's permission screen (not in child mode): Close goes back to On paper, beside the choices.
+  let closed = 0
+  const screen = createHookRuntime()
+  const permissionScreen = loadHookModule<typeof import('../mobile/src/features/paper/PermissionCard')>(
+    'mobile/src/features/paper/PermissionCard.tsx',
+    {
+      react: screen.React,
+      'react/jsx-runtime': { jsx, jsxs: jsx },
+      'react-native': {
+        AccessibilityInfo: { announceForAccessibility: () => {} },
+        StyleSheet: { create: (styles: unknown) => styles },
+        View: 'View',
+      },
+      'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 47, bottom: 34, left: 0, right: 0 }) },
+      '../../ui/Button': { Button: 'Button' },
+      '../../ui/Text': { Text: 'Text' },
+      '../../ui/theme': themeModule,
+      './BottomCard': { BottomCard: 'BottomCard' },
+      './PaperControls': { TopBar },
+      './paperTheme': await import('../mobile/src/features/paper/paperTheme'),
+    },
+  )
+  const tree = screen.render(permissionScreen.CameraPermissionScreen as never, {
+    access: 'denied', reduceMotion: true, onAllow: noop, onOpenSettings: noop, onClose: () => { closed += 1 },
+  } as never) as Node
+  const nodes = all(tree)
+  const close = nodes.find((node) => node.type === TopBar)
+  assert.ok(close, 'Close is on the permission screen')
+  ;(close.props.onClose as () => void)()
+  assert.equal(closed, 1, 'and goes back')
+  assert.equal(close.props.action, undefined, 'no other action beside it')
+  assert.ok(nodes.find((node) => node.type === cards.PermissionCard || node.type === permissionScreen.PermissionCard), 'with the permission choices')
+  screen.unmount()
 })()
 
 console.log('Paper camera checks passed')

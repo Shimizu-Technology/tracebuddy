@@ -23,6 +23,11 @@ export type NativeCameraEvent = {
   releaseKey: number;
   /** The app was active when the event was sent. Builds before #93's review fixes leave it out. */
   foreground?: boolean;
+  /**
+   * With `stopped` only: the one-use native token for this verified stop (TraceBuddyReleaseAuthority). Builds
+   * before the #93 recheck leave it out, and then nothing opens Stick to paper.
+   */
+  releaseToken?: number;
 };
 
 export type NativeCameraPhoto = { uri: string; width: number; height: number };
