@@ -133,7 +133,9 @@ internal class PhotoGate<P : Any>(
    * ready (its window has been seen focused and still is). False: not watched, or watched but not ready yet; JavaScript
    * asks again next frame and keeps the question unanswerable meanwhile.
    */
-  fun watch(flowId: String, order: Long, focusedNow: Boolean, sameView: Boolean): Boolean = locked {
+  fun watch(
+    flowId: String, order: Long, focusedNow: Boolean, sameView: Boolean, onRegister: () -> Unit = {},
+  ): Boolean = locked {
     val current = watch
     if (current != null && order < current.order) return@locked false
     if (current != null && order == current.order) {
@@ -154,6 +156,9 @@ internal class PhotoGate<P : Any>(
     if (flowId in ended) return@locked false
     watch = Watch(flowId, order, seen = focusedNow, live = true)
     focused = focusedNow
+    // Registration and readiness differ. Install listeners even if the dialog is still waiting for focus,
+    // so the next poll recognises the original view and a focus loss between polls is observed.
+    onRegister()
     focusedNow
   }
 

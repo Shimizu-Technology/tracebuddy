@@ -246,6 +246,23 @@ private fun promptCases() {
 // Watch attachment: no approval for a sheet that isn't being watched.
 
 private fun watchCases() {
+  scenario("an unfocused first watch installs the listener before the same view retries") {
+    val h = Harness()
+    h.gate.hostResumed()
+    var registrations = 0
+    fun poll(focused: Boolean): Boolean {
+      val same = registrations > 0
+      return h.gate.watch("flow-1", 1L, focused, same) { registrations++ }
+    }
+    same(poll(false), false, "mount before focus")
+    same(registrations, 1, "watch the view while awaiting focus")
+    same(poll(false), false, "wait without replacing the watch")
+    h.gate.focusChanged(1L, true)
+    same(poll(true), true, "the original sheet can now answer")
+    same(registrations, 1, "only one listener")
+    same(h.reported, emptyList<String>(), "no replacement interruption")
+    check(h.open() != null, "approval opens")
+  }
   scenario("never watched, or watched for another flow: no approval") {
     val h = Harness()
     h.gate.hostResumed()

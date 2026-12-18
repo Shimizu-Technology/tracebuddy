@@ -143,9 +143,7 @@ class TraceBuddyActionsModule : Module() {
       val view = surfaceTag?.let { runCatching { appContext.findView<View>(it) }.getOrNull() } ?: return@AsyncFunction false
       val number = order.toLong()
       val same = surface === view && surfaceOrder == number
-      if (!gate.watch(flowId, number, view.hasWindowFocus(), same)) return@AsyncFunction false
-      if (!same) watchView(view, number)
-      true
+      gate.watch(flowId, number, view.hasWindowFocus(), same) { watchView(view, number) }
     }.runOnQueue(Queues.MAIN)
 
     // Issued after the right answer, for the decision window showing it. Only one flow can hold an approval.
