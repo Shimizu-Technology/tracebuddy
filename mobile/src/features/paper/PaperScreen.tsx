@@ -173,7 +173,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
     void writeLocalSetting(parentSetupSeenKey, () => parentSetupSeenValue, () => true).catch(() => undefined)
   }, [])
 
-  const { persist, recenter, markDirty } = setup
+  const { persist, recenter, markDirty, finishEdit } = setup
   const { start: startStick } = stick
   const onRequest = useCallback((request: PaperRequest) => {
     if (request === 'tips') setTips(true)
@@ -409,7 +409,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
             gestureActive={gestureActive}
             band={band}
             onGestureStart={onGestureStart}
-            onGestureEnd={persist}
+            onGestureEnd={finishEdit}
           />
         ) : null}
       </Animated.View>
@@ -433,7 +433,8 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
         <FadeSlider
           opacity={opacity}
           syncKey={setup.layoutKey}
-          onChangeEnd={persist}
+          onChangeStart={markDirty}
+          onChangeEnd={finishEdit}
           style={[styles.absolute, { right: insets.right + theme.space.md, top: center.y - faderHeight / 2, height: faderHeight }]}
         />
       ) : null}

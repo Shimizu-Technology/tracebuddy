@@ -10,7 +10,7 @@ import {
 } from '../mobile/src/features/paper/paperModel'
 import type { GuideSetup, Point } from '../mobile/src/features/paper/paperModel'
 import { paperTheme } from '../mobile/src/features/paper/paperTheme'
-import { createSetupPersistence } from '../mobile/src/features/paper/setupPersistence'
+import { createSetupStore } from '../mobile/src/features/paper/setupPersistence'
 
 const near = (actual: number, expected: number, tolerance: number, message: string) => assert.ok(Math.abs(actual - expected) <= tolerance, `${message}: ${actual} vs ${expected}`)
 const phone = { width: 390, height: 844 }
@@ -161,11 +161,15 @@ await (async () => {
     tail = result.then(() => undefined, () => undefined)
     return result
   }
-  const persistence = createSetupPersistence(storage, queue)
-  const pendingSave = persistence.save({ orientation: 'portrait', setup: portrait })
-  const loaded = persistence.load()
-  const landscapeSave = loaded.then(() => persistence.save({ orientation: 'landscape', setup: landscape }))
-  await Promise.all([pendingSave, landscapeSave])
+  const store = createSetupStore(storage, queue)
+  store.record('portrait', portrait)
+  const pendingSave = store.save('portrait')
+  const loaded = store.load('landscape')
+  const landscapeSave = loaded.then(() => {
+    store.record('landscape', landscape)
+    return store.save('landscape')
+  })
+  assert.deepEqual(await Promise.all([pendingSave, landscapeSave]), [true, true])
   assert.deepEqual(readRememberedSetup(storage.get(), 'portrait')?.setup, portrait, 'the portrait setup survives the turn')
   assert.deepEqual(readRememberedSetup(storage.get(), 'landscape')?.setup, landscape, 'and the landscape setup is saved beside it')
   assert.deepEqual(readRememberedSetup(await loaded, 'portrait')?.setup, portrait, 'the load saw the save queued before it')

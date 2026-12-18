@@ -1,37 +1,34 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AppState } from 'react-native'
 
-import { readLocalSetting, writeLocalSetting } from '../../data/nativeStorage'
+import { queueDrawingPreferencesOperation, readLocalSetting, writeLocalSettingInQueue } from '../../data/nativeStorage'
 import { savedAlignmentKey } from '../../data/storageKeys'
 import type { GuideValues } from './GuideLayer'
 import { defaultGuideSetup, restoreSetup } from './paperModel'
 import type { GuideSetup, PageOrientation, RestoreGeometry, ScreenOrientation } from './paperModel'
 import { paperTheme } from './paperTheme'
-import { createSetupPersistence } from './setupPersistence'
-import type { OperationQueue } from './setupPersistence'
+import { createSetupStore } from './setupPersistence'
 import { createSetupTracker } from './setupTracker'
 
-// writeLocalSetting already runs on the shared settings queue, so this queue only orders this screen's steps.
-function createQueue(): OperationQueue {
-  let tail: Promise<unknown> = Promise.resolve()
-  return (operation) => {
-    const result = tail.then(operation, operation)
-    tail = result.then(() => undefined, () => undefined)
-    return result
-  }
-}
-
-const persistence = createSetupPersistence({
+// One store for the app, on the shared preferences queue: every read, merge and write is one turn of that queue
+// with in-queue calls, so there is no second writer and nothing re-enters the queue.
+const store = createSetupStore({
   read: () => readLocalSetting(savedAlignmentKey),
-  write: async (raw) => {
-    if (!await writeLocalSetting(savedAlignmentKey, () => raw, () => true)) throw new Error('The setup was not saved')
-  },
-}, createQueue())
+  write: (raw) => writeLocalSettingInQueue(savedAlignmentKey, raw),
+}, queueDrawingPreferencesOperation)
+
+/**
+ * For a reset of the library: forget every unsaved setup edit, and keep saves and loads that started before
+ * from writing or applying anything. Call it when the reset is admitted, before its own queued work runs.
+ */
+export function invalidateRememberedSetup() {
+  store.invalidate()
+}
 
 /**
  * Remembers the last position, size, turn, fade and page for each screen orientation, without Save or Resume
- * buttons (rules in setupTracker). Changes save shortly after they happen, and right away when the screen
- * closes, the app goes to the background or the device turns. While `frozen` (child mode) a turn doesn't load
+ * buttons (rules in setupTracker and setupPersistence). Changes save shortly after they happen, and right away
+ * when the screen closes, the app goes to the background or the device turns. While `frozen` (child mode) a turn doesn't load
  * another setup: the screen keeps the locked alignment and shows it again when the device turns back.
  */
 export function useRememberedSetup(orientation: ScreenOrientation, values: GuideValues, geometry: RestoreGeometry, frozen: boolean) {
@@ -49,7 +46,7 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
   const trackerRef = useRef<ReturnType<typeof createSetupTracker> | null>(null)
   const tracker = useCallback(() => {
     trackerRef.current ??= createSetupTracker({
-      persistence,
+      store,
       read: (): GuideSetup => ({
         x: values.x.get(),
         y: values.y.get(),
@@ -79,14 +76,24 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
     void tracker().flush()
   }, [tracker])
 
-  const markDirty = useCallback(() => tracker().markDirty(), [tracker])
+  const markDirty = useCallback(() => tracker().begin(), [tracker])
+
+  const saveSoon = useCallback(() => {
+    if (timer.current) clearTimeout(timer.current)
+    timer.current = setTimeout(flush, paperTheme.timing.saveDelayMs)
+  }, [flush])
 
   /** A change finished: save it shortly. */
   const persist = useCallback(() => {
     tracker().markDirty()
-    if (timer.current) clearTimeout(timer.current)
-    timer.current = setTimeout(flush, paperTheme.timing.saveDelayMs)
-  }, [flush, tracker])
+    saveSoon()
+  }, [saveSoon, tracker])
+
+  /** A gesture or drag that started with markDirty finished: save it shortly. */
+  const finishEdit = useCallback(() => {
+    tracker().end()
+    saveSoon()
+  }, [saveSoon, tracker])
 
   useEffect(() => {
     if (frozen || tracker().owner() === orientation) return undefined
@@ -110,6 +117,7 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
     attempt()
     return () => {
       active = false
+      tracker().cancelLoad()
       if (retry.current) clearTimeout(retry.current)
     }
   }, [frozen, orientation, tracker])
@@ -147,8 +155,9 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
     hydrated: loaded === orientation,
     loadFailed,
     layoutKey,
-    /** A gesture started: an edit is in progress and a flush now must save it. */
+    /** A gesture or drag started: an edit is in progress and every flush until finishEdit must save it. */
     markDirty,
+    finishEdit,
     persist,
     changePage,
     recenter,

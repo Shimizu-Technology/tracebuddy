@@ -9,6 +9,7 @@ import * as paperThemeModule from '../mobile/src/features/paper/paperTheme'
 import { paperTheme } from '../mobile/src/features/paper/paperTheme'
 import * as setupPersistence from '../mobile/src/features/paper/setupPersistence'
 import * as setupTracker from '../mobile/src/features/paper/setupTracker'
+import { createOperationQueue } from '../mobile/practiceOperations'
 import { createFakeTimers, createHookRuntime, loadHookModule } from './paper-hook-harness'
 
 const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
@@ -39,7 +40,8 @@ await (async () => {
       },
       '../../data/nativeStorage': {
         readLocalSetting: async () => { await tick(); return stored },
-        writeLocalSetting: async (_key: string, serialize: () => string) => { await tick(); stored = serialize(); return true },
+        writeLocalSettingInQueue: async (_key: string, raw: string) => { await tick(); stored = raw },
+        queueDrawingPreferencesOperation: createOperationQueue(),
       },
       '../../data/storageKeys': { savedAlignmentKey: 'tracebuddy.savedAlignment.v1' },
       './paperModel': paperModel,
@@ -175,4 +177,230 @@ await (async () => {
   }
 })()
 
-console.log('Paper hook checks passed: background flush mid-gesture, Stick hand-off focus.')
+// 3. useRememberedSetup through failed saves, turns, leaving and coming back (#52, #87). One module instance
+//    plays the app process: each mount gets a fresh component, the module-level state survives between them.
+await (async () => {
+  type Setup = Partial<GuideSetup>
+  let stored: string | null = null
+  let failWrites = false
+  let readDelay = 1
+  const runtimes: ReturnType<typeof createHookRuntime>[] = []
+  const current = () => runtimes[runtimes.length - 1]
+  const react = new Proxy({}, { get: (_target, name) => (current().React as Record<string | symbol, unknown>)[name] })
+  const appState = new Set<(state: string) => void>()
+  const queue = createOperationQueue()
+  const writeRaw = async (raw: string) => {
+    await tick()
+    if (failWrites) throw new Error('disk full')
+    stored = raw
+  }
+  const nativeStorage = {
+    readLocalSetting: async () => { const value = stored; for (let i = 0; i < readDelay; i += 1) await tick(); return value },
+    writeLocalSetting: (_key: string, serialize: () => string, isCurrent: () => boolean) =>
+      queue(async () => { if (!isCurrent()) return false; await writeRaw(serialize()); return true }),
+    writeLocalSettingInQueue: (_key: string, raw: string) => writeRaw(raw),
+    queueDrawingPreferencesOperation: queue,
+  }
+  const hookModule = loadHookModule<typeof import('../mobile/src/features/paper/useRememberedSetup')>(
+    'mobile/src/features/paper/useRememberedSetup.ts',
+    {
+      react,
+      'react-native': {
+        AppState: {
+          addEventListener: (_type: string, listener: (state: string) => void) => {
+            appState.add(listener)
+            return { remove: () => appState.delete(listener) }
+          },
+        },
+      },
+      '../../data/nativeStorage': nativeStorage,
+      '../../data/storageKeys': { savedAlignmentKey: 'tracebuddy.savedAlignment.v1' },
+      './paperModel': paperModel,
+      './paperTheme': paperThemeModule,
+      './setupPersistence': setupPersistence,
+      './setupTracker': setupTracker,
+    },
+  )
+  const values = { x: shared(0), y: shared(0), scale: shared(1), rotation: shared(0), opacity: shared(0.5) }
+  const geometry = { stage: { width: 390, height: 844 }, rest: { x: 195, y: 400 }, artWidth: 300 }
+  const mount = () => { runtimes.push(createHookRuntime()) }
+  const run = (orientation: ScreenOrientation) => current().render(hookModule.useRememberedSetup, orientation, values as never, geometry, false)
+  const background = () => { for (const listener of appState) listener('background') }
+  const edit = (hook: ReturnType<typeof run>, setup: Setup) => {
+    hook.markDirty()
+    if (setup.x !== undefined) values.x.set(setup.x)
+    if (setup.opacity !== undefined) values.opacity.set(setup.opacity)
+  }
+  const saved = (orientation: ScreenOrientation) => readRememberedSetup(stored, orientation)?.setup
+
+  // Saved before: portrait x 5, landscape x -5.
+  stored = paperModel.serializeRememberedSetup(paperModel.serializeRememberedSetup(null, 'portrait', { ...paperModel.defaultGuideSetup, x: 5 }), 'landscape', { ...paperModel.defaultGuideSetup, x: -5 })
+
+  mount()
+  run('portrait')
+  await ticks()
+  let hook = run('portrait')
+  assert.equal(values.x.get(), 5, 'portrait loads')
+
+  // A fade drag and a move, interrupted by the background while the disk is full.
+  failWrites = true
+  edit(hook, { x: 30, opacity: 0.8 })
+  background()
+  await ticks()
+  assert.equal(saved('portrait')?.x, 5, 'the save failed')
+
+  // Turn away: landscape loads; its own edit also fails to save.
+  run('landscape')
+  await ticks(12)
+  hook = run('landscape')
+  assert.equal(hook.hydrated, true)
+  assert.equal(values.x.get(), -5, 'landscape shows its own setup')
+  edit(hook, { x: -40 })
+  hook.persist()
+  background()
+  await ticks()
+
+  // And back: portrait shows the newest edit, not the older stored record.
+  run('portrait')
+  await ticks(12)
+  hook = run('portrait')
+  assert.equal(hook.hydrated, true)
+  assert.deepEqual({ x: values.x.get(), opacity: values.opacity.get() }, { x: 30, opacity: 0.8 }, 'the failed portrait edit is not replaced by the stored one')
+
+  // Leave and open the screen again, still unable to save: both orientations keep their newest edit.
+  current().unmount()
+  await ticks()
+  mount()
+  run('portrait')
+  await ticks(12)
+  assert.equal(run('portrait').hydrated, true)
+  assert.equal(values.x.get(), 30, 'revisiting portrait keeps the newest edit')
+  run('landscape')
+  await ticks(12)
+  assert.equal(run('landscape').hydrated, true)
+  assert.equal(values.x.get(), -40, 'revisiting landscape keeps the newest edit')
+
+  // The disk recovers: the retry writes the newest setup for each orientation.
+  failWrites = false
+  background()
+  await ticks(12)
+  assert.deepEqual({ portrait: saved('portrait')?.x, opacity: saved('portrait')?.opacity, landscape: saved('landscape')?.x },
+    { portrait: 30, opacity: 0.8, landscape: -40 }, 'the retry saved the newest adjustment for each orientation')
+
+  // A slow read finishes after the screen has closed: it must not touch the guide.
+  current().unmount()
+  await ticks()
+  mount()
+  readDelay = 8
+  values.x.set(999)
+  run('portrait')
+  current().unmount()
+  await ticks(20)
+  assert.equal(values.x.get(), 999, 'a load that finishes after leaving applies nothing')
+  readDelay = 1
+  await ticks()
+})()
+
+// 4. The fade slider marks the setup dirty when a drag starts, so backgrounding mid-drag still saves it.
+await (async () => {
+  const runtime = createHookRuntime()
+  const builders: Record<string, (...args: never[]) => unknown>[] = []
+  const chain = () => {
+    const handlers: Record<string, (...args: never[]) => unknown> = {}
+    builders.push(handlers)
+    const builder: Record<string, unknown> = new Proxy({}, {
+      get: (_target, name: string) => (value: unknown) => {
+        if (typeof value === 'function') handlers[name] = value as never
+        return builder
+      },
+    })
+    return builder
+  }
+  const { FadeSlider } = loadHookModule<typeof import('../mobile/src/features/paper/FadeSlider')>(
+    'mobile/src/features/paper/FadeSlider.tsx',
+    {
+      react: runtime.React,
+      'react/jsx-runtime': { jsx: () => null, jsxs: () => null },
+      'react-native': { StyleSheet: { create: (styles: unknown) => styles }, View: 'View' },
+      'react-native-gesture-handler': { Gesture: { Pan: chain }, GestureDetector: 'GestureDetector' },
+      'react-native-reanimated': { default: { View: 'Animated.View' }, useAnimatedStyle: () => ({}), useSharedValue: (value: number) => runtime.React.useRef(shared(value)).current },
+      'react-native-worklets': { scheduleOnRN: (run: (...args: unknown[]) => void, ...args: unknown[]) => run(...args) },
+      '../../ui/Icon': { Icon: 'Icon' },
+      '../../ui/icons': { SunIcon: 'SunIcon', SunDimIcon: 'SunDimIcon' },
+      '../../ui/theme': await import('../mobile/src/ui/theme'),
+      './paperModel': paperModel,
+      './paperTheme': paperThemeModule,
+    },
+  )
+  const opacity = shared(0.5)
+  let started = 0
+  let ended = 0
+  runtime.render(FadeSlider as never, { opacity, syncKey: 0, onChangeStart: () => { started += 1 }, onChangeEnd: () => { ended += 1 } } as never)
+  const pan = builders[builders.length - 1]
+  assert.ok(pan.onBegin, 'the slider has a drag')
+  ;(pan.onBegin as (event: { y: number }) => void)({ y: 0 })
+  assert.equal(started, 1, 'touching the slider marks the setup dirty before any finish')
+  assert.equal(ended, 0)
+  ;(pan.onFinalize as () => void)()
+  assert.equal(ended, 1)
+})()
+
+// 5. useSceneLift: More opens while two fingers are already on the guide (iPad card). The visible band is set
+//    at once and the guide is pulled into it, without waiting for the fingers to move.
+await (async () => {
+  const runtime = createHookRuntime()
+  let reaction: { prepare: () => unknown; react: (now: never, previous: never) => void } | null = null
+  let previous: unknown = null
+  const step = () => {
+    for (let pass = 0; pass < 5 && reaction; pass += 1) {
+      const now = reaction.prepare()
+      if (previous && JSON.stringify(now) === JSON.stringify(previous)) return
+      const before = previous
+      previous = now
+      reaction.react(now as never, before as never)
+    }
+  }
+  const guideMotion = await import('../mobile/src/features/paper/guideMotion')
+  const theme = await import('../mobile/src/ui/theme')
+  const { useSceneLift } = loadHookModule<typeof import('../mobile/src/features/paper/useSceneLift')>(
+    'mobile/src/features/paper/useSceneLift.ts',
+    {
+      react: runtime.React,
+      'react-native-reanimated': {
+        useSharedValue: <T>(value: T) => {
+          const ref = runtime.React.useRef<{ get: () => T; set: (next: T) => void } | null>(null)
+          if (!ref.current) {
+            let currentValue = value
+            ref.current = { get: () => currentValue, set: (next: T) => { currentValue = next } }
+          }
+          return ref.current
+        },
+        useAnimatedReaction: (prepare: () => unknown, react: (now: never, previous: never) => void) => { reaction = { prepare, react } },
+        useAnimatedStyle: (style: () => unknown) => style,
+        cancelAnimation: () => undefined,
+        withSpring: (value: number) => value,
+      },
+      '../../ui/theme': theme,
+      './guideMotion': guideMotion,
+    },
+  )
+  const stage = { width: 834, height: 1194 }
+  const rest = { x: 417, y: 560 }
+  const page = paperModel.fitPage(stage, 'portrait')
+  const topLimit = 88
+  const cover = 420
+  const values = { x: shared(0), y: shared(380), scale: shared(1), rotation: shared(0) }
+  const gestureActive = shared(1) // fingers already down, guide dragged low
+  const options = (open: boolean) => ({ open, cover, values: values as never, gestureActive: gestureActive as never, rest, page, stage, topLimit, reduceMotion: true })
+  runtime.render(useSceneLift, options(false))
+  step()
+  const lift = runtime.render(useSceneLift, options(true)) // More opens mid-gesture
+  step()
+  const band = lift.band.get()
+  assert.ok(band, 'the band is set when More opens during a gesture')
+  const bounds = guideMotion.frameBounds(page, values.scale.get(), values.rotation.get())
+  assert.ok(rest.y + values.y.get() + bounds.height / 2 <= band.bottom + 1e-6, `the guide is pulled above More at once (${rest.y + values.y.get() + bounds.height / 2} > ${band.bottom})`)
+  assert.ok(rest.y + values.y.get() - bounds.height / 2 >= band.top - 1e-6, 'and stays below the top buttons')
+})()
+
+console.log('Paper hook checks passed: background flush mid-gesture, Stick hand-off focus, setup through failed saves and turns, fade drag start.')

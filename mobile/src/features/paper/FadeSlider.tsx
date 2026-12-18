@@ -16,6 +16,8 @@ type Props = {
   opacity: SharedValue<number>
   /** Changes when the fade is replaced from outside the slider, so the spoken value catches up. */
   syncKey: number
+  /** A drag started: the fade is being edited, so a flush before it ends (background, exit, turn) must save it. */
+  onChangeStart?: () => void
   onChangeEnd: () => void
   style?: StyleProp<ViewStyle>
 }
@@ -23,7 +25,7 @@ type Props = {
 const { fader } = paperTheme.size
 
 /** Picture fade: up for a stronger picture, down for a fainter one. Always on screen while unlocked. */
-export function FadeSlider({ opacity, syncKey, onChangeEnd, style }: Props) {
+export function FadeSlider({ opacity, syncKey, onChangeStart, onChangeEnd, style }: Props) {
   const trackHeight = useSharedValue(1)
   const [percent, setPercent] = useState(() => fadePercent(opacity.get()))
   const [syncedKey, setSyncedKey] = useState(syncKey)
@@ -37,12 +39,16 @@ export function FadeSlider({ opacity, syncKey, onChangeEnd, style }: Props) {
       setPercent(fadePercent(opacity.get()))
       onChangeEnd()
     }
+    const start = () => onChangeStart?.()
     return Gesture.Pan()
       .minDistance(0)
-      .onBegin((event) => { opacity.set(fadeFromTrack(event.y, trackHeight.get())) })
+      .onBegin((event) => {
+        opacity.set(fadeFromTrack(event.y, trackHeight.get()))
+        scheduleOnRN(start)
+      })
       .onChange((event) => { opacity.set(fadeFromTrack(event.y, trackHeight.get())) })
       .onFinalize(() => { scheduleOnRN(settle) })
-  }, [onChangeEnd, opacity, trackHeight])
+  }, [onChangeEnd, onChangeStart, opacity, trackHeight])
 
   const fillStyle = useAnimatedStyle(() => ({ height: `${trackFraction(opacity.get()) * 100}%` }))
   const knobStyle = useAnimatedStyle(() => ({
