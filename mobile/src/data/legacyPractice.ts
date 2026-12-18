@@ -1,5 +1,5 @@
 import { createTextDrawing, drawingById } from '../../../shared'
-import { brushTools, defaultMarkerColor, makePracticeSessionTitle, normalizeSavedPracticeStroke, practiceStrokeWidth } from '../../practiceStorageModel'
+import { brushTools, defaultMarkerColor, makePracticeSessionTitle, normalizeSavedPracticeStroke, practiceStrokeWidth, undatedDrawingTime } from '../../practiceStorageModel'
 import type { BrushToolId, PracticeSource, PracticeStroke, SavedPracticeSession } from '../../practiceStorageModel'
 import { canUseDrawingRecordFile } from './drawingRecords'
 import { makePracticeSource } from './practiceSource'
@@ -116,7 +116,9 @@ export function normalizeLegacyPracticeAutosave(value: unknown, storageKey: stri
   if (!Array.isArray(session.strokes) || strokes.length === 0 || strokes.length !== session.strokes.length) return null
 
   const source = legacyPracticeSource(session.drawingId, session.drawingName, storageKey)
-  const updatedAt = typeof session.updatedAt === 'string' ? session.updatedAt : new Date().toISOString()
+  const updatedAt = typeof session.updatedAt === 'string' && Number.isFinite(Date.parse(session.updatedAt))
+    ? session.updatedAt
+    : undatedDrawingTime
 
   return {
     version: 2,

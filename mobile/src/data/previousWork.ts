@@ -6,6 +6,9 @@ import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { canUseDrawingRecordFile } from './drawingRecords'
 import type { createDrawingRecords } from './drawingRecords'
 import { historicalLegacyPracticeSessionId, legacyPracticeSessionId, normalizeLegacyPracticeAutosave } from './legacyPractice'
+import { isLibraryReplayRepairError, LibraryReplayRepairError, safeReplayOperationId } from './libraryReplay'
+import type { LibraryReplayIntent, LibraryReplayStore, ReplayScope } from './libraryReplay'
+import { drawingImageUris } from './practiceImageCleanup'
 import { legacyPracticeAutosavePrefix, previousWorkIndexKey, previousWorkSessionPrefix } from './storageKeys'
 
 export function previousWorkSessionKey(sessionId: string) {
@@ -114,16 +117,53 @@ export type LeaseStatus = 'current' | 'changed' | 'deleted'
 
 type PreviousWorkIO = Pick<typeof AsyncStorage, 'getAllKeys' | 'getItem' | 'setItem' | 'removeItem'>
 
-export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: ReturnType<typeof createDrawingRecords>) {
+type StagedLegacyUpgradePayload = {
+  kind: 'legacy-autosave-upgrade'
+  legacyKey: string
+  targetSessionId: string
+  historicalSessionId?: string
+  session: SavedPracticeSession
+}
+
+function makeStagedImageSentinel(uris: readonly string[]): SavedPracticeSession {
+  return {
+    version: 2,
+    sessionId: '__staged-image-references__',
+    title: 'Staged',
+    source: { kind: 'custom', drawingId: '__staged__', drawingName: 'Staged', drawingTheme: 'Staged' },
+    createdAt: '1970-01-01T00:00:00.000Z',
+    updatedAt: '1970-01-01T00:00:00.000Z',
+    strokes: [],
+    stickers: uris.map((uri, index) => ({
+      stickerId: `staged-${index}`,
+      kind: 'image',
+      label: 'Staged',
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 100,
+      rotation: 0,
+      opacity: 1,
+      uri,
+    })),
+    canvasWidth: 1000,
+    canvasHeight: 1000,
+    guideOpacity: 0.24,
+    guideOnTop: true,
+    markerColor: '#18243A',
+    markerWidth: 9,
+    brushToolId: 'marker',
+  }
+}
+
+export function createPreviousWorkStorage(
+  storage: PreviousWorkIO,
+  files?: ReturnType<typeof createDrawingRecords>,
+  replay?: LibraryReplayStore,
+) {
   const queuePreviousWorkWrite = createOperationQueue()
 
-  async function readSessionInQueue(id: string, forImageCleanup = false) {
-    const session = await readRecordInQueue(id, forImageCleanup)
-    if (session) readAtRemoval.set(session, removalsOf(id))
-    return session
-  }
-
-  async function readRecordInQueue(id: string, forImageCleanup: boolean) {
+  async function readRecordRawInQueue(id: string, forImageCleanup: boolean) {
     let corrupt: UnreadableDrawingRecordError | undefined
     function tryRecord(raw: string | null, allowTombstone = false) {
       if (raw === null) return null
@@ -145,6 +185,80 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
     return legacy
   }
 
+  async function executeReplayIntentInQueue(intent: LibraryReplayIntent, payloadRaw: string) {
+    if (intent.kind !== 'legacy-autosave-upgrade') {
+      throw new LibraryReplayRepairError(
+        'unsupported-intent',
+        `Unsupported pending library operation: ${intent.kind}`,
+        intent.operationId,
+        intent.targetSessionIds,
+      )
+    }
+    let payload: StagedLegacyUpgradePayload
+    try {
+      const parsed = JSON.parse(payloadRaw) as Partial<StagedLegacyUpgradePayload>
+      const session = normalizePreviousWorkSession(parsed.session)
+      if (
+        parsed.kind !== 'legacy-autosave-upgrade'
+        || typeof parsed.legacyKey !== 'string'
+        || typeof parsed.targetSessionId !== 'string'
+        || !session
+        || session.sessionId !== parsed.targetSessionId
+      ) {
+        throw new Error('Invalid staged legacy upgrade payload')
+      }
+      payload = {
+        kind: 'legacy-autosave-upgrade',
+        legacyKey: parsed.legacyKey,
+        targetSessionId: parsed.targetSessionId,
+        historicalSessionId: typeof parsed.historicalSessionId === 'string' ? parsed.historicalSessionId : undefined,
+        session,
+      }
+    } catch (error) {
+      if (isLibraryReplayRepairError(error)) throw error
+      throw new LibraryReplayRepairError(
+        'corrupt-staged-input',
+        `Staged legacy upgrade payload is unreadable for ${intent.operationId}`,
+        intent.operationId,
+        intent.targetSessionIds,
+      )
+    }
+
+    const existing = await readRecordRawInQueue(payload.targetSessionId, false)
+      ?? (payload.historicalSessionId && payload.historicalSessionId !== payload.targetSessionId
+        ? await readRecordRawInQueue(payload.historicalSessionId, false)
+        : null)
+    if (!existing) {
+      await writeSessionInQueue(payload.session)
+      const verified = await readRecordRawInQueue(payload.targetSessionId, false)
+      if (!verified || drawingSignature(verified) !== drawingSignature(payload.session)) {
+        throw new Error(`Upgraded drawing ${payload.targetSessionId} failed readback verification`)
+      }
+    }
+    if (await storage.getItem(payload.legacyKey) !== null) {
+      await storage.removeItem(payload.legacyKey)
+    }
+    if (await storage.getItem(payload.legacyKey) !== null) {
+      throw new Error(`Legacy drawing key ${payload.legacyKey} could not be removed`)
+    }
+  }
+
+  async function replayPendingInQueue(scope: ReplayScope, onRepairError?: () => void) {
+    if (!replay) return { blockedSessionIds: new Set<string>(), hasRepairError: false }
+    return replay.replayPending({
+      scope,
+      execute: executeReplayIntentInQueue,
+      onRepairError: onRepairError ? () => onRepairError() : undefined,
+    })
+  }
+
+  async function readSessionInQueue(id: string, forImageCleanup = false) {
+    await replayPendingInQueue({ sessionId: id })
+    const session = await readRecordRawInQueue(id, forImageCleanup)
+    if (session) readAtRemoval.set(session, removalsOf(id))
+    return session
+  }
+
   async function listSessionIdsInQueue() {
     const keys = await storage.getAllKeys()
     const oldIds = keys.filter((key) => key.startsWith(previousWorkSessionPrefix)).map((key) => key.slice(previousWorkSessionPrefix.length))
@@ -152,13 +266,45 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
   }
 
   async function readSessionsInQueue(onUnreadable?: () => void, forImageCleanup = false) {
+    const { blockedSessionIds } = await replayPendingInQueue({ all: true }, forImageCleanup ? undefined : onUnreadable)
     // The old index is only a cache. A missing entry or a failed index write
     // cannot hide a committed drawing, even when the index parses correctly.
     const ids = await listSessionIdsInQueue()
     const sessions: SavedPracticeSession[] = []
+    if (forImageCleanup) {
+      for (const id of ids) {
+        if (files && canUseDrawingRecordFile(id)) {
+          for (const copy of ['primary', 'previous'] as const) {
+            const raw = await files.read(id, copy)
+            if (raw !== null) {
+              const session = parseRecord(raw, id, false)
+              if (session) sessions.push(session)
+            }
+          }
+        }
+        const legacyRaw = await storage.getItem(previousWorkSessionKey(id))
+        if (legacyRaw !== null) {
+          const legacySession = parseRecord(legacyRaw, id, true)
+          if (legacySession) sessions.push(legacySession)
+        }
+      }
+      if (replay) {
+        const stagedUris = await replay.collectReferencedImageUris()
+        if (stagedUris.length > 0) sessions.push(makeStagedImageSentinel(stagedUris))
+      }
+      return sessions
+    }
     for (let offset = 0; offset < ids.length; offset += 8) {
       const batch = await Promise.all(ids.slice(offset, offset + 8).map(async (id) => {
-        try { return await readSessionInQueue(id, forImageCleanup) } catch (error) {
+        if (blockedSessionIds.has(id)) {
+          onUnreadable?.()
+          return null
+        }
+        try {
+          const session = await readRecordRawInQueue(id, false)
+          if (session) readAtRemoval.set(session, removalsOf(id))
+          return session
+        } catch (error) {
           if (!onUnreadable) throw error
           onUnreadable()
           return null
@@ -183,12 +329,13 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
   }
 
   async function deleteSessionInQueue(id: string, before?: SavedPracticeSession | null) {
+    await replayPendingInQueue({ sessionId: id })
     // The queue excludes restore and other writers until this check finishes. A failed Start over
     // must keep its editor writable only when we can verify the same committed drawing survived.
     try {
       await removeSessionData(id)
     } catch (error) {
-      const remaining = before && await readSessionInQueue(id).catch(() => null)
+      const remaining = before && await readRecordRawInQueue(id, false).catch(() => null)
       if (!before || !remaining || drawingSignature(remaining) !== drawingSignature(before)) noteRemoval(id)
       throw error
     }
@@ -237,6 +384,7 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
   /** Writes `session` only if the lease still holds, and moves the lease to it. */
   async function writeLeasedInQueue(lease: DrawingLease, session: SavedPracticeSession, isCurrent: OperationGuard): Promise<LeaseStatus | 'revoked'> {
     if (session.sessionId !== lease.id) throw new Error('A lease covers one drawing ID')
+    await replayPendingInQueue({ sessionId: lease.id })
     if (!isCurrent()) return 'revoked'
     const { status, committed } = await checkLeaseInQueue(lease)
     if (status !== 'current') return status
@@ -252,7 +400,16 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
     return isCurrent() ? 'current' : 'revoked'
   }
 
-  async function migrateLegacyPracticeAutosaves(legacyCanvasSize: { width: number; height: number }, isCurrent: OperationGuard, requireWritable = false) {
+  async function migrateLegacyPracticeAutosaves(
+    legacyCanvasSize: { width: number; height: number },
+    isCurrent: OperationGuard,
+    requireWritable = false,
+    onUnreadable?: () => void,
+  ) {
+    const { blockedSessionIds } = await replayPendingInQueue(
+      { all: true },
+      requireWritable ? undefined : onUnreadable ?? (() => undefined),
+    )
     const keys = await storage.getAllKeys()
     for (const key of keys.filter((key) => key.startsWith(legacyPracticeAutosavePrefix))) {
       if (!isCurrent()) return
@@ -269,17 +426,46 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
       }
       const session = normalizeLegacyPracticeAutosave(value, key, legacyCanvasSize)
       if (!session || !isCurrent()) continue
+      const historicalId = historicalLegacyPracticeSessionId(key)
+      const targetSessionIds = historicalId && historicalId !== session.sessionId
+        ? [session.sessionId, historicalId]
+        : [session.sessionId]
+      if (targetSessionIds.some((id) => blockedSessionIds.has(id))) {
+        onUnreadable?.()
+        continue
+      }
       try {
-        // A kill after the drawing write can leave an old autosave behind.
-        // Never overwrite a newer drawing when conversion is retried.
-        const historicalId = historicalLegacyPracticeSessionId(key)
-        const existing = await readSessionInQueue(session.sessionId)
-          ?? (historicalId && historicalId !== session.sessionId ? await readSessionInQueue(historicalId) : null)
-        if (!existing && isCurrent()) await writeSessionInQueue(session)
-        if (isCurrent()) await storage.removeItem(key)
+        if (replay) {
+          const payload: StagedLegacyUpgradePayload = {
+            kind: 'legacy-autosave-upgrade',
+            legacyKey: key,
+            targetSessionId: session.sessionId,
+            historicalSessionId: historicalId,
+            session,
+          }
+          const payloadRaw = JSON.stringify(payload)
+          const intent = await replay.stageAndPublish({
+            operationId: safeReplayOperationId('legacy-upgrade', key),
+            kind: 'legacy-autosave-upgrade',
+            targetSessionIds,
+            targetStorageKeys: [key],
+            referencedImageUris: drawingImageUris(session),
+            payload: payloadRaw,
+          })
+          await executeReplayIntentInQueue(intent, payloadRaw)
+          await replay.completeIntent(intent)
+        } else {
+          // A kill after the drawing write can leave an old autosave behind.
+          // Never overwrite a newer drawing when conversion is retried.
+          const existing = await readRecordRawInQueue(session.sessionId, false)
+            ?? (historicalId && historicalId !== session.sessionId ? await readRecordRawInQueue(historicalId, false) : null)
+          if (!existing && isCurrent()) await writeSessionInQueue(session)
+          if (isCurrent()) await storage.removeItem(key)
+        }
       } catch (error) {
-        // Leave the legacy autosave in place if migration cannot complete.
+        // Leave the legacy autosave and any committed intent in place if migration cannot complete.
         if (requireWritable) throw error
+        if (isLibraryReplayRepairError(error)) onUnreadable?.()
       }
     }
   }
@@ -320,16 +506,18 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
       queuePreviousWorkWrite(() => loadSessionsInQueue(isCurrent)),
     loadPreviousWorkSessionsWithLegacyMigration: (size: { width: number; height: number }, isCurrent: OperationGuard = () => true, onUnreadable?: () => void) =>
       queuePreviousWorkWrite(async () => {
-        await migrateLegacyPracticeAutosaves(size, isCurrent)
+        await migrateLegacyPracticeAutosaves(size, isCurrent, false, onUnreadable)
         return loadSessionsInQueue(isCurrent, onUnreadable)
       }),
     migrateLegacyPracticeAutosavesInQueue: migrateLegacyPracticeAutosaves,
+    replayPendingInQueue,
     savePreviousWorkSession: (session: SavedPracticeSession, isCurrent: OperationGuard) =>
       queuePreviousWorkWrite(async () => {
+        await replayPendingInQueue({ sessionId: session.sessionId })
         // A drawing without a paper photo never replaces a keepsake (a 1.x screen saving it back as ink would
         // lose the photo, and the next sweep would delete its file).
         if (!session.paperPhoto) {
-          const existing = await readSessionInQueue(session.sessionId).catch((error: unknown) => {
+          const existing = await readRecordRawInQueue(session.sessionId, false).catch((error: unknown) => {
             if (isUnreadableDrawingRecordError(error)) return null
             throw error
           })

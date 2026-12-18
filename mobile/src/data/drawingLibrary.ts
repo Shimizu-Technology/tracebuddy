@@ -131,7 +131,7 @@ export function useDrawingLibrary() {
       if (current) {
         setDrawings(sessions)
         setFailed(unreadable)
-        if (!orphanSweepStarted) {
+        if (!unreadable && !orphanSweepStarted) {
           orphanSweepStarted = true
           void cleanupOrphanedDrawingImages()
         }

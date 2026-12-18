@@ -5,6 +5,7 @@ import { createOperationQueue, writeIfCurrent } from '../../practiceOperations'
 import type { OperationGuard } from '../../practiceOperations'
 import { createDrawingRecords, drawingRecordFolder } from './drawingRecords'
 import { createArtFavoritePreference } from './favoritePreference'
+import { createLibraryReplayStore, libraryReplayFolder } from './libraryReplay'
 import { createPreviousWorkStorage } from './previousWork'
 import type { LocalSettingKey } from './storageKeys'
 
@@ -26,7 +27,39 @@ const files = directory ? createDrawingRecords({
   remove: (name) => FileSystem.deleteAsync(directory + name, { idempotent: true }),
 }) : undefined
 
-export const previousWorkStorage = createPreviousWorkStorage(AsyncStorage, files)
+const replayDirectory = FileSystem.documentDirectory && `${FileSystem.documentDirectory}${libraryReplayFolder}/`
+const libraryReplay = replayDirectory ? createLibraryReplayStore({
+  async list(subdir) {
+    const uri = subdir ? `${replayDirectory}${subdir}/` : replayDirectory
+    return (await FileSystem.getInfoAsync(uri)).exists ? FileSystem.readDirectoryAsync(uri) : []
+  },
+  exists: async (path) => (await FileSystem.getInfoAsync(replayDirectory + path)).exists,
+  async read(path) {
+    const uri = replayDirectory + path
+    return (await FileSystem.getInfoAsync(uri)).exists ? FileSystem.readAsStringAsync(uri) : null
+  },
+  async write(path, value) {
+    const uri = replayDirectory + path
+    const parent = uri.slice(0, uri.lastIndexOf('/') + 1)
+    await FileSystem.makeDirectoryAsync(parent, { intermediates: true })
+    await FileSystem.writeAsStringAsync(uri, value)
+  },
+  async moveNoOverwrite(from, to) {
+    const fromUri = replayDirectory + from
+    const toUri = replayDirectory + to
+    if ((await FileSystem.getInfoAsync(toUri)).exists) {
+      throw new Error(`Refusing to overwrite committed intent ${to}`)
+    }
+    const parent = toUri.slice(0, toUri.lastIndexOf('/') + 1)
+    await FileSystem.makeDirectoryAsync(parent, { intermediates: true })
+    // Destination does not exist on the same volume, so iOS moveItem and Android renameTo publish atomically.
+    await FileSystem.moveAsync({ from: fromUri, to: toUri })
+  },
+  remove: (path) => FileSystem.deleteAsync(replayDirectory + path, { idempotent: true }),
+  getFreeDiskSpace: () => FileSystem.getFreeDiskStorageAsync(),
+}) : undefined
+
+export const previousWorkStorage = createPreviousWorkStorage(AsyncStorage, files, libraryReplay)
 
 export const queueDrawingPreferencesOperation = createOperationQueue()
 
