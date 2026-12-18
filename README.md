@@ -66,7 +66,7 @@ TraceBuddy remains deliberately local-first.
 
 - Experimental Paper Lock uses native ARKit and RealityKit on supported iPhones and iPads. Regular camera tracing is available separately.
 - AR sessions, camera frames, anchors, and guide textures are processed on-device and are not persisted or uploaded.
-- No drawing backend, analytics, autocapture, or session replay in web or native family builds. Verified against [the privacy policy](public/privacy.html) by `npm run check:privacy`.
+- The web app has no drawing backend, analytics or session replay. `npm run check:privacy` checks the local web build against [the privacy policy](public/privacy.html) and monitors requests during a drawing session in Chromium. Native builds and the live site need separate checks.
 - No image/video upload
 - No remote or server-side image processing
 - Live preview frames stay local. Snap saves a still when requested. Previous Work, practice strokes, custom words, selected images, favorites, recents, guided-lesson progress, parent-setup completion, and a saved alignment may persist in private browser/app storage until deleted.

@@ -5,13 +5,9 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import {
-  launchBrowser,
-  clickByText,
-  closeBrowser,
-  findChromeExecutable,
-  waitForSelector,
-} from './browser-utils.mjs'
+import { chromium } from 'playwright'
+import { findChromeExecutable } from './browser-utils.mjs'
+import { browserLifecycle } from './browser-lifecycle.mjs'
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const staticOnly = process.argv.includes('--static')
@@ -66,14 +62,35 @@ async function closeServer(server) {
   await new Promise((resolve) => server.close(() => resolve()))
 }
 
+function button(scope, name) {
+  return scope.getByRole('button', { name, exact: true })
+}
+
+async function openGallery(page) {
+  const menu = button(page, 'Menu')
+  if (await menu.isVisible()) await menu.click()
+  await button(page.locator('#main-nav'), 'My drawings').click()
+  await page.locator('.drawings-screen').waitFor()
+}
+
 async function drawStroke(page) {
-  const canvas = await page.$('.practice-canvas')
-  const bounds = await canvas?.boundingBox()
+  const canvas = page.locator('.practice-document')
+  await canvas.waitFor()
+  const bounds = await canvas.boundingBox()
   if (!bounds) throw new Error('Practice canvas is unavailable')
-  await page.mouse.move(bounds.x + 60, bounds.y + 80)
+  await page.mouse.move(bounds.x + bounds.width * 0.3, bounds.y + bounds.height * 0.4)
   await page.mouse.down()
-  await page.mouse.move(bounds.x + 170, bounds.y + 150, { steps: 6 })
+  await page.mouse.move(bounds.x + bounds.width * 0.65, bounds.y + bounds.height * 0.55, { steps: 6 })
   await page.mouse.up()
+  const path = await canvas.locator('.practice-ink path').getAttribute('d')
+  assert(path, 'The drawing has no ink')
+  return path
+}
+
+async function reopenDrawing(page, expectedPath) {
+  await button(page, 'Resume').click()
+  const path = await page.locator('.practice-document .practice-ink path').getAttribute('d')
+  assert(path === expectedPath, 'Reopened drawing did not preserve the stroke')
 }
 
 function isForbiddenTelemetryUrl(rawUrl, previewOrigin, trapOrigin) {
@@ -93,7 +110,7 @@ function isForbiddenTelemetryUrl(rawUrl, previewOrigin, trapOrigin) {
 
 const failures = []
 const trapRequests = []
-const forbiddenRequests = []
+const forbiddenRequests = new Set()
 const pageErrors = []
 
 const tempBuildDir = staticOnly
@@ -101,7 +118,7 @@ const tempBuildDir = staticOnly
   : await fs.mkdtemp(path.join(os.tmpdir(), 'tracebuddy-privacy-build-'))
 let trapServer = null
 let previewServer = null
-let browser = null
+let browserServer = null
 
 try {
   // 1. Static dependency, source, and privacy notice checks
@@ -152,9 +169,8 @@ try {
 
   if (staticOnly) {
     const distDir = path.join(rootDir, 'dist')
-    if (existsSync(distDir)) {
-      await checkBuiltBundle(distDir)
-    }
+    assert(existsSync(path.join(distDir, 'index.html')), 'Run npm run build before check:privacy-static')
+    await checkBuiltBundle(distDir)
     if (failures.length > 0) {
       throw new Error(`Static privacy check failed:\n- ${failures.join('\n- ')}`)
     }
@@ -193,9 +209,17 @@ try {
     { label: 'trap telemetry host', pattern: new RegExp(trap.origin.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')) },
   ])
 
+  function recordRequest(method, url) {
+    if (isForbiddenTelemetryUrl(url, preview.origin, trap.origin)) {
+      forbiddenRequests.add(method + ' ' + url)
+    }
+  }
+
   // 5. Serve built bundle locally
   const preview = await startServer(async (req, res) => {
-    const requestUrl = new URL(req.url || '/', 'http://127.0.0.1')
+    // Chromium can detach the page before reporting a final sendBeacon request.
+    const requestUrl = new URL(req.url || '/', preview.origin)
+    recordRequest(req.method, requestUrl.href)
     const safePath = path.normalize(requestUrl.pathname).replace(/^(\.\.(\/|\\|$))+/, '')
     let filePath = path.join(tempBuildDir, safePath === '/' ? 'index.html' : safePath)
     if (!existsSync(filePath) || (await fs.stat(filePath)).isDirectory()) {
@@ -208,70 +232,49 @@ try {
   })
   previewServer = preview.server
 
-  // 6. Exercise affected web family journey in Chromium and inspect every outgoing request
-  browser = await launchBrowser({
-    executablePath: findChromeExecutable(),
-    headless: true,
-    args: ['--no-sandbox'],
-  })
-  const page = await browser.newPage()
+  // Observe the whole Chromium context, including requests initiated by the service worker.
+  browserServer = await chromium.launchServer({ executablePath: findChromeExecutable(), headless: true })
+  browserLifecycle('claim', browserServer.process().pid)
+  const browser = await chromium.connect(browserServer.wsEndpoint())
+  const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true })
+  context.setDefaultTimeout(8_000)
+  context.on('request', (request) => recordRequest(request.method(), request.url()))
+  const page = await context.newPage()
   page.on('pageerror', (error) => pageErrors.push(error.message))
   page.on('console', (message) => {
-    if (message.type() === 'error') pageErrors.push(`console: ${message.text()}`)
-  })
-  page.on('request', (request) => {
-    const requestUrl = request.url()
-    if (isForbiddenTelemetryUrl(requestUrl, preview.origin, trap.origin)) {
-      forbiddenRequests.push(`${request.method()} ${requestUrl}`)
-    }
+    if (message.type() === 'error') pageErrors.push('console: ' + message.text())
   })
 
   // Mobile 390x844: home, service worker cache, privacy notice, draw, save, reload & reopen
-  await page.setViewport({ width: 390, height: 844, deviceScaleFactor: 2, isMobile: true, hasTouch: true })
-  await page.goto(preview.origin, { waitUntil: 'networkidle0' })
-  await waitForSelector(page, '.hero-screen')
+  await page.goto(preview.origin)
+  await page.locator('.hero-screen').waitFor()
   const heroText = await page.evaluate(() => document.body.innerText)
   assert(!/sign in|log in|cookie consent|accept cookies/i.test(heroText), 'Home screen unexpectedly prompted for sign-in or cookie consent')
 
-  await page.evaluate(async () => {
-    await navigator.serviceWorker.ready
-    if (!navigator.serviceWorker.controller) {
-      await Promise.race([
-        new Promise((resolveController) => navigator.serviceWorker.addEventListener('controllerchange', resolveController, { once: true })),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Service worker did not take control')), 8_000)),
-      ])
-    }
-  })
+  await page.waitForFunction(() => Boolean(navigator.serviceWorker.controller))
 
-  await page.goto(`${preview.origin}/privacy.html`, { waitUntil: 'networkidle0' })
+  await page.goto(`${preview.origin}/privacy.html`)
   const privacyNoticeText = await page.evaluate(() => document.body.innerText)
   assert(
     privacyNoticeText.includes('no accounts, ads, analytics, or tracking'),
     'Served /privacy.html did not show the no-analytics family notice',
   )
 
-  await page.goto(preview.origin, { waitUntil: 'networkidle0' })
-  await waitForSelector(page, '.hero-screen')
-  await clickByText(page, 'Practice on screen')
-  await waitForSelector(page, '.practice-screen')
-  await drawStroke(page)
-  await clickByText(page, 'My drawings', 'nav button')
-  await waitForSelector(page, '.drawings-screen')
-  const savedCardMeta = await page.evaluate(() => document.querySelector('.previous-work-card small')?.textContent ?? '')
-  assert(savedCardMeta.includes('1 strokes'), `Saved drawing metadata missing stroke count: ${savedCardMeta}`)
+  await page.goto(preview.origin)
+  await page.addStyleTag({ content: 'html { font-size: 200% !important }' })
+  await button(page, 'Practice on screen').click()
+  const stroke = await drawStroke(page)
+  await page.setViewportSize({ width: 844, height: 390 })
+  await openGallery(page)
+  await page.reload()
+  await page.locator('.drawings-screen').waitFor()
+  await reopenDrawing(page, stroke)
 
-  await page.reload({ waitUntil: 'networkidle0' })
-  await clickByText(page, 'My drawings', 'nav button')
-  await waitForSelector(page, '.drawings-screen')
-  await clickByText(page, 'Resume')
-  await waitForSelector(page, '.practice-screen')
-
-  // Desktop 1280x800: activities and printable worksheet without telemetry
-  await page.setViewport({ width: 1280, height: 800, deviceScaleFactor: 1 })
-  await page.goto(preview.origin, { waitUntil: 'networkidle0' })
-  await waitForSelector(page, '.hero-screen')
-  await clickByText(page, 'Play together')
-  await waitForSelector(page, '.family-screen')
+  // Desktop activities and worksheet generation
+  await page.setViewportSize({ width: 1280, height: 800 })
+  await page.goto(preview.origin)
+  await page.addStyleTag({ content: 'html { font-size: 200% !important }' })
+  await button(page, 'Play together').click()
   await page.click('[data-family-activity-id="guam-memory-map"]')
   const activityTitle = await page.$eval('.family-feature h2', (node) => node.textContent?.trim())
   assert(activityTitle === 'Guam Memory Map', `Unexpected activity title: ${activityTitle}`)
@@ -287,7 +290,8 @@ try {
       },
     })
   })
-  await clickByText(page, 'Print worksheet')
+  await page.setViewportSize({ width: 800, height: 1280 })
+  await button(page, 'Print worksheet').click()
   const printedHtml = await page.evaluate(() => window.__traceBuddyPrintedHtml)
   assert(
     printedHtml.includes('Guam Memory Map') && printedHtml.includes('TRACEBUDDY WORKSHEET'),
@@ -295,24 +299,25 @@ try {
   )
 
   // Offline reopen after initial caching at 390x844
-  await page.setViewport({ width: 390, height: 844, deviceScaleFactor: 2, isMobile: true, hasTouch: true })
-  await page.setOfflineMode(true)
-  await page.goto(preview.origin, { waitUntil: 'domcontentloaded', timeout: 10_000 })
-  await waitForSelector(page, '.hero-screen')
-  await clickByText(page, 'My drawings', 'nav button')
-  await waitForSelector(page, '.drawings-screen')
-  await clickByText(page, 'Resume')
-  await waitForSelector(page, '.practice-screen')
-  await page.setOfflineMode(false)
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.goto('about:blank')
+  await context.setOffline(true)
+  await page.goto(preview.origin, { waitUntil: 'domcontentloaded' })
+  await page.locator('.hero-screen').waitFor()
+  await openGallery(page)
+  await reopenDrawing(page, stroke)
+  await context.setOffline(false)
 
-  // Give any deferred beacons a short window to flush if present
-  await new Promise((resolve) => setTimeout(resolve, 400))
+  // Keep the observer and trap active through pagehide and unload.
+  await page.goto('about:blank', { waitUntil: 'networkidle' })
+  await context.close()
+  await browser.close()
 
   if (trapRequests.length > 0) {
     failures.push(`Local telemetry trap received ${trapRequests.length} request(s): ${JSON.stringify(trapRequests)}`)
   }
-  if (forbiddenRequests.length > 0) {
-    failures.push(`Observed forbidden/external request(s): ${forbiddenRequests.join(' | ')}`)
+  if (forbiddenRequests.size > 0) {
+    failures.push(`Observed forbidden/external request(s): ${[...forbiddenRequests].join(' | ')}`)
   }
   if (pageErrors.length > 0) {
     failures.push(`Browser journey emitted page errors: ${pageErrors.join(' | ')}`)
@@ -322,9 +327,12 @@ try {
     throw new Error(`Privacy regression check failed:\n- ${failures.join('\n- ')}`)
   }
 
-  console.log('Privacy check passed: production build with configured dummy analytics key emitted zero telemetry/external requests across home, privacy notice, drawing, saving, reopening, family activities, worksheet printing, and offline reopening.')
+  console.log('Privacy check passed: no telemetry or external requests observed with the dummy key across home, privacy notice, drawing, saving, reopening, family activities, worksheet printing, and offline reopening.')
 } finally {
-  if (browser) await closeBrowser(browser)
+  if (browserServer) {
+    await browserServer.close()
+    browserLifecycle('release', browserServer.process().pid)
+  }
   await closeServer(previewServer)
   await closeServer(trapServer)
   if (tempBuildDir) await fs.rm(tempBuildDir, { recursive: true, force: true })
