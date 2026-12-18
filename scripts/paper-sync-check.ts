@@ -272,6 +272,26 @@ function recordGenerations(generations: number[]) {
   assert.deepEqual(guide, [1, 2, 3], 'guide gesture')
 }
 
+// 8f2. A fade drag that begins before the slider's first generation reaches the UI thread (generation 0) is still
+//      retired when the slider's callbacks change, so later moves can't change the fade without a live session.
+{
+  const ui = createUIThread()
+  const runtime = createHookRuntime()
+  const harness = fakes(runtime, ui)
+  const { FadeSlider } = loadHookModule<typeof import('../mobile/src/features/paper/FadeSlider')>('mobile/src/features/paper/FadeSlider.tsx', stubbedModules(harness.modules))
+  const opacity = ui.synced(0.5)
+  const render = (onChangeEnd: () => void) => runtime.render(FadeSlider as never, { opacity, fadeSync: { key: 0, opacity: 0.5 }, onChangeEnd } as never)
+  render(() => {})
+  const pan = () => harness.builders.findLast((handlers) => handlers.onBegin)! as Record<string, (event: { y: number }) => void>
+  pan().onBegin({ y: 0.2 }) // track height 1 until layout; generation 1 hasn't reached the UI thread yet
+  render(() => {}) // a callback change retires generation 1
+  ui.runUI()
+  const before = opacity.read()
+  pan().onChange({ y: 0.8 })
+  ui.runUI()
+  near(opacity.read(), before, 'a retired generation-0 drag no longer moves the fade')
+}
+
 // 8g. The guide's VoiceOver actions, its sharp-drawing size, and where its VoiceOver box sits.
 {
   const ui = createUIThread()
