@@ -270,6 +270,9 @@ On paper's ordinary preview and guide-free Snap now run on the native camera coo
 - Start Stick to paper and immediately go back, background the app, or open Control Center. Confirm the ordinary preview returns and AR doesn't open later by itself. If "The camera is still busy" appears, confirm Try again and Back to the camera both work.
 - Take a photo and, before review appears, background the app, pull down Notification Center, or receive a call. Confirm no review appears for that photo and that `Library/Caches/TraceBuddyCamera` holds no leftover file after returning.
 - Turn Camera off for TraceBuddy in Settings, return, and confirm On paper and Stick to paper show the camera card with Open Settings and Draw on the screen instead, and no system camera prompt appears without tapping Turn on camera. Turn it back on and confirm the preview resumes.
+- With "The camera is still busy" showing, turn Camera off in Settings and return. Confirm the camera card (Open Settings, Draw on the screen instead) and Close show straight away with no busy card over them, and that Stick to paper doesn't open later by itself. Do the same with the well-done card or a photo in review on screen.
+- Tap Keep it and immediately open Control Center. Confirm review closes back to aiming, no success or failure message appears for that photo when you return, and Snap takes a new photo normally.
+- Start the app for the first time held in landscape and open On paper. Confirm the first frames are already the right way up, also when you turn the device while the camera is still starting.
 - Repeat the switch and photo cases in landscape, with Larger Text at the largest accessibility size and with VoiceOver: the busy card and camera card buttons are reachable and announced.
 
 Pass if only one camera runs at a time, no stale frame or photo appears, every failure has Try again or a way back, and no cancelled photo or switch comes back.

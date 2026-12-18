@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
+import { AppState } from 'react-native'
 import { useFocusEffect, useNavigation } from 'expo-router'
 
 import { canStickToPaper, openStickToPaper } from './paperNavigation'
@@ -9,14 +10,17 @@ import { paperTheme } from './paperTheme'
 type Pending = { timer?: ReturnType<typeof setTimeout>; unsubscribe?: () => void }
 
 /**
- * Stick to paper runs its own AR camera session, so the camera screen lets go of its camera first. Each try
- * has a release key: the preview stops for that key, and AR opens only after the camera reports that this
- * key's session has stopped, More has closed and this screen is still the one waiting. No timer opens AR: if
- * the camera hasn't confirmed in time, or reports that it couldn't stop, the screen offers Try again and a way
- * back instead. Leaving the screen, or anything else taking focus while it waits, cancels the try, and a late
- * confirmation for an older key does nothing. Coming back from AR gives the camera back.
+ * Stick to paper runs its own AR camera session, so the camera screen lets go of its camera first. Each
+ * attempt to stop the camera has a release key (Try again is a new attempt with a new key): the preview stops
+ * for that key, and AR opens only after the camera reports that this key's session has stopped, More has
+ * closed, the app is active and this screen is still the one waiting. No timer opens AR: if the camera hasn't
+ * confirmed in time, or reports that it couldn't stop, the screen offers Try again and a way back instead.
+ * Leaving the screen, anything else taking focus, the app going inactive (Control Center, the lock screen, the
+ * background) or camera permission going away while it waits cancels the try and spends its key, so a late
+ * confirmation does nothing. The camera stopping for the switch is what the wait is for and never cancels it.
+ * Coming back from AR gives the camera back.
  */
-export function useStickHandoff(params: PaperParams, photoUri: string | undefined, restartCamera: () => void) {
+export function useStickHandoff(params: PaperParams, photoUri: string | undefined, restartCamera: () => void, cameraAllowed: boolean) {
   const navigation = useNavigation()
   const [handedOff, setHandedOff] = useState(false)
   const [stuck, setStuck] = useState(false)
@@ -51,11 +55,19 @@ export function useStickHandoff(params: PaperParams, photoUri: string | undefine
     }
   }, [clearPending])
 
+  // An interruption or loss of permission ends the attempt. Only an intentional Stick to paper starts another.
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (state) => { if (state !== 'active') cancel() })
+    return () => subscription.remove()
+  }, [cancel])
+  useEffect(() => { if (!cameraAllowed) cancel() }, [cameraAllowed, cancel])
+
   const isReleased = () => mounted.current && stage.current === 'waiting' && releasedKey.current === key.current
 
   const openIfReady = useCallback(() => {
-    // Closing the native More sheet focuses this screen again a moment later: the focus effect tries again.
-    if (!isReleased() || paperStore.get().sheetOpen || !navigation.isFocused()) return
+    // Closing the native More sheet focuses this screen again a moment later: the focus effect tries again. A
+    // focused route doesn't prove the app is in front: it must be active right now too.
+    if (!isReleased() || paperStore.get().sheetOpen || !navigation.isFocused() || AppState.currentState !== 'active') return
     clearPending()
     stage.current = 'open'
     setStuck(false)
@@ -106,14 +118,14 @@ export function useStickHandoff(params: PaperParams, photoUri: string | undefine
   }, [cancel, restartCamera, tryOpen]))
 
   const start = useCallback(() => {
-    if (!canStickToPaper || stage.current !== 'none') return
+    if (!canStickToPaper || !cameraAllowed || stage.current !== 'none') return
     stage.current = 'waiting'
     key.current += 1
     setReleaseKey(key.current)
     setHandedOff(true)
     setStuck(false)
     armTimer()
-  }, [armTimer])
+  }, [armTimer, cameraAllowed])
 
   /** The camera stopped for this key. */
   const released = useCallback((forKey: number) => {
@@ -137,5 +149,7 @@ export function useStickHandoff(params: PaperParams, photoUri: string | undefine
     armTimer()
   }, [armTimer])
 
-  return { handedOff, stuck, releaseKey, start, cancel, retry, released, blocked }
+  // Without permission the screen shows its permission choices; the busy card never covers them, even in the
+  // render before the cancel above runs.
+  return { handedOff, stuck: stuck && cameraAllowed, releaseKey, start, cancel, retry, released, blocked }
 }

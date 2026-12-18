@@ -17,7 +17,13 @@ export type NativeCameraState =
   | 'denied'
   | 'failed';
 
-export type NativeCameraEvent = { state: NativeCameraState; releaseKey: number };
+export type NativeCameraEvent = {
+  state: NativeCameraState;
+  /** The screen's release key when the event was sent. */
+  releaseKey: number;
+  /** The app was active when the event was sent. Builds before #93's review fixes leave it out. */
+  foreground?: boolean;
+};
 
 export type NativeCameraPhoto = { uri: string; width: number; height: number };
 
@@ -28,7 +34,10 @@ export type TraceBuddyCameraHandle = {
 
 export type TraceBuddyCameraViewProps = {
   active: boolean;
-  /** Echoed in every state event, so the screen can match a "stopped" to the request it made. */
+  /**
+   * Identifies one attempt to stop this camera for Stick to paper; Try again is a new attempt with a new key.
+   * Echoed in every state event, so the screen can match a "stopped" (or a failed stop) to the attempt it made.
+   */
   releaseKey: number;
   onCameraState?: (event: { nativeEvent: NativeCameraEvent }) => void;
   style?: StyleProp<ViewStyle>;

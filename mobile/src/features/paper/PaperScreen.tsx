@@ -42,7 +42,7 @@ import { CameraBusyCard, PermissionCard } from './PermissionCard'
 import { resolvePaperPicture } from './paperPicture'
 import type { PaperParams, PaperPicture } from './paperPicture'
 import { SnapAim, SnapReview } from './SnapPhoto'
-import { createSnapShots } from './snapShots'
+import { captureShot, createSnapShots } from './snapShots'
 import { TableStandIn } from './TableStandIn'
 import { TipsCard } from './TipsCard'
 import { useCameraAccess } from './useCameraAccess'
@@ -50,6 +50,7 @@ import { useChildModeGuard } from './useChildModeGuard'
 import { usePhotoLease } from './usePhotoLease'
 import { useRememberedSetup } from './useRememberedSetup'
 import { useSceneLift } from './useSceneLift'
+import { useSnapRetirement } from './useSnapRetirement'
 import { useStickHandoff } from './useStickHandoff'
 
 const keepAwakeTag = 'tracebuddy-paper'
@@ -137,7 +138,8 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   // Keep a photo's file while it is being traced, taking over the Picture sheet's hand-off.
   const photoUri = picture.kind === 'photo' ? picture.picture.uploadedImage?.uri : undefined
   usePhotoLease(photoUri)
-  const stick = useStickHandoff(params, photoUri, restartCamera)
+  // Losing camera permission ends a pending switch; the camera stopping for the switch doesn't.
+  const stick = useStickHandoff(params, photoUri, restartCamera, camera.granted)
   const { handedOff } = stick
 
   // The guide is hidden while snapping, so the photo is just the child's drawing.
@@ -302,11 +304,16 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const dropShot = useCallback(() => shots.drop(), [shots])
   useEffect(() => () => shots.close(), [shots])
 
-  // Not showing frames (interrupted, stopped, failed): a photo in flight no longer opens review.
+  // Not showing frames (interrupted, stopped, failed), the app going inactive or another screen on top: a
+  // photo in flight no longer opens review, and an unkept review goes back to aiming. A Keep already copying
+  // holds its file until it settles and then reports nothing.
   const cameraLost = !camera.cameraReady || Boolean(camera.access)
-  useEffect(() => {
-    if (cameraLost) shots.invalidate()
-  }, [cameraLost, shots])
+  const retireSnap = useCallback(() => {
+    shots.invalidate()
+    dropShot()
+    setSnap((current) => (current?.step === 'review' ? { step: 'aim' } : current))
+  }, [dropShot, shots])
+  useSnapRetirement(retireSnap, cameraLost)
 
   const leaveSnap = useCallback(() => {
     shots.invalidate()
@@ -331,27 +338,15 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const shoot = useCallback(async () => {
     if (snapWorking.current || !camera.cameraReady) return
     snapWorking.current = true
-    const capture = shots.begin()
     setSnapBusy(true)
+    // The Simulator has no camera: the photo is of the table stand-in, so the whole flow can be tried.
+    const take = camera.camera === 'none'
+      ? async () => ({ uri: await captureRef(standInRef, { format: 'jpg', quality: 0.9, result: 'tmpfile' }) })
+      : async () => (nativeCamera ? nativeCameraRef.current?.takePhoto(0.85) : cameraRef.current?.takePictureAsync({ quality: 0.85, exif: false }))
     try {
-      let shot: PaperShot
-      if (camera.camera === 'none') {
-        // The Simulator has no camera: the photo is of the table stand-in, so the whole flow can be tried.
-        const uri = await captureRef(standInRef, { format: 'jpg', quality: 0.9, result: 'tmpfile' })
-        capture.own(uri)
-        shot = { uri, ...await imageSize(uri) }
-      } else {
-        const photo = nativeCamera ? await nativeCameraRef.current?.takePhoto(0.85)
-          : await cameraRef.current?.takePictureAsync({ quality: 0.85, exif: false })
-        if (!photo) throw new Error('The camera is not ready')
-        capture.own(photo.uri)
-        shot = { uri: photo.uri, width: photo.width, height: photo.height }
-      }
-      if (capture.settle(true)) setSnap({ step: 'review', shot })
-    } catch {
-      const current = capture.current()
-      capture.settle(false)
-      if (current) setToast('That photo didn’t work. Try again.')
+      const outcome = await captureShot(shots, take, imageSize)
+      if (outcome.kind === 'review') setSnap({ step: 'review', shot: outcome.shot })
+      if (outcome.kind === 'failed') setToast('That photo didn’t work. Try again.')
     } finally {
       snapWorking.current = false
       if (shots.isOpen()) setSnapBusy(false)
@@ -366,12 +361,13 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
     setSnapBusy(true)
     try {
       await savePaperKeepsake(picture.picture, line.xml, shot)
-      if (!shots.isOpen()) return
+      // Review was retired meanwhile (interruption, camera loss, leaving): no feedback for it now.
+      if (!shots.isReviewing(shot.uri)) return
       void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined)
       setKept(true)
       leaveSnap()
     } catch {
-      if (shots.isOpen()) Alert.alert('Couldn’t keep the photo', 'Try again in a moment.')
+      if (shots.isReviewing(shot.uri)) Alert.alert('Couldn’t keep the photo', 'Try again in a moment.')
     } finally {
       release()
       snapWorking.current = false
@@ -502,7 +498,8 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
           onDrawOnScreen={drawInstead}
         />
       ) : null}
-      {stick.stuck ? <CameraBusyCard reduceMotion={reduceMotion} onRetry={stick.retry} onBack={stick.cancel} /> : null}
+      {/* Permission choices come first: nothing below covers them. */}
+      {stick.stuck && !camera.access ? <CameraBusyCard reduceMotion={reduceMotion} onRetry={stick.retry} onBack={stick.cancel} /> : null}
       {moreCardOpen && controls ? (
         <BottomCard reduceMotion={reduceMotion} onDismiss={closeMore} onHeight={onMoreHeight}
           maxHeight={isPad ? undefined : Math.max(0, stage.height * paperTheme.moreSheetDetent - cardBottom)} accessibilityLabel="More options">
@@ -510,7 +507,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
         </BottomCard>
       ) : null}
       {tips && controls && !moreCardOpen ? <TipsCard reduceMotion={reduceMotion} onClose={closeTips} /> : null}
-      {done && !snap ? (
+      {done && !snap && !camera.access ? (
         <Celebration
           picture={picture}
           reduceMotion={reduceMotion}
@@ -525,7 +522,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
         <SnapAim page={page} center={center} ready={camera.cameraReady} busy={snapBusy}
           onShoot={() => void shoot()} onBack={leaveSnap} />
       ) : null}
-      {snap?.step === 'review' ? (
+      {snap?.step === 'review' && !camera.access ? (
         <SnapReview shot={snap.shot} saving={snapBusy}
           onRetake={() => { dropShot(); setSnap({ step: 'aim' }) }}
           onKeep={() => void keepShot(snap.shot)} />

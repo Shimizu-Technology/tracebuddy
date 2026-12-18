@@ -294,6 +294,8 @@ export function paperTopBarVisibility({
   controls: boolean
 }): PaperTopBarState {
   if (locked) return { visible: false, showMore: false }
+  // Camera permission or recovery choices are on screen: Close stays reachable whatever was showing before.
+  if (hasCameraAccessPrompt) return { visible: true, showMore: false }
   if (snapStep === 'review') return { visible: false, showMore: false }
   if (snapStep === 'aim') {
     const snapAimVisible = cameraOn && !hasCameraAccessPrompt

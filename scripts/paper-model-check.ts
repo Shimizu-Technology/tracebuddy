@@ -105,6 +105,26 @@ assert.deepEqual(
   'Snap review is not bypassed by TopBar',
 )
 assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: true, snapStep: null, cameraOn: false, hasCameraAccessPrompt: true, handedOff: false, controls: false }),
+  { visible: true, showMore: false },
+  'permission lost under the celebration: Close is reachable beside the permission choices',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: true, snapStep: 'review', cameraOn: false, hasCameraAccessPrompt: true, handedOff: false, controls: false }),
+  { visible: true, showMore: false },
+  'and with a review that is being retired',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: false, snapStep: null, cameraOn: false, hasCameraAccessPrompt: true, handedOff: true, controls: false }),
+  { visible: true, showMore: false },
+  'and while a switch to Stick to paper is being cancelled',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: true, done: true, snapStep: null, cameraOn: false, hasCameraAccessPrompt: true, handedOff: false, controls: false }),
+  { visible: false, showMore: false },
+  'never in child mode',
+)
+assert.deepEqual(
   paperTopBarVisibility({ locked: false, done: false, snapStep: null, cameraOn: true, hasCameraAccessPrompt: false, handedOff: true, controls: false }),
   { visible: false, showMore: false },
   'AR handoff hides TopBar while transitioning',

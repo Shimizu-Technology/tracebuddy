@@ -31,6 +31,10 @@ await (async () => {
       beginEdit: () => null, finishEdit: () => {}, persist: () => {}, changePage: () => {}, recenter: () => {},
     }
     let closedCount = 0
+    const cameraReady = { cameraOn: true, cameraReady: true, camera: 'real', access: null as string | null, granted: true, restart() {}, retry() {}, openSettings() {}, onCameraReady() {}, onMountError() {} }
+    let cameraStub = cameraReady
+    const stickIdle = { handedOff: false, stuck: false, releaseKey: 0, start: () => {}, cancel: () => {}, retry: () => {}, released: () => {}, blocked: () => {} }
+    let stickStub = stickIdle
     const { PaperScreen } = loadHookModule<typeof import('../mobile/src/features/paper/PaperScreen')>(
       'mobile/src/features/paper/PaperScreen.tsx',
       {
@@ -94,12 +98,13 @@ await (async () => {
         './snapShots': { createSnapShots: () => ({ drop() {}, close() {}, invalidate() {}, begin() {}, hold() {}, isOpen: () => true }) },
         './TableStandIn': { TableStandIn: 'TableStandIn' },
         './TipsCard': { TipsCard: 'TipsCard' },
-        './useCameraAccess': { useCameraAccess: () => ({ cameraOn: true, cameraReady: true, camera: 'real', access: null, restart() {}, retry() {}, openSettings() {}, onCameraReady() {}, onMountError() {} }) },
+        './useCameraAccess': { useCameraAccess: () => cameraStub },
         './useChildModeGuard': { useChildModeGuard: () => () => {} },
         './usePhotoLease': { usePhotoLease: () => {} },
         './useRememberedSetup': { useRememberedSetup: () => setupState },
         './useSceneLift': { useSceneLift: () => ({ style: {}, lift: { dx: shared(0), dy: shared(0), scale: shared(1) } }) },
-        './useStickHandoff': { useStickHandoff: () => ({ handedOff: false, stuck: false, releaseKey: 0, start: () => {}, cancel: () => {}, retry: () => {}, released: () => {}, blocked: () => {} }) },
+        './useSnapRetirement': { useSnapRetirement: () => {} },
+        './useStickHandoff': { useStickHandoff: () => stickStub },
       },
     )
     const wrapper = activeRt.render(PaperScreen as never, { params: { id: 'fish' } } as never) as { type: (props: Record<string, unknown>) => unknown; props: Record<string, unknown> }
@@ -131,6 +136,23 @@ await (async () => {
     assert.equal(rendered.find((el) => el.type === TopBar), undefined, 'Done celebration hides TopBar')
     const celebration = rendered.find((el) => el.type === Celebration)
     assert.ok(celebration)
+
+    // Camera permission goes away under the celebration while a stuck switch shows its busy card (#93 review):
+    // in that very render the permission choices, Draw on the screen and Close are reachable, nothing covers them.
+    cameraStub = { ...cameraReady, cameraOn: false, cameraReady: false, access: 'denied', granted: false }
+    stickStub = { ...stickIdle, stuck: true }
+    rerenderSession()
+    const permission = rendered.find((el) => el.type === 'PermissionCard')
+    assert.ok(permission, 'the permission choices show at once')
+    assert.equal(typeof permission.props.onOpenSettings, 'function')
+    assert.equal(typeof permission.props.onDrawOnScreen, 'function', 'and Draw on the screen')
+    assert.ok(rendered.find((el) => el.type === TopBar), 'Close is reachable')
+    assert.equal(rendered.find((el) => el.type === Celebration), undefined, 'the celebration doesn\'t cover them')
+    assert.equal(rendered.find((el) => el.type === 'CameraBusyCard'), undefined, 'nor does the busy card')
+    cameraStub = cameraReady
+    stickStub = stickIdle
+    rerenderSession()
+    assert.ok(rendered.find((el) => el.type === Celebration), 'with the camera back, the celebration returns')
     ;(celebration.props.onSnap as () => void)()
     rerenderSession()
     assert.equal(rendered.find((el) => el.type === TopBar), undefined, 'Snap aim hides TopBar')

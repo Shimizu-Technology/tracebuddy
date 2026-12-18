@@ -79,6 +79,14 @@ await (async () => {
     const timers = createFakeTimers()
     const opened: unknown[] = []
     let restarted = 0
+    const appListeners = new Set<(state: string) => void>()
+    const AppState = {
+      currentState: 'active',
+      addEventListener: (_type: string, listener: (state: string) => void) => {
+        appListeners.add(listener)
+        return { remove: () => appListeners.delete(listener) }
+      },
+    }
     let focusEffect: (() => void | (() => void)) | null = null
     let focusCleanup: void | (() => void)
     const navigation = { isFocused: () => focus.focused }
@@ -86,6 +94,7 @@ await (async () => {
       'mobile/src/features/paper/useStickHandoff.ts',
       {
         react: runtime.React,
+        'react-native': { AppState },
         'expo-router': {
           useNavigation: () => navigation,
           useFocusEffect: (effect: () => void | (() => void)) => { focusEffect = effect },
@@ -98,9 +107,17 @@ await (async () => {
     )
     const params = { id: 'happy-crab' }
     const restartCamera = () => { restarted += 1 }
-    const render = () => runtime.render(useStickHandoff, params, undefined, restartCamera)
+    const camera = { allowed: true }
+    const render = () => runtime.render(useStickHandoff, params, undefined, restartCamera, camera.allowed)
     const screen = {
       hook: render(),
+      camera,
+      /** The app's state changes: AppState.currentState first, then (optionally later) the listeners hear it. */
+      app(state: string, notify = true) {
+        AppState.currentState = state
+        if (notify) for (const listener of [...appListeners]) listener(state)
+        screen.render()
+      },
       render() { screen.hook = render() },
       focus() {
         focus.focused = true
@@ -219,6 +236,121 @@ await (async () => {
     screen.focus() // back from AR
     assert.equal(screen.hook.handedOff, false, 'coming back gives the camera back')
     assert.equal(restarted(), 1, 'and restarts it')
+  }
+
+  // The other order (#93 review): More closes and the screen is focused first, then the camera's stop arrives.
+  {
+    paperStore.set({ sheetOpen: true })
+    const { screen, opened } = load({ focused: true })
+    screen.blur()
+    screen.hook.start()
+    screen.render()
+    paperStore.set({ sheetOpen: false })
+    screen.focus()
+    assert.equal(opened.length, 0, 'nothing opens before the stop')
+    screen.hook.released(screen.hook.releaseKey)
+    assert.equal(opened.length, 1, 'the stop opens AR once More is gone and the screen is in front')
+  }
+
+  // Control Center, the lock screen or backgrounding while waiting: the attempt ends, its key is spent, and the
+  // camera is wanted again. A stop that arrives late, even after coming back, opens nothing; an intentional
+  // Stick to paper afterwards works.
+  {
+    paperStore.set({ sheetOpen: false })
+    const { screen, opened, timers } = load({ focused: true })
+    screen.hook.start()
+    screen.render()
+    const key = screen.hook.releaseKey
+    screen.app('inactive')
+    assert.equal(screen.hook.handedOff, false, 'interruption cancels the switch')
+    assert.notEqual(screen.hook.releaseKey, key, 'and spends its key')
+    screen.app('active')
+    screen.hook.released(key)
+    timers.advance(paperTheme.timing.cameraReleaseMs * 2)
+    assert.equal(opened.length, 0, 'a late stop after foregrounding opens nothing')
+    screen.hook.start()
+    screen.render()
+    screen.hook.released(screen.hook.releaseKey)
+    assert.equal(opened.length, 1, 'an intentional retry opens AR')
+  }
+
+  // The stop is reported while the app is already inactive but before this screen hears about it: a focused
+  // screen alone doesn't authorize AR. When the app's change arrives the attempt ends.
+  {
+    paperStore.set({ sheetOpen: false })
+    const { screen, opened } = load({ focused: true })
+    screen.hook.start()
+    screen.render()
+    const key = screen.hook.releaseKey
+    screen.app('background', false)
+    screen.hook.released(key)
+    assert.equal(opened.length, 0, 'not while the app is inactive')
+    screen.app('background')
+    screen.app('active')
+    screen.blur()
+    screen.focus()
+    assert.equal(opened.length, 0, 'nor after coming back')
+    assert.equal(screen.hook.handedOff, false)
+  }
+
+  // More open, stop received, then an interruption, then More closes: nothing opens.
+  {
+    paperStore.set({ sheetOpen: true })
+    const { screen, opened } = load({ focused: true })
+    screen.blur()
+    screen.hook.start()
+    screen.render()
+    screen.hook.released(screen.hook.releaseKey)
+    screen.app('inactive')
+    screen.app('active')
+    paperStore.set({ sheetOpen: false })
+    screen.focus()
+    assert.equal(opened.length, 0, 'the interrupted attempt stays ended')
+  }
+
+  // Stuck, then camera permission is turned off: in that same render the busy card yields to the permission
+  // choices, the attempt ends, and a late stop or coming back opens nothing.
+  {
+    paperStore.set({ sheetOpen: false })
+    const { screen, opened } = load({ focused: true })
+    screen.hook.start()
+    screen.render()
+    const key = screen.hook.releaseKey
+    screen.hook.blocked(key)
+    screen.render()
+    assert.equal(screen.hook.stuck, true)
+    screen.camera.allowed = false
+    screen.render()
+    assert.equal(screen.hook.stuck, false, 'no busy card over the permission choices')
+    assert.equal(screen.hook.handedOff, false, 'the switch is cancelled')
+    assert.notEqual(screen.hook.releaseKey, key)
+    screen.hook.released(key)
+    screen.app('inactive')
+    screen.app('active')
+    screen.blur()
+    screen.focus()
+    assert.equal(opened.length, 0, 'a late stop after the denial opens nothing')
+    screen.hook.start()
+    screen.render()
+    assert.equal(screen.hook.handedOff, false, 'no switch without camera permission')
+    screen.camera.allowed = true
+    screen.render()
+    screen.hook.start()
+    screen.render()
+    screen.hook.released(screen.hook.releaseKey)
+    assert.equal(opened.length, 1, 'with permission back, an intentional switch works')
+  }
+
+  // The preview stopping as part of the switch is the point of the wait, not a reason to end it.
+  {
+    paperStore.set({ sheetOpen: false })
+    const { screen, opened } = load({ focused: true })
+    screen.hook.start()
+    screen.render()
+    screen.render()
+    assert.equal(screen.hook.handedOff, true)
+    screen.hook.released(screen.hook.releaseKey)
+    assert.equal(opened.length, 1)
   }
 })()
 

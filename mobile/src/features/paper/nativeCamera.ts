@@ -10,14 +10,17 @@ export type NativeCameraReading =
   | { kind: 'camera'; camera: CameraState; recheckPermission: boolean }
 
 /**
- * What a native camera event means for On paper. An event for an earlier release key is stale. While the
+ * What a native camera event means for On paper. An event for an earlier release key (an earlier stop
+ * attempt) is stale. While the
  * screen has let the camera go (`active` false) only the stop, or a failure to stop, matters; the preview's
  * own state changes only while it is wanted.
  */
 export function readNativeCamera(event: NativeCameraEvent, current: { active: boolean; releaseKey: number }): NativeCameraReading {
   if (event.releaseKey !== current.releaseKey) return { kind: 'ignore' }
   if (!current.active) {
-    if (event.state === 'stopped') return { kind: 'released' }
+    // A stop reported while the app is inactive authorizes nothing; the screen ends that attempt when it hears
+    // about the interruption, and Try again asks under a new key.
+    if (event.state === 'stopped') return event.foreground === false ? { kind: 'ignore' } : { kind: 'released' }
     if (event.state === 'failed') return { kind: 'blocked' }
     return { kind: 'ignore' }
   }
