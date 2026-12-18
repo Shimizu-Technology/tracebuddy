@@ -149,6 +149,33 @@ await scenario('controls: Cancel on a result closes it; a saved result does not 
   assert.equal(ok.flow.current.step, 'idle', 'saved is not a pending notice')
 })
 
+await scenario('DrawingMenu: the same drawing returns through loading, with no focus event', async () => {
+  for (const when of ['active', 'blurred', 'background'] as const) {
+    const { m, outcome } = await legacyWriting()
+    m.native.blurSurface()
+    await outcome()
+    const load = (id: string | null) => m.session.updateInputs({
+      item: id ? { itemId: id, revision: 'r1' } : null, stage: async () => undefined,
+    })
+    for (const id of [null, 'drawing-b', null]) {
+      load(id)
+      assert.equal(m.flow.current.step, 'idle', 'no warning while loading or on B')
+    }
+    if (when === 'blurred') m.session.blurred()
+    if (when === 'background') m.setAppState('background')
+    load('drawing-a')
+    if (when !== 'active') assert.equal(m.flow.current.step, 'idle', 'wait until visible')
+    if (when === 'blurred') m.session.setFocused(true)
+    if (when === 'background') m.setAppState('active')
+    assert.equal(m.flow.current.step, 'maybe-saved', 'A is loaded and visible')
+    m.flow.dismiss()
+    load(null)
+    load('drawing-a')
+    assert.equal(m.flow.current.step, 'idle', 'dismissed warning stays dismissed')
+    noRevival(m, when)
+  }
+})
+
 for (const name of results) console.log(`  ok  ${name}`)
 for (const failure of failures) console.log(`  FAIL  ${failure}`)
 assert.deepEqual(failures, [], `${failures.length} Photos notice check(s) failed`)

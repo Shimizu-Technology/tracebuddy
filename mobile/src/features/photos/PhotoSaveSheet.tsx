@@ -81,7 +81,7 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sh
     cancel: (handle) => cancelAnimationFrame(handle),
     announce: (text) => AccessibilityInfo.announceForAccessibility(text),
   }))
-  const reveal = state.step === 'challenge' ? { flowId: state.flowId, ready: state.watched, text: state.question.text.replace('+', 'plus') } : null
+  const reveal = state.step === 'challenge' && !state.wrong ? { flowId: state.flowId, ready: state.watched, text: state.question.text.replace('+', 'plus') } : null
   // Every commit, before any native callback such as onShow can run; the controller ignores what didn't change.
   useLayoutEffect(() => {
     sheetFocus.committed({ open, key: focusKey, reveal }, () => {
@@ -89,7 +89,7 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sh
       if (node) AccessibilityInfo.setAccessibilityFocus(node)
     })
   })
-  useEffect(() => () => sheetFocus.unmounted(), [sheetFocus])
+  useLayoutEffect(() => () => sheetFocus.unmounted(), [sheetFocus])
 
   // Which presentations this Modal instance showed, each reported once when it is gone (sheetDismissal): iOS
   // onDismiss, elsewhere the frame after the close, or this instance unmounting first (the 1.x sheet moving into the

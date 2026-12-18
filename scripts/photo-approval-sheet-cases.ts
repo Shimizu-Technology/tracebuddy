@@ -112,6 +112,37 @@ scenario('a question already answerable at onShow, or another flow’s, is not a
   assert.deepEqual(s.announced, [], 'not the hidden flow’s question')
 })
 
+scenario('Android: the question becomes ready between onShow and the heading frame', () => {
+  const s = sheet()
+  s.commit({ key: 'challenge', reveal: question(false) })
+  s.focus.shown()
+  s.commit({ key: 'challenge', reveal: question(true) })
+  assert.deepEqual(s.announced, [], 'do not speak before heading focus')
+  s.runFrames()
+  assert.deepEqual(s.focused, ['challenge'])
+  assert.deepEqual(s.announced, [], 'heading gets its own frame')
+  s.runFrames()
+  s.runFrames()
+  assert.deepEqual(s.announced, ['The question is ready. What is 12 plus 7?'])
+})
+
+scenario('Android: a reveal in flight cannot speak after the question goes away', () => {
+  for (const change of ['close', 'unmount', 'step', 'flow', 'wrong'] as const) {
+    const s = sheet()
+    s.commit({ key: 'challenge', reveal: question(false) })
+    s.focus.shown()
+    s.commit({ key: 'challenge', reveal: question(true) })
+    s.runFrames()
+    if (change === 'close') s.close()
+    if (change === 'unmount') s.focus.unmounted()
+    if (change === 'step') s.commit({ key: 'decide' })
+    if (change === 'flow') s.commit({ key: 'challenge', reveal: question(true, 'f2') })
+    if (change === 'wrong') s.commit({ key: 'challenge', reveal: null })
+    s.runFrames()
+    assert.deepEqual(s.announced, [], change)
+  }
+})
+
 for (const name of results) console.log(`  ok  ${name}`)
 for (const failure of failures) console.log(`  FAIL  ${failure}`)
 assert.deepEqual(failures, [], `${failures.length} Photos sheet focus check(s) failed`)

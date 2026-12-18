@@ -33,12 +33,38 @@ export function createSheetFocus(env: SheetFocusEnv) {
   // The heading last focused (or recorded before onShow) in this presentation.
   let last: string | null = null
   let pending: number | null = null
+  let speech: number | null = null
   let focusHeading = env.focusHeading
   // The flow whose question was on screen, not yet answerable, after onShow.
   let hidden: string | null = null
+  const cancelSpeech = () => {
+    if (speech !== null) env.cancel(speech)
+    speech = null
+    hidden = null
+  }
   const cancel = () => {
     if (pending !== null) env.cancel(pending)
     pending = null
+    cancelSpeech()
+  }
+  const reveal = () => {
+    const question = view?.reveal
+    if (!presented || !question) return cancelSpeech()
+    if (!question.ready) {
+      cancelSpeech()
+      hidden = question.flowId
+      return
+    }
+    if (hidden !== question.flowId) return cancelSpeech()
+    // If the watch resolves during presentation, the heading must get focus first.
+    if (pending !== null || speech !== null) return
+    const handle = env.frame(() => {
+      if (speech !== handle) return
+      speech = null
+      hidden = null
+      env.announce(`The question is ready. ${question.text}`)
+    })
+    speech = handle
   }
   const focus = () => {
     cancel()
@@ -46,19 +72,9 @@ export function createSheetFocus(env: SheetFocusEnv) {
       if (pending !== handle) return
       pending = null
       focusHeading?.()
+      reveal()
     })
     pending = handle
-  }
-  const reveal = () => {
-    const question = view?.reveal
-    if (!presented || !question) return
-    if (!question.ready) {
-      hidden = question.flowId
-      return
-    }
-    if (hidden !== question.flowId) return
-    hidden = null
-    env.announce(`The question is ready. ${question.text}`)
   }
   return {
     committed(next: SheetFocusView, heading?: () => void) {
@@ -68,7 +84,6 @@ export function createSheetFocus(env: SheetFocusEnv) {
         cancel()
         presented = false
         last = null
-        hidden = null
         return
       }
       if (presented && next.key !== last) {
@@ -79,7 +94,7 @@ export function createSheetFocus(env: SheetFocusEnv) {
     },
     /** Modal onShow: the presentation is on screen; its latest heading gets focus once. */
     shown() {
-      if (!view?.open) return
+      if (!view?.open || presented) return
       presented = true
       last = view.key
       focus()

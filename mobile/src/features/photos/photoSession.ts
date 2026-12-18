@@ -124,6 +124,10 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
     if (tag) env.setAccessibilityFocus(tag)
   })
   const presence = createSheetPresence()
+  // Loading the drawing, regaining route focus and foregrounding can finish in any order.
+  const restoreNotice = () => {
+    if (mounted && focused && live.item && env.appState() === 'active') flow.returned()
+  }
 
   return {
     flow, focusReturn, presence,
@@ -133,20 +137,19 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
       if (!next) {
         focusReturn.blurred()
         flow.end('left')
-      }
+      } else restoreNotice()
     },
     updateInputs(next: PhotoSaveInputs) {
       const previous = live.item
       live = next
       if (previous?.itemId !== next.item?.itemId) focusReturn.blurred()
-      if (previous && !samePhotoItem(previous, next.item)) {
-        flow.itemChanged(next.item)
-        if (mounted && focused && env.appState() === 'active') flow.returned()
-      }
+      if (samePhotoItem(previous, next.item)) return
+      if (previous) flow.itemChanged(next.item)
+      restoreNotice()
     },
     setFocused(next: boolean) {
       focused = next
-      if (next && env.appState() === 'active') flow.returned()
+      if (next) restoreNotice()
     },
     /** The route lost focus (another screen covers it): no focus return, and the flow ends. */
     blurred() {
@@ -174,7 +177,7 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
       const reason = next === 'background' ? 'background' : next === 'inactive' ? 'inactive' : null
       if (next !== 'active' && !(reason && flow.survives(reason))) focusReturn.inactive()
       if (reason) flow.end(reason)
-      if (next === 'active' && focused) flow.returned()
+      if (next === 'active') restoreNotice()
     },
     /** The open state committed (layout effect). */
     openChanged(open: boolean) {
