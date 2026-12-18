@@ -37,7 +37,8 @@ export function FadeSlider<TEdit = unknown>({ opacity, fadeSync, onChangeStart, 
   /** The fade for worklets; JS code goes through `opacity`. */
   const level = opacity.shared
   const trackHeight = useSharedValue(1)
-  const sessionGen = useSharedValue(0)
+  // Starts at the first session's number, so no gesture can begin under a generation that no session owns.
+  const sessionGen = useSharedValue(1)
   const nextGestureId = useSharedValue(0)
   const activeGestureId = useSharedValue(0)
   const activeGestureGen = useSharedValue(0)
