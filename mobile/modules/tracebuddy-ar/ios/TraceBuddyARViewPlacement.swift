@@ -61,7 +61,11 @@ extension TraceBuddyARView {
     guard sessionRunning else {
       // The acknowledgement changes revisions only. Keep the reason and remedy for a stopped camera.
       let report = lastSessionReport
-      emit(session: report.name == "running" ? "interrupted" : report.name, tracking: "unavailable",
+      if report.name == "running" {
+        emit(session: "interrupted", tracking: "unavailable", reason: "none", anchor: "none", placement: "none")
+        return
+      }
+      emit(session: report.name, tracking: "unavailable",
            reason: report.reason, anchor: "none", placement: "none", message: report.message, handoffExpired: report.expired)
       return
     }
@@ -155,8 +159,7 @@ extension TraceBuddyARView {
     clearCandidate()
     let now = CACurrentMediaTime()
     // A tap or tracking callback can beat the timer. Only live frames can replace a stall with tracking advice.
-    let stale = arView.session.currentFrame.map { now - $0.timestamp > candidateLifetime } ?? waitingForFrame
-    let stalled = stale || evidence.framesExpired(at: now)
+    let stalled = evidence.framesStopped(currentFrame: arView.session.currentFrame?.timestamp, waitingForFrame: waitingForFrame, at: now)
     flow.lost(guidance: stalled ? framesStoppedMessage : message, liveLimited: !stalled && cameraStateName == "limited")
     if flow.ledger.evidenceLost(now: now) { reticle.isHidden = false }
     _ = flow.refuseRelock(now: now)

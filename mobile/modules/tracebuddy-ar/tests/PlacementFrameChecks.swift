@@ -1,6 +1,18 @@
 /// The frame loop may have a preview awaiting delegate delivery when the Lock prop arrives.
 func checkPlacementFrames() {
   for marker in [false, true] {
+    var resumed = running(marker: marker)
+    resumed.now = 15
+    resumed.restart()
+    resumed.stream.record(trackingNormal: false)
+    resumed.update()
+    expect(resumed.shown == nil && resumed.guide == nil, "The previous run's frame cannot report a stall during warm-up")
+    resumed.show(15.1)
+    resumed.deliver(15.1)
+    resumed.now = 15.7
+    resumed.update()
+    expect(resumed.shown == "stall", "A stall in the restarted run is still reported")
+
     var held = lockedSession(marker: marker)
     held.show(10.60)
     held.deliver(10.01)

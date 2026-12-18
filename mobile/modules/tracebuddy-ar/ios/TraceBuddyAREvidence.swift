@@ -131,6 +131,13 @@ struct TraceBuddyEvidenceStream {
     return now - lastFrame > lifetime
   }
 
+  /// During warm-up ARKit may still show a frame from the previous run. It says nothing about this run.
+  func framesStopped(currentFrame: Double?, waitingForFrame: Bool, at now: Double) -> Bool {
+    if framesExpired(at: now) { return true }
+    guard let currentFrame, currentFrame >= startedAt else { return waitingForFrame }
+    return now - currentFrame > lifetime
+  }
+
   /// A queued success cannot outlive a delegate loss or the frame deadline, even before the main task runs.
   func canAdmit(at now: Double) -> Bool {
     lastFrame != nil && !framesExpired(at: now) && trackingNormal == true && !failed && !interruption.active && !breaks.any
@@ -206,6 +213,9 @@ final class TraceBuddyEvidenceMonitor<State>: @unchecked Sendable {
   /// A new camera frame cannot extend the life of an undelivered observation.
   func deadline(currentFrame: Double) -> Double {
     locked { min(currentFrame, $0.lastFrame ?? currentFrame) + $0.lifetime }
+  }
+  func framesStopped(currentFrame: Double?, waitingForFrame: Bool, at now: Double) -> Bool {
+    locked { $0.framesStopped(currentFrame: currentFrame, waitingForFrame: waitingForFrame, at: now) }
   }
   func framesExpired(at now: Double) -> Bool { locked { $0.framesExpired(at: now) } }
   func mayRead(_ timestamp: Double) -> Bool { locked { $0.mayRead(timestamp) } }

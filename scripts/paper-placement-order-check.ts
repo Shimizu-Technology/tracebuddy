@@ -119,7 +119,7 @@ struct Phone {
     let message: String? = why == "frames stopped" ? "stall" : why == "marker" ? "marker" : nil
     guide = nil
     flow.dropReading()
-    let stalled = stale || stream.framesExpired(at: now)
+    let stalled = stream.framesStopped(currentFrame: current?.time, waitingForFrame: false, at: now)
     flow.lost(guidance: stalled ? "stall" : message, liveLimited: !stalled && current?.normal == false)
     _ = flow.ledger.evidenceLost(now: now)
     _ = flow.refuseRelock(now: now)
@@ -705,6 +705,7 @@ const lock = (state: StickState, overrides: Partial<Extract<StickEvent, { type: 
   assert.match(place, /flow\.awaitRelock\(request, through: arView\.session\.currentFrame\?\.timestamp \?\? -\.infinity\)\s*\n\s*return confirmRelock\(\)/, 'T2: the target is fixed when the relock arrives')
   assert.match(body('confirmRelock'), /flow\.takeRelock\(\{ continuity\(through: \$0\) \}\)/)
   assert.match(body('continuity'), /evidence\.continuity\(through: target, currentFrame: frame\.timestamp/, 'T2: freshness of the newest frame is checked every time')
+  assert.match(body('loseEvidence'), /evidence\.framesStopped\(currentFrame: arView\.session\.currentFrame\?\.timestamp/)
   assert.match(body('loseEvidence'), /flow\.refuseRelock\(now: now\)/, 'O1: a loss refuses a waiting relock')
   assert.match(body('invalidateTracking'), /flow\.refuseRelock\(now: now\)/, 'O1: so does the end of a session')
   const update = body('updatePlacement')
@@ -733,6 +734,7 @@ const lock = (state: StickState, overrides: Partial<Extract<StickEvent, { type: 
   assert.match(body('consumeBreaks'), /evidence\.applyBreaks/, 'T3: admission stays closed as loss reaches the ledger')
   // G: running reports keep the guidance; losses set it; real recovery clears it.
   assert.match(body('emit'), /let message = session == "running" \? flow\.message\(message\) : message/)
+  assert.match(body('loseEvidence'), /evidence\.framesStopped\(currentFrame: arView\.session\.currentFrame\?\.timestamp/)
   assert.match(body('loseEvidence'), /flow\.lost\(guidance: stalled \? framesStoppedMessage : message, liveLimited:/)
   assert.match(view, /var cameraIsNormal: Bool \{[^}]*!evidence\.framesExpired/)
   assert.match(body('armFreshnessDeadline'), /evidence\.deadline\(currentFrame: frame\.timestamp\)/)
