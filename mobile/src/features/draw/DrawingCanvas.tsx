@@ -19,6 +19,7 @@ import type { FillGuideIndex } from './floodFill'
 import type { LiveInk } from './inkTypes'
 import { saveActionPlacement } from './canvasFeedback'
 import { SaveRetryButton } from './SaveRetryButton'
+import { saveActionText } from './saveFeedback'
 import type { SaveActionKind } from './saveFeedback'
 import { keepStrokeOnPinch, keepStrokeSample, pointDistance, roundedPoint, strokePath, unturnPoint, withFinalPoint } from './strokeGeometry'
 import { watercolorPigment } from './watercolor'
@@ -416,7 +417,7 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
     })
 
   const showZoomOut = zoomed && !disabled
-  const placement = saveActionPlacement(area, side, showZoomOut)
+  const placement = saveAction && saveActionPlacement(area, side, showZoomOut, saveActionText[saveAction.kind])
 
   return (
     <View style={{ width: area.width, height: area.height }}>
@@ -439,7 +440,7 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
         </View>
       </GestureDetector>
       {/* A sibling of the gesture area, so tapping it never leaves a dot on the picture. */}
-      {saveAction && <SaveRetryButton kind={saveAction.kind} onPress={saveAction.onPress} disabled={saveAction.disabled ?? disabled}
+      {saveAction && placement && <SaveRetryButton kind={saveAction.kind} onPress={saveAction.onPress} disabled={saveAction.disabled ?? disabled}
         compact={placement.compact} maxWidth={placement.maxWidth} maxTextScale={placement.maxTextScale} style={[styles.floating, { top: placement.top, left: placement.left }]} />}
       {showZoomOut && (
         <CanvasButton glyph={MagnifyingGlassMinusIcon} label="Zoom out" haptic onPress={zoomOut}
