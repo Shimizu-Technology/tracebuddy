@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ComponentRef, ReactNode, Ref } from 'react'
 import { AccessibilityInfo, ActivityIndicator, Linking, Modal, Platform, ScrollView, StyleSheet, View, findNodeHandle, useWindowDimensions } from 'react-native'
 import type { ModalProps, Text as NativeText, View as NativeView } from 'react-native'
@@ -12,6 +12,7 @@ import { useReduceMotion } from '../../ui/useReduceMotion'
 import { isPhotoSaveBusy } from './photoSaveFlow'
 import type { PhotoSaveFlow, PhotoSaveState } from './photoSaveFlow'
 import { createSheetDismissal } from './sheetDismissal'
+import { createSheetFocus } from './sheetFocus'
 
 const orientations: ModalProps['supportedOrientations'] = ['portrait', 'portrait-upside-down', 'landscape', 'landscape-left', 'landscape-right']
 
@@ -72,24 +73,23 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sh
   // so an unchanged heading is not re-read and doesn't cut off the announcement below.
   const focusKey = state.step === 'working' ? state.phase : state.step === 'decide' && state.preview === 'failed' ? 'decide-failed' : state.step
 
-  // Move VoiceOver to each new step's heading so the grown-up hears where they are: the first one once the Modal has
-  // actually been presented (onShow), each later one in the frame after it commits.
-  const focusHeading = () => requestAnimationFrame(() => {
-    const node = findNodeHandle(heading.current)
-    if (node) AccessibilityInfo.setAccessibilityFocus(node)
+  // Move VoiceOver and TalkBack to each new step's heading so the grown-up hears where they are: the first once the
+  // Modal is actually presented (onShow), each later one in the frame after it commits, never a stale one (sheetFocus).
+  // An Android question that becomes answerable after onShow is announced once instead of appearing silently.
+  const [sheetFocus] = useState(() => createSheetFocus({
+    frame: (callback) => requestAnimationFrame(callback),
+    cancel: (handle) => cancelAnimationFrame(handle),
+    announce: (text) => AccessibilityInfo.announceForAccessibility(text),
+  }))
+  const reveal = state.step === 'challenge' ? { flowId: state.flowId, ready: state.watched, text: state.question.text.replace('+', 'plus') } : null
+  // Every commit, before any native callback such as onShow can run; the controller ignores what didn't change.
+  useLayoutEffect(() => {
+    sheetFocus.committed({ open, key: focusKey, reveal }, () => {
+      const node = findNodeHandle(heading.current)
+      if (node) AccessibilityInfo.setAccessibilityFocus(node)
+    })
   })
-  const lastFocusKey = useRef<string | null>(null)
-  useEffect(() => {
-    if (!open) {
-      lastFocusKey.current = null
-      return
-    }
-    const previous = lastFocusKey.current
-    lastFocusKey.current = focusKey
-    if (previous === null || previous === focusKey) return
-    const frame = focusHeading()
-    return () => cancelAnimationFrame(frame)
-  }, [open, focusKey])
+  useEffect(() => () => sheetFocus.unmounted(), [sheetFocus])
 
   // Which presentations this Modal instance showed, each reported once when it is gone (sheetDismissal): iOS
   // onDismiss, elsewhere the frame after the close, or this instance unmounting first (the 1.x sheet moving into the
@@ -247,7 +247,7 @@ export function PhotoSaveSheet({ state, flow, title, revision, renderPreview, sh
 
   return (
     <Modal visible={open} transparent animationType={reduceMotion ? 'none' : 'fade'} presentationStyle="overFullScreen" supportedOrientations={orientations}
-      onRequestClose={escape} onShow={() => { lastFocusKey.current = focusKey; focusHeading() }}
+      onRequestClose={escape} onShow={() => sheetFocus.shown()}
       onDismiss={Platform.OS === 'ios' ? nativeDismissed : undefined}>
       <View style={[styles.backdrop, { paddingTop: insets.top, paddingBottom: insets.bottom, paddingLeft: insets.left, paddingRight: insets.right }]}>
         <View ref={sheetRef} collapsable={false} style={styles.sheet} accessibilityViewIsModal

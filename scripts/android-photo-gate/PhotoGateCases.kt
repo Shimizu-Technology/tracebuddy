@@ -11,7 +11,7 @@ import java.io.OutputStream
 private val results = ArrayList<String>()
 private val failures = ArrayList<String>()
 
-private fun scenario(name: String, run: () -> Unit) {
+internal fun scenario(name: String, run: () -> Unit) {
   try {
     run()
     results.add(name)
@@ -20,18 +20,18 @@ private fun scenario(name: String, run: () -> Unit) {
   }
 }
 
-private fun check(condition: Boolean, message: String) {
+internal fun check(condition: Boolean, message: String) {
   if (!condition) throw AssertionError(message)
 }
 
-private fun <T> same(actual: T, expected: T, message: String) {
+internal fun <T> same(actual: T, expected: T, message: String) {
   if (actual != expected) throw AssertionError("$message: expected $expected, got $actual")
 }
 
-private class Answer(val name: String)
+internal class Answer(val name: String)
 
 /** The module's side: a gate, the settled promises and the interruptions sent to JavaScript. */
-private class Harness(flowId: String = "flow-1") {
+internal class Harness(flowId: String = "flow-1") {
   val settled = ArrayList<Pair<String, String>>()
   val reported = ArrayList<String>()
   val reasons = ArrayList<String>()
@@ -327,7 +327,7 @@ private fun watchCases() {
 // ---------------------------------------------------------------------------------------------------------------
 // Finding 3 and the added SecurityException case: the legacy first write.
 
-private class FakeTarget(
+internal class FakeTarget(
   val acceptBytes: Int = Int.MAX_VALUE,
   val writeError: () -> Exception = { IOException("disk") },
   val openError: Exception? = null,
@@ -362,10 +362,10 @@ private class FakeTarget(
     deleted = true
     return true
   }
-  override fun exists() = if (deleted) false else exists || created
+  override fun absent() = deleted || !(exists || created)
 }
 
-private class Legacy(val target: FakeTarget, val pixels: Int = 100, val firstChunk: Int = 10, val scan: Boolean = true) {
+internal class Legacy(val target: FakeTarget, val pixels: Int = 100, val firstChunk: Int = 10, val scan: Boolean = true) {
   val h = Harness()
   val id = h.decided()
   val approval = h.gate.beginSave(id, h.raw) ?: throw AssertionError("publishing")
@@ -526,8 +526,7 @@ private fun reviewCases() {
     class Found(val present: Boolean, val size: Long, val deletes: Boolean = true) : RecoveredFile {
       var deleted = false
       var scans = 0
-      override fun isFile() = present && !deleted
-      override fun length() = size
+      override fun probe() = if (present && !deleted) expo.modules.tracebuddyactions.Found.Present(size) else expo.modules.tracebuddyactions.Found.Absent
       override fun delete(): Boolean { if (deletes) deleted = true; return deletes }
     }
     for (scan in listOf<() -> Boolean>({ false }, { throw IllegalStateException("stop") })) {
@@ -569,6 +568,7 @@ fun main() {
   promptCases()
   watchCases()
   legacyCases()
+  recoveryCases()
   for (name in results) println("  ok  $name")
   for (failure in failures) println("  FAIL  $failure")
   println("Android Photos gate (JVM): ${results.size} passed, ${failures.size} failed")

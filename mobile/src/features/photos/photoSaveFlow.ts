@@ -58,6 +58,11 @@ export type PhotoActionsNative = {
    * 'expired' (the view left its window, which is also how the sheet's normal dismissal looks). Returns the unsubscribe.
    */
   onInterrupted?(listener: (flowId: string, reason: string) => void): () => void
+  /**
+   * Android: true once the window of the view `view` (the Save button) has focus, at once if it has now. A newer call
+   * answers an older one false. Android has no Modal onDismiss, so this, not a frame, says focus can go back.
+   */
+  whenFocused?(view: number): Promise<boolean>
 }
 
 export type PhotoStageContext = {
@@ -202,6 +207,12 @@ export class PhotoSaveFlow {
    * same item. `flowId` lets that flow's late save result clear it when nothing remained.
    */
   private handedOver: { itemId: string; flowId: string } | null = null
+  /**
+   * The maybe-saved notice on screen now: its drawing and flow. Hidden by the background, a covering route or another
+   * drawing, it moves to handedOver and shows again on return to that drawing. Only the grown-up closing it, a new
+   * flow, or that flow's late result saying nothing remains takes it back.
+   */
+  private shown: { itemId: string; flowId: string } | null = null
   private cleanups: (() => void)[] = []
   private readonly deps: PhotoSaveFlowDeps
 
@@ -243,6 +254,7 @@ export class PhotoSaveFlow {
     const item = this.deps.currentItem()
     if (!item) return
     this.handedOver = null
+    this.shown = null
     this.generation += 1
     const flowId = `${this.generation}-${++this.flowCount}-${Math.floor(this.random()() * 1e9).toString(36)}`
     const beforeStart = this.deps.beforeStart
@@ -297,6 +309,7 @@ export class PhotoSaveFlow {
     if (!pending || this.state.step !== 'idle') return
     if (this.deps.currentItem()?.itemId !== pending.itemId) return
     this.handedOver = null
+    this.shown = pending
     this.set({ step: 'maybe-saved' })
   }
 
@@ -416,14 +429,17 @@ export class PhotoSaveFlow {
       if (!isLive()) {
         // Ended while saving. A result that says nothing remains takes back the interrupted flow's notice.
         const late = result as PhotoSaveResult | null
-        if (late && late !== 'saved' && late !== 'uncertain' && this.handedOver?.flowId === flowId) this.handedOver = null
+        if (late && late !== 'saved' && late !== 'uncertain') {
+          if (this.handedOver?.flowId === flowId) this.handedOver = null
+          if (this.shown?.flowId === flowId) this.shown = null
+        }
         return
       }
       if (result === 'saved') { this.approval = null; return this.finish({ step: 'saved' }) }
       if (result === 'denied') return this.finish({ step: 'denied' })
       if (result === 'failed') return this.finish({ step: 'failed' })
       // Handed to the system, outcome unknown: the grown-up checks Photos.
-      if (result === 'uncertain') { this.approval = null; return this.finish({ step: 'maybe-saved' }) }
+      if (result === 'uncertain') { this.approval = null; return this.finish({ step: 'maybe-saved' }, undefined, { itemId: approved.itemId, flowId }) }
       return this.stop(isLive)
     } catch {
       if (isLive()) this.finish({ step: 'failed' })
@@ -442,8 +458,11 @@ export class PhotoSaveFlow {
     }
   }
 
-  /** Ends the flow, revokes the approval and runs its cleanups. It only clears; nothing it ends can come back. */
-  private finish(state: PhotoSaveState, revoked?: PhotoRevokeResult | null) {
+  /**
+   * Ends the flow, revokes the approval and runs its cleanups. It only clears; nothing it ends can come back. A
+   * maybe-saved `state` names its drawing and flow in `notice`.
+   */
+  private finish(state: PhotoSaveState, revoked?: PhotoRevokeResult | null, notice?: { itemId: string; flowId: string }) {
     const id = this.approval
     this.approval = null
     this.item = null
@@ -455,6 +474,7 @@ export class PhotoSaveFlow {
     for (const cleanup of cleanups) {
       try { cleanup() } catch { /* every cleanup still runs */ }
     }
+    this.shown = state.step === 'maybe-saved' ? notice ?? null : null
     this.set(state)
   }
 
@@ -467,7 +487,10 @@ export class PhotoSaveFlow {
     const state = this.state
     if (this.survives(reason)) return
     if (!isPhotoSaveBusy(state)) {
-      if (state.step !== 'idle' && reason !== 'inactive') this.finish({ step: 'idle' })
+      if (state.step === 'idle' || reason === 'inactive') return
+      // A maybe-saved notice the grown-up didn't close waits for this same drawing to show again.
+      if (state.step === 'maybe-saved' && reason !== 'cancel' && this.shown) this.handedOver = this.shown
+      this.finish({ step: 'idle' })
       return
     }
     const id = this.approval
@@ -478,8 +501,9 @@ export class PhotoSaveFlow {
     // on return. A covering route or another item can't show it now: keep it for this same item.
     const inPlace = reason === 'cancel' || reason === 'interrupted' || reason === 'background' || reason === 'inactive'
     const itemId = this.item?.itemId
-    if (dispatched && !inPlace && itemId && 'flowId' in state) this.handedOver = { itemId, flowId: state.flowId }
-    this.finish(inPlace && dispatched ? { step: 'maybe-saved' } : { step: 'idle' }, revoked)
+    const notice = itemId && 'flowId' in state ? { itemId, flowId: state.flowId } : undefined
+    if (dispatched && !inPlace && notice) this.handedOver = notice
+    this.finish(inPlace && dispatched ? { step: 'maybe-saved' } : { step: 'idle' }, revoked, notice)
   }
 
   /** Closes a result message. */

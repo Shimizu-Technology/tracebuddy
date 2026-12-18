@@ -35,9 +35,6 @@ import java.io.File
 import java.io.IOException
 import java.lang.ref.WeakReference
 import java.util.UUID
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
-import java.util.concurrent.RejectedExecutionException
 
 // Grown-up approved actions that leave TraceBuddy, on Android. Today: one picture saved to Photos (DCIM, where
 // expo-media-library put it before). The same rules as the iOS module (ios/TraceBuddyActionsModule.swift). Every
@@ -75,9 +72,12 @@ class TraceBuddyActionsModule : Module() {
   private var surfaceOrder = -1L
   private var focusListener: ViewTreeObserver.OnWindowFocusChangeListener? = null
   private var attachListener: View.OnAttachStateChangeListener? = null
+  // The one wait for a Save button's window to have focus (focus return after the sheet closed), and its promise.
+  private var focusWait: Pair<View, ViewTreeObserver.OnWindowFocusChangeListener>? = null
+  private var focusPromise: Promise? = null
 
   private val main = Handler(Looper.getMainLooper())
-  private val io: ExecutorService = Executors.newSingleThreadExecutor { Thread(it, "TraceBuddyActions") }
+  private val io = PhotoWorker("TraceBuddyActions")
   private var application: Application? = null
 
   private val lifecycle = object : Application.ActivityLifecycleCallbacks {
@@ -105,7 +105,7 @@ class TraceBuddyActionsModule : Module() {
       val app = context as? Application
       app?.registerActivityLifecycleCallbacks(lifecycle)
       application = app
-      context?.let { ctx -> io.execute { removeLeftovers(ctx) } }
+      context?.let { ctx -> io.submit { removeLeftovers(ctx) } }
       // Created after the host already resumed: adopt the current activity if its lifecycle is RESUMED, unless the
       // host was seen pausing or resuming meanwhile (then that observation stands). Its window's focus doesn't count:
       // a dialog (the 1.x keepsake after a JavaScript reload) can hold focus the whole time.
@@ -130,7 +130,10 @@ class TraceBuddyActionsModule : Module() {
       application?.unregisterActivityLifecycleCallbacks(lifecycle)
       application = null
       gate.revokeAll()
-      main.post { unwatch() }
+      main.post {
+        unwatch()
+        endFocusWait(false)
+      }
       io.shutdown()
     }
 
@@ -144,6 +147,20 @@ class TraceBuddyActionsModule : Module() {
       val number = order.toLong()
       val same = surface === view && surfaceOrder == number
       gate.watch(flowId, number, view.hasWindowFocus(), same) { watchView(view, number) }
+    }.runOnQueue(Queues.MAIN)
+
+    // After the sheet closed: true once the Save button's own window has focus (at once if it has now). Android has no
+    // Modal dismissal callback, so this, not a frame, says focus can go back there; a shade still down keeps it
+    // waiting. A newer call answers an older one false. Changes nothing about any approval.
+    AsyncFunction("whenFocused") { tag: Int, promise: Promise ->
+      endFocusWait(false)
+      val view = runCatching { appContext.findView<View>(tag) }.getOrNull()
+      if (view == null || !view.isAttachedToWindow) return@AsyncFunction promise.resolve(false)
+      if (view.hasWindowFocus()) return@AsyncFunction promise.resolve(true)
+      val listener = ViewTreeObserver.OnWindowFocusChangeListener { focused -> if (focused) endFocusWait(true) }
+      view.viewTreeObserver.addOnWindowFocusChangeListener(listener)
+      focusWait = view to listener
+      focusPromise = promise
     }.runOnQueue(Queues.MAIN)
 
     // Issued after the right answer, for the decision window showing it. Only one flow can hold an approval.
@@ -195,12 +212,8 @@ class TraceBuddyActionsModule : Module() {
     AsyncFunction("save") { id: String, raw: Map<String, Any?>, source: String, promise: Promise ->
       val approval = gate.beginSave(id, raw) ?: return@AsyncFunction promise.resolve("revoked")
       val ctx = context ?: return@AsyncFunction promise.resolve(gate.drop(approval, "failed"))
-      try {
-        io.execute { promise.resolve(publish(ctx, approval, source)) }
-      } catch (_: RejectedExecutionException) {
-        // The module shut down between accepting Save and scheduling the read.
-        promise.resolve(gate.drop(approval, "revoked"))
-      }
+      // Not scheduled: the module shut down between accepting Save and scheduling the read.
+      if (!io.submit { promise.resolve(publish(ctx, approval, source)) }) promise.resolve(gate.drop(approval, "revoked"))
     }
 
     // Synchronous on the JavaScript thread: recorded before it returns. If the final gate is making the copy
@@ -235,6 +248,15 @@ class TraceBuddyActionsModule : Module() {
     surfaceOrder = -1L
     focusListener = null
     attachListener = null
+  }
+
+  // Main thread.
+  private fun endFocusWait(focused: Boolean) {
+    focusWait?.let { (view, listener) -> view.viewTreeObserver.let { if (it.isAlive) it.removeOnWindowFocusChangeListener(listener) } }
+    focusWait = null
+    val promise = focusPromise
+    focusPromise = null
+    promise?.resolve(focused)
   }
 
   // Module executor only.

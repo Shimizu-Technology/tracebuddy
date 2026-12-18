@@ -128,7 +128,9 @@ let moduleKt = ''
 try { moduleKt = read(kotlinPath); kotlin = moduleKt + ['PhotoStorage.kt', 'PhotoGate.kt', 'LegacyPublication.kt'].map(kotlinFile).join('') } catch { /* asserted next */ }
 assert.ok(kotlin, `${kotlinPath} exists`)
 assert.match(kotlin, /^package expo\.modules\.tracebuddyactions$/m)
-assert.equal(moduleKt.match(/AsyncFunction\("/g)?.length, 6, 'watch, open, decide, requestAccess, check and save')
+assert.equal(moduleKt.match(/AsyncFunction\("/g)?.length, 7, 'watch, whenFocused, open, decide, requestAccess, check and save')
+// whenFocused only reads a window's focus for the focus return; it never touches an approval or storage.
+assert.doesNotMatch(moduleKt.slice(moduleKt.indexOf('AsyncFunction("whenFocused")'), moduleKt.indexOf('AsyncFunction("open")')), /gate\.|io\./, 'whenFocused changes no approval')
 for (const name of ['watch', 'open', 'decide', 'requestAccess', 'check', 'save']) assert.match(moduleKt, new RegExp(`AsyncFunction\\("${name}"\\)`))
 // The decisions are PhotoGate's and LegacyPublication's, run on a JVM by scripts/android-photo-gate/check.sh. Here:
 // the module calls them, and nothing else holds approval state.
@@ -142,8 +144,9 @@ assert.match(gateKt, /action == "save-picture"/)
 assert.doesNotMatch(gateKt, /^import android/m, 'the gate is plain Kotlin')
 assert.doesNotMatch(kotlinFile('LegacyPublication.kt'), /^import android/m, 'so is the legacy publication')
 // File work only on the module's own executor, never on the UI thread.
-assert.match(moduleKt, /Executors\.newSingleThreadExecutor/)
-assert.match(moduleKt, /io\.execute \{ promise\.resolve\(publish\(/, 'save copies and publishes on the module executor')
+assert.match(moduleKt, /private val io = PhotoWorker\("TraceBuddyActions"\)/)
+assert.match(kotlinFile('LegacyPublication.kt'), /Executors\.newSingleThreadExecutor/)
+assert.match(moduleKt, /io\.submit \{ promise\.resolve\(publish\(/, 'save copies and publishes on the module executor')
 assert.doesNotMatch(moduleKt.slice(moduleKt.indexOf('AsyncFunction("save")'), moduleKt.indexOf('Function("revoke")')), /runOnQueue\(Queues\.MAIN\)/, 'save does no file work on the main thread')
 // Private until the gate: a pending entry only this app can see (Android 10+), or nothing in shared storage at all
 // (below). The gates, the journal and the scanner are asserted in photo-approval-android-cases.ts.
@@ -160,7 +163,7 @@ assert.match(kotlin, /Build\.VERSION\.SDK_INT >= Build\.VERSION_CODES\.Q \|\| ha
 assert.match(kotlin, /askForPermissions\(\{ result ->[\s\S]{0,600}\}, Manifest\.permission\.WRITE_EXTERNAL_STORAGE\)/)
 assert.doesNotMatch(kotlin, /READ_MEDIA_IMAGES|READ_EXTERNAL_STORAGE|MANAGE_EXTERNAL_STORAGE|ACCESS_MEDIA_LOCATION/, 'no new read or broad access')
 assert.match(kotlin, /fun readSource\(/, 'only an in-memory capture or a file in internal storage can be published')
-assert.match(kotlin, /io\.execute \{ removeLeftovers\(ctx\) \}/, 'owned leftovers from a crash are removed at start')
+assert.match(kotlin, /io\.submit \{ removeLeftovers\(ctx\) \}/, 'owned leftovers from a crash are removed at start')
 const androidManifest = read('modules/tracebuddy-actions/android/src/main/AndroidManifest.xml')
 assert.equal(androidManifest.match(/uses-permission/g)?.length, 1)
 assert.match(androidManifest, /android\.permission\.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="32"/, 'matches expo-media-library’s existing declaration exactly, so nothing new is merged')
@@ -218,7 +221,12 @@ assert.ok(decision.indexOf('accessibilityRole="header"') < decision.indexOf('ren
 assert.match(decision, /disabled=\{state\.preview !== 'ready'\}/)
 assert.match(sheet, /Linking\.openSettings\(\)\.catch\(\(\) => setSettingsHelp\(true\)\)/, 'directions when Settings can’t open')
 assert.match(sheet, /if \(Platform\.OS !== 'web' \|\| !open\) return/, 'web Escape reaches the sheet first')
-assert.match(photoSession, /focusReturn\.dismissed\(\{ focused, active: env\.appState\(\) === 'active', source: live\.surface \}\)/, 'focus returns to the Save button only where still valid')
+// Heading focus and the reveal announcement are sheetFocus.ts's (photo-approval-sheet-cases.ts); here, the wiring.
+assert.match(sheet, /useLayoutEffect\(\(\) => \{\n\s+sheetFocus\.committed\(\{ open, key: focusKey, reveal \}, \(\) => \{/, 'every commit reaches sheetFocus before onShow can')
+assert.match(sheet, /onShow=\{\(\) => sheetFocus\.shown\(\)\}/, 'the first focus follows the actual presentation')
+assert.match(sheet, /useEffect\(\(\) => \(\) => sheetFocus\.unmounted\(\), \[sheetFocus\]\)/, 'a pending focus ends with the sheet')
+assert.match(photoSession, /const context = \(\) => \(\{ focused, active: env\.appState\(\) === 'active', source: live\.surface \}\)/, 'focus returns to the Save button only where still valid')
+assert.match(photoSession, /focusReturn\.dismissed\(context, whenFocused && tag !== null \? \(\) => whenFocused\(tag\) : undefined\)/, 'Android: only once the button window has focus')
 console.log('Accessible UI: guarded activate on all five, stacked hint, fixed answer positions, one announcement per question, heading first, topmost Escape')
 
 // Behaviour in real event orders (native fixtures and cases live beside this entry point).
@@ -227,3 +235,6 @@ await import('./photo-approval-repair-cases.ts')
 await import('./photo-approval-android-cases.ts')
 await import('./photo-approval-lifecycle-cases.ts')
 await import('./photo-approval-session-cases.ts')
+await import('./photo-approval-notice-cases.ts')
+await import('./photo-approval-close-cases.ts')
+await import('./photo-approval-sheet-cases.ts')

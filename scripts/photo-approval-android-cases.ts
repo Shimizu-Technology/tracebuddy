@@ -245,8 +245,12 @@ await scenario('sources: both Photos captures, the Kotlin source rules, the ≤9
   const publish = between(moduleKt, 'private fun publish(', 'private fun publishToMediaStore(')
   assert.match(publish, /return try \{[\s\S]*readSource\(context, source\)[\s\S]*catch \(error: Exception\)[\s\S]*gate\.drop\(approval, "failed"\)/,
     'a read error must retire the approval and return a result to the waiting Save')
-  assert.match(moduleKt, /catch \(_: RejectedExecutionException\) \{[^}]*promise\.resolve\(gate\.drop\(approval, "revoked"\)\)/,
+  assert.match(moduleKt, /if \(!io\.submit \{ promise\.resolve\(publish\(ctx, approval, source\)\) \}\) promise\.resolve\(gate\.drop\(approval, "revoked"\)\)/,
     'shutdown before the read must also resolve Save')
+  // Every storage task of every module instance holds one process-wide lock (scripts/android-photo-gate RecoveryCases).
+  assert.match(between(legacyKt, 'internal class PhotoWorker(', '\n}\n'), /executor\.execute \{ storage\.withLock\(task\) \}/, 'storage work serialized across module instances')
+  assert.doesNotMatch(moduleKt, /Executors\.|io\.execute/, 'the module schedules storage work only through PhotoWorker')
+  assert.match(moduleKt, /context\?\.let \{ ctx -> io\.submit \{ removeLeftovers\(ctx\) \} \}/, 'start-up recovery and pending-row cleanup also run on it')
   // The legacy decisions themselves run on a JVM (scripts/android-photo-gate): first write, SecurityException, cleanup.
   const legacy = between(moduleKt, 'private fun publishLegacyPicture(', '\n  }\n')
   assert.match(legacy, /writeJournal\(/, 'a private journal names the file before it exists')
@@ -257,8 +261,12 @@ await scenario('sources: both Photos captures, the Kotlin source rules, the ≤9
   assert.ok(gate.indexOf('exposed()') < gate.indexOf('opened.write(pixels, 0, first)'), 'before the first bytes, under the lock')
   assert.doesNotMatch(gate, /pixels\.size - first/, 'the rest is written outside the lock')
   assert.match(kotlin, /private fun finishJournal\(/, 'leftovers are judged by the journal, never by name alone')
-  assert.match(between(kotlin, 'private fun finishJournal(', '\n  }\n'), /recoverLegacyJournal\(expected, file, scan\)/, 'recovery decisions are the JVM-tested recoverLegacyJournal')
-  assert.match(legacyKt, /expected != null && file\.length\(\) < expected -> runCatching \{ file\.delete\(\) \}/, 'only a shorter file is removed; a complete one is kept and rescanned')
+  assert.match(between(kotlin, 'private fun finishJournal(', '\n  }\n'), /recoverJournal\(journal, dcim\)/, 'recovery decisions are the JVM-tested recoverJournal')
+  assert.match(legacyKt, /expected != null && found\.length < expected ->/, 'only a file proven shorter is removed; a complete one is kept and rescanned')
+  // exists(), isFile() and length() read false or 0 on EACCES: never proof of absence or of a short file.
+  for (const name of ['internal class FileLegacyTarget(', 'internal class FileRecoveredFile(']) {
+    assert.doesNotMatch(between(legacyKt, name, '\n}\n'), /\.exists\(\)|\.isFile\b|\.length\(\)/, `${name} proves nothing from exists, isFile or length`)
+  }
   assert.match(between(kotlin, 'fun scanned(', '\n  }\n'), /return answered && indexed != null/, 'a null, throwing or late scan is not saved')
   const media = between(moduleKt, 'private fun publishToMediaStore(', '\n  // Android 9 and earlier')
   assert.match(media, /pendingState\(resolver, row\)/, 'an ambiguous update is checked with MediaStore')

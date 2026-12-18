@@ -92,6 +92,14 @@ export class NativeDouble {
   interruptedFlow: string | null = null
   /** PhotoGate's reason for each report: focus, paused, stopped, expired or replaced. */
   reasons: string[] = []
+  /**
+   * Android: the Save button's own window has focus (whenFocused). True unless a test says the sheet or something
+   * else holds it; `focusButtonWindow` is TraceBuddy's window actually regaining focus.
+   */
+  buttonWindowFocused = true
+  /** whenFocused calls, and the one still waiting (a newer call answers the older one false, as the module does). */
+  focusWaits = 0
+  private focusWait: ((focused: boolean) => void) | null = null
   private listeners = new Set<(flowId: string, reason: string) => void>()
   private count = 0
   constructor(readonly platform: 'ios' | 'android' = 'ios', readonly queuedRevoke = false, readonly splitGate = false) {
@@ -179,6 +187,22 @@ export class NativeDouble {
     this.windowFocused = false
     this.report(this.revokeAll(true), true, 'focus')
   }
+  /**
+   * Android: the sheet's window loses focus to TraceBuddy's own window as it closes (an ordinary teardown, which the
+   * gate reports exactly like a shade), and that window has focus.
+   */
+  teardownBlur() {
+    this.windowFocused = false
+    this.report(this.revokeAll(true), true, 'focus')
+    this.focusButtonWindow()
+  }
+  /** Android: the Save button's window has focus again (the sheet gone, or the shade lifted). */
+  focusButtonWindow() {
+    this.buttonWindowFocused = true
+    const wait = this.focusWait
+    this.focusWait = null
+    wait?.(true)
+  }
   /** Android: the decision sheet's window has focus (first shown, or back). */
   focusSurface() {
     this.windowFocused = true
@@ -212,6 +236,14 @@ export class NativeDouble {
       if (this.ended.has(flowId)) return false
       this.watching = { flowId, seen: this.windowFocused, order }
       return this.windowFocused
+    },
+    whenFocused: (view: number) => {
+      this.focusWaits += 1
+      const older = this.focusWait
+      this.focusWait = null
+      older?.(false)
+      if (this.buttonWindowFocused) return Promise.resolve(true)
+      return new Promise<boolean>((resolve) => { this.focusWait = resolve; void view })
     },
     onInterrupted: (listener: (flowId: string, reason: string) => void) => {
       this.listeners.add(listener)

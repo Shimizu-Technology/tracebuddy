@@ -15,6 +15,8 @@ declare class TraceBuddyActionsModule extends NativeModule<{ onSurfaceInterrupte
   save(id: string, binding: PhotoBinding, source: string): Promise<'saved' | 'denied' | 'revoked' | 'failed' | 'uncertain'>
   /** Synchronous: recorded natively before it returns. */
   revoke(id: string): PhotoRevokeResult
+  /** Android only: true once the window of view `view` has focus (a newer call answers an older one false). */
+  whenFocused(view: number): Promise<boolean>
 }
 
 // iOS and Android binaries built with modules/tracebuddy-actions have the gate. Web never does.
@@ -36,6 +38,7 @@ export const traceBuddyPhotoActions: PhotoActionsNative | null = module?.isAvail
   // Android watches the sheet's window (the notification shade over the question). iOS hears that as inactive.
   ...(Platform.OS === 'android' ? {
     watch: (flowId: string, surface: number | null, order: number) => module.watch(flowId, surface, order),
+    whenFocused: (view: number) => module.whenFocused(view),
     // `reason` tells the sheet's own dismissal ('expired') from an interruption; an older binary sends none.
     onInterrupted: (listener: (flowId: string, reason: string) => void) => {
       const subscription = module.addListener('onSurfaceInterrupted', ({ flowId, reason }) => listener(flowId, reason ?? 'unknown'))

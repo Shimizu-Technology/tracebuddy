@@ -13,7 +13,6 @@ import android.provider.MediaStore
 import android.util.Base64
 import java.io.DataInputStream
 import java.io.File
-import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 
@@ -98,11 +97,7 @@ internal object PhotoStorage {
   // The journal folder, in internal storage that is never backed up.
   private fun journalFolder(context: Context) = File(context.noBackupFilesDir, JOURNAL_FOLDER)
 
-  fun writeJournal(context: Context, name: String, length: Int): File? = runCatching {
-    val folder = journalFolder(context)
-    if (!folder.isDirectory && !folder.mkdirs()) throw IOException("No journal folder")
-    File(folder, name).also { it.writeText(length.toString()) }
-  }.getOrNull()
+  fun writeJournal(context: Context, name: String, length: Int): File? = writeJournal(journalFolder(context), name, length)
 
   // Journals whose rescan was already tried in this process. Each save first runs removeLeftovers; a scanner that never
   // answers would otherwise hold every later save for the full wait. Unfinished files are still retried every time.
@@ -114,15 +109,8 @@ internal object PhotoStorage {
   @Suppress("DEPRECATION")
   private fun finishJournal(context: Context, journal: File) {
     if (Environment.getExternalStorageState() != Environment.MEDIA_MOUNTED) return
-    val expected = runCatching { journal.readText().trim().toLong() }.getOrNull()
-    val target = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM), journal.name)
-    val file = object : RecoveredFile {
-      override fun isFile() = target.isFile
-      override fun length() = target.length()
-      override fun delete() = target.delete()
-    }
-    val scan = { synchronized(rescanned) { rescanned.add(journal.name) } && scanned(context, target, null) }
-    recoverLegacyJournal(expected, file, scan) { journal.delete() }
+    val dcim = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DCIM)
+    recoverJournal(journal, dcim) { target -> synchronized(rescanned) { rescanned.add(journal.name) } && scanned(context, target, null) }
   }
 
   // Module executor only: removes what this app itself left unpublished (after a crash, or a failed delete): its own

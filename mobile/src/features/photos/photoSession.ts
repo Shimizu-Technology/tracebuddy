@@ -155,9 +155,10 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
     },
     /**
      * Android: the native watch ended this flow (notification shade, another window, the sheet's view gone, a pause).
-     * Only the current flow's event counts, and its close returns no focus behind whatever took it. After that flow
-     * already ended (Cancel, then the shade before its Modal is gone) the event still cancels the pending focus
-     * return, except 'expired': the view leaving its window is how the sheet's own dismissal looks.
+     * Only the current flow's event counts, and its close returns no focus. After that flow already ended (Cancel), a
+     * focus loss before its Modal is gone may be the shade or the sheet's own teardown: with whenFocused it decides
+     * nothing, since focus then waits for the button's window to actually have it. Without it (an older module),
+     * it still cancels the focus return. 'expired' is how the sheet's own dismissal looks.
      */
     interrupted(flowId: string, reason?: string) {
       if (flow.owns(flowId)) {
@@ -165,7 +166,7 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
         flow.surfaceInterrupted(flowId)
         return
       }
-      if (flowId === watchedFlow && presence.present && reason !== 'expired') focusReturn.inactive()
+      if (flowId === watchedFlow && presence.present && reason !== 'expired' && !native?.whenFocused) focusReturn.inactive()
     },
     /** AppState changed. Only the prompt interruption the flow survives keeps the focus return. */
     appStateChanged(next: string) {
@@ -184,10 +185,16 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
         focusReturn.closed()
       }
     },
-    /** The Modal of presentation `token` is gone. False: an older presentation's, ignored. */
+    /**
+     * The Modal of presentation `token` is gone (Back, Escape and new holds are free from here). False: an older
+     * presentation's, ignored. On Android focus then waits for the Save button's own window to have focus.
+     */
     dismissed(token: number | null) {
       if (!presence.dismissed(token)) return false
-      focusReturn.dismissed({ focused, active: env.appState() === 'active', source: live.surface })
+      const context = () => ({ focused, active: env.appState() === 'active', source: live.surface })
+      const tag = button ? env.tagOf(button) : null
+      const whenFocused = native?.whenFocused
+      focusReturn.dismissed(context, whenFocused && tag !== null ? () => whenFocused(tag) : undefined)
       return true
     },
     /**
