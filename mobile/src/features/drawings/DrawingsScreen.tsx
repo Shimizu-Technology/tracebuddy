@@ -24,7 +24,7 @@ function dateLabel(updatedAt: string) {
 }
 
 export default function DrawingsScreen() {
-  const { drawings, failed, blockedBy, reload } = useDrawingLibrary()
+  const { drawings, failed, blockedBy, refreshing, reload } = useDrawingLibrary()
   const recovery = libraryRecoveryText(blockedBy, Boolean(drawings?.length))
   const { width } = useWindowDimensions()
   const insets = useSafeAreaInsets()
@@ -57,7 +57,7 @@ export default function DrawingsScreen() {
             <Text style={styles.label} accessibilityLiveRegion="polite">{recovery.title}</Text>
             <Text tone="muted">{recovery.detail}</Text>
             <View style={styles.noticeActions}>
-              <Button label="Try again" target="adult" variant="secondary" onPress={reload} />
+              <Button label={refreshing ? 'Checking…' : 'Try again'} target="adult" variant="secondary" disabled={refreshing} onPress={reload} />
               {recovery.offerRestore && <Button label="Grown-ups" target="adult" variant="quiet" onPress={() => router.push('/grown-ups')} />}
             </View>
           </View>
@@ -67,7 +67,7 @@ export default function DrawingsScreen() {
             <Text variant="heading" style={styles.title} accessibilityLiveRegion="polite">{recovery.title}</Text>
             <Text tone="muted" style={styles.title}>{recovery.detail}</Text>
             <View style={styles.emptyActions}>
-              <Button label="Try again" onPress={reload} />
+              <Button label={refreshing ? 'Checking…' : 'Try again'} disabled={refreshing} onPress={reload} />
               {recovery.offerRestore
                 ? <Button label="Grown-ups" target="adult" variant="secondary" onPress={() => router.push('/grown-ups')} />
                 : <Button label="Go back" target="adult" variant="secondary" onPress={() => router.dismissTo('/')} />}
