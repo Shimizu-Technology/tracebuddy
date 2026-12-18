@@ -11,6 +11,8 @@ export function createHookRuntime() {
   const slots: unknown[] = []
   let cursor = 0
   let dirty = false
+  let unmounted = false
+  let afterUnmount = 0
   let pending: (() => void)[] = []
   const changed = (before: readonly unknown[] | undefined, after: readonly unknown[] | undefined) =>
     !before || !after || before.length !== after.length || before.some((value, index) => !Object.is(value, after[index]))
@@ -20,6 +22,7 @@ export function createHookRuntime() {
       const slot = cursor++
       if (!(slot in slots)) slots[slot] = typeof initial === 'function' ? (initial as () => T)() : initial
       const set = (next: T | ((value: T) => T)) => {
+        if (unmounted) afterUnmount += 1
         const value = typeof next === 'function' ? (next as (value: T) => T)(slots[slot] as T) : next
         if (Object.is(value, slots[slot])) return
         slots[slot] = value
@@ -71,13 +74,14 @@ export function createHookRuntime() {
   }
 
   function unmount() {
+    unmounted = true
     for (const slot of slots) {
       const cleanup = (slot as Effect | undefined)?.cleanup
       if (typeof cleanup === 'function') cleanup()
     }
   }
 
-  return { React, render, unmount, isDirty: () => dirty }
+  return { React, render, unmount, isDirty: () => dirty, updatesAfterUnmount: () => afterUnmount }
 }
 
 export function createFakeTimers() {

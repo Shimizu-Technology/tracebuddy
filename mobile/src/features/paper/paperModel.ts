@@ -139,9 +139,11 @@ export function handleTransform(start: Point, touch: Point, center: Point, start
 export function clampCenterOffset(offset: Point, rest: Point, stage: Size, inset?: number): Point {
   'worklet'
   const keep = inset ?? paperTheme.size.keepVisible
+  const keepX = Math.min(keep, stage.width / 2)
+  const keepY = Math.min(keep, stage.height / 2)
   return {
-    x: clamp(offset.x, keep - rest.x, stage.width - keep - rest.x),
-    y: clamp(offset.y, keep - rest.y, stage.height - keep - rest.y),
+    x: clamp(offset.x, keepX - rest.x, stage.width - keepX - rest.x),
+    y: clamp(offset.y, keepY - rest.y, stage.height - keepY - rest.y),
   }
 }
 
@@ -251,14 +253,54 @@ export function readRememberedSetup(raw: string | null, orientation: ScreenOrien
   return setup ? { setup, legacy: true } : null
 }
 
-/** The setup to show: converted from 1.x if needed, and always with its center on screen. */
+/** The setup to show: converted from 1.x if needed, and always with its center within reach on screen. */
 export function restoreSetup(raw: string | null, orientation: ScreenOrientation, geometry: RestoreGeometry): GuideSetup {
   const saved = readRememberedSetup(raw, orientation)
   if (!saved) return defaultGuideSetup
   const setup = saved.legacy ? fromLegacySetup(saved.setup, geometry) : saved.setup
-  // A restored guide comes back well inside the screen, where it is easy to grab, not tucked under a button.
-  const inset = Math.min(geometry.stage.width, geometry.stage.height) / 4
-  return { ...setup, ...clampCenterOffset({ x: setup.x, y: setup.y }, geometry.rest, geometry.stage, inset) }
+  // Use the same edge margin as dragging (`keepVisible`), so reachable edge placements survive reopen,
+  // failed writes and turns, while off-screen legacy or larger-screen entries still return within reach.
+  return { ...setup, ...clampCenterOffset({ x: setup.x, y: setup.y }, geometry.rest, geometry.stage) }
+}
+
+export type PaperTopBarState = {
+  /** Whether the top bar (Close button) is accessible. Never true while locked or inside Done/Snap. */
+  visible: boolean
+  /** Whether More options is shown beside Close. */
+  showMore: boolean
+}
+
+/**
+ * Decides when On paper shows Close and More:
+ * - Never exposes navigation while locked (child mode), during Done (Celebration), during Snap review,
+ *   while Snap aim is live on screen, or while handing off to AR.
+ * - Keeps Close reachable when setup is loading or persistently failing to read, even if camera and line are ready.
+ */
+export function paperTopBarVisibility({
+  locked,
+  done,
+  snapStep,
+  cameraOn,
+  hasCameraAccessPrompt,
+  handedOff,
+  controls,
+}: {
+  locked: boolean
+  done: boolean
+  snapStep: 'aim' | 'review' | null
+  cameraOn: boolean
+  hasCameraAccessPrompt: boolean
+  handedOff: boolean
+  controls: boolean
+}): PaperTopBarState {
+  if (locked) return { visible: false, showMore: false }
+  if (snapStep === 'review') return { visible: false, showMore: false }
+  if (snapStep === 'aim') {
+    const snapAimVisible = cameraOn && !hasCameraAccessPrompt
+    return { visible: !snapAimVisible, showMore: false }
+  }
+  if (done || handedOff) return { visible: false, showMore: false }
+  return { visible: true, showMore: controls }
 }
 
 export function serializeRememberedSetup(previousRaw: string | null, orientation: ScreenOrientation, setup: GuideSetup) {

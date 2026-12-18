@@ -9,6 +9,7 @@ import type { GuideSetup, PageOrientation, RestoreGeometry, ScreenOrientation } 
 import { paperTheme } from './paperTheme'
 import { createSetupStore } from './setupPersistence'
 import { createSetupTracker } from './setupTracker'
+import type { SetupEdit } from './setupTracker'
 
 // One store for the app, on the shared preferences queue: every read, merge and write is one turn of that queue
 // with in-queue calls, so there is no second writer and nothing re-enters the queue.
@@ -34,9 +35,11 @@ export function invalidateRememberedSetup() {
 export function useRememberedSetup(orientation: ScreenOrientation, values: GuideValues, geometry: RestoreGeometry, frozen: boolean) {
   const [page, setPage] = useState<PageOrientation>(defaultGuideSetup.page)
   const [loaded, setLoaded] = useState<ScreenOrientation | null>(null)
+  const [loadedInstance, setLoadedInstance] = useState(0)
   const [loadFailed, setLoadFailed] = useState(false)
   const [layoutKey, setLayoutKey] = useState(0)
   const pageRef = useRef(page)
+  const mountedRef = useRef(true)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const retry = useRef<ReturnType<typeof setTimeout> | null>(null)
   const geometryRef = useRef(geometry)
@@ -73,37 +76,50 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
   const flush = useCallback(() => {
     if (timer.current) clearTimeout(timer.current)
     timer.current = null
+    if (!mountedRef.current) return
     void tracker().flush()
   }, [tracker])
 
-  const beginEdit = useCallback(() => tracker().begin(), [tracker])
-
   const saveSoon = useCallback(() => {
+    if (!mountedRef.current) return
     if (timer.current) clearTimeout(timer.current)
     timer.current = setTimeout(flush, paperTheme.timing.saveDelayMs)
   }, [flush])
 
-  /** A change finished: save it shortly. */
+  const beginEdit = useCallback((): SetupEdit | null => {
+    if (!mountedRef.current || !loadedInstance) return null
+    return tracker().begin(loadedInstance)
+  }, [loadedInstance, tracker])
+
+  /** A discrete change finished: save it shortly. */
   const persist = useCallback(() => {
-    tracker().markDirty()
+    if (!mountedRef.current || !loadedInstance) return
+    if (!tracker().markDirty(loadedInstance)) return
     saveSoon()
-  }, [saveSoon, tracker])
+  }, [loadedInstance, saveSoon, tracker])
 
   /** A gesture or drag that started with beginEdit finished: save it shortly. */
-  const finishEdit = useCallback(() => {
-    tracker().end()
+  const finishEdit = useCallback((edit?: SetupEdit | null) => {
+    if (!mountedRef.current || !loadedInstance) return
+    if (!tracker().end(edit, loadedInstance)) return
     saveSoon()
-  }, [saveSoon, tracker])
+  }, [loadedInstance, saveSoon, tracker])
 
   useEffect(() => {
     if (frozen || tracker().owner() === orientation) return undefined
     let active = true
     const attempt = () => {
+      if (timer.current) clearTimeout(timer.current)
+      timer.current = null
+      if (retry.current) clearTimeout(retry.current)
+      retry.current = null
       setLoaded(null)
+      setLoadedInstance(0)
       void tracker().load(orientation).then((ok) => {
-        if (!active) return
+        if (!active || !mountedRef.current) return
         if (ok) {
           setLoaded(orientation)
+          setLoadedInstance(tracker().instance())
           setLoadFailed(false)
           return
         }
@@ -119,18 +135,27 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
       active = false
       tracker().cancelLoad()
       if (retry.current) clearTimeout(retry.current)
+      retry.current = null
     }
   }, [frozen, orientation, tracker])
 
   useEffect(() => {
+    mountedRef.current = true
     const subscription = AppState.addEventListener('change', (state) => { if (state !== 'active') flush() })
     return () => {
       subscription.remove()
       flush()
+      mountedRef.current = false
+      if (timer.current) clearTimeout(timer.current)
+      timer.current = null
+      if (retry.current) clearTimeout(retry.current)
+      retry.current = null
+      tracker().close()
     }
-  }, [flush])
+  }, [flush, tracker])
 
   const changePage = useCallback((next: PageOrientation) => {
+    if (!mountedRef.current || !loadedInstance) return
     pageRef.current = next
     setPage(next)
     values.x.set(0)
@@ -139,15 +164,16 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
     values.rotation.set(0)
     setLayoutKey((key) => key + 1)
     persist()
-  }, [persist, values])
+  }, [loadedInstance, persist, values])
 
   /** Back to the middle of the screen, keeping size, turn and page. */
   const recenter = useCallback(() => {
+    if (!mountedRef.current || !loadedInstance) return
     values.x.set(0)
     values.y.set(0)
     setLayoutKey((key) => key + 1)
     persist()
-  }, [persist, values])
+  }, [loadedInstance, persist, values])
 
   return {
     page,

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 
 import {
   accessibilityPose, dragFrame, frameBounds, handleFrame, liftedPoint, pairFrame, sheetLift, snapStep, startTurn, toGuideLocal,
+  unliftedPoint,
 } from '../mobile/src/features/paper/guideMotion'
 import type { Pose } from '../mobile/src/features/paper/guideMotion'
 import { arPoseFor, arPoseToSend, canAdjust, initialStickState, screenPoseFrom, showsControls, stickTransition } from '../mobile/src/features/paper/paperLockModel'
@@ -105,25 +106,48 @@ const start: Pose = { x: 0, y: 0, scale: 1, rotation: 10 }
   assert.ok(handles.height > page.height + 2 * paperTheme.size.frame.outset, 'the bounds include the handles')
 }
 
-// 5. Restoring keeps the guide on screen, and 1.x setups convert into 2.0's coordinates.
+// 5. Restoring preserves reachable 48 pt edge placements, pulls off-screen entries within reach, and converts 1.x setups.
 {
   const page = fitPage(phone, 'portrait')
   const geometry = { stage: phone, rest, artWidth: fitArt(page).width }
+  const keep = paperTheme.size.keepVisible
+  // Reachable edge placements allowed by dragging (48 pt inset) must survive restore unchanged.
+  for (const edge of [
+    { x: keep - rest.x, y: 0 },
+    { x: phone.width - keep - rest.x, y: 0 },
+    { x: 0, y: keep - rest.y },
+    { x: 0, y: phone.height - keep - rest.y },
+  ]) {
+    const raw = serializeRememberedSetup(null, 'portrait', { ...paperModelDefault(), ...edge })
+    const restoredEdge = restoreSetup(raw, 'portrait', geometry)
+    near(restoredEdge.x, edge.x, 0.01, 'reachable edge x survives restore')
+    near(restoredEdge.y, edge.y, 0.01, 'reachable edge y survives restore')
+  }
   const offscreen = JSON.stringify({ version: 1, x: 500, y: -500, scale: 0.5, rotation: 0, opacity: 0.6 })
   const restored = restoreSetup(offscreen, 'portrait', geometry)
   const centerX = rest.x + restored.x
   const centerY = rest.y + restored.y
-  const keep = Math.min(phone.width, phone.height) / 4
-  assert.ok(centerX >= keep && centerX <= phone.width - keep && centerY >= keep && centerY <= phone.height - keep, 'the 1.x offscreen setup comes back well on screen')
+  assert.ok(centerX >= keep && centerX <= phone.width - keep && centerY >= keep && centerY <= phone.height - keep, 'the 1.x offscreen setup comes back within reach')
   const centered = restoreSetup(JSON.stringify({ version: 1, x: 0, y: 0, scale: 1, rotation: 0, opacity: 0.6 }), 'portrait', geometry)
   const base = legacyOverlayBase(phone)
   near(centered.scale * geometry.artWidth, base.size, 1e-6, 'a 1.x picture keeps its on-screen size')
   near(rest.y + centered.y, base.center.y, 1e-6, 'and its on-screen position')
   const saved: GuideSetup = { x: 9000, y: 9000, scale: 1, rotation: 0, opacity: 0.6, page: 'portrait' }
   const fromTwo = restoreSetup(serializeRememberedSetup(null, 'portrait', saved), 'portrait', geometry)
-  assert.ok(rest.x + fromTwo.x <= phone.width - keep && rest.y + fromTwo.y <= phone.height - keep, 'a 2.0 setup is clamped to this screen too')
+  assert.ok(rest.x + fromTwo.x <= phone.width - keep && rest.y + fromTwo.y <= phone.height - keep, 'an off-screen 2.0 setup is clamped within reach too')
   assert.equal(readRememberedSetup(offscreen, 'portrait')?.legacy, true)
   assert.equal(restoreSetup(null, 'landscape', geometry).scale, 1, 'nothing saved: the default')
+
+  // liftedPoint and unliftedPoint are exact inverses across arbitrary lift transforms.
+  const lift = { dx: -34, dy: -88, scale: 0.42 }
+  const original = { x: 271, y: 519 }
+  const roundTripped = unliftedPoint(liftedPoint(original, phone, lift), phone, lift)
+  near(roundTripped.x, original.x, 1e-9, 'unliftedPoint inverts liftedPoint (x)')
+  near(roundTripped.y, original.y, 1e-9, 'unliftedPoint inverts liftedPoint (y)')
+}
+
+function paperModelDefault(): GuideSetup {
+  return { x: 0, y: 0, scale: 1, rotation: 0, opacity: paperTheme.fade.initial, page: 'portrait' }
 }
 
 // 6. The rotate-while-saving race: a slow storage where the landscape read starts before the portrait write lands.

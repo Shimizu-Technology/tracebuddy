@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import { AppState } from 'react-native'
 import * as Haptics from 'expo-haptics'
 import { Gesture } from 'react-native-gesture-handler'
@@ -7,11 +7,13 @@ import { useSharedValue } from 'react-native-reanimated'
 import type { SharedValue } from 'react-native-reanimated'
 import { scheduleOnRN } from 'react-native-worklets'
 
-import { clampToBand, dragFrame, handleFrame, pairFrame, startTurn } from './guideMotion'
-import type { Band, Pose, ScaleLimits, Turn } from './guideMotion'
+import { createGestureSessionHost } from './gestureSession'
+import { dragFrame, handleFrame, pairFrame, startTurn, unliftedPoint } from './guideMotion'
+import type { Pose, ScaleLimits, SceneLift, Turn } from './guideMotion'
 import { hitHandle, normalizeDegrees } from './paperModel'
 import type { Point, Size } from './paperModel'
 import { paperTheme } from './paperTheme'
+import type { SceneLiftValues } from './useSceneLift'
 
 export type PoseValues = {
   x: SharedValue<number>
@@ -20,7 +22,7 @@ export type PoseValues = {
   rotation: SharedValue<number>
 }
 
-type Options = {
+type Options<TEdit = unknown> = {
   values: PoseValues
   /** Where the guide's center rests with no offset, and the stage it must stay on. */
   rest: Point
@@ -31,10 +33,10 @@ type Options = {
   enabled: boolean
   /** Set to 1 while fingers are on the guide. */
   active?: SharedValue<number>
-  /** While More is open: the visible band the frame must stay in. */
-  band?: SharedValue<Band | null>
-  onStart: () => void
-  onEnd: () => void
+  /** Temporary scene transform (camera + guide together) while More is open; touch points are in screen space. */
+  lift?: SceneLiftValues
+  onStart: () => TEdit
+  onEnd: (edit?: TEdit) => void
 }
 
 const idle = 0
@@ -51,11 +53,16 @@ function snapHaptic() {
  * any mix of moving, spreading and turning keeps the picture under the fingers. Adding or lifting a finger
  * starts a fresh baseline, so switching from a corner drag to two fingers never jumps.
  */
-export function useGuideGesture({ values, rest, stage, handlePage, limits, enabled, active, band, onStart, onEnd }: Options) {
+export function useGuideGesture<TEdit = unknown>({ values, rest, stage, handlePage, limits, enabled, active, lift, onStart, onEnd }: Options<TEdit>) {
   const mode = useSharedValue(idle)
   const touches = useSharedValue<TouchData[]>([])
   const turn = useSharedValue<Turn>({ raw: 0, snappedTo: Number.NaN })
-  const handleStart = useSharedValue({ touch: { x: 0, y: 0 }, scale: 1, rotation: 0 })
+  const handleStart = useSharedValue({ touch: { x: 0, y: 0 }, scale: 1, rotation: 0, liftDx: 0, liftDy: 0, liftScale: 1 })
+  const sessionGen = useSharedValue(0)
+  const nextGestureId = useSharedValue(0)
+  const activeGestureId = useSharedValue(0)
+  const activeGestureGen = useSharedValue(0)
+  const [sessions] = useState(() => createGestureSessionHost<TEdit>())
   // When the app stops being active iOS cancels the touches, and a last move can arrive with a jumped position.
   // Nothing moves the guide until the app is active again.
   const suspended = useSharedValue(0)
@@ -64,48 +71,82 @@ export function useGuideGesture({ values, rest, stage, handlePage, limits, enabl
     return () => subscription.remove()
   }, [suspended])
 
-  // Native cancellation need not arrive when a turn removes the guide or Lock disables it.
+  // Pair each gesture's start/end by (sessionGen, gestureSeq) within this enabled callback session,
+  // and retire any open gesture on disable, unmount, rotation or reset so delayed bridge callbacks
+  // can never consume a newer gesture.
   useEffect(() => {
     if (!enabled) return
+    const gen = sessionGen.get() + 1
+    sessionGen.set(gen)
+    const retire = sessions.activate(gen, onStart, onEnd)
     return () => {
-      if (mode.get() === idle) return
-      mode.set(idle)
-      touches.set([])
-      active?.set(0)
-      onEnd()
+      const uiSeq = activeGestureId.get()
+      const hadUiGesture = mode.get() !== idle && activeGestureGen.get() === gen
+      if (mode.get() !== idle) {
+        mode.set(idle)
+        touches.set([])
+        active?.set(0)
+        activeGestureId.set(0)
+        activeGestureGen.set(0)
+      }
+      retire(uiSeq, hadUiGesture)
     }
-  }, [active, enabled, mode, onEnd, touches])
+  }, [active, activeGestureGen, activeGestureId, enabled, mode, onEnd, onStart, sessionGen, sessions, touches])
+
+  const handleStartRN = useCallback((gen: number, seq: number) => {
+    sessions.start(gen, seq)
+  }, [sessions])
+
+  const handleEndRN = useCallback((gen: number, seq: number) => {
+    sessions.settle(gen, seq)
+  }, [sessions])
 
   return useMemo(() => {
+    const readLift = (): SceneLift | null => {
+      'worklet'
+      if (!lift) return null
+      return { dx: lift.dx.get(), dy: lift.dy.get(), scale: lift.scale.get() }
+    }
+    const toScene = (point: Point, currentLift: SceneLift | null): Point => {
+      'worklet'
+      return currentLift ? unliftedPoint(point, stage, currentLift) : point
+    }
     const pose = (): Pose => {
       'worklet'
       return { x: values.x.get(), y: values.y.get(), scale: values.scale.get(), rotation: values.rotation.get() }
     }
-    const apply = (proposed: Pose) => {
+    const apply = (next: Pose) => {
       'worklet'
-      const visible = band?.get()
-      const next = visible && handlePage ? clampToBand(proposed, handlePage, rest, visible) : proposed
       values.x.set(next.x)
       values.y.set(next.y)
       values.scale.set(next.scale)
       values.rotation.set(next.rotation)
     }
-    const baseline = (active: TouchData[]) => {
+    const baseline = (activeTouches: TouchData[]) => {
       'worklet'
-      touches.set(active.slice(0, 2))
+      touches.set(activeTouches.slice(0, 2))
       turn.set(startTurn(values.rotation.get()))
-      if (active.length >= 2) {
+      if (activeTouches.length >= 2) {
         mode.set(pinching)
         return
       }
-      if (active.length === 0) {
+      if (activeTouches.length === 0) {
         mode.set(idle)
         return
       }
-      const touch = { x: active[0].x, y: active[0].y }
+      const currentLift = readLift()
+      const touch = toScene({ x: activeTouches[0].x, y: activeTouches[0].y }, currentLift)
       const now = pose()
-      const onHandle = handlePage ? hitHandle(touch, { x: rest.x + now.x, y: rest.y + now.y }, handlePage, now.scale, now.rotation) : null
-      handleStart.set({ touch, scale: now.scale, rotation: now.rotation })
+      const hitRadius = currentLift ? paperTheme.size.handleHit / Math.max(0.1, currentLift.scale) : undefined
+      const onHandle = handlePage ? hitHandle(touch, { x: rest.x + now.x, y: rest.y + now.y }, handlePage, now.scale, now.rotation, hitRadius) : null
+      handleStart.set({
+        touch,
+        scale: now.scale,
+        rotation: now.rotation,
+        liftDx: currentLift?.dx ?? 0,
+        liftDy: currentLift?.dy ?? 0,
+        liftScale: currentLift?.scale ?? 1,
+      })
       mode.set(onHandle ? resizing : dragging)
     }
     const remaining = (all: TouchData[], changed: TouchData[]) => {
@@ -115,25 +156,35 @@ export function useGuideGesture({ values, rest, stage, handlePage, limits, enabl
     const finish = () => {
       'worklet'
       if (mode.get() === idle) return
+      const seq = activeGestureId.get()
+      const gen = activeGestureGen.get()
       values.rotation.set(normalizeDegrees(values.rotation.get()))
       mode.set(idle)
       touches.set([])
       active?.set(0)
-      scheduleOnRN(onEnd)
+      activeGestureId.set(0)
+      activeGestureGen.set(0)
+      if (seq !== 0) scheduleOnRN(handleEndRN, gen, seq)
     }
 
     return Gesture.Manual()
       .enabled(enabled)
       .onTouchesDown((event, manager) => {
+        if (!enabled) return
         if (mode.get() === idle) {
+          const gen = sessionGen.get()
+          const seq = nextGestureId.get() + 1
+          nextGestureId.set(seq)
+          activeGestureId.set(seq)
+          activeGestureGen.set(gen)
           manager.activate()
           active?.set(1)
-          scheduleOnRN(onStart)
+          scheduleOnRN(handleStartRN, gen, seq)
         }
         baseline(event.allTouches)
       })
       .onTouchesMove((event) => {
-        if (suspended.get()) return
+        if (!enabled || suspended.get()) return
         const previous = touches.get()
         const find = (id: number) => event.allTouches.find((touch) => touch.id === id)
         // A finger can't travel this far between two frames: take it as a glitch and start a new baseline.
@@ -145,11 +196,20 @@ export function useGuideGesture({ values, rest, stage, handlePage, limits, enabl
           baseline(event.allTouches)
           return
         }
+        const currentLift = readLift()
         if (mode.get() === pinching && previous.length === 2) {
           const a = find(previous[0].id)
           const b = find(previous[1].id)
           if (!a || !b) return
-          const next = pairFrame(pose(), turn.get(), [previous[0], previous[1]], [a, b], rest, stage, limits)
+          const next = pairFrame(
+            pose(),
+            turn.get(),
+            [toScene(previous[0], currentLift), toScene(previous[1], currentLift)],
+            [toScene(a, currentLift), toScene(b, currentLift)],
+            rest,
+            stage,
+            limits,
+          )
           apply(next.pose)
           turn.set(next.turn)
           if (next.snapped) scheduleOnRN(snapHaptic)
@@ -159,13 +219,24 @@ export function useGuideGesture({ values, rest, stage, handlePage, limits, enabl
         if (previous.length !== 1) return
         const touch = find(previous[0].id)
         if (!touch) return
+        const currScene = toScene(touch, currentLift)
         if (mode.get() === resizing) {
-          const next = handleFrame(pose(), turn.get(), handleStart.get(), touch, rest, limits)
+          const start = handleStart.get()
+          const liftDx = currentLift?.dx ?? 0
+          const liftDy = currentLift?.dy ?? 0
+          const liftScale = currentLift?.scale ?? 1
+          const liftChanged = start.liftDx !== liftDx || start.liftDy !== liftDy || start.liftScale !== liftScale
+          const nowPose = pose()
+          const anchor = liftChanged
+            ? { touch: toScene(previous[0], currentLift), scale: nowPose.scale, rotation: turn.get().raw, liftDx, liftDy, liftScale }
+            : start
+          if (liftChanged) handleStart.set(anchor)
+          const next = handleFrame(nowPose, turn.get(), anchor, currScene, rest, limits)
           apply(next.pose)
           turn.set(next.turn)
           if (next.snapped) scheduleOnRN(snapHaptic)
         } else {
-          apply(dragFrame(pose(), previous[0], touch, rest, stage))
+          apply(dragFrame(pose(), toScene(previous[0], currentLift), currScene, rest, stage))
         }
         touches.set([touch])
       })
@@ -182,5 +253,5 @@ export function useGuideGesture({ values, rest, stage, handlePage, limits, enabl
         finish()
         manager.end()
       })
-  }, [active, band, enabled, handlePage, suspended, handleStart, limits, mode, onEnd, onStart, rest, stage, touches, turn, values])
+  }, [active, activeGestureGen, activeGestureId, enabled, handleEndRN, handlePage, handleStart, handleStartRN, lift, limits, mode, nextGestureId, rest, sessionGen, stage, suspended, touches, turn, values])
 }

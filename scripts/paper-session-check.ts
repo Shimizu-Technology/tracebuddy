@@ -98,13 +98,15 @@ await (async () => {
     const backing = makeStore()
     const { tracker, move } = make(backing)
     await tracker.load('portrait')
-    tracker[edit]()
+    const oldInstance = tracker.instance()
+    const oldEdit = edit === 'begin' ? tracker.begin(oldInstance) : null
+    if (edit === 'markDirty') tracker.markDirty(oldInstance)
     move({ x: 30, opacity: 0.8 })
     const oldGeneration = backing.store.generation()
     backing.store.invalidate()
     await tracker.flush()
-    tracker.end()
-    tracker.markDirty()
+    assert.equal(tracker.end(oldEdit, oldInstance), false)
+    assert.equal(tracker.markDirty(oldInstance), false)
     await tracker.flush()
     backing.store.record('portrait', defaultGuideSetup, oldGeneration)
     await backing.store.saveAll()
@@ -112,10 +114,53 @@ await (async () => {
     assert.equal(tracker.isDirty(), false)
     assert.equal(backing.writes.length, 0, 'no pre-reset edit survives a delayed flush or end')
     await tracker.load('portrait')
+    const freshEdit = tracker.begin()
+    assert.ok(freshEdit, 'a freshly loaded owner can begin an edit again')
+    // A delayed end from before the reset cannot consume the new edit.
+    assert.equal(tracker.end(oldEdit), false)
     move({ x: 55 })
-    tracker.markDirty()
     await tracker.flush()
-    assert.equal(backing.saved('portrait')?.x, 55, 'a freshly loaded owner can edit again')
+    move({ x: 65 })
+    await tracker.flush()
+    assert.equal(backing.saved('portrait')?.x, 65, 'the new edit stays active after a stale pre-reset end')
+    assert.equal(tracker.end(freshEdit), true)
+    await tracker.flush()
+  }
+
+  // Repeat orientation (A -> B -> A) and concurrent edits: an old edit token or double end never consumes a newer edit.
+  {
+    const backing = makeStore()
+    const { tracker, move } = make(backing)
+    assert.equal(await tracker.load('portrait'), true)
+    const firstInstance = tracker.instance()
+    const oldEdit = tracker.begin(firstInstance)
+    assert.ok(oldEdit)
+    await tracker.load('landscape')
+    await tracker.load('portrait')
+    const secondInstance = tracker.instance()
+    assert.notEqual(secondInstance, firstInstance, 'reloading the same orientation gets a fresh instance id')
+    const newEdit = tracker.begin(secondInstance)
+    const concurrentEdit = tracker.begin(secondInstance)
+    assert.ok(newEdit && concurrentEdit)
+    assert.equal(tracker.begin(firstInstance), null, 'stale instance cannot start an edit')
+    assert.equal(tracker.markDirty(firstInstance), false, 'stale instance cannot mark dirty')
+    assert.equal(tracker.end(oldEdit), false, 'old gesture end from first portrait load is rejected')
+    assert.equal(tracker.end(oldEdit, firstInstance), false)
+    assert.equal(tracker.end(concurrentEdit, secondInstance), true)
+    assert.equal(tracker.end(concurrentEdit, secondInstance), false, 'double end cannot consume the remaining edit')
+    move({ x: 22 })
+    await tracker.flush()
+    move({ x: 44 })
+    await tracker.flush()
+    assert.equal(backing.saved('portrait')?.x, 44, 'the surviving edit stays dirty across flushes')
+    assert.equal(tracker.end(newEdit, secondInstance), true)
+    await tracker.flush()
+    assert.equal(tracker.isDirty(), false)
+    // Closing on exit disarms delayed callbacks.
+    tracker.close()
+    assert.equal(tracker.owner(), null)
+    assert.equal(tracker.begin(secondInstance), null)
+    assert.equal(tracker.markDirty(secondInstance), false)
   }
 
   // A flush in the middle of a gesture (the app goes to the background before the fingers lift).
@@ -123,14 +168,15 @@ await (async () => {
     const backing = makeStore()
     const { tracker, move } = make(backing)
     assert.equal(await tracker.load('portrait'), true)
-    tracker.begin() // the gesture starts
+    const activeEdit = tracker.begin() // the gesture starts
+    assert.ok(activeEdit)
     move({ x: 33, y: 44, scale: 1.4 }) // the fingers move; nothing has finalized yet
     await tracker.flush() // background
     assert.deepEqual(backing.saved('portrait'), { ...defaultGuideSetup, x: 33, y: 44, scale: 1.4 }, 'the in-progress edit is saved')
     move({ x: 50 }) // still dragging after the flush
     await tracker.flush()
     assert.equal(backing.saved('portrait')?.x, 50, 'the gesture stays dirty until it ends')
-    tracker.end()
+    assert.equal(tracker.end(activeEdit), true)
     await tracker.flush()
     assert.equal(tracker.isDirty(), false, 'clean once it ended and saved')
   }

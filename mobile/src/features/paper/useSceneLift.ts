@@ -1,13 +1,17 @@
-import { useEffect } from 'react'
+import { useEffect, useMemo } from 'react'
 import { cancelAnimation, useAnimatedReaction, useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated'
 import type { SharedValue } from 'react-native-reanimated'
 
 import { theme } from '../../ui/theme'
-import { bandInScene, frameBounds, sheetLift } from './guideMotion'
-import type { Band } from './guideMotion'
-import { paperTheme } from './paperTheme'
+import { frameBounds, sheetLift } from './guideMotion'
 import type { PoseValues } from './useGuideGesture'
 import type { Point, Size } from './paperModel'
+
+export type SceneLiftValues = {
+  dx: SharedValue<number>
+  dy: SharedValue<number>
+  scale: SharedValue<number>
+}
 
 type Options = {
   open: boolean
@@ -24,10 +28,11 @@ type Options = {
 }
 
 /**
- * Fit camera and guide together between the top buttons and More. Compute the lift immediately
- * when More opens mid-gesture or its measured height changes. Hold it steady as fingers move,
- * and let the gesture clamp to the visible area in scene coordinates. Opening or closing the
- * panel never edits the remembered guide position or scale.
+ * Temporarily fit camera and guide together between the top buttons and More. Recomputed live
+ * whenever More opens, its measured height changes, or the guide moves/pinches/twists, without
+ * ever clamping or overwriting the saved guide pose. While fingers are down the lift updates
+ * immediately (no spring lag); `lift` exposes the active transform so gestures stay anchored in
+ * screen space with zero feedback drift.
  */
 export function useSceneLift({ open, cover, values, gestureActive, rest, page, stage, topLimit, reduceMotion }: Options) {
   const isOpen = useSharedValue(open ? 1 : 0)
@@ -35,47 +40,37 @@ export function useSceneLift({ open, cover, values, gestureActive, rest, page, s
   const dx = useSharedValue(0)
   const dy = useSharedValue(0)
   const scale = useSharedValue(1)
-  const band = useSharedValue<Band | null>(null)
 
   useAnimatedReaction(() => ({
     open: isOpen.get(),
     cover,
+    topLimit,
+    stageWidth: stage.width,
+    stageHeight: stage.height,
+    pageWidth: page.width,
+    pageHeight: page.height,
+    restX: rest.x,
+    restY: rest.y,
     active: gestureActive.get(),
     x: values.x.get(),
     y: values.y.get(),
     scale: values.scale.get(),
     rotation: values.rotation.get(),
-  }), (now, previous) => {
+  }), (now) => {
     const margin = theme.space.md
-    const held = now.open && now.active
-    // A card can report its real height after opening. Refit at that point even if neither finger moves.
-    if (held && previous?.active && previous.open && previous.cover === cover) return
-    const bounds = frameBounds(page, now.scale, now.rotation)
-    if (held) {
-      // Keep room to turn even the smallest frame through any angle without shrinking the stored scale.
-      const minimum = frameBounds(page, paperTheme.scale.min, 0)
-      const diagonal = Math.hypot(minimum.width, minimum.height)
-      bounds.width = Math.max(bounds.width, diagonal)
-      bounds.height = Math.max(bounds.height, diagonal)
-    }
+    const held = Boolean(now.open && now.active)
     const target = now.open ? sheetLift({
       screen: stage,
       sheetHeight: cover,
       topLimit,
       center: { x: rest.x + now.x, y: rest.y + now.y },
-      bounds,
+      bounds: frameBounds(page, now.scale, now.rotation),
       margin,
     }) : { dx: 0, dy: 0, scale: 1 }
-    if (held) {
+    if (held || reduceMotion) {
       cancelAnimation(dx)
       cancelAnimation(dy)
       cancelAnimation(scale)
-      const screenBand = { top: topLimit + margin, bottom: stage.height - cover - margin, left: margin, right: stage.width - margin }
-      band.set(bandInScene(screenBand, stage, target))
-    } else {
-      band.set(null)
-    }
-    if (held || reduceMotion) {
       dx.set(target.dx)
       dy.set(target.dy)
       scale.set(target.scale)
@@ -86,6 +81,7 @@ export function useSceneLift({ open, cover, values, gestureActive, rest, page, s
     scale.set(withSpring(target.scale, theme.motion.spring))
   }, [cover, page, reduceMotion, rest, stage, topLimit, values])
 
+  const lift = useMemo<SceneLiftValues>(() => ({ dx, dy, scale }), [dx, dy, scale])
   const style = useAnimatedStyle(() => ({ transform: [{ translateX: dx.get() }, { translateY: dy.get() }, { scale: scale.get() }] }))
-  return { style, band }
+  return { style, lift }
 }

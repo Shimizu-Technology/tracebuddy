@@ -97,12 +97,25 @@ export function sheetLift({ screen, sheetHeight, topLimit, center, bounds, margi
   return { dx: targetX - scaledX, dy: targetY - scaledY, scale }
 }
 
+/** Temporary scene transform applied to camera and guide together while More is open. */
+export type SceneLift = { dx: number; dy: number; scale: number }
+
 /** Where a point on the stage lands after the scene transform from sheetLift. */
-export function liftedPoint(point: Point, screen: Size, lift: { dx: number; dy: number; scale: number }): Point {
+export function liftedPoint(point: Point, screen: Size, lift: SceneLift): Point {
   'worklet'
   return {
     x: screen.width / 2 + (point.x - screen.width / 2) * lift.scale + lift.dx,
     y: screen.height / 2 + (point.y - screen.height / 2) * lift.scale + lift.dy,
+  }
+}
+
+/** Inverse of liftedPoint: maps a screen point back into stage (scene) coordinates. */
+export function unliftedPoint(point: Point, screen: Size, lift: SceneLift): Point {
+  'worklet'
+  const scale = Math.max(1e-6, lift.scale)
+  return {
+    x: screen.width / 2 + (point.x - screen.width / 2 - lift.dx) / scale,
+    y: screen.height / 2 + (point.y - screen.height / 2 - lift.dy) / scale,
   }
 }
 
