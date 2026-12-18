@@ -66,7 +66,7 @@ TraceBuddy remains deliberately local-first.
 
 - Experimental Paper Lock uses native ARKit and RealityKit on supported iPhones and iPads. Regular camera tracing is available separately.
 - AR sessions, camera frames, anchors, and guide textures are processed on-device and are not persisted or uploaded.
-- No drawing backend. The [web analytics integration](src/lib/analytics.ts) can enable autocapture and allow session replay when configured. The public bundle checked on December 18, 2026 matched a build with analytics disabled after normalizing the build stamp. See the [privacy follow-up](docs/DRAWING_PLAN.md#1-protect-work-and-make-setup-trustworthy).
+- No drawing backend, analytics, autocapture, or session replay in web or native family builds. Verified against [the privacy policy](public/privacy.html) by `npm run check:privacy`.
 - No image/video upload
 - No remote or server-side image processing
 - Live preview frames stay local. Snap saves a still when requested. Previous Work, practice strokes, custom words, selected images, favorites, recents, guided-lesson progress, parent-setup completion, and a saved alignment may persist in private browser/app storage until deleted.
@@ -129,6 +129,7 @@ npm run preview
 In another terminal, run the browser checks against that preview:
 
 ```bash
+npm run check:privacy
 CHECK_URL=http://127.0.0.1:4173 npm run check:viewports
 CHECK_URL=http://127.0.0.1:4173 npm run check:storage
 CHECK_URL=http://127.0.0.1:4173 npm run check:offline
