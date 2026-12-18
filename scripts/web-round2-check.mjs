@@ -100,12 +100,16 @@ try {
     const b = await page(c)
     await b.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' })
     const editors = [a, b]
-    // Keep both edits on the same base revision, even when one tab runs much later.
+    // Hold the winner until both tabs have queued a write, even when one tab runs much later.
     await holdWorkLock(a)
     try {
       await Promise.all([draw(a, .1, 0), draw(b, .2, 0)])
       await Promise.all(editors.map((p) => p.locator('.practice-ink > g > path').nth(1).waitFor({ state: 'attached' })))
-      await Promise.all(editors.map((p) => p.locator('.practice-save-status.saving').waitFor()))
+      // Saving appears before the debounce fires. Wait for the actual lock requests from distinct tabs.
+      await a.waitForFunction(async () => {
+        const { pending } = await navigator.locks.query()
+        return new Set(pending.filter((lock) => lock.name === 'tracebuddy.local-work').map((lock) => lock.clientId)).size === 2
+      })
     } finally {
       await a.evaluate(() => window.__releaseWorkLock())
     }
