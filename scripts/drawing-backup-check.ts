@@ -7,7 +7,7 @@ import type { DrawingBackupSettings } from '../mobile/src/data/drawingBackupMode
 import { createDrawingRecords, drawingRecordFileName } from '../mobile/src/data/drawingRecords'
 import { newDrawing, drawingCopy } from '../mobile/src/data/drawingSession'
 import { createArtFavoritePreference, parseLegacyFavoritePreferences } from '../mobile/src/data/favoritePreference'
-import { legacyPracticeSessionId } from '../mobile/src/data/legacyPractice'
+import { legacyPracticeSessionId, normalizeLegacyPracticeAutosave } from '../mobile/src/data/legacyPractice'
 import { createPracticeImageCleanup, drawingImageUris } from '../mobile/src/data/practiceImageCleanup'
 import { createPreviousWorkStorage, normalizePreviousWorkSession, previousWorkSessionKey, serializePreviousWorkIndex } from '../mobile/src/data/previousWork'
 import { artFavoritesKey, drawingPreferencesKey, legacyPracticeAutosavePrefix, previousWorkIndexKey } from '../mobile/src/data/storageKeys'
@@ -281,6 +281,18 @@ assert.deepEqual(restoredSettings.artFavorites, ['local-card', 'duck'])
 assert.deepEqual(restoredSettings.progress.completedLessonIds, ['easy-flower', 'simple/cat'])
 assert.equal(restoredSettings.progress.stepByLessonId['simple/cat'], 3)
 
+// A creation date alone cannot prove which same-ID drawing was edited last.
+for (const createdAt of [undefined, '2019-01-01T00:00:00.000Z']) {
+  const incoming = saved('unknown-edit-time')
+  const local = normalizePreviousWorkSession({ ...incoming, title: 'Keep local', createdAt, updatedAt: undefined })!
+  await put(local)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await store.queuePreviousWorkWrite(() => mergeDrawingBackup({ ...parsed, drawings: [incoming] }, toEmpty))
+    assert.equal(result.kept, 1, 'a backup must not replace work with an unknown edit date')
+    assert.equal((await store.readPreviousWorkSession(incoming.sessionId))?.title, 'Keep local')
+  }
+}
+
 files.clear()
 kv.clear()
 writes = 0
@@ -326,7 +338,12 @@ assert.notEqual(shortenedId, legacyPracticeSessionId(siblingKey))
 const legacyData = JSON.stringify({ drawingId: 'butterfly', drawingName: 'Butterfly', strokes: [marker] })
 const historicalLongId = 'legacy-' + 'A'.repeat(145) + 'owl'
 assert.throws(() => drawingRecordFileName(historicalLongId), /Invalid drawing ID/)
-const oldLongRecord = { ...saved(historicalLongId), strokes: [marker] }
+// The previous app's upgrade of this undated row, saved under the historical ID with its upgrade time as both dates.
+const upgradedTime = '2026-11-26T09:00:00.000Z'
+const oldLongRecord = {
+  ...normalizeLegacyPracticeAutosave(JSON.parse(legacyData), longLegacyKey, { width: 200, height: 400 })!,
+  sessionId: historicalLongId, createdAt: upgradedTime, updatedAt: upgradedTime,
+}
 files.clear()
 kv.clear()
 kv.set(longLegacyKey, legacyData)
@@ -336,6 +353,16 @@ await store.queuePreviousWorkWrite(() => store.migrateLegacyPracticeAutosavesInQ
 assert.deepEqual(await store.readPreviousWorkSession(historicalLongId), canonical(oldLongRecord))
 assert.ok(await store.readPreviousWorkSession(legacyPracticeSessionId(siblingKey)))
 assert.equal(await store.readPreviousWorkSession(shortenedId), null, 'A lingering autosave must not duplicate its already migrated record')
+assert.equal(kv.has(longLegacyKey), false)
+// Other rows can share a historical ID, so a different drawing there doesn't make this row migrated: both stay.
+const unrelatedLongRecord = { ...saved(historicalLongId), strokes: [marker] }
+files.clear()
+kv.clear()
+kv.set(longLegacyKey, legacyData)
+kv.set(previousWorkSessionKey(historicalLongId), JSON.stringify(unrelatedLongRecord))
+await store.queuePreviousWorkWrite(() => store.migrateLegacyPracticeAutosavesInQueue({ width: 200, height: 400 }, () => true, true))
+assert.deepEqual(await store.readPreviousWorkSession(historicalLongId), canonical(unrelatedLongRecord))
+assert.ok(await store.readPreviousWorkSession(shortenedId), 'The row is published under its own ID')
 const oldLongBackup = parseDrawingBackup(JSON.stringify(await buildDrawingBackup(
   { ...emptySettings, drawings: [oldLongRecord] }, (uri) => uri, async () => { throw new Error('No images expected') },
 )))

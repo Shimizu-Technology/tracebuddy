@@ -17,6 +17,9 @@ import { prepareFillGuide, supportsFill } from './fillGuide'
 import { fillDocumentScale, floodFill } from './floodFill'
 import type { FillGuideIndex } from './floodFill'
 import type { LiveInk } from './inkTypes'
+import { saveActionPlacement } from './canvasFeedback'
+import { SaveRetryButton } from './SaveRetryButton'
+import type { SaveActionKind } from './saveFeedback'
 import { keepStrokeOnPinch, keepStrokeSample, pointDistance, roundedPoint, strokePath, unturnPoint, withFinalPoint } from './strokeGeometry'
 import { watercolorPigment } from './watercolor'
 
@@ -28,7 +31,15 @@ type Active = {
   id: number; serial: number; points: Point[]; startedAt: number
   lastFinger: Point; travel: number; stroke: PracticeStroke; pending: Point | null
 }
-export type CanvasHandle = { fit: () => void; flush: () => Promise<void>; turn: () => void }
+export type CanvasHandle = {
+  fit: () => void
+  /** Ends the stroke in progress and resolves after every stroke already sent has reached `onStroke`. */
+  flush: () => Promise<void>
+  /** Flush, and take no new stroke or fill until `release`. React's `disabled` reaches the recognizer a frame or more later. */
+  hold: () => Promise<void>
+  release: () => void
+  turn: () => void
+}
 
 type Props = {
   ref: Ref<CanvasHandle>
@@ -43,6 +54,12 @@ type Props = {
   onStroke: (stroke: PracticeStroke) => void
   onFillHint?: (hint: string | null) => void
   onImageError?: (key: string) => void
+  /**
+   * A save that needs the child's or caregiver's next step: Save again, Save a copy after a change elsewhere, or Go
+   * back from a deleted drawing. Floats in the canvas area, so nothing around the canvas moves. `disabled` defaults
+   * to the canvas's own; Go back passes false so it works while the canvas is frozen.
+   */
+  saveAction?: { kind: SaveActionKind; onPress: () => void; disabled?: boolean }
 }
 
 function touchTime() {
@@ -68,7 +85,7 @@ function boundTranslation(value: number, scale: number, side: number) {
   return Math.max(side * (1 - scale), Math.min(0, value))
 }
 
-export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, readOnly, disabled, onStroke, onFillHint, onImageError }: Props) {
+export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, readOnly, disabled, onStroke, onFillHint, onImageError, saveAction }: Props) {
   const viewport = useSharedValue(fit)
   // Counts up so every turn spins clockwise; mapping only uses it modulo four. View only: ink stays upright.
   const turns = useSharedValue(0)
@@ -83,6 +100,13 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
   const sequence = useSharedValue(0)
   const pair = useSharedValue<Pair | null>(null)
   const blockedUntilLift = useSharedValue(false)
+  const held = useSharedValue(false)
+  // `disabled` (busy, a sheet or picker) refuses new touches at once, but the recognizer stays on until the touch
+  // under the finger is settled on the UI thread. Switching it off first would cancel that touch and lose a dot.
+  const paused = useSharedValue(false)
+  const [settled, setSettled] = useState({ disabled, off: disabled })
+  if (settled.disabled !== disabled) setSettled({ disabled, off: false }) // Off only once the pause below has run.
+  const recognizing = !settled.off
   const [lastCommit, setLastCommit] = useState(0)
   const brush = coloringBrushTools.find(({ id }) => id === session.brushToolId) ?? coloringBrushTools[0]
   const filling = brush.id === 'fill'
@@ -180,20 +204,45 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
       turns.set(next)
       rotation.set(withSpring(next * 90, theme.motion.spring))
     }),
-    flush: () => new Promise<void>((resolve) => {
+    flush: () => settle('flush'),
+    hold: () => settle('hold'),
+    release: () => scheduleOnUI(() => {
+      'worklet'
+      held.set(false)
+    }),
+  }))
+
+  function settle(mode: 'flush' | 'hold' | 'pause') {
+    return new Promise<void>((resolve) => {
       // The completion runs on the JS queue after every commit already sent
       // by the UI recognizer, including one finalized by this flush.
       scheduleOnUI(() => {
         'worklet'
-        if (active.get() || fillTap.get()) {
-          finishStroke('finish')
-          fillTap.set(null)
-          blockedUntilLift.set(true)
-        }
+        if (mode === 'hold') held.set(true)
+        if (mode === 'pause') paused.set(true)
+        settleFingers()
         scheduleOnRN(resolve)
       })
-    }),
-  }))
+    })
+  }
+
+  // The one input boundary for every reason the canvas turns off: the same settle as `hold`, queued behind any hold
+  // already asked for, so the touch in progress is committed once (as 'finish') before the recognizer can cancel it.
+  useLayoutEffect(() => {
+    if (!disabled) {
+      scheduleOnUI(() => {
+        'worklet'
+        paused.set(false)
+      })
+      return
+    }
+    let current = true
+    void settle('pause').then(() => {
+      if (current) setSettled((value) => value.disabled ? { ...value, off: true } : value)
+    })
+    return () => { current = false }
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- settle only reads shared values and stable callbacks
+  }, [disabled])
 
   useLayoutEffect(() => {
     const serial = lastCommit
@@ -247,9 +296,10 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
   })
 
   const gesture = Gesture.Manual()
-    .enabled(!disabled)
+    .enabled(recognizing)
     .shouldCancelWhenOutside(false)
     .onTouchesDown((event, manager) => {
+      if (held.get() || paused.get()) return
       const [first, second] = event.allTouches
       if (!first) return
       if (second) {
@@ -287,6 +337,7 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
       livePath.set(path)
     })
     .onTouchesMove(({ allTouches }) => {
+      if (held.get() || paused.get()) return
       const multi = pair.get()
       if (multi) {
         const first = allTouches.find(({ id }) => id === multi.ids[0])
@@ -364,6 +415,9 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
       blockedUntilLift.set(false)
     })
 
+  const showZoomOut = zoomed && !disabled
+  const placement = saveActionPlacement(area, side, showZoomOut)
+
   return (
     <View style={{ width: area.width, height: area.height }}>
       <GestureDetector gesture={gesture}>
@@ -385,9 +439,11 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
         </View>
       </GestureDetector>
       {/* A sibling of the gesture area, so tapping it never leaves a dot on the picture. */}
-      {zoomed && !disabled && (
+      {saveAction && <SaveRetryButton kind={saveAction.kind} onPress={saveAction.onPress} disabled={saveAction.disabled ?? disabled}
+        compact={placement.compact} maxWidth={placement.maxWidth} style={[styles.floating, { top: placement.top, left: placement.left }]} />}
+      {showZoomOut && (
         <CanvasButton glyph={MagnifyingGlassMinusIcon} label="Zoom out" haptic onPress={zoomOut}
-          style={[styles.zoomOut, { top: offset.y + theme.space.sm, right: offset.x + theme.space.sm }]} />
+          style={[styles.floating, { top: offset.y + theme.space.sm, right: offset.x + theme.space.sm }]} />
       )}
     </View>
   )
@@ -396,6 +452,6 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
 const styles = StyleSheet.create({
   area: { alignItems: 'center', justifyContent: 'center' },
   viewport: { overflow: 'hidden', backgroundColor: theme.colors.surface, borderRadius: theme.radius.tile },
-  zoomOut: { position: 'absolute', ...theme.floatingShadow },
+  floating: { position: 'absolute', ...theme.floatingShadow },
   document: { transformOrigin: 'top left' },
 })
