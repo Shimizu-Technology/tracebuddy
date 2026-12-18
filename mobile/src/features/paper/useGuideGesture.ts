@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AppState } from 'react-native'
 import * as Haptics from 'expo-haptics'
 import { Gesture } from 'react-native-gesture-handler'
 import type { TouchData } from 'react-native-gesture-handler'
 import { useSharedValue } from 'react-native-reanimated'
 import type { SharedValue } from 'react-native-reanimated'
-import { scheduleOnRN } from 'react-native-worklets'
+import { scheduleOnRN, scheduleOnUI } from 'react-native-worklets'
 
 import { createGestureSessionHost } from './gestureSession'
 import { dragFrame, handleFrame, pairFrame, startTurn, unliftedPoint } from './guideMotion'
@@ -15,6 +15,7 @@ import type { Point, Size } from './paperModel'
 import { paperTheme } from './paperTheme'
 import type { SceneLiftValues } from './useSceneLift'
 
+/** The guide's pose for worklets. JS code uses PoseSync (syncedValue.ts). */
 export type PoseValues = {
   x: SharedValue<number>
   y: SharedValue<number>
@@ -62,6 +63,9 @@ export function useGuideGesture<TEdit = unknown>({ values, rest, stage, handlePa
   const nextGestureId = useSharedValue(0)
   const activeGestureId = useSharedValue(0)
   const activeGestureGen = useSharedValue(0)
+  // Only JS starts sessions, so this ref is the one source of their numbers. `sessionGen` is its copy for the
+  // gesture, never read back here: before the UI thread runs the last `set`, that would give the same number twice.
+  const lastGen = useRef(0)
   const [sessions] = useState(() => createGestureSessionHost<TEdit>())
   // When the app stops being active iOS cancels the touches, and a last move can arrive with a jumped position.
   // Nothing moves the guide until the app is active again.
@@ -76,17 +80,20 @@ export function useGuideGesture<TEdit = unknown>({ values, rest, stage, handlePa
   // can never consume a newer gesture.
   useEffect(() => {
     if (!enabled) return
-    const gen = sessionGen.get() + 1
+    const gen = ++lastGen.current
     sessionGen.set(gen)
+    // Reading nextGestureId here is safe: only the gesture writes it.
     const retire = sessions.activate(gen, nextGestureId.get(), onStart, onEnd)
     return () => {
-      if (mode.get() !== idle) {
+      scheduleOnUI(() => {
+        'worklet'
+        if (mode.get() === idle) return
         mode.set(idle)
         touches.set([])
         active?.set(0)
         activeGestureId.set(0)
         activeGestureGen.set(0)
-      }
+      })
       retire(nextGestureId.get())
     }
   }, [active, activeGestureGen, activeGestureId, enabled, mode, nextGestureId, onEnd, onStart, sessionGen, sessions, touches])

@@ -7,17 +7,13 @@ import * as paperThemeModule from '../mobile/src/features/paper/paperTheme'
 import * as setupPersistence from '../mobile/src/features/paper/setupPersistence'
 import * as setupTracker from '../mobile/src/features/paper/setupTracker'
 import { createOperationQueue } from '../mobile/practiceOperations'
-import { tick, ticks, shared, gestureHarness, createHookRuntime, loadHookModule } from './paper-hook-harness'
+import { tick, ticks, createUIThread, gestureHarness, createHookRuntime, loadHookModule } from './paper-hook-harness'
 
 // 7. What VoiceOver says for the fade. Reanimated queues a JS-thread write for the UI thread, and a JS-thread read
-//    returns the old value until that write lands. `lagging` models that: writes land only in `runUI`, which the
-//    check calls after the render that follows a restore, so any read-back in between sees the other orientation.
-const uiQueue: (() => void)[] = []
-const runUI = () => { while (uiQueue.length) uiQueue.shift()!() }
-const lagging = (value: number) => {
-  let landed = value
-  return { get: () => landed, set: (next: number) => { uiQueue.push(() => { landed = next }) }, drag: (next: number) => { landed = next } }
-}
+//    returns the old value until that write lands (createUIThread). `runUI` is called after the render that follows
+//    a restore, so any read-back in between would see the other orientation.
+const ui = createUIThread()
+const { runUI } = ui
 
 const themeModule = await import('../mobile/src/ui/theme')
 
@@ -28,7 +24,7 @@ type SliderView = {
 
 function mountSlider() {
   const runtime = createHookRuntime()
-  const { builders, chain } = gestureHarness()
+  const { builders, chain } = gestureHarness(ui.onUI)
   let view: SliderView = {}
   const capture = (_: unknown, props: SliderView) => {
     if (props.accessibilityValue) view = props
@@ -41,8 +37,8 @@ function mountSlider() {
       'react/jsx-runtime': { jsx: capture, jsxs: capture },
       'react-native': { StyleSheet: { create: (styles: unknown) => styles }, View: 'View' },
       'react-native-gesture-handler': { Gesture: { Pan: chain }, GestureDetector: 'GestureDetector' },
-      'react-native-reanimated': { default: { View: 'Animated.View' }, useAnimatedStyle: () => ({}), useSharedValue: (value: number) => runtime.React.useRef(shared(value)).current },
-      'react-native-worklets': { scheduleOnRN: (run: (...args: unknown[]) => void, ...args: unknown[]) => run(...args) },
+      'react-native-reanimated': { default: { View: 'Animated.View' }, useAnimatedStyle: () => ({}), useSharedValue: (value: number) => runtime.React.useRef(ui.sharedValue(value)).current },
+      'react-native-worklets': { scheduleOnUI: ui.scheduleOnUI, scheduleOnRN: (run: (...args: unknown[]) => void, ...args: unknown[]) => run(...args) },
       '../../ui/Icon': { Icon: 'Icon' },
       '../../ui/icons': { SunIcon: 'SunIcon', SunDimIcon: 'SunDimIcon' },
       '../../ui/theme': themeModule,
@@ -87,7 +83,7 @@ for (const keepMounted of [false, true]) {
       './setupTracker': setupTracker,
     },
   )
-  const values = { x: lagging(0), y: lagging(0), scale: lagging(1), rotation: lagging(0), opacity: lagging(0.5) }
+  const values = { x: ui.synced(0), y: ui.synced(0), scale: ui.synced(1), rotation: ui.synced(0), opacity: ui.synced(0.5) }
   const geometry = { stage: { width: 390, height: 844 }, rest: { x: 195, y: 400 }, artWidth: 300 }
   let orientation: ScreenOrientation = 'portrait'
   let slider: ReturnType<typeof mountSlider> | null = null
@@ -136,7 +132,7 @@ for (const keepMounted of [false, true]) {
   // Drag, then Lock and Unlock: the slider that mounts speaks the dragged fade, not the restored one.
   slider!.pan().onBegin({ y: 0 })
   runUI()
-  values.opacity.drag(0.8)
+  ui.onUI(() => values.opacity.set(0.8))
   slider!.pan().onFinalize()
   assert.equal(render().spoken, 80, `${label}: a drag speaks its result`)
   render(true)
@@ -148,4 +144,5 @@ for (const keepMounted of [false, true]) {
   slider!.unmount()
   runtime.unmount()
   await ticks()
+  runUI()
 }
