@@ -94,6 +94,30 @@ await (async () => {
   }
   const settle = async () => { for (let i = 0; i < 20; i += 1) await tick() }
 
+  for (const edit of ['begin', 'markDirty'] as const) {
+    const backing = makeStore()
+    const { tracker, move } = make(backing)
+    await tracker.load('portrait')
+    tracker[edit]()
+    move({ x: 30, opacity: 0.8 })
+    const oldGeneration = backing.store.generation()
+    backing.store.invalidate()
+    await tracker.flush()
+    tracker.end()
+    tracker.markDirty()
+    await tracker.flush()
+    backing.store.record('portrait', defaultGuideSetup, oldGeneration)
+    await backing.store.saveAll()
+    assert.equal(tracker.owner(), null)
+    assert.equal(tracker.isDirty(), false)
+    assert.equal(backing.writes.length, 0, 'no pre-reset edit survives a delayed flush or end')
+    await tracker.load('portrait')
+    move({ x: 55 })
+    tracker.markDirty()
+    await tracker.flush()
+    assert.equal(backing.saved('portrait')?.x, 55, 'a freshly loaded owner can edit again')
+  }
+
   // A flush in the middle of a gesture (the app goes to the background before the fingers lift).
   {
     const backing = makeStore()

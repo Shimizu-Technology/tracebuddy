@@ -48,7 +48,8 @@ export function createSetupStore(io: SetupIO, queue: OperationQueue) {
   return {
     generation: () => generation,
     /** The newest edit for this orientation, as it is on screen. */
-    record(orientation: ScreenOrientation, setup: GuideSetup) {
+    record(orientation: ScreenOrientation, setup: GuideSetup, ownerGeneration: number) {
+      if (ownerGeneration !== generation) return
       unsaved.set(orientation, { setup: { ...setup }, edit: ++edits })
     },
     /** The newest edit storage doesn't have yet, if any. */

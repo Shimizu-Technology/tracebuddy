@@ -219,7 +219,7 @@ export function clampToBand(pose: Pose, page: Size, rest: Point, band: Band): Po
   const sin = Math.abs(Math.sin(radians))
   const fitWidth = (width - extra * (cos + sin)) / Math.max(1e-6, page.width * cos + page.height * sin)
   const fitHeight = (height - extra * (sin + cos)) / Math.max(1e-6, page.width * sin + page.height * cos)
-  const scale = Math.max(0.01, Math.min(pose.scale, fitWidth, fitHeight))
+  const scale = Math.max(paperTheme.scale.min, Math.min(pose.scale, fitWidth, fitHeight))
   const bounds = frameBounds(page, scale, pose.rotation)
   const halfWidth = Math.min(bounds.width, width) / 2
   const halfHeight = Math.min(bounds.height, height) / 2

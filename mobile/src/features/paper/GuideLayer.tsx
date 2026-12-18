@@ -45,9 +45,10 @@ type Props = {
   band: SharedValue<Band | null>
   onGestureStart: () => void
   onGestureEnd: () => void
+  onAdjust: () => void
 }
 
-export function GuideLayer({ picture, guideSvg, values, page, center, stage, locked, lightLines, mirror, reduceMotion, layoutKey, gestureActive, band, onGestureStart, onGestureEnd }: Props) {
+export function GuideLayer({ picture, guideSvg, values, page, center, stage, locked, lightLines, mirror, reduceMotion, layoutKey, gestureActive, band, onGestureStart, onGestureEnd, onAdjust }: Props) {
   const { x, y, scale, rotation, opacity } = values
   const art = fitArt(page, picture.aspect)
   // The picture is laid out at this scale and only transformed in between, so it is redrawn sharp after each gesture.
@@ -106,7 +107,8 @@ export function GuideLayer({ picture, guideSvg, values, page, center, stage, loc
     const next = accessibilityPose({ x: x.get(), y: y.get(), scale: scale.get(), rotation: rotation.get() }, event.nativeEvent.actionName, cameraLimits)
     scale.set(next.scale)
     rotation.set(next.rotation)
-    onEnd()
+    renderScale.set(next.scale)
+    onAdjust()
   }
 
   return (

@@ -60,7 +60,7 @@ await (async () => {
   assert.equal(hook.hydrated, true, 'loaded')
   assert.equal(appState.size, 1, 'listening to AppState')
 
-  hook.markDirty() // the gesture starts (useGuideGesture's onStart)
+  hook.beginEdit() // the gesture starts (useGuideGesture's onStart)
   values.x.set(33) // fingers move; the gesture never finishes
   values.y.set(-12)
   values.scale.set(1.3)
@@ -72,7 +72,7 @@ await (async () => {
   assert.equal(readRememberedSetup(stored, 'landscape')?.setup, undefined, 'for portrait only')
 
   // Leaving the screen flushes too.
-  hook.markDirty()
+  hook.beginEdit()
   values.x.set(40)
   runtime.unmount()
   await ticks()
@@ -227,7 +227,7 @@ await (async () => {
   const run = (orientation: ScreenOrientation) => current().render(hookModule.useRememberedSetup, orientation, values as never, geometry, false)
   const background = () => { for (const listener of appState) listener('background') }
   const edit = (hook: ReturnType<typeof run>, setup: Setup) => {
-    hook.markDirty()
+    hook.beginEdit()
     if (setup.x !== undefined) values.x.set(setup.x)
     if (setup.opacity !== undefined) values.opacity.set(setup.opacity)
   }
@@ -301,9 +301,8 @@ await (async () => {
   await ticks()
 })()
 
-// 4. The fade slider marks the setup dirty when a drag starts, so backgrounding mid-drag still saves it.
-await (async () => {
-  const runtime = createHookRuntime()
+// Capture the callbacks the components register with the native gesture builder.
+function gestureHarness() {
   const builders: Record<string, (...args: never[]) => unknown>[] = []
   const chain = () => {
     const handlers: Record<string, (...args: never[]) => unknown> = {}
@@ -316,11 +315,23 @@ await (async () => {
     })
     return builder
   }
+  return { builders, chain }
+}
+
+// 4. The fade slider marks the setup dirty when a drag starts, so backgrounding mid-drag still saves it.
+await (async () => {
+  const runtime = createHookRuntime()
+  const { builders, chain } = gestureHarness()
+  let adjust: (event: { nativeEvent: { actionName: string } }) => void
+  const captureAction = (_: unknown, props: { onAccessibilityAction?: typeof adjust }) => {
+    if (props.onAccessibilityAction) adjust = props.onAccessibilityAction
+    return null
+  }
   const { FadeSlider } = loadHookModule<typeof import('../mobile/src/features/paper/FadeSlider')>(
     'mobile/src/features/paper/FadeSlider.tsx',
     {
       react: runtime.React,
-      'react/jsx-runtime': { jsx: () => null, jsxs: () => null },
+      'react/jsx-runtime': { jsx: captureAction, jsxs: captureAction },
       'react-native': { StyleSheet: { create: (styles: unknown) => styles }, View: 'View' },
       'react-native-gesture-handler': { Gesture: { Pan: chain }, GestureDetector: 'GestureDetector' },
       'react-native-reanimated': { default: { View: 'Animated.View' }, useAnimatedStyle: () => ({}), useSharedValue: (value: number) => runtime.React.useRef(shared(value)).current },
@@ -335,12 +346,18 @@ await (async () => {
   const opacity = shared(0.5)
   let started = 0
   let ended = 0
-  runtime.render(FadeSlider as never, { opacity, syncKey: 0, onChangeStart: () => { started += 1 }, onChangeEnd: () => { ended += 1 } } as never)
+  let stepped = 0
+  runtime.render(FadeSlider as never, {
+    opacity, syncKey: 0, onChangeStart: () => { started += 1 }, onChangeEnd: () => { ended += 1 },
+    onStep: () => { stepped += 1 },
+  } as never)
   const pan = builders[builders.length - 1]
   assert.ok(pan.onBegin, 'the slider has a drag')
   ;(pan.onBegin as (event: { y: number }) => void)({ y: 0 })
   assert.equal(started, 1, 'touching the slider marks the setup dirty before any finish')
-  assert.equal(ended, 0)
+  adjust!({ nativeEvent: { actionName: 'decrement' } })
+  assert.equal(stepped, 1, 'an accessibility adjustment persists by itself')
+  assert.equal(ended, 0, 'an accessibility adjustment cannot end another drag')
   ;(pan.onFinalize as () => void)()
   assert.equal(ended, 1)
 })()
@@ -361,7 +378,7 @@ await (async () => {
     }
   }
   const guideMotion = await import('../mobile/src/features/paper/guideMotion')
-  const theme = await import('../mobile/src/ui/theme')
+  const { theme } = await import('../mobile/src/ui/theme')
   const { useSceneLift } = loadHookModule<typeof import('../mobile/src/features/paper/useSceneLift')>(
     'mobile/src/features/paper/useSceneLift.ts',
     {
@@ -376,31 +393,99 @@ await (async () => {
           return ref.current
         },
         useAnimatedReaction: (prepare: () => unknown, react: (now: never, previous: never) => void) => { reaction = { prepare, react } },
-        useAnimatedStyle: (style: () => unknown) => style,
+        useAnimatedStyle: (style: () => { transform: unknown }) => ({ get transform() { return style().transform } }),
         cancelAnimation: () => undefined,
         withSpring: (value: number) => value,
       },
-      '../../ui/theme': theme,
+      '../../ui/theme': { theme },
       './guideMotion': guideMotion,
+      './paperTheme': paperThemeModule,
     },
   )
-  const stage = { width: 834, height: 1194 }
-  const rest = { x: 417, y: 560 }
-  const page = paperModel.fitPage(stage, 'portrait')
-  const topLimit = 88
-  const cover = 420
-  const values = { x: shared(0), y: shared(380), scale: shared(1), rotation: shared(0) }
-  const gestureActive = shared(1) // fingers already down, guide dragged low
-  const options = (open: boolean) => ({ open, cover, values: values as never, gestureActive: gestureActive as never, rest, page, stage, topLimit, reduceMotion: true })
-  runtime.render(useSceneLift, options(false))
-  step()
-  const lift = runtime.render(useSceneLift, options(true)) // More opens mid-gesture
-  step()
-  const band = lift.band.get()
-  assert.ok(band, 'the band is set when More opens during a gesture')
-  const bounds = guideMotion.frameBounds(page, values.scale.get(), values.rotation.get())
-  assert.ok(rest.y + values.y.get() + bounds.height / 2 <= band.bottom + 1e-6, `the guide is pulled above More at once (${rest.y + values.y.get() + bounds.height / 2} > ${band.bottom})`)
-  assert.ok(rest.y + values.y.get() - bounds.height / 2 >= band.top - 1e-6, 'and stays below the top buttons')
+  const { space } = theme
+  for (const stage of [{ width: 834, height: 1194 }, { width: 844, height: 390 }, { width: 1280, height: 960 }]) {
+    const phone = stage.height === 390
+    const topLimit = phone ? 64 : 88
+    const bottomLimit = stage.height - 21 - paperTheme.size.lockButton - space.xxl - space.xl
+    const rest = { x: stage.width / 2, y: (topLimit + bottomLimit) / 2 }
+    const page = paperModel.fitPage(stage, 'portrait', bottomLimit - topLimit)
+    const values = { x: shared(0), y: shared(120), scale: shared(1), rotation: shared(32) }
+    const gestureActive = shared(1)
+    const options = (open: boolean, cover: number) => ({
+      open, cover, values: values as never, gestureActive: gestureActive as never,
+      rest, page, stage, topLimit, reduceMotion: true,
+    })
+    runtime.render(useSceneLift, options(false, 0))
+    step()
+    const estimate = paperModel.sheetCover(stage.height, null)
+    // Include the old tall landscape card as a worst case, even though phones now cap More at 40%.
+    for (const cover of [estimate, stage.height * paperTheme.size.cardMaxHeightFraction + 29]) {
+      const lift = runtime.render(useSceneLift, options(true, cover))
+      step()
+      const band = lift.band.get()
+      assert.ok(band, 'the band is set when More opens during a gesture')
+      assert.equal(values.scale.get(), 1, 'opening More cannot shrink the saved guide')
+      assert.equal(values.y.get(), 120, 'opening More cannot move the saved guide')
+      const bounds = guideMotion.frameBounds(page, values.scale.get(), values.rotation.get())
+      const { transform: [{ translateX: dx }, { translateY: dy }, { scale }] } = lift.style
+      const center = guideMotion.liftedPoint({ x: rest.x, y: rest.y + values.y.get() }, stage, { dx, dy, scale })
+      assert.ok(center.y + bounds.height * scale / 2 <= stage.height - cover - space.md + 1e-6, 'frame clears measured card')
+      assert.ok(center.y - bounds.height * scale / 2 >= topLimit + space.md - 1e-6, 'frame clears buttons')
+      assert.ok(rest.y + values.y.get() + bounds.height / 2 <= band.bottom + 1e-6)
+      assert.ok(rest.y + values.y.get() - bounds.height / 2 >= band.top - 1e-6)
+      for (const rotation of [0, 45, 90]) {
+        const pose = guideMotion.clampToBand({ x: 0, y: 500, scale: 1, rotation }, page, rest, band)
+        assert.ok(pose.scale >= paperTheme.scale.min)
+        const frame = guideMotion.frameBounds(page, pose.scale, rotation)
+        assert.ok(rest.y + pose.y + frame.height / 2 <= band.bottom + 1e-6)
+        assert.ok(rest.y + pose.y - frame.height / 2 >= band.top - 1e-6)
+      }
+    }
+    const closed = runtime.render(useSceneLift, options(false, 0))
+    step()
+    assert.equal(closed.band.get(), null)
+    assert.equal(values.scale.get(), 1)
+  }
 })()
 
-console.log('Paper hook checks passed: background flush mid-gesture, Stick hand-off focus, setup through failed saves and turns, fade drag start.')
+// A turn or Lock can remove the recognizer before native cancellation arrives.
+for (const stop of ['disable', 'unmount']) {
+  const runtime = createHookRuntime()
+  const { builders, chain } = gestureHarness()
+  const { useGuideGesture } = loadHookModule<typeof import('../mobile/src/features/paper/useGuideGesture')>(
+    'mobile/src/features/paper/useGuideGesture.ts',
+    {
+      react: runtime.React,
+      'react-native': { AppState: { addEventListener: () => ({ remove() {} }) } },
+      'expo-haptics': {},
+      'react-native-gesture-handler': { Gesture: { Manual: chain } },
+      'react-native-reanimated': { useSharedValue: (value: number) => runtime.React.useRef(shared(value)).current },
+      'react-native-worklets': { scheduleOnRN: (run: () => void) => run() },
+      './guideMotion': await import('../mobile/src/features/paper/guideMotion'),
+      './paperModel': paperModel,
+      './paperTheme': paperThemeModule,
+    },
+  )
+  let edits = 0
+  const active = shared(0)
+  const options = {
+    values: { x: shared(0), y: shared(0), scale: shared(1), rotation: shared(0) },
+    rest: { x: 195, y: 400 }, stage: { width: 390, height: 844 }, limits: paperTheme.scale,
+    active, onStart: () => { edits++ }, onEnd: () => { edits-- },
+  }
+  runtime.render(useGuideGesture, { ...options, enabled: true } as never)
+  const gesture = builders[0]
+  const manager = { activate() {}, end() {} }
+  const allTouches = [{ id: 1, x: 80, y: 160 }, { id: 2, x: 160, y: 80 }]
+  gesture.onTouchesDown({ allTouches } as never, manager as never)
+  assert.equal(active.get(), 1)
+  assert.equal(edits, 1)
+  if (stop === 'unmount') runtime.unmount()
+  else runtime.render(useGuideGesture, { ...options, enabled: false } as never)
+  assert.equal(active.get(), 0, stop)
+  assert.equal(edits, 0, stop)
+  gesture.onTouchesCancelled({} as never, manager as never)
+  assert.equal(edits, 0, 'late cancellation does not end a second edit')
+}
+
+console.log('Paper hook checks passed: background flush, Stick hand-off, setup recovery, fade steps, interrupted gestures and More bounds.')

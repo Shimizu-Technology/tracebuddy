@@ -19,13 +19,14 @@ type Props = {
   /** A drag started: the fade is being edited, so a flush before it ends (background, exit, turn) must save it. */
   onChangeStart?: () => void
   onChangeEnd: () => void
+  onStep?: () => void
   style?: StyleProp<ViewStyle>
 }
 
 const { fader } = paperTheme.size
 
 /** Picture fade: up for a stronger picture, down for a fainter one. Always on screen while unlocked. */
-export function FadeSlider({ opacity, syncKey, onChangeStart, onChangeEnd, style }: Props) {
+export function FadeSlider({ opacity, syncKey, onChangeStart, onChangeEnd, onStep, style }: Props) {
   const trackHeight = useSharedValue(1)
   const [percent, setPercent] = useState(() => fadePercent(opacity.get()))
   const [syncedKey, setSyncedKey] = useState(syncKey)
@@ -59,7 +60,7 @@ export function FadeSlider({ opacity, syncKey, onChangeStart, onChangeEnd, style
     const direction = event.nativeEvent.actionName === 'increment' ? 1 : -1
     opacity.set(stepFade(opacity.get(), direction))
     setPercent(fadePercent(opacity.get()))
-    onChangeEnd()
+    onStep?.()
   }
 
   return (

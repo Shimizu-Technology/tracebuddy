@@ -173,7 +173,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
     void writeLocalSetting(parentSetupSeenKey, () => parentSetupSeenValue, () => true).catch(() => undefined)
   }, [])
 
-  const { persist, recenter, markDirty, finishEdit } = setup
+  const { persist, recenter, beginEdit, finishEdit } = setup
   const { start: startStick } = stick
   const onRequest = useCallback((request: PaperRequest) => {
     if (request === 'tips') setTips(true)
@@ -184,12 +184,12 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   // A gesture in progress is an unsaved edit: a flush now (background, exit, turn) must save it.
   const onGestureStart = useCallback(() => {
     setHint(false)
-    markDirty()
-  }, [markDirty])
+    beginEdit()
+  }, [beginEdit])
 
-  // iPad floats native form sheets mid-screen, and a 40% sheet is tiny on a phone held sideways, so those
-  // show More as a bottom card instead. Its measured height drives the same lift.
-  const cardSheets = Platform.OS === 'ios' && (Platform.isPad || orientation === 'landscape')
+  // Keep More docked on iPad and landscape phones. Include the phone's safe area in the 40% cap.
+  const isPad = Platform.OS === 'ios' && Platform.isPad
+  const cardSheets = isPad || (Platform.OS === 'ios' && orientation === 'landscape')
   const openMore = useCallback(() => {
     if (!cardSheets) {
       router.push('/paper/more')
@@ -410,6 +410,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
             band={band}
             onGestureStart={onGestureStart}
             onGestureEnd={finishEdit}
+            onAdjust={persist}
           />
         ) : null}
       </Animated.View>
@@ -433,8 +434,9 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
         <FadeSlider
           opacity={opacity}
           syncKey={setup.layoutKey}
-          onChangeStart={markDirty}
+          onChangeStart={beginEdit}
           onChangeEnd={finishEdit}
+          onStep={persist}
           style={[styles.absolute, { right: insets.right + theme.space.md, top: center.y - faderHeight / 2, height: faderHeight }]}
         />
       ) : null}
@@ -466,7 +468,8 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
         />
       ) : null}
       {moreCardOpen && controls ? (
-        <BottomCard reduceMotion={reduceMotion} onDismiss={closeMore} onHeight={onMoreHeight} accessibilityLabel="More options">
+        <BottomCard reduceMotion={reduceMotion} onDismiss={closeMore} onHeight={onMoreHeight}
+          maxHeight={isPad ? undefined : stage.height * paperTheme.moreSheetDetent - cardBottom} accessibilityLabel="More options">
           <MoreContent onClose={closeMore} />
         </BottomCard>
       ) : null}

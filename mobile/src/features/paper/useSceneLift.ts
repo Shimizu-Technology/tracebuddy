@@ -3,8 +3,9 @@ import { cancelAnimation, useAnimatedReaction, useAnimatedStyle, useSharedValue,
 import type { SharedValue } from 'react-native-reanimated'
 
 import { theme } from '../../ui/theme'
-import { bandInScene, clampToBand, frameBounds, sheetLift } from './guideMotion'
+import { bandInScene, frameBounds, sheetLift } from './guideMotion'
 import type { Band } from './guideMotion'
+import { paperTheme } from './paperTheme'
 import type { PoseValues } from './useGuideGesture'
 import type { Point, Size } from './paperModel'
 
@@ -23,12 +24,10 @@ type Options = {
 }
 
 /**
- * Moves the whole scene (camera and guide together) so the full frame stays between the top buttons and the
- * More sheet, following nudges and size changes live. While fingers are on the guide the scene holds still
- * (any running lift animation stops where it is) and `band` gives the gesture the visible area, so it clamps
- * the guide inside it instead of letting it slide under the sheet. If More opens while fingers are already on
- * the guide (iPad, two fingers), the band is set right then from the scene's current transform and the guide
- * is pulled into it at once, without waiting for the fingers to move.
+ * Fit camera and guide together between the top buttons and More. Compute the lift immediately
+ * when More opens mid-gesture or its measured height changes. Hold it steady as fingers move,
+ * and let the gesture clamp to the visible area in scene coordinates. Opening or closing the
+ * panel never edits the remembered guide position or scale.
  */
 export function useSceneLift({ open, cover, values, gestureActive, rest, page, stage, topLimit, reduceMotion }: Options) {
   const isOpen = useSharedValue(open ? 1 : 0)
@@ -40,6 +39,7 @@ export function useSceneLift({ open, cover, values, gestureActive, rest, page, s
 
   useAnimatedReaction(() => ({
     open: isOpen.get(),
+    cover,
     active: gestureActive.get(),
     x: values.x.get(),
     y: values.y.get(),
@@ -47,35 +47,35 @@ export function useSceneLift({ open, cover, values, gestureActive, rest, page, s
     rotation: values.rotation.get(),
   }), (now, previous) => {
     const margin = theme.space.md
-    if (now.open && now.active) {
-      if (!previous?.active || !previous.open) {
-        cancelAnimation(dx)
-        cancelAnimation(dy)
-        cancelAnimation(scale)
-        const screenBand = { top: topLimit + margin, bottom: stage.height - cover - margin, left: margin, right: stage.width - margin }
-        const visible = bandInScene(screenBand, stage, { dx: dx.get(), dy: dy.get(), scale: scale.get() })
-        band.set(visible)
-        const pose = { x: now.x, y: now.y, scale: now.scale, rotation: now.rotation }
-        const clamped = clampToBand(pose, page, rest, visible)
-        if (clamped.x !== pose.x || clamped.y !== pose.y || clamped.scale !== pose.scale || clamped.rotation !== pose.rotation) {
-          values.x.set(clamped.x)
-          values.y.set(clamped.y)
-          values.scale.set(clamped.scale)
-          values.rotation.set(clamped.rotation)
-        }
-      }
-      return
+    const held = now.open && now.active
+    // A card can report its real height after opening. Refit at that point even if neither finger moves.
+    if (held && previous?.active && previous.open && previous.cover === cover) return
+    const bounds = frameBounds(page, now.scale, now.rotation)
+    if (held) {
+      // Keep room to turn even the smallest frame through any angle without shrinking the stored scale.
+      const minimum = frameBounds(page, paperTheme.scale.min, 0)
+      const diagonal = Math.hypot(minimum.width, minimum.height)
+      bounds.width = Math.max(bounds.width, diagonal)
+      bounds.height = Math.max(bounds.height, diagonal)
     }
-    band.set(null)
     const target = now.open ? sheetLift({
       screen: stage,
       sheetHeight: cover,
       topLimit,
       center: { x: rest.x + now.x, y: rest.y + now.y },
-      bounds: frameBounds(page, now.scale, now.rotation),
+      bounds,
       margin,
     }) : { dx: 0, dy: 0, scale: 1 }
-    if (reduceMotion) {
+    if (held) {
+      cancelAnimation(dx)
+      cancelAnimation(dy)
+      cancelAnimation(scale)
+      const screenBand = { top: topLimit + margin, bottom: stage.height - cover - margin, left: margin, right: stage.width - margin }
+      band.set(bandInScene(screenBand, stage, target))
+    } else {
+      band.set(null)
+    }
+    if (held || reduceMotion) {
       dx.set(target.dx)
       dy.set(target.dy)
       scale.set(target.scale)

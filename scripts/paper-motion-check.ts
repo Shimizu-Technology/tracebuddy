@@ -162,11 +162,11 @@ await (async () => {
     return result
   }
   const store = createSetupStore(storage, queue)
-  store.record('portrait', portrait)
+  store.record('portrait', portrait, store.generation())
   const pendingSave = store.save('portrait')
   const loaded = store.load('landscape')
   const landscapeSave = loaded.then(() => {
-    store.record('landscape', landscape)
+    store.record('landscape', landscape, store.generation())
     return store.save('landscape')
   })
   assert.deepEqual(await Promise.all([pendingSave, landscapeSave]), [true, true])

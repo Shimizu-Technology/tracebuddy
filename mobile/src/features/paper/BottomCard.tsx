@@ -18,13 +18,14 @@ type Props = {
   footer?: ReactNode
   /** Reports the card's height, so the screen can keep the guide above it. */
   onHeight?: (height: number) => void
+  maxHeight?: number
   accessibilityLabel: string
 }
 
 const enterOffset = theme.space.xl
 
 /** A short floating card over the bottom of the camera. It never grows past the lower part of the screen. */
-export function BottomCard({ children, reduceMotion, onDismiss, footer, onHeight, accessibilityLabel }: Props) {
+export function BottomCard({ children, reduceMotion, onDismiss, footer, onHeight, maxHeight, accessibilityLabel }: Props) {
   const insets = useSafeAreaInsets()
   const { height } = useWindowDimensions()
   const offset = useSharedValue(reduceMotion ? 0 : enterOffset)
@@ -54,7 +55,7 @@ export function BottomCard({ children, reduceMotion, onDismiss, footer, onHeight
   return (
     <View pointerEvents="box-none" style={[styles.dock, { paddingBottom: insets.bottom + theme.space.sm, paddingLeft: insets.left + theme.space.sm, paddingRight: insets.right + theme.space.sm }]}>
       <GestureDetector gesture={gesture}>
-        <Animated.View accessibilityViewIsModal={false} accessibilityLabel={accessibilityLabel} onLayout={onHeight && ((event) => onHeight(event.nativeEvent.layout.height))} style={[styles.card, { maxHeight: height * paperTheme.size.cardMaxHeightFraction }, style]}>
+        <Animated.View accessibilityViewIsModal={false} accessibilityLabel={accessibilityLabel} onLayout={onHeight && ((event) => onHeight(event.nativeEvent.layout.height))} style={[styles.card, { maxHeight: maxHeight ?? height * paperTheme.size.cardMaxHeightFraction }, style]}>
           {onDismiss ? <View style={styles.grabber} /> : null}
           <ScrollView bounces={false} contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
             {children}

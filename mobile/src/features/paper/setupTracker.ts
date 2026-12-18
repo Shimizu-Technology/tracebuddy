@@ -23,14 +23,26 @@ type Deps = {
  */
 export function createSetupTracker({ store, read, apply, restore }: Deps) {
   let owner: ScreenOrientation | null = null
+  let ownerGeneration = store.generation()
   let dirty = false
   let editing = 0
   let attempt = 0
 
+  // A reset may land between touch-down and the first save, or while a timer is pending.
+  function currentOwner() {
+    if (ownerGeneration !== store.generation()) {
+      owner = null
+      editing = 0
+      dirty = false
+    }
+    return owner
+  }
+
   /** Hands the owner's on-screen edit to the store. */
   function snapshot() {
-    if (!dirty || !owner) return
-    store.record(owner, read())
+    const orientation = currentOwner()
+    if (!orientation || !dirty) return
+    store.record(orientation, read(), ownerGeneration)
     if (editing === 0) dirty = false
   }
 
@@ -40,22 +52,23 @@ export function createSetupTracker({ store, read, apply, restore }: Deps) {
   }
 
   return {
-    owner: () => owner,
-    isDirty: () => dirty,
+    owner: currentOwner,
+    isDirty: () => currentOwner() !== null && dirty,
     /** A gesture or drag started: the setup stays dirty until it ends. */
     begin() {
-      if (!owner) return
+      if (!currentOwner()) return
       editing += 1
       dirty = true
     },
     /** A gesture or drag ended. */
     end() {
-      editing = Math.max(0, editing - 1)
-      if (owner) dirty = true
+      if (!currentOwner() || !editing) return
+      editing -= 1
+      dirty = true
     },
     /** A value changed: the on-screen setup needs saving. */
     markDirty() {
-      if (owner) dirty = true
+      if (currentOwner()) dirty = true
     },
     flush,
     /** Loads after recording the current owner's edits. Resolves true once applied, false if stale or failed. */
@@ -69,6 +82,7 @@ export function createSetupTracker({ store, read, apply, restore }: Deps) {
       return store.load(orientation).then((raw) => {
         if (current !== attempt || generation !== store.generation()) return false
         apply(restore(raw, orientation))
+        ownerGeneration = generation
         owner = orientation
         return true
       }, () => false)

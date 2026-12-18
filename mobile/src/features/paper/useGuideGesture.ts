@@ -64,6 +64,18 @@ export function useGuideGesture({ values, rest, stage, handlePage, limits, enabl
     return () => subscription.remove()
   }, [suspended])
 
+  // Native cancellation need not arrive when a turn removes the guide or Lock disables it.
+  useEffect(() => {
+    if (!enabled) return
+    return () => {
+      if (mode.get() === idle) return
+      mode.set(idle)
+      touches.set([])
+      active?.set(0)
+      onEnd()
+    }
+  }, [active, enabled, mode, onEnd, touches])
+
   return useMemo(() => {
     const pose = (): Pose => {
       'worklet'
@@ -102,6 +114,7 @@ export function useGuideGesture({ values, rest, stage, handlePage, limits, enabl
     }
     const finish = () => {
       'worklet'
+      if (mode.get() === idle) return
       values.rotation.set(normalizeDegrees(values.rotation.get()))
       mode.set(idle)
       touches.set([])

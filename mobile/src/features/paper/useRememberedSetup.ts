@@ -76,7 +76,7 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
     void tracker().flush()
   }, [tracker])
 
-  const markDirty = useCallback(() => tracker().begin(), [tracker])
+  const beginEdit = useCallback(() => tracker().begin(), [tracker])
 
   const saveSoon = useCallback(() => {
     if (timer.current) clearTimeout(timer.current)
@@ -89,7 +89,7 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
     saveSoon()
   }, [saveSoon, tracker])
 
-  /** A gesture or drag that started with markDirty finished: save it shortly. */
+  /** A gesture or drag that started with beginEdit finished: save it shortly. */
   const finishEdit = useCallback(() => {
     tracker().end()
     saveSoon()
@@ -156,7 +156,7 @@ export function useRememberedSetup(orientation: ScreenOrientation, values: Guide
     loadFailed,
     layoutKey,
     /** A gesture or drag started: an edit is in progress and every flush until finishEdit must save it. */
-    markDirty,
+    beginEdit,
     finishEdit,
     persist,
     changePage,
