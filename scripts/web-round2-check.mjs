@@ -40,6 +40,47 @@ async function holdWorkLock(p) {
     })).catch(reject)
   }))
 }
+// Count successful record writes in the two editors. A final two-stroke record alone
+// cannot distinguish a single winner from two writers overwriting each other.
+async function observeDrawingWrites(p) {
+  await p.evaluate(() => {
+    const setItem = Storage.prototype.setItem
+    window.__drawingWrites = 0
+    Storage.prototype.setItem = function (key, value) {
+      setItem.call(this, key, value)
+      if (this === localStorage && key.startsWith('tracebuddy.previousWork.v1.session.')) window.__drawingWrites++
+    }
+  })
+}
+
+async function checkConcurrentSave(editors) {
+  const notice = 'This drawing changed in another tab.'
+  try {
+    // Either editor can win. Wait for the visible conflict itself, then require the other tab to have saved.
+    const loser = await Promise.any(editors.map(async (p, i) => {
+      await p.locator('.practice-save-status.conflict').filter({ hasText: notice }).waitFor()
+      return i
+    }))
+    const winner = editors[1 - loser]
+    await winner.locator('.practice-save-status.saved').waitFor()
+    const sessions = await work(winner)
+    assert.equal(sessions.length, 1)
+    assert.equal(sessions[0].strokes.length, 2)
+    const ink = await winner.locator('.practice-ink > g > path').evaluateAll((paths) => paths.map((path) => path.getAttribute('d')))
+    assert.deepEqual(sessions[0].strokes.map((stroke) => stroke.path), ink, 'the saved drawing is the winning history')
+    for (const [i, p] of editors.entries()) {
+      assert.equal(await p.getByText(notice).count(), Number(i === loser))
+      assert.equal(await p.evaluate(() => window.__drawingWrites), Number(i !== loser), 'only the winning tab may write')
+      assert.deepEqual(await work(p), sessions, 'both tabs must see the same saved work')
+    }
+  } catch (error) {
+    const states = await Promise.all(editors.map((p) => p.evaluate(() => ({
+      status: document.querySelector('.practice-save-status')?.className,
+      writes: window.__drawingWrites,
+    }))))
+    throw new Error('Concurrent save failed: ' + JSON.stringify(states), { cause: error })
+  }
+}
 async function button(p, name, scope = p) { await scope.getByRole('button', { name, exact: true }).filter({ visible: true }).first().click(); await pause() }
 async function pictures(p) { // Gallery actions now live at the first-class destination.
   if (await p.locator('.nav-toggle').isVisible()) await button(p, 'Menu')
@@ -100,6 +141,7 @@ try {
     const b = await page(c)
     await b.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' })
     const editors = [a, b]
+    await Promise.all(editors.map(observeDrawingWrites))
     // Hold the winner until both tabs have queued a write, even when one tab runs much later.
     await holdWorkLock(a)
     try {
@@ -113,11 +155,7 @@ try {
     } finally {
       await a.evaluate(() => window.__releaseWorkLock())
     }
-    // The winner can be on disk while the other tab is still saving.
-    await Promise.all(editors.map((p) => p.locator('.practice-save-status.saved, .practice-save-status.conflict').waitFor()))
-    const sessions = await work(a)
-    assert.equal(sessions.length, 1); assert.equal(sessions[0].strokes.length, 2)
-    assert.equal(await a.locator('text=This drawing changed in another tab.').count() + await b.locator('text=This drawing changed in another tab.').count(), 1)
+    await checkConcurrentSave(editors)
     return 'Atomic revision check permits one winner; the other editor stops without merging eraser histories.'
   })
   await test('B01 close with a held lock recovers journal; clear rejects old journal', async (c) => {
