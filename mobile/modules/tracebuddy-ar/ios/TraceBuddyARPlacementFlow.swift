@@ -37,8 +37,9 @@ struct TraceBuddyPlacementFlow<Transform> {
   /// including the acknowledgement of a request refused or cancelled because of it, until real recovery.
   private(set) var guidance: String?
 
-  /// Evidence broke; a break without its own guidance keeps the one already shown.
-  mutating func lost(guidance message: String?) {
+  /// Fresh limited tracking has its own advice (motion, light or relocalization). A late acknowledgement does not.
+  mutating func lost(guidance message: String?, liveLimited: Bool = false) {
+    if liveLimited { guidance = nil; return }
     if let message { guidance = message }
   }
 

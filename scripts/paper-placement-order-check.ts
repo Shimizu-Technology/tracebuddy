@@ -119,11 +119,12 @@ struct Phone {
     let message: String? = why == "frames stopped" ? "stall" : why == "marker" ? "marker" : nil
     guide = nil
     flow.dropReading()
-    flow.lost(guidance: message)
+    let stalled = stale || stream.framesExpired(at: now)
+    flow.lost(guidance: stalled ? "stall" : message, liveLimited: !stalled && current?.normal == false)
     _ = flow.ledger.evidenceLost(now: now)
     _ = flow.refuseRelock(now: now)
     log.append(why)
-    report(message)
+    report(nil)
   }
   // session(_:didFailWithError:), on the delegate queue, then its main-actor task (applyFailure)
   mutating func fail() {
@@ -162,7 +163,7 @@ struct Phone {
     guard running else { return }
     if consumeBreaks() { return }
     confirmRelock()
-    guard let frame = current, frame.normal, !stale else { return lose("lost") }
+    guard let frame = current, frame.normal, !stale, !stream.framesExpired(at: now) else { return lose("lost") }
     if flow.ledger.holdsLock {
       if marker, frame.paper == nil { lose("marker") }
       return
@@ -576,6 +577,8 @@ do {
   monitor.record(tracking: "limited", normal: false)
   monitor.record(frame: 1, state: "normal", normal: true, markerTracked: false)
   monitor.record(frame: 0.9, state: "stale", normal: true, markerTracked: false)
+  expect(monitor.deadline(currentFrame: 1.4) == 1.5, "A newer camera frame cannot extend the delegate deadline")
+  expect(monitor.deadline(currentFrame: 0.8) == 1.3, "The earlier camera deadline also applies")
   expect(monitor.latestState == "normal" && monitor.applyBreaks({ $0.lost }), "O2: the monitor keeps the latest delivered state and the loss")
 }
 
@@ -641,14 +644,14 @@ const lock = (state: StickState, overrides: Partial<Extract<StickEvent, { type: 
 {
   // O4: the miss answers with a new AR session; the screen still says "Couldn't find the paper".
   const placing = lock(initialStickState).state
-  const missed = tracking(placing, { nativeAttempt: 1, nativeCancelled: 1, nativeOrigin: { view: 1, arSession: 4 } })
+  const missed = tracking(placing, { placementMissed: true, nativeAttempt: 1, nativeCancelled: 1, nativeOrigin: { view: 1, arSession: 4 } })
   assert.deepEqual([missed.state.phase, missed.effect, missed.state.cancelledThrough], ['adjusting', 'notFound', 1], 'O4: no paper, Lock comes back')
   const again = lock(missed.state, { nativeOrigin: { view: 1, arSession: 4 } })
   assert.deepEqual(again.state.origin, { view: 1, arSession: 4 }, 'O4: the next tap is bound to the new preview')
   const other = tracking(placing, { nativeAttempt: 1, nativeCancelled: 1, nativeOrigin: { view: 2, arSession: 4 } })
   assert.notEqual(other.effect, 'notFound', 'O4: an answer from another view is not a miss')
   const lost = tracking(placing, { trackingOk: false, nativeAttempt: 1, nativeCancelled: 1, nativeOrigin: { view: 1, arSession: 4 } })
-  assert.equal(lost.effect, 'cancelled', 'O4: lost tracking is not "no paper"')
+  assert.equal(lost.effect, 'trackingLost', 'O4: lost tracking is not "no paper"')
 
   // O1: relock after Unlock; the phone refuses it (any order of loss and refusal): check and lock again, never child.
   const placed = tracking(placing, { childModeReady: true, placement: 'locked' })
@@ -730,7 +733,12 @@ const lock = (state: StickState, overrides: Partial<Extract<StickEvent, { type: 
   assert.match(body('consumeBreaks'), /evidence\.applyBreaks/, 'T3: admission stays closed as loss reaches the ledger')
   // G: running reports keep the guidance; losses set it; real recovery clears it.
   assert.match(body('emit'), /let message = session == "running" \? flow\.message\(message\) : message/)
-  assert.match(body('loseEvidence'), /flow\.lost\(guidance: message\)/)
+  assert.match(body('loseEvidence'), /flow\.lost\(guidance: stalled \? framesStoppedMessage : message, liveLimited:/)
+  assert.match(view, /var cameraIsNormal: Bool \{[^}]*!evidence\.framesExpired/)
+  assert.match(body('armFreshnessDeadline'), /evidence\.deadline\(currentFrame: frame\.timestamp\)/)
+  assert.match(body('emitPlacementState'), /reason: report\.reason,.*message: report\.message/)
+  assert.match(body('observe'), /placementMissed: result == \.retired\(flow\.ledger\.requested\)/)
+  assert.match(body('emit'), /event\["placementMissed"\] = true/)
   for (const step of ['case .preview:', 'case .locked:']) assert.match(body('observe').slice(body('observe').indexOf(step)), /flow\.recovered\(\)/)
   assert.match(body('invalidateTracking'), /flow\.recovered\(\)/)
   assert.doesNotMatch(source(`${ios}/TraceBuddyARViewPlacement.swift`) + source(`${ios}/TraceBuddyARPlacementFlow.swift`), /(var|let) \w+: ARFrame|\[ARFrame\]/, 'no ARFrame is kept')

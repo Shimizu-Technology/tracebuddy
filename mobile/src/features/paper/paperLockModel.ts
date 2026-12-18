@@ -52,7 +52,7 @@ export type StickEvent =
   }
   /** trackingOk: the AR session runs with normal tracking. placement: what the native view reports. */
   | {
-    type: 'tracking'; childModeReady: boolean; trackingOk: boolean; placement: 'none' | 'preview' | 'locked'
+    type: 'tracking'; childModeReady: boolean; trackingOk: boolean; placement: 'none' | 'preview' | 'locked'; placementMissed?: boolean
     nativeSession: number; nativeAttempt: number; nativeCancelled: number; nativeOrigin: StickOrigin
   }
   /** A placement attempt went unanswered for too long. */
@@ -122,12 +122,11 @@ export function stickTransition(state: StickState, event: StickEvent): StickResu
     if (phase === 'placing') {
       // The phone refused a relock: the hold it was to confirm is gone. Check the guide, then Lock places afresh.
       if (state.relocks > 0 && voided) return cancel(state, 'trackingLost')
-      // The first eligible frame found no paper (tracking itself is fine): back to adjusting, Lock can retry. The
-      // phone retires the preview's AR session with the miss, so a second tap from it can't lock later; the answer
-      // still names this attempt, void, from this view.
-      const missed = event.nativeAttempt === state.attempt && event.nativeCancelled >= state.attempt && event.nativeOrigin.view === state.origin.view
-      if (event.trackingOk && (answer || missed) && event.placement === 'none') return cancel(state, 'notFound')
-      if (!event.trackingOk || voided) return cancel(state, 'cancelled')
+      // A tracking break and a verified miss both advance the session and cancel the attempt.
+      // Only a native miss for this tap can say the paper was not found.
+      const missed = event.placementMissed && event.nativeAttempt === state.attempt && event.nativeOrigin.view === state.origin.view
+      if (event.trackingOk && missed && event.placement === 'none') return cancel(state, 'notFound')
+      if (!event.trackingOk || voided || (answer && event.placement === 'none')) return cancel(state, 'trackingLost')
       // Answers to older attempts are ignored; only the current request can finish placing.
       if (!answer) return to(state, phase, null)
       if (event.childModeReady) return to(state, 'child', 'enterChild')

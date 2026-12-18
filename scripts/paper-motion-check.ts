@@ -216,7 +216,7 @@ await (async () => {
   const native = { nativeSession: 0, nativeCancelled: 0, nativeOrigin: origin }
   const tracked = (nativeAttempt: number): Step => ({ type: 'tracking', childModeReady: true, trackingOk: true, placement: 'locked', nativeAttempt, ...native })
   const preview = (nativeAttempt: number): Step => ({ type: 'tracking', childModeReady: false, trackingOk: true, placement: 'preview', nativeAttempt, ...native })
-  const noPaper = (nativeAttempt: number): Step => ({ type: 'tracking', childModeReady: false, trackingOk: true, placement: 'none', nativeAttempt, ...native })
+  const noPaper = (nativeAttempt: number): Step => ({ type: 'tracking', childModeReady: false, trackingOk: true, placement: 'none', placementMissed: true, nativeAttempt, ...native })
   const lost: Step = { type: 'tracking', childModeReady: false, trackingOk: false, placement: 'none', nativeAttempt: 1, ...native }
 
   assert.deepEqual(last([lock()]), { state: { phase: 'placing', session: 0, attempt: 1, cancelledThrough: 0, origin, relocks: 0 }, effect: 'place' })
@@ -225,7 +225,7 @@ await (async () => {
   assert.equal(last([lock(), tracked(0)]).state.phase, 'placing', 'an answer from before this request doesn\'t count')
   assert.deepEqual(last([lock(), noPaper(1)]).effect, 'notFound', 'no paper found: back to adjusting')
   assert.equal(last([lock(), noPaper(0)]).state.phase, 'placing', 'a stale "no paper" from before the request is ignored too')
-  assert.equal(last([lock(), lost]).effect, 'cancelled', 'tracking loss cancels a pending lock')
+  assert.equal(last([lock(), lost]).effect, 'trackingLost', 'tracking loss cancels a pending lock')
   // The reported escape: Lock, time out, Lock again (once the phone acknowledged), then the first attempt's late answer.
   const retried = run([lock(), { type: 'placementTimeout', attempt: 1 }, lock(-1, true, false, 1)])
   assert.deepEqual(retried, { phase: 'placing', session: 0, attempt: 2, cancelledThrough: 1, origin, relocks: 0 })

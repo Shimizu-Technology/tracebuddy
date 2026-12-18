@@ -314,7 +314,9 @@ print("Swift placement race checks passed.")
   assert.match(devKit, /placeRequest=\{placeRequest\}/)
   assert.match(devKit, /viewKey=\{viewKey\}/)
   assert.match(devKit, /nextARPlaceRequest\(/)
-  assert.match(devKit, /answersARPlaceRequest\(/)
+  assert.match(devKit, /childRequest === placeRequest && childModeReady/, 'a new Lock needs its own Start')
+  assert.match(devKit, /if \(admitted\.current && .*answersARPlaceRequest\(nextState, admitted\.current\).*\s+admitChild\(null\)/,
+    'a loss in the same JS turn clears the admission before the next render')
   const screen = source('mobile/src/features/paper/PaperLockScreen.tsx')
   assert.match(screen, /placeRequest=\{placement\.revisions\.placeRequest\}/)
   assert.match(screen, /attach=\{placement\.attach\}/)
@@ -394,6 +396,26 @@ const event = (overrides: Partial<ARNativeState>) => ({
 const preview = (overrides: Partial<ARNativeState> = {}) => event({ anchor: 'surfaceFound', placement: 'preview', candidateFresh: true, ...overrides })
 const locked = (overrides: Partial<ARNativeState> = {}) => event({ anchor: 'tracked', placement: 'locked', candidateFresh: true, ...overrides })
 
+// A refused tap and a verified miss can have identical revisions. Only an actual miss means no paper.
+for (const loss of [
+  event({ arSession: 4, placeRevision: 1, cancelRevision: 1 }),
+  event({ arSession: 4, tracking: 'limited' }),
+  event({ arSession: 4, session: 'failed', tracking: 'unavailable', message: 'Reset Paper Lock' }),
+]) {
+  const s = screen()
+  let hook = s.render()
+  hook.attach(1)
+  hook.receive(preview({ arSession: 3 }))
+  hook = s.render()
+  hook.lock()
+  s.effects.length = 0
+  hook.receive(loss)
+  hook.receive(event({ arSession: 4, placeRevision: 1, cancelRevision: 1 }))
+  assert.deepEqual(s.effects, ['trackingLost'], 'announce one loss, including when the request is still in transit')
+  assert.equal(s.render().stick.phase, 'adjusting')
+  s.done()
+}
+
 // 2. The request carries its preview's origin, and only an answer from that origin finishes it.
 {
   const s = screen()
@@ -418,7 +440,7 @@ const locked = (overrides: Partial<ARNativeState> = {}) => event({ anchor: 'trac
   hook = s.render()
   hook.lock()
   hook = s.render()
-  hook.receive(event({ arSession: 4, placeRevision: 2, cancelRevision: 2 }))
+  hook.receive(event({ arSession: 5, placeRevision: 2, cancelRevision: 2, placementMissed: true }))
   hook = s.render()
   assert.equal(hook.stick.phase, 'adjusting', 'a retired attempt gives Lock back')
   assert.equal(s.effects.at(-1), 'notFound', 'with the not-found message')

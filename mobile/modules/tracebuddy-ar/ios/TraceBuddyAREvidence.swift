@@ -203,6 +203,10 @@ final class TraceBuddyEvidenceMonitor<State>: @unchecked Sendable {
   func continuity(through target: Double, currentFrame: Double?, currentNormal: Bool, now: Double) -> TraceBuddyEvidenceStream.Continuity {
     locked { $0.continuity(through: target, currentFrame: currentFrame, currentNormal: currentNormal, now: now) }
   }
+  /// A new camera frame cannot extend the life of an undelivered observation.
+  func deadline(currentFrame: Double) -> Double {
+    locked { min(currentFrame, $0.lastFrame ?? currentFrame) + $0.lifetime }
+  }
   func framesExpired(at now: Double) -> Bool { locked { $0.framesExpired(at: now) } }
   func mayRead(_ timestamp: Double) -> Bool { locked { $0.mayRead(timestamp) } }
 }

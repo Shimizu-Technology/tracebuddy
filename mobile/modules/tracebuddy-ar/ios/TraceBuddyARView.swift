@@ -62,7 +62,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   var sessionGeneration: Int { flow.ledger.session }
   private var resetRevision = 0
   private var lastPayload = ""
-  var lastSessionName = "idle"
+  var lastSessionReport = (name: "idle", reason: "none", message: nil as String?, expired: false)
   var freshnessToken = ARDeadlineToken()
   var freshnessTimer: Timer?
   private var textureLoad: AnyCancellable?
@@ -313,15 +313,15 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     emit(session: "interrupted", tracking: "unavailable", reason: "none", anchor: "none", placement: "none")
   }
 
-  func emit(session: String, tracking: String, reason: String, anchor: String, placement: String, message: String? = nil, handoffExpired: Bool = false) {
+  func emit(session: String, tracking: String, reason: String, anchor: String, placement: String, message: String? = nil, handoffExpired: Bool = false, placementMissed: Bool = false) {
     // Never let preview/anchor callbacks promote a limited camera to normal.
     let authoritativeTracking = tracking == "normal" && !cameraIsNormal ? cameraStateName : tracking
     let authoritativeReason = tracking == "normal" && !cameraIsNormal ? cameraReasonName : reason
     let fresh = session == "running" && candidateIsFresh
-    lastSessionName = session
+    lastSessionReport = (session, authoritativeReason, message, handoffExpired)
     // A running report keeps the guidance for the latest break until real recovery (TraceBuddyPlacementFlow).
     let message = session == "running" ? flow.message(message) : message
-    let payload = [String(flow.ledger.view), String(flow.ledger.session), String(resetRevision), String(flow.ledger.requested), String(flow.ledger.cancelledThrough), guideImageUri ?? "", session, authoritativeTracking, authoritativeReason, anchor, placement, String(fresh), message ?? "", String(handoffExpired)].joined(separator: "|")
+    let payload = [String(flow.ledger.view), String(flow.ledger.session), String(resetRevision), String(flow.ledger.requested), String(flow.ledger.cancelledThrough), guideImageUri ?? "", session, authoritativeTracking, authoritativeReason, anchor, placement, String(fresh), message ?? "", String(handoffExpired), String(placementMissed)].joined(separator: "|")
     guard payload != lastPayload else { return }
     lastPayload = payload
     // placeRevision: the latest placement request this view has acted on, so JS can ignore answers to older ones.
@@ -331,6 +331,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
                                 "cancelRevision": flow.ledger.cancelledThrough, "guideImageUri": guideImageUri ?? "", "session": session, "tracking": authoritativeTracking, "reason": authoritativeReason, "anchor": anchor, "placement": placement, "candidateFresh": fresh]
     if let message { event["message"] = message }
     if handoffExpired { event["handoff"] = "expired" }
+    if placementMissed { event["placementMissed"] = true }
     onStateChange(event)
   }
 

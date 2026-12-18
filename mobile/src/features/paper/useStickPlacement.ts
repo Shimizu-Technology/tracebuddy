@@ -106,6 +106,7 @@ export function useStickPlacement(guideUri: string | null, onTransition: RefObje
       childModeReady: canEnterARChildMode(next),
       trackingOk: next.session === 'running' && next.tracking === 'normal',
       placement: next.placement,
+      placementMissed: next.placementMissed === true,
       nativeSession: next.resetRevision,
       nativeAttempt: next.placeRevision,
       nativeCancelled: next.cancelRevision,

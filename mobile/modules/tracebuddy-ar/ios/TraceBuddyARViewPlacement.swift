@@ -58,8 +58,15 @@ extension TraceBuddyARView {
 
   /// Acknowledge a placement change outside the frame loop (cancelled, refused, relocked, remounted).
   func emitPlacementState() {
-    emit(session: sessionRunning ? "running" : lastSessionName, tracking: sessionRunning ? cameraStateName : "unavailable",
-         reason: sessionRunning ? cameraReasonName : "none", anchor: isLocked ? "tracked" : "none", placement: isLocked ? "locked" : "none")
+    guard sessionRunning else {
+      // The acknowledgement changes revisions only. Keep the reason and remedy for a stopped camera.
+      let report = lastSessionReport
+      emit(session: report.name == "running" ? "interrupted" : report.name, tracking: "unavailable",
+           reason: report.reason, anchor: "none", placement: "none", message: report.message, handoffExpired: report.expired)
+      return
+    }
+    emit(session: "running", tracking: cameraStateName, reason: cameraReasonName,
+         anchor: isLocked ? "tracked" : "none", placement: isLocked ? "locked" : "none")
   }
 
   /// The waiting relock, checked through its own frame: confirmed as it is (no raycast; JS enters child mode only on
@@ -69,7 +76,7 @@ extension TraceBuddyARView {
     case nil, .waiting?:
       return
     case .lost?:
-      loseUnverified()
+      loseEvidence(waitingForFrame: true)
     case .ready(let request)?:
       let answer = flow.ledger.request(request, now: CACurrentMediaTime())
       if answer == .relocked { flow.recovered() }
@@ -83,13 +90,6 @@ extension TraceBuddyARView {
     var normal = false
     if case .normal = frame.camera.trackingState { normal = true }
     return evidence.continuity(through: target, currentFrame: frame.timestamp, currentNormal: normal, now: CACurrentMediaTime())
-  }
-
-  /// Either the camera frame or the latest delegate delivery can be stale.
-  func loseUnverified() {
-    let now = CACurrentMediaTime()
-    let stale = arView.session.currentFrame.map { now - $0.timestamp > candidateLifetime } ?? true
-    loseEvidence(message: stale || evidence.framesExpired(at: now) ? framesStoppedMessage : nil)
   }
 
   /// Act on what the delegate recorded since the last look, in its order, before anything newer counts: the
@@ -121,6 +121,7 @@ extension TraceBuddyARView {
 
   var cameraIsNormal: Bool {
     guard active, hasAppeared, sessionRunning,
+          !evidence.framesExpired(at: CACurrentMediaTime()),
           case .normal = cameraTrackingState,
           let frame = arView.session.currentFrame,
           case .normal = frame.camera.trackingState,
@@ -150,13 +151,16 @@ extension TraceBuddyARView {
 
   /// The camera's evidence broke: hide the guide and void anything pending or held, even after an Unlock, and
   /// refuse a waiting relock in the same report. Tracking that comes back needs a later observation and a new attempt.
-  func loseEvidence(message: String? = nil) {
+  func loseEvidence(message: String? = nil, waitingForFrame: Bool = false) {
     clearCandidate()
     let now = CACurrentMediaTime()
-    flow.lost(guidance: message)
+    // A tap or tracking callback can beat the timer. Only live frames can replace a stall with tracking advice.
+    let stale = arView.session.currentFrame.map { now - $0.timestamp > candidateLifetime } ?? waitingForFrame
+    let stalled = stale || evidence.framesExpired(at: now)
+    flow.lost(guidance: stalled ? framesStoppedMessage : message, liveLimited: !stalled && cameraStateName == "limited")
     if flow.ledger.evidenceLost(now: now) { reticle.isHidden = false }
     _ = flow.refuseRelock(now: now)
-    emit(session: "running", tracking: cameraStateName, reason: cameraReasonName, anchor: "none", placement: "none", message: message)
+    emit(session: "running", tracking: cameraStateName, reason: cameraReasonName, anchor: "none", placement: "none")
   }
 
   /// A verified surface or marker observation (nil: none) with no lock held, decided by the ledger.
@@ -168,14 +172,16 @@ extension TraceBuddyARView {
       candidateTimestamp = observedAt
     }
     let canPlace = transform != nil && guideTexture != nil && candidateIsFresh
-    switch flow.ledger.evaluate(observedAt: observedAt, found: transform != nil, canPlace: canPlace, now: CACurrentMediaTime()) {
+    let result = flow.ledger.evaluate(observedAt: observedAt, found: transform != nil, canPlace: canPlace, now: CACurrentMediaTime())
+    switch result {
     case .waiting:
       return
     case .nothing, .retired:
       // A verified frame: the old guidance is over; a missing marker says what to show.
       flow.recovered(guidance: marker ? markerMissMessage : nil)
       clearCandidate()
-      emit(session: "running", tracking: cameraStateName, reason: cameraReasonName, anchor: "none", placement: "none", message: marker ? markerMissMessage : nil)
+      emit(session: "running", tracking: cameraStateName, reason: cameraReasonName, anchor: "none", placement: "none",
+           message: marker ? markerMissMessage : nil, placementMissed: result == .retired(flow.ledger.requested))
     case .preview:
       guard let transform, candidateIsFresh else { return }
       flow.recovered()
@@ -223,7 +229,7 @@ extension TraceBuddyARView {
     case nil, .waiting?:
       return
     case .lost?:
-      loseUnverified()
+      loseEvidence(waitingForFrame: true)
     case .ready(let reading)?:
       observe(reading.transform, observedAt: reading.observedAt)
     }
@@ -274,7 +280,7 @@ extension TraceBuddyARView {
     guard let frame = arView.session.currentFrame else { return }
     let generation = sessionGeneration
     let token = freshnessToken.arm()
-    let remaining = max(0.001, frame.timestamp + candidateLifetime - CACurrentMediaTime())
+    let remaining = max(0.001, evidence.deadline(currentFrame: frame.timestamp) - CACurrentMediaTime())
     let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
       Task { @MainActor in
         guard let self, self.hasAppeared,

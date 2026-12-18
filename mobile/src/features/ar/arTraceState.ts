@@ -21,6 +21,7 @@ export type ARNativeState = {
   reason: ARTrackingReason
   anchor: ARAnchorState
   placement: ARPlacementState
+  placementMissed?: boolean
   candidateFresh: boolean
   message?: string
 }
@@ -171,6 +172,7 @@ export function normalizeARNativeState(value: unknown): ARNativeState {
     tracking: trackingStates.includes(candidate.tracking as ARTrackingState) ? candidate.tracking as ARTrackingState : 'unavailable',
     reason: reasons.includes(candidate.reason as ARTrackingReason) ? candidate.reason as ARTrackingReason : 'unknown',
     anchor: anchors.includes(candidate.anchor as ARAnchorState) ? candidate.anchor as ARAnchorState : 'none',
+    ...(candidate.placementMissed === true ? { placementMissed: true } : {}),
     placement: placements.includes(candidate.placement as ARPlacementState) ? candidate.placement as ARPlacementState : 'none',
     candidateFresh: candidate.candidateFresh === true,
     message: typeof candidate.message === 'string' ? candidate.message.slice(0, 240) : undefined,

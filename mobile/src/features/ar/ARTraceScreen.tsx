@@ -173,7 +173,13 @@ function ARTraceSession(props: Props) {
   const [resetRevision, setResetRevision] = useState(0)
   const expectedResetRevision = useRef(0)
   const [controlsOpen, setControlsOpen] = useState(true)
-  const [childMode, setChildMode] = useState(false)
+  const [childRequest, setChildRequest] = useState<ARPlaceRequest | null>(null)
+  // Loss can arrive in the same JS turn as Start, before React commits the selected request.
+  const admitted = useRef<ARPlaceRequest | null>(null)
+  const admitChild = useCallback((request: ARPlaceRequest | null) => {
+    admitted.current = request
+    setChildRequest(request)
+  }, [])
   const captureTarget = useRef<View>(null)
   const page = arPagePresets[pagePreset]
   const setupReady = Object.values(setupChecks).every(Boolean)
@@ -194,23 +200,24 @@ function ARTraceSession(props: Props) {
     expectedResetRevision.current += 1
     setResetRevision(expectedResetRevision.current)
     setNativeState(initialARNativeState)
-    setChildMode(false)
+    admitChild(null)
     setControlsOpen(true)
-  }, [])
+  }, [admitChild])
 
   // Child trace starts only while the phone still holds this tap's placement: the loss may still be queued (#94).
   const startChildTrace = useCallback(() => {
     if (!holdsARPlacement(placeRequest.view, placeRequest.session, placeRequest.attempt)) return
     setControlsOpen(false)
-    setChildMode(true)
-  }, [placeRequest])
+    admitChild(placeRequest)
+  }, [admitChild, placeRequest])
 
   // A newly mounted native view: its own events from now on, and nothing from the one before.
   const attachView = useCallback((key: number) => {
     mountedViewRef.current = key
+    admitChild(null)
     setMountedView(key)
     setNativeState(initialARNativeState)
-  }, [])
+  }, [admitChild])
 
   const handleCaptureReady = useCallback(() => {
     if (expectedGuide.current.key === guideKey) setCaptureReadyKey(guideKey)
@@ -228,7 +235,7 @@ function ARTraceSession(props: Props) {
       })
       if (!uri) return
       setNativeState(initialARNativeState)
-      setChildMode(false)
+      admitChild(null)
       setGuideCapture({ key: guideKey, uri })
       setCaptureErrorKey(null)
     }).catch(() => {
@@ -238,7 +245,7 @@ function ARTraceSession(props: Props) {
       }
     })
     return () => { cancelled = true }
-  }, [captureReadyKey, guideKey, captureAttempt])
+  }, [admitChild, captureReadyKey, guideKey, captureAttempt])
 
   useEffect(() => () => {
     if (guideCapture) releaseCapture(guideCapture.uri)
@@ -318,7 +325,7 @@ function ARTraceSession(props: Props) {
     )
   }
 
-  const childModeActive = childMode && childModeReady
+  const childModeActive = childRequest === placeRequest && childModeReady
 
   return (
     <View style={styles.shell}>
@@ -348,8 +355,8 @@ function ARTraceSession(props: Props) {
             if (nextState.viewKey !== mountedViewRef.current) return
             if (!isCurrentAREvent(nextState, expectedResetRevision.current, expectedGuide.current.uri)) return
             setNativeState(nextState)
-            if (childMode && !(canEnterARChildMode(nextState) && answersARPlaceRequest(nextState, placeRequest))) {
-              setChildMode(false)
+            if (admitted.current && !(canEnterARChildMode(nextState) && answersARPlaceRequest(nextState, admitted.current))) {
+              admitChild(null)
               setControlsOpen(true)
             }
           }}
@@ -365,7 +372,7 @@ function ARTraceSession(props: Props) {
           <Pressable style={styles.headerButton} onPress={onCameraFallback} accessibilityRole="button" accessibilityLabel="Switch to regular Camera Trace"><Text style={styles.headerButtonText}>Camera</Text></Pressable>
         </View>
       ) : (
-        <Pressable style={[styles.childExit, { top: insetsTop + 10 }]} onPress={() => setChildMode(false)} accessibilityRole="button"><Text style={styles.childExitText}>Exit child mode</Text></Pressable>
+        <Pressable style={[styles.childExit, { top: insetsTop + 10 }]} onPress={() => admitChild(null)} accessibilityRole="button"><Text style={styles.childExitText}>Exit child mode</Text></Pressable>
       )}
 
       <View style={[styles.statusCard, { top: insetsTop + (childModeActive ? 66 : 76) }]} accessibilityRole="alert" accessibilityLiveRegion="polite">

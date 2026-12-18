@@ -1,6 +1,19 @@
 /// The frame loop may have a preview awaiting delegate delivery when the Lock prop arrives.
 func checkPlacementFrames() {
   for marker in [false, true] {
+    var held = lockedSession(marker: marker)
+    held.show(10.60)
+    held.deliver(10.01)
+    expect(!held.flow.ledger.holdsLock && held.guide == nil && held.shown == "stall", "Expired delivery hides even a held guide")
+
+    var stopped = running(marker: marker)
+    stopped.now = 10.51
+    stopped.place(.init(attempt: 1, origin: stopped.flow.ledger.origin))
+    expect(stopped.shown == "stall", "A tap before the watchdog still explains the stall")
+    stopped.show(10.60, normal: false)
+    stopped.deliver(10.60, normal: false)
+    expect(stopped.shown == nil, "Live limited tracking replaces the stale hint with its own advice")
+
     for next in [nil, "new page"] as [String?] {
       var phone = running(marker: marker)
       phone.show(10.01, paper: "before the tap")
