@@ -70,7 +70,13 @@ const releases = (effects: GrantEffect[]) => effects.filter((effect) => effect.t
   assert.deepEqual(ledger.acknowledge(ar.generation, true), [], 'a stop that wasn\'t asked for after the failure doesn\'t count')
   assert.deepEqual(ledger.retry(), [{ type: 'release', generation: ar.generation, client: 'ar' }])
   assert.deepEqual(ledger.retry(), [], 'retry is single flight')
-  assert.deepEqual(grants(ledger.acknowledge(ar.generation, true)).map((effect) => effect.generation), [preview.generation])
+  assert.deepEqual(ledger.acknowledge(ar.generation, false).map((effect) => effect.type), ['stuck'], 'and can fail again')
+  // The screen's Try again is a fresh request: it asks the stuck holder to stop once more.
+  const again = ledger.request('preview')
+  assert.deepEqual(again.effects, [{ type: 'release', generation: ar.generation, client: 'ar' }])
+  assert.deepEqual(ledger.waiting(), [again.generation], 'replacing the earlier request')
+  assert.deepEqual(grants(ledger.acknowledge(ar.generation, true)).map((effect) => effect.generation), [again.generation])
+  assert.deepEqual(ledger.relinquish(preview.generation), [], 'the replaced request never starts')
 }
 
 // 5. Permission lost on return from Settings: the newest client is granted, rechecks permission, can't start

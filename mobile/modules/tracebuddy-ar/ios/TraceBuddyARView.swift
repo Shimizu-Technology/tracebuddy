@@ -1,4 +1,5 @@
 @preconcurrency import ARKit
+import AVFoundation
 import Combine
 import ExpoModulesCore
 import RealityKit
@@ -10,7 +11,7 @@ enum TraceBuddyARPlacementMode {
 }
 
 @MainActor
-final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoachingOverlayViewDelegate, @unchecked Sendable {
+final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoachingOverlayViewDelegate, TraceBuddyCameraClient, @unchecked Sendable {
   let onStateChange = EventDispatcher()
 
   private let arView = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
@@ -52,6 +53,14 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   private var freshnessTimer: Timer?
   private var relocalizationTimer: Timer?
   private var textureLoad: AnyCancellable?
+  // The camera coordinator's grant: the AR session runs only while this view holds one.
+  private let coordinator = TraceBuddyCameraCoordinator.shared
+  private var appActive = UIApplication.shared.applicationState == .active
+  private var requestedGeneration: Int?
+  private var grantedGeneration: Int?
+  private var resumeWithoutReset = false
+  /// Why this view stopped asking for the camera; cleared when the view, the app or `active` changes.
+  private var grantLatch: String?
 
   required init(appContext: AppContext? = nil) {
     super.init(appContext: appContext)
@@ -104,32 +113,106 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   override func didMoveToWindow() {
     super.didMoveToWindow()
     hasAppeared = window != nil
-    if hasAppeared {
-      arView.session.delegate = self
-      startSessionIfPossible(resetTracking: !sessionRunning)
-    } else {
-      cancelTrackingLoss()
-      arView.session.pause()
-      arView.session.delegate = nil
-      sessionRunning = false
-      invalidateTracking()
+    if grantLatch == "preempted" { grantLatch = nil }
+    if !hasAppeared {
+      resumeWithoutReset = false
+      stopSession(announce: false)
     }
+    reconcileCamera()
   }
 
-  @objc private func appWillResignActive() { pauseForBackground() }
+  @objc private func appWillResignActive() {
+    appActive = false
+    if sessionRunning { resumeWithoutReset = true }
+    pauseForBackground()
+    reconcileCamera()
+  }
+
   @objc private func appDidBecomeActive() {
-    arView.session.delegate = self
-    resumeFromBackground()
+    appActive = true
+    if grantLatch == "preempted" || grantLatch == "denied" { grantLatch = nil }
+    reconcileCamera()
   }
 
   func setActive(_ value: Bool) {
     guard active != value else { return }
     active = value
-    if value { startSessionIfPossible(resetTracking: !sessionRunning) } else {
-      arView.session.pause()
-      sessionRunning = false
-      invalidateTracking()
+    grantLatch = nil
+    if !value {
+      resumeWithoutReset = false
+      stopSession(announce: false)
     }
+    reconcileCamera()
+  }
+
+  // MARK: Camera grant
+
+  private var wantsCamera: Bool { active && hasAppeared && appActive && grantLatch == nil }
+
+  private func reconcileCamera() {
+    if wantsCamera, requestedGeneration == nil {
+      requestedGeneration = coordinator.request(self)
+    } else if !wantsCamera, let generation = requestedGeneration {
+      requestedGeneration = nil
+      if grantedGeneration == generation { stopSession(announce: false) }
+      grantedGeneration = nil
+      coordinator.relinquish(generation)
+    }
+  }
+
+  func cameraGranted(_ generation: Int) {
+    guard requestedGeneration == generation, wantsCamera else { return }
+    // ARKit would ask for the camera itself: only an intentional, already allowed camera choice starts it.
+    switch AVCaptureDevice.authorizationStatus(for: .video) {
+    case .authorized:
+      break
+    case .notDetermined:
+      grantLatch = "denied"
+      emit(session: "idle", tracking: "unavailable", reason: "none", anchor: "none", placement: "none")
+      reconcileCamera()
+      return
+    default:
+      grantLatch = "denied"
+      emit(session: "failed", tracking: "unavailable", reason: "unknown", anchor: "none", placement: "none", message: "Turn on Camera for TraceBuddy in Settings.")
+      reconcileCamera()
+      return
+    }
+    grantedGeneration = generation
+    arView.session.delegate = self
+    if resumeWithoutReset {
+      resumeWithoutReset = false
+      resumeFromBackground()
+    } else {
+      startSessionIfPossible(resetTracking: true)
+    }
+  }
+
+  func cameraReleaseRequested(_ generation: Int, done: @escaping @MainActor (Bool) -> Void) {
+    // Another camera asked while this view still wanted it: don't take it straight back.
+    if requestedGeneration == generation {
+      requestedGeneration = nil
+      grantLatch = "preempted"
+    }
+    if grantedGeneration == generation { grantedGeneration = nil }
+    // Pause and detach the session; frames still queued are dropped because the session no longer runs.
+    stopSession(announce: true)
+    done(true)
+  }
+
+  func cameraBlocked() {
+    guard let requestedGeneration, coordinator.isWaiting(requestedGeneration) else { return }
+    emit(session: "failed", tracking: "unavailable", reason: "unknown", anchor: "none", placement: "none", message: "The camera is still busy. Go back and try again.")
+  }
+
+  private func stopSession(announce: Bool) {
+    cancelTrackingLoss()
+    arView.session.pause()
+    arView.session.delegate = nil
+    let wasRunning = sessionRunning
+    sessionRunning = false
+    invalidateTracking()
+    guard announce, wasRunning else { return }
+    emit(session: "interrupted", tracking: "unavailable", reason: "none", anchor: isLocked ? "stale" : "none", placement: isLocked ? "locked" : "none")
   }
 
   func setGuideImageUri(_ uri: String?) {
@@ -204,6 +287,11 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
 
   private func startSessionIfPossible(resetTracking: Bool) {
     guard active, hasAppeared else { return }
+    // Only with this view's grant from the camera coordinator; otherwise ask for one.
+    guard grantedGeneration != nil else {
+      reconcileCamera()
+      return
+    }
     guard ARWorldTrackingConfiguration.isSupported else {
       emit(session: "unsupported", tracking: "unavailable", reason: "none", anchor: "none", placement: "none")
       return

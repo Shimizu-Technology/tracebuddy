@@ -39,15 +39,22 @@ export function createCameraGrantLedger() {
     return [{ type: 'release', generation: holder.generation, client: holder.client }]
   }
 
+  function retryRelease(): GrantEffect[] {
+    if (!holder || holder.phase !== 'stuck') return []
+    holder = { ...holder, phase: 'releasing' }
+    return [{ type: 'release', generation: holder.generation, client: holder.client }]
+  }
+
   return {
-    /** The client wants the camera. Its older request, waiting or held, is superseded. */
+    /** The client wants the camera. Its older request, waiting or held, is superseded. A holder that failed to
+     *  stop is asked to stop again: a fresh request is how the screen's Try again reaches the native owner. */
     request(client: string): { generation: number; effects: GrantEffect[] } {
       nextGeneration += 1
       const generation = nextGeneration
       waiting = waiting.filter((entry) => entry.client !== client)
       waiting.push({ generation, client })
       if (!holder) return { generation, effects: grantNext() }
-      return { generation, effects: beginRelease() }
+      return { generation, effects: holder.phase === 'stuck' ? retryRelease() : beginRelease() }
     },
 
     /** The client no longer wants this generation: a waiting request is dropped, a held one is released. */
@@ -72,11 +79,7 @@ export function createCameraGrantLedger() {
     },
 
     /** Ask a holder that failed to stop to try again. */
-    retry(): GrantEffect[] {
-      if (!holder || holder.phase !== 'stuck') return []
-      holder = { ...holder, phase: 'releasing' }
-      return [{ type: 'release', generation: holder.generation, client: holder.client }]
-    },
+    retry: () => retryRelease(),
 
     holder: () => holder,
     waiting: () => waiting.map((entry) => entry.generation),
