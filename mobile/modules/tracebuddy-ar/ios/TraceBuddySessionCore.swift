@@ -77,12 +77,15 @@ enum TraceBuddySessionAction: Equatable, Sendable {
   case reveal
   case fail
 
-  /// The snapshot's latest state for the view's live run. Snapshots arrive after that run's start result, so
-  /// a recovery (or an interruption, or a failure) during startup is never dropped and never left behind.
+  /// A brief interruption can end before the engine samples the session. Always retire Snap on the
+  /// interruption itself. Only its recovery may reveal frames, and only if the session is ready again.
   static func of(_ snapshot: TraceBuddySessionSnapshot, liveRun: Int?) -> TraceBuddySessionAction {
     guard let liveRun, snapshot.run == liveRun else { return .ignore }
-    if snapshot.kind == .failed { return .fail }
-    return snapshot.interrupted ? .conceal : .reveal
+    switch snapshot.kind {
+    case .failed: return .fail
+    case .interrupted: return .conceal
+    case .interruptionEnded: return snapshot.interrupted ? .conceal : .reveal
+    }
   }
 }
 

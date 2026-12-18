@@ -341,7 +341,8 @@ enum CameraSessionChecks {
       }
       return (delivered, (interrupted, failed, liveRun != nil && !interrupted && !failed))
     }
-    // Recovery: interrupted when the engine sampled it, recovered before "started" was delivered.
+    // Both notifications arrive before the engine samples them. A live preview at delivery must still
+    // report the interruption first so that Snap retires its unkept photo.
     let post = { (session: FakeSession, core: TraceBuddySessionCore, delivered: Delivered, kind: TraceBuddySessionSnapshot.Kind) in
       let posted = DispatchSemaphore(value: 0)
       DispatchQueue.global().async {
@@ -356,6 +357,10 @@ enum CameraSessionChecks {
       post(session, core, delivered, .interruptionEnded)
     }, interruptedAtStart: true)
     expect(recovery.0.order.first == "start", "the start result is delivered before notifications from its startup")
+    if case .running(let run, _)? = recovery.0.result {
+      let actions = recovery.0.events.map { TraceBuddySessionAction.of($0, liveRun: run) }
+      expect(actions == [.conceal, .reveal], "a brief interruption retires Snap before the preview recovers")
+    }
     expect(recovery.1.revealed, "a recovery during startup isn't lost: the preview shows")
     let interruption = run({ session, core, delivered in
       session.interruptedNow = true
