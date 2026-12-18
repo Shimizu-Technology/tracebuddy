@@ -31,5 +31,5 @@ export function StableLabel({ label, reserve, variant = 'body', style }: Props) 
 const styles = StyleSheet.create({
   center: { textAlign: 'center' },
   hidden: { opacity: 0 },
-  overlay: { ...StyleSheet.absoluteFillObject, justifyContent: 'center' },
+  overlay: { ...StyleSheet.absoluteFill, justifyContent: 'center' },
 })
