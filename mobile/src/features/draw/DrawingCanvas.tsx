@@ -440,7 +440,7 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
       </GestureDetector>
       {/* A sibling of the gesture area, so tapping it never leaves a dot on the picture. */}
       {saveAction && <SaveRetryButton kind={saveAction.kind} onPress={saveAction.onPress} disabled={saveAction.disabled ?? disabled}
-        compact={placement.compact} maxWidth={placement.maxWidth} style={[styles.floating, { top: placement.top, left: placement.left }]} />}
+        compact={placement.compact} maxWidth={placement.maxWidth} maxTextScale={placement.maxTextScale} style={[styles.floating, { top: placement.top, left: placement.left }]} />}
       {showZoomOut && (
         <CanvasButton glyph={MagnifyingGlassMinusIcon} label="Zoom out" haptic onPress={zoomOut}
           style={[styles.floating, { top: offset.y + theme.space.sm, right: offset.x + theme.space.sm }]} />
