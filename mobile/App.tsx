@@ -69,6 +69,8 @@ import { isTraceBuddyARSupported } from './modules/tracebuddy-ar/src/TraceBuddyA
 import { adjustUnlocked, childExitHoldMs, documentCapture, holdProgress, parentModeHelp, placeholderColor } from './nativeSafetyModel'
 import ARTraceSurfaceSelector from './src/features/ar/ARTraceSurfaceSelector'
 import type { PhotoStage } from './src/features/photos/photoSaveFlow'
+import type { PhotoPreviewEvents } from './src/features/photos/PhotoSaveSheet'
+import { usePreviewReadiness } from './src/features/photos/usePreviewReadiness'
 import { usePhotoSave } from './src/features/photos/usePhotoSave'
 
 import {
@@ -2331,6 +2333,16 @@ const PracticeInkHistory = memo(function PracticeInkHistory({ strokes, idPrefix 
 
 })
 
+/** The decision preview for the 1.x drawing: ready once every image in it has loaded. */
+function LegacyApprovalPreview({ events, keys, render }: {
+  events: PhotoPreviewEvents
+  keys: readonly string[]
+  render: (onImageLoad: (key: string) => void, onImageError: (key: string) => void) => ReactNode
+}) {
+  const readiness = usePreviewReadiness(keys, events)
+  return <>{render(readiness.loaded, readiness.failed)}</>
+}
+
 function PracticeDocument({ side, uploadedImage, selectedDrawing, guideOpacity, guideOnTop, stickers, selectedStickerId = null, practiceStrokes, activePath = '', activeStrokeRender = null, stamp, idPrefix, onImageLoad, onImageError }: {
   side: number; uploadedImage: UploadedImage | null; selectedDrawing: Drawing; guideOpacity: number; guideOnTop: boolean; stickers: PracticeSticker[]; selectedStickerId?: string | null; practiceStrokes: PracticeStroke[]; activePath?: string; activeStrokeRender?: PracticeStroke | null; stamp?: KeepsakeStamp; idPrefix: string; onImageLoad?: (key: string) => void; onImageError?: (key: string) => void
 }) {
@@ -2450,6 +2462,8 @@ function PracticeScreen({
     imageExportRef.current.readiness = null
   }, [])
   const [exportReadiness, setExportReadiness] = useState<ReturnType<typeof createCaptureReadiness> | null>(null)
+  // Ends any reserved or open Save to Photos flow (set below, once the flow exists).
+  const endPracticePhotosRef = useRef<() => void>(() => undefined)
   const [viewportLocked, setViewportLocked] = useState(true)
   const [viewport, setViewport] = useState<PracticeViewport>(defaultPracticeViewport)
   const canvasSizeRef = useRef(canvasSize)
@@ -2778,6 +2792,8 @@ function PracticeScreen({
   }, [savePracticeSessionNow])
 
   const leavePractice = useCallback((action: () => void) => {
+    // Leaving ends a pending Photos flow first; its cleanup releases any export so leaving isn't blocked.
+    endPracticePhotosRef.current()
     if (leaveInProgressRef.current || imageExportRef.current.readiness) return
     leaveInProgressRef.current = true
     finishLifetimeRef.current.token += 1
@@ -2795,6 +2811,7 @@ function PracticeScreen({
   }, [savePracticeSessionNow])
 
   const closeKeepsake = useCallback(() => {
+    endPracticePhotosRef.current()
     setKeepsakeOpen(false)
     requestAnimationFrame(() => {
       const handle = findNodeHandle(doneButtonRef.current)
@@ -3268,7 +3285,7 @@ function PracticeScreen({
   // drawing and to a revision that changes with anything the export shows, so any change ends an open save.
   // eslint-disable-next-line react-hooks/exhaustive-deps -- the listed state is what the export shows; each change is a new revision.
   const photoRevision = useMemo(() => nextLegacyPhotoRevision(), [practiceStrokes, stickers, stamp, guideOpacity, guideOnTop, uploadedImage, selectedDrawing, sessionTitle, photoSessionId])
-  const stagePracticeImage = useCallback<PhotoStage>(async (isCurrent, handOff) => {
+  const stagePracticeImage = useCallback<PhotoStage>(async ({ isCurrent, onEnd, handOff }) => {
     if (imageExportRef.current.readiness || leaveInProgressRef.current || !isCurrent()) return
     const token = ++imageExportRef.current.token
     const isLive = () => imageExportRef.current.token === token && isCurrent()
@@ -3276,6 +3293,18 @@ function PracticeScreen({
     imageExportRef.current.readiness = readiness
     setExportReadiness(readiness)
     const restoreStickerId = selectedStickerIdRef.current
+    // Releases the export the moment the flow ends (Cancel, leaving, a change), so Back and Camera work at once
+    // instead of waiting for a slow image. It runs again, harmlessly, when staging returns.
+    const release = () => {
+      readiness.dispose()
+      if (imageExportRef.current.token !== token) return
+      imageExportRef.current.token += 1
+      imageExportRef.current.readiness = null
+      if (restoreStickerId) setSelectedStickerId(restoreStickerId)
+      setExportReadiness(null)
+      setIsSavingImage(false)
+    }
+    onEnd(release)
     try {
       setIsSavingImage(true)
       setSelectedStickerId(null)
@@ -3289,33 +3318,36 @@ function PracticeScreen({
         releaseCapture,
       )
     } finally {
-      readiness.dispose()
-      if (imageExportRef.current.token === token) {
-        imageExportRef.current.readiness = null
-        if (restoreStickerId) setSelectedStickerId(restoreStickerId)
-        setExportReadiness(null)
-        setIsSavingImage(false)
-      }
+      release()
     }
   }, [guideOnTop, stickers, uploadedImage])
-  // The hold (or accessible activate) settles and saves the drawing, then opens the grown-up question.
-  const settlePracticeImage = useCallback(async () => {
+  // The hold (or accessible activate) reserves a flow, settles and saves the drawing, then opens the grown-up
+  // question. A result that arrives after Cancel, Keep drawing, leaving or a newer request is ignored by the flow.
+  const settlePracticeImage = useCallback(async (isCurrent: () => boolean) => {
     if (imageExportRef.current.readiness || leaveInProgressRef.current) return false
     finishPracticeStroke()
-    if (!await savePracticeSessionNow()) {
+    const saved = await savePracticeSessionNow()
+    if (!isCurrent()) return false
+    if (!saved) {
       Alert.alert('Could not save image', 'Your latest changes are not saved yet. Try again in a moment.')
       return false
     }
     await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
-    return true
+    return isCurrent()
   }, [finishPracticeStroke, savePracticeSessionNow])
   const practicePhotos = usePhotoSave({
     item: { itemId: photoSessionId, revision: photoRevision },
     stage: stagePracticeImage,
     beforeStart: settlePracticeImage,
     title: sessionTitle,
-    renderPreview: (side) => <PracticeDocument side={side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} stamp={stamp} idPrefix="approval" />,
+    renderPreview: (side, events) => <LegacyApprovalPreview events={events} keys={captureImageKeys(uploadedImage?.uri, guideOnTop, stickers)}
+      render={(onImageLoad, onImageError) => <PracticeDocument side={side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} stamp={stamp} idPrefix="approval" onImageLoad={onImageLoad} onImageError={onImageError} />} />,
   })
+  // Leaving the drawing or closing the keepsake (Keep drawing, Back, Escape) ends any reserved or open flow first,
+  // and so does the sheet moving between the drawing and the keepsake.
+  const endPracticePhotos = practicePhotos.end
+  useEffect(() => { endPracticePhotosRef.current = endPracticePhotos }, [endPracticePhotos])
+  useEffect(() => endPracticePhotos, [endPracticePhotos, keepsakeOpen])
   const practicePhotoHold = practicePhotos.holdProps
   const practicePhotoBusy = practicePhotos.busy || isSavingImage
 

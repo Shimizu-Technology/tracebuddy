@@ -1,0 +1,6 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+  <!-- Needed only below Android 10, where adding a picture to the shared DCIM folder needs it; asked only after the
+       grown-up decision. Declared exactly as expo-media-library already declares it, so the merged app manifest
+       gains nothing new. Android 10 and later add the app's own pictures through MediaStore with no permission. -->
+  <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
+</manifest>

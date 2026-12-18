@@ -25,23 +25,25 @@ const celebration = FadeInDown.duration(260).reduceMotion(ReduceMotion.System)
 
 export default function DoneSheet() {
   const { sessionId } = useLocalSearchParams<{ sessionId: string }>()
-  const [session, setSession] = useState<SavedPracticeSession | null>()
+  // The loaded drawing counts only for the id it was read for: a new requested id shows loading, never the old one.
+  const [loaded, setLoaded] = useState<{ id: string; session: SavedPracticeSession | null }>()
+  const session = loaded?.id === sessionId ? loaded.session : undefined
   const hapticPlayed = useRef(false)
 
   useEffect(() => {
     let active = true
     void readDrawing(sessionId).then((saved) => {
       if (!active) return
-      setSession(saved)
+      setLoaded({ id: sessionId, session: saved })
       if (saved && !hapticPlayed.current) {
         hapticPlayed.current = true
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined)
       }
-    }).catch(() => { if (active) setSession(null) })
+    }).catch(() => { if (active) setLoaded({ id: sessionId, session: null }) })
     return () => { active = false }
   }, [sessionId])
 
-  if (session) return <Keepsake initial={session} />
+  if (session) return <Keepsake key={session.sessionId} initial={session} />
   return <View style={styles.content}>
     {session === undefined ? <ActivityIndicator color={theme.colors.ink} /> : <>
       <Text variant="heading">This drawing could not open.</Text>

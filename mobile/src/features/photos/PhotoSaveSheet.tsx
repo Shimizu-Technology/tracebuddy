@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react'
 import type { ComponentRef, ReactNode } from 'react'
-import { AccessibilityInfo, ActivityIndicator, Linking, Modal, ScrollView, StyleSheet, View, findNodeHandle, useWindowDimensions } from 'react-native'
+import { AccessibilityInfo, ActivityIndicator, Linking, Modal, Platform, ScrollView, StyleSheet, View, findNodeHandle, useWindowDimensions } from 'react-native'
 import type { ModalProps, Text as NativeText } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
@@ -14,6 +14,14 @@ import type { PhotoSaveFlow, PhotoSaveState } from './photoSaveFlow'
 
 const orientations: ModalProps['supportedOrientations'] = ['portrait', 'portrait-upside-down', 'landscape', 'landscape-left', 'landscape-right']
 
+/** The decision preview reports here once the actual picture has fully loaded, or failed to. */
+export type PhotoPreviewEvents = { onReady: () => void; onError: () => void }
+
+// The decision names the libraries that can sync a copy off the device on this platform.
+const syncNote = Platform.OS === 'android'
+  ? 'If Google Photos or another photo app backs up this device’s photos, the copy can leave this device.'
+  : 'If iCloud Photos or another photo app syncs this library, the copy can leave this device.'
+
 const working = {
   access: 'Checking Photos access…',
   preparing: 'Getting the picture ready…',
@@ -21,11 +29,13 @@ const working = {
 } as const
 
 /** The grown-up question, the decision with the actual picture and destination, and every outcome. */
-export function PhotoSaveSheet({ state, flow, title, renderPreview }: {
+export function PhotoSaveSheet({ state, flow, title, revision, renderPreview }: {
   state: PhotoSaveState
   flow: PhotoSaveFlow
   title: string
-  renderPreview: (side: number) => ReactNode
+  /** The revision on screen; the preview's readiness counts only for it. */
+  revision: string | null
+  renderPreview: (side: number, events: PhotoPreviewEvents) => ReactNode
 }) {
   const insets = useSafeAreaInsets()
   const { width, height } = useWindowDimensions()
@@ -34,7 +44,8 @@ export function PhotoSaveSheet({ state, flow, title, renderPreview }: {
   const wide = width > height
   const preview = Math.max(120, Math.min(280, wide ? height * 0.5 : width - 96, wide ? width * 0.36 : height * 0.32))
   const open = state.step !== 'idle'
-  const focusKey = state.step === 'challenge' ? `${state.step}-${state.question.id}` : state.step === 'working' ? state.phase : state.step
+  const focusKey = state.step === 'challenge' ? `${state.step}-${state.question.id}` : state.step === 'working' ? state.phase
+    : state.step === 'decide' && state.preview === 'failed' ? 'decide-failed' : state.step
 
   // Move VoiceOver to each new step's heading so the grown-up hears where they are.
   useEffect(() => {
@@ -65,6 +76,11 @@ export function PhotoSaveSheet({ state, flow, title, renderPreview }: {
         <Text tone="muted">This version of TraceBuddy can’t save to Photos. Your drawing is still in My drawings.</Text>
         {back}
       </>
+      case 'preparing': return <>
+        <Text ref={heading} variant="heading" accessibilityRole="header">Saving your drawing first…</Text>
+        <ActivityIndicator color={theme.colors.ink} />
+        <Button label="Cancel" target="adult" variant="quiet" onPress={cancel} style={styles.quiet} />
+      </>
       case 'challenge': return <>
         <Text ref={heading} variant="heading" accessibilityRole="header">Grown-ups only</Text>
         <Text tone="muted">A grown-up answers this before a copy goes to Photos.</Text>
@@ -86,22 +102,32 @@ export function PhotoSaveSheet({ state, flow, title, renderPreview }: {
       </>
       case 'decide': {
         const flowId = state.flowId
+        const shown = revision
+        const events: PhotoPreviewEvents = {
+          onReady: () => { if (shown) flow.previewReady(flowId, shown) },
+          onError: () => flow.previewFailed(flowId),
+        }
+        const failed = state.preview === 'failed'
         return <View style={[styles.decision, wide && styles.wideDecision]}>
-          <View accessible accessibilityRole="image" accessibilityLabel={`The picture to save: ${title}`}
-            style={[styles.preview, { width: preview, height: preview }]}>
-            {renderPreview(preview)}
+          <View accessible accessibilityRole="image" accessibilityLabel={failed ? 'The picture could not load' : `The picture to save: ${title}`}
+            accessibilityState={{ busy: state.preview === 'loading' }} style={[styles.preview, { width: preview, height: preview }]}>
+            {/* Keyed by flow and revision, so a new picture never inherits an earlier picture's readiness. */}
+            {failed ? null : <View key={`${flowId}-${shown}`}>{renderPreview(preview, events)}</View>}
           </View>
           <View style={[styles.details, wide && styles.wideDetails]}>
-            <Text ref={heading} variant="heading" accessibilityRole="header">Save this picture to Photos?</Text>
-            <View style={styles.facts}>
-              <Text><Text style={styles.strong}>Picture: </Text>{title}</Text>
-              <Text><Text style={styles.strong}>Goes to: </Text>Photos on this device</Text>
-            </View>
-            <Text tone="muted">
-              If iCloud Photos or another photo app syncs this library, the copy can leave this device. Once a copy is
-              in Photos, TraceBuddy can’t take it back. Your drawing stays in My drawings.
-            </Text>
-            <Button label="Save to Photos" target="adult" onPress={() => void flow.decide(flowId)} />
+            <Text ref={heading} variant="heading" accessibilityRole="header">{failed ? 'The picture didn’t load' : 'Save this picture to Photos?'}</Text>
+            {failed ? <Text tone="muted">Nothing was saved. Cancel, then hold Save to Photos to try again. Your drawing stays in My drawings.</Text> : <>
+              <View style={styles.facts}>
+                <Text><Text style={styles.strong}>Picture: </Text>{title}</Text>
+                <Text><Text style={styles.strong}>Goes to: </Text>Photos on this device</Text>
+              </View>
+              <Text tone="muted">
+                {syncNote} Once a copy is in Photos, TraceBuddy can’t take it back. Your drawing stays in My drawings.
+              </Text>
+              {/* Disabled until this flow's preview of this same picture has fully loaded. */}
+              <Button label={state.preview === 'ready' ? 'Save to Photos' : 'Loading the picture…'} target="adult" disabled={state.preview !== 'ready'}
+                onPress={() => void flow.decide(flowId)} />
+            </>}
             <Button label="Cancel" target="adult" variant="quiet" onPress={cancel} style={styles.quiet} />
           </View>
         </View>

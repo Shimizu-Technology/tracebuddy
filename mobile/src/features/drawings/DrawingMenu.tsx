@@ -17,7 +17,9 @@ import { PhotoSaveButton } from '../photos/PhotoSaveButton'
 
 export default function DrawingMenu() {
   const { sessionId } = useLocalSearchParams<{ sessionId: string }>()
-  const [session, setSession] = useState<SavedPracticeSession | null>()
+  // The loaded drawing counts only for the id it was read for: a new requested id shows loading, never the old one.
+  const [loaded, setLoaded] = useState<{ id: string; session: SavedPracticeSession | null }>()
+  const session = loaded?.id === sessionId ? loaded.session : undefined
   const [busy, setBusy] = useState(false)
   const [closing, setClosing] = useState(false)
   const working = useRef(false)
@@ -25,8 +27,8 @@ export default function DrawingMenu() {
 
   useEffect(() => {
     let active = true
-    void readDrawing(sessionId).then((value) => { if (active) setSession(value) })
-      .catch(() => { if (active) setSession(null) })
+    void readDrawing(sessionId).then((value) => { if (active) setLoaded({ id: sessionId, session: value }) })
+      .catch(() => { if (active) setLoaded({ id: sessionId, session: null }) })
     return () => { active = false }
   }, [sessionId])
 

@@ -24,12 +24,14 @@ import { paperTheme } from '../paper/paperTheme'
 /** A photo of a drawing made On paper, shown whole, with Trace again and Save to Photos. */
 export default function PaperKeepsakeScreen() {
   const { sessionId } = useLocalSearchParams<{ sessionId: string }>()
-  const [session, setSession] = useState<SavedPracticeSession | null>()
+  // The loaded drawing counts only for the id it was read for: a new requested id shows loading, never the old one.
+  const [loaded, setLoaded] = useState<{ id: string; session: SavedPracticeSession | null }>()
+  const session = loaded?.id === sessionId ? loaded.session : undefined
 
   useEffect(() => {
     let active = true
-    void readDrawing(sessionId).then((saved) => { if (active) setSession(saved) })
-      .catch(() => { if (active) setSession(null) })
+    void readDrawing(sessionId).then((saved) => { if (active) setLoaded({ id: sessionId, session: saved }) })
+      .catch(() => { if (active) setLoaded({ id: sessionId, session: null }) })
     return () => { active = false }
   }, [sessionId])
 

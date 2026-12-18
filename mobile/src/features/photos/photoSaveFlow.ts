@@ -1,18 +1,25 @@
 // The grown-up decision before a picture leaves TraceBuddy for Photos.
 //
 // A hold (or the accessible activate action) only opens a grown-up question. A right answer only shows the
-// decision: the actual picture, where it goes, and that Photos can sync. Only the decision tap asks the native
-// TraceBuddyActions module to save, and the module checks a one-use approval bound to this exact picture,
-// revision, destination, action, generation and flow before it stages and again when it hands the file to Photos.
-// Anything that changes the picture, leaves the screen, cancels or interrupts ends the flow for good.
+// decision: the actual picture, where it goes, and that a photo library can sync. The Save button there works only
+// once that same picture has fully loaded. Only the decision tap asks the native TraceBuddyActions module to save,
+// and the module checks a one-use approval bound to this exact picture, revision, destination, action, generation
+// and flow before it stages and again at its final gate, where it consumes the approval and calls Photos with
+// nothing in between. Revoking is synchronous and serialized with that gate, so Cancel either wins (nothing is
+// written) or reports that Photos was already called. Anything that changes the picture, leaves the screen,
+// cancels or interrupts ends the flow for good, and its cleanups run at once.
 //
 // This file has no React Native imports so the scripts can drive the real flow in Node.
 
 export const photoDestination = 'photos'
 export const photoAction = 'save-picture'
 
-export type PhotoItem = { itemId: string; revision: string }
-export type PhotoBinding = PhotoItem & {
+/**
+ * The picture as the screen sees it. `revision` must change with anything the exported picture shows (see
+ * exportRevision). `snapshot` is the exact content the approval covers; the stage step exports that, never newer state.
+ */
+export type PhotoItem = { itemId: string; revision: string; snapshot?: unknown }
+export type PhotoBinding = { itemId: string; revision: string } & {
   destination: typeof photoDestination
   action: typeof photoAction
   generation: number
@@ -21,38 +28,50 @@ export type PhotoBinding = PhotoItem & {
 
 export type PhotoAccessResult = 'granted' | 'denied' | 'revoked'
 export type PhotoSaveResult = 'saved' | 'denied' | 'revoked' | 'failed'
+/** revoked: Cancel won and nothing will be written. dispatched: Photos was already called. unknown: no such approval. */
+export type PhotoRevokeResult = 'revoked' | 'dispatched' | 'unknown'
 
-/** The native contract (modules/tracebuddy-actions). Every call checks the binding on the main queue. */
+/** The native contract (modules/tracebuddy-actions). */
 export type PhotoActionsNative = {
   open(binding: PhotoBinding): Promise<string | null>
   decide(id: string, binding: PhotoBinding): Promise<boolean>
   requestAccess(id: string, binding: PhotoBinding): Promise<PhotoAccessResult>
   check(id: string, binding: PhotoBinding): Promise<boolean>
   save(id: string, binding: PhotoBinding, fileUri: string): Promise<PhotoSaveResult>
-  revoke(id: string): Promise<void>
+  /** Synchronous: recorded at the native entry before it returns, under the same lock as the final gate. */
+  revoke(id: string): PhotoRevokeResult
 }
 
-/**
- * Makes the picture file and hands it to `handOff`, then deletes any temporary file it made, whatever happened.
- * `isCurrent` turns false as soon as the flow ends, so slow staging can stop early.
- */
-export type PhotoStage = (isCurrent: () => boolean, handOff: (fileUri: string) => Promise<void>) => Promise<void>
+export type PhotoStageContext = {
+  /** The approved item, including its snapshot. Export exactly this. */
+  item: PhotoItem
+  /** False as soon as the flow ends, so slow staging can stop early. */
+  isCurrent: () => boolean
+  /** Runs `cleanup` the moment the flow ends (cancel, leave, change, interruption), or at once if it already has. */
+  onEnd: (cleanup: () => void) => void
+  handOff: (fileUri: string) => Promise<void>
+}
+/** Makes the picture file and hands it to `handOff`, then deletes any temporary file it made, whatever happened. */
+export type PhotoStage = (context: PhotoStageContext) => Promise<void>
 
 export type GrownUpQuestion = { id: number; text: string; answer: number; choices: number[] }
+export type PhotoPreview = 'loading' | 'ready' | 'failed'
 
 export type PhotoSaveState =
   | { step: 'idle' }
   | { step: 'unavailable' }
+  /** Reserved while the drawing settles and saves, before the question. Cancel ends it. */
+  | { step: 'preparing'; flowId: string }
   | { step: 'challenge'; flowId: string; question: GrownUpQuestion; wrong: boolean }
   | { step: 'opening'; flowId: string }
-  | { step: 'decide'; flowId: string }
+  | { step: 'decide'; flowId: string; preview: PhotoPreview }
   | { step: 'working'; flowId: string; phase: 'access' | 'preparing' | 'saving' }
   | { step: 'denied' }
   | { step: 'saved' }
   | { step: 'failed' }
   /** The flow stopped by itself (the picture changed, or the app checked and refused). Nothing new was saved. */
   | { step: 'stopped' }
-  /** The grown-up cancelled while the copy was already on its way: it may be in Photos. */
+  /** The grown-up cancelled after Photos was already called: the copy may be in Photos. */
   | { step: 'maybe-saved' }
 
 export type PhotoSaveEnd = 'cancel' | 'changed' | 'left' | 'background' | 'inactive'
@@ -63,6 +82,13 @@ export type PhotoSaveFlowDeps = {
   currentItem: () => PhotoItem | null
   stage: PhotoStage
   onChange: (state: PhotoSaveState) => void
+  /**
+   * Runs after the hold, inside a reserved flow, before the question (for example to settle and save the drawing).
+   * False stops. A result that arrives after the flow ended is ignored.
+   */
+  beforeStart?: (isCurrent: () => boolean) => Promise<boolean>
+  /** Android pauses the app (AppState background) for the system permission prompt; iOS makes it inactive. */
+  accessPromptBackgrounds?: boolean
   random?: () => number
 }
 
@@ -74,6 +100,16 @@ export function isPhotoSaveBusy(state: PhotoSaveState) {
 
 export function samePhotoItem(a: PhotoItem | null, b: PhotoItem | null) {
   return !!a && !!b && a.itemId === b.itemId && a.revision === b.revision
+}
+
+/** FNV-1a over a string, as 8 hex digits. Not security: it makes equal-date replacements give a new revision. */
+export function contentHash(text: string) {
+  let hash = 0x811c9dc5
+  for (let index = 0; index < text.length; index += 1) {
+    hash ^= text.charCodeAt(index)
+    hash = Math.imul(hash, 0x01000193)
+  }
+  return (hash >>> 0).toString(16).padStart(8, '0')
 }
 
 /** Two-digit addition with four spaced choices. A child can't read or sum it at a glance; a grown-up can. */
@@ -102,7 +138,9 @@ export class PhotoSaveFlow {
   private flowCount = 0
   private questionCount = 0
   private item: PhotoItem | null = null
+  private reservedItemId: string | null = null
   private approval: string | null = null
+  private cleanups: (() => void)[] = []
   private readonly deps: PhotoSaveFlowDeps
 
   constructor(deps: PhotoSaveFlowDeps) {
@@ -118,7 +156,7 @@ export class PhotoSaveFlow {
 
   private random() { return this.deps.random ?? Math.random }
 
-  /** The binding for the picture as it is now. A changed picture gives a binding the native module refuses. */
+  /** The binding for the picture as it is now. A changed picture gives none, and the native module refuses. */
   private binding(flowId: string): PhotoBinding | null {
     const item = this.deps.currentItem()
     if (!item || !samePhotoItem(item, this.item)) return null
@@ -139,9 +177,37 @@ export class PhotoSaveFlow {
     const item = this.deps.currentItem()
     if (!item) return
     this.generation += 1
-    this.item = { ...item }
     const flowId = `${this.generation}-${++this.flowCount}-${Math.floor(this.random()() * 1e9).toString(36)}`
+    const beforeStart = this.deps.beforeStart
+    if (!beforeStart) return this.openChallenge(flowId, item.itemId)
+    // Reserve the flow first, so Cancel, leaving or a change can end it while the drawing settles.
+    this.reservedItemId = item.itemId
+    this.set({ step: 'preparing', flowId })
+    const isLive = this.live(this.generation, flowId)
+    let ready: Promise<boolean>
+    try { ready = beforeStart(isLive) } catch { ready = Promise.resolve(false) }
+    void ready.then((ok) => {
+      if (!isLive()) return
+      if (!ok) return this.finish({ step: 'idle' })
+      this.openChallenge(flowId, item.itemId)
+    }, () => { if (isLive()) this.finish({ step: 'failed' }) })
+  }
+
+  private openChallenge(flowId: string, itemId: string) {
+    const item = this.deps.currentItem()
+    this.reservedItemId = null
+    if (!item || item.itemId !== itemId) return this.finish({ step: 'stopped' })
+    this.item = { ...item }
     this.set({ step: 'challenge', flowId, question: createGrownUpQuestion(++this.questionCount, this.random()), wrong: false })
+  }
+
+  /**
+   * The picture on screen changed. While the flow is reserved, the same drawing may get a new revision from
+   * settling its last stroke; anything else ends the flow.
+   */
+  itemChanged(next: PhotoItem | null) {
+    if (this.state.step === 'preparing' && next && next.itemId === this.reservedItemId) return
+    this.end('changed')
   }
 
   /** An answer counts only for the question on screen. A right answer shows the decision; it never saves. */
@@ -164,20 +230,36 @@ export class PhotoSaveFlow {
       id = null
     }
     if (!isLive()) {
-      if (id) void this.deps.native!.revoke(id).catch(() => undefined)
+      if (id) this.revokeQuietly(id)
       return
     }
     if (!id) return this.finish({ step: 'failed' })
     this.approval = id
-    this.set({ step: 'decide', flowId })
+    this.set({ step: 'decide', flowId, preview: 'loading' })
   }
 
-  /** The one explicit decision. A second tap, an old screen's tap, or a changed picture does nothing. */
+  /** The decision preview finished loading. Only the same flow and the same picture count. */
+  previewReady(flowId: string, revision: string) {
+    const state = this.state
+    if (state.step !== 'decide' || state.flowId !== flowId || state.preview !== 'loading') return
+    if (!this.item || this.item.revision !== revision || !this.binding(flowId)) return
+    this.set({ ...state, preview: 'ready' })
+  }
+
+  /** The decision preview couldn't load: no Save, Cancel stays. */
+  previewFailed(flowId: string) {
+    const state = this.state
+    if (state.step !== 'decide' || state.flowId !== flowId || state.preview === 'failed') return
+    this.set({ ...state, preview: 'failed' })
+  }
+
+  /** The one explicit decision. A second tap, an old screen's tap, an unloaded preview or a change does nothing. */
   async decide(flowId: string) {
     const state = this.state
-    if (state.step !== 'decide' || state.flowId !== flowId || !this.approval) return
+    if (state.step !== 'decide' || state.flowId !== flowId || state.preview !== 'ready' || !this.approval) return
     const native = this.deps.native!
     const id = this.approval
+    const approved = this.item!
     const isLive = this.live(this.generation, flowId)
     const bound = () => this.binding(flowId)
     this.set({ step: 'working', flowId, phase: 'access' })
@@ -197,15 +279,19 @@ export class PhotoSaveFlow {
       if (!isLive()) return
       this.set({ step: 'working', flowId, phase: 'preparing' })
       let result: PhotoSaveResult | null = null
-      await this.deps.stage(isLive, async (fileUri) => {
-        const final = bound()
-        if (!isLive() || !final) return
-        this.set({ step: 'working', flowId, phase: 'saving' })
-        result = await native.save(id, final, fileUri)
+      await this.deps.stage({
+        item: approved,
+        isCurrent: isLive,
+        onEnd: (cleanup) => { if (isLive()) this.cleanups.push(cleanup); else cleanup() },
+        handOff: async (fileUri) => {
+          const final = bound()
+          if (!isLive() || !final) return
+          this.set({ step: 'working', flowId, phase: 'saving' })
+          result = await native.save(id, final, fileUri)
+        },
       })
       if (!isLive()) return
-      this.approval = null
-      if (result === 'saved') return this.finish({ step: 'saved' })
+      if (result === 'saved') { this.approval = null; return this.finish({ step: 'saved' }) }
       if (result === 'denied') return this.finish({ step: 'denied' })
       if (result === 'failed') return this.finish({ step: 'failed' })
       return this.stop(isLive)
@@ -218,29 +304,48 @@ export class PhotoSaveFlow {
     if (isLive()) this.finish({ step: 'stopped' })
   }
 
-  /** Ends the flow and revokes the approval. It only clears; nothing it ends can come back. */
-  private finish(state: PhotoSaveState) {
+  private revokeQuietly(id: string): PhotoRevokeResult | null {
+    try {
+      return this.deps.native?.revoke(id) ?? null
+    } catch {
+      return null
+    }
+  }
+
+  /** Ends the flow, revokes the approval and runs its cleanups. It only clears; nothing it ends can come back. */
+  private finish(state: PhotoSaveState, revoked?: PhotoRevokeResult | null) {
     const id = this.approval
     this.approval = null
     this.item = null
+    this.reservedItemId = null
     this.generation += 1
-    if (id) void this.deps.native?.revoke(id).catch(() => undefined)
+    if (id && revoked === undefined) this.revokeQuietly(id)
+    const cleanups = this.cleanups
+    this.cleanups = []
+    for (const cleanup of cleanups) {
+      try { cleanup() } catch { /* every cleanup still runs */ }
+    }
     this.set(state)
   }
 
   /**
-   * Cancel, a changed picture, leaving the screen and interruptions all end the flow. Only the system Photos
-   * prompt that this flow asked for may make the app briefly inactive; going to the background always ends it.
+   * Cancel, a changed picture, leaving the screen and interruptions all end the flow. Only the system Photos prompt
+   * may interrupt the access step (inactive on iOS, a pause on Android); the native module keeps only the approval
+   * that is waiting on its own prompt and refuses to save while the app isn't active.
    */
   end(reason: PhotoSaveEnd) {
     const state = this.state
-    if (reason === 'inactive' && state.step === 'working' && state.phase === 'access') return
+    const promptInterruption = reason === 'inactive' || (reason === 'background' && !!this.deps.accessPromptBackgrounds)
+    if (promptInterruption && state.step === 'working' && state.phase === 'access') return
     if (!isPhotoSaveBusy(state)) {
       if (state.step !== 'idle' && reason !== 'inactive') this.finish({ step: 'idle' })
       return
     }
-    const handedOff = state.step === 'working' && state.phase === 'saving'
-    this.finish(reason === 'cancel' && handedOff ? { step: 'maybe-saved' } : { step: 'idle' })
+    const id = this.approval
+    const revoked = id ? this.revokeQuietly(id) : null
+    // Native says whether Cancel won. If it can't say, a copy already handed over may be in Photos.
+    const dispatched = revoked === 'dispatched' || (revoked === null && state.step === 'working' && state.phase === 'saving')
+    this.finish(reason === 'cancel' && dispatched ? { step: 'maybe-saved' } : { step: 'idle' }, revoked)
   }
 
   /** Closes a result message. */

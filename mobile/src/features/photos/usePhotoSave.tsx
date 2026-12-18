@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from 'react'
 import type { ReactNode } from 'react'
+import { useFocusEffect } from 'expo-router'
 import { AppState, Platform } from 'react-native'
 import type { AccessibilityActionEvent } from 'react-native'
 
@@ -7,13 +8,14 @@ import { traceBuddyPhotoActions } from '../../../modules/tracebuddy-actions/src/
 import { PhotoSaveFlow, isPhotoSaveBusy, samePhotoItem } from './photoSaveFlow'
 import type { PhotoItem, PhotoSaveState, PhotoStage } from './photoSaveFlow'
 import { PhotoSaveSheet } from './PhotoSaveSheet'
+import type { PhotoPreviewEvents } from './PhotoSaveSheet'
 
 export const photoSaveHoldMs = 1500
 
 /**
  * Every Save to Photos button uses these press props: a deliberate touch hold, or the accessible activate action
- * (VoiceOver, Switch Control, Full Keyboard Access). A tap only shows that it needs a hold. Either way it only
- * opens the grown-up question.
+ * (VoiceOver, TalkBack, Switch Control, Switch Access, Full Keyboard Access). A tap only shows that it needs a hold.
+ * Either way it only opens the grown-up question.
  */
 export function photoSaveHoldProps(start: () => void) {
   return {
@@ -32,44 +34,49 @@ export function photoSaveHoldProps(start: () => void) {
 class LiveInputs {
   item: PhotoItem | null = null
   stage: PhotoStage
+  beforeStart: ((isCurrent: () => boolean) => Promise<boolean>) | undefined
   constructor(stage: PhotoStage) { this.stage = stage }
-  setStage(stage: PhotoStage) { this.stage = stage }
   /** True when a different item or revision replaced the one before. */
   setItem(item: PhotoItem | null) {
     const previous = this.item
-    this.item = item ? { itemId: item.itemId, revision: item.revision } : null
+    this.item = item
     return !!previous && !samePhotoItem(previous, this.item)
   }
 }
 
 /**
- * The shared grown-up decision before a picture goes to Photos. `item` names the exact picture on screen; a
- * different item or revision ends any open flow. `stage` makes the file only after the decision.
+ * The shared grown-up decision before a picture goes to Photos. `item` names the exact picture on screen and the
+ * snapshot the approval covers; a different item or revision ends any open flow. `stage` makes the file only after
+ * the decision, from the approved snapshot. `renderPreview` must call onReady once the picture has fully loaded (or
+ * onError): the final Save stays disabled until then.
  */
 export function usePhotoSave({ item, stage, title, renderPreview, beforeStart }: {
   item: PhotoItem | null
   stage: PhotoStage
   title: string
-  renderPreview: (side: number) => ReactNode
-  /** Runs after the hold and before the question, for example to settle and save the drawing. False stops. */
-  beforeStart?: () => Promise<boolean>
+  renderPreview: (side: number, events: PhotoPreviewEvents) => ReactNode
+  /** Runs after the hold, inside a reserved flow, before the question (for example to settle and save the drawing). */
+  beforeStart?: (isCurrent: () => boolean) => Promise<boolean>
 }) {
   const [state, setState] = useState<PhotoSaveState>({ step: 'idle' })
-  // The flow reads the live item and stage through this holder, which only the layout effects below update.
+  // The flow reads the live inputs through this holder, which only the layout effects below update.
   const [live] = useState(() => new LiveInputs(stage))
   const [flow] = useState(() => new PhotoSaveFlow({
     native: traceBuddyPhotoActions,
     currentItem: () => live.item,
-    stage: (isCurrent, handOff) => live.stage(isCurrent, handOff),
+    stage: (context) => live.stage(context),
+    beforeStart: (isCurrent) => live.beforeStart ? live.beforeStart(isCurrent) : Promise.resolve(true),
     onChange: setState,
+    accessPromptBackgrounds: Platform.OS === 'android',
   }))
 
   // Layout effects run right after the commit, before any native callback can resume the flow.
   useLayoutEffect(() => {
-    live.setStage(stage)
-  }, [live, stage])
+    live.stage = stage
+    live.beforeStart = beforeStart
+  }, [beforeStart, live, stage])
   useLayoutEffect(() => {
-    if (live.setItem(item)) flow.end('changed')
+    if (live.setItem(item)) flow.itemChanged(item)
   }, [flow, item, live])
 
   useEffect(() => {
@@ -83,18 +90,19 @@ export function usePhotoSave({ item, stage, title, renderPreview, beforeStart }:
     }
   }, [flow])
 
-  const start = useCallback(() => {
-    if (!beforeStart) return flow.start()
-    void beforeStart().then((ready) => { if (ready) flow.start() }, () => undefined)
-  }, [beforeStart, flow])
+  // Another route covering this screen (it stays mounted underneath) ends the flow, not just unmounting.
+  useFocusEffect(useCallback(() => () => flow.end('left'), [flow]))
+
+  const start = useCallback(() => flow.start(), [flow])
   const holdProps = useMemo(() => photoSaveHoldProps(start), [start])
+  const end = useCallback(() => flow.end('left'), [flow])
 
   return {
     start,
     holdProps,
-    /** Ends any open flow, for example before leaving the screen or changing the picture. */
-    end: () => flow.end('left'),
+    /** Ends any open flow. Call it before leaving the screen or closing the surface that shows the button. */
+    end,
     busy: isPhotoSaveBusy(state),
-    sheet: <PhotoSaveSheet state={state} flow={flow} title={title} renderPreview={renderPreview} />,
+    sheet: <PhotoSaveSheet state={state} flow={flow} title={title} revision={item?.revision ?? null} renderPreview={renderPreview} />,
   }
 }
