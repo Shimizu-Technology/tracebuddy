@@ -231,3 +231,30 @@ await check("the editor's own interrupted writes still count as its own on retry
     editor.unmount()
   }
 })
+
+await check('a reset that publishes before throwing never leaves old marks marked saved over a blank lesson', async () => {
+  for (const loseRead of [false, true]) {
+    const { disk, io } = createDisk()
+    const { library } = openLibrary(io)
+    const base = await savedDrawing(library, { ...blank(), lessonFinished: true, sessionId: 'lesson:simple/fish' })
+    const editor = mountEditor(library, base, true)
+    const file = drawingRecordFileName(base.sessionId)
+    let moved = false
+    disk.before = async (op, name) => {
+      if (moved && loseRead && op === 'read') throw new Error('Read unavailable')
+      if (op !== 'move' || name !== file + '.pending>' + file) return
+      disk.files.set(file, disk.files.get(file + '.pending')!)
+      disk.files.delete(file + '.pending')
+      moved = true
+      throw new Error('Lost rename acknowledgement')
+    }
+    const result = await editor.view.clear()
+    disk.before = async () => undefined
+    assert.equal(moved, true)
+    assert.deepEqual(strokesOf(await relaunchRead(io, base.sessionId)), [])
+    assert.equal(result, loseRead ? 'failed' : 'cleared')
+    assert.deepEqual(strokesOf(editor.render().session), loseRead ? [1] : [])
+    assert.equal(await editor.view.saveLatest(), loseRead ? 'changed' : 'saved')
+    editor.unmount()
+  }
+})

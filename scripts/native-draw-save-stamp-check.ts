@@ -173,3 +173,28 @@ await check('Start over after return from Done waits for the stamp read, and a f
     }
   }
 })
+
+await check('background and a trailing autosave while Done is open defer to its stamp', async () => {
+  const { io } = createDisk()
+  const { library, storage } = openLibrary(io)
+  const first = blank()
+  const editor = mountEditor(library, first, false)
+  editor.stroke('a')
+  assert.equal(await editor.view.saveLatest(), 'saved')
+  editor.done.current = first.sessionId
+  editor.view.release()
+  await storage.savePreviousWorkSession({ ...editor.view.session, stamp: 'star' }, () => true)
+  editor.timers.advance(120)
+  await editor.view.saveInBackground()
+  await settle()
+  assert.equal(editor.render().changedElsewhere, false)
+  const focus = editor.view.refreshStamp(first.sessionId)
+  editor.done.current = null
+  await focus
+  editor.stroke('bb')
+  assert.equal(await editor.view.saveLatest(), 'saved')
+  const saved = await relaunchRead(io, first.sessionId)
+  assert.equal(saved?.stamp, 'star')
+  assert.deepEqual(strokesOf(saved), [1, 2])
+  editor.unmount()
+})

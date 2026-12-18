@@ -90,7 +90,8 @@ function NewDrawing({ picture, guideSvg, params }: { picture: Picture; guideSvg:
 
 function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: SavedPracticeSession; guideSvg: string; wasSaved: boolean; params: Params }) {
   const canvas = useRef<CanvasHandle>(null)
-  const { session, change, saveLatest, saveInBackground, saveCopy, release, clear, refreshStamp, verify, saveFailed, changedElsewhere, deleted } = useDrawSession(initial, wasSaved, canvas)
+  const returningFromDone = useRef<string | null>(null)
+  const { session, change, saveLatest, saveInBackground, saveCopy, release, clear, refreshStamp, verify, saveFailed, changedElsewhere, deleted } = useDrawSession(initial, wasSaved, canvas, returningFromDone)
   const { setMore } = useDrawMore()
   const [busy, setBusy] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
@@ -105,7 +106,6 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
   const running = useRef(false)
   const [lastBrush, setLastBrush] = useState<BrushToolId>(session.brushToolId === 'eraser' ? 'marker' : session.brushToolId)
   const navigation = useNavigation()
-  const returningFromDone = useRef<string | null>(null)
   // What the More sheet left for this screen once it closes: leave a deleted drawing, or explain a changed one.
   const afterMore = useRef<'leave' | 'changed' | null>(null)
   const { width, height, fontScale } = useWindowDimensions()

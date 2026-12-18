@@ -4,7 +4,7 @@ import type { RefObject } from 'react'
 import { operationGuard } from '../../../practiceOperations'
 import type { OperationGuard } from '../../../practiceOperations'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
-import { checkDrawing, deleteLeasedDrawing, drawingCopy, hasDrawingContent, newDrawing, openDrawingLease, readStampChange, saveDrawing } from '../../data/drawingLibrary'
+import { checkDrawing, deleteLeasedDrawing, drawingCopy, newDrawing, openDrawingLease, readStampChange, saveDrawing } from '../../data/drawingLibrary'
 import type { DrawingLease, DrawingWriteOutcome } from '../../data/drawingLibrary'
 import type { CanvasHandle } from './DrawingCanvas'
 
@@ -22,7 +22,7 @@ export type ClearOutcome = 'cleared' | 'failed' | 'deleted' | 'changed'
 export type RestartLesson = (lease: DrawingLease, isCurrent: OperationGuard) => Promise<'current' | 'changed' | 'deleted' | 'revoked'>
 type Update = (session: SavedPracticeSession) => SavedPracticeSession
 
-export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean, canvas: RefObject<CanvasHandle | null>) {
+export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean, canvas: RefObject<CanvasHandle | null>, done?: RefObject<string | null>) {
   const [session, setSession] = useState(initial)
   const [saveFailed, setSaveFailed] = useState(false)
   const [dirty, setDirty] = useState(false)
@@ -166,8 +166,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
       const write = async () => {
         let outcome: DrawingWriteOutcome | 'failed'
         try {
-          // An empty drawing that was never written needs no record.
-          outcome = hasDrawingContent(snapshot) || mayExist(ours) ? await saveDrawing(snapshot, ours, isCurrent) : 'saved'
+          outcome = await saveDrawing(snapshot, ours, isCurrent, 'edit')
         } catch {
           outcome = 'failed'
         }
@@ -239,8 +238,10 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
   /** Backgrounding: commit the stroke in progress without stopping the drawing. */
   const saveInBackground = useCallback(async () => {
     await canvas.current?.flush()
+    // Done owns the saved drawing until focus return reconciles its stamp.
+    if (done?.current) return
     return save()
-  }, [canvas, save])
+  }, [canvas, done, save])
 
   /**
    * After `changed`: keeps the marks on screen as a new drawing, leaving the newer one untouched, and goes on
@@ -308,7 +309,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
           next = { ...reset, sessionId: old.sessionId, title: old.title }
         } else {
           next = { ...reset, sessionId: old.sessionId, lessonFinished: true }
-          outcome = await saveDrawing(next, oldLease, isCurrent)
+          outcome = await saveDrawing(next, oldLease, isCurrent, 'reset')
         }
         if (outcome === 'deleted') return markRemoved()
         if (outcome === 'changed') return markChanged()
@@ -349,11 +350,12 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     // a slow write, then save the latest ink without waiting for a pause.
     const run = () => {
       saveTimer.current = null
+      if (revision.current <= savedRevision.current || done?.current) return
       if (pending.current) saveTimer.current = setTimeout(run, autosaveMs)
       else void save()
     }
     saveTimer.current = setTimeout(run, autosaveMs)
-  }, [dirty, save, session])
+  }, [dirty, done, save, session])
 
   useEffect(() => () => {
     if (saveTimer.current !== null) clearTimeout(saveTimer.current)

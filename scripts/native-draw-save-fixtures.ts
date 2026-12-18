@@ -94,10 +94,11 @@ export function mountEditor(library: DrawingLibrary, initial: SavedPracticeSessi
     { react: runtime.React, '../../../practiceOperations': practiceOperations, '../../data/drawingLibrary': library },
     { setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout },
   )
-  const render = () => runtime.render(useDrawSession, initial, wasSaved, canvas)
+  const done = { current: null as string | null }
+  const render = () => runtime.render(useDrawSession, initial, wasSaved, canvas, done)
   let view = render()
   return {
-    timers,
+    timers, done,
     get view() { return view },
     /** Re-render after state changes so effects (the autosave timer) run as they would on device. */
     render() { view = render(); return view },

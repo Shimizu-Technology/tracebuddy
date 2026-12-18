@@ -6,7 +6,7 @@ import type { OperationGuard } from '../../practiceOperations'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { cleanupDrawingImagesInQueue, cleanupOrphanedDrawingImages } from './drawingImageFiles'
 import { previousWorkStorage } from './nativeStorage'
-import { drawingCopy } from './drawingSession'
+import { drawingCopy, hasDrawingContent } from './drawingSession'
 import { drawingSignature, leaseAfterOwnRemoval, leaseRevoked, openDrawingLease } from './previousWork'
 import type { DrawingLease, LeaseStatus } from './previousWork'
 import { drawingImageUris } from './practiceImageCleanup'
@@ -24,8 +24,35 @@ const fromStatus = (status: LeaseStatus | 'revoked'): DrawingWriteOutcome => sta
  * Every write to a drawing that may already exist goes through its lease: in the same queue turn as the write, the
  * committed record must still be the one the writer last knew. A new drawing's lease expects no record at all.
  */
-export function saveDrawing(session: SavedPracticeSession, lease: DrawingLease, isCurrent: OperationGuard = () => true) {
-  return previousWorkStorage.queuePreviousWorkWrite(async () => fromStatus(await previousWorkStorage.writeLeasedInQueue(lease, session, isCurrent)))
+export function saveDrawing(
+  session: SavedPracticeSession,
+  lease: DrawingLease,
+  isCurrent: OperationGuard = () => true,
+  mode: 'publish' | 'edit' | 'reset' = 'publish',
+) {
+  return previousWorkStorage.queuePreviousWorkWrite(async (): Promise<DrawingWriteOutcome> => {
+    // Only the queue knows whether an earlier autosave published the stroke Undo just removed.
+    if (mode === 'edit' && !hasDrawingContent(session) && lease.base === null) {
+      const { status, committed } = await previousWorkStorage.checkLeaseInQueue(lease)
+      if (!isCurrent()) return 'revoked'
+      if (!committed || status !== 'current') return fromStatus(status)
+    }
+    try {
+      return fromStatus(await previousWorkStorage.writeLeasedInQueue(lease, session, isCurrent))
+    } catch (error) {
+      if (mode !== 'reset') throw error
+      // Start over changes the visible drawing only on success. A lost rename acknowledgement
+      // must never let a later clean Back silently adopt a blank the editor did not display.
+      const reset = drawingSignature(session)
+      if (!lease.unconfirmed.includes(reset)) throw error
+      lease.unconfirmed = lease.unconfirmed.filter((candidate) => candidate !== reset)
+      const saved = await previousWorkStorage.readSessionInQueue(lease.id)
+      if (!saved || drawingSignature(saved) !== reset) throw error
+      lease.base = reset
+      lease.unconfirmed = []
+      return isCurrent() ? 'saved' : 'revoked'
+    }
+  })
 }
 
 /** Saves a drawing under a fresh ID. */

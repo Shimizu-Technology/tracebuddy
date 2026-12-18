@@ -168,3 +168,39 @@ await check('backgrounding twice shares one write and never holds the canvas', a
   assert.deepEqual(strokesOf(editor.render().session), [1, 2], 'the next stroke is taken')
   editor.unmount()
 })
+
+await check('Undo of the first stroke waits for an older queued autosave before leaving', async () => {
+  const { io } = createDisk()
+  const { library, storage } = openLibrary(io)
+  const first = { ...blank(), sessionId: 'lesson:simple/fish' }
+  const editor = mountEditor(library, first, false)
+  const gate = deferred()
+  const blocker = storage.queuePreviousWorkWrite(() => gate.promise)
+  editor.stroke('a')
+  editor.timers.advance(120)
+  await settle()
+  editor.view.change((value) => ({ ...value, strokes: [] }))
+  let left = false
+  const back = editor.view.saveLatest().then((result) => { left = true; return result })
+  await settle()
+  const leftEarly = left
+  gate.resolve()
+  await blocker
+  assert.equal(await back, 'saved')
+  await settle()
+  assert.deepEqual(strokesOf(await relaunchRead(io, first.sessionId)), [])
+  assert.equal(leftEarly, false)
+  editor.unmount()
+})
+
+await check('Undo before any write leaves no new empty record', async () => {
+  const { io } = createDisk()
+  const { library } = openLibrary(io)
+  const first = blank()
+  const editor = mountEditor(library, first, false)
+  editor.stroke('a')
+  editor.view.change((value) => ({ ...value, strokes: [] }))
+  assert.equal(await editor.view.saveLatest(), 'saved')
+  assert.equal(await relaunchRead(io, first.sessionId), null)
+  editor.unmount()
+})
