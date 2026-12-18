@@ -69,6 +69,7 @@ export function mountCanvas(session: SavedPracticeSession, options: { fill?: boo
     './DrawingDocument': { DrawingDocument: 'DrawingDocument' },
     './fillGuide': { prepareFillGuide: async () => ({}), supportsFill: () => Boolean(options.fill) },
     './floodFill': { fillDocumentScale: 1, floodFill: () => ({ status: 'filled', path: 'M 1 1 Z' }) },
+    './saveFeedback': { saveActionText: {} },
     './SaveRetryButton': { SaveRetryButton: 'SaveRetryButton' },
     './strokeGeometry': strokeGeometry,
     './watercolor': watercolor,
