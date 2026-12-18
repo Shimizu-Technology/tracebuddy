@@ -196,13 +196,13 @@ function mountDrawSession(io: {
       if (name === '../../../practiceOperations') return { operationGuard, followLatestSave }
       assert.equal(name, '../../data/drawingLibrary')
       return {
-        ...io, hasDrawingContent: () => true,
+        ...io, hasDrawingContent: () => true, drawingWriteGuard: () => () => true,
         newDrawing: () => ({ ...initial, sessionId: 'after-clear' }),
       }
     },
   })
   assert.ok(exports.useDrawSession)
-  return { initial, hook: exports.useDrawSession(initial, wasSaved) }
+  return { initial, hook: exports.useDrawSession(initial, wasSaved, { current: null }) }
 }
 
 const oldWrite = deferred()
@@ -220,7 +220,7 @@ const externalStamp: SavedPracticeSession = { ...stamped.initial, stamp: 'heart'
 stamped.hook.change((session) => ({ ...session, markerWidth: 13 }))
 const savingOldStamp = stamped.hook.save()
 await stamped.hook.refreshStamp(stamped.initial.sessionId)
-assert.ok(await stamped.hook.save(), 'A refreshed stamp can be written while an older revision is still pending')
+assert.equal(await stamped.hook.save(), 'saved', 'A refreshed stamp can be written while an older revision is still pending')
 oldWrite.resolve()
 await savingOldStamp
 assert.deepEqual(stampsWritten, [undefined, 'heart'], 'An in-flight save cannot mark the new stamp revision as saved')
@@ -236,13 +236,13 @@ const clearingCanvas = mountDrawSession({
 clearingCanvas.hook.change((session) => ({ ...session, markerWidth: 13 }))
 const clearing = clearingCanvas.hook.clear()
 assert.equal(deletedId, 'before-clear')
-assert.equal(await clearingCanvas.hook.save(), false, 'An autosave during clear cannot reserve the old strokes under the new generation')
+assert.equal(await clearingCanvas.hook.save(), 'failed', 'An autosave during clear cannot reserve the old strokes under the new generation')
 waitingDelete.resolve()
 assert.ok(await clearing)
-assert.ok(await clearingCanvas.hook.save(), 'A clean empty canvas can leave without a write')
+assert.equal(await clearingCanvas.hook.save(), 'saved', 'A clean empty canvas can leave without a write')
 assert.deepEqual(writesAfterClear, [])
 clearingCanvas.hook.change((session) => ({ ...session, markerWidth: 13 }))
-assert.ok(await clearingCanvas.hook.save())
+assert.equal(await clearingCanvas.hook.save(), 'saved')
 assert.deepEqual(writesAfterClear, ['after-clear'])
 
 // The first save can publish just before it sees Clear's revoked generation.
@@ -264,7 +264,7 @@ freshWork.hook.change((session) => ({ ...session, stamp: 'heart' }))
 const firstSave = freshWork.hook.save()
 const firstClear = freshWork.hook.clear()
 releaseFirstWrite.resolve()
-assert.equal(await firstSave, false)
+assert.equal(await firstSave, 'failed')
 assert.ok(await firstClear)
 assert.equal(freshRecords.size, 0, 'Clear removes a write that reached disk while the first save was being revoked')
 
@@ -278,23 +278,23 @@ const restarting = mountDrawSession({
   deleteDrawing: async () => { throw new Error('Restart must not use the ordinary delete path') },
 })
 restarting.hook.change((session) => ({ ...session, lessonFinished: true, stamp: 'heart' }))
-assert.ok(await restarting.hook.save())
+assert.equal(await restarting.hook.save(), 'saved')
 const resetFailed = restarting.hook.clear(async (original) => {
   assert.equal(original.stamp, 'heart')
   await restartGate.promise
   throw new Error('Partial storage write')
 })
-assert.equal(await restarting.hook.save(), false, 'Restart excludes autosave while its write is pending')
+assert.equal(await restarting.hook.save(), 'failed', 'Restart excludes autosave while its write is pending')
 restartGate.resolve()
 assert.equal(await resetFailed, false)
-assert.ok(await restarting.hook.save())
+assert.equal(await restarting.hook.save(), 'saved')
 assert.deepEqual(resumedDrawingWrites.map(({ stamp }) => stamp), ['heart'])
 assert.ok(await restarting.hook.clear(async (original) => {
   assert.equal(original.sessionId, restarting.initial.sessionId)
   assert.equal(original.stamp, 'heart')
   return true
 }))
-assert.ok(await restarting.hook.save())
+assert.equal(await restarting.hook.save(), 'saved')
 assert.equal(resumedDrawingWrites.length, 1, 'A successful restart leaves no empty drawing to autosave')
 
 const restartSource = readFileSync(new URL('../mobile/src/features/learn/lessonStorage.ts', import.meta.url), 'utf8')
@@ -378,11 +378,15 @@ const remove = drawCallbacks.get('remove')
 const leaveSource = drawCallbacks.get('leave')
 assert.ok(remove && ts.isCallExpression(remove) && leaveSource, 'DrawScreen intercepts removal through leave()')
 assert.equal(remove.arguments[0].kind, ts.SyntaxKind.TrueKeyword, 'Removal is intercepted before ink reaches saved session state')
-function evaluateDrawCallback(source: string, name: string, bindings: Record<string, unknown>) {
-  return runInNewContext(ts.transpileModule(`${source}; ${name}`, {
+const removeCallback = remove.arguments[1].getText()
+const leaveText = leaveSource.getText()
+/** Runs declarations taken from a screen's source and returns `result`, with the screen's own names bound. */
+function evaluateSource(source: string, result: string, bindings: Record<string, unknown>) {
+  return runInNewContext(ts.transpileModule(`${source}; ${result}`, {
     compilerOptions: { target: ts.ScriptTarget.ES2023 },
   }).outputText, { ...bindings })
 }
+const evaluateDrawCallback = (source: string, bindings: Record<string, unknown>) => evaluateSource(`const callback = ${source}`, 'callback', bindings)
 const action = { type: 'GO_BACK' }
 async function leaveWith(outcomes: string[]) {
   const events: string[] = []
@@ -393,9 +397,9 @@ async function leaveWith(outcomes: string[]) {
     alertSaveFailure: (retry: () => void) => { events.push('alert'); again = retry },
     navigation: { dispatch: (event: unknown) => { assert.equal(event, action); events.push('back') } },
   }
-  const leave = evaluateDrawCallback(leaveSource!.getText(), 'leave', bindings)
+  const leave = evaluateSource(leaveText, 'leave', bindings)
   bindings.leave = leave
-  evaluateDrawCallback(`const callback = ${(remove as ts.CallExpression).arguments[1].getText()}`, 'callback', { running: { current: false }, leave })({ data: { action } })
+  evaluateDrawCallback(removeCallback, { running: { current: false }, leave })({ data: { action } })
   await new Promise<void>((resolve) => setImmediate(resolve))
   return { events, again: () => { again?.(); return new Promise<void>((resolve) => setImmediate(resolve)) } }
 }
@@ -406,6 +410,70 @@ assert.deepEqual(failedLeave.events, ['save latest', 'alert'], 'a failed save ne
 await failedLeave.again()
 assert.deepEqual(failedLeave.events, ['save latest', 'alert', 'save latest', 'back'], 'Try again saves and then leaves once')
 console.log('TraceBuddy 2.0: actual DrawScreen Back saves the latest ink before leaving, and a failed save stays with one Try again')
+
+// The lesson player's real actions, from LessonScreen's source: the same one-action Try again after a failed Back,
+// Next or Finish, a failed Draw again that offers none, and a lesson drawing deleted elsewhere that closes the lesson.
+const lessonSource = readFileSync(new URL('../mobile/src/features/learn/LessonScreen.tsx', import.meta.url), 'utf8')
+const lessonActions = new Map<string, string>()
+function findLessonActions(node: ts.Node) {
+  if (ts.isFunctionDeclaration(node) && node.name && ['transact', 'leave', 'goTo', 'finish', 'drawAgain'].includes(node.name.text)) {
+    lessonActions.set(node.name.text, node.getText())
+  }
+  ts.forEachChild(node, findLessonActions)
+}
+findLessonActions(ts.createSourceFile('LessonScreen.tsx', lessonSource, ts.ScriptTarget.ES2023, true, ts.ScriptKind.TSX))
+assert.equal(lessonActions.size, 5, 'LessonScreen keeps its actions as named functions')
+async function lessonWith(outcomes: string[], options: { clear?: boolean } = {}) {
+  const events: string[] = []
+  let again: (() => void) | undefined
+  const actions = evaluateSource([...lessonActions.values()].join('\n'), '({ leave, goTo, finish, drawAgain })', {
+    running: { current: false }, setBusy() {}, release() { events.push('release') }, stop() {},
+    saveLatest: async () => { events.push('save latest'); return outcomes.shift() },
+    alertSaveFailure: (retry?: () => void) => { events.push('save alert'); again = retry },
+    alertStartOverFailure: () => { events.push('start over alert'); again = undefined },
+    leaveLesson: () => { events.push('close lesson') },
+    navigation: { dispatch: () => { events.push('back') } },
+    saveLessonProgress: async (_lesson: unknown, step: number) => { events.push(`progress ${step}`) },
+    setReplay() {}, setStep() {}, setPhase() {}, setRoom() {}, lesson: {}, step: 1,
+    canvas: { current: { hold: async () => { events.push('hold') } } },
+    clear: async () => { events.push('restart'); return options.clear ?? true },
+    restartSavedLesson: async () => true,
+  })
+  const settled = () => new Promise<void>((resolve) => setImmediate(resolve))
+  return { actions, events, settled, again: async () => { assert.ok(again, 'Try again is offered'); again(); await settled() } }
+}
+{
+  const back = await lessonWith(['failed', 'saved'])
+  back.actions.leave({ type: 'GO_BACK' })
+  await back.settled()
+  assert.deepEqual(back.events, ['save latest', 'release', 'save alert'], 'a failed lesson Back stays')
+  await back.again()
+  assert.deepEqual(back.events.slice(3), ['save latest', 'back', 'release'], 'Try again saves, then leaves once')
+
+  const next = await lessonWith(['failed', 'saved'])
+  next.actions.goTo(2)
+  await next.settled()
+  assert.deepEqual(next.events, ['save latest', 'release', 'save alert'], 'Next writes no progress for an unsaved step')
+  await next.again()
+  assert.deepEqual(next.events.slice(3), ['save latest', 'progress 2', 'release'])
+
+  const done = await lessonWith(['failed', 'saved'])
+  done.actions.finish()
+  await done.settled()
+  await done.again()
+  assert.deepEqual(done.events, ['save latest', 'release', 'save alert', 'save latest', 'progress 1', 'release'])
+
+  const restart = await lessonWith([], { clear: false })
+  restart.actions.drawAgain()
+  await restart.settled()
+  assert.deepEqual(restart.events, ['hold', 'restart', 'release', 'start over alert'], 'a failed Draw again is not a save failure')
+
+  const gone = await lessonWith(['deleted'])
+  gone.actions.goTo(2)
+  await gone.settled()
+  assert.deepEqual(gone.events, ['save latest', 'release', 'close lesson'], 'a deleted lesson drawing closes the lesson without a retry')
+}
+console.log('TraceBuddy 2.0: actual lesson Back, Next and Finish retry in one action; Draw again failures are not save retries')
 
 const holdButtonSource = readFileSync(new URL('../mobile/src/ui/HoldButton.tsx', import.meta.url), 'utf8')
 const holdButtonAst = ts.createSourceFile('HoldButton.tsx', holdButtonSource, ts.ScriptTarget.ES2023, true, ts.ScriptKind.TSX)

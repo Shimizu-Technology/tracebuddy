@@ -17,7 +17,7 @@ import { prepareFillGuide, supportsFill } from './fillGuide'
 import { fillDocumentScale, floodFill } from './floodFill'
 import type { FillGuideIndex } from './floodFill'
 import type { LiveInk } from './inkTypes'
-import { SaveRetryButton } from './saveFeedback'
+import { SaveRetryButton } from './SaveRetryButton'
 import { keepStrokeOnPinch, keepStrokeSample, pointDistance, roundedPoint, strokePath, unturnPoint, withFinalPoint } from './strokeGeometry'
 import { watercolorPigment } from './watercolor'
 
@@ -408,10 +408,10 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
       </GestureDetector>
       {/* A sibling of the gesture area, so tapping it never leaves a dot on the picture. */}
       {onRetrySave && <SaveRetryButton onPress={onRetrySave} disabled={disabled}
-        style={[styles.zoomOut, { top: offset.y + theme.space.sm, left: offset.x + theme.space.sm }]} />}
+        style={[styles.floating, { top: offset.y + theme.space.sm, left: offset.x + theme.space.sm }]} />}
       {zoomed && !disabled && (
         <CanvasButton glyph={MagnifyingGlassMinusIcon} label="Zoom out" haptic onPress={zoomOut}
-          style={[styles.zoomOut, { top: offset.y + theme.space.sm, right: offset.x + theme.space.sm }]} />
+          style={[styles.floating, { top: offset.y + theme.space.sm, right: offset.x + theme.space.sm }]} />
       )}
     </View>
   )
@@ -420,6 +420,6 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
 const styles = StyleSheet.create({
   area: { alignItems: 'center', justifyContent: 'center' },
   viewport: { overflow: 'hidden', backgroundColor: theme.colors.surface, borderRadius: theme.radius.tile },
-  zoomOut: { position: 'absolute', ...theme.floatingShadow },
+  floating: { position: 'absolute', ...theme.floatingShadow },
   document: { transformOrigin: 'top left' },
 })

@@ -175,7 +175,7 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     if (running.current) return
     running.current = true
     setBusy(true)
-    let outcome: SaveOutcome = 'failed'
+    let outcome: SaveOutcome
     try {
       outcome = await action()
     } catch {

@@ -301,10 +301,12 @@ await check('Done holds the recognizer: the stroke in progress is saved, later t
     const { library } = openLibrary(io)
     const first = { ...blank(), brushToolId: tool }
     const handle: { current: CanvasHandle | null } = { current: null }
-    let editor: ReturnType<typeof mountEditor> | undefined
-    const pen = mountCanvas(first, { fill: tool === 'fill', onStroke: (stroke) => editor!.view.change((value) => ({ ...value, strokes: [...value.strokes, stroke] })) })
+    let addStroke: (stroke: PracticeStroke) => void = () => undefined
+    const pen = mountCanvas(first, { fill: tool === 'fill', onStroke: (stroke) => addStroke(stroke) })
     handle.current = pen.handle
-    editor = mountEditor(library, first, false, handle)
+    const editor = mountEditor(library, first, false, handle)
+    // The canvas's onStroke reaches the editor's change(), as DrawScreen's addStroke does.
+    addStroke = (stroke) => editor.view.change((value) => ({ ...value, strokes: [...value.strokes, stroke] }))
     await settle() // Fill prepares its guide.
     const gate = deferred()
     let writes = 0
@@ -335,6 +337,8 @@ await check('Done holds the recognizer: the stroke in progress is saved, later t
     assert.equal(saved?.strokes.length, expected, `${tool}: the accepted mark${tool === 'fill' ? '' : ' and the stroke under the finger'} only`)
     assert.equal(saved?.finishedAt, '2026-12-18T00:00:00.000Z', `${tool}: Done's own change is in the same save`)
     assert.equal(saved?.markerWidth, first.markerWidth, `${tool}: a control tapped after Done changes nothing`)
+    assert.equal(editor.render().session.markerWidth, first.markerWidth, `${tool}: not even on screen, where Done would leave it unsaved`)
+    assert.equal(editor.render().dirty, false, `${tool}: nothing is left to save after Done`)
     assert.equal(pen.strokes.length, expected, `${tool}: the recognizer refused the late touch`)
     editor.view.release()
     if (tool === 'fill') {
@@ -511,6 +515,9 @@ await check('a failed Start over keeps the drawing and never becomes a save retr
   const editor = mountEditor(failingDelete, first, false)
   editor.stroke('a')
   assert.equal(await editor.view.save(), 'saved')
+  assert.equal(await editor.view.clear(), false)
+  await settle()
+  assert.equal(editor.render().saveFailed, false, 'with everything saved, a failed Start over shows no save retry')
   editor.stroke('bb')
   assert.equal(await editor.view.clear(), false)
   await settle()
@@ -520,7 +527,7 @@ await check('a failed Start over keeps the drawing and never becomes a save retr
   assert.deepEqual(strokesOf(await relaunchRead(io, first.sessionId)), [1, 2], 'its marks are saved, not lost to the revoked autosave')
   assert.equal(await editor.view.saveLatest(), 'saved')
   editor.view.release()
-  assert.equal(deletes, 1, 'saving never repeats the delete')
+  assert.equal(deletes, 2, 'saving never repeats the delete')
   editor.unmount()
 })
 

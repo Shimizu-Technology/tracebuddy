@@ -200,7 +200,9 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
       onFit: () => canvas.current?.fit(),
       onPaper: async () => {
         const destination = await transact(async () => {
-          if (await saveLatest() !== 'saved') { alertSaveFailure(); return null }
+          const outcome = await saveLatest()
+          if (outcome === 'failed') alertSaveFailure()
+          if (outcome !== 'saved') return null
           await writeLocalSetting(modePreferenceKey, () => serializeModePreference('camera'), () => true).catch(() => undefined)
           const picture = params.sessionId ? paramsForSource(session.source) : params
           return picture.photo ? { ...picture, photo: currentDrawingImageUri(picture.photo) } : picture
