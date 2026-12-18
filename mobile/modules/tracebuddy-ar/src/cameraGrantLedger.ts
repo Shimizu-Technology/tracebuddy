@@ -81,6 +81,14 @@ export function createCameraGrantLedger() {
     /** Ask a holder that failed to stop to try again. */
     retry: () => retryRelease(),
 
+    /** Whether a queued effect still describes the ledger when it is delivered: a grant only while that exact
+     *  generation and client hold an unreleased grant, a release only while it is being released, stuck only
+     *  while stuck. Anything else is stale and delivered to nobody. */
+    isCurrent(effect: GrantEffect): boolean {
+      const phase: GrantPhase = effect.type === 'grant' ? 'granted' : effect.type === 'release' ? 'releasing' : 'stuck'
+      return holder !== null && holder.generation === effect.generation && holder.client === effect.client && holder.phase === phase
+    },
+
     holder: () => holder,
     waiting: () => waiting.map((entry) => entry.generation),
   }

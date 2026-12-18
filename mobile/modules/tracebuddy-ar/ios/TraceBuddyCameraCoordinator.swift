@@ -62,9 +62,12 @@ final class TraceBuddyCameraCoordinator {
   }
 
   // A client is still retained here when its notification arrives: a holder until its release is
-  // acknowledged, a waiting client until it relinquishes.
+  // acknowledged, a waiting client until it relinquishes. Effects are delivered a main-queue turn after the
+  // call that made them, so each is checked against the ledger again first: a grant superseded meanwhile
+  // (another request already asked its holder to release) starts nothing, and a release or stuck notice for a
+  // generation that has moved on reaches nobody. The holder still hears its own release and acknowledges it.
   private func apply(_ effects: [TraceBuddyGrantEffect]) {
-    for effect in effects {
+    for effect in effects where ledger.isCurrent(effect) {
       switch effect {
       case .grant(let generation, let client):
         clients[client]?.cameraGranted(generation)

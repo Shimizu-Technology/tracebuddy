@@ -4,8 +4,9 @@ import UIKit
 
 /// The ordinary camera preview and guide-free Snap on iOS, without ARKit. It runs only while the screen wants
 /// it (`active`), it is in a window and the app is active, and only with a grant from the camera coordinator.
-/// Every change reports a state with the screen's current `releaseKey`, so the screen can tell which request
-/// a "stopped" answers.
+/// Every change reports a state with the screen's current `releaseKey`: the screen's number for one attempt to
+/// stop this camera for Stick to paper (Try again is a new number), so it can tell which attempt a "stopped" or
+/// a failed stop answers.
 @MainActor
 final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked Sendable {
   let onCameraState = EventDispatcher()
@@ -52,9 +53,9 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     CATransaction.setDisableActions(true)
     previewLayer.frame = bounds
     CATransaction.commit()
-    if let connection = previewLayer.connection, connection.isVideoOrientationSupported {
-      connection.videoOrientation = videoOrientation
-    }
+    applyOrientation()
+    // A turn, or the connection that the session's configuration created after the first layout.
+    if running, previewLayer.isHidden { reveal() }
   }
 
   override func didMoveToWindow() {
@@ -109,7 +110,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     running = false
     interrupted = false
     previewLayer.session = coordinator.engine.session
-    // The new connection takes the current orientation at the next layout.
+    // The connection appears once the session is configured; reveal turns it before showing any frame.
     setNeedsLayout()
     emitState()
     coordinator.engine.start(generation: generation) { result in
@@ -122,7 +123,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     switch result {
     case .running:
       running = true
-      if wants, !concealed { reveal() }
+      reveal()
     case .noDevice:
       stopAsking("none")
     case .denied:
@@ -174,10 +175,29 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
 
   // MARK: Showing frames
 
+  /// Show frames only for this view's live session, rechecking permission and app activity now
+  /// (TraceBuddyPreviewGate), with the current orientation applied first.
   private func reveal() {
-    concealed = false
-    guard running, !interrupted else { return }
-    previewLayer.isHidden = false
+    let step = TraceBuddyPreviewGate.step(
+      wanted: wants && holding != nil, running: running, interrupted: interrupted, concealed: concealed,
+      appActive: UIApplication.shared.applicationState == .active,
+      authorized: AVCaptureDevice.authorizationStatus(for: .video) == .authorized,
+      connected: previewLayer.connection != nil)
+    switch step {
+    case .hide:
+      previewLayer.isHidden = true
+    case .deny:
+      conceal()
+      stopAsking("denied")
+    case .orientThenShow:
+      applyOrientation()
+      previewLayer.isHidden = false
+    }
+  }
+
+  private func applyOrientation() {
+    guard let connection = previewLayer.connection, connection.isVideoOrientationSupported else { return }
+    connection.videoOrientation = videoOrientation
   }
 
   /// Hide the frames and make any still in flight stale.
@@ -217,7 +237,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   @objc private func sessionInterruptionEnded() {
     guard holding != nil else { return }
     interrupted = false
-    if !concealed { reveal() }
+    reveal()
     emitState()
   }
 
@@ -230,7 +250,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   // MARK: Snap
 
   func takePhoto(quality: Double, promise: Promise) {
-    guard let generation = holding, running, !interrupted, !concealed, wants else {
+    guard let generation = holding, running, !interrupted, !concealed, wants, TraceBuddyCameraView.appIsActive else {
       promise.reject("ERR_CAMERA_NOT_READY", "The camera is not ready")
       return
     }
@@ -239,7 +259,8 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
         switch result {
         case .success(let shot):
           // Still this view's live camera on screen? Otherwise the photo is deleted, never handed over.
-          guard let self, self.holding == generation, self.running, !self.concealed, !self.interrupted, self.wants else {
+          guard let self, self.holding == generation, self.running, !self.concealed, !self.interrupted, self.wants,
+                TraceBuddyCameraView.appIsActive else {
             TraceBuddyCaptureEngine.discard(shot.uri)
             promise.reject("ERR_CAMERA_STALE", "The photo was cancelled")
             return
@@ -273,8 +294,12 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     let payload = "\(state)|\(releaseKey)"
     guard payload != lastPayload else { return }
     lastPayload = payload
-    onCameraState(["state": state, "releaseKey": releaseKey])
+    // `foreground` is read at the moment of the event: a stop reported while the app is inactive doesn't let
+    // the screen open Stick to paper (the screen cancels that attempt when it hears the app went inactive).
+    onCameraState(["state": state, "releaseKey": releaseKey, "foreground": TraceBuddyCameraView.appIsActive])
   }
+
+  private static var appIsActive: Bool { UIApplication.shared.applicationState == .active }
 
   private var videoOrientation: AVCaptureVideoOrientation {
     switch window?.windowScene?.interfaceOrientation ?? .portrait {

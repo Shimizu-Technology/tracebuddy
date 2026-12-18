@@ -155,4 +155,95 @@ const releases = (effects: GrantEffect[]) => effects.filter((effect) => effect.t
   }
 }
 
+// 7. Queued delivery (#93 review): the native coordinator delivers effects on a later main-queue turn, so it
+//    checks each one against the ledger at delivery (isCurrent). A is granted, B asks before A hears: A must
+//    never start, and B still waits for A's stop acknowledgement. Stale, premature and repeated releases name
+//    nobody. tests/CameraGrantLedgerCheck.swift runs the same orderings against the Swift ledger.
+{
+  const ledger = createCameraGrantLedger()
+  const a = ledger.request('a')
+  const queued = [...a.effects]
+  const b = ledger.request('b')
+  queued.push(...b.effects)
+  assert.deepEqual(queued.map((effect) => effect.type), ['grant', 'release'])
+  assert.equal(ledger.isCurrent(queued[0]), false, 'A\'s grant is stale by the time it is delivered: A never starts')
+  assert.equal(ledger.isCurrent(queued[1]), true, 'A is still asked to stop')
+  assert.deepEqual(ledger.holder(), { generation: a.generation, client: 'a', phase: 'releasing' }, 'B waits for A\'s acknowledgement')
+  const granted = ledger.acknowledge(a.generation, true)
+  assert.deepEqual(granted, [{ type: 'grant', generation: b.generation, client: 'b' }])
+  assert.equal(ledger.isCurrent(granted[0]), true)
+  assert.equal(ledger.isCurrent(queued[1]), false, 'a repeated release for A no longer names anyone')
+  assert.equal(ledger.isCurrent({ type: 'release', generation: b.generation, client: 'b' }), false, 'a premature release for B (never asked) is ignored')
+  assert.equal(ledger.isCurrent({ type: 'grant', generation: b.generation, client: 'a' }), false, 'nor a grant naming the wrong client')
+  // A failed stop, then Try again: the first stuck notice is stale once the retry is under way.
+  const c = ledger.request('a')
+  const release = c.effects[0]
+  const stuck = ledger.acknowledge(b.generation, false)[0]
+  const retried = ledger.retry()[0]
+  assert.equal(ledger.isCurrent(stuck), false)
+  assert.equal(ledger.isCurrent(release), true, 'the retried release is the same request')
+  assert.deepEqual(retried, release)
+}
+
+// 8. Fault injection with queued delivery: effects wait in a queue and are delivered in order at random
+//    moments, interleaved with new requests, cancellations, acknowledgements and retries. Delivery applies
+//    only current effects. Invariant: nothing starts while another session runs, and a client starts only the
+//    generation the ledger still grants it.
+{
+  let seed = 137
+  const random = () => {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    return seed / 2147483648
+  }
+  const clients = ['preview', 'ar', 'calibration']
+  let started = 0
+  let skipped = 0
+  for (let run = 0; run < 400; run += 1) {
+    const ledger = createCameraGrantLedger()
+    const queue: GrantEffect[] = []
+    const running = new Set<number>()
+    const releasing = new Set<number>()
+    const latest = new Map<string, number>()
+    const deliver = () => {
+      const effect = queue.shift()
+      if (!effect) return
+      if (!ledger.isCurrent(effect)) {
+        skipped += 1
+        return
+      }
+      if (effect.type === 'grant') {
+        assert.equal(running.size, 0, `run ${run}: ${effect.generation} started while ${[...running]} runs`)
+        assert.deepEqual(ledger.holder(), { generation: effect.generation, client: effect.client, phase: 'granted' })
+        running.add(effect.generation)
+        started += 1
+      }
+      if (effect.type === 'release') releasing.add(effect.generation)
+    }
+    for (let step = 0; step < 80; step += 1) {
+      const roll = random()
+      const client = clients[Math.floor(random() * clients.length)]
+      if (roll < 0.3) {
+        const ask = ledger.request(client)
+        latest.set(client, ask.generation)
+        queue.push(...ask.effects)
+      } else if (roll < 0.4) {
+        const generation = latest.get(client)
+        if (generation !== undefined) queue.push(...ledger.relinquish(generation))
+      } else if (roll < 0.6 && releasing.size > 0) {
+        const generation = [...releasing][Math.floor(random() * releasing.size)]
+        releasing.delete(generation)
+        const stopped = random() < 0.85
+        if (stopped) running.delete(generation)
+        queue.push(...ledger.acknowledge(generation, stopped))
+      } else if (roll < 0.65) {
+        queue.push(...ledger.retry())
+      } else {
+        deliver()
+      }
+      assert.ok(running.size <= 1, `run ${run}: two sessions`)
+    }
+  }
+  assert.ok(started > 0 && skipped > 0, 'the runs both started sessions and dropped stale deliveries')
+}
+
 console.log('camera grant checks passed')

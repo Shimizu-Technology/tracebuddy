@@ -94,4 +94,18 @@ struct TraceBuddyCameraGrantLedger {
   }
 
   mutating func retry() -> [TraceBuddyGrantEffect] { retryRelease() }
+
+  /// Whether a queued effect still describes the ledger when it is delivered: a grant only while that exact
+  /// generation and client hold an unreleased grant, a release only while it is being released, stuck only
+  /// while stuck. Anything else is stale and delivered to nobody.
+  func isCurrent(_ effect: TraceBuddyGrantEffect) -> Bool {
+    switch effect {
+    case .grant(let generation, let client):
+      return holder == Holder(generation: generation, client: client, phase: .granted)
+    case .release(let generation, let client):
+      return holder == Holder(generation: generation, client: client, phase: .releasing)
+    case .stuck(let generation, let client):
+      return holder == Holder(generation: generation, client: client, phase: .stuck)
+    }
+  }
 }
