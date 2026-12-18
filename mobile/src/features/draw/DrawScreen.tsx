@@ -2,12 +2,11 @@ import { photoDrawingName } from '../../data/practiceSource'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Redirect, router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router'
 import { usePreventRemove } from 'expo-router/react-navigation'
-import { AccessibilityInfo, Alert, AppState, BackHandler, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
+import { AppState, BackHandler, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { Gesture, GestureDetector } from 'react-native-gesture-handler'
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { scheduleOnRN } from 'react-native-worklets'
 
-import { finishAfterSave } from '../../../finishFindModel'
 import type { BrushToolId, PracticeStroke, SavedPracticeSession } from '../../../practiceStorageModel'
 import { lineForSource, paramsForSource, resolvePicture, sourceForPicture } from '../../data/catalog'
 import type { Picture, PictureParams } from '../../data/catalog'
@@ -21,7 +20,7 @@ import { modePreferenceKey } from '../../data/storageKeys'
 import { usePictureLine } from '../../data/usePictureLine'
 import { Button } from '../../ui/Button'
 import { CanvasButton } from '../../ui/CanvasButton'
-import { ArrowClockwiseIcon, ArrowCounterClockwiseIcon, DotsThreeIcon } from '../../ui/icons'
+import { ArrowClockwiseIcon, DotsThreeIcon } from '../../ui/icons'
 import { PageHeader } from '../../ui/PageHeader'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
@@ -33,8 +32,10 @@ import type { CanvasHandle } from './DrawingCanvas'
 import { BrushTray, ShadeFan } from './DrawingPickers'
 import { ColorRail, DrawTools } from './DrawTools'
 import { useDrawMore } from './drawMoreState'
+import { alertSaveFailure, alertStartOverFailure, announceSaveRetry } from './saveFeedback'
 import { supportsFill } from './fillGuide'
 import { useDrawSession } from './useDrawSession'
+import type { SaveOutcome } from './useDrawSession'
 
 type Params = PictureParams & { fresh?: '1' }
 type Picker = { kind: 'brushes' } | { kind: 'shades'; index: number; x: number }
@@ -87,7 +88,8 @@ function NewDrawing({ picture, guideSvg, params }: { picture: Picture; guideSvg:
 }
 
 function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: SavedPracticeSession; guideSvg: string; wasSaved: boolean; params: Params }) {
-  const { session, change, save, retry, clear, refreshStamp, saveFailed } = useDrawSession(initial, wasSaved)
+  const canvas = useRef<CanvasHandle>(null)
+  const { session, change, saveLatest, saveInBackground, release, clear, refreshStamp, saveFailed } = useDrawSession(initial, wasSaved, canvas)
   const { setMore } = useDrawMore()
   const [busy, setBusy] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
@@ -100,7 +102,6 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
   }))
   const [room, setRoom] = useState({ width: 0, height: 0 })
   const running = useRef(false)
-  const canvas = useRef<CanvasHandle>(null)
   const [lastBrush, setLastBrush] = useState<BrushToolId>(session.brushToolId === 'eraser' ? 'marker' : session.brushToolId)
   const navigation = useNavigation()
   const returningFromDone = useRef<string | null>(null)
@@ -143,18 +144,14 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
     }
   }, [refreshStamp]))
 
-  const flushAndSave = useCallback(async () => {
-    await canvas.current?.flush()
-    return save()
-  }, [save])
-
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state !== 'active') void flushAndSave()
+      if (state !== 'active') void saveInBackground()
     })
     return () => subscription.remove()
-  }, [flushAndSave])
+  }, [saveInBackground])
 
+  /** One action at a time. Ends any hold `saveLatest` placed on the canvas, whatever the outcome. */
   async function transact<Result>(action: () => Promise<Result>): Promise<Result | false> {
     if (running.current) return false
     running.current = true
@@ -162,30 +159,28 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
     try {
       return await action()
     } finally {
+      release()
       running.current = false
       setBusy(false)
     }
   }
 
-  /** The drawing stays on screen. `again` repeats the action that failed, in one tap. */
-  function showSaveFailure(again?: () => void) {
-    Alert.alert('Could not save drawing', 'Your drawing is still here. Try saving again.', again
-      ? [{ text: 'Keep drawing', style: 'cancel' }, { text: 'Try again', onPress: again }]
-      : undefined)
+  /** Delete removed this drawing while it was open: leave without saving, once the current action has ended. */
+  function afterDelete(outcome: SaveOutcome | false) {
+    if (outcome === 'deleted') navigation.goBack()
   }
 
   function retrySave() {
     void transact(async () => {
-      await canvas.current?.flush()
-      const saved = await retry()
-      AccessibilityInfo.announceForAccessibility(saved ? 'Drawing saved' : 'Still could not save. Your drawing is still here.')
-      return saved
-    })
+      const outcome = await saveLatest()
+      announceSaveRetry(outcome)
+      return outcome
+    }).then(afterDelete)
   }
 
   function leave(action: Parameters<typeof navigation.dispatch>[0]) {
     void transact(async () => {
-      if (!await flushAndSave()) { showSaveFailure(() => leave(action)); return false }
+      if (await saveLatest() === 'failed') { alertSaveFailure(() => leave(action)); return false }
       navigation.dispatch(action)
       return true
     })
@@ -205,7 +200,7 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
       onFit: () => canvas.current?.fit(),
       onPaper: async () => {
         const destination = await transact(async () => {
-          if (!await flushAndSave()) { showSaveFailure(); return null }
+          if (await saveLatest() !== 'saved') { alertSaveFailure(); return null }
           await writeLocalSetting(modePreferenceKey, () => serializeModePreference('camera'), () => true).catch(() => undefined)
           const picture = params.sessionId ? paramsForSource(session.source) : params
           return picture.photo ? { ...picture, photo: currentDrawingImageUri(picture.photo) } : picture
@@ -213,8 +208,8 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
         return destination || null
       },
       onClear: () => transact(async () => {
-        await canvas.current?.flush()
-        if (!await clear()) { showSaveFailure(); return false }
+        await canvas.current?.hold()
+        if (!await clear()) { alertStartOverFailure(); return false }
         setLastBrush('marker')
         setFillHint(null)
         canvas.current?.fit()
@@ -231,15 +226,14 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
 
   function finish() {
     void transact(async () => {
-      await canvas.current?.flush()
-      change((value) => ({ ...value, finishedAt: new Date().toISOString() }))
-      const saved = await finishAfterSave(save, () => {
+      const outcome = await saveLatest((value) => ({ ...value, finishedAt: new Date().toISOString() }))
+      if (outcome === 'failed') alertSaveFailure(finish)
+      if (outcome === 'saved') {
         returningFromDone.current = session.sessionId
         router.push({ pathname: '/done', params: { sessionId: session.sessionId } })
-      })
-      if (!saved) showSaveFailure(finish)
-      return saved
-    })
+      }
+      return outcome
+    }).then(afterDelete)
   }
 
   function pickTool(brushToolId: BrushToolId) {
@@ -277,16 +271,13 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
             <CanvasButton glyph={ArrowClockwiseIcon} label="Turn picture" haptic onPress={() => canvas.current?.turn()} disabled={busy || moreOpen} />
             <CanvasButton glyph={DotsThreeIcon} label="More" onPress={openMore} disabled={busy || moreOpen} />
           </View>} />
-        {saveFailed && <View style={styles.failure}>
-          <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={[styles.status, styles.failureText]}>Couldn’t save yet. Your drawing is still here.</Text>
-          <CanvasButton glyph={ArrowCounterClockwiseIcon} label="Try again" showLabel onPress={retrySave} disabled={busy} />
-        </View>}
         {missingPhoto && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>A photo could not open. You can still keep drawing.</Text>}
         {fillHint && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>{fillHint}</Text>}
         <View style={styles.workspace}>
           <View style={styles.canvasArea} onLayout={({ nativeEvent: { layout } }) => setRoom((current) => (current.width === layout.width && current.height === layout.height) ? current : layout)}>
             {side > 0 && <DrawingCanvas ref={canvas} area={room} side={side} session={session} guideSvg={guideSvg}
-              disabled={busy || moreOpen || Boolean(picker)} onStroke={addStroke} onFillHint={setFillHint} onImageError={showMissingPhoto} />}
+              disabled={busy || moreOpen || Boolean(picker)} onStroke={addStroke} onFillHint={setFillHint} onImageError={showMissingPhoto}
+              onRetrySave={saveFailed ? retrySave : undefined} />}
           </View>
           {(sideTools || portraitRail) && <View style={styles.sideRail}>{rail(true)}</View>}
           {sideTools && <ScrollView style={styles.sideTools} contentContainerStyle={styles.sideToolsContent}>{tools}</ScrollView>}
@@ -326,8 +317,6 @@ const styles = StyleSheet.create({
   canvasArea: { flex: 1, alignItems: 'center', justifyContent: 'center', minHeight: 1 },
   headerActions: { flexDirection: 'row', gap: theme.space.sm },
   status: { textAlign: 'center', paddingHorizontal: theme.space.lg },
-  failure: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center', gap: theme.space.sm, paddingHorizontal: theme.space.lg },
-  failureText: { flexShrink: 1, paddingHorizontal: 0 },
   sideRail: { width: theme.target.child + theme.space.sm, marginRight: theme.space.sm },
   sideTools: { width: sideToolsWidth, flexGrow: 0 },
   sideToolsContent: { flexGrow: 1, justifyContent: 'center', paddingVertical: theme.space.sm },

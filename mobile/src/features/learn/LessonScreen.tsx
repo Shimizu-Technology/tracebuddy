@@ -27,7 +27,9 @@ import { useReduceMotion } from '../../ui/useReduceMotion'
 import { DrawingCanvas } from '../draw/DrawingCanvas'
 import type { CanvasHandle } from '../draw/DrawingCanvas'
 import { PracticeInk } from '../draw/PracticeInk'
+import { alertSaveFailure, alertStartOverFailure, announceSaveRetry } from '../draw/saveFeedback'
 import { useDrawSession } from '../draw/useDrawSession'
+import type { SaveOutcome } from '../draw/useDrawSession'
 import { LessonArt } from './LessonArt'
 import { WatchArt } from './WatchArt'
 import { lessonResume, lessonSessionId, undoLessonStroke } from './lessonPractice'
@@ -101,7 +103,8 @@ function leaveLesson() {
 }
 
 function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesson }) {
-  const { session, change, save, clear, saveFailed } = useDrawSession(data.initial, data.wasSaved)
+  const canvas = useRef<CanvasHandle>(null)
+  const { session, change, saveLatest, saveInBackground, release, clear, saveFailed } = useDrawSession(data.initial, data.wasSaved, canvas)
   const [step, setStep] = useState(data.progress.step)
   const [phase, setPhase] = useState<Phase>(data.progress.finished ? 'finish' : 'watch')
   const [support, setSupport] = useState<Support>('trace')
@@ -109,7 +112,6 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   const [replay, setReplay] = useState(0)
   const [busy, setBusy] = useState(false)
   const [room, setRoom] = useState({ width: 0, height: 0 })
-  const canvas = useRef<CanvasHandle>(null)
   const running = useRef(false)
   const navigation = useNavigation()
   const { width, height } = useWindowDimensions()
@@ -136,16 +138,11 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   const watch = phase === 'watch'
   const visibleSession = useMemo(() => watch ? { ...session, strokes: noStrokes } : session, [session, watch])
 
-  const flushAndSave = useCallback(async () => {
-    await canvas.current?.flush()
-    return save()
-  }, [save])
-
   const handleAppActivity = useEffectEvent((active: boolean, wasActive: boolean) => {
     if (active === wasActive) return
     if (!active) {
       interruptedCue.current = watch && completedCue.current !== playbackKey ? cueKey : undefined
-      void flushAndSave()
+      void saveInBackground()
       return
     }
 
@@ -170,60 +167,86 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     change((value) => ({ ...value, strokes: [...value.strokes, { ...stroke, lessonStep: step }] }))
   }, [change, step])
 
-  const transact = useCallback(async (action: () => Promise<void>) => {
+  /**
+   * One action at a time. `failed` runs `onFailure`; `deleted` means Delete removed the lesson drawing while it was
+   * open, so the lesson closes without saving.
+   */
+  async function transact(action: () => Promise<SaveOutcome>, onFailure: () => void = alertSaveFailure) {
     if (running.current) return
     running.current = true
     setBusy(true)
+    let outcome: SaveOutcome = 'failed'
     try {
-      await action()
+      outcome = await action()
     } catch {
-      Alert.alert('Could not save the lesson', 'Your lesson is still open. Try again.')
+      outcome = 'failed'
     } finally {
+      release()
       running.current = false
       setBusy(false)
     }
-  }, [])
+    if (outcome === 'failed') onFailure()
+    if (outcome === 'deleted') leaveLesson()
+  }
+
+  function leave(action: Parameters<typeof navigation.dispatch>[0]) {
+    stop()
+    void transact(async () => {
+      if (await saveLatest() === 'failed') return 'failed'
+      navigation.dispatch(action)
+      return 'saved'
+    }, () => alertSaveFailure(() => leave(action)))
+  }
 
   usePreventRemove(true, ({ data: event }) => {
-    void transact(async () => {
-      stop()
-      if (!await flushAndSave()) throw new Error('Save failed')
-      navigation.dispatch(event.action)
-    })
+    if (!running.current) leave(event.action)
   })
+
+  function retrySave() {
+    void transact(async () => {
+      const outcome = await saveLatest()
+      announceSaveRetry(outcome)
+      return outcome
+    }, () => undefined) // The announcement and the button still on the picture already say it failed.
+  }
 
   function goTo(next: number) {
     stop()
     void transact(async () => {
-      if (!await flushAndSave()) throw new Error('Save failed')
+      const outcome = await saveLatest()
+      if (outcome !== 'saved') return outcome
       await saveLessonProgress(lesson, next)
       // A fresh cue key per visit, so returning to a step plays and speaks it again
       // instead of matching the earlier visit's spoken or completed cue.
       setReplay((value) => value + 1)
       setStep(next)
       setPhase('watch')
-    })
+      return 'saved'
+    }, () => alertSaveFailure(() => goTo(next)))
   }
 
   function finish() {
     stop()
     void transact(async () => {
-      if (!await flushAndSave()) throw new Error('Save failed')
-      change((value) => value.lessonFinished ? value : { ...value, lessonFinished: true })
-      if (!await save()) throw new Error('Save failed')
+      const outcome = await saveLatest((value) => value.lessonFinished ? value : { ...value, lessonFinished: true })
+      if (outcome !== 'saved') return outcome
       await saveLessonProgress(lesson, step, true)
       setPhase('finish')
-    })
+      return 'saved'
+    }, () => alertSaveFailure(finish))
   }
 
   function drawAgain() {
+    // A failed restart says so and offers no Try again: a save retry never repeats it.
     void transact(async () => {
-      if (!await clear((drawing, isCurrent) => restartSavedLesson(lesson, drawing, isCurrent))) throw new Error('Save failed')
+      await canvas.current?.hold()
+      if (!await clear((drawing, isCurrent) => restartSavedLesson(lesson, drawing, isCurrent))) return 'failed'
       setRoom({ width: 0, height: 0 })
       setReplay((value) => value + 1)
       setStep(0)
       setPhase('watch')
-    })
+      return 'saved'
+    }, alertStartOverFailure)
   }
 
   function drawOrWatch(next: Phase) {
@@ -233,6 +256,7 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
       await canvas.current?.flush()
       setReplay((value) => value + 1)
       setPhase(next)
+      return 'saved'
     })
   }
 
@@ -243,6 +267,7 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
         const strokes = clear ? value.strokes.filter((stroke) => stroke.lessonStep !== step) : undoLessonStroke(value.strokes, step)
         return strokes === value.strokes ? value : { ...value, strokes }
       })
+      return 'saved'
     })
   }
 
@@ -304,7 +329,6 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   return (
     <SafeAreaView style={styles.page}>
       {header}
-      {saveFailed && <Text variant="label" style={styles.status} accessibilityLiveRegion="polite">Couldn’t save yet. Try again.</Text>}
       <View style={[styles.workspace, sideBySide && styles.workspaceWide]}>
         {sideBySide ? <ScrollView style={styles.sideStrip} contentContainerStyle={styles.sideContent}>{strip}</ScrollView> : strip}
         <View style={styles.canvas} onLayout={({ nativeEvent: { layout } }) => setRoom(
@@ -312,6 +336,7 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
         )}>
           {side > 0 && (
             <DrawingCanvas ref={canvas} area={room} side={side} session={visibleSession} disabled={busy} readOnly={watch} onStroke={addStroke}
+              onRetrySave={saveFailed ? retrySave : undefined}
               guideLayer={watch
                 ? <WatchArt key={cueKey} lesson={lesson} step={step} side={side} still={reduceMotion} onStart={cueStep} onFinish={completeWatch} />
                 : !copy && <LessonArt lesson={lesson} step={step} guide />} />
@@ -403,7 +428,6 @@ const styles = StyleSheet.create({
   inline: { flex: 0, flexDirection: 'row', paddingHorizontal: theme.space.lg, gap: theme.space.sm },
   picked: { backgroundColor: theme.pastels.peach, borderColor: theme.colors.ink, borderWidth: theme.border.emphasis },
   primary: { flexGrow: 1.3, backgroundColor: theme.colors.coral },
-  status: { textAlign: 'center', paddingHorizontal: theme.space.lg },
   finish: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: theme.space.md, gap: theme.space.sm },
   reward: { backgroundColor: theme.pastels.butter, borderRadius: theme.radius.full, padding: theme.space.sm },
   finishArt: { overflow: 'hidden', borderRadius: theme.radius.tile, backgroundColor: theme.colors.surface },

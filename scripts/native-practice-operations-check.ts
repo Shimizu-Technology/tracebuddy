@@ -365,64 +365,47 @@ console.log('Lesson Draw again preserves the finished picture, and an interrupte
 
 const drawScreenSource = readFileSync(new URL('../mobile/src/features/draw/DrawScreen.tsx', import.meta.url), 'utf8')
 const drawScreenAst = ts.createSourceFile('DrawScreen.tsx', drawScreenSource, ts.ScriptTarget.ES2023, true, ts.ScriptKind.TSX)
-const sourceCalls = new Map<string, ts.CallExpression>()
+// The real Back callbacks from DrawScreen's source: the removal is intercepted, the latest ink is saved before the
+// screen leaves, and a failed save stays put with one Try again that repeats the same departure.
+const drawCallbacks = new Map<string, ts.Node>()
 function findDrawCallbacks(node: ts.Node) {
-  if (ts.isCallExpression(node) && node.expression.getText() === 'usePreventRemove') sourceCalls.set('remove', node)
-  if (ts.isFunctionDeclaration(node) && node.name?.text === 'leave') sourceCalls.set('leave', node as unknown as ts.CallExpression)
-  if (ts.isVariableDeclaration(node) && node.name.getText() === 'flushAndSave' && node.initializer && ts.isCallExpression(node.initializer)) {
-    sourceCalls.set('flushAndSave', node.initializer)
-  }
+  if (ts.isCallExpression(node) && node.expression.getText() === 'usePreventRemove') drawCallbacks.set('remove', node)
+  if (ts.isFunctionDeclaration(node) && node.name?.text === 'leave') drawCallbacks.set('leave', node)
   ts.forEachChild(node, findDrawCallbacks)
 }
 findDrawCallbacks(drawScreenAst)
-const remove = sourceCalls.get('remove')
-assert.equal(remove?.arguments[0].kind, ts.SyntaxKind.TrueKeyword, 'Removal is intercepted before ink reaches saved session state')
-const endOfFlush = deferred()
-const departure: string[] = []
-const canvas = { current: { flush: async () => { departure.push('flush'); await endOfFlush.promise } } }
-function evaluateDrawCallback(source: string, bindings: Record<string, unknown>) {
-  return runInNewContext(ts.transpileModule(`const callback = ${source}; callback`, {
+const remove = drawCallbacks.get('remove')
+const leaveSource = drawCallbacks.get('leave')
+assert.ok(remove && ts.isCallExpression(remove) && leaveSource, 'DrawScreen intercepts removal through leave()')
+assert.equal(remove.arguments[0].kind, ts.SyntaxKind.TrueKeyword, 'Removal is intercepted before ink reaches saved session state')
+function evaluateDrawCallback(source: string, name: string, bindings: Record<string, unknown>) {
+  return runInNewContext(ts.transpileModule(`${source}; ${name}`, {
     compilerOptions: { target: ts.ScriptTarget.ES2023 },
   }).outputText, { ...bindings })
 }
-const flushAndSave = evaluateDrawCallback(sourceCalls.get('flushAndSave')!.arguments[0].getText(), {
-  canvas, save: async () => { departure.push('save'); return true },
-})
 const action = { type: 'GO_BACK' }
-const leaveBindings: Record<string, unknown> = {
-  transact: (task: () => Promise<boolean>) => task(), flushAndSave,
-  showSaveFailure: () => { throw new Error('This leave saves') },
-  leave: (next: unknown) => leave(next),
-  navigation: { dispatch: (event: unknown) => { assert.equal(event, action); departure.push('back') } },
-}
-const leave = evaluateDrawCallback(sourceCalls.get('leave')!.getText().replace(/^function leave\(action: [^)]*\)/, '(action) =>'), leaveBindings)
-evaluateDrawCallback(remove!.arguments[1].getText(), { running: { current: false }, leave })({ data: { action } })
-assert.deepEqual(departure, ['flush'])
-endOfFlush.resolve()
-await new Promise<void>((resolve) => setImmediate(resolve))
-assert.deepEqual(departure, ['flush', 'save', 'back'])
-// A failed leave keeps the drawing open and its Try again repeats the same departure in one tap.
-{
-  let saves = 0
+async function leaveWith(outcomes: string[]) {
+  const events: string[] = []
   let again: (() => void) | undefined
-  const left: unknown[] = []
   const bindings: Record<string, unknown> = {
-    transact: (task: () => Promise<boolean>) => task(),
-    flushAndSave: async () => ++saves > 1,
-    showSaveFailure: (retry: () => void) => { again = retry },
-    navigation: { dispatch: (event: unknown) => { left.push(event) } },
-    leave: (next: unknown) => failingLeave(next),
+    transact: (task: () => Promise<unknown>) => task(),
+    saveLatest: async () => { events.push('save latest'); return outcomes.shift() },
+    alertSaveFailure: (retry: () => void) => { events.push('alert'); again = retry },
+    navigation: { dispatch: (event: unknown) => { assert.equal(event, action); events.push('back') } },
   }
-  const failingLeave = evaluateDrawCallback(sourceCalls.get('leave')!.getText().replace(/^function leave\(action: [^)]*\)/, '(action) =>'), bindings)
-  failingLeave(action)
+  const leave = evaluateDrawCallback(leaveSource!.getText(), 'leave', bindings)
+  bindings.leave = leave
+  evaluateDrawCallback(`const callback = ${(remove as ts.CallExpression).arguments[1].getText()}`, 'callback', { running: { current: false }, leave })({ data: { action } })
   await new Promise<void>((resolve) => setImmediate(resolve))
-  assert.deepEqual(left, [], 'a failed save never leaves')
-  assert.ok(again, 'the failure offers Try again')
-  again()
-  await new Promise<void>((resolve) => setImmediate(resolve))
-  assert.deepEqual(left, [action], 'Try again saves and then leaves once')
+  return { events, again: () => { again?.(); return new Promise<void>((resolve) => setImmediate(resolve)) } }
 }
-console.log('TraceBuddy 2.0: actual draw callbacks guard clear, invalidate old stamp saves, and flush before removal')
+assert.deepEqual((await leaveWith(['saved'])).events, ['save latest', 'back'])
+assert.deepEqual((await leaveWith(['deleted'])).events, ['save latest', 'back'], 'A drawing deleted elsewhere leaves without a save failure')
+const failedLeave = await leaveWith(['failed', 'saved'])
+assert.deepEqual(failedLeave.events, ['save latest', 'alert'], 'a failed save never leaves')
+await failedLeave.again()
+assert.deepEqual(failedLeave.events, ['save latest', 'alert', 'save latest', 'back'], 'Try again saves and then leaves once')
+console.log('TraceBuddy 2.0: actual DrawScreen Back saves the latest ink before leaving, and a failed save stays with one Try again')
 
 const holdButtonSource = readFileSync(new URL('../mobile/src/ui/HoldButton.tsx', import.meta.url), 'utf8')
 const holdButtonAst = ts.createSourceFile('HoldButton.tsx', holdButtonSource, ts.ScriptTarget.ES2023, true, ts.ScriptKind.TSX)

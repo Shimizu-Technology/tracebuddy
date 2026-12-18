@@ -1,7 +1,8 @@
 // The 2.0 editor's save path, end to end in Node: the real useDrawSession hook (effects and autosave timer
-// included), the real drawing library and Previous Work queue, and the real record files over an in-memory disk
-// that can pause, fail or "crash" at any file operation. Each case reorders or interrupts a save and then checks
-// what a relaunch would read from disk, not only what the hook reported.
+// included), the real DrawingCanvas gesture callbacks where touches matter, the real drawing library and Previous
+// Work queue, and the real record files over an in-memory disk that can pause, fail or "crash" at any file
+// operation. Each case reorders or interrupts a save and then checks what a relaunch would read from disk, not only
+// what the hook reported. The lesson player uses the same hook, so these cases cover its saves too.
 import assert from 'node:assert/strict'
 
 import * as practiceOperations from '../mobile/practiceOperations'
@@ -10,6 +11,8 @@ import { createDrawingRecords, drawingRecordFileName } from '../mobile/src/data/
 import * as drawingSession from '../mobile/src/data/drawingSession'
 import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup'
 import { createPreviousWorkStorage } from '../mobile/src/data/previousWork'
+import type { CanvasHandle } from '../mobile/src/features/draw/DrawingCanvas'
+import { mountCanvas } from './native-canvas-harness'
 import { createFakeTimers, createHookRuntime, loadHookModule } from './paper-hook-harness'
 
 type DrawingLibrary = typeof import('../mobile/src/data/drawingLibrary')
@@ -76,7 +79,12 @@ function openLibrary(io: ReturnType<typeof createDisk>['io'], rows = asyncStorag
   return { library, storage }
 }
 
-function mountEditor(library: DrawingLibrary, initial: SavedPracticeSession, wasSaved: boolean) {
+/** A canvas with nothing in progress, for cases about storage rather than touches. */
+const stillCanvas = (): { current: CanvasHandle } => ({
+  current: { fit() {}, turn() {}, release() {}, flush: async () => undefined, hold: async () => undefined },
+})
+
+function mountEditor(library: DrawingLibrary, initial: SavedPracticeSession, wasSaved: boolean, canvas: { current: CanvasHandle | null } = stillCanvas()) {
   const timers = createFakeTimers()
   const runtime = createHookRuntime()
   const { useDrawSession } = loadHookModule<typeof import('../mobile/src/features/draw/useDrawSession')>(
@@ -84,7 +92,7 @@ function mountEditor(library: DrawingLibrary, initial: SavedPracticeSession, was
     { react: runtime.React, '../../../practiceOperations': practiceOperations, '../../data/drawingLibrary': library },
     { setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout },
   )
-  const render = () => runtime.render(useDrawSession, initial, wasSaved)
+  const render = () => runtime.render(useDrawSession, initial, wasSaved, canvas)
   let view = render()
   return {
     timers,
@@ -133,7 +141,7 @@ await check('a committed target reports saved even after a later edit', async ()
   editor.view.change((value) => ({ ...value, guideOpacity: 0.5 })) // no render: autosave hasn't started for it
   gate.resolve()
   disk.before = async () => undefined
-  assert.equal(await leaving, true, 'the requested revision reached disk')
+  assert.equal(await leaving, 'saved', 'the requested revision reached disk')
   assert.deepEqual(strokesOf(await relaunchRead(io, first.sessionId)), [1])
   const after = editor.render()
   assert.equal(after.dirty, true, 'the older completion leaves the newer edit unsaved')
@@ -162,11 +170,11 @@ await check('rapid edits during a slow autosave end with the newest strokes on d
   editor.stroke('ccc')
   editor.timers.advance(400) // coalesced: no second autosave while the first is pending
   let announced = false
-  const done = editor.view.save().then((saved) => { announced = saved; return saved })
+  const done = editor.view.save().then((outcome) => { announced = true; return outcome })
   await settle()
   assert.equal(announced, false, 'Done waits while the latest stroke is not on disk')
   gate.resolve()
-  assert.equal(await done, true)
+  assert.equal(await done, 'saved')
   assert.deepEqual(strokesOf(await relaunchRead(io, first.sessionId)), [1, 2, 3])
   editor.timers.advance(1000)
   await settle()
@@ -185,31 +193,34 @@ await check('repeated Done for one revision writes once', async () => {
   editor.view.change((value) => ({ ...value, finishedAt: '2026-12-18T00:00:00.000Z' }))
   const pendingWrites = () => disk.log.filter((entry) => entry.startsWith('write ') && entry.endsWith('.pending')).length
   const results = await Promise.all([editor.view.save(), editor.view.save(), editor.view.save()])
-  assert.deepEqual(results, [true, true, true])
+  assert.deepEqual(results, ['saved', 'saved', 'saved'])
   assert.equal(pendingWrites(), 1)
-  assert.equal(await editor.view.save(), true, 'an unchanged drawing needs no write')
+  assert.equal(await editor.view.save(), 'saved', 'an unchanged drawing needs no write')
   assert.equal(pendingWrites(), 1)
   editor.unmount()
 })
 
-// A failed write keeps the marks on screen, says so, and one Retry saves them without another edit.
-await check('a failed save keeps the marks and one retry commits them', async () => {
+// A failed write keeps the marks on screen, says so, and one Save again commits them without another edit.
+await check('a failed save keeps the marks and one Save again commits them', async () => {
   const { disk, io } = createDisk()
   const { library } = openLibrary(io)
   const first = blank()
   const editor = mountEditor(library, first, false)
   editor.stroke('a')
-  assert.equal(await editor.view.save(), true)
+  assert.equal(await editor.view.save(), 'saved')
   disk.before = async (op, name) => { if (op === 'move' && name.startsWith(drawingRecordFileName(first.sessionId) + '.pending')) throw new Error('Disk full') }
   editor.stroke('bb')
-  assert.equal(await editor.view.save(), false)
+  assert.equal(await editor.view.save(), 'failed')
   let view = editor.render()
   assert.equal(view.saveFailed, true, 'failure is shown')
   assert.equal(view.dirty, true)
   assert.deepEqual(strokesOf(view.session), [1, 2], 'current marks stay on screen')
   assert.deepEqual(strokesOf(await relaunchRead(io, first.sessionId)), [1], 'the last committed drawing is still readable')
+  assert.equal(await editor.view.saveLatest(), 'failed', 'Save again while the disk still fails says so')
+  editor.view.release()
   disk.before = async () => undefined
-  assert.equal(await editor.view.retry(), true, 'one Retry saves the same marks')
+  assert.equal(await editor.view.saveLatest(), 'saved', 'one Save again saves the same marks')
+  editor.view.release()
   view = editor.render()
   assert.equal(view.saveFailed, false)
   assert.equal(view.dirty, false)
@@ -240,36 +251,136 @@ await check('older completions never decide the newer revision', async () => {
     editor.stroke('bb')
     const latest = editor.view.save()
     gate.resolve()
-    const saved = await latest
+    const outcome = await latest
     const view = editor.render()
     if (order === 'old fails, new succeeds') {
-      assert.equal(saved, true, order)
+      assert.equal(outcome, 'saved', order)
       assert.equal(view.saveFailed, false, order)
       assert.equal(view.dirty, false, order)
       assert.deepEqual(strokesOf(await relaunchRead(io, first.sessionId)), [1, 2], order)
     } else {
-      assert.equal(saved, false, `${order}: never announce the unsaved stroke`)
+      assert.equal(outcome, 'failed', `${order}: never announce the unsaved stroke`)
       assert.equal(view.saveFailed, true, order)
       assert.equal(view.dirty, true, `${order}: the older success can't clear the newer dirty flag`)
       assert.deepEqual(strokesOf(await relaunchRead(io, first.sessionId)), [1], order)
       disk.before = async () => undefined
-      assert.equal(await editor.view.retry(), true, order)
+      assert.equal(await editor.view.saveLatest(), 'saved', order)
+      editor.view.release()
       assert.deepEqual(strokesOf(await relaunchRead(io, first.sessionId)), [1, 2], order)
     }
     editor.unmount()
   }
 })
 
-// Background, then inactive: two flushes of one revision share the write.
-await check('backgrounding twice shares one write', async () => {
+// Background, then inactive: two flushes of one revision share the write, and drawing stays open.
+await check('backgrounding twice shares one write and never holds the canvas', async () => {
   const { disk, io } = createDisk()
   const { library } = openLibrary(io)
   const first = blank()
+  const canvas = stillCanvas()
+  const calls: string[] = []
+  canvas.current = { ...canvas.current, flush: async () => { calls.push('flush') }, hold: async () => { calls.push('hold') } }
+  const editor = mountEditor(library, first, false, canvas)
+  editor.stroke('a')
+  const outcomes = await Promise.all([editor.view.saveInBackground(), editor.view.saveInBackground()])
+  assert.deepEqual(outcomes, ['saved', 'saved'])
+  assert.equal(disk.log.filter((entry) => entry.startsWith('write ')).length, 1)
+  assert.deepEqual(calls, ['flush', 'flush'], 'a background save finishes the stroke but leaves drawing on')
+  editor.stroke('bb')
+  assert.deepEqual(strokesOf(editor.render().session), [1, 2], 'the next stroke is taken')
+  editor.unmount()
+})
+
+// Done, Back and Save again close the gap between the button and the save. The real canvas recognizer refuses a
+// first touch or a fill tap that lands after the press (React's disabled prop arrives later), the stroke already
+// under the finger is kept, a control tapped in the gap can't change the drawing, and the save waits for the newest
+// revision even when an older autosave is still writing.
+await check('Done holds the recognizer: the stroke in progress is saved, later touches and fills are refused', async () => {
+  for (const tool of ['marker', 'fill'] as const) {
+    const { disk, io } = createDisk()
+    const { library } = openLibrary(io)
+    const first = { ...blank(), brushToolId: tool }
+    const handle: { current: CanvasHandle | null } = { current: null }
+    let editor: ReturnType<typeof mountEditor> | undefined
+    const pen = mountCanvas(first, { fill: tool === 'fill', onStroke: (stroke) => editor!.view.change((value) => ({ ...value, strokes: [...value.strokes, stroke] })) })
+    handle.current = pen.handle
+    editor = mountEditor(library, first, false, handle)
+    await settle() // Fill prepares its guide.
+    const gate = deferred()
+    let writes = 0
+    disk.before = async (op) => { if (op === 'write' && ++writes === 1) await gate.promise }
+    if (tool === 'fill') {
+      pen.down({ id: 1, x: 40, y: 40 })
+      pen.up({ id: 1, x: 40, y: 40 })
+    } else pen.draw(1)
+    await settle()
+    editor.render()
+    editor.timers.advance(120) // An autosave of the first mark starts and pauses on disk.
+    await settle()
+    if (tool === 'marker') {
+      pen.down({ id: 2, x: 10, y: 10 })
+      pen.move({ id: 2, x: 90, y: 90 }) // Still under the finger when Done is pressed.
+    }
+    const done = editor.view.saveLatest((value) => ({ ...value, finishedAt: '2026-12-18T00:00:00.000Z' }))
+    if (tool === 'marker') pen.up({ id: 2, x: 90, y: 90 })
+    pen.down({ id: 3, x: 150, y: 150 }) // A first touch after the press, before the gesture is disabled.
+    pen.move({ id: 3, x: 200, y: 220 })
+    pen.up({ id: 3, x: 200, y: 220 })
+    await settle()
+    editor.view.change((value) => ({ ...value, markerWidth: 30 })) // A tool tapped in the same gap.
+    gate.resolve()
+    assert.equal(await done, 'saved', tool)
+    const expected = tool === 'fill' ? 1 : 2
+    const saved = await relaunchRead(io, first.sessionId)
+    assert.equal(saved?.strokes.length, expected, `${tool}: the accepted mark${tool === 'fill' ? '' : ' and the stroke under the finger'} only`)
+    assert.equal(saved?.finishedAt, '2026-12-18T00:00:00.000Z', `${tool}: Done's own change is in the same save`)
+    assert.equal(saved?.markerWidth, first.markerWidth, `${tool}: a control tapped after Done changes nothing`)
+    assert.equal(pen.strokes.length, expected, `${tool}: the recognizer refused the late touch`)
+    editor.view.release()
+    if (tool === 'fill') {
+      pen.down({ id: 4, x: 60, y: 60 })
+      pen.up({ id: 4, x: 60, y: 60 })
+    } else pen.draw(4)
+    await settle()
+    assert.equal(strokesOf(editor.render().session)?.length, expected + 1, `${tool}: after release the canvas takes marks again`)
+    editor.unmount()
+  }
+})
+
+// Returning from Done reads the stamp the Done sheet saved. Back (or any save) right then waits for that read, so
+// it can't write the old stamp over it, and a read that fails fails the save instead of reporting stale success.
+await check('a stamp read on return from Done is never overwritten by Back', async () => {
+  const { disk, io } = createDisk()
+  const { library, storage } = openLibrary(io)
+  const first = blank()
   const editor = mountEditor(library, first, false)
   editor.stroke('a')
-  const [inactive, background] = await Promise.all([editor.view.save(), editor.view.save()])
-  assert.equal(inactive && background, true)
-  assert.equal(disk.log.filter((entry) => entry.startsWith('write ')).length, 1)
+  assert.equal(await editor.view.saveLatest(), 'saved') // Done
+  editor.view.release()
+  await storage.savePreviousWorkSession({ ...editor.view.session, stamp: 'star' }, () => true) // the Done sheet
+  void editor.view.refreshStamp(first.sessionId) // focus on return, not awaited
+  editor.stroke('bb')
+  assert.equal(await editor.view.saveLatest(), 'saved') // Back at once
+  editor.view.release()
+  let saved = await relaunchRead(io, first.sessionId)
+  assert.equal(saved?.stamp, 'star', 'the Done stamp survives Back')
+  assert.deepEqual(strokesOf(saved), [1, 2], 'and so does the newest stroke')
+
+  await storage.savePreviousWorkSession({ ...editor.render().session, stamp: 'heart' }, () => true)
+  let failRead = true
+  disk.before = async (op, name) => { if (failRead && op === 'read' && name === drawingRecordFileName(first.sessionId)) throw new Error('Read failed') }
+  void editor.view.refreshStamp(first.sessionId)
+  editor.stroke('ccc')
+  assert.equal(await editor.view.saveLatest(), 'failed', 'an unknown stamp is not saved over')
+  editor.view.release()
+  assert.equal(editor.render().saveFailed, true, 'Save again is offered')
+  failRead = false
+  assert.equal((await relaunchRead(io, first.sessionId))?.stamp, 'heart', 'the failed save wrote nothing')
+  assert.equal(await editor.view.saveLatest(), 'saved', 'Save again reads the stamp, then saves')
+  editor.view.release()
+  saved = await relaunchRead(io, first.sessionId)
+  assert.equal(saved?.stamp, 'heart')
+  assert.deepEqual(strokesOf(saved), [1, 2, 3])
   editor.unmount()
 })
 
@@ -282,12 +393,12 @@ await check('an interrupted write reopens the last committed drawing', async () 
     const { library } = openLibrary(io)
     const editor = mountEditor(library, first, false)
     editor.stroke('a')
-    assert.equal(await editor.view.save(), true)
+    assert.equal(await editor.view.save(), 'saved')
     disk.log.length = 0
     let crashed = false
     disk.before = async () => { if (disk.log.length === stopAt) { crashed = true; throw new Crash('Process stopped') } }
     editor.stroke('bb')
-    const saved = await editor.view.save()
+    const saved = await editor.view.save() === 'saved'
     editor.unmount()
     if (!crashed) { assert.equal(saved, true); break }
     stops += 1
@@ -304,47 +415,117 @@ await check('an interrupted write reopens the last committed drawing', async () 
   assert.ok(stops >= 5, 'every file operation of the save was interrupted once')
 })
 
-// Delete wins over any save that was already waiting: neither Clear nor the gallery's Delete can be undone by a
-// write that finishes late.
-await check('a delayed save after deletion cannot bring the drawing back', async () => {
-  for (const route of ['clear in editor', 'delete after leaving'] as const) {
+// Clear in the editor wins over a save that was already waiting.
+await check('a delayed save after Clear cannot bring the drawing back', async () => {
+  const { disk, io } = createDisk()
+  const { library } = openLibrary(io)
+  const first = blank()
+  const editor = mountEditor(library, first, false)
+  editor.stroke('a')
+  assert.equal(await editor.view.save(), 'saved')
+  const gate = deferred()
+  disk.before = async (op) => { if (op === 'write') await gate.promise }
+  editor.stroke('bb')
+  editor.timers.advance(120) // the autosave's write pauses on disk
+  await settle()
+  const removed = editor.view.clear()
+  assert.equal(await editor.view.save(), 'failed', 'a save asked for during Clear cannot reserve the old strokes')
+  gate.resolve()
+  disk.before = async () => undefined
+  assert.equal(await removed, true)
+  editor.timers.advance(1000)
+  await settle()
+  assert.equal(await relaunchRead(io, first.sessionId), null, 'the drawing stays deleted')
+  assert.deepEqual(strokesOf(editor.render().session), [], 'Clear leaves a blank canvas')
+  assert.equal(await editor.view.save(), 'saved')
+  assert.equal(await relaunchRead(io, first.sessionId), null, "the blank canvas doesn't recreate it")
+  editor.unmount()
+})
+
+// The gallery's Delete revokes every editor that opened the drawing, at the library's write boundary. Whether a stale
+// save reaches the queue before or after the delete, the drawing stays deleted, the editor learns it was deleted
+// (so Back and Done leave instead of offering a retry forever), and nothing is kept on disk about the deletion.
+await check('gallery Delete wins over a stale editor save in either order, and fresh edits still save', async () => {
+  for (const order of ['save queued first', 'delete queued first'] as const) {
     const { disk, io } = createDisk()
     const { library } = openLibrary(io)
     const first = blank()
+    const other = { ...blank(), title: 'Other' }
     const editor = mountEditor(library, first, false)
+    const bystander = mountEditor(library, other, false)
     editor.stroke('a')
-    assert.equal(await editor.view.save(), true)
-    const gate = deferred()
-    disk.before = async (op) => { if (op === 'write') await gate.promise }
+    bystander.stroke('a')
+    assert.equal(await editor.view.save(), 'saved')
+    assert.equal(await bystander.view.save(), 'saved')
+    const filesBefore = disk.files.size
     editor.stroke('bb')
-    editor.timers.advance(120) // the autosave's write pauses on disk
-    await settle()
+    const gate = deferred()
+    disk.before = async (op) => { if (op === 'list' || op === 'read') await gate.promise }
+    let stale: Promise<string>
     let removed: Promise<boolean>
-    if (route === 'clear in editor') {
-      removed = editor.view.clear()
-      // A save asked for during Clear cannot reserve the old strokes.
-      assert.equal(await editor.view.save(), false)
+    if (order === 'save queued first') {
+      stale = editor.view.save()
+      await settle()
+      removed = library.deleteDrawing(first.sessionId)
     } else {
-      const leaving = editor.view.save()
-      removed = leaving.then(() => library.deleteDrawing(first.sessionId))
+      removed = library.deleteDrawing(first.sessionId)
+      await settle()
+      stale = editor.view.save()
     }
     gate.resolve()
     disk.before = async () => undefined
-    assert.equal(await removed, true, route)
+    assert.equal(await removed, true, order)
+    const outcome = await stale
+    assert.equal(outcome, order === 'save queued first' ? 'saved' : 'deleted', `${order}: the stale save's own result`)
+    editor.stroke('ccc')
+    assert.equal(await editor.view.saveLatest(), 'deleted', `${order}: a later save is refused and says why`)
+    editor.view.release()
     editor.timers.advance(1000)
     await settle()
-    assert.equal(await relaunchRead(io, first.sessionId), null, `${route}: the drawing stays deleted`)
-    if (route === 'clear in editor') {
-      assert.deepEqual(strokesOf(editor.render().session), [], 'Clear leaves a blank canvas')
-      assert.equal(await editor.view.save(), true)
-      assert.equal(await relaunchRead(io, first.sessionId), null, `${route}: the blank canvas doesn't recreate it`)
-    }
+    assert.equal(editor.render().saveFailed, false, `${order}: no retry for a drawing that is gone`)
+    assert.equal(await relaunchRead(io, first.sessionId), null, `${order}: the drawing stays deleted`)
+    assert.equal(disk.files.size, filesBefore - 1, `${order}: the delete leaves no record behind`)
+    bystander.stroke('bb')
+    assert.equal(await bystander.view.save(), 'saved', `${order}: another drawing's editor is untouched`)
     editor.unmount()
+    bystander.unmount()
+
+    // A lesson reuses its drawing ID. Opened again after the delete, it is a fresh editor and saves normally.
+    const reopened = mountEditor(library, { ...first, strokes: [] }, false)
+    reopened.stroke('a')
+    assert.equal(await reopened.view.save(), 'saved', `${order}: a fresh edit with the same ID saves`)
+    assert.deepEqual(strokesOf(await relaunchRead(io, first.sessionId)), [1])
+    reopened.unmount()
   }
+})
+
+// A failed Start over is its own error: it never turns on save Retry, Retry never repeats it, and the marks it left
+// on screen are still saved. Before, it flagged a save failure, and Save again then announced "Drawing saved" with
+// nothing written.
+await check('a failed Start over keeps the drawing and never becomes a save retry', async () => {
+  const { io } = createDisk()
+  const { library } = openLibrary(io)
+  const first = blank()
+  let deletes = 0
+  const failingDelete: DrawingLibrary = { ...library, deleteDrawing: async () => { deletes += 1; throw new Error('Disk busy') } }
+  const editor = mountEditor(failingDelete, first, false)
+  editor.stroke('a')
+  assert.equal(await editor.view.save(), 'saved')
+  editor.stroke('bb')
+  assert.equal(await editor.view.clear(), false)
+  await settle()
+  const view = editor.render()
+  assert.equal(view.saveFailed, false, 'no save retry for a failed Start over')
+  assert.deepEqual(strokesOf(view.session), [1, 2], 'the drawing is still here')
+  assert.deepEqual(strokesOf(await relaunchRead(io, first.sessionId)), [1, 2], 'its marks are saved, not lost to the revoked autosave')
+  assert.equal(await editor.view.saveLatest(), 'saved')
+  editor.view.release()
+  assert.equal(deletes, 1, 'saving never repeats the delete')
+  editor.unmount()
 })
 
 if (failed.length) {
   console.error(`Native draw save: ${failed.length} failed\n- ${failed.join('\n- ')}`)
   process.exit(1)
 }
-console.log(`Native draw save: ${passed.length} cases passed (real hook, library, queue and record files; no device render)\n- ${passed.join('\n- ')}`)
+console.log(`Native draw save: ${passed.length} cases passed (real hook, canvas recognizer, library, queue and record files; no device render)\n- ${passed.join('\n- ')}`)

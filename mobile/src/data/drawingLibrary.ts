@@ -22,12 +22,28 @@ export function copyDrawing(original: SavedPracticeSession) {
   return saveDrawing(drawingCopy(original))
 }
 
+// Deletes this process has removed, by drawing ID. Memory only: nothing about a deleted drawing is kept on disk,
+// and a relaunch starts every editor from what the folder holds.
+const deletions = new Map<string, number>()
+
+/**
+ * A guard for an editor that opened drawing `id`. It turns false once Delete removes that drawing, so a save the
+ * editor queues afterwards (an autosave, Back, backgrounding) can't write it back. Take it when the editor opens:
+ * a guard taken after the delete would allow the write.
+ */
+export function drawingWriteGuard(id: string) {
+  const opened = deletions.get(id) ?? 0
+  return () => (deletions.get(id) ?? 0) === opened
+}
+
 export function deleteDrawing(id: string, isCurrent = () => true) {
   return previousWorkStorage.queuePreviousWorkWrite(async () => {
     if (!isCurrent()) return false
     const deleted = await previousWorkStorage.readSessionInQueue(id)
     if (!isCurrent()) return false
     await previousWorkStorage.deleteSessionInQueue(id)
+    // In the queue, so any save already behind this delete sees it.
+    deletions.set(id, (deletions.get(id) ?? 0) + 1)
     await cleanupDrawingImagesInQueue(drawingImageUris(deleted))
     return isCurrent()
   })

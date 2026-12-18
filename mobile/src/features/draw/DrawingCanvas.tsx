@@ -17,6 +17,7 @@ import { prepareFillGuide, supportsFill } from './fillGuide'
 import { fillDocumentScale, floodFill } from './floodFill'
 import type { FillGuideIndex } from './floodFill'
 import type { LiveInk } from './inkTypes'
+import { SaveRetryButton } from './saveFeedback'
 import { keepStrokeOnPinch, keepStrokeSample, pointDistance, roundedPoint, strokePath, unturnPoint, withFinalPoint } from './strokeGeometry'
 import { watercolorPigment } from './watercolor'
 
@@ -28,7 +29,15 @@ type Active = {
   id: number; serial: number; points: Point[]; startedAt: number
   lastFinger: Point; travel: number; stroke: PracticeStroke; pending: Point | null
 }
-export type CanvasHandle = { fit: () => void; flush: () => Promise<void>; turn: () => void }
+export type CanvasHandle = {
+  fit: () => void
+  /** Ends the stroke in progress and resolves after every stroke already sent has reached `onStroke`. */
+  flush: () => Promise<void>
+  /** Flush, and take no new stroke or fill until `release`. React's `disabled` reaches the recognizer a frame or more later. */
+  hold: () => Promise<void>
+  release: () => void
+  turn: () => void
+}
 
 type Props = {
   ref: Ref<CanvasHandle>
@@ -43,6 +52,8 @@ type Props = {
   onStroke: (stroke: PracticeStroke) => void
   onFillHint?: (hint: string | null) => void
   onImageError?: (key: string) => void
+  /** Shown over the picture's corner after a failed save, so nothing around the canvas moves. */
+  onRetrySave?: () => void
 }
 
 function touchTime() {
@@ -68,7 +79,7 @@ function boundTranslation(value: number, scale: number, side: number) {
   return Math.max(side * (1 - scale), Math.min(0, value))
 }
 
-export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, readOnly, disabled, onStroke, onFillHint, onImageError }: Props) {
+export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, readOnly, disabled, onStroke, onFillHint, onImageError, onRetrySave }: Props) {
   const viewport = useSharedValue(fit)
   // Counts up so every turn spins clockwise; mapping only uses it modulo four. View only: ink stays upright.
   const turns = useSharedValue(0)
@@ -83,6 +94,7 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
   const sequence = useSharedValue(0)
   const pair = useSharedValue<Pair | null>(null)
   const blockedUntilLift = useSharedValue(false)
+  const held = useSharedValue(false)
   const [lastCommit, setLastCommit] = useState(0)
   const brush = coloringBrushTools.find(({ id }) => id === session.brushToolId) ?? coloringBrushTools[0]
   const filling = brush.id === 'fill'
@@ -180,11 +192,21 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
       turns.set(next)
       rotation.set(withSpring(next * 90, theme.motion.spring))
     }),
-    flush: () => new Promise<void>((resolve) => {
+    flush: () => settle(false),
+    hold: () => settle(true),
+    release: () => scheduleOnUI(() => {
+      'worklet'
+      held.set(false)
+    }),
+  }))
+
+  function settle(hold: boolean) {
+    return new Promise<void>((resolve) => {
       // The completion runs on the JS queue after every commit already sent
       // by the UI recognizer, including one finalized by this flush.
       scheduleOnUI(() => {
         'worklet'
+        if (hold) held.set(true)
         if (active.get() || fillTap.get()) {
           finishStroke('finish')
           fillTap.set(null)
@@ -192,8 +214,8 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
         }
         scheduleOnRN(resolve)
       })
-    }),
-  }))
+    })
+  }
 
   useLayoutEffect(() => {
     const serial = lastCommit
@@ -262,7 +284,7 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
         if (!pair.get()) pair.set({ ids: [first.id, second.id], ...pairPosition(squarePoint(first, offset), squarePoint(second, offset)), viewport: viewport.get() })
         return
       }
-      if (readOnly || blockedUntilLift.get() || active.get()) return
+      if (readOnly || held.get() || blockedUntilLift.get() || active.get()) return
       // A new touch during the turn animation meets the picture where it is going, not where it is mid-spin.
       rotation.set(turns.get() * 90)
       manager.begin()
@@ -385,6 +407,8 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
         </View>
       </GestureDetector>
       {/* A sibling of the gesture area, so tapping it never leaves a dot on the picture. */}
+      {onRetrySave && <SaveRetryButton onPress={onRetrySave} disabled={disabled}
+        style={[styles.zoomOut, { top: offset.y + theme.space.sm, left: offset.x + theme.space.sm }]} />}
       {zoomed && !disabled && (
         <CanvasButton glyph={MagnifyingGlassMinusIcon} label="Zoom out" haptic onPress={zoomOut}
           style={[styles.zoomOut, { top: offset.y + theme.space.sm, right: offset.x + theme.space.sm }]} />
