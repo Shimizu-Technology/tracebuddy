@@ -46,7 +46,7 @@ export function FadeSlider<TEdit = unknown>({ opacity, syncKey, onChangeStart, o
   useEffect(() => {
     const gen = sessionGen.get() + 1
     sessionGen.set(gen)
-    const retire = sessions.activate(gen, onChangeStart, onChangeEnd)
+    const retire = sessions.activate(gen, nextGestureId.get(), onChangeStart, onChangeEnd)
     return () => {
       const uiSeq = activeGestureId.get()
       const hadUiDrag = uiSeq !== 0 && activeGestureGen.get() === gen
@@ -54,9 +54,9 @@ export function FadeSlider<TEdit = unknown>({ opacity, syncKey, onChangeStart, o
         activeGestureId.set(0)
         activeGestureGen.set(0)
       }
-      retire(uiSeq, hadUiDrag)
+      retire(nextGestureId.get())
     }
-  }, [activeGestureGen, activeGestureId, onChangeEnd, onChangeStart, sessionGen, sessions])
+  }, [activeGestureGen, activeGestureId, nextGestureId, onChangeEnd, onChangeStart, sessionGen, sessions])
 
   const handleStart = useCallback((gen: number, seq: number) => {
     sessions.start(gen, seq)
@@ -81,7 +81,9 @@ export function FadeSlider<TEdit = unknown>({ opacity, syncKey, onChangeStart, o
         opacity.set(fadeFromTrack(event.y, trackHeight.get()))
         scheduleOnRN(handleStart, gen, seq)
       })
-      .onChange((event) => { opacity.set(fadeFromTrack(event.y, trackHeight.get())) })
+      .onChange((event) => {
+        if (activeGestureId.get() !== 0) opacity.set(fadeFromTrack(event.y, trackHeight.get()))
+      })
       .onFinalize(() => {
         const seq = activeGestureId.get()
         const gen = activeGestureGen.get()

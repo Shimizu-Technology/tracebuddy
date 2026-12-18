@@ -17,7 +17,7 @@ export function createGestureSessionHost<TEdit>() {
   let current: ActiveSession | null = null
 
   return {
-    activate(gen: number, onStart: (() => TEdit) | undefined, onEnd: (edit?: TEdit) => void) {
+    activate(gen: number, initialSeq: number, onStart: (() => TEdit) | undefined, onEnd: (edit?: TEdit) => void) {
       const session: ActiveSession = {
         gen,
         alive: true,
@@ -28,17 +28,19 @@ export function createGestureSessionHost<TEdit>() {
         completed: new Set(),
       }
       current = session
-      return (uiSeq: number, hadUiGesture: boolean) => {
+      return (lastSeq: number) => {
         if (current === session) current = null
         if (!session.alive) return
         session.alive = false
-        const uiStartedOnJs = hadUiGesture && uiSeq !== 0 && session.edits.has(uiSeq)
+        // Finalize clears the active UI ID before either JS callback has to run. The latest
+        // sequence still identifies an undelivered edit even after the fingers have lifted.
+        const undelivered = lastSeq > initialSeq && !session.edits.has(lastSeq) && !session.completed.has(lastSeq)
         const pending = [...session.edits.values()]
         session.edits.clear()
         session.settled.clear()
         session.completed.clear()
         for (const edit of pending) session.onEnd(edit)
-        if (hadUiGesture && !uiStartedOnJs) {
+        if (undelivered) {
           const edit = session.onStart?.()
           session.onEnd(edit)
         }
@@ -47,6 +49,7 @@ export function createGestureSessionHost<TEdit>() {
     isAlive: () => Boolean(current?.alive),
     start(gen: number, seq: number) {
       if (!current || !current.alive || current.gen !== gen || current.completed.has(seq)) return
+      if (current.edits.has(seq)) return
       if (current.settled.delete(seq)) {
         current.completed.add(seq)
         const edit = current.onStart?.()

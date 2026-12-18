@@ -78,10 +78,8 @@ export function useGuideGesture<TEdit = unknown>({ values, rest, stage, handlePa
     if (!enabled) return
     const gen = sessionGen.get() + 1
     sessionGen.set(gen)
-    const retire = sessions.activate(gen, onStart, onEnd)
+    const retire = sessions.activate(gen, nextGestureId.get(), onStart, onEnd)
     return () => {
-      const uiSeq = activeGestureId.get()
-      const hadUiGesture = mode.get() !== idle && activeGestureGen.get() === gen
       if (mode.get() !== idle) {
         mode.set(idle)
         touches.set([])
@@ -89,9 +87,9 @@ export function useGuideGesture<TEdit = unknown>({ values, rest, stage, handlePa
         activeGestureId.set(0)
         activeGestureGen.set(0)
       }
-      retire(uiSeq, hadUiGesture)
+      retire(nextGestureId.get())
     }
-  }, [active, activeGestureGen, activeGestureId, enabled, mode, onEnd, onStart, sessionGen, sessions, touches])
+  }, [active, activeGestureGen, activeGestureId, enabled, mode, nextGestureId, onEnd, onStart, sessionGen, sessions, touches])
 
   const handleStartRN = useCallback((gen: number, seq: number) => {
     sessions.start(gen, seq)
@@ -184,7 +182,7 @@ export function useGuideGesture<TEdit = unknown>({ values, rest, stage, handlePa
         baseline(event.allTouches)
       })
       .onTouchesMove((event) => {
-        if (!enabled || suspended.get()) return
+        if (!enabled || mode.get() === idle || suspended.get()) return
         const previous = touches.get()
         const find = (id: number) => event.allTouches.find((touch) => touch.id === id)
         // A finger can't travel this far between two frames: take it as a glitch and start a new baseline.

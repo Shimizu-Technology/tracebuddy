@@ -125,3 +125,27 @@ export function loadHookModule<T>(file: string, modules: Record<string, unknown>
   new Function('require', 'module', 'exports', ...names, outputText)(require, module, module.exports, ...names.map((name) => globals[name]))
   return module.exports
 }
+
+export const tick = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+export const ticks = async (count = 6) => { for (let i = 0; i < count; i += 1) await tick() }
+export const shared = (value: number) => {
+  let current = value
+  return { get: () => current, set: (next: number) => { current = next } }
+}
+
+// Capture the callbacks the components register with the native gesture builder.
+export function gestureHarness() {
+  const builders: Record<string, (...args: never[]) => unknown>[] = []
+  const chain = () => {
+    const handlers: Record<string, (...args: never[]) => unknown> = {}
+    builders.push(handlers)
+    const builder: Record<string, unknown> = new Proxy({}, {
+      get: (_target, name: string) => (value: unknown) => {
+        if (typeof value === 'function') handlers[name] = value as never
+        return builder
+      },
+    })
+    return builder
+  }
+  return { builders, chain }
+}
