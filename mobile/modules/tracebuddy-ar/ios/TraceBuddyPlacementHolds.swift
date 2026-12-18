@@ -9,6 +9,7 @@ final class TraceBuddyPlacementHolds: @unchecked Sendable {
 
   private struct Entry {
     let owner: ObjectIdentifier
+    let isCurrent: @Sendable () -> Bool
     let hold: TraceBuddyPlacementLedger.Hold?
   }
 
@@ -19,19 +20,15 @@ final class TraceBuddyPlacementHolds: @unchecked Sendable {
   func holds(view: Int, session: Int, attempt: Int) -> Bool {
     lock.lock(); defer { lock.unlock() }
     // Compared field by field: no entry, or an entry without a hold, is never a match.
-    guard let hold = entries[view]?.hold else { return false }
-    return hold.attempt == attempt && hold.session == session
+    guard let entry = entries[view], let hold = entry.hold else { return false }
+    return hold.attempt == attempt && hold.session == session && entry.isCurrent()
   }
 
-  fileprivate func publish(_ hold: TraceBuddyPlacementLedger.Hold?, view: Int, replacing previous: Int?, owner: ObjectIdentifier) {
+  fileprivate func publish(_ hold: TraceBuddyPlacementLedger.Hold?, view: Int, replacing previous: Int?,
+                           owner: ObjectIdentifier, isCurrent: @escaping @Sendable () -> Bool) {
     lock.lock(); defer { lock.unlock() }
     if let previous, previous != view, entries[previous]?.owner == owner { entries[previous] = nil }
-    entries[view] = Entry(owner: owner, hold: hold)
-  }
-
-  fileprivate func revoke(owner: ObjectIdentifier) {
-    lock.lock(); defer { lock.unlock() }
-    for (key, entry) in entries where entry.owner == owner { entries[key] = Entry(owner: owner, hold: nil) }
+    entries[view] = Entry(owner: owner, isCurrent: isCurrent, hold: hold)
   }
 
   fileprivate func withdraw(owner: ObjectIdentifier) {
@@ -42,33 +39,22 @@ final class TraceBuddyPlacementHolds: @unchecked Sendable {
 
 /// One AR view's entry in TraceBuddyPlacementHolds: its ledger's current hold under its current key, withdrawn when
 /// the view (which owns this) goes away. Published from the main actor only.
-final class TraceBuddyPlacementHoldPublisher: @unchecked Sendable {
+final class TraceBuddyPlacementHoldPublisher {
   private let registry: TraceBuddyPlacementHolds
-  private let lock = NSLock()
+  private let isCurrent: @Sendable () -> Bool
   private var view: Int?
-  private var failed = false
 
-  init(registry: TraceBuddyPlacementHolds = .shared) { self.registry = registry }
+  /// The registry checks evidence under its lock. Capture just the monitor, never the view.
+  /// The monitor must release its own lock before publishing a ledger change.
+  init(registry: TraceBuddyPlacementHolds = .shared, isCurrent: @escaping @Sendable () -> Bool) {
+    self.registry = registry
+    self.isCurrent = isCurrent
+  }
 
-  /// Only a hold in the ledger's current session counts; a new key replaces this view's old one. Nothing is held
-  /// while the run has failed.
   func publish(_ ledger: TraceBuddyPlacementLedger) {
-    lock.lock(); defer { lock.unlock() }
-    registry.publish(failed || !ledger.holdsLock ? nil : ledger.locked, view: ledger.view, replacing: view, owner: ObjectIdentifier(self))
+    registry.publish(ledger.holdsLock ? ledger.locked : nil, view: ledger.view, replacing: view,
+                     owner: ObjectIdentifier(self), isCurrent: isCurrent)
     view = ledger.view
-  }
-
-  /// ARKit failed the run (from the delegate queue, before any hop): every hold of this view is void at once.
-  func fail() {
-    lock.lock(); defer { lock.unlock() }
-    failed = true
-    registry.revoke(owner: ObjectIdentifier(self))
-  }
-
-  /// A new run starts: holds publish again as the ledger makes them.
-  func resume() {
-    lock.lock(); defer { lock.unlock() }
-    failed = false
   }
 
   deinit { registry.withdraw(owner: ObjectIdentifier(self)) }

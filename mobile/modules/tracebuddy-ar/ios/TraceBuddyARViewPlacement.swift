@@ -20,9 +20,11 @@ extension TraceBuddyARView {
   /// is newest when it arrives (never a later one, so a delegate a frame behind still confirms it), or is refused.
   func placeIfNeeded(_ request: TraceBuddyPlaceRequest?) {
     guard let request else { return }
-    flow.dropRelock()
     // Whatever the delegate recorded and the frame loop hasn't handled yet breaks the hold first.
     consumeBreaks()
+    // A repeated prop must not move the frame a pending relock is waiting for.
+    if let pending = flow.relock, request.attempt <= pending.attempt { return }
+    flow.dropRelock()
     if flow.confirmsHold(request) {
       flow.awaitRelock(request, through: arView.session.currentFrame?.timestamp ?? -.infinity)
       return confirmRelock()
@@ -95,18 +97,19 @@ extension TraceBuddyARView {
   @discardableResult func consumeBreaks() -> Bool {
     guard sessionRunning else { return false }
     if let state = evidence.latestState { cameraTrackingState = state }
-    let breaks = evidence.takeBreaks()
-    if breaks.gap || breaks.lost {
-      loseEvidence(message: breaks.gap ? framesStoppedMessage : nil)
-      return true
+    return evidence.applyBreaks { breaks in
+      if breaks.gap || breaks.lost {
+        loseEvidence(message: breaks.gap ? framesStoppedMessage : nil)
+        return true
+      }
+      guard placementMode == .marker, let missedAt = breaks.markerMissedAt else { return false }
+      if isLocked {
+        loseEvidence(message: markerMissMessage)
+        return true
+      }
+      observe(nil, observedAt: missedAt)
+      return false
     }
-    guard placementMode == .marker, let missedAt = breaks.markerMissedAt else { return false }
-    if isLocked {
-      loseEvidence(message: markerMissMessage)
-      return true
-    }
-    observe(nil, observedAt: missedAt)
-    return false
   }
 
   /// Hide a dropped placement and show the reticle; the next preview needs a later observation.

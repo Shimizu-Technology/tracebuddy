@@ -118,11 +118,17 @@ struct TraceBuddyEvidenceStream {
   /// `currentFrame` is the newest frame the session shows now, which must still be fresh and normal. Breaks must
   /// have been taken (and acted on) first.
   func continuity(through target: Double, currentFrame: Double?, currentNormal: Bool, now: Double) -> Continuity {
-    guard !failed, let currentFrame, currentNormal, now - currentFrame <= lifetime, trackingNormal != false else { return .lost }
+    guard !failed, !interruption.active, let currentFrame, currentNormal, now - currentFrame <= lifetime, trackingNormal != false else { return .lost }
     guard !breaks.any else { return .lost }
     if let lastFrame, lastFrame >= target, trackingNormal == true { return .continuous }
     // The target frame never reached the delegate within its lifetime: no evidence for it.
     return now - target > lifetime ? .lost : .unverified
+  }
+
+  /// A queued success cannot outlive a delegate loss or the frame deadline, even before the main task runs.
+  func canAdmit(at now: Double) -> Bool {
+    guard let lastFrame, trackingNormal == true, !failed, !interruption.active, !breaks.any else { return false }
+    return now - lastFrame <= lifetime
   }
 
   /// Whether a frame captured at `timestamp` may be read now: the delegate has delivered a frame of this run within
@@ -140,6 +146,7 @@ final class TraceBuddyEvidenceMonitor<State>: @unchecked Sendable {
   private let lock = NSLock()
   private var stream: TraceBuddyEvidenceStream
   private var state: State?
+  private var applyingBreak = false
 
   init(lifetime: Double) { stream = TraceBuddyEvidenceStream(lifetime: lifetime) }
 
@@ -165,7 +172,26 @@ final class TraceBuddyEvidenceMonitor<State>: @unchecked Sendable {
   func record(interrupted active: Bool) { locked { $0.record(interrupted: active) } }
   func recordFailure() { locked { $0.recordFailure() } }
   func takeFailure() -> Bool { locked { $0.takeFailure() } }
-  func takeBreaks() -> TraceBuddyEvidenceStream.Breaks { locked { $0.takeBreaks() } }
+  func canAdmit(at now: Double) -> Bool {
+    lock.lock(); defer { lock.unlock() }
+    return !applyingBreak && stream.canAdmit(at: now)
+  }
+
+  /// Only the main actor drains breaks. Keep admission closed until it has retired the ledger hold.
+  /// Do not hold this lock during apply, which can publish to the registry. New losses stay in the stream.
+  func applyBreaks(_ apply: (TraceBuddyEvidenceStream.Breaks) -> Bool) -> Bool {
+    lock.lock()
+    let breaks = stream.takeBreaks()
+    applyingBreak = breaks.any
+    lock.unlock()
+    defer {
+      if breaks.any {
+        lock.lock(); applyingBreak = false; lock.unlock()
+      }
+    }
+    return apply(breaks)
+  }
+
   func takeInterruption() -> TraceBuddyEvidenceStream.Interruption { locked { $0.takeInterruption() } }
   /// The latest tracking state delivered in this run, nil before the first.
   var latestState: State? { lock.lock(); defer { lock.unlock() }; return state }

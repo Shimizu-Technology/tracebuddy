@@ -22,7 +22,9 @@ const ios = 'mobile/modules/tracebuddy-ar/ios'
 
 if (process.platform === 'darwin') {
   const swift = spawnSync('swift', ['-'], { encoding: 'utf8', input: source(`${ios}/TraceBuddyARPlacement.swift`) + source(`${ios}/TraceBuddyAREvidence.swift`) + source(`${ios}/TraceBuddyARPlacementFlow.swift`)
-    + source(`${ios}/TraceBuddyPlacementHolds.swift`) + String.raw`
+    + source(`${ios}/TraceBuddyPlacementHolds.swift`)
+    + source(`${ios}/../tests/PlacementAdmissionChecks.swift`) + String.raw`
+checkPlacementAdmission()
 func expect(_ condition: Bool, _ message: String) { if !condition { print("FAILED: \(message)"); exit(1) } }
 typealias Ledger = TraceBuddyPlacementLedger
 typealias Stream = TraceBuddyEvidenceStream
@@ -72,8 +74,10 @@ struct Phone {
 
   // placeIfNeeded
   mutating func place(_ request: TraceBuddyPlaceRequest) {
-    flow.dropRelock()
     _ = consumeBreaks()
+    // A repeated prop must not move the frame a pending relock is waiting for.
+    if let pending = flow.relock, request.attempt <= pending.attempt { return }
+    flow.dropRelock()
     if flow.confirmsHold(request) {
       flow.awaitRelock(request, through: current?.time ?? -.infinity)
       return confirmRelock()
@@ -123,7 +127,6 @@ struct Phone {
   // session(_:didFailWithError:), on the delegate queue, then its main-actor task (applyFailure)
   mutating func fail() {
     stream.recordFailure()
-    holds?.fail()
   }
   mutating func applyFailure() {
     guard stream.takeFailure() else { return }
@@ -142,7 +145,6 @@ struct Phone {
     _ = flow.ledger.sessionEnded(now: now)
     _ = flow.refuseRelock(now: now)
     stream.restart(at: now, marker: marker)
-    holds?.resume()
     running = true
   }
   mutating func observe(_ paper: String?, at time: Double) {
@@ -283,6 +285,7 @@ do {
   var confirmedAt: Int?
   for i in 1...365 {
     phone.show(10 + Double(i + 1) * hz)
+    if let pending = phone.flow.relock { phone.place(pending) } // Fabric reapplies the same prop.
     phone.deliver(10 + Double(i) * hz)
     if confirmedAt == nil, phone.flow.ledger.locked?.attempt == 2 { confirmedAt = i }
   }
@@ -314,7 +317,7 @@ do {
 // revoked by every loss and release before it is reported, and withdrawn with the view.
 do {
   let registry = TraceBuddyPlacementHolds()
-  var publisher: TraceBuddyPlacementHoldPublisher? = TraceBuddyPlacementHoldPublisher(registry: registry)
+  var publisher: TraceBuddyPlacementHoldPublisher? = TraceBuddyPlacementHoldPublisher(registry: registry) { true }
   var phone = lockedSession()
   phone.holds = publisher
   phone.flow.dropReading() // any mutation publishes
@@ -355,7 +358,7 @@ do {
   phone.holds = nil
   publisher = nil
   expect(!registry.holds(view: 1, session: placed.flow.ledger.session, attempt: 1), "T3: withdrawn with the view")
-  let a = TraceBuddyPlacementHoldPublisher(registry: registry), b = TraceBuddyPlacementHoldPublisher(registry: registry)
+  let a = TraceBuddyPlacementHoldPublisher(registry: registry) { true }, b = TraceBuddyPlacementHoldPublisher(registry: registry) { true }
   var first = lockedSession()
   var second = Ledger()
   _ = second.setView(7, now: 0)
@@ -429,18 +432,23 @@ do {
 // can't Lock or relock and JS can't admit a held answer. Its main-actor task ends only the run that failed.
 for restartFirst in [false, true] {
   let registry = TraceBuddyPlacementHolds()
-  let publisher = TraceBuddyPlacementHoldPublisher(registry: registry)
+  let monitor = TraceBuddyEvidenceMonitor<Bool>(lifetime: 0.5)
+  monitor.record(frame: 10, state: true, normal: true, markerTracked: true)
+  let publisher = TraceBuddyPlacementHoldPublisher(registry: registry) { monitor.canAdmit(at: 10.4) }
   var phone = lockedSession()
   phone.holds = publisher
   phone.flow.dropReading()
   let held = phone.flow.ledger.session
   expect(registry.holds(view: 1, session: held, attempt: 1), "F: held before the failure")
   phone.fail()
+  monitor.recordFailure()
   expect(!registry.holds(view: 1, session: held, attempt: 1), "F: JS can't admit the hold once the delegate recorded the failure")
   if restartFirst {
     // Reset before the main task runs: the old failure must not end the replacement run.
     phone.now = 10.05
     phone.restart()
+    monitor.restart(at: phone.now, marker: false)
+    monitor.record(frame: phone.now + hz, state: true, normal: true, markerTracked: true)
     let base = 10.1
     for i in 0...3 { phone.show(base + Double(i) * hz); phone.deliver(base + Double(i) * hz) }
     expect(phone.log.last == "preview", "F restart first: the new run previews")
@@ -469,6 +477,8 @@ for restartFirst in [false, true] {
   // Recovery: Reset restarts the run; a fresh preview and tap lock and publish again.
   phone.now = 10.2
   phone.restart()
+  monitor.restart(at: phone.now, marker: false)
+  monitor.record(frame: phone.now + hz, state: true, normal: true, markerTracked: true)
   for i in 0...3 { phone.show(10.25 + Double(i) * hz); phone.deliver(10.25 + Double(i) * hz) }
   phone.place(.init(attempt: 4, origin: phone.flow.ledger.origin))
   expect(phone.everLocked == [1, 4] && registry.holds(view: 1, session: phone.flow.ledger.session, attempt: 4), "F: recovers after Reset")
@@ -563,7 +573,7 @@ do {
   monitor.record(tracking: "limited", normal: false)
   monitor.record(frame: 1, state: "normal", normal: true, markerTracked: false)
   monitor.record(frame: 0.9, state: "stale", normal: true, markerTracked: false)
-  expect(monitor.latestState == "normal" && monitor.takeBreaks().lost, "O2: the monitor keeps the latest delivered state and the loss")
+  expect(monitor.latestState == "normal" && monitor.applyBreaks({ $0.lost }), "O2: the monitor keeps the latest delivered state and the loss")
 }
 
 // O3. Marker mode: one untracked frame between tracked ones, coalesced away before the main actor ran.
@@ -685,6 +695,7 @@ const lock = (state: StickState, overrides: Partial<Extract<StickEvent, { type: 
   // and is confirmed from the ledger without a raycast; first Lock and previews wait for their own frame too.
   const place = body('placeIfNeeded')
   assert.ok(place.indexOf('consumeBreaks()') >= 0 && place.indexOf('consumeBreaks()') < place.indexOf('flow.confirmsHold(request)'), 'O1: recorded losses first')
+  assert.match(place, /request\.attempt <= pending\.attempt \{ return \}\s+flow\.dropRelock\(\)/, 'T2: a repeated prop keeps its target')
   assert.match(place, /flow\.awaitRelock\(request, through: arView\.session\.currentFrame\?\.timestamp \?\? -\.infinity\)\s*\n\s*return confirmRelock\(\)/, 'T2: the target is fixed when the relock arrives')
   assert.match(body('confirmRelock'), /flow\.takeRelock\(\{ continuity\(through: \$0\) \}\)/)
   assert.match(body('continuity'), /evidence\.continuity\(through: target, currentFrame: frame\.timestamp/, 'T2: freshness of the newest frame is checked every time')
@@ -703,10 +714,12 @@ const lock = (state: StickState, overrides: Partial<Extract<StickEvent, { type: 
   assert.doesNotMatch(source(`${ios}/TraceBuddyPlacementHolds.swift`), /DispatchQueue\.main|MainActor/, 'T3: no main-thread wait')
   // F: the failure is recorded before the hop, and its task applies only this run's failure.
   const failure = between('didFailWithError', 'func applyFailure')
-  assert.ok(failure.indexOf('evidence.recordFailure()') >= 0 && failure.indexOf('holdPublisher.fail()') >= 0
-    && failure.indexOf('holdPublisher.fail()') < failure.indexOf('Task {'), 'F: recorded and revoked on the delegate queue')
+  assert.ok(failure.indexOf('evidence.recordFailure()') >= 0
+    && failure.indexOf('evidence.recordFailure()') < failure.indexOf('Task {'), 'F: recorded on the delegate queue')
   assert.match(body('applyFailure'), /guard evidence\.takeFailure\(\) else \{ return \}/, 'F: a restart since then forgot it')
-  assert.ok(body('startSessionIfPossible').indexOf('evidence.restart(') < body('startSessionIfPossible').indexOf('holdPublisher.resume()'), 'F: a new run resumes publishing')
+  assert.match(view, /TraceBuddyPlacementHoldPublisher \{ \[evidence\] in\s+evidence\.canAdmit\(at: CACurrentMediaTime\(\)\)/,
+    'T3: admission checks the delegate monitor and current frame deadline on the calling thread')
+  assert.match(body('consumeBreaks'), /evidence\.applyBreaks/, 'T3: admission stays closed as loss reaches the ledger')
   // G: running reports keep the guidance; losses set it; real recovery clears it.
   assert.match(body('emit'), /let message = session == "running" \? flow\.message\(message\) : message/)
   assert.match(body('loseEvidence'), /flow\.lost\(guidance: message\)/)

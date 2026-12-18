@@ -55,7 +55,9 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   // Placement attempts, their origin and cancellation, and readings and relocks waiting for their frame (#94);
   // isLocked only while this session's placement holds. Every change publishes the hold for JS's admission check.
   var flow = TraceBuddyPlacementFlow<simd_float4x4>() { didSet { holdPublisher.publish(flow.ledger) } }
-  nonisolated private let holdPublisher = TraceBuddyPlacementHoldPublisher()
+  private lazy var holdPublisher = TraceBuddyPlacementHoldPublisher { [evidence] in
+    evidence.canAdmit(at: CACurrentMediaTime())
+  }
   var isLocked: Bool { flow.ledger.holdsLock }
   var sessionGeneration: Int { flow.ledger.session }
   private var resetRevision = 0
@@ -206,7 +208,6 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     sessionStartedAt = CACurrentMediaTime()
     // A new run: an earlier run's failure, losses and guidance no longer count.
     evidence.restart(at: sessionStartedAt, marker: placementMode == .marker)
-    holdPublisher.resume()
     let config = makeConfiguration()
     var options: ARSession.RunOptions = []
     if resetTracking { options = [.resetTracking, .removeExistingAnchors] }
@@ -415,7 +416,6 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   /// has replaced it (the restart forgot this failure).
   nonisolated func session(_ session: ARSession, didFailWithError error: Error) {
     evidence.recordFailure()
-    holdPublisher.fail()
     Task { @MainActor [weak self] in self?.applyFailure() }
   }
 
