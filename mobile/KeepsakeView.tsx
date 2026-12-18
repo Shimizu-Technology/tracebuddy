@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
+import type { PressableProps } from 'react-native'
 import { AccessibilityInfo, Animated, Easing, findNodeHandle, Modal, Platform, Pressable, ScrollView, StyleSheet, Text, View, useWindowDimensions } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { keepsakeStamps } from './finishFindModel'
@@ -7,10 +8,14 @@ import type { KeepsakeStamp } from './finishFindModel'
 import KeepsakeEscape from './KeepsakeEscape'
 import { KeepsakeStampIcon } from './KeepsakeStamp'
 
-export default function KeepsakeView({ title, date, stamp, reduceMotion, saving, saveFailed, renderDocument, onClose, onSave, onGallery, onStamp, onRetry }: {
+export default function KeepsakeView({ title, date, stamp, reduceMotion, saving, saveFailed, renderDocument, onClose, saveHold, photoSheet, onGallery, onStamp, onRetry }: {
   title: string; date: string; stamp?: KeepsakeStamp; reduceMotion: boolean; saving: boolean; saveFailed: boolean
   renderDocument: (side: number) => ReactNode
-  onClose: () => void; onSave: () => void; onGallery: () => void; onStamp: (stamp: KeepsakeStamp) => void; onRetry: () => void
+  onClose: () => void; onGallery: () => void; onStamp: (stamp: KeepsakeStamp) => void; onRetry: () => void
+  /** Save picture needs the shared deliberate hold; it only opens the grown-up decision (photoSaveHoldProps). */
+  saveHold: Pick<PressableProps, 'onPress' | 'onLongPress' | 'delayLongPress' | 'accessibilityHint' | 'accessibilityActions' | 'onAccessibilityAction'>
+  /** The grown-up decision, shown inside this modal so it can present over it. */
+  photoSheet: ReactNode
 }) {
   const insets = useSafeAreaInsets()
   const { width, height } = useWindowDimensions()
@@ -55,13 +60,14 @@ export default function KeepsakeView({ title, date, stamp, reduceMotion, saving,
               {keepsakeStamps.map((candidate) => <Pressable key={candidate} style={({ pressed }) => [styles.stamp, stamp === candidate && styles.selected, pressed && (reduceMotion ? styles.reducedPressed : styles.pressed)]} onPress={() => onStamp(candidate)} accessibilityRole="button" accessibilityLabel={`${candidate === 'smiley' ? 'Smiley' : candidate[0].toUpperCase() + candidate.slice(1)} stamp`} accessibilityHint="Tap again to remove" accessibilityState={{ selected: stamp === candidate }}><KeepsakeStampIcon stamp={candidate} size={42} /></Pressable>)}
             </View>
             {saveFailed && <Pressable style={styles.button} onPress={onRetry} accessibilityRole="button"><Text style={styles.buttonText}>Not saved · Retry</Text></Pressable>}
-            <Pressable style={({ pressed }) => [styles.button, styles.primary, saving && styles.disabled, pressed && (reduceMotion ? styles.reducedPressed : styles.pressed)]} onPress={onSave} disabled={saving} accessibilityRole="button" accessibilityLabel="Save picture to Photos"><Text style={styles.buttonText}>{saving ? 'Saving…' : 'Save picture'}</Text></Pressable>
+            <Pressable style={({ pressed }) => [styles.button, styles.primary, saving && styles.disabled, pressed && (reduceMotion ? styles.reducedPressed : styles.pressed)]} {...saveHold} disabled={saving} accessibilityRole="button" accessibilityLabel="Save picture to Photos"><Text style={styles.buttonText}>{saving ? 'Saving…' : 'Save picture'}</Text>{!saving && <Text style={styles.hint}>Hold to save</Text>}</Pressable>
             <Pressable ref={keepRef} style={({ pressed }) => [styles.button, pressed && (reduceMotion ? styles.reducedPressed : styles.pressed)]} onPress={close} accessibilityRole="button"><Text style={styles.buttonText}>Keep drawing</Text></Pressable>
             <Pressable style={({ pressed }) => [styles.button, saving && styles.disabled, pressed && (reduceMotion ? styles.reducedPressed : styles.pressed)]} onPress={onGallery} disabled={saving} accessibilityState={{ disabled: saving, busy: saving }} accessibilityRole="button"><Text style={styles.buttonText}>My drawings</Text></Pressable>
           </View>
         </ScrollView>
       </Animated.View>
     </View>
+    {photoSheet}
   </Modal>
 }
 const styles = StyleSheet.create({
@@ -79,6 +85,7 @@ const styles = StyleSheet.create({
   button: { minHeight: 48, padding: 12, borderRadius: 18, borderWidth: 1, borderColor: '#D9E1E8', backgroundColor: '#FFFFFF', alignItems: 'center', justifyContent: 'center' },
   primary: { minHeight: 56, backgroundColor: '#FF795D', borderColor: '#FF795D' },
   buttonText: { color: '#18243A', fontSize: 16, fontWeight: '900', textAlign: 'center' },
+  hint: { color: '#18243A', fontSize: 13, fontWeight: '700', textAlign: 'center' },
   pressed: { opacity: 0.72, transform: [{ scale: 0.97 }] },
   reducedPressed: { opacity: 0.72 },
   disabled: { opacity: 0.6 },

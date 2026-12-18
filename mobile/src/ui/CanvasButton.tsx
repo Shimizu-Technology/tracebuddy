@@ -5,6 +5,7 @@ import type { StyleProp, ViewStyle } from 'react-native'
 import { Icon } from './Icon'
 import type { IconGlyph } from './Icon'
 import { PressTarget } from './PressTarget'
+import type { PressTargetProps } from './PressTarget'
 import { Text } from './Text'
 import { theme } from './theme'
 
@@ -19,11 +20,14 @@ type Props = {
   haptic?: boolean
   children?: ReactNode
   style?: StyleProp<ViewStyle>
+  /** Press props for a deliberate hold (see photoSaveHoldProps). */
+  hold?: Pick<PressTargetProps, 'onLongPress' | 'delayLongPress' | 'accessibilityHint' | 'accessibilityActions' | 'onAccessibilityAction'>
 }
 
-export function CanvasButton({ glyph, label, onPress, selected, disabled, primary, showLabel, haptic, children, style }: Props) {
+export function CanvasButton({ glyph, label, onPress, selected, disabled, primary, showLabel, haptic, children, style, hold }: Props) {
   return (
     <PressTarget
+      {...hold}
       onPress={onPress}
       accessibilityLabel={label}
       selected={selected}

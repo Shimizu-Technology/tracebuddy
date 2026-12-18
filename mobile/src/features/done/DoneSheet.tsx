@@ -11,14 +11,14 @@ import type { KeepsakeStamp } from '../../../finishFindModel'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { readDrawing, saveDrawing } from '../../data/drawingLibrary'
 import { Button } from '../../ui/Button'
-import { CanvasButton } from '../../ui/CanvasButton'
 import { Icon } from '../../ui/Icon'
-import { DownloadSimpleIcon, SparkleIcon } from '../../ui/icons'
+import { SparkleIcon } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { useReduceMotion } from '../../ui/useReduceMotion'
 import { usePhotoExport } from '../draw/usePhotoExport'
+import { PhotoSaveButton } from '../photos/PhotoSaveButton'
 import { DrawingThumbnail } from '../drawings/DrawingThumbnail'
 
 const celebration = FadeInDown.duration(260).reduceMotion(ReduceMotion.System)
@@ -55,7 +55,7 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
   const [stamping, setStamping] = useState(false)
   const stampWrite = useRef<Promise<boolean> | null>(null)
   const navigation = useNavigation()
-  const { saveToPhotos, saving, captureView } = usePhotoExport()
+  const { start: startPhotoSave, saving, captureView } = usePhotoExport(session)
   const reduceMotion = useReduceMotion()
   const { width, height, fontScale } = useWindowDimensions()
   const stacked = fontScale >= theme.layout.stackedHeaderFontScale
@@ -98,8 +98,7 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
             </PressTarget>
           ))}
         </View>
-        <CanvasButton glyph={DownloadSimpleIcon} label={saving ? 'Saving…' : 'Save to Photos'} onPress={() => void saveToPhotos(session)}
-          primary showLabel disabled={saving || stamping} />
+        <PhotoSaveButton start={startPhotoSave} busy={saving} primary disabled={stamping} />
         <View style={[styles.next, stacked && styles.stacked]}>
           <Button label="Keep drawing" variant="quiet" onPress={() => router.back()} style={styles.secondary} disabled={stamping} />
           <Button label="New picture" variant="quiet" onPress={() => router.dismissTo('/')} style={styles.secondary} disabled={stamping} />

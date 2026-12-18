@@ -9,10 +9,11 @@ import { paramsForSource } from '../../data/catalog'
 import { copyDrawing, deleteDrawing, readDrawing } from '../../data/drawingLibrary'
 import { CanvasButton } from '../../ui/CanvasButton'
 import { HoldButton } from '../../ui/HoldButton'
-import { CameraIcon, CopyIcon, DownloadSimpleIcon, PencilSimpleIcon, TrashIcon } from '../../ui/icons'
+import { CameraIcon, CopyIcon, PencilSimpleIcon, TrashIcon } from '../../ui/icons'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { usePhotoExport } from '../draw/usePhotoExport'
+import { PhotoSaveButton } from '../photos/PhotoSaveButton'
 
 export default function DrawingMenu() {
   const { sessionId } = useLocalSearchParams<{ sessionId: string }>()
@@ -20,7 +21,7 @@ export default function DrawingMenu() {
   const [busy, setBusy] = useState(false)
   const [closing, setClosing] = useState(false)
   const working = useRef(false)
-  const { saveToPhotos, saving, captureView } = usePhotoExport()
+  const { start: startPhotoSave, saving, captureView } = usePhotoExport(session)
 
   useEffect(() => {
     let active = true
@@ -66,8 +67,7 @@ export default function DrawingMenu() {
           <CanvasButton glyph={PencilSimpleIcon} label="Start fresh" showLabel disabled={busy || saving} style={styles.option}
             onPress={() => router.replace({ pathname: '/draw/[id]', params: { id: session.source.drawingId, sessionId, fresh: '1' } })} />
         </>}
-        <CanvasButton glyph={DownloadSimpleIcon} label={saving ? 'Saving…' : 'Save to Photos'} showLabel disabled={busy || saving} style={styles.option}
-          onPress={() => void saveToPhotos(session)} />
+        <PhotoSaveButton start={startPhotoSave} busy={saving} disabled={busy} style={styles.option} />
         <HoldButton glyph={TrashIcon} label="Delete" disabled={busy || saving} onConfirm={() => void change(() => deleteDrawing(sessionId))} />
       </ScrollView>
     </View>

@@ -1,6 +1,5 @@
 import * as FileSystem from 'expo-file-system/legacy'
 import * as ImagePicker from 'expo-image-picker'
-import * as MediaLibrary from 'expo-media-library/legacy'
 import { Alert, Linking } from 'react-native'
 
 import { photoAccessAllowed } from '../../practiceModel'
@@ -60,11 +59,5 @@ export async function pickDrawingPhoto(): Promise<{ photo: UploadedImage; releas
   }
 }
 
-export async function requestDrawingPhotoExport() {
-  const permission = await MediaLibrary.requestPermissionsAsync(true)
-  if (photoAccessAllowed(permission)) return true
-  showPermissionRecovery(permission.canAskAgain, 'Allow TraceBuddy to save your drawing to Photos. Your drawing is already kept in My drawings.')
-  return false
-}
-
-export { saveToLibraryAsync } from 'expo-media-library/legacy'
+// Saving to Photos goes only through the grown-up decision and the native TraceBuddyActions gate
+// (src/features/photos). There is deliberately no direct Photos write here.

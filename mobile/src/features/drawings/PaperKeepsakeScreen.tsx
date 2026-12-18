@@ -14,10 +14,11 @@ import { drawingImageUris } from '../../data/practiceImageCleanup'
 import { drawingTitle } from '../../data/practiceSource'
 import { Button } from '../../ui/Button'
 import { CanvasButton } from '../../ui/CanvasButton'
-import { DownloadSimpleIcon, XIcon } from '../../ui/icons'
+import { XIcon } from '../../ui/icons'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { usePhotoExport } from '../draw/usePhotoExport'
+import { PhotoSaveButton } from '../photos/PhotoSaveButton'
 import { paperTheme } from '../paper/paperTheme'
 
 /** A photo of a drawing made On paper, shown whole, with Trace again and Save to Photos. */
@@ -45,7 +46,7 @@ export default function PaperKeepsakeScreen() {
 
 function Keepsake({ session }: { session: PaperKeepsake }) {
   const insets = useSafeAreaInsets()
-  const { saveToPhotos, saving, captureView } = usePhotoExport()
+  const { start: startPhotoSave, saving, captureView } = usePhotoExport(session)
   const [failed, setFailed] = useState(false)
   const { width, height } = useWindowDimensions()
   // Held sideways, the buttons move beside the photo so it keeps the full height.
@@ -84,8 +85,7 @@ function Keepsake({ session }: { session: PaperKeepsake }) {
           <CanvasButton glyph={XIcon} label="Close" onPress={() => router.back()} style={styles.close} />
           <Text variant="heading" accessibilityRole="header" numberOfLines={3} style={[styles.onDark, styles.sideTitle]}>{title}</Text>
         </> : null}
-        <CanvasButton glyph={DownloadSimpleIcon} label={saving ? 'Saving…' : 'Save to Photos'} showLabel disabled={saving || failed}
-          onPress={() => void saveToPhotos(session)} style={!wide && styles.action} />
+        <PhotoSaveButton start={startPhotoSave} busy={saving} disabled={failed} style={!wide && styles.action} />
         <Button label="Trace again" haptic accessibilityHint="Opens this picture on paper"
           onPress={() => router.push({ pathname: '/paper/[id]', params: paramsForSource(session.source) })} style={!wide && styles.action} />
       </View>

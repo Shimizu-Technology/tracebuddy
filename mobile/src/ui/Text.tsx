@@ -1,11 +1,13 @@
 import { isLoaded } from 'expo-font'
 import { Text as NativeText, useWindowDimensions } from 'react-native'
+import type { ComponentRef, Ref } from 'react'
 import type { TextProps } from 'react-native'
 
 import { theme } from './theme'
 import type { TextVariant } from './theme'
 
 type Props = TextProps & {
+  ref?: Ref<ComponentRef<typeof NativeText>>
   variant?: TextVariant
   tone?: 'ink' | 'muted'
 }
