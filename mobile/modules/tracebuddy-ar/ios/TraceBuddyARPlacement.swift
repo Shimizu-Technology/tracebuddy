@@ -173,8 +173,10 @@ struct TraceBuddyPlacementLedger {
         retirePreview()
         return .nothing
       }
-      // The tap arrived and its first eligible frame failed. It is the only one the preview could have sent
-      // (the screen waits for this answer), so the preview's origin stays and the screen hears "no paper".
+      // The tap arrived and its first eligible frame failed. Every tap from that preview is void, including a
+      // second one still crossing the bridge (the dev kit allows two): the preview's origin retires with it. The
+      // answer keeps this view and attempt, so the screen still hears "no paper"; the next tap needs a new preview.
+      session += 1
       hasUsableObservation = false
       voidThrough(held.attempt, now: now)
       return .retired(held.attempt)
@@ -202,50 +204,4 @@ struct TraceBuddyPlacementLedger {
     cancelledThrough = max(cancelledThrough, attempt)
     observationFloor = max(observationFloor, now)
   }
-}
-
-/// The ARFrames the session delivers (#94). A gap between two of them longer than the frame lifetime breaks the
-/// evidence, even when the watchdog runs late and fresh frames arrive first. Frames are recorded as delivered,
-/// before the main-actor gate drops any, so a busy main thread is never mistaken for a gap.
-struct TraceBuddyFrameStream {
-  let lifetime: Double
-  private var startedAt = -Double.infinity
-  private var last: Double?
-  private var gap = false
-
-  init(lifetime: Double) { self.lifetime = lifetime }
-
-  /// A new run of the session: earlier frames and gaps no longer count.
-  mutating func restart(at time: Double) {
-    startedAt = time
-    last = nil
-    gap = false
-  }
-
-  mutating func record(_ timestamp: Double) {
-    guard timestamp >= startedAt else { return }
-    if let last {
-      guard timestamp > last else { return }
-      if timestamp - last > lifetime { gap = true }
-    }
-    last = timestamp
-  }
-
-  /// Whether a gap happened since the last call.
-  mutating func takeGap() -> Bool {
-    defer { gap = false }
-    return gap
-  }
-}
-
-/// TraceBuddyFrameStream shared between ARKit's delegate queue and the main actor.
-final class TraceBuddyFrameStreamMonitor: @unchecked Sendable {
-  private let lock = NSLock()
-  private var stream: TraceBuddyFrameStream
-
-  init(lifetime: Double) { stream = TraceBuddyFrameStream(lifetime: lifetime) }
-
-  func restart(at time: Double) { lock.lock(); stream.restart(at: time); lock.unlock() }
-  func record(_ timestamp: Double) { lock.lock(); stream.record(timestamp); lock.unlock() }
-  func takeGap() -> Bool { lock.lock(); defer { lock.unlock() }; return stream.takeGap() }
 }

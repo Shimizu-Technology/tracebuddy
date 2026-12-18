@@ -1,0 +1,142 @@
+import Foundation
+
+/// What ARKit's delegate queue observed, recorded in delivery order before any frame is coalesced or any work hops
+/// to the main actor (#94, review of #140 at d782127). The main actor reads the latest state from here instead of
+/// trusting the order its own tasks run in, so a limited→normal or interrupted→ended pair applied in reverse can't
+/// leave a stale state, and a loss in a frame the gate dropped is never forgotten. Only primitives are kept, never
+/// an ARFrame. Times are ARFrame timestamps, on the same monotonic clock as CACurrentMediaTime.
+struct TraceBuddyEvidenceStream {
+  /// What broke since the main actor last looked.
+  struct Breaks: Equatable {
+    /// Delivered frames more than the lifetime apart.
+    var gap = false
+    /// A frame or tracking change that wasn't normal.
+    var lost = false
+    /// Marker mode only: the latest delivered frame without a tracked marker (its capture time).
+    var markerMissedAt: Double?
+
+    var any: Bool { gap || lost || markerMissedAt != nil }
+  }
+
+  /// Whether the evidence through the newest frame the session shows is continuous, for a relock to confirm.
+  enum Continuity: Equatable {
+    case continuous
+    /// The newest frame (or tracking change) hasn't reached the delegate yet: confirm nothing until it has.
+    case unverified
+    /// The hold can't be trusted: no frame, a limited one, or none within the lifetime.
+    case lost
+  }
+
+  /// The latest interruption state, and whether one began since the main actor last looked.
+  struct Interruption: Equatable {
+    var active = false
+    var began = false
+  }
+
+  let lifetime: Double
+  /// Marker mode: a frame without a tracked marker is a miss. In Surface mode the marker means nothing.
+  private(set) var marker = false
+  private var startedAt = -Double.infinity
+  private(set) var lastFrame: Double?
+  /// The latest tracking state delivered (frame or change), true when normal; nil until one arrives in this run.
+  private(set) var trackingNormal: Bool?
+  private var breaks = Breaks()
+  private var interruption = Interruption()
+
+  init(lifetime: Double) { self.lifetime = lifetime }
+
+  /// A new run of the session (or a new placement mode): earlier frames, losses and interruptions no longer count.
+  mutating func restart(at time: Double, marker: Bool) {
+    startedAt = time
+    self.marker = marker
+    lastFrame = nil
+    trackingNormal = nil
+    breaks = Breaks()
+    interruption = Interruption()
+  }
+
+  mutating func setMarker(_ value: Bool) { marker = value }
+
+  /// One delivered frame. `markerTracked` is read only in marker mode.
+  mutating func record(frame timestamp: Double, normal: Bool, markerTracked: Bool) {
+    guard timestamp >= startedAt else { return }
+    if let lastFrame {
+      guard timestamp > lastFrame else { return }
+      if timestamp - lastFrame > lifetime { breaks.gap = true }
+    }
+    lastFrame = timestamp
+    trackingNormal = normal
+    if !normal { breaks.lost = true }
+    if marker, normal, !markerTracked { breaks.markerMissedAt = max(breaks.markerMissedAt ?? timestamp, timestamp) }
+  }
+
+  /// A tracking state change from the delegate, in delivery order with the frames.
+  mutating func record(trackingNormal normal: Bool) {
+    trackingNormal = normal
+    if !normal { breaks.lost = true }
+  }
+
+  mutating func record(interrupted active: Bool) {
+    interruption.active = active
+    if active { interruption.began = true; breaks.lost = true }
+  }
+
+  /// Every break since the last call, once.
+  mutating func takeBreaks() -> Breaks {
+    defer { breaks = Breaks() }
+    return breaks
+  }
+
+  /// The interruption state; `began` is reported once.
+  mutating func takeInterruption() -> Interruption {
+    defer { interruption.began = false }
+    return interruption
+  }
+
+  /// Whether a held placement may be confirmed as it is at `now`, given the newest frame the session shows
+  /// (`currentFrame`, possibly ahead of the delegate). Breaks must have been taken (and acted on) first.
+  func continuity(currentFrame: Double?, currentNormal: Bool, now: Double) -> Continuity {
+    guard let currentFrame, currentNormal, now - currentFrame <= lifetime, trackingNormal != false else { return .lost }
+    guard !breaks.any else { return .lost }
+    guard let lastFrame, lastFrame >= currentFrame, trackingNormal == true else { return .unverified }
+    return .continuous
+  }
+}
+
+/// TraceBuddyEvidenceStream shared between ARKit's delegate queue and the main actor, with the raw tracking
+/// state (ARCamera.TrackingState in the view) kept beside it in the same delivery order.
+final class TraceBuddyEvidenceMonitor<State>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var stream: TraceBuddyEvidenceStream
+  private var state: State?
+
+  init(lifetime: Double) { stream = TraceBuddyEvidenceStream(lifetime: lifetime) }
+
+  private func locked<T>(_ body: (inout TraceBuddyEvidenceStream) -> T) -> T {
+    lock.lock(); defer { lock.unlock() }
+    return body(&stream)
+  }
+
+  func restart(at time: Double, marker: Bool) {
+    lock.lock(); stream.restart(at: time, marker: marker); state = nil; lock.unlock()
+  }
+  func setMarker(_ value: Bool) { locked { $0.setMarker(value) } }
+  func record(frame timestamp: Double, state value: State, normal: Bool, markerTracked: Bool) {
+    lock.lock()
+    let before = stream.lastFrame
+    stream.record(frame: timestamp, normal: normal, markerTracked: markerTracked)
+    if stream.lastFrame != before { state = value }
+    lock.unlock()
+  }
+  func record(tracking value: State, normal: Bool) {
+    lock.lock(); stream.record(trackingNormal: normal); state = value; lock.unlock()
+  }
+  func record(interrupted active: Bool) { locked { $0.record(interrupted: active) } }
+  func takeBreaks() -> TraceBuddyEvidenceStream.Breaks { locked { $0.takeBreaks() } }
+  func takeInterruption() -> TraceBuddyEvidenceStream.Interruption { locked { $0.takeInterruption() } }
+  /// The latest tracking state delivered in this run, nil before the first.
+  var latestState: State? { lock.lock(); defer { lock.unlock() }; return state }
+  func continuity(currentFrame: Double?, currentNormal: Bool, now: Double) -> TraceBuddyEvidenceStream.Continuity {
+    locked { $0.continuity(currentFrame: currentFrame, currentNormal: currentNormal, now: now) }
+  }
+}

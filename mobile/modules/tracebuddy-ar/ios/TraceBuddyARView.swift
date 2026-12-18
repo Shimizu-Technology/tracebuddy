@@ -42,9 +42,15 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   private var cameraTrackingState: ARCamera.TrackingState = .notAvailable
   nonisolated private let frameUpdateGate = ARFrameUpdateGate()
   private let candidateLifetime = traceBuddyFrameLifetime
-  // Every delivered frame, before the gate: a gap longer than the frame lifetime breaks the evidence (#94).
-  nonisolated private let frameStream = TraceBuddyFrameStreamMonitor(lifetime: traceBuddyFrameLifetime)
+  // What the delegate queue saw, in delivery order and before the gate: gaps, limited frames and tracking
+  // changes, interruptions and (marker mode) a missing marker, with the latest tracking state (#94).
+  nonisolated private let evidence = TraceBuddyEvidenceMonitor<ARCamera.TrackingState>(lifetime: traceBuddyFrameLifetime)
   private let framesStoppedMessage = "Tracking frames stopped. Hold still, then lock the guide again."
+  private let markerMissMessage = "Show the whole Paper Lock marker in even light."
+  // A relock waiting for the delegate to deliver the newest frame before the hold can be confirmed.
+  private var deferredRelock: TraceBuddyPlaceRequest?
+  // The session this view ran was stopped by an ARKit interruption; its end restarts it.
+  private var interruptedRun = false
   private var active = true
   private var sessionRunning = false
   private var hasAppeared = false
@@ -137,6 +143,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   }
 
   func arCameraStop(announce: Bool) {
+    interruptedRun = false
     arView.session.pause()
     arView.session.delegate = nil
     let wasRunning = sessionRunning
@@ -161,44 +168,17 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   func setPlacementMode(_ mode: TraceBuddyARPlacementMode) {
     guard placementMode != mode else { return }
     placementMode = mode
+    evidence.setMarker(mode == .marker)
     resetSession(resetTracking: true)
   }
 
-  func setGuideOpacity(_ value: Double) {
-    guideOpacity = sanitize(value, minimum: 0.12, maximum: 1, fallback: 0.72)
-    updateGuideAppearance()
-  }
-
-  func setGuideScale(_ value: Double) {
-    guideScale = sanitize(value, minimum: 0.35, maximum: 1.15, fallback: 0.88)
-    updateGuideAppearance()
-  }
-
-  func setGuideRotation(_ value: Double) {
-    guideRotation = sanitize(value, minimum: -180, maximum: 180, fallback: 0) * .pi / 180
-    updateGuideAppearance()
-  }
-
-  func setGuideOffsetX(_ value: Double) {
-    guideOffsetX = sanitize(value, minimum: -0.25, maximum: 0.25, fallback: 0)
-    updateGuideAppearance()
-  }
-
-  func setGuideOffsetY(_ value: Double) {
-    guideOffsetY = sanitize(value, minimum: -0.25, maximum: 0.25, fallback: 0)
-    updateGuideAppearance()
-  }
-
-  func setPaperWidth(_ value: Double) {
-    paperWidth = sanitize(value, minimum: 0.08, maximum: 0.45, fallback: 0.2159)
-    updateGuideAppearance()
-  }
-
-  func setPaperHeight(_ value: Double) {
-    paperHeight = sanitize(value, minimum: 0.08, maximum: 0.45, fallback: 0.2794)
-    updateGuideAppearance()
-  }
-
+  func setGuideOpacity(_ value: Double) { guideOpacity = sanitize(value, minimum: 0.12, maximum: 1, fallback: 0.72); updateGuideAppearance() }
+  func setGuideScale(_ value: Double) { guideScale = sanitize(value, minimum: 0.35, maximum: 1.15, fallback: 0.88); updateGuideAppearance() }
+  func setGuideRotation(_ value: Double) { guideRotation = sanitize(value, minimum: -180, maximum: 180, fallback: 0) * .pi / 180; updateGuideAppearance() }
+  func setGuideOffsetX(_ value: Double) { guideOffsetX = sanitize(value, minimum: -0.25, maximum: 0.25, fallback: 0); updateGuideAppearance() }
+  func setGuideOffsetY(_ value: Double) { guideOffsetY = sanitize(value, minimum: -0.25, maximum: 0.25, fallback: 0); updateGuideAppearance() }
+  func setPaperWidth(_ value: Double) { paperWidth = sanitize(value, minimum: 0.08, maximum: 0.45, fallback: 0.2159); updateGuideAppearance() }
+  func setPaperHeight(_ value: Double) { paperHeight = sanitize(value, minimum: 0.08, maximum: 0.45, fallback: 0.2794); updateGuideAppearance() }
   /// JS's identity for this mounted view, echoed in every event. A new one voids everything placed so far.
   func setViewKey(_ key: Int) {
     guard placements.setView(key, now: CACurrentMediaTime()) else { return }
@@ -212,8 +192,27 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   /// observation after the last invalidation; a relock confirms the same live hold, or is refused.
   func placeIfNeeded(_ request: TraceBuddyPlaceRequest?) {
     guard let request else { return }
-    // A frame gap the frame loop hasn't handled yet breaks the hold first: a relock never confirms across it.
-    if sessionRunning, frameStream.takeGap() { loseEvidence(message: framesStoppedMessage) }
+    deferredRelock = nil
+    // Whatever the delegate recorded and the frame loop hasn't handled yet breaks the hold first.
+    consumeBreaks()
+    // A relock confirms the hold only through the newest frame the session shows: a frame too old, a limited one
+    // or one the delegate hasn't delivered yet is never taken as continuous (review of #140 at d782127).
+    if request.relocks > 0, isLocked, request.attempt > placements.requested, request.attempt > placements.cancelledThrough {
+      let frame = arView.session.currentFrame
+      let now = CACurrentMediaTime()
+      var normal = false
+      if let frame, case .normal = frame.camera.trackingState { normal = true }
+      switch sessionRunning ? evidence.continuity(currentFrame: frame?.timestamp, currentNormal: normal, now: now) : .lost {
+      case .continuous:
+        break
+      case .unverified:
+        deferredRelock = request
+        return
+      case .lost:
+        let stale = frame.map { now - $0.timestamp > candidateLifetime } ?? true
+        loseEvidence(message: stale ? framesStoppedMessage : nil)
+      }
+    }
     let held = isLocked
     switch placements.request(request, now: CACurrentMediaTime()) {
     case .ignored:
@@ -235,6 +234,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   /// their pending or held placement, require a later observation and acknowledge with cancelRevision.
   func cancelIfNeeded(_ revision: Int) {
     guard placements.cancel(through: revision, now: CACurrentMediaTime()) else { return }
+    if let deferred = deferredRelock, deferred.attempt <= revision { deferredRelock = nil }
     if !isLocked { releaseLock() }
     // A newer attempt still waiting answers for itself: never report "no paper" for it here.
     guard placements.pending == nil else { return }
@@ -245,6 +245,34 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   private func emitPlacementState() {
     emit(session: sessionRunning ? "running" : lastSessionName, tracking: sessionRunning ? cameraStateName : "unavailable",
          reason: sessionRunning ? cameraReasonName : "none", anchor: isLocked ? "tracked" : "none", placement: isLocked ? "locked" : "none")
+  }
+
+  /// A deferred relock can't be confirmed any more (the evidence broke or the session ended): refuse it now, so JS
+  /// hears at once and asks for a new lock.
+  private func refuseDeferredRelock() {
+    guard let request = deferredRelock else { return }
+    deferredRelock = nil
+    if placements.request(request, now: CACurrentMediaTime()) != .ignored { emitPlacementState() }
+  }
+
+  /// Act on what the delegate recorded since the last look, in its order, before anything newer counts: the
+  /// latest tracking state, a gap or a lost frame (void everything), and a marker that left (a miss, or the loss of
+  /// a marker lock). Returns whether the evidence broke.
+  @discardableResult private func consumeBreaks() -> Bool {
+    guard sessionRunning else { return false }
+    if let state = evidence.latestState { cameraTrackingState = state }
+    let breaks = evidence.takeBreaks()
+    if breaks.gap || breaks.lost {
+      loseEvidence(message: breaks.gap ? framesStoppedMessage : nil)
+      return true
+    }
+    guard placementMode == .marker, let missedAt = breaks.markerMissedAt else { return false }
+    if isLocked {
+      loseEvidence(message: markerMissMessage)
+      return true
+    }
+    observe(nil, observedAt: missedAt, anchorState: "markerFound", missMessage: markerMissMessage)
+    return false
   }
 
   /// Hide a dropped placement and show the reticle; the next preview needs a later observation.
@@ -278,7 +306,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
 
     invalidateTracking()
     sessionStartedAt = CACurrentMediaTime()
-    frameStream.restart(at: sessionStartedAt)
+    evidence.restart(at: sessionStartedAt, marker: placementMode == .marker)
     let config = makeConfiguration()
     var options: ARSession.RunOptions = []
     if resetTracking { options = [.resetTracking, .removeExistingAnchors] }
@@ -369,6 +397,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     clearCandidate()
     // A lost, interrupted or restarted session voids its placements; the next emit acknowledges it to JS.
     if placements.sessionEnded(now: CACurrentMediaTime()) { reticle.isHidden = false }
+    refuseDeferredRelock()
   }
 
   /// The camera's evidence broke: hide the guide and void anything pending or held, even after an Unlock.
@@ -377,6 +406,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     clearCandidate()
     if placements.evidenceLost(now: CACurrentMediaTime()) { reticle.isHidden = false }
     emit(session: "running", tracking: cameraStateName, reason: cameraReasonName, anchor: "none", placement: "none", message: message)
+    refuseDeferredRelock()
   }
 
   /// A surface or marker observation (nil: none) with no lock held, decided by the ledger.
@@ -441,8 +471,10 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     guard active, hasAppeared, sessionRunning else { return }
     // Re-arm on processed frames, independently of deduplicated bridge emits.
     // The locked Surface path also needs a watchdog if ARKit stops delivering.
-    // A gap in the delivered frames voids before a returning frame counts, even if the watchdog hasn't run.
-    if frameStream.takeGap() { return loseEvidence(message: framesStoppedMessage) }
+    // A relock waiting for this frame is decided first, then what the delegate recorded before it: a gap, a limited
+    // frame or a marker miss voids before a returning frame counts, even if the watchdog hasn't run.
+    if let relock = deferredRelock { placeIfNeeded(relock) }
+    if consumeBreaks() { return }
     defer { if candidateIsFresh { armFreshnessDeadline() } }
     guard cameraIsNormal else { return loseEvidence() }
     if placementMode == .marker {
@@ -505,7 +537,12 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   }
 
   nonisolated func session(_ session: ARSession, didUpdate frame: ARFrame) {
-    frameStream.record(frame.timestamp)
+    // Recorded here, before the gate may drop it: only these primitives are kept, never the frame.
+    let state = frame.camera.trackingState
+    var normal = false
+    if case .normal = state { normal = true }
+    let markerTracked = frame.anchors.contains { ($0 as? ARImageAnchor)?.isTracked == true }
+    evidence.record(frame: frame.timestamp, state: state, normal: normal, markerTracked: markerTracked)
     guard frameUpdateGate.begin() else { return }
     Task { @MainActor [weak self, frameUpdateGate] in
       defer { frameUpdateGate.end() }
@@ -515,9 +552,14 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
 
   nonisolated func session(_ session: ARSession, cameraDidChangeTrackingState camera: ARCamera) {
     let state = camera.trackingState
+    var normal = false
+    if case .normal = state { normal = true }
+    // Recorded before the hop: a loss counts even if a relock or a later change reaches the main actor first, and
+    // the task applies the latest state delivered, whatever order these tasks run in.
+    evidence.record(tracking: state, normal: normal)
     Task { @MainActor [weak self] in
       guard let self, self.active, self.hasAppeared, self.sessionRunning else { return }
-      self.cameraTrackingState = state
+      if self.consumeBreaks() { return }
       if self.cameraIsNormal { self.updatePlacement() } else { self.loseEvidence() }
     }
   }
@@ -563,7 +605,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   // main-actor task for every marker callback with a potentially stale transform.
   private func updateMarkerPlacement(_ imageAnchor: ARImageAnchor?) {
     guard placementMode == .marker, cameraIsNormal else { return }
-    let message = "Show the whole Paper Lock marker in even light."
+    let message = markerMissMessage
     let observedAt = arView.session.currentFrame?.timestamp
     // ARImageAnchor and RealityKit's width/depth plane both use XZ, +Y normal.
     // Apply the anchor directly: an extra X rotation would stand the page up.
@@ -579,17 +621,30 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     emit(session: "running", tracking: "normal", reason: "none", anchor: "tracked", placement: "locked")
   }
 
+  // Both record before the hop; each task applies the latest recorded state, so a reversed pair can't strand it.
   nonisolated func sessionWasInterrupted(_ session: ARSession) {
-    Task { @MainActor [weak self] in
-      guard let self else { return }
-      self.sessionRunning = false
-      self.invalidateTracking()
-      self.emit(session: "interrupted", tracking: "unavailable", reason: "none", anchor: "none", placement: "none")
-    }
+    evidence.record(interrupted: true)
+    Task { @MainActor [weak self] in self?.applyInterruption() }
   }
 
   nonisolated func sessionInterruptionEnded(_ session: ARSession) {
-    Task { @MainActor [weak self] in self?.startSessionIfPossible(resetTracking: false) }
+    evidence.record(interrupted: false)
+    Task { @MainActor [weak self] in self?.applyInterruption() }
+  }
+
+  /// An interruption that began (even if it already ended) stops this run and voids it; once none is active the
+  /// run this view lost to it restarts. A restart forgets the old run's interruptions, so a stale task does nothing.
+  private func applyInterruption() {
+    let interruption = evidence.takeInterruption()
+    if interruption.began || interruption.active, sessionRunning {
+      sessionRunning = false
+      interruptedRun = true
+      invalidateTracking()
+      emit(session: "interrupted", tracking: "unavailable", reason: "none", anchor: "none", placement: "none")
+    }
+    guard !interruption.active, interruptedRun else { return }
+    interruptedRun = false
+    startSessionIfPossible(resetTracking: false)
   }
 
   nonisolated func session(_ session: ARSession, didFailWithError error: Error) {

@@ -33,7 +33,7 @@ const guide = 'file:///synthetic-guide.png'
 
 // The phone's decisions: the AR view's placement ledger, compiled and run as Swift.
 if (process.platform === 'darwin') {
-  const ledger = source('mobile/modules/tracebuddy-ar/ios/TraceBuddyARPlacement.swift')
+  const ledger = source('mobile/modules/tracebuddy-ar/ios/TraceBuddyARPlacement.swift') + source('mobile/modules/tracebuddy-ar/ios/TraceBuddyAREvidence.swift')
   const swift = spawnSync('swift', ['-'], { encoding: 'utf8', input: ledger + String.raw`
 func expect(_ condition: Bool, _ message: String) { if !condition { print("FAILED: \(message)"); exit(1) } }
 typealias Ledger = TraceBuddyPlacementLedger
@@ -149,7 +149,7 @@ _ = miss.request(1, origin: origin(miss), now: 1)
 let missOrigin = origin(miss)
 expect(miss.evaluate(observedAt: 1.1, found: false, canPlace: false, now: 1.1) == .retired(1), "a miss retires attempt 1")
 expect(miss.cancelledThrough == 1 && miss.pending == nil, "acknowledged as void")
-expect(origin(miss) == missOrigin, "from the attempt's own origin, so the screen hears \"no paper\"")
+expect(origin(miss) != missOrigin && miss.view == missOrigin.view, "the preview retires with it; the same view, so the screen hears \"no paper\"")
 expect(miss.evaluate(observedAt: 1.2, found: true, canPlace: true, now: 1.2) == .preview, "the next surface doesn't lock without a tap")
 expect(miss.request(2, origin: origin(miss), now: 1.3) == .accepted, "a second tap")
 expect(miss.evaluate(observedAt: 1.4, found: true, canPlace: true, now: 1.4) == .locked(2), "places")
@@ -195,29 +195,29 @@ expect(marker.request(markerTap, now: 1.3) == .refused, "R4: a tap delayed acros
 
 // R2. The delivered frame stream: a gap longer than the frame lifetime is found from the frames themselves, even
 //     when fresh frames arrive before the watchdog runs; healthy frames are never a gap.
-var stream = TraceBuddyFrameStream(lifetime: 0.5)
-stream.restart(at: 10)
-stream.record(9.8)
+var stream = TraceBuddyEvidenceStream(lifetime: 0.5)
+stream.restart(at: 10, marker: false)
+stream.record(frame: 9.8, normal: true, markerTracked: false)
 var t = 10.0
-while t < 12 { stream.record(t); t += 1.0 / 60 }
-expect(!stream.takeGap(), "R2: healthy 60 Hz frames are no gap")
-stream.record(t + 0.2)
-expect(!stream.takeGap(), "R2: a few dropped frames are no gap")
-stream.record(t + 0.7)
-expect(!stream.takeGap(), "R2: exactly the lifetime is still continuous")
-stream.record(t + 1.3)
-stream.record(t + 1.31)
-stream.record(t + 1.32)
-expect(stream.takeGap(), "R2: a 0.6 s gap is found, though fresh frames followed it")
-expect(!stream.takeGap(), "R2: and reported once")
-stream.record(t + 1.0)
-expect(!stream.takeGap(), "R2: an out-of-order older frame is no gap")
-stream.record(t + 2)
-stream.restart(at: t + 5)
-expect(!stream.takeGap(), "R2: a restart drops a gap from the previous run")
-stream.record(t + 4.9)
-stream.record(t + 5.6)
-expect(!stream.takeGap(), "R2: the first frame of a run, and frames from before it, are no gap")
+while t < 12 { stream.record(frame: t, normal: true, markerTracked: false); t += 1.0 / 60 }
+expect(!stream.takeBreaks().gap, "R2: healthy 60 Hz frames are no gap")
+stream.record(frame: t + 0.2, normal: true, markerTracked: false)
+expect(!stream.takeBreaks().gap, "R2: a few dropped frames are no gap")
+stream.record(frame: t + 0.7, normal: true, markerTracked: false)
+expect(!stream.takeBreaks().gap, "R2: exactly the lifetime is still continuous")
+stream.record(frame: t + 1.3, normal: true, markerTracked: false)
+stream.record(frame: t + 1.31, normal: true, markerTracked: false)
+stream.record(frame: t + 1.32, normal: true, markerTracked: false)
+expect(stream.takeBreaks().gap, "R2: a 0.6 s gap is found, though fresh frames followed it")
+expect(!stream.takeBreaks().gap, "R2: and reported once")
+stream.record(frame: t + 1.0, normal: true, markerTracked: false)
+expect(!stream.takeBreaks().gap, "R2: an out-of-order older frame is no gap")
+stream.record(frame: t + 2, normal: true, markerTracked: false)
+stream.restart(at: t + 5, marker: false)
+expect(!stream.takeBreaks().gap, "R2: a restart drops a gap from the previous run")
+stream.record(frame: t + 4.9, normal: true, markerTracked: false)
+stream.record(frame: t + 5.6, normal: true, markerTracked: false)
+expect(!stream.takeBreaks().gap, "R2: the first frame of a run, and frames from before it, are no gap")
 // The held Surface lock does not survive the gap, and the returning frames only preview.
 var gapped = started()
 _ = gapped.request(1, origin: origin(gapped), now: 1)
@@ -281,7 +281,7 @@ print("Swift placement race checks passed.")
   assert.match(body('updateMarkerPlacement'), /return loseEvidence\(message: message\)/, 'and an untracked marker under a lock')
   assert.match(body('loseEvidence'), /placements\.evidenceLost/)
   assert.match(body('observe'), /placements\.evaluate\(/, 'surface and marker observations go through the ledger')
-  assert.equal(view.match(/observe\(/g)?.length, 3, 'from both placement modes')
+  assert.equal(view.match(/observe\(/g)?.length, 4, 'from both placement modes and a coalesced marker miss')
   assert.match(body('placeIfNeeded'), /placements\.request\(request, now:/)
   assert.match(body('setViewKey'), /placements\.setView/)
   assert.match(body('invalidateTracking'), /placements\.sessionEnded/)
@@ -295,13 +295,14 @@ print("Swift placement race checks passed.")
   assert.doesNotMatch(source('mobile/modules/tracebuddy-ar/ios/TraceBuddyARPlacement.swift'), /TraceBuddyPlacementOrigin\?/, 'R4: every request has an origin')
   // R2: every delivered frame is recorded before the main-actor gate, and a gap is acted on before the next frame.
   const didUpdate = view.slice(view.indexOf('didUpdate frame: ARFrame'), view.indexOf('cameraDidChangeTrackingState'))
-  assert.ok(didUpdate.indexOf('frameStream.record(frame.timestamp)') >= 0
-    && didUpdate.indexOf('frameStream.record(frame.timestamp)') < didUpdate.indexOf('frameUpdateGate.begin()'), 'R2: frames are recorded before the gate')
-  assert.match(body('updatePlacement'), /if frameStream\.takeGap\(\) \{ return loseEvidence\(/, 'R2: a gap voids before a returning frame counts')
-  assert.ok(body('updatePlacement').indexOf('frameStream.takeGap()') < body('updatePlacement').indexOf('cameraIsNormal'), 'R2: before anything else')
-  assert.match(body('startSessionIfPossible'), /frameStream\.restart\(at: sessionStartedAt\)/, 'R2: each run starts its own stream')
+  assert.ok(didUpdate.indexOf('evidence.record(frame: frame.timestamp') >= 0
+    && didUpdate.indexOf('evidence.record(frame: frame.timestamp') < didUpdate.indexOf('frameUpdateGate.begin()'), 'R2: frames are recorded before the gate')
+  assert.match(body('updatePlacement'), /if consumeBreaks\(\) \{ return \}/, 'R2: a gap voids before a returning frame counts')
+  assert.match(body('consumeBreaks'), /if breaks\.gap \|\| breaks\.lost \{\s*\n\s*loseEvidence\(/, 'R2: through loseEvidence')
+  assert.ok(body('updatePlacement').indexOf('consumeBreaks()') < body('updatePlacement').indexOf('cameraIsNormal'), 'R2: before anything else')
+  assert.match(body('startSessionIfPossible'), /evidence\.restart\(at: sessionStartedAt/, 'R2: each run starts its own stream')
   // R3: a relock is answered from the ledger's confirmation, after any pending gap, without a new raycast.
-  assert.match(body('placeIfNeeded'), /frameStream\.takeGap\(\)/, 'R3: a pending gap breaks the hold before a relock is confirmed')
+  assert.match(body('placeIfNeeded'), /consumeBreaks\(\)/, 'R3: a pending gap breaks the hold before a relock is confirmed')
   assert.match(body('placeIfNeeded'), /case \.relocked:\s*\n\s*\/\/[^\n]*\n\s*emitPlacementState\(\)/, 'R3: the confirmed hold is reported as it is')
   // R4: the private dev kit binds every tap to its preview's view and session, and accepts only its own answer.
   const devKit = source('mobile/src/features/ar/ARTraceScreen.tsx')
