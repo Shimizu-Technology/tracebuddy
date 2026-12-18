@@ -580,6 +580,32 @@ async function savedDrawing(library: DrawingLibrary, initial = blank()) {
   return (await library.readDrawing(initial.sessionId))!
 }
 
+await check('an unreadable replacement stays untouched while the editor saves its marks as a copy', async () => {
+  const { disk, io } = createDisk()
+  const { library } = openLibrary(io)
+  const base = await savedDrawing(library)
+  const editor = mountEditor(library, base, true)
+  const file = drawingRecordFileName(base.sessionId)
+  const damaged = '{"strokes":['
+  disk.files.set(file, damaged)
+  editor.stroke('bb')
+  assert.equal(await editor.view.save(), 'changed')
+  assert.equal(await library.deleteLeasedDrawing(library.openDrawingLease(base.sessionId, base), () => true), 'changed')
+  assert.equal(await editor.view.saveCopy(), 'saved')
+  const copy = editor.render().session
+  assert.notEqual(copy.sessionId, base.sessionId)
+  const reopened = openLibrary(io)
+  let unreadable = 0
+  const gallery = await reopened.storage.loadPreviousWorkSessionsWithLegacyMigration(
+    { width: 390, height: 844 }, () => true, () => { unreadable += 1 },
+  )
+  assert.equal(unreadable, 1)
+  assert.deepEqual(gallery.map((drawing) => drawing.sessionId), [copy.sessionId])
+  assert.deepEqual(strokesOf(gallery[0]), [1, 2])
+  assert.equal(disk.files.get(file), damaged)
+  editor.unmount()
+})
+
 // The editor holds a lease on the record it opened. A restore or another editor that commits first wins, even when
 // both have the same edit time; the stale editor neither writes nor retries forever, and Save a copy keeps its marks.
 await check('an editor opened before another commit never writes over it, and keeps its marks as a copy', async () => {

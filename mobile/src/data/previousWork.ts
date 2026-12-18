@@ -168,9 +168,8 @@ export function createPreviousWorkStorage(storage: PreviousWorkIO, files?: Retur
     let committed: SavedPracticeSession | null
     try { committed = await readSessionInQueue(lease.id) } catch (error) {
       if (!isUnreadableDrawingRecordError(error)) throw error
-      // Nothing readable is left. An editor that had a readable copy may write over it, as saves always could;
-      // one that never saw this record can't tell what it is, so leave it alone.
-      return { status: lease.base === null ? 'changed' : 'current', committed: null }
+      // No readable fallback matched. Preserve the bytes for recovery and let the editor save a copy.
+      return { status: 'changed', committed: null }
     }
     const signature = committed && drawingSignature(committed)
     if (signature === lease.base) return { status: 'current', committed }
