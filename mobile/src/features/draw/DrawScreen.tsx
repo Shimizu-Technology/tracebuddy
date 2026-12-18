@@ -46,6 +46,7 @@ export default function DrawScreen() {
   const params = useLocalSearchParams<Params>()
   const { sessionId, fresh } = params
   const [loaded, setLoaded] = useState<SavedPracticeSession | null>()
+  const [reloadToken, setReloadToken] = useState(0)
   const [picture] = useState(() => sessionId ? null : resolvePicture(params))
   const line = usePictureLine(sessionId && loaded ? { line: lineForSource(loaded.source) } : picture)
 
@@ -56,7 +57,7 @@ export default function DrawScreen() {
       if (active) setLoaded(saved && fresh === '1' ? newDrawing(saved.source) : saved)
     }).catch(() => { if (active) setLoaded(null) })
     return () => { active = false }
-  }, [fresh, sessionId])
+  }, [fresh, sessionId, reloadToken])
 
   // A paper keepsake has no ink to continue: show its photo.
   if (sessionId && loaded?.paperPhoto && fresh !== '1') return <Redirect href={{ pathname: '/keepsake/[sessionId]', params: { sessionId } }} />
@@ -76,8 +77,12 @@ export default function DrawScreen() {
     <PageHeader title="On the screen" />
     <View style={styles.empty}>
       {loading ? <PictureLineFeedback status="loading" /> : <>
-        <Text variant="heading">This drawing could not open.</Text>
-        <Button label="Go back" onPress={() => router.back()} />
+        <Text variant="heading" style={styles.emptyText}>This drawing couldn’t open.</Text>
+        <Text tone="muted" style={styles.emptyText}>Try again, or go back to My drawings.</Text>
+        <View style={styles.emptyActions}>
+          {sessionId && <Button label="Try again" onPress={() => { setLoaded(undefined); setReloadToken((token) => token + 1) }} />}
+          <Button label="Go back" target="adult" variant="secondary" onPress={() => router.back()} />
+        </View>
       </>}
     </View>
   </SafeAreaView>
@@ -367,4 +372,6 @@ const styles = StyleSheet.create({
   picker: { position: 'absolute', left: 0, right: 0 },
   pickerBesideTools: { top: 0, bottom: 0, right: sideToolsWidth + theme.space.xs, justifyContent: 'center' },
   empty: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: theme.space.lg, padding: theme.space.lg },
+  emptyText: { textAlign: 'center' },
+  emptyActions: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', alignItems: 'center', gap: theme.space.sm },
 })

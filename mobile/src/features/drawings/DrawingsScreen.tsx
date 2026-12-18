@@ -52,14 +52,22 @@ export default function DrawingsScreen() {
         contentContainerStyle={styles.grid}
         ListHeaderComponent={failed && Boolean(drawings?.length) ? (
           <View style={styles.notice}>
-            <Text tone="muted" accessibilityLiveRegion="polite">Some drawings could not open.</Text>
-            <Button label="Try again" target="adult" variant="secondary" onPress={reload} />
+            <Text style={styles.label} accessibilityLiveRegion="polite">Some drawings couldn’t open.</Text>
+            <Text tone="muted">Your other drawings are safe. Try again, or restore a backup in Grown-ups.</Text>
+            <View style={styles.noticeActions}>
+              <Button label="Try again" target="adult" variant="secondary" onPress={reload} />
+              <Button label="Grown-ups" target="adult" variant="quiet" onPress={() => router.push('/grown-ups')} />
+            </View>
           </View>
         ) : null}
         ListEmptyComponent={failed ? (
           <View style={styles.empty}>
-            <Text variant="heading">My drawings could not load.</Text>
-            <Button label="Try again" onPress={reload} />
+            <Text variant="heading" style={styles.title} accessibilityLiveRegion="polite">My drawings couldn’t load.</Text>
+            <Text tone="muted" style={styles.title}>Check that there’s space on this device and try again, or restore a backup in Grown-ups.</Text>
+            <View style={styles.emptyActions}>
+              <Button label="Try again" onPress={reload} />
+              <Button label="Grown-ups" target="adult" variant="secondary" onPress={() => router.push('/grown-ups')} />
+            </View>
           </View>
         ) : drawings ? (
           <View style={styles.empty}>
@@ -67,7 +75,12 @@ export default function DrawingsScreen() {
             <Text variant="heading" style={styles.title}>Your drawings will go here</Text>
             <Button label="Pick a picture" onPress={() => router.dismissTo('/')} />
           </View>
-        ) : <ActivityIndicator color={theme.colors.ink} />}
+        ) : (
+          <View style={styles.empty} accessibilityRole="progressbar" accessibilityLabel="Loading your drawings">
+            <ActivityIndicator color={theme.colors.ink} />
+            <Text tone="muted">Loading your drawings…</Text>
+          </View>
+        )}
         renderItem={({ item }) => (
           <PressTarget style={[styles.tile, { width: tileWidth }]} accessibilityLabel={drawingTitle(item)}
             accessibilityHint={item.paperPhoto ? 'Open photo. Long-press for drawing options.' : 'Open drawing. Long-press for drawing options.'}
@@ -94,8 +107,13 @@ const styles = StyleSheet.create({
   tile: { borderRadius: theme.radius.tile, backgroundColor: theme.colors.surface, padding: theme.space.sm, ...theme.floatingShadow },
   caption: { padding: theme.space.sm, gap: theme.space.xs },
   label: { fontFamily: theme.fontFamily[800] },
-  empty: { minHeight: theme.layout.emptyGalleryMinHeight, alignItems: 'center', justifyContent: 'center', gap: theme.space.lg },
+  empty: { minHeight: theme.layout.emptyGalleryMinHeight, alignItems: 'center', justifyContent: 'center', gap: theme.space.lg, paddingHorizontal: theme.space.md },
+  emptyActions: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', alignItems: 'center', gap: theme.space.sm },
   illustration: { backgroundColor: theme.pastels.peach, borderRadius: theme.radius.tile, padding: theme.space.lg },
   title: { textAlign: 'center' },
-  notice: { gap: theme.space.sm },
+  notice: {
+    gap: theme.space.sm, padding: theme.space.lg, borderRadius: theme.radius.tile,
+    backgroundColor: theme.colors.surface, borderWidth: 1, borderColor: theme.colors.hairline,
+  },
+  noticeActions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: theme.space.sm },
 })
