@@ -4,20 +4,19 @@ import UIKit
 
 /// The ordinary camera preview and guide-free Snap on iOS, without ARKit. It runs only while the screen wants
 /// it (`active`), it is in a window and the app is active, and only with a grant from the camera coordinator.
-/// Every change reports a state with the screen's current `releaseKey`: the screen's number for one attempt to
-/// stop this camera for Stick to paper (Try again is a new number), so it can tell which attempt a "stopped" or
-/// a failed stop answers. A "stopped" carries a one-use token from TraceBuddyReleaseAuthority, issued only for
-/// this view's verified stop while the app is active and revoked the moment the app resigns active; the screen
-/// consumes it right before it opens Stick to paper. The state itself comes from TraceBuddyCameraReport.
+/// Every change reports a state with the screen's current `releaseKey`. For a switch to Stick to paper the key
+/// is the handoff intent that Start or Try again opened natively (TraceBuddyHandoffAuthority); otherwise it is
+/// a number that matches no intent. A "stopped" carries the intent as its token only while the authority still
+/// accepts this view's verified stop for it: an intent that the app's resigning ended stays dead, however late
+/// the key arrives here. The state itself comes from TraceBuddyCameraReport.
 @MainActor
 final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked Sendable {
   let onCameraState = EventDispatcher()
 
-  private static let connectionChecks = 20
   private static let connectionCheckInterval: TimeInterval = 0.1
 
   private let coordinator = TraceBuddyCameraCoordinator.shared
-  private let authority = TraceBuddyReleaseAuthority.shared
+  private let authority = TraceBuddyHandoffAuthority.shared
   private let previewLayer = AVCaptureVideoPreviewLayer()
   private var facts = TraceBuddyCameraFacts()
   private var appActive = UIApplication.shared.applicationState == .active
@@ -26,17 +25,17 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   private var requested: Int?
   /// The generation that started (or is starting) the session.
   private var holding: Int?
-  /// The session run this view shows (TraceBuddyRunCounter); session notifications for any other run are stale.
+  /// The session run this view shows (TraceBuddyRunCounter); session snapshots for any other run are stale.
   private var liveRun: Int?
-  private var releaseToken: (token: Int, key: Int)?
+  private var certificate = TraceBuddyStopCertificate()
   private var stopWitness = TraceBuddyStopWitness()
-  private var connectionWaits = 0
-  private var connectionCheckPending = false
+  private var probe = TraceBuddyConnectionProbe()
   private var lastPayload = ""
   private let sessionObservers = TraceBuddyObservers()
 
   required init(appContext: AppContext? = nil) {
     super.init(appContext: appContext)
+    TraceBuddyAppActivity.install()
     clipsToBounds = true
     backgroundColor = .black
     previewLayer.videoGravity = .resizeAspectFill
@@ -48,14 +47,14 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     center.addObserver(self, selector: #selector(appDidEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
     center.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
     let engine = coordinator.engine
-    // AVFoundation posts these on its own threads. Each is tagged with the session run current on arrival and
-    // handled on the main actor in order, so it can't race the view or touch a newer session.
-    for (name, event) in [(AVCaptureSession.wasInterruptedNotification, SessionEvent.interrupted),
-                          (AVCaptureSession.interruptionEndedNotification, .interruptionEnded),
-                          (AVCaptureSession.runtimeErrorNotification, .failed)] {
+    // AVFoundation posts these on its own threads. The engine samples the session on its queue, after any start
+    // in progress, and delivers the snapshot on the main queue after that start's result.
+    for (name, kind) in [(AVCaptureSession.wasInterruptedNotification, TraceBuddySessionSnapshot.Kind.interrupted),
+                         (AVCaptureSession.interruptionEndedNotification, .interruptionEnded),
+                         (AVCaptureSession.runtimeErrorNotification, .failed)] {
       sessionObservers.tokens.append(center.addObserver(forName: name, object: engine.session, queue: nil) { [weak self] _ in
-        let run = engine.runs.current
-        DispatchQueue.main.async { MainActor.assumeIsolated { self?.sessionEvent(event, run: run) } }
+        let view = self
+        engine.observe(kind) { snapshot in MainActor.assumeIsolated { view?.sessionEvent(snapshot) } }
       })
     }
   }
@@ -87,7 +86,6 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   func setReleaseKey(_ key: Int) {
     guard releaseKey != key else { return }
     releaseKey = key
-    stopWitness.newAttempt()
     // Try again after a failed stop: ask the coordinator to stop the stuck holder once more. Clearing the
     // failure certifies nothing: the retried release is still to come, so this reports "stopping".
     if facts.latch == .preempted { facts.latch = nil }
@@ -110,6 +108,8 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
       requested = coordinator.request(self)
     } else if !wants, let generation = requested {
       requested = nil
+      // A start still waiting for the engine queue never runs.
+      coordinator.engine.cancelStart(generation)
       conceal()
       // Holding (or granted and about to hear so): "stopped" waits for the coordinator's release to finish.
       if coordinator.isHolder(generation) { facts.releasing = true }
@@ -120,11 +120,11 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   }
 
   /// This view runs nothing and holds nothing in the coordinator, not even a stuck stop: its own session is
-  /// verifiably stopped, if the app has stayed active since the screen's current attempt began.
+  /// verifiably stopped. Which intent may use that is the authority's decision when the state is reported.
   private func noteStoppedIfIdle() {
     guard requested == nil, holding == nil, !facts.releasing, facts.latch != .failed,
           !coordinator.holdsCamera(self) else { return }
-    stopWitness.idle(appActive: Self.appIsActive && !facts.concealed)
+    stopWitness.idle()
   }
 
   func cameraGranted(_ generation: Int) {
@@ -141,15 +141,17 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     stopWitness.cameraWanted()
     holding = generation
     liveRun = nil
+    probe.begin(run: nil)
     facts.running = false
     facts.interrupted = false
-    connectionWaits = 0
     previewLayer.session = coordinator.engine.session
     // The connection appears once the session is configured; reveal turns it before showing any frame.
     setNeedsLayout()
     emitState()
-    coordinator.engine.start(generation: generation) { result in
-      Task { @MainActor [weak self] in self?.started(generation, result) }
+    // The engine claims this start right before startRunning, after configuration and a fresh permission
+    // check; giving the grant back first (resign, leaving, another camera) cancels it.
+    coordinator.engine.start(generation: generation) { [weak self] result in
+      MainActor.assumeIsolated { self?.started(generation, result) }
     }
   }
 
@@ -158,6 +160,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     switch result {
     case .running(let run, let interrupted):
       liveRun = run
+      probe.begin(run: run)
       facts.running = true
       facts.interrupted = interrupted
       reveal()
@@ -167,6 +170,9 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
       stopAsking(.denied)
     case .failed:
       stopAsking(.failed)
+    case .cancelled:
+      // Revoked before it ran: whoever revoked it has already moved this view on.
+      break
     }
     emitState()
   }
@@ -184,8 +190,10 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
       requested = nil
       facts.latch = .preempted
     }
+    coordinator.engine.cancelStart(generation)
     if holding == generation { holding = nil }
     liveRun = nil
+    probe.begin(run: nil)
     facts.running = false
     facts.releasing = true
     stopWitness.cameraWanted()
@@ -203,7 +211,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   private func released(_ stopped: Bool) {
     facts.releasing = false
     // The session's own stop: the one fact that may open Stick to paper, if the app stayed in front.
-    stopWitness.released(stopped: stopped, appActive: Self.appIsActive && !facts.concealed)
+    stopWitness.released(stopped: stopped)
     if !stopped { facts.latch = .failed }
     emitState()
   }
@@ -236,7 +244,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
       hideFrames()
       waitForConnection()
     case .orientThenShow:
-      connectionWaits = 0
+      probe.connected()
       applyOrientation()
       previewLayer.isHidden = false
       facts.revealed = true
@@ -244,23 +252,21 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     emitState()
   }
 
+  /// One look per run at a time, a bounded number per run (TraceBuddyConnectionProbe): a look left over from an
+  /// earlier run neither blocks this run's look nor clears it.
   private func waitForConnection() {
-    guard !connectionCheckPending else { return }
-    guard connectionWaits < Self.connectionChecks else {
-      connectionWaits = 0
+    switch probe.needConnection() {
+    case .pending:
+      return
+    case .giveUp:
       conceal()
       stopAsking(.failed)
-      return
-    }
-    connectionWaits += 1
-    connectionCheckPending = true
-    let run = liveRun
-    DispatchQueue.main.asyncAfter(deadline: .now() + Self.connectionCheckInterval) { [weak self] in
-      MainActor.assumeIsolated {
-        guard let self else { return }
-        self.connectionCheckPending = false
-        guard self.facts.running, !self.facts.revealed, self.liveRun == run else { return }
-        self.reveal()
+    case .schedule(let id):
+      DispatchQueue.main.asyncAfter(deadline: .now() + Self.connectionCheckInterval) { [weak self] in
+        MainActor.assumeIsolated {
+          guard let self, self.probe.fired(id), self.facts.running, !self.facts.revealed else { return }
+          self.reveal()
+        }
       }
     }
   }
@@ -286,8 +292,8 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     // paper any more, even if the app is active again before the screen hears of this. A session not yet
     // running gives its grant back; a running one is concealed and released on backgrounding.
     facts.concealed = true
-    stopWitness.resignActive()
-    authority.revokeAll()
+    stopWitness.cameraWanted()
+    authority.resignedActive()
     conceal()
     if requested != nil, !facts.running {
       facts.latch = .inactive
@@ -302,6 +308,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   }
 
   @objc private func appDidBecomeActive() {
+    authority.becameActive()
     appActive = true
     facts.concealed = false
     // Permission may have changed in Settings: a denied latch asks again, and the grant rechecks permission.
@@ -310,19 +317,20 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     reconcile()
   }
 
-  private enum SessionEvent { case interrupted, interruptionEnded, failed }
-
-  private func sessionEvent(_ event: SessionEvent, run: Int) {
-    guard holding != nil, TraceBuddyRunCounter.applies(run, to: liveRun) else { return }
-    switch event {
-    case .interrupted:
+  /// The session's latest state for this view's live run, delivered after that run's start result.
+  private func sessionEvent(_ snapshot: TraceBuddySessionSnapshot) {
+    guard holding != nil else { return }
+    switch TraceBuddySessionAction.of(snapshot, liveRun: liveRun) {
+    case .ignore:
+      return
+    case .conceal:
       facts.interrupted = true
       conceal()
       emitState()
-    case .interruptionEnded:
+    case .reveal:
       facts.interrupted = false
       reveal()
-    case .failed:
+    case .fail:
       conceal()
       stopAsking(.failed)
     }
@@ -373,18 +381,10 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     onCameraState(event)
   }
 
-  /// The token for this release key's verified stop, issued while the app is active; any other state revokes it.
+  /// The intent this release key names, while the authority accepts this view's verified stop for it.
   private func currentToken(stopped: Bool) -> Int? {
-    guard stopped, window != nil, Self.appIsActive, !facts.concealed else {
-      if let current = releaseToken { authority.revoke(current.token) }
-      releaseToken = nil
-      return nil
-    }
-    if let current = releaseToken, current.key == releaseKey { return current.token }
-    if let current = releaseToken { authority.revoke(current.token) }
-    let token = authority.certify()
-    releaseToken = (token, releaseKey)
-    return token
+    certificate.token(stopped: stopped, presentable: window != nil && Self.appIsActive && !facts.concealed,
+                      key: releaseKey, authority: authority)
   }
 
   private static var appIsActive: Bool { UIApplication.shared.applicationState == .active }
@@ -396,6 +396,24 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     case .portraitUpsideDown: return .portraitUpsideDown
     default: return .portrait
     }
+  }
+}
+
+/// Keeps TraceBuddyHandoffAuthority's view of the app's activity, whichever camera views exist. Installed on
+/// the main thread by the first camera view or AR grant; the notifications are posted on the main thread and
+/// handled synchronously, before anything else there.
+@MainActor
+enum TraceBuddyAppActivity {
+  private static var installed = false
+
+  static func install() {
+    guard !installed else { return }
+    installed = true
+    let authority = TraceBuddyHandoffAuthority.shared
+    if UIApplication.shared.applicationState == .active { authority.becameActive() }
+    let center = NotificationCenter.default
+    center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: nil) { _ in authority.resignedActive() }
+    center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: nil) { _ in authority.becameActive() }
   }
 }
 

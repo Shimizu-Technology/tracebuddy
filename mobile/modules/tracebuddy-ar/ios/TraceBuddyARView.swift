@@ -114,6 +114,8 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     cameraGrant.viewChanged(active: active, appeared: hasAppeared, activeChanged: true)
   }
 
+  func setHandoffIntent(_ intent: Int) { cameraGrant.handoffChanged(intent) }
+
   // MARK: Camera grant (TraceBuddyARCameraGrant)
 
   var arSessionRunning: Bool { sessionRunning }
@@ -124,7 +126,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   }
 
   func arCameraUnavailable(_ problem: TraceBuddyARCameraProblem) {
-    emit(session: problem.session, tracking: "unavailable", reason: problem.reason, anchor: "none", placement: "none", message: problem.message)
+    emit(session: problem.session, tracking: "unavailable", reason: problem.reason, anchor: "none", placement: "none", message: problem.message, handoffExpired: problem == .expired)
   }
 
   func arCameraStop(announce: Bool) {
@@ -422,17 +424,18 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     scheduleTrackingLoss()
   }
 
-  private func emit(session: String, tracking: String, reason: String, anchor: String, placement: String, message: String? = nil) {
+  private func emit(session: String, tracking: String, reason: String, anchor: String, placement: String, message: String? = nil, handoffExpired: Bool = false) {
     // Never let preview/anchor callbacks promote a limited camera to normal.
     let authoritativeTracking = tracking == "normal" && !cameraIsNormal ? cameraStateName : tracking
     let authoritativeReason = tracking == "normal" && !cameraIsNormal ? cameraReasonName : reason
     let fresh = session == "running" && candidateIsFresh
-    let payload = [String(resetRevision), String(placeRevision), guideImageUri ?? "", session, authoritativeTracking, authoritativeReason, anchor, placement, String(fresh), message ?? ""].joined(separator: "|")
+    let payload = [String(resetRevision), String(placeRevision), guideImageUri ?? "", session, authoritativeTracking, authoritativeReason, anchor, placement, String(fresh), message ?? "", String(handoffExpired)].joined(separator: "|")
     guard payload != lastPayload else { return }
     lastPayload = payload
     // placeRevision: the latest placement request this view has acted on, so JS can ignore answers to older ones.
     var event: [String: Any] = ["resetRevision": resetRevision, "placeRevision": placeRevision, "guideImageUri": guideImageUri ?? "", "session": session, "tracking": authoritativeTracking, "reason": authoritativeReason, "anchor": anchor, "placement": placement, "candidateFresh": fresh]
     if let message { event["message"] = message }
+    if handoffExpired { event["handoff"] = "expired" }
     onStateChange(event)
   }
 

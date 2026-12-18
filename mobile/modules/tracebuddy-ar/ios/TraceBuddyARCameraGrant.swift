@@ -9,6 +9,8 @@ enum TraceBuddyARCameraProblem {
   case denied
   /// The previous camera couldn't stop.
   case busy
+  /// The switch from the camera screen was interrupted before AR started (TraceBuddyARAdmission).
+  case expired
 
   var session: String { self == .notAsked ? "idle" : "failed" }
   var reason: String { self == .notAsked ? "none" : "unknown" }
@@ -17,6 +19,7 @@ enum TraceBuddyARCameraProblem {
     case .notAsked: return nil
     case .denied: return "Turn on Camera for TraceBuddy in Settings."
     case .busy: return "The camera is still busy. Go back and try again."
+    case .expired: return "The switch was interrupted. Go back and try again."
     }
   }
 }
@@ -36,7 +39,8 @@ protocol TraceBuddyARCameraHost: AnyObject {
 
 /// The private AR view's grant from TraceBuddyCameraCoordinator. The AR session runs only while the view is
 /// active, in a window and the app is active, and only under a grant this object still asked for. Every start
-/// rechecks permission; a release pauses and detaches the session before acknowledging.
+/// rechecks permission, and the first start of a switch from the camera screen admits its handoff intent
+/// (TraceBuddyARAdmission); a release pauses and detaches the session before acknowledging.
 @MainActor
 final class TraceBuddyARCameraGrant: NSObject, TraceBuddyCameraClient, @unchecked Sendable {
   weak var host: TraceBuddyARCameraHost?
@@ -52,11 +56,13 @@ final class TraceBuddyARCameraGrant: NSObject, TraceBuddyCameraClient, @unchecke
   private var resumeWithoutReset = false
   /// Why the view stopped asking; cleared when the view, the app or `active` changes.
   private var latch: String?
+  private var admission = TraceBuddyARAdmission()
 
   var isGranted: Bool { granted != nil }
 
   override init() {
     super.init()
+    TraceBuddyAppActivity.install()
     let center = NotificationCenter.default
     center.addObserver(self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
     center.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
@@ -74,7 +80,13 @@ final class TraceBuddyARCameraGrant: NSObject, TraceBuddyCameraClient, @unchecke
     reconcile()
   }
 
-  private var wantsCamera: Bool { viewWants && appActive && latch == nil }
+  /// The view's `handoffIntent` prop: a switch's intent, or 0 for an explicit route.
+  func handoffChanged(_ intent: Int) {
+    admission.setIntent(intent)
+    reconcile()
+  }
+
+  private var wantsCamera: Bool { viewWants && appActive && latch == nil && admission.mayRequest }
 
   func reconcile() {
     if wantsCamera, requested == nil {
@@ -114,6 +126,13 @@ final class TraceBuddyARCameraGrant: NSObject, TraceBuddyCameraClient, @unchecke
     default:
       latch = "denied"
       host?.arCameraUnavailable(.denied)
+      reconcile()
+      return
+    }
+    // The switch that opened this screen must still stand, right here at the start: an interruption after
+    // navigating ends it, and no later grant, foreground or window change revives it.
+    guard admission.admit(TraceBuddyHandoffAuthority.shared) else {
+      host?.arCameraUnavailable(.expired)
       reconcile()
       return
     }

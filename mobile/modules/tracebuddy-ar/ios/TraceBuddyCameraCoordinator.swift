@@ -58,6 +58,8 @@ final class TraceBuddyCameraCoordinator {
 
   private func deliver(_ effects: [TraceBuddyGrantEffect]) {
     prune()
+    // A generation asked to release can no longer start the session, even with its grant or start still queued.
+    for case .release(let generation, _) in effects { engine.cancelStart(generation) }
     guard !effects.isEmpty else { return }
     DispatchQueue.main.async { [weak self] in
       MainActor.assumeIsolated { self?.apply(effects) }
@@ -97,14 +99,6 @@ final class TraceBuddyCameraCoordinator {
   }
 }
 
-enum TraceBuddyCaptureStart: Sendable {
-  /// The session runs as `run` (TraceBuddyRunCounter); `interrupted` if it was already interrupted at start.
-  case running(run: Int, interrupted: Bool)
-  case noDevice
-  case denied
-  case failed
-}
-
 enum TraceBuddyCaptureError: Error {
   case notRunning
   case stale
@@ -118,13 +112,15 @@ struct TraceBuddyShot: Sendable {
 }
 
 /// The ordinary camera's AVCaptureSession. Everything here runs on one serial queue: configuration, start,
-/// stop and still capture. Stopping bumps the capture epoch, so a still that finishes afterwards is deleted
+/// stop, still capture and sampling the session for its notifications. Starting follows TraceBuddySessionCore,
+/// which this engine drives. Stopping bumps the capture epoch, so a still that finishes afterwards is deleted
 /// instead of returned, and the stop is reported only after every outstanding still has drained.
-final class TraceBuddyCaptureEngine: NSObject, @unchecked Sendable {
+final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @unchecked Sendable {
   let session = AVCaptureSession()
-  /// Bumped on the queue at every start and stop; session notifications read it on arrival.
-  let runs = TraceBuddyRunCounter()
-  private let queue = DispatchQueue(label: "com.shimizutechnology.tracebuddy.camera")
+  private let core = TraceBuddySessionCore(queue: DispatchQueue(label: "com.shimizutechnology.tracebuddy.camera"), deliver: .main)
+  private var queue: DispatchQueue { core.queue }
+  /// Bumped on the queue at every start and stop; session snapshots carry it.
+  var runs: TraceBuddyRunCounter { core.runs }
   private let photoOutput = AVCapturePhotoOutput()
   private let drain = DispatchGroup()
   // Queue-confined.
@@ -138,16 +134,35 @@ final class TraceBuddyCaptureEngine: NSObject, @unchecked Sendable {
     FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("TraceBuddyCamera", isDirectory: true)
   }
 
+  /// On the main thread, under a current grant. `completion` runs on the main queue, before any snapshot of the
+  /// run it started.
   func start(generation: Int, completion: @escaping @Sendable (TraceBuddyCaptureStart) -> Void) {
-    queue.async {
-      guard AVCaptureDevice.authorizationStatus(for: .video) == .authorized else { return completion(.denied) }
-      guard self.configureIfNeeded() else { return completion(self.hasDevice ? .failed : .noDevice) }
-      self.epoch += 1
-      self.liveGeneration = generation
-      let run = self.runs.next()
-      if !self.session.isRunning { self.session.startRunning() }
-      completion(self.session.isRunning ? .running(run: run, interrupted: self.session.isInterrupted) : .failed)
-    }
+    core.start(generation: generation, driver: self, completion: completion)
+  }
+
+  /// On the main thread, when the grant is given back or asked for: a start still queued never runs.
+  func cancelStart(_ generation: Int) {
+    core.gate.revoke(generation)
+  }
+
+  /// From any thread: an AVFoundation notification. `handler` runs on the main queue in order with start results.
+  func observe(_ kind: TraceBuddySessionSnapshot.Kind, handler: @escaping @Sendable (TraceBuddySessionSnapshot) -> Void) {
+    core.observe(kind, driver: self, handler: handler)
+  }
+
+  // TraceBuddySessionDriver, on the queue.
+  var authorized: Bool { AVCaptureDevice.authorizationStatus(for: .video) == .authorized }
+  var isRunning: Bool { session.isRunning }
+  var isInterrupted: Bool { session.isInterrupted }
+  func startRunning() { session.startRunning() }
+
+  func configure() -> TraceBuddyConfigureResult {
+    configureIfNeeded() ? .ready : (hasDevice ? .failed : .noDevice)
+  }
+
+  func beginRun(generation: Int) {
+    epoch += 1
+    liveGeneration = generation
   }
 
   /// Stops the session and waits for outstanding stills. `stopped` is false only if the session still runs.

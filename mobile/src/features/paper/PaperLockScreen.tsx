@@ -15,7 +15,7 @@ import { captureRef, releaseCapture } from 'react-native-view-shot'
 import { scheduleOnRN } from 'react-native-worklets'
 
 import TraceBuddyARView from '../../../modules/tracebuddy-ar/src/TraceBuddyARView'
-import { isTraceBuddyARSupported } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
+import { endCameraHandoff, isTraceBuddyARSupported } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
 import { prepareARGuide } from '../ar/arGuideCapture'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
 import { usePictureLine } from '../../data/usePictureLine'
@@ -38,7 +38,7 @@ import { fitPage } from './paperModel'
 import { canDrawInstead, drawOnScreenInstead } from './paperNavigation'
 import { paperTheme } from './paperTheme'
 import { CameraPermissionScreen } from './PermissionCard'
-import { pictureRouteParams, resolvePaperPicture } from './paperPicture'
+import { pictureRouteParams, resolvePaperPicture, stickHandoffIntent } from './paperPicture'
 import type { PaperParams, PaperPicture } from './paperPicture'
 import { useCameraAccess } from './useCameraAccess'
 import { useChildModeGuard } from './useChildModeGuard'
@@ -87,8 +87,11 @@ function GuideTexture({ target, picture, guideSvg, preset, onReady, onError }: {
 export function PaperLockScreen({ params }: { params: PaperParams }) {
   const picture = useMemo(() => resolvePaperPicture(params, currentDrawingImageUri), [params])
   const [supported] = useState(() => Platform.OS === 'ios' && isTraceBuddyARSupported())
+  const handoff = stickHandoffIntent(params)
+  // Leaving Stick to paper ends the switch that opened it.
+  useEffect(() => () => endCameraHandoff(handoff), [handoff])
   if (!picture || !supported) return <Redirect href={{ pathname: '/paper/[id]', params: pictureRouteParams(params) }} />
-  return <PaperLockSession key={picture.key} picture={picture} params={params} />
+  return <PaperLockSession key={picture.key} picture={picture} params={params} handoff={handoff} />
 }
 
 /**
@@ -97,7 +100,7 @@ export function PaperLockScreen({ params }: { params: PaperParams }) {
  * Placing, child mode and the celebration are separate states (paperLockModel), so nothing can start
  * child mode behind Done or after a reset.
  */
-function PaperLockSession({ picture, params }: { picture: PaperPicture; params: PaperParams }) {
+function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture; params: PaperParams; handoff: number }) {
   const insets = useSafeAreaInsets()
   const window = useWindowDimensions()
   const reduceMotion = useReduceMotion()
@@ -120,6 +123,16 @@ function PaperLockSession({ picture, params }: { picture: PaperPicture; params: 
   const livePose = useRef<ARPose | null>(null)
   const [owner] = useState(() => ({}))
   const navigation = useNavigation()
+  // The switch that opened this screen was interrupted before AR started (or the route names no valid one): go
+  // back to the same picture on the camera screen, which gives its camera back. Never a blank screen.
+  const leftExpired = useRef(false)
+  const leaveExpired = useCallback(() => {
+    if (leftExpired.current) return
+    leftExpired.current = true
+    if (router.canGoBack()) router.back()
+    else router.replace({ pathname: '/paper/[id]', params: pictureRouteParams(params) })
+  }, [params])
+  useEffect(() => { if (handoff < 0) leaveExpired() }, [handoff, leaveExpired])
   const [toast, setToast] = useState<string | null>(null)
   const [opacity, setOpacity] = useState<number>(paperTheme.fade.initial)
   const fade = useSharedValue<number>(paperTheme.fade.initial)
@@ -316,7 +329,7 @@ function PaperLockSession({ picture, params }: { picture: PaperPicture; params: 
         onReady={() => { if (expectedGuide.current.key === guideKey) setReadyKey(guideKey) }} onError={() => setErrorKey(guideKey)} /> : null}
       <GestureDetector gesture={gesture}>
         <View style={StyleSheet.absoluteFill}>
-          {guideUri ? (
+          {guideUri && handoff >= 0 ? (
             <TraceBuddyARView
               key={guideUri}
               style={StyleSheet.absoluteFill}
@@ -332,7 +345,12 @@ function PaperLockSession({ picture, params }: { picture: PaperPicture; params: 
               paperHeightMeters={page.heightMeters}
               placeRevision={stick.attempt}
               resetRevision={resetRevision}
+              handoffIntent={handoff}
               onStateChange={(event) => {
+                if (event.nativeEvent.handoff === 'expired') {
+                  leaveExpired()
+                  return
+                }
                 const next = normalizeARNativeState(event.nativeEvent)
                 // Events from an earlier reset or guide belong to another session; ignore them.
                 if (!isCurrentAREvent(next, expectedReset.current, expectedGuide.current.uri)) return

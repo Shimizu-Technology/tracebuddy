@@ -279,6 +279,9 @@ On paper's ordinary preview and guide-free Snap now run on the native camera coo
 - Hold the device in landscape on first launch and watch the first frames: no black preview stays up, and if the camera never shows frames the card offers Try again.
 - When "The camera didn’t start" shows, confirm Stick to paper doesn't start from a More sheet that was already open, and that Try again brings back only the ordinary preview.
 - In Stick to paper without camera permission, confirm Close returns to On paper with the same picture.
+- Tap Stick to paper and, the moment the screen changes, lock and unlock the device (or pull Control Center down and up). Confirm Stick to paper never starts its camera, returns to On paper with the same picture and the preview running, and doesn't start AR when you come back later. A new tap on Stick to paper then works.
+- Interrupt the ordinary camera repeatedly while it is starting (Control Center, a call, Siri), including on a cold start in landscape. Confirm the preview always ends showing frames or offering Try again, never a stuck black preview, and that switching to Stick to paper and back right afterwards also ends with a live preview.
+- Open the private dev kit's "Open Stick to paper" entry and confirm AR still starts there without going through On paper.
 - Repeat the switch and photo cases in landscape, with Larger Text at the largest accessibility size and with VoiceOver: the waiting, busy and camera cards scroll to their buttons, each card's title is announced once, and no locked control is reachable.
 
 Pass if only one camera runs at a time, no stale frame or photo appears, every failure has Try again or a way back, and no cancelled photo or switch comes back.

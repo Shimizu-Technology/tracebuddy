@@ -5,6 +5,8 @@
 //     mobile/modules/tracebuddy-ar/ios/TraceBuddyCameraGrantLedger.swift \
 //     mobile/modules/tracebuddy-ar/ios/TraceBuddyPreviewGate.swift \
 //     mobile/modules/tracebuddy-ar/ios/TraceBuddyCameraLifecycle.swift \
+//     mobile/modules/tracebuddy-ar/ios/TraceBuddySessionCore.swift \
+//     mobile/modules/tracebuddy-ar/tests/CameraSessionChecks.swift \
 //     mobile/modules/tracebuddy-ar/tests/CameraGrantLedgerCheck.swift && /tmp/camera-grant-check
 import Foundation
 
@@ -175,76 +177,35 @@ struct CameraGrantLedgerCheck {
       expect(TraceBuddyCameraReport.state(stopping) == "blocked", "a preempted view never reports a handoff stop")
     }
 
-    // 9b. The stop witness: a stop belongs to one uninterrupted attempt.
+    // 9b. The stop witness: the view's own session, stopped or never held, since it last wanted the camera.
     do {
       var witness = TraceBuddyStopWitness()
-      witness.newAttempt()
-      witness.released(stopped: true, appActive: true)
-      expect(witness.verified, "the session's own stop for this attempt")
-      witness.resignActive()
-      expect(!witness.verified, "resigning active forgets it")
-      witness.idle(appActive: true)
-      expect(!witness.verified, "coming back with the same attempt doesn't re-verify an idle view")
-      witness.released(stopped: true, appActive: true)
-      expect(!witness.verified, "nor a release that finishes after coming back")
-      witness.newAttempt()
-      witness.idle(appActive: true)
-      expect(witness.verified, "a new attempt (Try again) in this active period verifies the idle view")
+      witness.released(stopped: true)
+      expect(witness.verified, "the session's own stop")
       witness.cameraWanted()
       expect(!witness.verified, "asking for the camera again ends it")
-      witness.released(stopped: false, appActive: true)
+      witness.released(stopped: false)
       expect(!witness.verified, "a failed stop is never a stop")
-      witness.released(stopped: true, appActive: false)
-      expect(!witness.verified, "nor one finishing while the app is inactive")
+      witness.idle()
+      expect(witness.verified, "an idle view holds nothing")
     }
 
-    // 10. The release authority: one valid token, used once, revoked by resigning active even if the app
-    //     becomes active again before JavaScript asks, and a newer stop replaces an older one.
-    do {
-      let authority = TraceBuddyReleaseAuthority()
-      let first = authority.certify()
-      authority.revokeAll() // willResignActive, delivered before JavaScript hears of it
-      expect(!authority.consume(first), "a stop before an interruption opens nothing, even after coming back")
-      let second = authority.certify()
-      let third = authority.certify()
-      expect(!authority.consume(second), "an older stop is superseded")
-      expect(authority.consume(third), "the current stop opens Stick to paper")
-      expect(!authority.consume(third), "once")
-      let fourth = authority.certify()
-      authority.revoke(third)
-      expect(authority.consume(fourth), "revoking a spent token leaves the current one")
-      let fifth = authority.certify()
-      authority.revoke(fifth)
-      expect(!authority.consume(fifth), "a new attempt or a camera request revokes it")
-      // Consumed from another thread while the main thread revokes: exactly one side wins, never both.
-      for _ in 0..<200 {
-        let token = authority.certify()
-        let group = DispatchGroup()
-        let won = NSLock()
-        var consumed = false
-        DispatchQueue.global().async(group: group) {
-          if authority.consume(token) { won.lock(); consumed = true; won.unlock() }
-        }
-        authority.revokeAll()
-        group.wait()
-        _ = consumed
-        expect(!authority.consume(token), "a token never survives a consume or a revoke")
-      }
-    }
-
-    // 11. Session notifications carry the run they arrived for. An interruption, its end or a runtime error from
-    //     an earlier run (or one posted after the stop) changes nothing in the newer session.
+    // 11. Session snapshots carry the run they were sampled in. An interruption, its end or a runtime error from
+    //     an earlier run (or one sampled after the stop) changes nothing in the newer session.
     do {
       let runs = TraceBuddyRunCounter()
+      let applies = { (run: Int, live: Int?) in
+        TraceBuddySessionAction.of(.init(run: run, kind: .interruptionEnded, interrupted: false), liveRun: live) != .ignore
+      }
       let first = runs.next() // start
-      expect(TraceBuddyRunCounter.applies(runs.current, to: first), "a notification for the live run applies")
+      expect(applies(runs.current, first), "a snapshot of the live run applies")
       runs.next() // stop
       let late = runs.current
       let second = runs.next() // a new start
-      expect(!TraceBuddyRunCounter.applies(first, to: second), "a stale interruption doesn't touch the new session")
-      expect(!TraceBuddyRunCounter.applies(late, to: second), "nor one posted between the stop and the new start")
-      expect(!TraceBuddyRunCounter.applies(second, to: nil), "nor any after the view let go")
-      // Notifications arriving on several threads read a consistent run.
+      expect(!applies(first, second), "a stale interruption doesn't touch the new session")
+      expect(!applies(late, second), "nor one sampled between the stop and the new start")
+      expect(!applies(second, nil), "nor any after the view let go")
+      // Snapshots sampled on several threads read a consistent run.
       let group = DispatchGroup()
       for _ in 0..<8 { DispatchQueue.global().async(group: group) { for _ in 0..<500 { _ = runs.current } } }
       for _ in 0..<500 { runs.next() }
@@ -252,6 +213,7 @@ struct CameraGrantLedgerCheck {
       expect(runs.current == second + 500, "the counter is consistent across threads")
     }
 
+    CameraSessionChecks.run()
     print("native camera grant checks passed")
   }
 }

@@ -24,8 +24,9 @@ export type NativeCameraEvent = {
   /** The app was active when the event was sent. Builds before #93's review fixes leave it out. */
   foreground?: boolean;
   /**
-   * With `stopped` only: the one-use native token for this verified stop (TraceBuddyReleaseAuthority). Builds
-   * before the #93 recheck leave it out, and then nothing opens Stick to paper.
+   * With `stopped` only: the handoff intent (the release key) while the native authority accepts this view's
+   * verified stop for it (TraceBuddyHandoffAuthority). Builds before the #93 recheck leave it out, and then
+   * nothing opens Stick to paper.
    */
   releaseToken?: number;
 };
@@ -40,8 +41,9 @@ export type TraceBuddyCameraHandle = {
 export type TraceBuddyCameraViewProps = {
   active: boolean;
   /**
-   * Identifies one attempt to stop this camera for Stick to paper; Try again is a new attempt with a new key.
-   * Echoed in every state event, so the screen can match a "stopped" (or a failed stop) to the attempt it made.
+   * Identifies one attempt to stop this camera for Stick to paper: the native handoff intent that Start or Try
+   * again opened, or a number that names no intent. Echoed in every state event, so the screen can match a
+   * "stopped" (or a failed stop) to the attempt it made.
    */
   releaseKey: number;
   onCameraState?: (event: { nativeEvent: NativeCameraEvent }) => void;

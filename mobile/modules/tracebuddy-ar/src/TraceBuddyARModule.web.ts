@@ -10,7 +10,13 @@ export function canAuthorizeCameraRelease() {
   return false;
 }
 
-/** The web has no native camera stop to certify: Stick to paper never opens from it. */
-export function consumeCameraRelease(): boolean {
+/** The web has no native camera to hand off: Stick to paper never opens from it. */
+export function beginCameraHandoff(): number {
+  return 0;
+}
+
+export function departCameraHandoff(): boolean {
   return false;
 }
+
+export function endCameraHandoff() {}

@@ -60,83 +60,163 @@ enum TraceBuddyCameraReport {
   }
 }
 
-/// Whether the ordinary preview's own session is verifiably stopped for the screen's current stop attempt
-/// (release key), within one uninterrupted active interval. Resigning active forgets it and taints the attempt:
-/// neither a release that finishes after coming back nor an idle view re-verifies it. Only a new attempt from the
-/// screen (a new release key: Try again, or a new Stick to paper) starts clean.
+/// Whether the ordinary preview's own session is verifiably stopped: its release acknowledged success, or it
+/// never held one, and it hasn't asked for the camera since. Which intent that stop may serve, and whether the
+/// app stayed in front since that intent, is TraceBuddyHandoffAuthority's decision.
 struct TraceBuddyStopWitness: Equatable, Sendable {
   private(set) var verified = false
-  private var attemptInterrupted = false
 
-  /// The screen made a new stop attempt (a new release key).
-  mutating func newAttempt() { attemptInterrupted = false }
-
-  /// The view asked for the camera or was granted it: nothing is stopped.
+  /// The view asked for the camera or was granted it, or the app resigned active: nothing is verified.
   mutating func cameraWanted() { verified = false }
 
-  /// The app resigned active.
-  mutating func resignActive() {
-    verified = false
-    attemptInterrupted = true
-  }
-
   /// This view's release finished. `stopped` is the session's own answer.
-  mutating func released(stopped: Bool, appActive: Bool) {
-    verified = stopped && appActive && !attemptInterrupted
-  }
+  mutating func released(stopped: Bool) { verified = stopped }
 
   /// The view holds nothing and runs nothing (it never started, or only waited).
-  mutating func idle(appActive: Bool) {
-    if appActive && !attemptInterrupted { verified = true }
+  mutating func idle() { verified = true }
+}
+
+/// One intentional switch from the ordinary preview to Stick to paper, from the tap to the AR camera's first
+/// start. Start and Try again open an intent on the JavaScript thread, and only while the app is natively
+/// active; resigning active ends every intent not yet admitted, on the main thread, before JavaScript hears of
+/// it, and coming back restores none. Each later step checks the same intent: the preview certifies its verified
+/// stop for it, JavaScript departs with it right before navigating, and the AR view admits it at its first camera
+/// start. A short lock serializes every call; nothing waits for the main thread.
+final class TraceBuddyHandoffAuthority: @unchecked Sendable {
+  static let shared = TraceBuddyHandoffAuthority()
+
+  enum Phase: Equatable, Sendable {
+    /// Waiting for the preview's verified stop.
+    case awaitingStop
+    /// The preview certified its stop for this intent.
+    case stopped
+    /// JavaScript is navigating to Stick to paper with it.
+    case departed
+    /// The AR view started its camera under it: from here the AR screen owns the camera like any other.
+    case admitted
+  }
+
+  private let lock = NSLock()
+  private var active = false
+  private var issued = 0
+  private var intent: (id: Int, phase: Phase)?
+
+  private func locked<T>(_ body: () -> T) -> T {
+    lock.lock()
+    defer { lock.unlock() }
+    return body()
+  }
+
+  /// didBecomeActive (or the first look at the app). Restores no intent.
+  func becameActive() { locked { active = true } }
+
+  /// willResignActive: every intent short of admission ends.
+  func resignedActive() {
+    locked {
+      active = false
+      if intent?.phase != .admitted { intent = nil }
+    }
+  }
+
+  /// A new intent for Start or Try again, replacing any other; nil while the app isn't active.
+  func begin() -> Int? {
+    locked {
+      guard active else { return nil }
+      issued += 1
+      intent = (issued, .awaitingStop)
+      return issued
+    }
+  }
+
+  /// Cancel, Back, leaving: this intent ends wherever it is.
+  func end(_ id: Int) { locked { if intent?.id == id { intent = nil } } }
+
+  /// The preview's verified stop, for the intent it was asked to stop for. True while that intent is current.
+  func certifyStop(_ id: Int) -> Bool {
+    locked {
+      guard active, let current = intent, current.id == id else { return false }
+      if current.phase == .awaitingStop { intent = (id, .stopped) }
+      return intent?.phase == .stopped
+    }
+  }
+
+  /// The preview no longer reports that stop (it wants the camera, or lost its window).
+  func uncertify(_ id: Int) { locked { if let current = intent, current.id == id, current.phase == .stopped { intent = (id, .awaitingStop) } } }
+
+  /// JavaScript, right before navigating: true once, for a certified intent while the app is active.
+  func depart(_ id: Int) -> Bool {
+    locked {
+      guard active, let current = intent, current.id == id, current.phase == .stopped else { return false }
+      intent = (id, .departed)
+      return true
+    }
+  }
+
+  /// The AR view at its camera start: true for the departed intent while the app is active, and again for a
+  /// later AR view on the same admitted screen (a new guide). False for anything ended, replaced or interrupted.
+  func admit(_ id: Int) -> Bool {
+    locked {
+      guard let current = intent, current.id == id else { return false }
+      if current.phase == .admitted { return true }
+      guard active, current.phase == .departed else { return false }
+      intent = (id, .admitted)
+      return true
+    }
   }
 }
 
-/// The one stop that may open Stick to paper. The ordinary preview certifies its verified stop only while the
-/// app is active; resigning active revokes it at once on the main thread, before JavaScript hears anything, and
-/// coming back doesn't restore it. JavaScript consumes the token right before it navigates, from its own thread:
-/// a short lock, no main-thread hop. At most one token is valid, and each is used once.
-final class TraceBuddyReleaseAuthority: @unchecked Sendable {
-  static let shared = TraceBuddyReleaseAuthority()
+/// What the ordinary preview's reported state carries as its token: the release key, while the view reports a
+/// verified stop it can present (in a window, the app active and nothing concealed) and the authority certifies
+/// that stop for the key's intent. Any other report withdraws an earlier certification. Whichever order the
+/// `active` and `releaseKey` props arrive in, only the report made with both in place carries the token.
+struct TraceBuddyStopCertificate: Equatable, Sendable {
+  private(set) var certified: Int?
 
-  private let lock = NSLock()
-  private var issued = 0
-  private var valid: Int?
+  mutating func token(stopped: Bool, presentable: Bool, key: Int, authority: TraceBuddyHandoffAuthority) -> Int? {
+    if let earlier = certified, !stopped || earlier != key {
+      authority.uncertify(earlier)
+      certified = nil
+    }
+    guard stopped, presentable, authority.certifyStop(key) else { return nil }
+    certified = key
+    return key
+  }
+}
 
-  /// A new token for a verified stop. Any earlier token is no longer valid.
-  func certify() -> Int {
-    lock.lock()
-    defer { lock.unlock() }
-    issued += 1
-    valid = issued
-    return issued
+/// The private AR view's part in a handoff. Its `handoffIntent` prop says whether it was opened by one (a
+/// positive intent) or by an explicit route that needs none (0, the private dev kit). Until the prop arrives the
+/// view doesn't ask for the camera, so the order in which React Native sets `active` and `handoffIntent` can't
+/// start AR on the wrong terms. A handoff that fails admission expires for good: no foreground, window or prop
+/// change revives it.
+struct TraceBuddyARAdmission: Equatable, Sendable {
+  private(set) var intent: Int?
+  private(set) var admitted = false
+  private(set) var expired = false
+
+  /// The view may ask the camera coordinator for a grant.
+  var mayRequest: Bool { intent != nil && !expired }
+
+  /// A negative value names no valid intent: it expires at once.
+  mutating func setIntent(_ value: Int) {
+    guard intent != value else { return }
+    intent = value
+    admitted = false
+    if value < 0 { expired = true }
   }
 
-  func revoke(_ token: Int) {
-    lock.lock()
-    defer { lock.unlock() }
-    if valid == token { valid = nil }
-  }
-
-  /// The app resigned active or went away: no earlier stop opens anything.
-  func revokeAll() {
-    lock.lock()
-    defer { lock.unlock() }
-    valid = nil
-  }
-
-  /// True once, for the currently valid token.
-  func consume(_ token: Int) -> Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    guard valid == token else { return false }
-    valid = nil
-    return true
+  /// At the grant, right before the AR session runs. False expires the handoff.
+  mutating func admit(_ authority: TraceBuddyHandoffAuthority) -> Bool {
+    guard let intent, !expired else { return false }
+    if intent == 0 || admitted { return true }
+    admitted = authority.admit(intent)
+    expired = !admitted
+    return admitted
   }
 }
 
 /// Numbers each run of the capture session. The engine bumps it on its queue whenever it starts or stops the
-/// session; a notification from AVFoundation, which can arrive on any thread, reads it on arrival and carries it
-/// to the main actor, where only the view's live run applies it.
+/// session, and tags each session snapshot with it there; only the view's live run applies a snapshot
+/// (TraceBuddySessionAction).
 final class TraceBuddyRunCounter: @unchecked Sendable {
   private let lock = NSLock()
   private var value = 0
@@ -154,7 +234,4 @@ final class TraceBuddyRunCounter: @unchecked Sendable {
     value += 1
     return value
   }
-
-  /// A session notification from `run` still describes the view's live session.
-  static func applies(_ run: Int, to liveRun: Int?) -> Bool { liveRun == run }
 }

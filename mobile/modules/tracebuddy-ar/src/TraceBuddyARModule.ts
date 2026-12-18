@@ -12,7 +12,9 @@ export function isTraceBuddyARSupported() {
 
 const camera = requireOptionalNativeModule<{
   hasCameraCoordinator?: () => boolean;
-  consumeCameraRelease?: (token: number) => boolean;
+  beginCameraHandoff?: () => number;
+  departCameraHandoff?: (intent: number) => boolean;
+  endCameraHandoff?: (intent: number) => void;
 }>('TraceBuddyCamera');
 
 /** This build has the native camera coordinator (iOS only). Older builds keep expo-camera and no Stick to paper. */
@@ -20,20 +22,43 @@ export function hasTraceBuddyCamera() {
   return camera?.hasCameraCoordinator?.() ?? false;
 }
 
-/** This build can certify the ordinary camera's stop for Stick to paper. Older builds never open it. */
+/** This build can bind a switch to Stick to paper to the native active period. Older builds never open it. */
 export function canAuthorizeCameraRelease() {
-  return typeof camera?.consumeCameraRelease === 'function';
+  return typeof camera?.beginCameraHandoff === 'function' && typeof camera?.departCameraHandoff === 'function';
+}
+
+function call<T>(run: () => T, fallback: T) {
+  try {
+    return run();
+  } catch {
+    return fallback;
+  }
 }
 
 /**
- * Uses the native token for the ordinary camera's verified stop. True once, and only if the app hasn't resigned
- * active since that stop, even if JavaScript hasn't heard about it yet. False on older builds or without a token.
+ * Opens a native handoff intent for Start or Try again, bound to the app's current native active period. 0 when
+ * the app isn't natively active (even if JavaScript hasn't heard yet) or on older builds.
  */
-export function consumeCameraRelease(token: number | undefined) {
-  if (token === undefined || !camera?.consumeCameraRelease) return false;
-  try {
-    return camera.consumeCameraRelease(token) === true;
-  } catch {
-    return false;
-  }
+export function beginCameraHandoff(): number {
+  const begin = camera?.beginCameraHandoff;
+  if (!begin) return 0;
+  const intent = call(() => begin(), 0);
+  return typeof intent === 'number' && intent > 0 ? intent : 0;
+}
+
+/**
+ * Right before navigating to Stick to paper: true once, for the intent whose verified stop the preview
+ * certified, and only if the app hasn't resigned active since that intent began.
+ */
+export function departCameraHandoff(intent: number | undefined): boolean {
+  const depart = camera?.departCameraHandoff;
+  if (!intent || !depart) return false;
+  return call(() => depart(intent), false) === true;
+}
+
+/** Cancel, Back or leaving Stick to paper: the intent ends wherever it is. */
+export function endCameraHandoff(intent: number | undefined) {
+  const end = camera?.endCameraHandoff;
+  if (!intent || !end) return;
+  call(() => end(intent), undefined);
 }

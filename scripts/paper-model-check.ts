@@ -10,7 +10,7 @@ import {
 import type { GuideSetup } from '../mobile/src/features/paper/paperModel'
 import { paperTheme } from '../mobile/src/features/paper/paperTheme'
 import { paramsForPicture, resolvePicture } from '../mobile/src/data/catalog'
-import { pictureRouteParams, resolvePaperPicture } from '../mobile/src/features/paper/paperPicture'
+import { pictureRouteParams, resolvePaperPicture, stickHandoffIntent } from '../mobile/src/features/paper/paperPicture'
 
 const close = (actual: number, expected: number, message?: string) => assert.ok(Math.abs(actual - expected) < 1e-6, message ?? `${actual} ≈ ${expected}`)
 const phone = { width: 390, height: 844 }
@@ -227,5 +227,17 @@ assert.deepEqual(
   'Draw and Stick to paper get the picture params, and nothing else',
 )
 assert.deepEqual(pictureRouteParams({ id: 'my-name', text: 'Leon' }), { id: 'my-name', text: 'Leon' })
+
+// The Stick to paper route's handoff intent (#93): On paper's positive intent, 0 for the dev kit's explicit route,
+// and -1 (never admitted) for anything else. Picture params never carry it on to other routes.
+{
+  assert.equal(stickHandoffIntent({ id: 'happy-crab', handoff: '7' }), 7)
+  assert.equal(stickHandoffIntent({ id: 'happy-crab', level: 'simple' }), 0, 'the dev kit route needs no handoff')
+  for (const bad of ['0', '-3', '1.5', 'x', '', ' 2', '9999999999999999']) {
+    assert.equal(stickHandoffIntent({ id: 'happy-crab', handoff: bad }), -1, `"${bad}" names no intent`)
+  }
+  assert.equal(stickHandoffIntent({ id: 'happy-crab', handoff: ['4', '5'] }), 4)
+  assert.equal(pictureRouteParams({ id: 'happy-crab', handoff: '7' }).handoff, undefined, 'Draw instead and redirects drop it')
+}
 
 console.log('Paper model checks passed.')

@@ -8,10 +8,13 @@ public final class TraceBuddyCameraModule: Module {
     // Lets JavaScript tell this build from one made before the camera coordinator existed.
     Function("hasCameraCoordinator") { true }
 
-    // Right before On paper opens Stick to paper: true once, for the ordinary preview's current verified stop,
-    // and never after the app resigned active since. Runs on the JavaScript thread under a short lock; it never
-    // waits for the main thread.
-    Function("consumeCameraRelease") { (token: Int) -> Bool in TraceBuddyReleaseAuthority.shared.consume(token) }
+    // A switch to Stick to paper (TraceBuddyHandoffAuthority). These run on the JavaScript thread under a short
+    // lock and never wait for the main thread. Start and Try again open an intent, 0 while the app isn't active;
+    // right before navigating, depart is true once for the intent whose verified stop the preview certified,
+    // and never after the app resigned active since; end drops it (cancel, Back, leaving Stick to paper).
+    Function("beginCameraHandoff") { () -> Int in TraceBuddyHandoffAuthority.shared.begin() ?? 0 }
+    Function("departCameraHandoff") { (intent: Int) -> Bool in TraceBuddyHandoffAuthority.shared.depart(intent) }
+    Function("endCameraHandoff") { (intent: Int) in TraceBuddyHandoffAuthority.shared.end(intent) }
 
     View(TraceBuddyCameraView.self) {
       Events("onCameraState")
