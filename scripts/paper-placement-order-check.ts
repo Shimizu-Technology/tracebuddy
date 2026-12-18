@@ -43,6 +43,10 @@ struct Phone {
   var guide: String?
   var log: [String] = []
   var everLocked: [Int] = []
+  /// The message JS shows from the latest report (TraceBuddyARView.emit while running: its own, else the guidance).
+  var shown: String?
+  var running = true
+  mutating func report(_ own: String?) { shown = flow.message(own) }
 
   init(marker: Bool = false) {
     self.marker = marker
@@ -76,8 +80,8 @@ struct Phone {
     }
     switch flow.ledger.request(request, now: now) {
     case .ignored: return
-    case .relocked: log.append("relocked")
-    case .refused: guide = nil; log.append("refused")
+    case .relocked: log.append("relocked"); report(nil)
+    case .refused: guide = nil; log.append("refused"); report(nil)
     case .accepted: update()
     }
   }
@@ -86,12 +90,16 @@ struct Phone {
     guard flow.ledger.cancel(through: revision, now: now) else { return }
     flow.dropRelock(through: revision)
     if !flow.ledger.holdsLock { guide = nil; flow.dropReading() }
+    if flow.ledger.pending == nil { report(nil) }
   }
   mutating func confirmRelock() {
     switch flow.takeRelock(check) {
     case nil, .waiting?: return
     case .lost?: lose(stale ? "frames stopped" : "lost")
-    case .ready(let request)?: if flow.ledger.request(request, now: now) != .ignored { log.append(flow.ledger.holdsLock ? "relocked" : "refused") }
+    case .ready(let request)?:
+      let answer = flow.ledger.request(request, now: now)
+      if answer == .relocked { flow.recovered() }
+      if answer != .ignored { log.append(flow.ledger.holdsLock ? "relocked" : "refused"); report(nil) }
     }
   }
   mutating func consumeBreaks() -> Bool {
@@ -103,23 +111,52 @@ struct Phone {
     return false
   }
   mutating func lose(_ why: String) {
+    let message: String? = why == "frames stopped" ? "stall" : why == "marker" ? "marker" : nil
     guide = nil
     flow.dropReading()
+    flow.lost(guidance: message)
     _ = flow.ledger.evidenceLost(now: now)
     _ = flow.refuseRelock(now: now)
     log.append(why)
+    report(message)
+  }
+  // session(_:didFailWithError:), on the delegate queue, then its main-actor task (applyFailure)
+  mutating func fail() {
+    stream.recordFailure()
+    holds?.fail()
+  }
+  mutating func applyFailure() {
+    guard stream.takeFailure() else { return }
+    running = false
+    guide = nil
+    flow.recovered()
+    _ = flow.ledger.sessionEnded(now: now)
+    _ = flow.refuseRelock(now: now)
+    log.append("failed")
+    shown = "failed"
+  }
+  // resetSession / startSessionIfPossible: a new run
+  mutating func restart() {
+    guide = nil
+    flow.recovered()
+    _ = flow.ledger.sessionEnded(now: now)
+    _ = flow.refuseRelock(now: now)
+    stream.restart(at: now, marker: marker)
+    holds?.resume()
+    running = true
   }
   mutating func observe(_ paper: String?, at time: Double) {
     guard flow.ledger.isAfterInvalidation(time) else { return }
     switch flow.ledger.evaluate(observedAt: time, found: paper != nil, canPlace: paper != nil, now: now) {
     case .waiting: return
-    case .nothing, .retired: guide = nil; flow.dropReading(); log.append("no paper")
-    case .preview: guide = paper; log.append("preview")
-    case .locked(let attempt): guide = paper; everLocked.append(attempt); log.append("locked \(attempt)")
+    case .nothing, .retired: flow.recovered(guidance: marker ? "marker" : nil); guide = nil; flow.dropReading(); log.append("no paper"); report(marker ? "marker" : nil)
+    case .preview: flow.recovered(); guide = paper; log.append("preview"); report(nil)
+    case .locked(let attempt): flow.recovered(); guide = paper; everLocked.append(attempt); log.append("locked \(attempt)"); report(nil)
     }
   }
   // updatePlacement
   mutating func update() {
+    guard running else { return }
     if consumeBreaks() { return }
     confirmRelock()
     guard let frame = current, frame.normal, !stale else { return lose("lost") }
@@ -334,6 +371,107 @@ do {
   a.publish(first.flow.ledger)
   expect(!registry.holds(view: 1, session: firstSession, attempt: 1), "T3: a new key replaces the old one")
   expect(registry.holds(view: 7, session: second.session, attempt: 1), "T3: and only its own")
+}
+
+// G (finding on c563c21). A stall or a missing marker keeps its recovery guidance on every later acknowledgement of
+// it (a refused relock or tap, a cancellation), not generic text, until real recovery clears it.
+do {
+  // A relock stalls while waiting for its frame: frames stopped, then the loss and the refusal; still that guidance.
+  var phone = lockedSession()
+  phone.show(10 + hz)
+  relock(&phone)
+  phone.now = 10.7
+  phone.update()
+  expect(phone.flow.ledger.cancelledThrough == 2 && phone.shown == "stall", "G: a stalled deferred relock ends showing frames stopped (\(String(describing: phone.shown)))")
+  phone.place(.init(attempt: 3, origin: .init(view: 1, session: phone.flow.ledger.session - 1)))
+  expect(phone.flow.ledger.cancelledThrough == 3 && phone.shown == "stall", "G: a refused stale tap is acknowledged, guidance kept")
+  phone.cancel(through: 4)
+  expect(phone.flow.ledger.cancelledThrough == 4 && phone.shown == "stall", "G: a cancellation is acknowledged, guidance kept")
+  phone.show(10.8)
+  phone.deliver(10.8)
+  expect(phone.log.last == "preview" || phone.shown == "stall", "G: (a gap is still a stall)")
+  phone.show(10.8 + hz)
+  phone.deliver(10.8 + hz)
+  expect(phone.log.last == "preview" && phone.shown == nil, "G: real recovery clears it")
+}
+do {
+  // The relock lands after a stall, before the watchdog: refused, acknowledged, with frames stopped.
+  var phone = lockedSession()
+  phone.now = 10.6
+  relock(&phone)
+  expect(phone.flow.ledger.cancelledThrough == 2 && phone.shown == "stall", "G: a stalled relock before the watchdog keeps frames stopped")
+}
+do {
+  // consumeBreaks: a delivered gap voids a pending tap; the later acknowledgement of a stale tap keeps the guidance.
+  var phone = running(through: 10)
+  let tap = TraceBuddyPlaceRequest(attempt: 1, origin: phone.flow.ledger.origin)
+  phone.show(10.6)
+  phone.place(tap)
+  phone.deliver(10.6)
+  expect(phone.shown == "stall", "G: the gap says frames stopped")
+  phone.place(.init(attempt: 2, origin: tap.origin))
+  expect(phone.flow.ledger.cancelledThrough == 2 && phone.shown == "stall", "G: the refusal of a tap from before the gap keeps it")
+}
+do {
+  // Marker: a held marker lock is lost; the refused relock keeps "show the marker"; a recovered marker clears it.
+  var phone = lockedSession(marker: true)
+  phone.show(10 + hz, paper: nil)
+  phone.deliver(10 + hz, tracked: false)
+  expect(!phone.flow.ledger.holdsLock && phone.shown == "marker", "G marker: the lost marker lock says show the marker")
+  relock(&phone)
+  expect(phone.flow.ledger.cancelledThrough == 2 && phone.shown == "marker", "G marker: the refused relock keeps it")
+  phone.show(10 + 2 * hz)
+  phone.deliver(10 + 2 * hz)
+  expect(phone.log.last == "preview" && phone.shown == nil, "G marker: the marker back clears it")
+}
+
+// F (finding on c563c21). ARKit's failure is recorded on the delegate queue before the hop: a normal frame after it
+// can't Lock or relock and JS can't admit a held answer. Its main-actor task ends only the run that failed.
+for restartFirst in [false, true] {
+  let registry = TraceBuddyPlacementHolds()
+  let publisher = TraceBuddyPlacementHoldPublisher(registry: registry)
+  var phone = lockedSession()
+  phone.holds = publisher
+  phone.flow.dropReading()
+  let held = phone.flow.ledger.session
+  expect(registry.holds(view: 1, session: held, attempt: 1), "F: held before the failure")
+  phone.fail()
+  expect(!registry.holds(view: 1, session: held, attempt: 1), "F: JS can't admit the hold once the delegate recorded the failure")
+  if restartFirst {
+    // Reset before the main task runs: the old failure must not end the replacement run.
+    phone.now = 10.05
+    phone.restart()
+    let base = 10.1
+    for i in 0...3 { phone.show(base + Double(i) * hz); phone.deliver(base + Double(i) * hz) }
+    expect(phone.log.last == "preview", "F restart first: the new run previews")
+    phone.place(.init(attempt: 2, origin: phone.flow.ledger.origin))
+    expect(phone.everLocked == [1, 2] && registry.holds(view: 1, session: phone.flow.ledger.session, attempt: 2), "F restart first: and locks")
+    phone.applyFailure()
+    expect(phone.running && phone.flow.ledger.holdsLock && registry.holds(view: 1, session: phone.flow.ledger.session, attempt: 2),
+           "F restart first: the old failure leaves the replacement run alone")
+    continue
+  }
+  // A fresh normal frame reaches the main actor before the failure task.
+  let before = phone.log.count
+  phone.show(10 + hz)
+  relock(&phone)
+  expect(!phone.flow.ledger.holdsLock && phone.flow.ledger.cancelledThrough == 2, "F: no relock after the failure")
+  phone.show(10 + 2 * hz)
+  phone.deliver(10 + hz)
+  phone.deliver(10 + 2 * hz)
+  phone.place(.init(attempt: 3, origin: phone.flow.ledger.origin))
+  phone.show(10 + 3 * hz)
+  phone.deliver(10 + 3 * hz)
+  expect(phone.everLocked == [1] && phone.flow.reading == nil && !phone.log[before...].contains("preview"), "F: nothing is read, previewed or locked on a failed run")
+  expect(!registry.holds(view: 1, session: phone.flow.ledger.session, attempt: 3), "F: nothing to admit")
+  phone.applyFailure()
+  expect(!phone.running && phone.shown == "failed" && phone.flow.ledger.cancelledThrough >= 3, "F: the run ends, every request acknowledged")
+  // Recovery: Reset restarts the run; a fresh preview and tap lock and publish again.
+  phone.now = 10.2
+  phone.restart()
+  for i in 0...3 { phone.show(10.25 + Double(i) * hz); phone.deliver(10.25 + Double(i) * hz) }
+  phone.place(.init(attempt: 4, origin: phone.flow.ledger.origin))
+  expect(phone.everLocked == [1, 4] && registry.holds(view: 1, session: phone.flow.ledger.session, attempt: 4), "F: recovers after Reset")
 }
 
 // O1 (review of d782127). A relock confirms the hold only through the frame that is newest when it arrives.
@@ -563,6 +701,17 @@ const lock = (state: StickState, overrides: Partial<Extract<StickEvent, { type: 
   assert.match(source(`${ios}/TraceBuddyARModule.swift`), /Function\("holdsPlacement"\) \{ \(view: Int, session: Int, attempt: Int\) -> Bool in\s*\n\s*TraceBuddyPlacementHolds\.shared\.holds\(/,
     'T3: JS reads it synchronously (a Function, not an AsyncFunction), never from the main thread')
   assert.doesNotMatch(source(`${ios}/TraceBuddyPlacementHolds.swift`), /DispatchQueue\.main|MainActor/, 'T3: no main-thread wait')
+  // F: the failure is recorded before the hop, and its task applies only this run's failure.
+  const failure = between('didFailWithError', 'func applyFailure')
+  assert.ok(failure.indexOf('evidence.recordFailure()') >= 0 && failure.indexOf('holdPublisher.fail()') >= 0
+    && failure.indexOf('holdPublisher.fail()') < failure.indexOf('Task {'), 'F: recorded and revoked on the delegate queue')
+  assert.match(body('applyFailure'), /guard evidence\.takeFailure\(\) else \{ return \}/, 'F: a restart since then forgot it')
+  assert.ok(body('startSessionIfPossible').indexOf('evidence.restart(') < body('startSessionIfPossible').indexOf('holdPublisher.resume()'), 'F: a new run resumes publishing')
+  // G: running reports keep the guidance; losses set it; real recovery clears it.
+  assert.match(body('emit'), /let message = session == "running" \? flow\.message\(message\) : message/)
+  assert.match(body('loseEvidence'), /flow\.lost\(guidance: message\)/)
+  for (const step of ['case .preview:', 'case .locked:']) assert.match(body('observe').slice(body('observe').indexOf(step)), /flow\.recovered\(\)/)
+  assert.match(body('invalidateTracking'), /flow\.recovered\(\)/)
   assert.doesNotMatch(source(`${ios}/TraceBuddyARViewPlacement.swift`) + source(`${ios}/TraceBuddyARPlacementFlow.swift`), /(var|let) \w+: ARFrame|\[ARFrame\]/, 'no ARFrame is kept')
   assert.match(body('consumeBreaks'), /guard placementMode == \.marker, let missedAt = breaks\.markerMissedAt/, 'O3: only marker mode has marker misses')
   assert.match(body('consumeBreaks'), /observe\(nil, observedAt: missedAt/, 'O3: a coalesced miss goes through the ledger')

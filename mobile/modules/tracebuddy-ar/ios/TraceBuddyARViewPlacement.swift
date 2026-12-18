@@ -69,7 +69,9 @@ extension TraceBuddyARView {
     case .lost?:
       loseUnverified()
     case .ready(let request)?:
-      if flow.ledger.request(request, now: CACurrentMediaTime()) != .ignored { emitPlacementState() }
+      let answer = flow.ledger.request(request, now: CACurrentMediaTime())
+      if answer == .relocked { flow.recovered() }
+      if answer != .ignored { emitPlacementState() }
     }
   }
 
@@ -147,6 +149,7 @@ extension TraceBuddyARView {
   func loseEvidence(message: String? = nil) {
     clearCandidate()
     let now = CACurrentMediaTime()
+    flow.lost(guidance: message)
     if flow.ledger.evidenceLost(now: now) { reticle.isHidden = false }
     _ = flow.refuseRelock(now: now)
     emit(session: "running", tracking: cameraStateName, reason: cameraReasonName, anchor: "none", placement: "none", message: message)
@@ -165,15 +168,19 @@ extension TraceBuddyARView {
     case .waiting:
       return
     case .nothing, .retired:
+      // A verified frame: the old guidance is over; a missing marker says what to show.
+      flow.recovered(guidance: marker ? markerMissMessage : nil)
       clearCandidate()
       emit(session: "running", tracking: cameraStateName, reason: cameraReasonName, anchor: "none", placement: "none", message: marker ? markerMissMessage : nil)
     case .preview:
       guard let transform, candidateIsFresh else { return }
+      flow.recovered()
       guideRoot.setTransformMatrix(transform, relativeTo: nil)
       guideRoot.isEnabled = true
       emit(session: "running", tracking: "normal", reason: "none", anchor: marker ? "markerFound" : "surfaceFound", placement: "preview")
     case .locked:
       guard let transform else { return }
+      flow.recovered()
       reticle.isHidden = true
       guideRoot.setTransformMatrix(transform, relativeTo: nil)
       guideRoot.isEnabled = true

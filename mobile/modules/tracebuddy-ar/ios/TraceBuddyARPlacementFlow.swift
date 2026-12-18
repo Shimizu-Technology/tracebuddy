@@ -33,6 +33,21 @@ struct TraceBuddyPlacementFlow<Transform> {
   private(set) var relock: TraceBuddyPlaceRequest?
   private(set) var relockThrough = -Double.infinity
 
+  /// What to do after the latest break (frames stopped, marker not seen), kept on every later report of it,
+  /// including the acknowledgement of a request refused or cancelled because of it, until real recovery.
+  private(set) var guidance: String?
+
+  /// Evidence broke; a break without its own guidance keeps the one already shown.
+  mutating func lost(guidance message: String?) {
+    if let message { guidance = message }
+  }
+
+  /// A verified observation, a confirmed hold or a new run: the old guidance no longer applies (a miss may set new).
+  mutating func recovered(guidance message: String? = nil) { guidance = message }
+
+  /// The message a running report shows: its own, else the current guidance.
+  func message(_ own: String?) -> String? { own ?? guidance }
+
   /// Whether a request asks to confirm the hold this view has now; anything else goes straight to the ledger.
   func confirmsHold(_ request: TraceBuddyPlaceRequest) -> Bool {
     request.relocks > 0 && ledger.holdsLock && request.attempt > ledger.requested && request.attempt > ledger.cancelledThrough

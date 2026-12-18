@@ -29,6 +29,11 @@ final class TraceBuddyPlacementHolds: @unchecked Sendable {
     entries[view] = Entry(owner: owner, hold: hold)
   }
 
+  fileprivate func revoke(owner: ObjectIdentifier) {
+    lock.lock(); defer { lock.unlock() }
+    for (key, entry) in entries where entry.owner == owner { entries[key] = Entry(owner: owner, hold: nil) }
+  }
+
   fileprivate func withdraw(owner: ObjectIdentifier) {
     lock.lock(); defer { lock.unlock() }
     entries = entries.filter { $0.value.owner != owner }
@@ -39,14 +44,31 @@ final class TraceBuddyPlacementHolds: @unchecked Sendable {
 /// the view (which owns this) goes away. Published from the main actor only.
 final class TraceBuddyPlacementHoldPublisher: @unchecked Sendable {
   private let registry: TraceBuddyPlacementHolds
+  private let lock = NSLock()
   private var view: Int?
+  private var failed = false
 
   init(registry: TraceBuddyPlacementHolds = .shared) { self.registry = registry }
 
-  /// Only a hold in the ledger's current session counts; a new key replaces this view's old one.
+  /// Only a hold in the ledger's current session counts; a new key replaces this view's old one. Nothing is held
+  /// while the run has failed.
   func publish(_ ledger: TraceBuddyPlacementLedger) {
-    registry.publish(ledger.holdsLock ? ledger.locked : nil, view: ledger.view, replacing: view, owner: ObjectIdentifier(self))
+    lock.lock(); defer { lock.unlock() }
+    registry.publish(failed || !ledger.holdsLock ? nil : ledger.locked, view: ledger.view, replacing: view, owner: ObjectIdentifier(self))
     view = ledger.view
+  }
+
+  /// ARKit failed the run (from the delegate queue, before any hop): every hold of this view is void at once.
+  func fail() {
+    lock.lock(); defer { lock.unlock() }
+    failed = true
+    registry.revoke(owner: ObjectIdentifier(self))
+  }
+
+  /// A new run starts: holds publish again as the ledger makes them.
+  func resume() {
+    lock.lock(); defer { lock.unlock() }
+    failed = false
   }
 
   deinit { registry.withdraw(owner: ObjectIdentifier(self)) }

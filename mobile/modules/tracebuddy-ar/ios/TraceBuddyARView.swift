@@ -55,7 +55,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   // Placement attempts, their origin and cancellation, and readings and relocks waiting for their frame (#94);
   // isLocked only while this session's placement holds. Every change publishes the hold for JS's admission check.
   var flow = TraceBuddyPlacementFlow<simd_float4x4>() { didSet { holdPublisher.publish(flow.ledger) } }
-  private let holdPublisher = TraceBuddyPlacementHoldPublisher()
+  nonisolated private let holdPublisher = TraceBuddyPlacementHoldPublisher()
   var isLocked: Bool { flow.ledger.holdsLock }
   var sessionGeneration: Int { flow.ledger.session }
   private var resetRevision = 0
@@ -204,7 +204,9 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
 
     invalidateTracking()
     sessionStartedAt = CACurrentMediaTime()
+    // A new run: an earlier run's failure, losses and guidance no longer count.
     evidence.restart(at: sessionStartedAt, marker: placementMode == .marker)
+    holdPublisher.resume()
     let config = makeConfiguration()
     var options: ARSession.RunOptions = []
     if resetTracking { options = [.resetTracking, .removeExistingAnchors] }
@@ -268,6 +270,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     // A lost, interrupted or restarted session voids its placements and refuses a waiting relock; the next emit
     // acknowledges it to JS.
     let now = CACurrentMediaTime()
+    flow.recovered()
     if flow.ledger.sessionEnded(now: now) { reticle.isHidden = false }
     if flow.refuseRelock(now: now) { emitPlacementState() }
   }
@@ -315,6 +318,8 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     let authoritativeReason = tracking == "normal" && !cameraIsNormal ? cameraReasonName : reason
     let fresh = session == "running" && candidateIsFresh
     lastSessionName = session
+    // A running report keeps the guidance for the latest break until real recovery (TraceBuddyPlacementFlow).
+    let message = session == "running" ? flow.message(message) : message
     let payload = [String(flow.ledger.view), String(flow.ledger.session), String(resetRevision), String(flow.ledger.requested), String(flow.ledger.cancelledThrough), guideImageUri ?? "", session, authoritativeTracking, authoritativeReason, anchor, placement, String(fresh), message ?? "", String(handoffExpired)].joined(separator: "|")
     guard payload != lastPayload else { return }
     lastPayload = payload
@@ -405,12 +410,20 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     startSessionIfPossible(resetTracking: false)
   }
 
+  /// Recorded on the delegate queue before the hop: from now on this run has no evidence (a normal frame can't place
+  /// or confirm) and no hold of it can be admitted by JS. The main actor then ends the run, unless a restart since
+  /// has replaced it (the restart forgot this failure).
   nonisolated func session(_ session: ARSession, didFailWithError error: Error) {
-    Task { @MainActor [weak self] in
-      self?.sessionRunning = false
-      self?.invalidateTracking()
-      self?.emit(session: "failed", tracking: "unavailable", reason: "unknown", anchor: "none", placement: "none", message: "Tracking stopped. Reset Paper Lock or use Camera Trace.")
-    }
+    evidence.recordFailure()
+    holdPublisher.fail()
+    Task { @MainActor [weak self] in self?.applyFailure() }
+  }
+
+  private func applyFailure() {
+    guard evidence.takeFailure() else { return }
+    sessionRunning = false
+    invalidateTracking()
+    emit(session: "failed", tracking: "unavailable", reason: "unknown", anchor: "none", placement: "none", message: "Tracking stopped. Reset Paper Lock or use Camera Trace.")
   }
 
   nonisolated func sessionShouldAttemptRelocalization(_ session: ARSession) -> Bool { true }

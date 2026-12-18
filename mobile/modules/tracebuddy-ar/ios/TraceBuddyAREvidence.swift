@@ -42,6 +42,9 @@ struct TraceBuddyEvidenceStream {
   private(set) var trackingNormal: Bool?
   private var breaks = Breaks()
   private var interruption = Interruption()
+  /// ARKit reported this run failed: no evidence counts until a new run (restart).
+  private(set) var failed = false
+  private var failurePending = false
 
   init(lifetime: Double) { self.lifetime = lifetime }
 
@@ -53,6 +56,8 @@ struct TraceBuddyEvidenceStream {
     trackingNormal = nil
     breaks = Breaks()
     interruption = Interruption()
+    failed = false
+    failurePending = false
   }
 
   mutating func setMarker(_ value: Bool) { marker = value }
@@ -81,6 +86,20 @@ struct TraceBuddyEvidenceStream {
     if active { interruption.began = true; breaks.lost = true }
   }
 
+  /// ARKit failed this run, recorded on the delegate queue before the hop: terminal for the run, even if a normal
+  /// frame follows. A restart before the main actor takes it forgets it, so it can't end the replacement run.
+  mutating func recordFailure() {
+    failed = true
+    failurePending = true
+    breaks.lost = true
+  }
+
+  /// Whether this run's failure still needs to be applied; reported once.
+  mutating func takeFailure() -> Bool {
+    defer { failurePending = false }
+    return failurePending
+  }
+
   /// Every break since the last call, once.
   mutating func takeBreaks() -> Breaks {
     defer { breaks = Breaks() }
@@ -99,7 +118,7 @@ struct TraceBuddyEvidenceStream {
   /// `currentFrame` is the newest frame the session shows now, which must still be fresh and normal. Breaks must
   /// have been taken (and acted on) first.
   func continuity(through target: Double, currentFrame: Double?, currentNormal: Bool, now: Double) -> Continuity {
-    guard let currentFrame, currentNormal, now - currentFrame <= lifetime, trackingNormal != false else { return .lost }
+    guard !failed, let currentFrame, currentNormal, now - currentFrame <= lifetime, trackingNormal != false else { return .lost }
     guard !breaks.any else { return .lost }
     if let lastFrame, lastFrame >= target, trackingNormal == true { return .continuous }
     // The target frame never reached the delegate within its lifetime: no evidence for it.
@@ -110,7 +129,7 @@ struct TraceBuddyEvidenceStream {
   /// the lifetime before it. A recovered frame after an undelivered gap is never read under the identity from
   /// before the gap; the gap is acted on when it is delivered.
   func mayRead(_ timestamp: Double) -> Bool {
-    guard let lastFrame else { return false }
+    guard !failed, let lastFrame else { return false }
     return timestamp - lastFrame <= lifetime
   }
 }
@@ -144,6 +163,8 @@ final class TraceBuddyEvidenceMonitor<State>: @unchecked Sendable {
     lock.lock(); stream.record(trackingNormal: normal); state = value; lock.unlock()
   }
   func record(interrupted active: Bool) { locked { $0.record(interrupted: active) } }
+  func recordFailure() { locked { $0.recordFailure() } }
+  func takeFailure() -> Bool { locked { $0.takeFailure() } }
   func takeBreaks() -> TraceBuddyEvidenceStream.Breaks { locked { $0.takeBreaks() } }
   func takeInterruption() -> TraceBuddyEvidenceStream.Interruption { locked { $0.takeInterruption() } }
   /// The latest tracking state delivered in this run, nil before the first.
