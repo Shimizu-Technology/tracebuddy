@@ -45,7 +45,7 @@ export function createPreferenceReader<T>(read: () => Promise<T>, onChange: (rea
   }
 
   return {
-    reading: () => reading,
+    reading: () => focused ? reading : loadingReading,
     focus() {
       focused = true
       if (reading.status === 'ready') set({ status: 'loading', shown: shownValue(reading) })

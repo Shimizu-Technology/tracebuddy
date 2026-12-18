@@ -1,5 +1,5 @@
 import { useFocusEffect } from 'expo-router'
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { useWindowDimensions } from 'react-native'
 
 import type { SavedPracticeSession } from '../../practiceStorageModel'
@@ -39,26 +39,47 @@ export function useDrawingLibrary() {
   const { width, height } = useWindowDimensions()
   const [drawings, setDrawings] = useState<SavedPracticeSession[]>()
   const [failed, setFailed] = useState(false)
-  const [reloadToken, setReloadToken] = useState(0)
+  const [refreshing, setRefreshing] = useState(false)
+  const retry = useRef<(() => void) | null>(null)
 
   useFocusEffect(useCallback(() => {
     let current = true
-    if (reloadToken) setFailed(false)
+    let pending = false
     // Match the legacy migration's dimensions for pre-v2 pixel paths.
     const legacySize = { width: Math.max(1, width - 20), height: Math.max(430, height - 280) }
-    let unreadable = false
-    void previousWorkStorage.loadPreviousWorkSessionsWithLegacyMigration(legacySize, () => current, () => { unreadable = true }).then((sessions) => {
-      if (current) {
+
+    async function load() {
+      if (!current || pending) return
+      // Keep the last result and its notice until this read actually settles.
+      pending = true
+      setRefreshing(true)
+      let unreadable = false
+      try {
+        const sessions = await previousWorkStorage.loadPreviousWorkSessionsWithLegacyMigration(
+          legacySize, () => current, () => { unreadable = true },
+        )
+        if (!current) return
         setDrawings(sessions)
         setFailed(unreadable)
-        if (!orphanSweepStarted) {
+        if (!unreadable && !orphanSweepStarted) {
           orphanSweepStarted = true
           void cleanupOrphanedDrawingImages()
         }
+      } catch {
+        if (current) setFailed(true)
+      } finally {
+        pending = false
+        if (current) setRefreshing(false)
       }
-    }).catch(() => { if (current) setFailed(true) })
-    return () => { current = false }
-  }, [width, height, reloadToken]))
+    }
 
-  return { drawings, failed, reload: () => setReloadToken((token) => token + 1) }
+    retry.current = load
+    void load()
+    return () => {
+      current = false
+      retry.current = null
+    }
+  }, [width, height]))
+
+  return { drawings, failed, refreshing, reload: () => retry.current?.() }
 }

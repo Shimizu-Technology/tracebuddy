@@ -5,7 +5,7 @@ import { createArtFavoritePreference } from '../mobile/src/data/favoritePreferen
 import { artFavoritesKey } from '../mobile/src/data/storageKeys.ts'
 import { drawingLessonForPicture } from '../shared/lessons/drawingLessons.ts'
 import {
-  advanceLibraryRetry, featuredSubjectIds, homeStyle, idleRetry, layoutStyle, pictureOpening, wordsStyle, recentWork, searchSubjects, startLibraryRetry, subjectsFor,
+  featuredSubjectIds, homeStyle, layoutStyle, pictureOpening, wordsStyle, recentWork, searchSubjects, subjectsFor,
   thumbnailSide,
 } from '../mobile/src/features/home/homeModel.ts'
 import { previewSide, styleChoice, styleLabel, subjectHasLesson } from '../mobile/src/features/picture/subjectModel.ts'
@@ -169,20 +169,5 @@ for (const width of [320, 390, 1280]) {
   assert.ok(side <= 84 && side > 0)
 }
 assert.equal(thumbnailSide(card(1280), 4, 8, 84), 84)
-
-// Try again on a library notice keeps the notice until the reload answers (see useLibraryRetry).
-const failedFirst = startLibraryRetry<string>({ kind: 'failed' }, undefined)
-assert.deepEqual(failedFirst, { phase: 'requested', notice: 'failed', drawings: undefined })
-const running = advanceLibraryRetry(failedFirst, undefined, false)
-assert.equal(running.phase, 'running')
-assert.equal(advanceLibraryRetry(failedFirst, undefined, true), failedFirst, 'unchanged until the reload starts')
-assert.equal(advanceLibraryRetry(running, undefined, false), running, 'still reading')
-assert.equal(advanceLibraryRetry(running, undefined, true), idleRetry, 'failed again: the notice comes back enabled')
-assert.equal(advanceLibraryRetry(running, ['a'], false), idleRetry, 'answered')
-const some = ['a']
-const partial = startLibraryRetry<string>({ kind: 'ready', preview: some, count: 1, partial: true }, some)
-assert.equal(partial.phase === 'requested' && partial.notice, 'partial')
-assert.equal(advanceLibraryRetry(advanceLibraryRetry(partial, some, false), ['a', 'b'], false), idleRetry)
-assert.equal(startLibraryRetry<string>({ kind: 'ready', preview: some, count: 1, partial: false }, some), idleRetry)
 
 console.log('home model check passed')

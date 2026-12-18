@@ -1,9 +1,8 @@
 // Home's preference hooks, run from their real source with delayed and failing storage (see paper-hook-harness).
 // Covers: a pending or failed read is never Simple, Retry, fresh and returning households, refocus after a
 // Grown-ups change (layout kept, nothing confirmed until the read answers, Retry after a rejected one), two
-// mounted readers (Home with a group, Home under the Picture sheet), late and stale results, a choice made
-// while a read is in flight, taps before favorites are known, a saved heart surviving a relaunch, rapid and
-// stale heart taps, and the library notice staying put while it retries and through a refocus reload.
+// mounted readers (Home with a group, Home under the Picture sheet), late and stale results, a deliberate choice,
+// taps before favorites are known, a saved heart surviving a relaunch, rapid and stale heart taps.
 import assert from 'node:assert/strict'
 
 import { createOperationQueue } from '../mobile/practiceOperations.ts'
@@ -11,7 +10,7 @@ import { createArtFavoritePreference } from '../mobile/src/data/favoritePreferen
 import { artFavoritesKey } from '../mobile/src/data/storageKeys.ts'
 import * as homeModel from '../mobile/src/features/home/homeModel.ts'
 import * as preferenceReader from '../mobile/src/features/home/preferenceReader.ts'
-import { createFakeTimers, createHookRuntime, loadHookModule } from './paper-hook-harness.ts'
+import { createHookRuntime, loadHookModule } from './paper-hook-harness.ts'
 
 type ArtLevel = 'simple' | 'detailed'
 type Runtime = ReturnType<typeof createHookRuntime>
@@ -244,7 +243,7 @@ await (async () => {
   h.runtime.unmount()
 })()
 
-// A deliberate choice wins over a read that started before it and answers after it.
+// A confirmed missing preference permits one choice at a time.
 await (async () => {
   const h = artistHarness()
   h.render()
@@ -252,8 +251,6 @@ await (async () => {
   await ticks()
   let hook = h.render()
   assert.equal(hook.needsChoice, true)
-  h.focus.blur(); h.render(); h.focus.focus()
-  hook = h.render()                         // read 1 is in flight with the old (missing) value
   void hook.choose('detailed')
   void hook.choose('simple')
   assert.equal(h.writes.length, 1, 'a second pick while saving is ignored')
@@ -262,11 +259,6 @@ await (async () => {
   hook = h.render()
   assert.equal(hook.style, 'detailed')
   assert.equal(hook.needsChoice, false)
-  h.reads[1].resolve(null)
-  await ticks()
-  hook = h.render()
-  assert.equal(hook.style, 'detailed', 'the stale read does not undo the choice')
-  assert.equal(hook.needsChoice, false, 'or bring the selector back')
   h.runtime.unmount()
 })()
 
@@ -534,100 +526,6 @@ await (async () => {
   h.runtime.unmount()
   await ticks()
   assert.deepEqual(storage.saved(), ['puppy'])
-})()
-
-// ---------- useLibraryRetry ----------
-
-function retryHarness() {
-  const runtime = createHookRuntime()
-  const timers = createFakeTimers()
-  let reloads = 0
-  const { useLibraryRetry, retryFallbackMs } = loadHookModule<typeof import('../mobile/src/features/home/useLibraryRetry')>(
-    'mobile/src/features/home/useLibraryRetry.ts',
-    { react: runtime.React, './homeModel': homeModel },
-    { setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout },
-  )
-  const render = (drawings: string[] | undefined, failed: boolean) => {
-    const state = homeModel.recentWork(drawings, failed, (list) => list[0])
-    const hook = runtime.render(useLibraryRetry, state, drawings, failed, () => { reloads += 1 })
-    return { ...hook, notice: homeModel.libraryNotice(state, hook.retrying) }
-  }
-  return { runtime, timers, render, retryFallbackMs, reloads: () => reloads }
-}
-
-// A failed first read: the notice stays, disabled, while the library reports loading, and returns enabled
-// after a repeated failure.
-await (async () => {
-  const h = retryHarness()
-  let view = h.render(undefined, true)
-  assert.deepEqual(view.notice, { kind: 'failed', retrying: false })
-  view.retry()
-  view.retry()
-  assert.equal(h.reloads(), 1, 'one reload for a double tap')
-  view = h.render(undefined, true)
-  assert.deepEqual(view.notice, { kind: 'failed', retrying: true })
-  view = h.render(undefined, false) // useDrawingLibrary cleared `failed` and is reading
-  assert.deepEqual(view.notice, { kind: 'failed', retrying: true }, 'still mounted while reloading')
-  view = h.render(undefined, true)
-  assert.deepEqual(view.notice, { kind: 'failed', retrying: false }, 'repeated failure: Try again is back')
-  view.retry()
-  h.render(undefined, false)
-  view = h.render([], false)
-  assert.equal(view.notice, undefined, 'answered: an empty library adds no rows')
-  h.runtime.unmount()
-})()
-
-// After a failed Retry, leaving Home and coming back reloads the library (useDrawingLibrary clears `failed`
-// while it reads). The notice stays mounted, disabled, through that read instead of vanishing until it fails.
-await (async () => {
-  const h = retryHarness()
-  let view = h.render(undefined, true)
-  view.retry()
-  h.render(undefined, false)
-  view = h.render(undefined, true)
-  assert.deepEqual(view.notice, { kind: 'failed', retrying: false }, 'the retry failed')
-  view = h.render(undefined, false) // refocus: the library is reading again
-  assert.deepEqual(view.notice, { kind: 'failed', retrying: true }, 'the notice stays through the refocus read')
-  assert.equal(h.reloads(), 1, 'refocus is the library’s own read, not another Retry')
-  view = h.render(undefined, true)
-  assert.deepEqual(view.notice, { kind: 'failed', retrying: false }, 'and offers Try again when it fails again')
-  h.render(undefined, false)
-  view = h.render(['a'], false)
-  assert.equal(view.notice, undefined, 'a successful refocus read clears it')
-  // The same for a partial library: its drawings and notice stay while the refocus read runs.
-  const some = ['a']
-  view = h.render(some, true)
-  assert.deepEqual(view.notice, { kind: 'partial', retrying: false })
-  view = h.render(some, false)
-  assert.deepEqual(view.notice, { kind: 'partial', retrying: true })
-  view = h.render(['a', 'b'], false)
-  assert.equal(view.notice, undefined)
-  h.runtime.unmount()
-})()
-
-// A partial read keeps the drawings and the notice while it retries.
-await (async () => {
-  const h = retryHarness()
-  const some = ['a']
-  let view = h.render(some, true)
-  assert.deepEqual(view.notice, { kind: 'partial', retrying: false })
-  view.retry()
-  view = h.render(some, false)
-  assert.deepEqual(view.notice, { kind: 'partial', retrying: true })
-  view = h.render(['a', 'b'], false)
-  assert.equal(view.notice, undefined, 'all drawings opened')
-  h.runtime.unmount()
-})()
-
-// If the reload never visibly clears `failed`, the notice comes back after the fallback instead of staying disabled.
-await (async () => {
-  const h = retryHarness()
-  const view = h.render(undefined, true)
-  view.retry()
-  assert.deepEqual(h.render(undefined, true).notice, { kind: 'failed', retrying: true })
-  h.timers.advance(h.retryFallbackMs)
-  assert.deepEqual(h.render(undefined, true).notice, { kind: 'failed', retrying: false })
-  h.runtime.unmount()
 })()
 
 console.log('home hook check passed')

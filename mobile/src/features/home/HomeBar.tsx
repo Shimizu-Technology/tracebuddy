@@ -24,22 +24,35 @@ type Props = {
 // My drawings keeps its icon and words at every text size. Nothing is capped: at the largest sizes the words
 // wrap and the count moves below them instead of being shrunk or clipped.
 export function HomeBar({ count, searching, onSearch, rail, wordmark }: Props) {
-  const { width } = useWindowDimensions()
+  const { width, fontScale } = useWindowDimensions()
+  const stacked = !rail && width < theme.layout.threeColumns && fontScale >= theme.layout.stackedHeaderFontScale
   const label = count === undefined ? 'My drawings' : `My drawings, ${count === 1 ? '1 saved' : `${count} saved`}`
+  const search = <CanvasButton glyph={MagnifyingGlassIcon} label="Search pictures" selected={searching}
+    style={styles.adultButton} onPress={onSearch} />
+  const grownUps = <CanvasButton glyph={UserIcon} label="Grown-ups" style={styles.adultButton} onPress={() => router.push('/grown-ups')} />
+  const gallery = (
+    <PressTarget accessibilityLabel={label} onPress={() => router.push('/drawings')}
+      style={[styles.drawings, rail && styles.railDrawings, stacked && styles.wideDrawings]}>
+      <Icon glyph={ImagesSquareIcon} />
+      <Text variant="body" style={[styles.bold, styles.drawingsText]}>
+        {stacked && count ? `My drawings (${count})` : 'My drawings'}
+      </Text>
+      {!stacked && !!count && (
+        <View style={styles.count}>
+          <Text variant="label" style={[styles.bold, styles.countText]}>{count}</Text>
+        </View>
+      )}
+    </PressTarget>
+  )
+  if (stacked) return (
+    <View style={[styles.bar, styles.stackedBar]}>
+      <View style={[styles.actions, styles.tools]}>{search}{grownUps}</View>
+      {gallery}
+    </View>
+  )
   const actions = (
     <View style={[styles.actions, rail && styles.railActions]}>
-      <CanvasButton glyph={MagnifyingGlassIcon} label="Search pictures" selected={searching} style={styles.adultButton} onPress={onSearch} />
-      <PressTarget accessibilityLabel={label} onPress={() => router.push('/drawings')}
-        style={[styles.drawings, rail && styles.railDrawings]}>
-        <Icon glyph={ImagesSquareIcon} />
-        <Text variant="body" style={[styles.bold, styles.drawingsText]}>My drawings</Text>
-        {!!count && (
-          <View style={styles.count}>
-            <Text variant="label" style={[styles.bold, styles.countText]}>{count}</Text>
-          </View>
-        )}
-      </PressTarget>
-      <CanvasButton glyph={UserIcon} label="Grown-ups" style={styles.adultButton} onPress={() => router.push('/grown-ups')} />
+      {search}{gallery}{grownUps}
     </View>
   )
   if (rail) return (
@@ -72,6 +85,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row', alignItems: 'center', justifyContent: 'flex-end', gap: theme.space.sm,
     paddingHorizontal: theme.space.lg, paddingBottom: theme.space.sm,
   },
+  stackedBar: { flexDirection: 'column', alignItems: 'stretch' },
+  tools: { justifyContent: 'space-between' },
+  wideDrawings: { flexWrap: 'nowrap', paddingHorizontal: theme.space.sm, borderRadius: theme.radius.tile },
   rail: { flexShrink: 0 },
   railContent: { paddingHorizontal: theme.space.sm, paddingVertical: theme.space.sm },
   actions: { flexDirection: 'row', flexShrink: 1, gap: theme.space.sm, alignItems: 'center', justifyContent: 'flex-end' },

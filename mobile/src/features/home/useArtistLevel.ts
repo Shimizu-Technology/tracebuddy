@@ -5,7 +5,7 @@ import { Alert } from 'react-native'
 import { readArtistLevel, writeArtistLevel } from '../../data/artistLevel'
 import type { ArtLevel } from '../../data/catalog'
 import { homeStyle, layoutStyle, pictureOpening } from './homeModel'
-import { createPreferenceReader, loadingReading, shownValue } from './preferenceReader'
+import { createPreferenceReader, loadingReading, readyValue } from './preferenceReader'
 import type { PreferenceReading } from './preferenceReader'
 
 // The household's Who's drawing choice, shared by Home, the picture groups and My words. A screen only gets a
@@ -25,11 +25,12 @@ export function useArtistLevel() {
   useFocusEffect(useCallback(() => reader.focus(), [reader]))
 
   const choose = useCallback(async (level: ArtLevel) => {
-    if (saving.current) return
+    const initial = reader.reading()
+    if (saving.current || readyValue(initial) !== null) return
     saving.current = true
     try {
       await writeArtistLevel(level)
-      if (mounted.current) reader.commit(level)
+      if (mounted.current && reader.reading() === initial) reader.commit(level)
     } catch {
       if (mounted.current) Alert.alert('Could not save your choice', 'Try choosing an artist again.')
     } finally {
@@ -42,7 +43,7 @@ export function useArtistLevel() {
     style: homeStyle(reading),
     layoutStyle: layoutStyle(reading),
     opening: pictureOpening(reading),
-    needsChoice: shownValue(reading)?.value === null,
+    needsChoice: readyValue(reading) === null,
     retry: reader.retry,
     choose,
   }

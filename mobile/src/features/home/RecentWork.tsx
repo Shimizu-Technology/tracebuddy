@@ -9,14 +9,13 @@ import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { DrawingThumbnail } from '../drawings/DrawingThumbnail'
-import { libraryNotice, recentPreviewCount, thumbnailSide } from './homeModel'
+import { recentPreviewCount, thumbnailSide } from './homeModel'
 import type { RecentWork as RecentWorkState } from './homeModel'
 import { RetryNotice } from './RetryNotice'
 
 type Props = {
   state: RecentWorkState<SavedPracticeSession>
-  /** The notice whose Try again was tapped. It stays on screen, disabled, until that reload answers. */
-  retrying: 'failed' | 'partial' | undefined
+  retrying: boolean
   onRetry: () => void
   /** Width available to the section, for sizing the thumbnails into a single row. */
   width: number
@@ -28,9 +27,8 @@ function savedLabel(count: number) {
 
 // Saved work appears below the featured pictures so they keep their place when it arrives.
 export function RecentWork({ state, retrying, onRetry, width }: Props) {
-  const notice = libraryNotice(state, retrying)
-  if (notice?.kind === 'failed') return (
-    <RetryNotice card message="My drawings could not load." retrying={notice.retrying} onRetry={onRetry} />
+  if (state.kind === 'failed') return (
+    <RetryNotice card message="My drawings could not load." retrying={retrying} onRetry={onRetry} />
   )
   if (state.kind !== 'ready') return null
 
@@ -74,8 +72,8 @@ export function RecentWork({ state, retrying, onRetry, width }: Props) {
           ))}
         </View>
       </PressTarget>
-      {notice?.kind === 'partial' && (
-        <RetryNotice message="Some drawings could not open." retrying={notice.retrying} onRetry={onRetry} />
+      {state.partial && (
+        <RetryNotice message="Some drawings could not open." retrying={retrying} onRetry={onRetry} />
       )}
     </View>
   )

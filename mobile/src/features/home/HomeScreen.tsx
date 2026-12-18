@@ -27,7 +27,6 @@ import { RecentWork } from './RecentWork'
 import { RetryNotice } from './RetryNotice'
 import { useArtistLevel } from './useArtistLevel'
 import { useFavorites } from './useFavorites'
-import { useLibraryRetry } from './useLibraryRetry'
 
 type PictureGroup = ReturnType<typeof groupsForPictures>[number]
 type GridTile = { kind: 'group'; group: PictureGroup } | { kind: 'picture'; picture: Picture }
@@ -58,10 +57,9 @@ export default function HomeScreen() {
   const style = artist.style
   const shown = artist.layoutStyle
   const favorites = useFavorites()
-  const { drawings, failed, reload } = useDrawingLibrary()
+  const { drawings, failed, refreshing, reload } = useDrawingLibrary()
   // A photo of a paper drawing is finished work, not something to keep going on.
   const recent = recentWork(drawings, failed, (saved) => continueDrawing(saved.filter((drawing) => !drawing.paperPhoto)))
-  const libraryRetry = useLibraryRetry(recent, drawings, failed, reload)
 
   useEffect(() => () => { void photoLease.current?.() }, [photoLease])
 
@@ -172,7 +170,7 @@ export default function HomeScreen() {
                     favorites={favorites} opening={artist.opening} />}
                   {stylePending && <PictureShelfPlaceholder title="Try a picture" width={shelfWidth} available={sectionWidth} />}
                   {artist.needsChoice && <ArtistChoice level={shown ?? null} onPick={(value) => void artist.choose(value)} />}
-                  <RecentWork state={recent} retrying={libraryRetry.retrying} onRetry={libraryRetry.retry} width={sectionWidth} />
+                  <RecentWork state={recent} retrying={refreshing} onRetry={reload} width={sectionWidth} />
                   <PictureShelf title="Favorites" pictures={favoritePictures} width={shelfWidth} favorites={favorites} opening={artist.opening} />
                   <LessonShelf width={shelfWidth} />
                   <View style={styles.row}>

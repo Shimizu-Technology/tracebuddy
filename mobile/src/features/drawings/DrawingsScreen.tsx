@@ -22,7 +22,7 @@ function dateLabel(updatedAt: string) {
 }
 
 export default function DrawingsScreen() {
-  const { drawings, failed, reload } = useDrawingLibrary()
+  const { drawings, failed, refreshing, reload } = useDrawingLibrary()
   const { width } = useWindowDimensions()
   const insets = useSafeAreaInsets()
   const contentWidth = width - insets.left - insets.right
@@ -52,13 +52,13 @@ export default function DrawingsScreen() {
         ListHeaderComponent={failed && Boolean(drawings?.length) ? (
           <View style={styles.notice}>
             <Text tone="muted" accessibilityLiveRegion="polite">Some drawings could not open.</Text>
-            <Button label="Try again" target="adult" variant="secondary" onPress={reload} />
+            <Button label="Try again" target="adult" variant="secondary" disabled={refreshing} onPress={reload} />
           </View>
         ) : null}
         ListEmptyComponent={failed ? (
           <View style={styles.empty}>
             <Text variant="heading">My drawings could not load.</Text>
-            <Button label="Try again" onPress={reload} />
+            <Button label="Try again" disabled={refreshing} onPress={reload} />
           </View>
         ) : drawings ? (
           <View style={styles.empty}>
