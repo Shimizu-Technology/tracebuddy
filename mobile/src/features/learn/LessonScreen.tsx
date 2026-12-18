@@ -34,7 +34,7 @@ import type { SaveOutcome } from '../draw/useDrawSession'
 import { LessonArt } from './LessonArt'
 import { WatchArt } from './WatchArt'
 import { lessonResume, lessonSessionId, undoLessonStroke } from './lessonPractice'
-import { readLessonMuted, readLessonProgress, restartSavedLesson, saveLessonMuted, saveLessonProgress } from './lessonStorage'
+import { lessonProgressGuard, readLessonMuted, readLessonProgress, restartSavedLesson, saveLessonMuted, saveLessonProgress } from './lessonStorage'
 import { useLessonSpeech } from './useLessonSpeech'
 
 type Resume = ReturnType<typeof lessonResume>
@@ -114,6 +114,12 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   const [busy, setBusy] = useState(false)
   const [room, setRoom] = useState({ width: 0, height: 0 })
   const running = useRef(false)
+  // Progress belongs to this player: once it unmounts, an action still finishing writes none.
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
   const navigation = useNavigation()
   const { width, height } = useWindowDimensions()
   const sideBySide = width > height
@@ -229,12 +235,22 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     }, () => undefined) // The announcement and the button still on the picture already say it failed.
   }
 
+  /**
+   * The step's progress was not written because the action became obsolete. A Delete all removed this lesson's work,
+   * so the lesson closes as it does for a deleted drawing; after leaving there is nothing left to show.
+   */
+  function obsoleteProgress(): SaveOutcome {
+    return mounted.current ? 'deleted' : 'saved'
+  }
+
   function goTo(next: number) {
     stop()
+    // Captured at the tap: a Delete all or leaving the lesson after it makes this step's progress obsolete.
+    const isCurrent = lessonProgressGuard(() => mounted.current)
     void transact(async () => {
       const outcome = await saveLatest()
       if (outcome !== 'saved') return outcome
-      await saveLessonProgress(lesson, next)
+      if (!await saveLessonProgress(lesson, next, false, isCurrent)) return obsoleteProgress()
       // A fresh cue key per visit, so returning to a step plays and speaks it again
       // instead of matching the earlier visit's spoken or completed cue.
       setReplay((value) => value + 1)
@@ -246,10 +262,11 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
 
   function finish() {
     stop()
+    const isCurrent = lessonProgressGuard(() => mounted.current)
     void transact(async () => {
       const outcome = await saveLatest((value) => value.lessonFinished ? value : { ...value, lessonFinished: true })
       if (outcome !== 'saved') return outcome
-      await saveLessonProgress(lesson, step, true)
+      if (!await saveLessonProgress(lesson, step, true, isCurrent)) return obsoleteProgress()
       setPhase('finish')
       return 'saved'
     }, () => alertSaveFailure(finish))

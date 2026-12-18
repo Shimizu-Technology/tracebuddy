@@ -46,6 +46,14 @@ const removalCounts = new Map<string, number>()
 const readAtRemoval = new WeakMap<SavedPracticeSession, number>()
 const removalsOf = (id: string) => removalCounts.get(id) ?? 0
 
+// Confirmed Delete alls in this run. Memory only, like the removal counts: work captured before one is obsolete.
+let clearsConfirmed = 0
+
+/** How many Delete alls were confirmed in this run. A replay of one left by an earlier run doesn't count. */
+export function libraryClearCount() {
+  return clearsConfirmed
+}
+
 function noteRemoval(id: string) {
   removalCounts.set(id, removalsOf(id) + 1)
 }
@@ -204,6 +212,8 @@ export function createPreviousWorkStorage(
    * later step finishes the clear before anything is read on the next launch.
    */
   async function clearAllSessionsInQueue() {
+    // Counted at the request, before the marker: work captured earlier is obsolete whether or not this one lands.
+    clearsConfirmed += 1
     await replay?.beginClear()
     await finishClearInQueue()
   }

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
+import { isLibraryReplayRepairError } from '../mobile/src/data/libraryReplay'
 
 const app = ts.createSourceFile('App.tsx', readFileSync('mobile/App.tsx', 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
 
@@ -18,6 +19,21 @@ export function callback(name: string, bindings: Record<string, unknown>) {
   assert.ok(source, name)
   const js = ts.transpileModule('const action = ' + source + '; action', { compilerOptions: { target: ts.ScriptTarget.ES2023 } })
   return runInNewContext(js.outputText, { ...bindings })
+}
+
+/** Runs the body of the one useEffect in mobile/App.tsx whose source contains `marker`, against `bindings`. */
+export function effect(marker: string, bindings: Record<string, unknown>) {
+  const found: string[] = []
+  function visit(node: ts.Node) {
+    if (ts.isCallExpression(node) && node.expression.getText(app) === 'useEffect' && node.arguments[0]?.getText(app).includes(marker)) {
+      found.push(node.arguments[0].getText(app))
+    }
+    ts.forEachChild(node, visit)
+  }
+  visit(app)
+  assert.equal(found.length, 1, marker)
+  const js = ts.transpileModule('const action = ' + found[0] + '; action', { compilerOptions: { target: ts.ScriptTarget.ES2023 } })
+  return (runInNewContext(js.outputText, { ...bindings }) as () => unknown)()
 }
 
 /**
@@ -47,6 +63,9 @@ export function householdBindings(shared: Record<string, unknown>, loaded: { pre
       drawingPreferencesInteractionRef: ref(false), learningProgressInteractionRef: ref(false), activityInteractionRef: ref(false),
       modeInteractionRef: ref(false), resumeSessionIdRef: ref<string | null>('old-session'), parentSetupSeenRef: ref(true),
       drawingPreferencesClearInProgressRef: ref(false), previousWorkOperationGenerationRef: ref(0), resumePersistenceEnabledRef: ref(true),
+      resumeRecoveryRef: ref(false),
+      // A module import in App.tsx the clear callbacks use.
+      isLibraryReplayRepairError,
     },
   }
 }

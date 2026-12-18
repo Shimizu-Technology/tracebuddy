@@ -24,15 +24,22 @@ type LessonStorage = typeof import('../mobile/src/features/learn/lessonStorage')
 export function nativeEnv() {
   const kv = new Map<string, string>()
   const files = new Map<string, string>()
-  const faults: { removeFails?: (uri: string) => boolean; writeFails?: (uri: string) => boolean } = {}
+  const faults: {
+    removeFails?: (uri: string) => boolean
+    writeFails?: (uri: string) => boolean
+    /** Holds a file lookup (for example the clear marker read) until the returned promise settles. */
+    readGate?: (uri: string) => Promise<void> | undefined
+  } = {}
+  /** Every AsyncStorage write and removal, in the order they landed. */
+  const log: string[] = []
   const children = (dir: string) => [...new Set([...files.keys()].filter((uri) => uri.startsWith(dir)).map((uri) => uri.slice(dir.length).split('/')[0]))]
   const isDir = (uri: string) => [...files.keys()].some((key) => key.startsWith(uri.endsWith('/') ? uri : `${uri}/`))
   const asyncStorage = {
     getAllKeys: async () => [...kv.keys()],
     getItem: async (key: string) => kv.get(key) ?? null,
-    setItem: async (key: string, value: string) => { kv.set(key, value) },
-    removeItem: async (key: string) => { kv.delete(key) },
-    multiRemove: async (keys: readonly string[]) => { keys.forEach((key) => kv.delete(key)) },
+    setItem: async (key: string, value: string) => { log.push(`set ${key} ${value}`); kv.set(key, value) },
+    removeItem: async (key: string) => { log.push(`remove ${key}`); kv.delete(key) },
+    multiRemove: async (keys: readonly string[]) => { keys.forEach((key) => { if (kv.has(key)) log.push(`remove ${key}`); kv.delete(key) }) },
     multiGet: async (keys: readonly string[]) => keys.map((key) => [key, kv.get(key) ?? null]),
   }
   const fileSystem = {
@@ -41,11 +48,13 @@ export function nativeEnv() {
     cacheDirectory: 'file:///sandbox/Caches/',
     EncodingType: { Base64: 'base64', UTF8: 'utf8' },
     async getInfoAsync(uri: string) {
+      await faults.readGate?.(uri)
       if (files.has(uri)) return { exists: true, isDirectory: false, size: files.get(uri)!.length, uri }
       return isDir(uri) ? { exists: true, isDirectory: true, size: 0, uri } : { exists: false, isDirectory: false, uri }
     },
     readDirectoryAsync: async (uri: string) => children(uri.endsWith('/') ? uri : `${uri}/`),
     async readAsStringAsync(uri: string) {
+      await faults.readGate?.(uri)
       if (!files.has(uri)) throw new Error(`No file ${uri}`)
       return files.get(uri)!
     },
@@ -106,6 +115,7 @@ export function nativeEnv() {
   }
   /** The real lessonStorage.ts over the same storage. */
   const lessons = loadHookModule<LessonStorage>('mobile/src/features/learn/lessonStorage.ts', {
+    '../../../practiceOperations': practiceOperations,
     '../../data/localSettings': localSettings,
     '../../data/previousWork': previousWork,
     '../../data/nativeStorage': native,
@@ -113,7 +123,7 @@ export function nativeEnv() {
     './lessonPractice': lessonPractice,
   })
   const markers = () => [...files.keys()].filter((uri) => uri.startsWith(`${replayRoot}clear`))
-  return { kv, files, faults, native, backupModule, lessons, markers }
+  return { kv, files, faults, log, native, backupModule, lessons, markers }
 }
 
 /** A valid v1 backup as the app writes it. */

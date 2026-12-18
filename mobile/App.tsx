@@ -51,6 +51,7 @@ import {
 } from './src/data/storageKeys'
 import { beginLegacyClear, cachedWorkReachable, clearRemovedNothing } from './src/data/legacyClearSession'
 import type { LibraryReplayRepairReason } from './src/data/libraryReplay'
+import { isLibraryReplayRepairError } from './src/data/libraryReplay'
 import { libraryRecoveryText } from './src/data/libraryRecoveryText'
 import { previousWorkStorage, queueDrawingPreferencesOperation, readLocalSetting, readLocalSettingInQueue, writeLocalSetting } from './src/data/nativeStorage'
 import { withoutPaperKeepsakes } from './src/data/paperKeepsakeModel'
@@ -526,6 +527,9 @@ function TraceBuddyMobile() {
   const previousWorkOperationGenerationRef = useRef(0)
   const [workOperationGeneration, setWorkOperationGeneration] = useState(0)
   const resumePersistenceEnabledRef = useRef(true)
+  // Set while the screen shows the recovery My drawings that a stopped Clear all opened by itself. That gallery and
+  // its Back to the picker were not chosen, so they never become the saved resume context. A deliberate session ends it.
+  const resumeRecoveryRef = useRef(false)
   const isWorkOperationCurrent = useCallback((generation: number) => generation === previousWorkOperationGenerationRef.current && !drawingPreferencesClearInProgressRef.current, [])
   const captureWorkOperation = useCallback(() => {
     const allowed = !drawingPreferencesClearInProgressRef.current
@@ -1058,6 +1062,10 @@ function TraceBuddyMobile() {
   useEffect(() => {
     resumeContextRef.current = { mode, lessonId: selectedLesson.id }
     activeSourceRef.current = makePracticeSource(selectedDrawing, uploadedImage)
+    if (resumeRecoveryRef.current) {
+      if (mode === 'gallery' || mode === 'picker') return
+      resumeRecoveryRef.current = false
+    }
     if (!resumeHydrated || !shouldPersistResume(resumePersistenceEnabledRef.current, mode, drawingPreferencesClearInProgressRef.current)) return
     resumePersistenceEnabledRef.current = true
     resumeSessionIdRef.current = activePracticeSession?.sessionId ?? null
@@ -1157,6 +1165,7 @@ function TraceBuddyMobile() {
           setWorkOperationGeneration(previousWorkOperationGenerationRef.current)
           const resumePersistenceWasEnabled = resumePersistenceEnabledRef.current
           resumePersistenceEnabledRef.current = false
+          resumeRecoveryRef.current = false
           // The cached editor drawing is stale from here on. Only a proven precommit failure gives it back.
           const cachedEditor = beginLegacyClear(latestPracticeSessionRef)
           setPreviousWorkSessions([])
@@ -1199,16 +1208,27 @@ function TraceBuddyMobile() {
             })
             .catch((error: unknown) => {
               clearFailed = true
-              setPreviousWorkProblem({ reason: 'pending-operation' })
+              // A damaged earlier marker that couldn't be replaced keeps its own reason through every retry.
+              const damagedMarker = isLibraryReplayRepairError(error) && error.reason === 'corrupt-clear-marker'
+              setPreviousWorkProblem({ reason: damagedMarker ? 'corrupt-clear-marker' : 'pending-operation' })
               setActivePracticeSession(cachedEditor.settle(error))
               if (clearRemovedNothing(error)) {
                 // Nothing was removed: keep saving the current work as before.
                 resumePersistenceEnabledRef.current = resumePersistenceWasEnabled
                 Alert.alert('Could not clear local work', 'Nothing was removed. Check that there’s space on this device, then try Clear all again.')
+              } else if (damagedMarker) {
+                // This Clear all was never confirmed, and an earlier one can't be read: work stays on hold, nothing
+                // more is removed, and Try again only checks again. It is never presented as finishing the clear.
+                resetHousehold()
+                resumeRecoveryRef.current = true
+                navigationRef.current = { current: 'gallery', history: ['picker'] }
+                setMode('gallery')
+                Alert.alert('Could not clear local work', 'TraceBuddy can’t tell how far an earlier Clear all got on this device, so your drawings stay on hold. Nothing more was removed.')
               } else {
                 // Confirmed and partly done: the rest finishes on the next read. Nothing from before comes back.
                 // Try again lives in My drawings, so open it with Back leading only to the picker.
                 resetHousehold()
+                resumeRecoveryRef.current = true
                 navigationRef.current = { current: 'gallery', history: ['picker'] }
                 setMode('gallery')
                 Alert.alert('Could not clear local work', 'Use Try again in My drawings to finish clearing.')

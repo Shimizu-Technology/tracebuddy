@@ -364,6 +364,7 @@ runInNewContext(restartJs, {
         readLocalSettingInQueue: nativeAdapter.getItem,
         writeLocalSettingInQueue: nativeAdapter.setItem,
       }
+      case '../../../practiceOperations': return { operationGuard }
       case '../../data/previousWork': return previousWork
       case '../../data/storageKeys': return { learningProgressKey, lessonMutedKey }
       case './lessonPractice': return { preserveLessonDrawing, recordLessonProgress }
@@ -441,15 +442,16 @@ console.log('TraceBuddy 2.0: actual DrawScreen Back saves the latest ink before 
 const lessonSource = readFileSync(new URL('../mobile/src/features/learn/LessonScreen.tsx', import.meta.url), 'utf8')
 const lessonActions = new Map<string, string>()
 function findLessonActions(node: ts.Node) {
-  if (ts.isFunctionDeclaration(node) && node.name && ['transact', 'leave', 'goTo', 'finish', 'drawAgain'].includes(node.name.text)) {
+  if (ts.isFunctionDeclaration(node) && node.name && ['transact', 'leave', 'goTo', 'finish', 'drawAgain', 'obsoleteProgress'].includes(node.name.text)) {
     lessonActions.set(node.name.text, node.getText())
   }
   ts.forEachChild(node, findLessonActions)
 }
 findLessonActions(ts.createSourceFile('LessonScreen.tsx', lessonSource, ts.ScriptTarget.ES2023, true, ts.ScriptKind.TSX))
-assert.equal(lessonActions.size, 5, 'LessonScreen keeps its actions as named functions')
-async function lessonWith(outcomes: string[], options: { clear?: boolean } = {}) {
+assert.equal(lessonActions.size, 6, 'LessonScreen keeps its actions as named functions')
+async function lessonWith(outcomes: string[], options: { clear?: boolean; obsolete?: 'clear' | 'left' } = {}) {
   const events: string[] = []
+  const mounted = { current: true }
   let again: (() => void) | undefined
   const actions = evaluateSource([...lessonActions.values()].join('\n'), '({ leave, goTo, finish, drawAgain })', {
     running: { current: false }, setBusy() {}, release() { events.push('release') }, stop() {},
@@ -458,7 +460,15 @@ async function lessonWith(outcomes: string[], options: { clear?: boolean } = {})
     alertStartOverFailure: () => { events.push('start over alert'); again = undefined },
     leaveLesson: () => { events.push('close lesson') },
     navigation: { dispatch: () => { events.push('back') } },
-    saveLessonProgress: async (_lesson: unknown, step: number) => { events.push(`progress ${step}`) },
+    mounted,
+    // A Delete all requested, or the player left, between the tap and the queued progress write.
+    lessonProgressGuard: (available: () => boolean) => () => available() && !options.obsolete,
+    saveLessonProgress: async (_lesson: unknown, step: number, _finished: boolean, isCurrent: () => boolean) => {
+      if (options.obsolete === 'left') mounted.current = false
+      if (!isCurrent()) return false
+      events.push(`progress ${step}`)
+      return true
+    },
     setReplay() {}, setStep() {}, setPhase() {}, setRoom() {}, lesson: {}, step: 1,
     canvas: { current: { hold: async () => { events.push('hold') } } },
     clear: async () => { events.push('restart'); return options.clear === false ? 'failed' : 'cleared' },
@@ -497,6 +507,19 @@ async function lessonWith(outcomes: string[], options: { clear?: boolean } = {})
   gone.actions.goTo(2)
   await gone.settled()
   assert.deepEqual(gone.events, ['save latest', 'release', 'close lesson'], 'a deleted lesson drawing closes the lesson without a retry')
+
+  for (const action of ['goTo', 'finish'] as const) {
+    const cleared = await lessonWith(['saved'], { obsolete: 'clear' })
+    if (action === 'goTo') cleared.actions.goTo(2)
+    else cleared.actions.finish()
+    await cleared.settled()
+    assert.deepEqual(cleared.events, ['save latest', 'release', 'close lesson'], `${action}: progress obsolete after Delete all closes the lesson, unwritten`)
+    const left = await lessonWith(['saved'], { obsolete: 'left' })
+    if (action === 'goTo') left.actions.goTo(2)
+    else left.actions.finish()
+    await left.settled()
+    assert.deepEqual(left.events, ['save latest', 'release'], `${action}: after leaving, nothing is written or shown`)
+  }
 }
 console.log('TraceBuddy 2.0: actual lesson Back, Next and Finish retry in one action; Draw again failures are not save retries')
 

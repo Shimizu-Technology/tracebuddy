@@ -102,28 +102,19 @@ async function settingsHold() {
   return new LibraryReplayRepairError(state === 'damaged' ? 'corrupt-clear-marker' : 'pending-operation', 'Delete all is still finishing')
 }
 
-/** Outside the queues: a confirmed Delete all left unfinished finishes before any setting is read or written. */
-async function finishPendingClear() {
-  if (!await settingsHold()) return false
-  await previousWorkStorage.queuePreviousWorkWrite(() => previousWorkStorage.settleLibraryInQueue())
-  return true
-}
-
-const settingsAdmission = createOperationQueue()
-
 /**
- * Every standalone settings read or write, in call order. Each one first finishes a confirmed Delete all that a
- * transient fault left behind (outside the preferences queue, never inside it), then joins the preferences queue in
- * the same order, so a current choice recovers once the fault lifts. If the clear still can't finish, or the marker
- * is damaged, the call's own hold rejects it and nothing is written. Callers already inside a queue use the InQueue
- * functions instead.
+ * Every standalone settings read or write takes the library queue first and then the preferences queue, the same
+ * order backup, restore, lesson restart and Clear all use. Joining the library queue happens at the call, so accepted
+ * work runs in call order across both kinds of caller even while a marker lookup is slow. Inside its library turn
+ * (never inside the preferences queue) a confirmed Delete all that a transient fault left behind finishes first, so a
+ * current choice recovers once the fault lifts. If the clear still can't finish, or the marker is damaged, the call's
+ * own hold rejects it and nothing is written. Callers already inside a queue use the InQueue functions instead.
  */
 export function queueSettingsOperation<T>(operation: () => Promise<T>): Promise<T> {
-  let joined!: Promise<T>
-  return settingsAdmission(async () => {
-    await finishPendingClear().catch(() => undefined)
-    joined = queueDrawingPreferencesOperation(operation)
-  }).then(() => joined)
+  return previousWorkStorage.queuePreviousWorkWrite(async () => {
+    if (await settingsHold().catch(() => null)) await previousWorkStorage.settleLibraryInQueue().catch(() => undefined)
+    return queueDrawingPreferencesOperation(operation)
+  })
 }
 
 /** For callers that already hold a queue. Never waits on either queue. */
