@@ -304,8 +304,9 @@ print("Swift placement race checks passed.")
   assert.match(body('startSessionIfPossible'), /evidence\.restart\(at: sessionStartedAt/, 'R2: each run starts its own stream')
   // R3: a relock is answered from the ledger's confirmation, after any pending gap, without a new raycast.
   assert.match(body('placeIfNeeded'), /consumeBreaks\(\)/, 'R3: a pending gap breaks the hold before a relock is confirmed')
-  assert.match(body('confirmRelock'), /case \.ready\(let request\)\?:\s*\n\s*if flow\.ledger\.request\(request, now: CACurrentMediaTime\(\)\) != \.ignored \{ emitPlacementState\(\) \}/,
+  assert.match(body('confirmRelock'), /case \.ready\(let request\)\?:\s*\n\s*let answer = flow\.ledger\.request\(request, now: CACurrentMediaTime\(\)\)[\s\S]*if answer != \.ignored \{ emitPlacementState\(\) \}/,
     'R3: the confirmed hold is reported as it is, without a raycast')
+  assert.doesNotMatch(body('confirmRelock'), /raycast/)
   // R4: the private dev kit binds every tap to its preview's view and session, and accepts only its own answer.
   const devKit = source('mobile/src/features/ar/ARTraceScreen.tsx')
   assert.doesNotMatch(devKit, /placeRevision=/, 'R4: the dev kit sends no bare integer')
@@ -625,13 +626,12 @@ for (const order of ['success then loss', 'loss then success'] as const) {
   // Relock after an intentional Unlock.
   const unlocked = unlockedScreen()
   const { s } = unlocked
-  let { hook } = unlocked
   s.effects.length = 0
   const success = locked({ placeRevision: 2 })
   const loss = event({ arSession: 2, placeRevision: 2, cancelRevision: 2 })
   if (order === 'success then loss') s.queue(success, loss)
   else s.queue(loss, success)
-  hook = s.render()
+  let hook = s.render()
   assert.equal(enteredChild(s), 0, `T3 relock, ${order}: no child mode from a hold the phone already lost`)
   assert.equal(childModeState.has(s.owner), false, `T3 relock, ${order}: the child guard is never armed`)
   assert.deepEqual([hook.stick.phase, hook.stick.cancelledThrough], ['adjusting', 2], `T3 relock, ${order}: back to adjusting, attempt 2 void`)
@@ -655,7 +655,7 @@ for (const order of ['success then loss', 'loss then success'] as const) {
   hook.receive(preview())
   hook = s.render()
   hook.lock()
-  hook = s.render()
+  s.render()
   const success = locked({ placeRevision: 1 })
   const loss = event({ arSession: 2, placeRevision: 1, cancelRevision: 1, tracking: 'limited', reason: 'excessiveMotion' })
   if (order === 'success then loss') s.queue(success, loss)
@@ -676,16 +676,15 @@ for (const order of ['success then loss', 'loss then success'] as const) {
   // Accepted answers: the phone still holds them when JS admits them, first Lock and relock, each enters once.
   const unlocked = unlockedScreen()
   const { s } = unlocked
-  let { hook } = unlocked
   assert.equal(enteredChild(s), 1, 'T3: the first Lock entered once')
   s.queue(locked({ placeRevision: 2 }), locked({ placeRevision: 2 }))
-  hook = s.render()
+  let hook = s.render()
   assert.deepEqual([hook.stick.phase, enteredChild(s), childModeState.has(s.owner)], ['child', 2, true], 'T3: the held relock enters once')
   // A stale success (the old attempt, another session, or after restart) is never admitted, even while some hold exists.
   hook.dispatch({ type: 'unlock' })
   hook = s.render()
   hook.lock()
-  hook = s.render()
+  s.render()
   const asked = s.native.asked
   s.queue(locked({ placeRevision: 2 }))
   s.queue(locked({ arSession: 5, placeRevision: 3 }))
@@ -706,9 +705,26 @@ for (const cancelBy of ['timeout', 'reset', 'exit', 'remount'] as const) {
   else { detach(); hook.attach(2) }
   hook = s.render()
   s.queue(locked({ placeRevision: 2, resetRevision: hook.stick.session }))
-  hook = s.render()
+  s.render()
   assert.equal(enteredChild(s), 0, `T3: ${cancelBy}: a queued success never enters`)
   assert.equal(childModeState.has(s.owner), false, `T3: ${cancelBy}: no guard`)
+  s.done()
+}
+
+// G (finding on c563c21). The phone keeps a stall's guidance on the later, higher-revision refusal, so the screen's
+//    final advice says what to do (not generic text); a recovered preview clears it.
+{
+  const unlocked = unlockedScreen()
+  const { s } = unlocked
+  const stalled = 'Tracking frames stopped. Hold still, then lock the guide again.'
+  s.queue(event({ arSession: 2, placeRevision: 1, cancelRevision: 1, message: stalled }), event({ arSession: 2, placeRevision: 2, cancelRevision: 2, message: stalled }))
+  let hook = s.render()
+  assert.deepEqual([hook.stick.phase, hook.stick.cancelledThrough], ['adjusting', 2], 'G: the stalled relock is acknowledged')
+  assert.equal(arTraceState.arTrackingAdvice(hook.current), stalled, 'G: the final advice is the stall guidance')
+  hook.receive(preview({ arSession: 2, placeRevision: 2, cancelRevision: 2 }))
+  hook = s.render()
+  assert.notEqual(arTraceState.arTrackingAdvice(hook.current), stalled, 'G: recovery clears it')
+  assert.equal(hook.placementReady, true)
   s.done()
 }
 
