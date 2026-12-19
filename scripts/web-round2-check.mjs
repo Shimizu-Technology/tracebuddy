@@ -1314,6 +1314,17 @@ async function contain(p, selector) {
     assert.equal(await a.locator('.previous-work-card').count(), 1)
     return 'A record this tab replays while settling with the fence shows in its own gallery.'
   })
+  await test('B01 Saved clears when a new stroke starts (C4-6)', async (c) => {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const r = await a.locator('.practice-document').boundingBox()
+    await a.mouse.move(r.x + r.width * .3, r.y + r.height * .6); await a.mouse.down()
+    await a.mouse.move(r.x + r.width * .5, r.y + r.height * .65, { steps: 4 }); await pause(200)
+    assert.equal(await a.locator('.practice-save-status.saved').count(), 0, 'Saved is not shown while an unsaved stroke is drawn')
+    await a.mouse.up()
+    await a.locator('.practice-save-status.saved').waitFor()
+    assert.equal((await work(a))[0].strokes.length, 2)
+    return 'Starting a stroke replaces Saved with Saving… until that stroke is saved.'
+  })
   await test('B01 a Clear stopped after publishing its generation is finished (C4-3, R5-5)', async (c) => {
     const p = await page(c, 'home'); await pause(500)
     // Clear all set the new generation and stopped before removing the old drawings,

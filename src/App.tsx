@@ -5091,6 +5091,9 @@ function PracticeScreen({
     setActiveStrokeRender(strokeStyle)
     lastPointRef.current = point
     drawingRef.current = true
+    // The screen now holds more than storage: Saved would be untrue until this
+    // stroke is saved (#144, C4-6). A conflict or Not saved stays as it is.
+    setSaveStatus((status) => status === 'saved' ? 'saving' : status)
     setActivePath(path)
   }
 
