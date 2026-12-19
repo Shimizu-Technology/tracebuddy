@@ -215,6 +215,35 @@ export function normalizePaperPhoto(value: unknown): PaperPhoto | undefined {
   return { uri: photo.uri, ...(width ? { width } : {}), ...(height ? { height } : {}) }
 }
 
+/**
+ * A missing edit date stays unknown even when creation is dated. Restore cannot infer edit order from creation.
+ * Use a stable sentinel instead of "now": that would change the record each time it is read, so an editor that opened it
+ * would see someone else's drawing, and it would jump to the top of the gallery on every load. Real dates are kept.
+ */
+export const undatedDrawingTime = new Date(0).toISOString()
+
+const dayMs = 24 * 60 * 60 * 1000
+const maxTime = 8.64e15
+
+/**
+ * The one spelling of a saved time, so a time with an offset names the same archive as everywhere else. An imported time at
+ * the end of what a date can hold moves back two days, which leaves room for later edits. Anything that isn't a time stays.
+ */
+export function savedTime(value: string) {
+  const time = Date.parse(value)
+  if (!Number.isFinite(time)) return value
+  return new Date(time > maxTime - dayMs ? maxTime - 2 * dayMs : time).toISOString()
+}
+
+/** The moment after a saved time. */
+export const momentAfter = (value: string) => Date.parse(savedTime(value)) + 1
+
+function savedDates(session: Partial<SavedPracticeSession>) {
+  const created = typeof session.createdAt === 'string' ? savedTime(session.createdAt) : undefined
+  const updated = typeof session.updatedAt === 'string' ? savedTime(session.updatedAt) : undefined
+  return { createdAt: created ?? updated ?? undatedDrawingTime, updatedAt: updated ?? undatedDrawingTime }
+}
+
 export function normalizeSavedPracticeSession(value: unknown): SavedPracticeSession | null {
   if (!value || typeof value !== 'object') return null
   const session = value as Partial<SavedPracticeSession>
@@ -238,8 +267,7 @@ export function normalizeSavedPracticeSession(value: unknown): SavedPracticeSess
     sessionId: session.sessionId,
     title: typeof session.title === 'string' ? session.title : makePracticeSessionTitle(source),
     source,
-    createdAt: typeof session.createdAt === 'string' ? session.createdAt : new Date().toISOString(),
-    updatedAt: typeof session.updatedAt === 'string' ? session.updatedAt : new Date().toISOString(),
+    ...savedDates(session),
     strokes,
     stickers,
     canvasWidth: typeof session.canvasWidth === 'number' && Number.isFinite(session.canvasWidth) ? Math.max(1, session.canvasWidth) : 1000,

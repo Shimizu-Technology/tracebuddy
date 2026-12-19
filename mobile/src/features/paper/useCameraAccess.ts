@@ -50,6 +50,11 @@ export function useCameraAccess(cameraRef?: RefObject<CameraView | null>) {
       : permission.canAskAgain ? 'ask' : 'denied'
 
   const restart = useCallback(() => setCamera('starting'), [])
+  /** The native iOS camera's state (PaperCamera); denial reads the permission again. */
+  const onNativeCamera = useCallback((next: CameraState, recheckPermission: boolean) => {
+    setCamera(next)
+    if (recheckPermission) void getPermission().catch(() => undefined)
+  }, [getPermission])
   const onMountError = useCallback(() => setCamera('error'), [])
   const retry = useCallback(() => {
     setCamera('starting')
@@ -68,6 +73,7 @@ export function useCameraAccess(cameraRef?: RefObject<CameraView | null>) {
     restart,
     onCameraReady: () => setCamera('live'),
     onMountError,
+    onNativeCamera,
     retry,
     openSettings: () => { void Linking.openSettings().catch(() => undefined) },
   }

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 
 import {
   accessibilityPose, dragFrame, frameBounds, handleFrame, liftedPoint, pairFrame, sheetLift, snapStep, startTurn, toGuideLocal,
+  unliftedPoint,
 } from '../mobile/src/features/paper/guideMotion'
 import type { Pose } from '../mobile/src/features/paper/guideMotion'
 import { arPoseFor, arPoseToSend, canAdjust, initialStickState, screenPoseFrom, showsControls, stickTransition } from '../mobile/src/features/paper/paperLockModel'
@@ -10,7 +11,7 @@ import {
 } from '../mobile/src/features/paper/paperModel'
 import type { GuideSetup, Point } from '../mobile/src/features/paper/paperModel'
 import { paperTheme } from '../mobile/src/features/paper/paperTheme'
-import { createSetupPersistence } from '../mobile/src/features/paper/setupPersistence'
+import { createSetupStore } from '../mobile/src/features/paper/setupPersistence'
 
 const near = (actual: number, expected: number, tolerance: number, message: string) => assert.ok(Math.abs(actual - expected) <= tolerance, `${message}: ${actual} vs ${expected}`)
 const phone = { width: 390, height: 844 }
@@ -105,25 +106,48 @@ const start: Pose = { x: 0, y: 0, scale: 1, rotation: 10 }
   assert.ok(handles.height > page.height + 2 * paperTheme.size.frame.outset, 'the bounds include the handles')
 }
 
-// 5. Restoring keeps the guide on screen, and 1.x setups convert into 2.0's coordinates.
+// 5. Restoring preserves reachable 48 pt edge placements, pulls off-screen entries within reach, and converts 1.x setups.
 {
   const page = fitPage(phone, 'portrait')
   const geometry = { stage: phone, rest, artWidth: fitArt(page).width }
+  const keep = paperTheme.size.keepVisible
+  // Reachable edge placements allowed by dragging (48 pt inset) must survive restore unchanged.
+  for (const edge of [
+    { x: keep - rest.x, y: 0 },
+    { x: phone.width - keep - rest.x, y: 0 },
+    { x: 0, y: keep - rest.y },
+    { x: 0, y: phone.height - keep - rest.y },
+  ]) {
+    const raw = serializeRememberedSetup(null, 'portrait', { ...paperModelDefault(), ...edge })
+    const restoredEdge = restoreSetup(raw, 'portrait', geometry)
+    near(restoredEdge.x, edge.x, 0.01, 'reachable edge x survives restore')
+    near(restoredEdge.y, edge.y, 0.01, 'reachable edge y survives restore')
+  }
   const offscreen = JSON.stringify({ version: 1, x: 500, y: -500, scale: 0.5, rotation: 0, opacity: 0.6 })
   const restored = restoreSetup(offscreen, 'portrait', geometry)
   const centerX = rest.x + restored.x
   const centerY = rest.y + restored.y
-  const keep = Math.min(phone.width, phone.height) / 4
-  assert.ok(centerX >= keep && centerX <= phone.width - keep && centerY >= keep && centerY <= phone.height - keep, 'the 1.x offscreen setup comes back well on screen')
+  assert.ok(centerX >= keep && centerX <= phone.width - keep && centerY >= keep && centerY <= phone.height - keep, 'the 1.x offscreen setup comes back within reach')
   const centered = restoreSetup(JSON.stringify({ version: 1, x: 0, y: 0, scale: 1, rotation: 0, opacity: 0.6 }), 'portrait', geometry)
   const base = legacyOverlayBase(phone)
   near(centered.scale * geometry.artWidth, base.size, 1e-6, 'a 1.x picture keeps its on-screen size')
   near(rest.y + centered.y, base.center.y, 1e-6, 'and its on-screen position')
   const saved: GuideSetup = { x: 9000, y: 9000, scale: 1, rotation: 0, opacity: 0.6, page: 'portrait' }
   const fromTwo = restoreSetup(serializeRememberedSetup(null, 'portrait', saved), 'portrait', geometry)
-  assert.ok(rest.x + fromTwo.x <= phone.width - keep && rest.y + fromTwo.y <= phone.height - keep, 'a 2.0 setup is clamped to this screen too')
+  assert.ok(rest.x + fromTwo.x <= phone.width - keep && rest.y + fromTwo.y <= phone.height - keep, 'an off-screen 2.0 setup is clamped within reach too')
   assert.equal(readRememberedSetup(offscreen, 'portrait')?.legacy, true)
   assert.equal(restoreSetup(null, 'landscape', geometry).scale, 1, 'nothing saved: the default')
+
+  // liftedPoint and unliftedPoint are exact inverses across arbitrary lift transforms.
+  const lift = { dx: -34, dy: -88, scale: 0.42 }
+  const original = { x: 271, y: 519 }
+  const roundTripped = unliftedPoint(liftedPoint(original, phone, lift), phone, lift)
+  near(roundTripped.x, original.x, 1e-9, 'unliftedPoint inverts liftedPoint (x)')
+  near(roundTripped.y, original.y, 1e-9, 'unliftedPoint inverts liftedPoint (y)')
+}
+
+function paperModelDefault(): GuideSetup {
+  return { x: 0, y: 0, scale: 1, rotation: 0, opacity: paperTheme.fade.initial, page: 'portrait' }
 }
 
 // 6. The rotate-while-saving race: a slow storage where the landscape read starts before the portrait write lands.
@@ -161,11 +185,15 @@ await (async () => {
     tail = result.then(() => undefined, () => undefined)
     return result
   }
-  const persistence = createSetupPersistence(storage, queue)
-  const pendingSave = persistence.save({ orientation: 'portrait', setup: portrait })
-  const loaded = persistence.load()
-  const landscapeSave = loaded.then(() => persistence.save({ orientation: 'landscape', setup: landscape }))
-  await Promise.all([pendingSave, landscapeSave])
+  const store = createSetupStore(storage, queue)
+  store.record('portrait', portrait, store.generation())
+  const pendingSave = store.save('portrait')
+  const loaded = store.load('landscape')
+  const landscapeSave = loaded.then(() => {
+    store.record('landscape', landscape, store.generation())
+    return store.save('landscape')
+  })
+  assert.deepEqual(await Promise.all([pendingSave, landscapeSave]), [true, true])
   assert.deepEqual(readRememberedSetup(storage.get(), 'portrait')?.setup, portrait, 'the portrait setup survives the turn')
   assert.deepEqual(readRememberedSetup(storage.get(), 'landscape')?.setup, landscape, 'and the landscape setup is saved beside it')
   assert.deepEqual(readRememberedSetup(await loaded, 'portrait')?.setup, portrait, 'the load saw the save queued before it')
@@ -180,34 +208,41 @@ await (async () => {
     const state = run(steps.slice(0, -1), from)
     return stickTransition(state, steps[steps.length - 1])
   }
-  const lock = (nativeAttempt = -1, placementReady = true, childModeReady = false): Step => ({ type: 'lock', placementReady, childModeReady, nativeAttempt })
-  const tracked = (nativeAttempt: number): Step => ({ type: 'tracking', childModeReady: true, trackingOk: true, placement: 'locked', nativeAttempt })
-  const preview = (nativeAttempt: number): Step => ({ type: 'tracking', childModeReady: false, trackingOk: true, placement: 'preview', nativeAttempt })
-  const noPaper = (nativeAttempt: number): Step => ({ type: 'tracking', childModeReady: false, trackingOk: true, placement: 'none', nativeAttempt })
-  const lost: Step = { type: 'tracking', childModeReady: false, trackingOk: false, placement: 'none', nativeAttempt: 1 }
+  // nativeCancelled: the cancellations the native view has acknowledged (scripts/paper-placement-check.ts).
+  const lock = (nativeAttempt = -1, placementReady = true, childModeReady = false, nativeCancelled = 0): Step =>
+    ({ type: 'lock', placementReady, childModeReady, nativeAttempt, nativeCancelled, nativeOrigin: origin })
+  // The view and AR session of the preview each attempt came from (scripts/paper-placement-race-check.ts).
+  const origin = { view: 1, arSession: 1 }
+  const native = { nativeSession: 0, nativeCancelled: 0, nativeOrigin: origin }
+  const tracked = (nativeAttempt: number): Step => ({ type: 'tracking', childModeReady: true, trackingOk: true, placement: 'locked', nativeAttempt, ...native })
+  const preview = (nativeAttempt: number): Step => ({ type: 'tracking', childModeReady: false, trackingOk: true, placement: 'preview', nativeAttempt, ...native })
+  const noPaper = (nativeAttempt: number): Step => ({ type: 'tracking', childModeReady: false, trackingOk: true, placement: 'none', placementMissed: true, nativeAttempt, ...native })
+  const lost: Step = { type: 'tracking', childModeReady: false, trackingOk: false, placement: 'none', nativeAttempt: 1, ...native }
 
-  assert.deepEqual(last([lock()]), { state: { phase: 'placing', attempt: 1, cancelledThrough: 0 }, effect: 'place' })
+  assert.deepEqual(last([lock()]), { state: { phase: 'placing', session: 0, attempt: 1, cancelledThrough: 0, origin, relocks: 0 }, effect: 'place' })
   assert.equal(last([lock(), tracked(1)]).effect, 'enterChild')
   assert.equal(last([lock(), preview(1)]).state.phase, 'placing')
   assert.equal(last([lock(), tracked(0)]).state.phase, 'placing', 'an answer from before this request doesn\'t count')
   assert.deepEqual(last([lock(), noPaper(1)]).effect, 'notFound', 'no paper found: back to adjusting')
   assert.equal(last([lock(), noPaper(0)]).state.phase, 'placing', 'a stale "no paper" from before the request is ignored too')
-  assert.equal(last([lock(), lost]).effect, 'cancelled', 'tracking loss cancels a pending lock')
-  // The reported escape: Lock, time out, Lock again, then the first attempt's late acknowledgment.
-  const retried = run([lock(), { type: 'placementTimeout', attempt: 1 }, lock()])
-  assert.deepEqual(retried, { phase: 'placing', attempt: 2, cancelledThrough: 1 })
+  assert.equal(last([lock(), lost]).effect, 'trackingLost', 'tracking loss cancels a pending lock')
+  // The reported escape: Lock, time out, Lock again (once the phone acknowledged), then the first attempt's late answer.
+  const retried = run([lock(), { type: 'placementTimeout', attempt: 1 }, lock(-1, true, false, 1)])
+  assert.deepEqual(retried, { phase: 'placing', session: 0, attempt: 2, cancelledThrough: 1, origin, relocks: 0 })
   assert.equal(stickTransition(retried, tracked(1)).state.phase, 'placing', 'the cancelled attempt\'s answer is rejected')
   assert.equal(stickTransition(retried, { type: 'placementTimeout', attempt: 1 }).state.phase, 'placing', 'the old timeout can\'t cancel the new attempt')
   assert.equal(stickTransition(retried, tracked(2)).state.phase, 'child', 'only the current attempt finishes placing')
-  // A placement left from a cancelled attempt doesn't let Lock skip placing.
+  // A placement left from a cancelled attempt never counts: Lock waits for a fresh preview, then places anew.
   const afterTimeout = run([lock(), { type: 'placementTimeout', attempt: 1 }])
-  assert.deepEqual(last([lock(1, false, true)], afterTimeout), { state: { phase: 'placing', attempt: 2, cancelledThrough: 1 }, effect: 'place' })
-  // After an unlock, the same live placement goes straight back to child mode.
+  assert.deepEqual(last([lock(1, false, true, 1)], afterTimeout), { state: { ...afterTimeout, phase: 'adjusting' }, effect: 'waiting' })
+  assert.deepEqual(last([lock(1, true, false, 1)], afterTimeout), { state: { phase: 'placing', session: 0, attempt: 2, cancelledThrough: 1, origin, relocks: 0 }, effect: 'place' })
+  // After an unlock, the same live placement goes back to child mode once the phone confirms it still holds it.
   const unlocked = run([lock(), tracked(1), { type: 'unlock' }])
-  assert.equal(last([lock(1, false, true)], unlocked).state.phase, 'child')
+  assert.equal(last([lock(1, false, true)], unlocked).state.phase, 'placing')
+  assert.equal(last([lock(1, false, true), tracked(2)], unlocked).state.phase, 'child')
   // Lock, then Done before the acknowledgment: the late answer can't start child mode behind Done.
   const celebrating = run([lock(), { type: 'done' }])
-  assert.deepEqual(celebrating, { phase: 'celebrating', attempt: 1, cancelledThrough: 1 })
+  assert.deepEqual(celebrating, { phase: 'celebrating', session: 0, attempt: 1, cancelledThrough: 1, origin, relocks: 0 })
   assert.equal(stickTransition(celebrating, tracked(1)).state.phase, 'celebrating')
   assert.equal(last([lock(), tracked(1), { type: 'done' }]).state.phase, 'child', 'Done does nothing in child mode')
   assert.equal(last([lock(), tracked(1), preview(1)]).effect, 'trackingLost')

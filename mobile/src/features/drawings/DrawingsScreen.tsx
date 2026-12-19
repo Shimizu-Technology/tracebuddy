@@ -5,6 +5,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { useDrawingLibrary } from '../../data/drawingLibrary'
+import { libraryRecoveryText } from '../../data/libraryRecoveryText'
 import { Button } from '../../ui/Button'
 import { Icon } from '../../ui/Icon'
 import { ImagesSquareIcon } from '../../ui/icons'
@@ -16,13 +17,15 @@ import { DrawingThumbnail } from './DrawingThumbnail'
 
 function dateLabel(updatedAt: string) {
   const date = new Date(updatedAt)
-  if (!Number.isFinite(date.getTime())) return 'Saved drawing'
+  // An old drawing saved without a date has the fixed undated time.
+  if (!Number.isFinite(date.getTime()) || date.getTime() <= 0) return 'Saved drawing'
   if (Date.now() - date.getTime() < 60_000) return 'Just now'
   return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
 }
 
 export default function DrawingsScreen() {
-  const { drawings, failed, refreshing, reload } = useDrawingLibrary()
+  const { drawings, failed, blockedBy, refreshing, reload } = useDrawingLibrary({ showsNotices: true })
+  const recovery = libraryRecoveryText(blockedBy, Boolean(drawings?.length))
   const { width } = useWindowDimensions()
   const insets = useSafeAreaInsets()
   const contentWidth = width - insets.left - insets.right
@@ -51,14 +54,24 @@ export default function DrawingsScreen() {
         contentContainerStyle={styles.grid}
         ListHeaderComponent={failed && Boolean(drawings?.length) ? (
           <View style={styles.notice}>
-            <Text tone="muted" accessibilityLiveRegion="polite">Some drawings could not open.</Text>
-            <Button label="Try again" target="adult" variant="secondary" disabled={refreshing} onPress={reload} />
+            <Text style={styles.label} accessibilityLiveRegion="polite">{recovery.title}</Text>
+            <Text tone="muted">{recovery.detail}</Text>
+            <View style={styles.noticeActions}>
+              <Button label={refreshing ? 'Checking…' : 'Try again'} target="adult" variant="secondary" disabled={refreshing} onPress={reload} />
+              {recovery.offerRestore && <Button label="Grown-ups" target="adult" variant="quiet" onPress={() => router.push('/grown-ups')} />}
+            </View>
           </View>
         ) : null}
         ListEmptyComponent={failed ? (
           <View style={styles.empty}>
-            <Text variant="heading">My drawings could not load.</Text>
-            <Button label="Try again" disabled={refreshing} onPress={reload} />
+            <Text variant="heading" style={styles.title} accessibilityLiveRegion="polite">{recovery.title}</Text>
+            <Text tone="muted" style={styles.title}>{recovery.detail}</Text>
+            <View style={styles.emptyActions}>
+              <Button label={refreshing ? 'Checking…' : 'Try again'} disabled={refreshing} onPress={reload} />
+              {recovery.offerRestore
+                ? <Button label="Grown-ups" target="adult" variant="secondary" onPress={() => router.push('/grown-ups')} />
+                : <Button label="Go back" target="adult" variant="secondary" onPress={() => router.dismissTo('/')} />}
+            </View>
           </View>
         ) : drawings ? (
           <View style={styles.empty}>
@@ -66,7 +79,12 @@ export default function DrawingsScreen() {
             <Text variant="heading" style={styles.title}>Your drawings will go here</Text>
             <Button label="Pick a picture" onPress={() => router.dismissTo('/')} />
           </View>
-        ) : <ActivityIndicator color={theme.colors.ink} />}
+        ) : (
+          <View style={styles.empty} accessibilityRole="progressbar" accessibilityLabel="Loading your drawings">
+            <ActivityIndicator color={theme.colors.ink} />
+            <Text tone="muted">Loading your drawings…</Text>
+          </View>
+        )}
         renderItem={({ item }) => (
           <PressTarget style={[styles.tile, { width: tileWidth }]} accessibilityLabel={drawingTitle(item)}
             accessibilityHint={item.paperPhoto ? 'Open photo. Long-press for drawing options.' : 'Open drawing. Long-press for drawing options.'}
@@ -93,8 +111,13 @@ const styles = StyleSheet.create({
   tile: { borderRadius: theme.radius.tile, backgroundColor: theme.colors.surface, padding: theme.space.sm, ...theme.floatingShadow },
   caption: { padding: theme.space.sm, gap: theme.space.xs },
   label: { fontFamily: theme.fontFamily[800] },
-  empty: { minHeight: theme.layout.emptyGalleryMinHeight, alignItems: 'center', justifyContent: 'center', gap: theme.space.lg },
+  empty: { minHeight: theme.layout.emptyGalleryMinHeight, alignItems: 'center', justifyContent: 'center', gap: theme.space.lg, paddingHorizontal: theme.space.md },
+  emptyActions: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', alignItems: 'center', gap: theme.space.sm },
   illustration: { backgroundColor: theme.pastels.peach, borderRadius: theme.radius.tile, padding: theme.space.lg },
   title: { textAlign: 'center' },
-  notice: { gap: theme.space.sm },
+  notice: {
+    gap: theme.space.sm, padding: theme.space.lg, borderRadius: theme.radius.tile,
+    backgroundColor: theme.colors.surface, borderWidth: 1, borderColor: theme.colors.hairline,
+  },
+  noticeActions: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', gap: theme.space.sm },
 })

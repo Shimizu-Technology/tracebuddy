@@ -8,7 +8,9 @@ import { readArtistLevel, writeArtistLevel } from '../../data/artistLevel'
 import type { ArtLevel } from '../../data/catalog'
 import { pickAndRestoreDrawingBackup, shareDrawingBackup } from '../../data/drawingBackup'
 import { DrawingBackupError, DrawingRestoreWriteError, maxDrawingBackupMiB } from '../../data/drawingBackupModel'
-import type { DrawingRestoreResult } from '../../data/drawingBackupModel'
+import { drawingRestoreDetails, drawingRestoreText } from '../../data/drawingRestoreText'
+import { isLibraryReplayRepairError } from '../../data/libraryReplay'
+import { libraryRecoveryText } from '../../data/libraryRecoveryText'
 import { Button } from '../../ui/Button'
 import { HoldButton } from '../../ui/HoldButton'
 import { LockIcon } from '../../ui/icons'
@@ -30,15 +32,6 @@ const backupErrorMessages = {
 
 function photoNote(count: number) {
   return count === 1 ? 'One photo was missing.' : `${count} photos were missing.`
-}
-
-function restoreSummary({ added, updated, kept, missingPhotos }: DrawingRestoreResult) {
-  const details = []
-  if (added) details.push(`Added ${added} ${added === 1 ? 'drawing' : 'drawings'}.`)
-  if (updated) details.push(`Updated ${updated} ${updated === 1 ? 'drawing' : 'drawings'}.`)
-  if (kept) details.push(`Kept ${kept} ${kept === 1 ? 'drawing already on this device' : 'drawings already on this device'}.`)
-  if (missingPhotos) details.push(photoNote(missingPhotos))
-  return details.join(' ')
 }
 
 export default function GrownUpsScreen() {
@@ -77,14 +70,23 @@ export default function GrownUpsScreen() {
         if (missingPhotos) Alert.alert('Some photos were missing', `${photoNote(missingPhotos)} The backup still includes the saved drawings.`)
       } else {
         const result = await pickAndRestoreDrawingBackup()
-        if (result) Alert.alert('Restore complete', restoreSummary(result) || 'There were no drawings to add.')
+        if (result) {
+          const { title, message } = drawingRestoreText(result)
+          Alert.alert(title, message)
+        }
       }
     } catch (error) {
       const title = operation === 'backup' ? 'Could not back up drawings' : 'Could not restore drawings'
-      if (error instanceof DrawingBackupError) {
+      const blocked = isLibraryReplayRepairError(error) ? error
+        : error instanceof DrawingRestoreWriteError && isLibraryReplayRepairError(error.cause) ? error.cause : undefined
+      if (blocked) {
+        // Unfinished library work held this back: nothing (or only what the summary says) was written.
+        const done = error instanceof DrawingRestoreWriteError ? drawingRestoreDetails(error.result) : ''
+        Alert.alert(title, [done, libraryRecoveryText(blocked.reason, false).detail].filter(Boolean).join(' '))
+      } else if (error instanceof DrawingBackupError) {
         Alert.alert(title, backupErrorMessages[operation][error.reason])
       } else if (error instanceof DrawingRestoreWriteError) {
-        Alert.alert('Restore stopped', [restoreSummary(error.result), 'Try the same file again when there’s space on this device.'].filter(Boolean).join(' '))
+        Alert.alert('Restore stopped', [drawingRestoreDetails(error.result), 'Try the same file again when there’s space on this device.'].filter(Boolean).join(' '))
       } else {
         Alert.alert(title, 'Check that there’s space on this device and try again.')
       }

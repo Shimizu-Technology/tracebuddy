@@ -1,12 +1,17 @@
-import { useEffect } from 'react'
+import { useEffect, useMemo } from 'react'
 import { cancelAnimation, useAnimatedReaction, useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated'
 import type { SharedValue } from 'react-native-reanimated'
 
 import { theme } from '../../ui/theme'
-import { bandInScene, frameBounds, sheetLift } from './guideMotion'
-import type { Band } from './guideMotion'
+import { frameBounds, sheetLift } from './guideMotion'
 import type { PoseValues } from './useGuideGesture'
 import type { Point, Size } from './paperModel'
+
+export type SceneLiftValues = {
+  dx: SharedValue<number>
+  dy: SharedValue<number>
+  scale: SharedValue<number>
+}
 
 type Options = {
   open: boolean
@@ -23,10 +28,11 @@ type Options = {
 }
 
 /**
- * Moves the whole scene (camera and guide together) so the full frame stays between the top buttons and the
- * More sheet, following nudges and size changes live. While fingers are on the guide the scene holds still
- * (any running lift animation stops where it is) and `band` gives the gesture the visible area, so it clamps
- * the guide inside it instead of letting it slide under the sheet.
+ * Temporarily fit camera and guide together between the top buttons and More. Recomputed live
+ * whenever More opens, its measured height changes, or the guide moves/pinches/twists, without
+ * ever clamping or overwriting the saved guide pose. While fingers are down the lift updates
+ * immediately (no spring lag); `lift` exposes the active transform so gestures stay anchored in
+ * screen space with zero feedback drift.
  */
 export function useSceneLift({ open, cover, values, gestureActive, rest, page, stage, topLimit, reduceMotion }: Options) {
   const isOpen = useSharedValue(open ? 1 : 0)
@@ -34,28 +40,25 @@ export function useSceneLift({ open, cover, values, gestureActive, rest, page, s
   const dx = useSharedValue(0)
   const dy = useSharedValue(0)
   const scale = useSharedValue(1)
-  const band = useSharedValue<Band | null>(null)
 
   useAnimatedReaction(() => ({
     open: isOpen.get(),
+    cover,
+    topLimit,
+    stageWidth: stage.width,
+    stageHeight: stage.height,
+    pageWidth: page.width,
+    pageHeight: page.height,
+    restX: rest.x,
+    restY: rest.y,
     active: gestureActive.get(),
     x: values.x.get(),
     y: values.y.get(),
     scale: values.scale.get(),
     rotation: values.rotation.get(),
-  }), (now, previous) => {
+  }), (now) => {
     const margin = theme.space.md
-    if (now.open && now.active) {
-      if (!previous?.active) {
-        cancelAnimation(dx)
-        cancelAnimation(dy)
-        cancelAnimation(scale)
-        const screenBand = { top: topLimit + margin, bottom: stage.height - cover - margin, left: margin, right: stage.width - margin }
-        band.set(bandInScene(screenBand, stage, { dx: dx.get(), dy: dy.get(), scale: scale.get() }))
-      }
-      return
-    }
-    band.set(null)
+    const held = Boolean(now.open && now.active)
     const target = now.open ? sheetLift({
       screen: stage,
       sheetHeight: cover,
@@ -64,7 +67,10 @@ export function useSceneLift({ open, cover, values, gestureActive, rest, page, s
       bounds: frameBounds(page, now.scale, now.rotation),
       margin,
     }) : { dx: 0, dy: 0, scale: 1 }
-    if (reduceMotion) {
+    if (held || reduceMotion) {
+      cancelAnimation(dx)
+      cancelAnimation(dy)
+      cancelAnimation(scale)
       dx.set(target.dx)
       dy.set(target.dy)
       scale.set(target.scale)
@@ -73,8 +79,9 @@ export function useSceneLift({ open, cover, values, gestureActive, rest, page, s
     dx.set(withSpring(target.dx, theme.motion.spring))
     dy.set(withSpring(target.dy, theme.motion.spring))
     scale.set(withSpring(target.scale, theme.motion.spring))
-  }, [cover, page, reduceMotion, rest, stage, topLimit])
+  }, [cover, page, reduceMotion, rest, stage, topLimit, values])
 
+  const lift = useMemo<SceneLiftValues>(() => ({ dx, dy, scale }), [dx, dy, scale])
   const style = useAnimatedStyle(() => ({ transform: [{ translateX: dx.get() }, { translateY: dy.get() }, { scale: scale.get() }] }))
-  return { style, band }
+  return { style, lift }
 }
