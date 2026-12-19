@@ -23,6 +23,15 @@ async function drawStroke(page, startOffset = 0, finish = true) {
   if (finish) await page.mouse.up()
 }
 
+// Clear local work removes drawings first and uploaded images after. The button
+// leaves its "Clearing..." state only once both are done: wait for that, not for
+// the first half, before counting images.
+async function waitForClearFinished(page) {
+  await page.waitForFunction(() => document.querySelector('.drawings-screen')
+    && ![...document.querySelectorAll('button')].some((button) => button.textContent.trim() === 'Clearing...')
+    && [...document.querySelectorAll('button')].some((button) => button.textContent.trim() === 'Clear local work'), { timeout: 5_000 })
+}
+
 async function countUploadedImages(page) {
   return page.evaluate(async () => {
     const request = indexedDB.open('tracebuddy-uploaded-images', 1)
@@ -259,6 +268,7 @@ try {
   page.once('dialog', (dialog) => dialog.accept())
   await clickByText(page, 'Clear local work')
   await page.waitForFunction(() => document.querySelectorAll('.previous-work-card').length === 0, { timeout: 3_000 })
+  await waitForClearFinished(page)
   assert(await countUploadedImages(page) === 0, 'Guide-preservation cleanup did not remove the image after local work was cleared')
   console.log('Active uploaded guide preservation passed')
 
@@ -313,9 +323,28 @@ try {
 
   await clickByText(page, 'My drawings', 'nav button')
   await waitForSelector(page, '.drawings-screen')
+  // Slow the save fence (#143) that Clear waits on, so anything that counts images
+  // before Clear has finished fails every time instead of now and then (#144, G5).
+  // Clear now wipes the images under the work lock before it removes any record
+  // (#144, GR-2), so a removed record already means the wipe ran; the count below
+  // still waits for the whole Clear.
+  await page.evaluate(() => {
+    const original = IDBDatabase.prototype.transaction
+    window.__restoreSlowFence = () => { IDBDatabase.prototype.transaction = original }
+    IDBDatabase.prototype.transaction = function (...args) {
+      const tx = original.apply(this, args)
+      if (this.name !== 'tracebuddy-work-fence') return tx
+      let handler = null
+      Object.defineProperty(tx, 'oncomplete', { configurable: true, get: () => handler, set(fn) { handler = fn } })
+      tx.addEventListener('complete', (event) => { setTimeout(() => handler?.call(tx, event), 800) })
+      return tx
+    }
+  })
   page.once('dialog', (dialog) => dialog.accept())
   await clickByText(page, 'Clear local work')
   await page.waitForFunction(() => localStorage.getItem('tracebuddy.previousWork.v1.session.preserved-corrupt-index') === null, { timeout: 3_000 })
+  await waitForClearFinished(page)
+  await page.evaluate(() => window.__restoreSlowFence())
   assert(await countUploadedImages(page) === 0, 'Repair clear did not remove corrupt-index storage')
 
   await page.evaluate(async () => {
@@ -479,9 +508,42 @@ try {
 
   await clickByText(page, 'My drawings', 'nav button')
   await waitForSelector(page, '.drawings-screen')
+  // The gallery is already empty here (Clear all above removed the drawing), so an
+  // empty gallery says nothing about this Clear. CI failed at "Resume" because the
+  // legacy record below was written while this Clear was still wiping photos, and
+  // the Clear then removed it with everything else, as it should. Slow the wipe so
+  // that window is always open, wait for the Clear to finish, and only then write
+  // the record: a drawing written after a finished Clear must survive the reload.
+  await page.evaluate(() => {
+    const originalTransaction = IDBDatabase.prototype.transaction
+    window.__traceBuddyOriginalIdbTransaction = originalTransaction
+    let slowed = false
+    IDBDatabase.prototype.transaction = function slowImageWipe(...args) {
+      const transaction = originalTransaction.apply(this, args)
+      if (slowed || this.name !== 'tracebuddy-uploaded-images' || args[1] !== 'readwrite') return transaction
+      slowed = true
+      return new Proxy(transaction, {
+        get(target, property) {
+          const value = Reflect.get(target, property, target)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+        set(target, property, value) {
+          if (property === 'oncomplete' && typeof value === 'function') {
+            return Reflect.set(target, property, (event) => setTimeout(() => value.call(target, event), 400), target)
+          }
+          return Reflect.set(target, property, value, target)
+        },
+      })
+    }
+  })
   page.once('dialog', (dialog) => dialog.accept())
   await clickByText(page, 'Clear local work')
-  await page.waitForFunction(() => document.querySelectorAll('.previous-work-card').length === 0, { timeout: 3_000 })
+  await page.waitForFunction(() => [...document.querySelectorAll('button')].some((button) => button.textContent.trim() === 'Clearing...'), { timeout: 3_000 })
+  await waitForClearFinished(page)
+  await page.evaluate(() => {
+    IDBDatabase.prototype.transaction = window.__traceBuddyOriginalIdbTransaction
+    delete window.__traceBuddyOriginalIdbTransaction
+  })
   await page.evaluate(() => {
     const image = {
       imageId: 'legacy-inline-image',
@@ -508,6 +570,8 @@ try {
   await page.reload({ waitUntil: 'networkidle0' })
   await clickByText(page, 'My drawings', 'nav button')
   await waitForSelector(page, '.drawings-screen')
+  await page.waitForFunction(() => [...document.querySelectorAll('button')].some((button) => button.textContent.includes('Resume')), { timeout: 5_000 })
+    .catch(() => { throw new Error('A drawing written after Clear local work finished did not survive the reload') })
   await clickByText(page, 'Resume')
   await waitForSelector(page, '.practice-screen')
   await page.waitForFunction(async () => {

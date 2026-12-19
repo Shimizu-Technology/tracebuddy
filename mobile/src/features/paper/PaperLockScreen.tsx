@@ -20,7 +20,7 @@ import { endCameraHandoff, isTraceBuddyARSupported } from '../../../modules/trac
 import { prepareARGuide } from '../ar/arGuideCapture'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
 import { usePictureLine } from '../../data/usePictureLine'
-import { arDisplayCopy, arPagePresets, arTrackingAdvice, currentARGuide, deriveARDisplayState } from '../ar/arTraceState'
+import { arDisplayCopy, arPagePresets, arStatusDetail, currentARGuide, deriveARDisplayState } from '../ar/arTraceState'
 import type { ARGuideCapture, ARPagePreset } from '../ar/arTraceState'
 import { ArrowCounterClockwiseIcon } from '../../ui/icons'
 import { theme } from '../../ui/theme'
@@ -153,7 +153,7 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
   const phase = stick.phase
   const display = deriveARDisplayState(current, 'surface')
   const status = arDisplayCopy[display]
-  const advice = arTrackingAdvice(current)
+  const detail = arStatusDetail(display, current)
   const childMode = phase === 'child'
   const stage = useMemo(() => ({ width: window.width, height: window.height }), [window.height, window.width])
   const rest = useMemo(() => ({ x: window.width / 2, y: window.height / 2 }), [window.height, window.width])
@@ -367,7 +367,7 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
       <Pill
         text={errorKey === guideKey || line.status === 'error' ? 'The picture couldn’t be prepared. Tap Page to try again.'
           : !guideUri ? 'Getting your picture ready…'
-            : phase === 'placing' ? 'Placing the picture on the paper…' : `${status.title}. ${advice ?? status.detail}`}
+            : phase === 'placing' ? 'Placing the picture on the paper…' : `${status.title}. ${detail}`}
         style={[styles.status, { top: insets.top + theme.space.sm + (controls ? paperTheme.size.topButton + theme.space.sm : 0) }]}
       />
       {controls ? (

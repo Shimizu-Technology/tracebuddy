@@ -638,6 +638,7 @@ function TraceBuddyMobile() {
       if (!isCurrent()) return
       setPreviousWorkSessions(sessions)
       setPreviousWorkProblem(problem)
+      if ((problem as LegacyGalleryProblem | null)?.reason === 'lesson-conflict') previousWorkStorage.noteLessonConflictShown()
       // Unfinished or unreadable work may still reference images: sweep only a complete library.
       if (!problem) void cleanupOrphanedStoredImages()
     })
