@@ -36,7 +36,7 @@ const library = loadHookModule<typeof import('../mobile/src/data/drawingLibrary'
   './previousWork': previousWork,
   './practiceImageCleanup': practiceImageCleanup,
   '../features/learn/lessonPractice': lessonPractice,
-  '../features/learn/lessonStorage': {},
+  '../features/learn/lessonStorage': { settleInterruptedRestarts: async (sessions: unknown[]) => sessions },
 })
 
 let view = runtime.render(library.useDrawingLibrary)

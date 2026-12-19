@@ -49,6 +49,13 @@ export function lessonArchiveId(drawing: SavedPracticeSession) {
   return `keepsake-${drawing.sessionId}-${drawing.createdAt}-${drawing.updatedAt}`
 }
 
+/** The lesson an archive came from, while the archive is still the exact revision its ID names. */
+export function lessonForArchive({ sessionId, createdAt, updatedAt }: SavedPracticeSession) {
+  const prefix = 'keepsake-'
+  const revision = `-${createdAt}-${updatedAt}`
+  if (sessionId.startsWith(prefix) && sessionId.endsWith(revision)) return lessonForSession(sessionId.slice(prefix.length, -revision.length))
+}
+
 /** A lesson slot whose marks were all undone or cleared stays resumable, but it is not a picture for the gallery. */
 export function isEmptyLessonAttempt(session: SavedPracticeSession) {
   return lessonForSession(session.sessionId) !== undefined && !hasDrawingContent(session)

@@ -11,6 +11,7 @@ import { lessonGeometryLoaders } from '../../../../shared/lessons/lesson-geometr
 import type { PracticeStroke, SavedPracticeSession } from '../../../practiceStorageModel'
 import { resolvePicture, sourceForPicture } from '../../data/catalog'
 import { newDrawing } from '../../data/drawingLibrary'
+import { checkSpace } from '../../data/libraryRecoveryText'
 import { usePictureLine } from '../../data/usePictureLine'
 import { Button } from '../../ui/Button'
 import { CanvasButton } from '../../ui/CanvasButton'
@@ -79,10 +80,10 @@ function LoadLesson({ lesson }: { lesson: DrawingLesson }) {
   const attemptResult = loaded?.attempt === attempt ? loaded.value : undefined
   if (attemptResult) return <LessonPlayer lesson={lesson} data={attemptResult} />
   const failed = !picture || guide.status === 'error' || attemptResult === null
-  return <LessonLoading status={failed ? 'error' : 'loading'} retry={() => setAttempt((value) => value + 1)} />
+  return <LessonLoading status={failed ? 'error' : 'loading'} detail={attemptResult === null ? `${checkSpace}.` : undefined} retry={() => setAttempt((value) => value + 1)} />
 }
 
-function LessonLoading({ status, retry }: { status: 'loading' | 'error'; retry?: () => void }) {
+function LessonLoading({ status, detail, retry }: { status: 'loading' | 'error'; detail?: string; retry?: () => void }) {
   return (
     <SafeAreaView style={styles.page}>
       <PageHeader title="Learn to draw" onBack={leaveLesson} />
@@ -91,6 +92,7 @@ function LessonLoading({ status, retry }: { status: 'loading' | 'error'; retry?:
           ? <ActivityIndicator color={theme.colors.ink} accessibilityLabel="Opening lesson" />
           : <>
             <Text variant="heading">This lesson could not open.</Text>
+            {detail && <Text tone="muted" style={styles.emptyDetail}>{detail}</Text>}
             {retry && <Button label="Try again" onPress={retry} />}
           </>}
       </View>
@@ -105,7 +107,7 @@ function leaveLesson() {
 
 function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesson }) {
   const canvas = useRef<CanvasHandle>(null)
-  const { session, change, saveLatest, saveInBackground, saveCopy, release, clear, currentLease, verify, saveFailed, changedElsewhere, deleted } = useDrawSession(data.initial, data.wasSaved, canvas)
+  const { session, change, saveLatest, saveInBackground, saveCopy, release, clear, withLease, verify, saveFailed, changedElsewhere, deleted } = useDrawSession(data.initial, data.wasSaved, canvas)
   const [step, setStep] = useState(data.progress.step)
   const [phase, setPhase] = useState<Phase>(data.progress.finished ? 'finish' : 'watch')
   const [support, setSupport] = useState<Support>('trace')
@@ -252,7 +254,7 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     void transact(async () => {
       const outcome = await saveLatest()
       if (outcome !== 'saved') return outcome
-      const status = await saveLessonProgress(lesson, next, false, currentLease(), isCurrent)
+      const status = await withLease((lease) => saveLessonProgress(lesson, next, false, lease, isCurrent))
       if (status !== 'current') return obsoleteProgress(status)
       // A fresh cue key per visit, so returning to a step plays and speaks it again
       // instead of matching the earlier visit's spoken or completed cue.
@@ -269,7 +271,7 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     void transact(async () => {
       const outcome = await saveLatest((value) => value.lessonFinished ? value : { ...value, lessonFinished: true })
       if (outcome !== 'saved') return outcome
-      const status = await saveLessonProgress(lesson, step, true, currentLease(), isCurrent)
+      const status = await withLease((lease) => saveLessonProgress(lesson, step, true, lease, isCurrent))
       if (status !== 'current') return obsoleteProgress(status)
       setPhase('finish')
       return 'saved'
@@ -452,6 +454,7 @@ const styles = StyleSheet.create({
   header: { flexDirection: 'row', alignItems: 'center', gap: theme.space.xs, paddingHorizontal: theme.space.md, paddingBottom: theme.space.xs },
   title: { flexShrink: 1, flexGrow: 1, textAlign: 'center', fontFamily: theme.fontFamily[800] },
   empty: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: theme.space.lg, padding: theme.space.lg },
+  emptyDetail: { textAlign: 'center' },
   workspace: { flex: 1, paddingHorizontal: theme.space.md, gap: theme.space.xs, maxWidth: 1100, width: '100%', alignSelf: 'center' },
   workspaceWide: { flexDirection: 'row', gap: theme.space.md },
   sideStrip: { flex: 0, width: 300 },

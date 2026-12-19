@@ -473,7 +473,7 @@ async function lessonWith(outcomes: string[], options: { clear?: boolean; obsole
     canvas: { current: { hold: async () => { events.push('hold') } } },
     clear: async () => { events.push('restart'); return options.clear === false ? 'failed' : 'cleared' },
     restartSavedLesson: async () => true,
-    currentLease: () => ({}),
+    withLease: (write: (lease: unknown) => Promise<unknown>) => write({}),
   })
   const settled = () => new Promise<void>((resolve) => setImmediate(resolve))
   return { actions, events, settled, again: async () => { assert.ok(again, 'Try again is offered'); again(); await settled() } }

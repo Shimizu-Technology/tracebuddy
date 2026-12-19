@@ -13,7 +13,8 @@ import type { Picture, PictureParams } from '../../data/catalog'
 import { keepDrawingImages } from '../../data/drawingImageFiles'
 import { drawingImageUris } from '../../data/practiceImageCleanup'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
-import { newDrawing, readDrawing } from '../../data/drawingLibrary'
+import { newDrawing } from '../../data/drawingLibrary'
+import { checkSpace } from '../../data/libraryRecoveryText'
 import { serializeModePreference } from '../../data/localSettings'
 import { writeLocalSetting } from '../../data/nativeStorage'
 import { modePreferenceKey } from '../../data/storageKeys'
@@ -25,7 +26,7 @@ import { PageHeader } from '../../ui/PageHeader'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { lessonDestination, lessonForSession } from '../learn/lessonPractice'
-import { readLessonAttempt } from '../learn/lessonStorage'
+import { readDrawingToOpen } from '../learn/lessonStorage'
 import { PictureLineFeedback } from '../picture/PictureLineFeedback'
 import { selectedCrayon } from './crayonShades'
 import { DrawingCanvas } from './DrawingCanvas'
@@ -54,10 +55,7 @@ export default function DrawScreen() {
   useEffect(() => {
     if (!sessionId) return
     let active = true
-    const lesson = lessonForSession(sessionId)
-    // After an interrupted Draw again the finished picture lives on in its archive, so that is what opens.
-    const read = lesson ? readLessonAttempt(lesson).then(({ drawing, archive }) => drawing ?? archive) : readDrawing(sessionId)
-    void read.then((saved) => {
+    void readDrawingToOpen(sessionId).then((saved) => {
       if (active) setLoaded(saved && fresh === '1' ? newDrawing(saved.source) : saved)
     }).catch(() => { if (active) setLoaded(null) })
     return () => { active = false }
@@ -82,7 +80,7 @@ export default function DrawScreen() {
     <View style={styles.empty}>
       {loading ? <PictureLineFeedback status="loading" /> : <>
         <Text variant="heading" style={styles.emptyText}>This drawing couldn’t open.</Text>
-        <Text tone="muted" style={styles.emptyText}>Try again, or go back to My drawings.</Text>
+        <Text tone="muted" style={styles.emptyText}>{loaded === null ? checkSpace : 'Try again'}, or go back to My drawings.</Text>
         <View style={styles.emptyActions}>
           {sessionId && <Button label="Try again" onPress={() => { setLoaded(undefined); setReloadToken((token) => token + 1) }} />}
           <Button label="Go back" target="adult" variant="secondary" onPress={() => router.back()} />
