@@ -2,12 +2,13 @@
 // is staged in the library journal first, so a stop or a full device at any write finishes on the next read instead of
 // leaving one attempt's drawing at another attempt's step. previousWork.ts runs it inside the library queue.
 import type { SavedPracticeSession } from '../../practiceStorageModel'
+import { lessonArchiveId } from '../features/learn/lessonPractice'
+import { hasDrawingContent } from './drawingSession'
 import {
-  lessonArchiveParts, lessonPlace, parseLessonAttemptRecord, parseLessonProgress, sameLessonPlace, withLessonPlace,
+  isSameLessonDrawing, isSoundLessonRecord, lessonArchiveParts, lessonPlace, parseLessonProgress, sameLessonPlace, withActiveDrawing, withLessonPlace,
 } from './lessonAttempts'
-import type { LessonPlace } from './lessonAttempts'
-import { digestReplayPayload, LibraryReplayRepairError } from './libraryReplay'
-import type { LibraryReplayIntent } from './libraryReplay'
+import type { LessonPlace, LessonProgress } from './lessonAttempts'
+import { digestReplayPayload } from './libraryReplay'
 import { isUnreadableDrawingRecordError } from './previousWorkRecord'
 import { learningProgressKey } from './storageKeys'
 
@@ -22,8 +23,15 @@ export type LessonChange = {
   lessonId: string
   /** Archives first, then the slot, so the drawing leaving the slot is always somewhere. A null session empties it. */
   records: { sessionId: string; before: LessonRecordState; session: SavedPracticeSession | null }[]
+  /** The creation time of the slot's drawing as the plan read it and as it leaves it, and its final state. */
+  slot: { from: string | null; to: string | null; state: LessonRecordState }
+  /** What chose the active attempt: the record of what replaced what, or only which one is newer. */
+  by: 'record' | 'time'
   progress: { before: LessonPlace; after: LessonPlace; completed: boolean }
 }
+
+/** `abandoned`: the staged change can't be trusted, so the lesson here was kept and the backup's was left out. */
+export type LessonReplayOutcome = 'done' | 'abandoned'
 
 export const lessonSlotId = (lessonId: string) => `lesson:${lessonId}`
 export const isLessonRecordId = (id: string, lessonId: string) => id === lessonSlotId(lessonId) || lessonArchiveParts(id)?.lesson.id === lessonId
@@ -35,82 +43,179 @@ export function createLessonRestoreReplay(deps: {
   readRecord: (id: string) => Promise<SavedPracticeSession | null>
   writeVerified: (session: SavedPracticeSession) => Promise<void>
   removeRecordVerified: (id: string) => Promise<void>
-  /** Keeps a drawing this replay may no longer publish. */
+  listIds: () => Promise<string[]>
+  /** Keeps an older version of a drawing that stays visible, or one from a change that was abandoned. */
   retain: (operationId: string, label: string, session: SavedPracticeSession) => Promise<void>
 }) {
   const digest = (session: SavedPracticeSession | null) => session && digestReplayPayload(deps.signature(session))
 
-  async function readState(id: string): Promise<LessonRecordState> {
-    try { return digest(await deps.readRecord(id)) } catch (error) {
-      if (isUnreadableDrawingRecordError(error)) return unreadableLessonRecord
+  async function look(id: string): Promise<{ state: LessonRecordState; drawing: SavedPracticeSession | null }> {
+    try {
+      const drawing = await deps.readRecord(id)
+      return { state: digest(drawing), drawing }
+    } catch (error) {
+      if (isUnreadableDrawingRecordError(error)) return { state: unreadableLessonRecord, drawing: null }
       throw error
     }
   }
 
-  function parse(intent: LibraryReplayIntent, raw: string): LessonChange {
-    const place = (value: LessonPlace | undefined): LessonPlace => {
-      const record = value?.record === undefined ? undefined : parseLessonAttemptRecord(value.record)
-      if (!value || record === null || (value.step !== undefined && !Number.isInteger(value.step))) throw new Error('Invalid lesson place')
-      return { ...(value.step === undefined ? {} : { step: value.step }), ...(record ? { record } : {}) }
-    }
-    try {
-      const { kind, lessonId, records, progress } = JSON.parse(raw) as LessonChange
-      if (kind !== 'lesson-restore' || typeof lessonId !== 'string' || !Array.isArray(records)) throw new Error('Invalid lesson restore')
-      return {
-        kind, lessonId,
-        records: records.map(({ sessionId, before, session: value }) => {
-          const session = value === null ? null : deps.normalize(value)
-          if (!isLessonRecordId(sessionId, lessonId) || !intent.targetSessionIds.includes(sessionId)
-            || (before !== null && typeof before !== 'string') || (value !== null && session?.sessionId !== sessionId)) throw new Error('Invalid lesson record')
-          return { sessionId, before, session }
-        }),
-        progress: { before: place(progress.before), after: place(progress.after), completed: progress.completed === true },
-      }
-    } catch {
-      throw new LibraryReplayRepairError('corrupt-staged-input', `Staged lesson restore is unreadable for ${intent.operationId}`, intent.operationId, intent.targetSessionIds)
+  /** Throws for anything this build wouldn't stage. The attempt record is checked on its own, in `isSound`. */
+  function parse(raw: string, lessonId: string): LessonChange {
+    const invalid = (): never => { throw new Error(`Invalid lesson restore for ${lessonId}`) }
+    const { kind, lessonId: named, records, slot, by, progress } = JSON.parse(raw) as LessonChange
+    const isState = (value: unknown) => value === null || typeof value === 'string'
+    const isStep = (value: unknown) => value === undefined || (Number.isInteger(value) && (value as number) >= 0)
+    if (kind !== 'lesson-restore' || named !== lessonId || !Array.isArray(records) || (by !== 'record' && by !== 'time')
+      || ![slot.from, slot.to, slot.state].every(isState) || !isStep(progress.before.step) || !isStep(progress.after.step)) invalid()
+    return {
+      kind, lessonId, slot, by, progress: { ...progress, completed: progress.completed === true },
+      records: records.map(({ sessionId, before, session: value }) => {
+        const session = value === null ? null : deps.normalize(value)
+        if (!isLessonRecordId(sessionId, lessonId) || !isState(before) || (session ? session.sessionId !== sessionId : sessionId !== lessonSlotId(lessonId))) invalid()
+        return { sessionId, before, session }
+      }),
     }
   }
 
-  async function writeProgress({ lessonId, progress: { after, completed } }: LessonChange) {
-    const progress = parseLessonProgress(await deps.storage.getItem(learningProgressKey))
+  const isSound = (saved: LessonProgress, { lessonId, slot, progress: { after } }: LessonChange) =>
+    after.record === undefined || isSoundLessonRecord(saved, lessonId, after.record, slot.to)
+
+  const readProgress = async () => parseLessonProgress(await deps.storage.getItem(learningProgressKey))
+
+  async function writePlace(lessonId: string, place: LessonPlace, completed: boolean) {
+    const progress = await readProgress()
     const history = progress.completedLessonIds
-    const next = withLessonPlace({
-      ...progress, completedLessonIds: completed && !history.includes(lessonId) ? [...history, lessonId] : history,
-    }, lessonId, after)
-    const value = JSON.stringify(next)
+    const adds = completed && !history.includes(lessonId)
+    if (!adds && sameLessonPlace(lessonPlace(progress, lessonId), place)) return
+    const value = JSON.stringify(withLessonPlace({ ...progress, completedLessonIds: adds ? [...history, lessonId] : history }, lessonId, place))
     await deps.storage.setItem(learningProgressKey, value)
     if (await deps.storage.getItem(learningProgressKey) !== value) throw new Error(`Lesson progress for ${lessonId} failed readback verification`)
   }
 
-  /**
-   * Every write is checked against what the plan read, so running it again repeats nothing. If an older app changed the
-   * lesson in between, the active drawing and its step stay as they are now: only new archives are added, and the
-   * backup's active drawing is kept for repair.
-   */
-  async function execute(operationId: string, change: LessonChange) {
-    const { lessonId, records, progress } = change
-    const here = lessonPlace(parseLessonProgress(await deps.storage.getItem(learningProgressKey)), lessonId)
-    const placed = sameLessonPlace(here, progress.after)
-    const states = await Promise.all(records.map(async (record) => {
-      const state = await readState(record.sessionId)
-      if (state === digest(record.session)) return 'done'
-      // Replacing a drawing removes the old one first, so nothing there is also this replay's own work.
-      return state === record.before || (state === null && record.session) ? 'todo' : 'changed'
-    }))
-    const changed = states.includes('changed') || (!placed && !sameLessonPlace(here, progress.before))
-    const slotId = lessonSlotId(lessonId)
-    for (const [index, { sessionId, before, session }] of records.entries()) {
-      if (states[index] === 'done') continue
-      if (changed && (sessionId === slotId || states[index] === 'changed')) {
-        if (session) await deps.retain(operationId, 'restored', session)
-        continue
-      }
-      // An older copy of another attempt must never show through under the new drawing.
-      if (sessionId === slotId && before !== null) await deps.removeRecordVerified(sessionId)
-      if (session) await deps.writeVerified(session)
-    }
-    if (!changed && (!placed || progress.completed)) await writeProgress(change)
+  const isNewer = (a: SavedPracticeSession, b: SavedPracticeSession) => Date.parse(a.updatedAt) > Date.parse(b.updatedAt)
+
+  /** An archive's newest version. One that changed since the plan, or bytes nobody can read, gives way only to a newer one. */
+  async function writeArchive(operationId: string, session: SavedPracticeSession) {
+    const { state, drawing } = await look(session.sessionId)
+    if (state === digest(session)) return
+    if (drawing && (!isSameLessonDrawing(drawing, session) || !isNewer(session, drawing))) return deps.retain(operationId, 'restored', session)
+    if (drawing) await deps.retain(operationId, 'displaced', drawing)
+    await deps.writeVerified(session)
   }
 
-  return { digest, execute, replay: (intent: LibraryReplayIntent, raw: string) => execute(intent.operationId, parse(intent, raw)) }
+  /** Puts an attempt's drawing that doesn't stay in the lesson in My drawings: in its one archive, if it has one. */
+  async function archive(operationId: string, lessonId: string, drawing: SavedPracticeSession) {
+    if (!hasDrawingContent(drawing)) return
+    for (const id of await deps.listIds()) {
+      const parts = lessonArchiveParts(id)
+      if (parts?.lesson.id !== lessonId || parts.createdAt !== drawing.createdAt) continue
+      const known = (await look(id)).drawing
+      if (known && isSameLessonDrawing(known, drawing)) return isNewer(drawing, known) ? writeArchive(operationId, { ...drawing, sessionId: id }) : undefined
+    }
+    await writeArchive(operationId, { ...drawing, sessionId: lessonArchiveId({ ...drawing, sessionId: lessonSlotId(lessonId) }) })
+  }
+
+  /**
+   * Every write is checked against what is there now, so running it again repeats nothing. An older app can have used the
+   * library in between. It drops every attempt record, which says nothing about this lesson. If it changed this lesson's
+   * drawing, the outcome is the one a restore begun now would have: one attempt's drawing at its own step, and every
+   * other drawing in My drawings.
+   */
+  async function execute(operationId: string, change: LessonChange): Promise<LessonReplayOutcome> {
+    const { lessonId, records, slot, by, progress: { before, after, completed } } = change
+    const slotId = lessonSlotId(lessonId)
+    const saved = await readProgress()
+    const here = lessonPlace(saved, lessonId)
+    const planned = records.find(({ sessionId }) => sessionId === slotId)
+    const incoming = planned?.session ?? null
+    const now = await look(slotId)
+    const landed = planned !== undefined && (now.state === digest(incoming) || now.state === null) && now.state !== planned.before
+
+    if (!isSound(saved, change)) {
+      // Once the slot changed, the old drawing is an archive: only finishing leaves one attempt at its own step. The
+      // record is left out, so the lesson is read as an older app's.
+      if (landed) return execute(operationId, { ...change, progress: { before, after: { step: after.step }, completed } })
+      await removeOwnCopies(now.drawing)
+      if (incoming) await deps.retain(operationId, 'restored', incoming)
+      return 'abandoned'
+    }
+
+    /** Takes back the archive this change made of a drawing that stays in the lesson after all. */
+    async function removeOwnCopies(drawing: SavedPracticeSession | null) {
+      for (const { sessionId, before: earlier, session } of records) {
+        if (!drawing || !session || sessionId === slotId || earlier !== null || session.createdAt !== drawing.createdAt) continue
+        if (isSameLessonDrawing(session, drawing) && !isNewer(session, drawing) && (await look(sessionId)).state === digest(session)) {
+          await deps.removeRecordVerified(sessionId)
+        }
+      }
+    }
+
+    /** The step to keep with a drawing an older app saved here. Its own step, unless that is still the replaced drawing's. */
+    const stepHere = here.step === before.step ? after.step : here.step
+    /** Where the lesson stays when the drawing in it now isn't the one to replace. Undefined: finish as planned. */
+    function placeToKeep(): LessonPlace | undefined {
+      const { state, drawing } = now
+      if (!planned) {
+        // The lesson's drawing was to stay. A different one, or none, is an older app's own work at its own step.
+        return state === slot.state || drawing?.createdAt === slot.to ? { ...after, step: stepHere } : here
+      }
+      if (landed || state === planned.before || state === digest(incoming)) return undefined
+      if (!drawing) return incoming ? undefined : here // Bytes nobody can read give way to a whole drawing only.
+      if (incoming && isSameLessonDrawing(drawing, incoming)) {
+        if (slot.from === slot.to) return isNewer(drawing, incoming) ? { ...after, step: here.step } : undefined
+        return { ...after, step: stepHere } // The restored drawing went on.
+      }
+      if (!hasDrawingContent(drawing)) return undefined
+      // The replaced drawing went on. What replaced it still does, unless only time decided and this is newer now.
+      const replacedAt = incoming?.updatedAt ?? after.record?.active.startedAt
+      if (drawing.createdAt === slot.from && (by === 'record' || (replacedAt && Date.parse(drawing.updatedAt) <= Date.parse(replacedAt)))) return undefined
+      return { step: here.step, ...(after.record ? { record: withActiveDrawing(after.record, incoming, drawing) } : {}) }
+    }
+    const kept = placeToKeep()
+
+    for (const { sessionId, before: earlier, session } of records) {
+      if (!session || sessionId === slotId) continue
+      if (kept && now.drawing && earlier === null && session.createdAt === now.drawing.createdAt && isSameLessonDrawing(session, now.drawing)) continue
+      const { state } = await look(sessionId)
+      if (state === earlier) await deps.writeVerified(session)
+      else await writeArchive(operationId, session)
+    }
+    if (kept) {
+      await removeOwnCopies(now.drawing)
+      if (incoming && !(now.drawing && isSameLessonDrawing(now.drawing, incoming))) await archive(operationId, lessonId, incoming)
+    } else if (planned && now.state !== digest(incoming)) {
+      if (now.drawing && now.state !== planned.before) {
+        // Versions of one attempt: the newer one is about to be written. Any other attempt goes to its archive first.
+        if (incoming && isSameLessonDrawing(now.drawing, incoming)) await deps.retain(operationId, 'displaced', now.drawing)
+        else await archive(operationId, lessonId, now.drawing)
+      }
+      // An older copy of another attempt must never show through under the new drawing.
+      if (planned.before !== null || now.state !== null) await deps.removeRecordVerified(slotId)
+      if (incoming) await deps.writeVerified(incoming)
+    }
+    await writePlace(lessonId, kept ?? after, completed)
+    return 'done'
+  }
+
+  /**
+   * Finishes a staged change whose bytes are exactly what was staged. One this build can't use is abandoned: it would
+   * fail the same way forever, and the lesson, backups and restores would wait for it.
+   */
+  async function replay(operationId: string, lessonId: string, raw: string): Promise<LessonReplayOutcome> {
+    let change: LessonChange
+    try { change = parse(raw, lessonId) } catch {
+      // Nothing says how far it got. A blank lesson at least starts at its first step.
+      const place = lessonPlace(await readProgress(), lessonId)
+      if (place.step && (await look(lessonSlotId(lessonId))).state === null) await writePlace(lessonId, { ...place, step: 0 }, false)
+      return 'abandoned'
+    }
+    return execute(operationId, change)
+  }
+
+  /** Whether a change can be staged: it reads back, and its record would too. */
+  async function canStage(change: LessonChange) {
+    try { return isSound(await readProgress(), parse(JSON.stringify(change), change.lessonId)) } catch { return false }
+  }
+
+  return { digest, execute, replay, canStage }
 }

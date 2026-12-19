@@ -183,7 +183,7 @@ const result = await mergeDrawingBackup(parsed, {
   writeSettings: async () => undefined,
 })
 assert.deepEqual(result, {
-  added: 1, updated: 0, unchanged: 0, skipped: 0, conflicts: 0, incomplete: 0, missingPhotos: 0, unfinished: 0, settingsFailed: false,
+  added: 1, updated: 0, unchanged: 0, skipped: 0, conflicts: 0, restartConflicts: 0, incomplete: 0, missingPhotos: 0, unfinished: 0, settingsFailed: false,
 })
 assert.deepEqual(kinds, ['keepsake'])
 const restored = library.get(keepsake.sessionId)

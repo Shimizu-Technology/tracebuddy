@@ -279,8 +279,10 @@ export type DrawingRestoreResult = {
   unchanged: number
   /** Newer in the backup, but without a photo the drawing here still has. The drawing here was kept. */
   skipped: number
-  /** Lesson drawings left out because nothing proves how they relate to the lesson here, which was kept as it is. */
+  /** Lesson drawings (or restarts) left out because nothing proves how they relate to the lesson here, which was kept as it is. */
   conflicts: number
+  /** Of those, lessons the backup has no drawing to leave out for: it only says the lesson was started over. */
+  restartConflicts: number
   /** Of the drawings here that the backup covers, those still without a photo. */
   incomplete: number
   /** Photos the backup couldn't supply for skipped and incomplete drawings. */
@@ -347,7 +349,7 @@ function isNewer(incoming: SavedPracticeSession, local: SavedPracticeSession) {
  */
 export async function mergeDrawingBackup(backup: DrawingBackup, io: DrawingRestoreIO): Promise<DrawingRestoreResult> {
   const result: DrawingRestoreResult = {
-    added: 0, updated: 0, unchanged: 0, skipped: 0, conflicts: 0, incomplete: 0, missingPhotos: 0, unfinished: backup.drawings.length, settingsFailed: false,
+    added: 0, updated: 0, unchanged: 0, skipped: 0, conflicts: 0, restartConflicts: 0, incomplete: 0, missingPhotos: 0, unfinished: backup.drawings.length, settingsFailed: false,
   }
   const backupImage = (ref: string) => backup.images[referenceIndex(ref, backup.images.length)]
   const findPlace = createDrawingRestorePlaces({ ...io, isSamePhoto: (uri, ref) => io.hasImage(uri, backupImage(ref).base64) })
@@ -439,6 +441,10 @@ export async function mergeDrawingBackup(backup: DrawingBackup, io: DrawingResto
       const lesson = drawingLessonById(attempt.lessonId)
       return lesson ? [{ lesson, drawings: [], attempt, damaged: false, step: attempt.step }] : []
     })
+  for (const id of backup.damagedLessons ?? []) {
+    const lesson = lessons.has(id) ? undefined : drawingLessonById(id)
+    if (lesson) withoutDrawings.push({ lesson, drawings: [], damaged: true, step: undefined })
+  }
   const restored = new Set<string>()
   async function restoreWholeLesson(incoming: IncomingLesson) {
     if (restored.has(incoming.lesson.id)) return
@@ -446,6 +452,9 @@ export async function mergeDrawingBackup(backup: DrawingBackup, io: DrawingResto
       if (outcome === 'conflict') result.conflicts += 1
       else report(drawing, drawing.sessionId, outcome)
       result.unfinished -= 1
+    }, () => {
+      result.conflicts += 1
+      result.restartConflicts += 1
     })
     restored.add(incoming.lesson.id)
   }

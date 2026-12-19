@@ -3,7 +3,7 @@ import { operationGuard } from '../../../practiceOperations'
 import type { OperationGuard } from '../../../practiceOperations'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import {
-  continueLessonAttempt, endedInRecord, isSameLessonDrawing, lessonArchiveParts, parseLessonProgress, startLessonAttempt, withLessonRecord,
+  continueLessonAttempt, deleteLessonAttempt, endedInRecord, isSameLessonDrawing, lessonArchiveParts, parseLessonProgress, startLessonAttempt, withLessonRecord,
 } from '../../data/lessonAttempts'
 import type { LessonProgress } from '../../data/lessonAttempts'
 import { drawingSignature, isUnreadableDrawingRecordError, leaseAfterOwnRemoval, libraryClearCount, UnreadableDrawingRecordError } from '../../data/previousWork'
@@ -147,9 +147,10 @@ export async function readDrawingToOpen(sessionId: string) {
 /**
  * My drawings' Delete for a lesson's active drawing. Its step goes first: a stop in between leaves the whole drawing at
  * the first step, never a blank page at a later one. If the drawing can't be removed, its step comes back with it.
- * With nothing to reset, progress isn't written, so a full device can still delete. What the lesson knows about earlier
- * attempts stays: it holds no art, and without it an old backup could bring a replaced picture back as the lesson. False: `isCurrent` ended it before
- * anything changed.
+ * What the lesson knows about earlier attempts stays: it holds no art, and without it an old backup could bring a
+ * replaced picture back as the lesson. The deleted attempt's own ID and origin go, so the next drawing can't be taken for
+ * it. A full device can still delete: with no step to reset, a write that fails doesn't stop it. False: `isCurrent` ended
+ * it before anything changed.
  *
  * Call only from a turn of the library queue that holds no other queue (`deleteDrawing`): it waits for the
  * preferences queue itself, so it must not be called from inside that one.
@@ -159,12 +160,20 @@ export function deleteLessonDrawingFromLibraryQueue(lesson: LessonId, drawing: S
   return queueDrawingPreferencesOperation(async () => {
     const progress = await readLessonProgressInQueue()
     if (!isCurrent()) return false
-    const ended = endLessonAttempt(progress, lesson, drawing)
-    const changes = (progress.stepByLessonId[lesson.id] ?? 0) !== 0 || ended.completedLessonIds !== progress.completedLessonIds
+    const record = progress.lessonAttempts?.byLessonId[lesson.id]
+    const next = record && deleteLessonAttempt(record, drawing)
+    const reset = endLessonAttempt(progress, lesson, drawing)
+    const ended = next ? withLessonRecord(reset, lesson.id, next) : reset
+    const resets = (progress.stepByLessonId[lesson.id] ?? 0) !== 0 || ended.completedLessonIds !== progress.completedLessonIds
+    const changes = resets || next !== record
     if (changes) {
       // Checked until the step is written. From then on the drawing goes too, so the two never disagree.
       let writing = false
-      if (!await writeLessonProgressInQueue(ended, () => writing ||= isCurrent())) return false
+      const written = await writeLessonProgressInQueue(ended, () => writing ||= isCurrent()).catch((error: unknown) => {
+        if (resets) throw error
+        return isCurrent() // Only the ID and origin are left over. A restore tells the drawings apart without them.
+      })
+      if (!written) return false
     }
     try {
       await previousWorkStorage.deleteSessionInQueue(id, drawing)

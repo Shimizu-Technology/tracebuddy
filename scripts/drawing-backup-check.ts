@@ -264,11 +264,12 @@ const toEmpty = {
       else await store.deleteSessionInQueue(sessionId)
     }
     restoredSettings = { ...restoredSettings, progress: withLessonPlace(restoredSettings.progress, change.lessonId, change.progress.after) }
+    return true
   },
   async writeSettings(value: DrawingBackupSettings) { restoredSettings = mergeDrawingBackupSettings(restoredSettings, value) },
 }
 const report = (changes: Partial<DrawingRestoreResult>): DrawingRestoreResult =>
-  ({ added: 0, updated: 0, unchanged: 0, skipped: 0, conflicts: 0, incomplete: 0, missingPhotos: 0, unfinished: 0, settingsFailed: false, ...changes })
+  ({ added: 0, updated: 0, unchanged: 0, skipped: 0, conflicts: 0, restartConflicts: 0, incomplete: 0, missingPhotos: 0, unfinished: 0, settingsFailed: false, ...changes })
 const restore = () => store.queuePreviousWorkWrite(() => mergeDrawingBackup(parsed, toEmpty))
 async function assertSameBackup() {
   const exported = await buildDrawingBackup({ ...restoredSettings, drawings: await store.loadPreviousWorkSessions() }, (uri) => uri, async (uri) => ({

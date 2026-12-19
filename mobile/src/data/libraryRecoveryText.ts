@@ -24,6 +24,13 @@ export function libraryRecoveryText(reason: LibraryReplayRepairReason | undefine
       offerRestore: false,
     }
   }
+  if (reason === 'lesson-conflict') {
+    return {
+      title: 'A lesson wasn’t restored.',
+      detail: 'We couldn’t tell how the lesson in the backup matches the lesson here. Your lesson here hasn’t changed.',
+      offerRestore: false,
+    }
+  }
   if (reason) {
     return {
       title: someShown ? 'Some drawings are still updating.' : 'My drawings are still updating.',

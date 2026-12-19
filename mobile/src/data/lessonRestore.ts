@@ -5,8 +5,8 @@ import type { DrawingLessonMetadata } from '../../../shared/lessons/drawingLesso
 import { lessonArchiveId } from '../features/learn/lessonPractice'
 import { hasDrawingContent } from './drawingSession'
 import {
-  attemptOrigin, decideLessonRole, isSameLessonDrawing, lessonArchiveParts, lessonDrawingOrigin, lessonDrawingRole, lessonPlace, lessonSide,
-  mergeLessonRecord, sameLessonPlace,
+  attemptOrigin, decideLessonRole, isSameLessonDrawing, isSoundLessonRecord, lessonArchiveParts, lessonDrawingOrigin, lessonDrawingRole, lessonPlace,
+  lessonSide, mergeLessonRecord, sameLessonPlace, withArchiveOrigins,
 } from './lessonAttempts'
 import type { BackupLessonAttempt, LessonPlace, LessonProgress } from './lessonAttempts'
 import { lessonSlotId, unreadableLessonRecord } from './lessonRestoreReplay'
@@ -26,8 +26,8 @@ export type LessonRestoreIO = {
   readDrawing: (id: string) => Promise<SavedPracticeSession | null>
   listDrawingIds: () => Promise<string[]>
   readLessonProgress: () => Promise<LessonProgress>
-  /** Commits every part of one lesson, or finishes it on a later read. */
-  commitLesson: (change: LessonChange) => Promise<void>
+  /** Commits every part of one lesson, or finishes it on a later read. False: it contradicts itself, so nothing changed. */
+  commitLesson: (change: LessonChange) => Promise<boolean>
   /** Compares two versions of one drawing the way the journal does. */
   drawingDigest: (drawing: SavedPracticeSession) => string
 }
@@ -44,13 +44,15 @@ type Kept = { id: string; current: SavedPracticeSession | null }
 
 /**
  * `report` gets each backup drawing once, after the lesson is committed: what became of it, or `conflict` when it was
- * left out because nothing proves how it relates to the work here.
+ * left out because nothing proves how it relates to the work here. `reportLesson` is for a conflict that leaves no drawing
+ * out: the backup only says that the lesson was started over.
  */
 export async function restoreLesson(
   { lesson, drawings, attempt, damaged, step: incomingStep }: IncomingLesson,
   io: LessonRestoreIO,
   reconcile: (incoming: SavedPracticeSession, local: SavedPracticeSession | null) => Promise<ReconciledDrawing>,
   report: (drawing: SavedPracticeSession, result: ReconciledDrawing | 'conflict') => void,
+  reportLesson: () => void,
 ) {
   const slotId = lessonSlotId(lesson.id)
   const before = new Map<string, LessonRecordState>()
@@ -66,7 +68,8 @@ export async function restoreLesson(
     return drawing
   }
 
-  const placeBefore = lessonPlace(await io.readLessonProgress(), lesson.id)
+  const progress = await io.readLessonProgress()
+  const placeBefore = lessonPlace(progress, lesson.id)
   const here = await read(slotId)
   const kept = new Map<string, Kept>()
   const archives: SavedPracticeSession[] = []
@@ -103,6 +106,8 @@ export async function restoreLesson(
     fromBackup = null
   }
 
+  // With a damaged record nothing from the backup's lesson can be placed next to the one here, so all of it stays out.
+  const leaveOut = incoming.problem && role.active === 'conflict'
   const results: [SavedPracticeSession, ReconciledDrawing | 'conflict'][] = []
   let slot = role.active === 'incoming' ? null : role.active === 'conflict' ? here : local.slot
   let step = placeBefore.step
@@ -124,6 +129,7 @@ export async function restoreLesson(
   /** An attempt that isn't active here: its newest whole version is kept once, outside the lesson. */
   async function keepArchived(drawing: SavedPracticeSession, id: string): Promise<ReconciledDrawing | 'conflict'> {
     if (!hasDrawingContent(drawing)) return unchanged
+    if (leaveOut) return sameContent(drawing, kept.get(drawing.createdAt)?.current ?? here) ? unchanged : 'conflict'
     // The backup only shows that it was archived once, not that this device's lesson was started over.
     if (slot?.createdAt === drawing.createdAt && incoming.slot?.createdAt !== drawing.createdAt && !kept.get(drawing.createdAt)?.current) {
       return sameContent(drawing, slot) ? unchanged : 'conflict'
@@ -150,7 +156,7 @@ export async function restoreLesson(
     }
     results.push([drawing, result])
   } else if (!incoming.active && !incoming.problem && !local.active && archives.length === 0 && !step) step = incoming.step ?? step // Nothing here to mix it with.
-  else if (role.active === 'incoming') step = incoming.problem ? 0 : incoming.step ?? 0
+  else if (role.active === 'incoming') step = incoming.problem ? (drawings.length ? 0 : step) : incoming.step ?? 0
   else if (role.active === 'same' && !local.slot) step = Math.max(step ?? 0, incoming.step ?? 0)
   for (const drawing of theirs) results.push([drawing, await keepArchived(drawing, drawing.sessionId)])
   if (incoming.leftover) results.push([incoming.leftover, await keepArchived(incoming.leftover, lessonArchiveId(incoming.leftover))])
@@ -159,6 +165,12 @@ export async function restoreLesson(
   if (role.active === 'incoming' && incoming.active) record = mergeLessonRecord(incoming, local, true)
   if (role.active === 'same') record = mergeLessonRecord(local, incoming, false)
   if (role.active === 'local' && local.active && incoming.active) record = mergeLessonRecord(local, incoming, true)
+  if (!attempt && !damaged && role.active !== 'conflict') {
+    // Archives too. A lesson here without a record gets one, as long as a drawing shows which attempt is active.
+    const adopted = results.flatMap(([drawing, result]) => result !== 'conflict' && lessonDrawingRole(drawing)?.archived ? [drawing] : [])
+    const known = record ?? (local.active?.drawing && role.active === 'local' ? mergeLessonRecord(local, { active: null, ended: [], slot: null }, false) : undefined)
+    if (known && adopted.length) record = withArchiveOrigins(known, adopted, slot?.createdAt ?? null)
+  }
   // A lesson from a backup without attempt records keeps what it looked like then, so a second device that restores the
   // same file can tell it is the same attempt, whatever is drawn later.
   if (record && !attempt && incoming.slot && !record.active.origin && slot?.createdAt === incoming.slot.createdAt && role.active !== 'conflict') {
@@ -174,9 +186,23 @@ export async function restoreLesson(
   for (const { id, current } of kept.values()) if (current) write(id, current)
   if (slot || !slotUnreadable) write(slotId, slot)
   const placeAfter: LessonPlace = { ...(step === undefined ? {} : { step }), ...(record ? { record } : {}) }
+  let committed = true
   if (records.length > 0 || !sameLessonPlace(placeBefore, placeAfter)) {
     const completed = local.leftover !== null || (role.active === 'incoming' && local.slot?.lessonFinished === true)
-    await io.commitLesson({ kind: 'lesson-restore', lessonId: lesson.id, records, progress: { before: placeBefore, after: placeAfter, completed } })
+    const unreadable = slotUnreadable && !slot
+    committed = (record === placeBefore.record || isSoundLessonRecord(progress, lesson.id, record!, slot?.createdAt ?? null)) && await io.commitLesson({
+      kind: 'lesson-restore', lessonId: lesson.id, records, by: role.by,
+      slot: {
+        from: here?.createdAt ?? null, to: slot?.createdAt ?? null,
+        state: unreadable ? unreadableLessonRecord : slot && io.drawingDigest({ ...slot, sessionId: slotId }),
+      },
+      progress: { before: placeBefore, after: placeAfter, completed },
+    })
   }
-  for (const [drawing, result] of results) report(drawing, result)
+  // A change that contradicts itself is a conflict like any other: only what was already here is still here.
+  const reported = committed ? results : results.map(([drawing, result]) =>
+    [drawing, result !== 'conflict' && result.outcome === 'unchanged' ? result : 'conflict'] as const)
+  for (const [drawing, result] of reported) report(drawing, result)
+  const restartLeftOut = role.active === 'conflict' && !incoming.slot
+  if ((restartLeftOut || !committed) && !reported.some(([, result]) => result === 'conflict')) reportLesson()
 }

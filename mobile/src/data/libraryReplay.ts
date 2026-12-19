@@ -23,6 +23,8 @@ export type LibraryReplayRepairReason =
   | 'insufficient-space'
   | 'unsupported-intent'
   | 'pending-operation'
+  /** Nothing is pending: a lesson restore that contradicted itself was left out, and the lesson here was kept. */
+  | 'lesson-conflict'
   | 'changed-input'
   | 'corrupt-clear-marker'
   | 'clear-not-started'
