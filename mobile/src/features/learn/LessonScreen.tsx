@@ -125,8 +125,10 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     return () => { mounted.current = false }
   }, [])
   const navigation = useNavigation()
-  const { width, height } = useWindowDimensions()
+  const { width, height, fontScale } = useWindowDimensions()
   const sideBySide = width > height
+  // Four 64 pt buttons leave a 390 pt phone about 94 pt for the title; large text puts the title on its own row.
+  const stackedHeader = fontScale >= theme.layout.stackedHeaderFontScale
   const systemReduceMotion = useReducedMotion()
   const reduceMotion = useReduceMotion(systemReduceMotion)
   const { say } = lesson.steps[step]
@@ -143,7 +145,10 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   const side = Math.floor(Math.min(room.width, room.height))
   const copy = phase === 'lesson' && support === 'copy'
   const canEdit = session.strokes.some((stroke) => stroke.lessonStep === step)
-  const demo = phase === 'lesson' && cueView.playing && cueView.visit === cueKey ? cueView.demo : undefined
+  // The demonstration the cue is playing, only once the cue has caught up with this render: switching between the
+  // still and the moving example renders once before the layout effect shows the new one.
+  const demo = phase === 'lesson' && cueView.playing && cueView.demo === `${cueKey}/${demoStill ? 'still' : 'moving'}`
+    ? cueView.demo : undefined
 
   useLayoutEffect(() => {
     if (phase !== 'lesson') { cue.suspend(); return }
@@ -291,10 +296,26 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     }, alertStartOverFailure)
   }
 
-  /** Plays the step's demonstration and cue again. A stroke in progress keeps going and stays on this step. */
+  /**
+   * Plays the step's demonstration and cue again. A stroke in progress keeps going and stays on this step. Nothing
+   * plays while an action runs: a Skip, Back or Finish still saving is leaving this step.
+   */
   function replayStep() {
+    if (running.current) return
     stop()
     setReplay((value) => value + 1)
+  }
+
+  /** Reads the step aloud again, unless an action is leaving it. */
+  function listen() {
+    if (running.current) return
+    speak(say)
+  }
+
+  /** Switches between the moving and the still example, which plays it again, unless an action is leaving the step. */
+  function toggleStill() {
+    if (running.current) return
+    setStillChosen((value) => !value)
   }
 
   function editStroke(clear: boolean) {
@@ -314,19 +335,25 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     void saveLessonMuted(!muted).catch(() => Alert.alert('Could not save sound setting'))
   }
 
+  const title = (
+    <Text accessibilityRole="header" variant="heading" style={[styles.title, stackedHeader && styles.stackedTitle]}
+      numberOfLines={2} adjustsFontSizeToFit minimumFontScale={0.75} maxFontSizeMultiplier={1.4}>{lesson.title}</Text>
+  )
   const header = (
-    <View style={styles.header}>
-      <CanvasButton glyph={XIcon} label="Close lesson" onPress={leaveLesson} disabled={busy} />
-      <Text accessibilityRole="header" variant="heading" style={styles.title}
-        numberOfLines={2} maxFontSizeMultiplier={1.4}>{lesson.title}</Text>
-      <CanvasButton glyph={muted ? SpeakerSlashIcon : SpeakerHighIcon}
-        label={muted ? 'Turn read-aloud on' : 'Turn read-aloud off'}
-        selected={!muted} onPress={toggleMute} />
-      {phase !== 'finish' && <CanvasButton glyph={ImageIcon} selected={still} disabled={reduceMotion}
-        label={reduceMotion ? 'Still example, Reduce Motion is on' : still ? 'Show the moving example' : 'Show a still example'}
-        onPress={() => setStillChosen((value) => !value)} />}
-      {phase !== 'finish' && <CanvasButton glyph={ArrowClockwiseIcon} label="Turn picture" haptic
-        onPress={() => canvas.current?.turn()} disabled={busy} />}
+    <View style={styles.headerBlock}>
+      {stackedHeader && title}
+      <View style={styles.header}>
+        <CanvasButton glyph={XIcon} label="Close lesson" onPress={leaveLesson} disabled={busy} />
+        {stackedHeader ? <View style={styles.headerGap} /> : title}
+        <CanvasButton glyph={muted ? SpeakerSlashIcon : SpeakerHighIcon}
+          label={muted ? 'Turn read-aloud on' : 'Turn read-aloud off'}
+          selected={!muted} onPress={toggleMute} />
+        {phase !== 'finish' && <CanvasButton glyph={ImageIcon} selected={still} disabled={reduceMotion || busy}
+          label={reduceMotion ? 'Still example, Reduce Motion is on' : still ? 'Show the moving example' : 'Show a still example'}
+          onPress={toggleStill} />}
+        {phase !== 'finish' && <CanvasButton glyph={ArrowClockwiseIcon} label="Turn picture" haptic
+          onPress={() => canvas.current?.turn()} disabled={busy} />}
+      </View>
     </View>
   )
 
@@ -357,7 +384,7 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
           <Text variant="label" accessibilityLiveRegion="polite" accessibilityLabel={say}
             numberOfLines={3} adjustsFontSizeToFit minimumFontScale={0.82} maxFontSizeMultiplier={1.45}>{say}</Text>
         </View>
-        <CanvasButton glyph={SpeakerHighIcon} label="Listen" onPress={() => speak(say)} style={styles.listen} />
+        <CanvasButton glyph={SpeakerHighIcon} label="Listen" onPress={listen} disabled={busy} style={styles.listen} />
       </View>
       <View style={styles.support}>
         <LessonControl glyph={CrosshairSimpleIcon} label="Trace" selected={support === 'trace'} onPress={() => setSupport('trace')} disabled={locked} inline />
@@ -376,7 +403,7 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
         )}>
           {side > 0 && (
             <DrawingCanvas ref={canvas} area={room} side={side} session={session} disabled={surface.canvasDisabled}
-              onStrokeStart={cue.strokeStarted} onStroke={addStroke} saveAction={saveAction}
+              onStrokeStart={cue.strokeStarted} onStrokeCancel={cue.strokeCancelled} onStroke={addStroke} saveAction={saveAction}
               guideLayer={<>
                 {!copy && <LessonArt lesson={lesson} step={step} guide />}
                 {demo !== undefined && (demoStill
@@ -405,8 +432,9 @@ function LessonControl({ glyph, label, onPress, disabled, primary, selected, inl
     <PressTarget accessibilityLabel={label} onPress={onPress} disabled={disabled} selected={selected} haptic
       style={[styles.control, inline && styles.inline, selected && styles.picked, primary && styles.primary]}>
       <Icon glyph={glyph} />
+      {/* Five controls share a 390 pt phone: at the largest text "Replay" needs to shrink below 15 pt to fit. */}
       <Text variant="small" maxFontSizeMultiplier={1.4} numberOfLines={1} adjustsFontSizeToFit
-        minimumFontScale={0.82} style={styles.controlLabel}>{label}</Text>
+        minimumFontScale={0.65} style={styles.controlLabel}>{label}</Text>
     </PressTarget>
   )
 }
@@ -438,8 +466,11 @@ function LessonFinish({ lesson, session, busy, reduceMotion, color, again, more 
 
 const styles = StyleSheet.create({
   page: { flex: 1, backgroundColor: theme.colors.background },
-  header: { flexDirection: 'row', alignItems: 'center', gap: theme.space.xs, paddingHorizontal: theme.space.md, paddingBottom: theme.space.xs },
+  headerBlock: { gap: theme.space.xs, paddingHorizontal: theme.space.md, paddingBottom: theme.space.xs },
+  header: { flexDirection: 'row', alignItems: 'center', gap: theme.space.xs },
+  headerGap: { flex: 1 },
   title: { flexShrink: 1, flexGrow: 1, textAlign: 'center', fontFamily: theme.fontFamily[800] },
+  stackedTitle: { flexGrow: 0 },
   empty: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: theme.space.lg, padding: theme.space.lg },
   emptyDetail: { textAlign: 'center' },
   workspace: { flex: 1, paddingHorizontal: theme.space.md, gap: theme.space.xs, maxWidth: 1100, width: '100%', alignSelf: 'center' },
@@ -458,7 +489,7 @@ const styles = StyleSheet.create({
   controls: { flexDirection: 'row', gap: theme.space.xs, paddingVertical: theme.space.sm,
     paddingHorizontal: theme.space.md, width: '100%', maxWidth: theme.sample.maxContentWidth, alignSelf: 'center' },
   control: { flex: 1, minWidth: theme.target.child, minHeight: theme.target.child, alignItems: 'center',
-    justifyContent: 'center', gap: theme.space.xs, paddingHorizontal: theme.space.xs,
+    justifyContent: 'center', gap: theme.space.xs, paddingHorizontal: 2,
     borderRadius: theme.radius.tile, backgroundColor: theme.colors.surface },
   controlLabel: { textAlign: 'center', fontFamily: theme.fontFamily[800] },
   inline: { flex: 0, flexDirection: 'row', paddingHorizontal: theme.space.lg, gap: theme.space.sm },
