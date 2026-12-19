@@ -632,7 +632,7 @@ await test('restoring an older backup twice keeps latest edits, favorites, progr
   const json = await backupJson({ drawings: older, artFavorites: ['duck'] })
   for (let attempt = 0; attempt < 2; attempt += 1) {
     assert.deepEqual(await restore(env, json), {
-      added: 0, updated: 0, unchanged: 2, skipped: 0, incomplete: 0, missingPhotos: 0, unfinished: 0, settingsFailed: false,
+      added: 0, updated: 0, unchanged: 2, skipped: 0, conflicts: 0, incomplete: 0, missingPhotos: 0, unfinished: 0, settingsFailed: false,
     })
   }
   assert.deepEqual(await names(env), ['Bunny', 'Crab', 'Owl'])
@@ -659,7 +659,7 @@ await test('a favorites failure is reported apart from the drawings, and a retry
 })
 
 await test('Grown-ups names each outcome and the next step', async () => {
-  const none = { added: 0, updated: 0, unchanged: 0, skipped: 0, incomplete: 0, missingPhotos: 0, unfinished: 0, settingsFailed: false }
+  const none = { added: 0, updated: 0, unchanged: 0, skipped: 0, conflicts: 0, incomplete: 0, missingPhotos: 0, unfinished: 0, settingsFailed: false }
   assert.deepEqual(drawingRestoreText(none), { title: 'Restore complete', message: 'There were no drawings to add.' })
   assert.deepEqual(drawingRestoreText({ ...none, added: 1, updated: 2, unchanged: 3 }),
     { title: 'Restore complete', message: 'Added 1 drawing. Updated 2 drawings. Kept 3 drawings already on this device.' })

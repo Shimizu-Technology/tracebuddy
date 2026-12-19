@@ -4,12 +4,13 @@ import type { DrawingRestoreResult } from './drawingBackupModel'
 const drawings = (count: number) => `${count} ${count === 1 ? 'drawing' : 'drawings'}`
 
 export function drawingRestoreDetails(result: DrawingRestoreResult) {
-  const { added, updated, unchanged, skipped, incomplete, missingPhotos, unfinished, settingsFailed } = result
+  const { added, updated, unchanged, skipped, conflicts, incomplete, missingPhotos, unfinished, settingsFailed } = result
   const details = []
   if (added) details.push(`Added ${drawings(added)}.`)
   if (updated) details.push(`Updated ${drawings(updated)}.`)
   if (unchanged) details.push(`Kept ${drawings(unchanged)} already on this device.`)
   if (skipped) details.push(`Skipped ${drawings(skipped)} because a photo in the backup is missing or unreadable. ${skipped === 1 ? 'The version' : 'The versions'} on this device ${skipped === 1 ? 'is' : 'are'} safe.`)
+  if (conflicts) details.push(`Left out ${conflicts} lesson ${conflicts === 1 ? 'drawing' : 'drawings'} because we couldn’t tell how ${conflicts === 1 ? 'it matches' : 'they match'} the lesson here. Your lesson here hasn’t changed.`)
   if (incomplete) details.push(`${drawings(incomplete)} here ${incomplete === 1 ? 'has' : 'have'} a missing or unreadable photo.`)
   if (missingPhotos) details.push(missingPhotos === 1 ? 'One photo couldn’t be restored.' : `${missingPhotos} photos couldn’t be restored.`)
   if (unfinished) details.push(`${drawings(unfinished)} not restored yet.`)
@@ -19,13 +20,13 @@ export function drawingRestoreDetails(result: DrawingRestoreResult) {
 
 /** The message for a restore that reached the end of the file. */
 export function drawingRestoreText(result: DrawingRestoreResult) {
-  const { skipped, incomplete, settingsFailed } = result
+  const { skipped, conflicts, incomplete, settingsFailed } = result
   const next = [
     settingsFailed && 'Restore the same file again to finish.',
     (skipped || incomplete) && 'To bring the photos back, make a new backup on a device that still has them.',
   ].filter(Boolean)
   return {
-    title: next.length ? 'Some things weren’t restored' : 'Restore complete',
+    title: next.length || conflicts ? 'Some things weren’t restored' : 'Restore complete',
     message: [drawingRestoreDetails(result) || 'There were no drawings to add.', ...next].join(' '),
   }
 }

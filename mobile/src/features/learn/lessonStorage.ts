@@ -1,10 +1,12 @@
-import type { LearningProgress } from '../../../../shared/lessons'
 import type { DrawingLesson, DrawingLessonMetadata } from '../../../../shared/lessons/drawingLessons'
 import { operationGuard } from '../../../practiceOperations'
 import type { OperationGuard } from '../../../practiceOperations'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
-import { parseLearningProgress } from '../../data/localSettings'
-import { drawingSignature, isUnreadableDrawingRecordError, leaseAfterOwnRemoval, libraryClearCount } from '../../data/previousWork'
+import {
+  continueLessonAttempt, endedInRecord, isSameLessonDrawing, lessonArchiveParts, parseLessonProgress, startLessonAttempt, withLessonRecord,
+} from '../../data/lessonAttempts'
+import type { LessonProgress } from '../../data/lessonAttempts'
+import { drawingSignature, isUnreadableDrawingRecordError, leaseAfterOwnRemoval, libraryClearCount, UnreadableDrawingRecordError } from '../../data/previousWork'
 import type { DrawingLease, LeaseStatus } from '../../data/previousWork'
 import {
   previousWorkStorage, queueDrawingPreferencesOperation, queueSettingsOperation, readLocalSetting, readLocalSettingInQueue, writeLocalSetting,
@@ -19,10 +21,10 @@ type LessonId = Pick<DrawingLessonMetadata, 'id'>
 
 /** Inside a queue. Like every setting, progress is neither read nor written while a Delete all is unfinished. */
 async function readLessonProgressInQueue() {
-  return parseLearningProgress(await readLocalSettingInQueue(learningProgressKey))
+  return parseLessonProgress(await readLocalSettingInQueue(learningProgressKey))
 }
 
-function writeLessonProgressInQueue(progress: LearningProgress, isCurrent: OperationGuard = () => true) {
+function writeLessonProgressInQueue(progress: LessonProgress, isCurrent: OperationGuard = () => true) {
   return writeLocalSettingInQueue(learningProgressKey, JSON.stringify(progress), isCurrent)
 }
 
@@ -44,9 +46,36 @@ async function finishInterruptedRestartInQueue(drawing: SavedPracticeSession) {
   return archive
 }
 
+/** The newest readable archive of the attempt `drawing` belongs to. It may have been colored since. */
+async function readAttemptArchiveInQueue(lesson: LessonId, drawing: SavedPracticeSession) {
+  let newest: SavedPracticeSession | null = null
+  for (const id of await previousWorkStorage.listSessionIdsInQueue()) {
+    const parts = lessonArchiveParts(id)
+    if (parts?.lesson.id !== lesson.id || parts.createdAt !== drawing.createdAt) continue
+    const archive = await previousWorkStorage.readSessionInQueue(id).catch((error: unknown) => {
+      if (isUnreadableDrawingRecordError(error)) return null
+      throw error
+    })
+    if (archive && isSameLessonDrawing(archive, drawing) && (!newest || Date.parse(archive.updatedAt) > Date.parse(newest.updatedAt))) newest = archive
+  }
+  return newest
+}
+
 /** Inside both queues, with the slot's `drawing` read in this same turn. See `readLessonAttempt`. */
 async function settleLessonAttemptInQueue(lesson: LessonId, drawing: SavedPracticeSession | null) {
   const saved = await readLessonProgressInQueue()
+  if (drawing && endedInRecord(saved.lessonAttempts?.byLessonId[lesson.id], drawing)) {
+    const archive = await readAttemptArchiveInQueue(lesson, drawing)
+    // The newer attempt got past its first step, so its drawing was here. This older one only shows because that can't
+    // be read: opening it as the lesson would put the new attempt's step on the old picture.
+    if (archive && saved.stepByLessonId[lesson.id]) throw new UnreadableDrawingRecordError('The lesson’s current drawing can’t be read')
+    if (archive) {
+      const progress = drawing.lessonFinished ? recordLessonCompletion(saved, lesson) : saved
+      if (progress !== saved) await writeLessonProgressInQueue(progress)
+      await previousWorkStorage.deleteSessionInQueue(drawing.sessionId, drawing)
+      return { drawing: null, progress, archive }
+    }
+  }
   if (!drawing?.lessonFinished) return { drawing, progress: saved, archive: null }
   const progress = recordLessonCompletion(saved, lesson)
   if (progress !== saved) await writeLessonProgressInQueue(progress)
@@ -118,7 +147,8 @@ export async function readDrawingToOpen(sessionId: string) {
 /**
  * My drawings' Delete for a lesson's active drawing. Its step goes first: a stop in between leaves the whole drawing at
  * the first step, never a blank page at a later one. If the drawing can't be removed, its step comes back with it.
- * With nothing to reset, progress isn't written, so a full device can still delete. False: `isCurrent` ended it before
+ * With nothing to reset, progress isn't written, so a full device can still delete. What the lesson knows about earlier
+ * attempts stays: it holds no art, and without it an old backup could bring a replaced picture back as the lesson. False: `isCurrent` ended it before
  * anything changed.
  *
  * Call only from a turn of the library queue that holds no other queue (`deleteDrawing`): it waits for the
@@ -165,11 +195,14 @@ export function saveLessonProgress(
 ): Promise<LeaseStatus | 'revoked'> {
   return queueSettingsOperation(async () => {
     if (!isCurrent()) return 'revoked'
-    const { status } = await previousWorkStorage.checkLeaseInQueue(lease)
+    const { status, committed } = await previousWorkStorage.checkLeaseInQueue(lease)
     if (!isCurrent()) return 'revoked'
     if (status !== 'current') return status
-    const progress = await readLessonProgressInQueue()
+    let progress = await readLessonProgressInQueue()
     if (!isCurrent()) return 'revoked'
+    const record = progress.lessonAttempts?.byLessonId[lesson.id]
+    // A Draw again that failed left this drawing in the lesson, and the child went on with it.
+    if (committed && record) progress = withLessonRecord(progress, lesson.id, continueLessonAttempt(record, committed))
     return await writeLessonProgressInQueue(recordLessonProgress(progress, lesson, step, finished), isCurrent) ? 'current' : 'revoked'
   })
 }
@@ -182,7 +215,9 @@ export function restartSavedLesson(lesson: DrawingLesson, lease: DrawingLease, a
   const isCurrent = lessonProgressGuard(available)
   const resetProgress = async (drawing: SavedPracticeSession | null) => {
     const progress = await readLessonProgressInQueue()
-    if (isCurrent()) await writeLessonProgressInQueue(endLessonAttempt(progress, lesson, drawing), isCurrent)
+    // One write: the first step, and which attempt it belongs to and replaces.
+    const record = startLessonAttempt(progress.lessonAttempts?.byLessonId[lesson.id], drawing)
+    if (isCurrent()) await writeLessonProgressInQueue(withLessonRecord(endLessonAttempt(progress, lesson, drawing), lesson.id, record), isCurrent)
   }
   // Keep the finished picture in My drawings before resetting the reusable
   // lesson slot. A retry uses the same archive ID if the app stops mid-reset.

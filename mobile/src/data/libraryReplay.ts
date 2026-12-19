@@ -3,7 +3,7 @@ import type { SavedPracticeSession } from '../../practiceStorageModel'
 
 export const libraryReplayFolder = 'tracebuddy-library-ops-v1'
 
-export type LibraryReplayKind = 'legacy-autosave-upgrade' | 'lesson-restart' | 'snap-keep'
+export type LibraryReplayKind = 'legacy-autosave-upgrade' | 'lesson-restart' | 'lesson-restore' | 'snap-keep'
 
 export type LibraryReplayIntent = {
   version: 1
@@ -67,7 +67,7 @@ export type StageReplayRequest = {
   payload: string
 }
 
-const validKinds = new Set<LibraryReplayKind>(['legacy-autosave-upgrade', 'lesson-restart', 'snap-keep'])
+const validKinds = new Set<LibraryReplayKind>(['legacy-autosave-upgrade', 'lesson-restart', 'lesson-restore', 'snap-keep'])
 const safeOperationIdPattern = /^[a-zA-Z0-9._-]{1,160}$/
 const minFreeSpaceBytes = 64 * 1024
 
@@ -363,6 +363,14 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     }
   }
 
+  /** Why an operation that failed is still pending: a full device is the one cause a person can fix. */
+  async function isOutOfSpaceFor(intent: LibraryReplayIntent) {
+    const free = await io.getFreeDiskSpace?.()
+    if (free === undefined) return false
+    const staged = await io.read(intent.stagedInputFile)
+    return free < Math.max(minFreeSpaceBytes, staged === null ? 0 : utf8ByteLength(staged))
+  }
+
   async function readVerifiedPayload(intent: LibraryReplayIntent) {
     const raw = await io.read(intent.stagedInputFile)
     if (raw === null) {
@@ -512,6 +520,7 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
   return {
     stageAndPublish,
     listPending,
+    isOutOfSpaceFor,
     readVerifiedPayload,
     completeIntent,
     retainForRepair,

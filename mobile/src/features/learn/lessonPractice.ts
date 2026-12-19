@@ -25,20 +25,20 @@ export function lessonResume(progress: LearningProgress, lesson: DrawingLesson, 
   return { step: finished ? lesson.steps.length - 1 : step, finished }
 }
 
-export function recordLessonProgress(progress: LearningProgress, lesson: DrawingLesson, step: number, finished = false) {
-  return finished ? completeGuidedLesson(progress, lesson) : updateLearningStep(progress, lesson, step)
+export function recordLessonProgress<T extends LearningProgress>(progress: T, lesson: DrawingLesson, step: number, finished = false): T {
+  return { ...progress, ...(finished ? completeGuidedLesson(progress, lesson) : updateLearningStep(progress, lesson, step)) }
 }
 
 type LessonId = Pick<DrawingLessonMetadata, 'id'>
 
 /** Adds a finished lesson to the history. The step it resumes at is left alone. */
-export function recordLessonCompletion(progress: LearningProgress, { id }: LessonId): LearningProgress {
+export function recordLessonCompletion<T extends LearningProgress>(progress: T, { id }: LessonId): T {
   if (progress.completedLessonIds.includes(id)) return progress
   return { ...progress, completedLessonIds: [...progress.completedLessonIds, id] }
 }
 
 /** The slot's attempt is leaving it (Draw again or Delete): the next one starts at the first step, history intact. */
-export function endLessonAttempt(progress: LearningProgress, lesson: LessonId, drawing: SavedPracticeSession | null): LearningProgress {
+export function endLessonAttempt<T extends LearningProgress>(progress: T, lesson: LessonId, drawing: SavedPracticeSession | null): T {
   // A finish interrupted before its history was written still counts once the finished drawing leaves the slot.
   const kept = drawing?.lessonFinished ? recordLessonCompletion(progress, lesson) : progress
   return { ...kept, stepByLessonId: { ...kept.stepByLessonId, [lesson.id]: 0 } }

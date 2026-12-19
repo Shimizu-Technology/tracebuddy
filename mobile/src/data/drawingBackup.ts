@@ -11,7 +11,7 @@ import type { DrawingBackupSettings } from './drawingBackupModel'
 import { cleanupDrawingImagesInQueue } from './drawingImageFiles'
 import { parseLegacyFavoritePreferences } from './favoritePreference'
 import { fileHasBase64, isCompleteImage, isCompleteImageFile } from './imageCompleteness'
-import { parseLearningProgress } from './localSettings'
+import { exportLessonAttempts, parseLessonProgress } from './lessonAttempts'
 import {
   artFavoritePreference, previousWorkStorage, queueDrawingPreferencesOperation, readLocalSettingInQueue, writeLocalSettingInQueue,
 } from './nativeStorage'
@@ -21,7 +21,7 @@ import { artFavoritesKey, drawingPreferencesKey, learningProgressKey } from './s
 
 async function readBackupSettings() {
   const [progress, art, legacy] = await Promise.all([
-    readLocalSettingInQueue(learningProgressKey).then(parseLearningProgress),
+    readLocalSettingInQueue(learningProgressKey).then(parseLessonProgress),
     artFavoritePreference.readInQueue(),
     readLocalSettingInQueue(drawingPreferencesKey).then(parseLegacyFavoritePreferences),
   ])
@@ -32,7 +32,8 @@ async function writeMergedSettings(incoming: DrawingBackupSettings) {
   const local = await readBackupSettings()
   const merged = mergeDrawingBackupSettings(local, incoming)
   const entries = [
-    [learningProgressKey, local.progress, merged.progress],
+    // The merge is of plain progress, so this device's attempt records are carried over.
+    [learningProgressKey, local.progress, { ...local.progress, ...merged.progress }],
     [artFavoritesKey, local.artFavorites, merged.artFavorites],
     [drawingPreferencesKey, local.preferences, { ...local.preferences, favoriteIds: merged.legacyFavorites }],
   ] as const
@@ -84,9 +85,11 @@ export async function shareDrawingBackup(legacyCanvasSize: { width: number; heig
   const backup = await previousWorkStorage.queuePreviousWorkWrite(async () => {
     await previousWorkStorage.migrateLegacyPracticeAutosavesInQueue(legacyCanvasSize, () => true, true)
     return queueDrawingPreferencesOperation(async () => {
-      const drawings = await previousWorkStorage.readSessionsInQueue()
+      const saved = await previousWorkStorage.readSessionsInQueue()
       const { progress, artFavorites, legacyFavorites } = await readBackupSettings()
-      return buildDrawingBackup({ drawings, progress, artFavorites, legacyFavorites },
+      const { drawings, lessonAttempts } = exportLessonAttempts({ drawings: saved, progress })
+      const plainProgress = { version: progress.version, completedLessonIds: progress.completedLessonIds, stepByLessonId: progress.stepByLessonId }
+      return buildDrawingBackup({ drawings, lessonAttempts, progress: plainProgress, artFavorites, legacyFavorites },
         (uri) => rebasePracticeImageUri(uri, FileSystem.documentDirectory),
         (uri, maxBytes) => readDrawingBackupImage(uri, FileSystem.documentDirectory, maxBytes, backupImageFiles))
     })
@@ -144,6 +147,9 @@ export async function pickAndRestoreDrawingBackup() {
         },
         listDrawingIds: previousWorkStorage.listSessionIdsInQueue,
         writeDrawing: previousWorkStorage.writeSessionInQueue,
+        readLessonProgress: async () => parseLessonProgress(await readLocalSettingInQueue(learningProgressKey)),
+        commitLesson: previousWorkStorage.commitLessonInQueue,
+        drawingDigest: previousWorkStorage.drawingDigest,
         isImageReadable,
         hasImage,
         async writeImage(image, kind) {

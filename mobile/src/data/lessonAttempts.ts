@@ -1,0 +1,369 @@
+// Which attempt at a lesson a drawing belongs to, and which attempt is the active one when two devices disagree (#92).
+//
+// An attempt's drawing is known by its lesson and its creation time, which every app version keeps through edits and in
+// the archive's ID. What that can't say is which attempt replaced which, or that a new one is still empty, so Draw again
+// records it here. The record lives inside the saved learning progress: the step and the attempt it belongs to are one
+// write. An older app ignores it and drops it on its next progress write, which leaves exactly what that app always had.
+import { drawingLessonById } from '../../../shared/lessons/drawingLessons'
+import type { LearningProgress } from '../../../shared'
+import { undatedDrawingTime } from '../../practiceStorageModel'
+import type { SavedPracticeSession } from '../../practiceStorageModel'
+import { lessonArchiveId } from '../features/learn/lessonPractice'
+import { digestReplayPayload } from './libraryReplay'
+import { parseLearningProgress } from './localSettings'
+import { mapDrawingImageUris } from './practiceImageCleanup'
+
+/** `origin` is the content an attempt had when it came from a backup without attempt records. It never changes. */
+export type ActiveLessonAttempt = { id: string; startedAt: string; origin?: string }
+/** `drawing` is the creation time of its drawing, or null if it never had one. `updatedAt` is the revision that ended. */
+export type EndedLessonAttempt = { id: string; drawing: string | null; updatedAt: string | null; origin?: string }
+export type LessonAttemptRecord = { active: ActiveLessonAttempt; ended: EndedLessonAttempt[] }
+export type LessonProgress = LearningProgress & { lessonAttempts?: { version: 1; byLessonId: Record<string, LessonAttemptRecord> } }
+/** One lesson's part of the saved progress. */
+export type LessonPlace = { step?: number; record?: LessonAttemptRecord }
+
+const maxEndedAttempts = 100
+const archivePattern = /^keepsake-(lesson:.+?)-(\d{4}-\d\d-\d\dT[\d:.]+Z)-(\d{4}-\d\d-\d\dT[\d:.]+Z)$/
+
+const isTime = (value: unknown): value is string => typeof value === 'string' && value.length <= 40 && Number.isFinite(Date.parse(value))
+const isId = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9:._-]{1,160}$/.test(value)
+const isOrigin = (value: unknown): value is string | undefined => value === undefined || isId(value)
+
+// --- Records ----------------------------------------------------------------------------------------------------------
+
+/** Null for anything unreadable or contradictory: an attempt can't have ended and be active, or have ended twice. */
+export function parseLessonAttemptRecord(value: unknown): LessonAttemptRecord | null {
+  const { active, ended } = (value ?? {}) as Partial<LessonAttemptRecord>
+  if (!active || !isId(active.id) || !isTime(active.startedAt) || !isOrigin(active.origin)) return null
+  if (!Array.isArray(ended) || ended.length > maxEndedAttempts) return null
+  const seen = new Set<string>()
+  const refs: EndedLessonAttempt[] = []
+  for (const ref of ended as Partial<EndedLessonAttempt>[]) {
+    if (!ref || !isId(ref.id) || !isOrigin(ref.origin)) return null
+    if (ref.drawing !== null && !isTime(ref.drawing)) return null
+    if (ref.updatedAt !== null && !isTime(ref.updatedAt)) return null
+    const key = ref.drawing ?? ref.id
+    if (ref.id === active.id || seen.has(key)) return null
+    seen.add(key)
+    refs.push({ id: ref.id, drawing: ref.drawing, updatedAt: ref.updatedAt, ...(ref.origin ? { origin: ref.origin } : {}) })
+  }
+  return { active: { id: active.id, startedAt: active.startedAt, ...(active.origin ? { origin: active.origin } : {}) }, ended: refs }
+}
+
+/** The saved progress with its attempt records. One damaged record is dropped, and that lesson is read as an older app's. */
+export function parseLessonProgress(raw: string | null): LessonProgress {
+  const progress = parseLearningProgress(raw)
+  let saved: unknown
+  try { saved = raw ? JSON.parse(raw) : null } catch { return progress }
+  const attempts = (saved as LessonProgress | null)?.lessonAttempts as { version?: unknown; byLessonId?: unknown } | undefined
+  if (attempts?.version !== 1 || !attempts.byLessonId || typeof attempts.byLessonId !== 'object') return progress
+  const byLessonId: Record<string, LessonAttemptRecord> = {}
+  for (const [id, value] of Object.entries(attempts.byLessonId)) {
+    const record = drawingLessonById(id) && parseLessonAttemptRecord(value)
+    if (record) byLessonId[id] = record
+  }
+  return Object.keys(byLessonId).length ? { ...progress, lessonAttempts: { version: 1, byLessonId } } : progress
+}
+
+export function lessonPlace(progress: LessonProgress, lessonId: string): LessonPlace {
+  const step = progress.stepByLessonId[lessonId]
+  const record = progress.lessonAttempts?.byLessonId[lessonId]
+  return { ...(step === undefined ? {} : { step }), ...(record ? { record } : {}) }
+}
+
+export const sameLessonPlace = (left: LessonPlace, right: LessonPlace) =>
+  left.step === right.step && JSON.stringify(left.record) === JSON.stringify(right.record)
+
+export function withLessonRecord(progress: LessonProgress, lessonId: string, record: LessonAttemptRecord): LessonProgress {
+  return { ...progress, lessonAttempts: { version: 1, byLessonId: { ...progress.lessonAttempts?.byLessonId, [lessonId]: record } } }
+}
+
+export function withLessonPlace(progress: LessonProgress, lessonId: string, { step, record }: LessonPlace): LessonProgress {
+  const next = { ...progress, stepByLessonId: { ...progress.stepByLessonId, ...(step === undefined ? {} : { [lessonId]: step }) } }
+  return record ? withLessonRecord(next, lessonId, record) : next
+}
+
+// --- Identity ---------------------------------------------------------------------------------------------------------
+
+/** An attempt that no Draw again started is named by its drawing, so two devices that upgrade apart give it one name. */
+const firstAttemptId = (createdAt: string) => `first-${createdAt}`
+
+/** Random, so two devices never give two attempts the same ID. */
+function newAttemptId() {
+  return `attempt-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`
+}
+
+/** What a lesson archive's ID says: the lesson, the attempt's creation time, and the revision that was archived. */
+export function lessonArchiveParts(sessionId: string) {
+  const match = archivePattern.exec(sessionId)
+  const lesson = match && drawingLessonById(match[1].slice('lesson:'.length))
+  return lesson ? { lesson, createdAt: match[2], endedAt: match[3] } : undefined
+}
+
+/** What was drawn, without IDs, dates of saving, or photo files: a missing photo doesn't make it another attempt. */
+export function lessonDrawingOrigin(drawing: SavedPracticeSession) {
+  const { source, strokes, stickers, stamp, finishedAt, createdAt, lessonFinished } = mapDrawingImageUris(drawing, () => '')
+  return digestReplayPayload(JSON.stringify([source.drawingId, createdAt, strokes, stickers, stamp ?? null, finishedAt ?? null, lessonFinished ?? false]))
+}
+
+/**
+ * Whether two drawings with one creation time really are one attempt. Time alone could pair two different drawings, so
+ * they must also share an origin or a stroke. A hand-drawn stroke never repeats exactly.
+ */
+export function isSameLessonDrawing(a: SavedPracticeSession, b: SavedPracticeSession, originA?: string, originB?: string) {
+  if (a.createdAt !== b.createdAt || a.source.drawingId !== b.source.drawingId) return false
+  if (originA !== undefined && originA === originB) return true
+  if (a.createdAt !== undatedDrawingTime && (a.strokes.length === 0 || b.strokes.length === 0)) return true
+  const paths = new Set(a.strokes.map(({ path }) => path))
+  return b.strokes.some(({ path }) => paths.has(path))
+}
+
+// --- Draw again and Delete on this device -----------------------------------------------------------------------------
+
+/**
+ * Draw again: a new attempt that replaces the slot's. Retrying one that stopped keeps the attempt it already started,
+ * so one tap never makes two.
+ */
+export function startLessonAttempt(record: LessonAttemptRecord | undefined, drawing: SavedPracticeSession | null): LessonAttemptRecord {
+  const now = Date.now()
+  if (!drawing) return record ?? { active: { id: newAttemptId(), startedAt: new Date(now).toISOString() }, ended: [] }
+  const earlier = record?.ended.find((ref) => ref.drawing === drawing.createdAt)
+  const origin = earlier ? earlier.origin : record?.active.origin
+  const ended: EndedLessonAttempt = {
+    id: earlier?.id ?? record?.active.id ?? firstAttemptId(drawing.createdAt),
+    drawing: drawing.createdAt, updatedAt: drawing.updatedAt, ...(origin ? { origin } : {}),
+  }
+  // Always later than the drawing it replaces, even after the device's clock moved back.
+  const startedAt = new Date(Math.max(now, Date.parse(drawing.updatedAt) + 1)).toISOString()
+  const others = record?.ended.filter((ref) => ref !== earlier) ?? []
+  return { active: earlier && record ? record.active : { id: newAttemptId(), startedAt }, ended: [...others, ended].slice(-maxEndedAttempts) }
+}
+
+/** The slot's drawing goes on after a Draw again that never finished: it is the active attempt again. */
+export function continueLessonAttempt(record: LessonAttemptRecord, drawing: SavedPracticeSession): LessonAttemptRecord {
+  const ref = record.ended.find((ended) => ended.drawing === drawing.createdAt)
+  if (!ref) return record
+  return {
+    active: { id: ref.id, startedAt: drawing.createdAt, ...(ref.origin ? { origin: ref.origin } : {}) },
+    ended: record.ended.filter((ended) => ended !== ref),
+  }
+}
+
+/** The record says Draw again ended exactly this revision. Later marks mean the drawing went on instead. */
+export function endedInRecord(record: LessonAttemptRecord | undefined, drawing: SavedPracticeSession) {
+  const ref = record?.ended.find((ended) => ended.drawing === drawing.createdAt)
+  return Boolean(ref?.updatedAt) && Date.parse(drawing.updatedAt) <= Date.parse(ref!.updatedAt!)
+}
+
+// --- One library's view of a lesson -----------------------------------------------------------------------------------
+
+export type LessonSide = {
+  /** The active attempt's drawing. */
+  slot: SavedPracticeSession | null
+  /** A drawing still in the slot although its attempt is over and archived. */
+  leftover: SavedPracticeSession | null
+  active: (ActiveLessonAttempt & { drawing: string | null; inferred?: true }) | null
+  /** Attempts this library knows are over, from its record and its archives. */
+  ended: EndedLessonAttempt[]
+  archives: SavedPracticeSession[]
+  step: number | undefined
+  /** The record can't be trusted: it is damaged, or it disagrees with the drawings. */
+  problem: boolean
+}
+
+const revision = (time: string) => Date.parse(time)
+
+export function lessonSide({ slot, archives, record, step, damaged = false }: {
+  slot: SavedPracticeSession | null
+  archives: SavedPracticeSession[]
+  record?: LessonAttemptRecord
+  step?: number
+  damaged?: boolean
+}): LessonSide {
+  const archived: EndedLessonAttempt[] = archives.map((archive) => ({
+    id: firstAttemptId(archive.createdAt), drawing: archive.createdAt, updatedAt: lessonArchiveParts(archive.sessionId)?.endedAt ?? archive.updatedAt,
+  }))
+  const side = { slot, leftover: null, archives, step, problem: false }
+  const endedWith = (refs: EndedLessonAttempt[], extra: EndedLessonAttempt[] = archived) =>
+    [...refs, ...extra.filter((ref, index) => ![...refs, ...extra.slice(0, index)].some(({ drawing }) => drawing === ref.drawing))]
+  /** The empty attempt an older app's Draw again left. Named from what it replaced, so reading it twice agrees. */
+  const successor = (createdAt: string, endedAt: string) =>
+    ({ id: `after-${createdAt}`, startedAt: new Date(revision(endedAt) + 1).toISOString(), drawing: null, inferred: true as const })
+
+  if (slot) {
+    const archive = archives.find(({ createdAt }) => createdAt === slot.createdAt)
+    const exact = archive?.sessionId === lessonArchiveId(slot) && slot.lessonFinished === true
+      && lessonDrawingOrigin(archive) === lessonDrawingOrigin(slot)
+    const recorded = !damaged && archive !== undefined && endedInRecord(record, slot)
+    if (!damaged && (step ?? 0) === 0 && ((exact && step === 0) || recorded)) {
+      const active = recorded && record ? { ...record.active, drawing: null } : successor(slot.createdAt, slot.updatedAt)
+      return { ...side, slot: null, leftover: slot, active, ended: endedWith(record?.ended ?? []) }
+    }
+    const others = (refs: EndedLessonAttempt[]) => refs.filter(({ drawing }) => drawing !== slot.createdAt)
+    const first = { id: firstAttemptId(slot.createdAt), startedAt: slot.createdAt, drawing: slot.createdAt }
+    // A later step with the ended drawing in the slot: the newer attempt's drawing is gone and an old copy shows through.
+    if (damaged || recorded) return { ...side, active: first, ended: others(archived), problem: true }
+    const current = record && continueLessonAttempt(record, slot)
+    return {
+      ...side,
+      active: current ? { ...current.active, drawing: slot.createdAt } : first,
+      ended: others(endedWith(current?.ended ?? [])),
+    }
+  }
+  if (damaged) return { ...side, active: null, ended: archived, problem: true }
+  if (record) return { ...side, active: { ...record.active, drawing: null }, ended: endedWith(record.ended) }
+  // An older app's Draw again leaves a finished archive, no drawing and the first step. A missing drawing alone proves nothing.
+  const latest = [...archived].sort((a, b) => revision(b.updatedAt!) - revision(a.updatedAt!))[0]
+  const finished = latest && archives.find(({ createdAt }) => createdAt === latest.drawing)?.lessonFinished
+  return { ...side, active: finished && step === 0 ? successor(latest.drawing!, latest.updatedAt!) : null, ended: archived }
+}
+
+// --- Two libraries ----------------------------------------------------------------------------------------------------
+
+export function attemptOrigin(side: LessonSide, createdAt: string) {
+  if (side.active?.drawing === createdAt) return side.active.origin
+  return side.ended.find(({ drawing }) => drawing === createdAt)?.origin
+}
+
+/** Whether `side` knows the other side's active attempt is over. Unproven: it may be, but the drawings don't agree. */
+function ends(side: LessonSide, other: LessonSide, archiveIsEnough: boolean): 'yes' | 'no' | 'unproven' {
+  const attempt = other.active
+  if (!attempt) return 'no'
+  const ref = side.ended.find(({ id, drawing }) => drawing !== null && attempt.drawing !== null ? drawing === attempt.drawing : id === attempt.id)
+  if (!ref) return 'no'
+  const art = side.archives.find(({ createdAt }) => createdAt === attempt.drawing)
+  if (art && other.slot && !isSameLessonDrawing(art, other.slot, ref.origin, attempt.origin)) return 'unproven'
+  return side.active || archiveIsEnough ? 'yes' : 'unproven'
+}
+
+/** `time`: nothing connects the two attempts, so the newer one is active. Every other answer comes from the record. */
+export type LessonRole = { active: 'local' | 'incoming' | 'same' | 'conflict'; by: 'record' | 'time' }
+
+/**
+ * Which library's attempt stays active. What replaced what decides first, so a new attempt stays active even when the
+ * picture it replaced has newer marks elsewhere. Only unrelated attempts compare by time, and a tie stays with this device.
+ */
+export function decideLessonRole(local: LessonSide, incoming: LessonSide): LessonRole {
+  const role = (active: LessonRole['active'], by: LessonRole['by'] = 'record') => ({ active, by })
+  const untouched = !local.slot && !local.active && local.archives.length === 0 && !local.step
+  if (incoming.problem) return role(untouched ? 'incoming' : 'conflict')
+  if (local.problem) return role(incoming.active ? 'conflict' : 'local')
+  const there = incoming.active
+  if (!there) return role('local')
+  const overThere = ends(local, incoming, true)
+  if (overThere === 'unproven') return role('conflict')
+  const here = local.active
+  if (!here) return role(overThere === 'yes' || (there.inferred && local.step) ? 'local' : 'incoming')
+  if (local.slot && incoming.slot && here.drawing === there.drawing) {
+    return role(isSameLessonDrawing(local.slot, incoming.slot, here.origin, there.origin) ? 'same' : 'conflict')
+  }
+  if ((here.drawing === null || there.drawing === null) && here.id === there.id) return role('same')
+  const overHere = ends(incoming, local, false)
+  if (overHere === 'unproven' || (overHere === 'yes' && overThere === 'yes')) return role('conflict')
+  if (overHere === 'yes') return role('incoming')
+  if (overThere === 'yes') return role('local')
+  const time = (side: LessonSide) => revision(side.slot?.updatedAt ?? side.active!.startedAt)
+  return role(time(incoming) > time(local) ? 'incoming' : 'local', 'time')
+}
+
+/** The record both libraries agree on once `winner` is active. `loser` is the attempt it replaced, if there is one. */
+export function mergeLessonRecord(winner: LessonSide, other: LessonSide, replaced: boolean): LessonAttemptRecord {
+  const { id, startedAt, drawing, origin } = winner.active!
+  const refs = [...winner.ended, ...other.ended]
+  if (replaced && other.active) {
+    refs.push({
+      id: other.active.id, drawing: other.active.drawing, updatedAt: other.slot?.updatedAt ?? null,
+      ...(other.active.origin ? { origin: other.active.origin } : {}),
+    })
+  }
+  const ended: EndedLessonAttempt[] = []
+  for (const ref of refs) {
+    if (ref.drawing !== null ? ref.drawing === drawing : ref.id === id) continue
+    const key = ref.drawing ?? ref.id
+    if (ended.some((known) => (known.drawing ?? known.id) === key)) continue
+    // Two devices can each draw in one empty attempt. The one that isn't active is named by its drawing.
+    ended.push(ref.id === id ? { ...ref, id: firstAttemptId(ref.drawing!) } : ref)
+  }
+  const known = origin ?? (other.active?.drawing === drawing ? other.active?.origin : undefined)
+  return { active: { id, startedAt, ...(known ? { origin: known } : {}) }, ended: ended.slice(-maxEndedAttempts) }
+}
+
+// --- In a backup ------------------------------------------------------------------------------------------------------
+
+/** A lesson's active attempt as a backup carries it: the step, and the exact drawing revision the step belongs to. */
+export type BackupLessonAttempt = LessonAttemptRecord & {
+  lessonId: string
+  step: number
+  drawing: { createdAt: string; updatedAt: string } | null
+}
+
+type Library = { drawings: readonly SavedPracticeSession[]; progress: LessonProgress }
+
+/** A drawing's lesson and whether it is the active drawing or an archive. Undefined for any other drawing. */
+export function lessonDrawingRole({ sessionId, createdAt }: SavedPracticeSession) {
+  const lesson = sessionId.startsWith('lesson:') ? drawingLessonById(sessionId.slice('lesson:'.length)) : undefined
+  if (lesson) return { lesson, archived: false }
+  const archive = lessonArchiveParts(sessionId)
+  return archive?.createdAt === createdAt ? { lesson: archive.lesson, archived: true } : undefined
+}
+
+/**
+ * The drawings and attempt records for a new backup. A lesson whose record disagrees with its drawings goes without one.
+ * A drawing an interrupted Draw again left in the slot is already in the backup as its archive, so it isn't sent twice.
+ */
+export function exportLessonAttempts({ drawings, progress }: Library) {
+  const leftovers = new Set<SavedPracticeSession>()
+  const lessonAttempts = Object.entries(progress.lessonAttempts?.byLessonId ?? {}).flatMap(([lessonId, record]): BackupLessonAttempt[] => {
+    const own = drawings.filter((drawing) => lessonDrawingRole(drawing)?.lesson.id === lessonId)
+    const step = progress.stepByLessonId[lessonId] ?? 0
+    const side = lessonSide({
+      slot: own.find(({ sessionId }) => sessionId === `lesson:${lessonId}`) ?? null,
+      archives: own.filter(({ sessionId }) => sessionId !== `lesson:${lessonId}`), record, step,
+    })
+    if (side.problem || !side.active) return []
+    if (side.leftover) leftovers.add(side.leftover)
+    const { slot, active } = side
+    const { active: current, ended } = mergeLessonRecord(side, { ...side, active: null, ended: [] }, false)
+    const drawing = active.drawing !== null && slot ? { createdAt: slot.createdAt, updatedAt: slot.updatedAt } : null
+    return [{ lessonId, step, drawing, active: current, ended }]
+  })
+  return { drawings: drawings.filter((drawing) => !leftovers.has(drawing)), lessonAttempts }
+}
+
+/**
+ * The records a backup carries, checked against its own drawings. One that is damaged or disagrees is listed in
+ * `damaged`, and the restore then treats that lesson as ambiguous. Nothing here rejects the other drawings.
+ */
+export function parseBackupLessonAttempts(value: unknown, drawings: readonly SavedPracticeSession[]) {
+  const lessonsHere = () => [...new Set(drawings.flatMap((drawing) => lessonDrawingRole(drawing)?.lesson.id ?? []))]
+  if (value === undefined) return { attempts: [], damaged: [] }
+  if (!Array.isArray(value) || value.length > 5000) return { attempts: [], damaged: lessonsHere() }
+  const attempts = new Map<string, BackupLessonAttempt>()
+  const damaged = new Set<string>()
+  const lessonByAttempt = new Map<string, string>()
+  for (const item of value as Partial<BackupLessonAttempt>[]) {
+    const lesson = typeof item?.lessonId === 'string' ? drawingLessonById(item.lessonId) : undefined
+    if (typeof item?.lessonId !== 'string') return { attempts: [], damaged: lessonsHere() }
+    if (!lesson) continue // A lesson only a newer app has.
+    const record = parseLessonAttemptRecord(item)
+    const slot = drawings.find(({ sessionId }) => sessionId === `lesson:${lesson.id}`)
+    const named = item.drawing
+    const matches = named === null ? !slot : named?.createdAt === slot?.createdAt && named?.updatedAt === slot?.updatedAt
+    const validStep = typeof item.step === 'number' && Number.isInteger(item.step) && item.step >= 0 && item.step < lesson.stepCount
+    if (!record || !matches || !validStep || attempts.has(lesson.id)
+      || (named && record.ended.some(({ drawing }) => drawing === named.createdAt))) {
+      damaged.add(lesson.id)
+      continue
+    }
+    // Attempt IDs are random. One that appears in two lessons means the records were mixed up. (A name made from a
+    // creation time can repeat.)
+    for (const { id } of [record.active, ...record.ended]) {
+      if (!id.startsWith('attempt-')) continue
+      const other = lessonByAttempt.get(id)
+      if (other && other !== lesson.id) { damaged.add(other); damaged.add(lesson.id) }
+      lessonByAttempt.set(id, lesson.id)
+    }
+    attempts.set(lesson.id, { lessonId: lesson.id, step: item.step!, drawing: named ? { createdAt: named.createdAt, updatedAt: named.updatedAt } : null, ...record })
+  }
+  return { attempts: [...attempts.values()].filter(({ lessonId }) => !damaged.has(lessonId)), damaged: [...damaged] }
+}
