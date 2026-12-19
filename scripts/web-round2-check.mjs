@@ -1292,6 +1292,83 @@ async function contain(p, selector) {
     assert.equal(await p.evaluate(() => Object.keys(localStorage).some((key) => key.startsWith('tracebuddy.practice.v1.'))), false)
     return 'Finishing a Clear removes legacy autosaves, as the Clear itself does.'
   })
+  const preferencesKey = 'tracebuddy.drawingPreferences.v1', learningKey = 'tracebuddy.learningProgress.v1'
+  const favorites = (ids) => JSON.stringify({ version: 1, favoriteIds: ids, recentIds: [] })
+  async function clearFinished(p) {
+    await p.waitForFunction(() => [...document.querySelectorAll('button')].some((b) => b.textContent.trim() === 'Clear local work'))
+  }
+  await test('B01 a Clear stopped after publishing its generation is finished (C4-3, R5-5)', async (c) => {
+    const p = await page(c, 'home'); await pause(500)
+    // Clear all set the new generation and stopped before removing the old drawings,
+    // index, journals and legacy autosaves. A drawing saved in the new generation since must stay.
+    const retired = recordFixture('retired-drawing', 'Retired', '0'), kept = recordFixture('new-drawing', 'Saved after Clear', 'stopped-clear')
+    await p.evaluate(({ retired, kept, key }) => {
+      localStorage.setItem('tracebuddy.previousWork.v1.session.retired-drawing', JSON.stringify(retired))
+      localStorage.setItem('tracebuddy.previousWork.v1.session.new-drawing', JSON.stringify(kept))
+      localStorage.setItem('tracebuddy.previousWork.v1.index', JSON.stringify({ version: 1, ids: ['new-drawing', 'retired-drawing'] }))
+      localStorage.setItem('tracebuddy.practice.v1.legacy-left', JSON.stringify({ pictureName: 'Legacy picture', pictureTheme: 'Letters', updatedAt: new Date().toISOString(), strokes: [{ path: 'M 10 10 L 50 50', width: 12 }] }))
+      localStorage.setItem(key, 'stopped-clear')
+    }, { retired, kept, key: generationKey })
+    await putFence(p, { 'retired-generations': ['0'], 'current-generation': 'stopped-clear', 'clear-progress': 'stopped-clear' })
+    await p.reload(); await pause(1000)
+    assert.deepEqual((await work(p)).map((s) => s.sessionId), ['new-drawing'], 'retired drawings and legacy autosaves are removed; the new drawing stays')
+    assert.equal(await p.evaluate(() => Object.keys(localStorage).some((key) => key.startsWith('tracebuddy.practice.v1.'))), false)
+    assert.equal((await fenceEntries(p))['clear-progress'], undefined)
+    await pictures(p)
+    assert.equal(await p.locator('.previous-work-card').count(), 1)
+    return 'While its marker is pending, a stopped Clear removes leftovers of the retired generations only.'
+  })
+  await test('B01 Clear keeps preferences set while it runs and reports a marker it cannot remove (C4-5)', async (c) => {
+    const a = await page(c, 'home'); await pause(500)
+    await a.evaluate(({ key, value }) => localStorage.setItem(key, value), { key: preferencesKey, value: favorites(['guam-outline']) })
+    const b = await page(c, 'home'); await pause(500)
+    const dialogs = []
+    a.on('dialog', (dialog) => { dialogs.push(dialog.message()); void dialog.accept() })
+    await pictures(a); await gateImageWipe(a)
+    await button(a, 'Clear local work')
+    await a.waitForFunction(() => typeof window.__wipeHeld === 'function')
+    // Another tab saves a favorite while the photos are being wiped.
+    const later = JSON.stringify({ version: 1, favoriteIds: ['later-pick'], recentIds: [] })
+    await b.evaluate(({ key, value }) => localStorage.setItem(key, value), { key: preferencesKey, value: later })
+    await a.evaluate(() => window.__wipeHeld()); await clearFinished(a); await pause(300)
+    assert.equal(await b.evaluate((key) => localStorage.getItem(key), preferencesKey), later, 'a preference set during the Clear stays')
+    // The Clear cannot remove its marker: it says so, and the next lock holder finishes
+    // it without removing what was saved since.
+    await a.evaluate(() => {
+      const remove = IDBObjectStore.prototype.delete
+      IDBObjectStore.prototype.delete = function (key) {
+        if (this.transaction.db.name === 'tracebuddy-work-fence' && key === 'clear-progress') throw new DOMException('Simulated fence failure', 'UnknownError')
+        return remove.call(this, key)
+      }
+    })
+    await button(a, 'Clear local work'); await clearFinished(a)
+    await expectDialog(dialogs, 'could not record that clearing finished')
+    await b.evaluate(({ key, value }) => localStorage.setItem(key, value), { key: preferencesKey, value: later })
+    await b.reload(); await pause(1000)
+    assert.equal((await fenceEntries(b))['clear-progress'], undefined, 'the next lock holder finishes the Clear')
+    assert.equal(await b.evaluate((key) => localStorage.getItem(key), preferencesKey), later, 'a preference saved after the Clear stays')
+    return 'Clear removes preferences right after retiring the generation, only while they hold the value it found, and reports a marker it could not remove.'
+  })
+  await test('B01 finishing a stopped Clear resets the live favorites and keeps newer progress (C4-4, C4-5)', async (c) => {
+    const before = favorites(['guam-outline'])
+    const newerProgress = JSON.stringify({ version: 1, completedLessonIds: [], stepByLessonId: {}, note: 'saved after the Clear started' })
+    // First a marker in 74d4663's format (the generation alone: remove every
+    // preference), then this round's, which names the values the Clear found.
+    for (const marker of ['stopped-clear', { generation: 'stopped-clear', preferences: { [preferencesKey]: before, [learningKey]: JSON.stringify({ version: 1 }) } }]) {
+      const p = await page(c, 'home'); await pause(500)
+      await p.evaluate(({ values }) => { localStorage.clear(); for (const [key, value] of values) localStorage.setItem(key, value) }, { values: [[preferencesKey, before], [learningKey, newerProgress], [generationKey, 'stopped-clear']] })
+      await putFence(p, { 'retired-generations': ['0'], 'current-generation': 'stopped-clear', 'clear-progress': marker })
+      await p.close()
+      const fresh = await page(c, 'pictures'); await pause(1200)
+      assert.equal(await fresh.evaluate((key) => localStorage.getItem(key), preferencesKey), null, 'the favorites the Clear found are removed')
+      if (typeof marker !== 'string') assert.equal(await fresh.evaluate((key) => localStorage.getItem(key), learningKey), newerProgress, 'progress saved after the Clear started stays')
+      const other = await fresh.locator('[data-favorite-button]:not([data-favorite-button="guam-outline"])').first().getAttribute('data-favorite-button')
+      await fresh.locator(`[data-favorite-button="${other}"]`).click(); await pause(200)
+      assert.deepEqual(JSON.parse(await fresh.evaluate((key) => localStorage.getItem(key), preferencesKey)).favoriteIds, [other], 'the next favorite does not bring back the cleared one')
+      await fresh.close()
+    }
+    return 'The tab that finishes a stopped Clear drops its live copy of the removed preferences.'
+  })
   for (const [name, width, height] of [['390-portrait', 390, 844], ['390-landscape', 844, 390], ['1280-landscape', 1280, 800], ['1280-portrait', 800, 1280]]) {
     await test(`B01 conflict notice ${name} text200`, async (c) => {
       const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()

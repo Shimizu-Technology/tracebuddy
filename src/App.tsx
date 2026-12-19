@@ -921,6 +921,13 @@ function completeClear(current: string, retired: string[], startup: boolean) {
   const missingKey = readLocalValue(clearGenerationKey) === null
   const from = workGeneration()
   window.localStorage.setItem(clearGenerationKey, current)
+  removeRetiredWork(retired)
+  window.dispatchEvent(new CustomEvent(generationAdoptedEvent, { detail: { from, to: current, missingKey, startup } }))
+}
+
+// Removes drawings and journals of `retired` generations and legacy autosaves (see
+// completeClear). Records and journals of any other generation stay.
+function removeRetiredWork(retired: string[]) {
   const keys = Array.from({ length: window.localStorage.length }, (_, index) => window.localStorage.key(index)).filter((key): key is string => Boolean(key))
   for (const key of keys) {
     try {
@@ -935,7 +942,24 @@ function completeClear(current: string, retired: string[], startup: boolean) {
       }
     } catch { /* Unreadable entries are left for the gallery's own repair. */ }
   }
-  window.dispatchEvent(new CustomEvent(generationAdoptedEvent, { detail: { from, to: current, missingKey, startup } }))
+}
+
+// Fired in this tab when finishing a stopped Clear all removed preferences here, with
+// the keys removed, so live state that still holds them is reset and not written
+// back (#144, C4-4).
+const preferencesClearedEvent = 'tracebuddy:preferences-cleared'
+// Removes each Clear-all preference that still holds the value the Clear found
+// (`snapshot`; all of them without one). A value written after the Clear started
+// differs and stays (#144, C4-5). Returns the keys removed.
+function removeClearedPreferences(snapshot?: Record<string, string | null>) {
+  const removed: string[] = []
+  for (const key of clearedPreferenceKeys) {
+    const value = readLocalValue(key)
+    if (value === null || (snapshot && snapshot[key] !== value)) continue
+    window.localStorage.removeItem(key)
+    removed.push(key)
+  }
+  return removed
 }
 
 // Call while holding the work lock, before any check or write. Brings this tab's
@@ -952,11 +976,17 @@ async function reconcileWithFence(sessionIds?: string[], startup = false): Promi
     generation = fence.current
     fence = await readFence(generation, sessionIds)
   }
-  // A Clear all that stopped before removing preferences: remove them now. Only that
-  // Clear's own generation qualifies, and a Clear that finished cleared the marker,
-  // so preferences set after a completed Clear stay (#144, C3-4).
-  if (fence.clearPending !== undefined && fence.clearPending === fence.current && fence.current === generation) {
-    for (const key of clearedPreferenceKeys) window.localStorage.removeItem(key)
+  // A Clear all that stopped before it finished: finish it now. Only that Clear's own
+  // generation qualifies, and a Clear that finished removed the marker, so work and
+  // preferences saved after a completed Clear stay (#144, C3-4). Its generation key
+  // may already be published while drawings, journals or legacy autosaves of the
+  // retired generations remain (C4-3): remove those, never this generation's. Remove
+  // only preferences still holding the value the Clear found (C4-5), and reset this
+  // tab's live copy of them (C4-4).
+  if (fence.clearPending !== undefined && fence.clearPending.generation === fence.current && fence.current === generation) {
+    removeRetiredWork(fence.retired)
+    const removed = removeClearedPreferences(fence.clearPending.preferences)
+    if (removed.length) window.dispatchEvent(new CustomEvent(preferencesClearedEvent, { detail: { keys: removed } }))
     await finishClear(fence.current)
   }
   const replayed = (sessionId: string) => window.dispatchEvent(new CustomEvent(recordReplayedEvent, { detail: { sessionId } }))
@@ -1270,11 +1300,16 @@ async function deleteAllPreviousWorkSessions() {
     // Retire first: once it commits no tab can save into the old generation, however
     // old its localStorage copy, and a tab that sees the old generation finishes this
     // Clear itself. If it cannot commit, nothing is cleared and the caller reports it.
+    // The marker keeps the preference values found now (see removeClearedPreferences).
+    const preferences = Object.fromEntries(clearedPreferenceKeys.map((key) => [key, readLocalValue(key)]))
     try {
-      await retireGeneration(workGeneration(), nextGeneration)
+      await retireGeneration(workGeneration(), nextGeneration, preferences)
     } catch (error) {
       if (!(error instanceof FenceUnavailableError)) throw error
     }
+    // Preferences go at once, as before #144, so one another tab sets while the photos
+    // are wiped is newer than this Clear and stays (C4-5).
+    removeClearedPreferences(preferences)
     // Then the photos, still before any tab can see the new generation (#144, GR-2,
     // C2-6). Save a copy writes its photo only once it reads the new generation, so
     // no photo written for the new generation can be wiped here. A failed wipe does
@@ -1291,7 +1326,6 @@ async function deleteAllPreviousWorkSessions() {
     } catch {
       imageCleanupPending = true
     }
-    window.localStorage.setItem(clearGenerationKey, nextGeneration)
     const ownedSessionKeys = Array.from({ length: window.localStorage.length }, (_, index) => window.localStorage.key(index))
       .filter((key): key is string => Boolean(key?.startsWith(previousWorkSessionPrefix)))
     ownedSessionKeys.forEach((key) => window.localStorage.removeItem(key))
@@ -1301,11 +1335,17 @@ async function deleteAllPreviousWorkSessions() {
     const legacyKeys = Array.from({ length: window.localStorage.length }, (_, index) => window.localStorage.key(index))
       .filter((key): key is string => Boolean(key?.startsWith(legacyPracticeAutosavePrefix)))
     legacyKeys.forEach((key) => window.localStorage.removeItem(key))
-    for (const key of clearedPreferenceKeys) window.localStorage.removeItem(key)
-    // If this fails, the next tab to take the lock removes the preferences once more,
-    // including any set in between. Clear all itself has completed either way.
-    try { await finishClear(nextGeneration) } catch { /* see above */ }
-    return { imageCleanupPending }
+    // The new generation last: a Clear that stops before this leaves this tab's view
+    // on a retired generation, and the next lock holder finishes it (completeClear).
+    // One that stops after it is finished from the marker (#144, C4-3, R5-5).
+    window.localStorage.setItem(clearGenerationKey, nextGeneration)
+    // If the marker cannot be removed, the next lock holder finishes this Clear again:
+    // it removes only leftovers of the retired generations and preferences still
+    // holding their pre-Clear value, so nothing saved since is lost. Report it
+    // anyway rather than claim the Clear is done (C4-5).
+    let finishPending = false
+    try { await finishClear(nextGeneration) } catch (error) { finishPending = !(error instanceof FenceUnavailableError) }
+    return { imageCleanupPending, finishPending }
   })
 }
 
@@ -2010,6 +2050,37 @@ function App() {
     return () => window.removeEventListener('storage', syncSurface)
   }, [])
 
+  // Clear all removed preferences this tab still holds in live state: finishing a
+  // stopped Clear here (preferencesClearedEvent), or another tab's Clear (storage).
+  // Drop the live copy too, or the next favorite or lesson step writes the cleared
+  // values back (#144, C4-4).
+  useEffect(() => {
+    const reset = (keys: readonly string[]) => {
+      if (keys.includes(drawingPreferencesKey)) {
+        drawingPreferencesRef.current = { ...emptyDrawingPreferences }
+        setDrawingPreferences({ ...emptyDrawingPreferences })
+      }
+      if (keys.includes(learningProgressKey)) {
+        learningProgressRef.current = { ...emptyLearningProgress, stepByLessonId: {} }
+        setLearningProgress({ ...emptyLearningProgress, stepByLessonId: {} })
+      }
+      if (keys.includes(activeLessonKey)) setSelectedLesson(guidedLessons[0])
+      if (keys.includes(savedAlignmentKey)) setSavedAlignment(null)
+    }
+    const onCleared = (event: Event) => reset((event as CustomEvent<{ keys: string[] }>).detail.keys)
+    const onStorage = (event: StorageEvent) => {
+      if (event.storageArea !== window.localStorage) return
+      if (event.key === null) reset(clearedPreferenceKeys)
+      else if (event.newValue === null && clearedPreferenceKeys.includes(event.key)) reset([event.key])
+    }
+    window.addEventListener(preferencesClearedEvent, onCleared)
+    window.addEventListener('storage', onStorage)
+    return () => {
+      window.removeEventListener(preferencesClearedEvent, onCleared)
+      window.removeEventListener('storage', onStorage)
+    }
+  }, [])
+
   const stopStream = useCallback((stream: MediaStream) => {
     stream.getTracks().forEach((track) => track.stop())
   }, [])
@@ -2655,7 +2726,7 @@ function App() {
     uploadedImageSaveSignatureRef.current = ''
 
     void deleteAllPreviousWorkSessions()
-      .then(({ imageCleanupPending }) => {
+      .then(({ imageCleanupPending, finishPending }) => {
         setPreviousWorkSessions([])
         setActivePracticeSession(null)
         drawingPreferencesRef.current = { ...emptyDrawingPreferences }
@@ -2671,6 +2742,7 @@ function App() {
         setSavedAlignment(null)
         setTraceSurface('camera')
         if (imageCleanupPending) window.alert('Saved drawings were cleared, but this browser could not finish removing stored image files. Use Clear local work again to retry.')
+        else if (finishPending) window.alert('Saved drawings were cleared, but this browser could not record that clearing finished. TraceBuddy will finish it the next time it opens; anything you save from now on is kept.')
       })
       .catch(() => {
         // The photos may be wiped already (the wipe runs before a later step that

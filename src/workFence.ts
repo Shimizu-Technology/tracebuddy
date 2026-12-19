@@ -38,9 +38,21 @@ const fenceDbName = 'tracebuddy-work-fence'
 const fenceStoreName = 'fence'
 const retiredKey = 'retired-generations'
 const currentKey = 'current-generation'
-// The generation of a Clear all that has not yet removed preferences (favorites,
-// lesson progress, ...). Cleared when it has (#144, C3-4).
+// A Clear all that has not finished: its generation, and the preference values
+// (favorites, lesson progress, ...) it found when it retired the old generation.
+// Removed once the Clear has finished (#144, C3-4). Recovery removes a preference
+// only while it still holds that value, so one written after the Clear started
+// stays (C4-5). A bare string is the generation alone (74d4663, never released).
 const clearProgressKey = 'clear-progress'
+export type ClearProgress = { generation: string; preferences?: Record<string, string | null> }
+function readClearProgress(value: unknown): ClearProgress | undefined {
+  if (typeof value === 'string') return { generation: value }
+  if (!value || typeof value !== 'object' || typeof (value as { generation?: unknown }).generation !== 'string') return undefined
+  const { generation, preferences } = value as { generation: string; preferences?: unknown }
+  if (!preferences || typeof preferences !== 'object') return { generation }
+  const kept = Object.entries(preferences).filter((entry): entry is [string, string | null] => typeof entry[1] === 'string' || entry[1] === null)
+  return { generation, preferences: Object.fromEntries(kept) }
+}
 // A bound, not a working limit: one id per Clear all, so a browser reaches it only
 // after thousands of Clears (#144, GR-13).
 const maxRetiredGenerations = 4096
@@ -50,7 +62,7 @@ const maxRetiredGenerations = 4096
 // its photo even where this tab's localStorage view does not show the record yet
 // (#144, C3-1). Entries written before it existed lack the key: owner unknown.
 export type SessionFence = { revision: number; writeId?: string; pending?: string; image?: string | null } | { deleted: true }
-export type FenceSnapshot = { retired: string[]; current?: string; clearPending?: string; entries: Map<string, SessionFence> }
+export type FenceSnapshot = { retired: string[]; current?: string; clearPending?: ClearProgress; entries: Map<string, SessionFence> }
 
 // The fence shows another tab moved this drawing past the caller's base, deleted
 // it, or retired its generation.
@@ -183,7 +195,7 @@ export async function readFence(generation: string, sessionIds?: string[]): Prom
       const [keys, values] = await Promise.all([request(store.getAllKeys(generationRange(generation))), request(store.getAll(generationRange(generation)))])
       keys.forEach((key, index) => { if (typeof key === 'string' && isSessionFence(values[index])) entries.set(key.slice(prefix.length), values[index]) })
     }
-    return { retired, current: typeof current === 'string' ? current : undefined, clearPending: typeof clearPending === 'string' ? clearPending : undefined, entries }
+    return { retired, current: typeof current === 'string' ? current : undefined, clearPending: readClearProgress(clearPending), entries }
   })
 }
 
@@ -251,9 +263,9 @@ export async function markDeleted(generation: string, sessionId: string) {
 // Call while holding the work lock, before Clear all touches localStorage. Retires
 // `cleared` (this tab's view of the generation) and the newest generation the fence
 // knows, so a Clear from a tab with an old view still ends every older generation.
-// Removes only the entries of retired generations. Throws when it cannot commit;
-// the caller then must not clear.
-export async function retireGeneration(cleared: string, next: string) {
+// Removes only the entries of retired generations. Records `preferences` (see
+// ClearProgress). Throws when it cannot commit; the caller then must not clear.
+export async function retireGeneration(cleared: string, next: string, preferences: Record<string, string | null>) {
   await withFenceTransaction('readwrite', async (store) => {
     const retired = await readRetired(store)
     const current = await request(store.get(currentKey))
@@ -261,14 +273,14 @@ export async function retireGeneration(cleared: string, next: string) {
     for (const generation of retiring) await request(store.delete(generationRange(generation)))
     await request(store.put([...retired.filter((generation) => !retiring.includes(generation)), ...retiring].slice(-maxRetiredGenerations), retiredKey))
     await request(store.put(next, currentKey))
-    await request(store.put(next, clearProgressKey))
+    await request(store.put({ generation: next, preferences } satisfies ClearProgress, clearProgressKey))
   })
 }
 
-// The Clear all that set generation `next` has removed the preferences.
+// The Clear all that set generation `next` has finished.
 export async function finishClear(next: string) {
   await withFenceTransaction('readwrite', async (store) => {
-    if (await request(store.get(clearProgressKey)) === next) await request(store.delete(clearProgressKey))
+    if (readClearProgress(await request(store.get(clearProgressKey)))?.generation === next) await request(store.delete(clearProgressKey))
   })
 }
 

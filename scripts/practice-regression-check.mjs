@@ -166,9 +166,9 @@ try {
       await page.waitForFunction(() => Boolean(window.__finishClear))
       await textButton(page, 'Learn', 'nav button')
       await click(page, '.lesson-library button:nth-of-type(3)')
-      // Clear wipes images before it touches localStorage (#144, GR-2), so while the wipe
-      // is held the key still holds the lesson chosen before Clear; the click must not change it.
-      assert.equal(await page.evaluate(() => localStorage.getItem('tracebuddy.learning.active.v1')), lesson, 'Lesson selection cannot write keys during clear')
+      // Clear removes preferences right after its fence step, before the photo wipe
+      // (#144, C4-5), so while the wipe is held the key is gone; the click must not recreate it.
+      assert.equal(await page.evaluate(() => localStorage.getItem('tracebuddy.learning.active.v1')), null, 'Lesson selection cannot recreate keys during clear')
       assert.equal(await page.$eval('.lesson-library button[aria-current="true"]', (el) => el.dataset.lessonId), lesson, 'Clear guard must also preserve selection state')
       await page.evaluate(() => { window.__restoreClearTransaction(); window.__finishClear() })
       await pause(200)
