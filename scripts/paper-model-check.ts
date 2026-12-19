@@ -4,8 +4,8 @@ import { normalizeTraceAlignment } from '../shared/setup'
 import { childExitHoldMs } from '../mobile/nativeSafetyModel'
 import {
   clampCenterOffset, clampScale, defaultGuideSetup, fadeFromTrack, fadePercent, fitArt, fitPage, handleTransform, hitHandle,
-  lightLinesSvg, normalizeDegrees, pageCorner, parseRememberedSetup, rotatePoint, screenOrientation, serializeRememberedSetup,
-  sheetCover, snapRotation, stepFade, trackFraction,
+  lightLinesSvg, normalizeDegrees, pageCorner, paperTopBarVisibility, parseRememberedSetup, rotatePoint, screenOrientation,
+  serializeRememberedSetup, sheetCover, snapRotation, stepFade, trackFraction,
 } from '../mobile/src/features/paper/paperModel'
 import type { GuideSetup } from '../mobile/src/features/paper/paperModel'
 import { paperTheme } from '../mobile/src/features/paper/paperTheme'
@@ -66,6 +66,49 @@ const rest = { x: 195, y: 400 }
 const keep = paperTheme.size.keepVisible
 assert.deepEqual(clampCenterOffset({ x: 5000, y: -5000 }, rest, phone), { x: phone.width - keep - rest.x, y: keep - rest.y }, 'the guide\'s center stays on screen')
 assert.deepEqual(clampCenterOffset({ x: 10, y: -20 }, rest, phone), { x: 10, y: -20 })
+assert.deepEqual(clampCenterOffset({ x: 200, y: -200 }, { x: 40, y: 40 }, { width: 80, height: 80 }), { x: 0, y: 0 }, 'a tiny stage clamps safely to center instead of inverting bounds')
+
+// Top bar visibility: Close stays accessible on setup load/retry failure, never while locked or bypassing Done/Snap.
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: false, snapStep: null, cameraOn: true, hasCameraAccessPrompt: false, handedOff: false, controls: false }),
+  { visible: true, showMore: false },
+  'persistent setup read failure with camera and line ready still shows Close without More',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: false, snapStep: null, cameraOn: true, hasCameraAccessPrompt: false, handedOff: false, controls: true }),
+  { visible: true, showMore: true },
+  'hydrated ready state shows both Close and More',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: true, done: false, snapStep: null, cameraOn: false, hasCameraAccessPrompt: false, handedOff: false, controls: false }),
+  { visible: false, showMore: false },
+  'locked child mode never exposes TopBar even if camera stops',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: true, snapStep: null, cameraOn: true, hasCameraAccessPrompt: false, handedOff: false, controls: false }),
+  { visible: false, showMore: false },
+  'Done celebration is not bypassed by TopBar',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: true, snapStep: 'aim', cameraOn: true, hasCameraAccessPrompt: false, handedOff: false, controls: false }),
+  { visible: false, showMore: false },
+  'live Snap aim is not bypassed by TopBar',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: true, snapStep: 'aim', cameraOn: false, hasCameraAccessPrompt: true, handedOff: false, controls: false }),
+  { visible: true, showMore: false },
+  'camera loss during Snap aim keeps Close accessible over the permission card',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: true, snapStep: 'review', cameraOn: false, hasCameraAccessPrompt: false, handedOff: false, controls: false }),
+  { visible: false, showMore: false },
+  'Snap review is not bypassed by TopBar',
+)
+assert.deepEqual(
+  paperTopBarVisibility({ locked: false, done: false, snapStep: null, cameraOn: true, hasCameraAccessPrompt: false, handedOff: true, controls: false }),
+  { visible: false, showMore: false },
+  'AR handoff hides TopBar while transitioning',
+)
 
 // Corner handles: hit testing follows size and turn; dragging a corner resizes and turns around the center.
 const page = { width: 200, height: 260 }

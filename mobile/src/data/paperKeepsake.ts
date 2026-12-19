@@ -3,7 +3,7 @@ import * as FileSystem from 'expo-file-system/legacy'
 import type { Picture } from './catalog'
 import { sourceForPicture } from './catalog'
 import { keepDrawingImages } from './drawingImageFiles'
-import { newDrawing, saveDrawing } from './drawingLibrary'
+import { newDrawing, saveNewDrawing } from './drawingLibrary'
 import { previousWorkStorage } from './nativeStorage'
 import { makePaperKeepsake } from './paperKeepsakeModel'
 import { createPracticeSessionId, keepsakeImageFolder } from './practiceSource'
@@ -27,7 +27,7 @@ export async function savePaperKeepsake(picture: Picture, guideSvg: string, shot
       await FileSystem.copyAsync({ from: shot.uri, to: uri })
     })
     const keepsake = makePaperKeepsake(newDrawing(sourceForPicture(picture, guideSvg)), { uri, width: shot.width, height: shot.height })
-    if (!await saveDrawing(keepsake)) throw new Error('Could not save the photo')
+    if (!await saveNewDrawing(keepsake)) throw new Error('Could not save the photo')
     return keepsake
   } finally {
     await release()
