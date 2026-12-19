@@ -1,5 +1,5 @@
-// Whether a picture file has all its bytes. Image.getSize reads only the header on iOS and Android, and Skia's decoder
-// fills in what is missing from a cut-off file without an error, so neither one notices a photo that stops part way.
+// Whether a picture file has all its bytes. Image.getSize reads only the header on iOS and Android, so it doesn't notice a
+// photo that stops part way.
 
 function base64Value(code: number) {
   if (code >= 65 && code <= 90) return code - 65
