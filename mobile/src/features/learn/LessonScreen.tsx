@@ -1,6 +1,6 @@
 import { router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router'
 import { usePreventRemove } from 'expo-router/react-navigation'
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ActivityIndicator, Alert, AppState, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import Animated, { ReduceMotion, ZoomIn, useReducedMotion } from 'react-native-reanimated'
 import { SafeAreaView } from 'react-native-safe-area-context'
@@ -18,7 +18,7 @@ import { CanvasButton } from '../../ui/CanvasButton'
 import { Icon } from '../../ui/Icon'
 import type { IconGlyph } from '../../ui/Icon'
 import { ArrowClockwiseIcon, ArrowCounterClockwiseIcon, ArrowUUpLeftIcon, CaretLeftIcon, CaretRightIcon, CheckIcon,
-  CopyIcon, CrosshairSimpleIcon, EyeIcon, PencilSimpleIcon, SpeakerHighIcon, SpeakerSlashIcon, SparkleIcon, TrashIcon, XIcon,
+  CopyIcon, CrosshairSimpleIcon, ImageIcon, SpeakerHighIcon, SpeakerSlashIcon, SparkleIcon, TrashIcon, XIcon,
 } from '../../ui/icons'
 import { PageHeader } from '../../ui/PageHeader'
 import { PressTarget } from '../../ui/PressTarget'
@@ -32,8 +32,9 @@ import { editorSurface } from '../draw/canvasFeedback'
 import { alertChangedElsewhere, alertSaveFailure, alertStartOverFailure, reportSaveRetry } from '../draw/saveFeedback'
 import { useDrawSession } from '../draw/useDrawSession'
 import type { SaveOutcome } from '../draw/useDrawSession'
-import { LessonArt } from './LessonArt'
+import { LessonArt, StillExample } from './LessonArt'
 import { WatchArt } from './WatchArt'
+import { createLessonCue, demoTimeline } from './lessonCue'
 import { lessonResume, lessonSessionId, undoLessonStroke } from './lessonPractice'
 import { lessonProgressGuard, readLessonAttempt, readLessonMuted, restartSavedLesson, saveLessonMuted, saveLessonProgress } from './lessonStorage'
 import { useLessonSpeech } from './useLessonSpeech'
@@ -41,9 +42,9 @@ import { useLessonSpeech } from './useLessonSpeech'
 type Resume = ReturnType<typeof lessonResume>
 type OpenLesson = { initial: SavedPracticeSession; wasSaved: boolean; progress: Resume; muted: boolean }
 type Support = 'trace' | 'copy'
-type Phase = 'watch' | 'draw' | 'finish'
+type Phase = 'lesson' | 'finish'
 
-const noStrokes: PracticeStroke[] = []
+const cueTimers = { setTimeout: (run: () => void, ms: number) => setTimeout(run, ms), clearTimeout: (handle: unknown) => clearTimeout(handle as ReturnType<typeof setTimeout>) }
 const celebration = ZoomIn.duration(360).reduceMotion(ReduceMotion.System)
 
 export default function LessonScreen() {
@@ -109,9 +110,10 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   const canvas = useRef<CanvasHandle>(null)
   const { session, change, saveLatest, saveInBackground, saveCopy, release, clear, withLease, verify, saveFailed, changedElsewhere, deleted } = useDrawSession(data.initial, data.wasSaved, canvas)
   const [step, setStep] = useState(data.progress.step)
-  const [phase, setPhase] = useState<Phase>(data.progress.finished ? 'finish' : 'watch')
+  const [phase, setPhase] = useState<Phase>(data.progress.finished ? 'finish' : 'lesson')
   const [support, setSupport] = useState<Support>('trace')
   const [muted, setMuted] = useState(data.muted)
+  const [stillChosen, setStillChosen] = useState(false)
   const [replay, setReplay] = useState(0)
   const [busy, setBusy] = useState(false)
   const [room, setRoom] = useState({ width: 0, height: 0 })
@@ -129,36 +131,31 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   const reduceMotion = useReduceMotion(systemReduceMotion)
   const { say } = lesson.steps[step]
   const { speak, speakAutomatically, stop } = useLessonSpeech(!muted)
+  // The child can draw from the first touch. The step's one short demonstration stroke and its spoken cue run
+  // alongside and yield on their own; see lessonCue.ts.
+  const [cue] = useState(() => createLessonCue(cueTimers))
+  const cueView = useSyncExternalStore(cue.subscribe, cue.view)
   const cueKey = `${step}-${replay}`
-  const spokenCue = useRef<string>(undefined)
-  const completedCue = useRef<string>(undefined)
-  const interruptedCue = useRef<string>(undefined)
-  const playbackKey = `${cueKey}/${reduceMotion ? 'still' : 'animated'}`
-  const cueStep = useCallback(() => {
-    if (!running.current && spokenCue.current !== cueKey && speakAutomatically(say)) spokenCue.current = cueKey
-  }, [cueKey, say, speakAutomatically])
-  const completeWatch = useCallback(() => {
-    if (AppState.currentState === 'active' || AppState.currentState == null) completedCue.current = playbackKey
-  }, [playbackKey])
+  const still = reduceMotion || stillChosen
+  const timeline = useMemo(() => demoTimeline(lesson.steps[step]), [lesson, step])
+  const demoStill = still || !timeline.stroke
   const last = step === lesson.steps.length - 1
   const side = Math.floor(Math.min(room.width, room.height))
-  const copy = phase === 'draw' && support === 'copy'
+  const copy = phase === 'lesson' && support === 'copy'
   const canEdit = session.strokes.some((stroke) => stroke.lessonStep === step)
-  const watch = phase === 'watch'
-  const visibleSession = useMemo(() => watch ? { ...session, strokes: noStrokes } : session, [session, watch])
+  const demo = phase === 'lesson' && cueView.playing && cueView.visit === cueKey ? cueView.demo : undefined
+
+  useLayoutEffect(() => {
+    if (phase !== 'lesson') { cue.suspend(); return }
+    cue.show({ visit: cueKey, step, say, still: demoStill, sound: !muted, demoMs: timeline.end, speak: speakAutomatically })
+  }, [cue, cueKey, demoStill, muted, phase, say, speakAutomatically, step, timeline])
+  useEffect(() => () => cue.dispose(), [cue])
 
   const handleAppActivity = useEffectEvent((active: boolean, wasActive: boolean) => {
-    if (active === wasActive) return
-    if (!active) {
-      interruptedCue.current = watch && completedCue.current !== playbackKey ? cueKey : undefined
-      void saveInBackground()
-      return
-    }
-
-    const restart = watch && interruptedCue.current === cueKey
-    interruptedCue.current = undefined
-    if (restart) setReplay((value) => value + 1)
-    else if (watch && reduceMotion) completedCue.current = playbackKey
+    if (active === wasActive || active) return
+    // The demonstration ends with the foreground and is not replayed on return; Replay is one tap away.
+    cue.suspend()
+    void saveInBackground()
   })
 
   useEffect(() => {
@@ -175,9 +172,11 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   // Back from another screen: a Delete or restore made there shows at once, not at the next stroke.
   useFocusEffect(useCallback(() => { void verify() }, [verify]))
 
-  const addStroke = useCallback((stroke: PracticeStroke) => {
-    change((value) => ({ ...value, strokes: [...value.strokes, { ...stroke, lessonStep: step }] }))
-  }, [change, step])
+  /** A finished stroke belongs to the step it started on, even when Next, Skip, Back or Replay ran before it ended. */
+  function addStroke(stroke: PracticeStroke) {
+    const lessonStep = cue.strokeEnded()
+    change((value) => ({ ...value, strokes: [...value.strokes, { ...stroke, lessonStep }] }))
+  }
 
   /**
    * One action at a time. `failed` runs `onFailure`; `deleted` means Delete removed the lesson drawing while it was
@@ -260,7 +259,7 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
       // instead of matching the earlier visit's spoken or completed cue.
       setReplay((value) => value + 1)
       setStep(next)
-      setPhase('watch')
+      setPhase('lesson')
       return 'saved'
     }, () => alertSaveFailure(() => goTo(next)))
   }
@@ -287,20 +286,15 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
       setRoom({ width: 0, height: 0 })
       setReplay((value) => value + 1)
       setStep(0)
-      setPhase('watch')
+      setPhase('lesson')
       return 'saved'
     }, alertStartOverFailure)
   }
 
-  function drawOrWatch(next: Phase) {
+  /** Plays the step's demonstration and cue again. A stroke in progress keeps going and stays on this step. */
+  function replayStep() {
     stop()
-    if (next === 'draw') setPhase(next)
-    else void transact(async () => {
-      await canvas.current?.flush()
-      setReplay((value) => value + 1)
-      setPhase(next)
-      return 'saved'
-    })
+    setReplay((value) => value + 1)
   }
 
   function editStroke(clear: boolean) {
@@ -328,6 +322,9 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
       <CanvasButton glyph={muted ? SpeakerSlashIcon : SpeakerHighIcon}
         label={muted ? 'Turn read-aloud on' : 'Turn read-aloud off'}
         selected={!muted} onPress={toggleMute} />
+      {phase !== 'finish' && <CanvasButton glyph={ImageIcon} selected={still} disabled={reduceMotion}
+        label={reduceMotion ? 'Still example, Reduce Motion is on' : still ? 'Show the moving example' : 'Show a still example'}
+        onPress={() => setStillChosen((value) => !value)} />}
       {phase !== 'finish' && <CanvasButton glyph={ArrowClockwiseIcon} label="Turn picture" haptic
         onPress={() => canvas.current?.turn()} disabled={busy} />}
     </View>
@@ -360,17 +357,12 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
           <Text variant="label" accessibilityLiveRegion="polite" accessibilityLabel={say}
             numberOfLines={3} adjustsFontSizeToFit minimumFontScale={0.82} maxFontSizeMultiplier={1.45}>{say}</Text>
         </View>
-        <CanvasButton glyph={SpeakerHighIcon} label="Listen" onPress={() => {
-          if (watch) spokenCue.current = cueKey
-          speak(say)
-        }} style={styles.listen} />
+        <CanvasButton glyph={SpeakerHighIcon} label="Listen" onPress={() => speak(say)} style={styles.listen} />
       </View>
-      {!watch && (
-        <View style={styles.support}>
-          <LessonControl glyph={CrosshairSimpleIcon} label="Trace" selected={support === 'trace'} onPress={() => setSupport('trace')} disabled={locked} inline />
-          <LessonControl glyph={CopyIcon} label="Copy" selected={support === 'copy'} onPress={() => setSupport('copy')} disabled={locked} inline />
-        </View>
-      )}
+      <View style={styles.support}>
+        <LessonControl glyph={CrosshairSimpleIcon} label="Trace" selected={support === 'trace'} onPress={() => setSupport('trace')} disabled={locked} inline />
+        <LessonControl glyph={CopyIcon} label="Copy" selected={support === 'copy'} onPress={() => setSupport('copy')} disabled={locked} inline />
+      </View>
     </View>
   )
 
@@ -383,29 +375,24 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
           (value) => value.width === layout.width && value.height === layout.height ? value : layout,
         )}>
           {side > 0 && (
-            <DrawingCanvas ref={canvas} area={room} side={side} session={visibleSession} disabled={surface.canvasDisabled} readOnly={watch} onStroke={addStroke}
-              saveAction={saveAction}
-              guideLayer={watch
-                ? <WatchArt key={cueKey} lesson={lesson} step={step} side={side} still={reduceMotion} onStart={cueStep} onFinish={completeWatch} />
-                : !copy && <LessonArt lesson={lesson} step={step} guide />} />
+            <DrawingCanvas ref={canvas} area={room} side={side} session={session} disabled={surface.canvasDisabled}
+              onStrokeStart={cue.strokeStarted} onStroke={addStroke} saveAction={saveAction}
+              guideLayer={<>
+                {!copy && <LessonArt lesson={lesson} step={step} guide />}
+                {demo !== undefined && (demoStill
+                  ? <StillExample lesson={lesson} step={step} />
+                  : <WatchArt key={demo} lesson={lesson} step={step} side={side} onFinish={() => cue.demoFinished(demo)} />)}
+              </>} />
           )}
         </View>
       </View>
       <View style={styles.controls}>
-        {watch ? <>
-          <LessonControl glyph={CaretLeftIcon} label="Back" onPress={() => goTo(step - 1)} disabled={locked || step === 0} />
-          <LessonControl glyph={ArrowCounterClockwiseIcon} label="Replay" onPress={() => {
-            stop()
-            setReplay((value) => value + 1)
-          }} disabled={locked} />
-          <LessonControl glyph={PencilSimpleIcon} label="Your turn" onPress={() => drawOrWatch('draw')} disabled={locked} primary />
-          <LessonControl glyph={last ? CheckIcon : CaretRightIcon} label={last ? 'Finish' : 'Next'} onPress={last ? finish : () => goTo(step + 1)} disabled={locked} />
-        </> : <>
-          <LessonControl glyph={EyeIcon} label="Watch" onPress={() => drawOrWatch('watch')} disabled={locked} />
-          <LessonControl glyph={ArrowUUpLeftIcon} label="Undo" onPress={() => editStroke(false)} disabled={locked || !canEdit} />
-          <LessonControl glyph={CheckIcon} label="Done" onPress={last ? finish : () => goTo(step + 1)} disabled={locked} primary />
-          <LessonControl glyph={TrashIcon} label="Clear" onPress={() => editStroke(true)} disabled={locked || !canEdit} />
-        </>}
+        <LessonControl glyph={CaretLeftIcon} label="Back" onPress={() => goTo(step - 1)} disabled={locked || step === 0} />
+        <LessonControl glyph={ArrowCounterClockwiseIcon} label="Replay" onPress={replayStep} disabled={locked} />
+        <LessonControl glyph={last ? CheckIcon : CaretRightIcon} label={last ? 'Finish' : canEdit ? 'Next' : 'Skip'}
+          onPress={last ? finish : () => goTo(step + 1)} disabled={locked} primary />
+        <LessonControl glyph={ArrowUUpLeftIcon} label="Undo" onPress={() => editStroke(false)} disabled={locked || !canEdit} />
+        <LessonControl glyph={TrashIcon} label="Clear" onPress={() => editStroke(true)} disabled={locked || !canEdit} />
       </View>
     </SafeAreaView>
   )
