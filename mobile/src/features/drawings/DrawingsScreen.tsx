@@ -24,7 +24,7 @@ function dateLabel(updatedAt: string) {
 }
 
 export default function DrawingsScreen() {
-  const { drawings, failed, blockedBy, refreshing, reload } = useDrawingLibrary()
+  const { drawings, failed, blockedBy, refreshing, reload } = useDrawingLibrary({ showsNotices: true })
   const recovery = libraryRecoveryText(blockedBy, Boolean(drawings?.length))
   const { width } = useWindowDimensions()
   const insets = useSafeAreaInsets()

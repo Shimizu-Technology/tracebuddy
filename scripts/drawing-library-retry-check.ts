@@ -11,6 +11,7 @@ type Report = (reason?: string) => void
 type Read = { resolve: (ids: string[], reason?: string) => void; reject: (reason?: string) => void }
 const reads: Read[] = []
 let sweeps = 0
+let conflictsShown = 0
 const runtime = createHookRuntime()
 let focusEffect: (() => void | (() => void)) | undefined
 const library = loadHookModule<typeof import('../mobile/src/data/drawingLibrary')>('mobile/src/data/drawingLibrary.ts', {
@@ -31,6 +32,7 @@ const library = loadHookModule<typeof import('../mobile/src/data/drawingLibrary'
         },
       })
     }),
+    noteLessonConflictShown: () => { conflictsShown += 1 },
   } },
   './drawingSession': drawingSession,
   './previousWork': previousWork,
@@ -39,8 +41,11 @@ const library = loadHookModule<typeof import('../mobile/src/data/drawingLibrary'
   '../features/learn/lessonStorage': { settleInterruptedRestarts: async (sessions: unknown[]) => sessions },
 })
 
-let view = runtime.render(library.useDrawingLibrary)
-const rerender = () => { view = runtime.render(library.useDrawingLibrary) }
+// My drawings shows the library's notices. Home only lists drawings.
+let showsNotices = true
+const hook = () => library.useDrawingLibrary({ showsNotices })
+let view = runtime.render(hook)
+const rerender = () => { view = runtime.render(hook) }
 const settle = async () => { for (let i = 0; i < 5; i += 1) await new Promise<void>((resolve) => setImmediate(resolve)); rerender() }
 const state = () => ({ ids: view.drawings?.map((item) => item.sessionId), failed: view.failed, blockedBy: view.blockedBy, refreshing: view.refreshing })
 let blur = focusEffect!()
@@ -86,5 +91,19 @@ rerender()
 reads[3].resolve(['family-a', 'family-b'])
 await settle()
 assert.deepEqual(state().ids, ['family-a', 'family-b'])
+
+// A lesson that wasn't restored is noted as shown only by a screen that shows it and is still there to.
+for (const [screen, expected] of [['Home', 0], ['left during the read', 0], ['shown', 1]] as const) {
+  if (typeof blur === 'function') blur()
+  showsNotices = screen !== 'Home'
+  rerender()
+  blur = focusEffect!()
+  rerender()
+  if (screen === 'left during the read' && typeof blur === 'function') blur()
+  reads.at(-1)!.resolve(['family-a'], 'lesson-conflict')
+  await settle()
+  assert.equal(conflictsShown, expected, screen)
+}
+assert.equal(state().blockedBy, 'lesson-conflict')
 if (typeof blur === 'function') blur()
 console.log('My drawings keeps a held notice and its cause through Retry, failed Retry and refocus')

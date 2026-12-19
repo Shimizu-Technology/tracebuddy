@@ -10,11 +10,13 @@ import {
   legacyUpgradeOperationPrefix, legacyUpgradeScope, makeStagedImageSentinel, openBarrier,
 } from './legacyUpgradeReplay'
 import type { LibraryBarrier, StagedLegacyUpgradePayload } from './legacyUpgradeReplay'
+import { createLessonRestoreReplay, isLessonRecordId, lessonRestoreOperationPrefix, lessonSlotId } from './lessonRestoreReplay'
+import type { LessonChange } from './lessonRestoreReplay'
 import { isLibraryReplayRepairError, LibraryReplayRepairError, safeReplayOperationId } from './libraryReplay'
-import type { LibraryReplayRepairReason, LibraryReplayStore } from './libraryReplay'
+import type { LibraryReplayIntent, LibraryReplayRepairReason, LibraryReplayStore } from './libraryReplay'
 import { drawingImageUris } from './practiceImageCleanup'
 import { normalizePreviousWorkSession, parseRecord, UnreadableDrawingRecordError, isUnreadableDrawingRecordError } from './previousWorkRecord'
-import { legacyPracticeAutosavePrefix, previousWorkIndexKey, previousWorkSessionPrefix } from './storageKeys'
+import { learningProgressKey, legacyPracticeAutosavePrefix, previousWorkIndexKey, previousWorkSessionPrefix } from './storageKeys'
 
 export function previousWorkSessionKey(sessionId: string) {
   return `${previousWorkSessionPrefix}${sessionId}`
@@ -102,6 +104,12 @@ export type PreviousWorkOptions = {
  */
 export type UnreadableReport = (reason?: LibraryReplayRepairReason) => void
 
+/**
+ * Whether reading one record failed, its bytes or its content, while the library itself is open. Anything that holds the
+ * library or the drawing back (an unfinished Delete all, restore or upgrade) is not about one record.
+ */
+export const isRecordReadError = (error: unknown) => !isLibraryReplayRepairError(error)
+
 const repairReason = (error: unknown) => isLibraryReplayRepairError(error) ? error.reason : undefined
 
 export function createPreviousWorkStorage(
@@ -153,9 +161,31 @@ export function createPreviousWorkStorage(
     await writeRecordInQueue(session, true)
     const verified = await readRecordRawInQueue(session.sessionId, false)
     if (!verified || drawingSignature(verified) !== drawingSignature(session)) {
-      throw new Error(`Upgraded drawing ${session.sessionId} failed readback verification`)
+      throw new Error(`Saved drawing ${session.sessionId} failed readback verification`)
     }
   }
+
+  async function removeRecordVerifiedInQueue(id: string) {
+    noteRemoval(id)
+    await storage.removeItem(previousWorkSessionKey(id))
+    if (files && canUseDrawingRecordFile(id)) await files.remove(id)
+    if (await readRecordRawInQueue(id, true) !== null) throw new Error(`Replaced drawing ${id} could not be removed`)
+  }
+
+  /** Lessons whose unfinished restore was abandoned, until My drawings has said so, and those the last read reported. */
+  const abandonedLessons = new Set<string>()
+  let reportedLessons: string[] = []
+
+  const lessonRestore = createLessonRestoreReplay({
+    storage,
+    normalize: normalizePreviousWorkSession,
+    signature: drawingSignature,
+    readRecord: (id) => readRecordRawInQueue(id, false),
+    writeVerified: writeVerifiedInQueue,
+    removeRecordVerified: removeRecordVerifiedInQueue,
+    listIds: listSessionIdsInQueue,
+    retain: async (operationId, label, session) => { await replay?.retainForRepair(operationId, label, session) },
+  })
 
   const legacyUpgrade = replay && createLegacyUpgradeReplay({
     storage,
@@ -164,18 +194,14 @@ export function createPreviousWorkStorage(
     signature: drawingSignature,
     readRecord: (id) => readRecordRawInQueue(id, false),
     writeVerified: writeVerifiedInQueue,
-    async removeRecordVerified(id) {
-      noteRemoval(id)
-      await storage.removeItem(previousWorkSessionKey(id))
-      if (files && canUseDrawingRecordFile(id)) await files.remove(id)
-      if (await readRecordRawInQueue(id, true) !== null) throw new Error(`Duplicate drawing ${id} could not be removed`)
-    },
+    removeRecordVerified: removeRecordVerifiedInQueue,
   })
 
   /** Removes everything Clear all covers in this store. Idempotent, so an unfinished clear can run again. */
   async function clearLibraryDataInQueue() {
     // Pending operations go first: nothing staged can publish over the clear.
     await replay?.clearOperations()
+    abandonedLessons.clear()
     for (const key of await storage.getAllKeys()) {
       if (isLibraryKey(key)) {
         if (key.startsWith(previousWorkSessionPrefix)) noteRemoval(key.slice(previousWorkSessionPrefix.length))
@@ -257,30 +283,70 @@ export function createPreviousWorkStorage(
         const damaged = damagedOperationScope(operation)
         if ('all' in damaged) barrier.all = true
         else if ('legacy' in damaged) barrier.legacy = true
+        else if ('lesson' in damaged) barrier.lessons.add(damaged.lesson)
         else {
           damaged.ids.forEach((id) => barrier.ids.add(id))
           damaged.keys.forEach((key) => barrier.keys.add(key))
         }
-        if (!('all' in damaged)) barrier.copies = true
+        if (!('all' in damaged) && !('lesson' in damaged)) barrier.copies = true
         continue
       }
-      if (scope && !intentTouchesId(intent, scope.sessionId)) {
+      const lesson = restoringLesson(intent)
+      if (scope && !intentTouchesId(intent, scope.sessionId) && !(lesson && isLessonRecordId(scope.sessionId, lesson))) {
         barrier.pending = true // Independent of this drawing. It still blocks new operations and cleanup.
         continue
       }
       try {
         const payload = await replay.readVerifiedPayload(intent)
-        await legacyUpgrade!.execute(intent, payload)
+        const abandoned = lesson !== undefined && await lessonRestore.replay(intent.operationId, lesson, payload) === 'abandoned'
+        if (lesson === undefined) await legacyUpgrade!.execute(intent, payload)
         await replay.completeIntent(intent)
+        if (abandoned) abandonedLessons.add(lesson)
       } catch (error) {
         barrier.pending = true
-        barrier.errors.push(asRepairError(error, intent.operationId, intent.targetSessionIds))
+        if (lesson) barrier.lessons.add(lesson)
+        const full = repairReason(error) === undefined && await replay.isOutOfSpaceFor(intent).catch(() => false)
+        barrier.errors.push(full
+          ? new LibraryReplayRepairError('insufficient-space', 'Not enough free storage space to finish', intent.operationId, intent.targetSessionIds)
+          : asRepairError(error, intent.operationId, intent.targetSessionIds))
         intent.targetSessionIds.forEach((id) => barrier.ids.add(id))
         intent.targetStorageKeys.forEach((key) => barrier.keys.add(key))
         if (intent.kind === 'legacy-autosave-upgrade') barrier.copies = true
       }
     }
     return barrier
+  }
+
+  /** A lesson restore always targets its slot, so a stop holds every record of that lesson. */
+  function restoringLesson(intent: LibraryReplayIntent) {
+    const slot = intent.kind === 'lesson-restore' && intent.targetSessionIds.find((id) => id.startsWith(lessonSlotId('')))
+    return slot ? slot.slice(lessonSlotId('').length) : undefined
+  }
+
+  /**
+   * Restores one lesson as a whole. The change is durable before anything is replaced, and nothing else starts while it
+   * is unfinished. The caller also holds the preferences queue: the lesson's step is part of the change. False: the
+   * change contradicts itself, so nothing was staged or written.
+   */
+  async function commitLessonInQueue(change: LessonChange) {
+    if (!await lessonRestore.canStage(change)) return false
+    const operationId = safeReplayOperationId(lessonRestoreOperationPrefix, change.lessonId)
+    if (!replay) {
+      await lessonRestore.execute(operationId, change)
+      return true
+    }
+    const intent = await replay.stageAndPublish({
+      operationId,
+      kind: 'lesson-restore',
+      targetSessionIds: [lessonSlotId(change.lessonId), ...change.records.map(({ sessionId }) => sessionId)],
+      targetStorageKeys: [learningProgressKey],
+      referencedImageUris: change.records.flatMap(({ session }) => drawingImageUris(session)),
+      payload: JSON.stringify(change),
+    })
+    await lessonRestore.execute(operationId, change)
+    await replay.completeIntent(intent)
+    abandonedLessons.delete(change.lessonId)
+    return true
   }
 
   /** For one drawing: settle, then reject while anything pending may still change it. */
@@ -312,6 +378,9 @@ export function createPreviousWorkStorage(
     if (barrier.pending) {
       onUnreadable?.(barrierError(barrier).reason)
       if (barrier.all) return []
+    } else if (onUnreadable && abandonedLessons.size > 0) {
+      onUnreadable('lesson-conflict')
+      reportedLessons = [...abandonedLessons]
     }
     // The old index is only a cache. A missing entry or a failed index write
     // cannot hide a committed drawing, even when the index parses correctly.
@@ -598,7 +667,11 @@ export function createPreviousWorkStorage(
     listSessionIdsInQueue,
     readSessionsForImageCleanupInQueue: () => readSessionsInQueue(undefined, true),
     writeSessionInQueue,
+    commitLessonInQueue,
+    drawingDigest: (session: SavedPracticeSession) => lessonRestore.digest(session)!,
     deleteSessionInQueue,
+    /** The gallery now shows what its read reported. Until then every read reports it again. */
+    noteLessonConflictShown: () => { reportedLessons.splice(0).forEach((lesson) => abandonedLessons.delete(lesson)) },
     checkLeaseInQueue,
     writeLeasedInQueue,
     clearAllSessionsInQueue,

@@ -242,12 +242,12 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   }
 
   /**
-   * The step's progress was not written. `deleted` and `changed`: the drawing it belongs to lost the slot since it was
-   * saved. `revoked`: a Delete all removed this lesson's work, so the lesson closes as it does for a deleted drawing;
-   * after leaving there is nothing left to show.
+   * The player may not move on. `deleted` and `changed`: the drawing the step belongs to lost the slot since it was saved.
+   * `revoked` (not written) and `committed` (written too late to matter here): a Delete all removes this lesson's work, so
+   * the lesson closes as it does for a deleted drawing; after leaving there is nothing left to show.
    */
-  function obsoleteProgress(status: 'deleted' | 'changed' | 'revoked'): SaveOutcome {
-    if (status !== 'revoked') return status
+  function obsoleteProgress(status: 'deleted' | 'changed' | 'revoked' | 'committed'): SaveOutcome {
+    if (status === 'deleted' || status === 'changed') return status
     return mounted.current ? 'deleted' : 'saved'
   }
 

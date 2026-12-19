@@ -6,6 +6,8 @@ import {
   historicalLegacyPracticeSessionId, legacyIdBelongsToKeyAlone, legacyPracticeSessionId, normalizeLegacyPracticeAutosave,
   previousAppLegacySource, sameLegacyUpgradeAtAnotherScale,
 } from './legacyPractice'
+import { isLessonRecordId, lessonRestoreOperationPrefix } from './lessonRestoreReplay'
+import type { LessonChange } from './lessonRestoreReplay'
 import { digestReplayPayload, isLibraryReplayRepairError, LibraryReplayRepairError, safeReplayOperationId } from './libraryReplay'
 import type { LibraryReplayIntent, LibraryReplayStore, PendingLibraryOperation } from './libraryReplay'
 import { legacyPracticeAutosavePrefix } from './storageKeys'
@@ -58,6 +60,8 @@ export type LibraryBarrier = {
   all: boolean
   legacy: boolean
   copies: boolean
+  /** Lessons an unfinished restore may still change. All of a lesson waits, so its drawing and step never disagree. */
+  lessons: Set<string>
   ids: Set<string>
   keys: Set<string>
   pending: boolean
@@ -65,13 +69,14 @@ export type LibraryBarrier = {
 }
 
 export function openBarrier(): LibraryBarrier {
-  return { all: false, legacy: false, copies: false, ids: new Set(), keys: new Set(), pending: false, errors: [] }
+  return { all: false, legacy: false, copies: false, lessons: new Set(), ids: new Set(), keys: new Set(), pending: false, errors: [] }
 }
 
 export function barrierBlocksId(barrier: LibraryBarrier, id: string) {
   return barrier.all || barrier.ids.has(id)
     || (barrier.legacy && id.startsWith(legacySessionPrefix))
     || (barrier.copies && id.startsWith(upgradeCopyPrefix))
+    || [...barrier.lessons].some((lessonId) => isLessonRecordId(id, lessonId))
 }
 
 /** Whether a pending operation can still change this drawing: its targets, and for an upgrade any copy it may publish. */
@@ -102,10 +107,12 @@ export function legacyUpgradeScope(legacyKey: string) {
  * A damaged intent cannot run, and its own fields can't be trusted. Its scope is certain only when the staged
  * input names a legacy key whose operation ID is exactly this intent's file name.
  */
-export function damagedOperationScope(operation: PendingLibraryOperation): { all: true } | { legacy: true } | { ids: string[]; keys: string[] } {
+export function damagedOperationScope(operation: PendingLibraryOperation): { all: true } | { legacy: true } | { lesson: string } | { ids: string[]; keys: string[] } {
   if (operation.stagedRaw !== null) {
     try {
-      const staged = JSON.parse(operation.stagedRaw) as Partial<StagedLegacyUpgradePayload>
+      const staged = JSON.parse(operation.stagedRaw) as Partial<StagedLegacyUpgradePayload> | Partial<LessonChange>
+      if (staged?.kind === 'lesson-restore' && typeof staged.lessonId === 'string'
+        && safeReplayOperationId(lessonRestoreOperationPrefix, staged.lessonId) === operation.operationId) return { lesson: staged.lessonId }
       if (staged?.kind === 'legacy-autosave-upgrade' && typeof staged.legacyKey === 'string'
         && staged.legacyKey.startsWith(legacyPracticeAutosavePrefix)
         && safeReplayOperationId(legacyUpgradeOperationPrefix, staged.legacyKey) === operation.operationId) {

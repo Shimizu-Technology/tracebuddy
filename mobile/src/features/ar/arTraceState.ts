@@ -113,6 +113,15 @@ export function arTrackingAdvice(state: ARNativeState) {
   }
 }
 
+/** The status detail: tracking advice when the phone has some. Limited or relocalizing tracking keeps its
+ *  stop-and-relock instructions after the advice instead of losing them to it (#159). */
+export function arStatusDetail(display: ARDisplayState, state: ARNativeState) {
+  const { detail } = arDisplayCopy[display]
+  const advice = arTrackingAdvice(state)
+  if (!advice) return detail
+  return display === 'limited' || display === 'relocalizing' ? `${advice} ${detail}` : advice
+}
+
 export type ARPagePreset = 'letterPortrait' | 'letterLandscape' | 'a4Portrait' | 'a4Landscape'
 
 export const arPagePresets: Record<ARPagePreset, { label: string; widthMeters: number; heightMeters: number }> = {

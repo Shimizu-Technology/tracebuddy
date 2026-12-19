@@ -11,6 +11,8 @@ import { legacyPracticeSessionId, normalizeLegacyPracticeAutosave } from '../mob
 import { createPracticeImageCleanup, drawingImageUris } from '../mobile/src/data/practiceImageCleanup'
 import { createPreviousWorkStorage, normalizePreviousWorkSession, previousWorkSessionKey, serializePreviousWorkIndex } from '../mobile/src/data/previousWork'
 import { artFavoritesKey, drawingPreferencesKey, legacyPracticeAutosavePrefix, previousWorkIndexKey } from '../mobile/src/data/storageKeys'
+import { withLessonPlace } from '../mobile/src/data/lessonAttempts'
+import type { LessonChange } from '../mobile/src/data/lessonRestoreReplay'
 import { preserveLessonDrawing } from '../mobile/src/features/learn/lessonPractice'
 
 const saved = (id: string, updatedAt = '2026-11-26T09:30:00.000Z'): SavedPracticeSession => ({
@@ -254,10 +256,20 @@ const toEmpty = {
     restoredImages.set(uri, image.base64)
     return uri
   },
+  drawingDigest: store.drawingDigest,
+  readLessonProgress: async () => restoredSettings.progress,
+  async commitLesson(change: LessonChange) {
+    for (const { sessionId, session } of change.records) {
+      if (session) await toEmpty.writeDrawing(session)
+      else await store.deleteSessionInQueue(sessionId)
+    }
+    restoredSettings = { ...restoredSettings, progress: withLessonPlace(restoredSettings.progress, change.lessonId, change.progress.after) }
+    return true
+  },
   async writeSettings(value: DrawingBackupSettings) { restoredSettings = mergeDrawingBackupSettings(restoredSettings, value) },
 }
 const report = (changes: Partial<DrawingRestoreResult>): DrawingRestoreResult =>
-  ({ added: 0, updated: 0, unchanged: 0, skipped: 0, incomplete: 0, missingPhotos: 0, unfinished: 0, settingsFailed: false, ...changes })
+  ({ added: 0, updated: 0, unchanged: 0, skipped: 0, conflicts: 0, restartConflicts: 0, incomplete: 0, missingPhotos: 0, unfinished: 0, settingsFailed: false, ...changes })
 const restore = () => store.queuePreviousWorkWrite(() => mergeDrawingBackup(parsed, toEmpty))
 async function assertSameBackup() {
   const exported = await buildDrawingBackup({ ...restoredSettings, drawings: await store.loadPreviousWorkSessions() }, (uri) => uri, async (uri) => ({

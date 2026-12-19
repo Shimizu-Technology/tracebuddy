@@ -25,7 +25,7 @@ import {
   answersARPlaceRequest,
   arDisplayCopy,
   arPagePresets,
-  arTrackingAdvice,
+  arStatusDetail,
   canEnterARChildMode,
   canLockARPlacement,
   clampARValue,
@@ -174,6 +174,9 @@ function ARTraceSession(props: Props) {
   const expectedResetRevision = useRef(0)
   const [controlsOpen, setControlsOpen] = useState(true)
   const [childRequest, setChildRequest] = useState<ARPlaceRequest | null>(null)
+  // The report the phone's hold check refused Start on: the lock is already gone there, so Start stays off and the
+  // status says so until the phone reports again (#159).
+  const [refusedReport, setRefusedReport] = useState<ARNativeState | null>(null)
   // Loss can arrive in the same JS turn as Start, before React commits the selected request.
   const admitted = useRef<ARPlaceRequest | null>(null)
   const admitChild = useCallback((request: ARPlaceRequest | null) => {
@@ -189,11 +192,13 @@ function ARTraceSession(props: Props) {
   useLayoutEffect(() => { expectedGuide.current = { key: guideKey, uri: guideUri } }, [guideKey, guideUri])
   const currentNativeState = isCurrentAREvent(nativeState, resetRevision, guideUri) && nativeState.viewKey === mountedView ? nativeState : initialARNativeState
   const displayState = deriveARDisplayState(currentNativeState, placementMode)
-  const displayCopy = arDisplayCopy[displayState]
-  const trackingAdvice = arTrackingAdvice(currentNativeState)
+  const startRefused = refusedReport === nativeState
+  const status = startRefused
+    ? { title: arDisplayCopy.lost.title, detail: arDisplayCopy.limited.detail }
+    : { title: arDisplayCopy[displayState].title, detail: arStatusDetail(displayState, currentNativeState) }
   const placementReady = canLockARPlacement(currentNativeState, placementMode)
   // Only the answer to the latest tap counts as locked.
-  const childModeReady = canEnterARChildMode(currentNativeState) && answersARPlaceRequest(currentNativeState, placeRequest)
+  const childModeReady = canEnterARChildMode(currentNativeState) && answersARPlaceRequest(currentNativeState, placeRequest) && !startRefused
 
   const resetPlacement = useCallback(() => {
     // Advance synchronously, before native receives the prop or queued events.
@@ -206,10 +211,13 @@ function ARTraceSession(props: Props) {
 
   // Child trace starts only while the phone still holds this tap's placement: the loss may still be queued (#94).
   const startChildTrace = useCallback(() => {
-    if (!holdsARPlacement(placeRequest.view, placeRequest.session, placeRequest.attempt)) return
+    if (!holdsARPlacement(placeRequest.view, placeRequest.session, placeRequest.attempt)) {
+      setRefusedReport(nativeState)
+      return
+    }
     setControlsOpen(false)
     admitChild(placeRequest)
-  }, [admitChild, placeRequest])
+  }, [admitChild, nativeState, placeRequest])
 
   // A newly mounted native view: its own events from now on, and nothing from the one before.
   const attachView = useCallback((key: number) => {
@@ -376,8 +384,8 @@ function ARTraceSession(props: Props) {
       )}
 
       <View style={[styles.statusCard, { top: insetsTop + (childModeActive ? 66 : 76) }]} accessibilityRole="alert" accessibilityLiveRegion="polite">
-        <View style={[styles.statusDot, displayState === 'locked' && styles.statusDotReady]} />
-        <View style={styles.statusCopy}><Text style={styles.statusTitle}>{displayCopy.title}</Text><Text style={styles.statusDetail}>{trackingAdvice ?? displayCopy.detail}</Text></View>
+        <View style={[styles.statusDot, displayState === 'locked' && !startRefused && styles.statusDotReady]} />
+        <View style={styles.statusCopy}><Text style={styles.statusTitle}>{status.title}</Text><Text style={styles.statusDetail}>{status.detail}</Text></View>
       </View>
 
       {!childModeActive ? (

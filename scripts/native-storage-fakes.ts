@@ -8,6 +8,8 @@ import * as drawingSession from '../mobile/src/data/drawingSession'
 import * as drawingToolPreferences from '../mobile/src/data/drawingToolPreferences'
 import * as favoritePreference from '../mobile/src/data/favoritePreference'
 import * as imageCompleteness from '../mobile/src/data/imageCompleteness'
+import * as lessonAttempts from '../mobile/src/data/lessonAttempts'
+import * as lessonRestoreReplay from '../mobile/src/data/lessonRestoreReplay'
 import * as libraryReplay from '../mobile/src/data/libraryReplay'
 import * as localSettings from '../mobile/src/data/localSettings'
 import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup'
@@ -135,6 +137,8 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     './previousWork': previousWork,
     './storageKeys': storageKeys,
   })
+  /** Every backup shared through backupModule, as the file's text. */
+  const shared: string[] = []
   /** drawingBackup.ts whose picker returns `backupJson` once. */
   function backupModule(backupJson: string) {
     const picked = `file:///sandbox/Caches/picked-${files.size}.json`
@@ -147,7 +151,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
         },
       },
       'expo-file-system/legacy': fileSystem,
-      'expo-sharing': { __esModule: true, isAvailableAsync: async () => false, shareAsync: async () => undefined },
+      'expo-sharing': { __esModule: true, isAvailableAsync: async () => true, shareAsync: async (uri: string) => { shared.push(files.get(uri)!) } },
       'react-native': {
         Platform: { OS: 'ios' },
         // Like iOS and Android, reads the size from a PNG or JPEG header and never notices that the rest is missing.
@@ -164,16 +168,20 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
       './drawingImageFiles': { cleanupDrawingImagesInQueue: async () => undefined },
       './favoritePreference': favoritePreference,
       './imageCompleteness': imageCompleteness,
+      './lessonAttempts': lessonAttempts,
+      './lessonRestoreReplay': lessonRestoreReplay,
       './localSettings': localSettings,
       './nativeStorage': native,
       './practiceImageCleanup': practiceImageCleanup,
       './practiceSource': practiceSource,
+      './previousWork': previousWork,
       './storageKeys': storageKeys,
     })
   }
   /** The real lessonStorage.ts over the same storage. */
   const lessons = loadHookModule<LessonStorage>('mobile/src/features/learn/lessonStorage.ts', {
     '../../../practiceOperations': practiceOperations,
+    '../../data/lessonAttempts': lessonAttempts,
     '../../data/localSettings': localSettings,
     '../../data/previousWork': previousWork,
     '../../data/nativeStorage': native,
@@ -203,7 +211,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     return shown as SavedPracticeSession[]
   }
   const markers = () => [...files.keys()].filter((uri) => uri.startsWith(`${replayRoot}clear`))
-  return { kv, files, faults, log, photoReads, native, backupModule, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem }
+  return { kv, files, faults, log, photoReads, native, backupModule, shared, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem }
 }
 
 /** A valid v1 backup as the app writes it. */
