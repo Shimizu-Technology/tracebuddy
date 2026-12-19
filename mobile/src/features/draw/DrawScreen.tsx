@@ -8,6 +8,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { scheduleOnRN } from 'react-native-worklets'
 
 import type { BrushToolId, PracticeStroke, SavedPracticeSession } from '../../../practiceStorageModel'
+import { isBlankSource } from '../../data/blankPage'
 import { lineForSource, paramsForSource, resolvePicture, sourceForPicture } from '../../data/catalog'
 import type { ArtLevel, Picture, PictureParams } from '../../data/catalog'
 import { keepDrawingImages } from '../../data/drawingImageFiles'
@@ -229,6 +230,11 @@ function ActiveDrawing({
   const stackedHeader = !tablet && !landscape && fontScale >= theme.layout.stackedHeaderFontScale
 
   const { source, stickers } = session
+  const isBlank = isBlankSource(source)
+  const goBack = useCallback(() => {
+    if (router.canGoBack?.() === false) router.replace?.('/')
+    else navigation.goBack()
+  }, [navigation])
   const showMissingPhoto = useCallback(() => setMissingPhoto(true), [])
   const dismissPicker = useCallback(() => setPicker(null), [])
   const swipePicker = Gesture.Pan().activeOffsetY(theme.space.lg).failOffsetX([-theme.space.xl, theme.space.xl])
@@ -287,9 +293,9 @@ function ActiveDrawing({
     }
   }
 
-  /** Delete removed this drawing while it was open: leave without saving, once the current action has ended. */
+  /** Delete removed this drawing while it was open, or Done was tapped on an untouched blank: leave without saving. */
   function afterDelete(outcome: SaveOutcome | false) {
-    if (outcome === 'deleted') navigation.goBack()
+    if (outcome === 'deleted' || outcome === 'empty') goBack()
     if (outcome === 'changed') alertChangedElsewhere(copyHere)
   }
 
@@ -324,21 +330,23 @@ function ActiveDrawing({
   function openMore() {
     if (running.current || moreOpen) return
     setMore({
-      guideOpacity: session.guideOpacity,
-      onOpacity: (guideOpacity) => change((value) => ({ ...value, guideOpacity })),
+      ...(!isBlank ? {
+        guideOpacity: session.guideOpacity,
+        onOpacity: (guideOpacity) => change((value) => ({ ...value, guideOpacity })),
+        onPaper: async () => {
+          const result = await transact(async () => {
+            const outcome = await saveLatest()
+            if (outcome === 'deleted') afterMore.current = 'leave'
+            if (outcome === 'changed') afterMore.current = 'changed'
+            if (outcome !== 'saved') return { next: outcome === 'failed' ? 'retry' as const : 'close' as const }
+            await writeLocalSetting(modePreferenceKey, () => serializeModePreference('camera'), () => true).catch(() => undefined)
+            const picture = params.sessionId ? paramsForSource(session.source) : params
+            return { next: 'paper' as const, params: picture.photo ? { ...picture, photo: currentDrawingImageUri(picture.photo) } : picture }
+          })
+          return result || { next: 'stay' as const }
+        },
+      } : {}),
       onFit: () => canvas.current?.fit(),
-      onPaper: async () => {
-        const result = await transact(async () => {
-          const outcome = await saveLatest()
-          if (outcome === 'deleted') afterMore.current = 'leave'
-          if (outcome === 'changed') afterMore.current = 'changed'
-          if (outcome !== 'saved') return { next: outcome === 'failed' ? 'retry' as const : 'close' as const }
-          await writeLocalSetting(modePreferenceKey, () => serializeModePreference('camera'), () => true).catch(() => undefined)
-          const picture = params.sessionId ? paramsForSource(session.source) : params
-          return { next: 'paper' as const, params: picture.photo ? { ...picture, photo: currentDrawingImageUri(picture.photo) } : picture }
-        })
-        return result || { next: 'stay' as const }
-      },
       onClear: () => transact(async () => {
         await canvas.current?.hold()
         const resetBrush: DrawBrushId = lastBrush === 'fill' && !fillAvailable ? lastStrokeBrush : lastBrush
@@ -476,7 +484,9 @@ function ActiveDrawing({
         <PageHeader title={session.source.kind === 'upload' ? photoDrawingName : session.source.drawingName} centered stacked={stackedHeader}
           trailing={<View style={styles.headerActions}>
             <CanvasButton glyph={ArrowClockwiseIcon} label="Turn picture" accessibilityHint="Turns the picture a quarter turn." haptic onPress={() => canvas.current?.turn()} disabled={busy || moreOpen || deleted} />
-            <CanvasButton glyph={DotsThreeIcon} label="More" accessibilityHint="Guide strength, fit to screen, trace on paper, and start over." onPress={openMore} disabled={busy || moreOpen || deleted} />
+            <CanvasButton glyph={DotsThreeIcon} label="More"
+              accessibilityHint={isBlank ? 'Fit to screen and start over.' : 'Guide strength, fit to screen, trace on paper, and start over.'}
+              onPress={openMore} disabled={busy || moreOpen || deleted} />
           </View>} />
         {missingPhoto && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>A photo could not open. You can still keep drawing.</Text>}
         {fillHint && !activeAlternative && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>{fillHint}</Text>}

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Alert, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
-import { router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router'
+import { Redirect, router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router'
 import { StackActions } from 'expo-router/build/react-navigation/routers'
 
 import { drawingLessonForPicture } from '../../../../shared/lessons/drawingLessons'
-import { pictureLevels, resolvePicture } from '../../data/catalog'
+import { blankPictureId } from '../../data/blankPage'
+import { isBlankPicture, pictureLevels, resolvePicture } from '../../data/catalog'
 import type { ArtLevel, PictureParams } from '../../data/catalog'
 import { parseModePreference, serializeModePreference } from '../../data/localSettings'
 import { readLocalSetting, writeLocalSetting } from '../../data/nativeStorage'
@@ -85,6 +86,7 @@ export default function PictureSheet() {
     } else router.replace({ pathname: '/draw/[id]', params: next })
   }
 
+  if (isBlankPicture(picture)) return <Redirect href={{ pathname: '/draw/[id]', params: { id: blankPictureId } }} />
   if (!picture) return (
     <View style={styles.content}>
       <Text variant="heading">This picture could not open.</Text>

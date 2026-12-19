@@ -4,7 +4,7 @@ import type { RefObject } from 'react'
 import { operationGuard } from '../../../practiceOperations'
 import type { OperationGuard } from '../../../practiceOperations'
 import type { BrushToolId, SavedPracticeSession } from '../../../practiceStorageModel'
-import { checkDrawing, deleteLeasedDrawing, drawingCopy, newDrawing, openDrawingLease, readStampChange, saveDrawing } from '../../data/drawingLibrary'
+import { checkDrawing, deleteLeasedDrawing, drawingCopy, isUntouchedBlankDrawing, newDrawing, openDrawingLease, readStampChange, saveDrawing } from '../../data/drawingLibrary'
 import type { DrawingLease, DrawingWriteOutcome } from '../../data/drawingLibrary'
 import type { CanvasHandle } from './DrawingCanvas'
 import { canRedoHistory, clearDrawingRedo, emptyDrawingHistory, redoLastStroke, undoLastStroke } from './drawingHistory'
@@ -18,7 +18,7 @@ const autosaveMs = 120
  * `changed`: a restore or another screen replaced it while it was open. The marks here stay on screen; they are
  * never written over the newer drawing, and `saveCopy` keeps them as a separate drawing.
  */
-export type SaveOutcome = 'saved' | 'failed' | 'deleted' | 'changed'
+export type SaveOutcome = 'saved' | 'empty' | 'failed' | 'deleted' | 'changed'
 /** Start over. `cleared`: a fresh drawing is open. Anything else leaves the drawing as it was. */
 export type ClearOutcome = 'cleared' | 'failed' | 'deleted' | 'changed'
 type LeasedWriteStatus = 'current' | 'changed' | 'deleted' | 'revoked'
@@ -264,12 +264,91 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
   }, [markChanged, markRemoved, syncStamp])
 
   /**
+   * An emptied or untouched blank page leaves no stored record on Done, Back, or backgrounding.
+   * While the editor stays open, autosave keeps any already-created record so Undo -> Redo stays safe;
+   * here we remove it through the lease (`deleteLeasedDrawing`), leaving the lease reusable if the user
+   * later returns from background and taps Redo.
+   */
+  const discardEmptyBlank = useCallback(async (): Promise<SaveOutcome> => {
+    for (;;) {
+      if (removed.current) return 'deleted'
+      if (changed.current) return 'changed'
+      if (clearing.current) return 'failed'
+      if (saveTimer.current !== null) {
+        clearTimeout(saveTimer.current)
+        saveTimer.current = null
+      }
+      const token = generation.current
+      const isCurrent = operationGuard(token, () => generation.current)
+      const beforeStamp = revision.current
+      if (!await syncStamp()) {
+        if (isCurrent() && beforeStamp === revision.current) setSaveFailed(true)
+        return 'failed'
+      }
+      if (removed.current) return 'deleted'
+      if (changed.current) return 'changed'
+      if (!isCurrent() || clearing.current) return 'failed'
+
+      // Wait for any in-flight autosave on this lease so the queue does not recreate the record behind us.
+      while (pending.current) {
+        await pending.current.save
+        if (removed.current) return 'deleted'
+        if (changed.current) return 'changed'
+        if (!isCurrent() || clearing.current) return 'failed'
+      }
+
+      const target = revision.current
+      // While backgrounding, the user may have returned and drawn or tapped Redo before we reached deletion.
+      if (!isUntouchedBlankDrawing(current.current)) return save()
+
+      if (!mayExist()) {
+        savedRevision.current = Math.max(savedRevision.current, target)
+        if (target === revision.current) {
+          setSaveFailed(false)
+          setDirty(false)
+        }
+        return 'empty'
+      }
+
+      const ours = lease.current!
+      const stillEmpty: OperationGuard = () => isCurrent() && revision.current === target
+      let outcome: DrawingWriteOutcome | 'failed'
+      try {
+        outcome = await deleteLeasedDrawing(ours, stillEmpty)
+      } catch {
+        outcome = 'failed'
+      }
+      if (!isCurrent()) return 'failed'
+      if (outcome === 'deleted') return markRemoved()
+      if (outcome === 'changed') return markChanged()
+      if (outcome === 'revoked' && revision.current !== target) {
+        if (isUntouchedBlankDrawing(current.current)) continue
+        return save()
+      }
+      if (outcome !== 'saved') {
+        if (target === revision.current) setSaveFailed(true)
+        return 'failed'
+      }
+      savedRevision.current = Math.max(savedRevision.current, target)
+      if (target === revision.current) {
+        setSaveFailed(false)
+        setDirty(false)
+      }
+      return 'empty'
+    }
+  }, [markChanged, markRemoved, save, syncStamp])
+
+  /**
    * Done, Back, Next and Save again. The canvas ends the stroke in progress and refuses new touches; ink it already
    * sent is kept, `lastUpdate` (Done's finish time) is applied, and later edits are refused until `release`, so the
    * revision saved is the newest one. Background saves use `save` and keep drawing open.
    */
   const saveLatest = useCallback(async (lastUpdate?: Update | 'leave'): Promise<SaveOutcome> => {
     await canvas.current?.hold()
+    if (isUntouchedBlankDrawing(current.current) && (lastUpdate === 'leave' || typeof lastUpdate === 'function')) {
+      held.current = true
+      return discardEmptyBlank()
+    }
     if (typeof lastUpdate === 'function') change(lastUpdate)
     held.current = true
     // Back can close clean work even if storage is down. Decide only after the final stroke arrives.
@@ -277,7 +356,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
       && !done?.current && !stampFrom.current && !stampRead.current && !clearing.current
       && !removed.current && !changed.current) return 'saved'
     return save()
-  }, [canvas, change, done, save])
+  }, [canvas, change, discardEmptyBlank, done, save])
 
   const release = useCallback(() => {
     held.current = false
@@ -285,12 +364,13 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
   }, [canvas])
 
   /** Backgrounding: commit the stroke in progress without stopping the drawing. */
-  const saveInBackground = useCallback(async () => {
+  const saveInBackground = useCallback(async (): Promise<SaveOutcome | undefined> => {
     await canvas.current?.flush()
     // Done owns the saved drawing until focus return reconciles its stamp.
     if (done?.current) return
+    if (isUntouchedBlankDrawing(current.current)) return discardEmptyBlank()
     return save()
-  }, [canvas, done, save])
+  }, [canvas, discardEmptyBlank, done, save])
 
   /**
    * After `changed`: keeps the marks on screen as a new drawing, leaving the newer one untouched, and goes on

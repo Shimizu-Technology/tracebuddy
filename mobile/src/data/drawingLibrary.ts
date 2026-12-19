@@ -8,7 +8,7 @@ import { isEmptyLessonAttempt, lessonForSession } from '../features/learn/lesson
 import { deleteLessonDrawingFromLibraryQueue, settleArchivedRestartFromLibraryQueue, settleInterruptedRestarts } from '../features/learn/lessonStorage'
 import { cleanupDrawingImagesInQueue, cleanupOrphanedDrawingImages } from './drawingImageFiles'
 import { previousWorkStorage } from './nativeStorage'
-import { drawingCopy, hasDrawingContent } from './drawingSession'
+import { drawingCopy, hasDrawingContent, isUntouchedBlankDrawing } from './drawingSession'
 import { drawingSignature, leaseAfterOwnRemoval, leaseRevoked, openDrawingLease } from './previousWork'
 import type { DrawingLease, LeaseStatus } from './previousWork'
 import { drawingImageUris } from './practiceImageCleanup'
@@ -34,6 +34,8 @@ export function saveDrawing(
   mode: 'publish' | 'edit' | 'reset' = 'publish',
 ) {
   return previousWorkStorage.queuePreviousWorkWrite(async (): Promise<DrawingWriteOutcome> => {
+    // An untouched blank page must never be published as an empty saved drawing.
+    if (mode === 'publish' && isUntouchedBlankDrawing(session) && lease.base === null) return 'revoked'
     // Only the queue knows whether an earlier autosave published the stroke Undo just removed.
     if (mode === 'edit' && !hasDrawingContent(session) && lease.base === null) {
       const { status, committed } = await previousWorkStorage.checkLeaseInQueue(lease)
@@ -62,7 +64,7 @@ export async function saveNewDrawing(session: SavedPracticeSession) {
   return await saveDrawing(session, openDrawingLease(session.sessionId, null)) === 'saved'
 }
 
-export { drawingCopy, hasDrawingContent, newDrawing } from './drawingSession'
+export { drawingCopy, hasDrawingContent, isUntouchedBlankDrawing, newDrawing } from './drawingSession'
 export { openDrawingLease } from './previousWork'
 export type { DrawingLease } from './previousWork'
 
@@ -161,7 +163,7 @@ export function useDrawingLibrary() {
         if (!current) return
         const sessions = await settleInterruptedRestarts(loaded)
         if (!current) return
-        setDrawings(sessions.filter((session) => !isEmptyLessonAttempt(session)))
+        setDrawings(sessions.filter((session) => !isEmptyLessonAttempt(session) && !isUntouchedBlankDrawing(session)))
         setFailed(unreadable)
         setBlockedBy(reason)
         if (!unreadable && !orphanSweepStarted) {

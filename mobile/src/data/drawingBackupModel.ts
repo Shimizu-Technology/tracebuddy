@@ -1,6 +1,7 @@
 import { drawingById, normalizeLearningProgress } from '../../../shared'
 import type { LearningProgress } from '../../../shared'
 import { undatedDrawingTime, type SavedPracticeSession } from '../../practiceStorageModel'
+import { isUntouchedBlankDrawing } from './blankPage'
 import { canUseDrawingRecordFile } from './drawingRecords'
 import { legacyFavoriteSubjects, mergeLegacyFavoriteSubjects } from './legacyFavoriteSubjects'
 import { isHistoricalLegacyPracticeSessionId } from './legacyPractice'
@@ -209,11 +210,13 @@ export async function buildDrawingBackup(
   readImage: (uri: string, maxBytes: number) => Promise<BackupImage>,
 ) {
   const refs = new Map<string, number>()
-  const drawings = contents.drawings.map((drawing) => mapDrawingImageUris(drawing, (uri) => {
-    const resolved = resolveUri(uri)
-    if (!refs.has(resolved)) refs.set(resolved, refs.size)
-    return imageReference(refs.get(resolved)!)
-  }))
+  const drawings = contents.drawings
+    .filter((drawing) => !isUntouchedBlankDrawing(drawing))
+    .map((drawing) => mapDrawingImageUris(drawing, (uri) => {
+      const resolved = resolveUri(uri)
+      if (!refs.has(resolved)) refs.set(resolved, refs.size)
+      return imageReference(refs.get(resolved)!)
+    }))
   const backup: DrawingBackup = { ...contents, format: backupFormat, version: 1, artFavoritesMigrated: true, drawings, images: [] }
   let bytes = utf8ByteLength(JSON.stringify({ ...backup, drawings: [] }))
   for (const [index, drawing] of drawings.entries()) {
