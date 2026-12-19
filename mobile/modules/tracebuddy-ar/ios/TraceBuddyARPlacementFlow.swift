@@ -100,6 +100,15 @@ struct TraceBuddyPlacementFlow<Transform> {
 
   mutating func dropReading() { reading = nil }
 
+  /// The frame the freshness watchdog waits on after a processed frame: the newest one while a fresh candidate is
+  /// shown, else the frame a waiting reading needs, so a first reading after Reset that never gets its frame still
+  /// ends in the stall instead of waiting with no deadline (#159). A reading is only ever taken of a frame of this
+  /// run, so a frame the session still shows from the previous run never starts this deadline. nil: nothing waits.
+  func watchedFrame(candidateFresh: Bool, currentFrame: Double?) -> Double? {
+    if candidateFresh { return currentFrame }
+    return reading?.observedAt
+  }
+
   /// The waiting reading, once its frame is delivered with nothing broken; lost drops it too.
   mutating func takeReading(_ check: Check) -> Step<Reading>? {
     guard let held = reading else { return nil }
