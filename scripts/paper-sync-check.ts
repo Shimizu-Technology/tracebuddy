@@ -425,7 +425,7 @@ function recordGenerations(generations: number[]) {
     '../ar/arTraceState': { ...arTraceState, currentARGuide: () => 'file:///guide.png', canLockARPlacement: () => true },
     './FadeSlider': { FadeSlider: 'FadeSlider' },
     './PaperControls': { BottomBar: 'BottomBar', Pill: 'Pill', TopBar: 'TopBar' },
-    './paperPicture': { resolvePaperPicture: () => ({ key: 'fish', kind: 'drawing', name: 'Fish', aspect: 1, picture: { id: 'fish' } }) },
+    './paperPicture': { resolvePaperPicture: () => ({ key: 'fish', kind: 'drawing', name: 'Fish', aspect: 1, picture: { id: 'fish' } }), stickHandoffIntent: () => 0 },
     './useCameraAccess': { useCameraAccess: () => ({ granted: true, access: null }) },
     './useChildModeGuard': { useChildModeGuard: () => () => {} },
   }), createFakeTimers())

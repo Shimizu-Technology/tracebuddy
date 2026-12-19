@@ -24,6 +24,7 @@ public final class TraceBuddyARModule: Module {
       Prop("paperHeightMeters") { (view, height: Double?) in view.setPaperHeight(height ?? 0.2794) }
       Prop("placeRevision") { (view, revision: Int?) in view.placeIfNeeded(revision ?? 0) }
       Prop("resetRevision") { (view, revision: Int?) in view.resetIfNeeded(revision ?? 0) }
+      Prop("handoffIntent") { (view, intent: Int?) in view.setHandoffIntent(intent ?? 0) }
     }
   }
 }

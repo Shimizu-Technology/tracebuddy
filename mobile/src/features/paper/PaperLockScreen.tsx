@@ -15,7 +15,7 @@ import { captureRef, releaseCapture } from 'react-native-view-shot'
 import { scheduleOnRN } from 'react-native-worklets'
 
 import TraceBuddyARView from '../../../modules/tracebuddy-ar/src/TraceBuddyARView'
-import { isTraceBuddyARSupported } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
+import { endCameraHandoff, isTraceBuddyARSupported } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
 import { prepareARGuide } from '../ar/arGuideCapture'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
 import { usePictureLine } from '../../data/usePictureLine'
@@ -37,11 +37,12 @@ import type { ARPose, ScreenPose, StickEvent, StickState } from './paperLockMode
 import { fitPage } from './paperModel'
 import { canDrawInstead, drawOnScreenInstead } from './paperNavigation'
 import { paperTheme } from './paperTheme'
-import { PermissionCard } from './PermissionCard'
-import { pictureRouteParams, resolvePaperPicture } from './paperPicture'
+import { CameraPermissionScreen } from './PermissionCard'
+import { pictureRouteParams, resolvePaperPicture, stickHandoffIntent } from './paperPicture'
 import type { PaperParams, PaperPicture } from './paperPicture'
 import { readPose, useSyncedValue } from './syncedValue'
 import { useCameraAccess } from './useCameraAccess'
+import { useStickExit } from './useStickExit'
 import { useChildModeGuard } from './useChildModeGuard'
 import { useGuideGesture } from './useGuideGesture'
 import { usePhotoLease } from './usePhotoLease'
@@ -88,8 +89,11 @@ function GuideTexture({ target, picture, guideSvg, preset, onReady, onError }: {
 export function PaperLockScreen({ params }: { params: PaperParams }) {
   const picture = useMemo(() => resolvePaperPicture(params, currentDrawingImageUri), [params])
   const [supported] = useState(() => Platform.OS === 'ios' && isTraceBuddyARSupported())
+  const handoff = stickHandoffIntent(params)
+  // Leaving Stick to paper ends the switch that opened it.
+  useEffect(() => () => endCameraHandoff(handoff), [handoff])
   if (!picture || !supported) return <Redirect href={{ pathname: '/paper/[id]', params: pictureRouteParams(params) }} />
-  return <PaperLockSession key={picture.key} picture={picture} params={params} />
+  return <PaperLockSession key={picture.key} picture={picture} params={params} handoff={handoff} />
 }
 
 /**
@@ -98,7 +102,7 @@ export function PaperLockScreen({ params }: { params: PaperParams }) {
  * Placing, child mode and the celebration are separate states (paperLockModel), so nothing can start
  * child mode behind Done or after a reset.
  */
-function PaperLockSession({ picture, params }: { picture: PaperPicture; params: PaperParams }) {
+function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture; params: PaperParams; handoff: number }) {
   const insets = useSafeAreaInsets()
   const window = useWindowDimensions()
   const reduceMotion = useReduceMotion()
@@ -156,6 +160,13 @@ function PaperLockSession({ picture, params }: { picture: PaperPicture; params: 
   useLayoutEffect(() => { metersPerPointRef.current = metersPerPoint }, [metersPerPoint])
 
   const setChildMode = useChildModeGuard(owner, childMode, useCallback(() => setToast('Hold the lock to unlock first'), []))
+  const exit = useStickExit(handoff, owner, childMode)
+  const backToPaper = useCallback(() => {
+    if (router.canGoBack()) router.back()
+    else router.replace({ pathname: '/paper/[id]', params: pictureRouteParams(params) })
+  }, [params])
+  const close = () => exit(backToPaper)
+  useEffect(() => { if (handoff < 0) exit(backToPaper, 'expired') }, [handoff, exit, backToPaper])
   const dispatch = useCallback((event: StickEvent) => {
     const before = stickRef.current
     const next = stickTransition(before, event)
@@ -297,18 +308,17 @@ function PaperLockSession({ picture, params }: { picture: PaperPicture; params: 
   const livePoseNow = arPoseFor(pose, metersPerPoint, arOffsetLimit, opacity)
   const arPose = arPoseToSend(phase, livePoseNow, frozen)
 
-  // Never in child mode: the permission card leads away from the screen.
+  // Never in child mode: the permission card leads away from the screen. Close goes back to On paper.
   if (!camera.granted && camera.access && !childMode) {
     return (
-      <View style={styles.screen}>
-        <PermissionCard
-          access={camera.access}
-          reduceMotion={reduceMotion}
-          onAllow={camera.retry}
-          onOpenSettings={camera.openSettings}
-          onDrawOnScreen={canDrawInstead ? () => drawOnScreenInstead(navigation, params, photoUri) : undefined}
-        />
-      </View>
+      <CameraPermissionScreen
+        access={camera.access}
+        reduceMotion={reduceMotion}
+        onAllow={camera.retry}
+        onOpenSettings={camera.openSettings}
+        onDrawOnScreen={canDrawInstead ? () => exit(() => drawOnScreenInstead(navigation, params, photoUri)) : undefined}
+        onClose={close}
+      />
     )
   }
 
@@ -323,7 +333,7 @@ function PaperLockSession({ picture, params }: { picture: PaperPicture; params: 
         onReady={() => { if (expectedGuide.current.key === guideKey) setReadyKey(guideKey) }} onError={() => setErrorKey(guideKey)} /> : null}
       <GestureDetector gesture={gesture}>
         <View style={StyleSheet.absoluteFill}>
-          {guideUri ? (
+          {guideUri && handoff >= 0 ? (
             <TraceBuddyARView
               key={guideUri}
               style={StyleSheet.absoluteFill}
@@ -339,7 +349,12 @@ function PaperLockSession({ picture, params }: { picture: PaperPicture; params: 
               paperHeightMeters={page.heightMeters}
               placeRevision={stick.attempt}
               resetRevision={resetRevision}
+              handoffIntent={handoff}
               onStateChange={(event) => {
+                if (event.nativeEvent.handoff === 'expired') {
+                  exit(backToPaper, 'expired')
+                  return
+                }
                 const next = normalizeARNativeState(event.nativeEvent)
                 // Events from an earlier reset or guide belong to another session; ignore them.
                 if (!isCurrentAREvent(next, expectedReset.current, expectedGuide.current.uri)) return
@@ -367,7 +382,7 @@ function PaperLockSession({ picture, params }: { picture: PaperPicture; params: 
         </View>
       </GestureDetector>
 
-      {controls ? <TopBar top={insets.top + theme.space.sm} {...sides} onClose={() => router.back()} action={{ glyph: ArrowCounterClockwiseIcon, label: 'Start over', onPress: reset }} /> : null}
+      {controls ? <TopBar top={insets.top + theme.space.sm} {...sides} onClose={close} action={{ glyph: ArrowCounterClockwiseIcon, label: 'Start over', onPress: reset }} /> : null}
       <Pill
         text={errorKey === guideKey || line.status === 'error' ? 'The picture couldn’t be prepared. Tap Page to try again.'
           : !guideUri ? 'Getting your picture ready…'
@@ -401,7 +416,7 @@ function PaperLockSession({ picture, params }: { picture: PaperPicture; params: 
         />
       ) : null}
       {phase === 'celebrating' ? (
-        <Celebration picture={picture} reduceMotion={reduceMotion} onKeepTracing={() => dispatch({ type: 'keepTracing' })} onNewPicture={() => router.dismissTo('/')} />
+        <Celebration picture={picture} reduceMotion={reduceMotion} onKeepTracing={() => dispatch({ type: 'keepTracing' })} onNewPicture={() => exit(() => router.dismissTo('/'))} />
       ) : null}
     </View>
   )

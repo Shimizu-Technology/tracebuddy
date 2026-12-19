@@ -261,6 +261,31 @@ Pass if export succeeds when allowed and denial has a clear recovery path.
 
 Pass if the app remains stable, saves correctly, and keeps essential controls reachable through every supported orientation.
 
+### 8. One camera owner on iOS (#93)
+
+On paper's ordinary preview and guide-free Snap now run on the native camera coordinator in `mobile/modules/tracebuddy-ar`, which also grants the camera to Stick to paper. These cases need a development build on hardware; the synthetic checks (`npm run check:paper-model`) cover the ordering rules only. Run the native ledger harness once with the command at the top of `mobile/modules/tracebuddy-ar/tests/CameraGrantLedgerCheck.swift`.
+
+- On an iPhone or iPad without ARKit world tracking, open On paper: the preview shows, Lock works, and Snap takes, retakes, keeps and skips a guide-free photo. In the Simulator the table stand-in still appears and Snap still works.
+- In a private build with `EXPO_PUBLIC_PAPER_LOCK=1`, switch between On paper and Stick to paper ten times quickly, including taps during the switch. Confirm the preview never freezes, no black screen remains, the subject and setup stay the same, and AR opens only after the preview stops. Close More mid-switch and confirm AR still waits for it.
+- Start Stick to paper and immediately go back, background the app, or open Control Center. Confirm the ordinary preview returns and AR doesn't open later by itself. If "The camera is still busy" appears, confirm Try again and Back to the camera both work.
+- Take a photo and, before review appears, background the app, pull down Notification Center, or receive a call. Confirm no review appears for that photo and that `Library/Caches/TraceBuddyCamera` holds no leftover file after returning.
+- Turn Camera off for TraceBuddy in Settings, return, and confirm On paper and Stick to paper show the camera card with Open Settings and Draw on the screen instead, and no system camera prompt appears without tapping Turn on camera. Turn it back on and confirm the preview resumes.
+- With "The camera is still busy" showing, turn Camera off in Settings and return. Confirm the camera card (Open Settings, Draw on the screen instead) and Close show straight away with no busy card over them, and that Stick to paper doesn't open later by itself. Do the same with the well-done card or a photo in review on screen.
+- Tap Keep it and immediately open Control Center. Confirm review closes back to aiming, no success or failure message appears for that photo when you return, and Snap takes a new photo normally.
+- Start the app for the first time held in landscape and open On paper. Confirm the first frames are already the right way up, also when you turn the device while the camera is still starting.
+- Start Stick to paper and, while "Getting Stick to paper ready" shows, pull down Control Center and dismiss it straight away (or lock and unlock quickly). Confirm Stick to paper does not open by itself afterwards, the ordinary preview or the busy card returns, and Try again then opens it normally.
+- Open the ordinary camera and pull down Control Center while the preview is still starting. Confirm no frames show behind it and the preview starts once you return.
+- Take a photo or leave one in review, then get a phone call or open Siri and dismiss it at once. Confirm review closes back to aiming and no late photo appears.
+- Hold the device in landscape on first launch and watch the first frames: no black preview stays up, and if the camera never shows frames the card offers Try again.
+- When "The camera didn’t start" shows, confirm Stick to paper doesn't start from a More sheet that was already open, and that Try again brings back only the ordinary preview.
+- In Stick to paper without camera permission, confirm Close returns to On paper with the same picture.
+- Tap Stick to paper and, the moment the screen changes, lock and unlock the device (or pull Control Center down and up). Confirm Stick to paper never starts its camera, returns to On paper with the same picture and the preview running, and doesn't start AR when you come back later. A new tap on Stick to paper then works.
+- Interrupt the ordinary camera repeatedly while it is starting (Control Center, a call, Siri), including on a cold start in landscape. Confirm the preview always ends showing frames or offering Try again, never a stuck black preview, and that switching to Stick to paper and back right afterwards also ends with a live preview.
+- Open the private dev kit's "Open Stick to paper" entry and confirm AR still starts there without going through On paper.
+- Repeat the switch and photo cases in landscape, with Larger Text at the largest accessibility size and with VoiceOver: the waiting, busy and camera cards scroll to their buttons, each card's title is announced once, and no locked control is reachable.
+
+Pass if only one camera runs at a time, no stale frame or photo appears, every failure has Try again or a way back, and no cancelled photo or switch comes back.
+
 ## Browser-specific notes
 
 ### iOS Safari

@@ -31,6 +31,11 @@ await (async () => {
       beginEdit: () => null, finishEdit: () => {}, persist: () => {}, changePage: () => {}, recenter: () => {},
     }
     let closedCount = 0
+    const cameraReady = { cameraOn: true, cameraReady: true, camera: 'real', access: null as string | null, granted: true, restart() {}, retry() {}, openSettings() {}, onCameraReady() {}, onMountError() {} }
+    let cameraStub = cameraReady
+    const stickIdle = { handedOff: false, stuck: false, releaseKey: 0, start: () => {}, cancel: () => {}, retry: () => {}, released: () => {}, blocked: () => {} }
+    let stickStub = stickIdle
+    let stickArgs: unknown[] = []
     const { PaperScreen } = loadHookModule<typeof import('../mobile/src/features/paper/PaperScreen')>(
       'mobile/src/features/paper/PaperScreen.tsx',
       {
@@ -60,7 +65,7 @@ await (async () => {
         },
         'react-native-view-shot': { captureRef: async () => '' },
         'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 47, bottom: 34, left: 0, right: 0 }) },
-        '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { isTraceBuddyARSupported: () => false },
+        '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { isTraceBuddyARSupported: () => false, hasTraceBuddyCamera: () => false, canAuthorizeCameraRelease: () => false },
         '../../devKit': { devKitEnabled: false },
         '../../data/drawingPhotos': { currentDrawingImageUri: (u: string) => u },
         '../../data/paperKeepsake': { discardPaperShot: async () => {}, savePaperKeepsake: async () => {} },
@@ -87,18 +92,20 @@ await (async () => {
           usePaperOptions: () => ({ sheetOpen: false, sheetTop: null, lightLines: false, mirror: false, canUseLightLines: true, stickAvailable: false }),
         },
         './paperTheme': paperThemeModule,
-        './PermissionCard': { PermissionCard: 'PermissionCard' },
+        './PermissionCard': { PermissionCard: 'PermissionCard', CameraBusyCard: 'CameraBusyCard', CameraSwitchingCard: 'CameraSwitchingCard' },
+        './PaperCamera': { PaperCamera: 'PaperCamera' },
         './paperPicture': { resolvePaperPicture: () => ({ key: 'fish', kind: 'drawing', name: 'Fish', aspect: 1, picture: { id: 'fish' } }) },
         './SnapPhoto': { SnapAim: 'SnapAim', SnapReview: 'SnapReview' },
         './snapShots': { createSnapShots: () => ({ drop() {}, close() {}, invalidate() {}, begin() {}, hold() {}, isOpen: () => true }) },
         './TableStandIn': { TableStandIn: 'TableStandIn' },
         './TipsCard': { TipsCard: 'TipsCard' },
-        './useCameraAccess': { useCameraAccess: () => ({ cameraOn: true, cameraReady: true, camera: 'real', access: null, restart() {}, retry() {}, openSettings() {}, onCameraReady() {}, onMountError() {} }) },
+        './useCameraAccess': { useCameraAccess: () => cameraStub },
         './useChildModeGuard': { useChildModeGuard: () => () => {} },
         './usePhotoLease': { usePhotoLease: () => {} },
         './useRememberedSetup': { useRememberedSetup: () => setupState },
         './useSceneLift': { useSceneLift: () => ({ style: {}, lift: { dx: shared(0), dy: shared(0), scale: shared(1) } }) },
-        './useStickHandoff': { useStickHandoff: () => ({ handedOff: false, start: () => {} }) },
+        './useSnapRetirement': { useSnapRetirement: () => {} },
+        './useStickHandoff': { useStickHandoff: (...args: unknown[]) => { stickArgs = args; return stickStub } },
       },
     )
     const wrapper = activeRt.render(PaperScreen as never, { params: { id: 'fish' } } as never) as { type: (props: Record<string, unknown>) => unknown; props: Record<string, unknown> }
@@ -121,6 +128,8 @@ await (async () => {
     rerenderSession()
     const readyTopBar = rendered.find((el) => el.type === TopBar)
     assert.ok(readyTopBar && readyTopBar.props.action, 'ready state shows Close and More')
+    const preview = rendered.find((el) => el.type === 'PaperCamera')
+    assert.equal(typeof preview?.props.onCameraLost, 'function', 'the camera\'s loss event retires Snap directly (#93 recheck)')
 
     // Done flow: TopBar is hidden so Close cannot bypass Celebration or Snap.
     const bottomBar = rendered.find((el) => el.type === BottomBar)
@@ -130,6 +139,53 @@ await (async () => {
     assert.equal(rendered.find((el) => el.type === TopBar), undefined, 'Done celebration hides TopBar')
     const celebration = rendered.find((el) => el.type === Celebration)
     assert.ok(celebration)
+
+    // Camera permission goes away under the celebration while a stuck switch shows its busy card (#93 review):
+    // in that very render the permission choices, Draw on the screen and Close are reachable, nothing covers them.
+    cameraStub = { ...cameraReady, cameraOn: false, cameraReady: false, access: 'denied', granted: false }
+    stickStub = { ...stickIdle, stuck: true }
+    rerenderSession()
+    const permission = rendered.find((el) => el.type === 'PermissionCard')
+    assert.ok(permission, 'the permission choices show at once')
+    assert.equal(typeof permission.props.onOpenSettings, 'function')
+    assert.equal(typeof permission.props.onDrawOnScreen, 'function', 'and Draw on the screen')
+    assert.ok(rendered.find((el) => el.type === TopBar), 'Close is reachable')
+    assert.equal(rendered.find((el) => el.type === Celebration), undefined, 'the celebration doesn\'t cover them')
+    assert.equal(rendered.find((el) => el.type === 'CameraBusyCard'), undefined, 'nor does the busy card')
+    cameraStub = cameraReady
+    stickStub = stickIdle
+    rerenderSession()
+    assert.ok(rendered.find((el) => el.type === Celebration), 'with the camera back, the celebration returns')
+
+    // #93 recheck: the camera failed at run time (permission still granted, the preview unmounted). Stick to
+    // paper may not start or keep waiting: the hand-off hears that the camera can't be used, so a stale More
+    // request is refused and the ordinary Try again only restarts the preview.
+    assert.equal(stickArgs[3], true, 'a working camera allows Stick to paper')
+    cameraStub = { ...cameraReady, cameraOn: false, cameraReady: false, access: 'unavailable', granted: true }
+    rerenderSession()
+    assert.equal(stickArgs[3], false, 'an unavailable camera ends and refuses the switch')
+    cameraStub = cameraReady
+    rerenderSession()
+
+    // While the switch waits for the camera's stop: a status and a way back right away, before any timeout,
+    // and not over the busy card or the permission choices.
+    const cancelSwitch = () => {}
+    stickStub = { ...stickIdle, handedOff: true, cancel: cancelSwitch }
+    rerenderSession()
+    const switching = rendered.find((el) => el.type === 'CameraSwitchingCard')
+    assert.ok(switching, 'the wait is visible and announced')
+    assert.equal(switching.props.onBack, cancelSwitch, 'Back to the camera cancels the switch')
+    stickStub = { ...stickIdle, handedOff: true, stuck: true, cancel: cancelSwitch }
+    rerenderSession()
+    assert.equal(rendered.find((el) => el.type === 'CameraSwitchingCard'), undefined, 'the busy card replaces it')
+    assert.ok(rendered.find((el) => el.type === 'CameraBusyCard'))
+    cameraStub = { ...cameraReady, cameraOn: false, cameraReady: false, access: 'denied', granted: false }
+    stickStub = { ...stickIdle, handedOff: true, cancel: cancelSwitch }
+    rerenderSession()
+    assert.equal(rendered.find((el) => el.type === 'CameraSwitchingCard'), undefined, 'permission choices come first')
+    cameraStub = cameraReady
+    stickStub = stickIdle
+    rerenderSession()
     ;(celebration.props.onSnap as () => void)()
     rerenderSession()
     assert.equal(rendered.find((el) => el.type === TopBar), undefined, 'Snap aim hides TopBar')

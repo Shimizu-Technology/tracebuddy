@@ -298,6 +298,8 @@ function ARTraceSession(props: Props) {
           key={guideUri}
           style={StyleSheet.absoluteFill}
           active
+          // An explicit choice of this screen: no switch from the camera screen to admit.
+          handoffIntent={0}
           guideImageUri={guideUri}
           placementMode={placementMode}
           opacity={opacity}

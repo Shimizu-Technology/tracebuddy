@@ -41,3 +41,14 @@ export function pictureRouteParams(params: PaperParams) {
   }
   return next
 }
+
+/**
+ * The native handoff intent a Stick to paper route carries (openStickToPaper): a positive number from On paper,
+ * or 0 for an explicit route without one (the private dev kit). Anything malformed is -1, which names no intent:
+ * the AR view never starts on it.
+ */
+export function stickHandoffIntent(params: PaperParams) {
+  const value = first(params.handoff)
+  if (value === undefined) return 0
+  return /^[1-9][0-9]{0,14}$/.test(value) ? Number(value) : -1
+}

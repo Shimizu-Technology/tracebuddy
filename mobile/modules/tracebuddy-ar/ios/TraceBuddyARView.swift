@@ -10,7 +10,7 @@ enum TraceBuddyARPlacementMode {
 }
 
 @MainActor
-final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoachingOverlayViewDelegate, @unchecked Sendable {
+final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoachingOverlayViewDelegate, TraceBuddyARCameraHost, @unchecked Sendable {
   let onStateChange = EventDispatcher()
 
   private let arView = ARView(frame: .zero, cameraMode: .ar, automaticallyConfigureSession: false)
@@ -52,6 +52,8 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   private var freshnessTimer: Timer?
   private var relocalizationTimer: Timer?
   private var textureLoad: AnyCancellable?
+  // The camera coordinator's grant (and app activity): the AR session runs only while this view holds one.
+  private let cameraGrant = TraceBuddyARCameraGrant()
 
   required init(appContext: AppContext? = nil) {
     super.init(appContext: appContext)
@@ -97,39 +99,45 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
       reticle.heightAnchor.constraint(equalToConstant: 76),
     ])
 
-    NotificationCenter.default.addObserver(self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
-    NotificationCenter.default.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+    cameraGrant.host = self
   }
 
   override func didMoveToWindow() {
     super.didMoveToWindow()
     hasAppeared = window != nil
-    if hasAppeared {
-      arView.session.delegate = self
-      startSessionIfPossible(resetTracking: !sessionRunning)
-    } else {
-      cancelTrackingLoss()
-      arView.session.pause()
-      arView.session.delegate = nil
-      sessionRunning = false
-      invalidateTracking()
-    }
-  }
-
-  @objc private func appWillResignActive() { pauseForBackground() }
-  @objc private func appDidBecomeActive() {
-    arView.session.delegate = self
-    resumeFromBackground()
+    cameraGrant.viewChanged(active: active, appeared: hasAppeared, activeChanged: false)
   }
 
   func setActive(_ value: Bool) {
     guard active != value else { return }
     active = value
-    if value { startSessionIfPossible(resetTracking: !sessionRunning) } else {
-      arView.session.pause()
-      sessionRunning = false
-      invalidateTracking()
-    }
+    cameraGrant.viewChanged(active: active, appeared: hasAppeared, activeChanged: true)
+  }
+
+  func setHandoffIntent(_ intent: Int) { cameraGrant.handoffChanged(intent) }
+
+  // MARK: Camera grant (TraceBuddyARCameraGrant)
+
+  var arSessionRunning: Bool { sessionRunning }
+
+  func arCameraStart(resume: Bool) {
+    arView.session.delegate = self
+    if resume { resumeFromBackground() } else { startSessionIfPossible(resetTracking: true) }
+  }
+
+  func arCameraUnavailable(_ problem: TraceBuddyARCameraProblem) {
+    emit(session: problem.session, tracking: "unavailable", reason: problem.reason, anchor: "none", placement: "none", message: problem.message, handoffExpired: problem == .expired)
+  }
+
+  func arCameraStop(announce: Bool) {
+    cancelTrackingLoss()
+    arView.session.pause()
+    arView.session.delegate = nil
+    let wasRunning = sessionRunning
+    sessionRunning = false
+    invalidateTracking()
+    guard announce, wasRunning else { return }
+    emit(session: "interrupted", tracking: "unavailable", reason: "none", anchor: isLocked ? "stale" : "none", placement: isLocked ? "locked" : "none")
   }
 
   func setGuideImageUri(_ uri: String?) {
@@ -204,6 +212,11 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
 
   private func startSessionIfPossible(resetTracking: Bool) {
     guard active, hasAppeared else { return }
+    // Only with this view's grant from the camera coordinator; otherwise ask for one.
+    guard cameraGrant.isGranted else {
+      cameraGrant.reconcile()
+      return
+    }
     guard ARWorldTrackingConfiguration.isSupported else {
       emit(session: "unsupported", tracking: "unavailable", reason: "none", anchor: "none", placement: "none")
       return
@@ -226,26 +239,11 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     config.planeDetection = [.horizontal]
     config.environmentTexturing = .none
     config.isAutoFocusEnabled = true
-    if placementMode == .marker, let marker = makeMarkerReferenceImage() {
+    if placementMode == .marker, let marker = traceBuddyPaperLockMarkerImage() {
       config.detectionImages = [marker]
       config.maximumNumberOfTrackedImages = 1
     }
     return config
-  }
-
-  private func makeMarkerReferenceImage() -> ARReferenceImage? {
-    for bundle in [Bundle(for: Self.self), Bundle.main] {
-      let resourceBundle = bundle.url(forResource: "TraceBuddyARResources", withExtension: "bundle").flatMap(Bundle.init(url:))
-      for candidate in [resourceBundle, bundle].compactMap({ $0 }) {
-        if let url = candidate.url(forResource: "tracebuddy-paper-lock-marker", withExtension: "png"),
-           let image = UIImage(contentsOfFile: url.path), let cgImage = image.cgImage {
-          let reference = ARReferenceImage(cgImage, orientation: .up, physicalWidth: 0.05)
-          reference.name = "TraceBuddy Paper Lock"
-          return reference
-        }
-      }
-    }
-    return nil
   }
 
   private func loadGuideTexture(_ uri: String?) {
@@ -409,7 +407,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     setPreviewTransform(result.worldTransform, anchorState: "surfaceFound")
   }
 
-  private func pauseForBackground() {
+  func arCameraPauseForBackground() {
     guard sessionRunning else { return }
     arView.session.pause()
     sessionRunning = false
@@ -426,17 +424,18 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     scheduleTrackingLoss()
   }
 
-  private func emit(session: String, tracking: String, reason: String, anchor: String, placement: String, message: String? = nil) {
+  private func emit(session: String, tracking: String, reason: String, anchor: String, placement: String, message: String? = nil, handoffExpired: Bool = false) {
     // Never let preview/anchor callbacks promote a limited camera to normal.
     let authoritativeTracking = tracking == "normal" && !cameraIsNormal ? cameraStateName : tracking
     let authoritativeReason = tracking == "normal" && !cameraIsNormal ? cameraReasonName : reason
     let fresh = session == "running" && candidateIsFresh
-    let payload = [String(resetRevision), String(placeRevision), guideImageUri ?? "", session, authoritativeTracking, authoritativeReason, anchor, placement, String(fresh), message ?? ""].joined(separator: "|")
+    let payload = [String(resetRevision), String(placeRevision), guideImageUri ?? "", session, authoritativeTracking, authoritativeReason, anchor, placement, String(fresh), message ?? "", String(handoffExpired)].joined(separator: "|")
     guard payload != lastPayload else { return }
     lastPayload = payload
     // placeRevision: the latest placement request this view has acted on, so JS can ignore answers to older ones.
     var event: [String: Any] = ["resetRevision": resetRevision, "placeRevision": placeRevision, "guideImageUri": guideImageUri ?? "", "session": session, "tracking": authoritativeTracking, "reason": authoritativeReason, "anchor": anchor, "placement": placement, "candidateFresh": fresh]
     if let message { event["message"] = message }
+    if handoffExpired { event["handoff"] = "expired" }
     onStateChange(event)
   }
 
