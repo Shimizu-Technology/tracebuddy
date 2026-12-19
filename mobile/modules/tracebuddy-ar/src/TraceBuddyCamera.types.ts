@@ -64,9 +64,12 @@ export type TraceBuddyCameraViewProps = {
    */
   releaseKey: number;
   onCameraState?: (event: { nativeEvent: NativeCameraEvent }) => void;
-  /** 'fit' shows the whole picture with bars. Left out, the preview fills the view and crops, as On paper does. */
+  /**
+   * 'fit' shows the whole picture with bars. Left out, the preview fills the view and crops, as On paper does.
+   * Fixed while the view is mounted: the magnifier's frames are set up once, when its camera starts.
+   */
   framing?: 'fit' | 'fill';
-  /** With framing 'fit': focus once on the page and keep it, so refocusing can't shift the picture under a fit. */
+  /** With framing 'fit': keep the focus where it has settled, so refocusing can't shift the picture under a fit. */
   holdFocus?: boolean;
   /** With framing 'fit': the magnifier, while a corner is being placed. */
   loupe?: NativeLoupe | null;

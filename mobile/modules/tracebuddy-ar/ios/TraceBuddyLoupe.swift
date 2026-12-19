@@ -34,6 +34,7 @@ final class TraceBuddyLoupe: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
   private let display = AVSampleBufferDisplayLayer()
   private let lock = NSLock()
   private var showing = false
+  private var waiting: (@Sendable () -> Void)?
 
   override init() {
     super.init()
@@ -66,6 +67,13 @@ final class TraceBuddyLoupe: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
     setShowing(false)
   }
 
+  /// Runs `action` once on the main queue when the session's next frame arrives, shown here or not.
+  func afterNextFrame(_ action: @escaping @Sendable () -> Void) {
+    lock.lock()
+    defer { lock.unlock() }
+    waiting = action
+  }
+
   /// Under the lock that a frame in progress also holds, so none is drawn after the loupe was cleared.
   private func setShowing(_ value: Bool) {
     lock.lock()
@@ -79,6 +87,10 @@ final class TraceBuddyLoupe: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
   func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
     lock.lock()
     defer { lock.unlock() }
+    if let action = waiting {
+      waiting = nil
+      DispatchQueue.main.async { action() }
+    }
     guard showing else { return }
     if display.status == .failed { display.flush() }
     guard display.isReadyForMoreMediaData else { return }

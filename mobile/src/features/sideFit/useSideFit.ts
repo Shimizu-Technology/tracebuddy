@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { AppState } from 'react-native'
 
 import { queueSettingsOperation, readLocalSettingInQueue, writeLocalSettingInQueue } from '../../data/nativeStorage'
+import { libraryClearCount } from '../../data/previousWork'
 import { sideFitKey } from '../../data/storageKeys'
 import { checkAgain, newDraft, refit } from './sideFitModel'
 import type { SideFitDraft } from './sideFitModel'
@@ -23,15 +24,19 @@ export function useSideFit() {
   const [loadFailed, setLoadFailed] = useState(false)
   // Canceled or done. The screen can still be sliding away: nothing it does then may bring the fit back.
   const over = useRef(false)
+  // The Delete alls confirmed when this fit began or was read. After another, what this screen still holds is deleted too.
+  const clears = useRef(0)
 
   useEffect(() => {
     let active = true
     void store.load().then((stored) => {
       if (!active) return
+      clears.current = libraryClearCount()
       setDraft(stored ?? newDraft)
       setReturning(Boolean(stored?.corners.length))
     }, () => {
       if (!active) return
+      clears.current = libraryClearCount()
       setDraft(newDraft)
       setLoadFailed(true)
     })
@@ -40,25 +45,30 @@ export function useSideFit() {
 
   const change = useCallback((next: SideFitDraft) => {
     if (over.current) return
+    if (clears.current !== libraryClearCount()) {
+      clears.current = libraryClearCount()
+      setReturning(false)
+      setDraft(newDraft)
+      return
+    }
     setDraft(next)
     void store.save(next)
   }, [])
 
-  // While the app is away the page or phone can move: check the fit before tracing goes on.
+  // While the app is away the page or phone can move: the same check as when the trial is opened again.
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state !== 'background' || !draft) return
-      const next = checkAgain(draft)
-      if (next === draft) return
+      if (state !== 'background' || !draft?.corners.length || over.current) return
       setReturning(true)
-      change(next)
+      const next = checkAgain(draft)
+      if (next !== draft) change(next)
     })
     return () => subscription.remove()
   }, [change, draft])
 
   return {
     draft,
-    returning,
+    returning: returning && Boolean(draft?.corners.length),
     loadFailed,
     change,
     /** The family looked and it is right, or is working on it: no longer brought back from before. */

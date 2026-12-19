@@ -167,23 +167,26 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
     }
   }
 
-  /// Focus once on the middle of the picture and stay there, or go back to following. Refocusing changes how
-  /// wide the lens sees a little, which would shift the paper under a guide that stays put.
-  func holdFocus(_ hold: Bool, generation: Int) {
+  /// Keep the focus where it is, or go back to following. Refocusing changes how wide the lens sees a little, which
+  /// would shift the paper under a guide that stays put. `scan` focuses once on the middle of the picture first, for
+  /// a run that has just started; a hold that begins under a finger must not move the picture.
+  func holdFocus(_ hold: Bool, scan: Bool, generation: Int) {
     queue.async {
       guard self.liveGeneration == generation else { return }
-      self.setFocus(held: hold)
+      self.setFocus(held: hold, scan: scan)
     }
   }
 
-  private func setFocus(held: Bool) {
+  private func setFocus(held: Bool, scan: Bool = false) {
     guard focusHeld != held, let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
           (try? device.lockForConfiguration()) != nil else { return }
     defer { device.unlockForConfiguration() }
-    // .autoFocus scans once and then locks by itself.
-    let mode: AVCaptureDevice.FocusMode = held ? .autoFocus : .continuousAutoFocus
+    // .autoFocus scans once and then locks by itself. Besides a new run, only a lens that is still hunting gets one:
+    // locked halfway, it would stay blurred.
+    let scans = held && (scan || device.isAdjustingFocus)
+    let mode: AVCaptureDevice.FocusMode = !held ? .continuousAutoFocus : scans ? .autoFocus : .locked
     guard device.isFocusModeSupported(mode) else { return }
-    if held, device.isFocusPointOfInterestSupported { device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
+    if scans, device.isFocusPointOfInterestSupported { device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
     device.focusMode = mode
     focusHeld = held
   }

@@ -6,7 +6,7 @@ import type { Size } from '../paper/paperModel'
 import { paperTheme } from '../paper/paperTheme'
 import { frameToView } from './sideFitGeometry'
 import type { Rect as Box } from './sideFitGeometry'
-import { recommendedPose, seeSheet } from './sideFitPose'
+import { cornerMap, cornerMapPoints, recommendedPose, seeSheet } from './sideFitPose'
 import type { Hand } from './sideFitPose'
 
 const line = { stroke: theme.colors.ink, strokeWidth: 3.2, strokeLinecap: 'round', strokeLinejoin: 'round', fill: 'none' } as const
@@ -65,17 +65,15 @@ export function CameraArt({ width }: { width: number }) {
  * are named from the child's seat, and from the side they look turned: the picture shows which is which.
  */
 export function CornerMap({ width, hand, next }: { width: number; hand: Hand; next: number }) {
-  const box = { x: 6, y: -16, width: 132, height: 176 }
-  const corners = seeSheet('letter', 'portrait', recommendedPose(hand, 'phone')).map((corner) => frameToView(corner, box))
-  const child = { x: (corners[2].x + corners[3].x) / 2 + (hand === 'right' ? 18 : -18), y: (corners[2].y + corners[3].y) / 2 + 18 }
+  const { corners, child } = cornerMapPoints(hand)
   return (
-    <Svg width={width} height={width} viewBox="0 0 160 160" {...hidden}>
+    <Svg width={width} height={width} viewBox={`0 0 ${cornerMap.size} ${cornerMap.size}`} {...hidden}>
       <Polygon {...line} points={corners.map(({ x, y }) => `${x},${y}`).join(' ')} fill={theme.colors.surface} />
-      <Circle {...line} cx={child.x} cy={child.y} r={9} fill={theme.pastels.peach} />
+      <Circle {...line} cx={child.x} cy={child.y} r={cornerMap.child} fill={theme.pastels.peach} />
       <Path {...line} strokeWidth={2} d={`M${child.x - 4} ${child.y + 2}q4 4 8 0`} />
       {corners.map(({ x, y }, index) => (
         <G key={index}>
-          <Circle cx={x} cy={y} r={14} fill={index === next ? theme.colors.coral : index < next ? theme.pastels.mint : theme.colors.surface}
+          <Circle cx={x} cy={y} r={cornerMap.badge} fill={index === next ? theme.colors.coral : index < next ? theme.pastels.mint : theme.colors.surface}
             stroke={theme.colors.ink} strokeWidth={2.5} />
           <SvgText x={x} y={y + 5.5} fontSize={16} fontFamily={theme.fontFamily[800]} fill={theme.colors.ink} textAnchor="middle">{index + 1}</SvgText>
         </G>

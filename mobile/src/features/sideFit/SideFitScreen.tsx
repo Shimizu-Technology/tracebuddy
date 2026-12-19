@@ -7,7 +7,7 @@ import { StatusBar } from 'expo-status-bar'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { hasTraceBuddySideFit } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
-import type { NativeCameraFrame, TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
+import type { TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
 import { resolvePicture } from '../../data/catalog'
 import { usePictureLine } from '../../data/usePictureLine'
 import { Text } from '../../ui/Text'
@@ -20,19 +20,19 @@ import { FitCamera } from './FitCamera'
 import type { Drag } from './FitCamera'
 import { CameraArt, CornerMap, SheetArt, StandArt } from './SideFitArt'
 import { cornerNames, problemCopy } from './sideFitCopy'
-import { cameraLongOverShort, frameRect, loupe, loupeCenter, shownFrame, typicalFieldOfView } from './sideFitGeometry'
+import { cameraLongOverShort, frameRect, loupe, loupeCenter, shownFrame, spareCorner, typicalFieldOfView } from './sideFitGeometry'
 import { sideFitLayout } from './sideFitLayout'
 import { draftProblem, flipPicture, needsCamera, previousStep, setCorner, setSize, shownStep, stepDraftFade, turnPage, undoCorner } from './sideFitModel'
 import type { DraftProblem, SideFitDraft, SideFitView } from './sideFitModel'
 import { Action, Choice, FadeRow, HoldStill, Notice, Panel } from './SideFitPanel'
+import { standHeight } from './sideFitPose'
+import { useFitReport } from './useFitReport'
 import { useSideFit } from './useSideFit'
 import { useScreenReader, useSpoken } from './useSpoken'
 import { readOutlines } from './warpSvg'
 
 const keepAwakeTag = 'tracebuddy-side-fit'
 const fish = { id: 'fish', level: 'simple' }
-/** Where "Put corner N in the picture" puts a corner for someone who can't point at it. */
-const spareCorners: readonly Point[] = [{ x: 0.25, y: 0.3 }, { x: 0.75, y: 0.3 }, { x: 0.75, y: 0.7 }, { x: 0.25, y: 0.7 }]
 
 function leave() {
   if (router.canGoBack()) router.back()
@@ -71,13 +71,13 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const picture = useMemo(() => resolvePicture(fish), [])
   const art = usePictureLine(picture, attempt)
   const outlines = useMemo(() => (art.status === 'ready' ? readOutlines(art.xml) : null), [art])
-  const [report, setReport] = useState<NativeCameraFrame | null>(null)
   const [drag, setDrag] = useState<Drag | null>(null)
   // A corner that couldn't be put down. Four corners that don't fit speak for themselves (draftProblem).
   const [refused, setRefused] = useState<DraftProblem | null>(null)
 
   const step = shownStep(draft.step, camera.granted)
   const cameraStep = step !== 'camera' && needsCamera(step)
+  const { report, onCameraFrame } = useFitReport(camera, cameraStep)
   const largeText = window.fontScale >= theme.layout.stackedHeaderFontScale
   const { beside, camera: region, panel } = sideFitLayout(window, insets, step === 'trace')
   const view = useMemo(() => ({ width: region.width, height: region.height }), [region.height, region.width])
@@ -175,7 +175,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             <Choice label="My child draws with" value={draft.hand} onChange={(hand) => update({ ...draft, hand })}
               options={[{ value: 'right', label: 'Right hand' }, { value: 'left', label: 'Left hand' }]} />
             <Text>
-              Stand it upright by the paper’s bottom {draft.hand === 'right' ? 'left' : 'right'} corner, about {Platform.OS === 'ios' && Platform.isPad ? '13 inches (34 cm)' : '11 inches (28 cm)'} up.
+              Stand it upright by the paper’s bottom {draft.hand === 'right' ? 'left' : 'right'} corner, about {standHeight[Platform.OS === 'ios' && Platform.isPad ? 'tablet' : 'phone'].words} up.
               Tip it down at the page, on a stand that can’t wobble.
             </Text>
           </Panel>
@@ -200,6 +200,10 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     )
   }
 
+  const paperChoice = (
+    <Choice label="Paper" value={draft.size} onChange={(size) => { if (seen) update(setSize(draft, size, seen.optics)) }}
+      options={[{ value: 'letter', label: 'Letter' }, { value: 'a4', label: 'A4' }]} />
+  )
   // The camera failed or is busy. The corners stay for when it is back.
   const cameraFailed = camera.access === 'unavailable'
   return (
@@ -220,7 +224,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             onCameraLost={() => setDrag(null)}
             onCameraReady={ignore}
             onMountError={camera.onMountError}
-            sideFit={{ holdFocus: draft.corners.length > 0 || drag !== null, loupe: nativeLoupe, onCameraFrame: setReport }}
+            sideFit={{ holdFocus: draft.corners.length > 0 || drag !== null, loupe: nativeLoupe, onCameraFrame }}
           />
         ) : null}
         {!seen && !cameraFailed ? <View style={styles.waiting}><Text style={styles.onCamera}>Starting the camera…</Text></View> : null}
@@ -229,7 +233,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
         {cameraFailed ? (
           <Panel title="The camera didn’t start" onBack={back} largeText={largeText} padding={padding}
             footer={<Action label="Try again" onPress={camera.retry} />}>
-            <Text>Close other camera apps and try again. Your corners are still here.</Text>
+            <Text>Close other camera apps and try again.{next > 0 ? ' Your corners are still here.' : ''}</Text>
           </Panel>
         ) : step === 'mark' ? (
           <Panel title={next < 4 ? `Mark corner ${next + 1}, ${cornerNames[next]}` : 'All four corners'} onBack={back} largeText={largeText} padding={padding}
@@ -251,9 +255,10 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
                   : 'The numbers go around like this.'}</Text>
               </View>
             ) : null}
+            {problem?.reason === 'wrongShape' ? paperChoice : null}
             {next === 4 && !notice ? <Text>Drag a corner to fix it, or tap Next.</Text> : null}
             {screenReader && next < 4 ? (
-              <Action label={`Put corner ${next + 1} in the picture`} disabled={!seen} onPress={() => placeCorner(next, spareCorners[next])} />
+              <Action label={`Put corner ${next + 1} in the picture`} disabled={!seen} onPress={() => placeCorner(next, spareCorner(draft.corners))} />
             ) : null}
           </Panel>
         ) : step === 'confirm' ? (
@@ -268,8 +273,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             {notice ? <Notice {...notice} /> : null}
             <ArtStatus status={art.status} onRetry={() => setAttempt(attempt + 1)} />
             <Text>{fit.returning ? 'If the paper or phone moved, tap Refit. You can also drag any corner to fix it.' : 'Drag any corner to fix it.'}</Text>
-            <Choice label="Paper" value={draft.size} onChange={(size) => { if (seen) update(setSize(draft, size, seen.optics)) }}
-              options={[{ value: 'letter', label: 'Letter' }, { value: 'a4', label: 'A4' }]} />
+            {paperChoice}
             <Choice label="Page" value={draft.orientation} onChange={(orientation) => update(turnPage(draft, orientation))}
               options={[{ value: 'portrait', label: 'Tall' }, { value: 'landscape', label: 'Wide' }]} />
             <FadeRow fade={draft.fade} onStep={(direction) => update(stepDraftFade(draft, direction))} />

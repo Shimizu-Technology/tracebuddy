@@ -15,6 +15,12 @@ export type Pose = {
   aspect: number
 }
 
+/** How high the steps say to stand it. The spike's poses are 2 and 1 cm lower, where A4 leaves almost no room around it. */
+export const standHeight = {
+  phone: { mm: 300, words: '12 inches (30 cm)' },
+  tablet: { mm: 350, words: '14 inches (35 cm)' },
+} as const
+
 /** Near the bottom corner on the side away from the drawing hand. The phone stands upright on its stand. */
 export function recommendedPose(hand: Hand, device: 'phone' | 'tablet', aspect = 3 / 4): Pose {
   const azimuthDeg = hand === 'right' ? 240 : 300
@@ -49,4 +55,16 @@ export function seeSheet(size: PaperSize, orientation: PageOrientation, pose: Po
   const { width, height } = page
   return [{ x: 0, y: 0 }, { x: width, y: 0 }, { x: width, y: height }, { x: 0, y: height }]
     .map((corner) => seePagePoint(corner, page, pose)) as unknown as Corners
+}
+
+/** The little corner picture, in a square of `size`: where its badges and the child go. */
+export const cornerMap = { size: 160, badge: 14, child: 9 } as const
+
+export function cornerMapPoints(hand: Hand): { corners: readonly Point[]; child: Point } {
+  // Centred, so the corner nearest the edge keeps its whole badge with either hand.
+  const box = { x: 14, y: -16, width: 132, height: 176 }
+  const corners = seeSheet('letter', 'portrait', recommendedPose(hand, 'phone'))
+    .map(({ x, y }) => ({ x: box.x + x * box.width, y: box.y + y * box.height }))
+  const child = { x: (corners[2].x + corners[3].x) / 2 + (hand === 'right' ? 18 : -18), y: (corners[2].y + corners[3].y) / 2 + 18 }
+  return { corners, child }
 }

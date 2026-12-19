@@ -10,7 +10,7 @@ import { CornerHandles, CornerMarks, LoupeRim, WarpedGuide } from './FitOverlay'
 import { SideStandIn } from './SideFitArt'
 import { frameToView, insideFrame, loupe, loupeCenter, loupePicture, viewToFrame } from './sideFitGeometry'
 import type { Rect } from './sideFitGeometry'
-import { fittedCorners, setCorner } from './sideFitModel'
+import { fittedCorners } from './sideFitModel'
 import type { SideFitDraft, SideFitView } from './sideFitModel'
 import type { Outline } from './warpSvg'
 
@@ -40,9 +40,8 @@ export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagge
   // The touch that holds the corner. Set by the touch itself, so a second finger can't take over mid-drag.
   const held = useRef<{ id: string; index: number; grab: Point } | null>(null)
 
-  // While a corner moves, everything is drawn as if it were already there, if that makes a fit.
-  const preview = drag && seen ? setCorner(draft, drag.index, viewToFrame(drag.at, seen.frame), seen.optics).draft : draft
-  const fitted = seen && draft.step !== 'mark' ? fittedCorners(preview, seen.optics) : null
+  // No Fish while a corner moves: the native loupe lies under everything drawn here, and the Fish would cover it.
+  const fitted = seen && !drag && draft.step !== 'mark' ? fittedCorners(draft, seen.optics) : null
   const center = drag && loupeCenter(drag.finger, view)
 
   function finger({ nativeEvent }: GestureResponderEvent): Point | null {
@@ -89,7 +88,7 @@ export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagge
       {children}
       {standIn && seen ? <SideStandIn view={view} frame={seen.frame} hand={draft.hand} /> : null}
       {seen && fitted && outlines ? (
-        <WarpedGuide view={view} frame={seen.frame} corners={fitted} size={preview.size} orientation={preview.orientation} outlines={outlines} fade={draft.fade} />
+        <WarpedGuide view={view} frame={seen.frame} corners={fitted} size={draft.size} orientation={draft.orientation} outlines={outlines} fade={draft.fade} />
       ) : null}
       {seen && editable ? (
         <CornerMarks view={view} frame={seen.frame} corners={draft.corners} flagged={flagged} dragging={drag && center ? { index: drag.index, loupe: center } : null} />

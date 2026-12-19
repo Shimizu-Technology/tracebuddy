@@ -6,53 +6,53 @@ import type { SideFitDraft } from './sideFitModel'
 export type DraftIO = { read: () => Promise<string | null>; write: (raw: string) => Promise<void> }
 
 /**
- * The fit in progress, above any one screen. The newest draft wins, and a discarded one never comes back:
- * - `save` writes whatever is newest when its turn comes, and keeps it here until a write of it succeeds.
+ * The fit in progress, above any one screen. Storage is the only answer to what there is to go on with: no draft is
+ * kept here, so a save that failed, or that a Delete all held back, can't bring a fit back later.
+ * - `save` writes in the order it was called. A failed one is gone; the screen still shows it, and its next change saves.
  * - `discard` (Refit, Cancel, Done) ends every save and load from before it at once, then clears storage. Until
- *   storage is really clear, `load` answers nothing and tries the clearing again.
+ *   storage is really clear, `load` answers nothing and tries the clearing again. That is all that is remembered here.
  */
 export function createSideFitStore(io: DraftIO, queue: OperationQueue) {
   let generation = 0
-  let unsaved: SideFitDraft | null = null
   let clearing = false
 
-  function settle(): Promise<boolean> {
-    if (!unsaved && !clearing) return Promise.resolve(true)
-    return queue(async () => {
-      const draft = unsaved
-      if (!draft && !clearing) return true
-      const admitted = generation
-      await io.write(draft ? serializeDraft(draft) : '')
-      // A discard while this was writing still has to clear what it wrote. Its own turn comes next.
-      if (admitted === generation) {
-        clearing = false
-        if (unsaved === draft) unsaved = null
-      }
-      return admitted === generation
-    }).catch(() => false)
+  /** In a queued turn. Resolves true when nothing discarded is left in storage. */
+  async function finishClearing() {
+    if (!clearing) return true
+    const admitted = generation
+    try {
+      await io.write('')
+    } catch {
+      return false
+    }
+    // A discard while this was writing has a turn of its own.
+    if (admitted === generation) clearing = false
+    return true
   }
 
   return {
-    save(draft: SideFitDraft) {
-      unsaved = draft
-      return settle()
+    /** Resolves true once this draft is stored. */
+    save(draft: SideFitDraft): Promise<boolean> {
+      const admitted = generation
+      return queue(async () => {
+        if (admitted !== generation) return false
+        await io.write(serializeDraft(draft))
+        if (admitted !== generation) return false
+        clearing = false
+        return true
+      }).catch(() => false)
     },
     /** Resolves true once storage is clear. Nothing from before can be loaded either way. */
-    discard() {
+    discard(): Promise<boolean> {
       generation += 1
-      unsaved = null
       clearing = true
-      return settle()
+      return queue(finishClearing).catch(() => false)
     },
-    /** The draft to go on with, or null. Rejects only if storage couldn't be read and nothing newer is here. */
+    /** The stored draft to go on with, or null. Rejects if storage couldn't be read, also while a Delete all is unfinished. */
     async load(): Promise<SideFitDraft | null> {
       const admitted = generation
-      if (clearing) await settle()
-      if (unsaved) return parseDraft(serializeDraft(unsaved))
-      if (clearing) return null
-      const raw = await queue(io.read)
-      if (admitted !== generation) return null
-      return parseDraft(unsaved ? serializeDraft(unsaved) : raw)
+      const raw = await queue(async () => (await finishClearing() ? io.read() : null))
+      return admitted === generation ? parseDraft(raw) : null
     },
   }
 }

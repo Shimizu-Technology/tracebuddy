@@ -6,7 +6,7 @@ import { resolvePicture } from '../mobile/src/data/catalog'
 import { problemCopy } from '../mobile/src/features/sideFit/sideFitCopy'
 import {
   edgeMargin, fitProblem, frameRect, frameToView, invert, likelyOrientation, loupe, loupeCenter, loupePicture, pageSize,
-  pageTransform, project, sheetShape, shownFrame, typicalFieldOfView, viewToFrame,
+  pageTransform, project, sheetShape, shownFrame, spareCorner, typicalFieldOfView, viewToFrame,
 } from '../mobile/src/features/sideFit/sideFitGeometry'
 import type { Corners, FitProblem, PaperSize } from '../mobile/src/features/sideFit/sideFitGeometry'
 import { panelWidth, sideFitLayout } from '../mobile/src/features/sideFit/sideFitLayout'
@@ -15,13 +15,17 @@ import {
   stepDraftFade, turnPage, undoCorner,
 } from '../mobile/src/features/sideFit/sideFitModel'
 import type { SideFitDraft, SideFitView } from '../mobile/src/features/sideFit/sideFitModel'
-import { recommendedPose, seePagePoint, seeSheet } from '../mobile/src/features/sideFit/sideFitPose'
+import { cornerMap, cornerMapPoints, recommendedPose, seePagePoint, seeSheet, standHeight } from '../mobile/src/features/sideFit/sideFitPose'
 import type { Hand, Pose } from '../mobile/src/features/sideFit/sideFitPose'
 import { createSideFitStore } from '../mobile/src/features/sideFit/sideFitStore'
 import { outlinePaths, readOutlines } from '../mobile/src/features/sideFit/warpSvg'
 import * as nativeCameraModule from '../mobile/src/features/paper/nativeCamera'
 import * as sideFitModel from '../mobile/src/features/sideFit/sideFitModel'
 import * as sideFitStoreModule from '../mobile/src/features/sideFit/sideFitStore'
+import { sideFitKey } from '../mobile/src/data/storageKeys'
+import { fitArt } from '../mobile/src/features/paper/paperModel'
+import { frameReportMs } from '../mobile/src/features/sideFit/useFitReport'
+import { nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
 import { createFakeTimers, createHookRuntime, loadHookModule, ticks } from './paper-hook-harness'
 
 // The private side fit (#114). Synthetic geometry only: real paper, lenses and hands need the devices.
@@ -69,7 +73,7 @@ const phone = { width: 390, height: 844 }
 //    sees it, near and far, and back; the right way up is recognized and the other one refused.
 for (const size of sizes) for (const orientation of orientations) for (const hand of ['right', 'left'] as const) for (const device of ['phone', 'tablet'] as const) {
   const name = `${size} ${orientation}, ${hand} hand, ${device}`
-  const pose = { ...recommendedPose(hand, device), heightMm: device === 'phone' ? 300 : 350 }
+  const pose = { ...recommendedPose(hand, device), heightMm: standHeight[device].mm }
   const page = pageSize(size, orientation)
   const corners = seeSheet(size, orientation, pose)
   const transform = pageTransform(corners, page)!
@@ -327,11 +331,13 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
   assert.equal(await reopened, null)
   assert.equal(await createSideFitStore(io, queue).load(), null, 'nor after a relaunch')
 
-  // Storage fails: the newest fit is still here, and a discarded one still isn't.
+  // Storage fails: only what was really stored comes back, and a discarded fit doesn't.
   await store.save(two)
   backing.failing = true
   assert.equal(await store.save(four), false)
-  assert.deepEqual(await store.load(), four)
+  backing.failing = false
+  assert.deepEqual(await store.load(), two, 'a fit that was never saved is not kept on the side')
+  backing.failing = true
   assert.equal(await store.discard(), false)
   assert.equal(await store.load(), null)
   assert.deepEqual(parseDraft(backing.raw), two, 'still on the disk')
@@ -340,8 +346,75 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
   assert.equal(backing.raw, '', 'and opening the trial again clears it')
   await store.save(two)
   assert.deepEqual(await store.load(), two, 'a new fit after that is kept')
+  // A discard that failed, then a new fit that failed: neither the old fit nor the unsaved one.
+  backing.failing = true
+  await store.discard()
+  assert.equal(await store.save(four), false)
+  backing.failing = false
+  assert.equal(await store.load(), null)
+  assert.equal(backing.raw, '')
+  await store.save(two)
   backing.failing = true
   await assert.rejects(createSideFitStore(io, queue).load(), 'an unreadable fit is said, not passed off as none')
+}
+
+// 7b. The same store over the real settings storage. Delete all wins over anything this app still has in memory.
+{
+  const four = mark(good)
+  const two = mark(good.slice(0, 2))
+  const opened = (env: ReturnType<typeof nativeEnv>) => {
+    const { native } = env
+    const store = createSideFitStore({
+      read: () => native.readLocalSettingInQueue(sideFitKey),
+      write: async (raw) => { if (!await native.writeLocalSettingInQueue(sideFitKey, raw)) throw new Error('not saved') },
+    }, native.queueSettingsOperation)
+    return { store, deleteAll: () => native.previousWorkStorage.queuePreviousWorkWrite(() => native.previousWorkStorage.clearAllSessionsInQueue()) }
+  }
+
+  // A save that failed (a full disk), then Delete all, then the trial again without restarting the app.
+  let env = nativeEnv()
+  let { store, deleteAll } = opened(env)
+  assert.equal(await withinTurns(store.save(two), 'save'), true)
+  env.faults.setFails = (key) => key === sideFitKey
+  assert.equal(await withinTurns(store.save(four), 'failing save'), false)
+  await withinTurns(deleteAll(), 'Delete all')
+  env.faults.setFails = undefined
+  assert.equal(await withinTurns(store.load(), 'load'), null, 'the deleted fit stays deleted')
+  assert.equal(env.kv.has(sideFitKey), false)
+
+  // A save accepted before Delete all is deleted with the rest, however late its write runs.
+  const pending = store.save(four)
+  const deleting = deleteAll()
+  const reading = store.load()
+  await withinTurns(Promise.all([pending, deleting]), 'save, then Delete all')
+  assert.equal(await withinTurns(reading, 'load'), null)
+  assert.equal(env.kv.has(sideFitKey), false)
+
+  // A confirmed Delete all that stopped part way holds settings: the save is refused, and is gone once the clear ends.
+  env = nativeEnv()
+  ;({ store, deleteAll } = opened(env))
+  await withinTurns(store.save(two), 'save')
+  env.files.set(`${recordRoot}left.json`, '{}')
+  env.faults.removeFails = (uri) => uri.startsWith(recordRoot)
+  await assert.rejects(withinTurns(deleteAll(), 'stopped Delete all'))
+  assert.equal(env.markers().length, 1, 'the clear is still to be finished')
+  assert.equal(await withinTurns(store.save(four), 'held save'), false)
+  await assert.rejects(withinTurns(store.load(), 'held load'), 'a held fit is said, not answered from memory')
+  env.faults.removeFails = undefined
+  assert.equal(await withinTurns(store.load(), 'load after replay'), null)
+  assert.deepEqual([env.markers().length, env.kv.has(sideFitKey)], [0, false])
+  assert.equal(await withinTurns(store.save(two), 'new save'), true)
+  assert.deepEqual(await withinTurns(store.load(), 'load'), two, 'a fit made afterwards is kept')
+
+  // A marker that can't be read holds everything too, and a discard made meanwhile still counts afterwards.
+  env.files.set(`${replayRoot}clear.json`, '{')
+  assert.equal(await withinTurns(store.save(four), 'save behind a damaged marker'), false)
+  await assert.rejects(withinTurns(store.load(), 'load behind a damaged marker'))
+  assert.equal(await withinTurns(store.discard(), 'discard behind a damaged marker'), false)
+  assert.equal(await withinTurns(store.load(), 'load'), null)
+  env.files.delete(`${replayRoot}clear.json`)
+  assert.equal(await withinTurns(store.load(), 'load'), null)
+  assert.equal(env.kv.get(sideFitKey), '', 'the discarded fit is cleared now')
 }
 
 // 8. Layout: the camera and the controls never overlap, at phone and tablet widths, both ways round.
@@ -390,6 +463,21 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
       assert.ok(onPage.x >= -1e-6 && onPage.x <= page.width + 1e-6 && onPage.y >= -1e-6 && onPage.y <= page.height + 1e-6)
     }
   }
+  // The drawn outline itself, as the guide draws it: the numbers in the path are the projected points, in view points.
+  {
+    const page = pageSize('letter', 'portrait')
+    const transform = pageTransform(good, page)!
+    const frame = frameRect({ width: 390, height: 443 }, pose.aspect, 'fit')
+    const art = fitArt(page)
+    const onPage = ({ x, y }: Point) => ({ x: (page.width - art.width) / 2 + x * art.width, y: (page.height - art.height) / 2 + y * art.height })
+    const drawn = outlinePaths(paths, (point) => frameToView(project(transform, onPage(point)), frame))
+      .map((d) => d.split('Z').filter(Boolean).map((outline) => outline.slice(1).split('L').map((pair) => pair.split(' ').map(Number))))
+    assert.deepEqual(drawn.map((path) => path.map((outline) => outline.length)), paths.map((path) => path.map((outline) => outline.length)))
+    paths.forEach((path, at) => path.forEach((outline, line) => outline.forEach((point, index) => {
+      const [x, y] = drawn[at][line][index]
+      nearPoint({ x, y }, frameToView(seePagePoint(onPage(point), page, pose), frame), 0.0051, `path ${at}, outline ${line}, vertex ${index}`)
+    })))
+  }
   // Path commands by hand: relative and absolute, a smooth curve, and what it won't guess at.
   const wrap = (d: string) => `<svg viewBox="0 0 10 10"><g transform="translate(0,10) scale(1,-1)"><path d="${d}"/></g></svg>`
   const rounded = (paths: Point[][][]) => paths.map((path) => path.map((outline) => outline.map(({ x, y }) => ({ x: Number(x.toFixed(6)), y: Number(y.toFixed(6)) }))))
@@ -407,6 +495,7 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
 //     Cancel, Done or Refit brings the fit back.
 {
   const stored = { raw: null as string | null }
+  let clears = 0
   const open = () => {
     const runtime = createHookRuntime()
     const listeners = new Set<(state: string) => void>()
@@ -426,7 +515,8 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
         readLocalSettingInQueue: async () => stored.raw,
         writeLocalSettingInQueue: async (_: string, raw: string) => { stored.raw = raw; return true },
       },
-      '../../data/storageKeys': { sideFitKey: 'tracebuddy.sideFit.v1' },
+      '../../data/previousWork': { libraryClearCount: () => clears },
+      '../../data/storageKeys': { sideFitKey },
       './sideFitModel': sideFitModel,
       './sideFitStore': sideFitStoreModule,
     })
@@ -464,6 +554,115 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
   await screen.settle()
   assert.equal(stored.raw, '')
   assert.deepEqual((await open().settle()).draft, newDraft, 'a canceled fit never comes back')
+
+  // Away on any step that has corners: asked to check, the same as after reopening. Without corners there is nothing to check.
+  const two = mark(good.slice(0, 2))
+  for (const [draft, returning] of [[four, true], [two, true], [{ ...two, step: 'stand' as const }, true], [marking, false]] as const) {
+    stored.raw = null
+    screen = open()
+    ;(await screen.settle()).change(draft)
+    assert.equal((await screen.settle()).returning, false, `${draft.step}: just marked`)
+    screen.background()
+    fit = await screen.settle()
+    assert.deepEqual([fit.draft, fit.returning], [draft, returning], `${draft.step} with ${draft.corners.length} corners`)
+    assert.equal((await open().settle()).returning, returning, 'and reopening says the same')
+  }
+  stored.raw = serializeDraft(mark([good[0]]))
+  screen = open()
+  fit = await screen.settle()
+  assert.equal(fit.returning, true)
+  fit.change(undoCorner(fit.draft!))
+  assert.equal((await screen.settle()).returning, false, 'no corners left to say are still here')
+
+  // Delete all happened while this screen was open underneath: its corners are not written back.
+  fit.change(four)
+  await screen.settle()
+  clears += 1
+  stored.raw = null
+  screen.render().change({ ...four, fade: 0.3 })
+  fit = await screen.settle()
+  assert.deepEqual([fit.draft, stored.raw], [newDraft, null])
+  fit.change(two)
+  assert.deepEqual([(await screen.settle()).draft, parseDraft(stored.raw)], [two, two], 'and a new fit is kept')
+}
+
+// 10b. Where the picture lies: a camera that never says gets Try again, and leaving the camera steps starts over.
+{
+  const runtime = createHookRuntime()
+  const timers = createFakeTimers()
+  const { useFitReport } = loadHookModule<typeof import('../mobile/src/features/sideFit/useFitReport')>('mobile/src/features/sideFit/useFitReport.ts', { react: runtime.React }, timers)
+  type State = Parameters<typeof useFitReport>[0]['camera']
+  let state: State = 'starting'
+  const restart = () => { state = 'starting' }
+  const onMountError = () => { state = 'error' }
+  let wanted = true
+  // Each pass reads the state anew, as a render of the screen would.
+  const render = () => runtime.render(() => useFitReport({ camera: state, restart, onMountError }, wanted))
+  const frame = { x: 0, y: 0, width: 390, height: 520, viewWidth: 390, viewHeight: 520, turn: 'portrait' as const, fieldOfView: 71 }
+
+  render()
+  timers.advance(frameReportMs * 2)
+  assert.equal(state, 'starting', 'PaperCamera times the start itself')
+  state = 'live'
+  render()
+  timers.advance(frameReportMs - 1)
+  assert.equal(state, 'live')
+  timers.advance(1)
+  assert.equal(state, 'error', 'live, and no word of where the picture is: Try again')
+  render()
+  state = 'starting' // Try again
+  render()
+  state = 'live'
+  render().onCameraFrame(frame)
+  assert.equal(render().report, frame)
+  timers.advance(frameReportMs * 2)
+  assert.equal(state, 'live', 'a report in time')
+  state = 'starting' // a phone call
+  render()
+  state = 'live'
+  assert.equal(render().report, frame, 'the same camera view goes on: it does not repeat itself')
+
+  wanted = false // Back from marking to standing the phone
+  render()
+  assert.deepEqual([render().report, state], [null, 'starting'])
+  wanted = true
+  state = 'live'
+  assert.equal(render().report, null, 'a new view answers for itself')
+  state = 'error'
+  render()
+  wanted = false
+  render()
+  assert.equal(state, 'starting', 'a failed camera is tried again after Back')
+  assert.equal(timers.pending(), 0)
+}
+
+// 10c. The spare corners for VoiceOver always make a fit, whatever the paper, the picture's shape or an earlier turn.
+for (const size of sizes) for (const orientation of orientations) for (const aspect of [3 / 4, 4 / 3]) for (const fieldOfView of [61.7, 71.6]) {
+  const optics: SideFitView = { aspect, fieldOfView, turn: aspect < 1 ? 'portrait' : 'landscapeRight' }
+  const name = `${size} ${orientation} at ${aspect.toFixed(2)}`
+  const complete = (from: SideFitDraft) => {
+    let draft = from
+    while (draft.corners.length < 4) draft = setCorner(draft, draft.corners.length, spareCorner(draft.corners), optics).draft
+    assert.deepEqual([draft.step, draftProblem(draft, optics)], ['confirm', null], name)
+    return draft
+  }
+  const placed = complete({ ...marking, size, orientation })
+  assert.equal(draftProblem(setSize(placed, size === 'letter' ? 'a4' : 'letter', optics), optics), null, `${name}: either size`)
+  for (const turned of [placed, turnPage(placed, 'portrait'), turnPage(placed, 'landscape'), flipPicture(placed)]) {
+    assert.equal(draftProblem(turned, optics), null, `${name}: turned`)
+    for (let undone = undoCorner(turned); ; undone = undoCorner(undone)) {
+      complete(undone)
+      if (undone.corners.length === 0) break
+    }
+  }
+}
+
+// 10d. The little corner picture shows every badge and the child whole, for either hand.
+for (const hand of ['right', 'left'] as const) {
+  const { corners, child } = cornerMapPoints(hand)
+  for (const [{ x, y }, radius] of [...corners.map((corner) => [corner, cornerMap.badge + 1.25] as const), [child, cornerMap.child + 1.6] as const]) {
+    assert.ok(Math.min(x, y) >= radius && Math.max(x, y) <= cornerMap.size - radius, `${hand} hand: ${x}, ${y}`)
+  }
 }
 
 // 11. The shared camera component: On paper's camera gets no side fit props, and the trial's gets its own.
@@ -501,6 +700,8 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
     assert.equal(word.exec(code)?.[0], undefined, `${word}`)
   }
   assert.match(code, /If the paper or the phone moves, tap Refit/)
+  assert.ok(!/tap Undo/i.test(read('src/features/sideFit/sideFitCopy.ts')), 'a problem with four corners names Refit, which every step that shows it has')
+  assert.deepEqual([standHeight.phone.words, standHeight.tablet.words], ['12 inches (30 cm)', '14 inches (35 cm)'])
   assert.match(read('src/devKit.ts'), /sideFitEnabled = process\.env\.EXPO_PUBLIC_SIDE_FIT === '1'/)
   assert.ok(!read('eas.json').includes('SIDE_FIT'), 'no build turns the trial on')
   assert.ok(!read('src/features/paper/PaperScreen.tsx').includes('sideFit'), 'On paper passes nothing new to the camera')

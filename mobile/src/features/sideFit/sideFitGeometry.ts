@@ -243,6 +243,19 @@ export function fitProblem(corners: Corners, optics: Optics, size: PaperSize, or
   return null
 }
 
+/** A sheet that passes as Letter or A4, in a tall picture and a wide one. Not derived from the draft's size, which can change halfway. */
+const spareSheet: Corners = [{ x: 0.25, y: 0.25 }, { x: 0.75, y: 0.25 }, { x: 0.75, y: 0.75 }, { x: 0.25, y: 0.75 }]
+
+/**
+ * Where "Put corner N in the picture" puts the next corner for someone who can't point at it. The numbers may start
+ * at any corner of the spare sheet: the page can have been turned before Undo.
+ */
+export function spareCorner(placed: readonly Point[]): Point {
+  const away = ({ x, y }: Point) => (placed[0] ? Math.hypot(x - placed[0].x, y - placed[0].y) : 0)
+  const start = spareSheet.reduce((best, corner, index) => (away(corner) < away(spareSheet[best]) ? index : best), 0)
+  return spareSheet[(start + placed.length) % 4]
+}
+
 // The loupe
 
 export const loupe = { radius: 60, zoom: 3, gap: 44 } as const
