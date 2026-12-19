@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Alert, BackHandler, Image, Platform, StyleSheet, useWindowDimensions, View } from 'react-native'
+import { BackHandler, Image, Platform, StyleSheet, useWindowDimensions, View } from 'react-native'
 import type { CameraView } from 'expo-camera'
 import * as Haptics from 'expo-haptics'
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake'
@@ -42,7 +42,7 @@ import { CameraBusyCard, CameraSwitchingCard, PermissionCard } from './Permissio
 import { resolvePaperPicture } from './paperPicture'
 import type { PaperParams, PaperPicture } from './paperPicture'
 import { SnapAim, SnapReview } from './SnapPhoto'
-import { captureShot, createSnapShots } from './snapShots'
+import { captureShot, createSnapShots, keepReviewedShot } from './snapShots'
 import { TableStandIn } from './TableStandIn'
 import { TipsCard } from './TipsCard'
 import { useCameraAccess } from './useCameraAccess'
@@ -100,6 +100,8 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const [done, setDone] = useState(false)
   const [snap, setSnap] = useState<Snap | null>(null)
   const [snapBusy, setSnapBusy] = useState(false)
+  // The photo whose Keep it failed: it stays in review with Try again. A new photo never shows that error.
+  const [keepFailed, setKeepFailed] = useState<string | null>(null)
   // A photo was kept this visit, and the well-done card has been shown once already.
   const [kept, setKept] = useState(false)
   const [celebrated, setCelebrated] = useState(false)
@@ -312,8 +314,9 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   useEffect(() => () => shots.close(), [shots])
 
   // Not showing frames (interrupted, stopped, failed), the app going inactive or another screen on top: a
-  // photo in flight no longer opens review, and an unkept review goes back to aiming. A Keep already copying
-  // holds its file until it settles and then reports nothing.
+  // photo in flight no longer opens review, and an unkept review goes back to aiming. A Keep still running is
+  // canceled: it holds its file until it settles, publishes nothing unless its drawing was already written, and
+  // reports nothing (see keepReviewedShot).
   const cameraLost = !camera.cameraReady || Boolean(camera.access)
   const retireSnap = useCallback(() => {
     shots.invalidate()
@@ -363,20 +366,19 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const keepShot = useCallback(async (shot: PaperShot) => {
     if (snapWorking.current || line.status !== 'ready') return
     snapWorking.current = true
-    // The save owns the temporary file until its copy settles, even if the screen closes meanwhile.
-    const release = shots.hold(shot.uri)
+    setKeepFailed(null)
     setSnapBusy(true)
     try {
-      await savePaperKeepsake(picture.picture, line.xml, shot)
-      // Review was retired meanwhile (interruption, camera loss, leaving): no feedback for it now.
-      if (!shots.isReviewing(shot.uri)) return
-      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined)
-      setKept(true)
-      leaveSnap()
-    } catch {
-      if (shots.isReviewing(shot.uri)) Alert.alert('Couldn’t keep the photo', 'Try again in a moment.')
+      // The Keep is canceled by anything that retires this review; the library checks that where it publishes.
+      const outcome = await keepReviewedShot(shots, shot, (isCurrent) => savePaperKeepsake(picture.picture, line.xml, shot, isCurrent))
+      // Closed meanwhile: no feedback, and a drawing that was published stays in My drawings.
+      if (!shots.isOpen()) return
+      if (outcome.kind === 'kept') {
+        void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined)
+        setKept(true)
+        leaveSnap()
+      } else if (outcome.kind === 'failed') setKeepFailed(shot.uri)
     } finally {
-      release()
       snapWorking.current = false
       if (shots.isOpen()) setSnapBusy(false)
     }
@@ -534,7 +536,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
           onShoot={() => void shoot()} onBack={leaveSnap} />
       ) : null}
       {snap?.step === 'review' && !camera.access ? (
-        <SnapReview shot={snap.shot} saving={snapBusy}
+        <SnapReview shot={snap.shot} saving={snapBusy} keepFailed={keepFailed === snap.shot.uri}
           onRetake={() => { dropShot(); setSnap({ step: 'aim' }) }}
           onKeep={() => void keepShot(snap.shot)} />
       ) : null}

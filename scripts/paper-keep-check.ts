@@ -1,0 +1,341 @@
+// Keep it on a snapped paper photo (#95): the real savePaperKeepsake, keepReviewedShot and shots ledger over the
+// real library queue, with in-memory AsyncStorage and Expo file APIs (native-storage-fakes.ts). Synthetic data only.
+//
+// A Keep is canceled by anything that retires its review (closing On paper, an interruption, camera loss, Retake) and
+// the cancellation is checked where the drawing is published, inside the library queue. Every case ends with no
+// unchosen photo in My drawings, no drawing without its photo file, no duplicate, no success for a drawing that
+// doesn't exist, and every temporary camera file deleted exactly once.
+import assert from 'node:assert/strict'
+
+import * as practiceStorageModel from '../mobile/practiceStorageModel'
+import * as catalog from '../mobile/src/data/catalog'
+import * as drawingSession from '../mobile/src/data/drawingSession'
+import * as localSettings from '../mobile/src/data/localSettings'
+import * as paperKeepsakeModel from '../mobile/src/data/paperKeepsakeModel'
+import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup'
+import * as practiceSource from '../mobile/src/data/practiceSource'
+import * as previousWork from '../mobile/src/data/previousWork'
+import * as storageKeys from '../mobile/src/data/storageKeys'
+import { captureShot, createSnapShots, keepReviewedShot } from '../mobile/src/features/paper/snapShots'
+import { createHookRuntime, loadHookModule } from './paper-hook-harness'
+import { docs, nativeEnv, recordRoot, withinTurns } from './native-storage-fakes'
+
+type PaperKeepsakeModule = typeof import('../mobile/src/data/paperKeepsake')
+
+const keepsakeRoot = `${docs}${practiceSource.keepsakeImageFolder}/`
+const picture = catalog.catalogPictures('simple')[0]
+const guideSvg = '<svg viewBox="0 0 1000 1000"><path d="M0 0h10v10z"/></svg>'
+
+function deferred() {
+  let open!: () => void
+  const promise = new Promise<void>((resolve) => { open = resolve })
+  return { promise, open }
+}
+
+/** Settles queued work without timers. */
+async function turns(count = 40) {
+  for (let i = 0; i < count; i += 1) await new Promise<void>((resolve) => setImmediate(resolve))
+}
+
+function harness() {
+  const env = nativeEnv()
+  const drawingImageFiles = loadHookModule<typeof import('../mobile/src/data/drawingImageFiles')>('mobile/src/data/drawingImageFiles.ts', {
+    '@react-native-async-storage/async-storage': { __esModule: true, default: env.asyncStorage },
+    'expo-file-system/legacy': env.fileSystem,
+    '../../practiceStorageModel': practiceStorageModel,
+    './localSettings': localSettings,
+    './nativeStorage': env.native,
+    './practiceImageCleanup': practiceImageCleanup,
+    './storageKeys': storageKeys,
+  })
+  const keepsakes = loadHookModule<PaperKeepsakeModule>('mobile/src/data/paperKeepsake.ts', {
+    'expo-file-system/legacy': env.fileSystem,
+    './catalog': catalog,
+    './drawingImageFiles': drawingImageFiles,
+    './drawingSession': drawingSession,
+    './nativeStorage': env.native,
+    './paperKeepsakeModel': paperKeepsakeModel,
+    './practiceSource': practiceSource,
+    './previousWork': previousWork,
+  })
+  const deleted: string[] = []
+  // PaperScreen's ledger: an unkept temporary photo is deleted with discardPaperShot.
+  const shots = createSnapShots((uri) => {
+    deleted.push(uri)
+    void keepsakes.discardPaperShot({ uri })
+  })
+  let taken = 0
+  /** Snap: a new temporary camera file reaches review. */
+  async function snap() {
+    taken += 1
+    const uri = `file:///sandbox/Caches/Camera/shot-${taken}.jpg`
+    env.files.set(uri, `jpeg bytes ${taken}`)
+    const outcome = await captureShot(shots, async () => ({ uri, width: 3024, height: 4032 }), async () => ({ width: 1, height: 1 }))
+    assert.equal(outcome.kind, 'review')
+    assert.ok(outcome.kind === 'review')
+    return outcome.shot
+  }
+  /** Keep it, exactly as PaperScreen runs it: on success an open screen leaves Snap (leaveSnap drops the review). */
+  async function keep(shot: Awaited<ReturnType<typeof snap>>) {
+    const outcome = await keepReviewedShot(shots, shot, (isCurrent) => keepsakes.savePaperKeepsake(picture, guideSvg, shot, isCurrent))
+    if (outcome.kind === 'kept' && shots.isOpen()) {
+      shots.invalidate()
+      shots.drop()
+    }
+    return outcome
+  }
+  const drawings = () => env.native.previousWorkStorage.loadPreviousWorkSessions()
+  const keepsakeFiles = () => [...env.files.keys()].filter((uri) => uri.startsWith(keepsakeRoot))
+  const recordFiles = () => [...env.files.keys()].filter((uri) => uri.startsWith(recordRoot))
+  /** Every kept drawing's photo exists, and every keepsake file belongs to a kept drawing. */
+  async function consistent() {
+    const photos = (await drawings()).map((drawing) => drawing.paperPhoto?.uri).filter((uri): uri is string => Boolean(uri))
+    for (const uri of photos) assert.ok(env.files.has(uri), `the kept photo ${uri} exists`)
+    assert.deepEqual(keepsakeFiles().sort(), [...photos].sort(), 'no keepsake file without its drawing')
+  }
+  return { env, shots, deleted, snap, keep, drawings, keepsakeFiles, recordFiles, consistent }
+}
+
+// 1. The family leaves On paper while a delayed Keep is still copying: nothing is published, no copy is left, the
+//    temporary photo is deleted once and nothing is reported.
+{
+  const h = harness()
+  const shot = await h.snap()
+  const copy = deferred()
+  h.env.faults.writeGate = (uri) => uri.startsWith(keepsakeRoot) ? copy.promise : undefined
+  const outcome = h.keep(shot)
+  await turns()
+  h.shots.close()
+  copy.open()
+  assert.deepEqual(await withinTurns(outcome, 'Keep after leaving'), { kind: 'canceled' })
+  await turns()
+  assert.deepEqual(await h.drawings(), [], 'no drawing for a photo the family left behind')
+  assert.deepEqual(h.keepsakeFiles(), [], 'the staged copy is removed')
+  assert.deepEqual(h.deleted, [shot.uri], 'the temporary photo is deleted once')
+  assert.equal(h.env.files.has(shot.uri), false)
+}
+
+// 2. The copy is staged but the drawing isn't committed yet when the family leaves: the publication point sees the
+//    cancellation in the same queue turn, so no record appears and the staged copy goes.
+{
+  const h = harness()
+  const shot = await h.snap()
+  const publish = deferred()
+  let reached = false
+  h.env.faults.readGate = (uri) => {
+    if (!uri.startsWith(recordRoot)) return undefined
+    reached = true
+    return publish.promise
+  }
+  const outcome = h.keep(shot)
+  await turns()
+  assert.equal(reached, true, 'the Keep is at its publication check')
+  assert.equal(h.keepsakeFiles().length, 1, 'with its copy staged')
+  h.shots.close()
+  publish.open()
+  assert.deepEqual(await withinTurns(outcome, 'Keep after staging'), { kind: 'canceled' })
+  h.env.faults.readGate = undefined
+  await turns()
+  assert.deepEqual(await h.drawings(), [], 'nothing was published')
+  assert.deepEqual(h.recordFiles(), [])
+  assert.deepEqual(h.keepsakeFiles(), [], 'the staged copy is removed')
+  assert.deepEqual(h.deleted, [shot.uri])
+}
+
+// 3. An interruption (Control Center, camera loss) retires the review mid-Keep on a screen that stays open. The Keep is
+//    canceled and never revived: the next photo is kept once, and only it is in My drawings.
+{
+  const h = harness()
+  const first = await h.snap()
+  const copy = deferred()
+  h.env.faults.writeGate = (uri) => uri.startsWith(keepsakeRoot) ? copy.promise : undefined
+  const outcome = h.keep(first)
+  await turns()
+  // PaperScreen's retireSnap.
+  h.shots.invalidate()
+  h.shots.drop()
+  copy.open()
+  assert.deepEqual(await withinTurns(outcome, 'Keep after interruption'), { kind: 'canceled' })
+  h.env.faults.writeGate = undefined
+  assert.equal(h.shots.isReviewing(first.uri), false)
+  const second = await h.snap()
+  assert.deepEqual(await withinTurns(h.keep(second), 'Keep the new photo'), { kind: 'kept' })
+  await turns()
+  const kept = await h.drawings()
+  assert.equal(kept.length, 1, 'exactly one drawing')
+  assert.equal(h.env.files.get(kept[0].paperPhoto!.uri), 'jpeg bytes 2', 'and it is the photo kept after the interruption')
+  await h.consistent()
+  assert.deepEqual(h.deleted.sort(), [first.uri, second.uri].sort(), 'each temporary photo deleted once')
+}
+
+// 4. The review is retired while the drawing is being written: the write already happened, so the Keep is kept (the
+//    screen reports it if still open). A drawing never loses its photo.
+{
+  const h = harness()
+  const shot = await h.snap()
+  const write = deferred()
+  h.env.faults.writeGate = (uri) => uri.startsWith(recordRoot) ? write.promise : undefined
+  const outcome = h.keep(shot)
+  await turns()
+  h.shots.invalidate()
+  h.shots.drop()
+  write.open()
+  assert.deepEqual(await withinTurns(outcome, 'Keep retired while writing'), { kind: 'kept' }, 'success only for a written drawing')
+  await turns()
+  assert.equal((await h.drawings()).length, 1)
+  await h.consistent()
+  assert.deepEqual(h.deleted, [shot.uri])
+}
+
+// 5. A failed Keep leaves the same review for Try again: nothing in My drawings, no stray copy, the temporary photo
+//    still there. Try again keeps it once. Retake afterwards deletes nothing twice.
+{
+  const h = harness()
+  const shot = await h.snap()
+  h.env.faults.writeFails = (uri) => uri.startsWith(recordRoot)
+  assert.deepEqual(await withinTurns(h.keep(shot), 'failed Keep'), { kind: 'failed' })
+  await turns()
+  assert.equal(h.shots.isReviewing(shot.uri), true, 'the review is still available')
+  assert.equal(h.env.files.has(shot.uri), true, 'with its photo')
+  assert.deepEqual(h.deleted, [])
+  assert.deepEqual(await h.drawings(), [], 'no phantom drawing')
+  assert.deepEqual(h.keepsakeFiles(), [], 'the failed copy is removed')
+  h.env.faults.writeFails = undefined
+  assert.deepEqual(await withinTurns(h.keep(shot), 'Try again'), { kind: 'kept' })
+  await turns()
+  assert.equal((await h.drawings()).length, 1, 'kept once, no duplicate')
+  await h.consistent()
+  assert.deepEqual(h.deleted, [shot.uri])
+
+  // A copy that fails (a full disk) is a failure too, with nothing left behind.
+  const next = await h.snap()
+  h.env.faults.copyFails = () => true
+  assert.deepEqual(await withinTurns(h.keep(next), 'copy fails'), { kind: 'failed' })
+  h.env.faults.copyFails = undefined
+  assert.equal((await h.drawings()).length, 1)
+  await h.consistent()
+  // Retake deletes the reviewed photo once.
+  h.shots.drop()
+  assert.deepEqual(h.deleted, [shot.uri, next.uri])
+  assert.equal(h.env.files.has(next.uri), false)
+}
+
+// 6. The record lands but its acknowledgement is lost: the readback finds it, so the Keep reports success and the
+//    photo file stays with its drawing. A Keep that fails after the family left reports nothing.
+{
+  const h = harness()
+  const shot = await h.snap()
+  h.env.faults.moveLost = (uri) => uri.startsWith(recordRoot) && !uri.endsWith('.previous')
+  assert.deepEqual(await withinTurns(h.keep(shot), 'lost acknowledgement'), { kind: 'kept' })
+  h.env.faults.moveLost = undefined
+  await turns()
+  assert.equal((await h.drawings()).length, 1)
+  await h.consistent()
+
+  const late = await h.snap()
+  const copy = deferred()
+  h.env.faults.writeGate = (uri) => uri.startsWith(keepsakeRoot) ? copy.promise : undefined
+  h.env.faults.copyFails = () => true
+  const outcome = h.keep(late)
+  await turns()
+  h.shots.close()
+  copy.open()
+  assert.deepEqual(await withinTurns(outcome, 'failure after leaving'), { kind: 'canceled' }, 'no error for a review that is gone')
+  await turns()
+  assert.equal((await h.drawings()).length, 1)
+  await h.consistent()
+}
+
+// 7. The guard itself: false once the review moves on, and never true again for that Keep.
+{
+  const deleted: string[] = []
+  const shots = createSnapShots((uri) => { deleted.push(uri) })
+  const capture = shots.begin()
+  capture.own('tmp/a.jpg')
+  assert.equal(capture.settle(true), true)
+  const keep = shots.keep('tmp/a.jpg')
+  assert.equal(keep.isCurrent(), true)
+  shots.invalidate()
+  shots.drop()
+  assert.equal(keep.isCurrent(), false)
+  // Even if the same file name came back into review, the canceled Keep stays canceled.
+  const again = shots.begin()
+  again.own('tmp/a.jpg')
+  again.settle(true)
+  assert.equal(keep.isCurrent(), false, 'a canceled Keep is never revived')
+  keep.release()
+  assert.equal(shots.keep('tmp/other.jpg').isCurrent(), false, 'a Keep of a photo not in review is never current')
+}
+
+// 8. The review screen: a failed Keep shows why and offers Try again on the same photo, announced once; held
+//    sideways the actions scroll, so they stay reachable at the largest text sizes.
+{
+  type Node = { type: unknown; props: Record<string, unknown> }
+  const announced: string[] = []
+  const runtime = createHookRuntime()
+  // The module's React points at whichever runtime renders now: the screen, then its failure message alone.
+  let current = runtime
+  const React = new Proxy({}, { get: (_target, name) => current.React[name as keyof typeof runtime.React] })
+  const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
+  let window = { width: 390, height: 844 }
+  const snapPhoto = loadHookModule<typeof import('../mobile/src/features/paper/SnapPhoto')>('mobile/src/features/paper/SnapPhoto.tsx', {
+    react: React,
+    'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+    'react-native': {
+      AccessibilityInfo: { announceForAccessibility: (text: string) => { announced.push(text) } },
+      Image: 'Image',
+      ScrollView: 'ScrollView',
+      StyleSheet: { create: (styles: unknown) => styles, absoluteFill: {} },
+      View: 'View',
+      useWindowDimensions: () => window,
+    },
+    'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 47, bottom: 34, left: 0, right: 0 }) },
+    '../../ui/Button': { Button: 'Button' },
+    '../../ui/icons': { CaretLeftIcon: 'CaretLeftIcon' },
+    '../../ui/PressTarget': { PressTarget: 'PressTarget' },
+    '../../ui/Text': { Text: 'Text' },
+    '../../ui/theme': await import('../mobile/src/ui/theme'),
+    './PaperControls': { GlassButton: 'GlassButton', Pill: 'Pill' },
+    './paperTheme': await import('../mobile/src/features/paper/paperTheme'),
+  })
+  const all = (node: unknown, found: Node[] = []): Node[] => {
+    if (Array.isArray(node)) node.forEach((child) => all(child, found))
+    else if (node && typeof node === 'object' && 'props' in node) {
+      found.push(node as Node)
+      all((node as Node).props.children, found)
+    }
+    return found
+  }
+  // Function components (the failure message) render through the runtime's React.
+  const render = (props: Record<string, unknown>) => {
+    const tree = runtime.render(snapPhoto.SnapReview as never, { shot: { uri: 'tmp/a.jpg', width: 4, height: 3 }, saving: false, onRetake() {}, onKeep() {}, ...props } as never)
+    return all(tree)
+  }
+  const labels = (nodes: Node[]) => nodes.filter((node) => node.type === 'Button').map((node) => node.props.label)
+  assert.deepEqual(labels(render({})), ['Retake', 'Keep it'])
+  assert.deepEqual(labels(render({ saving: true })), ['Retake', 'Keeping…'])
+  const failed = render({ keepFailed: true })
+  assert.deepEqual(labels(failed), ['Retake', 'Try again'], 'Try again keeps the same photo')
+  const message = failed.find((node) => node.type !== 'Button' && typeof node.type === 'function')
+  assert.ok(message, 'the failure is explained beside the actions')
+  assert.equal(failed.some((node) => node.type === 'ScrollView'), false, 'upright: the actions row sits under the photo')
+  window = { width: 844, height: 390 }
+  const wide = render({ keepFailed: true })
+  const column = wide.find((node) => node.type === 'ScrollView')
+  assert.ok(column, 'sideways: the action column scrolls')
+  assert.deepEqual(labels(all(column.props.children)), ['Retake', 'Try again'])
+  window = { width: 1280, height: 800 }
+  assert.ok(render({ keepFailed: true }).some((node) => node.type === 'ScrollView'), 'iPad sideways too')
+  runtime.unmount()
+  // The failure message announces itself once when it appears (it is rendered with the same React stand-in).
+  const speech = createHookRuntime()
+  current = speech
+  const reason = message.type as (props: Record<string, unknown>) => Node
+  const text = speech.render(reason, message.props)
+  speech.render(reason, message.props)
+  assert.deepEqual(announced, [text.props.children], 'announced once, with the same words shown')
+  assert.match(String(text.props.children), /try again/i)
+  speech.unmount()
+}
+
+console.log('Paper Keep checks passed')

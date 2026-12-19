@@ -1,5 +1,5 @@
-import { useState } from 'react'
-import { Image, StyleSheet, View, useWindowDimensions } from 'react-native'
+import { useEffect, useState } from 'react'
+import { AccessibilityInfo, Image, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import type { PaperShot } from '../../data/paperKeepsake'
@@ -50,14 +50,32 @@ export function SnapAim({ page, center, ready, busy, onShoot, onBack }: {
   )
 }
 
-/** The photo just taken, shown whole, with Retake and Keep it. */
-export function SnapReview({ shot, saving, onRetake, onKeep }: { shot: PaperShot; saving: boolean; onRetake: () => void; onKeep: () => void }) {
+/**
+ * The photo just taken, shown whole, with Retake and Keep it. When keeping it failed, the photo stays with the reason
+ * and Try again, which keeps the same photo.
+ */
+export function SnapReview({ shot, saving, keepFailed = false, onRetake, onKeep }: {
+  shot: PaperShot
+  saving: boolean
+  keepFailed?: boolean
+  onRetake: () => void
+  onKeep: () => void
+}) {
   const insets = useSafeAreaInsets()
   const [failed, setFailed] = useState(false)
   const { width, height } = useWindowDimensions()
   // Held sideways, the question and buttons move beside the photo so it keeps the full height.
   const wide = width > height
   const question = <Text variant="heading" accessibilityRole="header" style={[styles.onCamera, styles.center]}>Keep this photo?</Text>
+  const actions = (
+    <>
+      {wide ? question : null}
+      {keepFailed && !saving ? <KeepFailed wide={wide} /> : null}
+      <Button label="Retake" variant="secondary" disabled={saving} onPress={onRetake} style={!wide && styles.action} />
+      <Button label={saving ? 'Keeping…' : keepFailed ? 'Try again' : 'Keep it'} haptic disabled={saving || failed} onPress={onKeep}
+        style={!wide && styles.action} accessibilityHint="Saves the photo in My drawings" />
+    </>
+  )
   return (
     <View style={[StyleSheet.absoluteFill, styles.review, wide && styles.wide, {
       paddingTop: insets.top + theme.space.md,
@@ -72,13 +90,21 @@ export function SnapReview({ shot, saving, onRetake, onKeep }: { shot: PaperShot
             accessible accessibilityRole="image" accessibilityLabel="The photo of your drawing" onError={() => setFailed(true)} />
         )}
       </View>
-      <View style={wide ? styles.side : styles.actions}>
-        {wide ? question : null}
-        <Button label="Retake" variant="secondary" disabled={saving} onPress={onRetake} style={!wide && styles.action} />
-        <Button label={saving ? 'Keeping…' : 'Keep it'} haptic disabled={saving || failed} onPress={onKeep} style={!wide && styles.action}
-          accessibilityHint="Saves the photo in My drawings" />
-      </View>
+      {wide ? (
+        // Held sideways at the largest text sizes the column can be taller than the screen: it scrolls, so Keep
+        // it (or Try again) and Retake are always reachable.
+        <ScrollView style={styles.side} contentContainerStyle={styles.sideContent}>{actions}</ScrollView>
+      ) : <View style={styles.actions}>{actions}</View>}
     </View>
+  )
+}
+
+/** Announced once when it appears; it sits with the buttons so Try again is the next thing VoiceOver reaches. */
+function KeepFailed({ wide }: { wide: boolean }) {
+  const message = 'Couldn’t keep the photo. It’s still here: try again, or retake it.'
+  useEffect(() => { AccessibilityInfo.announceForAccessibility(message) }, [])
+  return (
+    <Text accessibilityLiveRegion="polite" style={[styles.onCamera, styles.center, !wide && styles.fullRow]}>{message}</Text>
   )
 }
 
@@ -116,8 +142,10 @@ const styles = StyleSheet.create({
   center: { textAlign: 'center' },
   review: { backgroundColor: colors.backdrop, gap: theme.space.md },
   wide: { flexDirection: 'row' },
-  side: { width: size.sideColumn, justifyContent: 'center', gap: theme.space.md },
+  side: { width: size.sideColumn, flexGrow: 0 },
+  sideContent: { flexGrow: 1, justifyContent: 'center', gap: theme.space.md },
   photoArea: { flex: 1, alignItems: 'center', justifyContent: 'center' },
   actions: { flexDirection: 'row', flexWrap: 'wrap', gap: theme.space.md, alignSelf: 'center', width: '100%', maxWidth: size.cardMaxWidth },
   action: { flexGrow: 1 },
+  fullRow: { width: '100%' },
 })

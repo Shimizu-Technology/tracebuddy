@@ -1,37 +1,82 @@
 import * as FileSystem from 'expo-file-system/legacy'
 
+import type { OperationGuard } from '../../practiceOperations'
 import type { Picture } from './catalog'
 import { sourceForPicture } from './catalog'
 import { keepDrawingImages } from './drawingImageFiles'
-import { newDrawing, saveNewDrawing } from './drawingLibrary'
+import { newDrawing } from './drawingSession'
 import { previousWorkStorage } from './nativeStorage'
 import { makePaperKeepsake } from './paperKeepsakeModel'
+import type { PaperKeepsake } from './paperKeepsakeModel'
 import { createPracticeSessionId, keepsakeImageFolder } from './practiceSource'
+import { drawingSignature, openDrawingLease } from './previousWork'
 
 export type PaperShot = { uri: string; width: number; height: number }
 
+/** `canceled`: the family left the review (or the screen) before the drawing was published, so nothing was kept. */
+export type PaperKeepOutcome = { kind: 'kept'; keepsake: PaperKeepsake } | { kind: 'canceled' }
+
 /**
  * Keeps a snapped photo of a paper drawing in My drawings: the photo is copied to Documents/tracebuddy-keepsakes
- * (out of reach of the 1.x uploads sweep) and saved as a new drawing of the traced picture. Its file is held
- * until the record is written, so a cleanup sweep can't remove it first, and is removed if the save fails.
+ * (out of reach of the 1.x uploads sweep) and saved as a new drawing of the traced picture.
+ *
+ * The copy and the record are one turn of the library queue, and `isCurrent` (the review is still open on this photo)
+ * is checked at the point of publication, inside that turn. A Keep canceled before the record is written publishes
+ * nothing, even when its copy is already staged, and the staged copy is removed in the same turn. A Keep whose record
+ * was written is kept even if the review closed while it was writing: the caller reports it, it is not undone. When
+ * a write fails the record is read back: only a copy that no record uses is removed, so a lost acknowledgement never
+ * leaves a drawing without its photo.
  */
-export async function savePaperKeepsake(picture: Picture, guideSvg: string, shot: PaperShot) {
+export async function savePaperKeepsake(picture: Picture, guideSvg: string, shot: PaperShot, isCurrent: OperationGuard): Promise<PaperKeepOutcome> {
   if (!FileSystem.documentDirectory) throw new Error('App storage is unavailable')
   const directory = `${FileSystem.documentDirectory}${keepsakeImageFolder}/`
   const extension = /\.(png|jpe?g)$/i.exec(shot.uri)?.[1]?.toLowerCase() ?? 'jpg'
   const uri = `${directory}${createPracticeSessionId()}.${extension}`
+  const keepsake = makePaperKeepsake(newDrawing(sourceForPicture(picture, guideSvg)), { uri, width: shot.width, height: shot.height })
+  // The cleanup sweep leaves the copy alone until this Keep settles. Its release sweeps the copy if nothing uses it.
   const release = keepDrawingImages([uri])
   try {
-    await previousWorkStorage.queuePreviousWorkWrite(async () => {
-      await FileSystem.makeDirectoryAsync(directory, { intermediates: true })
-      await FileSystem.copyAsync({ from: shot.uri, to: uri })
+    return await previousWorkStorage.queuePreviousWorkWrite(async (): Promise<PaperKeepOutcome> => {
+      if (!isCurrent()) return { kind: 'canceled' }
+      const lease = openDrawingLease(keepsake.sessionId, null)
+      let status: Awaited<ReturnType<typeof previousWorkStorage.writeLeasedInQueue>>
+      try {
+        await FileSystem.makeDirectoryAsync(directory, { intermediates: true })
+        await FileSystem.copyAsync({ from: shot.uri, to: uri })
+        status = await previousWorkStorage.writeLeasedInQueue(lease, keepsake, isCurrent)
+      } catch (error) {
+        const published = await publishedInQueue(keepsake)
+        if (published === 'yes') return { kind: 'kept', keepsake }
+        if (published === 'no') await removeStagedCopy(uri)
+        throw error
+      }
+      // The lease moves to the record only once it is written: a guard that turned false after that is still kept.
+      if (status === 'current' || (status === 'revoked' && lease.base !== null)) return { kind: 'kept', keepsake }
+      await removeStagedCopy(uri)
+      if (status === 'revoked') return { kind: 'canceled' }
+      throw new Error('Could not save the photo')
     })
-    const keepsake = makePaperKeepsake(newDrawing(sourceForPicture(picture, guideSvg)), { uri, width: shot.width, height: shot.height })
-    if (!await saveNewDrawing(keepsake)) throw new Error('Could not save the photo')
-    return keepsake
   } finally {
     await release()
   }
+}
+
+/**
+ * After a failed write: did this keepsake's record land anyway? When even that read fails the answer is unknown: the
+ * Keep reports a failure, and its copy stays for the cleanup sweep, which removes it only if no record uses it.
+ */
+async function publishedInQueue(keepsake: PaperKeepsake): Promise<'yes' | 'no' | 'unknown'> {
+  try {
+    const saved = await previousWorkStorage.readSessionInQueue(keepsake.sessionId)
+    if (!saved) return 'no'
+    return drawingSignature(saved) === drawingSignature(keepsake) ? 'yes' : 'unknown'
+  } catch {
+    return 'unknown'
+  }
+}
+
+function removeStagedCopy(uri: string) {
+  return FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined)
 }
 
 /** A snapped photo that wasn't kept. */

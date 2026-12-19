@@ -30,6 +30,11 @@ export function nativeEnv() {
     skipMove?: (destination: string) => boolean
     /** Holds a file lookup (for example the clear marker read) until the returned promise settles. */
     readGate?: (uri: string) => Promise<void> | undefined
+    /** Holds a file write, or a copy to this destination, until the returned promise settles. */
+    writeGate?: (uri: string) => Promise<void> | undefined
+    copyFails?: (destination: string) => boolean
+    /** The move lands, then reports a failure (a lost acknowledgement). */
+    moveLost?: (destination: string) => boolean
   } = {}
   /** Every AsyncStorage write and removal, in the order they landed. */
   const log: string[] = []
@@ -60,10 +65,17 @@ export function nativeEnv() {
       return files.get(uri)!
     },
     async writeAsStringAsync(uri: string, value: string) {
+      await faults.writeGate?.(uri)
       if (faults.writeFails?.(uri)) throw new Error(`injected ENOSPC writing ${uri}`)
       files.set(uri, value)
     },
     makeDirectoryAsync: async () => undefined,
+    async copyAsync({ from, to }: { from: string; to: string }) {
+      await faults.writeGate?.(to)
+      if (faults.copyFails?.(to)) throw new Error(`injected ENOSPC copying to ${to}`)
+      if (!files.has(from)) throw new Error(`No file ${from}`)
+      files.set(to, files.get(from)!)
+    },
     async moveAsync({ from, to }: { from: string; to: string }) {
       if (faults.skipMove?.(to)) return
       for (const key of [...files.keys()]) {
@@ -72,6 +84,7 @@ export function nativeEnv() {
           files.delete(key)
         }
       }
+      if (faults.moveLost?.(to)) throw new Error(`injected lost acknowledgement moving to ${to}`)
     },
     async deleteAsync(uri: string) {
       if (faults.removeFails?.(uri)) throw new Error(`injected EIO removing ${uri}`)
@@ -125,7 +138,7 @@ export function nativeEnv() {
     './lessonPractice': lessonPractice,
   })
   const markers = () => [...files.keys()].filter((uri) => uri.startsWith(`${replayRoot}clear`))
-  return { kv, files, faults, log, native, backupModule, lessons, markers }
+  return { kv, files, faults, log, native, backupModule, lessons, markers, asyncStorage, fileSystem }
 }
 
 /** A valid v1 backup as the app writes it. */
