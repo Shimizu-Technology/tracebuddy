@@ -325,6 +325,9 @@ try {
   await waitForSelector(page, '.drawings-screen')
   // Slow the save fence (#143) that Clear waits on, so anything that counts images
   // before Clear has finished fails every time instead of now and then (#144, G5).
+  // Clear now wipes the images under the work lock before it removes any record
+  // (#144, GR-2), so a removed record already means the wipe ran; the count below
+  // still waits for the whole Clear.
   await page.evaluate(() => {
     const original = IDBDatabase.prototype.transaction
     window.__restoreSlowFence = () => { IDBDatabase.prototype.transaction = original }

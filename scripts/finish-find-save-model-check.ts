@@ -47,6 +47,7 @@ for (const emptyDraft of [false, true]) for (const replacementSucceeds of [false
     revisionRef: ref<number | null>(null), writeIdRef: ref<string | undefined>(undefined), clearGenerationRef: ref('same-generation'),
     ownWriteIdsRef: ref(new Set<string>()), generationAdoptableRef: ref(false), snapshotSeqRef: ref(0), journalSeqRef: ref<number | null>(null),
     pendingCopyTitleRef: ref<string | null>(null), forceImageWriteRef: ref(false), setSessionTitle() {},
+    editorEpochRef: ref(0), savesInFlightRef: ref(0), pendingCommitRef: ref(null), committableRequestRef: ref(0),
     createWriteId: () => 'fixture-write', workGeneration: () => 'same-generation', editorBase: () => null,
     savePreviousWorkSession: async (snapshot: object, _base: unknown, _generation: unknown, current: () => boolean) => {
       if (!current()) return null

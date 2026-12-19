@@ -38,7 +38,7 @@ import { settleCurrentSave, type SaveOutcome } from './practice/saveCompletion'
 import { SurfaceChoice } from './finishFind/SurfaceChoice'
 import { StampIcon } from './finishFind/StampIcon'
 import { KeepsakeDialog } from './finishFind/KeepsakeDialog'
-import { FenceRejectedError, FenceUnavailableError, beginWrite, fenceAllows, finishWrite, markDeleted, readFence, retireGeneration, undoWrite, type FenceSnapshot } from './workFence'
+import { FenceRejectedError, FenceUnavailableError, beginWrite, fenceAllows, fenceDiffers, finishWrite, markDeleted, readFence, readPendingRecords, retireGeneration, undoWrite, type FenceSnapshot } from './workFence'
 import './App.css'
 
 type AppMode = 'welcome' | 'picker' | 'drawings' | 'together' | 'learn' | 'trace' | 'practice'
@@ -299,6 +299,10 @@ function journalCopyId(key: string, raw: string) {
 // Fired in this tab when it finished a Clear all whose generation key it could not
 // see (see reconcileWithFence), so a fresh editor can adopt the new generation.
 const generationAdoptedEvent = 'tracebuddy:generation-adopted'
+// Fired in this tab when reconcileWithFence() wrote or removed a drawing record here.
+// The tab's own localStorage writes raise no storage event, so an editor with that
+// drawing open would not otherwise check it (#144, C2-5).
+const recordReplayedEvent = 'tracebuddy:record-replayed'
 
 const activeLessonKey = 'tracebuddy.learning.active.v1'
 const practiceAutosaveDelayMs = 450
@@ -493,6 +497,45 @@ function readAllStoredPracticeSessionsForCleanup() {
   return { sessions, inspectionFailed }
 }
 
+// An unreadable record or journal can never be restored, so it owns no image.
+function uploadedImageIdOf(value: unknown) {
+  try {
+    const parsed = typeof value === 'string' ? JSON.parse(value) as unknown : value
+    return normalizeSavedPracticeSession(parsed)?.source.uploadedImage?.imageId ?? null
+  } catch {
+    return null
+  }
+}
+
+// Every uploaded image a drawing may still need: saved drawings, pagehide journals
+// (recovered on a later load, possibly into a drawing no record names yet) and saves
+// whose fence step committed but whose record this tab has not seen written (#144,
+// C2-1). null when any of these cannot be read; the caller then deletes nothing.
+async function readUploadedImageOwners() {
+  const owners = new Set<string>()
+  try {
+    const { sessions, inspectionFailed } = readAllStoredPracticeSessionsForCleanup()
+    if (inspectionFailed) return null
+    sessions.forEach((session) => { if (session.source.uploadedImage?.imageId) owners.add(session.source.uploadedImage.imageId) })
+    const journalKeys = Array.from({ length: window.localStorage.length }, (_, index) => window.localStorage.key(index))
+      .filter((key): key is string => Boolean(key?.startsWith(pendingPracticePrefix)))
+    for (const key of journalKeys) {
+      const raw = window.localStorage.getItem(key)
+      let journal: { session?: unknown } | null = null
+      try { journal = raw ? JSON.parse(raw) as { session?: unknown } | null : null } catch { continue }
+      const imageId = uploadedImageIdOf(journal?.session)
+      if (imageId) owners.add(imageId)
+    }
+    for (const record of await readPendingRecords()) {
+      const imageId = uploadedImageIdOf(record)
+      if (imageId) owners.add(imageId)
+    }
+    return owners
+  } catch {
+    return null
+  }
+}
+
 async function deleteUploadedImageRecordIfUnused(imageId: string, preserve = false) {
   return queueUploadedImageWrite(async () => {
     if (preserve) {
@@ -502,9 +545,9 @@ async function deleteUploadedImageRecordIfUnused(imageId: string, preserve = fal
     activeUploadedImageIds.delete(imageId)
 
     try {
-      const { sessions: storedSessions, inspectionFailed } = readAllStoredPracticeSessionsForCleanup()
-      if (inspectionFailed) return false
-      if (storedSessions.some((session) => session.source.uploadedImage?.imageId === imageId)) return true
+      const owners = await readUploadedImageOwners()
+      if (!owners) return false
+      if (owners.has(imageId)) return true
 
       const db = await openUploadedImageDb()
       await new Promise<void>((resolve, reject) => {
@@ -523,12 +566,9 @@ async function deleteUploadedImageRecordIfUnused(imageId: string, preserve = fal
 async function cleanupOrphanedUploadedImageRecords() {
   return queueUploadedImageWrite(async () => {
     try {
-      const referencedImageIds = new Set(activeUploadedImageIds)
-      const { sessions: storedSessions, inspectionFailed } = readAllStoredPracticeSessionsForCleanup()
-      if (inspectionFailed) return
-      storedSessions.forEach((session) => {
-        if (session.source.uploadedImage?.imageId) referencedImageIds.add(session.source.uploadedImage.imageId)
-      })
+      const owners = await readUploadedImageOwners()
+      if (!owners) return
+      const referencedImageIds = new Set([...activeUploadedImageIds, ...owners])
       const db = await openUploadedImageDb()
       const imageIds = await new Promise<string[]>((resolve, reject) => {
         const tx = db.transaction(uploadedImageStoreName, 'readonly')
@@ -775,13 +815,26 @@ function readPreviousWorkIds() {
   return parsed.ids
 }
 
+// A record outside the index that names another Clear generation is left over from
+// before Clear all (a tab that cleared could not see it), not saved work (#144, CR6,
+// GR-8). Every build that knows the generation writes it, so a record without one
+// comes from a build older than Clear generations and is kept.
+function inCurrentGeneration(raw: string | null) {
+  try {
+    const generation = raw ? (JSON.parse(raw) as { clearGeneration?: unknown } | null)?.clearGeneration : undefined
+    return typeof generation !== 'string' || generation === workGeneration()
+  } catch {
+    return false
+  }
+}
+
 function recoverPreviousWorkIdsFromSessions() {
   return Array.from({ length: window.localStorage.length }, (_, index) => window.localStorage.key(index))
     .filter((key): key is string => Boolean(key?.startsWith(previousWorkSessionPrefix)))
     .map((key) => {
       try {
         const rawSession = window.localStorage.getItem(key)
-        return rawSession ? normalizeSavedPracticeSession(JSON.parse(rawSession)) : null
+        return rawSession && inCurrentGeneration(rawSession) ? normalizeSavedPracticeSession(JSON.parse(rawSession)) : null
       } catch {
         return null
       }
@@ -820,8 +873,12 @@ function removeSessionRecord(sessionId: string) {
 // Finish, in this tab's localStorage, a Clear all the fence says happened: switch to
 // the generation it set and remove drawings and journals of retired generations. This
 // tab's view either is behind (then the removals already happened and repeating them
-// is harmless) or the clearing tab stopped after the fence step.
-function completeClear(current: string, retired: string[]) {
+// is harmless) or the clearing tab stopped after the fence step. Autosaves from the
+// oldest builds go too, as in Clear all itself: they carry no generation, and the
+// migration that follows would bring them back as drawings (#144, C2-4). No build
+// that knows the Clear generation writes them, so none is newer than the Clear.
+// `startup`: this is the load's first reconcile, before the editor can have work.
+function completeClear(current: string, retired: string[], startup: boolean) {
   const missingKey = readLocalValue(clearGenerationKey) === null
   const from = workGeneration()
   window.localStorage.setItem(clearGenerationKey, current)
@@ -834,10 +891,12 @@ function completeClear(current: string, retired: string[]) {
       } else if (key.startsWith(pendingPracticePrefix)) {
         const journal = JSON.parse(window.localStorage.getItem(key) ?? 'null') as { generation?: unknown } | null
         if (typeof journal?.generation !== 'string' || retired.includes(journal.generation)) window.localStorage.removeItem(key)
+      } else if (key.startsWith(legacyPracticeAutosavePrefix)) {
+        window.localStorage.removeItem(key)
       }
     } catch { /* Unreadable entries are left for the gallery's own repair. */ }
   }
-  window.dispatchEvent(new CustomEvent(generationAdoptedEvent, { detail: { from, to: current, missingKey } }))
+  window.dispatchEvent(new CustomEvent(generationAdoptedEvent, { detail: { from, to: current, missingKey, startup } }))
 }
 
 // Call while holding the work lock, before any check or write. Brings this tab's
@@ -845,24 +904,26 @@ function completeClear(current: string, retired: string[]) {
 // (see completeClear), removes drawings whose Delete committed its tombstone, and
 // writes the record of a save whose tab stopped after its fence step. With
 // `sessionIds`, only those drawings are settled. Throws when the fence cannot be read.
-async function reconcileWithFence(sessionIds?: string[]): Promise<FenceSnapshot & { generation: string }> {
+// `startup`: see completeClear.
+async function reconcileWithFence(sessionIds?: string[], startup = false): Promise<FenceSnapshot & { generation: string }> {
   let generation = workGeneration()
   let fence = await readFence(generation, sessionIds)
   if (fence.retired.includes(generation) && fence.current && !fence.retired.includes(fence.current)) {
-    completeClear(fence.current, fence.retired)
+    completeClear(fence.current, fence.retired, startup)
     generation = fence.current
     fence = await readFence(generation, sessionIds)
   }
+  const replayed = (sessionId: string) => window.dispatchEvent(new CustomEvent(recordReplayedEvent, { detail: { sessionId } }))
   for (const [sessionId, entry] of fence.entries) {
     if ('deleted' in entry) {
-      if (window.localStorage.getItem(previousWorkSessionKey(sessionId)) !== null) removeSessionRecord(sessionId)
+      if (window.localStorage.getItem(previousWorkSessionKey(sessionId)) !== null) { removeSessionRecord(sessionId); replayed(sessionId) }
       continue
     }
     if (entry.pending === undefined) continue
     const stored = storedVersion(sessionId)
     // Not yet in this view (stale, or the saving tab stopped): it is the newest
     // record, so write it. A newer record means the intent was superseded.
-    if (stored === null || (stored.revision < entry.revision)) writeSessionRecord(sessionId, entry.pending)
+    if (stored === null || (stored.revision < entry.revision)) { writeSessionRecord(sessionId, entry.pending); replayed(sessionId) }
     await finishWrite(generation, sessionId, entry.writeId)
     fence.entries.set(sessionId, { revision: entry.revision, writeId: entry.writeId })
   }
@@ -875,9 +936,12 @@ async function reconcileWithFence(sessionIds?: string[]): Promise<FenceSnapshot 
 // editor's own in-flight writes. If another tab saved since, keep the strokes as a
 // separate drawing instead of discarding them or merging stale ink. Journals from
 // before Clear all, for a drawing deleted since, or whose strokes are already saved
-// are dropped. Returns the drawing the last recovered journal went into.
-async function recoverPendingPracticeSaves() {
-  let recoveredId: string | null = null
+// are dropped. Returns, for each drawing a journal was recovered from, the drawing it
+// went into (itself, or a copy), and the drawing that was active before recovery.
+type JournalRecovery = { byDrawing: Map<string, string>; activeBefore: string | null }
+async function recoverPendingPracticeSaves(): Promise<JournalRecovery> {
+  const byDrawing = new Map<string, string>()
+  const activeBefore = readLocalValue(activePracticeKey)
   const keys = Array.from({ length: window.localStorage.length }, (_, i) => window.localStorage.key(i)).filter((key): key is string => Boolean(key?.startsWith(pendingPracticePrefix)))
   for (const key of keys) {
     try {
@@ -900,8 +964,9 @@ async function recoverPendingPracticeSaves() {
       const stored = readStoredSession(session.sessionId)
       const storedRevision = stored ? stored.revision ?? 0 : null
       // This tab's localStorage copy is behind the fence (WebKit): judging the journal
-      // against it could drop strokes as "already saved". Retry on a later load.
-      if (entry && entry.revision > (storedRevision ?? 0)) continue
+      // against it could drop strokes as "already saved". Retry on a later load. The
+      // same revision from another save counts as behind too (#144, GR-4).
+      if (fenceDiffers(entry, stored ? { revision: storedRevision!, writeId: stored.writeId } : null)) continue
       const own = Array.isArray(journal?.ownWriteIds) ? journal.ownWriteIds.filter((id): id is string => typeof id === 'string') : []
       // A journal without a writeId (older build) matches only a record without one:
       // a same-revision record from another save must not be overwritten.
@@ -910,7 +975,7 @@ async function recoverPendingPracticeSaves() {
       if (editorBase(session.sessionId, base_) !== undefined) {
         const next = { ...session, revision: (storedRevision ?? 0) + 1, writeId: createWriteId(), clearGeneration: generation }
         try {
-          await commitSessionRecord(generation, next, storedRevision)
+          await commitSessionRecord(generation, next, stored ? { revision: storedRevision!, writeId: stored.writeId } : null)
           recovered = next
         } catch (error) {
           if (!(error instanceof StaleDrawingError)) throw error
@@ -934,20 +999,30 @@ async function recoverPendingPracticeSaves() {
       }
       if (recovered) {
         window.localStorage.setItem(activePracticeKey, recovered.sessionId)
-        recoveredId = recovered.sessionId
+        byDrawing.set(session.sessionId, recovered.sessionId)
       }
       window.localStorage.removeItem(key)
     } catch { /* Retain a valid journal if quota/storage prevents recovery. */ }
   }
-  return recoveredId
+  return { byDrawing, activeBefore }
 }
 
-// onRecovered receives the drawing a pending journal was recovered into, which a
-// Practice reload should reopen instead of the drawing it had open.
-async function loadPreviousWorkSessions(isCurrentRequest: () => boolean, onRecovered?: (sessionId: string) => void) {
-  const recoveredId = await withWorkLock(async () => {
+// The drawing a Practice reload should open after journal recovery (#144, C2-8): the
+// recovery of the drawing it asked for; else, when one journal was recovered, that
+// one (the closed tab was working on it); else the drawing it asked for.
+function drawingToRestore(requested: string | null, recovery: JournalRecovery | null) {
+  const asked = requested ?? recovery?.activeBefore ?? null
+  if (!recovery || recovery.byDrawing.size === 0) return asked
+  if (asked && recovery.byDrawing.has(asked)) return recovery.byDrawing.get(asked)!
+  return recovery.byDrawing.size === 1 ? [...recovery.byDrawing.values()][0] : asked
+}
+
+// onRecovered receives what journal recovery did (see drawingToRestore). `startup`:
+// the page's first load, whose reconcile may move a fresh editor to a new generation.
+async function loadPreviousWorkSessions(isCurrentRequest: () => boolean, onRecovered?: (recovery: JournalRecovery) => void, startup = false) {
+  const recovery = await withWorkLock(async () => {
     try {
-      await reconcileWithFence()
+      await reconcileWithFence(undefined, startup)
     } catch {
       // No fence now: list what localStorage holds; keep journals for a later load.
       await migrateLegacyPracticeAutosaves()
@@ -956,20 +1031,18 @@ async function loadPreviousWorkSessions(isCurrentRequest: () => boolean, onRecov
     await migrateLegacyPracticeAutosaves()
     return recoverPendingPracticeSaves()
   })
-  if (recoveredId) onRecovered?.(recoveredId)
+  if (recovery) onRecovered?.(recovery)
   const ids = await withWorkLock(() => {
     try {
       // A tab with an old copy of the index can write it back without a drawing
-      // another tab just added; list every saved record, not only indexed ones.
-      // A record outside the index and outside the current generation is left over
-      // from before Clear all (a tab that cleared could not see it), not saved work.
+      // another tab just added; list every saved record, not only indexed ones,
+      // except leftovers from before Clear all (see inCurrentGeneration).
       const indexed = readPreviousWorkIds()
-      const generation = workGeneration()
       const unindexed = Array.from({ length: window.localStorage.length }, (_, index) => window.localStorage.key(index))
         .filter((key): key is string => Boolean(key?.startsWith(previousWorkSessionPrefix)))
         .map((key) => key.slice(previousWorkSessionPrefix.length))
         .filter((id) => !indexed.includes(id))
-        .filter((id) => { try { return readStoredSession(id)?.clearGeneration === generation } catch { return false } })
+        .filter((id) => inCurrentGeneration(window.localStorage.getItem(previousWorkSessionKey(id))))
       return [...indexed, ...unindexed]
     } catch {
       const recoveredIds = recoverPreviousWorkIdsFromSessions()
@@ -1007,7 +1080,7 @@ async function loadPreviousWorkSessions(isCurrentRequest: () => boolean, onRecov
       const generation = session.clearGeneration ?? '0'
       if (raw && !JSON.parse(raw).document && generation === workGeneration() && editorBase(session.sessionId, { revision: session.revision ?? 0, writeId: session.writeId }) !== undefined) {
         try {
-          if (!await fenceAllows(generation, session.sessionId, session.revision ?? 0)) continue
+          if (!await fenceAllows(generation, session.sessionId, { revision: session.revision ?? 0, writeId: session.writeId })) continue
           window.localStorage.setItem(previousWorkSessionKey(session.sessionId), serializeSessionRecord(session))
         } catch { /* The legacy record still loads; repair again next time. */ }
       }
@@ -1035,16 +1108,16 @@ function writePreviousWorkSession(session: SavedPracticeSession) {
 }
 
 // Call while holding the work lock. Writes `saved` (revision and writeId already
-// set) over the record at `baseRevision`: first the fence intent, then localStorage.
+// set) over the record `base` (null: none): first the fence intent, then localStorage.
 // StaleDrawingError when the fence shows another tab got there first. Any other
 // failure leaves localStorage unchanged and the fence as it was (or, if even the
 // undo fails, holding this record as pending, which a later tab writes out).
-async function commitSessionRecord(generation: string, saved: SavedPracticeSession, baseRevision: number | null) {
+async function commitSessionRecord(generation: string, saved: SavedPracticeSession, base: StoredVersion) {
   const record = serializeSessionRecord(saved)
   const writeId = saved.writeId!
   let previous
   try {
-    previous = await beginWrite(generation, saved.sessionId, baseRevision, { revision: saved.revision!, writeId, record })
+    previous = await beginWrite(generation, saved.sessionId, base, { revision: saved.revision!, writeId, record })
   } catch (error) {
     throw error instanceof FenceRejectedError ? new StaleDrawingError() : error
   }
@@ -1061,24 +1134,29 @@ async function commitSessionRecord(generation: string, saved: SavedPracticeSessi
 // `base` describes the record the editor builds on (see SaveBase). The write happens
 // only if both localStorage and the fence still agree; otherwise StaleDrawingError,
 // and the caller shows the conflict. Pass `writeId` to know it before the write lands.
-// `adoptGeneration`: a new drawing whose editor started with no generation key may
-// move to the generation a Clear all set (see reconcileWithFence).
-async function savePreviousWorkSession(session: SavedPracticeSession, base: SaveBase, generation: string, isCurrent: () => boolean = () => true, writeId = createWriteId(), adoptGeneration = false) {
+// The editor's generation changes only by adoption at startup (see generationAdoptedEvent).
+async function savePreviousWorkSession(session: SavedPracticeSession, base: SaveBase, generation: string, isCurrent: () => boolean = () => true, writeId = createWriteId()) {
   return withWorkLock(async () => {
     if (!isCurrent()) return null
     await reconcileWithFence([session.sessionId])
-    const target = adoptGeneration && generation === '0' && base.revision === null ? workGeneration() : generation
-    if (workGeneration() !== target) throw new StaleDrawingError()
+    if (workGeneration() !== generation) throw new StaleDrawingError()
     const stored = editorBase(session.sessionId, base)
     if (stored === undefined) throw new StaleDrawingError()
-    const saved = { ...session, clearGeneration: target, revision: (stored?.revision ?? 0) + 1, writeId }
-    await commitSessionRecord(target, saved, stored?.revision ?? null)
+    const saved = { ...session, clearGeneration: generation, revision: (stored?.revision ?? 0) + 1, writeId }
+    await commitSessionRecord(generation, saved, stored)
     return saved
   })
 }
 
 async function deletePreviousWorkSession(sessionId: string, preserveImageId?: string) {
   const deletedSession = await withWorkLock(async () => {
+    // Settle this tab's view first, so the record read below (and its image) is the
+    // newest, not a stale copy (#144, GR-8). A failure fails the Delete, retryably.
+    try {
+      await reconcileWithFence([sessionId])
+    } catch (error) {
+      if (!(error instanceof FenceUnavailableError)) throw error
+    }
     const rawSession = window.localStorage.getItem(previousWorkSessionKey(sessionId))
     const deletedSession = (() => {
       try {
@@ -1107,7 +1185,7 @@ async function deletePreviousWorkSession(sessionId: string, preserveImageId?: st
 }
 
 async function deleteAllPreviousWorkSessions() {
-  await withWorkLock(async () => {
+  return withWorkLock(async () => {
     const nextGeneration = createPracticeSessionId()
     // Retire first: once it commits no tab can save into the old generation, however
     // old its localStorage copy, and a tab that sees the old generation finishes this
@@ -1116,6 +1194,25 @@ async function deleteAllPreviousWorkSessions() {
       await retireGeneration(workGeneration(), nextGeneration)
     } catch (error) {
       if (!(error instanceof FenceUnavailableError)) throw error
+    }
+    // Then the photos, still before any tab can see the new generation (#144, GR-2,
+    // C2-6). Save a copy writes its photo only once it reads the new generation, so
+    // no photo written for the new generation can be wiped here. A failed wipe does
+    // not stop the Clear; it is reported, and orphan cleanup retries it.
+    let imageCleanupPending = false
+    try {
+      await queueUploadedImageWrite(async () => {
+        activeUploadedImageIds.clear()
+        const db = await openUploadedImageDb()
+        await new Promise<void>((resolve, reject) => {
+          const tx = db.transaction(uploadedImageStoreName, 'readwrite')
+          tx.objectStore(uploadedImageStoreName).clear()
+          tx.oncomplete = () => resolve()
+          tx.onerror = () => reject(tx.error ?? new Error('Could not clear image storage'))
+        })
+      })
+    } catch {
+      imageCleanupPending = true
     }
     window.localStorage.setItem(clearGenerationKey, nextGeneration)
     const ownedSessionKeys = Array.from({ length: window.localStorage.length }, (_, index) => window.localStorage.key(index))
@@ -1134,23 +1231,8 @@ async function deleteAllPreviousWorkSessions() {
     window.localStorage.removeItem(parentSetupSeenKey)
     window.localStorage.removeItem(savedAlignmentKey)
     window.localStorage.removeItem(modePreferenceKey)
+    return { imageCleanupPending }
   })
-
-  try {
-    await queueUploadedImageWrite(async () => {
-      activeUploadedImageIds.clear()
-      const db = await openUploadedImageDb()
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(uploadedImageStoreName, 'readwrite')
-        tx.objectStore(uploadedImageStoreName).clear()
-        tx.oncomplete = () => resolve()
-        tx.onerror = () => reject(tx.error ?? new Error('Could not clear image storage'))
-      })
-    })
-    return { imageCleanupPending: false }
-  } catch {
-    return { imageCleanupPending: true }
-  }
 }
 
 function formatPreviousWorkDate(value: string) {
@@ -1797,8 +1879,8 @@ function App() {
     const isCurrentRequest = () => !cancelled && requestGeneration === practiceRequestGenerationRef.current
       && operationGeneration === previousWorkOperationGenerationRef.current && !drawingPreferencesClearInProgressRef.current
     const task = window.setTimeout(() => {
-      let recoveredId: string | null = null
-      void loadPreviousWorkSessions(isCurrentRequest, (sessionId) => { recoveredId = sessionId }).then(async (sessions) => {
+      let recovery: JournalRecovery | null = null
+      void loadPreviousWorkSessions(isCurrentRequest, (result) => { recovery = result }, true).then(async (sessions) => {
         if (!cancelled && operationGeneration === previousWorkOperationGenerationRef.current && !drawingPreferencesClearInProgressRef.current) {
           // Hydration may finish after a newer drawing has already autosaved.
           // Keep those newer in-memory records in the gallery as well.
@@ -1806,7 +1888,7 @@ function App() {
           // A pending journal recovered on this load (in place or as a copy) is the
           // drawing the closed tab was working on: reopen it, not the one recorded before.
           const restoringPractice = Boolean(initialPracticeRequest) || modeRef.current === 'practice'
-          const restoreId = restoringPractice ? recoveredId ?? initialPracticeRequest ?? readLocalValue(activePracticeKey) : null
+          const restoreId = restoringPractice ? drawingToRestore(initialPracticeRequest, recovery) ?? readLocalValue(activePracticeKey) : null
           if (restoreId && isCurrentRequest()) {
             const active = sessions.find((session) => session.sessionId === restoreId)
             if (active) await restorePracticeOnLoad(active, isCurrentRequest)
@@ -2493,6 +2575,9 @@ function App() {
     previousWorkOperationGenerationRef.current += 1
     uploadOperationGenerationRef.current += 1
     resetUploadCleanup()
+    // Kept to put back if the Clear fails: then nothing was cleared (#144, GR-7).
+    const keptUpload = uploadedImage
+    const keptUploadSignature = uploadedImageSaveSignatureRef.current
     setUploadedImage(null)
     uploadedImageSaveSignatureRef.current = ''
 
@@ -2514,7 +2599,11 @@ function App() {
         setTraceSurface('camera')
         if (imageCleanupPending) window.alert('Saved drawings were cleared, but this browser could not finish removing stored image files. Use Clear local work again to retry.')
       })
-      .catch(() => window.alert('TraceBuddy could not clear all local work. Try again in a moment.'))
+      .catch(() => {
+        setUploadedImage((current) => current ?? keptUpload)
+        if (!uploadedImageSaveSignatureRef.current) uploadedImageSaveSignatureRef.current = keptUploadSignature
+        window.alert('TraceBuddy could not clear all local work. Try again in a moment.')
+      })
       .finally(() => {
         drawingPreferencesClearInProgressRef.current = false
         setDrawingPreferencesClearInProgress(false)
@@ -4231,7 +4320,19 @@ function PracticeScreen({
   // in flight: its record can be in localStorage before revisionRef catches up (#143).
   const ownWriteIdsRef = useRef(new Set<string>())
   // No generation key existed when this drawing started (see generationAdoptedEvent).
+  // Disarmed for good once the editor has strokes, a stamp or a photo (#144, GR-1).
   const generationAdoptableRef = useRef(readLocalValue(clearGenerationKey) === null)
+  // Bumped whenever the editor moves to another drawing (load, Clear all, Save a
+  // copy): a save of the previous drawing that lands later must not touch it (C2-3).
+  const editorEpochRef = useRef(0)
+  // Saves queued or running. While one is, the last completed save does not show
+  // what storage will hold, so a canvas equal to it still needs saving (C2-2).
+  const savesInFlightRef = useRef(0)
+  // The newest queued write and the request allowed to commit under the lock. A
+  // newer request for exactly the same drawing state joins that write instead of
+  // writing it a second time, and keeps it committable (#144, GR-3).
+  const pendingCommitRef = useRef<{ requestId: number; key: string; epoch: number; generation: number; commit: Promise<SavedPracticeSession | null> } | null>(null)
+  const committableRequestRef = useRef(0)
   // Snapshot order, so a finished save removes only a journal it covers.
   const snapshotSeqRef = useRef(0)
   const journalSeqRef = useRef<number | null>(null)
@@ -4287,6 +4388,7 @@ function PracticeScreen({
     async function resetPracticeSession() {
       await Promise.resolve()
       if (cancelled) return
+      editorEpochRef.current += 1
 
       activePathRef.current = ''
       activePointsRef.current = []
@@ -4349,6 +4451,13 @@ function PracticeScreen({
     }
   }, [initialSession, sourceResetKey])
 
+  const editorHasWork = useCallback(() => strokesRef.current.length > 0 || drawingRef.current || Boolean(stampRef.current) || practiceSourceRef.current.kind === 'upload', [])
+  // A drawing with work is never adopted into a new generation (GR-1), even if the
+  // work is undone later: it was started before this tab learned of the Clear.
+  useEffect(() => {
+    if (strokes.length > 0 || stamp || practiceSource.kind === 'upload') generationAdoptableRef.current = false
+  }, [practiceSource.kind, stamp, strokes.length])
+
   useEffect(() => {
     // Another tab saved, deleted or cleared this drawing: stop saving here and show
     // the conflict. The writeId comparison also catches a save at the same revision;
@@ -4365,18 +4474,33 @@ function PracticeScreen({
       if (event.key === clearGenerationKey || event.key === previousWorkSessionKey(sessionIdRef.current) || event.key === null) check()
     }
     // This tab itself finished a Clear all whose generation key it could not see
-    // (lost, or not yet copied here). A drawing with nothing saved yet continues in
-    // the new generation; anything saved before belongs to the cleared one.
+    // (lost, or not yet copied here). Only the page's first load may move the editor
+    // to the new generation, and only while it is still empty: strokes drawn before
+    // this tab learned of the Clear are pre-Clear work, which must show the conflict
+    // rather than save as new (#144, GR-1). Anything saved before belongs to the
+    // cleared generation either way.
     const onAdopted = (event: Event) => {
-      const { from, to, missingKey } = (event as CustomEvent<{ from: string; to: string; missingKey: boolean }>).detail
-      if (missingKey && from === clearGenerationRef.current && generationAdoptableRef.current && revisionRef.current === null && !persistedSessionRef.current) clearGenerationRef.current = to
+      const { from, to, missingKey, startup } = (event as CustomEvent<{ from: string; to: string; missingKey: boolean; startup: boolean }>).detail
+      if (editorHasWork()) generationAdoptableRef.current = false
+      if (startup && missingKey && from === clearGenerationRef.current && generationAdoptableRef.current && revisionRef.current === null && !persistedSessionRef.current) clearGenerationRef.current = to
       else check()
+    }
+    // This tab wrote or removed the drawing's record while settling another tab's
+    // stopped save or Delete; no storage event reports that here (C2-5).
+    const onReplayed = (event: Event) => {
+      if ((event as CustomEvent<{ sessionId: string }>).detail.sessionId === sessionIdRef.current) check()
     }
     window.addEventListener('storage', onStorage)
     window.addEventListener('focus', check)
     window.addEventListener(generationAdoptedEvent, onAdopted)
-    return () => { window.removeEventListener('storage', onStorage); window.removeEventListener('focus', check); window.removeEventListener(generationAdoptedEvent, onAdopted) }
-  }, [])
+    window.addEventListener(recordReplayedEvent, onReplayed)
+    return () => {
+      window.removeEventListener('storage', onStorage)
+      window.removeEventListener('focus', check)
+      window.removeEventListener(generationAdoptedEvent, onAdopted)
+      window.removeEventListener(recordReplayedEvent, onReplayed)
+    }
+  }, [editorHasWork])
 
   const materializeActiveStroke = useCallback((): PracticeStroke | null => {
     if (!drawingRef.current) return null
@@ -4391,6 +4515,7 @@ function PracticeScreen({
     const generation = saveGenerationRef.current
     // A replacement autosave must retain an explicitly finished empty page too.
     if (finishEmpty) preserveEmptyDraftRef.current = true
+    const epoch = editorEpochRef.current
     const save = async (): Promise<SaveOutcome> => {
       if (conflictRef.current) return 'failed'
       if (!autosaveReadyRef.current) return 'failed'
@@ -4433,20 +4558,33 @@ function PracticeScreen({
         brushToolId,
       }
 
+      // The two shortcuts below hold only while no save is queued or running: an
+      // older save still in flight (Undo after its fence step) can land, or be
+      // finished by the next tab, after this one, so the canvas must be saved and
+      // journaled again (#144, C2-2). Without one in flight, the canvas is what
+      // storage holds, and a journal of a later, unsaved state (Undo back to the
+      // saved drawing) must not bring that state back on reload (GR-6).
+      const settledOnScreen = () => {
+        if (journalSeqRef.current !== null) {
+          try { window.localStorage.removeItem(journalKeyRef.current) } catch { /* Recovery drops a journal it finds already saved. */ }
+          journalSeqRef.current = null
+        }
+        setSaveStatus('saved')
+      }
+      const saving = savesInFlightRef.current > 0
       // New empty drafts do not belong in Previous Work. Persisted sessions still
       // save an empty snapshot after Undo/Clear so old ink cannot reappear.
-      if (!preserveEmptyDraftRef.current && snapshotStrokes.length === 0 && !stampRef.current && !persistedSessionRef.current) {
-        setSaveStatus('saved')
+      if (!saving && !preserveEmptyDraftRef.current && snapshotStrokes.length === 0 && !stampRef.current && !persistedSessionRef.current) {
+        settledOnScreen()
         return 'empty'
       }
       const nextSignature = makePracticeSaveSignature(savedSession)
-      if (nextSignature === lastSavedSignatureRef.current) {
-        setSaveStatus('saved')
+      if (!saving && nextSignature === lastSavedSignatureRef.current) {
+        settledOnScreen()
         return 'committed'
       }
 
-      const adoptGeneration = generationAdoptableRef.current && revisionRef.current === null && !persistedSessionRef.current
-      const editorGeneration = adoptGeneration && clearGenerationRef.current === '0' ? workGeneration() : clearGenerationRef.current
+      const editorGeneration = clearGenerationRef.current
       // pagehide cannot await a queued Web Lock. A tab-private journal is written
       // synchronously before this async function yields. Recovery checks both
       // generation and base under the lock; it never merges stale ink. The base is
@@ -4469,16 +4607,40 @@ function PracticeScreen({
       try {
         if (generation !== saveGenerationRef.current || requestId !== saveRequestRef.current) return 'superseded'
         setSaveStatus('saving')
-        const commit = commitQueueRef.current.catch(() => undefined).then(async () => {
-          const writeId = createWriteId()
-          // Known as this editor's before it can appear in localStorage.
-          ownWriteIdsRef.current.add(writeId)
-          const committed = await savePreviousWorkSession(savedSession, { revision: revisionRef.current, writeId: writeIdRef.current, own: ownWriteIdsRef.current }, clearGenerationRef.current, () => !conflictRef.current && generation === saveGenerationRef.current && requestId === saveRequestRef.current, writeId, adoptGeneration)
-          if (committed) { revisionRef.current = committed.revision; writeIdRef.current = committed.writeId; clearGenerationRef.current = committed.clearGeneration ?? clearGenerationRef.current }
-          return committed
-        })
-        commitQueueRef.current = commit
+        const key = JSON.stringify([nextSignature, savedSession.title, savedSession.activityId ?? null, savedSession.document])
+        const queued = pendingCommitRef.current
+        let commit: Promise<SavedPracticeSession | null>
+        if (queued && queued.key === key && queued.epoch === epoch && queued.generation === generation) {
+          // This exact state is already queued or being written: wait for that write.
+          committableRequestRef.current = queued.requestId
+          commit = queued.commit
+        } else {
+          committableRequestRef.current = requestId
+          savesInFlightRef.current += 1
+          commit = commitQueueRef.current.catch(() => undefined).then(async () => {
+            const writeId = createWriteId()
+            // Known as this editor's before it can appear in localStorage.
+            ownWriteIdsRef.current.add(writeId)
+            const committed = await savePreviousWorkSession(savedSession, { revision: revisionRef.current, writeId: writeIdRef.current, own: ownWriteIdsRef.current }, clearGenerationRef.current, () => !conflictRef.current && generation === saveGenerationRef.current && requestId === committableRequestRef.current, writeId)
+            // Updated here, in the step that ends "in flight", so a request made right
+            // after sees this state as saved rather than writing it again.
+            if (committed && epoch === editorEpochRef.current) {
+              revisionRef.current = committed.revision; writeIdRef.current = committed.writeId; clearGenerationRef.current = committed.clearGeneration ?? clearGenerationRef.current
+              persistedSessionRef.current = true
+              lastSavedSignatureRef.current = nextSignature
+            }
+            return committed
+          }).finally(() => { savesInFlightRef.current -= 1 })
+          const entry = { requestId, key, epoch, generation, commit }
+          pendingCommitRef.current = entry
+          const settledCommit = () => { if (pendingCommitRef.current === entry) pendingCommitRef.current = null }
+          commit.then(settledCommit, settledCommit)
+          commitQueueRef.current = commit
+        }
         const committed = await commit
+        // The editor moved to another drawing meanwhile (Clear all, Save a copy):
+        // this save belongs to the old one and must not mark the new one saved.
+        if (epoch !== editorEpochRef.current) return 'superseded'
         if (!committed) return generation === saveGenerationRef.current && requestId !== saveRequestRef.current ? 'superseded' : 'failed'
         // Remove the journal only if this save covers it: a journal written after
         // this snapshot (pagehide while this save was waiting) holds newer strokes.
@@ -4491,8 +4653,9 @@ function PracticeScreen({
         lastSavedSignatureRef.current = nextSignature
         if (copyTitle !== null && pendingCopyTitleRef.current === copyTitle) { pendingCopyTitleRef.current = null; setSessionTitle(copyTitle) }
         // Another tab may have written after this save released the lock; its
-        // conflict notice must stay up rather than be replaced by Saved.
-        setSaveStatus(conflictRef.current ? 'conflict' : 'saved')
+        // conflict notice must stay up rather than be replaced by Saved. A newer
+        // save of this drawing still running reports for itself (GR-7).
+        setSaveStatus(conflictRef.current ? 'conflict' : requestId === saveRequestRef.current ? 'saved' : 'saving')
         sessionUpdatedAtRef.current = committed.updatedAt
         onSessionSaved(committed)
         return 'committed'
@@ -4703,6 +4866,7 @@ function PracticeScreen({
       return
     }
 
+    generationAdoptableRef.current = false
     const point = pointFromEvent(event)
     const path = `M ${point.x} ${point.y}`
     activePathRef.current = path
@@ -4826,7 +4990,7 @@ function PracticeScreen({
 
   const clearPractice = async () => {
     if (conflictRef.current) return
-    const deletedSessionId = persistedSessionRef.current ? sessionIdRef.current : null
+    editorEpochRef.current += 1
     autosaveReadyRef.current = false
     saveGenerationRef.current += 1
     saveRequestRef.current += 1
@@ -4834,6 +4998,11 @@ function PracticeScreen({
       window.clearTimeout(autosaveTimeoutRef.current)
       autosaveTimeoutRef.current = null
     }
+    // A save already past its checks (a first save, say, whose fence step committed)
+    // can still land after this. Wait for it, then delete whatever reached storage:
+    // any save this editor started for the drawing counts (#144, C2-3).
+    await commitQueueRef.current.catch(() => undefined)
+    const deletedSessionId = persistedSessionRef.current || ownWriteIdsRef.current.size > 0 ? sessionIdRef.current : null
     if (deletedSessionId) {
       try {
         const { imageCleanupPending } = await deletePreviousWorkSession(deletedSessionId, uploadedImage?.imageId)
@@ -4846,6 +5015,8 @@ function PracticeScreen({
       }
     }
 
+    // A pagehide journal of the cleared strokes must not bring them back on reload.
+    try { window.localStorage.removeItem(journalKeyRef.current) } catch { /* A journal of a deleted drawing is dropped on recovery. */ }
     cancelActivePathUpdate()
     activePathRef.current = ''
     activePointsRef.current = []
@@ -4949,6 +5120,10 @@ function PracticeScreen({
   // the photo is written again: another tab's Delete or Clear may have removed it.
   async function saveConflictCopy() {
     if (!conflictRef.current) return
+    // The clicked button disappears as the notice turns into Saving…; move focus to
+    // the status first, so it never falls back to the page meanwhile (#144, GR-10).
+    saveStatusRef.current?.focus()
+    editorEpochRef.current += 1
     const now = new Date().toISOString()
     pendingCopyTitleRef.current ??= `${sessionTitle} copy`
     forceImageWriteRef.current = true

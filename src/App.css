@@ -1890,6 +1890,7 @@ button.active:disabled {
   border-radius: 999px;
   background: #fffaf2;
   color: inherit;
+  cursor: pointer;
   font-weight: 950;
   text-decoration: none;
   overflow-wrap: anywhere;
@@ -3824,7 +3825,7 @@ input::placeholder { color: var(--muted); opacity: 1; }
 .keepsake-stamps > div { display: flex; flex-wrap: wrap; gap: var(--space-2); }
 .keepsake-stamps button { display: grid; place-items: center; min-width: 56px; min-height: 56px; padding: var(--space-2); background: var(--paper); color: var(--coral-dark); border: 2px solid var(--line); border-radius: var(--radius-control); }
 .keepsake-stamps button[aria-pressed='true'] { background: var(--peach); border-color: var(--coral-dark); }
-.keepsake-save-status button { min-width: 44px; min-height: 44px; font: inherit; color: var(--ink); background: var(--peach); border: 1px solid var(--line); border-radius: var(--radius-control); }
+.keepsake-save-status button { min-width: 44px; min-height: 44px; font: inherit; color: var(--ink); background: var(--peach); border: 1px solid var(--line); border-radius: var(--radius-control); cursor: pointer; }
 .keepsake-dialog button { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 .keepsake-actions > button { min-height: 56px; flex: 1 1 9rem; }
 .keepsake-dialog[data-open='false'] { opacity: 0; transform: scale(.97); transition-duration: 150ms; }

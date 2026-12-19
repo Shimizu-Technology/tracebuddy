@@ -38,7 +38,9 @@ const fenceDbName = 'tracebuddy-work-fence'
 const fenceStoreName = 'fence'
 const retiredKey = 'retired-generations'
 const currentKey = 'current-generation'
-const maxRetiredGenerations = 64
+// A bound, not a working limit: one id per Clear all, so a browser reaches it only
+// after thousands of Clears (#144, GR-13).
+const maxRetiredGenerations = 4096
 
 export type SessionFence = { revision: number; writeId?: string; pending?: string } | { deleted: true }
 export type FenceSnapshot = { retired: string[]; current?: string; entries: Map<string, SessionFence> }
@@ -46,18 +48,16 @@ export type FenceSnapshot = { retired: string[]; current?: string; entries: Map<
 // The fence shows another tab moved this drawing past the caller's base, deleted
 // it, or retired its generation.
 export class FenceRejectedError extends Error {}
-// This browser has no usable IndexedDB at all (not a passing failure). No tab of
-// this build can save here then, so Delete and Clear do not need a marker.
+// This browser has no IndexedDB at all: the API is absent. No tab of this build can
+// save here then, so Delete and Clear do not need a marker. Any error from open()
+// (SecurityError, InvalidStateError, ...) is not proof of that: one tab failing to
+// open does not mean another cannot, so those fail the operation (#144, C2-9).
 export class FenceUnavailableError extends Error {}
 
 let fenceDbPromise: Promise<IDBDatabase> | null = null
 
 export function fenceSupported() {
   try { return typeof window.indexedDB === 'object' && window.indexedDB !== null } catch { return false }
-}
-
-function unavailable(error: unknown) {
-  return error instanceof DOMException && ['SecurityError', 'InvalidStateError', 'NotSupportedError'].includes(error.name)
 }
 
 function openFenceDb() {
@@ -68,7 +68,7 @@ function openFenceDb() {
     try {
       request = window.indexedDB.open(fenceDbName, 1)
     } catch (error) {
-      reject(unavailable(error) ? new FenceUnavailableError(String(error)) : error)
+      reject(error)
       return
     }
     request.onupgradeneeded = () => {
@@ -82,7 +82,7 @@ function openFenceDb() {
       db.onversionchange = () => { db.close(); if (fenceDbPromise === opening) fenceDbPromise = null }
       resolve(db)
     }
-    request.onerror = () => reject(unavailable(request.error) ? new FenceUnavailableError(String(request.error)) : request.error ?? new Error('Could not open the save fence'))
+    request.onerror = () => reject(request.error ?? new Error('Could not open the save fence'))
     request.onblocked = () => reject(new Error('Save fence upgrade was blocked'))
   })
   fenceDbPromise = opening
@@ -176,17 +176,29 @@ export async function readFence(generation: string, sessionIds?: string[]): Prom
   })
 }
 
+// The fence entry shows a different write than `base` (the record a tab builds on,
+// null when there is none): a newer revision, a Delete, or the same revision written
+// by another save (#144, GR-4). A record without a writeId was written by an older
+// build, which leaves the fence behind; only the revision can be compared then.
+export function fenceDiffers(entry: SessionFence | undefined, base: { revision: number; writeId?: string } | null) {
+  if (!entry) return false
+  if ('deleted' in entry) return true
+  const revision = base?.revision ?? 0
+  if (entry.revision !== revision) return entry.revision > revision
+  return base !== null && base.writeId !== undefined && entry.writeId !== undefined && entry.writeId !== base.writeId
+}
+
 // Call while holding the work lock, before writing `next` to localStorage. Rejects
-// with FenceRejectedError when another tab already moved this drawing past
-// `baseRevision` (null: no saved record), deleted it, or retired the generation.
-// Otherwise records the write as pending, with the exact record, and commits.
-// Returns the previous entry for undoWrite.
-export async function beginWrite(generation: string, sessionId: string, baseRevision: number | null, next: { revision: number; writeId: string; record: string }) {
+// with FenceRejectedError when another tab already wrote this drawing over `base`
+// (see fenceDiffers), deleted it, or retired the generation. Otherwise records the
+// write as pending, with the exact record, and commits. Returns the previous entry
+// for undoWrite.
+export async function beginWrite(generation: string, sessionId: string, base: { revision: number; writeId?: string } | null, next: { revision: number; writeId: string; record: string }) {
   return withFenceTransaction('readwrite', async (store) => {
     if ((await readRetired(store)).includes(generation)) throw new FenceRejectedError()
     const value = await request(store.get(sessionKey(generation, sessionId)))
     const previous = isSessionFence(value) ? value : undefined
-    if (previous && ('deleted' in previous || previous.revision > (baseRevision ?? 0))) throw new FenceRejectedError()
+    if (fenceDiffers(previous, base)) throw new FenceRejectedError()
     await request(store.put({ revision: next.revision, writeId: next.writeId, pending: next.record } satisfies SessionFence, sessionKey(generation, sessionId)))
     return previous
   })
@@ -237,11 +249,19 @@ export async function retireGeneration(cleared: string, next: string) {
   })
 }
 
+// Read-only: the records of saves whose localStorage write is not confirmed, in every
+// generation. They own their uploaded images until written out (#144, C2-1).
+export async function readPendingRecords() {
+  return withFenceTransaction('readonly', async (store) => {
+    const values = await request(store.getAll(IDBKeyRange.bound('session:', 'session:\uffff')))
+    return values.flatMap((value) => isSessionFence(value) && !('deleted' in value) && typeof value.pending === 'string' ? [value.pending] : [])
+  })
+}
+
 // Read-only: false when the fence shows a newer revision, a delete or a retired
 // generation than `revision`. For writes that keep the revision (repairs).
-export async function fenceAllows(generation: string, sessionId: string, revision: number) {
+export async function fenceAllows(generation: string, sessionId: string, base: { revision: number; writeId?: string }) {
   const fence = await readFence(generation, [sessionId])
   if (fence.retired.includes(generation)) return false
-  const entry = fence.entries.get(sessionId)
-  return !entry || (!('deleted' in entry) && entry.revision <= revision)
+  return !fenceDiffers(fence.entries.get(sessionId), base)
 }

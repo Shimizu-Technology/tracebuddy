@@ -16,13 +16,9 @@ const repeat = repeatText === undefined ? 1 : Number(repeatText)
 if (!Number.isSafeInteger(repeat)) throw new Error(`CHECK_REPEAT is too large: ${repeatText}`)
 const output = process.env.CHECK_EVIDENCE
 const url = process.env.CHECK_URL || 'http://127.0.0.1:4173'
-const server = await ({ chromium, webkit }[engine]).launchServer({ headless: true, ...(engine === 'chromium' && process.env.CHECK_CHROME ? { executablePath: process.env.CHECK_CHROME } : {}) })
-const pid = server.process().pid
-const life = (action) => { browserLifecycle(action, pid) }
-life('claim')
-const browser = await ({ chromium, webkit }[engine]).connect(server.wsEndpoint())
+// The browser starts only once the selected tests are known (see the end of the file).
+let browser
 const results = [], errors = []
-if (output) mkdirSync(output, { recursive: true })
 const pause = (ms = 100) => new Promise((r) => setTimeout(r, ms))
 async function page(context, hash = 'practice') {
   const p = await context.newPage()
@@ -201,6 +197,73 @@ async function nudgeGallery(p, settle = 800) {
   await p.evaluate(() => window.dispatchEvent(new StorageEvent('storage', { key: 'tracebuddy.previousWork.v1.index' })))
   await pause(settle)
 }
+const generationKey = 'tracebuddy.work.clearGeneration.v1'
+// The uploaded-image record ids in this origin's image database.
+async function imageIds(p) {
+  return p.evaluate(() => new Promise((resolve, reject) => {
+    const open = indexedDB.open('tracebuddy-uploaded-images', 1)
+    open.onerror = () => reject(open.error)
+    open.onupgradeneeded = () => { if (!open.result.objectStoreNames.contains('uploaded-images')) open.result.createObjectStore('uploaded-images', { keyPath: 'imageId' }) }
+    open.onsuccess = () => {
+      const db = open.result, keys = db.transaction('uploaded-images', 'readonly').objectStore('uploaded-images').getAllKeys()
+      keys.onsuccess = () => { db.close(); resolve(keys.result) }
+      keys.onerror = () => reject(keys.error)
+    }
+  }))
+}
+// Write fence values directly, as a tab that stopped right after its fence step left them.
+async function putFence(p, values) {
+  await p.evaluate((entries) => new Promise((resolve, reject) => {
+    const open = indexedDB.open('tracebuddy-work-fence', 1)
+    open.onerror = () => reject(open.error)
+    open.onupgradeneeded = () => { if (!open.result.objectStoreNames.contains('fence')) open.result.createObjectStore('fence') }
+    open.onsuccess = () => {
+      const db = open.result, tx = db.transaction('fence', 'readwrite')
+      for (const [key, value] of entries) tx.objectStore('fence').put(value, key)
+      tx.oncomplete = () => { db.close(); resolve() }
+      tx.onabort = () => reject(tx.error)
+    }
+  }), Object.entries(values))
+}
+// Hold the start of this tab's next uploaded-image write transaction (Clear's wipe):
+// the app's transaction is recorded, and runs for real only at releaseImageWipe().
+async function gateImageWipe(p) {
+  await p.evaluate(() => {
+    const original = IDBDatabase.prototype.transaction
+    window.__wipeHeld = null
+    IDBDatabase.prototype.transaction = function (names, mode, ...rest) {
+      if (this.name !== 'tracebuddy-uploaded-images' || mode !== 'readwrite' || window.__wipeHeld) return original.call(this, names, mode, ...rest)
+      const db = this, ops = []
+      const fake = { oncomplete: null, onerror: null, error: null, objectStore: (name) => ({ clear: () => { ops.push([name, 'clear']); return {} }, put: (value) => { ops.push([name, 'put', value]); return {} }, delete: (key) => { ops.push([name, 'delete', key]); return {} } }) }
+      window.__wipeHeld = () => {
+        IDBDatabase.prototype.transaction = original
+        const tx = original.call(db, names, mode, ...rest)
+        for (const [name, op, arg] of ops) tx.objectStore(name)[op](arg)
+        tx.oncomplete = (event) => fake.oncomplete?.(event)
+        tx.onerror = (event) => { fake.error = tx.error; fake.onerror?.(event) }
+      }
+      return fake
+    }
+  })
+}
+async function uploadAndPractice(p) {
+  await p.locator('.picker-alternates > summary').click()
+  await p.locator('input[type=file]').setInputFiles(new URL('./fixtures/cleanup-photo.svg', import.meta.url).pathname)
+  await p.locator('.trace-screen').waitFor()
+  if (await p.locator('.setup-coach-backdrop').isVisible()) await button(p, 'Close for now')
+  await button(p, 'Practice on screen')
+}
+// Open the first drawing in My drawings and require its photo to load.
+async function resumeShowsPhoto(p) {
+  const dialogs = []
+  p.on('dialog', (dialog) => { dialogs.push(dialog.message()); void dialog.accept() })
+  await pictures(p); await button(p, 'Resume', p.locator('.previous-work-card').first())
+  for (let i = 0; i < 160 && !dialogs.length && !await p.locator('.practice-document').isVisible(); i++) await pause(50)
+  assert.deepEqual(dialogs, [], 'the drawing reopens without an image error')
+  await p.locator('.practice-document').waitFor(); await pause(400)
+  assert((await p.locator('.practice-guide-image').first().getAttribute('href')).startsWith('data:image'), 'the drawing shows its photo')
+}
+async function undo(p) { await p.locator('.compact-child-tools').getByRole('button', { name: 'Undo', exact: true }).click() }
 function recordFixture(sessionId, title, clearGeneration) {
   const now = new Date().toISOString()
   return { version: 2, sessionId, title, clearGeneration, revision: 1, createdAt: now, updatedAt: now, document: { width: 1000, height: 1000 }, source: { kind: 'drawing', drawingId: 'guam-outline', drawingName: title, drawingTheme: 'Places' }, strokes: [{ path: 'M 100 100 L 400 400', color: '#123456', width: 12, opacity: 0.9, mode: 'draw' }], guideOpacity: 0.26, guideOnTop: true, markerColor: '#123456', markerWidth: 12, brushToolId: 'marker' }
@@ -252,10 +315,11 @@ async function checkConcurrentSave(editors) {
   }
 }
 async function shot(p, name) { if (output) await p.screenshot({ path: `${output}/${engine}-${name}.png` }) }
-let selected = 0
-async function test(id, run) {
-  if (only && !id.includes(only)) return
-  selected++
+// Tests register here and run after every one is known, so a CHECK_ONLY that
+// matches nothing fails before a browser is launched (#144, GR-9).
+const tests = []
+function test(id, run) { tests.push({ id, run }) }
+async function runTest(id, run) {
   let passed = 0, firstError = null
   for (let attempt = 1; attempt <= repeat; attempt++) {
     const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, serviceWorkers: 'block' })
@@ -289,7 +353,7 @@ async function contain(p, selector) {
   }))
   assert.deepEqual(failures, [])
 }
-try {
+{
   await test('B01 stale editor stops; clear cannot resurrect', async (c) => {
     const a = await page(c); await draw(a)
     const b = await page(c); await b.locator('.practice-document').waitFor(); await pause(600)
@@ -320,9 +384,14 @@ try {
     const editors = [a, b]
     await Promise.all(editors.map(observeDrawingWrites))
     // Hold the lock until both tabs have queued a write, so they contend back to back.
+    // One whole stroke per tab, one tab at a time (#144, GR-3): input to one tab can
+    // hide the other (real Chrome tabs), and the save that hiding starts would hold
+    // half a stroke, then write again once the stroke ends. Every save a tab queues
+    // after its stroke holds the same whole history, so it joins one write.
     await holdWorkLock(a)
     try {
-      await Promise.all([draw(a, .1, 0), draw(b, .2, 0)])
+      await draw(a, .1, 0)
+      await draw(b, .2, 0)
       await waitForPendingWorkLocks(a, [a, b])
     } finally {
       await a.evaluate(() => window.__releaseWorkLock())
@@ -675,9 +744,9 @@ try {
   await test('B01 losing the generation key does not block saving (G3)', async (c) => {
     const a = await page(c, 'home'); await pictures(a); a.once('dialog', (d) => d.accept()); await button(a, 'Clear local work')
     await a.waitForFunction(() => Boolean(localStorage.getItem('tracebuddy.work.clearGeneration.v1')))
-    // localStorage is lost while IndexedDB (and the fence) survives.
+    // localStorage is lost while IndexedDB (and the fence) survives; the app loads again.
     await a.evaluate(() => localStorage.clear())
-    await a.goto(`${url}/#practice`); await a.locator('.practice-document').waitFor(); await pause(400)
+    await a.goto(`${url}/#practice`); await a.reload(); await a.locator('.practice-document').waitFor(); await pause(400)
     await draw(a); await settled(a)
     assert.equal(await conflictShown(a), false)
     await a.locator('.practice-save-status.saved').waitFor()
@@ -685,7 +754,15 @@ try {
     await a.reload(); await a.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' })
     await draw(a, .1); await a.locator('.practice-save-status.saved').waitFor()
     assert.equal((await work(a))[0].strokes.length, 2)
-    return 'A retired fallback generation rolls forward to the generation the fence knows.'
+    // Lost while the drawing is open: the editor cannot tell that from a Clear, so it
+    // shows the conflict (GR-1), and Save a copy saves in the generation the fence knows.
+    await a.evaluate(() => localStorage.clear())
+    await draw(a, .2); await settled(a)
+    assert.equal(await conflictShown(a), true)
+    const onScreen = await ink(a)
+    await saveCopy(a)
+    assert.deepEqual((await work(a)).map((s) => s.strokes.map((stroke) => stroke.path)), [onScreen])
+    return 'A retired fallback generation rolls forward at load; mid-session, Save a copy still saves.'
   })
   await test('B01 a failed fence open is retried (G7)', async (c) => {
     const p = await c.newPage(); p.on('pageerror', (e) => errors.push(e.message)); p.setDefaultTimeout(8000)
@@ -727,6 +804,211 @@ try {
     assert(!dialogs.some((message) => message.includes('could not delete')), JSON.stringify(dialogs))
     assert.equal(await p.locator('.previous-work-card').filter({ hasText: 'No IndexedDB seed' }).count(), 0)
     return 'Without IndexedDB, saves show Not saved with Retry; Delete needs no marker because no tab can save.'
+  })
+  // --- #144 review round 3: each of these fails on 5c57077. ---
+  await test('B01 strokes drawn before another tab\u2019s Clear are not saved into the new generation (GR-1)', async (c) => {
+    // A fresh drawing in a tab that has never seen a Clear generation key, with a
+    // lagging view of the first Clear (WebKit). Its strokes predate the Clear.
+    const b = await page(c); await b.locator('.practice-document').waitFor(); await pause(400)
+    assert.equal(await b.evaluate((key) => localStorage.getItem(key), generationKey), null)
+    await freezeStorage(b); await observeDrawingWrites(b)
+    const a = await page(c, 'home'); await pictures(a); await pause(300)
+    const blocker = await page(c, 'home'); await holdWorkLock(blocker)
+    a.once('dialog', (d) => d.accept())
+    await a.getByRole('button', { name: 'Clear local work', exact: true }).click()
+    await waitForPendingWorkLocks(blocker, [a])
+    await draw(b, 0, 0)
+    await waitForPendingWorkLocks(blocker, [a, b])
+    await blocker.evaluate(() => window.__releaseWorkLock())
+    await a.waitForFunction((key) => Boolean(localStorage.getItem(key)), generationKey)
+    await settled(b); await pause(300)
+    assert.equal(await b.evaluate(() => window.__drawingWrites), 0, 'pre-Clear strokes are not saved as new work')
+    assert.equal(await conflictShown(b), true, 'the tab shows the conflict instead of Saved')
+    assert.equal((await work(a)).length, 0)
+    const unsaved = await ink(b); assert.equal(unsaved.length, 1)
+    await thawStorage(b); await saveCopy(b)
+    const [copy] = await work(a)
+    assert.deepEqual(copy.strokes.map((stroke) => stroke.path), unsaved)
+    assert.equal(copy.clearGeneration, await a.evaluate((key) => localStorage.getItem(key), generationKey))
+    return 'A drawing with work is never adopted into the generation a Clear set; Save a copy is the way out.'
+  })
+  await test('B01 Clear wipes photos before Save a copy can see the new generation (GR-2, C2-6)', async (c) => {
+    const a = await page(c, 'pictures'); await uploadAndPractice(a)
+    await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const o = await page(c, 'home'); await pictures(o); await o.locator('.previous-work-card').first().waitFor(); await pause(300)
+    await gateImageWipe(o)
+    o.once('dialog', (d) => d.accept())
+    await button(o, 'Clear local work')
+    await o.waitForFunction(() => window.__wipeHeld !== null)
+    // Is the new generation visible while the wipe has not started? On 5c57077 it is:
+    // Save a copy then writes its photo before the wipe, which removes it.
+    const visibleEarly = await a.evaluate((key) => Boolean(localStorage.getItem(key)), generationKey)
+    if (visibleEarly) { await a.locator('.practice-save-status.conflict').waitFor(); await saveCopy(a) }
+    await o.evaluate(() => window.__wipeHeld())
+    await o.locator('.previous-work-section button').filter({ hasText: 'Clear local work' }).waitFor()
+    if (!visibleEarly) { await a.locator('.practice-save-status.conflict').waitFor(); await saveCopy(a) }
+    await pause(300)
+    assert.equal((await imageIds(o)).length, 1, 'the copy\u2019s photo survives the Clear')
+    await a.close()
+    await resumeShowsPhoto(await page(c, 'home'))
+    return 'The photo wipe runs under the work lock before the new generation is published.'
+  })
+  await test('B01 orphan cleanup keeps the photo of a journal it cannot recover yet (C2-1)', async (c) => {
+    const a = await page(c, 'pictures'); await uploadAndPractice(a); await a.locator('.practice-document').waitFor(); await pause(300)
+    const blocker = await c.newPage(); await blocker.goto(`${url}/privacy.html`); await holdWorkLock(blocker)
+    await draw(a, 0, 0); await waitForPendingWorkLocks(blocker, [a])
+    await a.close({ runBeforeUnload: true })
+    await blocker.waitForFunction((prefix) => Object.keys(localStorage).some((key) => key.startsWith(prefix)), pendingPrefix)
+    const imageId = await blocker.evaluate((prefix) => JSON.parse(localStorage.getItem(Object.keys(localStorage).find((key) => key.startsWith(prefix)))).session.source.uploadedImage.imageId, pendingPrefix)
+    assert((await imageIds(blocker)).includes(imageId), 'the journal\u2019s photo is stored')
+    await blocker.evaluate(() => window.__releaseWorkLock())
+    // A load whose fence cannot be opened skips journal recovery; its orphan sweep
+    // must not take the journal's photo.
+    const r = await c.newPage(); r.on('pageerror', (e) => errors.push(e.message))
+    await r.addInitScript(() => {
+      const open = IDBFactory.prototype.open
+      IDBFactory.prototype.open = function (name, ...rest) {
+        if (name === 'tracebuddy-work-fence') throw new DOMException('Simulated fence failure', 'UnknownError')
+        return open.call(this, name, ...rest)
+      }
+    })
+    await r.goto(`${url}/#home`); await pause(1200)
+    assert.equal((await journals(r)).length, 1, 'the journal waits for a load that can recover it')
+    assert((await imageIds(r)).includes(imageId), 'the orphan sweep keeps the journal\u2019s photo')
+    await r.close()
+    const fresh = await page(c, 'home'); await pause(800)
+    assert.equal((await journals(fresh)).length, 0)
+    await resumeShowsPhoto(fresh)
+    return 'Journals and pending fence entries own their photos; cleanup deletes nothing it cannot account for.'
+  })
+  await test('B01 Undo of a stroke whose save is in flight survives closing (C2-2)', async (c) => {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    await gateFence(a)
+    await draw(a, .1, 0)
+    await a.waitForFunction(() => window.__fenceHeld.length > 0) // the two-stroke save's fence step committed
+    await undo(a)
+    const expected = await ink(a); assert.equal(expected.length, 1)
+    await a.close({ runBeforeUnload: true })
+    const reopened = await page(c); await reopened.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' }); await pause(500)
+    assert.deepEqual(await ink(reopened), expected, 'the undone stroke stays undone')
+    assert.deepEqual((await work(reopened))[0].strokes.map((stroke) => stroke.path), expected)
+    return 'While a save is in flight, a canvas equal to the last saved state is journaled and saved again.'
+  })
+  await test('B01 Undo back to the saved drawing drops a stale pagehide journal (GR-6)', async (c) => {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    await failFenceWrites(a)
+    await draw(a, .1); await a.locator('.practice-save-status.error').waitFor()
+    await a.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
+    assert.equal((await journals(a)).length, 1, 'pagehide journals the unsaved stroke')
+    await undo(a); await pause(800)
+    await restoreFence(a)
+    const expected = await ink(a); assert.equal(expected.length, 1)
+    assert.equal((await journals(a)).length, 0, 'the journal of the undone state is gone')
+    await a.close()
+    const reopened = await page(c); await reopened.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' }); await pause(500)
+    assert.deepEqual(await ink(reopened), expected, 'the undone stroke does not come back')
+    return 'A canvas back at the saved state, with no save in flight, removes the journal of a later state.'
+  })
+  await test('B01 Clear all waits for a first save that has not returned (C2-3)', async (c) => {
+    const a = await page(c); await a.locator('.practice-document').waitFor(); await pause(400)
+    await gateFence(a)
+    await draw(a, 0, 0)
+    await a.waitForFunction(() => window.__fenceHeld.length > 0)
+    const first = Object.keys(await fenceEntries(a)).find((key) => key.startsWith('session:')).split(':').pop()
+    a.once('dialog', (d) => d.accept())
+    await a.locator('.practice-toolbar-more > summary').click(); await button(a, 'Clear all')
+    await a.evaluate(() => window.__releaseFence(true)); await pause(800)
+    assert.equal((await work(a)).some((s) => s.sessionId === first), false, 'the cleared drawing does not land afterwards')
+    assert.equal((await ink(a)).length, 0)
+    await draw(a, .1); await a.locator('.practice-save-status.saved').waitFor()
+    assert.equal(await conflictShown(a), false, 'the fresh drawing saves on its own base')
+    const sessions = await work(a)
+    assert.equal(sessions.length, 1); assert.notEqual(sessions[0].sessionId, first); assert.equal(sessions[0].strokes.length, 1)
+    return 'Clear all deletes what an in-flight first save wrote, and that save does not touch the fresh drawing.'
+  })
+  await test('B01 the same revision from another save is a conflict (GR-4)', async (c) => {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const b = await page(c); await b.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' }); await pause(200)
+    await freezeStorage(b)
+    await draw(a, .1); await a.locator('.practice-save-status.saved').waitFor()
+    await freezeStorage(a); await observeDrawingWrites(a)
+    // The fence lags (lost, or an older build saved): B writes A's revision again.
+    await a.evaluate(() => new Promise((resolve, reject) => {
+      const open = indexedDB.open('tracebuddy-work-fence')
+      open.onerror = () => reject(open.error)
+      open.onsuccess = () => { const db = open.result, tx = db.transaction('fence', 'readwrite'); tx.objectStore('fence').clear(); tx.oncomplete = () => { db.close(); resolve() }; tx.onabort = () => reject(tx.error) }
+    }))
+    await draw(b, .2); await settled(b)
+    const [bSaved] = await work(b)
+    assert.equal(bSaved.revision, 2)
+    // A's view still shows its own revision 2; the fence now holds B's.
+    await draw(a, .3); await settled(a)
+    assert.equal(await a.evaluate(() => window.__drawingWrites), 0, 'A must not write over B\u2019s revision')
+    assert.equal(await conflictShown(a), true)
+    await thawStorage(a); await thawStorage(b); await pause(200)
+    assert.deepEqual(await work(a), [bSaved], 'B\u2019s save stands')
+    return 'beginWrite compares the writeId when the revisions are equal.'
+  })
+  await test('B01 a failed fence open does not let Delete or Clear skip the marker (C2-9)', async (c) => {
+    const a = await c.newPage(); a.on('pageerror', (e) => errors.push(e.message)); a.setDefaultTimeout(8000)
+    await a.addInitScript(() => {
+      const open = IDBFactory.prototype.open
+      window.__fenceDbs = []
+      IDBFactory.prototype.open = function (name, ...rest) {
+        if (name === 'tracebuddy-work-fence' && window.__failFenceOpen) { window.__failFenceOpen = false; throw new DOMException('Simulated open failure', 'SecurityError') }
+        const request = open.call(this, name, ...rest)
+        if (name === 'tracebuddy-work-fence') request.addEventListener('success', () => window.__fenceDbs.push(request.result))
+        return request
+      }
+      // Close the app's connection, so its next fence step opens again, and fail that open once.
+      window.__dropFence = () => { window.__fenceDbs.splice(0).forEach((db) => db.close()); window.__failFenceOpen = true }
+    })
+    await a.goto(`${url}/#practice`); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const [drawing] = await work(a)
+    const b = await page(c); await b.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' }); await pause(200)
+    await freezeStorage(b); await observeDrawingWrites(b)
+    await pictures(a); await a.locator('.previous-work-card').first().waitFor()
+    const dialogs = []
+    a.on('dialog', (dialog) => { dialogs.push(dialog.message()); void dialog.accept() })
+    await a.evaluate(() => window.__dropFence())
+    await button(a, 'Delete', a.locator('.previous-work-card').first())
+    await expectDialog(dialogs, 'could not delete')
+    assert.equal((await work(a)).length, 1, 'a Delete whose marker could not be written deletes nothing')
+    await a.evaluate(() => window.__dropFence())
+    await button(a, 'Clear local work')
+    await expectDialog(dialogs, 'could not clear')
+    assert.equal((await work(a)).length, 1, 'a Clear whose retirement could not be written clears nothing')
+    await button(a, 'Delete', a.locator('.previous-work-card').first())
+    await a.waitForFunction((id) => localStorage.getItem(`tracebuddy.previousWork.v1.session.${id}`) === null, drawing.sessionId)
+    await draw(b, .2); await settled(b)
+    assert.equal(await b.evaluate(() => window.__drawingWrites), 0, 'the stale tab cannot save the deleted drawing back')
+    assert.equal(await conflictShown(b), true)
+    return 'Only an absent IndexedDB lets Delete and Clear go without a marker; a failed open fails them retryably.'
+  })
+  await test('B01 a save requested while the same state is being written writes once (GR-3)', async (c) => {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    await observeDrawingWrites(a); await gateFence(a)
+    await draw(a, .1, 0)
+    await a.waitForFunction(() => window.__fenceHeld.length > 0) // its write is under way
+    // The tab is hidden (another tab came to the front): a save of the same state.
+    await a.evaluate(() => { Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => 'hidden' }); document.dispatchEvent(new Event('visibilitychange')); delete document.visibilityState })
+    await pause(150)
+    await a.evaluate(() => window.__releaseFence(true))
+    await a.locator('.practice-save-status.saved').waitFor(); await pause(400)
+    assert.equal(await a.evaluate(() => window.__drawingWrites), 1, 'one state, one write')
+    assert.deepEqual((await work(a))[0].strokes.map((stroke) => stroke.path), await ink(a))
+    return 'A second request for the state already being written joins that write.'
+  })
+  await test('B01 a recovered Clear removes legacy autosaves (C2-4, GR-12)', async (c) => {
+    const p = await page(c, 'home'); await pause(500)
+    await p.evaluate(() => localStorage.setItem('tracebuddy.practice.v1.legacy-test', JSON.stringify({ pictureName: 'Legacy picture', pictureTheme: 'Letters', updatedAt: new Date().toISOString(), strokes: [{ path: 'M 10 10 L 50 50', width: 12 }] })))
+    // A Clear all that stopped after its fence step: generation '0' retired, nothing else done.
+    await putFence(p, { 'retired-generations': ['0'], 'current-generation': 'recovered-clear' })
+    await p.reload(); await pause(800)
+    assert.equal(await p.evaluate((key) => localStorage.getItem(key), generationKey), 'recovered-clear')
+    assert.deepEqual(await work(p), [], 'the legacy autosave does not come back as a drawing')
+    assert.equal(await p.evaluate(() => Object.keys(localStorage).some((key) => key.startsWith('tracebuddy.practice.v1.'))), false)
+    return 'Finishing a Clear removes legacy autosaves, as the Clear itself does.'
   })
   for (const [name, width, height] of [['390-portrait', 390, 844], ['390-landscape', 844, 390], ['1280-landscape', 1280, 800], ['1280-portrait', 800, 1280]]) {
     await test(`B01 conflict notice ${name} text200`, async (c) => {
@@ -847,9 +1129,19 @@ try {
       return 'Text bounds, >=44px controls and useful child canvas; no camera horizontal overflow.'
     })
   }
-  if (only && selected === 0) throw new Error(`CHECK_ONLY=${JSON.stringify(only)} matches no test`)
+}
+const selectedTests = tests.filter(({ id }) => !only || id.includes(only))
+if (selectedTests.length === 0) throw new Error(`CHECK_ONLY=${JSON.stringify(only)} matches no test`)
+const server = await ({ chromium, webkit }[engine]).launchServer({ headless: true, ...(engine === 'chromium' && process.env.CHECK_CHROME ? { executablePath: process.env.CHECK_CHROME } : {}) })
+const pid = server.process().pid
+const life = (action) => { browserLifecycle(action, pid) }
+life('claim')
+try {
+  browser = await ({ chromium, webkit }[engine]).connect(server.wsEndpoint())
+  if (output) mkdirSync(output, { recursive: true })
+  for (const { id, run } of selectedTests) await runTest(id, run)
   assert.deepEqual(errors, [])
 } finally {
   if (output) writeFileSync(`${output}/${engine}-round2.json`, JSON.stringify({ results, errors }, null, 2))
-  await browser.close(); await server.close(); life('release')
+  await browser?.close(); await server.close(); life('release')
 }
