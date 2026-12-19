@@ -1657,6 +1657,60 @@ async function contain(p, selector) {
     assert.deepEqual(await p.locator('.previous-work-card').evaluateAll((cards) => cards.map((card) => card.textContent.includes('Saved after Clear'))), [true], 'only the drawing of this generation is listed')
     return 'An index entry does not make a drawing from before Clear all current.'
   })
+  // A tab whose view lags (WebKit) misses another tab's save, writes a pagehide journal
+  // and stays open: its save is refused, and no gallery load recovers the journal while
+  // the view lags. (Without the lag, the next gallery load in any tab recovers it first.)
+  async function conflictWithJournal(c) {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const b = await page(c); await b.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' }); await pause(300)
+    await freezeStorage(a)
+    await draw(b, .2); await b.locator('.practice-save-status.saved').waitFor(); await b.close()
+    await draw(a, .1, 100)
+    await a.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
+    await a.locator('.practice-save-status.conflict').waitFor(); await pause(300)
+    assert.equal((await journals(a)).length, 1, 'the refused save leaves the journal of the second stroke')
+    return a
+  }
+  await test('B01 Save a copy removes the journal it covers (C5-3)', async (c) => {
+    const a = await conflictWithJournal(c)
+    const onScreen = await ink(a)
+    // A copy that fails keeps the journal.
+    await failFenceWrites(a)
+    await button(a, 'Save a copy'); await a.locator('.practice-save-status.error').waitFor()
+    assert.equal((await journals(a)).length, 1, 'a failed copy keeps the journal')
+    await restoreFence(a)
+    await button(a, 'Retry'); await a.locator('.practice-save-status.saved').waitFor()
+    assert.equal((await journals(a)).length, 0, 'the copy removes the journal it covers')
+    await a.close()
+    const fresh = await page(c, 'home'); await pause(1000)
+    const sessions = await work(fresh)
+    assert.equal(sessions.length, 2, 'the next load does not copy the same strokes again')
+    assert.equal(sessions.filter((s) => JSON.stringify(s.strokes.map((stroke) => stroke.path)) === JSON.stringify(onScreen)).length, 1)
+    return 'The journal goes when the copy commits, not before.'
+  })
+  await test('B01 a journal written after the copy\u2019s snapshot survives the copy (C5-3)', async (c) => {
+    const a = await conflictWithJournal(c)
+    await gateFence(a)
+    await button(a, 'Save a copy')
+    await a.waitForFunction(() => window.__fenceHeld.length > 0) // the copy (two strokes) is being written
+    await draw(a, .3, 100)
+    const expected = await ink(a)
+    assert.equal(expected.length, 3)
+    await a.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
+    const journaled = () => a.evaluate((prefix) => Object.keys(localStorage).filter((key) => key.startsWith(prefix)).map((key) => JSON.parse(localStorage.getItem(key)).session.strokes.length), pendingPrefix)
+    assert.deepEqual(await journaled(), [3], 'pagehide journals the third stroke')
+    // Let the copy finish; hold the save of the third stroke.
+    const copies = async () => (await work(a)).filter((s) => s.title.endsWith(' copy'))
+    for (let i = 0; i < 40 && !((await copies()).length && await a.evaluate(() => window.__fenceHeld.length)); i++) { if (!(await copies()).length) await a.evaluate(() => window.__releaseFence(false)); await pause(50) }
+    await a.evaluate(() => window.__releaseFence(false)); await pause(400)
+    assert.equal((await copies())[0].strokes.length, 2, 'only the copy has landed')
+    assert.deepEqual(await journaled(), [3], 'the copy keeps the newer journal')
+    await a.close()
+    const reopened = await page(c); await reopened.locator('.practice-ink > g > path').nth(2).waitFor({ state: 'attached' }); await pause(300)
+    assert.deepEqual(await ink(reopened), expected, 'the third stroke is recovered')
+    assert.equal((await work(reopened)).length, 2, 'into the copy itself')
+    return 'Only a journal the copy covers is removed (passes on ea2f937 too).'
+  })
   for (const [name, width, height] of [['390-portrait', 390, 844], ['390-landscape', 844, 390], ['1280-landscape', 1280, 800], ['1280-portrait', 800, 1280]]) {
     await test(`B01 conflict notice ${name} text200`, async (c) => {
       const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()

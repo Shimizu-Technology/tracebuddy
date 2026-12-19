@@ -5395,7 +5395,10 @@ function PracticeScreen({
     revisionRef.current = null
     writeIdRef.current = undefined
     ownWriteIdsRef.current = new Set()
-    journalSeqRef.current = null
+    // journalSeqRef stays: a pagehide journal this editor wrote before the conflict holds
+    // strokes the copy is about to save. The copy's save removes it once it commits, as
+    // any save does with a journal it covers, so a later load does not recover the same
+    // strokes as a second copy. If the copy fails, the journal stays (#144, C5-3).
     unpublishedRef.current = null
     clearGenerationRef.current = workGeneration()
     generationAdoptableRef.current = false
