@@ -19,23 +19,61 @@ if ! git cat-file -e "$base^{commit}" 2>/dev/null || ! git cat-file -e "$head^{c
   exit 1
 fi
 
-# Everything `npm run build` (tsc -b && vite build) reads.
+# Everything `npm run build` (tsc -b && vite build) reads, apart from
+# package.json, which is compared below.
 inputs=(
   src public shared index.html
-  package.json package-lock.json .nvmrc
+  package-lock.json .nvmrc
   vite.config.ts tsconfig.json tsconfig.app.json tsconfig.node.json
   netlify.toml scripts/netlify-ignore.sh
 )
 
 git diff --quiet "$base" "$head" -- "${inputs[@]}"
 status=$?
-if [ "$status" -eq 0 ]; then
-  echo "netlify-ignore: no web inputs changed between $base and $head; skipping"
-  exit 0
-fi
 if [ "$status" -eq 1 ]; then
   echo "netlify-ignore: web inputs changed; building"
   exit 1
 fi
-echo "netlify-ignore: git diff failed ($status); building"
+if [ "$status" -ne 0 ]; then
+  echo "netlify-ignore: git diff failed ($status); building"
+  exit 1
+fi
+
+git diff --quiet "$base" "$head" -- package.json
+status=$?
+if [ "$status" -eq 0 ]; then
+  echo "netlify-ignore: no web inputs changed between $base and $head; skipping"
+  exit 0
+fi
+if [ "$status" -ne 1 ]; then
+  echo "netlify-ignore: git diff failed ($status); building"
+  exit 1
+fi
+
+# package.json changed. Most merges only add check scripts, which the web
+# build never runs. Skip only if everything else in package.json is equal,
+# including the build hooks, and the build script runs no other npm script.
+if ! command -v node >/dev/null 2>&1; then
+  echo "netlify-ignore: package.json changed and node is unavailable; building"
+  exit 1
+fi
+before="$(git show "$base:package.json" 2>/dev/null)" || { echo "netlify-ignore: cannot read $base:package.json; building"; exit 1; }
+after="$(git show "$head:package.json" 2>/dev/null)" || { echo "netlify-ignore: cannot read $head:package.json; building"; exit 1; }
+BEFORE="$before" AFTER="$after" node -e '
+  const kept = ["build", "prebuild", "postbuild", "preinstall", "install", "postinstall", "prepare"]
+  const web = (raw) => {
+    const pkg = JSON.parse(raw)
+    const scripts = pkg.scripts || {}
+    if (/\bnpm\s+run\b|\bnpm-run-all\b|\brun-s\b|\brun-p\b|\byarn\b|\bpnpm\b/.test(scripts.build || "")) throw new Error("build runs other scripts")
+    pkg.scripts = Object.fromEntries(kept.filter((name) => name in scripts).map((name) => [name, scripts[name]]))
+    return JSON.stringify(pkg)
+  }
+  process.exit(web(process.env.BEFORE) === web(process.env.AFTER) ? 0 : 1)
+' 2>/dev/null
+status=$?
+if [ "$status" -eq 0 ]; then
+  echo "netlify-ignore: only non-build package.json scripts changed between $base and $head; skipping"
+  exit 0
+fi
+echo "netlify-ignore: package.json changed in a way the web build may read; building"
 exit 1
