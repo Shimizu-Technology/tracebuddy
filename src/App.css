@@ -1866,6 +1866,7 @@ button.active:disabled {
 /* Another tab changed this drawing (#143): the strokes stay on screen and both
    ways out stay reachable as full-size targets at any text size. */
 .practice-save-status.conflict {
+  border-radius: 14px;
   background: #fff0ec;
   color: #9f3f2e;
   white-space: normal;
