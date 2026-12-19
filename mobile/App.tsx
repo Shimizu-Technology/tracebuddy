@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ComponentProps, ReactNode } from 'react'
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import type { GestureResponderEvent, LayoutChangeEvent } from 'react-native'
@@ -26,7 +26,6 @@ import * as FileSystem from 'expo-file-system/legacy'
 import * as ImagePicker from 'expo-image-picker'
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake'
 import * as Haptics from 'expo-haptics'
-import * as MediaLibrary from 'expo-media-library'
 import * as Print from 'expo-print'
 import * as Sharing from 'expo-sharing'
 import { StatusBar } from 'expo-status-bar'
@@ -59,7 +58,7 @@ import {
 
 import { createPracticePreviewCache } from './practicePreviewCache'
 
-import { captureImageKeys, createCaptureReadiness, saveTemporaryCapture } from './captureUtils'
+import { captureImageKeys, createCaptureReadiness, photoCaptureResult, releaseFileCapture, saveTemporaryCapture } from './captureUtils'
 import { isDismissedPrintSheet } from './printUtils'
 import KeepsakeView from './KeepsakeView'
 import { KeepsakeStampBadge } from './KeepsakeStamp'
@@ -69,6 +68,11 @@ import ARTraceScreen from './src/features/ar/ARTraceScreen'
 import { isTraceBuddyARSupported } from './modules/tracebuddy-ar/src/TraceBuddyARModule'
 import { adjustUnlocked, childExitHoldMs, documentCapture, holdProgress, parentModeHelp, placeholderColor } from './nativeSafetyModel'
 import ARTraceSurfaceSelector from './src/features/ar/ARTraceSurfaceSelector'
+import type { PhotoStage } from './src/features/photos/photoSaveFlow'
+import type { PhotoPreviewEvents } from './src/features/photos/PhotoSaveSheet'
+import { usePreviewReadiness } from './src/features/photos/usePreviewReadiness'
+import { photoSaveHoldWhen, usePhotoSave } from './src/features/photos/usePhotoSave'
+import { theme } from './src/ui/theme'
 
 import {
   addRecentDrawing,
@@ -202,6 +206,13 @@ const palette = {
   mint: '#DDF4E7',
   border: 'rgba(24, 36, 58, 0.12)',
   camera: '#101927',
+}
+
+// Each distinct export state of the 1.x drawing gets a new revision for the Photos approval binding.
+let legacyPhotoRevision = 0
+function nextLegacyPhotoRevision() {
+  legacyPhotoRevision += 1
+  return String(legacyPhotoRevision)
 }
 
 function clamp(value: number, min: number, max: number) {
@@ -2323,6 +2334,16 @@ const PracticeInkHistory = memo(function PracticeInkHistory({ strokes, idPrefix 
 
 })
 
+/** The decision preview for the 1.x drawing: ready once every image in it has loaded. */
+function LegacyApprovalPreview({ events, keys, render }: {
+  events: PhotoPreviewEvents
+  keys: readonly string[]
+  render: (onImageLoad: (key: string) => void, onImageError: (key: string) => void) => ReactNode
+}) {
+  const readiness = usePreviewReadiness(keys, events)
+  return <>{render(readiness.loaded, readiness.failed)}</>
+}
+
 function PracticeDocument({ side, uploadedImage, selectedDrawing, guideOpacity, guideOnTop, stickers, selectedStickerId = null, practiceStrokes, activePath = '', activeStrokeRender = null, stamp, idPrefix, onImageLoad, onImageError }: {
   side: number; uploadedImage: UploadedImage | null; selectedDrawing: Drawing; guideOpacity: number; guideOnTop: boolean; stickers: PracticeSticker[]; selectedStickerId?: string | null; practiceStrokes: PracticeStroke[]; activePath?: string; activeStrokeRender?: PracticeStroke | null; stamp?: KeepsakeStamp; idPrefix: string; onImageLoad?: (key: string) => void; onImageError?: (key: string) => void
 }) {
@@ -2404,6 +2425,8 @@ function PracticeScreen({
   const childTarget = Math.min(windowWidth, windowHeight) >= 600 ? 56 : 48
   const reduceMotion = useReduceMotion()
   const [keepsakeOpen, setKeepsakeOpen] = useState(false)
+  // The keepsake's close animation has started: its Save picture no longer counts.
+  const [keepsakeClosing, setKeepsakeClosing] = useState(false)
   const [keepsakeDate, setKeepsakeDate] = useState(() => formatPreviousWorkDate(initialSession?.finishedAt ?? new Date().toISOString()))
   const [completing, setCompleting] = useState(false)
   const completingRef = useRef(false)
@@ -2442,6 +2465,9 @@ function PracticeScreen({
     imageExportRef.current.readiness = null
   }, [])
   const [exportReadiness, setExportReadiness] = useState<ReturnType<typeof createCaptureReadiness> | null>(null)
+  // Ends any reserved or open Save to Photos flow (set below, once the flow exists).
+  const endPracticePhotosRef = useRef<() => void>(() => undefined)
+  const photoSheetPresentRef = useRef(false)
   const [viewportLocked, setViewportLocked] = useState(true)
   const [viewport, setViewport] = useState<PracticeViewport>(defaultPracticeViewport)
   const canvasSizeRef = useRef(canvasSize)
@@ -2454,7 +2480,9 @@ function PracticeScreen({
   const autosaveReadyRef = useRef(false)
   const lastSavedSignatureRef = useRef('')
   const practiceStrokesRef = useRef(practiceStrokes)
-  const sessionIdRef = useRef(initialSession?.sessionId ?? createPracticeSessionId())
+  const [initialPracticeSessionId] = useState(() => initialSession?.sessionId ?? createPracticeSessionId())
+  const sessionIdRef = useRef(initialPracticeSessionId)
+  const [photoSessionId, setPhotoSessionId] = useState(initialPracticeSessionId)
   const sessionCreatedAtRef = useRef(initialSession?.createdAt ?? new Date().toISOString())
   const persistedSessionRef = useRef(Boolean(initialSession))
   const saveGenerationRef = useRef(0)
@@ -2541,6 +2569,7 @@ function PracticeScreen({
       practiceStrokesRef.current = nextStrokes
       stickersRef.current = nextStickers
       sessionIdRef.current = nextSessionId
+      setPhotoSessionId(nextSessionId)
       sessionCreatedAtRef.current = nextCreatedAt
       persistedSessionRef.current = Boolean(initialSession)
       setActivePath('')
@@ -2671,6 +2700,7 @@ function PracticeScreen({
         lastSavedSignatureRef.current = ''
         persistedSessionRef.current = false
         sessionIdRef.current = createPracticeSessionId()
+        setPhotoSessionId(sessionIdRef.current)
         sessionCreatedAtRef.current = new Date().toISOString()
         savedStickerUrisRef.current = []
         setSaveStatus('saved')
@@ -2766,6 +2796,8 @@ function PracticeScreen({
   }, [savePracticeSessionNow])
 
   const leavePractice = useCallback((action: () => void) => {
+    // Leaving ends a pending Photos flow first; its cleanup releases any export so leaving isn't blocked.
+    endPracticePhotosRef.current()
     if (leaveInProgressRef.current || imageExportRef.current.readiness) return
     leaveInProgressRef.current = true
     finishLifetimeRef.current.token += 1
@@ -2783,15 +2815,24 @@ function PracticeScreen({
   }, [savePracticeSessionNow])
 
   const closeKeepsake = useCallback(() => {
+    endPracticePhotosRef.current()
     setKeepsakeOpen(false)
+    setKeepsakeClosing(false)
     requestAnimationFrame(() => {
       const handle = findNodeHandle(doneButtonRef.current)
       if (handle) AccessibilityInfo.setAccessibilityFocus(handle)
     })
   }, [])
 
+  const beginCloseKeepsake = useCallback(() => {
+    endPracticePhotosRef.current()
+    setKeepsakeClosing(true)
+  }, [])
+
   useEffect(() => {
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      // The grown-up sheet owns Back until it is actually gone.
+      if (photoSheetPresentRef.current) return true
       if (keepsakeOpen) { closeKeepsake(); return true }
       if (activePanel) { setActivePanel(null); return true }
       if (parentActionsOpen) { setParentActionsOpen(false); return true }
@@ -3099,6 +3140,7 @@ function PracticeScreen({
     setSelectedStickerId(null)
     persistedSessionRef.current = false
     sessionIdRef.current = createPracticeSessionId()
+    setPhotoSessionId(sessionIdRef.current)
     sessionCreatedAtRef.current = new Date().toISOString()
     lastSavedSignatureRef.current = ''
     pendingClearRef.current = { sessionId: deletedSessionId, imageUris: removedStickerUris }
@@ -3251,57 +3293,95 @@ function PracticeScreen({
     if (removedSticker?.kind === 'image' && removedSticker.uri && !savedStickerUrisRef.current.includes(removedSticker.uri)) cleanupStoredImageUrisIfUnusedBestEffort([removedSticker.uri])
   }, [selectedStickerId, stickers])
 
-  const savePracticeImage = useCallback(async () => {
-    if (imageExportRef.current.readiness || leaveInProgressRef.current) return
+  // Save to Photos goes through the shared grown-up decision (src/features/photos). The picture is bound to this
+  // drawing and to a revision that changes with anything the export shows, so any change ends an open save.
+  // eslint-disable-next-line react-hooks/exhaustive-deps -- the listed state is what the export shows; each change is a new revision.
+  const photoRevision = useMemo(() => nextLegacyPhotoRevision(), [practiceStrokes, stickers, stamp, guideOpacity, guideOnTop, uploadedImage, selectedDrawing, sessionTitle, photoSessionId])
+  const stagePracticeImage = useCallback<PhotoStage>(async ({ isCurrent, onEnd, handOff }) => {
+    if (imageExportRef.current.readiness || leaveInProgressRef.current || !isCurrent()) return
     const token = ++imageExportRef.current.token
-    const isCurrent = () => imageExportRef.current.token === token
+    const isLive = () => imageExportRef.current.token === token && isCurrent()
     const readiness = createCaptureReadiness(captureImageKeys(uploadedImage?.uri, guideOnTop, stickers))
     imageExportRef.current.readiness = readiness
     setExportReadiness(readiness)
     const restoreStickerId = selectedStickerIdRef.current
-
+    // Releases the export the moment the flow ends (Cancel, leaving, a change), so Back and Camera work at once
+    // instead of waiting for a slow image. It runs again, harmlessly, when staging returns.
+    const release = () => {
+      readiness.dispose()
+      if (imageExportRef.current.token !== token) return
+      imageExportRef.current.token += 1
+      imageExportRef.current.readiness = null
+      if (restoreStickerId) setSelectedStickerId(restoreStickerId)
+      setExportReadiness(null)
+      setIsSavingImage(false)
+    }
+    onEnd(release)
     try {
       setIsSavingImage(true)
-      finishPracticeStroke()
-      if (!await savePracticeSessionNow() || !isCurrent()) return
-      const permission = await MediaLibrary.requestPermissionsAsync(true)
-      if (!isCurrent()) return
-      if (!photoAccessAllowed(permission)) {
-        showPhotosPermissionRecovery(permission.canAskAgain, 'Allow TraceBuddy to save drawings to Photos. Your current drawing is kept.')
-        return
-      }
-
       setSelectedStickerId(null)
       await readiness.ready
-      if (!isCurrent()) return
+      if (!isLive()) return
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
-      if (!isCurrent()) return
+      if (!isLive()) return
       await saveTemporaryCapture(
-        () => captureRef(exportDocumentRef, { width: documentCapture.width, height: documentCapture.height, useRenderInContext: true, format: 'png', quality: 1, result: 'tmpfile' }),
-        async (uri) => { if (isCurrent()) await MediaLibrary.saveToLibraryAsync(uri) },
-        releaseCapture,
+        () => captureRef(exportDocumentRef, { width: documentCapture.width, height: documentCapture.height, useRenderInContext: true, format: 'png', quality: 1, result: photoCaptureResult(Platform.OS) }),
+        async (uri) => { if (isLive()) await handOff(uri) },
+        releaseFileCapture(releaseCapture),
       )
-      if (!isCurrent()) return
-      milestoneHaptic()
-      Alert.alert('Saved image', 'Your drawing was saved to Photos.')
-    } catch {
-      if (!isCurrent()) return
-      Alert.alert('Could not save image', 'Try again in a moment or take a screenshot for now.')
     } finally {
-      readiness.dispose()
-      if (isCurrent()) {
-        imageExportRef.current.readiness = null
-        if (restoreStickerId) setSelectedStickerId(restoreStickerId)
-        setExportReadiness(null)
-        setIsSavingImage(false)
-      }
+      release()
     }
-  }, [finishPracticeStroke, guideOnTop, savePracticeSessionNow, stickers, uploadedImage])
-
-
+  }, [guideOnTop, stickers, uploadedImage])
+  // The hold (or accessible activate) reserves a flow, settles and saves the drawing, then opens the grown-up
+  // question. A result that arrives after Cancel, Keep drawing, leaving or a newer request is ignored by the flow.
+  const settlePracticeImage = useCallback(async (isCurrent: () => boolean) => {
+    if (imageExportRef.current.readiness || leaveInProgressRef.current) return false
+    finishPracticeStroke()
+    const saved = await savePracticeSessionNow()
+    if (!isCurrent()) return false
+    if (!saved) {
+      Alert.alert('Could not save image', 'Your latest changes are not saved yet. Try again in a moment.')
+      return false
+    }
+    await new Promise<void>((resolve) => requestAnimationFrame(() => resolve()))
+    return isCurrent()
+  }, [finishPracticeStroke, savePracticeSessionNow])
+  const practicePhotoSurface = keepsakeOpen ? (keepsakeClosing ? 'none' : 'keepsake') : parentActionsOpen ? 'tools' : 'none'
+  // Leaving the drawing or Done under way disarms at once, before any render (an old hold or a delayed activation).
+  const practicePhotoCanStart = useCallback(() => !leaveInProgressRef.current && !completingRef.current, [])
+  const practicePhotos = usePhotoSave({
+    item: { itemId: photoSessionId, revision: photoRevision },
+    stage: stagePracticeImage,
+    beforeStart: settlePracticeImage,
+    // Two buttons share this flow: the tools row while Parent actions shows it, and the keepsake once it covers the
+    // drawing, until its close starts. With neither showing, no hold or activation starts anything.
+    surface: practicePhotoSurface,
+    enabled: !isSavingImage,
+    canStart: practicePhotoCanStart,
+    title: sessionTitle,
+    renderPreview: (side, events) => <LegacyApprovalPreview events={events} keys={captureImageKeys(uploadedImage?.uri, guideOnTop, stickers)}
+      render={(onImageLoad, onImageError) => <PracticeDocument side={side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} stamp={stamp} idPrefix="approval" onImageLoad={onImageLoad} onImageError={onImageError} />} />,
+  })
+  // Leaving the drawing or closing the keepsake (Keep drawing, Back, Escape) ends any reserved or open flow first,
+  // and so does the sheet moving between the drawing and the keepsake.
+  const endPracticePhotos = practicePhotos.end
+  useEffect(() => { endPracticePhotosRef.current = endPracticePhotos }, [endPracticePhotos])
+  const photoSheetPresent = practicePhotos.sheetPresent
+  useLayoutEffect(() => { photoSheetPresentRef.current = photoSheetPresent }, [photoSheetPresent])
+  // In the commit that hides the button (Parent actions closing, the keepsake opening or starting to close).
+  useLayoutEffect(() => endPracticePhotos, [endPracticePhotos, practicePhotoSurface])
+  const { holdFor: practicePhotoHoldFor } = practicePhotos
+  const toolsPhotoHold = useMemo(() => practicePhotoHoldFor('tools'), [practicePhotoHoldFor])
+  const keepsakePhotoHold = useMemo(() => practicePhotoHoldFor('keepsake'), [practicePhotoHoldFor])
+  const practicePhotoHold = photoSaveHoldWhen(toolsPhotoHold, !(practicePhotos.busy || isSavingImage))
+  const practicePhotoBusy = practicePhotos.busy || isSavingImage
+  const practicePhotosActive = practicePhotos.active
 
   const finishDrawing = useCallback(async () => {
-    if (completingRef.current || leaveInProgressRef.current || imageExportRef.current.readiness) return
+    // Done and Save to Photos exclude each other: a reserved or open flow, or its sheet until actually dismissed,
+    // refuses Done, and Done under way refuses a Photos start (practicePhotoCanStart).
+    if (completingRef.current || leaveInProgressRef.current || imageExportRef.current.readiness || practicePhotosActive()) return
     const token = ++finishLifetimeRef.current.token
     const sessionId = sessionIdRef.current
     const generation = saveGenerationRef.current
@@ -3326,7 +3406,7 @@ function PracticeScreen({
       completingRef.current = false
       if (finishLifetimeRef.current.mounted) setCompleting(false)
     }
-  }, [finishPracticeStroke, isWorkOperationCurrent, savePracticeSessionNow, workOperationGeneration])
+  }, [finishPracticeStroke, isWorkOperationCurrent, practicePhotosActive, savePracticeSessionNow, workOperationGeneration])
 
   const chooseStamp = useCallback((next: KeepsakeStamp) => {
     stampRef.current = toggleStamp(stampRef.current, next)
@@ -3340,10 +3420,12 @@ function PracticeScreen({
     <View style={[styles.practiceShell, { paddingLeft: safeInsets.left, paddingRight: safeInsets.right }]}>
       {isSavingImage && <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ position: 'absolute', left: -2000, top: 0 }}>
         <View ref={exportDocumentRef} collapsable={false}>
-          <PracticeDocument side={documentCapture.side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} activePath={activePath} activeStrokeRender={activeStrokeRender} stamp={stamp} idPrefix="export" onImageLoad={exportReadiness?.loaded} onImageError={exportReadiness?.failed} />
+          {/* The settled picture only, exactly as the approval preview shows it: never a stroke still in progress. */}
+          <PracticeDocument side={documentCapture.side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} stamp={stamp} idPrefix="export" onImageLoad={exportReadiness?.loaded} onImageError={exportReadiness?.failed} />
         </View>
       </View>}
-      {keepsakeOpen && <KeepsakeView title={sessionTitle} date={keepsakeDate} stamp={stamp} reduceMotion={reduceMotion} saving={isSavingImage} saveFailed={saveStatus === 'error'} onClose={closeKeepsake} onSave={() => void savePracticeImage()} onGallery={() => leavePractice(onGallery)} onStamp={chooseStamp} onRetry={() => void savePracticeSessionNow()} renderDocument={(side) => <PracticeDocument side={side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} stamp={stamp} idPrefix="keepsake" />} />}
+      {!keepsakeOpen && practicePhotos.sheet}
+      {keepsakeOpen && <KeepsakeView title={sessionTitle} date={keepsakeDate} stamp={stamp} reduceMotion={reduceMotion} saving={practicePhotoBusy} saveFailed={saveStatus === 'error'} onClose={closeKeepsake} onClosing={beginCloseKeepsake} saveHold={keepsakePhotoHold} saveRef={practicePhotos.returnFocus} photoSheet={practicePhotos.sheet} photoSheetOpen={practicePhotos.sheetPresent} onGallery={() => leavePractice(onGallery)} onStamp={chooseStamp} onRetry={() => void savePracticeSessionNow()} renderDocument={(side) => <PracticeDocument side={side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} stamp={stamp} idPrefix="keepsake" />} />}
       <StatusBar style="dark" />
       <View style={[styles.practiceHeader, { paddingTop: insetsTop + (compact ? 2 : 8) }]}>
         <Pressable style={[styles.practiceHeaderButton, { minHeight: childTarget }]} onPress={() => leavePractice(onPicker)} disabled={isSavingImage} accessibilityState={{ disabled: isSavingImage, busy: isSavingImage }} accessibilityRole="button" accessibilityLabel={isSavingImage ? 'Saving picture. Please wait' : 'Go back'}>
@@ -3606,8 +3688,9 @@ function PracticeScreen({
         <Pressable style={[styles.practiceToolButton, practiceStrokes.length === 0 && stickers.length === 0 && !activePath && !stamp && styles.practiceToolButtonDisabled]} onPress={confirmClearPracticeStrokes} disabled={practiceStrokes.length === 0 && stickers.length === 0 && !activePath && !stamp} accessibilityRole="button">
           <Text style={styles.practiceToolButtonText}>Clear</Text>
         </Pressable>
-        <Pressable style={[styles.practiceToolButton, isSavingImage && styles.practiceToolButtonDisabled]} onPress={savePracticeImage} disabled={isSavingImage} accessibilityRole="button" accessibilityLabel="Save drawing image to Photos">
-          <Text style={styles.practiceToolButtonText}>{isSavingImage ? 'Saving' : 'Save image'}</Text>
+        <Pressable ref={keepsakeOpen ? undefined : practicePhotos.returnFocus} style={[styles.practiceToolButton, practicePhotoBusy && styles.practiceToolButtonDisabled]} {...practicePhotoHold} disabled={practicePhotoBusy} accessibilityRole="button" accessibilityLabel="Save drawing image to Photos">
+          <Text style={styles.practiceToolButtonText}>{practicePhotoBusy ? 'Saving' : 'Save image'}</Text>
+          <Text style={[styles.practiceToolButtonHint, practicePhotoBusy && styles.practiceToolButtonHintHidden]} accessibilityElementsHidden={practicePhotoBusy} importantForAccessibility={practicePhotoBusy ? 'no-hide-descendants' : 'auto'}>Hold</Text>
         </Pressable>
         <Pressable style={[styles.practiceToolButton, styles.practiceToolButtonPrimary]} onPress={() => leavePractice(onCameraTrace)} disabled={isSavingImage} accessibilityState={{ disabled: isSavingImage }} accessibilityRole="button">
           <Text style={[styles.practiceToolButtonText, styles.practiceToolButtonPrimaryText]}>Camera</Text>
@@ -5114,6 +5197,14 @@ const styles = StyleSheet.create({
   },
   practiceToolButtonPrimaryText: {
     color: '#FFFFFF',
+  },
+  practiceToolButtonHint: {
+    color: theme.colors.ink,
+    fontSize: theme.type.small.fontSize,
+    fontFamily: theme.fontFamily[theme.type.small.fontWeight],
+  },
+  practiceToolButtonHintHidden: {
+    opacity: 0,
   },
   traceShell: {
     flex: 1,

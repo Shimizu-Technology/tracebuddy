@@ -59,7 +59,7 @@ for (const name of ['adjustOpacity', 'adjustScale', 'adjustRotation', 'nudgeOver
 }
 console.log('Eight App-level locked callers passed without loading a native runtime')
 
-const { captureImageKeys, createCaptureReadiness, saveTemporaryCapture } = await import('../mobile/captureUtils.ts')
+const { captureImageKeys, createCaptureReadiness, photoCaptureResult, releaseFileCapture, saveTemporaryCapture } = await import('../mobile/captureUtils.ts')
 const keys = captureImageKeys('file://guide.jpg', true, [{ kind: 'shape', stickerId: 'star' }, { kind: 'image', stickerId: 'photo', uri: 'file://piece.jpg' }])
 assert.deepEqual(keys, ['guide-base', 'guide-top', 'sticker-photo'])
 const images = createCaptureReadiness(keys, 100)
@@ -79,105 +79,140 @@ const timedImage = createCaptureReadiness(['guide-base'], 5)
 await assert.rejects(timedImage.ready, /did not finish loading/)
 await createCaptureReadiness([]).ready
 
-// Drive the actual export handler with deferred image-load events. Two RAFs
-// alone must never reach capture, and an error must never report Photos success.
-for (const fail of [false, true]) {
-  const events: string[] = []
-  let gate: ReturnType<typeof createCaptureReadiness> | null = null
-  const handler = appCallback('savePracticeImage', {
-    finishPracticeStroke: () => undefined, savePracticeSessionNow: async () => true,
-    imageExportRef: { current: { token: 0, readiness: null } }, leaveInProgressRef: { current: false }, selectedStickerIdRef: { current: null }, uploadedImage: { uri: 'file://guide.jpg' }, guideOnTop: true, stickers: [],
-    captureImageKeys, createCaptureReadiness,
-    setExportReadiness: (next: typeof gate) => { if (next) gate = next }, setIsSavingImage: () => undefined, setSelectedStickerId: () => undefined,
-    MediaLibrary: { requestPermissionsAsync: async () => ({ granted: true }), saveToLibraryAsync: async () => { events.push('photos') } },
-    photoAccessAllowed: (permission: { granted: boolean }) => permission.granted,
-    showPhotosPermissionRecovery: () => assert.fail('Granted permission must not show recovery'),
-    requestAnimationFrame: (callback: () => void) => queueMicrotask(callback), documentCapture,
-    exportDocumentRef: { current: {} }, saveTemporaryCapture,
-    captureRef: async () => { events.push('capture'); return 'tmp.png' }, releaseCapture: () => { events.push('release') },
-    milestoneHaptic: () => { events.push('haptic') }, Alert: { alert: (title: string) => { events.push(title) } },
-  })
-  const saving = handler() as Promise<void>
-  await Promise.resolve(); await Promise.resolve()
-  assert.deepEqual(events, [])
-  assert.ok(gate)
-  const readiness = gate as ReturnType<typeof createCaptureReadiness>
-  if (fail) readiness.failed('guide-base')
-  else { readiness.loaded('guide-base'); readiness.loaded('guide-top') }
-  await saving
-  assert.deepEqual(events, fail ? ['Could not save image'] : ['capture', 'photos', 'release', 'haptic', 'Saved image'])
-}
-console.log('Export caller waits for image decode; image error/timeout cannot report a saved photo')
+// The 1.x export runs as the staging step of the shared grown-up flow (#103): App's actual stagePracticeImage and
+// leavePractice, driven by the production PhotoSaveFlow against the synthetic native double, with every await held
+// in turn. Each run checks the hand-off, the temporary capture, navigation, and that nothing changes state late.
+const { PhotoSaveFlow } = await import('../mobile/src/features/photos/photoSaveFlow.ts')
+const { NativeDouble } = await import('./photo-approval-native-double.ts')
+const settle = () => new Promise<void>((resolve) => setImmediate(resolve))
+const teardownEffect = (() => {
+  let effect = ''
+  function find(node: import('typescript').Node) {
+    if (ts.isCallExpression(node) && node.expression.getText(ast) === 'useEffect' && node.arguments[0]?.getText(ast).includes('imageExportRef.current.token += 1')) effect = node.arguments[0].getText(ast)
+    ts.forEachChild(node, find)
+  }
+  find(ast)
+  assert.ok(effect, 'Export teardown is registered')
+  return ts.transpileModule(`const effect = ${effect}; effect`, { compilerOptions: { target: ts.ScriptTarget.ES2023 } }).outputText
+})()
 
-// Exercise navigation and teardown against the actual callbacks, at each await.
-for (const phase of ['decode', 'frame', 'permission', 'capture', 'photos'] as const) {
-  for (const unmount of [false, true]) {
-    const events: string[] = []
-    const imageExportRef: { current: { token: number; readiness: ReturnType<typeof createCaptureReadiness> | null } } = { current: { token: 0, readiness: null } }
-    const leaveInProgressRef = { current: false }
-    let resume!: () => void
-    const deferred = new Promise<void>((resolve) => { resume = resolve })
-    let stateUpdates = 0
-    const update = () => { stateUpdates++ }
-    const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
-    const save = appCallback('savePracticeImage', {
-      finishPracticeStroke: () => undefined, savePracticeSessionNow: async () => true,
-      imageExportRef, leaveInProgressRef, selectedStickerIdRef: { current: 'piece' },
-      uploadedImage: { uri: 'guide.jpg' }, guideOnTop: false, stickers: [], captureImageKeys, createCaptureReadiness,
-      setExportReadiness: update, setIsSavingImage: update, setSelectedStickerId: update,
-      MediaLibrary: {
-        requestPermissionsAsync: async () => { if (phase === 'permission') await deferred; return { granted: true } },
-        saveToLibraryAsync: async () => { events.push('photos'); if (phase === 'photos') await deferred },
-      },
-      photoAccessAllowed: () => true, showPhotosPermissionRecovery: () => assert.fail('No recovery'),
-      requestAnimationFrame: (callback: () => void) => { if (phase === 'frame') void deferred.then(callback); else queueMicrotask(callback) },
-      documentCapture, exportDocumentRef: { current: {} }, saveTemporaryCapture,
-      captureRef: async () => { events.push('capture'); if (phase === 'capture') await deferred; return 'tmp.png' },
-      releaseCapture: () => { events.push('release') }, milestoneHaptic: () => { events.push('haptic') },
-      Alert: { alert: (title: string) => { events.push(title) } },
-    })
-    const leave = appCallback('leavePractice', {
-      imageExportRef, leaveInProgressRef, finishLifetimeRef: { current: { mounted: true, token: 0 } },
-      savePracticeSessionNow: async () => { events.push('flush'); return true },
-      Alert: { alert: () => assert.fail('Blocked navigation cannot alert') },
-    })
-    const saving = save() as Promise<void>
-    await flush()
-    const readiness = imageExportRef.current.readiness!
-    if (phase !== 'decode') readiness.loaded('guide-base')
-    await flush()
+type Phase = 'decode' | 'frame' | 'capture' | 'photos'
+type Ending = 'success' | 'decode-failure' | 'cancel' | 'leave' | 'unmount'
+async function exportRun(phase: Phase, ending: Ending) {
+  const events: string[] = []
+  const imageExportRef: { current: { token: number; readiness: ReturnType<typeof createCaptureReadiness> | null } } = { current: { token: 0, readiness: null } }
+  const leaveInProgressRef = { current: false }
+  let resume!: () => void
+  const held = new Promise<void>((resolve) => { resume = resolve })
+  let updates = 0
+  const update = () => { updates += 1 }
+  const native = new NativeDouble('ios')
+  let photosHeld: ReturnType<typeof deferredBoolean> | null = null
+  function deferredBoolean() {
+    let resolve!: (value: boolean) => void
+    const promise = new Promise<boolean>((yes) => { resolve = yes })
+    return { promise, resolve }
+  }
+  if (phase === 'photos') native.holdPhotos = photosHeld = deferredBoolean()
+  const stage = appCallback('stagePracticeImage', {
+    imageExportRef, leaveInProgressRef, selectedStickerIdRef: { current: 'piece' },
+    uploadedImage: { uri: 'guide.jpg' }, guideOnTop: false, stickers: [], captureImageKeys, createCaptureReadiness,
+    setExportReadiness: update, setIsSavingImage: update, setSelectedStickerId: update,
+    requestAnimationFrame: (callback: () => void) => { if (phase === 'frame') void held.then(callback); else queueMicrotask(callback) },
+    documentCapture, exportDocumentRef: { current: {} }, saveTemporaryCapture, photoCaptureResult, releaseFileCapture, Platform: { OS: 'ios' },
+    captureRef: async () => { events.push('capture'); if (phase === 'capture') await held; return 'tmp.png' },
+    releaseCapture: () => { events.push('release') },
+  }) as import('../mobile/src/features/photos/photoSaveFlow.ts').PhotoStage
+  const flow = new PhotoSaveFlow({
+    native: native.api,
+    currentItem: () => ({ itemId: 'practice-1', revision: '1' }),
+    stage: (context) => stage(context),
+    onChange: () => undefined,
+    // Seeded, so the grown-up question can find three distinct wrong answers.
+    random: (() => { let seed = 7; return () => ((seed = (seed * 16807) % 2147483647) / 2147483647) })(),
+  })
+  const endPracticePhotosRef = { current: () => flow.end('left') }
+  const leave = appCallback('leavePractice', {
+    endPracticePhotosRef, imageExportRef, leaveInProgressRef, finishLifetimeRef: { current: { mounted: true, token: 0 } },
+    savePracticeSessionNow: async () => { events.push('flush'); return true },
+    Alert: { alert: () => assert.fail('A saved flush never asks to leave unsaved') },
+  }) as (action: () => void) => void
+
+  flow.start()
+  const question = flow.current
+  assert.equal(question.step, 'challenge')
+  if (question.step !== 'challenge') return
+  await flow.answer(question.question.id, question.question.answer)
+  const flowId = 'flowId' in flow.current ? flow.current.flowId : ''
+  flow.previewReady(flowId, '1')
+  const deciding = flow.decide(flowId)
+  await settle()
+  const readiness = imageExportRef.current.readiness
+  assert.ok(readiness, `${phase}/${ending}: staging waits on image decode`)
+  assert.deepEqual(events, [], `${phase}/${ending}: two frames alone never reach capture`)
+  if (ending === 'decode-failure') readiness.failed('guide-base')
+  else if (phase !== 'decode') readiness.loaded('guide-base')
+  await settle()
+  const label = `${phase}/${ending}`
+  const capturedBefore = events.includes('capture')
+
+  if (ending === 'cancel') flow.end('cancel')
+  if (ending === 'leave') leave(() => { events.push('navigate') })
+  if (ending === 'unmount') {
+    // React runs this component's cleanups in order: the export teardown, then the Photos hook ending its flow.
+    runInNewContext(teardownEffect, { imageExportRef })()()
+    flow.end('left')
+  }
+  const terminated = ['cancel', 'leave', 'unmount'].includes(ending)
+  if (terminated) {
+    assert.equal(imageExportRef.current.readiness, null, `${label}: the export is released at once, not when the held step settles`)
+    if (phase !== 'photos') assert.equal(native.calls.includes('save'), false, `${label}: nothing was handed to Photos`)
+  }
+  if (ending === 'leave') {
+    await settle()
+    assert.deepEqual(events.slice(events.indexOf('flush')), ['flush', 'navigate'], `${label}: Back is not blocked; it flushes, then navigates`)
+  }
+  const updatesAfterEnd = updates
+  readiness.loaded('guide-base')
+  resume()
+  photosHeld?.resolve(true)
+  await deciding
+  await settle()
+
+  const handedOff = native.calls.includes('save')
+  if (terminated) {
+    assert.equal(updates, updatesAfterEnd, `${label}: no state changes after the flow ended`)
+    if (phase !== 'photos') {
+      assert.equal(handedOff, false, `${label}: no stale hand-off after the held step settles`)
+      assert.equal(native.saved.length, 0)
+    }
+    if (!capturedBefore && phase !== 'capture') assert.ok(!events.includes('capture'), `${label}: no dead capture`)
+    if (phase === 'photos') assert.equal(flow.current.step, ending === 'cancel' ? 'maybe-saved' : 'idle', `${label}: told the copy may be in Photos`)
+    else assert.equal(flow.current.step, 'idle')
+  } else if (ending === 'decode-failure') {
+    assert.equal(flow.current.step, 'failed', `${label}: an image error reports failure`)
+    assert.deepEqual(events, [], `${label}: no capture and no hand-off`)
+    assert.equal(handedOff, false)
+    assert.equal(imageExportRef.current.readiness, null)
+  } else {
+    assert.equal(flow.current.step, 'saved', `${label}: saved once`)
+    assert.deepEqual(events, ['capture', 'release'])
+    assert.equal(native.saved.length, 1)
+  }
+  // Every capture's temporary file is released exactly once.
+  assert.equal(events.filter((event) => event === 'release').length, events.includes('capture') ? 1 : 0, `${label}: temporary capture released`)
+  if (ending !== 'leave' && ending !== 'unmount') {
     leave(() => { events.push('navigate') })
-    await flush()
-    assert.ok(!events.includes('navigate'), `${phase}: Back retains the export tree`)
-    assert.ok(!events.includes('flush'), `${phase}: Back cannot start a conflicting flush`)
-    if (unmount) {
-      let effect = ''
-      function find(node: import('typescript').Node) {
-        if (ts.isCallExpression(node) && node.expression.getText(ast) === 'useEffect' && node.arguments[0]?.getText(ast).includes('imageExportRef.current.token += 1')) effect = node.arguments[0].getText(ast)
-        ts.forEachChild(node, find)
-      }
-      find(ast)
-      assert.ok(effect, 'Export teardown is registered')
-      const js = ts.transpileModule(`const effect = ${effect}; effect`, { compilerOptions: { target: ts.ScriptTarget.ES2023 } }).outputText
-      runInNewContext(js, { imageExportRef })()()
-    }
-    const updatesBeforeResume = stateUpdates
-    readiness.loaded('guide-base'); resume()
-    await saving
-    if (unmount) {
-      assert.equal(stateUpdates, updatesBeforeResume, `${phase}: no state updates after unmount`)
-      assert.ok(!events.includes('haptic') && !events.some((event) => event.includes('image')), `${phase}: no late feedback`)
-      if (!['capture', 'photos'].includes(phase)) assert.ok(!events.includes('capture'), `${phase}: no dead capture`)
-      if (phase === 'capture') assert.deepEqual(events, ['capture', 'release'], 'Unmounted capture releases its file without starting Photos')
-    } else {
-      assert.deepEqual(events, ['capture', 'photos', 'release', 'haptic', 'Saved image'])
-      leave(() => { events.push('navigate') })
-      await flush()
-      assert.equal(events.at(-1), 'navigate', 'Navigation resumes once export finishes')
-    }
+    await settle()
+    assert.equal(events.at(-1), 'navigate', `${label}: navigation proceeds after the save flush`)
   }
 }
-console.log('Actual export/leave callbacks: Back blocked during decode/pre-capture; teardown cancels all five await phases without late feedback')
+for (const phase of ['decode', 'frame', 'capture', 'photos'] as const) {
+  for (const ending of ['cancel', 'leave', 'unmount'] as const) await exportRun(phase, ending)
+}
+await exportRun('frame', 'success')
+await exportRun('decode', 'decode-failure')
+console.log('Actual 1.x staging and leave under the grown-up flow: Cancel, Back and unmount end it at decode, frame, capture and Photos with no stale hand-off, late state or leaked capture; success and decode failure hold')
 
 let familyEffectText = ''
 let setupEffectText = ''

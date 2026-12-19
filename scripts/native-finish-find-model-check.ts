@@ -99,7 +99,8 @@ for (const phase of ['cleanup', 'write'] as const) {
       autosaveReadyRef: ref(true), saveRequestRef: ref(0), saveGenerationRef: ref(0),
       workOperationGeneration: 7, isWorkOperationCurrent: () => currentWork,
       completingRef: ref(false), finishLifetimeRef: ref({ mounted: true, token: 0 }),
-      leaveInProgressRef: ref(false), imageExportRef: ref({ token: 0, readiness: null }),
+      endPracticePhotosRef: ref(() => { events.push('photos-ended') }),
+      leaveInProgressRef: ref(false), imageExportRef: ref({ token: 0, readiness: null }), practicePhotosActive: () => false,
       sessionIdRef: ref('original'), sessionCreatedAtRef: ref('2026-10-27T10:00:00Z'),
       finishedAtRef: ref<string | undefined>(undefined), stampRef: ref<string | undefined>('heart'),
       persistedSessionRef: ref(true), lastSavedSignatureRef: ref('old'), savedStickerUrisRef: ref([]),
@@ -107,7 +108,7 @@ for (const phase of ['cleanup', 'write'] as const) {
       activePathRef: ref(''), activePointsRef: ref([]), activePointCountRef: ref(0), lastPointRef: ref(null), drawingActiveRef: ref(false), touchOwnerRef: ref(null),
       practiceSource: loaded.source, sessionTitle: 'Flower', guideOpacity: 0.24, guideOnTop: true, markerColor: '#18243A', markerWidth: 9, brushToolId: 'marker', stickers: [],
       setSaveStatus: () => undefined, setCompleting: () => { events.push('completing') },
-      setKeepsakeDate: () => undefined, setActivePanel: () => undefined,
+      setKeepsakeDate: () => undefined, setActivePanel: () => undefined, setPhotoSessionId: () => undefined,
       setKeepsakeOpen: () => { events.push('keepsake') }, milestoneHaptic: () => { events.push('haptic') },
       finishPracticeStroke: () => undefined, materializeActivePracticeStroke: () => null,
       retryPendingImageCleanup: async () => { if (++cleanupCalls === 1 && phase === 'cleanup') await deferred },
@@ -134,7 +135,11 @@ for (const phase of ['cleanup', 'write'] as const) {
     await flush()
     assert.ok(!events.includes('keepsake') && !events.includes('haptic'), 'Pending storage cannot finish')
     if (interruption === 'clear') await callback('clearPracticeStrokes', bindings)()
-    if (interruption === 'navigation') await callback('leavePractice', bindings)(() => { events.push('navigate') })
+    if (interruption === 'navigation') {
+      const beforeLeave = events.length
+      await callback('leavePractice', bindings)(() => { events.push('navigate') })
+      assert.equal(events[beforeLeave], 'photos-ended', 'Leaving ends Photos before navigating')
+    }
     if (interruption === 'parent-clear') currentWork = false
     if (interruption === 'session') (bindings.sessionIdRef as { current: string }).current = 'replacement'
     if (interruption === 'generation') (bindings.saveGenerationRef as { current: number }).current++
@@ -167,3 +172,33 @@ for (const phase of ['cleanup', 'write'] as const) {
   }
 }
 console.log('Actual Done/save callbacks: deferred cleanup + write → Clear/navigation/unmount/session/generation/parent clear suppress revoked finish; successful finish still opens once')
+
+// Review of d368ba9: Done and Save image exclude each other synchronously, through the sheet's dismissal. The real
+// finishDrawing and practicePhotoCanStart bodies.
+{
+  const ref = <T,>(current: T) => ({ current })
+  for (const photosActive of [true, false]) {
+    const events: string[] = []
+    const completingRef = ref(false)
+    const done = callback('finishDrawing', {
+      completingRef, leaveInProgressRef: ref(false), imageExportRef: ref({ token: 0, readiness: null }),
+      practicePhotosActive: () => photosActive, finishLifetimeRef: ref({ mounted: true, token: 0 }),
+      sessionIdRef: ref('s'), saveGenerationRef: ref(0), workOperationGeneration: 1, isWorkOperationCurrent: () => true,
+      setCompleting: () => { events.push('completing') }, finishPracticeStroke: () => undefined, finishedAtRef: ref(undefined),
+      setKeepsakeDate: () => undefined, formatPreviousWorkDate: String, setActivePanel: () => undefined,
+      milestoneHaptic: () => undefined, setKeepsakeOpen: () => { events.push('keepsake') },
+      savePracticeSessionNow: async () => true, finishAfterSave,
+    })
+    const finishing = done()
+    if (!photosActive) {
+      // Done under way: an old Save image hold or a delayed activation is refused at entry.
+      const canStart = callback('practicePhotoCanStart', { leaveInProgressRef: ref(false), completingRef }) as unknown as () => boolean
+      assert.equal(canStart(), false, 'Photos refused while Done is under way')
+    }
+    await finishing
+    assert.deepEqual(events, photosActive ? [] : ['completing', 'keepsake', 'completing'], photosActive ? 'Done refused while a Photos flow or its sheet is present' : 'Done otherwise finishes')
+    const canStart = callback('practicePhotoCanStart', { leaveInProgressRef: ref(false), completingRef }) as unknown as () => boolean
+    assert.equal(canStart(), true, 'Photos available again once Done settled')
+  }
+}
+console.log('Done and Save image exclude each other: Done refuses during a Photos flow or sheet; Photos refuses during Done')

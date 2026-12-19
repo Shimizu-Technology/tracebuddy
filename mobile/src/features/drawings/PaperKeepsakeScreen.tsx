@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { router, useLocalSearchParams } from 'expo-router'
-import { ActivityIndicator, Image, StyleSheet, View, useWindowDimensions } from 'react-native'
+import { ActivityIndicator, Image, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
@@ -14,21 +14,24 @@ import { drawingImageUris } from '../../data/practiceImageCleanup'
 import { drawingTitle } from '../../data/practiceSource'
 import { Button } from '../../ui/Button'
 import { CanvasButton } from '../../ui/CanvasButton'
-import { DownloadSimpleIcon, XIcon } from '../../ui/icons'
+import { XIcon } from '../../ui/icons'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { usePhotoExport } from '../draw/usePhotoExport'
+import { PhotoSaveButton } from '../photos/PhotoSaveButton'
 import { paperTheme } from '../paper/paperTheme'
 
 /** A photo of a drawing made On paper, shown whole, with Trace again and Save to Photos. */
 export default function PaperKeepsakeScreen() {
   const { sessionId } = useLocalSearchParams<{ sessionId: string }>()
-  const [session, setSession] = useState<SavedPracticeSession | null>()
+  // The loaded drawing counts only for the id it was read for: a new requested id shows loading, never the old one.
+  const [loaded, setLoaded] = useState<{ id: string; session: SavedPracticeSession | null }>()
+  const session = loaded?.id === sessionId ? loaded.session : undefined
 
   useEffect(() => {
     let active = true
-    void readDrawing(sessionId).then((saved) => { if (active) setSession(saved) })
-      .catch(() => { if (active) setSession(null) })
+    void readDrawing(sessionId).then((saved) => { if (active) setLoaded({ id: sessionId, session: saved }) })
+      .catch(() => { if (active) setLoaded({ id: sessionId, session: null }) })
     return () => { active = false }
   }, [sessionId])
 
@@ -45,8 +48,8 @@ export default function PaperKeepsakeScreen() {
 
 function Keepsake({ session }: { session: PaperKeepsake }) {
   const insets = useSafeAreaInsets()
-  const { saveToPhotos, saving, captureView } = usePhotoExport()
   const [failed, setFailed] = useState(false)
+  const { hold: photoSaveHold, saving, returnFocus, captureView } = usePhotoExport(session, { enabled: !failed })
   const { width, height } = useWindowDimensions()
   // Held sideways, the buttons move beside the photo so it keeps the full height.
   const wide = width > height
@@ -79,16 +82,16 @@ function Keepsake({ session }: { session: PaperKeepsake }) {
             accessible accessibilityRole="image" accessibilityLabel={`Photo of your drawing: ${title}`} onError={() => setFailed(true)} />
         )}
       </View>
-      <View style={wide ? styles.side : styles.actions}>
+      {/* Held sideways, the 240 pt column scrolls so every control stays reachable at large text sizes. */}
+      <ScrollView style={wide ? styles.side : styles.actionsScroll} contentContainerStyle={wide ? styles.sideContent : styles.actions}>
         {wide ? <>
           <CanvasButton glyph={XIcon} label="Close" onPress={() => router.back()} style={styles.close} />
           <Text variant="heading" accessibilityRole="header" numberOfLines={3} style={[styles.onDark, styles.sideTitle]}>{title}</Text>
         </> : null}
-        <CanvasButton glyph={DownloadSimpleIcon} label={saving ? 'Saving…' : 'Save to Photos'} showLabel disabled={saving || failed}
-          onPress={() => void saveToPhotos(session)} style={!wide && styles.action} />
+        <PhotoSaveButton ref={returnFocus} hold={photoSaveHold} busy={saving} disabled={failed} style={!wide && styles.action} />
         <Button label="Trace again" haptic accessibilityHint="Opens this picture on paper"
           onPress={() => router.push({ pathname: '/paper/[id]', params: paramsForSource(session.source) })} style={!wide && styles.action} />
-      </View>
+      </ScrollView>
     </View>
   )
 }
@@ -96,8 +99,10 @@ function Keepsake({ session }: { session: PaperKeepsake }) {
 const styles = StyleSheet.create({
   page: { flex: 1, backgroundColor: paperTheme.colors.backdrop, gap: theme.space.md },
   wide: { flexDirection: 'row' },
-  side: { width: paperTheme.size.sideColumn, justifyContent: 'center', gap: theme.space.md },
-  sideTitle: { flex: 1, textAlignVertical: 'center' },
+  side: { width: paperTheme.size.sideColumn, flexGrow: 0 },
+  sideContent: { flexGrow: 1, justifyContent: 'center', gap: theme.space.md },
+  sideTitle: { textAlignVertical: 'center' },
+  actionsScroll: { flexGrow: 0 },
   centered: { alignItems: 'center', justifyContent: 'center', padding: theme.space.xl },
   header: { flexDirection: 'row', alignItems: 'center', gap: theme.space.md },
   close: { width: theme.target.child },
