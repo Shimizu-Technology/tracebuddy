@@ -26,11 +26,11 @@ import { useReduceMotion } from '../../ui/useReduceMotion'
 import { BottomCard } from './BottomCard'
 import { Celebration } from './Celebration'
 import { FadeSlider } from './FadeSlider'
-import { GuideLayer } from './GuideLayer'
+import { GuideLayer, GuideTouchLayer } from './GuideLayer'
 import { LockBadge } from './LockBadge'
 import { MoreContent } from './MoreSheet'
 import { BottomBar, Pill, TopBar } from './PaperControls'
-import { clampCenterOffset, fitArt, fitPage, screenOrientation, sheetCover } from './paperModel'
+import { clampCenterOffset, fitArt, fitPage, paperTopBarVisibility, screenOrientation, sheetCover } from './paperModel'
 import type { ScreenOrientation } from './paperModel'
 import { canDrawInstead, canStickToPaper, drawOnScreenInstead } from './paperNavigation'
 import { paperStore, usePaperOptions } from './paperStore'
@@ -48,6 +48,7 @@ import { useChildModeGuard } from './useChildModeGuard'
 import { usePhotoLease } from './usePhotoLease'
 import { useRememberedSetup } from './useRememberedSetup'
 import { useSceneLift } from './useSceneLift'
+import { readPose, syncRenderScale, useSyncedValue } from './syncedValue'
 import { useStickHandoff } from './useStickHandoff'
 
 const keepAwakeTag = 'tracebuddy-paper'
@@ -107,13 +108,16 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const [moreCard, setMoreCard] = useState(false)
   const [moreTurn, setMoreTurn] = useState<ScreenOrientation | null>(null)
 
-  const x = useSharedValue(0)
-  const y = useSharedValue(0)
-  const scale = useSharedValue(1)
-  const rotation = useSharedValue(0)
-  const opacity = useSharedValue<number>(paperTheme.fade.initial)
+  const x = useSyncedValue(0)
+  const y = useSyncedValue(0)
+  const scale = useSyncedValue(1)
+  const rotation = useSyncedValue(0)
+  const opacity = useSyncedValue(paperTheme.fade.initial)
+  const renderScale = useSharedValue(1)
   const gestureActive = useSharedValue(0)
-  const values = useMemo(() => ({ x, y, scale, rotation, opacity }), [opacity, rotation, scale, x, y])
+  // JS code reads and writes the guide through `guide`; `values` are the same shared values, for worklets only.
+  const guide = useMemo(() => ({ x, y, scale, rotation, opacity }), [opacity, rotation, scale, x, y])
+  const values = useMemo(() => ({ x: x.shared, y: y.shared, scale: scale.shared, rotation: rotation.shared, opacity: opacity.shared }), [opacity, rotation, scale, x, y])
 
   // Layout: the page sits in the space between the top buttons and the bottom bar.
   const orientation = screenOrientation(window)
@@ -124,8 +128,9 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   // 1.x setups had no page orientation, so they convert against the tall page.
   const pageRoom = bottomLimit - topLimit
   const geometry = useMemo(() => ({ stage, rest: center, artWidth: fitArt(fitPage(stage, 'portrait', pageRoom)).width }), [center, pageRoom, stage])
-  const setup = useRememberedSetup(orientation, values, geometry, locked)
+  const setup = useRememberedSetup(orientation, guide, geometry, locked)
   const page = useMemo(() => fitPage(stage, setup.page, pageRoom), [pageRoom, setup.page, stage])
+  useEffect(() => { syncRenderScale(renderScale, values.scale) }, [renderScale, setup.layoutKey, values])
 
   // Keep a photo's file while it is being traced, taking over the Picture sheet's hand-off.
   const photoUri = picture.kind === 'photo' ? picture.picture.uploadedImage?.uri : undefined
@@ -173,7 +178,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
     void writeLocalSetting(parentSetupSeenKey, () => parentSetupSeenValue, () => true).catch(() => undefined)
   }, [])
 
-  const { persist, recenter, markDirty } = setup
+  const { persist, recenter, beginEdit, finishEdit } = setup
   const { start: startStick } = stick
   const onRequest = useCallback((request: PaperRequest) => {
     if (request === 'tips') setTips(true)
@@ -184,12 +189,12 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   // A gesture in progress is an unsaved edit: a flush now (background, exit, turn) must save it.
   const onGestureStart = useCallback(() => {
     setHint(false)
-    markDirty()
-  }, [markDirty])
+    return beginEdit()
+  }, [beginEdit])
 
-  // iPad floats native form sheets mid-screen, and a 40% sheet is tiny on a phone held sideways, so those
-  // show More as a bottom card instead. Its measured height drives the same lift.
-  const cardSheets = Platform.OS === 'ios' && (Platform.isPad || orientation === 'landscape')
+  // Keep More docked on iPad and landscape phones. Include the phone's safe area in the 40% cap.
+  const isPad = Platform.OS === 'ios' && Platform.isPad
+  const cardSheets = isPad || (Platform.OS === 'ios' && orientation === 'landscape')
   const openMore = useCallback(() => {
     if (!cardSheets) {
       router.push('/paper/more')
@@ -226,15 +231,16 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   useEffect(() => paperStore.connect({
     nudge: (dx, dy) => {
       if (locked) return
-      const next = clampCenterOffset({ x: values.x.get() + dx, y: values.y.get() + dy }, center, stage)
-      values.x.set(next.x)
-      values.y.set(next.y)
+      const now = readPose(guide)
+      const next = clampCenterOffset({ x: now.x + dx, y: now.y + dy }, center, stage)
+      guide.x.write(next.x)
+      guide.y.write(next.y)
       persist()
     },
     request: onRequest,
-  }), [center, locked, onRequest, persist, stage, values])
+  }), [center, guide, locked, onRequest, persist, stage])
 
-  const { style: sceneStyle, band } = useSceneLift({
+  const { style: sceneStyle, lift: sceneLift } = useSceneLift({
     open: options.sheetOpen,
     cover: sheetCover(stage.height, options.sheetTop),
     values,
@@ -372,6 +378,16 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const sides = { left: insets.left + theme.space.lg, right: insets.right + theme.space.lg }
   const faderHeight = Math.min(paperTheme.size.fader.maxHeight, window.height * paperTheme.size.fader.heightFraction)
   const cameraShown = camera.cameraOn && !handedOff
+  const guideShown = showGuide && !turnedAway && line.status === 'ready'
+  const topBar = paperTopBarVisibility({
+    locked,
+    done,
+    snapStep: snap?.step ?? null,
+    cameraOn: camera.cameraOn,
+    hasCameraAccessPrompt: Boolean(camera.access),
+    handedOff,
+    controls,
+  })
   const drawInstead = canDrawInstead ? () => drawOnScreenInstead(navigation, params, photoUri) : undefined
 
   return (
@@ -393,47 +409,62 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
             onMountError={camera.onMountError}
           />
         ) : null}
-        {showGuide && !turnedAway && line.status === 'ready' ? (
+        {guideShown ? (
           <GuideLayer
             picture={picture}
             guideSvg={line.xml}
             values={values}
+            renderScale={renderScale}
             page={page}
             center={center}
-            stage={stage}
             locked={locked}
             lightLines={options.lightLines && picture.kind === 'drawing'}
             mirror={options.mirror}
             reduceMotion={reduceMotion}
-            layoutKey={setup.layoutKey}
-            gestureActive={gestureActive}
-            band={band}
-            onGestureStart={onGestureStart}
-            onGestureEnd={persist}
           />
         ) : null}
       </Animated.View>
+      {guideShown ? (
+        <GuideTouchLayer
+          pictureName={picture.name}
+          values={values}
+          guide={guide}
+          renderScale={renderScale}
+          page={page}
+          center={center}
+          stage={stage}
+          locked={locked}
+          gestureActive={gestureActive}
+          lift={sceneLift}
+          sceneStyle={sceneStyle}
+          onGestureStart={onGestureStart}
+          onGestureEnd={finishEdit}
+          onAdjust={persist}
+        />
+      ) : null}
 
       {/* Nothing that leads away is on screen in child mode, even if the camera stops. */}
-      {!locked && (controls || !camera.cameraOn || line.status !== 'ready') ? (
+      {topBar.visible ? (
         <TopBar
           top={insets.top + theme.space.sm}
           {...sides}
           onClose={() => router.back()}
-          action={controls ? { glyph: DotsThreeIcon, label: 'More options', onPress: openMore } : undefined}
+          action={topBar.showMore ? { glyph: DotsThreeIcon, label: 'More options', onPress: openMore } : undefined}
         />
       ) : null}
       {showGuide && line.status !== 'ready' ? <Pill text={line.status === 'loading' ? 'Getting your picture ready…' : 'This picture couldn’t open.'}
         announce style={[styles.absolute, { top: topLimit + theme.space.sm }]} /> : null}
       {controls && hint ? <Pill text="Pinch to resize · twist to turn" style={[styles.absolute, { top: topLimit + theme.space.sm }]} /> : null}
       {turnedAway ? <Pill text="Turn the device back to keep tracing" announce style={[styles.absolute, { top: insets.top + theme.space.xl }]} /> : null}
-      {setup.loadFailed && !locked ? <Pill text="Couldn’t open your saved setup. Trying again…" announce style={[styles.absolute, { top: topLimit + theme.space.sm }]} /> : null}
+      {setup.loadFailed && !locked && !done && !snap && !handedOff ? <Pill text="Couldn’t open your saved setup. Trying again…" announce style={[styles.absolute, { top: topLimit + theme.space.sm }]} /> : null}
       {locked && !camera.cameraOn ? <Pill text="The camera stopped. Ask a grown-up to unlock." announce style={[styles.absolute, { top: insets.top + theme.space.xl }]} /> : null}
       {controls ? (
         <FadeSlider
           opacity={opacity}
-          syncKey={setup.layoutKey}
-          onChangeEnd={persist}
+          fadeSync={setup.fadeSync}
+          onChangeStart={beginEdit}
+          onChangeEnd={finishEdit}
+          onStep={persist}
           style={[styles.absolute, { right: insets.right + theme.space.md, top: center.y - faderHeight / 2, height: faderHeight }]}
         />
       ) : null}
@@ -465,7 +496,8 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
         />
       ) : null}
       {moreCardOpen && controls ? (
-        <BottomCard reduceMotion={reduceMotion} onDismiss={closeMore} onHeight={onMoreHeight} accessibilityLabel="More options">
+        <BottomCard reduceMotion={reduceMotion} onDismiss={closeMore} onHeight={onMoreHeight}
+          maxHeight={isPad ? undefined : Math.max(0, stage.height * paperTheme.moreSheetDetent - cardBottom)} accessibilityLabel="More options">
           <MoreContent onClose={closeMore} />
         </BottomCard>
       ) : null}

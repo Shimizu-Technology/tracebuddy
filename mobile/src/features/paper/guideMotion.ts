@@ -97,12 +97,25 @@ export function sheetLift({ screen, sheetHeight, topLimit, center, bounds, margi
   return { dx: targetX - scaledX, dy: targetY - scaledY, scale }
 }
 
+/** Temporary scene transform applied to camera and guide together while More is open. */
+export type SceneLift = { dx: number; dy: number; scale: number }
+
 /** Where a point on the stage lands after the scene transform from sheetLift. */
-export function liftedPoint(point: Point, screen: Size, lift: { dx: number; dy: number; scale: number }): Point {
+export function liftedPoint(point: Point, screen: Size, lift: SceneLift): Point {
   'worklet'
   return {
     x: screen.width / 2 + (point.x - screen.width / 2) * lift.scale + lift.dx,
     y: screen.height / 2 + (point.y - screen.height / 2) * lift.scale + lift.dy,
+  }
+}
+
+/** Inverse of liftedPoint: maps a screen point back into stage (scene) coordinates. */
+export function unliftedPoint(point: Point, screen: Size, lift: SceneLift): Point {
+  'worklet'
+  const scale = Math.max(1e-6, lift.scale)
+  return {
+    x: screen.width / 2 + (point.x - screen.width / 2 - lift.dx) / scale,
+    y: screen.height / 2 + (point.y - screen.height / 2 - lift.dy) / scale,
   }
 }
 
@@ -219,7 +232,7 @@ export function clampToBand(pose: Pose, page: Size, rest: Point, band: Band): Po
   const sin = Math.abs(Math.sin(radians))
   const fitWidth = (width - extra * (cos + sin)) / Math.max(1e-6, page.width * cos + page.height * sin)
   const fitHeight = (height - extra * (sin + cos)) / Math.max(1e-6, page.width * sin + page.height * cos)
-  const scale = Math.max(0.01, Math.min(pose.scale, fitWidth, fitHeight))
+  const scale = Math.max(paperTheme.scale.min, Math.min(pose.scale, fitWidth, fitHeight))
   const bounds = frameBounds(page, scale, pose.rotation)
   const halfWidth = Math.min(bounds.width, width) / 2
   const halfHeight = Math.min(bounds.height, height) / 2
