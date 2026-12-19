@@ -236,7 +236,10 @@ try {
   for (const scenario of ['pictures-new-guide', 'practice-new-guide', 'practice-leave-hydration', 'practice-leave-source-write']) {
     const { context, page } = await setup(390, 844)
     try {
-      await page.evaluate(async (fixture) => {
+      // Seed under the app's work lock: the home page's startup orphan cleanup holds it
+      // from its first look at the drawings until it has deleted what it found
+      // unowned, so seeding outside it can land between the two (#144, R5-1).
+      await page.evaluate((fixture) => navigator.locks.request('tracebuddy.local-work', async () => {
         const image = { imageId: 'delayed-upload', fileName: 'Old upload', originalSrc: 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="420" height="420"/%3E', processedSrc: 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="420" height="420"/%3E' }
         // The drawing first, then its photo: the home page's startup orphan cleanup
         // can run in between, and a photo no drawing names yet is an orphan (#144, C3-1).
@@ -251,7 +254,7 @@ try {
         })
         await new Promise((resolve) => { const tx = db.transaction('uploaded-images', 'readwrite'); tx.objectStore('uploaded-images').put(image); tx.oncomplete = resolve })
         db.close()
-      }, fixture)
+      }), fixture)
       const installDelays = () => {
         window.__reads = []; window.__writes = []; window.__holdReads = true; window.__holdWrites = true
         const get = IDBObjectStore.prototype.get

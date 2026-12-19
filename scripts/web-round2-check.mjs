@@ -1061,7 +1061,8 @@ async function contain(p, selector) {
       open.onsuccess = () => {
         const db = open.result, tx = db.transaction('uploaded-images', 'readwrite'), store = tx.objectStore('uploaded-images')
         const get = store.get(from)
-        get.onsuccess = () => { store.put({ ...get.result, imageId: 'journal-photo' }); store.put({ ...get.result, imageId: 'pending-photo' }) }
+        // control-photo has no owner: cleanup must delete it, which shows it ran (#144, C4-7).
+        get.onsuccess = () => { store.put({ ...get.result, imageId: 'journal-photo' }); store.put({ ...get.result, imageId: 'pending-photo' }); store.put({ ...get.result, imageId: 'control-photo' }) }
         tx.oncomplete = () => { db.close(); resolve() }
         tx.onabort = () => reject(tx.error)
       }
@@ -1092,8 +1093,11 @@ async function contain(p, selector) {
     await r.goto(`${url}/#home`); await pause(300)
     await a.evaluate(() => window.__releaseFence(true))
     await a.locator('.practice-save-status.saved').waitFor()
-    await pause(2000) // R's startup load and its orphan cleanup ran once A released the lock
+    // R's startup load and its orphan cleanup run once A releases the lock: poll for
+    // the unowned control photo to go, rather than sleep (C4-7).
+    for (let i = 0; i < 100 && (await imageIds(r)).includes('control-photo'); i++) await pause(100)
     const stored = await imageIds(r)
+    assert.equal(stored.includes('control-photo'), false, 'cleanup ran and deleted the unowned control photo')
     assert(stored.includes(photo), 'the photo of a drawing this view does not show is kept')
     assert(stored.includes('journal-photo'), 'a journal\u2019s photo is kept')
     assert(stored.includes('pending-photo'), 'a pending save\u2019s photo is kept')
@@ -1161,12 +1165,20 @@ async function contain(p, selector) {
     // While Clear waits for that save, the drawing is replaced by an upload.
     await a.locator('.practice-toolbar-more input[type=file]').setInputFiles(new URL('./fixtures/cleanup-photo.svg', import.meta.url).pathname)
     await a.locator('.practice-header h1').filter({ hasText: 'cleanup-photo.svg' }).waitFor()
+    // Ink on the replacement before the Clear resumes: Clear must not reset or delete it (C4-8).
+    await draw(a, .1, 0)
+    const replacementInk = await ink(a)
+    assert.equal(replacementInk.length, 1)
     await a.evaluate(() => window.__releaseFence(true)); await pause(800)
     assert.equal((await work(a)).some((s) => s.sessionId === first), false, 'the confirmed drawing is deleted')
-    await draw(a, .1); await a.locator('.practice-save-status.saved').waitFor()
+    assert.deepEqual(await ink(a), replacementInk, 'the replacement keeps its ink')
+    await a.locator('.practice-save-status.saved').waitFor()
     assert.equal(await conflictShown(a), false)
-    const sessions = await work(a)
-    assert.equal(sessions.length, 1); assert.equal(sessions[0].source.kind, 'upload'); assert.equal(sessions[0].strokes.length, 1)
+    let sessions = await work(a)
+    assert.equal(sessions.length, 1); assert.equal(sessions[0].source.kind, 'upload'); assert.deepEqual(sessions[0].strokes.map((stroke) => stroke.path), replacementInk)
+    await draw(a, .2); await a.locator('.practice-save-status.saved').waitFor()
+    sessions = await work(a)
+    assert.equal(sessions.length, 1); assert.equal(sessions[0].strokes.length, 2)
     return 'Clear reads its target before waiting and leaves a replacement editor alone.'
   })
   await test('B01 an error reading indexedDB fails Delete and Clear visibly (C3-8)', async (c) => {
