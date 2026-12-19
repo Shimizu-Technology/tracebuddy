@@ -21,6 +21,9 @@ export type ArchivePlace =
 export const isNewerDrawing = (a: SavedPracticeSession, b: SavedPracticeSession) =>
   b.updatedAt !== undatedDrawingTime && Date.parse(a.updatedAt) > Date.parse(b.updatedAt)
 
+/** How many marks it holds: strokes, stickers and the stamp. */
+const markCount = ({ strokes, stickers, stamp }: SavedPracticeSession) => strokes.length + stickers.length + (stamp ? 1 : 0)
+
 /**
  * `archives` are the archives of the drawing's own attempt. `id` is the drawing's ID when it is an archive itself. An ID
  * alone proves nothing, because two devices can give different pictures the same one. With the marks it can show that the
@@ -31,12 +34,12 @@ export function placeForArchive(
   drawing: SavedPracticeSession, archives: readonly LessonArchive[], id?: string, reserved: ReadonlySet<string> = new Set(),
 ): ArchivePlace {
   // The one with its ID first, then the fullest, which is the closest to it.
-  const ordered = [...archives].sort((a, b) => Number(b.id === id) - Number(a.id === id) || b.drawing.strokes.length - a.drawing.strokes.length)
+  const ordered = [...archives].sort((a, b) => Number(b.id === id) - Number(a.id === id) || markCount(b.drawing) - markCount(a.drawing))
   // The earlier version of this picture. That is the closest one: an earlier restore can have left the archive at its ID as
   // it was, and put the version after that at another ID.
   const earlier = ordered.filter((archive) => continuesDrawing(drawing, archive.drawing))
   const closest = earlier.some((archive) => archive.id === id)
-    ? earlier.reduce((best, archive) => archive.drawing.strokes.length > best.drawing.strokes.length ? archive : best) : undefined
+    ? earlier.reduce((best, archive) => markCount(archive.drawing) > markCount(best.drawing) ? archive : best) : undefined
   const replaces = (archive: LessonArchive) => (archive.id === id || !reserved.has(archive.id))
     && isNewerDrawing(drawing, archive.drawing) && keepsEveryMark(drawing, archive.drawing, archive === closest && !archive.needed)
 

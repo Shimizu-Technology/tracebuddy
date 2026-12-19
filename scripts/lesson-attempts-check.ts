@@ -2218,7 +2218,61 @@ await test('A3-4: a colored archive and the same one drawn over on another devic
   }
 })
 
-// Found by lesson-artwork-fuzz-check.ts.
+// --- Gemini review A4 -------------------------------------------------------------------------------------------------------
+await test('A4-1: a damaged backup restored again reports nothing once all its drawings are here', async () => {
+  const [first] = await pair()
+  await drawAgain(first)
+  const backup = JSON.parse(await share(first)) as Backup
+  delete (backup.lessonAttempts[0] as Partial<BackupLessonAttempt>).active
+  const json = JSON.stringify(backup)
+  const env = nativeEnv()
+  const added = await restore(env, json)
+  assert.deepEqual([added?.added, added?.conflicts, added?.restartConflicts], [1, 0, 0])
+  const before = await state(env)
+  for (let time = 0; time < 2; time += 1) {
+    const again = await restore(env, json)
+    assert.deepEqual([again?.unchanged, again?.conflicts, again?.restartConflicts], [1, 0, 0], 'everything in it is here')
+    assert.equal(await state(env), before)
+  }
+  // A drawing that is left out is reported, and so is a damaged record that came with no drawing at all.
+  const inUse = nativeEnv()
+  await save(inUse, fishDrawing('x1', day(5), day(6)), 1)
+  const leftOut = await restore(inUse, json)
+  assert.deepEqual([leftOut?.conflicts, leftOut?.restartConflicts], [1, 0])
+  const alone = await restore(inUse, JSON.stringify({ ...backup, drawings: [] }))
+  assert.deepEqual([alone?.conflicts, alone?.restartConflicts], [1, 1])
+})
+
+await test('A4-2: the fullest archive counts stickers and the stamp, so a later version of it makes no third picture', async () => {
+  const star = { stickerId: 's', kind: 'shape' as const, label: 'Star', x: 1, y: 1, width: 90, height: 90, rotation: 0, opacity: 1, svg: '<svg/>' }
+  const A = finished('a1 a2', day(1), day(5))
+  for (const [label, more] of [['a sticker', { stickers: [star] }], ['a stamp', { stamp: 'sun' as const }]] as const) {
+    // Both have the same strokes. The one at the backup's ID has less, and was edited last, so nothing replaces it.
+    const plain = archiveOf(A, { updatedAt: day(9) })
+    const full = archiveOf({ ...A, ...more, updatedAt: day(6) })
+    const env = await withArchives([plain, full])
+    const later = archiveOf(A, { ...more, updatedAt: day(8), strokes: [...A.strokes, eraser] })
+    await restoreTwice(env, await share(await withArchives([later])), label)
+    const shown = (await all(env)).map((drawing) => [marks(drawing), drawing.stickers.length + (drawing.stamp ? 1 : 0)]).sort()
+    assert.deepEqual(shown, [['a1 a2 rub', 1], ['a1 a2', 0]], label)
+  }
+})
+
+await test('A4-4: a restored drawing an older app went on with keeps its own step, even when the attempt record can\'t be used', async () => {
+  const [first, second] = await pair()
+  await drawAgain(first)
+  await save(first, fishDrawing('b1', day(10), day(11)), 1)
+  const json = await share(first)
+  // `b2`: every stroke replaced, so the backup's version is a picture of its own.
+  for (const [strokes, archives] of [['b1 b2', ['a1 a2']], ['b2', ['a1 a2', 'b1']]] as const) {
+    const stopped = await stagedChange(second, json, selfCycle, mixed)
+    const env = await savedInOlderApp(stopped, fishDrawing(strokes, day(10), late(1)))
+    await assertFish(env, { open: strokes, step: 1, archives: [...archives] }, strokes)
+    assert.deepEqual([recordOf(env), pendingIntents(env), setAside(env)], [undefined, [], []], strokes)
+  }
+})
+
+// Found by lesson-artwork-fuzz-check.ts. The seeds are from before its generators changed in A4.
 await test('fuzz: two drawings that only share a creation time give the same answer each time the file is restored', async () => {
   // Seeds 82 and 15218: the first restore brought one archive, which then made the rest look connected.
   const archive = archiveOf(finished('x1', day(1), day(2)))

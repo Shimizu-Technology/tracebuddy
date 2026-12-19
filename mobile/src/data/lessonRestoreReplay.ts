@@ -149,7 +149,8 @@ export function createLessonRestoreReplay(deps: {
     if (!isSound(saved, change)) {
       // Once the slot changed, the old drawing is an archive: only finishing leaves one attempt at its own step. The
       // record is left out, so the lesson is read as an older app's.
-      if (landed || over) return execute(operationId, { ...change, progress: { before, after: { step: after.step }, completed } })
+      const wentOn = planned !== undefined && slot.from !== slot.to && isRestored(now.drawing) // It landed, and an older app changed it.
+      if (landed || wentOn || over) return execute(operationId, { ...change, progress: { before, after: { step: after.step }, completed } })
       await removeOwnCopies(now.drawing)
       if (incoming) await deps.retain(operationId, 'restored', incoming)
       return 'abandoned'

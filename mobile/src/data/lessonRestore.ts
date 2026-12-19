@@ -253,6 +253,8 @@ export async function restoreLesson(
   const reported = committed ? results : results.map(([drawing, result]) =>
     [drawing, result !== 'conflict' && result.outcome === 'unchanged' ? result : 'conflict'] as const)
   for (const [drawing, result] of reported) report(drawing, result)
-  const restartLeftOut = role.active === 'conflict' && !incoming.slot
+  // A damaged record can't say that the lesson was started over, so only drawings can be left out, and those are reported
+  // above. Without any, the record was all there was.
+  const restartLeftOut = role.active === 'conflict' && !incoming.slot && (!incoming.problem || drawings.length === 0)
   if ((restartLeftOut || !committed) && !reported.some(([, result]) => result === 'conflict')) reportLesson()
 }

@@ -1,5 +1,7 @@
 // Random sequences on two devices against the one rule for lesson artwork (lessonArtworkInvariant.ts): a mark a child made
 // is never removed from every picture on a device unless the child removed it, by undo, erase or Delete, on that picture.
+// Each picture is checked whole: its strokes in order (also the ones under an eraser), their lesson steps, where its stickers
+// are, and its stamp.
 // The real storage, lesson, library and backup modules run over in-memory fakes. A relaunch is a fresh set of modules.
 // Synthetic data only. No device render.
 //
@@ -9,14 +11,15 @@
 import assert from 'node:assert/strict'
 import { drawingLessonById } from '../shared/lessons/drawingLessons'
 import type { DrawingLesson } from '../shared/lessons/drawingLessons'
-import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
+import { toggleStamp } from '../mobile/finishFindModel'
+import type { PracticeSticker, PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
 import { drawingRecordFileName } from '../mobile/src/data/drawingRecords'
-import { newDrawing, nextEditTime } from '../mobile/src/data/drawingSession'
+import { hasDrawingContent, newDrawing, nextEditTime } from '../mobile/src/data/drawingSession'
 import { lessonArchiveParts, parseLessonAttemptRecord, parseLessonProgress } from '../mobile/src/data/lessonAttempts'
 import { openDrawingLease, previousWorkSessionKey } from '../mobile/src/data/previousWork'
 import { learningProgressKey } from '../mobile/src/data/storageKeys'
-import { lessonArchiveId, lessonSessionId } from '../mobile/src/features/learn/lessonPractice'
-import { nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
+import { lessonArchiveId, lessonSessionId, undoLessonStroke } from '../mobile/src/features/learn/lessonPractice'
+import { backupJson, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
 import { olderApp } from './older-app'
 
 // --- Time -------------------------------------------------------------------------------------------------------------------
@@ -46,43 +49,72 @@ const metadata = drawingLessonById('simple/fish')!
 const fish = { ...metadata, strokeWidth: 9, steps: Array.from({ length: metadata.stepCount }, () => ({ say: 'Draw', strokes: [], dots: [] })) } as DrawingLesson
 const last = fish.steps.length - 1
 const slotId = lessonSessionId(fish)
-const stroke = (mark: number, mode: 'draw' | 'erase' = 'draw'): PracticeStroke => ({
-  path: `M ${mark} 0 L ${mark} 9`, color: '#18243A', width: 4, opacity: 1, mode, lessonStep: 0,
+const stroke = (mark: number, lessonStep: number, mode: 'draw' | 'erase' = 'draw'): PracticeStroke => ({
+  path: `M ${mark} 0 L ${mark} 9`, color: '#18243A', width: 4, opacity: 1, mode, lessonStep,
 })
-const sticker = (mark: number) => ({ stickerId: 'star', kind: 'shape' as const, label: `${mark}`, x: 1, y: 1, width: 90, height: 90, rotation: 0, opacity: 1, svg: '<svg/>' })
+const sticker = (mark: number): PracticeSticker => ({ stickerId: 'star', kind: 'shape', label: `${mark}`, x: 1, y: 1, width: 90, height: 90, rotation: 0, opacity: 1, svg: '<svg/>' })
+const stamps = ['star', 'heart', 'sun'] as const
 const markOf = ({ path }: PracticeStroke) => Number(path.split(' ')[1])
-/** What can be seen: this eraser clears every stroke under it. Stickers lie on top. */
-function seen({ strokes, stickers }: SavedPracticeSession) {
-  const top = strokes.slice(strokes.findLastIndex(({ mode }) => mode === 'erase') + 1)
-  return new Set([...top.map(markOf), ...stickers.map(({ label }) => Number(label))])
+const strokeText = (item: PracticeStroke) => `${item.mode === 'erase' ? 'E' : ''}${markOf(item)}${item.lessonStep ? `/${item.lessonStep}` : ''}`
+/** Everything on a picture. The app draws strokes in this order, erasers included, and the rest on top (SvgPracticeInk.tsx). */
+const strokesOf = ({ strokes }: SavedPracticeSession) => strokes.map((item) => `${strokeText(item)} ${item.color} ${item.width} ${item.opacity}`)
+const onTopOf = ({ stickers, stamp }: SavedPracticeSession) =>
+  [...stickers.map(({ label, x, y, width, height, rotation }) => `sticker ${label} at ${x},${y} ${width}x${height} turned ${rotation}`), ...(stamp ? [`stamp ${stamp}`] : [])]
+const hasMarks = (drawing: SavedPracticeSession) => strokesOf(drawing).length + onTopOf(drawing).length > 0
+const sameMarks = (a: SavedPracticeSession, b: SavedPracticeSession) =>
+  JSON.stringify([strokesOf(a), onTopOf(a).sort()]) === JSON.stringify([strokesOf(b), onTopOf(b).sort()])
+
+/**
+ * Whether `goes` is whole in `stays`: every stroke in the same order, every sticker where it was, and the stamp. Nothing it
+ * showed may be under a new eraser, unless `stays` is the same picture (the lesson's drawing, or the archive with that ID)
+ * with only more on top. An eraser in any other picture is no excuse. This says what the app has to do without using its code.
+ */
+function covers(stays: SavedPracticeSession, goes: SavedPracticeSession) {
+  const onTop = onTopOf(stays)
+  if (!onTopOf(goes).every((item) => onTop.includes(item) && onTop.splice(onTop.indexOf(item), 1))) return false
+  const [there, here] = [strokesOf(stays), strokesOf(goes)]
+  let next = 0
+  for (const item of there) if (item === here[next]) next += 1
+  if (next < here.length) return false
+  const shown = (list: string[]) => list.slice(list.findLastIndex((item) => item.startsWith('E')) + 1)
+  const seen = shown(there)
+  if (shown(here).every((item) => seen.includes(item))) return true
+  return stays.sessionId === goes.sessionId && stays.createdAt === goes.createdAt && here.every((item, i) => item === there[i])
 }
-const seenIn = (drawings: readonly SavedPracticeSession[]) => new Set(drawings.flatMap((drawing) => [...seen(drawing)]))
-const show = ({ sessionId, strokes, stickers, updatedAt, lessonFinished }: SavedPracticeSession) =>
-  `${sessionId === slotId ? 'lesson' : sessionId.replace(`keepsake-${slotId}-`, 'archive ')} @${updatedAt}${lessonFinished ? ' finished' : ''}: ${strokes.map((item) => (item.mode === 'erase' ? 'E' : '') + markOf(item)).join(' ')}${stickers.map(({ label }) => ` s${label}`).join('')}`
+const missingFrom = (pictures: readonly SavedPracticeSession[], needed: readonly SavedPracticeSession[]) =>
+  needed.filter((drawing) => hasMarks(drawing) && !pictures.some((picture) => covers(picture, drawing)))
+const show = (drawing: SavedPracticeSession) =>
+  `${drawing.sessionId === slotId ? 'lesson' : drawing.sessionId.replace(`keepsake-${slotId}-`, 'archive ')} @${drawing.updatedAt}${drawing.lessonFinished ? ' finished' : ''}: ${[...drawing.strokes.map(strokeText), ...drawing.stickers.map(({ label, x, y }) => `s${label}@${x},${y}`), ...(drawing.stamp ? [drawing.stamp] : [])].join(' ')}`
 
 // --- A run -------------------------------------------------------------------------------------------------------------------
 type Env = ReturnType<typeof nativeEnv>
-const kinds = ['draw', 'draw on', 'sticker', 'undo', 'erase', 'redraw', 'finish', 'again', 'delete', 'color', 'edit archive', 'back up', 'restore', 'restore twice',
-  'older draw', 'older finish', 'older again', 'older color', 'older step', 'relaunch', 'clock', 'tear', 'mend'] as const
+const kinds = ['draw', 'draw on', 'sticker', 'move', 'stamp', 'undo', 'clear', 'erase', 'redraw', 'finish', 'again', 'delete', 'delete all', 'color', 'edit archive',
+  'back up', 'older back up', 'damaged back up', 'restore', 'restore twice', 'older draw', 'older finish', 'older again', 'older color', 'older step', 'relaunch', 'clock', 'tear', 'mend'] as const
 type Kind = typeof kinds[number]
 const weights: Record<Kind, number> = {
-  draw: 10, 'draw on': 4, sticker: 2, undo: 4, erase: 3, redraw: 2, finish: 6, again: 9, delete: 4, color: 6, 'edit archive': 5, 'back up': 12, restore: 14, 'restore twice': 4,
+  draw: 10, 'draw on': 4, sticker: 2, move: 2, stamp: 3, undo: 4, clear: 1, erase: 3, redraw: 2, finish: 6, again: 9, delete: 4, 'delete all': 1, color: 6, 'edit archive': 5,
+  'back up': 12, 'older back up': 3, 'damaged back up': 2, restore: 16, 'restore twice': 4,
   'older draw': 3, 'older finish': 1, 'older again': 2, 'older color': 2, 'older step': 2, relaunch: 3, clock: 5, tear: 1, mend: 2,
 }
-type Fault = { kind: 'stop' | 'one' | 'lost' | 'read slot' | 'read archive' | 'look'; at: number }
+type Fault = { kind: 'stop' | 'one' | 'full' | 'lost' | 'read slot' | 'read archive' | 'look'; at: number }
 /** Everything a step needs, decided up front, so a failing run can leave steps out and still mean the same. */
 type Step = { kind: Kind; device: 0 | 1; pick: number; fault?: Fault }
-type Backup = { json: string; erased: Set<number> }
 type Device = {
   kv: Map<string, string>; files: Map<string, string>; env: Env
-  /** Marks that have to be in some picture here. */
-  owed: Set<number>
-  /** Marks erased in some picture here, or on the device a restored backup came from. An eraser may come with its picture. */
-  erased: Set<number>
+  /** What a family found here after the last step. */
+  pictures: SavedPracticeSession[]
   /** Files damaged here that nothing has replaced yet. */
   torn: Set<string>
 }
-const totals = { steps: 0, restores: 0, conflicts: 0, faults: 0, learnBlocked: 0 }
+/** What a step may do to the pictures. Every other one has to stay whole. */
+type Outcome = {
+  /** One picture the child changed (`to`) or took away (null). Until `saved`, it may also still be as it was. */
+  edits: { from: SavedPracticeSession | null; to: SavedPracticeSession | null; saved: boolean }[]
+  /** What a restore says it brought. */
+  brought: SavedPracticeSession[]
+  deleteAll?: 'asked' | 'done'
+}
+const totals = { steps: 0, restores: 0, conflicts: 0, faults: 0, learnBlocked: 0, deletedAll: 0, drawnBeforeDeleteAll: 0 }
 
 const at = <T>(list: readonly T[], pick: number) => list[Math.floor(pick * list.length)] as T | undefined
 const copyOf = ({ kv, files }: { kv: Map<string, string>; files: Map<string, string> }) => nativeEnv({ kv: new Map(kv), files: new Map(files) })
@@ -94,6 +126,12 @@ function inject(env: Env, { kind, at: when }: Fault, pick: number) {
   let writes = 0
   const fails = () => (kind === 'stop' ? (writes += 1) >= when : (writes += 1) === when)
   if (kind === 'stop' || kind === 'one') Object.assign(env.faults, { writeFails: fails, copyFails: fails, setFails: fails, removeFails: fails })
+  if (kind === 'full') {
+    // Removing still works. A write that is already under way can still fit.
+    const full = () => (writes += 1) >= when
+    Object.assign(env.faults, { writeFails: full, copyFails: full, setFails: full })
+    env.fileSystem.getFreeDiskStorageAsync = async () => 1000
+  }
   if (kind === 'lost') env.faults.moveLost = fails
   if (kind === 'read slot') env.faults.readFails = (uri) => uri.startsWith(fileOf(slotId))
   if (kind === 'look') env.faults.infoFails = (uri) => uri.startsWith(recordRoot) && fails()
@@ -112,9 +150,9 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
   let mark = 100
   const devices = [0, 1].map((): Device => {
     const env = nativeEnv()
-    return { kv: env.kv, files: env.files, env, owed: new Set(), erased: new Set(), torn: new Set() }
+    return { kv: env.kv, files: env.files, env, pictures: [], torn: new Set() }
   })
-  const backups: Backup[] = []
+  const backups: string[] = []
 
   /** What a family finds on this device after a relaunch, without changing what is on it. */
   async function look(device: Device) {
@@ -125,11 +163,22 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
     return { env: nativeEnv(env), gallery, learn, pictures: [...gallery.filter(({ sessionId }) => sessionId !== drawing?.sessionId), ...(drawing ? [drawing] : [])] }
   }
 
-  async function check(device: Device, optional: ReadonlySet<number>, label: string) {
+  async function check(device: Device, { edits, brought, deleteAll }: Outcome, label: string) {
     const { env, gallery, learn, pictures } = await look(device)
-    const now = seenIn(pictures)
-    const lost = [...device.owed].filter((item) => !now.has(item) && !optional.has(item))
-    assert.deepEqual(lost, [], `${label}: marks ${lost.join(', ')} are in no picture. There are:\n  ${pictures.map(show).join('\n  ')}`)
+    const list = (drawings: readonly SavedPracticeSession[]) => drawings.map((drawing) => `\n  ${show(drawing)}`).join('')
+    // Delete all takes everything or, if it never got going, nothing.
+    const none = deleteAll !== undefined && pictures.length === 0
+    const others = [...device.pictures]
+    for (const { from, to, saved } of edits) {
+      const same = from ? others.filter((drawing) => sameMarks(drawing, from)) : []
+      const edited = same.find(({ sessionId }) => sessionId === from!.sessionId) ?? same[0]
+      if (edited) others.splice(others.indexOf(edited), 1)
+      const either = [...(to ? [to] : []), ...(from && !saved ? [from] : [])]
+      assert.ok(none || !to || missingFrom(pictures, either).length < either.length, `${label}: no picture has the edited one:${list(either)}\nThere are:${list(pictures)}`)
+    }
+    const lost = missingFrom(pictures, [...others, ...brought])
+    if (deleteAll === 'done') assert.deepEqual([pictures, progressOf(env).stepByLessonId[fish.id] ?? 0], [[], 0], `${label}: something is left`)
+    assert.ok(none || lost.length === 0, `${label}: no picture has all of:${list(lost)}\nThere are:${list(pictures)}`)
     if ('error' in learn) {
       totals.learnBlocked += 1
       assert.ok(device.torn.has(slotId), `${label}: Learn doesn't open: ${learn.error.stack}`)
@@ -143,43 +192,53 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
     assert.deepEqual([...env.files.keys()].filter((uri) => uri.startsWith(`${replayRoot}intents`)), [], `${label}: no restore is left unfinished`)
     const raw = JSON.parse(env.kv.get(learningProgressKey) ?? '{}').lessonAttempts?.byLessonId?.[fish.id]
     if (raw) assert.ok(parseLessonAttemptRecord(raw), `${label}: the attempt record can be read: ${JSON.stringify(raw)}`)
-    device.owed = now
+    device.pictures = pictures
     return pictures
   }
 
-  /** Adds the marks the child takes away in this step to `optional`, even if it then fails. Nothing else may go. */
-  async function act(device: Device, step: Step, optional: Set<number>): Promise<string | undefined> {
+  /** Says in `outcome` what it is about to change, so that also holds if it then fails. */
+  async function act(device: Device, step: Step, outcome: Outcome): Promise<string | undefined> {
     const { env } = device
     const { kind, pick } = step
     const { library, lessons } = env
-    const takes = (drawing: SavedPracticeSession | null, left?: SavedPracticeSession) => {
-      const stays = left ? seen(left) : new Set<number>()
-      if (drawing) for (const item of seen(drawing)) if (!stays.has(item)) optional.add(item)
-    }
+    /** More choices from the one number. */
+    const pickToo = (pick * 977) % 1
+    const takes = (from: SavedPracticeSession | null) => { if (from) outcome.edits.push({ from, to: null, saved: false }) }
     const edited = (drawing: SavedPracticeSession, change: Partial<SavedPracticeSession>) => ({ ...drawing, ...change, updatedAt: nextEditTime(drawing.updatedAt) })
-    /** Back, undone, erased or drawn over: one edit of a picture that is open. */
-    function edit(drawing: SavedPracticeSession, how: Kind) {
-      const { strokes, stickers } = drawing
-      let next: SavedPracticeSession
-      if (how === 'undo') next = stickers.length ? edited(drawing, { stickers: stickers.slice(0, -1) }) : edited(drawing, { strokes: strokes.slice(0, -1) })
-      else if (how === 'erase') next = edited(drawing, { strokes: [...strokes, stroke(mark += 1, 'erase')] })
-      else if (how === 'redraw') next = edited(drawing, { strokes: [stroke(mark += 1)], stickers: [] })
-      else if (how === 'sticker') next = edited(drawing, { stickers: [...stickers, sticker(mark += 1)] })
-      else next = edited(drawing, { strokes: [...strokes, stroke(mark += 1)] })
-      takes(drawing, next)
-      if (how === 'erase') for (const item of seen(drawing)) if (!seen(next).has(item)) device.erased.add(item)
-      return next
+    /** One edit of a picture that is open. In the lesson, strokes belong to a step, and Undo and Clear only reach that one. */
+    function edit(from: SavedPracticeSession, how: Kind) {
+      const { strokes, stickers, stamp } = from
+      const inLesson = from.sessionId === slotId
+      const lessonStep = Math.floor(((pick * 613) % 1) * (last + 1))
+      const drawn = at([...new Set(strokes.map((item) => item.lessonStep ?? 0))], pickToo) ?? 0
+      const change = (): Partial<SavedPracticeSession> => {
+        if (how === 'undo' && stickers.length) return { stickers: stickers.slice(0, -1) }
+        if (how === 'undo') return { strokes: inLesson ? undoLessonStroke(strokes, drawn) : strokes.slice(0, -1) }
+        if (how === 'clear') return { strokes: strokes.filter((item) => item.lessonStep !== drawn) }
+        if (how === 'erase') return { strokes: [...strokes, stroke(mark += 1, lessonStep, 'erase')] }
+        if (how === 'redraw') return { strokes: [stroke(mark += 1, lessonStep)], stickers: [] }
+        if (how === 'move' && stickers.length) return { stickers: [...stickers.slice(0, -1), { ...stickers.at(-1)!, x: mark += 1, y: lessonStep, rotation: lessonStep }] }
+        if (how === 'sticker' || how === 'move') return { stickers: [...stickers, sticker(mark += 1)] }
+        if (how === 'stamp') return { stamp: toggleStamp(stamp, at(stamps, pickToo)!) }
+        return { strokes: [...strokes, stroke(mark += 1, lessonStep)] }
+      }
+      const to = edited(from, change())
+      outcome.edits.push({ from, to, saved: false })
+      return to
     }
-    const published = (drawing: SavedPracticeSession) => { for (const item of seen(drawing)) if (!optional.has(item)) device.owed.add(item) }
+    /** The last edit was saved. */
+    const published = () => { outcome.edits.at(-1)!.saved = true }
 
-    if (kind === 'draw' || kind === 'draw on' || kind === 'sticker' || kind === 'undo' || kind === 'erase' || kind === 'redraw' || kind === 'finish') {
+    if (['draw', 'draw on', 'sticker', 'move', 'stamp', 'undo', 'clear', 'erase', 'redraw', 'finish'].includes(kind)) {
       // `draw on`: the player was open all along, so nothing settled the lesson first.
       const drawing = kind === 'draw on' ? await library.readDrawing(slotId) : (await lessons.readLessonAttempt(fish)).drawing
-      if (!drawing && kind !== 'draw' && kind !== 'draw on') return 'nothing to edit'
+      // A stamp or a sticker can be all there is.
+      if (!drawing && !['draw', 'draw on', 'stamp', 'sticker'].includes(kind)) return 'nothing to edit'
       const next = kind === 'finish' ? edited(drawing!, { lessonFinished: true, finishedAt: new Date().toISOString() }) : edit(drawing ?? newFish(), kind)
+      if (kind === 'finish') outcome.edits.push({ from: drawing, to: next, saved: false })
       const lease = openDrawingLease(slotId, drawing)
       if (await library.saveDrawing(next, lease) !== 'saved') return 'not saved'
-      published(next)
+      published()
       // A step is only written on Next or Finish.
       if (pick > 0.3 || kind === 'finish') await lessons.saveLessonProgress(fish, kind === 'finish' ? last : 1 + Math.floor(pick * (last - 1)), kind === 'finish', lease, () => true)
       return show(next)
@@ -200,35 +259,61 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       }
       const open = await lessons.readDrawingToOpen(picture.sessionId)
       if (!open) return 'gone'
-      const next = edit(open, kind === 'color' ? 'draw' : at(['undo', 'erase', 'redraw', 'sticker'] as const, (pick * 977) % 1)!)
-      if (await library.saveDrawing(next, openDrawingLease(open.sessionId, open)) === 'saved') published(next)
+      const next = edit(open, kind === 'color' ? 'draw' : at(['undo', 'erase', 'redraw', 'sticker', 'move', 'stamp'] as const, pickToo)!)
+      if (await library.saveDrawing(next, openDrawingLease(open.sessionId, open)) === 'saved') published()
       return show(next)
     }
-    if (kind === 'back up') {
+    if (kind === 'delete all') {
+      outcome.deleteAll = 'asked'
+      const storage = env.native.previousWorkStorage
+      await withinTurns(storage.queuePreviousWorkWrite(storage.clearAllSessionsInQueue), 'Delete all')
+      outcome.deleteAll = 'done'
+      totals.deletedAll += 1
+      return undefined
+    }
+    if (kind === 'older back up') {
+      // As an app without attempt records writes it: every drawing it finds, also one a stopped Draw again left.
+      const app = olderApp(device)
+      const { completedLessonIds, stepByLessonId } = progressOf(app)
+      const older = JSON.parse(await backupJson({
+        drawings: await app.native.previousWorkStorage.loadPreviousWorkSessions(), progress: { version: 1, completedLessonIds, stepByLessonId },
+      }))
+      delete older.envelopeVersion
+      delete older.lessonAttempts
+      backups.push(JSON.stringify(older))
+      return `backup ${backups.length - 1}, older: ${older.drawings.map(show).join(' | ')}`
+    }
+    if (kind === 'back up' || kind === 'damaged back up') {
       const before = (await look(device)).pictures
       await withinTurns(env.backupModule('').shareDrawingBackup(legacySize), 'backup')
-      const json = env.shared.at(-1)!
-      const inFile = seenIn(JSON.parse(json).drawings)
-      const missing = [...seenIn(before)].filter((item) => !inFile.has(item))
-      assert.deepEqual(missing, [], `marks ${missing.join(', ')} are not in the backup:\n  ${JSON.parse(json).drawings.map(show).join('\n  ')}`)
-      backups.push({ json, erased: new Set(device.erased) })
-      return `backup ${backups.length - 1}: ${JSON.parse(json).drawings.map(show).join(' | ')}`
+      const backup = JSON.parse(env.shared.at(-1)!)
+      const missing = missingFrom(backup.drawings, before)
+      assert.deepEqual(missing.map(show), [], `these are not in the backup:\n  ${backup.drawings.map(show).join('\n  ')}`)
+      if (kind === 'damaged back up') {
+        const entry = backup.lessonAttempts?.[0]
+        const how = entry ? Math.floor(pick * 5) : 0
+        if (how === 0) backup.lessonAttempts = 'lost'
+        if (how === 1) delete entry.active
+        if (how === 2) entry.step = 99
+        if (how === 3) entry.drawing = { createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }
+        if (how === 4) backup.drawings = backup.drawings.filter(({ sessionId }: SavedPracticeSession) => sessionId !== slotId)
+      }
+      backups.push(JSON.stringify(backup))
+      return `backup ${backups.length - 1}: ${backup.drawings.map(show).join(' | ')} ${JSON.stringify(backup.lessonAttempts)}`
     }
     if (kind === 'restore' || kind === 'restore twice') {
       // Mostly a recent one.
       const index = backups.length - 1 - Math.floor(pick * pick * backups.length)
       const backup = backups[index]
       if (!backup) return 'no backup'
-      const erasedHere = new Set(device.erased)
-      for (const item of backup.erased) { device.erased.add(item); optional.add(item) }
-      const result = (await withinTurns(env.backupModule(backup.json).pickAndRestoreDrawingBackup(), 'restore'))!
+      const result = (await withinTurns(env.backupModule(backup).pickAndRestoreDrawingBackup(), 'restore'))!
       totals.restores += 1
       if (result.conflicts) totals.conflicts += 1
-      else for (const item of seenIn(JSON.parse(backup.json).drawings)) if (!erasedHere.has(item)) { device.owed.add(item); optional.delete(item) }
+      else outcome.brought = (JSON.parse(backup).drawings as SavedPracticeSession[]).filter(hasDrawingContent)
       if (result.settingsFailed) return `backup ${index}, without its settings`
       // The same file again changes nothing.
       const [one, two] = [copyOf(device), copyOf(device)]
-      const again = await withinTurns(two.backupModule(backup.json).pickAndRestoreDrawingBackup(), 'the same backup again')
+      const again = await withinTurns(two.backupModule(backup).pickAndRestoreDrawingBackup(), 'the same backup again')
       const pictures = async (each: Env) => (await each.native.previousWorkStorage.loadPreviousWorkSessions(() => true, () => undefined)).map(show).sort()
       const places = (each: Env) => {
         const { stepByLessonId, completedLessonIds, unfinishedLessons } = progressOf(each)
@@ -239,38 +324,45 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       assert.deepEqual([again?.added, again?.updated, again?.conflicts], [0, 0, result.conflicts], `backup ${index} restored again reports something new`)
       // What the first restore brought can show what replaced what, so the second may still note that. After that, nothing.
       const progress = progressOf(two)
-      await withinTurns(two.backupModule(backup.json).pickAndRestoreDrawingBackup(), 'the same backup a third time')
+      await withinTurns(two.backupModule(backup).pickAndRestoreDrawingBackup(), 'the same backup a third time')
       assert.deepEqual([await pictures(two), progressOf(two)], [before[0], progress], `backup ${index} restored a third time changes something`)
       return `backup ${index}, ${JSON.stringify(result)}`
     }
     if (kind.startsWith('older')) {
+      // A Delete all that a grown-up confirmed and that stopped part way finishes when this app is back, whatever an older
+      // app drew since. That is the library's own rule for Delete all (`settleInQueue`), not a restore's.
+      if (env.markers().length) { outcome.deleteAll = 'asked'; totals.drawnBeforeDeleteAll += 1 }
       const app = olderApp(device)
       const storage = app.native.previousWorkStorage
-      const put = async (drawing: SavedPracticeSession) => { if (await storage.savePreviousWorkSession(drawing, () => true)) published(drawing) }
+      const put = async (drawing: SavedPracticeSession) => {
+        outcome.edits.at(-1)!.to = drawing
+        if (await storage.savePreviousWorkSession(drawing, () => true)) published()
+      }
       // That app dates an edit by its clock alone.
       const dated = (drawing: SavedPracticeSession) => ({ ...drawing, updatedAt: new Date().toISOString() })
       const drawing = await storage.readPreviousWorkSession(slotId).catch(() => null)
       if (kind === 'older step') await app.lessons.saveLessonProgress(fish, Math.floor(pick * last))
       if (kind === 'older draw') {
-        const how = at(['draw', 'draw', 'undo', 'erase', 'redraw'] as const, (pick * 977) % 1)!
+        const how = at(['draw', 'draw', 'undo', 'erase', 'redraw', 'stamp'] as const, pickToo)!
         await put(dated(edit(drawing ?? newFish(), drawing ? how : 'draw')))
         await app.lessons.saveLessonProgress(fish, 1 + Math.floor(pick * (last - 1)))
       }
       if (kind === 'older finish' && drawing) {
+        outcome.edits.push({ from: drawing, to: drawing, saved: false })
         await put(dated({ ...drawing, lessonFinished: true, finishedAt: new Date().toISOString() }))
         await app.lessons.saveLessonProgress(fish, last, true)
       }
       if (kind === 'older again' && drawing) {
         // That app takes any archive with this ID for this drawing. What it loses there is not this app's to keep.
         const archive = await storage.readPreviousWorkSession(lessonArchiveId(drawing)).catch(() => null)
-        if (archive) takes(drawing, archive)
+        if (archive) takes(drawing)
         await app.lessons.restartSavedLesson(fish, drawing, () => true)
       }
       if (kind === 'older color') {
         const archives = (await storage.loadPreviousWorkSessions().catch(() => []))
           .filter(({ sessionId }) => lessonArchiveParts(sessionId)).sort((a, b) => a.sessionId < b.sessionId ? -1 : 1)
         const archive = at(archives, pick)
-        if (archive) await put(dated(edit(archive, at(['draw', 'draw', 'undo', 'erase'] as const, (pick * 977) % 1)!)))
+        if (archive) await put(dated(edit(archive, at(['draw', 'draw', 'undo', 'erase'] as const, pickToo)!)))
       }
       return undefined
     }
@@ -284,7 +376,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       device.torn.add(torn.sessionId)
       // An older app's copy of an earlier attempt can be underneath.
       const ended = records.find(({ sessionId, createdAt }) => sessionId !== slotId && createdAt !== torn.createdAt)
-      if (torn.sessionId === slotId && ended && (pick * 977) % 1 > 0.4) {
+      if (torn.sessionId === slotId && ended && pickToo > 0.4) {
         const stale = { ...ended, sessionId: slotId, updatedAt: lessonArchiveParts(ended.sessionId)!.endedAt }
         device.kv.set(previousWorkSessionKey(slotId), JSON.stringify(stale))
       }
@@ -312,10 +404,10 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
     device.env = nativeEnv(device)
     if (step.fault) { totals.faults += 1; inject(device.env, step.fault, step.pick) }
     const label = `step ${index}, ${step.kind} on ${step.device ? 'the iPad' : 'the iPhone'}${step.fault ? ` with ${step.fault.kind} at ${step.fault.at}` : ''}`
-    const optional = new Set<number>()
+    const outcome: Outcome = { edits: [], brought: [] }
     let detail: string | undefined
     try {
-      detail = await act(device, step, optional)
+      detail = await act(device, step, outcome)
     } catch (error) {
       if (error instanceof assert.AssertionError) { error.message = `${label}: ${error.message}`; throw error }
       // Only a fault or a damaged file may make a step fail. What the child meant to take away may be gone, or not.
@@ -326,7 +418,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
     }
     trace?.(`${label}: ${detail ?? 'done'}`)
     for (const id of device.torn) if (device.files.get(fileOf(id)) !== '{torn') device.torn.delete(id)
-    const pictures = await check(device, optional, label)
+    const pictures = await check(device, outcome, label)
     trace?.(pictures.map((drawing) => `     ${show(drawing)}`).join('\n'))
   }
 }
@@ -337,16 +429,28 @@ function makeSteps(seed: number): Step[] {
   const random = randomNumbers(seed)
   const step = (kind: Kind, device: 0 | 1, fault?: Fault): Step => ({ kind, device, pick: random(), ...(fault ? { fault } : {}) })
   // Most runs start as a family would: one lesson, on both devices.
-  const steps = random() < 0.75 ? [step('draw', 0), step('draw', 0), ...(random() < 0.7 ? [step('finish', 0)] : []), step('back up', 0), step('restore', 1)] : []
-  const length = 8 + Math.floor(random() * 22)
+  const steps = random() < 0.75 ? [step('draw', 0), step('draw', 0), ...(random() < 0.4 ? [step('sticker', 0)] : []), ...(random() < 0.7 ? [step('finish', 0)] : []), step('back up', 0), step('restore', 1)] : []
+  // Then, often, one of the ways two devices come to disagree that chance alone rarely makes.
+  const opening = random()
+  const latest = (device: 0 | 1): Step => ({ ...step('restore', device), pick: 0 })
+  if (steps.length && opening < 0.3) {
+    // The lesson, or its picture after Draw again, goes on apart on both.
+    const changes = ['draw', 'sticker', 'move', 'move', 'move', 'stamp', 'stamp', 'undo', 'clear', 'erase', 'redraw'] as const
+    steps.push(latest(1), step(at(changes, random())!, 0), step(at(changes, random())!, 1))
+    if (random() < 0.4) steps.push(step('again', 0))
+    steps.push(step('back up', 0), latest(1), step('back up', 1), latest(0))
+  } else if (steps.length && opening < 0.4) {
+    steps.push(step('again', 0), step(at(['damaged back up', 'older back up'] as const, random())!, 0), step('delete all', 1), latest(1))
+  }
+  const length = steps.length + 4 + Math.floor(random() * 22)
   while (steps.length < length) {
     const kind = at(bag, random())!
     const faulty = random() < 0.22 && kind !== 'tear' && kind !== 'mend' && kind !== 'clock' && !kind.startsWith('older')
-    const fault = faulty ? { kind: at(['stop', 'stop', 'one', 'lost', 'read slot', 'read archive', 'look'] as const, random())!, at: 1 + Math.floor(random() * random() * 24) } : undefined
+    const fault = faulty ? { kind: at(['stop', 'stop', 'one', 'full', 'lost', 'read slot', 'read archive', 'look'] as const, random())!, at: 1 + Math.floor(random() * random() * 24) } : undefined
     const device = random() < 0.5 ? 0 : 1
     steps.push(step(kind, device, fault))
     // An older app that finds a restore unfinished is rare, and the hardest to get right.
-    if (fault && kind.startsWith('restore') && random() < 0.5) steps.push(step(at(['older draw', 'older draw', 'older again', 'older color', 'older step'] as const, random())!, device))
+    if (fault && kind.startsWith('restore') && random() < 0.5) steps.push(step(at(['older draw', 'older draw', 'older again', 'older color', 'older step', 'delete all'] as const, random())!, device))
   }
   return steps
 }
