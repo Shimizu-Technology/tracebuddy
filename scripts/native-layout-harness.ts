@@ -51,9 +51,10 @@ export function layout(root: unknown, width: number, { fontScale, open }: { font
     if (element.type === 'Icon') return { element, x: 0, y: 0, width: theme.icon.size, height: theme.icon.size, children: [] }
     const style = flattenStyle(element.props.style)
     const fixed = exact ?? (typeof style.width === 'number' ? style.width : undefined)
-    const padX = number(style.paddingHorizontal, number(style.padding))
+    const padLeft = number(style.paddingLeft, number(style.paddingHorizontal, number(style.padding)))
+    const padRight = number(style.paddingRight, number(style.paddingHorizontal, number(style.padding)))
     const padY = number(style.paddingVertical, number(style.padding))
-    const inner = (fixed ?? available) - 2 * padX
+    const inner = (fixed ?? available) - padLeft - padRight
     const gap = number(style.gap)
     const kids = hosts(element.props.children)
     const row = style.flexDirection === 'row'
@@ -86,7 +87,7 @@ export function layout(root: unknown, width: number, { fontScale, open }: { font
         })
         const lineWidth = total(boxes.map((box) => box.width)) + gap * (boxes.length - 1)
         const lineHeight = Math.max(0, ...boxes.map((box) => box.height))
-        let x = padX + (style.justifyContent === 'center' ? (inner - lineWidth) / 2 : 0)
+        let x = padLeft + (style.justifyContent === 'center' ? (inner - lineWidth) / 2 : 0)
         for (const box of boxes) {
           children.push({ ...box, x, y: y + (style.alignItems === 'center' ? (lineHeight - box.height) / 2 : 0) })
           x += box.width + gap
@@ -110,7 +111,7 @@ export function layout(root: unknown, width: number, { fontScale, open }: { font
       for (const { box } of boxes) {
         const own = flattenStyle(box.element.props.style)
         const centered = own.alignSelf === 'center' || (!own.alignSelf && style.alignItems === 'center')
-        children.push({ ...box, x: padX + (centered ? (span - box.width) / 2 : 0), y })
+        children.push({ ...box, x: padLeft + (centered ? (span - box.width) / 2 : 0), y })
         y += box.height + gap
       }
       if (boxes.length) y -= gap
@@ -118,7 +119,7 @@ export function layout(root: unknown, width: number, { fontScale, open }: { font
     }
     const content = Math.max(number(style.minHeight), y + padY)
     return {
-      element, x: 0, y: 0, width: fixed ?? Math.max(number(style.minWidth), used + 2 * padX),
+      element, x: 0, y: 0, width: fixed ?? Math.max(number(style.minWidth), used + padLeft + padRight),
       height: number(style.height, content), children,
     }
   }

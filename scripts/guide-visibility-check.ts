@@ -337,7 +337,7 @@ async function openScreen(source: PracticeSource, { width = 390, height = 844, f
     '../../data/usePictureLine': { usePictureLine: () => ({ status: 'ready', xml: guide }) },
     '../../data/catalog': { resolvePicture: () => ({}), sourceForPicture: () => source, paramsForSource: () => ({}), lineForSource: () => ({}) },
     '../../data/nativeStorage': { drawingToolPreference: { read: async () => ({ value: drawingToolsModel.emptyDrawingToolPreferences }), update: async () => undefined } },
-    '../../data/drawingLibrary': { newDrawing }, '../../ui/theme': { theme }, './DrawTools': { DrawTools: 'DrawTools', ColorRail: 'ColorRail' }, './DrawingCanvas': { DrawingCanvas: 'DrawingCanvas' }, './BrushSizes': { BrushSizes: 'BrushSizes' },
+    '../../data/drawingLibrary': { newDrawing }, '../../ui/theme': { theme }, './DrawTools': { DrawTools: 'DrawTools', ColorRail: 'ColorRail' }, './DrawingCanvas': { DrawingCanvas: 'DrawingCanvas' }, './BrushSizes': { BrushSizes: 'BrushSizes' }, './DrawingPickers': { BrushTray: 'BrushTray', ShadeFan: 'ShadeFan' },
     '../../ui/CanvasButton': { CanvasButton: 'CanvasButton' }, '../../ui/PageHeader': { PageHeader: 'PageHeader' }, './crayonShades': { selectedCrayon: () => 0 },
     './canvasFeedback': { editorSurface: () => ({ canvasDisabled: false }) }, './guideVisibility': guideVisibility,
     './drawingToolsModel': drawingToolsModel, './fillGuide': { supportsFill: (svg: string, uploaded: boolean) => Boolean(svg) && !uploaded },
@@ -361,6 +361,8 @@ async function openScreen(source: PracticeSource, { width = 390, height = 844, f
   ;(room.props.onLayout as (event: object) => void)({ nativeEvent: { layout: { width: 300, height: 300 } } })
   return Object.assign(state, {
     render, find,
+    /** Turns the device, or resizes the window, while the screen stays open. */
+    resize(to: { width: number; height: number }) { ({ width, height } = to) },
     openMore() {
       const button = elements(find('PageHeader').props.trailing).find(({ props }) => props.label === 'More')!
       ;(button.props.onPress as () => void)()
@@ -420,9 +422,10 @@ await check('moving Guide strength in More shows the outline and takes the hint 
   assert.equal(sheet().hint, undefined, 'moving back does not hide the outline, so the hint does not return')
 })
 
+/** `unsafe` is the height the system keeps at the top and bottom: the home bar, and an iPad's status bar. */
 const windows = [
-  { name: '390 portrait', width: 390, height: 844 }, { name: '390 landscape', width: 844, height: 390 },
-  { name: '1280 portrait', width: 800, height: 1280 }, { name: '1280 landscape', width: 1280, height: 800 },
+  { name: '390 portrait', width: 390, height: 844, unsafe: 47 + 34 }, { name: '390 landscape', width: 844, height: 390, unsafe: 0 + 21 },
+  { name: '1280 portrait', width: 800, height: 1280, unsafe: 24 + 20 }, { name: '1280 landscape', width: 1280, height: 800, unsafe: 24 + 20 },
 ]
 const fontScales = [1, 1.35, 2, 3.12]
 /** The toolbar as the drawing screen sets it up for a window: its own props, in the width its container leaves. */
@@ -434,30 +437,65 @@ async function toolbar(source: PracticeSource, size: { width: number; height: nu
   const width = beside ? flatten(beside.props.style).width as number : size.width
   const box = layout(jsx(tools.DrawTools, { ...props, canRedo: true }), width, { fontScale: size.fontScale, open: toolParts })
   const all = targets(box)
-  return { all, width, height: box.height, rows: new Set(all.map(({ y, height }) => Math.round(y + height / 2))).size }
+  const height = box.height + (beside ? 2 * (flatten(beside.props.contentContainerStyle).paddingVertical as number) : 0)
+  return { all, width, height, rows: new Set(all.map(({ y }) => Math.round(y))).size }
 }
 
-for (const size of windows) {
-  await check(`${size.name}: every tool is inside the toolbar, at least 64 pt, with its whole word, at every text size`, async () => {
-    const places: string[] = []
-    for (const fontScale of fontScales) for (const hidden of [false, true]) {
-      const at = `${size.name} at ${fontScale}x${hidden ? ', hidden' : ''}`
-      const { all, width, rows } = await toolbar(fish().source, { ...size, fontScale }, hidden)
-      // Phone portrait keeps two rows under the colors; a side column must fit a phone held sideways without scrolling.
-      assert.ok(rows <= (size.width > size.height ? 3 : 2), `${at}: ${rows} rows`)
-      for (const { label, x, width: wide, height, truncated } of all) {
-        assert.ok(x >= -0.01 && x + wide <= width + 0.01, `${at}: ${label} runs from ${x} to ${x + wide} in ${width}`)
-        assert.ok(wide >= theme.target.child && height >= theme.target.child, `${at}: ${label} is ${wide} x ${height}`)
-        assert.equal(truncated, false, `${at}: ${label} is cut off`)
-      }
-      const words = all.flatMap((target) => target.words)
-      for (const word of ['Brush', 'Fill', 'Eraser', 'Outline', 'Undo', 'Redo', 'Done']) assert.ok(words.includes(word), `${at}: no ${word}`)
-      assert.ok(words.includes('Size') || all.filter(({ label }) => label.endsWith('brush size')).length === 4, `${at}: no sizes`)
-      places.push(JSON.stringify(all.map(({ label, x, width: wide }) => [label, Math.round(x), Math.round(wide)])))
-    }
-    assert.equal(new Set(places).size, 1, 'no tool moves sideways when the outline hides or the text grows')
-  })
+/** What PageHeader takes above a side column: its buttons or its one-line title, whichever is taller, and its bottom padding. */
+function headerHeight(fontScale: number) {
+  const measure = (element: Element) => layout(element, 400, { fontScale, open: toolParts }).height
+  const button = measure(jsx(CanvasButton, { glyph: 'More', label: 'More', onPress() {} }))
+  return Math.max(button, measure(jsx('Text', { variant: 'heading', numberOfLines: 1, children: 'Fish' }))) + theme.space.sm
 }
+
+/** Checks one page's toolbar in one window at every text size, with its guide shown and hidden. */
+async function checkToolbar(source: PracticeSource, size: (typeof windows)[number], expected: string[], guide?: string) {
+  const places: string[] = []
+  const landscape = size.width > size.height
+  for (const fontScale of fontScales) for (const hidden of guide === '' && source.kind !== 'upload' ? [false] : [false, true]) {
+    const at = `${size.name} at ${fontScale}x${hidden ? ', hidden' : ''}`
+    const { all, width, height: toolbarHeight, rows } = await toolbar(source, { ...size, fontScale, guide }, hidden)
+    // Phone portrait keeps two rows under the colors; a side column must fit a phone held sideways without scrolling.
+    assert.ok(rows <= (landscape ? 3 : 2), `${at}: ${rows} rows`)
+    if (landscape) {
+      const available = size.height - size.unsafe - headerHeight(fontScale)
+      assert.ok(toolbarHeight <= available, `${at}: the side column is ${toolbarHeight} tall in ${available}`)
+    }
+    for (const { label, x, width: wide, height, truncated } of all) {
+      assert.ok(x >= -0.01 && x + wide <= width + 0.01, `${at}: ${label} runs from ${x} to ${x + wide} in ${width}`)
+      assert.ok(x + wide <= width - theme.space.sm + 0.01, `${at}: ${label} is ${width - x - wide} from the right edge`)
+      assert.ok(wide >= theme.target.child && height >= theme.target.child, `${at}: ${label} is ${wide} x ${height}`)
+      assert.equal(truncated, false, `${at}: ${label} is cut off`)
+      if (landscape && !label.endsWith('brush size')) assert.ok(wide >= 65 - 0.01, `${at}: ${label} is ${wide} wide in the side column`)
+    }
+    const wide = (word: string) => all.find(({ words }) => words.includes(word))!.width
+    for (const neighbor of ['Undo', 'Redo']) assert.ok(wide('Done') >= wide(neighbor) + theme.space.lg, `${at}: Done is ${wide('Done')} wide beside ${neighbor} at ${wide(neighbor)}`)
+    const words = all.flatMap((target) => target.words).filter((word) => word !== 'Size')
+    assert.deepEqual(words, expected, at)
+    assert.ok(all.some((target) => target.words.includes('Size')) || all.filter(({ label }) => label.endsWith('brush size')).length === 4, `${at}: no sizes`)
+    places.push(JSON.stringify(all.map(({ label, x, width: across }) => [label, Math.round(x), Math.round(across)])))
+  }
+  assert.equal(new Set(places).size, 1, 'no tool moves sideways when the outline hides or the text grows')
+}
+
+const blank: PracticeSource = { kind: 'drawing', drawingId: 'tb2-simple-blank', drawingName: 'Blank page', drawingTheme: 'Blank page', drawingSvg: '' }
+for (const size of windows) {
+  await check(`${size.name}: every tool fits, at least 64 pt, with its whole word and Done widest, at every text size`, () =>
+    checkToolbar(fish().source, size, ['Brush', 'Fill', 'Eraser', 'Outline', 'Undo', 'Redo', 'Done']))
+  await check(`${size.name}: a blank page has no Outline switch, and its toolbar fits the same way`, () =>
+    checkToolbar(blank, size, ['Brush', 'Eraser', 'Undo', 'Redo', 'Done'], ''))
+  await check(`${size.name}: a photo has a Photo switch though it has no line art, and its toolbar fits the same way`, () =>
+    checkToolbar(photo().source, size, ['Brush', 'Eraser', 'Photo', 'Undo', 'Redo', 'Done'], ''))
+}
+
+await check('an upright tablet keeps every tool in one row from 800 pt wide, and in two on anything narrower', async () => {
+  // The narrowest tablet, an iPad mini, inner widths of 690 and 784, then the 10.2 and 10.9 inch iPads.
+  for (const [width, expected] of [[theme.layout.threeColumns, 2], [706, 2], [744, 2], [800, 1], [810, 1], [820, 1]]) for (const fontScale of fontScales) {
+    const { all, rows } = await toolbar(fish().source, { width, height: 1280, fontScale })
+    assert.equal(rows, expected, `${width} wide at ${fontScale}x: ${rows} rows`)
+    for (const { label, x, width: wide } of all) assert.ok(x >= theme.space.sm - 0.01 && x + wide <= width - theme.space.sm + 0.01, `${width} wide: ${label} runs from ${x} to ${x + wide}`)
+  }
+})
 
 await check('on an upright phone, Size opens all four sizes over the picture and choosing one closes them', async () => {
   const screen = await openScreen(fish().source)
@@ -481,15 +519,28 @@ await check('the Outline switch is a rounded square whose word can shrink to fit
   assert.deepEqual([word.props.adjustsFontSizeToFit, word.props.minimumFontScale], [true, 0.82])
 })
 
-await check('a page with no guide has no Outline switch, and its neighbors still fit', async () => {
-  const blank: PracticeSource = { kind: 'drawing', drawingId: 'tb2-simple-blank', drawingName: 'Blank page', drawingTheme: 'Blank page', drawingSvg: '' }
-  for (const size of windows) {
-    const { all } = await toolbar(blank, { ...size, fontScale: 1, guide: '' })
-    assert.equal(all.some(({ words }) => words.includes('Outline')), false)
-    assert.ok(all.some(({ words }) => words.includes('Done')))
-    const uploaded = await toolbar(photo().source, { ...size, fontScale: 1, guide: '' })
-    assert.ok(uploaded.all.some(({ words }) => words.includes('Photo')), 'a photo is a guide, though it has no line art')
+await check('turning the phone, or growing the window to tablet size, closes the sizes over the picture', async () => {
+  for (const to of [{ width: 844, height: 390 }, { width: 800, height: 1280 }]) {
+    const screen = await openScreen(fish().source)
+    ;(screen.find('DrawTools').props.onSizeTray as () => void)()
+    assert.ok(screen.find('BrushSizes'))
+    screen.resize(to)
+    assert.equal(screen.find('BrushSizes'), undefined, `${to.width} x ${to.height}: the toolbar has the sizes, so a second set stays open over the picture`)
+    assert.equal(screen.find('DrawingCanvas').props.disabled, false, 'drawing works again')
+    screen.resize({ width: 390, height: 844 })
+    assert.equal(screen.find('BrushSizes'), undefined, 'turning back does not open them again')
+    ;(screen.find('DrawTools').props.onBrushTray as () => void)()
+    assert.ok(screen.find('BrushTray'))
+    screen.resize(to)
+    assert.ok(screen.find('BrushTray'), 'the brush tray has no copy in the toolbar, so it stays')
   }
+})
+
+await check('line art that is only spaces is no guide', async () => {
+  for (const svg of [undefined, '', ' \n\t ']) assert.equal(guideVisibility.hasGuide(blank, svg), false)
+  assert.equal(guideVisibility.hasGuide(blank, `\n${outline}`), true)
+  assert.equal(guideVisibility.hasGuide(photo().source, ' '), true, 'a photo is its own guide')
+  assert.equal((await openScreen(blank, { guide: ' \n ' })).find('DrawTools').props.onGuide, undefined)
 })
 
 if (failed.length) {
