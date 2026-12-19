@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
 
 import {
+  arDisplayCopy,
   arPagePresets,
+  arStatusDetail,
   availableARTraceSurfaces,
   canLockARPlacement,
   arTrackingAdvice,
@@ -42,6 +44,27 @@ assert.equal(deriveARDisplayState({ ...initialARNativeState, session: 'unsupport
 assert.equal(arTrackingAdvice(running({ tracking: 'limited', reason: 'excessiveMotion' })), 'Move the phone more slowly.')
 assert.equal(arTrackingAdvice(running({ tracking: 'limited', reason: 'insufficientFeatures' })), 'Add light or point at more of the table.')
 assert.equal(arTrackingAdvice(running({ tracking: 'limited', reason: 'relocalizing' })), 'Return the phone to the stand position.')
+// #159: limited or relocalizing tracking adds its advice to the stop-and-relock instructions, never replaces them.
+const relock = arDisplayCopy.limited.detail
+for (const [reason, advice] of [['excessiveMotion', 'Move the phone more slowly.'], ['insufficientFeatures', 'Add light or point at more of the table.']] as const) {
+  const state = running({ tracking: 'limited', reason })
+  assert.equal(arStatusDetail(deriveARDisplayState(state, 'surface'), state), `${advice} ${relock}`, `${reason}: advice, then stop and relock`)
+}
+{
+  const state = running({ tracking: 'limited', reason: 'relocalizing' })
+  assert.equal(arStatusDetail('relocalizing', state), `Return the phone to the stand position. ${arDisplayCopy.relocalizing.detail}`, 'relocalizing: advice, then stop and relock')
+  assert.match(arStatusDetail('relocalizing', state), /Do not trace\..*lock it again/)
+  const unknown = running({ tracking: 'limited', reason: 'unknown' })
+  assert.equal(arStatusDetail('limited', unknown), relock, 'no advice: the instructions alone, as before')
+  const warming = running({ tracking: 'initializing', reason: 'initializing' })
+  assert.equal(arStatusDetail('initializing', warming), 'Hold still for a moment.', 'other states still show the advice alone')
+  assert.equal(arStatusDetail('searchingSurface', running({})), arDisplayCopy.searchingSurface.detail)
+}
+for (const screen of ['mobile/src/features/ar/ARTraceScreen.tsx', 'mobile/src/features/paper/PaperLockScreen.tsx']) {
+  const code = readFileSync(new URL(`../${screen}`, import.meta.url), 'utf8')
+  assert.match(code, /arStatusDetail\(/, `${screen} shows the composed status detail`)
+  assert.doesNotMatch(code, /arTrackingAdvice/, `${screen} never lets advice replace the instructions`)
+}
 
 const locked = running({ anchor: 'tracked', placement: 'locked' })
 assert.equal(canEnterARChildMode(locked), true)

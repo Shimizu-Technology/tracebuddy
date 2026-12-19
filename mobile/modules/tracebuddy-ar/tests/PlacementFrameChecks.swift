@@ -51,6 +51,33 @@ func checkPlacementFrames() {
     }
   }
 
+  // #159: the first reading after Reset waits for its frame with no candidate shown. The watchdog still has a
+  // deadline for it, from this run's frames: at expiry it settles the reading if its frame arrived (the gate dropped
+  // that frame's task), else reports the stall. A frame the session still shows from the previous run starts nothing.
+  for marker in [false, true] {
+    for arrives in [false, true] {
+      var reset = running(marker: marker)
+      reset.now = 15
+      reset.restart()
+      reset.update()
+      expect(reset.watchdog == nil && reset.shown == nil, "A frame retained from the previous run starts no deadline")
+      reset.show(15.02)
+      reset.deliver(15.02, update: false)
+      reset.show(15.04)
+      reset.update()
+      expect(reset.flow.reading?.observedAt == 15.04 && reset.guide == nil, "The first reading waits for its frame")
+      expect(abs((reset.watchdog ?? 0) - 15.52) < 1e-9, "Its deadline comes from this run's delivered frame (\(String(describing: reset.watchdog)))")
+      if arrives { reset.deliver(15.04, update: false) }
+      reset.fireWatchdog()
+      if arrives {
+        expect(reset.flow.reading == nil && reset.log.last == "preview" && reset.guide == "page", "A delivered reading is settled at its deadline")
+        expect(reset.watchdog != nil, "and the preview is watched from then on")
+      } else {
+        expect(reset.flow.reading == nil && reset.shown == "stall" && reset.guide == nil, "An undelivered first reading reports the stall")
+      }
+    }
+  }
+
   // Conversely, an earlier miss awaiting verification must still retire the preview.
   var missing = running()
   missing.show(10.01, paper: nil)

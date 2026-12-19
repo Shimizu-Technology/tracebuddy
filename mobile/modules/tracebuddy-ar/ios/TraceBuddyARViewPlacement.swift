@@ -6,10 +6,12 @@ import UIKit
 /// and the freshness watchdog. TraceBuddyPlacementFlow and its ledger decide; this applies their decisions to the
 /// guide, the reticle and the events. The session, camera grant and guide rendering stay in TraceBuddyARView.
 extension TraceBuddyARView {
-  /// JS's identity for this mounted view, echoed in every event. A new one voids everything placed so far.
+  /// JS's identity for this mounted view, echoed in every event. A new one voids everything placed so far. Every
+  /// new key is reported, even with nothing voided: JS drops reports sent under the old key, so a stopped camera's
+  /// reason and remedy are repeated under the new one (#159).
   func setViewKey(_ key: Int) {
-    guard flow.ledger.setView(key, now: CACurrentMediaTime()) else { return }
-    releaseLock()
+    guard key != flow.ledger.view else { return }
+    if flow.ledger.setView(key, now: CACurrentMediaTime()) { releaseLock() }
     emitPlacementState()
   }
 
@@ -205,12 +207,12 @@ extension TraceBuddyARView {
   /// before a returning frame counts, even if the watchdog hasn't run), then a relock waiting for its frame. With no
   /// lock held, a reading counts only once its own frame is verified, first Lock included; the newest frame is read
   /// only after the previous reading is settled. Re-arms the watchdog on processed frames, independently of
-  /// deduplicated bridge emits.
+  /// deduplicated bridge emits, for a fresh candidate or a reading still waiting for its frame.
   func updatePlacement() {
     guard active, hasAppeared, sessionRunning else { return }
     if consumeBreaks() { return }
     confirmRelock()
-    defer { if candidateIsFresh { armFreshnessDeadline() } }
+    defer { armWatchdogIfNeeded() }
     guard cameraIsNormal else { return loseEvidence() }
     if isLocked {
       guard placementMode == .marker else {
@@ -251,9 +253,12 @@ extension TraceBuddyARView {
       return .init(transform: anchor.flatMap { $0.isTracked ? traceBuddyMarkerPageBasis($0.transform) : nil }, observedAt: observedAt)
     }
     guard arView.bounds.width > 0, arView.bounds.height > 0 else { return nil }
-    let center = CGPoint(x: arView.bounds.midX, y: arView.bounds.midY)
-    let results = arView.raycast(from: center, allowing: .existingPlaneGeometry, alignment: .horizontal)
-    let result = results.first ?? arView.raycast(from: center, allowing: .estimatedPlane, alignment: .horizontal).first
+    // Cast from this frame's own camera, so the transform belongs to the frame the reading is verified through,
+    // never a newer pose (#159). The view's center is the center of the aspect-filled camera image.
+    let center = CGPoint(x: 0.5, y: 0.5)
+    let session = arView.session
+    let result = session.raycast(frame.raycastQuery(from: center, allowing: .existingPlaneGeometry, alignment: .horizontal)).first
+      ?? session.raycast(frame.raycastQuery(from: center, allowing: .estimatedPlane, alignment: .horizontal)).first
     return .init(transform: result?.worldTransform, observedAt: observedAt)
   }
 
@@ -278,20 +283,34 @@ extension TraceBuddyARView {
     freshnessTimer = nil
   }
 
-  func armFreshnessDeadline() {
+  /// Arm the watchdog for what still waits on frames (TraceBuddyPlacementFlow.watchedFrame). Returns whether it did.
+  @discardableResult func armWatchdogIfNeeded() -> Bool {
+    guard let frame = flow.watchedFrame(candidateFresh: candidateIsFresh,
+                                        currentFrame: arView.session.currentFrame?.timestamp) else { return false }
+    armFreshnessDeadline(watching: frame)
+    return true
+  }
+
+  func armFreshnessDeadline(watching frame: Double) {
     cancelFreshnessDeadline()
-    guard let frame = arView.session.currentFrame else { return }
     let generation = sessionGeneration
     let token = freshnessToken.arm()
-    let remaining = max(0.001, evidence.deadline(currentFrame: frame.timestamp) - CACurrentMediaTime())
+    let remaining = max(0.001, evidence.deadline(currentFrame: frame) - CACurrentMediaTime())
     let timer = Timer(timeInterval: remaining, repeats: false) { [weak self] _ in
       Task { @MainActor in
         guard let self, self.hasAppeared,
               self.freshnessToken.accepts(token, session: generation, currentSession: self.sessionGeneration,
                                           active: self.active, running: self.sessionRunning) else { return }
+        // A reading still waiting for its frame (the first after Reset too): settled if that frame arrived, else
+        // reported as the stall (#159).
+        if self.flow.reading != nil {
+          if !self.consumeBreaks() { self.settleReading() }
+          self.armWatchdogIfNeeded()
+          return
+        }
         // Tolerate an early timer firing; frame age, never bridge receipt time,
         // is authority. Healthy frames invalidate every prior deadline token.
-        if self.candidateIsFresh { self.armFreshnessDeadline(); return }
+        if self.armWatchdogIfNeeded() { return }
         self.loseEvidence(message: self.framesStoppedMessage)
       }
     }
