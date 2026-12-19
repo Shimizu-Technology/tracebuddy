@@ -18,7 +18,9 @@ export function useFitReport({ camera, restart, onMountError }: Camera, wanted: 
   const [before, setBefore] = useState({ wanted, mounted })
   if (before.wanted !== wanted || before.mounted !== mounted) {
     setBefore({ wanted, mounted })
-    if (!mounted) setReport(null)
+    // Any new or closed view starts without a report. A late frame from a view that was closing can't
+    // stand in for the next one.
+    if (before.mounted !== mounted) setReport(null)
     if (before.wanted && !wanted) restart()
   }
 

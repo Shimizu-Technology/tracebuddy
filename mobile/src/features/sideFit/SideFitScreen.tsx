@@ -245,6 +245,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
                 <Action label="Cancel" quiet onPress={cancel} />
               </>
             )}>
+            {fit.saveFailed ? <Notice title="This fit isn’t saved" line="You can keep going. If you leave, you’ll mark the corners again." /> : null}
             {notice ? <Notice {...notice} /> : null}
             {fit.returning && !notice ? <Notice title="Your corners are still here" line="If the paper or phone moved, tap Refit." /> : null}
             {next < 4 || problem?.reason === 'backwards' ? (
@@ -270,6 +271,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
                 <Action label="Cancel" quiet onPress={cancel} />
               </>
             )}>
+            {fit.saveFailed ? <Notice title="This fit isn’t saved" line="You can keep going. If you leave, you’ll mark the corners again." /> : null}
             {notice ? <Notice {...notice} /> : null}
             <ArtStatus status={art.status} onRetry={() => setAttempt(attempt + 1)} />
             <Text>{fit.returning ? 'If the paper or phone moved, tap Refit. You can also drag any corner to fix it.' : 'Drag any corner to fix it.'}</Text>

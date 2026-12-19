@@ -494,7 +494,7 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
 // 10. The screen's own hook over fake storage: what is saved, what a background trip does, and that nothing after
 //     Cancel, Done or Refit brings the fit back.
 {
-  const stored = { raw: null as string | null }
+  const stored = { raw: null as string | null, fail: false }
   let clears = 0
   const open = () => {
     const runtime = createHookRuntime()
@@ -513,7 +513,11 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
           return result
         },
         readLocalSettingInQueue: async () => stored.raw,
-        writeLocalSettingInQueue: async (_: string, raw: string) => { stored.raw = raw; return true },
+        writeLocalSettingInQueue: async (_: string, raw: string) => {
+          if (stored.fail) return false
+          stored.raw = raw
+          return true
+        },
       },
       '../../data/previousWork': { libraryClearCount: () => clears },
       '../../data/storageKeys': { sideFitKey },
@@ -554,6 +558,28 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
   await screen.settle()
   assert.equal(stored.raw, '')
   assert.deepEqual((await open().settle()).draft, newDraft, 'a canceled fit never comes back')
+
+  // A change that can't be stored says so. The next one that is stored, or a Refit, clears it.
+  const partial = mark(good.slice(0, 2))
+  screen = open()
+  fit = await screen.settle()
+  assert.equal(fit.saveFailed, false)
+  stored.fail = true
+  fit.change(partial)
+  fit = await screen.settle()
+  assert.equal(fit.saveFailed, true, 'the family hears the fit is not saved')
+  stored.fail = false
+  fit.change(four)
+  fit = await screen.settle()
+  assert.equal(fit.saveFailed, false)
+  stored.fail = true
+  fit.change(partial)
+  fit.refit(partial)
+  fit = await screen.settle()
+  assert.equal(fit.saveFailed, false, 'a Refit is not a failed save')
+  stored.fail = false
+  fit.discard()
+  await screen.settle()
 
   // Away on any step that has corners: asked to check, the same as after reopening. Without corners there is nothing to check.
   const two = mark(good.slice(0, 2))
@@ -628,6 +654,12 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
   wanted = true
   state = 'live'
   assert.equal(render().report, null, 'a new view answers for itself')
+  // A frame from the view that was closing lands after it closed: the next view still waits for its own.
+  wanted = false
+  render().onCameraFrame(frame)
+  wanted = true
+  assert.equal(render().report, null, 'a late frame from the closed view is not kept')
+  state = 'live'
   state = 'error'
   render()
   wanted = false
