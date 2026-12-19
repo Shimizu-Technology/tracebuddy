@@ -112,13 +112,18 @@ try {
     return clear.call(this)
    }
   })
+  const beforeClear=await p.evaluate(()=>localStorage.getItem('tracebuddy.modePreference.v1'))
   p.once('dialog',d=>d.accept());await press(p,'Clear local work')
   await p.waitForFunction(()=>typeof window.__releaseClear==='function')
+  // Clear removes preferences right after its fence step, before the photo wipe
+  // (#144, C4-5): while the wipe is held the preference is already gone.
+  assert.notEqual(beforeClear,null)
   assert.equal(await p.evaluate(()=>localStorage.getItem('tracebuddy.modePreference.v1')),null)
   await nav(p,'Home')
   assert.equal(await p.locator('.surface-switch button:disabled').count(),2)
-  // Dispatch even though disabled to exercise the handler's independent ref guard.
-  await p.getByRole('button',{name:'Draw on screen',exact:true}).dispatchEvent('click')
+  // Dispatch even though disabled to exercise the handler's independent ref guard,
+  // choosing the other mode so a write would show.
+  await p.getByRole('button',{name:'Trace on paper',exact:true}).dispatchEvent('click')
   assert.equal(await p.evaluate(()=>localStorage.getItem('tracebuddy.modePreference.v1')),null)
   await shot(p,'clear-mode-disabled')
   await p.evaluate(()=>window.__releaseClear())
