@@ -1,6 +1,6 @@
 import { drawingById, normalizeLearningProgress } from '../../../shared'
 import type { LearningProgress } from '../../../shared'
-import type { SavedPracticeSession } from '../../practiceStorageModel'
+import { undatedDrawingTime, type SavedPracticeSession } from '../../practiceStorageModel'
 import { canUseDrawingRecordFile } from './drawingRecords'
 import { legacyFavoriteSubjects, mergeLegacyFavoriteSubjects } from './legacyFavoriteSubjects'
 import { isHistoricalLegacyPracticeSessionId } from './legacyPractice'
@@ -272,7 +272,8 @@ export async function mergeDrawingBackup(backup: DrawingBackup, io: DrawingResto
         if (isUnreadableDrawingRecordError(error)) return null
         throw error
       })
-      if (local && Date.parse(drawing.updatedAt) <= Date.parse(local.updatedAt)) {
+      // Only replace a readable local drawing when the backup is demonstrably newer.
+      if (local && (local.updatedAt === undatedDrawingTime || !(Date.parse(drawing.updatedAt) > Date.parse(local.updatedAt)))) {
         result.kept += 1
         continue
       }

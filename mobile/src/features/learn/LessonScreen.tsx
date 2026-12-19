@@ -1,4 +1,4 @@
-import { router, useLocalSearchParams, useNavigation } from 'expo-router'
+import { router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router'
 import { usePreventRemove } from 'expo-router/react-navigation'
 import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
 import { ActivityIndicator, Alert, AppState, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
@@ -27,7 +27,10 @@ import { useReduceMotion } from '../../ui/useReduceMotion'
 import { DrawingCanvas } from '../draw/DrawingCanvas'
 import type { CanvasHandle } from '../draw/DrawingCanvas'
 import { PracticeInk } from '../draw/PracticeInk'
+import { editorSurface } from '../draw/canvasFeedback'
+import { alertChangedElsewhere, alertSaveFailure, alertStartOverFailure, reportSaveRetry } from '../draw/saveFeedback'
 import { useDrawSession } from '../draw/useDrawSession'
+import type { SaveOutcome } from '../draw/useDrawSession'
 import { LessonArt } from './LessonArt'
 import { WatchArt } from './WatchArt'
 import { lessonResume, lessonSessionId, undoLessonStroke } from './lessonPractice'
@@ -101,7 +104,8 @@ function leaveLesson() {
 }
 
 function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesson }) {
-  const { session, change, save, clear, saveFailed } = useDrawSession(data.initial, data.wasSaved)
+  const canvas = useRef<CanvasHandle>(null)
+  const { session, change, saveLatest, saveInBackground, saveCopy, release, clear, verify, saveFailed, changedElsewhere, deleted } = useDrawSession(data.initial, data.wasSaved, canvas)
   const [step, setStep] = useState(data.progress.step)
   const [phase, setPhase] = useState<Phase>(data.progress.finished ? 'finish' : 'watch')
   const [support, setSupport] = useState<Support>('trace')
@@ -109,7 +113,6 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   const [replay, setReplay] = useState(0)
   const [busy, setBusy] = useState(false)
   const [room, setRoom] = useState({ width: 0, height: 0 })
-  const canvas = useRef<CanvasHandle>(null)
   const running = useRef(false)
   const navigation = useNavigation()
   const { width, height } = useWindowDimensions()
@@ -136,16 +139,11 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   const watch = phase === 'watch'
   const visibleSession = useMemo(() => watch ? { ...session, strokes: noStrokes } : session, [session, watch])
 
-  const flushAndSave = useCallback(async () => {
-    await canvas.current?.flush()
-    return save()
-  }, [save])
-
   const handleAppActivity = useEffectEvent((active: boolean, wasActive: boolean) => {
     if (active === wasActive) return
     if (!active) {
       interruptedCue.current = watch && completedCue.current !== playbackKey ? cueKey : undefined
-      void flushAndSave()
+      void saveInBackground()
       return
     }
 
@@ -166,64 +164,109 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     return () => listener.remove()
   }, [])
 
+  // Back from another screen: a Delete or restore made there shows at once, not at the next stroke.
+  useFocusEffect(useCallback(() => { void verify() }, [verify]))
+
   const addStroke = useCallback((stroke: PracticeStroke) => {
     change((value) => ({ ...value, strokes: [...value.strokes, { ...stroke, lessonStep: step }] }))
   }, [change, step])
 
-  const transact = useCallback(async (action: () => Promise<void>) => {
+  /**
+   * One action at a time. `failed` runs `onFailure`; `deleted` means Delete removed the lesson drawing while it was
+   * open, so the lesson closes without saving; `changed` means a restore or another screen replaced it, so these
+   * marks are never written over it and can be kept as a copy instead. `onSaved` runs once the action has ended.
+   */
+  async function transact(action: () => Promise<SaveOutcome>, onFailure: () => void = alertSaveFailure, onSaved?: () => void) {
     if (running.current) return
     running.current = true
     setBusy(true)
+    let outcome: SaveOutcome
     try {
-      await action()
+      outcome = await action()
     } catch {
-      Alert.alert('Could not save the lesson', 'Your lesson is still open. Try again.')
+      outcome = 'failed'
     } finally {
+      release()
       running.current = false
       setBusy(false)
     }
-  }, [])
+    if (outcome === 'failed') onFailure()
+    if (outcome === 'changed') alertChangedElsewhere(saveCopyAndClose)
+    if (outcome === 'deleted') leaveLesson()
+    if (outcome === 'saved') onSaved?.()
+  }
+
+  /** Keeps these marks as a new drawing in My drawings, then closes, so the lesson reopens on the newer drawing. */
+  function saveCopyAndClose() {
+    void transact(async () => {
+      const outcome = await saveCopy()
+      reportSaveRetry(outcome, true, saveCopyAndClose) // A failure shows one alert whose Try again saves the same copy.
+      return outcome
+    }, () => undefined, leaveLesson)
+  }
+
+  function leave(action: Parameters<typeof navigation.dispatch>[0]) {
+    stop()
+    void transact(async () => {
+      const outcome = await saveLatest('leave')
+      // Never leave unsaved marks behind a drawing changed elsewhere: the alert offers a copy first.
+      if (outcome === 'failed' || outcome === 'changed') return outcome
+      navigation.dispatch(action)
+      return 'saved'
+    }, () => alertSaveFailure(() => leave(action)))
+  }
 
   usePreventRemove(true, ({ data: event }) => {
-    void transact(async () => {
-      stop()
-      if (!await flushAndSave()) throw new Error('Save failed')
-      navigation.dispatch(event.action)
-    })
+    if (!running.current) leave(event.action)
   })
+
+  function retrySave() {
+    if (changedElsewhere) { saveCopyAndClose(); return }
+    void transact(async () => {
+      const outcome = await saveLatest()
+      reportSaveRetry(outcome, false, retrySave)
+      return outcome
+    }, () => undefined) // The announcement and the button still on the picture already say it failed.
+  }
 
   function goTo(next: number) {
     stop()
     void transact(async () => {
-      if (!await flushAndSave()) throw new Error('Save failed')
+      const outcome = await saveLatest()
+      if (outcome !== 'saved') return outcome
       await saveLessonProgress(lesson, next)
       // A fresh cue key per visit, so returning to a step plays and speaks it again
       // instead of matching the earlier visit's spoken or completed cue.
       setReplay((value) => value + 1)
       setStep(next)
       setPhase('watch')
-    })
+      return 'saved'
+    }, () => alertSaveFailure(() => goTo(next)))
   }
 
   function finish() {
     stop()
     void transact(async () => {
-      if (!await flushAndSave()) throw new Error('Save failed')
-      change((value) => value.lessonFinished ? value : { ...value, lessonFinished: true })
-      if (!await save()) throw new Error('Save failed')
+      const outcome = await saveLatest((value) => value.lessonFinished ? value : { ...value, lessonFinished: true })
+      if (outcome !== 'saved') return outcome
       await saveLessonProgress(lesson, step, true)
       setPhase('finish')
-    })
+      return 'saved'
+    }, () => alertSaveFailure(finish))
   }
 
   function drawAgain() {
+    // A failed restart says so and offers no Try again: a save retry never repeats it.
     void transact(async () => {
-      if (!await clear((drawing, isCurrent) => restartSavedLesson(lesson, drawing, isCurrent))) throw new Error('Save failed')
+      await canvas.current?.hold()
+      const outcome = await clear((lease, isCurrent) => restartSavedLesson(lesson, lease, isCurrent))
+      if (outcome !== 'cleared') return outcome
       setRoom({ width: 0, height: 0 })
       setReplay((value) => value + 1)
       setStep(0)
       setPhase('watch')
-    })
+      return 'saved'
+    }, alertStartOverFailure)
   }
 
   function drawOrWatch(next: Phase) {
@@ -233,6 +276,7 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
       await canvas.current?.flush()
       setReplay((value) => value + 1)
       setPhase(next)
+      return 'saved'
     })
   }
 
@@ -243,6 +287,7 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
         const strokes = clear ? value.strokes.filter((stroke) => stroke.lessonStep !== step) : undoLessonStroke(value.strokes, step)
         return strokes === value.strokes ? value : { ...value, strokes }
       })
+      return 'saved'
     })
   }
 
@@ -276,6 +321,11 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     )
   }
 
+  const surface = editorSurface({ busy, deleted, changedElsewhere, saveFailed })
+  const saveAction = surface.action && {
+    kind: surface.action.kind, onPress: surface.action.kind === 'deleted' ? leaveLesson : retrySave, disabled: surface.actionDisabled,
+  }
+  const locked = busy || deleted
   const strip = (
     <View style={styles.instructions}>
       <View style={styles.strip}>
@@ -294,8 +344,8 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
       </View>
       {!watch && (
         <View style={styles.support}>
-          <LessonControl glyph={CrosshairSimpleIcon} label="Trace" selected={support === 'trace'} onPress={() => setSupport('trace')} disabled={busy} inline />
-          <LessonControl glyph={CopyIcon} label="Copy" selected={support === 'copy'} onPress={() => setSupport('copy')} disabled={busy} inline />
+          <LessonControl glyph={CrosshairSimpleIcon} label="Trace" selected={support === 'trace'} onPress={() => setSupport('trace')} disabled={locked} inline />
+          <LessonControl glyph={CopyIcon} label="Copy" selected={support === 'copy'} onPress={() => setSupport('copy')} disabled={locked} inline />
         </View>
       )}
     </View>
@@ -304,14 +354,14 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   return (
     <SafeAreaView style={styles.page}>
       {header}
-      {saveFailed && <Text variant="label" style={styles.status} accessibilityLiveRegion="polite">Couldn’t save yet. Try again.</Text>}
       <View style={[styles.workspace, sideBySide && styles.workspaceWide]}>
         {sideBySide ? <ScrollView style={styles.sideStrip} contentContainerStyle={styles.sideContent}>{strip}</ScrollView> : strip}
         <View style={styles.canvas} onLayout={({ nativeEvent: { layout } }) => setRoom(
           (value) => value.width === layout.width && value.height === layout.height ? value : layout,
         )}>
           {side > 0 && (
-            <DrawingCanvas ref={canvas} area={room} side={side} session={visibleSession} disabled={busy} readOnly={watch} onStroke={addStroke}
+            <DrawingCanvas ref={canvas} area={room} side={side} session={visibleSession} disabled={surface.canvasDisabled} readOnly={watch} onStroke={addStroke}
+              saveAction={saveAction}
               guideLayer={watch
                 ? <WatchArt key={cueKey} lesson={lesson} step={step} side={side} still={reduceMotion} onStart={cueStep} onFinish={completeWatch} />
                 : !copy && <LessonArt lesson={lesson} step={step} guide />} />
@@ -320,18 +370,18 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
       </View>
       <View style={styles.controls}>
         {watch ? <>
-          <LessonControl glyph={CaretLeftIcon} label="Back" onPress={() => goTo(step - 1)} disabled={busy || step === 0} />
+          <LessonControl glyph={CaretLeftIcon} label="Back" onPress={() => goTo(step - 1)} disabled={locked || step === 0} />
           <LessonControl glyph={ArrowCounterClockwiseIcon} label="Replay" onPress={() => {
             stop()
             setReplay((value) => value + 1)
-          }} disabled={busy} />
-          <LessonControl glyph={PencilSimpleIcon} label="Your turn" onPress={() => drawOrWatch('draw')} disabled={busy} primary />
-          <LessonControl glyph={last ? CheckIcon : CaretRightIcon} label={last ? 'Finish' : 'Next'} onPress={last ? finish : () => goTo(step + 1)} disabled={busy} />
+          }} disabled={locked} />
+          <LessonControl glyph={PencilSimpleIcon} label="Your turn" onPress={() => drawOrWatch('draw')} disabled={locked} primary />
+          <LessonControl glyph={last ? CheckIcon : CaretRightIcon} label={last ? 'Finish' : 'Next'} onPress={last ? finish : () => goTo(step + 1)} disabled={locked} />
         </> : <>
-          <LessonControl glyph={EyeIcon} label="Watch" onPress={() => drawOrWatch('watch')} disabled={busy} />
-          <LessonControl glyph={ArrowUUpLeftIcon} label="Undo" onPress={() => editStroke(false)} disabled={busy || !canEdit} />
-          <LessonControl glyph={CheckIcon} label="Done" onPress={last ? finish : () => goTo(step + 1)} disabled={busy} primary />
-          <LessonControl glyph={TrashIcon} label="Clear" onPress={() => editStroke(true)} disabled={busy || !canEdit} />
+          <LessonControl glyph={EyeIcon} label="Watch" onPress={() => drawOrWatch('watch')} disabled={locked} />
+          <LessonControl glyph={ArrowUUpLeftIcon} label="Undo" onPress={() => editStroke(false)} disabled={locked || !canEdit} />
+          <LessonControl glyph={CheckIcon} label="Done" onPress={last ? finish : () => goTo(step + 1)} disabled={locked} primary />
+          <LessonControl glyph={TrashIcon} label="Clear" onPress={() => editStroke(true)} disabled={locked || !canEdit} />
         </>}
       </View>
     </SafeAreaView>
@@ -403,7 +453,6 @@ const styles = StyleSheet.create({
   inline: { flex: 0, flexDirection: 'row', paddingHorizontal: theme.space.lg, gap: theme.space.sm },
   picked: { backgroundColor: theme.pastels.peach, borderColor: theme.colors.ink, borderWidth: theme.border.emphasis },
   primary: { flexGrow: 1.3, backgroundColor: theme.colors.coral },
-  status: { textAlign: 'center', paddingHorizontal: theme.space.lg },
   finish: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: theme.space.md, gap: theme.space.sm },
   reward: { backgroundColor: theme.pastels.butter, borderRadius: theme.radius.full, padding: theme.space.sm },
   finishArt: { overflow: 'hidden', borderRadius: theme.radius.tile, backgroundColor: theme.colors.surface },

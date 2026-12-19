@@ -16,7 +16,8 @@ import { DrawingThumbnail } from './DrawingThumbnail'
 
 function dateLabel(updatedAt: string) {
   const date = new Date(updatedAt)
-  if (!Number.isFinite(date.getTime())) return 'Saved drawing'
+  // An old drawing saved without a date has the fixed undated time.
+  if (!Number.isFinite(date.getTime()) || date.getTime() <= 0) return 'Saved drawing'
   if (Date.now() - date.getTime() < 60_000) return 'Just now'
   return date.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' })
 }
