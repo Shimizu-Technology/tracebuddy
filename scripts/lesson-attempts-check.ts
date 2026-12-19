@@ -2310,6 +2310,22 @@ await test('fuzz: a drawing an older app started at the very moment the backup\'
   assert.deepEqual((await settleLibrary(after)).map(marks).sort(), ['b1', 'x1'])
 })
 
+await test('fuzz: a damaged lesson drawing is never read as started over, so the same backup gives the same answer twice', async () => {
+  // Seed 13770 after A4: the first restore brought the archive, which then made the lesson look emptied on purpose.
+  const { archive: json } = await olderBackups()
+  const env = nativeEnv()
+  await save(env, fishDrawing('x1', day(5), day(6)), 0)
+  const file = recordRoot + drawingRecordFileName(slotId)
+  env.files.set(file, '{torn')
+  env.files.delete(`${file}.previous`)
+  for (let time = 0; time < 3; time += 1) {
+    const result = await restore(env, json)
+    assert.deepEqual([result?.added, result?.conflicts, result?.restartConflicts], [time === 0 ? 1 : 0, 1, 1], `time ${time + 1}`)
+    assert.equal(env.files.get(file), '{torn')
+  }
+  assert.deepEqual([(await settleLibrary(env)).map(marks), recordOf(env)], [['a1 a2'], undefined])
+})
+
 await test('an archive that was here before a stopped restore is never taken for a Draw again since', async () => {
   const env = await withArchives([archiveOf(finished('a1', day(1), day(2)), { updatedAt: day(9), strokes: inks('a1 color') })], fishDrawing('a1', day(1), day(3)), 1)
   const json = await share(await withArchives([], fishDrawing('a1 a2', day(1), day(6)), 2))

@@ -87,14 +87,16 @@ export async function restoreLesson(
     kept.push({ id, drawing: current })
   }
   const keptOf = (createdAt: string) => kept.filter(({ drawing }) => drawing.createdAt === createdAt)
-  const local = lessonSide({ slot: here, archives, ...placeBefore })
+  const slotUnreadable = before.get(slotId) === unreadableLessonRecord
+  const side = lessonSide({ slot: here, archives, ...placeBefore })
+  // A drawing nobody can read is still in the lesson, so its archives don't show that a Draw again emptied it.
+  const local = slotUnreadable && side.active?.inferred ? { ...side, active: null } : side
   const theirs = drawings.filter((drawing) => lessonDrawingRole(drawing)?.archived)
   const incoming = lessonSide({
     slot: drawings.find(({ sessionId }) => sessionId === slotId) ?? null, archives: theirs, record: attempt, step: attempt?.step ?? incomingStep, damaged,
   })
 
   let role = decideLessonRole(local, incoming)
-  const slotUnreadable = before.get(slotId) === unreadableLessonRecord
   // Bytes nobody can read give way to a whole drawing, never to an empty attempt.
   if (slotUnreadable && !incoming.problem && role.by === 'time' && incoming.slot) role = { active: 'incoming', by: 'record' }
   if (slotUnreadable && role.active === 'incoming' && !incoming.slot) role = { active: 'conflict', by: 'record' }
