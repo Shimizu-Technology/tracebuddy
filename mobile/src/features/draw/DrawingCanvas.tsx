@@ -57,8 +57,12 @@ type Props = {
   readOnly?: boolean
   disabled: boolean
   onStroke: (stroke: PracticeStroke) => void
-  /** A finger went down to draw. Sent before that stroke reaches `onStroke`; a stroke a pinch discards sends no end. */
+  /**
+   * A finger went down to draw. Every start is followed by exactly one end: that stroke reaching `onStroke`, or
+   * `onStrokeCancel` when a pinch, a resting palm or the system withdraws it. A fill sends neither.
+   */
   onStrokeStart?: () => void
+  onStrokeCancel?: () => void
   onFillHint?: (hint: string | null) => void
   onFillUnavailable?: (reason: ToolUnavailableReason | null) => void
   onImageError?: (key: string) => void
@@ -79,7 +83,7 @@ function touchTime() {
 
 export function DrawingCanvas({
   ref, area, side, session, guideSvg, guideLayer, readOnly, disabled,
-  onStroke, onStrokeStart, onFillHint, onFillUnavailable, onImageError, saveAction,
+  onStroke, onStrokeStart, onStrokeCancel, onFillHint, onFillUnavailable, onImageError, saveAction,
 }: Props) {
   const gestureState = useSharedValue<CanvasGestureState>(createCanvasGestureState())
   // Tracks the displayed transform; follows two-finger gestures immediately and springs on Fit, Zoom out, and Turn.
@@ -144,6 +148,10 @@ export function DrawingCanvas({
     onStrokeStart?.()
   }
 
+  function strokeCancelled() {
+    onStrokeCancel?.()
+  }
+
   function applyFill(point: Point) {
     if (readOnly) return
     if (!fillGuide) {
@@ -199,6 +207,8 @@ export function DrawingCanvas({
     if (result.effects.commit) {
       scheduleOnRN(commit, result.effects.commit.stroke, result.effects.commit.serial)
     }
+    // A palm under a landing stylus withdraws one stroke and starts the next in one result: the end goes first.
+    if (result.effects.strokeCancel !== undefined) scheduleOnRN(strokeCancelled)
     if (result.effects.strokeStart !== undefined) scheduleOnRN(strokeStarted)
     if (result.effects.fillPoint) {
       scheduleOnRN(applyFill, result.effects.fillPoint)
