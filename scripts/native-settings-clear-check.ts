@@ -83,7 +83,7 @@ await test('a damaged clear marker holds settings reads and writes and removes n
   assert.deepEqual(env.markers(), [`${replayRoot}clear.json`])
 })
 
-const nothingRestored = { added: 0, updated: 0, unchanged: 0, skipped: 0, incomplete: 0, missingPhotos: 0, unfinished: 0, settingsFailed: false }
+const nothingRestored = { added: 0, updated: 0, unchanged: 0, skipped: 0, conflicts: 0, restartConflicts: 0, incomplete: 0, missingPhotos: 0, unfinished: 0, settingsFailed: false }
 
 await test('a settings-only restore waits for admission: a damaged marker writes nothing', async () => {
   const env = nativeEnv()
