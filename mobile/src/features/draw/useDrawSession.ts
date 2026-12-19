@@ -18,8 +18,9 @@ const autosaveMs = 120
 export type SaveOutcome = 'saved' | 'failed' | 'deleted' | 'changed'
 /** Start over. `cleared`: a fresh drawing is open. Anything else leaves the drawing as it was. */
 export type ClearOutcome = 'cleared' | 'failed' | 'deleted' | 'changed'
+type LeasedWriteStatus = 'current' | 'changed' | 'deleted' | 'revoked'
 /** Draw again for a lesson: archives and empties the slot only while it still holds what `lease` knew. */
-export type RestartLesson = (lease: DrawingLease, isCurrent: OperationGuard) => Promise<'current' | 'changed' | 'deleted' | 'revoked'>
+export type RestartLesson = (lease: DrawingLease, isCurrent: OperationGuard) => Promise<LeasedWriteStatus>
 type Update = (session: SavedPracticeSession) => SavedPracticeSession
 
 export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean, canvas: RefObject<CanvasHandle | null>, done?: RefObject<string | null>) {
@@ -354,6 +355,21 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     }
   }, [markChanged, markRemoved, save, syncStamp])
 
+  /**
+   * A write that belongs to this drawing but isn't its record (a lesson's step). If it finds the drawing deleted or
+   * replaced, this editor knows it too, exactly as after its own save: the notice shows and `saveCopy` makes a copy.
+   */
+  const withLease = useCallback(async (write: (lease: DrawingLease) => Promise<LeasedWriteStatus>) => {
+    const token = generation.current
+    const held = lease.current!
+    const status = await write(held)
+    if (generation.current === token && lease.current === held) {
+      if (status === 'deleted') markRemoved()
+      if (status === 'changed') markChanged()
+    }
+    return status
+  }, [markChanged, markRemoved])
+
   useEffect(() => {
     if (!dirty || saveTimer.current !== null) return
     // Keep the first timer when strokes arrive quickly. Coalesce edits during
@@ -372,5 +388,5 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     saveTimer.current = null
   }, [])
 
-  return { session, change, save, saveLatest, saveInBackground, saveCopy, release, clear, refreshStamp, verify, saveFailed, changedElsewhere, deleted, dirty }
+  return { session, change, save, saveLatest, saveInBackground, saveCopy, release, clear, withLease, refreshStamp, verify, saveFailed, changedElsewhere, deleted, dirty }
 }

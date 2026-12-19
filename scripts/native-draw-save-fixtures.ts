@@ -77,6 +77,8 @@ export function openLibrary(io: ReturnType<typeof createDisk>['io'], rows = asyn
     './drawingSession': drawingSession,
     './previousWork': previousWork,
     './practiceImageCleanup': practiceImageCleanup,
+    '../features/learn/lessonPractice': lessonPractice,
+    '../features/learn/lessonStorage': loadLessonStorage(rows, storage),
   })
   return { library, storage, rows }
 }
@@ -140,13 +142,14 @@ export async function savedDrawing(library: DrawingLibrary, initial = blank()) {
 }
 
 /** The real lessonStorage over the same queue and AsyncStorage rows, as LessonScreen uses it. */
-export function loadLessonStorage(rows: ReturnType<typeof asyncStorage>, storage: ReturnType<typeof openLibrary>['storage']) {
+export function loadLessonStorage(rows: ReturnType<typeof asyncStorage>, storage: ReturnType<typeof createPreviousWorkStorage>) {
   return loadHookModule<typeof import('../mobile/src/features/learn/lessonStorage')>('mobile/src/features/learn/lessonStorage.ts', {
     '@react-native-async-storage/async-storage': { __esModule: true, default: rows },
     '../../../practiceOperations': practiceOperations,
     '../../data/localSettings': { parseLearningProgress },
     '../../data/nativeStorage': { previousWorkStorage: storage, queueDrawingPreferencesOperation: practiceOperations.createOperationQueue(), readLocalSetting: rows.getItem,
-      readLocalSettingInQueue: rows.getItem, writeLocalSettingInQueue: rows.setItem },
+      readLocalSettingInQueue: rows.getItem, queueSettingsOperation: storage.queuePreviousWorkWrite,
+      writeLocalSettingInQueue: (key: string, value: string, isCurrent = () => true) => practiceOperations.writeIfCurrent(isCurrent, () => rows.setItem(key, value)) },
     '../../data/previousWork': previousWork,
     '../../data/storageKeys': storageKeys,
     './lessonPractice': lessonPractice,

@@ -91,11 +91,14 @@ await check('Delete then an exact restore never lets an editor opened before the
     const rows = asyncStorage()
     const { library, storage } = openLibrary(io, rows)
     const lesson = { id: 'simple/cat', steps: [{ say: 'Start' }, { say: 'Finish' }] } as DrawingLesson
-    await rows.setItem(storageKeys.learningProgressKey, JSON.stringify({ version: 1, completedLessonIds: [lesson.id], stepByLessonId: { [lesson.id]: 1 } }))
+    const progress = JSON.stringify({ version: 1, completedLessonIds: [lesson.id], stepByLessonId: { [lesson.id]: 1 } })
+    await rows.setItem(storageKeys.learningProgressKey, progress)
     const { restartSavedLesson } = loadLessonStorage(rows, storage)
     const base = await savedDrawing(library, { ...blank(), sessionId: 'lesson:simple/cat', lessonFinished: true })
     const player = mountEditor(library, base, true)
     await deleteThenRestore(disk, library, base.sessionId)
+    // Delete resets the step itself. Set it again, as the restore would, so only the stale editor could change it.
+    await rows.setItem(storageKeys.learningProgressKey, progress)
     const outcome = kind === 'Draw again'
       ? await player.view.clear((lease, isCurrent) => restartSavedLesson(lesson, lease, isCurrent))
       : await player.view.clear()

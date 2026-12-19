@@ -7,6 +7,7 @@ import { ActivityIndicator, Alert, ScrollView, StyleSheet, View } from 'react-na
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { paramsForSource } from '../../data/catalog'
 import { copyDrawing, deleteDrawing, readDrawing } from '../../data/drawingLibrary'
+import { checkSpace } from '../../data/libraryRecoveryText'
 import { CanvasButton } from '../../ui/CanvasButton'
 import { HoldButton } from '../../ui/HoldButton'
 import { CameraIcon, CopyIcon, DownloadSimpleIcon, PencilSimpleIcon, TrashIcon } from '../../ui/icons'
@@ -40,7 +41,7 @@ export default function DrawingMenu() {
       if (await action()) setClosing(true)
       else Alert.alert('Could not update drawing', 'Try again in a moment.')
     } catch {
-      Alert.alert('Could not update drawing', 'Try again in a moment.')
+      Alert.alert('Could not update drawing', `${checkSpace}.`)
     } finally {
       working.current = false
       setBusy(false)
