@@ -1,7 +1,6 @@
 // Hiding the outline (2.0 drawing screen), end to end in Node: the real editor hook, canvas callbacks, drawing document,
 // thumbnail, Photos export, library, record files, backup and restore. Views are recorded as elements, not drawn.
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 
 import * as captureUtils from '../mobile/captureUtils'
 import { documentCapture } from '../mobile/nativeSafetyModel'
@@ -14,6 +13,7 @@ import * as guideVisibility from '../mobile/src/features/draw/guideVisibility'
 import * as drawingToolsModel from '../mobile/src/features/draw/drawingToolsModel'
 import { theme } from '../mobile/src/ui/theme'
 import { mountCanvas } from './native-canvas-harness'
+import { layout, targets } from './native-layout-harness'
 import { check, createDisk, failed, mountEditor, openLibrary, passed, relaunchRead, settle } from './native-draw-save-fixtures'
 import { backupJson, nativeEnv, recordRoot, withinTurns } from './native-storage-fakes'
 import { createHookRuntime, loadHookModule, stubbedModules } from './paper-hook-harness'
@@ -99,15 +99,19 @@ await check('choosing a strength shows a hidden guide at that strength', async (
   assert.deepEqual(shown(stronger).guides, [0.5, 0.78])
 })
 
-await check('Fill still works with the outline hidden', async () => {
-  const canvas = mountCanvas({ ...toggleGuide(fish()), brushToolId: 'fill' }, { fill: true })
-  await settle()
-  canvas.down({ id: 1, x: 100, y: 100 })
-  canvas.up({ id: 1, x: 100, y: 100 })
-  await settle()
-  assert.deepEqual(canvas.strokes.map(({ kind }) => kind), ['fill'])
-  const source = readFileSync(new URL('../mobile/src/features/draw/DrawScreen.tsx', import.meta.url), 'utf8')
-  assert.match(source, /<DrawingCanvas [^>]*guideSvg=\{guideSvg\}/, 'the canvas always gets the guide, because Fill reads its boundaries')
+await check('a Fill tap makes the same mark with the outline hidden or visible', async () => {
+  async function tapped(session: SavedPracticeSession) {
+    const canvas = mountCanvas({ ...session, brushToolId: 'fill' }, { fill: true })
+    await settle()
+    canvas.down({ id: 1, x: 100, y: 100 })
+    canvas.up({ id: 1, x: 100, y: 100 })
+    await settle()
+    return canvas.strokes
+  }
+  const drawing = fish()
+  const visible = await tapped(drawing)
+  assert.deepEqual(visible.map(({ kind }) => kind), ['fill'])
+  assert.deepEqual(await tapped(toggleGuide(drawing)), visible)
 })
 
 await check('fill, hide, draw, undo, close and relaunch: the outline stays hidden, then shows at the same strength', async () => {
@@ -258,25 +262,39 @@ const { PressTarget } = loadHookModule<typeof import('../mobile/src/ui/PressTarg
   'react-native-reanimated': { __esModule: true, default: { createAnimatedComponent: () => 'Pressable' }, useSharedValue: () => ({}), useAnimatedStyle: () => ({}) },
   './theme': { theme }, './useReduceMotion': { useReduceMotion: () => true },
 })
-const { GuideSwitch } = loadHookModule<typeof import('../mobile/src/features/draw/GuideSwitch')>('mobile/src/features/draw/GuideSwitch.tsx', {
+const { ToolButton } = loadHookModule<typeof import('../mobile/src/features/draw/ToolButton')>('mobile/src/features/draw/ToolButton.tsx', {
   'react/jsx-runtime': jsxRuntime, 'react-native': native, '../../ui/Icon': { Icon: 'Icon' }, '../../ui/Text': { Text: 'Text' },
-  '../../ui/icons': { EyeIcon: 'Eye', EyeSlashIcon: 'EyeSlash' }, '../../ui/PressTarget': { PressTarget }, '../../ui/theme': { theme }, './guideVisibility': guideVisibility,
+  '../../ui/PressTarget': { PressTarget }, '../../ui/theme': { theme },
+})
+const { GuideSwitch } = loadHookModule<typeof import('../mobile/src/features/draw/GuideSwitch')>('mobile/src/features/draw/GuideSwitch.tsx', {
+  'react/jsx-runtime': jsxRuntime, 'react-native': native, '../../ui/icons': { EyeIcon: 'Eye', EyeSlashIcon: 'EyeSlash' },
+  '../../ui/theme': { theme }, './guideVisibility': guideVisibility, './ToolButton': { ToolButton },
+})
+const { CanvasButton } = loadHookModule<typeof import('../mobile/src/ui/CanvasButton')>('mobile/src/ui/CanvasButton.tsx', {
+  'react/jsx-runtime': jsxRuntime, 'react-native': native, './Icon': { Icon: 'Icon' }, './PressTarget': { PressTarget }, './Text': { Text: 'Text' }, './theme': { theme },
+})
+const sizes = loadHookModule<typeof import('../mobile/src/features/draw/BrushSizes')>('mobile/src/features/draw/BrushSizes.tsx', {
+  'react/jsx-runtime': jsxRuntime, 'react-native': native, '../../../practiceStorageModel': practiceStorageModel,
+  '../../ui/PressTarget': { PressTarget }, '../../ui/theme': { theme },
 })
 const tools = loadHookModule<typeof import('../mobile/src/features/draw/DrawTools')>('mobile/src/features/draw/DrawTools.tsx', {
   react: {}, 'react/jsx-runtime': jsxRuntime, 'react-native': native, '../../../practiceStorageModel': practiceStorageModel,
-  '../../ui/CanvasButton': { CanvasButton: 'CanvasButton' }, '../../ui/Icon': { Icon: 'Icon' }, '../../ui/icons': {},
+  '../../ui/CanvasButton': { CanvasButton }, '../../ui/Icon': { Icon: 'Icon' }, '../../ui/icons': {},
   '../../ui/PressTarget': { PressTarget }, '../../ui/theme': { theme }, './GuideSwitch': { GuideSwitch },
   './brushPresentation': { brushGlyphs: {}, drawingBrushes: [{ id: 'marker', label: 'Marker' }] }, './crayonShades': {},
-  './drawingToolsModel': drawingToolsModel,
+  './drawingToolsModel': drawingToolsModel, './BrushSizes': sizes, './ToolButton': { ToolButton },
 })
 
-await check('the Outline switch is an icon and a word in a fixed child-size target, announced as on or off', async () => {
+/** The components a toolbar is made of, for `elements` and `layout` to open. */
+const toolParts: unknown[] = [tools.DrawTools, GuideSwitch, ToolButton, sizes.BrushSizes, sizes.SizeDot, CanvasButton, PressTarget]
+
+await check('the Outline switch is an icon and a word in a child-size target, announced as on or off', async () => {
   const draw = (session: SavedPracticeSession, options: { compact: boolean; vertical: boolean; busy: boolean }) => {
     let presses = 0
     const all = elements(tools.DrawTools({
       session, lastBrush: 'marker', lastStrokeBrush: 'marker', fillAvailable: true, canRedo: false, ...options,
-      onBrushTray() {}, onSize() {}, onTool() {}, onUndo() {}, onRedo() {}, onDone() {}, onGuide: () => { presses += 1 },
-    }), [GuideSwitch, PressTarget])
+      onBrushTray() {}, onSizeTray() {}, onSize() {}, onTool() {}, onUndo() {}, onRedo() {}, onDone() {}, onGuide: () => { presses += 1 },
+    }), toolParts)
     const index = all.findIndex(({ props }) => props.accessibilityRole === 'switch')
     const place = all.filter(({ type, props }) => type === 'CanvasButton' || props.accessibilityRole).findIndex(({ props }) => props.accessibilityRole === 'switch')
     const button = all[index]
@@ -291,8 +309,7 @@ await check('the Outline switch is an icon and a word in a fixed child-size targ
     for (const { props, style, text } of [on, off]) {
       assert.equal(props.accessibilityLabel, 'Outline')
       assert.equal(text?.children, 'Outline', 'the word VoiceOver and Voice Control use is the word on screen')
-      assert.deepEqual([style.width, style.height], [theme.target.child, theme.target.child])
-      assert.ok(theme.type.small.fontSize * (text!.maxFontSizeMultiplier as number) <= 15, 'large text keeps the word inside the target')
+      assert.deepEqual([style.minWidth, style.minHeight], [theme.target.child, theme.target.child])
     }
     assert.deepEqual([on.props.accessibilityState, off.props.accessibilityState].map((state) => (state as { checked: boolean }).checked), [true, false])
     assert.deepEqual([on.glyph, off.glyph], ['Eye', 'EyeSlash'])
@@ -313,14 +330,14 @@ async function openScreen(source: PracticeSource, { width = 390, height = 844, f
   const React = new Proxy({}, { get: (_target, name) => (active.React as unknown as Record<string | symbol, unknown>)[name] })
   const { default: DrawScreen } = loadHookModule<typeof import('../mobile/src/features/draw/DrawScreen')>('mobile/src/features/draw/DrawScreen.tsx', stubbedModules({
     react: React, 'react/jsx-runtime': jsxRuntime,
-    'react-native': { ...native, useWindowDimensions: () => ({ width, height, fontScale }), Platform: { OS: 'ios' }, AppState: { addEventListener: () => ({ remove() {} }) } },
+    'react-native': { ...native, useWindowDimensions: () => ({ width, height, fontScale }), Platform: { OS: 'ios' }, AppState: { addEventListener: () => ({ remove() {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) } },
     'expo-router': { useLocalSearchParams: () => ({ id: 'fish' }), useNavigation: () => ({}), useFocusEffect: () => undefined, router: { push() {} } },
     'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
     'react-native-gesture-handler': { Gesture: { Pan: () => ({ activeOffsetY: () => ({ failOffsetX: () => ({ onEnd: () => ({}) }) }) }) } },
     '../../data/usePictureLine': { usePictureLine: () => ({ status: 'ready', xml: guide }) },
     '../../data/catalog': { resolvePicture: () => ({}), sourceForPicture: () => source, paramsForSource: () => ({}), lineForSource: () => ({}) },
     '../../data/nativeStorage': { drawingToolPreference: { read: async () => ({ value: drawingToolsModel.emptyDrawingToolPreferences }), update: async () => undefined } },
-    '../../data/drawingLibrary': { newDrawing }, '../../ui/theme': { theme }, './DrawTools': { DrawTools: 'DrawTools', ColorRail: 'ColorRail' }, './DrawingCanvas': { DrawingCanvas: 'DrawingCanvas' },
+    '../../data/drawingLibrary': { newDrawing }, '../../ui/theme': { theme }, './DrawTools': { DrawTools: 'DrawTools', ColorRail: 'ColorRail' }, './DrawingCanvas': { DrawingCanvas: 'DrawingCanvas' }, './BrushSizes': { BrushSizes: 'BrushSizes' },
     '../../ui/CanvasButton': { CanvasButton: 'CanvasButton' }, '../../ui/PageHeader': { PageHeader: 'PageHeader' }, './crayonShades': { selectedCrayon: () => 0 },
     './canvasFeedback': { editorSurface: () => ({ canvasDisabled: false }) }, './guideVisibility': guideVisibility,
     './drawingToolsModel': drawingToolsModel, './fillGuide': { supportsFill: (svg: string, uploaded: boolean) => Boolean(svg) && !uploaded },
@@ -339,6 +356,9 @@ async function openScreen(source: PracticeSource, { width = 390, height = 844, f
   active = createHookRuntime()
   const render = () => elements(active.render(screen.type as (props: unknown) => unknown, screen.props))
   const find = (type: string) => render().find((element) => element.type === type)!
+  // The canvas appears once the screen has measured the room for it.
+  const room = render().find(({ props }) => props.onLayout)!
+  ;(room.props.onLayout as (event: object) => void)({ nativeEvent: { layout: { width: 300, height: 300 } } })
   return Object.assign(state, {
     render, find,
     openMore() {
@@ -354,6 +374,7 @@ await check('the drawing screen connects the switch and the strength slider to t
   const toggle = () => (screen.find('DrawTools').props.onGuide as () => void)()
   toggle()
   assert.equal(screen.session.guideHidden, true)
+  assert.equal(screen.find('DrawingCanvas').props.guideSvg, outline, 'the canvas still gets the hidden guide, because Fill reads its boundaries')
   assert.deepEqual(screen.session.strokes, [fill])
   toggle()
   assert.equal(screen.session.guideHidden, undefined)
@@ -362,6 +383,113 @@ await check('the drawing screen connects the switch and the strength slider to t
   assert.equal(more.guideHint, 'Move this to show the hidden outline again.')
   more.onOpacity(0.5)
   assert.deepEqual([screen.session.guideHidden, screen.session.guideOpacity], [undefined, 0.5])
+})
+
+await check('moving Guide strength in More shows the outline and takes the hint away, on screen and for VoiceOver', async () => {
+  const screen = await openScreen(fish().source)
+  const strength = screen.session.guideOpacity
+  ;(screen.find('DrawTools').props.onGuide as () => void)()
+  const more = screen.openMore()
+  const runtime = createHookRuntime()
+  const { default: DrawMoreSheet } = loadHookModule<typeof import('../mobile/src/features/draw/DrawMoreSheet')>('mobile/src/features/draw/DrawMoreSheet.tsx', stubbedModules({
+    react: runtime.React, 'react/jsx-runtime': jsxRuntime,
+    'react-native': { ...native, Platform: { OS: 'ios' }, useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }) },
+    '@react-native-community/slider': { __esModule: true, default: 'Slider' }, 'expo-router': { router: {} },
+    '../../ui/CanvasButton': { CanvasButton }, '../../ui/HoldButton': { HoldButton: 'HoldButton' }, '../../ui/Text': { Text: 'Text' }, '../../ui/theme': { theme },
+    './drawMoreState': { useDrawMore: () => ({ more }) },
+  }))
+  const sheet = () => {
+    const all = elements(runtime.render(DrawMoreSheet as () => unknown))
+    const slider = all.find(({ type }) => type === 'Slider')!
+    return {
+      move: slider.props.onValueChange as (value: number) => void, hint: slider.props.accessibilityHint,
+      words: all.filter(({ type }) => type === 'Text').map(({ props }) => props.children),
+    }
+  }
+  const hint = 'Move this to show the hidden outline again.'
+  assert.equal(sheet().hint, hint)
+  assert.ok(sheet().words.includes(hint))
+  sheet().move(strength * 100)
+  assert.equal(screen.session.guideHidden, true, 'the slider settling where it was shows nothing')
+  assert.equal(sheet().hint, hint, 'so the hint stays')
+  sheet().move(50)
+  assert.deepEqual([screen.session.guideHidden, screen.session.guideOpacity], [undefined, 0.5])
+  assert.equal(sheet().hint, undefined)
+  assert.deepEqual(sheet().words, ['Guide strength'])
+  sheet().move(strength * 100)
+  assert.equal(sheet().hint, undefined, 'moving back does not hide the outline, so the hint does not return')
+})
+
+const windows = [
+  { name: '390 portrait', width: 390, height: 844 }, { name: '390 landscape', width: 844, height: 390 },
+  { name: '1280 portrait', width: 800, height: 1280 }, { name: '1280 landscape', width: 1280, height: 800 },
+]
+const fontScales = [1, 1.35, 2, 3.12]
+/** The toolbar as the drawing screen sets it up for a window: its own props, in the width its container leaves. */
+async function toolbar(source: PracticeSource, size: { width: number; height: number; fontScale: number; guide?: string }, hidden = false) {
+  const screen = await openScreen(source, size)
+  if (hidden) (screen.find('DrawTools').props.onGuide as () => void)()
+  const props = screen.find('DrawTools').props as Parameters<typeof tools.DrawTools>[0]
+  const beside = screen.render().find(({ type, props: { children } }) => type === 'ScrollView' && (children as Element)?.type === 'DrawTools')
+  const width = beside ? flatten(beside.props.style).width as number : size.width
+  const box = layout(jsx(tools.DrawTools, { ...props, canRedo: true }), width, { fontScale: size.fontScale, open: toolParts })
+  const all = targets(box)
+  return { all, width, height: box.height, rows: new Set(all.map(({ y, height }) => Math.round(y + height / 2))).size }
+}
+
+for (const size of windows) {
+  await check(`${size.name}: every tool is inside the toolbar, at least 64 pt, with its whole word, at every text size`, async () => {
+    const places: string[] = []
+    for (const fontScale of fontScales) for (const hidden of [false, true]) {
+      const at = `${size.name} at ${fontScale}x${hidden ? ', hidden' : ''}`
+      const { all, width, rows } = await toolbar(fish().source, { ...size, fontScale }, hidden)
+      // Phone portrait keeps two rows under the colors; a side column must fit a phone held sideways without scrolling.
+      assert.ok(rows <= (size.width > size.height ? 3 : 2), `${at}: ${rows} rows`)
+      for (const { label, x, width: wide, height, truncated } of all) {
+        assert.ok(x >= -0.01 && x + wide <= width + 0.01, `${at}: ${label} runs from ${x} to ${x + wide} in ${width}`)
+        assert.ok(wide >= theme.target.child && height >= theme.target.child, `${at}: ${label} is ${wide} x ${height}`)
+        assert.equal(truncated, false, `${at}: ${label} is cut off`)
+      }
+      const words = all.flatMap((target) => target.words)
+      for (const word of ['Brush', 'Fill', 'Eraser', 'Outline', 'Undo', 'Redo', 'Done']) assert.ok(words.includes(word), `${at}: no ${word}`)
+      assert.ok(words.includes('Size') || all.filter(({ label }) => label.endsWith('brush size')).length === 4, `${at}: no sizes`)
+      places.push(JSON.stringify(all.map(({ label, x, width: wide }) => [label, Math.round(x), Math.round(wide)])))
+    }
+    assert.equal(new Set(places).size, 1, 'no tool moves sideways when the outline hides or the text grows')
+  })
+}
+
+await check('on an upright phone, Size opens all four sizes over the picture and choosing one closes them', async () => {
+  const screen = await openScreen(fish().source)
+  assert.equal(screen.find('BrushSizes'), undefined)
+  ;(screen.find('DrawTools').props.onSizeTray as () => void)()
+  ;(screen.find('BrushSizes').props.onSize as (size: number) => void)(32)
+  assert.equal(screen.session.markerWidth, 32)
+  assert.equal(screen.find('BrushSizes'), undefined)
+  const { all } = await toolbar(fish().source, { ...windows[0], fontScale: 1 })
+  assert.equal(all.find(({ words }) => words.includes('Size'))?.label, 'Size, Round', 'it says which size is in use')
+  const open = targets(layout(jsx(sizes.BrushSizes, { session: fish(), floating: true, onSize() {} }), 390, { fontScale: 1, open: toolParts }))
+  assert.deepEqual(open.map(({ width, height }) => [width, height]), Array(4).fill([64, 64]))
+})
+
+await check('the Outline switch is a rounded square whose word can shrink to fit, for a photo too', async () => {
+  const button = elements(jsx(GuideSwitch, { session: photo(), disabled: false, onPress() {} }), toolParts)[0]
+  const style = flatten(button.props.style)
+  assert.equal(style.borderRadius, theme.radius.tile)
+  assert.equal(style.paddingHorizontal, theme.space.xs)
+  const word = elements(button.props.children).find(({ type }) => type === 'Text')!
+  assert.deepEqual([word.props.adjustsFontSizeToFit, word.props.minimumFontScale], [true, 0.82])
+})
+
+await check('a page with no guide has no Outline switch, and its neighbors still fit', async () => {
+  const blank: PracticeSource = { kind: 'drawing', drawingId: 'tb2-simple-blank', drawingName: 'Blank page', drawingTheme: 'Blank page', drawingSvg: '' }
+  for (const size of windows) {
+    const { all } = await toolbar(blank, { ...size, fontScale: 1, guide: '' })
+    assert.equal(all.some(({ words }) => words.includes('Outline')), false)
+    assert.ok(all.some(({ words }) => words.includes('Done')))
+    const uploaded = await toolbar(photo().source, { ...size, fontScale: 1, guide: '' })
+    assert.ok(uploaded.all.some(({ words }) => words.includes('Photo')), 'a photo is a guide, though it has no line art')
+  }
 })
 
 if (failed.length) {
