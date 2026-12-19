@@ -58,7 +58,7 @@ async function isImageReadable(savedUri: string) {
   const info = await FileSystem.getInfoAsync(uri)
   if (!info.exists || info.isDirectory || info.size === 0) return false
   // A larger photo can't have come from a backup. Reading all of it could run out of memory.
-  if (info.size <= maxDrawingImageBytes && !isCompleteImage(await backupImageFiles.readBase64(uri))) return false
+  if (info.size <= maxDrawingImageBytes && !isCompleteImage(await backupImageFiles.readBase64(uri).catch(() => ''))) return false
   return new Promise<boolean>((resolve) => Image.getSize(uri, (width, height) => resolve(width > 0 && height > 0), () => resolve(false)))
 }
 

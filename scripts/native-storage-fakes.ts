@@ -31,6 +31,8 @@ export function nativeEnv() {
     skipMove?: (destination: string) => boolean
     /** Holds a file lookup (for example the clear marker read) until the returned promise settles. */
     readGate?: (uri: string) => Promise<void> | undefined
+    /** The file is there but its bytes can't be read. */
+    readFails?: (uri: string) => boolean
   } = {}
   /** Every AsyncStorage write and removal, in the order they landed. */
   const log: string[] = []
@@ -59,6 +61,7 @@ export function nativeEnv() {
     async readAsStringAsync(uri: string) {
       await faults.readGate?.(uri)
       if (!files.has(uri)) throw new Error(`No file ${uri}`)
+      if (faults.readFails?.(uri)) throw new Error(`injected EIO reading ${uri}`)
       return files.get(uri)!
     },
     async writeAsStringAsync(uri: string, value: string) {

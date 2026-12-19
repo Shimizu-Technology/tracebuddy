@@ -311,6 +311,15 @@ await test('a photo address this app can’t read counts as missing and doesn’
   }
 })
 
+await test('a photo file that can’t be read counts as missing and doesn’t stop the restore', async () => {
+  const env = nativeEnv()
+  env.files.set(`${uploads}local.png`, png)
+  env.faults.readFails = (uri) => uri === `${uploads}local.png`
+  await put(env, photoDrawing(5, 'M 5 5 L 9 9'))
+  assert.equal((await restore(env, await photoBackup(photoDrawing(2, 'M 1 1 L 2 2'), png)))?.updated, 1)
+  assert.deepEqual(await photoOf(env), { ink: ['M 5 5 L 9 9'], bytes: png })
+})
+
 await test('a newer backup repairs a missing photo even when a sticker it adds has none', async () => {
   const env = nativeEnv()
   await put(env, photoDrawing(1, 'M 1 1 L 2 2', `${uploads}gone.png`))
