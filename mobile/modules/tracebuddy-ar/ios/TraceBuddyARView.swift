@@ -47,10 +47,10 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   nonisolated let evidence = TraceBuddyEvidenceMonitor<ARCamera.TrackingState>(lifetime: traceBuddyFrameLifetime)
   let framesStoppedMessage = "Tracking frames stopped. Hold still, then lock the guide again."
   let markerMissMessage = "Show the whole Paper Lock marker in even light."
-  // The session this view ran was stopped by an ARKit interruption; its end restarts it.
-  private var interruptedRun = false
+  // Whether this view's ARKit session runs, and whether an interruption's end owes it a restart.
+  private var runState = TraceBuddyARRunState()
   var active = true
-  var sessionRunning = false
+  var sessionRunning: Bool { runState.running }
   var hasAppeared = false
   // Placement attempts, their origin and cancellation, and readings and relocks waiting for their frame (#94);
   // isLocked only while this session's placement holds. Every change publishes the hold for JS's admission check.
@@ -145,9 +145,8 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   }
 
   func arCameraStop(announce: Bool) {
-    interruptedRun = false
     let wasRunning = sessionRunning
-    sessionRunning = false
+    runState.released()
     invalidateTracking()
     arView.session.pause()
     arView.session.delegate = nil
@@ -212,7 +211,8 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     var options: ARSession.RunOptions = []
     if resetTracking { options = [.resetTracking, .removeExistingAnchors] }
     arView.session.run(config, options: options)
-    sessionRunning = true
+    // Settles an interruption's restart too: a stale end-of-interruption task must not start this run again.
+    runState.started()
     coachingOverlay.goal = placementMode == .surface ? .horizontalPlane : .tracking
     emit(session: "running", tracking: "initializing", reason: "initializing", anchor: "none", placement: "none")
   }
@@ -307,7 +307,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
 
   func arCameraPauseForBackground() {
     guard sessionRunning else { return }
-    sessionRunning = false
+    runState.paused()
     invalidateTracking()
     arView.session.pause()
     emit(session: "interrupted", tracking: "unavailable", reason: "none", anchor: "none", placement: "none")
@@ -354,7 +354,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
     var normal = false
     if case .normal = state { normal = true }
     let markerTracked = frame.anchors.contains { ($0 as? ARImageAnchor)?.isTracked == true }
-    evidence.record(frame: frame.timestamp, state: state, normal: normal, markerTracked: markerTracked)
+    evidence.record(frame: frame.timestamp, state: state, normal: normal, markerTracked: markerTracked, receivedAt: CACurrentMediaTime())
     guard frameUpdateGate.begin() else { return }
     Task { @MainActor [weak self, frameUpdateGate] in
       defer { frameUpdateGate.end() }
@@ -398,17 +398,16 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   }
 
   /// An interruption that began (even if it already ended) stops this run and voids it; once none is active the
-  /// run this view lost to it restarts. A restart forgets the old run's interruptions, so a stale task does nothing.
+  /// run this view lost to it restarts. A restart forgets the old run's interruptions and settles the restart it
+  /// owed (TraceBuddyARRunState), so a stale task does nothing.
   private func applyInterruption() {
     let interruption = evidence.takeInterruption()
     if interruption.began || interruption.active, sessionRunning {
-      sessionRunning = false
-      interruptedRun = true
+      runState.interrupted()
       invalidateTracking()
       emit(session: "interrupted", tracking: "unavailable", reason: "none", anchor: "none", placement: "none")
     }
-    guard !interruption.active, interruptedRun else { return }
-    interruptedRun = false
+    guard !interruption.active, runState.takeResume() else { return }
     startSessionIfPossible(resetTracking: false)
   }
 
@@ -422,7 +421,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
 
   private func applyFailure() {
     guard evidence.takeFailure() else { return }
-    sessionRunning = false
+    runState.paused()
     invalidateTracking()
     emit(session: "failed", tracking: "unavailable", reason: "unknown", anchor: "none", placement: "none", message: "Tracking stopped. Reset Paper Lock or use Camera Trace.")
   }
