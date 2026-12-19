@@ -6,6 +6,7 @@ import assert from 'node:assert/strict'
 import { drawingLessonById } from '../shared/lessons/drawingLessons'
 import type { DrawingLesson } from '../shared/lessons/drawingLessons'
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
+import { undatedDrawingTime as undatedTime } from '../mobile/practiceStorageModel'
 import { DrawingRestoreWriteError } from '../mobile/src/data/drawingBackupModel'
 import { drawingRestoreText } from '../mobile/src/data/drawingRestoreText'
 import { libraryRecoveryText } from '../mobile/src/data/libraryRecoveryText'
@@ -2713,6 +2714,55 @@ await test('CodeRabbit: Draw again never says it is done once another action too
   assert.equal(sets, 2)
   assert.equal(lease.base, null, 'what the player knows is the empty lesson')
   await assertFish(env, { open: null, step: 0, archives: ['a1'] }, 'the restart itself is done')
+})
+
+// --- Gemini check of the CodeRabbit fixes (C1) ---------------------------------------------------------------------------
+await test('C1-1: an erased archive with the same edit time, or none, never hides a version whose eraser was undone', async () => {
+  const A = finished('a1', day(1), day(2))
+  const rubbed = archiveOf(A, { updatedAt: day(5), strokes: [...A.strokes, eraser] })
+  for (const [label, updatedAt] of [['the same time', day(5)], ['no time', undatedTime]] as const) {
+    const env = await withArchives([rubbed])
+    const json = await share(await withArchives([archiveOf(A, { updatedAt })]))
+    await restoreTwice(env, json, label)
+    assert.deepEqual(await pictures(env), ['a1', 'a1 rub'], label)
+  }
+})
+
+await test('C1-2: a time in a year past 9999 is a valid attempt, restored and started again', async () => {
+  const [created, ended] = ['+275760-09-10T00:00:00.000Z', '+275760-09-10T00:00:00.001Z']
+  const source = nativeEnv()
+  await save(source, finished('a1', day(1), day(2)), last)
+  const json = JSON.parse(await share(source))
+  Object.assign(json.drawings[0], { createdAt: created, updatedAt: ended, finishedAt: ended })
+  const env = nativeEnv()
+  assert.equal((await restore(env, JSON.stringify(json)))?.conflicts, 0, 'restored on a new device')
+  assert.equal((await opened(env)).marks, 'a1')
+  assert.equal(await drawAgain(env), 'current')
+  assert.equal(recordOf(env)?.ended.length, 1, 'Draw again keeps its record')
+  assert.equal((await restore(env, await share(env)))?.conflicts, 0)
+})
+
+await test('C1-3: two photos the backup doesn\'t have stay two, even when this device can\'t look them up', async () => {
+  const source = nativeEnv()
+  await save(source, { ...finished('a1', day(1), day(2)), stickers: [shell(shellFile('gone1')), { ...shell(shellFile('gone2')), stickerId: 'shell2' }] }, last)
+  const json = await share(source)
+  const env = nativeEnv()
+  env.faults.infoFails = (uri) => uri.endsWith('.png')
+  await restore(env, json)
+  env.faults.infoFails = undefined
+  const [one, two] = (await env.library.readDrawing(slotId))?.stickers ?? []
+  assert.ok(one && two)
+  assert.notEqual(one.uri, two.uri)
+})
+
+await test('C1-4: two Draw agains that started at the same moment are never one attempt, even when the page here is blank', async () => {
+  const [first, second] = await pair()
+  await drawAgain(first)
+  await drawAgain(second)
+  await save(second, fishDrawing('b1', day(10), day(12)), 2)
+  await save(first, fishDrawing('', day(10), day(11)), 1)
+  assert.notEqual(recordOf(first)?.active?.id, recordOf(second)?.active?.id)
+  await assertLeftAlone(first, await share(second), 'a blank page in another Draw again')
 })
 
 if (failed.length) {

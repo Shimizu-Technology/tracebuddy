@@ -174,7 +174,7 @@ export async function restoreLesson(
       // Newer, but without a photo the archive here still has: neither has everything, so both stay. The same when the
       // photo it lacked went to another of its stickers.
       const whole = result.session ?? place.archive.drawing
-      const keepsBoth = keepsEveryMark(whole, version, true, samePhoto) && (place.kind === 'held' || keepsEveryMark(whole, place.archive.drawing, true, samePhoto))
+      const keepsBoth = keepsEveryMark(whole, drawing, true, samePhoto) && (place.kind === 'held' || keepsEveryMark(whole, place.archive.drawing, true, samePhoto))
       if (result.outcome !== 'skipped' && keepsBoth) {
         if (place.archive.id !== id) place.archive.needed = true
         if (result.session) place.archive.drawing = result.session

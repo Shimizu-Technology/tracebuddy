@@ -13,6 +13,7 @@
 // eraser brings the ink back, so only the later of two versions can say that it was erased.
 //
 // A sticker's photo is part of the mark. Two photos count as one only when something shows that they are.
+import { undatedDrawingTime } from '../../practiceStorageModel'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { continuesDrawing, hasDrawingContent, holdsDrawing, isSamePhotoFile } from './drawingSession'
 import type { SamePhoto } from './drawingSession'
@@ -23,6 +24,7 @@ import type { SamePhoto } from './drawingSession'
  * meant both. `samePhoto`: what is known about their stickers' photos. On one device, one file is one photo.
  */
 export function keepsEveryMark(stays: SavedPracticeSession, goes: SavedPracticeSession, samePicture = false, samePhoto: SamePhoto = isSamePhotoFile) {
-  const isLater = Date.parse(stays.updatedAt) >= Date.parse(goes.updatedAt)
+  // Only a real, later edit date shows which eraser came last. A tie or no date can't.
+  const isLater = goes.updatedAt !== undatedDrawingTime && Date.parse(stays.updatedAt) > Date.parse(goes.updatedAt)
   return !hasDrawingContent(goes) || holdsDrawing(stays, goes, samePhoto) || (samePicture && isLater && continuesDrawing(stays, goes, samePhoto))
 }

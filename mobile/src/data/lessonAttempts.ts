@@ -37,7 +37,7 @@ const maxEndedAttempts = 100
 const archivePattern = /^keepsake-(lesson:.+?)-((?:\d{4}|[+-]\d{6})-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:?\d\d))-((?:\d{4}|[+-]\d{6})-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:?\d\d))$/
 
 const isTime = (value: unknown): value is string => typeof value === 'string' && value.length <= 40 && Number.isFinite(Date.parse(value))
-const isId = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9:._-]{1,160}$/.test(value)
+const isId = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9+:._-]{1,160}$/.test(value)
 const isOrigin = (value: unknown): value is string | undefined => value === undefined || isId(value)
 
 // --- Records ----------------------------------------------------------------------------------------------------------
@@ -376,7 +376,11 @@ export function sharesAttempt(a: LessonSide, b: LessonSide, createdAt: string) {
 
 /** Whether the backup's drawing can be put next to the lesson here. A page with nothing on it has nothing to mix up or lose. */
 export function canJoinLesson(local: LessonSide, incoming: LessonSide, createdAt: string) {
-  return sharesAttempt(local, incoming, createdAt) || (local.slot?.createdAt === createdAt && !hasDrawingContent(local.slot))
+  if (sharesAttempt(local, incoming, createdAt)) return true
+  // Two Draw agains each have their own random ID, so different IDs are different attempts. No date proves nothing.
+  const [mine, theirs] = [attemptOf(local, createdAt)?.id, attemptOf(incoming, createdAt)?.id]
+  const twoRestarts = Boolean(mine?.startsWith(startedIdPrefix) && theirs?.startsWith(startedIdPrefix) && mine !== theirs)
+  return createdAt !== undatedDrawingTime && !twoRestarts && local.slot?.createdAt === createdAt && !hasDrawingContent(local.slot)
 }
 
 /** Whether `side` knows the other side's active attempt is over. Unproven: it may be, but the drawings don't agree. */
