@@ -12,6 +12,8 @@ import type { PracticeStroke } from '../mobile/practiceStorageModel'
 import { createLessonCue, demoTimeline, finishGraceMs, stillHoldMs } from '../mobile/src/features/learn/lessonCue'
 import type { LessonCue } from '../mobile/src/features/learn/lessonCue'
 import { createFakeTimers, createHookRuntime, loadHookModule, ticks } from './paper-hook-harness'
+import { mountCanvas } from './native-canvas-harness'
+import { blank, settle } from './native-draw-save-fixtures'
 
 const passed: string[] = []
 const failed: string[] = []
@@ -31,13 +33,33 @@ const fish = { ...fishMetadata, ...lessonGeometryLoaders[fishMetadata.id]!() } a
 // --- The lesson player's own code ---------------------------------------------------------------------------------
 const screenText = readFileSync(new URL('../mobile/src/features/learn/LessonScreen.tsx', import.meta.url), 'utf8')
 const screen = ts.createSourceFile('LessonScreen.tsx', screenText, ts.ScriptTarget.ES2023, true, ts.ScriptKind.TSX)
-const canvasText = readFileSync(new URL('../mobile/src/features/draw/DrawingCanvas.tsx', import.meta.url), 'utf8')
 function walk(node: ts.Node, visit: (node: ts.Node) => void) { visit(node); ts.forEachChild(node, (child) => walk(child, visit)) }
 function functionNamed(name: string) {
   let found: ts.FunctionDeclaration | undefined
   walk(screen, (node) => { if (ts.isFunctionDeclaration(node) && node.name?.text === name) found = node })
   assert.ok(found, `LessonScreen keeps ${name} as a named function`)
   return found.getText()
+}
+/** `const name = …` from LessonScreen, for a value or an effect event declared inline. */
+function variableNamed(name: string) {
+  let found: ts.VariableDeclaration | undefined
+  walk(screen, (node) => { if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name) found = node })
+  assert.ok(found?.initializer, `LessonScreen declares ${name}`)
+  return `const ${name} = ${found.initializer.getText()}`
+}
+/** The props LessonScreen passes to DrawingCanvas, as written there. */
+function canvasProp(name: string) {
+  let found: string | undefined
+  walk(screen, (node) => {
+    if (!ts.isJsxSelfClosingElement(node) || node.tagName.getText() !== 'DrawingCanvas') return
+    for (const property of node.attributes.properties) {
+      if (ts.isJsxAttribute(property) && property.name.getText() === name && property.initializer && ts.isJsxExpression(property.initializer)) {
+        found = property.initializer.expression?.getText()
+      }
+    }
+  })
+  assert.ok(found, `LessonScreen passes ${name} to DrawingCanvas`)
+  return found
 }
 function showEffect() {
   let found: string | undefined
@@ -77,6 +99,7 @@ function speechModule(options: { voice?: boolean } = {}) {
   return {
     spoken, get stops() { return stops }, appState,
     hook: (enabled: boolean) => runtime.render(useLessonSpeech, enabled),
+    unmount: () => runtime.unmount(),
   }
 }
 
@@ -88,7 +111,13 @@ function player(lesson: DrawingLesson, options: { muted?: boolean; still?: boole
   const timers = createFakeTimers()
   const cue: LessonCue = createLessonCue(timers)
   const speech = speechModule({ voice: options.voice })
-  const state = { step: 0, replay: 0, phase: 'lesson' as 'lesson' | 'finish', muted: Boolean(options.muted), still: Boolean(options.still) }
+  const state = {
+    step: 0, replay: 0, phase: 'lesson' as 'lesson' | 'finish', muted: Boolean(options.muted), still: Boolean(options.still),
+    /** A save the test holds open, so an action is still running. */
+    saving: undefined as Promise<void> | undefined,
+  }
+  const mutedWrites: boolean[] = []
+  const backgroundSaves: number[] = []
   const strokes: PracticeStroke[] = []
   const running = { current: false }
   const mounted = { current: true }
@@ -102,17 +131,29 @@ function player(lesson: DrawingLesson, options: { muted?: boolean; still?: boole
     })()
   }
   // `step` is read when the action runs, as the render it came from would have it.
-  type Actions = { addStroke: (stroke: PracticeStroke) => void; replayStep: () => void; goTo: (step: number) => void; finish: () => void }
+  type Actions = {
+    addStroke: (stroke: PracticeStroke) => void; replayStep: () => void; goTo: (step: number) => void; finish: () => void
+    listen: () => void; toggleStill: () => void; toggleMute: () => void
+    handleAppActivity: (active: boolean, wasActive: boolean) => void
+    canvas: { onStrokeStart: () => void; onStrokeCancel: () => void; onStroke: (stroke: PracticeStroke) => void }
+  }
   const bound = () => evaluate<Actions>(
-    ['addStroke', 'replayStep', 'transact', 'obsoleteProgress', 'goTo', 'finish'].map(functionNamed).join('\n'),
-    '{ addStroke, replayStep, goTo, finish }', {
-      cue, lesson, running, mounted, step: state.step,
+    [...['addStroke', 'replayStep', 'listen', 'toggleStill', 'toggleMute', 'transact', 'obsoleteProgress', 'goTo', 'finish'].map(functionNamed),
+      variableNamed('handleAppActivity')].join('\n'),
+    `{ addStroke, replayStep, listen, toggleStill, toggleMute, goTo, finish, handleAppActivity, canvas: {
+      onStrokeStart: ${canvasProp('onStrokeStart')}, onStrokeCancel: ${canvasProp('onStrokeCancel')}, onStroke: ${canvasProp('onStroke')} } }`, {
+      cue, lesson, running, mounted, step: state.step, say: lesson.steps[state.step].say, muted: state.muted,
+      speak: speech.hook(!state.muted).speak, useEffectEvent: <T,>(run: T) => run,
+      saveInBackground: async () => { backgroundSaves.push(state.step) },
+      setStillChosen: (update: (value: boolean) => boolean) => { state.still = update(state.still) },
+      setMuted: (value: boolean) => { state.muted = value },
+      saveLessonMuted: async (value: boolean) => { mutedWrites.push(value) }, Alert: { alert() {} },
       change: (update: (value: { strokes: PracticeStroke[] }) => { strokes: PracticeStroke[] }) => {
         const next = update({ strokes: [...strokes] })
         strokes.splice(0, strokes.length, ...next.strokes)
       },
       stop: speech.hook(!state.muted).stop, setBusy() {}, release() {},
-      saveLatest: async () => 'saved', withLease: (write: (lease: unknown) => Promise<unknown>) => write({}),
+      saveLatest: async () => { await state.saving; return 'saved' }, withLease: (write: (lease: unknown) => Promise<unknown>) => write({}),
       lessonProgressGuard: () => () => true, saveLessonProgress: async () => 'current',
       setReplay: (update: (value: number) => number) => { state.replay = update(state.replay) },
       setStep: (step: number) => { state.step = step },
@@ -122,7 +163,9 @@ function player(lesson: DrawingLesson, options: { muted?: boolean; still?: boole
   render()
   const ink = (label: string): PracticeStroke => ({ path: `M ${label}`, color: '#000', width: 9, opacity: 1, mode: 'draw' })
   return {
-    cue, timers, speech, state, strokes,
+    cue, timers, speech, state, strokes, mutedWrites, backgroundSaves,
+    /** The screen's own handlers, bound to the latest render. */
+    get actions() { return bound() },
     get view() { return cue.view() },
     /** Let the stubbed speech's async stop settle so a requested line is spoken. */
     speechSettled: () => ticks(),
@@ -132,6 +175,10 @@ function player(lesson: DrawingLesson, options: { muted?: boolean; still?: boole
     /** Finger up: the canvas commits the stroke to the screen's addStroke. */
     lift: (label: string) => bound().addStroke(ink(label)),
     replay: () => { bound().replayStep(); render() },
+    /** The app goes to the background (or returns), through the screen's own AppState handler. */
+    appActivity: (active: boolean, wasActive: boolean) => { bound().handleAppActivity(active, wasActive); render() },
+    toggleMute: () => { bound().toggleMute(); render() },
+    toggleStill: () => { bound().toggleStill(); render() },
     async goTo(step: number) { bound().goTo(step); await ticks(); render() },
     async finish() { bound().finish(); await ticks(); render() },
     owners: () => strokes.map((stroke) => [stroke.path.slice(2), stroke.lessonStep]),
@@ -143,14 +190,9 @@ await test('the canvas takes ink from the first touch: no read-only demonstratio
   const canvasUse = /<DrawingCanvas\b[^]*?<\/>\} \/>/.exec(screenText)?.[0]
   assert.ok(canvasUse, 'LessonScreen renders a DrawingCanvas')
   assert.doesNotMatch(canvasUse, /readOnly/, 'the lesson canvas is never read-only')
-  assert.match(canvasUse, /onStrokeStart=\{cue\.strokeStarted\}/, 'a finger down tells the cue which step the stroke belongs to')
-  assert.match(canvasUse, /onStroke=\{addStroke\}/)
   assert.match(canvasUse, /onFinish=\{\(\) => cue\.demoFinished\(demo\)\}/, 'a demonstration finish names the demonstration it ends')
   assert.doesNotMatch(screenText, /Your turn/, 'no Your turn tap before drawing')
-  // The canvas sends the start on finger down, before that stroke can be committed on lift.
-  const down = canvasText.slice(canvasText.indexOf('.onTouchesDown('), canvasText.indexOf('.onTouchesMove('))
-  assert.match(down, /active\.set\([^]*scheduleOnRN\(strokeStarted\)/, 'DrawingCanvas reports the stroke start once the stroke is active')
-  assert.match(canvasText, /function strokeStarted\(\) \{\s*onStrokeStart\?\.\(\)/)
+  // How the canvas's starts, cancels and commits reach the cue is tested through the real DrawingCanvas below.
 })
 
 await test('Replay, Skip, Trace, Copy, the still example and sound stay available, with no score', () => {
@@ -243,8 +285,11 @@ await test('late or duplicate cue callbacks cannot advance a step or restart the
   assert.equal(lesson.state.step, 1)
   // Backgrounding ends the demonstration; returning does not revive it.
   await lesson.goTo(2)
-  lesson.cue.suspend()
-  lesson.render()
+  assert.equal(lesson.view.playing, true)
+  lesson.appActivity(false, true)
+  assert.equal(lesson.view.playing, false, 'leaving the foreground ends the demonstration')
+  assert.deepEqual(lesson.backgroundSaves, [2], 'leaving the foreground saves')
+  lesson.appActivity(true, false)
   lesson.timers.advance(10_000)
   assert.equal(lesson.view.playing, false, 'nothing revives a demonstration the app left')
   await lesson.speechSettled()
@@ -306,8 +351,9 @@ await test('sound off: no cue is spoken, turning sound on later does not replay 
   assert.equal(lesson.view.playing, true, 'the demonstration still plays')
   lesson.fingerDown()
   lesson.lift('quiet')
-  lesson.state.muted = false
-  lesson.render()
+  lesson.toggleMute()
+  assert.equal(lesson.state.muted, false)
+  assert.deepEqual(lesson.mutedWrites, [false], 'the sound setting is saved')
   await lesson.speechSettled()
   assert.deepEqual(lesson.speech.spoken, [], 'turning sound on does not revive the cue for this visit')
   await lesson.goTo(1)
@@ -365,6 +411,172 @@ await test('cue speech asks the speech module only while sound is on, in the for
   assert.equal(loud.speakAutomatically('Draw'), true)
   await ticks()
   assert.deepEqual(speech.spoken, ['Draw'])
+})
+
+// --- Through the real DrawingCanvas -------------------------------------------------------------------------------
+/**
+ * The player with the real DrawingCanvas, wired with the props LessonScreen passes it. The canvas's starts, cancels
+ * and commits reach the cue on the JS queue, as on device.
+ */
+function canvasPlayer(lesson: DrawingLesson, options: { muted?: boolean } = {}) {
+  const game = player(lesson, options)
+  const session = blank()
+  const pad = mountCanvas(session, {
+    fill: true,
+    onStrokeStart: () => game.actions.canvas.onStrokeStart(),
+    onStrokeCancel: () => game.actions.canvas.onStrokeCancel(),
+    onStroke: (stroke) => game.actions.canvas.onStroke(stroke),
+  })
+  return {
+    game, pad,
+    owners: () => game.strokes.map((stroke) => [stroke.kind === 'fill' ? 'fill' : 'ink', stroke.lessonStep]),
+    async useFill() { pad.setSession({ ...session, brushToolId: 'fill' }); await settle() },
+    async tap(x = 150, y = 150) { pad.down({ id: 90, x, y }); pad.up({ id: 90, x, y }); await settle() },
+  }
+}
+
+await test('canvas: a stroke drawn during the demonstration counts once, on its step, and ends the demonstration', async () => {
+  const { game, pad, owners } = canvasPlayer(fish)
+  game.timers.advance(300)
+  assert.equal(game.view.playing, true)
+  pad.down({ id: 1, x: 40, y: 40 })
+  await settle()
+  assert.equal(game.view.playing, false, 'the first touch ends the demonstration')
+  pad.move({ id: 1, x: 80, y: 60 })
+  pad.up({ id: 1, x: 120, y: 80 })
+  await settle()
+  assert.deepEqual(owners(), [['ink', 0]])
+})
+
+await test('canvas: a stroke a staggered pinch withdraws leaves no owner behind for the next fill', async () => {
+  const { game, pad, owners, useFill, tap } = canvasPlayer(fish)
+  pad.down({ id: 1, x: 40, y: 40 }) // Step 0 is showing.
+  pad.move({ id: 1, x: 60, y: 50 })
+  await settle()
+  await game.goTo(1)
+  // The second finger lands later: a pinch, which withdraws the stroke.
+  pad.touchesDown({ allTouches: [{ id: 1, x: 60, y: 50 }, { id: 2, x: 200, y: 200 }], changedTouches: [{ id: 2, x: 200, y: 200 }] })
+  pad.touchesUp({ allTouches: [{ id: 1, x: 60, y: 50 }, { id: 2, x: 200, y: 200 }], changedTouches: [{ id: 1, x: 60, y: 50 }, { id: 2, x: 200, y: 200 }] })
+  await settle()
+  assert.deepEqual(owners(), [], 'the withdrawn stroke is not kept')
+  await useFill()
+  await tap()
+  assert.deepEqual(owners(), [['fill', 1]], 'a fill on step 1 belongs to step 1, not to the withdrawn step 0 stroke')
+})
+
+await test('canvas: a palm under the Pencil, or a system cancel, withdraws a stroke without leaving an owner', async () => {
+  const { game, pad, owners, useFill, tap } = canvasPlayer(fish)
+  // A palm lands on step 0, then the Pencil: the palm's stroke is discarded and the Pencil's stroke starts.
+  pad.down({ id: 1, x: 200, y: 200, pointerType: 0 })
+  await settle()
+  pad.touchesDown({
+    allTouches: [{ id: 1, x: 200, y: 200, pointerType: 0 }, { id: 2, x: 40, y: 40, pointerType: 1 }],
+    changedTouches: [{ id: 2, x: 40, y: 40, pointerType: 1 }], pointerType: 1,
+  })
+  pad.touchesMove({ allTouches: [{ id: 1, x: 200, y: 200, pointerType: 0 }, { id: 2, x: 90, y: 70, pointerType: 1 }], pointerType: 1 })
+  pad.touchesUp({ allTouches: [{ id: 2, x: 90, y: 70, pointerType: 1 }], changedTouches: [{ id: 2, x: 90, y: 70, pointerType: 1 }], pointerType: 1 })
+  pad.touchesUp({ allTouches: [{ id: 1, x: 200, y: 200, pointerType: 0 }], changedTouches: [{ id: 1, x: 200, y: 200, pointerType: 0 }] })
+  await settle()
+  assert.deepEqual(owners(), [['ink', 0]], 'only the Pencil stroke counts')
+  // A finger stroke on step 1 that the system cancels (a call, Control Center).
+  await game.goTo(1)
+  pad.down({ id: 3, x: 40, y: 40 })
+  await settle()
+  pad.cancel()
+  await settle()
+  await game.goTo(2)
+  await useFill()
+  await tap()
+  assert.deepEqual(owners(), [['ink', 0], ['fill', 2]], 'the fill on step 2 is not given to the cancelled step 1 stroke')
+})
+
+await test('canvas: hold() or the busy canvas mid-stroke commits that stroke once, on the step it started on', async () => {
+  const { game, pad, owners, useFill, tap } = canvasPlayer(fish)
+  pad.down({ id: 1, x: 40, y: 40 })
+  pad.move({ id: 1, x: 80, y: 60 })
+  await settle()
+  await pad.handle.hold() // Draw it again holds the canvas first.
+  await game.goTo(1)
+  pad.up({ id: 1, x: 120, y: 80 }) // The lift after the hold adds nothing.
+  await settle()
+  assert.deepEqual(owners(), [['ink', 0]])
+  pad.handle.release()
+  // Skip turns the canvas off while it saves: the stroke under the finger is committed on its own step.
+  pad.down({ id: 2, x: 40, y: 40 })
+  pad.move({ id: 2, x: 80, y: 60 })
+  await settle()
+  pad.setDisabled(true)
+  await settle()
+  pad.render()
+  await game.goTo(2)
+  pad.setDisabled(false)
+  await settle()
+  await useFill()
+  await tap()
+  assert.deepEqual(owners(), [['ink', 0], ['ink', 1], ['fill', 2]])
+})
+
+await test('Replay, Listen and the still example do nothing while Skip or Finish is still saving', async () => {
+  const lesson = player(fish)
+  await lesson.speechSettled()
+  let save!: () => void
+  lesson.state.saving = new Promise<void>((resolve) => { save = resolve })
+  lesson.actions.goTo(1) // Skip: saving.
+  lesson.replay()
+  lesson.actions.listen()
+  lesson.toggleStill()
+  await lesson.speechSettled()
+  assert.equal(lesson.state.replay, 0, 'Replay does not replay the step being left')
+  assert.equal(lesson.state.still, false, 'nor does switching the example')
+  assert.deepEqual(lesson.speech.spoken, [fish.steps[0].say], 'and the step being left is not said again')
+  save()
+  await ticks()
+  lesson.render()
+  await lesson.speechSettled()
+  assert.equal(lesson.state.step, 1)
+  assert.deepEqual(lesson.speech.spoken, [fish.steps[0].say, fish.steps[1].say], 'the next step speaks once')
+  lesson.state.saving = undefined
+  lesson.replay()
+  await lesson.speechSettled()
+  assert.deepEqual(lesson.speech.spoken.at(-1), fish.steps[1].say, 'Replay works again once the action ended')
+  assert.equal(lesson.view.visit, '1-2')
+})
+
+await test('switching from the still to the moving example never shows the still demonstration as moving', async () => {
+  const lesson = player(fish, { still: true })
+  const cueView = lesson.view
+  assert.match(cueView.demo!, /\/still$/)
+  // The render after the switch, before its layout effect has shown the moving example.
+  const demo = evaluate<string | undefined>(variableNamed('demo'), 'demo', {
+    phase: 'lesson', cueView, cueKey: '0-0', demoStill: false,
+  })
+  assert.equal(demo, undefined, 'no WatchArt is drawn for the still demonstration')
+  lesson.toggleStill()
+  assert.equal(evaluate<string | undefined>(variableNamed('demo'), 'demo', {
+    phase: 'lesson', cueView: lesson.view, cueKey: '0-0', demoStill: false,
+  }), '0-0/moving', 'the moving example shows once the cue plays it')
+})
+
+await test('turning read-aloud off through the screen stops the cue and keeps it off', async () => {
+  const lesson = player(fish)
+  lesson.toggleMute()
+  await lesson.speechSettled()
+  assert.equal(lesson.state.muted, true)
+  assert.deepEqual(lesson.mutedWrites, [true])
+  assert.deepEqual(lesson.speech.spoken, [], 'the pending cue is stopped before it speaks')
+  await lesson.goTo(1)
+  await lesson.speechSettled()
+  assert.deepEqual(lesson.speech.spoken, [], 'and the next step stays quiet')
+})
+
+await test('the lesson leaving with a cue pending says nothing after it is gone', async () => {
+  const speech = speechModule()
+  const { speak } = speech.hook(true)
+  speak('Draw a big oval')
+  speech.unmount()
+  await ticks()
+  assert.deepEqual(speech.spoken, [])
+  assert.ok(speech.stops >= 2, 'unmounting stops the speech module')
 })
 
 // The acceptance scenario: a beginner opens the Fish lesson, starts before the cue finishes, replays, then draws the
