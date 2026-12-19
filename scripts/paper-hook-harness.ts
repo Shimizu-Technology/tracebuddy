@@ -111,12 +111,23 @@ export function createFakeTimers() {
   }
 }
 
+/** Each file is compiled once per run. A check that models many devices loads the same modules hundreds of times. */
+const compiled = new Map<string, (...args: unknown[]) => void>()
+function compileHookModule(file: string, names: string[]) {
+  const key = [file, ...names].join('|')
+  let run = compiled.get(key)
+  if (!run) {
+    const { outputText } = ts.transpileModule(readFileSync(new URL(`../${file}`, import.meta.url), 'utf8'), {
+      compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
+    })
+    run = new Function('require', 'module', 'exports', ...names, outputText) as (...args: unknown[]) => void
+    compiled.set(key, run)
+  }
+  return run
+}
+
 /** Loads `file` (relative to the repo root) with its imports answered from `modules`. */
 export function loadHookModule<T>(file: string, modules: Record<string, unknown>, globals: Record<string, unknown> = {}) {
-  const source = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
-  const { outputText } = ts.transpileModule(source, {
-    compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX, esModuleInterop: true },
-  })
   const module = { exports: {} as T }
   const require = (name: string): unknown => {
     if (name === './syncedValue' && !(name in modules)) return loadSyncedValue(modules)
@@ -124,7 +135,7 @@ export function loadHookModule<T>(file: string, modules: Record<string, unknown>
     return modules[name]
   }
   const names = Object.keys(globals)
-  new Function('require', 'module', 'exports', ...names, outputText)(require, module, module.exports, ...names.map((name) => globals[name]))
+  compileHookModule(file, names)(require, module, module.exports, ...names.map((name) => globals[name]))
   return module.exports
 }
 

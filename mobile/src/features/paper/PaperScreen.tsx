@@ -370,7 +370,8 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
     setSnapBusy(true)
     try {
       // The Keep is canceled by anything that retires this review; the library checks that where it publishes.
-      const outcome = await keepReviewedShot(shots, shot, (isCurrent) => savePaperKeepsake(picture.picture, line.xml, shot, isCurrent))
+      const outcome = await keepReviewedShot(shots, shot, (isCurrent, earlier) =>
+        savePaperKeepsake(picture.picture, line.xml, shot, isCurrent, earlier))
       // Only the review this Keep came from may react. Closed or retired meanwhile (the family may be aiming again,
       // or back to tracing): no feedback, and a drawing that was published stays in My drawings.
       if (!shots.isOpen()) return
@@ -378,7 +379,10 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined)
         setKept(true)
         leaveSnap()
-      } else if (outcome.kind === 'failed') setKeepFailed(shot.uri)
+      } else if (outcome.kind === 'failed' || (outcome.kind === 'unconfirmed' && outcome.reviewing)) {
+        // Unconfirmed looks the same to the child: Try again first checks whether the photo was kept already.
+        setKeepFailed(shot.uri)
+      }
     } finally {
       snapWorking.current = false
       if (shots.isOpen()) setSnapBusy(false)

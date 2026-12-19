@@ -8,7 +8,7 @@ import Foundation
 struct TraceBuddyEvidenceStream {
   /// What broke since the main actor last looked.
   struct Breaks: Equatable {
-    /// Delivered frames more than the lifetime apart.
+    /// Delivered frames more than the lifetime apart, or a frame delivered after the previous one had expired.
     var gap = false
     /// A frame or tracking change that wasn't normal.
     var lost = false
@@ -62,9 +62,12 @@ struct TraceBuddyEvidenceStream {
 
   mutating func setMarker(_ value: Bool) { marker = value }
 
-  /// One delivered frame. `markerTracked` is read only in marker mode.
-  mutating func record(frame timestamp: Double, normal: Bool, markerTracked: Bool) {
+  /// One delivered frame, received at `receivedAt` (same clock). `markerTracked` is read only in marker mode.
+  /// A frame delivered after the previous one had expired latches a gap even if it was captured in time: the hold
+  /// already lapsed, and a late callback must not make it admissible again (#159). An on-time delivery keeps it.
+  mutating func record(frame timestamp: Double, normal: Bool, markerTracked: Bool, receivedAt: Double) {
     guard timestamp >= startedAt else { return }
+    if framesExpired(at: receivedAt) { breaks.gap = true }
     if let lastFrame {
       guard timestamp > lastFrame else { return }
       if timestamp - lastFrame > lifetime { breaks.gap = true }
@@ -171,10 +174,10 @@ final class TraceBuddyEvidenceMonitor<State>: @unchecked Sendable {
     lock.lock(); stream.restart(at: time, marker: marker); state = nil; lock.unlock()
   }
   func setMarker(_ value: Bool) { locked { $0.setMarker(value) } }
-  func record(frame timestamp: Double, state value: State, normal: Bool, markerTracked: Bool) {
+  func record(frame timestamp: Double, state value: State, normal: Bool, markerTracked: Bool, receivedAt: Double) {
     lock.lock()
     let before = stream.lastFrame
-    stream.record(frame: timestamp, normal: normal, markerTracked: markerTracked)
+    stream.record(frame: timestamp, normal: normal, markerTracked: markerTracked, receivedAt: receivedAt)
     if stream.lastFrame != before { state = value }
     lock.unlock()
   }

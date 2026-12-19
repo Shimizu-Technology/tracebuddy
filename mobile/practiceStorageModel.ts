@@ -224,9 +224,25 @@ export function normalizePaperPhoto(value: unknown): PaperPhoto | undefined {
  */
 export const undatedDrawingTime = new Date(0).toISOString()
 
+const dayMs = 24 * 60 * 60 * 1000
+const maxTime = 8.64e15
+
+/**
+ * The one spelling of a saved time, so a time with an offset names the same archive as everywhere else. An imported time at
+ * the end of what a date can hold moves back two days, which leaves room for later edits. Anything that isn't a time stays.
+ */
+export function savedTime(value: string) {
+  const time = Date.parse(value)
+  if (!Number.isFinite(time)) return value
+  return new Date(time > maxTime - dayMs ? maxTime - 2 * dayMs : time).toISOString()
+}
+
+/** The moment after a saved time. */
+export const momentAfter = (value: string) => Date.parse(savedTime(value)) + 1
+
 function savedDates(session: Partial<SavedPracticeSession>) {
-  const created = typeof session.createdAt === 'string' ? session.createdAt : undefined
-  const updated = typeof session.updatedAt === 'string' ? session.updatedAt : undefined
+  const created = typeof session.createdAt === 'string' ? savedTime(session.createdAt) : undefined
+  const updated = typeof session.updatedAt === 'string' ? savedTime(session.updatedAt) : undefined
   return { createdAt: created ?? updated ?? undatedDrawingTime, updatedAt: updated ?? undatedDrawingTime }
 }
 

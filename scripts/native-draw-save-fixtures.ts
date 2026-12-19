@@ -7,7 +7,7 @@ import * as practiceOperations from '../mobile/practiceOperations'
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
 import { createDrawingRecords } from '../mobile/src/data/drawingRecords'
 import * as drawingSession from '../mobile/src/data/drawingSession'
-import { parseLearningProgress } from '../mobile/src/data/localSettings'
+import * as lessonAttempts from '../mobile/src/data/lessonAttempts'
 import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup'
 import * as previousWork from '../mobile/src/data/previousWork'
 import { createPreviousWorkStorage } from '../mobile/src/data/previousWork'
@@ -147,7 +147,7 @@ export function loadLessonStorage(rows: ReturnType<typeof asyncStorage>, storage
   return loadHookModule<typeof import('../mobile/src/features/learn/lessonStorage')>('mobile/src/features/learn/lessonStorage.ts', {
     '@react-native-async-storage/async-storage': { __esModule: true, default: rows },
     '../../../practiceOperations': practiceOperations,
-    '../../data/localSettings': { parseLearningProgress },
+    '../../data/lessonAttempts': lessonAttempts,
     '../../data/nativeStorage': { previousWorkStorage: storage, queueDrawingPreferencesOperation: practiceOperations.createOperationQueue(), readLocalSetting: rows.getItem,
       readLocalSettingInQueue: rows.getItem, queueSettingsOperation: storage.queuePreviousWorkWrite,
       writeLocalSettingInQueue: (key: string, value: string, isCurrent = () => true) => practiceOperations.writeIfCurrent(isCurrent, () => rows.setItem(key, value)) },
