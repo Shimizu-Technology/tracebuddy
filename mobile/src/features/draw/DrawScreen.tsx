@@ -59,7 +59,8 @@ import type { SaveOutcome } from './useDrawSession'
 
 type Params = PictureParams & { fresh?: '1' }
 type Picker = { kind: 'brushes' } | { kind: 'sizes' } | { kind: 'shades'; index: number; x: number }
-const sideToolsWidth = theme.target.child * 4 + theme.space.lg
+/** Four tools of at least 65 pt, then the toolbar's own gap before the screen edge. */
+const sideToolsWidth = theme.target.child * 4 + theme.space.lg + theme.space.sm
 
 export default function DrawScreen() {
   const params = useLocalSearchParams<Params>()
@@ -228,6 +229,8 @@ function ActiveDrawing({
   const landscape = width > height
   const floatingSheet = Platform.OS === 'ios' && Platform.isPad
   const sideTools = landscape && !moreOpen
+  // Turning the phone puts all four sizes in the toolbar, so the ones opened over the picture would be a second set.
+  if (picker?.kind === 'sizes' && (sideTools || tablet)) setPicker(null)
   const portraitRail = tablet && !landscape && !moreOpen
   const side = Math.floor(Math.min(room.width, room.height))
   const stackedHeader = !tablet && !landscape && fontScale >= theme.layout.stackedHeaderFontScale

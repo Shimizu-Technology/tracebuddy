@@ -90,7 +90,8 @@ type ToolsProps = {
 
 /**
  * What you draw with, then what you do next. Every button is as wide as its row allows and at least 64 pt, and its word
- * never widens it, so tools keep their places at any text size. Upright phones get two rows of at most five.
+ * never widens it, so tools keep their places at any text size. Done is the main action, so it is wider than its neighbors.
+ * Upright phones get two rows of at most five.
  */
 export function DrawTools({
   session, lastBrush, lastStrokeBrush, fillAvailable, canRedo, busy, compact, vertical,
@@ -132,7 +133,7 @@ export function DrawTools({
         <ToolButton glyph={ArrowUUpRightIcon} label="Redo" accessibilityHint="Bring back undone mark." maxTextScale={actionTextScale}
           onPress={onRedo} disabled={busy || !canRedo} haptic style={cell} />
         <ToolButton glyph={CheckIcon} label="Done" accessibilityHint="Save and finish drawing." maxTextScale={actionTextScale}
-          primary onPress={onDone} disabled={busy} style={cell} />
+          primary onPress={onDone} disabled={busy} style={[cell, styles.done]} />
       </View>
     </View>
   )
@@ -154,7 +155,9 @@ const styles = StyleSheet.create({
   crayonBody: { width: '100%', height: theme.crayon.bodyHeight, borderRadius: theme.space.sm, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.crayon.shading, borderBottomWidth: theme.space.xs, borderBottomColor: theme.crayon.shading },
   tools: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: theme.space.xs, paddingHorizontal: theme.space.sm },
   stackedTools: { flexDirection: 'column', flexWrap: 'nowrap' },
-  verticalTools: { flexDirection: 'column', flexWrap: 'nowrap', paddingHorizontal: 0 },
+  verticalTools: { flexDirection: 'column', flexWrap: 'nowrap', paddingLeft: 0 },
   group: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: theme.space.xs },
-  tabletCell: { flexGrow: 0, flexBasis: theme.target.child + theme.space.sm, width: theme.target.child + theme.space.sm },
+  /** Narrow enough that every tool and Done share one row on an 800 pt wide tablet. */
+  tabletCell: { flexGrow: 0, flexBasis: theme.target.child + theme.space.xs },
+  done: { flexBasis: theme.target.child + theme.space.xl },
 })
