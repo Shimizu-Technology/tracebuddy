@@ -17,3 +17,8 @@ export function withGuideOpacity(session: SavedPracticeSession, guideOpacity: nu
 export function guideName(session: Pick<SavedPracticeSession, 'source'>) {
   return session.source.kind === 'upload' ? 'Photo' : 'Outline'
 }
+
+/** Whether the page has anything to hide: line art or an uploaded photo. A blank page has neither. */
+export function hasGuide(source: SavedPracticeSession['source'], guideSvg: string | undefined) {
+  return Boolean(guideSvg) || Boolean(source.kind === 'upload' && source.uploadedImage)
+}
