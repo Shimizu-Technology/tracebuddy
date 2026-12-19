@@ -57,6 +57,8 @@ type Props = {
   readOnly?: boolean
   disabled: boolean
   onStroke: (stroke: PracticeStroke) => void
+  /** A finger went down to draw. Sent before that stroke reaches `onStroke`; a stroke a pinch discards sends no end. */
+  onStrokeStart?: () => void
   onFillHint?: (hint: string | null) => void
   onFillUnavailable?: (reason: ToolUnavailableReason | null) => void
   onImageError?: (key: string) => void
@@ -77,7 +79,7 @@ function touchTime() {
 
 export function DrawingCanvas({
   ref, area, side, session, guideSvg, guideLayer, readOnly, disabled,
-  onStroke, onFillHint, onFillUnavailable, onImageError, saveAction,
+  onStroke, onStrokeStart, onFillHint, onFillUnavailable, onImageError, saveAction,
 }: Props) {
   const gestureState = useSharedValue<CanvasGestureState>(createCanvasGestureState())
   // Tracks the displayed transform; follows two-finger gestures immediately and springs on Fit, Zoom out, and Turn.
@@ -138,6 +140,10 @@ export function DrawingCanvas({
     onStroke(stroke)
   }
 
+  function strokeStarted() {
+    onStrokeStart?.()
+  }
+
   function applyFill(point: Point) {
     if (readOnly) return
     if (!fillGuide) {
@@ -193,6 +199,7 @@ export function DrawingCanvas({
     if (result.effects.commit) {
       scheduleOnRN(commit, result.effects.commit.stroke, result.effects.commit.serial)
     }
+    if (result.effects.strokeStart !== undefined) scheduleOnRN(strokeStarted)
     if (result.effects.fillPoint) {
       scheduleOnRN(applyFill, result.effects.fillPoint)
     }

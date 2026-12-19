@@ -98,6 +98,8 @@ export type GestureEffects = {
   livePath?: string
   liveWidth?: number
   commit?: { stroke: PracticeStroke; serial: number }
+  /** An ink stroke began with this serial. Its end is a `commit` with the same serial. */
+  strokeStart?: number
   fillPoint?: Point
 }
 
@@ -337,7 +339,7 @@ function beginInkTouch(
         pending: null,
       },
     },
-    effects: { ...effects, liveWidth: width, livePath: path },
+    effects: { ...effects, liveWidth: width, livePath: path, strokeStart: serial },
   }
 }
 
