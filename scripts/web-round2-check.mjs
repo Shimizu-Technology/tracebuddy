@@ -1623,6 +1623,40 @@ async function contain(p, selector) {
     assert.deepEqual([await pressed('Trace on paper'), await pressed('Draw on screen')], ['true', 'false'], 'the screen shows the default surface, as after a Clear')
     return 'The tab that finishes a stopped Clear drops its live surface choice too.'
   })
+  await test('B01 the gallery drops drawings its own tab removes while finishing a Clear (R6-4)', async (c) => {
+    const p = await page(c, 'home'); await pause(500)
+    const retired = recordFixture('retired-drawing', 'Retired', '0'), kept = recordFixture('new-drawing', 'Saved after Clear', '0')
+    const put = (records) => p.evaluate((all) => {
+      for (const record of all) localStorage.setItem(`tracebuddy.previousWork.v1.session.${record.sessionId}`, JSON.stringify(record))
+      localStorage.setItem('tracebuddy.previousWork.v1.index', JSON.stringify({ version: 1, ids: all.map((record) => record.sessionId) }))
+    }, records)
+    await put([kept, retired])
+    await p.reload(); await pictures(p); await p.locator('.previous-work-card').nth(1).waitFor(); await pause(500)
+    // Another tab's Clear published its generation and stopped; this gallery still
+    // lists the old drawing. No storage event reaches this tab.
+    await put([{ ...kept, clearGeneration: 'stopped-clear' }, retired])
+    await p.evaluate((key) => localStorage.setItem(key, 'stopped-clear'), generationKey)
+    await putFence(p, { 'retired-generations': ['0'], 'current-generation': 'stopped-clear', 'clear-progress': 'stopped-clear' })
+    // The next lock holder is this tab, deleting the other drawing.
+    p.once('dialog', (dialog) => { void dialog.accept() })
+    await button(p, 'Delete', p.locator('.previous-work-card').filter({ hasText: 'Saved after Clear' }))
+    await p.waitForFunction(() => !localStorage.getItem('tracebuddy.previousWork.v1.session.retired-drawing'))
+    await pause(800)
+    assert.equal(await p.locator('.previous-work-card').count(), 0, 'the gallery no longer lists the removed drawing')
+    return 'Removing leftovers of a stopped Clear refreshes this tab\u2019s own gallery.'
+  })
+  await test('B01 the gallery skips indexed drawings of another generation (R6-4)', async (c) => {
+    const p = await page(c, 'home'); await pause(500)
+    const left = recordFixture('left-over', 'Left over', 'before-clear'), kept = recordFixture('new-drawing', 'Saved after Clear', 'after-clear')
+    await p.evaluate(({ records, key }) => {
+      for (const record of records) localStorage.setItem(`tracebuddy.previousWork.v1.session.${record.sessionId}`, JSON.stringify(record))
+      localStorage.setItem('tracebuddy.previousWork.v1.index', JSON.stringify({ version: 1, ids: records.map((record) => record.sessionId) }))
+      localStorage.setItem(key, 'after-clear')
+    }, { records: [left, kept], key: generationKey })
+    await p.reload(); await pictures(p); await p.locator('.previous-work-card').first().waitFor(); await pause(800)
+    assert.deepEqual(await p.locator('.previous-work-card').evaluateAll((cards) => cards.map((card) => card.textContent.includes('Saved after Clear'))), [true], 'only the drawing of this generation is listed')
+    return 'An index entry does not make a drawing from before Clear all current.'
+  })
   for (const [name, width, height] of [['390-portrait', 390, 844], ['390-landscape', 844, 390], ['1280-landscape', 1280, 800], ['1280-portrait', 800, 1280]]) {
     await test(`B01 conflict notice ${name} text200`, async (c) => {
       const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()

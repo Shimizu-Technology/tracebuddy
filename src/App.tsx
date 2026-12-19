@@ -853,7 +853,7 @@ function readPreviousWorkIds() {
   return parsed.ids
 }
 
-// A record outside the index that names another Clear generation is left over from
+// A record that names another Clear generation is left over from
 // before Clear all (a tab that cleared could not see it), not saved work (#144, CR6,
 // GR-8). Every build that knows the generation writes it, so a record without one
 // comes from a build older than Clear generations and is kept.
@@ -928,14 +928,20 @@ function completeClear(current: string, retired: string[], startup: boolean) {
 }
 
 // Removes drawings and journals of `retired` generations and legacy autosaves (see
-// completeClear). Records and journals of any other generation stay.
+// completeClear). Records and journals of any other generation stay. Returns the ids of
+// the drawings removed.
 function removeRetiredWork(retired: string[]) {
+  const removed: string[] = []
   const keys = Array.from({ length: window.localStorage.length }, (_, index) => window.localStorage.key(index)).filter((key): key is string => Boolean(key))
   for (const key of keys) {
     try {
       if (key.startsWith(previousWorkSessionPrefix)) {
         const raw = JSON.parse(window.localStorage.getItem(key) ?? 'null') as { clearGeneration?: unknown } | null
-        if (retired.includes(typeof raw?.clearGeneration === 'string' ? raw.clearGeneration : '0')) removeSessionRecord(key.slice(previousWorkSessionPrefix.length))
+        if (retired.includes(typeof raw?.clearGeneration === 'string' ? raw.clearGeneration : '0')) {
+          const sessionId = key.slice(previousWorkSessionPrefix.length)
+          removeSessionRecord(sessionId)
+          removed.push(sessionId)
+        }
       } else if (key.startsWith(pendingPracticePrefix)) {
         const journal = JSON.parse(window.localStorage.getItem(key) ?? 'null') as { generation?: unknown } | null
         if (typeof journal?.generation !== 'string' || retired.includes(journal.generation)) window.localStorage.removeItem(key)
@@ -944,6 +950,7 @@ function removeRetiredWork(retired: string[]) {
       }
     } catch { /* Unreadable entries are left for the gallery's own repair. */ }
   }
+  return removed
 }
 
 // Fired in this tab when finishing a stopped Clear all removed preferences here, with
@@ -986,6 +993,7 @@ async function settleClear(generation: string) {
 // `sessionIds`, only those drawings are settled. Throws when the fence cannot be read.
 // `startup`: see completeClear.
 async function reconcileWithFence(sessionIds?: string[], startup = false): Promise<FenceSnapshot & { generation: string }> {
+  const replayed = (sessionId: string) => window.dispatchEvent(new CustomEvent(recordReplayedEvent, { detail: { sessionId } }))
   let generation = workGeneration()
   let fence = await readFence(generation, sessionIds)
   if (fence.retired.includes(generation) && fence.current && !fence.retired.includes(fence.current)) {
@@ -1001,12 +1009,12 @@ async function reconcileWithFence(sessionIds?: string[], startup = false): Promi
   // the preferences only if the Clear stopped before it did (see
   // removeClearedPreferences), and reset this tab's live copy of them (C4-4).
   if (fence.clearPending !== undefined && fence.clearPending.generation === fence.current && fence.current === generation) {
-    removeRetiredWork(fence.retired)
+    // This tab's gallery or editor may still show them (R6-4).
+    removeRetiredWork(fence.retired).forEach(replayed)
     const removed = removeClearedPreferences(fence.current, fence.clearPending.preferences)
     if (removed.length) window.dispatchEvent(new CustomEvent(preferencesClearedEvent, { detail: { keys: removed } }))
     await settleClear(fence.current)
   }
-  const replayed = (sessionId: string) => window.dispatchEvent(new CustomEvent(recordReplayedEvent, { detail: { sessionId } }))
   for (const [sessionId, entry] of fence.entries) {
     if ('deleted' in entry) {
       const stored = storedVersion(sessionId)
@@ -1169,14 +1177,14 @@ async function loadPreviousWorkSessions(isCurrentRequest: () => boolean, onRecov
     try {
       // A tab with an old copy of the index can write it back without a drawing
       // another tab just added; list every saved record, not only indexed ones,
-      // except leftovers from before Clear all (see inCurrentGeneration).
+      // except leftovers from before Clear all, indexed or not (see
+      // inCurrentGeneration; #144, R6-4).
       const indexed = readPreviousWorkIds()
       const unindexed = Array.from({ length: window.localStorage.length }, (_, index) => window.localStorage.key(index))
         .filter((key): key is string => Boolean(key?.startsWith(previousWorkSessionPrefix)))
         .map((key) => key.slice(previousWorkSessionPrefix.length))
         .filter((id) => !indexed.includes(id))
-        .filter((id) => inCurrentGeneration(window.localStorage.getItem(previousWorkSessionKey(id))))
-      return [...indexed, ...unindexed]
+      return [...indexed, ...unindexed].filter((id) => inCurrentGeneration(window.localStorage.getItem(previousWorkSessionKey(id))))
     } catch {
       const recoveredIds = recoverPreviousWorkIdsFromSessions()
       try {
