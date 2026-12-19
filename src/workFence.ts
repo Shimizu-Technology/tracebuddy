@@ -38,12 +38,19 @@ const fenceDbName = 'tracebuddy-work-fence'
 const fenceStoreName = 'fence'
 const retiredKey = 'retired-generations'
 const currentKey = 'current-generation'
+// The generation of a Clear all that has not yet removed preferences (favorites,
+// lesson progress, ...). Cleared when it has (#144, C3-4).
+const clearProgressKey = 'clear-progress'
 // A bound, not a working limit: one id per Clear all, so a browser reaches it only
 // after thousands of Clears (#144, GR-13).
 const maxRetiredGenerations = 4096
 
-export type SessionFence = { revision: number; writeId?: string; pending?: string } | { deleted: true }
-export type FenceSnapshot = { retired: string[]; current?: string; entries: Map<string, SessionFence> }
+// `image`: the uploaded image the drawing's record names (null: none). It stays after
+// the payload is dropped, so orphan cleanup can count a landed drawing as the owner of
+// its photo even where this tab's localStorage view does not show the record yet
+// (#144, C3-1). Entries written before it existed lack the key: owner unknown.
+export type SessionFence = { revision: number; writeId?: string; pending?: string; image?: string | null } | { deleted: true }
+export type FenceSnapshot = { retired: string[]; current?: string; clearPending?: string; entries: Map<string, SessionFence> }
 
 // The fence shows another tab moved this drawing past the caller's base, deleted
 // it, or retired its generation.
@@ -56,8 +63,11 @@ export class FenceUnavailableError extends Error {}
 
 let fenceDbPromise: Promise<IDBDatabase> | null = null
 
+// Only an absent API counts as unsupported. An exception from reading the property
+// (a privacy setting, a sandbox) is no proof that other tabs cannot save, so it
+// propagates and fails the operation, retryably (#144, C3-8).
 export function fenceSupported() {
-  try { return typeof window.indexedDB === 'object' && window.indexedDB !== null } catch { return false }
+  return typeof window.indexedDB === 'object' && window.indexedDB !== null
 }
 
 function openFenceDb() {
@@ -161,6 +171,7 @@ export async function readFence(generation: string, sessionIds?: string[]): Prom
   return withFenceTransaction('readonly', async (store) => {
     const retired = await readRetired(store)
     const current = await request(store.get(currentKey))
+    const clearPending = await request(store.get(clearProgressKey))
     const entries = new Map<string, SessionFence>()
     if (sessionIds) {
       for (const id of sessionIds) {
@@ -172,7 +183,7 @@ export async function readFence(generation: string, sessionIds?: string[]): Prom
       const [keys, values] = await Promise.all([request(store.getAllKeys(generationRange(generation))), request(store.getAll(generationRange(generation)))])
       keys.forEach((key, index) => { if (typeof key === 'string' && isSessionFence(values[index])) entries.set(key.slice(prefix.length), values[index]) })
     }
-    return { retired, current: typeof current === 'string' ? current : undefined, entries }
+    return { retired, current: typeof current === 'string' ? current : undefined, clearPending: typeof clearPending === 'string' ? clearPending : undefined, entries }
   })
 }
 
@@ -193,24 +204,28 @@ export function fenceDiffers(entry: SessionFence | undefined, base: { revision: 
 // (see fenceDiffers), deleted it, or retired the generation. Otherwise records the
 // write as pending, with the exact record, and commits. Returns the previous entry
 // for undoWrite.
-export async function beginWrite(generation: string, sessionId: string, base: { revision: number; writeId?: string } | null, next: { revision: number; writeId: string; record: string }) {
+export async function beginWrite(generation: string, sessionId: string, base: { revision: number; writeId?: string } | null, next: { revision: number; writeId: string; record: string; image: string | null }) {
   return withFenceTransaction('readwrite', async (store) => {
     if ((await readRetired(store)).includes(generation)) throw new FenceRejectedError()
     const value = await request(store.get(sessionKey(generation, sessionId)))
     const previous = isSessionFence(value) ? value : undefined
     if (fenceDiffers(previous, base)) throw new FenceRejectedError()
-    await request(store.put({ revision: next.revision, writeId: next.writeId, pending: next.record } satisfies SessionFence, sessionKey(generation, sessionId)))
+    await request(store.put({ revision: next.revision, writeId: next.writeId, pending: next.record, image: next.image } satisfies SessionFence, sessionKey(generation, sessionId)))
     return previous
   })
 }
 
-// The record for `writeId` is now in localStorage (or superseded): drop its payload.
-// Protection does not depend on this; the pending entry already carries the revision.
-export async function finishWrite(generation: string, sessionId: string, writeId: string | undefined) {
+// The record for `writeId` is now in localStorage (or superseded): drop its payload,
+// keeping the image it names. Protection does not depend on this; the pending entry
+// already carries the revision. With `stored`, the pending write was not applied
+// because another write holds its revision (#144, GR3-2): the entry then describes
+// that stored record instead, so saves building on it are not refused forever.
+export async function finishWrite(generation: string, sessionId: string, writeId: string | undefined, stored?: { revision: number; writeId?: string; image: string | null }) {
   await withFenceTransaction('readwrite', async (store) => {
     const value = await request(store.get(sessionKey(generation, sessionId)))
     if (isSessionFence(value) && !('deleted' in value) && value.writeId === writeId && value.pending !== undefined) {
-      await request(store.put({ revision: value.revision, writeId: value.writeId } satisfies SessionFence, sessionKey(generation, sessionId)))
+      const next: SessionFence = stored ?? { revision: value.revision, writeId: value.writeId, image: value.image }
+      await request(store.put(next, sessionKey(generation, sessionId)))
     }
   })
 }
@@ -246,15 +261,30 @@ export async function retireGeneration(cleared: string, next: string) {
     for (const generation of retiring) await request(store.delete(generationRange(generation)))
     await request(store.put([...retired.filter((generation) => !retiring.includes(generation)), ...retiring].slice(-maxRetiredGenerations), retiredKey))
     await request(store.put(next, currentKey))
+    await request(store.put(next, clearProgressKey))
   })
 }
 
-// Read-only: the records of saves whose localStorage write is not confirmed, in every
-// generation. They own their uploaded images until written out (#144, C2-1).
-export async function readPendingRecords() {
+// The Clear all that set generation `next` has removed the preferences.
+export async function finishClear(next: string) {
+  await withFenceTransaction('readwrite', async (store) => {
+    if (await request(store.get(clearProgressKey)) === next) await request(store.delete(clearProgressKey))
+  })
+}
+
+// Read-only: every live (not deleted) drawing entry, in every generation, with its
+// generation and drawing id. Pending payloads and kept images own their uploaded
+// images (#144, C2-1, C3-1).
+export async function readLiveEntries() {
   return withFenceTransaction('readonly', async (store) => {
-    const values = await request(store.getAll(IDBKeyRange.bound('session:', 'session:\uffff')))
-    return values.flatMap((value) => isSessionFence(value) && !('deleted' in value) && typeof value.pending === 'string' ? [value.pending] : [])
+    const range = IDBKeyRange.bound('session:', 'session:\uffff')
+    const [keys, values] = await Promise.all([request(store.getAllKeys(range)), request(store.getAll(range))])
+    return keys.flatMap((key, index) => {
+      const value = values[index]
+      if (typeof key !== 'string' || !isSessionFence(value) || 'deleted' in value) return []
+      const [, generation, ...rest] = key.split(':')
+      return [{ generation, sessionId: rest.join(':'), entry: value }]
+    })
   })
 }
 

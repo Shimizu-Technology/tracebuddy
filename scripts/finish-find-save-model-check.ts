@@ -48,6 +48,7 @@ for (const emptyDraft of [false, true]) for (const replacementSucceeds of [false
     ownWriteIdsRef: ref(new Set<string>()), generationAdoptableRef: ref(false), snapshotSeqRef: ref(0), journalSeqRef: ref<number | null>(null),
     pendingCopyTitleRef: ref<string | null>(null), forceImageWriteRef: ref(false), setSessionTitle() {},
     editorEpochRef: ref(0), savesInFlightRef: ref(0), pendingCommitRef: ref(null), committableRequestRef: ref(0),
+    unpublishedRef: ref(null), autosaveTimeoutRef: ref<number | null>(null), drawingRef: ref(false),
     createWriteId: () => 'fixture-write', workGeneration: () => 'same-generation', editorBase: () => null,
     savePreviousWorkSession: async (snapshot: object, _base: unknown, _generation: unknown, current: () => boolean) => {
       if (!current()) return null
@@ -80,7 +81,10 @@ for (const emptyDraft of [false, true]) for (const replacementSucceeds of [false
   assert.equal(status, replacementSucceeds ? 'saved' : 'error')
 }
 // A retained pre-clear mode callback must also be rejected after Clear finishes.
-for (const [clearing, renderedGeneration, currentGeneration] of [[true, 0, 1], [false, 0, 1], [false, 1, 1]] as const) {
+// [true, 1, 1]: a callback rendered during the Clear, so only the in-progress ref
+// guard stops it; the browser check cannot reach it, as the button is disabled then
+// (#144, C3-7).
+for (const [clearing, renderedGeneration, currentGeneration] of [[true, 0, 1], [true, 1, 1], [false, 0, 1], [false, 1, 1]] as const) {
   let writes = 0
   const env = {
     drawingPreferencesClearInProgressRef: ref(clearing), surfaceChoiceGeneration: renderedGeneration,
