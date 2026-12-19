@@ -4,6 +4,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 
 const buildId = Date.now().toString(36)
+let outDir = 'dist'
 
 // https://vite.dev/config/
 export default defineConfig({
@@ -14,8 +15,11 @@ export default defineConfig({
     react(),
     {
       name: 'tracebuddy-service-worker-build-id',
+      configResolved(resolvedConfig) {
+        outDir = resolvedConfig.build.outDir
+      },
       closeBundle() {
-        const serviceWorkerPath = resolve('dist/sw.js')
+        const serviceWorkerPath = resolve(outDir, 'sw.js')
         const serviceWorker = readFileSync(serviceWorkerPath, 'utf8')
         writeFileSync(serviceWorkerPath, serviceWorker.replaceAll('__TRACEBUDDY_BUILD_ID__', buildId))
       },

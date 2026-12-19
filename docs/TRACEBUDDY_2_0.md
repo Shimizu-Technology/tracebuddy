@@ -124,7 +124,7 @@ Opens as a native sheet over Home or the current picture group. On iPad it opens
 - **Gate:** press and hold a button for two seconds, or answer a simple number question. It's accessible with VoiceOver.
 - Contents:
   - who's drawing (Little artist / Big artist)
-  - drawing backups (native app): save a single file to Files or share it, then choose that file to restore drawings, lesson progress, and favorites. Newer drawings win when the same drawing is in both places.
+  - drawing backups (native app): save a single file to Files or share it, then choose that file to restore drawings, lesson progress, and favorites. Newer drawings win when the same drawing is in both places, unless the backup is missing a photo the drawing here still has. Different drawings that share an old ID are both kept.
   - read-aloud on/off
   - sounds and haptics
   - words and names (handwriting) setup

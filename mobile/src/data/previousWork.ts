@@ -593,6 +593,7 @@ export function createPreviousWorkStorage(
     admitLibraryInQueue,
     readSessionInQueue,
     readSessionsInQueue,
+    listSessionIdsInQueue,
     readSessionsForImageCleanupInQueue: () => readSessionsInQueue(undefined, true),
     writeSessionInQueue,
     deleteSessionInQueue,
