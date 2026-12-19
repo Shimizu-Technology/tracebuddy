@@ -1,18 +1,19 @@
 import * as DocumentPicker from 'expo-document-picker'
 import * as FileSystem from 'expo-file-system/legacy'
 import * as Sharing from 'expo-sharing'
-import { Platform } from 'react-native'
+import { Image, Platform } from 'react-native'
 
 import {
-  buildDrawingBackup, DrawingBackupError, maxDrawingBackupBytes, mergeDrawingBackup, mergeDrawingBackupSettings,
-  parseDrawingBackup, readDrawingBackupImage,
+  buildDrawingBackup, DrawingBackupError, isDrawingImageFile, maxDrawingBackupBytes,
+  mergeDrawingBackup, mergeDrawingBackupSettings, parseDrawingBackup, readDrawingBackupImage,
 } from './drawingBackupModel'
 import type { DrawingBackupSettings } from './drawingBackupModel'
 import { cleanupDrawingImagesInQueue } from './drawingImageFiles'
 import { parseLegacyFavoritePreferences } from './favoritePreference'
+import { fileHasBase64, isCompleteImage, isCompleteImageFile } from './imageCompleteness'
 import { parseLearningProgress } from './localSettings'
 import {
-  artFavoritePreference, previousWorkStorage, queueDrawingPreferencesOperation, readLocalSetting, writeLocalSettingInQueue,
+  artFavoritePreference, previousWorkStorage, queueDrawingPreferencesOperation, readLocalSettingInQueue, writeLocalSettingInQueue,
 } from './nativeStorage'
 import { drawingImageUris } from './practiceImageCleanup'
 import { createPracticeSessionId, keepsakeImageFolder, practiceImageFolder, rebasePracticeImageUri } from './practiceSource'
@@ -20,9 +21,9 @@ import { artFavoritesKey, drawingPreferencesKey, learningProgressKey } from './s
 
 async function readBackupSettings() {
   const [progress, art, legacy] = await Promise.all([
-    readLocalSetting(learningProgressKey).then(parseLearningProgress),
+    readLocalSettingInQueue(learningProgressKey).then(parseLearningProgress),
     artFavoritePreference.readInQueue(),
-    readLocalSetting(drawingPreferencesKey).then(parseLegacyFavoritePreferences),
+    readLocalSettingInQueue(drawingPreferencesKey).then(parseLegacyFavoritePreferences),
   ])
   return { progress, artFavorites: art, legacyFavorites: legacy.favoriteIds, preferences: legacy }
 }
@@ -44,6 +45,37 @@ async function writeMergedSettings(incoming: DrawingBackupSettings) {
 const backupImageFiles = {
   getInfo: (uri: string) => FileSystem.getInfoAsync(uri),
   readBase64: (uri: string) => FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 }),
+}
+
+/** A saved photo's file. Null when there is nothing in it, or it is outside the photo folders, where some addresses throw. */
+async function photoFile(savedUri: string) {
+  const uri = rebasePracticeImageUri(savedUri, FileSystem.documentDirectory)
+  if (!isDrawingImageFile(uri, FileSystem.documentDirectory)) return null
+  const info = await FileSystem.getInfoAsync(uri)
+  if (!info.exists || info.isDirectory || info.size === 0) return null
+  const read = (position: number, length: number) =>
+    FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64, position, length })
+  return { uri, size: info.size, read }
+}
+
+/**
+ * Whether the whole picture is there. Image.getSize rejects bytes that aren't a picture but reads only the header, so the
+ * file is also checked to its end. Not expo-image's loader: it keeps its own disk copy, which could outlive a deleted photo.
+ */
+async function isImageReadable(savedUri: string, written?: string) {
+  try {
+    const file = await photoFile(savedUri)
+    if (!file || !(written === undefined ? await isCompleteImageFile(file.size, file.read) : isCompleteImage(written))) return false
+    return await new Promise<boolean>((resolve) => Image.getSize(file.uri, (width, height) => resolve(width > 0 && height > 0), () => resolve(false)))
+  } catch { return false }
+}
+
+/** Whether a saved photo is exactly the backup's, or neither has one. A photo that can't be read isn't known to be the same. */
+async function hasImage(savedUri: string, base64: string | null) {
+  try {
+    const file = await photoFile(savedUri)
+    return file && base64 !== null ? await fileHasBase64(file.size, file.read, base64) : !file && base64 === null
+  } catch { return false }
 }
 
 export async function shareDrawingBackup(legacyCanvasSize: { width: number; height: number }) {
@@ -99,6 +131,9 @@ export async function pickAndRestoreDrawingBackup() {
   if (!root) throw new Error('App storage is unavailable')
   const directories = { drawing: `${root}${practiceImageFolder}/`, keepsake: `${root}${keepsakeImageFolder}/` }
   return previousWorkStorage.queuePreviousWorkWrite(() => queueDrawingPreferencesOperation(async () => {
+    // Admission comes first, inside both queues, before any drawing, image or setting is written or a favorite list
+    // is migrated: even a backup with no drawings waits while a clear or any other library work is unfinished.
+    await previousWorkStorage.admitLibraryInQueue()
     const imageCandidates = new Set<string>()
     try {
       return await mergeDrawingBackup(backup, {
@@ -107,7 +142,10 @@ export async function pickAndRestoreDrawingBackup() {
           drawingImageUris(drawing).forEach((uri) => imageCandidates.add(uri))
           return drawing
         },
+        listDrawingIds: previousWorkStorage.listSessionIdsInQueue,
         writeDrawing: previousWorkStorage.writeSessionInQueue,
+        isImageReadable,
+        hasImage,
         async writeImage(image, kind) {
           const directory = directories[kind]
           const destination = `${directory}${createPracticeSessionId()}.${image.extension}`

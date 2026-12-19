@@ -2,12 +2,11 @@ import { photoDrawingName } from '../../data/practiceSource'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Redirect, router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router'
 import { usePreventRemove } from 'expo-router/react-navigation'
-import { Alert, AppState, BackHandler, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
+import { AppState, BackHandler, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { Gesture, GestureDetector } from 'react-native-gesture-handler'
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { scheduleOnRN } from 'react-native-worklets'
 
-import { finishAfterSave } from '../../../finishFindModel'
 import type { BrushToolId, PracticeStroke, SavedPracticeSession } from '../../../practiceStorageModel'
 import { lineForSource, paramsForSource, resolvePicture, sourceForPicture } from '../../data/catalog'
 import type { Picture, PictureParams } from '../../data/catalog'
@@ -33,8 +32,11 @@ import type { CanvasHandle } from './DrawingCanvas'
 import { BrushTray, ShadeFan } from './DrawingPickers'
 import { ColorRail, DrawTools } from './DrawTools'
 import { useDrawMore } from './drawMoreState'
+import { editorSurface } from './canvasFeedback'
+import { alertChangedElsewhere, alertSaveFailure, alertStartOverFailure, reportSaveRetry } from './saveFeedback'
 import { supportsFill } from './fillGuide'
 import { useDrawSession } from './useDrawSession'
+import type { SaveOutcome } from './useDrawSession'
 
 type Params = PictureParams & { fresh?: '1' }
 type Picker = { kind: 'brushes' } | { kind: 'shades'; index: number; x: number }
@@ -44,6 +46,7 @@ export default function DrawScreen() {
   const params = useLocalSearchParams<Params>()
   const { sessionId, fresh } = params
   const [loaded, setLoaded] = useState<SavedPracticeSession | null>()
+  const [reloadToken, setReloadToken] = useState(0)
   const [picture] = useState(() => sessionId ? null : resolvePicture(params))
   const line = usePictureLine(sessionId && loaded ? { line: lineForSource(loaded.source) } : picture)
 
@@ -54,7 +57,7 @@ export default function DrawScreen() {
       if (active) setLoaded(saved && fresh === '1' ? newDrawing(saved.source) : saved)
     }).catch(() => { if (active) setLoaded(null) })
     return () => { active = false }
-  }, [fresh, sessionId])
+  }, [fresh, sessionId, reloadToken])
 
   // A paper keepsake has no ink to continue: show its photo.
   if (sessionId && loaded?.paperPhoto && fresh !== '1') return <Redirect href={{ pathname: '/keepsake/[sessionId]', params: { sessionId } }} />
@@ -74,8 +77,12 @@ export default function DrawScreen() {
     <PageHeader title="On the screen" />
     <View style={styles.empty}>
       {loading ? <PictureLineFeedback status="loading" /> : <>
-        <Text variant="heading">This drawing could not open.</Text>
-        <Button label="Go back" onPress={() => router.back()} />
+        <Text variant="heading" style={styles.emptyText}>This drawing couldn’t open.</Text>
+        <Text tone="muted" style={styles.emptyText}>Try again, or go back to My drawings.</Text>
+        <View style={styles.emptyActions}>
+          {sessionId && <Button label="Try again" onPress={() => { setLoaded(undefined); setReloadToken((token) => token + 1) }} />}
+          <Button label="Go back" target="adult" variant="secondary" onPress={() => router.back()} />
+        </View>
       </>}
     </View>
   </SafeAreaView>
@@ -87,7 +94,9 @@ function NewDrawing({ picture, guideSvg, params }: { picture: Picture; guideSvg:
 }
 
 function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: SavedPracticeSession; guideSvg: string; wasSaved: boolean; params: Params }) {
-  const { session, change, save, clear, refreshStamp, saveFailed } = useDrawSession(initial, wasSaved)
+  const canvas = useRef<CanvasHandle>(null)
+  const returningFromDone = useRef<string | null>(null)
+  const { session, change, saveLatest, saveInBackground, saveCopy, release, clear, refreshStamp, verify, saveFailed, changedElsewhere, deleted } = useDrawSession(initial, wasSaved, canvas, returningFromDone)
   const { setMore } = useDrawMore()
   const [busy, setBusy] = useState(false)
   const [moreOpen, setMoreOpen] = useState(false)
@@ -100,10 +109,10 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
   }))
   const [room, setRoom] = useState({ width: 0, height: 0 })
   const running = useRef(false)
-  const canvas = useRef<CanvasHandle>(null)
   const [lastBrush, setLastBrush] = useState<BrushToolId>(session.brushToolId === 'eraser' ? 'marker' : session.brushToolId)
   const navigation = useNavigation()
-  const returningFromDone = useRef<string | null>(null)
+  // What the More sheet left for this screen once it closes: leave a deleted drawing, or explain a changed one.
+  const afterMore = useRef<'leave' | 'changed' | null>(null)
   const { width, height, fontScale } = useWindowDimensions()
   const insets = useSafeAreaInsets()
   const tablet = Math.min(width, height) >= theme.layout.threeColumns
@@ -135,26 +144,29 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
     return () => { void release() }
   }, [source, stickers])
 
+  const offerCopy = useRef<() => void>(() => undefined)
   useFocusEffect(useCallback(() => {
     setMoreOpen(false)
     if (returningFromDone.current) {
       void refreshStamp(returningFromDone.current)
       returningFromDone.current = null
-    }
-  }, [refreshStamp]))
-
-  const flushAndSave = useCallback(async () => {
-    await canvas.current?.flush()
-    return save()
-  }, [save])
+      release()
+      setBusy(false)
+    } else void verify() // A Delete or restore made on another screen shows at once, not at the next stroke.
+    const notice = afterMore.current
+    afterMore.current = null
+    if (notice === 'leave') navigation.goBack()
+    if (notice === 'changed') alertChangedElsewhere(() => offerCopy.current())
+  }, [navigation, refreshStamp, release, verify]))
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state !== 'active') void flushAndSave()
+      if (state !== 'active') void saveInBackground()
     })
     return () => subscription.remove()
-  }, [flushAndSave])
+  }, [saveInBackground])
 
+  /** One action at a time. Done keeps its hold until the editor regains focus. */
   async function transact<Result>(action: () => Promise<Result>): Promise<Result | false> {
     if (running.current) return false
     running.current = true
@@ -163,22 +175,45 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
       return await action()
     } finally {
       running.current = false
-      setBusy(false)
+      if (!returningFromDone.current) {
+        release()
+        setBusy(false)
+      }
     }
   }
 
-  function showSaveFailure() {
-    Alert.alert('Could not save drawing', 'Your drawing is still open. Try saving again.')
+  /** Delete removed this drawing while it was open: leave without saving, once the current action has ended. */
+  function afterDelete(outcome: SaveOutcome | false) {
+    if (outcome === 'deleted') navigation.goBack()
+    if (outcome === 'changed') alertChangedElsewhere(copyHere)
+  }
+
+  /** Save again, or after a change elsewhere Save a copy: the marks become a new drawing and editing goes on there. */
+  function retrySave(copy = changedElsewhere) {
+    void transact(async () => {
+      const outcome = copy ? await saveCopy() : await saveLatest()
+      reportSaveRetry(outcome, copy, () => retrySave(copy))
+      return outcome
+    }).then(afterDelete)
+  }
+  function copyHere() { retrySave(true) }
+  offerCopy.current = copyHere
+
+  function leave(action: Parameters<typeof navigation.dispatch>[0], copy = false) {
+    void transact(async () => {
+      const outcome = copy ? await saveCopy() : await saveLatest('leave')
+      if (outcome === 'failed') { alertSaveFailure(() => leave(action, copy)); return false }
+      // Never write over a drawing changed elsewhere: keep these marks as a copy first, or stay.
+      if (outcome === 'changed') { alertChangedElsewhere(() => leave(action, true)); return false }
+      navigation.dispatch(action)
+      return true
+    })
   }
 
   // The canvas can hold ink that has not reached the session yet.
   usePreventRemove(true, ({ data }) => {
     if (running.current) return
-    void transact(async () => {
-      if (!await flushAndSave()) { showSaveFailure(); return false }
-      navigation.dispatch(data.action)
-      return true
-    })
+    leave(data.action)
   })
 
   function openMore() {
@@ -188,17 +223,24 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
       onOpacity: (guideOpacity) => change((value) => ({ ...value, guideOpacity })),
       onFit: () => canvas.current?.fit(),
       onPaper: async () => {
-        const destination = await transact(async () => {
-          if (!await flushAndSave()) { showSaveFailure(); return null }
+        const result = await transact(async () => {
+          const outcome = await saveLatest()
+          if (outcome === 'deleted') afterMore.current = 'leave'
+          if (outcome === 'changed') afterMore.current = 'changed'
+          if (outcome !== 'saved') return { next: outcome === 'failed' ? 'retry' as const : 'close' as const }
           await writeLocalSetting(modePreferenceKey, () => serializeModePreference('camera'), () => true).catch(() => undefined)
           const picture = params.sessionId ? paramsForSource(session.source) : params
-          return picture.photo ? { ...picture, photo: currentDrawingImageUri(picture.photo) } : picture
+          return { next: 'paper' as const, params: picture.photo ? { ...picture, photo: currentDrawingImageUri(picture.photo) } : picture }
         })
-        return destination || null
+        return result || { next: 'stay' as const }
       },
       onClear: () => transact(async () => {
-        await canvas.current?.flush()
-        if (!await clear()) { showSaveFailure(); return false }
+        await canvas.current?.hold()
+        const outcome = await clear()
+        if (outcome === 'failed') { alertStartOverFailure(); return false }
+        if (outcome === 'deleted') afterMore.current = 'leave'
+        if (outcome === 'changed') afterMore.current = 'changed'
+        if (outcome !== 'cleared') return true // Close the sheet; this screen takes it from there.
         setLastBrush('marker')
         setFillHint(null)
         canvas.current?.fit()
@@ -213,17 +255,26 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
     change((value) => ({ ...value, strokes: [...value.strokes, stroke] }))
   }, [change])
 
-  function finish() {
+  function undo() {
+    if (returningFromDone.current) return
     void transact(async () => {
-      await canvas.current?.flush()
-      change((value) => ({ ...value, finishedAt: new Date().toISOString() }))
-      const saved = await finishAfterSave(save, () => {
+      // The last stroke may already be visible while its JS commit is still queued.
+      await canvas.current?.hold()
+      change((value) => value.strokes.length ? { ...value, strokes: value.strokes.slice(0, -1) } : value)
+    })
+  }
+
+  function finish() {
+    if (returningFromDone.current) return
+    void transact(async () => {
+      const outcome = await saveLatest((value) => ({ ...value, finishedAt: new Date().toISOString() }))
+      if (outcome === 'failed') alertSaveFailure(finish)
+      if (outcome === 'saved') {
         returningFromDone.current = session.sessionId
         router.push({ pathname: '/done', params: { sessionId: session.sessionId } })
-      })
-      if (!saved) showSaveFailure()
-      return saved
-    })
+      }
+      return outcome
+    }).then(afterDelete)
   }
 
   function pickTool(brushToolId: BrushToolId) {
@@ -238,17 +289,23 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
     change((value) => ({ ...value, markerColor, brushToolId: lastBrush }))
   }
 
+  const surface = editorSurface({ busy, deleted, changedElsewhere, saveFailed })
+  const saveAction = surface.action && {
+    kind: surface.action.kind,
+    onPress: surface.action.kind === 'deleted' ? () => navigation.goBack() : surface.action.kind === 'copy' ? copyHere : () => retrySave(),
+    disabled: surface.actionDisabled,
+  }
   const tools = (
-    <DrawTools session={session} lastBrush={lastBrush} busy={busy}
+    <DrawTools session={session} lastBrush={lastBrush} busy={busy || deleted}
       compact={!tablet || fontScale >= theme.layout.stackedHeaderFontScale} vertical={sideTools}
       onBrushTray={() => setPicker({ kind: 'brushes' })}
       onSize={(markerWidth) => change((value) => ({ ...value, markerWidth }))}
       onTool={pickTool}
-      onUndo={() => change((value) => value.strokes.length ? { ...value, strokes: value.strokes.slice(0, -1) } : value)}
+      onUndo={undo}
       onDone={finish}
     />
   )
-  const rail = (vertical = false) => <ColorRail selected={session.markerColor} choices={colorChoices} vertical={vertical} disabled={busy}
+  const rail = (vertical = false) => <ColorRail selected={session.markerColor} choices={colorChoices} vertical={vertical} disabled={busy || deleted}
     erasing={session.brushToolId === 'eraser'} onPick={pickColor} onShades={(index, x) => setPicker({ kind: 'shades', index, x })} />
   const pickerWidth = width - insets.left - insets.right - (sideTools ? sideToolsWidth + theme.space.xs : 0)
 
@@ -258,16 +315,16 @@ function ActiveDrawing({ initial, guideSvg, wasSaved, params }: { initial: Saved
         importantForAccessibility={picker ? 'no-hide-descendants' : 'auto'}>
         <PageHeader title={session.source.kind === 'upload' ? photoDrawingName : session.source.drawingName} centered
           trailing={<View style={styles.headerActions}>
-            <CanvasButton glyph={ArrowClockwiseIcon} label="Turn picture" haptic onPress={() => canvas.current?.turn()} disabled={busy || moreOpen} />
-            <CanvasButton glyph={DotsThreeIcon} label="More" onPress={openMore} disabled={busy || moreOpen} />
+            <CanvasButton glyph={ArrowClockwiseIcon} label="Turn picture" haptic onPress={() => canvas.current?.turn()} disabled={busy || moreOpen || deleted} />
+            <CanvasButton glyph={DotsThreeIcon} label="More" onPress={openMore} disabled={busy || moreOpen || deleted} />
           </View>} />
-        {saveFailed && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>Couldn’t save yet. Try Done again.</Text>}
         {missingPhoto && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>A photo could not open. You can still keep drawing.</Text>}
         {fillHint && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>{fillHint}</Text>}
         <View style={styles.workspace}>
           <View style={styles.canvasArea} onLayout={({ nativeEvent: { layout } }) => setRoom((current) => (current.width === layout.width && current.height === layout.height) ? current : layout)}>
             {side > 0 && <DrawingCanvas ref={canvas} area={room} side={side} session={session} guideSvg={guideSvg}
-              disabled={busy || moreOpen || Boolean(picker)} onStroke={addStroke} onFillHint={setFillHint} onImageError={showMissingPhoto} />}
+              disabled={surface.canvasDisabled || moreOpen || Boolean(picker)} onStroke={addStroke} onFillHint={setFillHint} onImageError={showMissingPhoto}
+              saveAction={saveAction} />}
           </View>
           {(sideTools || portraitRail) && <View style={styles.sideRail}>{rail(true)}</View>}
           {sideTools && <ScrollView style={styles.sideTools} contentContainerStyle={styles.sideToolsContent}>{tools}</ScrollView>}
@@ -315,4 +372,6 @@ const styles = StyleSheet.create({
   picker: { position: 'absolute', left: 0, right: 0 },
   pickerBesideTools: { top: 0, bottom: 0, right: sideToolsWidth + theme.space.xs, justifyContent: 'center' },
   empty: { flex: 1, alignItems: 'center', justifyContent: 'center', gap: theme.space.lg, padding: theme.space.lg },
+  emptyText: { textAlign: 'center' },
+  emptyActions: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', alignItems: 'center', gap: theme.space.sm },
 })

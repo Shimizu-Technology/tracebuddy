@@ -46,6 +46,11 @@ jobs:
           done
           exit 1
       - run: npm run check
+      - name: Verify the family web build makes no analytics requests
+        timeout-minutes: 4
+        env:
+          CHECK_CHROME: ${{ steps.chrome.outputs.chrome-path }}
+        run: npm run check:privacy
       - run: npm run drawings:validate
       - name: Verify generated drawing contact sheets
         run: |

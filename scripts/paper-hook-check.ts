@@ -6,13 +6,16 @@ import * as paperThemeModule from '../mobile/src/features/paper/paperTheme'
 import * as setupPersistence from '../mobile/src/features/paper/setupPersistence'
 import * as setupTracker from '../mobile/src/features/paper/setupTracker'
 import { createOperationQueue } from '../mobile/practiceOperations'
+import { nativeEnv, withinTurns } from './native-storage-fakes'
+import { savedAlignmentKey } from '../mobile/src/data/storageKeys'
 import { tick, ticks, shared, createHookRuntime, loadHookModule } from './paper-hook-harness'
 
 // 1. useRememberedSetup itself: the app goes to the background in the middle of a gesture (fingers down, the
 //    gesture hasn't finished, so nothing has called persist). The AppState listener's flush saves the guide as
 //    it is right then, for the orientation that owns it.
 await (async () => {
-  let stored: string | null = null
+  // Exercise the real settings queues so a nested settings read cannot silently stall hydration.
+  const { native, kv } = nativeEnv()
   const appState = new Set<(state: string) => void>()
   const runtime = createHookRuntime()
   const { useRememberedSetup } = loadHookModule<typeof import('../mobile/src/features/paper/useRememberedSetup')>(
@@ -27,12 +30,8 @@ await (async () => {
           },
         },
       },
-      '../../data/nativeStorage': {
-        readLocalSetting: async () => { await tick(); return stored },
-        writeLocalSettingInQueue: async (_key: string, raw: string) => { await tick(); stored = raw },
-        queueDrawingPreferencesOperation: createOperationQueue(),
-      },
-      '../../data/storageKeys': { savedAlignmentKey: 'tracebuddy.savedAlignment.v1' },
+      '../../data/nativeStorage': native,
+      '../../data/storageKeys': { savedAlignmentKey },
       './paperModel': paperModel,
       './paperTheme': paperThemeModule,
       './setupPersistence': setupPersistence,
@@ -45,6 +44,7 @@ await (async () => {
 
   run('portrait')
   await ticks()
+  await withinTurns(native.readLocalSetting(savedAlignmentKey), 'paper setup hydration')
   const hook = run('portrait')
   assert.equal(hook.hydrated, true, 'loaded')
   assert.equal(appState.size, 1, 'listening to AppState')
@@ -55,17 +55,17 @@ await (async () => {
   values.scale.set(1.3)
   for (const listener of appState) listener('background')
   await ticks()
-  const saved: GuideSetup | undefined = readRememberedSetup(stored, 'portrait')?.setup
+  const saved: GuideSetup | undefined = readRememberedSetup(kv.get(savedAlignmentKey) ?? null, 'portrait')?.setup
   assert.ok(saved, 'the background flush saved')
   assert.deepEqual({ x: saved.x, y: saved.y, scale: saved.scale }, { x: 33, y: -12, scale: 1.3 }, 'the in-progress gesture, as it was')
-  assert.equal(readRememberedSetup(stored, 'landscape')?.setup, undefined, 'for portrait only')
+  assert.equal(readRememberedSetup(kv.get(savedAlignmentKey) ?? null, 'landscape')?.setup, undefined, 'for portrait only')
 
   // Leaving the screen flushes too.
   hook.beginEdit()
   values.x.set(40)
   runtime.unmount()
   await ticks()
-  assert.equal(readRememberedSetup(stored, 'portrait')?.setup.x, 40, 'closing mid-gesture saves it')
+  assert.equal(readRememberedSetup(kv.get(savedAlignmentKey) ?? null, 'portrait')?.setup.x, 40, 'closing mid-gesture saves it')
   assert.equal(appState.size, 0, 'and stops listening')
 })()
 
@@ -85,13 +85,12 @@ await (async () => {
     await tick()
     if (failWrites) throw new Error('disk full')
     stored = raw
+    return true
   }
   const nativeStorage = {
-    readLocalSetting: async () => { const value = stored; for (let i = 0; i < readDelay; i += 1) await tick(); return value },
-    writeLocalSetting: (_key: string, serialize: () => string, isCurrent: () => boolean) =>
-      queue(async () => { if (!isCurrent()) return false; await writeRaw(serialize()); return true }),
+    readLocalSettingInQueue: async () => { const value = stored; for (let i = 0; i < readDelay; i += 1) await tick(); return value },
     writeLocalSettingInQueue: (_key: string, raw: string) => writeRaw(raw),
-    queueDrawingPreferencesOperation: queue,
+    queueSettingsOperation: queue,
   }
   const hookModule = loadHookModule<typeof import('../mobile/src/features/paper/useRememberedSetup')>(
     'mobile/src/features/paper/useRememberedSetup.ts',

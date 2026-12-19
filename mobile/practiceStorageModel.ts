@@ -215,6 +215,19 @@ export function normalizePaperPhoto(value: unknown): PaperPhoto | undefined {
   return { uri: photo.uri, ...(width ? { width } : {}), ...(height ? { height } : {}) }
 }
 
+/**
+ * A missing edit date stays unknown even when creation is dated. Restore cannot infer edit order from creation.
+ * Use a stable sentinel instead of "now": that would change the record each time it is read, so an editor that opened it
+ * would see someone else's drawing, and it would jump to the top of the gallery on every load. Real dates are kept.
+ */
+export const undatedDrawingTime = new Date(0).toISOString()
+
+function savedDates(session: Partial<SavedPracticeSession>) {
+  const created = typeof session.createdAt === 'string' ? session.createdAt : undefined
+  const updated = typeof session.updatedAt === 'string' ? session.updatedAt : undefined
+  return { createdAt: created ?? updated ?? undatedDrawingTime, updatedAt: updated ?? undatedDrawingTime }
+}
+
 export function normalizeSavedPracticeSession(value: unknown): SavedPracticeSession | null {
   if (!value || typeof value !== 'object') return null
   const session = value as Partial<SavedPracticeSession>
@@ -238,8 +251,7 @@ export function normalizeSavedPracticeSession(value: unknown): SavedPracticeSess
     sessionId: session.sessionId,
     title: typeof session.title === 'string' ? session.title : makePracticeSessionTitle(source),
     source,
-    createdAt: typeof session.createdAt === 'string' ? session.createdAt : new Date().toISOString(),
-    updatedAt: typeof session.updatedAt === 'string' ? session.updatedAt : new Date().toISOString(),
+    ...savedDates(session),
     strokes,
     stickers,
     canvasWidth: typeof session.canvasWidth === 'number' && Number.isFinite(session.canvasWidth) ? Math.max(1, session.canvasWidth) : 1000,
