@@ -20,6 +20,8 @@ export default function DrawMoreSheet() {
   const { fontScale } = useWindowDimensions()
   const wide = Platform.OS === 'ios' && Platform.isPad && fontScale < theme.layout.stackedHeaderFontScale
   const [opacity, setOpacity] = useState(() => more?.guideOpacity ?? 0.24)
+  // `more` is a snapshot from when the sheet opened, so the sheet itself notices when the guide has come back.
+  const [guideHint, setGuideHint] = useState(() => more?.guideHint)
   const [busy, setBusy] = useState(false)
   const pending = useRef(false)
   const [destination, setDestination] = useState<Destination | null>(null)
@@ -60,17 +62,23 @@ export default function DrawMoreSheet() {
     })
   }
 
+  function changeOpacity(next: number) {
+    if (next !== opacity) setGuideHint(undefined)
+    setOpacity(next)
+    onOpacity?.(next)
+  }
+
   return (
     <ScrollView contentContainerStyle={styles.content}>
       {more.onOpacity && more.guideOpacity !== undefined && (
         <View style={styles.guide}>
           <Text variant="body" style={styles.label}>Guide strength</Text>
-          {more.guideHint && <Text variant="label" tone="muted">{more.guideHint}</Text>}
+          {guideHint && <Text variant="label" tone="muted">{guideHint}</Text>}
           <Slider
-            accessibilityLabel="Guide strength" accessibilityHint={more.guideHint}
+            accessibilityLabel="Guide strength" accessibilityHint={guideHint}
             accessibilityValue={{ min: 8, max: 66, now: Math.round(opacity * 100) }}
             minimumValue={8} maximumValue={66} step={1} value={opacity * 100}
-            disabled={busy} onValueChange={(value) => { setOpacity(value / 100); onOpacity?.(value / 100) }}
+            disabled={busy} onValueChange={(value) => changeOpacity(value / 100)}
             minimumTrackTintColor={theme.colors.coral} maximumTrackTintColor={theme.colors.hairline}
             style={styles.slider}
           />
