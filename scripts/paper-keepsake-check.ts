@@ -167,6 +167,8 @@ library.clear()
 const kinds: string[] = []
 const result = await mergeDrawingBackup(parsed, {
   readDrawing: async (id) => library.get(id) ?? null,
+  listDrawingIds: async () => [...library.keys()],
+  isImageReadable: async (uri) => disk.has(uri),
   writeDrawing: async (drawing) => { library.set(drawing.sessionId, roundTrip(drawing)!) },
   async writeImage(image, kind) {
     kinds.push(kind)
@@ -176,7 +178,9 @@ const result = await mergeDrawingBackup(parsed, {
   },
   writeSettings: async () => undefined,
 })
-assert.deepEqual(result, { added: 1, updated: 0, kept: 0, missingPhotos: 0 })
+assert.deepEqual(result, {
+  added: 1, updated: 0, unchanged: 0, skipped: 0, incomplete: 0, missingPhotos: 0, unfinished: 0, settingsFailed: false,
+})
 assert.deepEqual(kinds, ['keepsake'])
 const restored = library.get(keepsake.sessionId)
 assert.ok(restored && isPaperKeepsake(restored), 'The restored keepsake still opens as a photo')
@@ -206,6 +210,8 @@ async function restoreInto(drawings: SavedPracticeSession[]) {
   const saved = new Map<string, SavedPracticeSession>()
   await mergeDrawingBackup(exported, {
     readDrawing: async () => null,
+    listDrawingIds: async () => [],
+    isImageReadable: async () => true,
     writeDrawing: async (drawing) => { saved.set(drawing.sessionId, drawing) },
     async writeImage(image, kind) {
       const uri = `${documents}${kind === 'keepsake' ? keepsakeImageFolder : practiceImageFolder}/restored-${written.length}.${image.extension}`

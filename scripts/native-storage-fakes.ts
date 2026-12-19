@@ -104,7 +104,16 @@ export function nativeEnv() {
       },
       'expo-file-system/legacy': fileSystem,
       'expo-sharing': { __esModule: true, isAvailableAsync: async () => false, shareAsync: async () => undefined },
-      'react-native': { Platform: { OS: 'ios' } },
+      'react-native': {
+        Platform: { OS: 'ios' },
+        // Decodes only bytes that start like a PNG or JPEG, as a real decoder would reject damaged ones.
+        Image: {
+          getSize(uri: string, onSize: (width: number, height: number) => void, onError: (error: unknown) => void) {
+            if (/^(iVBORw0KGgo|\/9j\/)/.test(files.get(uri) ?? '')) onSize(80, 80)
+            else onError(new Error(`Could not decode ${uri}`))
+          },
+        },
+      },
       './drawingBackupModel': drawingBackupModel,
       './drawingImageFiles': { cleanupDrawingImagesInQueue: async () => undefined },
       './favoritePreference': favoritePreference,
@@ -129,11 +138,14 @@ export function nativeEnv() {
 }
 
 /** A valid v1 backup as the app writes it. */
-export async function backupJson(contents: Partial<Parameters<typeof drawingBackupModel.buildDrawingBackup>[0]> = {}) {
+export async function backupJson(
+  contents: Partial<Parameters<typeof drawingBackupModel.buildDrawingBackup>[0]> = {},
+  readImage: Parameters<typeof drawingBackupModel.buildDrawingBackup>[2] = async () => { throw new Error('No images in this fixture') },
+) {
   const backup = await drawingBackupModel.buildDrawingBackup(
     { drawings: [], progress: localSettings.parseLearningProgress(null), artFavorites: [], legacyFavorites: [], ...contents },
     (uri) => uri,
-    async () => { throw new Error('No images in this fixture') },
+    readImage,
   )
   return JSON.stringify(backup)
 }

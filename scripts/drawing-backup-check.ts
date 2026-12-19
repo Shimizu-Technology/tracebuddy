@@ -3,7 +3,7 @@ import { createTextDrawing } from '../shared/drawings'
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
 import { buildDrawingBackup, DrawingBackupError, DrawingRestoreWriteError, maxDrawingBackupBytes, mergeDrawingBackup,
   mergeDrawingBackupSettings, parseDrawingBackup, readDrawingBackupImage } from '../mobile/src/data/drawingBackupModel'
-import type { DrawingBackupSettings } from '../mobile/src/data/drawingBackupModel'
+import type { DrawingBackupSettings, DrawingRestoreResult } from '../mobile/src/data/drawingBackupModel'
 import { createDrawingRecords, drawingRecordFileName } from '../mobile/src/data/drawingRecords'
 import { newDrawing, drawingCopy } from '../mobile/src/data/drawingSession'
 import { createArtFavoritePreference, parseLegacyFavoritePreferences } from '../mobile/src/data/favoritePreference'
@@ -241,6 +241,8 @@ let writes = 0
 let failAfter: number | undefined
 const toEmpty = {
   readDrawing: (id: string) => store.readSessionInQueue(id),
+  listDrawingIds: () => store.listSessionIdsInQueue(),
+  isImageReadable: async (uri: string) => Boolean(restoredImages.get(uri)),
   async writeDrawing(drawing: SavedPracticeSession) {
     if (writes === failAfter) throw new Error('File write failed')
     await store.writeSessionInQueue(drawing)
@@ -253,6 +255,8 @@ const toEmpty = {
   },
   async writeSettings(value: DrawingBackupSettings) { restoredSettings = mergeDrawingBackupSettings(restoredSettings, value) },
 }
+const report = (changes: Partial<DrawingRestoreResult>): DrawingRestoreResult =>
+  ({ added: 0, updated: 0, unchanged: 0, skipped: 0, incomplete: 0, missingPhotos: 0, unfinished: 0, settingsFailed: false, ...changes })
 const restore = () => store.queuePreviousWorkWrite(() => mergeDrawingBackup(parsed, toEmpty))
 async function assertSameBackup() {
   const exported = await buildDrawingBackup({ ...restoredSettings, drawings: await store.loadPreviousWorkSessions() }, (uri) => uri, async (uri) => ({
@@ -262,7 +266,7 @@ async function assertSameBackup() {
 }
 files.clear()
 kv.clear()
-assert.deepEqual(await restore(), { added: 300, updated: 0, kept: 0, missingPhotos: 1 })
+assert.deepEqual(await restore(), report({ added: 300, incomplete: 1, missingPhotos: 1 }))
 await assertSameBackup()
 const missingSticker = await store.readPreviousWorkSession(sticker.sessionId)
 assert.equal(missingSticker?.stickers.length, 1)
@@ -273,7 +277,7 @@ await put({ ...original[1], updatedAt: '2025-01-01T00:00:00.000Z', title: 'Older
 await put(saved('local-only'))
 restoredSettings = { ...restoredSettings, artFavorites: ['local-card'], progress: { ...restoredSettings.progress,
   completedLessonIds: ['easy-flower'], stepByLessonId: { 'simple/cat': 3, 'easy-flower': 1 } } }
-assert.deepEqual(await restore(), { added: 0, updated: 1, kept: 299, missingPhotos: 0 })
+assert.deepEqual(await restore(), report({ updated: 1, unchanged: 299, incomplete: 1, missingPhotos: 1 }))
 assert.equal((await store.readPreviousWorkSession(original[0].sessionId))?.title, 'Newer here')
 assert.equal((await store.readPreviousWorkSession(original[1].sessionId))?.title, original[1].title)
 assert.ok(await store.readPreviousWorkSession('local-only'))
@@ -288,7 +292,7 @@ for (const createdAt of [undefined, '2019-01-01T00:00:00.000Z']) {
   await put(local)
   for (let attempt = 0; attempt < 2; attempt++) {
     const result = await store.queuePreviousWorkWrite(() => mergeDrawingBackup({ ...parsed, drawings: [incoming] }, toEmpty))
-    assert.equal(result.kept, 1, 'a backup must not replace work with an unknown edit date')
+    assert.equal(result.unchanged, 1, 'a backup must not replace work with an unknown edit date')
     assert.equal((await store.readPreviousWorkSession(incoming.sessionId))?.title, 'Keep local')
   }
 }
@@ -312,7 +316,7 @@ await assert.rejects(store.queuePreviousWorkWrite(() => mergeDrawingBackup(onlyR
 assert.equal(files.get(repairFile), '{broken record', 'Restore cannot overwrite an uninspected record after an I/O failure')
 failReadFile = undefined
 assert.deepEqual(await store.queuePreviousWorkWrite(() => mergeDrawingBackup(onlyRepair, toEmpty)),
-  { added: 1, updated: 0, kept: 0, missingPhotos: 0 }, 'Restore can replace a proven corrupt record')
+  report({ added: 1 }), 'Restore can replace a proven corrupt record')
 assert.deepEqual(await store.readPreviousWorkSession(repair.sessionId), canonical(repair))
 
 const withMissingPhoto = parsed.drawings.find(({ sessionId }) => sessionId === sticker.sessionId)!
@@ -414,7 +418,9 @@ for (const attribute of ['href="https://example.invalid/picture.svg"', 'style="f
 }
 reject(JSON.stringify({ ...small, drawings: [{ ...valid, source: { ...valid.source, uploadedImage: { uri: 'file:///data/private.png' } } }] }))
 reject(JSON.stringify({ ...small, images: [{ extension: '../png', base64: png }] }))
-reject(JSON.stringify({ ...small, images: [{ extension: 'png', base64: 'a***' }] }))
+assert.deepEqual(parseDrawingBackup(JSON.stringify({ ...small, images: [{ extension: 'png', base64: 'a***' }] })).images,
+  [{ extension: 'png', base64: null }], 'Damaged photo bytes cost that photo, not the whole backup')
+reject(JSON.stringify({ ...small, images: [{ extension: 'png', base64: 7 }] }))
 reject(JSON.stringify({ ...small, images: [], drawings: [valid] }))
 reject(JSON.stringify({ ...small, progress: { ...small.progress, stepByLessonId: ['bad'] } }))
 const tooLarge = (error: unknown) => error instanceof DrawingBackupError && error.reason === 'too-large'
