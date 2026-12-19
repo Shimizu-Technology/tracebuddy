@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { AppState } from 'react-native'
 
-import { queueDrawingPreferencesOperation, readLocalSetting, writeLocalSettingInQueue } from '../../data/nativeStorage'
+import { queueSettingsOperation, readLocalSettingInQueue, writeLocalSettingInQueue } from '../../data/nativeStorage'
 import { savedAlignmentKey } from '../../data/storageKeys'
 import type { FadeSync } from './FadeSlider'
 import { defaultGuideSetup, restoreSetup } from './paperModel'
@@ -13,12 +13,13 @@ import type { SetupEdit } from './setupTracker'
 import { readPose } from './syncedValue'
 import type { GuideSync } from './syncedValue'
 
-// One store for the app, on the shared preferences queue: every read, merge and write is one turn of that queue
-// with in-queue calls, so there is no second writer and nothing re-enters the queue.
+// Admit the whole read/merge/write once, in library then preferences order. Neither call may re-enter a queue.
 const store = createSetupStore({
-  read: () => readLocalSetting(savedAlignmentKey),
-  write: (raw) => writeLocalSettingInQueue(savedAlignmentKey, raw),
-}, queueDrawingPreferencesOperation)
+  read: () => readLocalSettingInQueue(savedAlignmentKey),
+  write: async (raw) => {
+    if (!await writeLocalSettingInQueue(savedAlignmentKey, raw)) throw new Error('The setup was not saved')
+  },
+}, queueSettingsOperation)
 
 /**
  * For a reset of the library: forget every unsaved setup edit, and keep saves and loads that started before
