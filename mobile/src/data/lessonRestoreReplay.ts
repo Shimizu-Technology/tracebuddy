@@ -194,7 +194,7 @@ export function createLessonRestoreReplay(deps: {
       if (!hasDrawingContent(drawing)) return undefined
       // The replaced drawing went on. What replaced it still does, unless only time decided and this is newer now.
       const replacedAt = incoming?.updatedAt ?? after.record?.active.startedAt
-      if (!over && drawing.createdAt === slot.from && (by === 'record' || (replacedAt && Date.parse(drawing.updatedAt) <= Date.parse(replacedAt)))) return undefined
+      if (drawing.createdAt === slot.from && (by === 'record' || (replacedAt && Date.parse(drawing.updatedAt) <= Date.parse(replacedAt)))) return undefined
       return { step: here.step, ...(after.record ? { record: withActiveDrawing(after.record, over ?? incoming, drawing) } : {}) }
     }
     const kept = placeToKeep()

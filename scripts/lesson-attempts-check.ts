@@ -1132,6 +1132,35 @@ await test('the restored drawing that the released app finished and replaced wit
   await rollBack(second, await share(first), mixed, async (app) => assert.equal(await restart(app, await open(app)), true), { open: null, step: 0, archives: ['a1 a2', 'b1'] }, 'Draw again at once')
 })
 
+await test('an archive from before the restore, or from the backup itself, is no sign of a later Draw again', async () => {
+  const blank = 'with the old drawing out and the new one not in'
+  /** A finished picture whose Draw again stopped after archiving it, and that went on: an archive and a newer drawing. */
+  const wentOn = async () => {
+    const env = nativeEnv()
+    env.kv.set(learningProgressKey, JSON.stringify({ version: 1, completedLessonIds: [], stepByLessonId: { [butterfly]: 3 } }))
+    const picture = finished('b1', day(10), day(11))
+    await save(env, picture, last)
+    assert.equal(await env.library.saveDrawing({ ...picture, sessionId: lessonArchiveId(picture) }, openDrawingLease(lessonArchiveId(picture), null)), 'saved')
+    await save(env, fishDrawing('b1 b2', day(10), day(12)), 2)
+    return env
+  }
+  const finish = async (target: Env, json: string, label: string) => {
+    const env = copyOf(target)
+    points[blank](env)
+    await assert.rejects(restore(env, json))
+    const again = relaunch(env)
+    assert.equal((await all(again)).find(({ sessionId }) => sessionId === slotId)?.strokes.length, label === 'here' ? 3 : 2, label)
+    assert.deepEqual(pendingIntents(again), [], label)
+    return again
+  }
+  const here = await wentOn()
+  const newer = nativeEnv()
+  await save(newer, fishDrawing('b1 b2 b3', day(10), day(13)), 3)
+  await finish(here, await share(newer), 'here')
+  const [, second] = await pair()
+  await finish(second, await share(here), 'in the backup')
+})
+
 await test('an older backup\'s lesson drawing that loses to the one here is one picture, even after all its strokes are replaced on both', async () => {
   const source = { kv: new Map<string, string>(), files: new Map<string, string>() }
   const released = olderApp(source)
