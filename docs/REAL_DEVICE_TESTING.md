@@ -318,6 +318,22 @@ A cancelled placement must lose all authority on the phone and on the screen. Th
 
 Pass if no cancelled placement ever reappears or enters child mode, every waiting state says what to do next, and an intentional unlock and relock still works.
 
+### 9. Fish from the side, private trial (#114)
+
+Build with `EXPO_PUBLIC_TB2=1 EXPO_PUBLIC_SIDE_FIT=1`. The flag is off by default; without it there is no row on Home and `/side-fit` goes Home. Use an iPhone 15 Pro Max, an iPad mini 6 and an iPad Air 4.
+
+- [ ] Open "Fish from the side" on a fresh install: no camera question before the camera step. Deny it, use Open Settings, allow it, and return.
+- [ ] Tape down Letter paper, stand the phone as shown, and confirm all four corners are in the picture. Repeat with A4, Wide pages and both hands. Note the height that worked.
+- [ ] Mark the corners with the magnifier: it shows the live paper under the finger, and the mark lands where the cross was. Time the setup; the goal is under 60 seconds.
+- [ ] Check the guide against a printed page with nine marked points. Note the largest error in millimetres near and far.
+- [ ] Drag one wrong corner; the other three stay. Try crossed and cut-off corners and read the reason.
+- [ ] Move the paper, then the phone: the Fish stays put on the screen and Refit starts over.
+- [ ] Put the first corner down: the picture doesn't refocus under the finger, and the corner marks land sharp. Watch for the picture shifting as a hand moves over the page (focus should hold). Afterwards, open On paper and Snap: both focus normally.
+- [ ] The picture and "Mark corner 1" are ready together: the screen never stays on "Starting the camera…". Go Back to the stand step and Next again, five times.
+- [ ] Turn the device, including straight from one side to the other and upside down: the picture stays upright and the screen says the phone turned. Use iPad split view. Take a call, lock and reopen: one camera, and the fit is kept but asks to be checked.
+- [ ] Cancel, close the app, and reopen: no old fit returns. Put the app away with two corners marked: they are kept, with a Refit button.
+- [ ] Repeat with VoiceOver (place and nudge each corner) and with the largest text size.
+
 ## Browser-specific notes
 
 ### iOS Safari
