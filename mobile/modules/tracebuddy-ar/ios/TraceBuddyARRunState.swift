@@ -20,8 +20,14 @@ struct TraceBuddyARRunState {
     resumeOwed = true
   }
 
-  /// The run stopped for another reason (background, failure). An interruption's debt stays as it was.
+  /// The app went to the background. An interruption's debt stays as it was.
   mutating func paused() { running = false }
+
+  /// ARKit failed the run: an interruption's end must not restart it, so nothing is owed (#165).
+  mutating func failed() {
+    running = false
+    resumeOwed = false
+  }
 
   /// The camera was released: nothing runs and nothing is owed.
   mutating func released() {

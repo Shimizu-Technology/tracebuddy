@@ -139,7 +139,7 @@ struct Phone {
   }
   mutating func applyFailure() {
     guard stream.takeFailure() else { return }
-    runState.paused()
+    runState.failed()
     guide = nil
     flow.recovered()
     _ = flow.ledger.sessionEnded(now: now)
@@ -534,6 +534,24 @@ for restartFirst in [false, true] {
   expect(phone.everLocked == [1, 4] && registry.holds(view: 1, session: phone.flow.ledger.session, attempt: 4), "F: recovers after Reset")
 }
 
+// #165. A failure settles the restart an interruption owed, whether it lands during the interruption or before it: the
+// interruption's end starts nothing, and Reset recovers the run.
+for failedFirst in [false, true] {
+  var phone = lockedSession()
+  if failedFirst { phone.fail(); phone.applyFailure() }
+  phone.interrupt(true)
+  phone.applyInterruption()
+  if !failedFirst { phone.fail(); phone.applyFailure() }
+  expect(!phone.running && phone.shown == "failed", "#165: failed (before the interruption: \(failedFirst))")
+  phone.interrupt(false)
+  phone.applyInterruption()
+  expect(!phone.running && phone.starts == 0 && phone.shown == "failed",
+         "#165: stays failed when the interruption ends (failed before it: \(failedFirst), starts: \(phone.starts))")
+  phone.now = 10.2
+  phone.restart() // Reset
+  expect(phone.running && phone.starts == 1, "#165: Reset restarts it")
+}
+
 // O1 (review of d782127). A relock confirms the hold only through the frame that is newest when it arrives.
 do {
   var phone = lockedSession()
@@ -775,6 +793,8 @@ const lock = (state: StickState, overrides: Partial<Extract<StickEvent, { type: 
   assert.ok(failure.indexOf('evidence.recordFailure()') >= 0
     && failure.indexOf('evidence.recordFailure()') < failure.indexOf('Task {'), 'F: recorded on the delegate queue')
   assert.match(body('applyFailure'), /guard evidence\.takeFailure\(\) else \{ return \}/, 'F: a restart since then forgot it')
+  assert.match(body('applyFailure'), /runState\.failed\(\)/, '#165: a failure settles the restart an interruption owed')
+  assert.doesNotMatch(body('applyFailure'), /runState\.paused\(\)/, '#165: a failure is not a pause')
   assert.match(view, /TraceBuddyPlacementHoldPublisher \{ \[evidence\] in\s+evidence\.canAdmit\(at: CACurrentMediaTime\(\)\)/,
     'T3: admission checks the delegate monitor and current frame deadline on the calling thread')
   assert.match(body('consumeBreaks'), /evidence\.applyBreaks/, 'T3: admission stays closed as loss reaches the ledger')
