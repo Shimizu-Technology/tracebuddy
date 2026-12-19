@@ -508,9 +508,42 @@ try {
 
   await clickByText(page, 'My drawings', 'nav button')
   await waitForSelector(page, '.drawings-screen')
+  // The gallery is already empty here (Clear all above removed the drawing), so an
+  // empty gallery says nothing about this Clear. CI failed at "Resume" because the
+  // legacy record below was written while this Clear was still wiping photos, and
+  // the Clear then removed it with everything else, as it should. Slow the wipe so
+  // that window is always open, wait for the Clear to finish, and only then write
+  // the record: a drawing written after a finished Clear must survive the reload.
+  await page.evaluate(() => {
+    const originalTransaction = IDBDatabase.prototype.transaction
+    window.__traceBuddyOriginalIdbTransaction = originalTransaction
+    let slowed = false
+    IDBDatabase.prototype.transaction = function slowImageWipe(...args) {
+      const transaction = originalTransaction.apply(this, args)
+      if (slowed || this.name !== 'tracebuddy-uploaded-images' || args[1] !== 'readwrite') return transaction
+      slowed = true
+      return new Proxy(transaction, {
+        get(target, property) {
+          const value = Reflect.get(target, property, target)
+          return typeof value === 'function' ? value.bind(target) : value
+        },
+        set(target, property, value) {
+          if (property === 'oncomplete' && typeof value === 'function') {
+            return Reflect.set(target, property, (event) => setTimeout(() => value.call(target, event), 400), target)
+          }
+          return Reflect.set(target, property, value, target)
+        },
+      })
+    }
+  })
   page.once('dialog', (dialog) => dialog.accept())
   await clickByText(page, 'Clear local work')
-  await page.waitForFunction(() => document.querySelectorAll('.previous-work-card').length === 0, { timeout: 3_000 })
+  await page.waitForFunction(() => [...document.querySelectorAll('button')].some((button) => button.textContent.trim() === 'Clearing...'), { timeout: 3_000 })
+  await waitForClearFinished(page)
+  await page.evaluate(() => {
+    IDBDatabase.prototype.transaction = window.__traceBuddyOriginalIdbTransaction
+    delete window.__traceBuddyOriginalIdbTransaction
+  })
   await page.evaluate(() => {
     const image = {
       imageId: 'legacy-inline-image',
@@ -537,6 +570,8 @@ try {
   await page.reload({ waitUntil: 'networkidle0' })
   await clickByText(page, 'My drawings', 'nav button')
   await waitForSelector(page, '.drawings-screen')
+  await page.waitForFunction(() => [...document.querySelectorAll('button')].some((button) => button.textContent.includes('Resume')), { timeout: 5_000 })
+    .catch(() => { throw new Error('A drawing written after Clear local work finished did not survive the reload') })
   await clickByText(page, 'Resume')
   await waitForSelector(page, '.practice-screen')
   await page.waitForFunction(async () => {
