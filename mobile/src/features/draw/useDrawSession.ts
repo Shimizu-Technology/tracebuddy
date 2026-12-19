@@ -354,6 +354,9 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     }
   }, [markChanged, markRemoved, save, syncStamp])
 
+  /** What this editor knows is committed, for a write that belongs to its drawing (a lesson's step). */
+  const currentLease = useCallback(() => lease.current!, [])
+
   useEffect(() => {
     if (!dirty || saveTimer.current !== null) return
     // Keep the first timer when strokes arrive quickly. Coalesce edits during
@@ -372,5 +375,5 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     saveTimer.current = null
   }, [])
 
-  return { session, change, save, saveLatest, saveInBackground, saveCopy, release, clear, refreshStamp, verify, saveFailed, changedElsewhere, deleted, dirty }
+  return { session, change, save, saveLatest, saveInBackground, saveCopy, release, clear, currentLease, refreshStamp, verify, saveFailed, changedElsewhere, deleted, dirty }
 }

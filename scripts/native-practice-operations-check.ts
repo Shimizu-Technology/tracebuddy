@@ -7,7 +7,7 @@ import { parseLearningProgress } from '../mobile/src/data/localSettings'
 import * as previousWork from '../mobile/src/data/previousWork'
 import { createPreviousWorkStorage, openDrawingLease, previousWorkSessionKey, serializePreviousWorkIndex } from '../mobile/src/data/previousWork'
 import { learningProgressKey, lessonMutedKey, previousWorkIndexKey } from '../mobile/src/data/storageKeys'
-import { preserveLessonDrawing, recordLessonProgress } from '../mobile/src/features/learn/lessonPractice'
+import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
 import type { SavedPracticeSession } from '../mobile/practiceStorageModel.ts'
 import { createOperationQueue, followLatestSave, operationGuard, shouldPersistResume, writeIfCurrent } from '../mobile/practiceOperations.ts'
 import { createPracticePreviewCache } from '../mobile/practicePreviewCache.ts'
@@ -367,7 +367,7 @@ runInNewContext(restartJs, {
       case '../../../practiceOperations': return { operationGuard }
       case '../../data/previousWork': return previousWork
       case '../../data/storageKeys': return { learningProgressKey, lessonMutedKey }
-      case './lessonPractice': return { preserveLessonDrawing, recordLessonProgress }
+      case './lessonPractice': return lessonPractice
       default: throw new Error(`Unexpected import ${name}`)
     }
   },
@@ -463,16 +463,17 @@ async function lessonWith(outcomes: string[], options: { clear?: boolean; obsole
     mounted,
     // A Delete all requested, or the player left, between the tap and the queued progress write.
     lessonProgressGuard: (available: () => boolean) => () => available() && !options.obsolete,
-    saveLessonProgress: async (_lesson: unknown, step: number, _finished: boolean, isCurrent: () => boolean) => {
+    saveLessonProgress: async (_lesson: unknown, step: number, _finished: boolean, _lease: unknown, isCurrent: () => boolean) => {
       if (options.obsolete === 'left') mounted.current = false
-      if (!isCurrent()) return false
+      if (!isCurrent()) return 'revoked'
       events.push(`progress ${step}`)
-      return true
+      return 'current'
     },
     setReplay() {}, setStep() {}, setPhase() {}, setRoom() {}, lesson: {}, step: 1,
     canvas: { current: { hold: async () => { events.push('hold') } } },
     clear: async () => { events.push('restart'); return options.clear === false ? 'failed' : 'cleared' },
     restartSavedLesson: async () => true,
+    currentLease: () => ({}),
   })
   const settled = () => new Promise<void>((resolve) => setImmediate(resolve))
   return { actions, events, settled, again: async () => { assert.ok(again, 'Try again is offered'); again(); await settled() } }

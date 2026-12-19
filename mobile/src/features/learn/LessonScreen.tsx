@@ -10,7 +10,7 @@ import type { DrawingLesson } from '../../../../shared/lessons/drawingLessons'
 import { lessonGeometryLoaders } from '../../../../shared/lessons/lesson-geometry.generated'
 import type { PracticeStroke, SavedPracticeSession } from '../../../practiceStorageModel'
 import { resolvePicture, sourceForPicture } from '../../data/catalog'
-import { newDrawing, readDrawing } from '../../data/drawingLibrary'
+import { newDrawing } from '../../data/drawingLibrary'
 import { usePictureLine } from '../../data/usePictureLine'
 import { Button } from '../../ui/Button'
 import { CanvasButton } from '../../ui/CanvasButton'
@@ -34,7 +34,7 @@ import type { SaveOutcome } from '../draw/useDrawSession'
 import { LessonArt } from './LessonArt'
 import { WatchArt } from './WatchArt'
 import { lessonResume, lessonSessionId, undoLessonStroke } from './lessonPractice'
-import { lessonProgressGuard, readLessonMuted, readLessonProgress, restartSavedLesson, saveLessonMuted, saveLessonProgress } from './lessonStorage'
+import { lessonProgressGuard, readLessonAttempt, readLessonMuted, restartSavedLesson, saveLessonMuted, saveLessonProgress } from './lessonStorage'
 import { useLessonSpeech } from './useLessonSpeech'
 
 type Resume = ReturnType<typeof lessonResume>
@@ -67,8 +67,8 @@ function LoadLesson({ lesson }: { lesson: DrawingLesson }) {
     if (!picture || guideSvg === undefined) return
     let active = true
     const id = lessonSessionId(lesson)
-    void Promise.all([readDrawing(id), readLessonProgress(), readLessonMuted().catch(() => false)])
-      .then(([drawing, progress, muted]) => {
+    void Promise.all([readLessonAttempt(lesson), readLessonMuted().catch(() => false)])
+      .then(([{ drawing, progress }, muted]) => {
         if (!active) return
         const initial = drawing ?? { ...newDrawing(sourceForPicture(picture, guideSvg)), sessionId: id, title: lesson.title }
         setLoaded({ attempt, value: { initial, wasSaved: Boolean(drawing), progress: lessonResume(progress, lesson, drawing), muted } })
@@ -105,7 +105,7 @@ function leaveLesson() {
 
 function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesson }) {
   const canvas = useRef<CanvasHandle>(null)
-  const { session, change, saveLatest, saveInBackground, saveCopy, release, clear, verify, saveFailed, changedElsewhere, deleted } = useDrawSession(data.initial, data.wasSaved, canvas)
+  const { session, change, saveLatest, saveInBackground, saveCopy, release, clear, currentLease, verify, saveFailed, changedElsewhere, deleted } = useDrawSession(data.initial, data.wasSaved, canvas)
   const [step, setStep] = useState(data.progress.step)
   const [phase, setPhase] = useState<Phase>(data.progress.finished ? 'finish' : 'watch')
   const [support, setSupport] = useState<Support>('trace')
@@ -236,10 +236,12 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   }
 
   /**
-   * The step's progress was not written because the action became obsolete. A Delete all removed this lesson's work,
-   * so the lesson closes as it does for a deleted drawing; after leaving there is nothing left to show.
+   * The step's progress was not written. `deleted` and `changed`: the drawing it belongs to lost the slot since it was
+   * saved. `revoked`: a Delete all removed this lesson's work, so the lesson closes as it does for a deleted drawing;
+   * after leaving there is nothing left to show.
    */
-  function obsoleteProgress(): SaveOutcome {
+  function obsoleteProgress(status: 'deleted' | 'changed' | 'revoked'): SaveOutcome {
+    if (status !== 'revoked') return status
     return mounted.current ? 'deleted' : 'saved'
   }
 
@@ -250,7 +252,8 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     void transact(async () => {
       const outcome = await saveLatest()
       if (outcome !== 'saved') return outcome
-      if (!await saveLessonProgress(lesson, next, false, isCurrent)) return obsoleteProgress()
+      const status = await saveLessonProgress(lesson, next, false, currentLease(), isCurrent)
+      if (status !== 'current') return obsoleteProgress(status)
       // A fresh cue key per visit, so returning to a step plays and speaks it again
       // instead of matching the earlier visit's spoken or completed cue.
       setReplay((value) => value + 1)
@@ -266,7 +269,8 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     void transact(async () => {
       const outcome = await saveLatest((value) => value.lessonFinished ? value : { ...value, lessonFinished: true })
       if (outcome !== 'saved') return outcome
-      if (!await saveLessonProgress(lesson, step, true, isCurrent)) return obsoleteProgress()
+      const status = await saveLessonProgress(lesson, step, true, currentLease(), isCurrent)
+      if (status !== 'current') return obsoleteProgress(status)
       setPhase('finish')
       return 'saved'
     }, () => alertSaveFailure(finish))

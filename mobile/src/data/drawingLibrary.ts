@@ -4,6 +4,8 @@ import { useWindowDimensions } from 'react-native'
 
 import type { OperationGuard } from '../../practiceOperations'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
+import { isEmptyLessonAttempt, lessonForSession } from '../features/learn/lessonPractice'
+import { deleteLessonDrawingInQueue } from '../features/learn/lessonStorage'
 import { cleanupDrawingImagesInQueue, cleanupOrphanedDrawingImages } from './drawingImageFiles'
 import { previousWorkStorage } from './nativeStorage'
 import { drawingCopy, hasDrawingContent } from './drawingSession'
@@ -88,13 +90,18 @@ export function readStampChange(lease: DrawingLease) {
   })
 }
 
-/** The gallery's Delete: an adult's explicit choice, so it removes whatever this ID holds now. */
+/**
+ * The gallery's Delete: an adult's explicit choice, so it removes whatever this ID holds now. A lesson's active
+ * drawing takes its resume step with it. An archived one has its own ID and leaves the lesson alone.
+ */
 export function deleteDrawing(id: string, isCurrent = () => true) {
   return previousWorkStorage.queuePreviousWorkWrite(async () => {
     if (!isCurrent()) return false
     const deleted = await previousWorkStorage.readSessionInQueue(id)
     if (!isCurrent()) return false
-    await previousWorkStorage.deleteSessionInQueue(id, deleted)
+    const lesson = lessonForSession(id)
+    if (lesson) await deleteLessonDrawingInQueue(lesson, deleted)
+    else await previousWorkStorage.deleteSessionInQueue(id, deleted)
     await cleanupDrawingImagesInQueue(drawingImageUris(deleted))
     return isCurrent()
   })
@@ -145,7 +152,7 @@ export function useDrawingLibrary() {
       try {
         const sessions = await previousWorkStorage.loadPreviousWorkSessionsWithLegacyMigration(legacySize, () => current, onUnreadable)
         if (!current) return
-        setDrawings(sessions)
+        setDrawings(sessions.filter((session) => !isEmptyLessonAttempt(session)))
         setFailed(unreadable)
         setBlockedBy(reason)
         if (!unreadable && !orphanSweepStarted) {

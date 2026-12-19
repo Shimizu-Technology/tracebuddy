@@ -25,6 +25,7 @@ import { PageHeader } from '../../ui/PageHeader'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { lessonDestination, lessonForSession } from '../learn/lessonPractice'
+import { readLessonAttempt } from '../learn/lessonStorage'
 import { PictureLineFeedback } from '../picture/PictureLineFeedback'
 import { selectedCrayon } from './crayonShades'
 import { DrawingCanvas } from './DrawingCanvas'
@@ -53,7 +54,10 @@ export default function DrawScreen() {
   useEffect(() => {
     if (!sessionId) return
     let active = true
-    void readDrawing(sessionId).then((saved) => {
+    const lesson = lessonForSession(sessionId)
+    // After an interrupted Draw again the finished picture lives on in its archive, so that is what opens.
+    const read = lesson ? readLessonAttempt(lesson).then(({ drawing, archive }) => drawing ?? archive) : readDrawing(sessionId)
+    void read.then((saved) => {
       if (active) setLoaded(saved && fresh === '1' ? newDrawing(saved.source) : saved)
     }).catch(() => { if (active) setLoaded(null) })
     return () => { active = false }

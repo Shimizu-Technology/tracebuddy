@@ -38,6 +38,8 @@ function appClear(env: Env) {
   })
 }
 const lesson = { id: 'simple/cat', steps: [{ say: 'Start' }, { say: 'Middle' }, { say: 'Finish' }] } as unknown as DrawingLesson
+/** A player that hasn't saved a stroke. */
+const emptySlot = () => openDrawingLease('lesson:simple/cat', null)
 const stepOf = (env: Env) => JSON.parse(env.kv.get(learningProgressKey) ?? '{}').stepByLessonId?.[lesson.id]
 const favoriteWrites = (env: Env) => env.log.filter((line) => line.startsWith(`set ${artFavoritesKey}`)).map((line) => line.slice(`set ${artFavoritesKey} `.length)).filter((value) => value !== '[]') // An empty list is only a migration.
 
@@ -67,7 +69,7 @@ await test('a restore accepted before a favorite toggle lands first', async () =
 await test('lesson progress saved before Draw again cannot land after its reset', async () => {
   const env = nativeEnv()
   const release = delayMarkerReads(env)
-  const saved = env.lessons.saveLessonProgress(lesson, 2)
+  const saved = env.lessons.saveLessonProgress(lesson, 2, false, emptySlot(), () => true)
   const restarted = env.lessons.restartSavedLesson(lesson, openDrawingLease('lesson-cat', null), () => true)
   await settle()
   release()
@@ -123,23 +125,23 @@ await test('leaving during the final marker lookup stops the progress write', as
     return undefined
   }
   const guard = env.lessons.lessonProgressGuard(() => active)
-  const saved = await withinTurns(env.lessons.saveLessonProgress(lesson, 2, false, guard), 'leave at write')
+  const saved = await withinTurns(env.lessons.saveLessonProgress(lesson, 2, false, emptySlot(), guard), 'leave at write')
   assert.equal(active, false, 'reached the last asynchronous check')
   assert.equal(env.kv.has(learningProgressKey), false, 'no stale progress')
-  assert.equal(saved, false)
+  assert.equal(saved, 'revoked')
 })
 
 await test('an obsolete lesson action captured before Clear all writes no progress after it', async () => {
   const env = nativeEnv()
   const guard = env.lessons.lessonProgressGuard(() => true)
   await withinTurns(appClear(env), 'clear')
-  assert.equal(await withinTurns(env.lessons.saveLessonProgress(lesson, 2, false, guard), 'late progress'), false)
+  assert.equal(await withinTurns(env.lessons.saveLessonProgress(lesson, 2, false, emptySlot(), guard), 'late progress'), 'revoked')
   assert.equal(env.kv.has(learningProgressKey), false, 'Nothing restored after Clear all')
   // Revoked while its turn waits on a slow marker read: the check runs again at the queued write.
   const waiting = nativeEnv()
   const early = waiting.lessons.lessonProgressGuard(() => true)
   const release = delayMarkerReads(waiting)
-  const late = waiting.lessons.saveLessonProgress(lesson, 2, false, early)
+  const late = waiting.lessons.saveLessonProgress(lesson, 2, false, emptySlot(), early)
   const cleared = appClear(waiting)
   await settle()
   release()
@@ -150,7 +152,7 @@ await test('an obsolete lesson action captured before Clear all writes no progre
   const left = nativeEnv()
   const leaving = left.lessons.lessonProgressGuard(() => mounted)
   mounted = false
-  assert.equal(await withinTurns(left.lessons.saveLessonProgress(lesson, 1, false, leaving), 'after leaving'), false)
+  assert.equal(await withinTurns(left.lessons.saveLessonProgress(lesson, 1, false, emptySlot(), leaving), 'after leaving'), 'revoked')
   assert.equal(left.kv.has(learningProgressKey), false)
 })
 
@@ -165,7 +167,7 @@ await test('a new lesson action after a confirmed Clear finishes the clear and s
   assert.equal(env.markers().length, 1)
   env.faults.removeFails = undefined
   const guard = env.lessons.lessonProgressGuard(() => true)
-  assert.notEqual(await withinTurns(env.lessons.saveLessonProgress(lesson, 1, false, guard), 'fresh progress'), false)
+  assert.equal(await withinTurns(env.lessons.saveLessonProgress(lesson, 1, false, emptySlot(), guard), 'fresh progress'), 'current')
   assert.deepEqual(env.markers(), [])
   assert.equal(stepOf(env), 1)
   assert.equal(JSON.parse(env.kv.get(learningProgressKey)!).stepByLessonId.circle, undefined, 'Old progress stays cleared')
