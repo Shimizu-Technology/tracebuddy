@@ -1,0 +1,5 @@
+# Build command, publish directory and environment stay in the Netlify UI.
+# This file only adds the ignore rule: skip builds when the web app's inputs
+# are unchanged (mobile-only, docs-only and tooling-only merges).
+[build]
+  ignore = "bash scripts/netlify-ignore.sh"

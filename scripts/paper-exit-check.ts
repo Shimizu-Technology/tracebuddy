@@ -214,9 +214,9 @@ await (async () => {
         react: rt.React,
         'react-native': { AppState: { addEventListener: () => ({ remove() {} }) } },
         '../../data/nativeStorage': {
-          readLocalSetting: async () => { readAttempts += 1; await tick(); throw new Error('disk unreadable') },
-          writeLocalSettingInQueue: async () => { writes += 1 },
-          queueDrawingPreferencesOperation: createOperationQueue(),
+          readLocalSettingInQueue: async () => { readAttempts += 1; await tick(); throw new Error('disk unreadable') },
+          writeLocalSettingInQueue: async () => { writes += 1; return true },
+          queueSettingsOperation: createOperationQueue(),
         },
         '../../data/storageKeys': { savedAlignmentKey: 'tracebuddy.savedAlignment.v1' },
         './paperModel': paperModel,

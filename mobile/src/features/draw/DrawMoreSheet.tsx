@@ -11,6 +11,7 @@ import { CameraIcon, CornersOutIcon, TrashIcon } from '../../ui/icons'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { useDrawMore } from './drawMoreState'
+import { alertSaveFailure } from './saveFeedback'
 
 type Destination = 'back' | PictureParams
 
@@ -45,6 +46,18 @@ export default function DrawMoreSheet() {
   }
 
   if (!more) return null
+  const { onPaper } = more
+
+  // A failed save keeps the sheet open with one Try again that repeats this action. A drawing deleted or changed
+  // elsewhere closes the sheet so the drawing's own screen can leave or offer a copy.
+  function tracePaper() {
+    void act(async () => {
+      const result = await onPaper()
+      if (result.next === 'paper') return result.params
+      if (result.next === 'retry') alertSaveFailure(tracePaper)
+      return result.next === 'close' ? 'back' : null
+    })
+  }
 
   return (
     <ScrollView contentContainerStyle={styles.content}>
@@ -63,7 +76,7 @@ export default function DrawMoreSheet() {
         <CanvasButton glyph={CornersOutIcon} label="Fit to screen" showLabel disabled={busy}
           onPress={() => { more.onFit(); router.back() }} style={[styles.option, wide && styles.wideOption]} />
         <CanvasButton glyph={CameraIcon} label="Trace on paper instead" showLabel disabled={busy}
-          onPress={() => void act(more.onPaper)} style={[styles.option, wide && styles.wideOption]} />
+          onPress={tracePaper} style={[styles.option, wide && styles.wideOption]} />
       </View>
       <HoldButton label="Start over" glyph={TrashIcon} disabled={busy} onConfirm={() => void act(async () => await more.onClear() ? 'back' : null)} />
     </ScrollView>

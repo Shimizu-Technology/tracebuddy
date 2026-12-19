@@ -149,7 +149,7 @@ assert.deepEqual(await storage.loadPreviousWorkSessions(), sessions, 'Even a val
 records.set(historicalSessionKey, '{broken drawing')
 let unreadable = 0
 assert.deepEqual(await storage.loadPreviousWorkSessionsWithLegacyMigration({ width: 200, height: 400 }, () => true, () => { unreadable += 1 }), [sessions[1]])
-assert.equal(unreadable, 1, 'The gallery can show the healthy drawing and report the unreadable one')
+assert.equal(unreadable, 2, 'The gallery can show the healthy drawing and report the unreadable one and the malformed legacy autosave it keeps')
 assert.equal(records.get(historicalSessionKey), '{broken drawing', 'Loading does not delete the original bytes')
 records.set(historicalSessionKey, JSON.stringify(keepsake))
 

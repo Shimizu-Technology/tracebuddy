@@ -5,7 +5,10 @@ import { createOperationQueue, writeIfCurrent } from '../../practiceOperations'
 import type { OperationGuard } from '../../practiceOperations'
 import { createDrawingRecords, drawingRecordFolder } from './drawingRecords'
 import { createArtFavoritePreference } from './favoritePreference'
+import { createLibraryReplayStore, LibraryReplayRepairError, libraryReplayFolder } from './libraryReplay'
+import { practiceImageFolder } from './practiceSource'
 import { createPreviousWorkStorage } from './previousWork'
+import { localSettingKeys } from './storageKeys'
 import type { LocalSettingKey } from './storageKeys'
 
 const directory = FileSystem.documentDirectory && `${FileSystem.documentDirectory}${drawingRecordFolder}/`
@@ -26,24 +29,121 @@ const files = directory ? createDrawingRecords({
   remove: (name) => FileSystem.deleteAsync(directory + name, { idempotent: true }),
 }) : undefined
 
-export const previousWorkStorage = createPreviousWorkStorage(AsyncStorage, files)
+const replayDirectory = FileSystem.documentDirectory && `${FileSystem.documentDirectory}${libraryReplayFolder}/`
+const libraryReplay = replayDirectory ? createLibraryReplayStore({
+  async list(subdir) {
+    const uri = subdir ? `${replayDirectory}${subdir}/` : replayDirectory
+    return (await FileSystem.getInfoAsync(uri)).exists ? FileSystem.readDirectoryAsync(uri) : []
+  },
+  exists: async (path) => (await FileSystem.getInfoAsync(replayDirectory + path)).exists,
+  async read(path) {
+    const uri = replayDirectory + path
+    return (await FileSystem.getInfoAsync(uri)).exists ? FileSystem.readAsStringAsync(uri) : null
+  },
+  async write(path, value) {
+    const uri = replayDirectory + path
+    const parent = uri.slice(0, uri.lastIndexOf('/') + 1)
+    await FileSystem.makeDirectoryAsync(parent, { intermediates: true })
+    await FileSystem.writeAsStringAsync(uri, value)
+  },
+  async moveNoOverwrite(from, to) {
+    const fromUri = replayDirectory + from
+    const toUri = replayDirectory + to
+    if ((await FileSystem.getInfoAsync(toUri)).exists) {
+      throw new Error(`Refusing to overwrite committed intent ${to}`)
+    }
+    const parent = toUri.slice(0, toUri.lastIndexOf('/') + 1)
+    await FileSystem.makeDirectoryAsync(parent, { intermediates: true })
+    // Destination does not exist on the same volume, so iOS moveItem and Android renameTo publish atomically.
+    await FileSystem.moveAsync({ from: fromUri, to: toUri })
+  },
+  remove: (path) => FileSystem.deleteAsync(replayDirectory + path, { idempotent: true }),
+  getFreeDiskSpace: () => FileSystem.getFreeDiskStorageAsync(),
+}) : undefined
 
 export const queueDrawingPreferencesOperation = createOperationQueue()
 
-export function readLocalSetting(key: LocalSettingKey) {
+/**
+ * Delete all removes settings only after its marker is durable, and checks they are gone. It runs inside the library
+ * queue, sometimes already inside a preferences turn (a lesson restart or backup settles first), so it never
+ * re-enters the preferences queue. The confirmed Delete all drains that queue before it starts.
+ */
+async function clearLocalSettingsInQueue() {
+  await AsyncStorage.multiRemove(localSettingKeys)
+  const left = (await AsyncStorage.multiGet(localSettingKeys)).filter(([, value]) => value !== null)
+  if (left.length > 0) throw new Error('Some settings could not be removed')
+}
+
+const storedImageDirectory = FileSystem.documentDirectory && `${FileSystem.documentDirectory}${practiceImageFolder}/`
+
+/**
+ * The stored TraceBuddy images Clear all has always removed. Part of the durable clear: the marker retires only after
+ * the folder is verifiably gone, so an interruption or failure retries on the next launch.
+ */
+async function clearStoredImagesInQueue() {
+  if (!storedImageDirectory) return
+  await FileSystem.deleteAsync(storedImageDirectory, { idempotent: true })
+  if ((await FileSystem.getInfoAsync(storedImageDirectory)).exists) throw new Error('Stored images could not be removed')
+}
+
+export const previousWorkStorage = createPreviousWorkStorage(AsyncStorage, files, libraryReplay, {
+  clearSettingsInQueue: clearLocalSettingsInQueue,
+  clearImagesInQueue: clearStoredImagesInQueue,
+})
+
+/**
+ * Settings follow the library's Delete all. While any clear marker is present (a clear running, one that failed
+ * after it was confirmed, or a damaged marker) no setting is read or written in a queue: a cached choice can't be
+ * written back over the clear, and a damaged marker never lets anything through or authorizes removal.
+ */
+async function settingsHold() {
+  const state = libraryReplay ? await libraryReplay.readClearMarker() : 'none'
+  if (state === 'none') return null
+  return new LibraryReplayRepairError(state === 'damaged' ? 'corrupt-clear-marker' : 'pending-operation', 'Delete all is still finishing')
+}
+
+/**
+ * Every standalone settings read or write takes the library queue first and then the preferences queue, the same
+ * order backup, restore, lesson restart and Clear all use. Joining the library queue happens at the call, so accepted
+ * work runs in call order across both kinds of caller even while a marker lookup is slow. Inside its library turn
+ * (never inside the preferences queue) a confirmed Delete all that a transient fault left behind finishes first, so a
+ * current choice recovers once the fault lifts. If the clear still can't finish, or the marker is damaged, the call's
+ * own hold rejects it and nothing is written. Callers already inside a queue use the InQueue functions instead.
+ */
+export function queueSettingsOperation<T>(operation: () => Promise<T>): Promise<T> {
+  return previousWorkStorage.queuePreviousWorkWrite(async () => {
+    if (await settingsHold().catch(() => null)) await previousWorkStorage.settleLibraryInQueue().catch(() => undefined)
+    return queueDrawingPreferencesOperation(operation)
+  })
+}
+
+/** For callers that already hold a queue. Never waits on either queue. */
+export async function readLocalSettingInQueue(key: LocalSettingKey) {
+  const held = await settingsHold()
+  if (held) throw held
   return AsyncStorage.getItem(key)
 }
 
+export function readLocalSetting(key: LocalSettingKey) {
+  return queueSettingsOperation(() => readLocalSettingInQueue(key))
+}
+
 export function writeLocalSetting(key: LocalSettingKey, serialize: () => string, isCurrent: OperationGuard) {
-  return queueDrawingPreferencesOperation(() => writeIfCurrent(isCurrent, () => writeLocalSettingInQueue(key, serialize())))
+  return queueSettingsOperation(async () => isCurrent() && writeLocalSettingInQueue(key, serialize(), isCurrent))
 }
 
-export function writeLocalSettingInQueue(key: LocalSettingKey, value: string) {
-  return AsyncStorage.setItem(key, value)
+export async function writeLocalSettingInQueue(key: LocalSettingKey, value: string, isCurrent: OperationGuard = () => true) {
+  const held = await settingsHold()
+  if (held) throw held
+  // The screen can close while the marker lookup is pending. Recheck just before handing off the value.
+  return writeIfCurrent(isCurrent, () => AsyncStorage.setItem(key, value))
 }
 
-export const artFavoritePreference = createArtFavoritePreference(
-  readLocalSetting,
-  writeLocalSettingInQueue,
-  queueDrawingPreferencesOperation,
-)
+/** Reading favorites can migrate them (a write), so they take the same admission as every other setting. */
+const artFavorites = createArtFavoritePreference(readLocalSettingInQueue, writeLocalSettingInQueue, queueSettingsOperation)
+
+export const artFavoritePreference = {
+  readInQueue: artFavorites.readInQueue,
+  read: artFavorites.read,
+  toggle: artFavorites.toggle,
+}

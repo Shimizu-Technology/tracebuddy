@@ -32,6 +32,55 @@ async function draw(p, offset = 0, settle = 750) {
   await p.mouse.up()
   await pause(settle)
 }
+async function holdWorkLock(p) {
+  await p.evaluate(() => new Promise((started, reject) => {
+    navigator.locks.request('tracebuddy.local-work', () => new Promise((release) => {
+      window.__releaseWorkLock = release
+      started()
+    })).catch(reject)
+  }))
+}
+// Count successful record writes in the two editors. A final two-stroke record alone
+// cannot distinguish a single winner from two writers overwriting each other.
+async function observeDrawingWrites(p) {
+  await p.evaluate(() => {
+    const setItem = Storage.prototype.setItem
+    window.__drawingWrites = 0
+    Storage.prototype.setItem = function (key, value) {
+      setItem.call(this, key, value)
+      if (this === localStorage && key.startsWith('tracebuddy.previousWork.v1.session.')) window.__drawingWrites++
+    }
+  })
+}
+
+async function checkConcurrentSave(editors) {
+  const notice = 'This drawing changed in another tab.'
+  try {
+    // Either editor can win. Wait for the visible conflict itself, then require the other tab to have saved.
+    const loser = await Promise.any(editors.map(async (p, i) => {
+      await p.locator('.practice-save-status.conflict').filter({ hasText: notice }).waitFor()
+      return i
+    }))
+    const winner = editors[1 - loser]
+    await winner.locator('.practice-save-status.saved').waitFor()
+    const sessions = await work(winner)
+    assert.equal(sessions.length, 1)
+    assert.equal(sessions[0].strokes.length, 2)
+    const ink = await winner.locator('.practice-ink > g > path').evaluateAll((paths) => paths.map((path) => path.getAttribute('d')))
+    assert.deepEqual(sessions[0].strokes.map((stroke) => stroke.path), ink, 'the saved drawing is the winning history')
+    for (const [i, p] of editors.entries()) {
+      assert.equal(await p.getByText(notice).count(), Number(i === loser))
+      assert.equal(await p.evaluate(() => window.__drawingWrites), Number(i !== loser), 'only the winning tab may write')
+      assert.deepEqual(await work(p), sessions, 'both tabs must see the same saved work')
+    }
+  } catch (error) {
+    const states = await Promise.all(editors.map((p) => p.evaluate(() => ({
+      status: document.querySelector('.practice-save-status')?.className,
+      writes: window.__drawingWrites,
+    }))))
+    throw new Error('Concurrent save failed: ' + JSON.stringify(states), { cause: error })
+  }
+}
 async function button(p, name, scope = p) { await scope.getByRole('button', { name, exact: true }).filter({ visible: true }).first().click(); await pause() }
 async function pictures(p) { // Gallery actions now live at the first-class destination.
   if (await p.locator('.nav-toggle').isVisible()) await button(p, 'Menu')
@@ -85,18 +134,34 @@ try {
     return 'Two strokes survive; stale edit and clear-resurrection rejected; Reload recovers.'
   })
   await test('B01 simultaneous saves reject one whole history', async (c) => {
-    const a = await page(c); await draw(a)
-    const b = await page(c); await b.locator('.practice-document').waitFor(); await pause(200)
-    await Promise.all([draw(a, .1), draw(b, .2)])
-    const sessions = await work(a)
-    assert.equal(sessions.length, 1); assert.equal(sessions[0].strokes.length, 2)
-    assert.equal(await a.locator('text=This drawing changed in another tab.').count() + await b.locator('text=This drawing changed in another tab.').count(), 1)
+    const a = await page(c)
+    await draw(a, 0, 0)
+    await a.waitForFunction(() => Object.keys(localStorage).some((key) => key.startsWith('tracebuddy.previousWork.v1.session.')))
+    await a.locator('.practice-save-status.saved').waitFor()
+    const b = await page(c)
+    await b.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' })
+    const editors = [a, b]
+    await Promise.all(editors.map(observeDrawingWrites))
+    // Hold the winner until both tabs have queued a write, even when one tab runs much later.
+    await holdWorkLock(a)
+    try {
+      await Promise.all([draw(a, .1, 0), draw(b, .2, 0)])
+      await Promise.all(editors.map((p) => p.locator('.practice-ink > g > path').nth(1).waitFor({ state: 'attached' })))
+      // Saving appears before the debounce fires. Wait for the actual lock requests from distinct tabs.
+      await a.waitForFunction(async () => {
+        const { pending } = await navigator.locks.query()
+        return new Set(pending.filter((lock) => lock.name === 'tracebuddy.local-work').map((lock) => lock.clientId)).size === 2
+      })
+    } finally {
+      await a.evaluate(() => window.__releaseWorkLock())
+    }
+    await checkConcurrentSave(editors)
     return 'Atomic revision check permits one winner; the other editor stops without merging eraser histories.'
   })
   await test('B01 close with a held lock recovers journal; clear rejects old journal', async (c) => {
     const a = await page(c); await draw(a)
     const blocker = await page(c, 'home')
-    await blocker.evaluate(() => new Promise((started) => { navigator.locks.request('tracebuddy.local-work', () => new Promise((release) => { window.__releaseWorkLock = release; started() })) }))
+    await holdWorkLock(blocker)
     await draw(a, .2, 0)
     await a.close({ runBeforeUnload: true })
     await blocker.waitForFunction(() => Object.keys(localStorage).filter((key) => key.startsWith('tracebuddy.work.pending.v1.')).length === 1)
@@ -110,7 +175,7 @@ try {
     await restored.reload(); await pause(300); assert.equal((await work(restored)).length, 0)
     assert.equal(await restored.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith('tracebuddy.work.pending.v1.')).length), 0)
     const first = await page(c)
-    await blocker.evaluate(() => new Promise((started) => { navigator.locks.request('tracebuddy.local-work', () => new Promise((release) => { window.__releaseWorkLock = release; started() })) }))
+    await holdWorkLock(blocker)
     await draw(first, .1, 0); await first.close({ runBeforeUnload: true })
     await blocker.waitForFunction(() => Object.keys(localStorage).some((key) => key.startsWith('tracebuddy.work.pending.v1.')))
     await blocker.evaluate(() => window.__releaseWorkLock())

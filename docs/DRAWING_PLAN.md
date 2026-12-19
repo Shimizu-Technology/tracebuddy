@@ -30,7 +30,9 @@ Phase 3 can use the current Fish art without waiting for a new catalog. Phase 4 
 - [ ] Reproduce [issue #52](https://github.com/Shimizu-Technology/tracebuddy/issues/52). Save an interrupted fade drag, constrain the guide when More opens during a gesture, and retain the latest setup across a failed write and rotation. Add regressions for each.
 - [ ] Cancel abandoned placements in [Swift](../mobile/modules/tracebuddy-ar/ios/TraceBuddyARView.swift) as well as in the [screen state](../mobile/src/features/paper/paperLockModel.ts). Associate each pose with its attempt. After timeout, Done, reset or leaving, a late response must never make the next request succeed. Require a fresh measurement. Preserve intentional unlock and relock.
 - [ ] Keep existing drawings, filled regions, photos, favorites, stamps, lesson progress and backups readable. Exercise upgrade, backgrounding, interrupted writes, duplicate, delete, restore and retry. Test with synthetic copies. A failed save must leave the canvas available.
-- [ ] Keep camera frames, art, words and speech local. The [web analytics entry](../src/lib/analytics.ts) can enable autocapture and permit session replay with a configured key. The public bundle matched the disabled build after removing its build stamp in December. Remove or prevent activation in family builds and add a release check against the [published policy](https://tracebuddy-gu.netlify.app/privacy.html). Use anonymous in-person observations for the pilot.
+- [x] Remove the web analytics integration and test the local production build with a dummy key and a local request monitor. Run `npm run check:privacy` to check the web app against [the privacy policy](../public/privacy.html).
+- [ ] After publishing, check the live privacy notice and repeat the drawing and offline journeys while inspecting network requests.
+- [ ] Use anonymous in-person observations for the pilot.
 
 ## 2. Put the first mark within reach
 

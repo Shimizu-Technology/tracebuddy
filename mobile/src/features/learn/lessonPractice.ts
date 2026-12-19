@@ -2,6 +2,7 @@ import { completeGuidedLesson, normalizeLearningProgress, updateLearningStep } f
 import type { LearningProgress } from '../../../../shared/lessons'
 import { drawingLessonById } from '../../../../shared/lessons/drawingLessons'
 import type { DrawingLesson, DrawingLessonMetadata } from '../../../../shared/lessons/drawingLessons'
+import { hasDrawingContent } from '../../data/drawingSession'
 import type { PracticeStroke, SavedPracticeSession } from '../../../practiceStorageModel'
 
 const lessonSessionPrefix = 'lesson:'
@@ -28,6 +29,38 @@ export function recordLessonProgress(progress: LearningProgress, lesson: Drawing
   return finished ? completeGuidedLesson(progress, lesson) : updateLearningStep(progress, lesson, step)
 }
 
+type LessonId = Pick<DrawingLessonMetadata, 'id'>
+
+/** Adds a finished lesson to the history. The step it resumes at is left alone. */
+export function recordLessonCompletion(progress: LearningProgress, { id }: LessonId): LearningProgress {
+  if (progress.completedLessonIds.includes(id)) return progress
+  return { ...progress, completedLessonIds: [...progress.completedLessonIds, id] }
+}
+
+/** The slot's attempt is leaving it (Draw again or Delete): the next one starts at the first step, history intact. */
+export function endLessonAttempt(progress: LearningProgress, lesson: LessonId, drawing: SavedPracticeSession | null): LearningProgress {
+  // A finish interrupted before its history was written still counts once the finished drawing leaves the slot.
+  const kept = drawing?.lessonFinished ? recordLessonCompletion(progress, lesson) : progress
+  return { ...kept, stepByLessonId: { ...kept.stepByLessonId, [lesson.id]: 0 } }
+}
+
+/** One archive per finished picture: the same attempt and revision always has the same ID. */
+export function lessonArchiveId(drawing: SavedPracticeSession) {
+  return `keepsake-${drawing.sessionId}-${drawing.createdAt}-${drawing.updatedAt}`
+}
+
+/** The lesson an archive came from, while the archive is still the exact revision its ID names. */
+export function lessonForArchive({ sessionId, createdAt, updatedAt }: SavedPracticeSession) {
+  const prefix = 'keepsake-'
+  const revision = `-${createdAt}-${updatedAt}`
+  if (sessionId.startsWith(prefix) && sessionId.endsWith(revision)) return lessonForSession(sessionId.slice(prefix.length, -revision.length))
+}
+
+/** A lesson slot whose marks were all undone or cleared stays resumable, but it is not a picture for the gallery. */
+export function isEmptyLessonAttempt(session: SavedPracticeSession) {
+  return lessonForSession(session.sessionId) !== undefined && !hasDrawingContent(session)
+}
+
 export function undoLessonStroke(strokes: PracticeStroke[], step: number) {
   const last = strokes.findLastIndex((stroke) => stroke.lessonStep === step)
   return last === -1 ? strokes : [...strokes.slice(0, last), ...strokes.slice(last + 1)]
@@ -36,9 +69,14 @@ export function undoLessonStroke(strokes: PracticeStroke[], step: number) {
 type LessonDrawingRecords = {
   readSessionInQueue: (id: string) => Promise<SavedPracticeSession | null>
   writeSessionInQueue: (drawing: SavedPracticeSession) => Promise<unknown>
-  deleteSessionInQueue: (id: string) => Promise<void>
+  deleteSessionInQueue: (id: string, before: SavedPracticeSession | null) => Promise<void>
 }
 
+/**
+ * The step is reset before the archive exists. So once a stop leaves both the archive and the slot behind, the step
+ * already says which of them is over (`readLessonAttempt` finishes that restart), and a stop before the archive
+ * changes nothing: the finished drawing is still in its slot.
+ */
 export async function preserveLessonDrawing(
   records: LessonDrawingRecords,
   drawing: SavedPracticeSession,
@@ -48,14 +86,15 @@ export async function preserveLessonDrawing(
   if (!isCurrent()) return false
   const latest = await records.readSessionInQueue(drawing.sessionId)
   const original = latest && Date.parse(latest.updatedAt) > Date.parse(drawing.updatedAt) ? latest : drawing
-  const archiveId = `keepsake-${original.sessionId}-${original.createdAt}-${original.updatedAt}`
+  const archiveId = lessonArchiveId(original)
+  if (!isCurrent()) return false
+  await resetProgress()
+  if (!isCurrent()) return false
   if (!await records.readSessionInQueue(archiveId)) {
     if (!isCurrent()) return false
     await records.writeSessionInQueue({ ...original, sessionId: archiveId })
   }
   if (!isCurrent()) return false
-  await resetProgress()
-  if (!isCurrent()) return false
-  await records.deleteSessionInQueue(drawing.sessionId)
+  await records.deleteSessionInQueue(drawing.sessionId, latest)
   return isCurrent()
 }
