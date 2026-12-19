@@ -32,6 +32,7 @@ import { lessonDestination, lessonForSession } from '../learn/lessonPractice'
 import { readDrawingToOpen } from '../learn/lessonStorage'
 import { PictureLineFeedback } from '../picture/PictureLineFeedback'
 import { brushGlyphs } from './brushPresentation'
+import { BrushSizes } from './BrushSizes'
 import { editorSurface } from './canvasFeedback'
 import { DrawingCanvas } from './DrawingCanvas'
 import type { CanvasHandle } from './DrawingCanvas'
@@ -51,13 +52,15 @@ import {
 } from './drawingToolsModel'
 import type { DrawBrushId, DrawingToolPreferences, ResolvedDrawingTools, StrokeBrushId, ToolUnavailableReason } from './drawingToolsModel'
 import { supportsFill } from './fillGuide'
+import { guideName, hasGuide, toggleGuide, withGuideOpacity } from './guideVisibility'
 import { alertChangedElsewhere, alertSaveFailure, alertStartOverFailure, reportSaveRetry } from './saveFeedback'
 import { useDrawSession } from './useDrawSession'
 import type { SaveOutcome } from './useDrawSession'
 
 type Params = PictureParams & { fresh?: '1' }
-type Picker = { kind: 'brushes' } | { kind: 'shades'; index: number; x: number }
-const sideToolsWidth = theme.target.child * 4 + theme.space.lg
+type Picker = { kind: 'brushes' } | { kind: 'sizes' } | { kind: 'shades'; index: number; x: number }
+/** Four tools of at least 65 pt, then the toolbar's own gap before the screen edge. */
+const sideToolsWidth = theme.target.child * 4 + theme.space.lg + theme.space.sm
 
 export default function DrawScreen() {
   const params = useLocalSearchParams<Params>()
@@ -207,6 +210,7 @@ function ActiveDrawing({
   const [toolbarHeight, setToolbarHeight] = useState(0)
   const [fillHint, setFillHint] = useState<string | null>(null)
   const fillAvailable = supportsFill(guideSvg, session.source.kind === 'upload')
+  const pageHasGuide = hasGuide(session.source, guideSvg)
   const [unavailableReason, setUnavailableReason] = useState<ToolUnavailableReason | null>(() => (
     !fillAvailable && initial.brushToolId === 'fill' ? 'unsupported-picture' : null
   ))
@@ -225,6 +229,8 @@ function ActiveDrawing({
   const landscape = width > height
   const floatingSheet = Platform.OS === 'ios' && Platform.isPad
   const sideTools = landscape && !moreOpen
+  // Turning the phone puts all four sizes in the toolbar, so the ones opened over the picture would be a second set.
+  if (picker?.kind === 'sizes' && (sideTools || tablet)) setPicker(null)
   const portraitRail = tablet && !landscape && !moreOpen
   const side = Math.floor(Math.min(room.width, room.height))
   const stackedHeader = !tablet && !landscape && fontScale >= theme.layout.stackedHeaderFontScale
@@ -332,7 +338,8 @@ function ActiveDrawing({
     setMore({
       ...(!isBlank ? {
         guideOpacity: session.guideOpacity,
-        onOpacity: (guideOpacity) => change((value) => ({ ...value, guideOpacity })),
+        guideHint: pageHasGuide && session.guideHidden ? `Move this to show the hidden ${guideName(session).toLowerCase()} again.` : undefined,
+        onOpacity: (guideOpacity) => change((value) => withGuideOpacity(value, guideOpacity)),
         onPaper: async () => {
           const result = await transact(async () => {
             const outcome = await saveLatest()
@@ -416,6 +423,7 @@ function ActiveDrawing({
   }
 
   function pickSize(markerWidth: number) {
+    setPicker(null)
     change((value) => ({ ...value, markerWidth }))
     void drawingToolPreference.update((current) => rememberSizeChoice(current, markerWidth)).catch(() => undefined)
   }
@@ -453,11 +461,13 @@ function ActiveDrawing({
       fillAvailable={fillAvailable}
       canRedo={canRedo}
       busy={busy || deleted}
-      compact={!tablet || fontScale >= theme.layout.stackedHeaderFontScale}
+      compact={!tablet}
       vertical={sideTools}
       onBrushTray={() => setPicker({ kind: 'brushes' })}
+      onSizeTray={() => setPicker({ kind: 'sizes' })}
       onSize={pickSize}
       onTool={pickTool}
+      onGuide={pageHasGuide ? () => change(toggleGuide) : undefined}
       onUndo={undo}
       onRedo={redo}
       onDone={finish}
@@ -529,6 +539,7 @@ function ActiveDrawing({
                 {picker.kind === 'brushes'
                   ? <BrushTray selected={session.brushToolId} fillAvailable={fillAvailable} alternative={trayAlternative}
                       alignRight={sideTools} maxHeight={pickerMaxHeight} onPick={pickTool} />
+                  : picker.kind === 'sizes' ? <BrushSizes session={session} floating onSize={pickSize} />
                   : <ShadeFan selected={session.markerColor} index={picker.index} anchorX={picker.x - insets.left}
                       width={pickerWidth} onPick={(color) => pickColor(color, picker.index)} />}
               </View>

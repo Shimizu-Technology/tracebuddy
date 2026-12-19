@@ -80,6 +80,8 @@ export type SavedPracticeSession = {
   canvasHeight: number
   guideOpacity: number
   guideOnTop: boolean
+  /** The artist hid both guide layers. Absent means visible, as in every older drawing; `guideOpacity` keeps the strength to show again. */
+  guideHidden?: true
   markerColor: string
   markerWidth: number
   brushToolId: BrushToolId
@@ -258,6 +260,7 @@ export function normalizeSavedPracticeSession(value: unknown): SavedPracticeSess
     canvasHeight: typeof session.canvasHeight === 'number' && Number.isFinite(session.canvasHeight) ? Math.max(1, session.canvasHeight) : 1000,
     guideOpacity: typeof session.guideOpacity === 'number' && Number.isFinite(session.guideOpacity) ? clamp(session.guideOpacity, 0.08, 0.66) : 0.24,
     guideOnTop: typeof session.guideOnTop === 'boolean' ? session.guideOnTop : true,
+    ...(session.guideHidden === true ? { guideHidden: true } : {}),
     markerColor: typeof session.markerColor === 'string' ? session.markerColor : defaultMarkerColor,
     markerWidth: typeof session.markerWidth === 'number' && Number.isFinite(session.markerWidth) ? session.markerWidth : 9,
     brushToolId: session.brushToolId && coloringBrushTools.some((tool) => tool.id === session.brushToolId) ? session.brushToolId : 'marker',
