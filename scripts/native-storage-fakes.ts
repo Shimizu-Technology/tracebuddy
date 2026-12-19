@@ -8,6 +8,7 @@ import * as drawingSession from '../mobile/src/data/drawingSession'
 import * as favoritePreference from '../mobile/src/data/favoritePreference'
 import * as imageCompleteness from '../mobile/src/data/imageCompleteness'
 import * as lessonAttempts from '../mobile/src/data/lessonAttempts'
+import * as lessonRestoreReplay from '../mobile/src/data/lessonRestoreReplay'
 import * as libraryReplay from '../mobile/src/data/libraryReplay'
 import * as localSettings from '../mobile/src/data/localSettings'
 import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup'
@@ -166,10 +167,12 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
       './favoritePreference': favoritePreference,
       './imageCompleteness': imageCompleteness,
       './lessonAttempts': lessonAttempts,
+      './lessonRestoreReplay': lessonRestoreReplay,
       './localSettings': localSettings,
       './nativeStorage': native,
       './practiceImageCleanup': practiceImageCleanup,
       './practiceSource': practiceSource,
+      './previousWork': previousWork,
       './storageKeys': storageKeys,
     })
   }

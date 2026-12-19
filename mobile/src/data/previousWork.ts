@@ -104,6 +104,12 @@ export type PreviousWorkOptions = {
  */
 export type UnreadableReport = (reason?: LibraryReplayRepairReason) => void
 
+/**
+ * Whether reading one record failed, its bytes or its content, while the library itself is open. Anything that holds the
+ * library or the drawing back (an unfinished Delete all, restore or upgrade) is not about one record.
+ */
+export const isRecordReadError = (error: unknown) => !isLibraryReplayRepairError(error)
+
 const repairReason = (error: unknown) => isLibraryReplayRepairError(error) ? error.reason : undefined
 
 export function createPreviousWorkStorage(

@@ -359,7 +359,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
    * A write that belongs to this drawing but isn't its record (a lesson's step). If it finds the drawing deleted or
    * replaced, this editor knows it too, exactly as after its own save: the notice shows and `saveCopy` makes a copy.
    */
-  const withLease = useCallback(async (write: (lease: DrawingLease) => Promise<LeasedWriteStatus>) => {
+  const withLease = useCallback(async <Status extends string>(write: (lease: DrawingLease) => Promise<LeasedWriteStatus | Status>) => {
     const token = generation.current
     const held = lease.current!
     const status = await write(held)

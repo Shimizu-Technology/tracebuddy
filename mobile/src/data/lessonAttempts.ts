@@ -18,7 +18,16 @@ export type ActiveLessonAttempt = { id: string; startedAt: string; origin?: stri
 /** `drawing` is the creation time of its drawing, or null if it never had one. `updatedAt` is the revision that ended. */
 export type EndedLessonAttempt = { id: string; drawing: string | null; updatedAt: string | null; origin?: string }
 export type LessonAttemptRecord = { active: ActiveLessonAttempt; ended: EndedLessonAttempt[] }
-export type LessonProgress = LearningProgress & { lessonAttempts?: { version: 1; byLessonId: Record<string, LessonAttemptRecord> } }
+/**
+ * A Draw again or Delete that reset the lesson's step and hasn't confirmed yet that `drawing` (its creation time) left the
+ * lesson. It is written with that step and cleared afterwards, so what is unfinished never has to be guessed from the
+ * step, which other writes can change. `before` is what a Delete that fails gives back. It stays on this device.
+ */
+export type UnfinishedLesson = { action: 'restart'; drawing: string } | { action: 'delete'; drawing: string; before: LessonPlace }
+export type LessonProgress = LearningProgress & {
+  lessonAttempts?: { version: 1; byLessonId: Record<string, LessonAttemptRecord> }
+  unfinishedLessons?: Record<string, UnfinishedLesson>
+}
 /** One lesson's part of the saved progress. */
 export type LessonPlace = { step?: number; record?: LessonAttemptRecord }
 
@@ -66,11 +75,28 @@ function lessonsSharingAttempts(records: Iterable<readonly [lessonId: string, re
   return mixed
 }
 
+function parseUnfinishedLesson(value: unknown): UnfinishedLesson | null {
+  const { action, drawing, before } = (value ?? {}) as { action?: unknown; drawing?: unknown; before?: LessonPlace }
+  if (!isTime(drawing)) return null
+  if (action === 'restart') return { action, drawing }
+  if (action !== 'delete' || !before || typeof before !== 'object') return null
+  const { step, record: saved } = before
+  if (step !== undefined && (!Number.isInteger(step) || step < 0)) return null
+  const record = saved === undefined ? undefined : parseLessonAttemptRecord(saved)
+  if (record === null) return null
+  return { action: 'delete', drawing, before: { ...(step === undefined ? {} : { step }), ...(record ? { record } : {}) } }
+}
+
 /** The saved progress with its attempt records. A damaged one is dropped, and that lesson is read as an older app's. */
 export function parseLessonProgress(raw: string | null): LessonProgress {
-  const progress = parseLearningProgress(raw)
+  const plain = parseLearningProgress(raw)
   let saved: unknown
-  try { saved = raw ? JSON.parse(raw) : null } catch { return progress }
+  try { saved = raw ? JSON.parse(raw) : null } catch { return plain }
+  const unfinished = Object.entries((saved as LessonProgress | null)?.unfinishedLessons ?? {}).flatMap(([id, value]) => {
+    const action = drawingLessonById(id) && parseUnfinishedLesson(value)
+    return action ? [[id, action] as const] : []
+  })
+  const progress: LessonProgress = unfinished.length ? { ...plain, unfinishedLessons: Object.fromEntries(unfinished) } : plain
   const attempts = (saved as LessonProgress | null)?.lessonAttempts as { version?: unknown; byLessonId?: unknown } | undefined
   if (attempts?.version !== 1 || !attempts.byLessonId || typeof attempts.byLessonId !== 'object') return progress
   const byLessonId: Record<string, LessonAttemptRecord> = {}
@@ -104,6 +130,28 @@ export function withLessonPlace({ lessonAttempts, ...progress }: LessonProgress,
     ...progress, stepByLessonId: { ...progress.stepByLessonId, ...(step === undefined ? {} : { [lessonId]: step }) },
     ...(Object.keys(byLessonId).length ? { lessonAttempts: { version: 1, byLessonId } } : {}),
   }
+}
+
+export function withUnfinishedLesson({ unfinishedLessons, ...progress }: LessonProgress, lessonId: string, action?: UnfinishedLesson): LessonProgress {
+  const left = { ...unfinishedLessons }
+  if (action) left[lessonId] = action
+  else delete left[lessonId]
+  return { ...progress, ...(Object.keys(left).length ? { unfinishedLessons: left } : {}) }
+}
+
+/**
+ * The lesson's progress now that its slot is known to hold `drawing`. A Delete that couldn't remove its drawing gives back
+ * the step and record it reset. A Draw again that is still waiting to empty the slot belongs at the first step, whatever
+ * changed the step since. Once another drawing, or none, is there, the action is over. The same object: nothing to settle.
+ */
+export function settleUnfinishedLesson(progress: LessonProgress, lessonId: string, drawing: SavedPracticeSession | null): LessonProgress {
+  const unfinished = progress.unfinishedLessons?.[lessonId]
+  if (!unfinished) return progress
+  const waiting = unfinished.drawing === drawing?.createdAt
+  if (waiting && unfinished.action === 'delete') return withLessonPlace(withUnfinishedLesson(progress, lessonId), lessonId, unfinished.before)
+  if (!waiting || !endedInRecord(progress.lessonAttempts?.byLessonId[lessonId], drawing!)) return withUnfinishedLesson(progress, lessonId)
+  if (progress.stepByLessonId[lessonId] === 0) return progress
+  return { ...progress, stepByLessonId: { ...progress.stepByLessonId, [lessonId]: 0 } }
 }
 
 /** Whether this record can be saved for a lesson whose drawing was created at `drawing`: it would be read back unchanged. */
@@ -193,6 +241,17 @@ export function continueLessonAttempt(record: LessonAttemptRecord, drawing: Save
   }
 }
 
+/**
+ * Whether `archive` was made from `slot` as it is now, or from a later revision, so nothing is lost when the slot is
+ * emptied. Its ID names the revision it was made from. An earlier one can lack the slot's last marks, however new the
+ * marks made in the archive since are.
+ */
+export function archiveCovers(archive: SavedPracticeSession, slot: SavedPracticeSession) {
+  const parts = lessonArchiveParts(archive.sessionId)
+  if (!parts || parts.createdAt !== slot.createdAt || !isSameLessonDrawing(archive, slot)) return false
+  return Date.parse(parts.endedAt) >= Date.parse(slot.updatedAt) || lessonDrawingOrigin(archive) === lessonDrawingOrigin(slot)
+}
+
 /** The record says Draw again ended exactly this revision. Later marks mean the drawing went on instead. */
 export function endedInRecord(record: LessonAttemptRecord | undefined, drawing: SavedPracticeSession) {
   const ref = record?.ended.find((ended) => ended.drawing === drawing.createdAt)
@@ -238,17 +297,20 @@ export function lessonSide({ slot, archives, record, step, damaged = false }: {
 
   if (slot) {
     const archive = archives.find(({ createdAt }) => createdAt === slot.createdAt)
-    const exact = archive?.sessionId === lessonArchiveId(slot) && slot.lessonFinished === true
+    // Without a record only an older app's Draw again can have left this. A record that doesn't say the drawing ended
+    // means it belongs here, even next to an identical archive: a restore can put it there.
+    const exact = !record && archive?.sessionId === lessonArchiveId(slot) && slot.lessonFinished === true
       && lessonDrawingOrigin(archive) === lessonDrawingOrigin(slot)
     const recorded = !damaged && archive !== undefined && endedInRecord(record, slot)
-    if (!damaged && (step ?? 0) === 0 && ((exact && step === 0) || recorded)) {
+    const covered = recorded && archives.some((candidate) => archiveCovers(candidate, slot))
+    if (!damaged && (step ?? 0) === 0 && ((exact && step === 0) || covered)) {
       const active = recorded && record ? { ...record.active, drawing: null } : successor(slot.createdAt, slot.updatedAt)
       return { ...side, slot: null, leftover: slot, active, ended: endedWith(record?.ended ?? []) }
     }
     const others = (refs: EndedLessonAttempt[]) => refs.filter(({ drawing }) => drawing !== slot.createdAt)
     const first = { id: firstAttemptId(slot.createdAt), startedAt: slot.createdAt, drawing: slot.createdAt }
     // A later step with the ended drawing in the slot: the newer attempt's drawing is gone and an old copy shows through.
-    if (damaged || recorded) return { ...side, active: first, ended: others(archived), problem: true }
+    if (damaged || (recorded && step)) return { ...side, active: first, ended: others(archived), problem: true }
     const current = record && continueLessonAttempt(record, slot)
     return {
       ...side,
