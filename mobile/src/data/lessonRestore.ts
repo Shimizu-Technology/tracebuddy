@@ -2,8 +2,8 @@
 // that belongs with the active one. Nothing is written here until the whole lesson is decided, and then it is one change.
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import type { DrawingLessonMetadata } from '../../../shared/lessons/drawingLessons'
-import { lessonArchiveId } from '../features/learn/lessonPractice'
-import { hasDrawingContent } from './drawingSession'
+import { laterRevision, lessonArchiveId } from '../features/learn/lessonPractice'
+import { hasDrawingContent, holdsDrawing } from './drawingSession'
 import {
   attemptOf, decideLessonRole, isSameLessonDrawing, isSoundLessonRecord, lessonArchiveParts, lessonDrawingOrigin, lessonDrawingRole, lessonPlace,
   lessonSide, mergeLessonRecord, sameLessonPlace, withArchiveOrigins,
@@ -112,13 +112,20 @@ export async function restoreLesson(
   let slot = role.active === 'incoming' ? null : role.active === 'conflict' ? here : local.slot
   let step = placeBefore.step
 
-  // This device's attempt leaves the slot: its drawing goes to its one archive.
+  // This device's attempt leaves the slot: its drawing goes to its one archive. When each has marks the other lacks, no
+  // date makes it right to drop either, so the drawing gets an archive of its own.
+  let ownArchiveToo: SavedPracticeSession | null = null
   if (role.active === 'incoming' && local.slot && hasDrawingContent(local.slot)) {
     const { createdAt, updatedAt } = local.slot
     const archive = kept.get(createdAt)
-    if (!archive?.current || Date.parse(updatedAt) > Date.parse(archive.current.updatedAt)) {
+    const known = archive?.current
+    const edited = known && lessonArchiveParts(archive.id)?.endedAt !== known.updatedAt
+    if (!known || (Date.parse(updatedAt) > Date.parse(known.updatedAt) && (!edited || holdsDrawing(local.slot, known)))) {
       const id = archive?.id ?? theirs.find((drawing) => drawing.createdAt === createdAt)?.sessionId ?? lessonArchiveId(local.slot)
       kept.set(createdAt, { id, current: local.slot })
+    } else if (!archives.some((candidate) => holdsDrawing(candidate, local.slot!))) {
+      ownArchiveToo = local.slot
+      while (before.has(lessonArchiveId(ownArchiveToo))) ownArchiveToo = laterRevision(ownArchiveToo)
     }
   }
 
@@ -186,6 +193,7 @@ export async function restoreLesson(
     if ((session && io.drawingDigest(session)) !== earlier) records.push({ sessionId, before: earlier, session })
   }
   for (const { id, current } of kept.values()) if (current) write(id, current)
+  if (ownArchiveToo) write(lessonArchiveId(ownArchiveToo), ownArchiveToo)
   if (slot || !slotUnreadable) write(slotId, slot)
   const placeAfter: LessonPlace = { ...(step === undefined ? {} : { step }), ...(record ? { record } : {}) }
   let committed = true

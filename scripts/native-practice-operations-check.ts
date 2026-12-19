@@ -9,6 +9,7 @@ import { createPreviousWorkStorage, openDrawingLease, previousWorkSessionKey, se
 import { learningProgressKey, lessonMutedKey, previousWorkIndexKey } from '../mobile/src/data/storageKeys'
 import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
 import * as lessonAttempts from '../mobile/src/data/lessonAttempts'
+import { nextEditTime } from '../mobile/src/data/drawingSession'
 import type { SavedPracticeSession } from '../mobile/practiceStorageModel.ts'
 import { createOperationQueue, followLatestSave, operationGuard, shouldPersistResume, writeIfCurrent } from '../mobile/practiceOperations.ts'
 import { createPracticePreviewCache } from '../mobile/practicePreviewCache.ts'
@@ -204,6 +205,7 @@ function mountDrawSession(io: {
         hasDrawingContent: () => true,
         newDrawing: () => ({ ...initial, sessionId: 'after-clear' }),
         drawingCopy: (session: SavedPracticeSession) => ({ ...session, sessionId: `${session.sessionId}-copy` }),
+        nextEditTime,
         openDrawingLease: (id: string, committed: unknown): Lease => ({ id, base: committed ? 'opened' : null, unconfirmed: null }),
         checkDrawing: async () => 'saved',
         async readStampChange(lease: Lease) {

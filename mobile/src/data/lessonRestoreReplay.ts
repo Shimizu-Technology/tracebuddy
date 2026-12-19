@@ -2,11 +2,11 @@
 // is staged in the library journal first, so a stop or a full device at any write finishes on the next read instead of
 // leaving one attempt's drawing at another attempt's step. previousWork.ts runs it inside the library queue.
 import type { SavedPracticeSession } from '../../practiceStorageModel'
-import { lessonArchiveId } from '../features/learn/lessonPractice'
-import { hasDrawingContent } from './drawingSession'
+import { laterRevision, lessonArchiveId } from '../features/learn/lessonPractice'
+import { hasDrawingContent, holdsDrawing } from './drawingSession'
 import {
   isSameLessonDrawing, isSoundLessonRecord, lessonArchiveParts, lessonPlace, parseLessonProgress, sameLessonPlace, withActiveDrawing, withLessonPlace,
-  withRestartedLesson,
+  withRestartedLesson, withUnfinishedLesson,
 } from './lessonAttempts'
 import type { LessonPlace, LessonProgress } from './lessonAttempts'
 import { digestReplayPayload } from './libraryReplay'
@@ -83,12 +83,18 @@ export function createLessonRestoreReplay(deps: {
 
   const readProgress = async () => parseLessonProgress(await deps.storage.getItem(learningProgressKey))
 
-  async function writePlace(lessonId: string, place: LessonPlace, completed: boolean) {
+  /**
+   * `slotSettled`: the change decided what the slot holds. A Draw again or Delete marked unfinished before that is over
+   * then, in the same write: if its mark stayed, it would act on the restored drawing (`settleUnfinishedLesson`).
+   */
+  async function writePlace(lessonId: string, place: LessonPlace, completed: boolean, slotSettled: boolean) {
     const progress = await readProgress()
     const history = progress.completedLessonIds
     const adds = completed && !history.includes(lessonId)
-    if (!adds && sameLessonPlace(lessonPlace(progress, lessonId), place)) return
-    const value = JSON.stringify(withLessonPlace({ ...progress, completedLessonIds: adds ? [...history, lessonId] : history }, lessonId, place))
+    const clears = slotSettled && progress.unfinishedLessons?.[lessonId] !== undefined
+    if (!adds && !clears && sameLessonPlace(lessonPlace(progress, lessonId), place)) return
+    const settled = clears ? withUnfinishedLesson(progress, lessonId) : progress
+    const value = JSON.stringify(withLessonPlace({ ...settled, completedLessonIds: adds ? [...history, lessonId] : history }, lessonId, place))
     await deps.storage.setItem(learningProgressKey, value)
     if (await deps.storage.getItem(learningProgressKey) !== value) throw new Error(`Lesson progress for ${lessonId} failed readback verification`)
   }
@@ -104,16 +110,23 @@ export function createLessonRestoreReplay(deps: {
     await deps.writeVerified(session)
   }
 
-  /** Puts an attempt's drawing that doesn't stay in the lesson in My drawings: in its one archive, if it has one. */
+  /**
+   * Puts an attempt's drawing that doesn't stay in the lesson in My drawings: in its one archive, if it has one. An archive
+   * that isn't older but lacks some of its marks stays as it is, and the drawing gets its own.
+   */
   async function archive(operationId: string, lessonId: string, drawing: SavedPracticeSession) {
     if (!hasDrawingContent(drawing)) return
     for (const id of await deps.listIds()) {
       const parts = lessonArchiveParts(id)
       if (parts?.lesson.id !== lessonId || parts.createdAt !== drawing.createdAt) continue
       const known = (await look(id)).drawing
-      if (known && isSameLessonDrawing(known, drawing)) return isNewer(drawing, known) ? writeArchive(operationId, { ...drawing, sessionId: id }) : undefined
+      if (!known || !isSameLessonDrawing(known, drawing)) continue
+      if (isNewer(drawing, known)) return writeArchive(operationId, { ...drawing, sessionId: id })
+      if (holdsDrawing(known, drawing)) return
     }
-    await writeArchive(operationId, { ...drawing, sessionId: lessonArchiveId({ ...drawing, sessionId: lessonSlotId(lessonId) }) })
+    let own = { ...drawing, sessionId: lessonSlotId(lessonId) }
+    for (let taken = await look(lessonArchiveId(own)); taken.drawing; taken = await look(lessonArchiveId(own))) own = laterRevision(own)
+    await writeArchive(operationId, { ...own, sessionId: lessonArchiveId(own) })
   }
 
   /**
@@ -219,7 +232,7 @@ export function createLessonRestoreReplay(deps: {
       if (planned.before !== null || now.state !== null) await deps.removeRecordVerified(slotId)
       if (incoming) await deps.writeVerified(incoming)
     }
-    await writePlace(lessonId, kept ?? after, completed)
+    await writePlace(lessonId, kept ?? after, completed, planned !== undefined)
     return 'done'
   }
 
@@ -232,7 +245,7 @@ export function createLessonRestoreReplay(deps: {
     try { change = parse(raw, lessonId) } catch {
       // Nothing says how far it got. A blank lesson at least starts at its first step.
       const place = lessonPlace(await readProgress(), lessonId)
-      if (place.step && (await look(lessonSlotId(lessonId))).state === null) await writePlace(lessonId, { ...place, step: 0 }, false)
+      if ((await look(lessonSlotId(lessonId))).state === null) await writePlace(lessonId, place.step ? { ...place, step: 0 } : place, false, true)
       return 'abandoned'
     }
     return execute(operationId, change)

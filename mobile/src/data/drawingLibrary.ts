@@ -62,7 +62,7 @@ export async function saveNewDrawing(session: SavedPracticeSession) {
   return await saveDrawing(session, openDrawingLease(session.sessionId, null)) === 'saved'
 }
 
-export { drawingCopy, hasDrawingContent, newDrawing } from './drawingSession'
+export { drawingCopy, hasDrawingContent, newDrawing, nextEditTime } from './drawingSession'
 export { openDrawingLease } from './previousWork'
 export type { DrawingLease } from './previousWork'
 

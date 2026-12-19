@@ -17,7 +17,7 @@ import {
 } from '../../data/nativeStorage'
 import { learningProgressKey, lessonMutedKey } from '../../data/storageKeys'
 import {
-  endLessonAttempt, lessonArchiveId, lessonForArchive, lessonForSession, lessonSessionId, preserveLessonDrawing, recordLessonCompletion, recordLessonProgress,
+  endLessonAttempt, lessonArchiveId, lessonForSession, lessonSessionId, preserveLessonDrawing, recordLessonCompletion, recordLessonProgress,
 } from './lessonPractice'
 
 type LessonId = Pick<DrawingLessonMetadata, 'id'>
@@ -39,12 +39,13 @@ async function clearUnfinishedInQueue(lesson: LessonId) {
   } catch { /* It is only acted on while that same drawing is still in the lesson. */ }
 }
 
-const isArchiveOf = (archive: SavedPracticeSession, slot: SavedPracticeSession) =>
-  archive.sessionId === lessonArchiveId(slot) && drawingSignature({ ...archive, sessionId: slot.sessionId }) === drawingSignature(slot)
+/** `archive` was made from the slot as it is now, and still has everything in it. It may have been colored since. */
+const isArchiveOf = (archive: SavedPracticeSession, slot: SavedPracticeSession) => archiveCovers(archive, slot)
+  || (archive.sessionId === lessonArchiveId(slot) && drawingSignature({ ...archive, sessionId: slot.sessionId }) === drawingSignature(slot))
 
 /**
  * An older app's Draw again, which kept no record, that stopped between its archive and emptying the slot. All three have
- * to agree: the archive has this exact revision's ID, its content is the slot's, and the step was already reset. Anything
+ * to agree: the archive has this exact revision's ID, it has everything in the slot, and the step was already reset. Anything
  * less is left alone: an archive that can't be read never justifies removing, or holding back, the readable copy.
  */
 async function readOlderRestartArchiveInQueue(drawing: SavedPracticeSession) {
@@ -93,7 +94,8 @@ async function settleLessonAttemptInQueue(lesson: LessonId, drawing: SavedPracti
   const progress = drawing?.lessonFinished ? recordLessonCompletion(saved, lesson) : saved
   if (progress !== saved) await writeLessonProgressInQueue(progress)
   // Settling alone can wait: it comes out the same at the next read, and a full device can still open the lesson.
-  else if (saved !== stored) await writeLessonProgressInQueue(saved).catch(() => undefined)
+  // Not when the slot is emptied next: without the reset, the lesson would reopen blank at a later step.
+  else if (saved !== stored) await writeLessonProgressInQueue(saved).catch((error: unknown) => { if (archive) throw error })
   if (!drawing || !archive) return { drawing, progress, archive: null }
   await previousWorkStorage.deleteSessionInQueue(drawing.sessionId, drawing)
   await clearUnfinishedInQueue(lesson)
@@ -111,16 +113,14 @@ export function readLessonAttempt(lesson: LessonId) {
 
 /**
  * My drawings shows one tile for a finished picture whose Draw again was interrupted: the restart is finished here, so
- * the slot is gone. If that fails for now, the slot's identical tile is still left out. Opening or deleting the archive
+ * the slot is gone. If that fails for now, the slot's tile is still left out. Opening or deleting the archive
  * settles it first, so nothing the child does to the remaining tile can hide the restart from the lesson.
  */
 export async function settleInterruptedRestarts(sessions: SavedPracticeSession[]) {
-  const byId = new Map(sessions.map((session) => [session.sessionId, session]))
   const over = new Set<string>()
   for (const slot of sessions) {
     const lesson = slot.lessonFinished && lessonForSession(slot.sessionId)
-    const archive = lesson && byId.get(lessonArchiveId(slot))
-    if (!lesson || !archive || !isArchiveOf(archive, slot)) continue
+    if (!lesson || !sessions.some((archive) => isArchiveOf(archive, slot))) continue
     const left = await readLessonAttempt(lesson).then(({ drawing }) => drawing !== null, () => false)
     if (!left) over.add(slot.sessionId)
   }
@@ -142,7 +142,7 @@ async function mayAwaitArchiveInQueue(lesson: LessonId, archive: SavedPracticeSe
  * waits for the preferences queue itself, so it must not be called from inside that one.
  */
 export async function settleArchivedRestartFromLibraryQueue(archive: SavedPracticeSession) {
-  const lesson = lessonForArchive(archive)
+  const lesson = lessonArchiveParts(archive.sessionId)?.lesson // An older app can have colored it since.
   if (!lesson) return
   let slot: SavedPracticeSession | null
   try { slot = await previousWorkStorage.readSessionInQueue(lessonSessionId(lesson)) } catch (error) {

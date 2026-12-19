@@ -19,7 +19,7 @@ import {
   artFavoritePreference, previousWorkStorage, queueDrawingPreferencesOperation, readLocalSettingInQueue, writeLocalSettingInQueue,
 } from './nativeStorage'
 import { drawingImageUris } from './practiceImageCleanup'
-import { isRecordReadError } from './previousWork'
+import { isUnreadableDrawingRecordError } from './previousWork'
 import { createPracticeSessionId, keepsakeImageFolder, practiceImageFolder, rebasePracticeImageUri } from './practiceSource'
 import { artFavoritesKey, drawingPreferencesKey, learningProgressKey } from './storageKeys'
 
@@ -42,14 +42,15 @@ function settleLessons(progress: LessonProgress, drawings: ReadonlyMap<string, S
 
 /**
  * Lesson progress for a restore. It is settled on disk first, so the step a failed Delete still owes the lesson is there
- * when the restore compares and replaces it. A drawing that can't be read leaves its lesson as it is.
+ * when the restore compares and replaces it. A damaged drawing leaves its lesson as it is. Any other read error stops the
+ * restore so it can be tried again: what is still unfinished has to be known before the lesson is replaced.
  */
 async function readSettledLessonProgress() {
   const progress = parseLessonProgress(await readLocalSettingInQueue(learningProgressKey))
   const drawings = new Map<string, SavedPracticeSession | null>()
   for (const id of Object.keys(progress.unfinishedLessons ?? {})) {
     await previousWorkStorage.readSessionInQueue(lessonSlotId(id)).then((drawing) => { drawings.set(id, drawing) }, (error: unknown) => {
-      if (!isRecordReadError(error)) throw error
+      if (!isUnreadableDrawingRecordError(error)) throw error
     })
   }
   const settled = settleLessons(progress, drawings)

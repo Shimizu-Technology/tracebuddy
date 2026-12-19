@@ -9,6 +9,7 @@ import type { LearningProgress } from '../../../shared'
 import { undatedDrawingTime } from '../../practiceStorageModel'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { lessonArchiveId } from '../features/learn/lessonPractice'
+import { holdsDrawing } from './drawingSession'
 import { digestReplayPayload } from './libraryReplay'
 import { parseLearningProgress } from './localSettings'
 import { mapDrawingImageUris } from './practiceImageCleanup'
@@ -121,13 +122,19 @@ export function withLessonRecord(progress: LessonProgress, lessonId: string, rec
   return { ...progress, lessonAttempts: { version: 1, byLessonId: { ...progress.lessonAttempts?.byLessonId, [lessonId]: record } } }
 }
 
-/** Exactly this place. Without a record, the lesson is read as an older app's from now on. */
+/**
+ * Exactly this place. Without a step it has none: step 0 could say that the lesson was started over. Without a record, the
+ * lesson is read as an older app's from now on.
+ */
 export function withLessonPlace({ lessonAttempts, ...progress }: LessonProgress, lessonId: string, { step, record }: LessonPlace): LessonProgress {
   const byLessonId = { ...lessonAttempts?.byLessonId }
   if (record) byLessonId[lessonId] = record
   else delete byLessonId[lessonId]
+  const stepByLessonId = { ...progress.stepByLessonId }
+  if (step === undefined) delete stepByLessonId[lessonId]
+  else stepByLessonId[lessonId] = step
   return {
-    ...progress, stepByLessonId: { ...progress.stepByLessonId, ...(step === undefined ? {} : { [lessonId]: step }) },
+    ...progress, stepByLessonId,
     ...(Object.keys(byLessonId).length ? { lessonAttempts: { version: 1, byLessonId } } : {}),
   }
 }
@@ -244,15 +251,20 @@ export function continueLessonAttempt(record: LessonAttemptRecord, drawing: Save
 /**
  * Whether `archive` was made from `slot` as it is now, or from a later revision, so nothing is lost when the slot is
  * emptied. Its ID names the revision it was made from. An earlier one can lack the slot's last marks, however new the
- * marks made in the archive since are.
+ * marks made in the archive since are. Time alone never says so, because a clock can move back: an archive nobody edited
+ * has to be the same drawing, and one that was edited has to have every mark in the slot.
  */
 export function archiveCovers(archive: SavedPracticeSession, slot: SavedPracticeSession) {
   const parts = lessonArchiveParts(archive.sessionId)
   if (!parts || parts.createdAt !== slot.createdAt || !isSameLessonDrawing(archive, slot)) return false
-  return Date.parse(parts.endedAt) >= Date.parse(slot.updatedAt) || lessonDrawingOrigin(archive) === lessonDrawingOrigin(slot)
+  if (lessonDrawingOrigin(archive) === lessonDrawingOrigin(slot)) return true
+  return archive.updatedAt !== parts.endedAt && Date.parse(parts.endedAt) >= Date.parse(slot.updatedAt) && holdsDrawing(archive, slot)
 }
 
-/** The record says Draw again ended exactly this revision. Later marks mean the drawing went on instead. */
+/**
+ * The record says Draw again ended this revision. Later marks mean the drawing went on instead, but a clock that moved back
+ * can hide them, so this never justifies removing the drawing: only `archiveCovers` does.
+ */
 export function endedInRecord(record: LessonAttemptRecord | undefined, drawing: SavedPracticeSession) {
   const ref = record?.ended.find((ended) => ended.drawing === drawing.createdAt)
   return Boolean(ref?.updatedAt) && Date.parse(drawing.updatedAt) <= Date.parse(ref!.updatedAt!)
@@ -296,12 +308,11 @@ export function lessonSide({ slot, archives, record, step, damaged = false }: {
   const successor = (createdAt: string, endedAt: string) => ({ ...emptySuccessor(createdAt, endedAt), inferred: true as const })
 
   if (slot) {
-    const archive = archives.find(({ createdAt }) => createdAt === slot.createdAt)
     // Without a record only an older app's Draw again can have left this. A record that doesn't say the drawing ended
     // means it belongs here, even next to an identical archive: a restore can put it there.
-    const exact = !record && archive?.sessionId === lessonArchiveId(slot) && slot.lessonFinished === true
-      && lessonDrawingOrigin(archive) === lessonDrawingOrigin(slot)
-    const recorded = !damaged && archive !== undefined && endedInRecord(record, slot)
+    const exact = !record && slot.lessonFinished === true && archives.some((candidate) =>
+      candidate.sessionId === lessonArchiveId(slot) && lessonDrawingOrigin(candidate) === lessonDrawingOrigin(slot))
+    const recorded = !damaged && archives.some(({ createdAt }) => createdAt === slot.createdAt) && endedInRecord(record, slot)
     const covered = recorded && archives.some((candidate) => archiveCovers(candidate, slot))
     if (!damaged && (step ?? 0) === 0 && ((exact && step === 0) || covered)) {
       const active = recorded && record ? { ...record.active, drawing: null } : successor(slot.createdAt, slot.updatedAt)
