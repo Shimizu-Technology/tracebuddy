@@ -12,7 +12,7 @@ import { cleanupDrawingImagesInQueue } from './drawingImageFiles'
 import { parseLegacyFavoritePreferences } from './favoritePreference'
 import { parseLearningProgress } from './localSettings'
 import {
-  artFavoritePreference, previousWorkStorage, queueDrawingPreferencesOperation, readLocalSetting, writeLocalSettingInQueue,
+  artFavoritePreference, previousWorkStorage, queueDrawingPreferencesOperation, readLocalSettingInQueue, writeLocalSettingInQueue,
 } from './nativeStorage'
 import { drawingImageUris } from './practiceImageCleanup'
 import { createPracticeSessionId, keepsakeImageFolder, practiceImageFolder, rebasePracticeImageUri } from './practiceSource'
@@ -20,9 +20,9 @@ import { artFavoritesKey, drawingPreferencesKey, learningProgressKey } from './s
 
 async function readBackupSettings() {
   const [progress, art, legacy] = await Promise.all([
-    readLocalSetting(learningProgressKey).then(parseLearningProgress),
+    readLocalSettingInQueue(learningProgressKey).then(parseLearningProgress),
     artFavoritePreference.readInQueue(),
-    readLocalSetting(drawingPreferencesKey).then(parseLegacyFavoritePreferences),
+    readLocalSettingInQueue(drawingPreferencesKey).then(parseLegacyFavoritePreferences),
   ])
   return { progress, artFavorites: art, legacyFavorites: legacy.favoriteIds, preferences: legacy }
 }
@@ -99,6 +99,9 @@ export async function pickAndRestoreDrawingBackup() {
   if (!root) throw new Error('App storage is unavailable')
   const directories = { drawing: `${root}${practiceImageFolder}/`, keepsake: `${root}${keepsakeImageFolder}/` }
   return previousWorkStorage.queuePreviousWorkWrite(() => queueDrawingPreferencesOperation(async () => {
+    // Admission comes first, inside both queues, before any drawing, image or setting is written or a favorite list
+    // is migrated: even a backup with no drawings waits while a clear or any other library work is unfinished.
+    await previousWorkStorage.admitLibraryInQueue()
     const imageCandidates = new Set<string>()
     try {
       return await mergeDrawingBackup(backup, {

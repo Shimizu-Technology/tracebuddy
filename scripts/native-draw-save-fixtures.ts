@@ -143,8 +143,10 @@ export async function savedDrawing(library: DrawingLibrary, initial = blank()) {
 export function loadLessonStorage(rows: ReturnType<typeof asyncStorage>, storage: ReturnType<typeof openLibrary>['storage']) {
   return loadHookModule<typeof import('../mobile/src/features/learn/lessonStorage')>('mobile/src/features/learn/lessonStorage.ts', {
     '@react-native-async-storage/async-storage': { __esModule: true, default: rows },
+    '../../../practiceOperations': practiceOperations,
     '../../data/localSettings': { parseLearningProgress },
-    '../../data/nativeStorage': { previousWorkStorage: storage, queueDrawingPreferencesOperation: practiceOperations.createOperationQueue(), readLocalSetting: rows.getItem },
+    '../../data/nativeStorage': { previousWorkStorage: storage, queueDrawingPreferencesOperation: practiceOperations.createOperationQueue(), readLocalSetting: rows.getItem,
+      readLocalSettingInQueue: rows.getItem, writeLocalSettingInQueue: rows.setItem },
     '../../data/previousWork': previousWork,
     '../../data/storageKeys': storageKeys,
     './lessonPractice': lessonPractice,

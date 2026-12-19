@@ -1,0 +1,30 @@
+// The 1.x screen's cached editor during a confirmed Clear all. mobile/App.tsx keeps the last opened drawing in a ref
+// so Back can return to it. Once a grown-up confirms Clear all that copy is stale: Back must not mount it while the
+// clear runs, and a committed clear that failed part way (and finishes on the next settle) must not leave it editable.
+import { isLibraryReplayRepairError } from './libraryReplay'
+
+/** True only for the failure that proves nothing was removed: the clear marker never became durable. */
+export function clearRemovedNothing(error: unknown) {
+  return isLibraryReplayRepairError(error) && error.reason === 'clear-not-started'
+}
+
+/**
+ * Takes the cached drawing away at confirmation. `settle` hands it back only after a proven precommit failure, and
+ * only when nothing else took its place meanwhile. Any other outcome, including a failure after the marker was
+ * saved, leaves it gone: replay will finish removing it.
+ */
+export function beginLegacyClear<T>(cached: { current: T | null }) {
+  const snapshot = cached.current
+  cached.current = null
+  return {
+    settle(error?: unknown) {
+      if (error !== undefined && clearRemovedNothing(error) && cached.current === null) cached.current = snapshot
+      return cached.current
+    },
+  }
+}
+
+/** Back and other routes to cached artwork wait while a clear runs. */
+export function cachedWorkReachable(clearInProgress: boolean) {
+  return !clearInProgress
+}

@@ -1,5 +1,5 @@
 import { useFocusEffect } from 'expo-router'
-import { useCallback, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { useWindowDimensions } from 'react-native'
 
 import type { OperationGuard } from '../../practiceOperations'
@@ -10,6 +10,7 @@ import { drawingCopy, hasDrawingContent } from './drawingSession'
 import { drawingSignature, leaseAfterOwnRemoval, leaseRevoked, openDrawingLease } from './previousWork'
 import type { DrawingLease, LeaseStatus } from './previousWork'
 import { drawingImageUris } from './practiceImageCleanup'
+import type { LibraryReplayRepairReason } from './libraryReplay'
 
 export function readDrawing(sessionId: string) {
   return previousWorkStorage.readPreviousWorkSession(sessionId)
@@ -119,26 +120,56 @@ export function useDrawingLibrary() {
   const { width, height } = useWindowDimensions()
   const [drawings, setDrawings] = useState<SavedPracticeSession[]>()
   const [failed, setFailed] = useState(false)
-  const [reloadToken, setReloadToken] = useState(0)
+  // Set when unfinished library work holds drawings back, so the screen doesn't point to a restore that can't run.
+  const [blockedBy, setBlockedBy] = useState<LibraryReplayRepairReason>()
+  // A read is running. The last result, its notice and its cause stay until the read settles.
+  const [refreshing, setRefreshing] = useState(false)
+  const retry = useRef<(() => Promise<void>) | null>(null)
 
   useFocusEffect(useCallback(() => {
     let current = true
-    if (reloadToken) setFailed(false)
+    let pending = false
     // Match the legacy migration's dimensions for pre-v2 pixel paths.
     const legacySize = { width: Math.max(1, width - 20), height: Math.max(430, height - 280) }
-    let unreadable = false
-    void previousWorkStorage.loadPreviousWorkSessionsWithLegacyMigration(legacySize, () => current, () => { unreadable = true }).then((sessions) => {
-      if (current) {
+
+    async function load() {
+      if (!current || pending) return
+      pending = true
+      setRefreshing(true)
+      let unreadable = false
+      let reason: LibraryReplayRepairReason | undefined
+      const onUnreadable = (cause?: LibraryReplayRepairReason) => {
+        unreadable = true
+        if (cause === 'corrupt-clear-marker' || !reason) reason = cause
+      }
+      try {
+        const sessions = await previousWorkStorage.loadPreviousWorkSessionsWithLegacyMigration(legacySize, () => current, onUnreadable)
+        if (!current) return
         setDrawings(sessions)
         setFailed(unreadable)
-        if (!orphanSweepStarted) {
+        setBlockedBy(reason)
+        if (!unreadable && !orphanSweepStarted) {
           orphanSweepStarted = true
           void cleanupOrphanedDrawingImages()
         }
+      } catch {
+        if (!current) return
+        setFailed(true)
+        // A read that failed without naming a cause keeps the last one: a restore is never offered while held.
+        setBlockedBy((previous) => reason ?? previous)
+      } finally {
+        pending = false
+        if (current) setRefreshing(false)
       }
-    }).catch(() => { if (current) setFailed(true) })
-    return () => { current = false }
-  }, [width, height, reloadToken]))
+    }
 
-  return { drawings, failed, reload: () => setReloadToken((token) => token + 1) }
+    retry.current = load
+    void load()
+    return () => {
+      current = false
+      retry.current = null
+    }
+  }, [width, height]))
+
+  return { drawings, failed, blockedBy, refreshing, reload: () => { void retry.current?.() } }
 }

@@ -8,6 +8,8 @@ import { readArtistLevel, writeArtistLevel } from '../../data/artistLevel'
 import type { ArtLevel } from '../../data/catalog'
 import { pickAndRestoreDrawingBackup, shareDrawingBackup } from '../../data/drawingBackup'
 import { DrawingBackupError, DrawingRestoreWriteError, maxDrawingBackupMiB } from '../../data/drawingBackupModel'
+import { isLibraryReplayRepairError } from '../../data/libraryReplay'
+import { libraryRecoveryText } from '../../data/libraryRecoveryText'
 import type { DrawingRestoreResult } from '../../data/drawingBackupModel'
 import { Button } from '../../ui/Button'
 import { HoldButton } from '../../ui/HoldButton'
@@ -81,7 +83,13 @@ export default function GrownUpsScreen() {
       }
     } catch (error) {
       const title = operation === 'backup' ? 'Could not back up drawings' : 'Could not restore drawings'
-      if (error instanceof DrawingBackupError) {
+      const blocked = isLibraryReplayRepairError(error) ? error
+        : error instanceof DrawingRestoreWriteError && isLibraryReplayRepairError(error.cause) ? error.cause : undefined
+      if (blocked) {
+        // Unfinished library work held this back: nothing (or only what the summary says) was written.
+        const done = error instanceof DrawingRestoreWriteError ? restoreSummary(error.result) : ''
+        Alert.alert(title, [done, libraryRecoveryText(blocked.reason, false).detail].filter(Boolean).join(' '))
+      } else if (error instanceof DrawingBackupError) {
         Alert.alert(title, backupErrorMessages[operation][error.reason])
       } else if (error instanceof DrawingRestoreWriteError) {
         Alert.alert('Restore stopped', [restoreSummary(error.result), 'Try the same file again when there’s space on this device.'].filter(Boolean).join(' '))
