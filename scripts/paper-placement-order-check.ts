@@ -22,9 +22,9 @@ const ios = 'mobile/modules/tracebuddy-ar/ios'
 
 if (process.platform === 'darwin') {
   const swift = spawnSync('swift', ['-'], { encoding: 'utf8', input: source(`${ios}/TraceBuddyARPlacement.swift`) + source(`${ios}/TraceBuddyAREvidence.swift`) + source(`${ios}/TraceBuddyARPlacementFlow.swift`)
-    + source(`${ios}/TraceBuddyPlacementHolds.swift`)
+    + source(`${ios}/TraceBuddyPlacementHolds.swift`) + source(`${ios}/TraceBuddyARRunState.swift`)
     + source(`${ios}/../tests/PlacementFrameChecks.swift`)
-    + source(`${ios}/../tests/PlacementAdmissionChecks.swift`) + String.raw`
+    + source(`${ios}/../tests/PlacementAdmissionChecks.swift`) + source(`${ios}/../tests/PlacementRunChecks.swift`) + String.raw`
 checkPlacementAdmission()
 func expect(_ condition: Bool, _ message: String) { if !condition { print("FAILED: \(message)"); exit(1) } }
 typealias Ledger = TraceBuddyPlacementLedger
@@ -48,7 +48,12 @@ struct Phone {
   var everLocked: [Int] = []
   /// The message JS shows from the latest report (TraceBuddyARView.emit while running: its own, else the guidance).
   var shown: String?
-  var running = true
+  /// The production run state, and how many times ARKit was started after the first run.
+  var runState = TraceBuddyARRunState()
+  var running: Bool { runState.running }
+  var starts = 0
+  /// The freshness watchdog's deadline (armFreshnessDeadline), nil while none is armed.
+  var watchdog: Double?
   mutating func report(_ own: String?) { shown = flow.message(own) }
 
   init(marker: Bool = false) {
@@ -56,6 +61,7 @@ struct Phone {
     _ = flow.ledger.setView(1, now: 0)
     _ = flow.ledger.sessionEnded(now: 9)
     stream.restart(at: 9, marker: marker)
+    runState.started()
   }
   /// The session's currentFrame moves on before the delegate hears of it.
   mutating func show(_ time: Double, normal: Bool = true, paper: String? = "page") {
@@ -64,8 +70,8 @@ struct Phone {
   }
   /// ARKit's delegate delivers a frame: recorded first, then (as the gate allows) one frame task.
   mutating func deliver(_ time: Double, normal: Bool = true, tracked: Bool = true, update run: Bool = true) {
-    stream.record(frame: time, normal: normal, markerTracked: tracked)
     now = max(now, time + 0.001)
+    stream.record(frame: time, normal: normal, markerTracked: tracked, receivedAt: now)
     if run { update() }
   }
   func check(_ target: Double) -> Stream.Continuity {
@@ -118,6 +124,7 @@ struct Phone {
   mutating func lose(_ why: String) {
     let message: String? = why == "frames stopped" ? "stall" : why == "marker" ? "marker" : nil
     guide = nil
+    watchdog = nil
     flow.dropReading()
     let stalled = stream.framesStopped(currentFrame: current?.time, waitingForFrame: false, at: now)
     flow.lost(guidance: stalled ? "stall" : message, liveLimited: !stalled && current?.normal == false)
@@ -132,7 +139,7 @@ struct Phone {
   }
   mutating func applyFailure() {
     guard stream.takeFailure() else { return }
-    running = false
+    runState.failed()
     guide = nil
     flow.recovered()
     _ = flow.ledger.sessionEnded(now: now)
@@ -143,17 +150,34 @@ struct Phone {
   // resetSession / startSessionIfPossible: a new run
   mutating func restart() {
     guide = nil
+    watchdog = nil
     flow.recovered()
     _ = flow.ledger.sessionEnded(now: now)
     _ = flow.refuseRelock(now: now)
     stream.restart(at: now, marker: marker)
-    running = true
+    runState.started()
+    starts += 1
+  }
+  // sessionWasInterrupted / sessionInterruptionEnded, on the delegate queue; each queues applyInterruption.
+  mutating func interrupt(_ active: Bool) { stream.record(interrupted: active) }
+  mutating func applyInterruption() {
+    let interruption = stream.takeInterruption()
+    if interruption.began || interruption.active, running {
+      runState.interrupted()
+      guide = nil
+      watchdog = nil
+      flow.dropReading()
+      _ = flow.ledger.sessionEnded(now: now)
+      shown = "interrupted"
+    }
+    guard !interruption.active, runState.takeResume() else { return }
+    restart()
   }
   mutating func observe(_ paper: String?, at time: Double) {
     guard flow.ledger.isAfterInvalidation(time) else { return }
     switch flow.ledger.evaluate(observedAt: time, found: paper != nil, canPlace: paper != nil, now: now) {
     case .waiting: return
-    case .nothing, .retired: flow.recovered(guidance: marker ? "marker" : nil); guide = nil; flow.dropReading(); log.append("no paper"); report(marker ? "marker" : nil)
+    case .nothing, .retired: flow.recovered(guidance: marker ? "marker" : nil); guide = nil; watchdog = nil; flow.dropReading(); log.append("no paper"); report(marker ? "marker" : nil)
     case .preview: flow.recovered(); guide = paper; log.append("preview"); report(nil)
     case .locked(let attempt): flow.recovered(); guide = paper; everLocked.append(attempt); log.append("locked \(attempt)"); report(nil)
     }
@@ -163,6 +187,7 @@ struct Phone {
     guard running else { return }
     if consumeBreaks() { return }
     confirmRelock()
+    defer { _ = armWatchdog() }
     guard let frame = current, frame.normal, !stale, !stream.framesExpired(at: now) else { return lose("lost") }
     if flow.ledger.holdsLock {
       if marker, frame.paper == nil { lose("marker") }
@@ -172,6 +197,26 @@ struct Phone {
     guard flow.reading == nil, !flow.ledger.holdsLock, stream.mayRead(frame.time), flow.ledger.isAfterInvalidation(frame.time) else { return }
     flow.hold(.init(transform: frame.paper, observedAt: frame.time))
     settle()
+  }
+  var candidateFresh: Bool { running && guide != nil && !stale && !stream.framesExpired(at: now) }
+  // armWatchdogIfNeeded / armFreshnessDeadline: the deadline of the frame flow.watchedFrame names.
+  mutating func armWatchdog() -> Bool {
+    guard let frame = flow.watchedFrame(candidateFresh: candidateFresh, currentFrame: current?.time) else { return false }
+    watchdog = min(frame, stream.lastFrame ?? frame) + stream.lifetime
+    return true
+  }
+  // The watchdog's timer fires at its deadline.
+  mutating func fireWatchdog() {
+    guard running, let deadline = watchdog else { return }
+    watchdog = nil
+    now = max(now, deadline + 0.001)
+    if flow.reading != nil {
+      if !consumeBreaks() { settle() }
+      _ = armWatchdog()
+      return
+    }
+    if armWatchdog() { return }
+    lose("frames stopped")
   }
   mutating func settle() {
     switch flow.takeReading(check) {
@@ -211,6 +256,7 @@ func relock(_ phone: inout Phone, attempt: Int = 2, held: Int = 1) {
 }
 
 checkPlacementFrames()
+checkInterruptionResume()
 
 // T1 (timing recheck at c563c21). First Lock waits for verified continuity. A preview at 10.0; a normal 10.6 frame
 // is current before the delegate or watchdog ran; the tap from 10.0 arrives. It never locks under the identity from
@@ -437,7 +483,7 @@ do {
 for restartFirst in [false, true] {
   let registry = TraceBuddyPlacementHolds()
   let monitor = TraceBuddyEvidenceMonitor<Bool>(lifetime: 0.5)
-  monitor.record(frame: 10, state: true, normal: true, markerTracked: true)
+  monitor.record(frame: 10, state: true, normal: true, markerTracked: true, receivedAt: 10)
   let publisher = TraceBuddyPlacementHoldPublisher(registry: registry) { monitor.canAdmit(at: 10.4) }
   var phone = lockedSession()
   phone.holds = publisher
@@ -452,7 +498,7 @@ for restartFirst in [false, true] {
     phone.now = 10.05
     phone.restart()
     monitor.restart(at: phone.now, marker: false)
-    monitor.record(frame: phone.now + hz, state: true, normal: true, markerTracked: true)
+    monitor.record(frame: phone.now + hz, state: true, normal: true, markerTracked: true, receivedAt: phone.now + hz)
     let base = 10.1
     for i in 0...3 { phone.show(base + Double(i) * hz); phone.deliver(base + Double(i) * hz) }
     expect(phone.log.last == "preview", "F restart first: the new run previews")
@@ -482,10 +528,28 @@ for restartFirst in [false, true] {
   phone.now = 10.2
   phone.restart()
   monitor.restart(at: phone.now, marker: false)
-  monitor.record(frame: phone.now + hz, state: true, normal: true, markerTracked: true)
+  monitor.record(frame: phone.now + hz, state: true, normal: true, markerTracked: true, receivedAt: phone.now + hz)
   for i in 0...3 { phone.show(10.25 + Double(i) * hz); phone.deliver(10.25 + Double(i) * hz) }
   phone.place(.init(attempt: 4, origin: phone.flow.ledger.origin))
   expect(phone.everLocked == [1, 4] && registry.holds(view: 1, session: phone.flow.ledger.session, attempt: 4), "F: recovers after Reset")
+}
+
+// #165. A failure settles the restart an interruption owed, whether it lands during the interruption or before it: the
+// interruption's end starts nothing, and Reset recovers the run.
+for failedFirst in [false, true] {
+  var phone = lockedSession()
+  if failedFirst { phone.fail(); phone.applyFailure() }
+  phone.interrupt(true)
+  phone.applyInterruption()
+  if !failedFirst { phone.fail(); phone.applyFailure() }
+  expect(!phone.running && phone.shown == "failed", "#165: failed (before the interruption: \(failedFirst))")
+  phone.interrupt(false)
+  phone.applyInterruption()
+  expect(!phone.running && phone.starts == 0 && phone.shown == "failed",
+         "#165: stays failed when the interruption ends (failed before it: \(failedFirst), starts: \(phone.starts))")
+  phone.now = 10.2
+  phone.restart() // Reset
+  expect(phone.running && phone.starts == 1, "#165: Reset restarts it")
 }
 
 // O1 (review of d782127). A relock confirms the hold only through the frame that is newest when it arrives.
@@ -509,7 +573,7 @@ do {
   var phone = lockedSession()
   phone.stream.record(trackingNormal: false)
   phone.stream.record(trackingNormal: true)
-  phone.stream.record(frame: 10 + hz, normal: true, markerTracked: true)
+  phone.stream.record(frame: 10 + hz, normal: true, markerTracked: true, receivedAt: 10 + hz)
   phone.show(10 + hz)
   relock(&phone)
   expect(!phone.flow.ledger.holdsLock && phone.flow.ledger.cancelledThrough == 2, "O1: a loss recorded before the hop refuses a relock that overtakes it")
@@ -570,13 +634,13 @@ do {
   stream.restart(at: 5, marker: false)
   expect(stream.takeInterruption() == .init(), "O2: a new run forgets the old run's interruption")
   expect(!stream.takeBreaks().any && stream.trackingNormal == nil, "O2: and its losses and state")
-  stream.record(frame: 4.9, normal: false, markerTracked: false)
+  stream.record(frame: 4.9, normal: false, markerTracked: false, receivedAt: 4.9)
   expect(!stream.takeBreaks().any, "O2: a frame from before the run is ignored")
   let monitor = TraceBuddyEvidenceMonitor<String>(lifetime: 0.5)
   monitor.restart(at: 0, marker: false)
   monitor.record(tracking: "limited", normal: false)
-  monitor.record(frame: 1, state: "normal", normal: true, markerTracked: false)
-  monitor.record(frame: 0.9, state: "stale", normal: true, markerTracked: false)
+  monitor.record(frame: 1, state: "normal", normal: true, markerTracked: false, receivedAt: 1)
+  monitor.record(frame: 0.9, state: "stale", normal: true, markerTracked: false, receivedAt: 0.9)
   expect(monitor.deadline(currentFrame: 1.4) == 1.5, "A newer camera frame cannot extend the delegate deadline")
   expect(monitor.deadline(currentFrame: 0.8) == 1.3, "The earlier camera deadline also applies")
   expect(monitor.latestState == "normal" && monitor.applyBreaks({ $0.lost }), "O2: the monitor keeps the latest delivered state and the loss")
@@ -586,9 +650,9 @@ do {
 do {
   var stream = Stream(lifetime: 0.5)
   stream.restart(at: 0, marker: true)
-  stream.record(frame: 1, normal: true, markerTracked: true)
-  stream.record(frame: 1 + hz, normal: true, markerTracked: false)
-  stream.record(frame: 1 + 2 * hz, normal: true, markerTracked: true)
+  stream.record(frame: 1, normal: true, markerTracked: true, receivedAt: 1)
+  stream.record(frame: 1 + hz, normal: true, markerTracked: false, receivedAt: 1 + hz)
+  stream.record(frame: 1 + 2 * hz, normal: true, markerTracked: true, receivedAt: 1 + 2 * hz)
   let breaks = stream.takeBreaks()
   expect(breaks.markerMissedAt == 1 + hz && !breaks.lost && !breaks.gap, "O3: the miss survives coalescing")
   var phone = Ledger()
@@ -602,8 +666,8 @@ do {
   expect(phone.request(.init(attempt: 2, origin: phone.origin), now: 1.07) == .accepted, "O3: a fresh tap is accepted")
   var surface = Stream(lifetime: 0.5)
   surface.restart(at: 0, marker: false)
-  surface.record(frame: 1, normal: true, markerTracked: false)
-  surface.record(frame: 1 + hz, normal: true, markerTracked: false)
+  surface.record(frame: 1, normal: true, markerTracked: false, receivedAt: 1)
+  surface.record(frame: 1 + hz, normal: true, markerTracked: false, receivedAt: 1 + hz)
   expect(!surface.takeBreaks().any, "O3: Surface mode never treats a missing marker as a loss")
 }
 
@@ -729,6 +793,8 @@ const lock = (state: StickState, overrides: Partial<Extract<StickEvent, { type: 
   assert.ok(failure.indexOf('evidence.recordFailure()') >= 0
     && failure.indexOf('evidence.recordFailure()') < failure.indexOf('Task {'), 'F: recorded on the delegate queue')
   assert.match(body('applyFailure'), /guard evidence\.takeFailure\(\) else \{ return \}/, 'F: a restart since then forgot it')
+  assert.match(body('applyFailure'), /runState\.failed\(\)/, '#165: a failure settles the restart an interruption owed')
+  assert.doesNotMatch(body('applyFailure'), /runState\.paused\(\)/, '#165: a failure is not a pause')
   assert.match(view, /TraceBuddyPlacementHoldPublisher \{ \[evidence\] in\s+evidence\.canAdmit\(at: CACurrentMediaTime\(\)\)/,
     'T3: admission checks the delegate monitor and current frame deadline on the calling thread')
   assert.match(body('consumeBreaks'), /evidence\.applyBreaks/, 'T3: admission stays closed as loss reaches the ledger')
@@ -737,11 +803,33 @@ const lock = (state: StickState, overrides: Partial<Extract<StickEvent, { type: 
   assert.match(body('loseEvidence'), /evidence\.framesStopped\(currentFrame: arView\.session\.currentFrame\?\.timestamp/)
   assert.match(body('loseEvidence'), /flow\.lost\(guidance: stalled \? framesStoppedMessage : message, liveLimited:/)
   assert.match(view, /var cameraIsNormal: Bool \{[^}]*!evidence\.framesExpired/)
-  assert.match(body('armFreshnessDeadline'), /evidence\.deadline\(currentFrame: frame\.timestamp\)/)
+  assert.match(body('armFreshnessDeadline'), /evidence\.deadline\(currentFrame: frame\)/)
+  // #159: the watchdog also watches a reading waiting for its frame, and settles or stalls it at the deadline.
+  assert.match(update, /defer \{ armWatchdogIfNeeded\(\) \}/, '#159: every processed frame re-arms what still waits')
+  assert.match(body('armWatchdogIfNeeded'), /flow\.watchedFrame\(candidateFresh: candidateIsFresh,\s*currentFrame: arView\.session\.currentFrame\?\.timestamp\)/)
+  assert.match(body('armFreshnessDeadline'), /if self\.flow\.reading != nil \{\s*if !self\.consumeBreaks\(\) \{ self\.settleReading\(\) \}\s*self\.armWatchdogIfNeeded\(\)\s*return\s*\}/,
+    '#159: a waiting reading is settled or reported as the stall at its deadline')
+  // #159: a run that starts settles an interruption's restart, so a stale end task can't start ARKit again.
+  const start = body('startSessionIfPossible')
+  assert.ok(start.indexOf('runState.started()') > start.indexOf('arView.session.run('), '#159: the run state follows the actual start')
+  assert.match(body('applyInterruption'), /guard !interruption\.active, runState\.takeResume\(\) else \{ return \}/)
+  assert.doesNotMatch(view, /sessionRunning = |interruptedRun/, '#159: only TraceBuddyARRunState changes whether a run is current')
   assert.match(body('emitPlacementState'), /reason: report\.reason,.*message: report\.message/)
   assert.match(body('observe'), /placementMissed: result == \.retired\(flow\.ledger\.requested\)/)
   assert.match(body('emit'), /event\["placementMissed"\] = true/)
-  for (const step of ['case .preview:', 'case .locked:']) assert.match(body('observe').slice(body('observe').indexOf(step)), /flow\.recovered\(\)/)
+  // Each recovery branch on its own: a call in one case body can't stand in for the other (#159).
+  const caseBody = (code: string, step: string) => {
+    const from = code.indexOf(step)
+    const next = code.slice(from + step.length).search(/\n\s*case \.|\n\s*\}/)
+    return code.slice(from, next < 0 ? undefined : from + step.length + next)
+  }
+  for (const step of ['case .preview:', 'case .locked:']) assert.match(caseBody(body('observe'), step), /flow\.recovered\(\)/, `${step} calls flow.recovered()`)
+  // #159: every new view key is reported; a Surface reading casts from the frame it is verified through.
+  assert.match(body('setViewKey'), /if flow\.ledger\.setView\(key, now: CACurrentMediaTime\(\)\) \{ releaseLock\(\) \}\s*\n\s*emitPlacementState\(\)/,
+    '#159: a key change is reported even with nothing voided')
+  assert.match(body('readNewestFrame'), /session\.raycast\(frame\.raycastQuery\(from: center, allowing: \.existingPlaneGeometry/)
+  assert.match(body('readNewestFrame'), /session\.raycast\(frame\.raycastQuery\(from: center, allowing: \.estimatedPlane/)
+  assert.doesNotMatch(body('readNewestFrame'), /arView\.raycast\(/, '#159: never the ARView pose, which may be newer than the frame')
   assert.match(body('invalidateTracking'), /flow\.recovered\(\)/)
   assert.doesNotMatch(source(`${ios}/TraceBuddyARViewPlacement.swift`) + source(`${ios}/TraceBuddyARPlacementFlow.swift`), /(var|let) \w+: ARFrame|\[ARFrame\]/, 'no ARFrame is kept')
   assert.match(body('consumeBreaks'), /guard placementMode == \.marker, let missedAt = breaks\.markerMissedAt/, 'O3: only marker mode has marker misses')

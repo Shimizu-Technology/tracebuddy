@@ -197,26 +197,26 @@ expect(marker.request(markerTap, now: 1.3) == .refused, "R4: a tap delayed acros
 //     when fresh frames arrive before the watchdog runs; healthy frames are never a gap.
 var stream = TraceBuddyEvidenceStream(lifetime: 0.5)
 stream.restart(at: 10, marker: false)
-stream.record(frame: 9.8, normal: true, markerTracked: false)
+stream.record(frame: 9.8, normal: true, markerTracked: false, receivedAt: 9.8)
 var t = 10.0
-while t < 12 { stream.record(frame: t, normal: true, markerTracked: false); t += 1.0 / 60 }
+while t < 12 { stream.record(frame: t, normal: true, markerTracked: false, receivedAt: t); t += 1.0 / 60 }
 expect(!stream.takeBreaks().gap, "R2: healthy 60 Hz frames are no gap")
-stream.record(frame: t + 0.2, normal: true, markerTracked: false)
+stream.record(frame: t + 0.2, normal: true, markerTracked: false, receivedAt: t + 0.2)
 expect(!stream.takeBreaks().gap, "R2: a few dropped frames are no gap")
-stream.record(frame: t + 0.7, normal: true, markerTracked: false)
+stream.record(frame: t + 0.7, normal: true, markerTracked: false, receivedAt: t + 0.7)
 expect(!stream.takeBreaks().gap, "R2: exactly the lifetime is still continuous")
-stream.record(frame: t + 1.3, normal: true, markerTracked: false)
-stream.record(frame: t + 1.31, normal: true, markerTracked: false)
-stream.record(frame: t + 1.32, normal: true, markerTracked: false)
+stream.record(frame: t + 1.3, normal: true, markerTracked: false, receivedAt: t + 1.3)
+stream.record(frame: t + 1.31, normal: true, markerTracked: false, receivedAt: t + 1.31)
+stream.record(frame: t + 1.32, normal: true, markerTracked: false, receivedAt: t + 1.32)
 expect(stream.takeBreaks().gap, "R2: a 0.6 s gap is found, though fresh frames followed it")
 expect(!stream.takeBreaks().gap, "R2: and reported once")
-stream.record(frame: t + 1.0, normal: true, markerTracked: false)
+stream.record(frame: t + 1.0, normal: true, markerTracked: false, receivedAt: t + 1.0)
 expect(!stream.takeBreaks().gap, "R2: an out-of-order older frame is no gap")
-stream.record(frame: t + 2, normal: true, markerTracked: false)
+stream.record(frame: t + 2, normal: true, markerTracked: false, receivedAt: t + 2)
 stream.restart(at: t + 5, marker: false)
 expect(!stream.takeBreaks().gap, "R2: a restart drops a gap from the previous run")
-stream.record(frame: t + 4.9, normal: true, markerTracked: false)
-stream.record(frame: t + 5.6, normal: true, markerTracked: false)
+stream.record(frame: t + 4.9, normal: true, markerTracked: false, receivedAt: t + 4.9)
+stream.record(frame: t + 5.6, normal: true, markerTracked: false, receivedAt: t + 5.6)
 expect(!stream.takeBreaks().gap, "R2: the first frame of a run, and frames from before it, are no gap")
 // The held Surface lock does not survive the gap, and the returning frames only preview.
 var gapped = started()
@@ -315,6 +315,12 @@ print("Swift placement race checks passed.")
   assert.match(devKit, /viewKey=\{viewKey\}/)
   assert.match(devKit, /nextARPlaceRequest\(/)
   assert.match(devKit, /childRequest === placeRequest && childModeReady/, 'a new Lock needs its own Start')
+  // #159: a Start the phone's hold check refuses says the lock is gone and keeps Start off until the next report.
+  assert.match(devKit, /if \(!holdsARPlacement\(placeRequest\.view, placeRequest\.session, placeRequest\.attempt\)\) \{\s*setRefusedReport\(nativeState\)\s*return\s*\}\s*setControlsOpen\(false\)\s*admitChild\(placeRequest\)/,
+    '#159: a refused Start is shown; a held one still enters as before')
+  assert.match(devKit, /const startRefused = refusedReport === nativeState/, '#159: until the phone reports again')
+  assert.match(devKit, /answersARPlaceRequest\(currentNativeState, placeRequest\) && !startRefused/, '#159: Start is off meanwhile')
+  assert.match(devKit, /startRefused\s*\?\s*\{ title: arDisplayCopy\.lost\.title, detail: arDisplayCopy\.limited\.detail \}/, '#159: and the status no longer says locked')
   assert.match(devKit, /if \(admitted\.current && .*answersARPlaceRequest\(nextState, admitted\.current\).*\s+admitChild\(null\)/,
     'a loss in the same JS turn clears the admission before the next render')
   const screen = source('mobile/src/features/paper/PaperLockScreen.tsx')
@@ -382,10 +388,11 @@ function screen(focused = { value: true }) {
     return { ...placement, receive: (e: ReturnType<typeof event>) => { follow(e); placement.receive(e) }, exit }
   }
   const render = () => rt.render(useScreen)
-  /** Events the phone emitted in this order before JS ran any of them: its hold is already the last one's. */
-  const queue = (...events: ReturnType<typeof event>[]) => {
-    follow(events[events.length - 1])
-    for (const e of events) raw!(e)
+  /** Events the phone emitted in `emitted` order before JS ran any of them, so its hold is already the last
+   *  emitted one's, then delivered to JS in `delivered` order (the same by default). */
+  const queue = (emitted: ReturnType<typeof event>[], delivered = emitted) => {
+    follow(emitted[emitted.length - 1])
+    for (const e of delivered) raw!(e)
   }
   return { render, rt, timers, owner, ended, effects, native, queue, removal: () => beforeRemove, done: () => { rt.unmount(); childModeState.set(owner, false) } }
 }
@@ -455,8 +462,11 @@ for (const loss of [
   hook.receive(preview())
   hook = s.render()
   hook.lock()
+  // The placing render installs the timeout before the clock moves (#159).
+  s.render()
   s.timers.advance(paperThemeModule.paperTheme.timing.placementTimeoutMs)
   hook = s.render()
+  assert.deepEqual([hook.stick.phase, hook.stick.cancelledThrough], ['adjusting', 1], 'the timeout cancelled attempt 1 before the phone acknowledged it')
   hook.receive(event({ placeRevision: 1, cancelRevision: 1 }))
   hook = s.render()
   assert.deepEqual([hook.stick.attempt, hook.stick.cancelledThrough, hook.current.placeRevision], [1, 1, 1], 'attempt 1 is cancelled and acknowledged')
@@ -652,8 +662,9 @@ for (const order of ['success then loss', 'loss then success'] as const) {
   s.effects.length = 0
   const success = locked({ placeRevision: 2 })
   const loss = event({ arSession: 2, placeRevision: 2, cancelRevision: 2 })
-  if (order === 'success then loss') s.queue(success, loss)
-  else s.queue(loss, success)
+  // The phone confirmed, then lost the hold: JS hears the two in either order (#159).
+  s.queue([success, loss], order === 'success then loss' ? [success, loss] : [loss, success])
+  assert.equal(s.native.hold, null, `T3 relock, ${order}: the phone no longer holds the success it sent`)
   let hook = s.render()
   assert.equal(enteredChild(s), 0, `T3 relock, ${order}: no child mode from a hold the phone already lost`)
   assert.equal(childModeState.has(s.owner), false, `T3 relock, ${order}: the child guard is never armed`)
@@ -681,8 +692,8 @@ for (const order of ['success then loss', 'loss then success'] as const) {
   s.render()
   const success = locked({ placeRevision: 1 })
   const loss = event({ arSession: 2, placeRevision: 1, cancelRevision: 1, tracking: 'limited', reason: 'excessiveMotion' })
-  if (order === 'success then loss') s.queue(success, loss)
-  else s.queue(loss, success)
+  s.queue([success, loss], order === 'success then loss' ? [success, loss] : [loss, success])
+  assert.equal(s.native.hold, null, `T3 first Lock, ${order}: the phone no longer holds the success it sent`)
   hook = s.render()
   assert.equal(enteredChild(s), 0, `T3 first Lock, ${order}: no child mode`)
   assert.equal(childModeState.has(s.owner), false, `T3 first Lock, ${order}: no guard`)
@@ -700,7 +711,8 @@ for (const order of ['success then loss', 'loss then success'] as const) {
   const unlocked = unlockedScreen()
   const { s } = unlocked
   assert.equal(enteredChild(s), 1, 'T3: the first Lock entered once')
-  s.queue(locked({ placeRevision: 2 }), locked({ placeRevision: 2 }))
+  s.queue([locked({ placeRevision: 2 }), locked({ placeRevision: 2 })])
+  assert.notEqual(s.native.hold, null, 'T3: the duplicate success is still held')
   let hook = s.render()
   assert.deepEqual([hook.stick.phase, enteredChild(s), childModeState.has(s.owner)], ['child', 2, true], 'T3: the held relock enters once')
   // A stale success (the old attempt, another session, or after restart) is never admitted, even while some hold exists.
@@ -709,8 +721,8 @@ for (const order of ['success then loss', 'loss then success'] as const) {
   hook.lock()
   s.render()
   const asked = s.native.asked
-  s.queue(locked({ placeRevision: 2 }))
-  s.queue(locked({ arSession: 5, placeRevision: 3 }))
+  s.queue([locked({ placeRevision: 2 })])
+  s.queue([locked({ arSession: 5, placeRevision: 3 })])
   hook = s.render()
   assert.deepEqual([hook.stick.phase, enteredChild(s)], ['adjusting', 2], 'T3: stale or restarted answers never enter')
   assert.equal(s.native.asked, asked, 'T3: only a candidate admission asks the phone')
@@ -727,7 +739,7 @@ for (const cancelBy of ['timeout', 'reset', 'exit', 'remount'] as const) {
   else if (cancelBy === 'exit') hook.exit(() => undefined)
   else { detach(); hook.attach(2) }
   hook = s.render()
-  s.queue(locked({ placeRevision: 2, resetRevision: hook.stick.session }))
+  s.queue([locked({ placeRevision: 2, resetRevision: hook.stick.session })])
   s.render()
   assert.equal(enteredChild(s), 0, `T3: ${cancelBy}: a queued success never enters`)
   assert.equal(childModeState.has(s.owner), false, `T3: ${cancelBy}: no guard`)
@@ -740,7 +752,7 @@ for (const cancelBy of ['timeout', 'reset', 'exit', 'remount'] as const) {
   const unlocked = unlockedScreen()
   const { s } = unlocked
   const stalled = 'Tracking frames stopped. Hold still, then lock the guide again.'
-  s.queue(event({ arSession: 2, placeRevision: 1, cancelRevision: 1, message: stalled }), event({ arSession: 2, placeRevision: 2, cancelRevision: 2, message: stalled }))
+  s.queue([event({ arSession: 2, placeRevision: 1, cancelRevision: 1, message: stalled }), event({ arSession: 2, placeRevision: 2, cancelRevision: 2, message: stalled })])
   let hook = s.render()
   assert.deepEqual([hook.stick.phase, hook.stick.cancelledThrough], ['adjusting', 2], 'G: the stalled relock is acknowledged')
   assert.equal(arTraceState.arTrackingAdvice(hook.current), stalled, 'G: the final advice is the stall guidance')

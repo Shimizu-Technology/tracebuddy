@@ -4,7 +4,7 @@ import type { RefObject } from 'react'
 import { operationGuard } from '../../../practiceOperations'
 import type { OperationGuard } from '../../../practiceOperations'
 import type { BrushToolId, SavedPracticeSession } from '../../../practiceStorageModel'
-import { checkDrawing, deleteLeasedDrawing, drawingCopy, newDrawing, openDrawingLease, readStampChange, saveDrawing } from '../../data/drawingLibrary'
+import { checkDrawing, deleteLeasedDrawing, drawingCopy, newDrawing, nextEditTime, openDrawingLease, readStampChange, saveDrawing } from '../../data/drawingLibrary'
 import type { DrawingLease, DrawingWriteOutcome } from '../../data/drawingLibrary'
 import type { CanvasHandle } from './DrawingCanvas'
 import { canRedoHistory, clearDrawingRedo, emptyDrawingHistory, redoLastStroke, undoLastStroke } from './drawingHistory'
@@ -70,7 +70,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     if (next.brushToolId && next.brushToolId !== 'eraser') {
       lastDrawBrush.current = next.brushToolId
     }
-    current.current = { ...next, updatedAt: new Date().toISOString(), guideOnTop: true }
+    current.current = { ...next, updatedAt: nextEditTime(current.current.updatedAt), guideOnTop: true }
     revision.current += 1
     setSession(current.current)
     setDirty(true)
@@ -82,7 +82,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     if (!result.changed) return
     history.current = result.history
     setCanRedo(canRedoHistory(result.history))
-    current.current = { ...current.current, strokes: result.strokes, updatedAt: new Date().toISOString(), guideOnTop: true }
+    current.current = { ...current.current, strokes: result.strokes, updatedAt: nextEditTime(current.current.updatedAt), guideOnTop: true }
     revision.current += 1
     setSession(current.current)
     setDirty(true)
@@ -94,7 +94,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     if (!result.changed) return
     history.current = result.history
     setCanRedo(canRedoHistory(result.history))
-    current.current = { ...current.current, strokes: result.strokes, updatedAt: new Date().toISOString(), guideOnTop: true }
+    current.current = { ...current.current, strokes: result.strokes, updatedAt: nextEditTime(current.current.updatedAt), guideOnTop: true }
     revision.current += 1
     setSession(current.current)
     setDirty(true)
@@ -137,7 +137,10 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     if (result.outcome === 'saved' && clean) setSaveFailed(false)
     const saved = result.stamped
     if (!saved || current.current.stamp !== stamp) return true
-    current.current = { ...current.current, stamp: saved.stamp, updatedAt: clean ? saved.updatedAt : current.current.updatedAt }
+    // With unsaved ink this is a newer version than the stamped one on disk, so its time has to be later too.
+    const { updatedAt } = current.current
+    const inkTime = Date.parse(updatedAt) > Date.parse(saved.updatedAt) ? updatedAt : nextEditTime(saved.updatedAt)
+    current.current = { ...current.current, stamp: saved.stamp, updatedAt: clean ? saved.updatedAt : inkTime }
     revision.current += 1
     if (clean) savedRevision.current = revision.current
     else setDirty(true)
@@ -413,7 +416,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
    * A write that belongs to this drawing but isn't its record (a lesson's step). If it finds the drawing deleted or
    * replaced, this editor knows it too, exactly as after its own save: the notice shows and `saveCopy` makes a copy.
    */
-  const withLease = useCallback(async (write: (lease: DrawingLease) => Promise<LeasedWriteStatus>) => {
+  const withLease = useCallback(async <Status extends string>(write: (lease: DrawingLease) => Promise<LeasedWriteStatus | Status>) => {
     const token = generation.current
     const held = lease.current!
     const status = await write(held)
