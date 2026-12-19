@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
-import { AppState, Linking } from 'react-native'
+import { Alert, AppState, Linking } from 'react-native'
 import { useCameraPermissions } from 'expo-camera'
 import type { CameraView } from 'expo-camera'
 
@@ -10,17 +10,32 @@ import { paperTheme } from './paperTheme'
 /** starting → live (frames are showing), none (no camera at all: the Simulator), or error. */
 export type CameraState = 'starting' | 'live' | 'none' | 'error'
 
+function openSettings() {
+  void Promise.resolve().then(() => Linking.openSettings())
+    .catch(() => Alert.alert('Open Settings', 'Choose TraceBuddy in Settings to turn on Camera.'))
+}
+
 /**
  * Camera permission and readiness for a tracing screen. Permission is read again whenever the app returns
  * to the foreground, so turning Camera on in Settings takes effect without leaving the screen.
+ *
+ * The system question is asked at most once, from Turn on camera. After any no, only Settings can change it:
+ * Android would let us ask again, but the family has already answered.
  */
 export function useCameraAccess(cameraRef?: RefObject<CameraView | null>) {
   const [permission, requestPermission, getPermission] = useCameraPermissions()
   const [camera, setCamera] = useState<CameraState>('starting')
+  const asking = useRef(false)
+  // Set as soon as the question gets a yes or no, before React re-renders: a stale read or a queued tap
+  // can't turn the card back into a second question.
+  const answeredRef = useRef(false)
+  const [answered, setAnswered] = useState(false)
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'active') void getPermission().catch(() => undefined)
+      // The system question itself makes the app inactive. Reading while it's open could land after the
+      // answer and put back the old "undetermined".
+      if (state === 'active' && !asking.current) void getPermission().catch(() => undefined)
     })
     return () => subscription.remove()
   }, [getPermission])
@@ -47,7 +62,8 @@ export function useCameraAccess(cameraRef?: RefObject<CameraView | null>) {
 
   const access: CameraAccess | null = !permission ? null
     : permission.granted ? (camera === 'error' ? 'unavailable' : null)
-      : permission.canAskAgain ? 'ask' : 'denied'
+      : permission.status === 'undetermined' && permission.canAskAgain && !answered ? 'ask' : 'denied'
+  const canAsk = access === 'ask'
 
   const restart = useCallback(() => setCamera('starting'), [])
   /** The native iOS camera's state (PaperCamera); denial reads the permission again. */
@@ -58,8 +74,23 @@ export function useCameraAccess(cameraRef?: RefObject<CameraView | null>) {
   const onMountError = useCallback(() => setCamera('error'), [])
   const retry = useCallback(() => {
     setCamera('starting')
-    void requestPermission().catch(() => undefined)
-  }, [requestPermission])
+    // Only an unanswered question may be asked, once at a time. Otherwise Try again just reads the answer.
+    if (asking.current) return
+    if (!canAsk || answeredRef.current) {
+      void getPermission().catch(() => undefined)
+      return
+    }
+    asking.current = true
+    void requestPermission()
+      .then((result) => {
+        if (result.status !== 'undetermined') {
+          answeredRef.current = true
+          setAnswered(true)
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => { asking.current = false })
+  }, [canAsk, getPermission, requestPermission])
 
   return {
     camera,
@@ -75,6 +106,6 @@ export function useCameraAccess(cameraRef?: RefObject<CameraView | null>) {
     onMountError,
     onNativeCamera,
     retry,
-    openSettings: () => { void Linking.openSettings().catch(() => undefined) },
+    openSettings,
   }
 }

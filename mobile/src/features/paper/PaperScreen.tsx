@@ -33,7 +33,7 @@ import { MoreContent } from './MoreSheet'
 import { BottomBar, Pill, TopBar } from './PaperControls'
 import { clampCenterOffset, fitArt, fitPage, paperTopBarVisibility, screenOrientation, sheetCover } from './paperModel'
 import type { ScreenOrientation } from './paperModel'
-import { canDrawInstead, canStickToPaper, drawOnScreenInstead } from './paperNavigation'
+import { cameraFreeOptions, canStickToPaper } from './paperNavigation'
 import { paperStore, usePaperOptions } from './paperStore'
 import type { PaperRequest } from './paperStore'
 import { paperTheme } from './paperTheme'
@@ -398,7 +398,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
     handedOff,
     controls,
   })
-  const drawInstead = canDrawInstead ? () => drawOnScreenInstead(navigation, params, photoUri) : undefined
+  const cameraFree = camera.access ? cameraFreeOptions(navigation, params, picture.picture, photoUri) : undefined
 
   return (
     <View style={styles.screen} accessibilityViewIsModal>
@@ -508,7 +508,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
           reduceMotion={reduceMotion}
           onAllow={camera.retry}
           onOpenSettings={camera.openSettings}
-          onDrawOnScreen={drawInstead}
+          cameraFree={cameraFree}
         />
       ) : null}
       {/* Permission choices come first: nothing below covers them. */}
