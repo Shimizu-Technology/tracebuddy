@@ -40,6 +40,8 @@ export const paperTheme = {
     cardMaxWidth: 560,
     // Buttons beside a photo when the device is held sideways.
     sideColumn: 240,
+    // Upright review: the photo keeps at least this much height, so large text scrolls the buttons instead of hiding it.
+    reviewPhotoMin: 160,
     barMaxWidth: 520,
     cardMaxHeightFraction: 0.62,
     previewArt: 180,

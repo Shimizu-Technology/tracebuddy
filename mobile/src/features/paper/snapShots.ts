@@ -16,6 +16,8 @@ export function createSnapShots(discard: (uri: string) => void) {
   let attempt = 0
   let open = true
   let pending: string | null = null
+  // Counts reviews ending, so a Keep's guard can't be revived by the same file name coming back into review.
+  let review = 0
   // How many settling saves hold each file. A file is deleted only once nothing holds it and review doesn't show it.
   const held = new Map<string, number>()
 
@@ -23,6 +25,7 @@ export function createSnapShots(discard: (uri: string) => void) {
   function drop() {
     if (pending && !held.has(pending)) discard(pending)
     pending = null
+    review += 1
   }
 
   /**
@@ -86,11 +89,12 @@ export function createSnapShots(discard: (uri: string) => void) {
      * release does nothing: that file is not this Keep's to delete.
      */
     keep(uri: string) {
+      const mine = review
       let live = open && pending === uri
       const release = live ? hold(uri) : () => undefined
       return {
         isCurrent() {
-          live = live && open && pending === uri
+          live = live && open && mine === review && pending === uri
           return live
         },
         release,

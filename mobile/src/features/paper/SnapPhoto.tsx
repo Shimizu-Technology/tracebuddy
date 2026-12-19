@@ -84,7 +84,7 @@ export function SnapReview({ shot, saving, keepFailed = false, onRetake, onKeep 
       paddingRight: insets.right + theme.space.lg,
     }]}>
       {wide ? null : question}
-      <View style={styles.photoArea}>
+      <View style={[styles.photoArea, !wide && styles.photoAreaUpright]}>
         {failed ? <Text style={[styles.onCamera, styles.center]}>This photo couldn’t open. Take it again.</Text> : (
           <Image source={{ uri: shot.uri }} resizeMode="contain" style={StyleSheet.absoluteFill}
             accessible accessibilityRole="image" accessibilityLabel="The photo of your drawing" onError={() => setFailed(true)} />
@@ -146,7 +146,8 @@ const styles = StyleSheet.create({
   side: { width: size.sideColumn, flexGrow: 0 },
   sideContent: { flexGrow: 1, justifyContent: 'center', gap: theme.space.md },
   photoArea: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  // Upright: under the photo, as tall as its buttons until the room runs out, then it scrolls.
+  photoAreaUpright: { minHeight: size.reviewPhotoMin },
+  // Upright: under the photo, as tall as its buttons until only the photo's minimum is left, then it scrolls.
   below: { flexGrow: 0, flexShrink: 1, alignSelf: 'center', width: '100%', maxWidth: size.cardMaxWidth },
   actions: { flexDirection: 'row', flexWrap: 'wrap', gap: theme.space.md },
   action: { flexGrow: 1 },

@@ -78,7 +78,7 @@ function harness() {
   /** Keep it, exactly as PaperScreen runs it: on success an open screen leaves Snap (leaveSnap drops the review). */
   async function keep(shot: Awaited<ReturnType<typeof snap>>) {
     const outcome = await keepReviewedShot(shots, shot, (isCurrent) => keepsakes.savePaperKeepsake(picture, guideSvg, shot, isCurrent))
-    if (outcome.kind === 'kept' && shots.isOpen()) {
+    if (outcome.kind === 'kept' && outcome.reviewing) {
       shots.invalidate()
       shots.drop()
     }
@@ -169,7 +169,7 @@ function harness() {
 }
 
 // 4. The record write has started (the gate holds it mid-write) when the review is retired. The write lands, so the
-//    Keep is kept and its photo stays with it; it says the review is gone, so the screen stays quiet (case 11).
+//    Keep is kept and its photo stays with it; it says the review is gone, so the screen stays quiet (case 12).
 {
   const h = harness()
   const shot = await h.snap()
@@ -275,6 +275,27 @@ function harness() {
   assert.deepEqual(deleted, ['tmp/a.jpg'], 'and its release deletes nothing it never owned')
 }
 
+// 7b. The same file name back in review before anyone asked the canceled Keep's guard: still canceled. The guard
+//     remembers which review it came from, not just the file name.
+{
+  const deleted: string[] = []
+  const shots = createSnapShots((uri) => { deleted.push(uri) })
+  const capture = shots.begin()
+  capture.own('tmp/a.jpg')
+  assert.equal(capture.settle(true), true)
+  const keep = shots.keep('tmp/a.jpg')
+  shots.invalidate()
+  shots.drop()
+  const again = shots.begin()
+  again.own('tmp/a.jpg')
+  assert.equal(again.settle(true), true)
+  assert.equal(keep.isCurrent(), false, 'not revived by a new review of the same file name')
+  keep.release()
+  assert.deepEqual(deleted, [], 'the file is in review again, so the release keeps it')
+  shots.drop()
+  assert.deepEqual(deleted, ['tmp/a.jpg'], 'Retake then deletes it once')
+}
+
 // 8. The review screen: a failed Keep shows why and offers Try again on the same photo, announced once. Upright at
 //    390×844 and sideways the actions scroll, so they stay reachable at the largest text sizes. Turning the device
 //    keeps the failure message mounted (same element path), so VoiceOver doesn't hear it again.
@@ -349,6 +370,14 @@ function harness() {
   assert.ok(upright, 'upright at 390×844: the actions under the photo scroll')
   assert.deepEqual(labels(all(upright.props.children)), ['Retake', 'Try again'], 'with both buttons inside')
   assert.ok(all(upright.props.children).some(isMessage), 'and the reason')
+  // The scrolling actions can't squeeze the photo away: upright it keeps a minimum height (flex 1 alone collapses to 0).
+  const flat = (style: unknown): Record<string, unknown> => Array.isArray(style)
+    ? Object.assign({}, ...style.map(flat))
+    : style && typeof style === 'object' ? style as Record<string, unknown> : {}
+  // The innermost View around the photo (the screen's own View contains it too).
+  const photoArea = failed.findLast((node) => node.type === 'View' && all(node.props.children).some((child) => child.type === 'Image'))
+  assert.ok(photoArea, 'the photo has its own area')
+  assert.ok(Number(flat(photoArea.props.style).minHeight) >= 120, 'upright, the photo keeps room at the largest text sizes')
   const uprightPath = pathTo(renderTree({ keepFailed: true }), isMessage)
   window = { width: 844, height: 390 }
   assert.deepEqual(pathTo(renderTree({ keepFailed: true }), isMessage), uprightPath, 'rotation keeps the failure message mounted')

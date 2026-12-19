@@ -44,6 +44,8 @@ export async function savePaperKeepsake(picture: Picture, guideSvg: string, shot
       // A library held by unfinished work (a damaged Delete all marker, a failed clear, blocked replay) refuses the
       // Keep before anything is copied. The Keep fails; the same review stays for Try again or Retake.
       await previousWorkStorage.admitSessionInQueue(keepsake.sessionId)
+      // Admission can settle unfinished work first; if review closed meanwhile, copy nothing.
+      if (!isCurrent()) return { kind: 'canceled' }
       try {
         await FileSystem.makeDirectoryAsync(directory, { intermediates: true })
         await FileSystem.copyAsync({ from: shot.uri, to: uri })
