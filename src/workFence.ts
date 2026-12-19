@@ -40,9 +40,9 @@ const retiredKey = 'retired-generations'
 const currentKey = 'current-generation'
 // A Clear all that has not finished: its generation, and the preference values
 // (favorites, lesson progress, ...) it found when it retired the old generation.
-// Removed once the Clear has finished (#144, C3-4). Recovery removes a preference
-// only while it still holds that value, so one written after the Clear started
-// stays (C4-5). A bare string is the generation alone (74d4663, never released).
+// Removed once the Clear has finished (#144, C3-4). Recovery removes preferences only
+// if the Clear stopped before it did, and only those still holding that value, so one
+// written after the Clear started stays (C4-5, R6-2). A bare string is the generation alone (74d4663, never released).
 const clearProgressKey = 'clear-progress'
 export type ClearProgress = { generation: string; preferences?: Record<string, string | null> }
 function readClearProgress(value: unknown): ClearProgress | undefined {

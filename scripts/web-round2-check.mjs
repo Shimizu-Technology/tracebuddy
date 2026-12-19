@@ -1304,6 +1304,7 @@ async function contain(p, selector) {
     assert.equal(await p.evaluate(() => Object.keys(localStorage).some((key) => key.startsWith('tracebuddy.practice.v1.'))), false)
     return 'Finishing a Clear removes legacy autosaves, as the Clear itself does.'
   })
+  const setupSeenKey = 'tracebuddy.parentSetupSeen.v1', preferencesClearedKey = 'tracebuddy.work.preferencesCleared.v1'
   const preferencesKey = 'tracebuddy.drawingPreferences.v1', learningKey = 'tracebuddy.learningProgress.v1'
   const favorites = (ids) => JSON.stringify({ version: 1, favoriteIds: ids, recentIds: [] })
   async function clearFinished(p) {
@@ -1480,7 +1481,10 @@ async function contain(p, selector) {
     await a.evaluate(() => window.__wipeHeld()); await clearFinished(a); await pause(300)
     assert.equal(await b.evaluate((key) => localStorage.getItem(key), preferencesKey), later, 'a preference set during the Clear stays')
     // The Clear cannot remove its marker: it says so, and the next lock holder finishes
-    // it without removing what was saved since.
+    // it without removing what was saved since, even at the value the Clear found. Only
+    // A is open meanwhile, so no other tab can finish the Clear first (C5-4).
+    await b.close()
+    await a.evaluate((key) => localStorage.setItem(key, '1'), setupSeenKey)
     await a.evaluate(() => {
       const remove = IDBObjectStore.prototype.delete
       IDBObjectStore.prototype.delete = function (key) {
@@ -1490,11 +1494,19 @@ async function contain(p, selector) {
     })
     await button(a, 'Clear local work'); await clearFinished(a)
     await expectDialog(dialogs, 'could not record that clearing finished')
-    await b.evaluate(({ key, value }) => localStorage.setItem(key, value), { key: preferencesKey, value: later })
-    await b.reload(); await pause(1000)
-    assert.equal((await fenceEntries(b))['clear-progress'], undefined, 'the next lock holder finishes the Clear')
-    assert.equal(await b.evaluate((key) => localStorage.getItem(key), preferencesKey), later, 'a preference saved after the Clear stays')
-    return 'Clear removes preferences right after retiring the generation, only while they hold the value it found, and reports a marker it could not remove.'
+    const saved = { [preferencesKey]: later, [setupSeenKey]: '1' }
+    const stored = (p) => p.evaluate((keys) => Object.fromEntries(keys.map((key) => [key, localStorage.getItem(key)])), Object.keys(saved))
+    assert.deepEqual(await stored(a), { [preferencesKey]: null, [setupSeenKey]: null }, 'the Clear removed both')
+    // The same favorite again, and the setup coach closed again: the same values.
+    await a.evaluate((values) => { for (const [key, value] of Object.entries(values)) localStorage.setItem(key, value) }, saved)
+    const pendingMarker = (await fenceEntries(a))['clear-progress']
+    assert.deepEqual([pendingMarker?.preferences?.[preferencesKey], pendingMarker?.preferences?.[setupSeenKey]], [later, '1'], 'the marker is still pending, with the same values')
+    await a.close()
+    const fresh = await page(c, 'home'); await pause(1000)
+    assert.equal((await fenceEntries(fresh))['clear-progress'], undefined, 'the next lock holder finishes the Clear')
+    assert.deepEqual(await stored(fresh), saved, 'preferences saved after the Clear stay, at the same values')
+    assert.equal(await fresh.evaluate((key) => localStorage.getItem(key), preferencesClearedKey), null, 'nothing is left of the Clear')
+    return 'Clear removes preferences right after retiring the generation, once, only while they hold the value it found, and reports a marker it could not remove.'
   })
   await test('B01 finishing a stopped Clear resets the live favorites and keeps newer progress (C4-4, C4-5)', async (c) => {
     const before = favorites(['guam-outline'])
@@ -1575,6 +1587,26 @@ async function contain(p, selector) {
     const generation = await a.evaluate((key) => localStorage.getItem(key) ?? '0', generationKey)
     assert.deepEqual((await fenceEntries(a))[`session:${generation}:${saved.sessionId}`], { deleted: true, revision: saved.revision, writeId: saved.writeId })
     return 'The tombstone covers every save of this build, also one the deleting tab could not see (passes on ea2f937 too).'
+  })
+  await test('B01 a preference saved again while a Clear that then stops wipes photos stays (R6-2, C5-2)', async (c) => {
+    const a = await page(c, 'home'); await pause(500)
+    const values = { [preferencesKey]: favorites(['guam-outline']), [setupSeenKey]: '1' }
+    const save = (p) => p.evaluate((entries) => { for (const [key, value] of Object.entries(entries)) localStorage.setItem(key, value) }, values)
+    await save(a)
+    // A page without the app: it never finishes the Clear itself.
+    const other = await c.newPage(); await other.goto(`${url}/privacy.html`)
+    a.on('dialog', (dialog) => { void dialog.accept() })
+    await pictures(a); await gateImageWipe(a)
+    await button(a, 'Clear local work')
+    await a.waitForFunction(() => typeof window.__wipeHeld === 'function')
+    assert.equal(await other.evaluate((key) => localStorage.getItem(key), setupSeenKey), null, 'the Clear removed the preferences')
+    await save(other)
+    await a.close() // before the Clear publishes its generation
+    assert.notEqual((await fenceEntries(other))['clear-progress'], undefined, 'the Clear is still pending')
+    const fresh = await page(c, 'home'); await pause(1000)
+    assert.equal((await fenceEntries(fresh))['clear-progress'], undefined, 'the fresh tab finishes the Clear')
+    assert.deepEqual(await fresh.evaluate((keys) => Object.fromEntries(keys.map((key) => [key, localStorage.getItem(key)])), Object.keys(values)), values, 'the same values, saved after the Clear removed them, stay')
+    return 'The removal is recorded with it, so finishing the Clear never removes preferences twice.'
   })
   for (const [name, width, height] of [['390-portrait', 390, 844], ['390-landscape', 844, 390], ['1280-landscape', 1280, 800], ['1280-portrait', 800, 1280]]) {
     await test(`B01 conflict notice ${name} text200`, async (c) => {
