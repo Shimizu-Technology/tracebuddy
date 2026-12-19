@@ -77,12 +77,27 @@ function harness() {
   }
   /** Keep it, exactly as PaperScreen runs it: on success an open screen leaves Snap (leaveSnap drops the review). */
   async function keep(shot: Awaited<ReturnType<typeof snap>>) {
-    const outcome = await keepReviewedShot(shots, shot, (isCurrent) => keepsakes.savePaperKeepsake(picture, guideSvg, shot, isCurrent))
+    const outcome = await keepReviewedShot(shots, shot, (isCurrent, earlier) =>
+      keepsakes.savePaperKeepsake(picture, guideSvg, shot, isCurrent, earlier))
     if (outcome.kind === 'kept' && outcome.reviewing) {
       shots.invalidate()
       shots.drop()
     }
     return outcome
+  }
+  /** The next record write lands but its acknowledgement is lost, and from then on no record can be read. */
+  function loseNextRecord() {
+    const isRecord = (uri: string) => uri.startsWith(recordRoot)
+    env.faults.moveLost = (uri) => {
+      if (!isRecord(uri)) return false
+      env.faults.infoFails = isRecord
+      return true
+    }
+  }
+  function recover() {
+    env.faults.moveLost = undefined
+    env.faults.infoFails = undefined
+    env.faults.writeFails = undefined
   }
   const drawings = () => env.native.previousWorkStorage.loadPreviousWorkSessions()
   const keepsakeFiles = () => [...env.files.keys()].filter((uri) => uri.startsWith(keepsakeRoot))
@@ -93,7 +108,7 @@ function harness() {
     for (const uri of photos) assert.ok(env.files.has(uri), `the kept photo ${uri} exists`)
     assert.deepEqual(keepsakeFiles().sort(), [...photos].sort(), 'no keepsake file without its drawing')
   }
-  return { env, shots, deleted, snap, keep, drawings, keepsakeFiles, recordFiles, consistent }
+  return { env, shots, deleted, snap, keep, loseNextRecord, recover, drawings, keepsakeFiles, recordFiles, consistent }
 }
 
 // 1. The family leaves On paper while a delayed Keep is still copying: nothing is published, no copy is left, the
@@ -509,6 +524,129 @@ function harness() {
   h.env.faults.writeGate = undefined
   await turns()
   assert.equal((await h.drawings()).length, 1)
+  await h.consistent()
+}
+
+// 13. The record lands, its acknowledgement is lost and the readback fails too. Once storage recovers, Try again finds
+//     that drawing and reports it kept: no second record, no second copy.
+{
+  const h = harness()
+  const shot = await h.snap()
+  h.loseNextRecord()
+  const first = await withinTurns(h.keep(shot), 'unconfirmed Keep')
+  await turns()
+  assert.equal(h.shots.isReviewing(shot.uri), true, 'the same review stays')
+  assert.deepEqual(h.deleted, [])
+  const [photo] = h.keepsakeFiles()
+  assert.ok(photo, 'the copy stays while a drawing may use it')
+  h.recover()
+  const copies: string[] = []
+  h.env.faults.writeGate = (uri) => { copies.push(uri); return undefined }
+  assert.deepEqual(await withinTurns(h.keep(shot), 'Try again after recovery'), { kind: 'kept', reviewing: true })
+  await turns()
+  const kept = await h.drawings()
+  assert.equal(kept.length, 1, 'one drawing of the photo, no duplicate')
+  assert.equal(kept[0].paperPhoto!.uri, photo, 'the drawing the first Keep published')
+  assert.deepEqual(copies, [], 'Try again wrote and copied nothing')
+  await h.consistent()
+  assert.deepEqual(h.deleted, [shot.uri], 'the temporary photo is deleted once')
+  assert.deepEqual(first, { kind: 'unconfirmed', reviewing: true }, 'the first Keep said it may have been kept')
+}
+
+// 13b. The same doubt, but the record never landed: Try again saves it under the same file name, with no orphan copy.
+{
+  const h = harness()
+  const shot = await h.snap()
+  h.env.faults.writeFails = (uri) => {
+    if (!uri.startsWith(recordRoot)) return false
+    h.env.faults.infoFails = (other) => other.startsWith(recordRoot)
+    return true
+  }
+  const first = await withinTurns(h.keep(shot), 'unconfirmed Keep that never landed')
+  await turns()
+  const [photo] = h.keepsakeFiles()
+  assert.ok(photo, 'the copy stays while the result is unknown')
+  h.recover()
+  assert.deepEqual(await withinTurns(h.keep(shot), 'Try again'), { kind: 'kept', reviewing: true })
+  await turns()
+  const kept = await h.drawings()
+  assert.equal(kept.length, 1)
+  assert.equal(kept[0].paperPhoto!.uri, photo, 'the same identity is reused')
+  await h.consistent()
+  assert.deepEqual(h.deleted, [shot.uri])
+  assert.deepEqual(first, { kind: 'unconfirmed', reviewing: true })
+}
+
+// 14. Try again while the record still can't be read, or while the whole library is held: still unconfirmed, and
+//     nothing new is created. The attempt is remembered through both, so a later Try again keeps the photo once.
+{
+  const h = harness()
+  const shot = await h.snap()
+  h.loseNextRecord()
+  const outcomes = [await withinTurns(h.keep(shot), 'unconfirmed Keep')]
+  await turns()
+  const before = [...h.env.files.keys()].sort()
+  // Writes would work again; only reading the record still fails.
+  h.env.faults.moveLost = undefined
+  outcomes.push(await withinTurns(h.keep(shot), 'Try again while unreadable'))
+  await turns()
+  assert.deepEqual([...h.env.files.keys()].sort(), before, 'no second record or copy while unreadable')
+  h.recover()
+  const marker = `${replayRoot}clear.json`
+  h.env.files.set(marker, '{')
+  outcomes.push(await withinTurns(h.keep(shot), 'Try again while the library is held'))
+  await turns()
+  h.env.files.delete(marker)
+  assert.deepEqual([...h.env.files.keys()].sort(), before, 'nor while the library is held')
+  assert.equal(h.shots.isReviewing(shot.uri), true, 'the review stays with its photo')
+  assert.deepEqual(h.deleted, [])
+  assert.deepEqual(await withinTurns(h.keep(shot), 'Try again after recovery'), { kind: 'kept', reviewing: true })
+  await turns()
+  assert.equal((await h.drawings()).length, 1, 'kept once')
+  await h.consistent()
+  assert.deepEqual(h.deleted, [shot.uri])
+  assert.deepEqual(outcomes, Array(3).fill({ kind: 'unconfirmed', reviewing: true }))
+}
+
+// 15. Retake after an unconfirmed Keep: the attempt is forgotten, never undone. A drawing that landed stays with its
+//     photo, and the new photo is its own drawing, not mistaken for the first one.
+{
+  const h = harness()
+  const shot = await h.snap()
+  h.loseNextRecord()
+  assert.deepEqual(await withinTurns(h.keep(shot), 'unconfirmed Keep'), { kind: 'unconfirmed', reviewing: true })
+  h.shots.drop()
+  assert.deepEqual(h.deleted, [shot.uri], 'Retake deletes the temporary photo once')
+  h.recover()
+  const next = await h.snap()
+  assert.equal(h.shots.keep(next.uri).earlier, undefined, 'the new review starts with no earlier attempt')
+  assert.deepEqual(await withinTurns(h.keep(next), 'Keep the retaken photo'), { kind: 'kept', reviewing: true })
+  await turns()
+  const photos = (await h.drawings()).map((drawing) => h.env.files.get(drawing.paperPhoto!.uri)).sort()
+  assert.deepEqual(photos, ['jpeg bytes 1', 'jpeg bytes 2'], 'one drawing per photo')
+  await h.consistent()
+}
+
+// 16. Leaving review after an unconfirmed Keep, or while its write is still running: the drawing that landed stays
+//     with its photo, and a late result says the review is gone, so the screen stays quiet.
+for (const leave of ['after', 'during'] as const) {
+  const h = harness()
+  const shot = await h.snap()
+  h.loseNextRecord()
+  const write = deferred()
+  if (leave === 'during') h.env.faults.writeGate = (uri) => uri.startsWith(recordRoot) ? write.promise : undefined
+  const outcome = h.keep(shot)
+  await turns()
+  if (leave === 'after') await outcome
+  h.shots.close()
+  write.open()
+  assert.deepEqual(await withinTurns(outcome, `unconfirmed Keep, left ${leave}`), { kind: 'unconfirmed', reviewing: leave === 'after' })
+  await turns()
+  assert.deepEqual(h.deleted, [shot.uri], 'the temporary photo is deleted once')
+  h.recover()
+  assert.deepEqual(await withinTurns(h.keep(shot), 'a stale Try again'), { kind: 'canceled' })
+  await turns()
+  assert.equal((await h.drawings()).length, 1, 'the published drawing is not deleted')
   await h.consistent()
 }
 
