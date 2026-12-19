@@ -131,6 +131,8 @@ await check('Draw again acts only on the lesson it knows; a real restart archive
     const player = mountEditor(library, base, true)
     if (ahead === 'delete') assert.equal(await library.deleteDrawing(first.sessionId), true)
     if (ahead === 'newer save') await storage.queuePreviousWorkWrite(() => storage.writeSessionInQueue(replacement(base)))
+    // Delete resets the step itself. Set it again, so only a stale restart could change it from here.
+    await rows.setItem(storageKeys.learningProgressKey, JSON.stringify(progress))
     const outcome = await player.view.clear((lease, isCurrent) => restartSavedLesson(lesson, lease, isCurrent))
     await settle()
     const all = await storage.loadPreviousWorkSessions()

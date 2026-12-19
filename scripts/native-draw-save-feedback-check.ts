@@ -7,6 +7,7 @@ import opentype from 'opentype.js'
 
 import type { PracticeStroke } from '../mobile/practiceStorageModel'
 import { drawingRecordFileName } from '../mobile/src/data/drawingRecords'
+import * as libraryRecoveryText from '../mobile/src/data/libraryRecoveryText'
 import type { CanvasHandle } from '../mobile/src/features/draw/DrawingCanvas'
 import { theme } from '../mobile/src/ui/theme'
 import { mountCanvas } from './native-canvas-harness'
@@ -14,7 +15,9 @@ import { blank, check, createDisk, mountEditor, openLibrary, relaunchRead, repla
 import { loadHookModule } from './paper-hook-harness'
 
 const loadSaveFeedback = (native: Record<string, unknown> = {}) =>
-  loadHookModule<typeof import('../mobile/src/features/draw/saveFeedback')>('mobile/src/features/draw/saveFeedback.ts', { 'react-native': native })
+  loadHookModule<typeof import('../mobile/src/features/draw/saveFeedback')>('mobile/src/features/draw/saveFeedback.ts', {
+    'react-native': native, '../../data/libraryRecoveryText': libraryRecoveryText,
+  })
 
 const canvasFeedback = await import('../mobile/src/features/draw/canvasFeedback')
 const { editorSurface, saveActionPlacement } = canvasFeedback

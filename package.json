@@ -38,7 +38,7 @@
     "mobile:doctor": "npm --prefix mobile run doctor",
     "check:native-practice-model": "tsx scripts/native-practice-model-check.ts && node --jitless --import tsx scripts/coloring-tools-check.ts",
     "check:audit-model": "node scripts/audit-model-check.mjs",
-    "check:native-practice-operations": "tsx scripts/native-practice-operations-check.ts",
+    "check:native-practice-operations": "tsx scripts/native-practice-operations-check.ts && tsx scripts/lesson-resume-check.ts",
     "check:practice-model": "tsx scripts/practice-model-check.ts",
     "check:practice": "node scripts/practice-check.mjs && node scripts/practice-regression-check.mjs",
     "check:surfaces": "node scripts/surfaces-check.mjs",

@@ -1,5 +1,6 @@
 import { AccessibilityInfo, Alert } from 'react-native'
 
+import { checkSpace } from '../../data/libraryRecoveryText'
 import type { SaveOutcome } from './useDrawSession'
 
 // One save-failure language for the drawing editor and the lesson: the marks stay on screen, and one action saves
@@ -19,7 +20,7 @@ export const saveActionText: Record<SaveActionKind, { status: string; action: st
 
 /** Done, Back or Next could not save. Try again repeats that same action once. */
 export function alertSaveFailure(again?: () => void) {
-  Alert.alert('Couldn’t save yet', `${stillHere} Try again in a moment.`, [
+  Alert.alert('Couldn’t save yet', `${stillHere} ${checkSpace}.`, [
     { text: 'Keep drawing', style: 'cancel' },
     ...again ? [{ text: 'Try again', onPress: again }] : [],
   ])
@@ -34,7 +35,7 @@ export function alertChangedElsewhere(saveCopy: () => void) {
 }
 
 export function alertStartOverFailure() {
-  Alert.alert('Couldn’t start over', stillHere)
+  Alert.alert('Couldn’t start over', `${stillHere} ${checkSpace}.`)
 }
 
 /**
@@ -43,7 +44,7 @@ export function alertStartOverFailure() {
  */
 export function reportSaveRetry(outcome: SaveOutcome, copied: boolean, again: () => void) {
   if (outcome === 'failed' && copied) {
-    Alert.alert('Couldn’t save a copy yet', `${stillHere} Try again in a moment.`, [
+    Alert.alert('Couldn’t save a copy yet', `${stillHere} ${checkSpace}.`, [
       { text: 'Keep drawing', style: 'cancel' },
       { text: 'Try again', onPress: again },
     ])

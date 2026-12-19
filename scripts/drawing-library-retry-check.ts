@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import * as drawingSession from '../mobile/src/data/drawingSession'
 import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup'
 import * as previousWork from '../mobile/src/data/previousWork'
+import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
 import { createHookRuntime, loadHookModule } from './paper-hook-harness'
 
 type Report = (reason?: string) => void
@@ -34,6 +35,8 @@ const library = loadHookModule<typeof import('../mobile/src/data/drawingLibrary'
   './drawingSession': drawingSession,
   './previousWork': previousWork,
   './practiceImageCleanup': practiceImageCleanup,
+  '../features/learn/lessonPractice': lessonPractice,
+  '../features/learn/lessonStorage': { settleInterruptedRestarts: async (sessions: unknown[]) => sessions },
 })
 
 let view = runtime.render(library.useDrawingLibrary)

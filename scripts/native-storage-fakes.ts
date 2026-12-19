@@ -4,6 +4,7 @@ import * as practiceOperations from '../mobile/practiceOperations'
 import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
 import * as drawingBackupModel from '../mobile/src/data/drawingBackupModel'
 import * as drawingRecords from '../mobile/src/data/drawingRecords'
+import * as drawingSession from '../mobile/src/data/drawingSession'
 import * as favoritePreference from '../mobile/src/data/favoritePreference'
 import * as imageCompleteness from '../mobile/src/data/imageCompleteness'
 import * as libraryReplay from '../mobile/src/data/libraryReplay'
@@ -12,6 +13,7 @@ import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup'
 import * as practiceSource from '../mobile/src/data/practiceSource'
 import * as previousWork from '../mobile/src/data/previousWork'
 import * as storageKeys from '../mobile/src/data/storageKeys'
+import type { SavedPracticeSession } from '../mobile/practiceStorageModel'
 import { loadHookModule } from './paper-hook-harness'
 
 export const docs = 'file:///sandbox/Documents/'
@@ -22,12 +24,15 @@ type NativeStorage = typeof import('../mobile/src/data/nativeStorage')
 type DrawingBackup = typeof import('../mobile/src/data/drawingBackup')
 type LessonStorage = typeof import('../mobile/src/features/learn/lessonStorage')
 
-export function nativeEnv() {
-  const kv = new Map<string, string>()
-  const files = new Map<string, string>()
+/** Pass an earlier env's `kv` and `files` to model a relaunch on the same device. */
+export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string, string> }) {
+  const kv = device?.kv ?? new Map<string, string>()
+  const files = device?.files ?? new Map<string, string>()
   const faults: {
     removeFails?: (uri: string) => boolean
     writeFails?: (uri: string) => boolean
+    /** A failed AsyncStorage write, for example of one setting. */
+    setFails?: (key: string) => boolean
     skipMove?: (destination: string) => boolean
     /** Holds a file lookup (for example the clear marker read) until the returned promise settles. */
     readGate?: (uri: string) => Promise<void> | undefined
@@ -42,12 +47,18 @@ export function nativeEnv() {
   const isPhoto = (uri: string) => practiceSource.drawingImageFolders.some((folder) => uri.startsWith(`${docs}${folder}/`))
   /** Every AsyncStorage write and removal, in the order they landed. */
   const log: string[] = []
+  /** State the gallery hook set, for galleryDrawings. */
+  const gallery: unknown[] = []
   const children = (dir: string) => [...new Set([...files.keys()].filter((uri) => uri.startsWith(dir)).map((uri) => uri.slice(dir.length).split('/')[0]))]
   const isDir = (uri: string) => [...files.keys()].some((key) => key.startsWith(uri.endsWith('/') ? uri : `${uri}/`))
   const asyncStorage = {
     getAllKeys: async () => [...kv.keys()],
     getItem: async (key: string) => kv.get(key) ?? null,
-    setItem: async (key: string, value: string) => { log.push(`set ${key} ${value}`); kv.set(key, value) },
+    setItem: async (key: string, value: string) => {
+      if (faults.setFails?.(key)) throw new Error(`injected ENOSPC setting ${key}`)
+      log.push(`set ${key} ${value}`)
+      kv.set(key, value)
+    },
     removeItem: async (key: string) => { log.push(`remove ${key}`); kv.delete(key) },
     multiRemove: async (keys: readonly string[]) => { keys.forEach((key) => { if (kv.has(key)) log.push(`remove ${key}`); kv.delete(key) }) },
     multiGet: async (keys: readonly string[]) => keys.map((key) => [key, kv.get(key) ?? null]),
@@ -154,8 +165,30 @@ export function nativeEnv() {
     '../../data/storageKeys': storageKeys,
     './lessonPractice': lessonPractice,
   })
+  /** The real drawingLibrary.ts (read, save, Delete and the gallery hook) over the same storage. */
+  const library = loadHookModule<typeof import('../mobile/src/data/drawingLibrary')>('mobile/src/data/drawingLibrary.ts', {
+    'expo-router': { useFocusEffect: (effect: () => unknown) => { effect() } },
+    react: { useCallback: (callback: unknown) => callback, useRef: (current: unknown) => ({ current }), useState: () => [undefined, (value: unknown) => { gallery.push(value) }] },
+    'react-native': { useWindowDimensions: () => ({ width: 390, height: 844 }) },
+    './drawingImageFiles': { cleanupDrawingImagesInQueue: async () => undefined, cleanupOrphanedDrawingImages: async () => undefined },
+    './nativeStorage': native,
+    './drawingSession': drawingSession,
+    './previousWork': previousWork,
+    './practiceImageCleanup': practiceImageCleanup,
+    '../features/learn/lessonPractice': lessonPractice,
+    '../features/learn/lessonStorage': lessons,
+  })
+  /** The drawings My drawings shows on focus. */
+  async function galleryDrawings() {
+    gallery.length = 0
+    library.useDrawingLibrary()
+    for (let i = 0; i < 2000 && !gallery.some(Array.isArray); i += 1) await new Promise<void>((resolve) => setImmediate(resolve))
+    const shown = gallery.find(Array.isArray)
+    if (!shown) throw new Error('My drawings never loaded')
+    return shown as SavedPracticeSession[]
+  }
   const markers = () => [...files.keys()].filter((uri) => uri.startsWith(`${replayRoot}clear`))
-  return { kv, files, faults, log, photoReads, native, backupModule, lessons, markers }
+  return { kv, files, faults, log, photoReads, native, backupModule, lessons, library, galleryDrawings, markers }
 }
 
 /** A valid v1 backup as the app writes it. */
