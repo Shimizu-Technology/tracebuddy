@@ -4,12 +4,14 @@ import { brushSizes } from '../../../practiceStorageModel'
 import type { BrushToolId, SavedPracticeSession } from '../../../practiceStorageModel'
 import { CanvasButton } from '../../ui/CanvasButton'
 import { Icon } from '../../ui/Icon'
-import { ArrowUUpLeftIcon, CheckIcon, DotsThreeIcon, EraserIcon } from '../../ui/icons'
+import { ArrowUUpLeftIcon, ArrowUUpRightIcon, CheckIcon, DotsThreeIcon, EraserIcon, PaintBucketIcon } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
 import { theme } from '../../ui/theme'
 
 import { brushGlyphs, drawingBrushes } from './brushPresentation'
 import { crayons, selectedCrayon } from './crayonShades'
+import { brushLabelFor, isStrokeBrush } from './drawingToolsModel'
+import type { DrawBrushId, StrokeBrushId } from './drawingToolsModel'
 
 export function ColorRail({ selected, choices, vertical, disabled, erasing, onPick, onShades }: {
   selected: string
@@ -17,7 +19,7 @@ export function ColorRail({ selected, choices, vertical, disabled, erasing, onPi
   vertical?: boolean
   disabled: boolean
   erasing: boolean
-  onPick: (color: string) => void
+  onPick: (color: string, index: number) => void
   onShades: (index: number, x: number) => void
 }) {
   const active = selectedCrayon(selected)
@@ -29,7 +31,7 @@ export function ColorRail({ selected, choices, vertical, disabled, erasing, onPi
         <Crayon key={crayon.name} crayon={crayon} disabled={disabled} active={active === index}
           value={active === index ? selected : choices[index] ?? crayon.value}
           shadesOnTap={active === index && !erasing}
-          onPick={onPick} onShades={(x) => onShades(index, x)} />
+          onPick={(color) => onPick(color, index)} onShades={(x) => onShades(index, x)} />
       ))}
     </ScrollView>
   )
@@ -50,7 +52,7 @@ function Crayon({ crayon, value, active, disabled, shadesOnTap, onPick, onShades
   return (
     <View ref={anchor} collapsable={false}>
       <PressTarget accessibilityLabel={shade?.name ?? crayon.name} selected={active}
-        accessibilityHint={shadesOnTap ? 'Opens more shades.' : undefined}
+        accessibilityHint={shadesOnTap ? 'Opens more shades.' : 'Pick this color. Hold for more shades.'}
         onPress={() => shadesOnTap ? showShades() : onPick(value)} onLongPress={showShades} disabled={disabled} style={styles.crayonHit}>
         <View style={[styles.crayon, active && styles.raisedCrayon]}>
           <View style={[styles.crayonCap, { backgroundColor: value }]} />
@@ -64,7 +66,10 @@ function Crayon({ crayon, value, active, disabled, shadesOnTap, onPick, onShades
 
 type ToolsProps = {
   session: SavedPracticeSession
-  lastBrush: BrushToolId
+  lastBrush: DrawBrushId
+  lastStrokeBrush: StrokeBrushId
+  fillAvailable: boolean
+  canRedo: boolean
   busy: boolean
   compact: boolean
   vertical?: boolean
@@ -72,12 +77,19 @@ type ToolsProps = {
   onSize: (size: number) => void
   onTool: (id: BrushToolId) => void
   onUndo: () => void
+  onRedo: () => void
   onDone: () => void
 }
 
-export function DrawTools({ session, lastBrush, busy, compact, vertical, onBrushTray, onSize, onTool, onUndo, onDone }: ToolsProps) {
-  const currentBrush = drawingBrushes.find(({ id }) => id === lastBrush) ?? drawingBrushes[0]
+export function DrawTools({
+  session, lastBrush, lastStrokeBrush, fillAvailable, canRedo, busy, compact, vertical,
+  onBrushTray, onSize, onTool, onUndo, onRedo, onDone,
+}: ToolsProps) {
+  const currentBrush = drawingBrushes.find(({ id }) => id === lastStrokeBrush) ?? drawingBrushes[0]
   const eraser = session.brushToolId === 'eraser'
+  const filling = session.brushToolId === 'fill'
+  const drawingBrushActive = isStrokeBrush(session.brushToolId)
+  const showHistoryLabel = !compact && !vertical
 
   return (
     <View style={[styles.tools, compact && styles.compactTools, vertical && styles.verticalTools]}>
@@ -93,12 +105,23 @@ export function DrawTools({ session, lastBrush, busy, compact, vertical, onBrush
           ))}
         </View>
         <CanvasButton glyph={brushGlyphs[currentBrush.id]} label={`Brush tools, ${currentBrush.label}`}
+          accessibilityHint="Opens brush choices." selected={drawingBrushActive}
           onPress={onBrushTray} disabled={busy} />
       </View>
       <View style={styles.group}>
-        <CanvasButton glyph={EraserIcon} label="Eraser" onPress={() => onTool(eraser ? lastBrush : 'eraser')} selected={eraser} disabled={busy} />
-        <CanvasButton glyph={ArrowUUpLeftIcon} label="Undo" showLabel={!compact && !vertical} onPress={onUndo} disabled={busy || session.strokes.length === 0} haptic />
-        <CanvasButton glyph={CheckIcon} label="Done" showLabel primary onPress={onDone} disabled={busy} style={styles.done} />
+        {fillAvailable && (
+          <CanvasButton glyph={PaintBucketIcon} label="Fill" accessibilityHint="Tap an area to fill it with color."
+            onPress={() => onTool('fill')} selected={filling} disabled={busy} />
+        )}
+        <CanvasButton glyph={EraserIcon} label="Eraser"
+          accessibilityHint={eraser ? `Tap again to use ${brushLabelFor(lastBrush)}.` : 'Erase marks.'}
+          onPress={() => onTool(eraser ? lastBrush : 'eraser')} selected={eraser} disabled={busy} />
+        <CanvasButton glyph={ArrowUUpLeftIcon} label="Undo" accessibilityHint="Undo last mark."
+          showLabel={showHistoryLabel} onPress={onUndo} disabled={busy || session.strokes.length === 0} haptic />
+        <CanvasButton glyph={ArrowUUpRightIcon} label="Redo" accessibilityHint="Bring back undone mark."
+          showLabel={showHistoryLabel} onPress={onRedo} disabled={busy || !canRedo} haptic />
+        <CanvasButton glyph={CheckIcon} label="Done" accessibilityHint="Save and finish drawing."
+          showLabel primary onPress={onDone} disabled={busy} style={styles.done} />
       </View>
     </View>
   )
@@ -115,7 +138,7 @@ const styles = StyleSheet.create({
   shadesHint: { position: 'absolute', top: -theme.space.xs, right: 0, borderRadius: theme.radius.full, backgroundColor: theme.colors.surface },
   crayonCap: { borderTopLeftRadius: theme.space.sm, borderTopRightRadius: theme.space.sm, width: theme.crayon.capWidth, height: theme.space.md, opacity: 0.85, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.crayon.shading },
   crayonBody: { width: '100%', height: theme.crayon.bodyHeight, borderRadius: theme.space.sm, borderWidth: StyleSheet.hairlineWidth, borderColor: theme.crayon.shading, borderBottomWidth: theme.space.xs, borderBottomColor: theme.crayon.shading },
-  tools: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: theme.space.sm, paddingHorizontal: theme.space.md },
+  tools: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: theme.space.xs, paddingHorizontal: theme.space.sm },
   compactTools: { flexDirection: 'column', alignItems: 'stretch' },
   verticalTools: { flexDirection: 'column', alignItems: 'center', paddingHorizontal: 0 },
   group: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center', gap: theme.space.xs },

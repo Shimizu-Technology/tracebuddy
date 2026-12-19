@@ -5,6 +5,7 @@ import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
 import * as drawingBackupModel from '../mobile/src/data/drawingBackupModel'
 import * as drawingRecords from '../mobile/src/data/drawingRecords'
 import * as drawingSession from '../mobile/src/data/drawingSession'
+import * as drawingToolPreferences from '../mobile/src/data/drawingToolPreferences'
 import * as favoritePreference from '../mobile/src/data/favoritePreference'
 import * as imageCompleteness from '../mobile/src/data/imageCompleteness'
 import * as libraryReplay from '../mobile/src/data/libraryReplay'
@@ -127,6 +128,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     'expo-file-system/legacy': fileSystem,
     '../../practiceOperations': practiceOperations,
     './drawingRecords': drawingRecords,
+    './drawingToolPreferences': drawingToolPreferences,
     './favoritePreference': favoritePreference,
     './libraryReplay': libraryReplay,
     './practiceSource': practiceSource,

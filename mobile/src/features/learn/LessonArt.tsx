@@ -1,4 +1,5 @@
-import { memo, useEffect, useEffectEvent } from 'react'
+import { memo } from 'react'
+import { StyleSheet, View } from 'react-native'
 import Svg, { Circle, G, Path } from 'react-native-svg'
 
 import type { DrawingLesson, DrawingLessonStep } from '../../../../shared/lessons/drawingLessons'
@@ -31,13 +32,13 @@ export const LessonArt = memo(function LessonArt({ lesson, step, guide = false, 
   )
 })
 
-export function StillWatchArt({ lesson, step, onStart, onFinish }: { lesson: DrawingLesson; step: number; onStart: () => void; onFinish: () => void }) {
-  const start = useEffectEvent(() => {
-    onStart()
-    onFinish()
-  })
-  useEffect(() => { start() }, [])
-  return <LessonArt lesson={lesson} step={step} />
+/** The still example of a step: earlier steps grey, this step in ink with its start dots, over the step's guide. */
+export function StillExample({ lesson, step }: { lesson: DrawingLesson; step: number }) {
+  return (
+    <View style={StyleSheet.absoluteFill} pointerEvents="none">
+      <LessonArt lesson={lesson} step={step} />
+    </View>
+  )
 }
 
 function focusBox(step: DrawingLessonStep) {

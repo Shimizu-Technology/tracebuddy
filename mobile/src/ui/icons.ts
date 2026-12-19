@@ -41,6 +41,7 @@ export const SmileyIcon: Icon = require('phosphor-react-native/src/icons/Smiley'
 export const PlayIcon: Icon = require('phosphor-react-native/src/icons/Play').PlayIcon
 export const EraserIcon: Icon = require('phosphor-react-native/src/icons/Eraser').EraserIcon
 export const ArrowUUpLeftIcon: Icon = require('phosphor-react-native/src/icons/ArrowUUpLeft').ArrowUUpLeftIcon
+export const ArrowUUpRightIcon: Icon = require('phosphor-react-native/src/icons/ArrowUUpRight').ArrowUUpRightIcon
 export const DownloadSimpleIcon: Icon = require('phosphor-react-native/src/icons/DownloadSimple').DownloadSimpleIcon
 export const CornersOutIcon: Icon = require('phosphor-react-native/src/icons/CornersOut').CornersOutIcon
 export const TrashIcon: Icon = require('phosphor-react-native/src/icons/Trash').TrashIcon
