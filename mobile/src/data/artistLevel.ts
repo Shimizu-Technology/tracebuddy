@@ -1,9 +1,10 @@
 import type { ArtLevel } from './catalog'
-import { readLocalSetting, writeLocalSetting } from './nativeStorage'
+import { queueDrawingPreferencesOperation, readLocalSetting, writeLocalSetting } from './nativeStorage'
 import { whoIsDrawingKey } from './storageKeys'
 
 export async function readArtistLevel(): Promise<ArtLevel | null> {
-  const value = await readLocalSetting(whoIsDrawingKey)
+  // A returning screen must see the outcome of a pending choice in Grown-ups.
+  const value = await queueDrawingPreferencesOperation(() => readLocalSetting(whoIsDrawingKey))
   return value === 'simple' || value === 'detailed' ? value : null
 }
 
