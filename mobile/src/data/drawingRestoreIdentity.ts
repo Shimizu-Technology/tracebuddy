@@ -9,40 +9,48 @@ import { isUnreadableDrawingRecordError } from './previousWorkRecord'
 
 const legacyPrefix = 'legacy-'
 const restoreCopyPrefix = 'restore-copy-'
-const restoreCopyIdLength = restoreCopyPrefix.length + 16
+const restoreCopyFamilyLength = restoreCopyPrefix.length + 16
 
 const idCanBeShared = (id: string) => id.startsWith(legacyPrefix) || id.startsWith(restoreCopyPrefix)
 /** No other key on this device can produce this ID: nothing in it was replaced or cut off. */
 const idHasOneKey = (id: string) => /^legacy-[a-zA-Z0-9.-]{1,149}$/.test(id)
 
-/** What is on a drawing besides ink. A restored photo has a new file name, so names don't count. */
-function photosAndStickers(drawing: SavedPracticeSession) {
-  const { source, stickers, paperPhoto } = mapDrawingImageUris(drawing, () => '')
-  return JSON.stringify([source.uploadedImage, stickers, paperPhoto])
+/** What a person sees on a drawing, with its photos apart: a restored photo has a new file name, so names don't count. */
+function visibleContent(drawing: SavedPracticeSession) {
+  const photos: string[] = []
+  const content = mapDrawingImageUris(drawing, (uri) => { photos.push(uri); return '' })
+  // The ID, the edit date and the chosen brush aren't on the drawing. Everything else counts, including any field added later.
+  return { photos, rest: JSON.stringify({ ...content, sessionId: '', updatedAt: '', markerColor: '', markerWidth: 0, brushToolId: '' }) }
 }
+
+/** Whether a photo file on this device is the backup's photo. Both missing counts as the same. */
+export type IsSamePhoto = (localUri: string, backupUri: string) => Promise<boolean>
 
 /**
  * One drawing at two times: the same picture, and either the same real creation time or ink that continues the other's.
- * With no date and no ink in either, everything else on them has to match.
+ * With no date and no ink in either, only a drawing that looks exactly the same is the same one. An extra copy can be
+ * deleted, but a drawing taken for another one is lost.
  */
-function sameDrawing(left: SavedPracticeSession, right: SavedPracticeSession) {
-  if (left.source.kind !== right.source.kind || left.source.drawingId !== right.source.drawingId
-    || left.source.drawingName !== right.source.drawingName) return false
-  if (left.createdAt === right.createdAt && left.createdAt !== undatedDrawingTime) return true
-  if (left.strokes.length === 0 && right.strokes.length === 0) {
-    return left.createdAt === right.createdAt && photosAndStickers(left) === photosAndStickers(right)
+async function sameDrawing(local: SavedPracticeSession, incoming: SavedPracticeSession, isSamePhoto: IsSamePhoto) {
+  if (local.source.kind !== incoming.source.kind || local.source.drawingId !== incoming.source.drawingId
+    || local.source.drawingName !== incoming.source.drawingName) return false
+  if (local.createdAt === incoming.createdAt && local.createdAt !== undatedDrawingTime) return true
+  if (local.strokes.length === 0 && incoming.strokes.length === 0) {
+    const [here, there] = [visibleContent(local), visibleContent(incoming)]
+    if (here.rest !== there.rest) return false
+    for (const [i, uri] of here.photos.entries()) if (!await isSamePhoto(uri, there.photos[i])) return false
+    return true
   }
-  const shared = Math.min(left.strokes.length, right.strokes.length)
-  return shared > 0 && JSON.stringify(left.strokes.slice(0, shared)) === JSON.stringify(right.strokes.slice(0, shared))
+  const shared = Math.min(local.strokes.length, incoming.strokes.length)
+  return shared > 0 && JSON.stringify(local.strokes.slice(0, shared)) === JSON.stringify(incoming.strokes.slice(0, shared))
 }
 
 /**
- * Where a drawing goes when another one has its ID. The name comes from what never changes about the drawing, so a
- * repeated or interrupted restore, or a later backup of it, finds the same place. A copy from another device already has
- * that name and keeps it, without the number that only says what else was on that device.
+ * What every copy of a drawing's ID starts with. It comes from what never changes about the drawing, so a repeated or
+ * interrupted restore, or a later backup of it, knows which copies to look at. A copy from another device already has it.
  */
-function restoreCopyId({ sessionId, source, createdAt }: SavedPracticeSession) {
-  if (sessionId.startsWith(restoreCopyPrefix)) return sessionId.slice(0, restoreCopyIdLength)
+function restoreCopyFamily({ sessionId, source, createdAt }: SavedPracticeSession) {
+  if (sessionId.startsWith(restoreCopyPrefix)) return sessionId.slice(0, restoreCopyFamilyLength)
   return restoreCopyPrefix + digestReplayPayload(JSON.stringify([sessionId, source.kind, source.drawingId, source.drawingName, createdAt])).slice(0, 16)
 }
 
@@ -51,9 +59,12 @@ export type DrawingRestorePlace = { id: string; local: SavedPracticeSession | nu
 export function createDrawingRestorePlaces(io: {
   readDrawing: (id: string) => Promise<SavedPracticeSession | null>
   listDrawingIds: () => Promise<string[]>
+  isSamePhoto: IsSamePhoto
 }) {
+  // Every ID in use, with the ones this restore adds. An unreadable record's ID is in use.
+  let usedIds: Promise<Set<string>> | undefined
   // A copy made on another device can be the drawing that has the plain ID on this one.
-  let ownIds: Promise<Map<string, string>> | undefined
+  let plainIds: Promise<Map<string, string>> | undefined
 
   async function read(id: string) {
     try { return await io.readDrawing(id) } catch (error) {
@@ -62,11 +73,11 @@ export function createDrawingRestorePlaces(io: {
     }
   }
 
-  async function readOwnIds() {
+  async function readPlainIds(used: ReadonlySet<string>) {
     const ids = new Map<string, string>()
-    for (const id of await io.listDrawingIds()) {
+    for (const id of used) {
       const local = id.startsWith(legacyPrefix) ? await read(id) : null
-      if (local && local !== 'unreadable') ids.set(restoreCopyId(local), id)
+      if (local && local !== 'unreadable') ids.set(restoreCopyFamily(local), id)
     }
     return ids
   }
@@ -75,35 +86,33 @@ export function createDrawingRestorePlaces(io: {
     const id = drawing.sessionId
     const local = await read(id)
     if (!idCanBeShared(id)) return { id, local: local === 'unreadable' ? null : local }
-    if (local && local !== 'unreadable' && sameDrawing(local, drawing)) return { id, local }
+    if (local && local !== 'unreadable' && await sameDrawing(local, drawing, io.isSamePhoto)) return { id, local }
 
-    if (id.startsWith(restoreCopyPrefix)) {
-      const ownId = (await (ownIds ??= readOwnIds())).get(restoreCopyId(drawing))
-      const own = ownId ? await read(ownId) : null
-      if (ownId && own && own !== 'unreadable' && sameDrawing(own, drawing)) return { id: ownId, local: own }
-    }
-    // Look for an earlier restore's copy even when the plain ID is free: its first owner may have been deleted since.
-    const copyId = restoreCopyId(drawing)
-    for (let copy = 1; ; copy += 1) {
-      const candidate = copy === 1 ? copyId : `${copyId}-${copy}`
+    // Look at every copy even when this ID is free: its first owner may have been deleted since.
+    const family = restoreCopyFamily(drawing)
+    const used = await (usedIds ??= io.listDrawingIds().then((ids) => new Set(ids)))
+    const candidates = [...used].filter((other) => other === family || other.startsWith(`${family}-`))
+    const plainId = id.startsWith(restoreCopyPrefix) ? (await (plainIds ??= readPlainIds(used))).get(family) : undefined
+    for (const candidate of plainId ? [plainId, ...candidates] : candidates) {
+      if (candidate === id) continue
       const existing = await read(candidate)
-      if (existing && existing !== 'unreadable') {
-        if (sameDrawing(existing, drawing)) return { id: candidate, local: existing }
-        continue
-      }
-      // Unreadable bytes are replaced only where they can't be a different drawing.
-      const plainIdFree = local === null || (local === 'unreadable' && idHasOneKey(id))
-      // A copy always takes the first free number, so the search above finds it whatever number it had elsewhere.
-      const keepsPlainId = existing === null && plainIdFree && !id.startsWith(restoreCopyPrefix)
-      return { id: keepsPlainId ? id : candidate, local: null }
+      if (existing && existing !== 'unreadable' && await sameDrawing(existing, drawing, io.isSamePhoto)) return { id: candidate, local: existing }
     }
+    // Unreadable bytes are replaced only where they can't be a different drawing.
+    if (local === null || (local === 'unreadable' && idHasOneKey(id))) return { id, local: null }
+    // The time makes a number no other drawing has had, even one deleted since. An older app restores by ID alone, so a
+    // reused number could put an old backup's drawing over a different one.
+    let number = Date.now()
+    while (used.has(`${family}-${number}`)) number += 1
+    return { id: `${family}-${number}`, local: null }
   }
 
   /** The ID to restore `drawing` to, and the readable version of that same drawing already there. */
   return async function findPlace(drawing: SavedPracticeSession): Promise<DrawingRestorePlace> {
     const place = await locate(drawing)
+    if (usedIds) (await usedIds).add(place.id)
     // A later copy in the same backup can be the drawing that is about to be written here.
-    if (ownIds && place.id.startsWith(legacyPrefix)) (await ownIds).set(restoreCopyId(drawing), place.id)
+    if (plainIds && place.id.startsWith(legacyPrefix)) (await plainIds).set(restoreCopyFamily(drawing), place.id)
     return place
   }
 }

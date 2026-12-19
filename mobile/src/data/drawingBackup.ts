@@ -4,13 +4,13 @@ import * as Sharing from 'expo-sharing'
 import { Image, Platform } from 'react-native'
 
 import {
-  buildDrawingBackup, DrawingBackupError, isDrawingImageFile, maxDrawingBackupBytes, maxDrawingImageBytes,
+  buildDrawingBackup, DrawingBackupError, isDrawingImageFile, maxDrawingBackupBytes,
   mergeDrawingBackup, mergeDrawingBackupSettings, parseDrawingBackup, readDrawingBackupImage,
 } from './drawingBackupModel'
 import type { DrawingBackupSettings } from './drawingBackupModel'
 import { cleanupDrawingImagesInQueue } from './drawingImageFiles'
 import { parseLegacyFavoritePreferences } from './favoritePreference'
-import { isCompleteImage } from './imageCompleteness'
+import { fileHasBase64, isCompleteImage, isCompleteImageFile } from './imageCompleteness'
 import { parseLearningProgress } from './localSettings'
 import {
   artFavoritePreference, previousWorkStorage, queueDrawingPreferencesOperation, readLocalSettingInQueue, writeLocalSettingInQueue,
@@ -47,19 +47,35 @@ const backupImageFiles = {
   readBase64: (uri: string) => FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 }),
 }
 
+/** A saved photo's file. Null when there is nothing in it, or it is outside the photo folders, where some addresses throw. */
+async function photoFile(savedUri: string) {
+  const uri = rebasePracticeImageUri(savedUri, FileSystem.documentDirectory)
+  if (!isDrawingImageFile(uri, FileSystem.documentDirectory)) return null
+  const info = await FileSystem.getInfoAsync(uri)
+  if (!info.exists || info.isDirectory || info.size === 0) return null
+  const read = (position: number, length: number) =>
+    FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64, position, length })
+  return { uri, size: info.size, read }
+}
+
 /**
  * Whether the whole picture is there. Image.getSize rejects bytes that aren't a picture but reads only the header, so the
  * file is also checked to its end. Not expo-image's loader: it keeps its own disk copy, which could outlive a deleted photo.
  */
-async function isImageReadable(savedUri: string) {
-  const uri = rebasePracticeImageUri(savedUri, FileSystem.documentDirectory)
-  // A URI from outside the photo folders isn't a photo this app keeps, and looking up some schemes throws.
-  if (!isDrawingImageFile(uri, FileSystem.documentDirectory)) return false
-  const info = await FileSystem.getInfoAsync(uri)
-  if (!info.exists || info.isDirectory || info.size === 0) return false
-  // A larger photo can't have come from a backup. Reading all of it could run out of memory.
-  if (info.size <= maxDrawingImageBytes && !isCompleteImage(await backupImageFiles.readBase64(uri).catch(() => ''))) return false
-  return new Promise<boolean>((resolve) => Image.getSize(uri, (width, height) => resolve(width > 0 && height > 0), () => resolve(false)))
+async function isImageReadable(savedUri: string, written?: string) {
+  try {
+    const file = await photoFile(savedUri)
+    if (!file || !(written === undefined ? await isCompleteImageFile(file.size, file.read) : isCompleteImage(written))) return false
+    return await new Promise<boolean>((resolve) => Image.getSize(file.uri, (width, height) => resolve(width > 0 && height > 0), () => resolve(false)))
+  } catch { return false }
+}
+
+/** Whether a saved photo is exactly the backup's, or neither has one. A photo that can't be read isn't known to be the same. */
+async function hasImage(savedUri: string, base64: string | null) {
+  try {
+    const file = await photoFile(savedUri)
+    return file && base64 !== null ? await fileHasBase64(file.size, file.read, base64) : !file && base64 === null
+  } catch { return false }
 }
 
 export async function shareDrawingBackup(legacyCanvasSize: { width: number; height: number }) {
@@ -129,6 +145,7 @@ export async function pickAndRestoreDrawingBackup() {
         listDrawingIds: previousWorkStorage.listSessionIdsInQueue,
         writeDrawing: previousWorkStorage.writeSessionInQueue,
         isImageReadable,
+        hasImage,
         async writeImage(image, kind) {
           const directory = directories[kind]
           const destination = `${directory}${createPracticeSessionId()}.${image.extension}`

@@ -243,6 +243,7 @@ const toEmpty = {
   readDrawing: (id: string) => store.readSessionInQueue(id),
   listDrawingIds: () => store.listSessionIdsInQueue(),
   isImageReadable: async (uri: string) => Boolean(restoredImages.get(uri)),
+  hasImage: async (uri: string, base64: string | null) => (restoredImages.get(uri) ?? null) === base64,
   async writeDrawing(drawing: SavedPracticeSession) {
     if (writes === failAfter) throw new Error('File write failed')
     await store.writeSessionInQueue(drawing)

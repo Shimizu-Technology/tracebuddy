@@ -12,7 +12,7 @@ import { normalizePreviousWorkSession } from './previousWork'
 
 export const maxDrawingBackupMiB = 32
 export const maxDrawingBackupBytes = maxDrawingBackupMiB * 1024 * 1024
-export const maxDrawingImageBytes = 24 * 1024 * 1024
+const maxDrawingImageBytes = 24 * 1024 * 1024
 const maxImageCharacters = maxDrawingImageBytes / 3 * 4
 const backupFormat = 'TraceBuddy drawings'
 const maxVectorCharacters = 1024 * 1024
@@ -279,8 +279,10 @@ type DrawingRestoreIO = {
   writeDrawing: (drawing: SavedPracticeSession) => Promise<unknown>
   /** `keepsake` is a photo of a paper drawing, which has its own folder. */
   writeImage: (image: BackupImage, kind: DrawingImageKind) => Promise<string>
-  /** Whether the file is there and holds a whole picture. */
-  isImageReadable: (uri: string) => Promise<boolean>
+  /** Whether the file is there and holds a whole picture. `written` is what this restore just wrote to it. */
+  isImageReadable: (uri: string, written?: string) => Promise<boolean>
+  /** Whether the file holds exactly these bytes. Null asks whether there is no file. */
+  hasImage: (uri: string, base64: string | null) => Promise<boolean>
   writeSettings: (contents: DrawingBackupSettings) => Promise<void>
 }
 
@@ -325,18 +327,26 @@ export async function mergeDrawingBackup(backup: DrawingBackup, io: DrawingResto
   const result: DrawingRestoreResult = {
     added: 0, updated: 0, unchanged: 0, skipped: 0, incomplete: 0, missingPhotos: 0, unfinished: backup.drawings.length, settingsFailed: false,
   }
-  const findPlace = createDrawingRestorePlaces(io)
+  const backupImage = (ref: string) => backup.images[referenceIndex(ref, backup.images.length)]
+  const findPlace = createDrawingRestorePlaces({ ...io, isSamePhoto: (uri, ref) => io.hasImage(uri, backupImage(ref).base64) })
   const restoredImages = new Map<string, { uri: string; readable: boolean }>()
   const missing = new Set<string>()
+  // Nothing else writes photos during a restore, so each file is checked once.
+  const readable = new Map<string, Promise<boolean>>()
+  function isReadable(uri: string, written?: string) {
+    const known = readable.get(uri) ?? io.isImageReadable(uri, written)
+    readable.set(uri, known)
+    return known
+  }
 
   /** Writes the image once for each folder that needs it. Damaged bytes are kept for a drawing that has nothing better. */
   async function restoreImage(ref: string, kind: DrawingImageKind) {
     const key = `${kind}:${ref}`
     let restored = restoredImages.get(key)
     if (!restored) {
-      const image = backup.images[referenceIndex(ref, backup.images.length)]
+      const image = backupImage(ref)
       const uri = await io.writeImage(image, kind)
-      restored = { uri, readable: image.base64 !== null && await io.isImageReadable(uri) }
+      restored = { uri, readable: image.base64 !== null && await isReadable(uri, image.base64) }
       restoredImages.set(key, restored)
     }
     return restored
@@ -347,7 +357,7 @@ export async function mergeDrawingBackup(backup: DrawingBackup, io: DrawingResto
     const incoming = imageSlots(drawing)
     const here = local ? imageSlots(local) : new Map<string, { uri: string; kind: DrawingImageKind }>()
     const missingHere = new Set<string>()
-    for (const [slot, { uri }] of here) if (!await io.isImageReadable(uri)) missingHere.add(slot)
+    for (const [slot, { uri }] of here) if (!await isReadable(uri)) missingHere.add(slot)
     const newer = !local || isNewer(drawing, local)
 
     const uris = new Map<string, string>()
