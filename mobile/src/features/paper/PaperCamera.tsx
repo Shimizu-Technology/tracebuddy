@@ -5,7 +5,7 @@ import { CameraView } from 'expo-camera'
 import { useNavigation } from 'expo-router'
 
 import TraceBuddyCameraView from '../../../modules/tracebuddy-ar/src/TraceBuddyCameraView'
-import type { NativeCameraState, TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
+import type { NativeCameraFrame, NativeCameraState, NativeLoupe, TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
 import { nativeCameraReady, nativeCameraStartMs, nativeCameraWaiting, readNativeCamera } from './nativeCamera'
 import type { CameraState } from './useCameraAccess'
 
@@ -27,6 +27,8 @@ type Props = {
   onCameraLost: () => void
   onCameraReady: () => void
   onMountError: () => void
+  /** The private side fit (#114) only: the whole picture with bars, its place on screen, held focus and the loupe. */
+  sideFit?: { holdFocus: boolean; loupe: NativeLoupe | null; onCameraFrame: (frame: NativeCameraFrame) => void }
 }
 
 /**
@@ -34,7 +36,7 @@ type Props = {
  * it can confirm that its session stopped. It runs only while On paper is the screen in front (or under its
  * own More sheet).
  */
-export function PaperCamera({ native, wanted, releaseKey, expoRef, nativeRef, onCamera, onReleased, onBlocked, onCameraLost, onCameraReady, onMountError }: Props) {
+export function PaperCamera({ native, wanted, releaseKey, expoRef, nativeRef, onCamera, onReleased, onBlocked, onCameraLost, onCameraReady, onMountError, sideFit }: Props) {
   const covered = useCoveredByScreen()
   const active = wanted && !covered
   const current = useRef({ active, releaseKey })
@@ -64,6 +66,12 @@ export function PaperCamera({ native, wanted, releaseKey, expoRef, nativeRef, on
       style={StyleSheet.absoluteFill}
       active={active}
       releaseKey={releaseKey}
+      {...(sideFit && {
+        framing: 'fit' as const,
+        holdFocus: sideFit.holdFocus,
+        loupe: sideFit.loupe,
+        onCameraFrame: ({ nativeEvent }: { nativeEvent: NativeCameraFrame }) => sideFit.onCameraFrame(nativeEvent),
+      })}
       onCameraState={({ nativeEvent }) => {
         const reading = readNativeCamera(nativeEvent, current.current)
         if (nativeEvent.releaseKey === current.current.releaseKey) setState(nativeEvent.state)

@@ -1,0 +1,320 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Alert, BackHandler, Platform, StyleSheet, useWindowDimensions, View } from 'react-native'
+import type { CameraView } from 'expo-camera'
+import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake'
+import { router } from 'expo-router'
+import { StatusBar } from 'expo-status-bar'
+import { useSafeAreaInsets } from 'react-native-safe-area-context'
+
+import { hasTraceBuddySideFit } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
+import type { NativeCameraFrame, TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
+import { resolvePicture } from '../../data/catalog'
+import { usePictureLine } from '../../data/usePictureLine'
+import { Text } from '../../ui/Text'
+import { theme } from '../../ui/theme'
+import type { Point } from '../paper/paperModel'
+import { PaperCamera } from '../paper/PaperCamera'
+import { paperTheme } from '../paper/paperTheme'
+import { useCameraAccess } from '../paper/useCameraAccess'
+import { FitCamera } from './FitCamera'
+import type { Drag } from './FitCamera'
+import { CameraArt, CornerMap, SheetArt, StandArt } from './SideFitArt'
+import { cornerNames, problemCopy } from './sideFitCopy'
+import { cameraLongOverShort, frameRect, loupe, loupeCenter, shownFrame, typicalFieldOfView } from './sideFitGeometry'
+import { sideFitLayout } from './sideFitLayout'
+import { draftProblem, needsCamera, previousStep, setCorner, setSize, shownStep, stepDraftFade, turnPicture, undoCorner } from './sideFitModel'
+import type { DraftProblem, SideFitDraft, SideFitView } from './sideFitModel'
+import { Action, Choice, FadeRow, HoldStill, Notice, Panel } from './SideFitPanel'
+import { useSideFit } from './useSideFit'
+import { useScreenReader, useSpoken } from './useSpoken'
+import { readOutlines } from './warpSvg'
+
+const keepAwakeTag = 'tracebuddy-side-fit'
+const fish = { id: 'fish', level: 'simple' }
+/** Where "Put corner N in the picture" puts a corner for someone who can't point at it. */
+const spareCorners: readonly Point[] = [{ x: 0.25, y: 0.3 }, { x: 0.75, y: 0.3 }, { x: 0.75, y: 0.7 }, { x: 0.25, y: 0.7 }]
+
+function leave() {
+  if (router.canGoBack()) router.back()
+  else router.replace('/')
+}
+
+/** The private Fish trial with the phone beside the paper (#114). The sheet and the phone must both stay still. */
+export function SideFitScreen() {
+  const fit = useSideFit()
+  // The web has no native camera at all and shows the stand-in; a phone needs the camera that can show its whole picture.
+  const [supported] = useState(() => Platform.OS === 'web' || (Platform.OS === 'ios' && hasTraceBuddySideFit()))
+  if (!supported) return <Message title="This trial needs a newer build" line="Fish from the side works on iPhone and iPad, in the newest private build." />
+  if (!fit.draft) return <Message title="Getting the trial ready…" />
+  return <SideFit fit={fit} draft={fit.draft} />
+}
+
+function Message({ title, line }: { title: string; line?: string }) {
+  const insets = useSafeAreaInsets()
+  const { fontScale } = useWindowDimensions()
+  return (
+    <Panel title={title} onBack={leave} largeText={fontScale >= theme.layout.stackedHeaderFontScale} padding={insets}
+      footer={line ? <Action label="Back to pictures" onPress={leave} /> : undefined}>
+      {line ? <Text>{line}</Text> : null}
+    </Panel>
+  )
+}
+
+function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: SideFitDraft }) {
+  const insets = useSafeAreaInsets()
+  const window = useWindowDimensions()
+  const screenReader = useScreenReader()
+  const camera = useCameraAccess()
+  const expoRef = useRef<CameraView>(null)
+  const nativeRef = useRef<TraceBuddyCameraHandle>(null)
+  const [attempt, setAttempt] = useState(0)
+  const picture = useMemo(() => resolvePicture(fish), [])
+  const art = usePictureLine(picture, attempt)
+  const outlines = useMemo(() => (art.status === 'ready' ? readOutlines(art.xml) : null), [art])
+  const [report, setReport] = useState<NativeCameraFrame | null>(null)
+  const [drag, setDrag] = useState<Drag | null>(null)
+  // A corner that couldn't be put down. Four corners that don't fit speak for themselves (draftProblem).
+  const [refused, setRefused] = useState<DraftProblem | null>(null)
+
+  const step = shownStep(draft.step, camera.granted)
+  const cameraStep = step !== 'camera' && needsCamera(step)
+  const largeText = window.fontScale >= theme.layout.stackedHeaderFontScale
+  const { beside, camera: region, panel } = sideFitLayout(window, insets, step === 'trace')
+  const view = useMemo(() => ({ width: region.width, height: region.height }), [region.height, region.width])
+  const sideways = window.width > window.height
+
+  const standIn = Platform.OS === 'web' || camera.camera === 'none'
+  const seen = useMemo(() => {
+    if (standIn) {
+      const aspect = sideways ? cameraLongOverShort : 1 / cameraLongOverShort
+      const optics: SideFitView = { aspect, fieldOfView: 71.6, turn: sideways ? 'landscapeRight' : 'portrait' }
+      return { frame: frameRect(view, aspect, 'fit'), optics }
+    }
+    if (!report || camera.camera !== 'live') return null
+    const frame = shownFrame({ frame: report, view: { width: report.viewWidth, height: report.viewHeight }, fieldOfView: report.fieldOfView }, view)
+    const optics: SideFitView = { aspect: frame.width / frame.height, fieldOfView: report.fieldOfView || typicalFieldOfView, turn: report.turn }
+    return { frame, optics }
+  }, [camera.camera, report, sideways, standIn, view])
+
+  useEffect(() => {
+    if (!cameraStep) return undefined
+    void activateKeepAwakeAsync(keepAwakeTag).catch(() => undefined)
+    return () => { void deactivateKeepAwake(keepAwakeTag).catch(() => undefined) }
+  }, [cameraStep])
+
+  const { change, checked, discard } = fit
+  const update = useCallback((next: SideFitDraft) => {
+    setRefused(null)
+    change(next)
+  }, [change])
+
+  const back = useCallback(() => {
+    setDrag(null)
+    setRefused(null)
+    // The camera question stands in for the corner step, so Back from it goes to the stand too.
+    const before = previousStep(step === 'camera' ? 'mark' : draft.step)
+    if (before) update({ ...draft, step: before })
+    else leave()
+  }, [draft, step, update])
+
+  useEffect(() => {
+    const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
+      back()
+      return true
+    })
+    return () => subscription.remove()
+  }, [back])
+
+  const placeCorner = (index: number, point: Point) => {
+    if (!seen) return
+    checked()
+    const result = setCorner(draft, index, point, seen.optics)
+    if (result.draft !== draft) change(result.draft)
+    setRefused(result.draft === draft ? result.problem : null)
+  }
+  const startRefit = () => {
+    setDrag(null)
+    setRefused(null)
+    fit.refit(draft)
+  }
+  const cancel = () => {
+    discard()
+    leave()
+  }
+
+  const problem = cameraStep ? refused ?? (seen && draftProblem(draft, seen.optics)) : null
+  const notice = problem && problemCopy(problem, draft)
+  const flagged = problem && 'corner' in problem ? problem.corner : null
+  const good = Boolean(seen) && draft.corners.length === 4 && !problem
+  const next = draft.corners.length
+  const padding = {
+    top: beside || !cameraStep ? insets.top : 0, right: insets.right, bottom: insets.bottom, left: beside ? 0 : insets.left,
+  }
+  const artWidth = Math.min(260, window.width * 0.6, window.height * 0.5)
+
+  const nativeLoupe = drag && seen ? (() => {
+    const center = loupeCenter(drag.finger, view)
+    return { x: drag.at.x, y: drag.at.y, centerX: center.x, centerY: center.y, radius: loupe.radius, zoom: loupe.zoom }
+  })() : null
+
+  if (!cameraStep) {
+    return (
+      <View style={styles.page}>
+        {step === 'sheet' ? (
+          <Panel title="Put the paper down" onBack={back} largeText={largeText} padding={insets}
+            footer={<Action label="Next" onPress={() => update({ ...draft, step: 'stand' })} />}>
+            {fit.loadFailed ? <Notice title="Your last fit couldn’t open" line="Start again from here." /> : null}
+            <View style={styles.art}><SheetArt width={artWidth} /></View>
+            <Text>Use one blank sheet, Letter or A4. Lay it flat and tape it down so it can’t slide.</Text>
+          </Panel>
+        ) : null}
+        {step === 'stand' ? (
+          <Panel title="Stand the phone by the paper" onBack={back} largeText={largeText} padding={insets}
+            footer={<Action label="Next" onPress={() => update({ ...draft, step: 'mark' })} />}>
+            <View style={styles.art}><StandArt width={artWidth} hand={draft.hand} /></View>
+            <Choice label="My child draws with" value={draft.hand} onChange={(hand) => update({ ...draft, hand })}
+              options={[{ value: 'right', label: 'Right hand' }, { value: 'left', label: 'Left hand' }]} />
+            <Text>
+              Put it by the near {draft.hand === 'right' ? 'left' : 'right'} corner, about {Platform.OS === 'ios' && Platform.isPad ? '13 inches (34 cm)' : '11 inches (28 cm)'} up.
+              Tip it down at the page. Use a stand that can’t wobble.
+            </Text>
+          </Panel>
+        ) : null}
+        {step === 'camera' ? (
+          <Panel title={camera.access === 'denied' ? 'The camera is off' : 'Use the camera'} onBack={back} largeText={largeText} padding={insets}
+            footer={camera.access === null ? undefined : (
+              <>
+                {camera.access === 'denied'
+                  ? <Action label="Open Settings" onPress={camera.openSettings} />
+                  : <Action label="Turn on camera" onPress={camera.retry} />}
+                <Action label="Draw on the screen instead" quiet onPress={() => router.push({ pathname: '/draw/[id]', params: fish })} />
+              </>
+            )}>
+            <View style={styles.art}><CameraArt width={artWidth} /></View>
+            <Text>{camera.access === 'denied'
+              ? 'Turn on Camera for TraceBuddy in Settings, then come back here.'
+              : 'TraceBuddy shows your paper on the screen. This trial takes no photos or videos.'}</Text>
+          </Panel>
+        ) : null}
+      </View>
+    )
+  }
+
+  // The camera failed or is busy. The corners stay for when it is back.
+  const cameraFailed = camera.access === 'unavailable'
+  return (
+    <View style={[styles.split, beside ? styles.beside : null, { paddingTop: beside ? 0 : insets.top, paddingLeft: beside ? insets.left : 0 }]}>
+      <StatusBar style="light" animated />
+      <FitCamera view={view} origin={{ x: beside ? insets.left : 0, y: beside ? 0 : insets.top }} seen={seen} standIn={standIn} draft={draft}
+        outlines={outlines} flagged={flagged} drag={drag} onDrag={setDrag} onCorner={placeCorner}>
+        {!standIn && camera.cameraOn ? (
+          <PaperCamera
+            native
+            wanted
+            releaseKey={0}
+            expoRef={expoRef}
+            nativeRef={nativeRef}
+            onCamera={camera.onNativeCamera}
+            onReleased={ignore}
+            onBlocked={ignore}
+            onCameraLost={() => setDrag(null)}
+            onCameraReady={ignore}
+            onMountError={camera.onMountError}
+            sideFit={{ holdFocus: draft.corners.length > 0 || drag !== null, loupe: nativeLoupe, onCameraFrame: setReport }}
+          />
+        ) : null}
+        {!seen && !cameraFailed ? <View style={styles.waiting}><Text style={styles.onCamera}>Starting the camera…</Text></View> : null}
+      </FitCamera>
+      <View style={{ width: panel.width, height: panel.height }}>
+        {cameraFailed ? (
+          <Panel title="The camera didn’t start" onBack={back} largeText={largeText} padding={padding}
+            footer={<Action label="Try again" onPress={camera.retry} />}>
+            <Text>Close other camera apps and try again. Your corners are still here.</Text>
+          </Panel>
+        ) : step === 'mark' ? (
+          <Panel title={next < 4 ? `Mark corner ${next + 1}, ${cornerNames[next]}` : 'All four corners'} onBack={back} largeText={largeText} padding={padding}
+            footer={(
+              <>
+                {next === 4 ? <Action label="Next" disabled={!good} onPress={() => update({ ...draft, step: 'confirm' })} /> : null}
+                <Action label="Undo" quiet disabled={next === 0} onPress={() => update(undoCorner(draft))} />
+                {fit.returning || problem?.reason === 'turned' || (problem && next === 4) ? <Action label="Refit" quiet onPress={startRefit} /> : null}
+                <Action label="Cancel" quiet onPress={cancel} />
+              </>
+            )}>
+            {notice ? <Notice {...notice} /> : null}
+            {fit.returning && !notice ? <Notice title="Your corners are still here" line="If the paper or phone moved, tap Refit." /> : null}
+            <View style={styles.markRow}>
+              <CornerMap width={largeText ? 96 : 116} hand={draft.hand} next={next} />
+              <Text style={styles.markText}>{next < 4
+                ? 'Touch the paper’s corner and slide until the cross sits on it. “Top” is the far side from your child.'
+                : 'Drag a corner to fix it.'}</Text>
+            </View>
+            {screenReader && next < 4 ? (
+              <Action label={`Put corner ${next + 1} in the picture`} disabled={!seen} onPress={() => placeCorner(next, spareCorners[next])} />
+            ) : null}
+          </Panel>
+        ) : step === 'confirm' ? (
+          <Panel title={fit.returning ? 'Is the Fish still on the paper?' : 'Is the Fish on the paper?'} onBack={back} largeText={largeText} padding={padding}
+            footer={(
+              <>
+                <Action label="Looks right" disabled={!good || !outlines} onPress={() => { checked(); update({ ...draft, step: 'trace' }) }} />
+                <Action label="Refit" quiet onPress={startRefit} />
+                <Action label="Cancel" quiet onPress={cancel} />
+              </>
+            )}>
+            {notice ? <Notice {...notice} /> : null}
+            <ArtStatus status={art.status} onRetry={() => setAttempt(attempt + 1)} />
+            <Text>{fit.returning ? 'If the paper or phone moved, tap Refit. You can also drag any corner to fix it.' : 'Drag any corner to fix it.'}</Text>
+            <Choice label="Paper" value={draft.size} onChange={(size) => { if (seen) update(setSize(draft, size, seen.optics)) }}
+              options={[{ value: 'letter', label: 'Letter' }, { value: 'a4', label: 'A4' }]} />
+            <Choice label="Page" value={draft.orientation} onChange={() => update(turnPicture(draft, 1))}
+              options={[{ value: 'portrait', label: 'Tall' }, { value: 'landscape', label: 'Wide' }]} />
+            <FadeRow fade={draft.fade} onStep={(direction) => update(stepDraftFade(draft, direction))} />
+            <Action label="Turn the Fish upside down" quiet onPress={() => update(turnPicture(draft, 2))} />
+          </Panel>
+        ) : (
+          <Panel title="Keep the paper and phone still" onBack={back} largeText={largeText} padding={padding}
+            footer={(
+              <>
+                <Action label="Done" onPress={cancel} />
+                <Action label="Refit" quiet onPress={() => Alert.alert('Mark the corners again?', 'The Fish goes away until you mark all four.', [
+                  { text: 'Keep this fit', style: 'cancel' },
+                  { text: 'Refit', onPress: startRefit },
+                ])} />
+              </>
+            )}>
+            {notice ? <Notice {...notice} /> : null}
+            <HoldStill />
+            <FadeRow fade={draft.fade} onStep={(direction) => update(stepDraftFade(draft, direction))} />
+          </Panel>
+        )}
+      </View>
+    </View>
+  )
+}
+
+function ignore() {}
+
+function ArtStatus({ status, onRetry }: { status: 'loading' | 'ready' | 'error'; onRetry: () => void }) {
+  useSpoken(status === 'error' ? 'The Fish couldn’t open' : null)
+  if (status === 'ready') return null
+  if (status === 'loading') return <Text>Getting the Fish ready…</Text>
+  return (
+    <View style={styles.artFailed}>
+      <Text>The Fish couldn’t open.</Text>
+      <Action label="Try again" onPress={onRetry} />
+    </View>
+  )
+}
+
+const styles = StyleSheet.create({
+  page: { flex: 1, backgroundColor: theme.colors.background },
+  split: { flex: 1, backgroundColor: paperTheme.colors.backdrop },
+  beside: { flexDirection: 'row' },
+  art: { alignItems: 'center' },
+  markRow: { flexDirection: 'row', alignItems: 'center', gap: theme.space.md },
+  markText: { flex: 1 },
+  waiting: { ...StyleSheet.absoluteFill, alignItems: 'center', justifyContent: 'center', padding: theme.space.lg },
+  onCamera: { color: paperTheme.colors.onCamera, textAlign: 'center' },
+  artFailed: { gap: theme.space.sm },
+})

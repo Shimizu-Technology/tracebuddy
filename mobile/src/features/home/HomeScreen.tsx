@@ -5,6 +5,7 @@ import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
 import { continueDrawing } from '../../../finishFindModel'
+import { sideFitEnabled } from '../../devKit'
 import { readArtistLevel, writeArtistLevel } from '../../data/artistLevel'
 import { catalogPictures } from '../../data/catalog'
 import type { ArtLevel, Picture } from '../../data/catalog'
@@ -14,7 +15,7 @@ import { groupsForPictures } from '../../data/pictureGroups'
 import { CanvasButton } from '../../ui/CanvasButton'
 import { Icon } from '../../ui/Icon'
 import {
-  ImageIcon, ImagesSquareIcon, MagnifyingGlassIcon, PencilSimpleIcon, PlayIcon, TextAaIcon, UserIcon,
+  FishSimpleIcon, ImageIcon, ImagesSquareIcon, MagnifyingGlassIcon, PencilSimpleIcon, PlayIcon, TextAaIcon, UserIcon,
 } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
@@ -158,6 +159,15 @@ export default function HomeScreen() {
             )}
             <Text variant="display" accessibilityRole="header" style={contentWidth < theme.layout.threeColumns && styles.phoneTitle}>What do you want to draw?</Text>
             {level === null && <ArtistChoice level={level} onPick={(value) => void chooseArtist(value)} />}
+            {sideFitEnabled && (
+              <PressTarget accessibilityLabel="Fish from the side, private trial" onPress={() => router.push('/side-fit')} style={styles.keepGoing}>
+                <View style={[styles.specialBadge, { backgroundColor: theme.pastels.mint }]}><Icon glyph={FishSimpleIcon} /></View>
+                <View style={styles.keepText}>
+                  <Text variant="heading" style={styles.bold}>Fish from the side</Text>
+                  <Text tone="muted">Private trial</Text>
+                </View>
+              </PressTarget>
+            )}
             {recent && (
               <PressTarget
                 accessibilityLabel={`Keep going, ${drawingTitle(recent)}`}

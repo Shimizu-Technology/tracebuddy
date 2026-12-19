@@ -128,6 +128,11 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
   private var hasDevice = true
   private var liveGeneration: Int?
   private var captures: [Int64: TraceBuddyPhotoCapture] = [:]
+  // Side fitting's enlarged frames (#114): attached to this same session only for a run that asked for them.
+  private var loupe: TraceBuddyLoupe?
+  private var frameOutput: AVCaptureVideoDataOutput?
+  private let frameQueue = DispatchQueue(label: "com.shimizutechnology.tracebuddy.camera.frames")
+  private var focusHeld = false
 
   private static var shotDirectory: URL {
     FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0].appendingPathComponent("TraceBuddyCamera", isDirectory: true)
@@ -149,6 +154,63 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
     core.observe(kind, driver: self, handler: handler)
   }
 
+  /// On the main thread, right before `start`: what that run feeds frames to, or nil for none.
+  func prepareFrames(_ loupe: TraceBuddyLoupe?) {
+    queue.async { self.loupe = loupe }
+  }
+
+  /// The frames turn with the preview.
+  func orientFrames(_ orientation: AVCaptureVideoOrientation) {
+    queue.async {
+      guard let connection = self.frameOutput?.connection(with: .video), connection.isVideoOrientationSupported else { return }
+      connection.videoOrientation = orientation
+    }
+  }
+
+  /// Focus once on the middle of the picture and stay there, or go back to following. Refocusing changes how
+  /// wide the lens sees a little, which would shift the paper under a guide that stays put.
+  func holdFocus(_ hold: Bool, generation: Int) {
+    queue.async {
+      guard self.liveGeneration == generation else { return }
+      self.setFocus(held: hold)
+    }
+  }
+
+  private func setFocus(held: Bool) {
+    guard focusHeld != held, let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back),
+          (try? device.lockForConfiguration()) != nil else { return }
+    defer { device.unlockForConfiguration() }
+    // .autoFocus scans once and then locks by itself.
+    let mode: AVCaptureDevice.FocusMode = held ? .autoFocus : .continuousAutoFocus
+    guard device.isFocusModeSupported(mode) else { return }
+    if held, device.isFocusPointOfInterestSupported { device.focusPointOfInterest = CGPoint(x: 0.5, y: 0.5) }
+    device.focusMode = mode
+    focusHeld = held
+  }
+
+  /// On the queue before a run starts: the frame output is there exactly when this run asked for frames. If it
+  /// can't be added, the run goes on without the loupe.
+  private func matchFrames() {
+    if let loupe {
+      if frameOutput == nil {
+        let output = AVCaptureVideoDataOutput()
+        output.alwaysDiscardsLateVideoFrames = true
+        session.beginConfiguration()
+        if session.canAddOutput(output) {
+          session.addOutput(output)
+          frameOutput = output
+        }
+        session.commitConfiguration()
+      }
+      frameOutput?.setSampleBufferDelegate(loupe, queue: frameQueue)
+    } else if let output = frameOutput {
+      session.beginConfiguration()
+      session.removeOutput(output)
+      session.commitConfiguration()
+      frameOutput = nil
+    }
+  }
+
   // TraceBuddySessionDriver, on the queue.
   var authorized: Bool { AVCaptureDevice.authorizationStatus(for: .video) == .authorized }
   var isRunning: Bool { session.isRunning }
@@ -156,11 +218,15 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
   func startRunning() { session.startRunning() }
 
   func configure() -> TraceBuddyConfigureResult {
-    configureIfNeeded() ? .ready : (hasDevice ? .failed : .noDevice)
+    guard configureIfNeeded() else { return hasDevice ? .failed : .noDevice }
+    matchFrames()
+    return .ready
   }
 
   func beginRun(generation: Int) {
     liveGeneration = generation
+    // Focus held for an earlier fit never carries over to another preview.
+    setFocus(held: false)
   }
 
   /// Stops the session and waits for outstanding stills. `stopped` is false only if the session still runs.
@@ -169,6 +235,10 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
       self.liveGeneration = nil
       self.runs.next()
       if self.session.isRunning { self.session.stopRunning() }
+      // No frame reaches the loupe after the stop: end the delivery, then wait for one already on its way.
+      self.frameOutput?.setSampleBufferDelegate(nil, queue: nil)
+      self.frameQueue.sync {}
+      self.loupe = nil
       self.drain.notify(queue: self.queue) { completion(!self.session.isRunning) }
     }
   }

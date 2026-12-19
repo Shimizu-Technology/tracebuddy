@@ -31,6 +31,23 @@ export type NativeCameraEvent = {
   releaseToken?: number;
 };
 
+/** With framing 'fit' only: where the whole camera picture lies in the view, as the preview layer itself answers. */
+export type NativeCameraFrame = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  /** The view's size when it answered, in the same points. */
+  viewWidth: number;
+  viewHeight: number;
+  turn: 'portrait' | 'portraitUpsideDown' | 'landscapeLeft' | 'landscapeRight';
+  /** Degrees across the picture's long side; 0 when the device doesn't say. */
+  fieldOfView: number;
+};
+
+/** A round, enlarged piece of the live picture: what is at `x`, `y` shows at `centerX`, `centerY`. In view points. */
+export type NativeLoupe = { x: number; y: number; centerX: number; centerY: number; radius: number; zoom: number };
+
 export type NativeCameraPhoto = { uri: string; width: number; height: number };
 
 export type TraceBuddyCameraHandle = {
@@ -47,6 +64,13 @@ export type TraceBuddyCameraViewProps = {
    */
   releaseKey: number;
   onCameraState?: (event: { nativeEvent: NativeCameraEvent }) => void;
+  /** 'fit' shows the whole picture with bars. Left out, the preview fills the view and crops, as On paper does. */
+  framing?: 'fit' | 'fill';
+  /** With framing 'fit': focus once on the page and keep it, so refocusing can't shift the picture under a fit. */
+  holdFocus?: boolean;
+  /** With framing 'fit': the magnifier, while a corner is being placed. */
+  loupe?: NativeLoupe | null;
+  onCameraFrame?: (event: { nativeEvent: NativeCameraFrame }) => void;
   style?: StyleProp<ViewStyle>;
   ref?: Ref<TraceBuddyCameraHandle>;
 };

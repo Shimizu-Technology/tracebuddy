@@ -62,6 +62,7 @@ export default function RootLayout() {
               <Stack.Screen name="group/[id]" />
               <Stack.Screen name="draw/[id]" options={{ gestureEnabled: false }} />
               <Stack.Screen name="learn/[level]/[id]" options={{ gestureEnabled: false }} />
+              <Stack.Screen name="side-fit" options={{ gestureEnabled: false }} />
               <Stack.Screen name="picture/[id]" options={{
                 ...sheet, sheetAllowedDetents: [0.7, 1], sheetInitialDetentIndex: iPad ? 1 : 0, sheetLargestUndimmedDetentIndex: 'none',
               }} />

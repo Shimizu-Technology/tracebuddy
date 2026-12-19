@@ -1,0 +1,164 @@
+import { clamp } from '../paper/paperModel'
+import type { PageOrientation, Point } from '../paper/paperModel'
+import { paperTheme } from '../paper/paperTheme'
+import { fitProblem, insideFrame, likelyOrientation } from './sideFitGeometry'
+import type { Corners, FitProblem, Optics, PaperSize } from './sideFitGeometry'
+import type { Hand } from './sideFitPose'
+
+/** The order the caregiver sees. `mark` and later show the camera; asking for it is a step of its own (shownStep). */
+export type SideFitStep = 'sheet' | 'stand' | 'mark' | 'confirm' | 'trace'
+
+/** How the device was turned when the corners were marked. A turn moves the camera, so the fit no longer holds. */
+export type ViewTurn = 'portrait' | 'portraitUpsideDown' | 'landscapeLeft' | 'landscapeRight'
+
+/** One fit in progress. Corners are in frame coordinates, clockwise from the page's top left as the child sees it. */
+export type SideFitDraft = {
+  step: SideFitStep
+  hand: Hand
+  size: PaperSize
+  orientation: PageOrientation
+  corners: readonly Point[]
+  turn: ViewTurn | null
+  fade: number
+}
+
+export const newDraft: SideFitDraft = {
+  step: 'sheet', hand: 'right', size: 'letter', orientation: 'portrait', corners: [], turn: null, fade: paperTheme.fade.initial,
+}
+
+/** What the camera is showing the corners through right now. */
+export type SideFitView = Optics & { turn: ViewTurn }
+
+export type DraftProblem = FitProblem | { reason: 'turned' }
+
+export const needsCamera = (step: SideFitStep) => step === 'mark' || step === 'confirm' || step === 'trace'
+
+/** The camera question comes first on any step that needs the camera, and goes away once it is allowed. */
+export function shownStep(step: SideFitStep, cameraAllowed: boolean): SideFitStep | 'camera' {
+  return needsCamera(step) && !cameraAllowed ? 'camera' : step
+}
+
+function fourCorners({ corners }: SideFitDraft) {
+  return corners.length === 4 ? corners as unknown as Corners : null
+}
+
+/** What keeps these corners from being a fit, if there are four; or that the device has turned since. */
+export function draftProblem(draft: SideFitDraft, view: SideFitView): DraftProblem | null {
+  if (draft.corners.length > 0 && draft.turn !== view.turn) return { reason: 'turned' }
+  const corners = fourCorners(draft)
+  return corners && fitProblem(corners, view, draft.size, draft.orientation)
+}
+
+/** The four corners of a fit that may be shown, or null. */
+export function fittedCorners(draft: SideFitDraft, view: SideFitView): Corners | null {
+  return draftProblem(draft, view) ? null : fourCorners(draft)
+}
+
+/** Which way the page runs follows from the corners: they can't look tall and be wide. */
+function withOrientation(draft: SideFitDraft, view: SideFitView): SideFitDraft {
+  const corners = fourCorners(draft)
+  return corners ? { ...draft, orientation: likelyOrientation(corners, view, draft.size) } : draft
+}
+
+/**
+ * Puts down the next corner, or moves one that is there (`index`), leaving the others alone. A corner off the
+ * picture, or after the device turned, changes nothing. The fourth good corner goes on to confirming.
+ */
+export function setCorner(draft: SideFitDraft, index: number, point: Point, view: SideFitView): { draft: SideFitDraft; problem: DraftProblem | null } {
+  const adding = index === draft.corners.length
+  if (draft.step !== 'mark' && draft.step !== 'confirm') return { draft, problem: null }
+  if (index < 0 || index > 3 || index > draft.corners.length) return { draft, problem: null }
+  if (draft.corners.length > 0 && draft.turn !== view.turn) return { draft, problem: { reason: 'turned' } }
+  if (!insideFrame(point)) return { draft, problem: { reason: 'clipped', corner: index } }
+  const corners = adding ? [...draft.corners, point] : draft.corners.map((corner, at) => (at === index ? point : corner))
+  const next = withOrientation({ ...draft, corners, turn: view.turn }, view)
+  const problem = draftProblem(next, view)
+  return { draft: adding && corners.length === 4 && !problem ? { ...next, step: 'confirm' } : next, problem }
+}
+
+/** Takes back the corner marked last. */
+export function undoCorner(draft: SideFitDraft): SideFitDraft {
+  const corners = draft.corners.slice(0, -1)
+  return { ...draft, step: 'mark', corners, turn: corners.length > 0 ? draft.turn : null }
+}
+
+export function setSize(draft: SideFitDraft, size: PaperSize, view: SideFitView): SideFitDraft {
+  return withOrientation({ ...draft, size }, view)
+}
+
+/**
+ * Turns the picture on the paper by quarter turns. The marked corners stay where they are; which of them is the
+ * page's top left changes, so a tall page becomes a wide one and the picture stays inside the same sheet.
+ */
+export function turnPicture(draft: SideFitDraft, quarters: 1 | 2): SideFitDraft {
+  if (draft.corners.length !== 4) return draft
+  const corners = draft.corners.map((_, index) => draft.corners[(index + quarters) % 4])
+  const orientation = quarters === 2 ? draft.orientation : draft.orientation === 'portrait' ? 'landscape' : 'portrait'
+  return { ...draft, corners, orientation }
+}
+
+export const fadeStep = 0.1
+
+export function stepDraftFade(draft: SideFitDraft, direction: 1 | -1): SideFitDraft {
+  const { min, max } = paperTheme.fade
+  return { ...draft, fade: clamp(Math.round((draft.fade + direction * fadeStep) * 100) / 100, min, max) }
+}
+
+/** Refit: the corners and their turn go. The paper, hand and fade are still true. */
+export function refit(draft: SideFitDraft): SideFitDraft {
+  return { ...draft, step: 'mark', corners: [], turn: null, orientation: newDraft.orientation }
+}
+
+/** One step back, or null to leave for Home with the draft kept. */
+export function previousStep(step: SideFitStep): SideFitStep | null {
+  switch (step) {
+    case 'sheet': return null
+    case 'stand': return 'sheet'
+    case 'mark': return 'stand'
+    case 'confirm': return 'mark'
+    case 'trace': return 'confirm'
+  }
+}
+
+/**
+ * Coming back (reopening, or the app returning from the background): the page or phone may have moved, so a
+ * finished fit is shown for checking, never straight back to tracing.
+ */
+export function checkAgain(draft: SideFitDraft): SideFitDraft {
+  return draft.step === 'trace' ? { ...draft, step: 'confirm' } : draft
+}
+
+// Storage
+
+const version = 1
+const steps: readonly unknown[] = ['sheet', 'stand', 'mark', 'confirm', 'trace'] satisfies SideFitStep[]
+const turns: readonly unknown[] = ['portrait', 'portraitUpsideDown', 'landscapeLeft', 'landscapeRight'] satisfies ViewTurn[]
+
+export function serializeDraft(draft: SideFitDraft) {
+  return JSON.stringify({ version, ...draft })
+}
+
+/** The stored fit, ready to check again, or null for none, a discarded one or anything damaged. */
+export function parseDraft(raw: string | null): SideFitDraft | null {
+  if (!raw) return null
+  let stored: Partial<Record<keyof SideFitDraft | 'version', unknown>> | null
+  try {
+    stored = JSON.parse(raw)
+  } catch {
+    return null
+  }
+  if (!stored || typeof stored !== 'object' || stored.version !== version) return null
+  const { step, hand, size, orientation, corners, turn, fade } = stored
+  if (!steps.includes(step) || (hand !== 'right' && hand !== 'left') || (size !== 'letter' && size !== 'a4')) return null
+  if ((orientation !== 'portrait' && orientation !== 'landscape') || typeof fade !== 'number' || !Number.isFinite(fade)) return null
+  if (!Array.isArray(corners) || corners.length > 4) return null
+  if (!corners.every((corner) => Number.isFinite(corner?.x) && Number.isFinite(corner?.y) && insideFrame(corner))) return null
+  if (corners.length > 0 ? !turns.includes(turn) : turn !== null) return null
+  // Only four corners can be confirmed or traced, and corners belong to a step that shows them.
+  if ((step === 'confirm' || step === 'trace') && corners.length !== 4) return null
+  return checkAgain({
+    step: step as SideFitStep, hand, size, orientation, turn: turn as ViewTurn | null,
+    corners: corners.map(({ x, y }: Point) => ({ x, y })),
+    fade: clamp(fade, paperTheme.fade.min, paperTheme.fade.max),
+  })
+}

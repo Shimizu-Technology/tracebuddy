@@ -1,0 +1,146 @@
+import { useMemo } from 'react'
+import { StyleSheet, View } from 'react-native'
+import Svg, { Circle, G, Line, Path, Polygon, Text as SvgText } from 'react-native-svg'
+
+import { theme } from '../../ui/theme'
+import { fitArt } from '../paper/paperModel'
+import type { PageOrientation, Point, Size } from '../paper/paperModel'
+import { paperTheme } from '../paper/paperTheme'
+import { cornerNames } from './sideFitCopy'
+import { frameToView, loupe, pageSize, pageTransform, project } from './sideFitGeometry'
+import type { Corners, PaperSize, Rect } from './sideFitGeometry'
+import { outlinePaths } from './warpSvg'
+import type { Outline } from './warpSvg'
+
+const ring = 15
+const badge = 12
+const badgeGap = 30
+
+/** The Fish on the paper: the same centred square On paper uses, laid on the page through the fitted corners. */
+export function WarpedGuide({ view, frame, corners, size, orientation, outlines, fade }: {
+  view: Size
+  frame: Rect
+  corners: Corners
+  size: PaperSize
+  orientation: PageOrientation
+  outlines: Outline[][]
+  fade: number
+}) {
+  const paths = useMemo(() => {
+    const page = pageSize(size, orientation)
+    const transform = pageTransform(corners, page)
+    if (!transform) return []
+    const art = fitArt(page)
+    return outlinePaths(outlines, ({ x, y }) => frameToView(project(transform, {
+      x: (page.width - art.width) / 2 + x * art.width,
+      y: (page.height - art.height) / 2 + y * art.height,
+    }), frame))
+  }, [corners, frame, orientation, outlines, size])
+  return (
+    <View accessible accessibilityRole="image" accessibilityLabel="Fish lines on the paper" pointerEvents="none" style={StyleSheet.absoluteFill}>
+      <Svg width={view.width} height={view.height} opacity={fade}>
+        {paths.map((d, index) => <Path key={index} d={d} fill={theme.colors.ink} />)}
+      </Svg>
+    </View>
+  )
+}
+
+type Props = {
+  view: Size
+  frame: Rect
+  corners: readonly Point[]
+  /** The corner a message is about. */
+  flagged: number | null
+  /** The corner under the finger, and the loupe's centre: whatever would cover the loupe is left out meanwhile. */
+  dragging: { index: number; loupe: Point } | null
+}
+
+/** The marked corners, drawn over the camera picture: hollow rings, so the paper's own corner stays in sight. */
+export function CornerMarks({ view, frame, corners, flagged, dragging }: Props) {
+  const points = corners.map((corner) => frameToView(corner, frame))
+  const middle = {
+    x: points.reduce((sum, { x }) => sum + x, 0) / Math.max(1, points.length),
+    y: points.reduce((sum, { y }) => sum + y, 0) / Math.max(1, points.length),
+  }
+  const covered = (point: Point) => dragging && Math.hypot(point.x - dragging.loupe.x, point.y - dragging.loupe.y) < loupe.radius + ring + badgeGap
+  return (
+    <Svg pointerEvents="none" width={view.width} height={view.height} style={StyleSheet.absoluteFill}
+      accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+      {points.length > 1 && !dragging ? (
+        points.length === 4
+          ? <Polygon points={points.map(({ x, y }) => `${x},${y}`).join(' ')} fill="none" {...edge} />
+          : points.slice(1).map((point, index) => <Line key={index} x1={points[index].x} y1={points[index].y} x2={point.x} y2={point.y} {...edge} />)
+      ) : null}
+      {points.map((point, index) => {
+        if (index === dragging?.index || covered(point)) return null
+        // The number sits outside the sheet where there is room, and never off the view.
+        const away = Math.hypot(point.x - middle.x, point.y - middle.y)
+        const turn = away > 1 ? { x: (point.x - middle.x) / away, y: (point.y - middle.y) / away } : { x: 0, y: -1 }
+        const keep = (value: number, extent: number) => Math.min(Math.max(value, badge + 2), extent - badge - 2)
+        let label = { x: keep(point.x + turn.x * badgeGap, view.width), y: keep(point.y + turn.y * badgeGap, view.height) }
+        if (Math.hypot(label.x - point.x, label.y - point.y) < ring + badge) label = { x: label.x, y: keep(point.y - badgeGap, view.height) }
+        return (
+          <G key={index}>
+            <Circle cx={point.x} cy={point.y} r={ring} fill="none" stroke={theme.colors.surface} strokeWidth={6} />
+            <Circle cx={point.x} cy={point.y} r={ring} fill="none" stroke={index === flagged ? theme.colors.ink : theme.colors.coral} strokeWidth={3} />
+            <Circle cx={label.x} cy={label.y} r={badge} fill={index === flagged ? theme.colors.coral : theme.colors.surface} stroke={theme.colors.ink} strokeWidth={2} />
+            <SvgText x={label.x} y={label.y + 5} fontSize={14} fontWeight="800" fill={theme.colors.ink} textAnchor="middle">{index + 1}</SvgText>
+          </G>
+        )
+      })}
+    </Svg>
+  )
+}
+
+const edge = { stroke: theme.colors.coral, strokeWidth: 2, strokeDasharray: '8 6' }
+
+/** The loupe's rim and cross hairs. The enlarged picture under it comes from the native camera or the stand-in. */
+export function LoupeRim({ center }: { center: Point }) {
+  const { radius } = loupe
+  const size = (radius + 4) * 2
+  const mid = size / 2
+  return (
+    <Svg pointerEvents="none" width={size} height={size} style={[styles.loupe, { left: center.x - mid, top: center.y - mid }]}
+      accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+      <Circle cx={mid} cy={mid} r={radius} fill="none" stroke={theme.colors.surface} strokeWidth={6} />
+      <Circle cx={mid} cy={mid} r={radius} fill="none" stroke={theme.colors.ink} strokeWidth={2} />
+      {[[0, 1], [0, -1], [1, 0], [-1, 0]].map(([x, y]) => (
+        <Line key={`${x}${y}`} x1={mid + x * 5} y1={mid + y * 5} x2={mid + x * 28} y2={mid + y * 28} stroke={theme.colors.coral} strokeWidth={2} />
+      ))}
+    </Svg>
+  )
+}
+
+const nudges = [
+  { name: 'left', label: 'Move left', x: -1, y: 0 },
+  { name: 'right', label: 'Move right', x: 1, y: 0 },
+  { name: 'up', label: 'Move up', x: 0, y: -1 },
+  { name: 'down', label: 'Move down', x: 0, y: 1 },
+] as const
+const nudgePoints = 4
+
+/** VoiceOver's way to each corner: its name, and small moves in the actions rotor. Touches go past it. */
+export function CornerHandles({ frame, corners, onMove }: { frame: Rect; corners: readonly Point[]; onMove: (index: number, point: Point) => void }) {
+  return corners.map((corner, index) => {
+    const { x, y } = frameToView(corner, frame)
+    return (
+      <View
+        key={index}
+        accessible
+        accessibilityLabel={`Corner ${index + 1}, ${cornerNames[index]}`}
+        accessibilityHint="Use the actions rotor to move it a little."
+        accessibilityActions={nudges.map(({ name, label }) => ({ name, label }))}
+        onAccessibilityAction={({ nativeEvent }) => {
+          const nudge = nudges.find(({ name }) => name === nativeEvent.actionName)
+          if (nudge) onMove(index, { x: corner.x + (nudge.x * nudgePoints) / frame.width, y: corner.y + (nudge.y * nudgePoints) / frame.height })
+        }}
+        style={[styles.handle, { left: x - theme.target.child / 2, top: y - theme.target.child / 2 }]}
+      />
+    )
+  })
+}
+
+const styles = StyleSheet.create({
+  loupe: { position: 'absolute' },
+  handle: { position: 'absolute', width: theme.target.child, height: theme.target.child, borderRadius: paperTheme.size.frame.radius },
+})
