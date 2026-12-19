@@ -49,6 +49,8 @@ export default function DrawScreen() {
   const { sessionId, fresh } = params
   const [loaded, setLoaded] = useState<SavedPracticeSession | null>()
   const [reloadToken, setReloadToken] = useState(0)
+  // Only a failed read suggests checking space; a drawing that isn't there (deleted, or a stale link) just says so.
+  const [readFailed, setReadFailed] = useState(false)
   const [picture] = useState(() => sessionId ? null : resolvePicture(params))
   const line = usePictureLine(sessionId && loaded ? { line: lineForSource(loaded.source) } : picture)
 
@@ -56,8 +58,14 @@ export default function DrawScreen() {
     if (!sessionId) return
     let active = true
     void readDrawingToOpen(sessionId).then((saved) => {
-      if (active) setLoaded(saved && fresh === '1' ? newDrawing(saved.source) : saved)
-    }).catch(() => { if (active) setLoaded(null) })
+      if (!active) return
+      setReadFailed(false)
+      setLoaded(saved && fresh === '1' ? newDrawing(saved.source) : saved)
+    }).catch(() => {
+      if (!active) return
+      setReadFailed(true)
+      setLoaded(null)
+    })
     return () => { active = false }
   }, [fresh, sessionId, reloadToken])
 
@@ -80,7 +88,7 @@ export default function DrawScreen() {
     <View style={styles.empty}>
       {loading ? <PictureLineFeedback status="loading" /> : <>
         <Text variant="heading" style={styles.emptyText}>This drawing couldn’t open.</Text>
-        <Text tone="muted" style={styles.emptyText}>{loaded === null ? checkSpace : 'Try again'}, or go back to My drawings.</Text>
+        <Text tone="muted" style={styles.emptyText}>{readFailed ? checkSpace : 'It may have been deleted. Try again'}, or go back to My drawings.</Text>
         <View style={styles.emptyActions}>
           {sessionId && <Button label="Try again" onPress={() => { setLoaded(undefined); setReloadToken((token) => token + 1) }} />}
           <Button label="Go back" target="adult" variant="secondary" onPress={() => router.back()} />

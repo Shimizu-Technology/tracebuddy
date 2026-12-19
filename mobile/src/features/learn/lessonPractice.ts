@@ -87,6 +87,7 @@ export async function preserveLessonDrawing(
   const latest = await records.readSessionInQueue(drawing.sessionId)
   const original = latest && Date.parse(latest.updatedAt) > Date.parse(drawing.updatedAt) ? latest : drawing
   const archiveId = lessonArchiveId(original)
+  if (!isCurrent()) return false
   await resetProgress()
   if (!isCurrent()) return false
   if (!await records.readSessionInQueue(archiveId)) {

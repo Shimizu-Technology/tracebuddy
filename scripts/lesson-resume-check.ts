@@ -144,7 +144,7 @@ async function openTile(env: Env, sessionId: string) {
   let loaded: SavedPracticeSession | null | undefined
   evaluate<() => void>('', loadDrawingEffect, {
     ...lessonPractice, ...env.lessons, readDrawing: env.library.readDrawing, newDrawing, fresh: undefined, reloadToken: 0, sessionId,
-    setLoaded: (value: SavedPracticeSession | null) => { loaded = value },
+    setLoaded: (value: SavedPracticeSession | null) => { loaded = value }, setReadFailed() {},
   })()
   await turns(() => loaded !== undefined)
   return loaded!
@@ -624,6 +624,14 @@ await test('a full device is named in what Learn, My drawings and Delete say', a
   })
   assert.match(tile, /This drawing couldn’t open/)
   assert.match(tile, space, 'My drawings')
+  // A drawing that isn't there (deleted, or a stale link) is not about space.
+  const gone = nativeEnv(device())
+  const missing = await screenText(drawScreen, ['DrawScreen'], {}, {
+    ...shared, ...gone.lessons, readDrawing: gone.library.readDrawing,
+    useLocalSearchParams: () => ({ id: 'fish', sessionId: 'session-that-was-deleted' }), usePictureLine: () => ({ status: 'error' }),
+  })
+  assert.match(missing, /This drawing couldn’t open/)
+  assert.doesNotMatch(missing, space, 'a deleted drawing is not about space')
 
   const full = nativeEnv(device())
   const player = await openLesson(full)
