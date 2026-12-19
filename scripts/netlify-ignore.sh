@@ -21,9 +21,11 @@ fi
 
 # Everything `npm run build` (tsc -b && vite build) reads, apart from
 # package.json, which is compared below.
+# Root .env* files (Vite reads them), .npmrc and .node-version (npm ci and
+# Netlify read them) are inputs too, even though none exist today.
 inputs=(
   src public shared index.html
-  package-lock.json .nvmrc
+  package-lock.json .nvmrc .node-version .npmrc ':(glob).env*'
   vite.config.ts tsconfig.json tsconfig.app.json tsconfig.node.json
   netlify.toml scripts/netlify-ignore.sh
 )
@@ -60,11 +62,15 @@ fi
 before="$(git show "$base:package.json" 2>/dev/null)" || { echo "netlify-ignore: cannot read $base:package.json; building"; exit 1; }
 after="$(git show "$head:package.json" 2>/dev/null)" || { echo "netlify-ignore: cannot read $head:package.json; building"; exit 1; }
 BEFORE="$before" AFTER="$after" node -e '
-  const kept = ["build", "prebuild", "postbuild", "preinstall", "install", "postinstall", "prepare"]
+  const kept = ["build", "prebuild", "postbuild", "preinstall", "install", "postinstall",
+    "preprepare", "prepare", "postprepare", "prepublish", "dependencies"]
+  const delegates = /\bnpm\b.*\brun(?:-script)?\b|\bnpm_execpath\b|\bnpm-run-all2?\b|\brun-[sp]\b|\byarn\b|\bpnpm\b|\bbun\b|\bnpx\b/
   const web = (raw) => {
     const pkg = JSON.parse(raw)
     const scripts = pkg.scripts || {}
-    if (/\bnpm\s+run\b|\bnpm-run-all\b|\brun-s\b|\brun-p\b|\byarn\b|\bpnpm\b/.test(scripts.build || "")) throw new Error("build runs other scripts")
+    for (const name of kept) {
+      if (delegates.test(String(scripts[name] ?? ""))) throw new Error(name + " may run other scripts")
+    }
     pkg.scripts = Object.fromEntries(kept.filter((name) => name in scripts).map((name) => [name, scripts[name]]))
     return JSON.stringify(pkg)
   }

@@ -67,14 +67,44 @@ write_pkg '"npm run gen && vite build"' ', "gen": "node gen2.js"' '{"react": "2"
 runs_other_changed="$(commit runs-other-changed)"
 expect "build runs another script that changed" build "$runs_other" "$runs_other_changed"
 
+for build in '"npm --silent run gen && vite build"' '"$npm_execpath run gen && vite build"' '"bun run gen && vite build"'; do
+  write_pkg "$build" ', "gen": "node gen.js"' '{"react": "2"}'
+  first="$(commit "delegating build $build")"
+  write_pkg "$build" ', "gen": "node gen3.js"' '{"react": "2"}'
+  expect "build $build runs a script that changed" build "$first" "$(commit "changed gen for $build")"
+done
+
+write_pkg '"vite build"' ', "prebuild": "npm run gen", "gen": "node gen.js"' '{"react": "2"}'
+hook="$(commit hook)"
+write_pkg '"vite build"' ', "prebuild": "npm run gen", "gen": "node gen4.js"' '{"react": "2"}'
+expect "prebuild runs a script that changed" build "$hook" "$(commit hook-changed)"
+
+for lifecycle in preprepare postprepare prepublish dependencies postinstall; do
+  write_pkg '"vite build"' '' '{"react": "2"}'
+  before="$(commit "without $lifecycle")"
+  write_pkg '"vite build"' ", \"$lifecycle\": \"node x.js\"" '{"react": "2"}'
+  expect "$lifecycle hook added" build "$before" "$(commit "with $lifecycle")"
+done
+
+for file in .env .env.production .npmrc .node-version; do
+  before="$(git rev-parse HEAD)"
+  echo 'X=1' > "$file"
+  expect "$file added" build "$before" "$(commit "add $file")"
+done
+before="$(git rev-parse HEAD)"
+mkdir -p mobile && echo 'X=2' > mobile/.env
+expect "mobile/.env added" skip "$before" "$(commit "add mobile env")"
+
+before="$(git rev-parse HEAD)"
 echo '{ broken' > package.json
 broken="$(commit broken)"
-expect "package.json no longer parses" build "$runs_other_changed" "$broken"
+expect "package.json no longer parses" build "$before" "$broken"
 
 write_pkg '"tsc -b && vite build"' '' '{"react": "1"}'
+restored="$(commit restored)"
 echo 'export const x = 1' > src/main.ts
 web="$(commit web)"
-expect "web source changed" build "$broken" "$web"
+expect "web source changed" build "$restored" "$web"
 
 echo 'x' > index.html
 html="$(commit html)"
