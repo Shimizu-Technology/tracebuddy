@@ -2028,13 +2028,28 @@ function App() {
         uploadOperationGenerationRef.current += 1
         uploadCleanupRequestRef.current += 1
       }
+      reload()
+    }
+    const reload = () => {
       window.clearTimeout(timer)
       const generation = workGeneration()
       const current = () => !cancelled && generation === workGeneration()
       timer = window.setTimeout(() => { void loadPreviousWorkSessions(current).then((sessions) => { if (current()) setPreviousWorkSessions(sessions) }).catch(() => undefined) }, 50)
     }
+    // This tab wrote or removed records while settling with the fence (orphan cleanup,
+    // a photo's cleanup, another drawing's save) or finished a Clear: no storage event
+    // reports that here, so list again (#144, C4-2). The reload's own reconcile finds
+    // nothing left to settle, so this does not repeat.
     window.addEventListener('storage', refresh)
-    return () => { cancelled = true; window.clearTimeout(timer); window.removeEventListener('storage', refresh) }
+    window.addEventListener(recordReplayedEvent, reload)
+    window.addEventListener(generationAdoptedEvent, reload)
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+      window.removeEventListener('storage', refresh)
+      window.removeEventListener(recordReplayedEvent, reload)
+      window.removeEventListener(generationAdoptedEvent, reload)
+    }
   }, [])
 
   useEffect(() => {

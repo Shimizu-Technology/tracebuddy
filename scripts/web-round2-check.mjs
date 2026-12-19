@@ -1297,6 +1297,23 @@ async function contain(p, selector) {
   async function clearFinished(p) {
     await p.waitForFunction(() => [...document.querySelectorAll('button')].some((b) => b.textContent.trim() === 'Clear local work'))
   }
+  await test('B01 the gallery lists a drawing its own tab replays (C4-2)', async (c) => {
+    const b = await page(c, 'pictures'); await uploadAndPractice(b); await draw(b); await b.locator('.practice-save-status.saved').waitFor(); await b.close()
+    const a = await page(c, 'home'); await pause(500)
+    a.on('dialog', (dialog) => { void dialog.accept() })
+    await pictures(a)
+    assert.equal(await a.locator('.previous-work-card').count(), 1)
+    // A save that stopped after its fence step; no record in localStorage yet.
+    const generation = await a.evaluate((key) => localStorage.getItem(key) ?? '0', generationKey)
+    const stopped = { ...recordFixture('stopped-save', 'Stopped save', generation), writeId: 'stopped-write' }
+    await putFence(a, { [`session:${generation}:stopped-save`]: { revision: 1, writeId: 'stopped-write', pending: JSON.stringify(stopped), image: null } })
+    // Deleting the photo drawing runs the photo's cleanup, which settles every drawing
+    // with the fence in this tab, so no storage event reports the replayed record.
+    await button(a, 'Delete', a.locator('.previous-work-card').first())
+    await a.locator('.previous-work-card').filter({ hasText: 'Stopped save' }).waitFor({ timeout: 5000 })
+    assert.equal(await a.locator('.previous-work-card').count(), 1)
+    return 'A record this tab replays while settling with the fence shows in its own gallery.'
+  })
   await test('B01 a Clear stopped after publishing its generation is finished (C4-3, R5-5)', async (c) => {
     const p = await page(c, 'home'); await pause(500)
     // Clear all set the new generation and stopped before removing the old drawings,
