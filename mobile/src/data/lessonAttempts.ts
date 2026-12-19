@@ -57,7 +57,7 @@ function lessonsSharingAttempts(records: Iterable<readonly [lessonId: string, re
   const mixed = new Set<string>()
   for (const [lessonId, { active, ended }] of records) {
     for (const { id } of [active, ...ended]) {
-      if (!id.startsWith('attempt-')) continue
+      if (!id.startsWith(startedIdPrefix)) continue
       const other = lessonByAttempt.get(id)
       if (other && other !== lessonId) mixed.add(other).add(lessonId)
       lessonByAttempt.set(id, lessonId)
@@ -118,9 +118,12 @@ export function isSoundLessonRecord(progress: LessonProgress, lessonId: string, 
 /** An attempt that no Draw again started is named by its drawing, so two devices that upgrade apart give it one name. */
 const firstAttemptId = (createdAt: string) => `first-${createdAt}`
 
+type AttemptName = { id: string; origin?: string }
+const startedIdPrefix = 'attempt-'
+
 /** Random, so two devices never give two attempts the same ID. */
 function newAttemptId() {
-  return `attempt-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`
+  return `${startedIdPrefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 12)}`
 }
 
 /** What a lesson archive's ID says: the lesson, the attempt's creation time, and the revision that was archived. */
@@ -138,11 +141,12 @@ export function lessonDrawingOrigin(drawing: SavedPracticeSession) {
 
 /**
  * Whether two drawings with one creation time really are one attempt. Time alone could pair two different drawings, so
- * they must also share an origin or a stroke. A hand-drawn stroke never repeats exactly.
+ * they must also share Draw again's random ID, an origin or a stroke. A hand-drawn stroke never repeats exactly.
  */
-export function isSameLessonDrawing(a: SavedPracticeSession, b: SavedPracticeSession, originA?: string, originB?: string) {
+export function isSameLessonDrawing(a: SavedPracticeSession, b: SavedPracticeSession, attemptA?: AttemptName, attemptB?: AttemptName) {
   if (a.createdAt !== b.createdAt || a.source.drawingId !== b.source.drawingId) return false
-  if (originA !== undefined && originA === originB) return true
+  if (attemptA?.id.startsWith(startedIdPrefix) && attemptA.id === attemptB?.id) return true
+  if (attemptA?.origin !== undefined && attemptA.origin === attemptB?.origin) return true
   if (a.createdAt !== undatedDrawingTime && (a.strokes.length === 0 || b.strokes.length === 0)) return true
   const paths = new Set(a.strokes.map(({ path }) => path))
   return b.strokes.some(({ path }) => paths.has(path))
@@ -213,6 +217,10 @@ export type LessonSide = {
 
 const revision = (time: string) => Date.parse(time)
 
+/** The empty attempt an older app's Draw again left. Named from what it replaced, so reading it twice agrees. */
+const emptySuccessor = (createdAt: string, endedAt: string) =>
+  ({ id: `after-${createdAt}`, startedAt: new Date(revision(endedAt) + 1).toISOString(), drawing: null })
+
 export function lessonSide({ slot, archives, record, step, damaged = false }: {
   slot: SavedPracticeSession | null
   archives: SavedPracticeSession[]
@@ -226,9 +234,7 @@ export function lessonSide({ slot, archives, record, step, damaged = false }: {
   const side = { slot, leftover: null, archives, step, problem: false }
   const endedWith = (refs: EndedLessonAttempt[], extra: EndedLessonAttempt[] = archived) =>
     [...refs, ...extra.filter((ref, index) => ![...refs, ...extra.slice(0, index)].some(({ drawing }) => drawing === ref.drawing))]
-  /** The empty attempt an older app's Draw again left. Named from what it replaced, so reading it twice agrees. */
-  const successor = (createdAt: string, endedAt: string) =>
-    ({ id: `after-${createdAt}`, startedAt: new Date(revision(endedAt) + 1).toISOString(), drawing: null, inferred: true as const })
+  const successor = (createdAt: string, endedAt: string) => ({ ...emptySuccessor(createdAt, endedAt), inferred: true as const })
 
   if (slot) {
     const archive = archives.find(({ createdAt }) => createdAt === slot.createdAt)
@@ -260,9 +266,8 @@ export function lessonSide({ slot, archives, record, step, damaged = false }: {
 
 // --- Two libraries ----------------------------------------------------------------------------------------------------
 
-export function attemptOrigin(side: LessonSide, createdAt: string) {
-  if (side.active?.drawing === createdAt) return side.active.origin
-  return side.ended.find(({ drawing }) => drawing === createdAt)?.origin
+export function attemptOf(side: LessonSide, createdAt: string): AttemptName | undefined {
+  return side.active?.drawing === createdAt ? side.active : side.ended.find(({ drawing }) => drawing === createdAt)
 }
 
 /** Whether `side` knows the other side's active attempt is over. Unproven: it may be, but the drawings don't agree. */
@@ -272,7 +277,7 @@ function ends(side: LessonSide, other: LessonSide, archiveIsEnough: boolean): 'y
   const ref = side.ended.find(({ id, drawing }) => drawing !== null && attempt.drawing !== null ? drawing === attempt.drawing : id === attempt.id)
   if (!ref) return 'no'
   const art = side.archives.find(({ createdAt }) => createdAt === attempt.drawing)
-  if (art && other.slot && !isSameLessonDrawing(art, other.slot, ref.origin, attempt.origin)) return 'unproven'
+  if (art && other.slot && !isSameLessonDrawing(art, other.slot, ref, attempt)) return 'unproven'
   return side.active || archiveIsEnough ? 'yes' : 'unproven'
 }
 
@@ -295,7 +300,7 @@ export function decideLessonRole(local: LessonSide, incoming: LessonSide): Lesso
   const here = local.active
   if (!here) return role(overThere === 'yes' || (there.inferred && local.step) ? 'local' : 'incoming')
   if (local.slot && incoming.slot && here.drawing === there.drawing) {
-    return role(isSameLessonDrawing(local.slot, incoming.slot, here.origin, there.origin) ? 'same' : 'conflict')
+    return role(isSameLessonDrawing(local.slot, incoming.slot, here, there) ? 'same' : 'conflict')
   }
   if ((here.drawing === null || there.drawing === null) && here.id === there.id) return role('same')
   const overHere = ends(incoming, local, false)
@@ -359,6 +364,14 @@ export function withActiveDrawing(record: LessonAttemptRecord, left: SavedPracti
   return mergeLessonRecord(
     { active: { id: firstAttemptId(createdAt), startedAt: createdAt, drawing: createdAt }, ended: [], slot: drawing },
     { active: { ...record.active, drawing: left?.createdAt ?? null }, ended: record.ended, slot: left }, true,
+  )
+}
+
+/** `record` once an older app's Draw again ended `drawing`, the active attempt's, and left the lesson empty. */
+export function withRestartedLesson(record: LessonAttemptRecord, drawing: SavedPracticeSession): LessonAttemptRecord {
+  return mergeLessonRecord(
+    { active: emptySuccessor(drawing.createdAt, drawing.updatedAt), ended: [], slot: null },
+    { active: { ...record.active, drawing: drawing.createdAt }, ended: record.ended, slot: drawing }, true,
   )
 }
 

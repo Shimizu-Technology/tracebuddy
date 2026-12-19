@@ -6,6 +6,7 @@ import { lessonArchiveId } from '../features/learn/lessonPractice'
 import { hasDrawingContent } from './drawingSession'
 import {
   isSameLessonDrawing, isSoundLessonRecord, lessonArchiveParts, lessonPlace, parseLessonProgress, sameLessonPlace, withActiveDrawing, withLessonPlace,
+  withRestartedLesson,
 } from './lessonAttempts'
 import type { LessonPlace, LessonProgress } from './lessonAttempts'
 import { digestReplayPayload } from './libraryReplay'
@@ -129,15 +130,39 @@ export function createLessonRestoreReplay(deps: {
     const planned = records.find(({ sessionId }) => sessionId === slotId)
     const incoming = planned?.session ?? null
     const now = await look(slotId)
-    const landed = planned !== undefined && (now.state === digest(incoming) || now.state === null) && now.state !== planned.before
+    /**
+     * The restored attempt's drawing, however it looks now. Only this change puts a drawing with that creation time in a
+     * lesson that had another one, so there the time is enough, even after every stroke was replaced.
+     */
+    const isRestored = (drawing: SavedPracticeSession | null) => Boolean(drawing && incoming
+      && (isSameLessonDrawing(drawing, incoming) || (slot.from !== slot.to && drawing.createdAt === incoming.createdAt)))
+    const over = await endedSince()
+    const landed = planned !== undefined && !over && (now.state === digest(incoming) || now.state === null) && now.state !== planned.before
 
     if (!isSound(saved, change)) {
       // Once the slot changed, the old drawing is an archive: only finishing leaves one attempt at its own step. The
       // record is left out, so the lesson is read as an older app's.
-      if (landed) return execute(operationId, { ...change, progress: { before, after: { step: after.step }, completed } })
+      if (landed || over) return execute(operationId, { ...change, progress: { before, after: { step: after.step }, completed } })
       await removeOwnCopies(now.drawing)
       if (incoming) await deps.retain(operationId, 'restored', incoming)
       return 'abandoned'
+    }
+
+    /** The restored drawing as an older app's Draw again archived it, when that also took it out of the lesson. */
+    async function endedSince() {
+      const replacedStillHere = now.state !== null && now.state === planned?.before
+      if (!incoming || replacedStillHere || now.state === unreadableLessonRecord || isRestored(now.drawing)) return null
+      let newest: SavedPracticeSession | null = null
+      for (const id of await deps.listIds()) {
+        const parts = lessonArchiveParts(id)
+        // An archive this change brought is no sign of a Draw again here.
+        if (parts?.lesson.id !== lessonId || parts.createdAt !== incoming.createdAt || records.some(({ sessionId }) => sessionId === id)) continue
+        const { drawing } = await look(id)
+        // Between two versions of one attempt, an older archive can be from before the restore.
+        if (!drawing || !isRestored(drawing) || (slot.from === slot.to && isNewer(incoming, drawing))) continue
+        if (!newest || isNewer(drawing, newest)) newest = drawing
+      }
+      return newest
     }
 
     /** Takes back the archive this change made of a drawing that stays in the lesson after all. */
@@ -159,17 +184,18 @@ export function createLessonRestoreReplay(deps: {
         // The lesson's drawing was to stay. A different one, or none, is an older app's own work at its own step.
         return state === slot.state || drawing?.createdAt === slot.to ? { ...after, step: stepHere } : here
       }
+      if (over && !drawing) return { ...here, ...(after.record ? { record: withRestartedLesson(after.record, over) } : {}) }
       if (landed || state === planned.before || state === digest(incoming)) return undefined
       if (!drawing) return incoming ? undefined : here // Bytes nobody can read give way to a whole drawing only.
-      if (incoming && isSameLessonDrawing(drawing, incoming)) {
+      if (incoming && isRestored(drawing)) {
         if (slot.from === slot.to) return isNewer(drawing, incoming) ? { ...after, step: here.step } : undefined
         return { ...after, step: stepHere } // The restored drawing went on.
       }
       if (!hasDrawingContent(drawing)) return undefined
       // The replaced drawing went on. What replaced it still does, unless only time decided and this is newer now.
       const replacedAt = incoming?.updatedAt ?? after.record?.active.startedAt
-      if (drawing.createdAt === slot.from && (by === 'record' || (replacedAt && Date.parse(drawing.updatedAt) <= Date.parse(replacedAt)))) return undefined
-      return { step: here.step, ...(after.record ? { record: withActiveDrawing(after.record, incoming, drawing) } : {}) }
+      if (!over && drawing.createdAt === slot.from && (by === 'record' || (replacedAt && Date.parse(drawing.updatedAt) <= Date.parse(replacedAt)))) return undefined
+      return { step: here.step, ...(after.record ? { record: withActiveDrawing(after.record, over ?? incoming, drawing) } : {}) }
     }
     const kept = placeToKeep()
 
@@ -182,7 +208,7 @@ export function createLessonRestoreReplay(deps: {
     }
     if (kept) {
       await removeOwnCopies(now.drawing)
-      if (incoming && !(now.drawing && isSameLessonDrawing(now.drawing, incoming))) await archive(operationId, lessonId, incoming)
+      if (incoming && !over && !isRestored(now.drawing)) await archive(operationId, lessonId, incoming)
     } else if (planned && now.state !== digest(incoming)) {
       if (now.drawing && now.state !== planned.before) {
         // Versions of one attempt: the newer one is about to be written. Any other attempt goes to its archive first.

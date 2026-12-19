@@ -5,7 +5,7 @@ import type { DrawingLessonMetadata } from '../../../shared/lessons/drawingLesso
 import { lessonArchiveId } from '../features/learn/lessonPractice'
 import { hasDrawingContent } from './drawingSession'
 import {
-  attemptOrigin, decideLessonRole, isSameLessonDrawing, isSoundLessonRecord, lessonArchiveParts, lessonDrawingOrigin, lessonDrawingRole, lessonPlace,
+  attemptOf, decideLessonRole, isSameLessonDrawing, isSoundLessonRecord, lessonArchiveParts, lessonDrawingOrigin, lessonDrawingRole, lessonPlace,
   lessonSide, mergeLessonRecord, sameLessonPlace, withArchiveOrigins,
 } from './lessonAttempts'
 import type { BackupLessonAttempt, LessonPlace, LessonProgress } from './lessonAttempts'
@@ -135,7 +135,7 @@ export async function restoreLesson(
       return sameContent(drawing, slot) ? unchanged : 'conflict'
     }
     const archive = kept.get(drawing.createdAt)
-    if (archive?.current && !isSameLessonDrawing(archive.current, drawing, attemptOrigin(local, drawing.createdAt), attemptOrigin(incoming, drawing.createdAt))) return 'conflict'
+    if (archive?.current && !isSameLessonDrawing(archive.current, drawing, attemptOf(local, drawing.createdAt), attemptOf(incoming, drawing.createdAt))) return 'conflict'
     const result = await reconcile(drawing, archive?.current ?? null)
     if (result.session) kept.set(drawing.createdAt, { id: archive?.id ?? id, current: result.session })
     return result
@@ -166,8 +166,10 @@ export async function restoreLesson(
   if (role.active === 'same') record = mergeLessonRecord(local, incoming, false)
   if (role.active === 'local' && local.active && incoming.active) record = mergeLessonRecord(local, incoming, true)
   if (!attempt && !damaged && role.active !== 'conflict') {
-    // Archives too. A lesson here without a record gets one, as long as a drawing shows which attempt is active.
-    const adopted = results.flatMap(([drawing, result]) => result !== 'conflict' && lessonDrawingRole(drawing)?.archived ? [drawing] : [])
+    // Every drawing that ends up outside the lesson, including the backup's active one when the lesson here stays. A
+    // lesson here without a record gets one, as long as a drawing shows which attempt is active.
+    const adopted = results.flatMap(([drawing, result]) =>
+      result !== 'conflict' && hasDrawingContent(drawing) && drawing.createdAt !== slot?.createdAt ? [drawing] : [])
     const known = record ?? (local.active?.drawing && role.active === 'local' ? mergeLessonRecord(local, { active: null, ended: [], slot: null }, false) : undefined)
     if (known && adopted.length) record = withArchiveOrigins(known, adopted, slot?.createdAt ?? null)
   }

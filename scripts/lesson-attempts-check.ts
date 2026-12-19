@@ -19,7 +19,7 @@ import { isEmptyLessonAttempt, lessonArchiveId, lessonResume, lessonSessionId } 
 import { png } from './image-fixtures'
 import { digestReplayPayload } from '../mobile/src/data/libraryReplay'
 import { docs, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
-import { olderApp } from './older-app'
+import { changedFixtures, olderApp } from './older-app'
 
 const passed: string[] = []
 const failed: string[] = []
@@ -1081,6 +1081,81 @@ await test('whatever the released app does to the lesson during an unfinished re
   await save(two, fishDrawing('x1', day(5), day(6)), 1)
   one.kv.set(learningProgressKey, JSON.stringify({ ...progressOf(one), stepByLessonId: { ...progressOf(one).stepByLessonId, [butterfly]: 3 } }))
   for (const point of [old, copied]) await rollBack(one, await share(two), point, put(fishDrawing('a1 a2', day(1), late(1)), 4), { open: 'a1 a2', step: 4, archives: ['x1'] }, 'unrelated')
+})
+
+const mixed = 'with the new drawing in and the old step'
+const put = async (app: ReturnType<typeof olderApp>, drawing: SavedPracticeSession, step: number) => {
+  await app.native.previousWorkStorage.savePreviousWorkSession(drawing, () => true)
+  await app.lessons.saveLessonProgress(fish, step, drawing.lessonFinished === true)
+}
+
+await test('the restored drawing with every stroke replaced in the released app is still that attempt, at its own step', async () => {
+  const [first, second] = await pair()
+  await drawAgain(first)
+  await save(first, fishDrawing('b1', day(10), day(11)), 1)
+  const json = await share(first)
+  await rollBack(second, json, mixed, (app) => put(app, fishDrawing('b2', day(10), late(1)), last), { open: 'b2', step: 1, archives: ['a1 a2'] }, 'B drawn over')
+  await rollBack(second, json, mixed, (app) => put(app, fishDrawing('b2', day(10), late(1)), 2), { open: 'b2', step: 2, archives: ['a1 a2'] }, 'B drawn over, and moved')
+})
+
+await test('the restored drawing that the released app finished and replaced with Draw again is never brought back', async () => {
+  const [first, second] = await pair()
+  await drawAgain(first)
+  const blankLesson = nativeEnv()
+  blankLesson.kv.set(learningProgressKey, JSON.stringify({ version: 1, completedLessonIds: [], stepByLessonId: { [butterfly]: 3 } }))
+  type App = ReturnType<typeof olderApp>
+  const restart = (app: App, drawing: SavedPracticeSession) => app.lessons.restartSavedLesson(fish, drawing, () => true)
+  const open = async (app: App) => (await app.native.previousWorkStorage.readPreviousWorkSession(slotId))!
+
+  await save(first, fishDrawing('b1', day(10), day(11)), 1)
+  const started = await share(first)
+  for (const strokes of ['b1 b2', 'b2']) {
+    const done = finished(strokes, day(10), late(1))
+    const finishAndRestart = async (app: App) => {
+      await put(app, done, last)
+      assert.equal(await restart(app, done), true)
+    }
+    await rollBack(second, started, mixed, finishAndRestart, { open: null, step: 0, archives: ['a1 a2', strokes] }, `B finished as ${strokes}, then Draw again`)
+    await rollBack(second, started, mixed, async (app) => {
+      await finishAndRestart(app)
+      await app.lessons.saveLessonProgress(fish, 2)
+    }, { open: null, step: 2, archives: ['a1 a2', strokes] }, `B finished as ${strokes}, then Draw again, and moved`)
+    await rollBack(second, started, mixed, async (app) => {
+      await finishAndRestart(app)
+      await put(app, fishDrawing('c1', late(3), late(4)), 1)
+    }, { open: 'c1', step: 1, archives: ['a1 a2', strokes] }, `B finished as ${strokes}, then a third drawing`)
+    await rollBack(blankLesson, started, mixed, finishAndRestart, { open: null, step: 0, archives: ['a1 a2', strokes] }, `a lesson that was blank, B finished as ${strokes}`)
+  }
+
+  // B was already finished in the backup, so Draw again there archives exactly what was restored.
+  await save(first, finished('b1', day(10), day(12)), last)
+  await rollBack(second, await share(first), mixed, async (app) => assert.equal(await restart(app, await open(app)), true), { open: null, step: 0, archives: ['a1 a2', 'b1'] }, 'Draw again at once')
+})
+
+await test('an older backup\'s lesson drawing that loses to the one here is one picture, even after all its strokes are replaced on both', async () => {
+  const source = { kv: new Map<string, string>(), files: new Map<string, string>() }
+  const released = olderApp(source)
+  await released.native.previousWorkStorage.savePreviousWorkSession(fishDrawing('x1', day(1), day(2)), () => true)
+  await released.lessons.saveLessonProgress(fish, 3)
+  const json = asOlderApp(await share(nativeEnv(source)))
+  const [first, second] = [nativeEnv(), nativeEnv()]
+  for (const [env, own, recolored, time] of [[first, 'left', 'x2', 1], [second, 'right', 'x3', 2]] as const) {
+    await save(env, fishDrawing(own, day(20 + time), day(20 + time)), time)
+    assert.equal((await restore(env, json))?.conflicts, 0)
+    await assertFish(env, { open: own, step: time, archives: ['x1'] }, 'the drawing here is newer')
+    const picture = (await all(env)).find((drawing) => marks(drawing) === 'x1')!
+    const lease = openDrawingLease(picture.sessionId, await env.library.readDrawing(picture.sessionId))
+    assert.equal(await env.library.saveDrawing({ ...picture, strokes: [ink(recolored)], updatedAt: late(time) }, lease), 'saved')
+  }
+  const [fromFirst, fromSecond] = [await share(first), await share(second)]
+  for (const [env, file] of [[first, fromSecond], [second, fromFirst]] as const) {
+    assert.equal((await restore(env, file))?.conflicts, 0)
+    await assertFish(env, { open: 'right', step: 2, archives: ['left', 'x3'] }, 'one archive, its newest version')
+  }
+})
+
+await test('the released app\'s files used here are exact copies', async () => {
+  assert.deepEqual(changedFixtures(), [])
 })
 
 await test('Delete all replaces an unfinished lesson restore, and nothing of it comes back', async () => {
