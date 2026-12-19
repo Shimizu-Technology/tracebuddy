@@ -38,7 +38,7 @@ import { settleCurrentSave, type SaveOutcome } from './practice/saveCompletion'
 import { SurfaceChoice } from './finishFind/SurfaceChoice'
 import { StampIcon } from './finishFind/StampIcon'
 import { KeepsakeDialog } from './finishFind/KeepsakeDialog'
-import { FenceRejectedError, FenceUnavailableError, beginWrite, fenceAllows, fenceDiffers, finishClear, finishWrite, markDeleted, readFence, readLiveEntries, retireGeneration, undoWrite, type FenceSnapshot } from './workFence'
+import { FenceRejectedError, FenceUnavailableError, beginWrite, fenceAllows, fenceDiffers, finishClear, finishWrite, markDeleted, readFence, readLiveEntries, retireGeneration, reviveDeleted, tombstoneCovers, undoWrite, type FenceSnapshot, type SessionFence } from './workFence'
 import './App.css'
 
 type AppMode = 'welcome' | 'picker' | 'drawings' | 'together' | 'learn' | 'trace' | 'practice'
@@ -994,7 +994,14 @@ async function reconcileWithFence(sessionIds?: string[], startup = false): Promi
   const replayed = (sessionId: string) => window.dispatchEvent(new CustomEvent(recordReplayedEvent, { detail: { sessionId } }))
   for (const [sessionId, entry] of fence.entries) {
     if ('deleted' in entry) {
-      if (window.localStorage.getItem(previousWorkSessionKey(sessionId)) !== null) { removeSessionRecord(sessionId); replayed(sessionId) }
+      const stored = storedVersion(sessionId)
+      if (stored === null) continue
+      if (tombstoneCovers(entry, stored)) { removeSessionRecord(sessionId); replayed(sessionId); continue }
+      // A version the Delete never saw: an older build saved it after the tombstone
+      // (#144, A1). It stays, and the fence describes it so this build can save it.
+      const settled = { revision: stored.revision, writeId: stored.writeId, image: readStoredSession(sessionId)?.source.uploadedImage?.imageId ?? null }
+      await reviveDeleted(generation, sessionId, settled)
+      fence.entries.set(sessionId, settled)
       continue
     }
     if (entry.pending === undefined) continue
@@ -1270,11 +1277,16 @@ async function deletePreviousWorkSession(sessionId: string, preserveImageId?: st
   const deletedSession = await withWorkLock(async () => {
     // Settle this tab's view first, so the record read below (and its image) is the
     // newest, not a stale copy (#144, GR-8). A failure fails the Delete, retryably.
+    let known: SessionFence | undefined
     try {
-      await reconcileWithFence([sessionId])
+      known = (await reconcileWithFence([sessionId])).entries.get(sessionId)
     } catch (error) {
       if (!(error instanceof FenceUnavailableError)) throw error
     }
+    // The newest version this tab knows of, for the tombstone: its view, or the fence
+    // when that is ahead (every save of this build is in the fence).
+    const viewVersion = storedVersion(sessionId)
+    const removed = known && !('deleted' in known) && known.revision >= (viewVersion?.revision ?? -1) ? { revision: known.revision, writeId: known.writeId } : viewVersion
     const rawSession = window.localStorage.getItem(previousWorkSessionKey(sessionId))
     const deletedSession = (() => {
       try {
@@ -1288,7 +1300,7 @@ async function deletePreviousWorkSession(sessionId: string, preserveImageId?: st
     // old its localStorage copy. If it cannot commit, nothing is deleted and the
     // caller reports it. Without IndexedDB no tab of this build can save here at all.
     try {
-      await markDeleted(workGeneration(), sessionId)
+      await markDeleted(workGeneration(), sessionId, removed)
     } catch (error) {
       if (!(error instanceof FenceUnavailableError)) throw error
     }

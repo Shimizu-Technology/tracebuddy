@@ -61,7 +61,12 @@ const maxRetiredGenerations = 4096
 // the payload is dropped, so orphan cleanup can count a landed drawing as the owner of
 // its photo even where this tab's localStorage view does not show the record yet
 // (#144, C3-1). Entries written before it existed lack the key: owner unknown.
-export type SessionFence = { revision: number; writeId?: string; pending?: string; image?: string | null } | { deleted: true }
+// A tombstone names the version the Delete removed (`revision`, `writeId`), so its
+// replay removes only that version or an older one: an older build that never sees
+// the fence can save the drawing again later (#144, A1). Tombstones from 74d4663
+// lack them and remove any version.
+export type SessionTombstone = { deleted: true; revision?: number; writeId?: string }
+export type SessionFence = { revision: number; writeId?: string; pending?: string; image?: string | null } | SessionTombstone
 export type FenceSnapshot = { retired: string[]; current?: string; clearPending?: ClearProgress; entries: Map<string, SessionFence> }
 
 // The fence shows another tab moved this drawing past the caller's base, deleted
@@ -254,11 +259,31 @@ export async function undoWrite(generation: string, sessionId: string, writeId: 
   })
 }
 
-// Call while holding the work lock, before removing the record. Throws when the
+// Call while holding the work lock, before removing the record. `removed`: the
+// newest version of the drawing this tab knows (null: none). Throws when the
 // tombstone cannot commit; the caller then must not delete.
-export async function markDeleted(generation: string, sessionId: string) {
+export async function markDeleted(generation: string, sessionId: string, removed: { revision: number; writeId?: string } | null) {
   await withFenceTransaction('readwrite', async (store) => {
-    await request(store.put({ deleted: true } satisfies SessionFence, sessionKey(generation, sessionId)))
+    const tombstone: SessionTombstone = { deleted: true, revision: removed?.revision ?? 0, ...(removed?.writeId !== undefined ? { writeId: removed.writeId } : {}) }
+    await request(store.put(tombstone, sessionKey(generation, sessionId)))
+  })
+}
+
+// Whether replaying `tombstone` should remove `stored`: the version it deleted or an
+// older one. A newer version, or another write at its revision, came from a build
+// that never saw the fence after the Delete (#144, A1).
+export function tombstoneCovers(tombstone: SessionTombstone, stored: { revision: number; writeId?: string }) {
+  if (tombstone.revision === undefined) return true
+  if (stored.revision !== tombstone.revision) return stored.revision < tombstone.revision
+  return stored.writeId === tombstone.writeId
+}
+
+// The record a tombstone does not cover stays: the fence then describes it, so this
+// build can save it again. Only replaces a tombstone.
+export async function reviveDeleted(generation: string, sessionId: string, next: { revision: number; writeId?: string; image: string | null }) {
+  await withFenceTransaction('readwrite', async (store) => {
+    const value = await request(store.get(sessionKey(generation, sessionId)))
+    if (isSessionFence(value) && 'deleted' in value) await request(store.put(next satisfies SessionFence, sessionKey(generation, sessionId)))
   })
 }
 

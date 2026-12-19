@@ -1404,6 +1404,34 @@ async function contain(p, selector) {
     assert.equal(await a.evaluate((key) => localStorage.getItem(key), 'tracebuddy.practice.active.v1'), asked.sessionId)
     return 'A captured Practice request takes precedence over the single-journal fallback.'
   })
+  await test('B01 a Delete replay keeps a later version an older build saved (A1)', async (c) => {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const [saved] = await work(a)
+    const generation = await a.evaluate((key) => localStorage.getItem(key) ?? '0', generationKey)
+    // A Delete committed its tombstone for revision 1 and stopped. Then an old tab
+    // (cb41c2a: no fence, no writeId) saved revision 2 with one more stroke.
+    const later = { ...saved, revision: 2, strokes: [...saved.strokes, { ...saved.strokes[0], path: 'M 120 120 L 300 160' }] }
+    delete later.writeId
+    // A second drawing whose Delete stopped the same way, with nothing saved since.
+    const deleted = { ...recordFixture('deleted-drawing', 'Deleted', generation), writeId: 'deleted-write' }
+    await a.evaluate(({ later, deleted }) => {
+      localStorage.setItem(`tracebuddy.previousWork.v1.session.${later.sessionId}`, JSON.stringify(later))
+      localStorage.setItem('tracebuddy.previousWork.v1.session.deleted-drawing', JSON.stringify(deleted))
+      localStorage.setItem('tracebuddy.previousWork.v1.index', JSON.stringify({ version: 1, ids: [later.sessionId, 'deleted-drawing'] }))
+    }, { later, deleted })
+    await putFence(a, {
+      [`session:${generation}:${saved.sessionId}`]: { deleted: true, revision: 1, writeId: saved.writeId },
+      [`session:${generation}:deleted-drawing`]: { deleted: true, revision: 1, writeId: 'deleted-write' },
+    })
+    await a.reload(); await a.locator('.practice-document').waitFor(); await pause(1000)
+    const sessions = await work(a)
+    assert.deepEqual(sessions.find((s) => s.sessionId === saved.sessionId)?.strokes.length, 2, 'the version saved after the Delete stays')
+    assert.equal(sessions.some((s) => s.sessionId === 'deleted-drawing'), false, 'the version the Delete removed is removed')
+    await draw(a, .2); await a.locator('.practice-save-status.saved').waitFor()
+    assert.equal(await conflictShown(a), false)
+    assert.equal((await work(a)).find((s) => s.sessionId === saved.sessionId).revision, 3, 'this build saves it again')
+    return 'A tombstone removes only the version it deleted, or an older one.'
+  })
   await test('B01 a Clear stopped after publishing its generation is finished (C4-3, R5-5)', async (c) => {
     const p = await page(c, 'home'); await pause(500)
     // Clear all set the new generation and stopped before removing the old drawings,
