@@ -2111,6 +2111,7 @@ function App() {
       }
       if (keys.includes(activeLessonKey)) setSelectedLesson(guidedLessons[0])
       if (keys.includes(savedAlignmentKey)) setSavedAlignment(null)
+      if (keys.includes(modePreferenceKey)) setTraceSurface('camera')
     }
     const onCleared = (event: Event) => reset((event as CustomEvent<{ keys: string[] }>).detail.keys)
     const onStorage = (event: StorageEvent) => {

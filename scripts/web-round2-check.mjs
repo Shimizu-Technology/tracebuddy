@@ -1608,6 +1608,21 @@ async function contain(p, selector) {
     assert.deepEqual(await fresh.evaluate((keys) => Object.fromEntries(keys.map((key) => [key, localStorage.getItem(key)])), Object.keys(values)), values, 'the same values, saved after the Clear removed them, stay')
     return 'The removal is recorded with it, so finishing the Clear never removes preferences twice.'
   })
+  await test('B01 finishing a stopped Clear resets the live tracing surface (R6-3)', async (c) => {
+    const key = 'tracebuddy.modePreference.v1'
+    const p = await page(c, 'home'); await pause(500)
+    await button(p, 'Draw on screen')
+    const value = await p.evaluate((name) => localStorage.getItem(name), key)
+    assert.match(value, /screen/)
+    await p.evaluate((name) => localStorage.setItem(name, 'stopped-clear'), generationKey)
+    await putFence(p, { 'retired-generations': ['0'], 'current-generation': 'stopped-clear', 'clear-progress': { generation: 'stopped-clear', preferences: { [key]: value } } })
+    await p.close()
+    const fresh = await page(c, 'home'); await pause(1000)
+    assert.equal(await fresh.evaluate((name) => localStorage.getItem(name), key), null, 'the saved surface is removed')
+    const pressed = (name) => fresh.getByRole('button', { name, exact: true }).first().getAttribute('aria-pressed')
+    assert.deepEqual([await pressed('Trace on paper'), await pressed('Draw on screen')], ['true', 'false'], 'the screen shows the default surface, as after a Clear')
+    return 'The tab that finishes a stopped Clear drops its live surface choice too.'
+  })
   for (const [name, width, height] of [['390-portrait', 390, 844], ['390-landscape', 844, 390], ['1280-landscape', 1280, 800], ['1280-portrait', 800, 1280]]) {
     await test(`B01 conflict notice ${name} text200`, async (c) => {
       const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
