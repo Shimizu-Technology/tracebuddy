@@ -1,6 +1,7 @@
 import { drawingById, drawings } from '../../../shared'
 import type { Drawing } from '../../../shared'
 import type { PracticeSource, SavedPracticeSession, UploadedImage } from '../../practiceStorageModel'
+import { blankDrawingId, blankDrawingName, blankDrawingTheme, isBlankSource } from './blankPage'
 
 export const practiceImageFolder = 'tracebuddy-uploads'
 // Photos of paper drawings live apart from the uploads: the 1.x startup sweep deletes any file in
@@ -51,6 +52,19 @@ export function makePracticeSource(drawing: Drawing, uploadedImage: UploadedImag
 }
 
 export function drawingFromPracticeSource(source: PracticeSource) {
+  if (isBlankSource(source)) {
+    return {
+      drawing: {
+        id: blankDrawingId,
+        name: source.drawingName || blankDrawingName,
+        theme: source.drawingTheme || blankDrawingTheme,
+        category: 'starters' as const,
+        difficulty: 'Starter' as const,
+        svg: '',
+      },
+      uploadedImage: null,
+    }
+  }
   const libraryDrawing = drawingById(source.drawingId)
   const drawing = libraryDrawing ?? {
     id: source.drawingId,

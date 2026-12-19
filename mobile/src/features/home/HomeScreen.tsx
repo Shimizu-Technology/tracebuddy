@@ -6,6 +6,7 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 
 import { continueDrawing } from '../../../finishFindModel'
 import { readArtistLevel, writeArtistLevel } from '../../data/artistLevel'
+import { blankPictureId } from '../../data/blankPage'
 import { catalogPictures } from '../../data/catalog'
 import type { ArtLevel, Picture } from '../../data/catalog'
 import { useDrawingLibrary } from '../../data/drawingLibrary'
@@ -14,7 +15,7 @@ import { groupsForPictures } from '../../data/pictureGroups'
 import { CanvasButton } from '../../ui/CanvasButton'
 import { Icon } from '../../ui/Icon'
 import {
-  ImageIcon, ImagesSquareIcon, MagnifyingGlassIcon, PencilSimpleIcon, PlayIcon, TextAaIcon, UserIcon,
+  ImageIcon, ImagesSquareIcon, MagnifyingGlassIcon, PencilLineIcon, PencilSimpleIcon, PlayIcon, TextAaIcon, UserIcon,
 } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
@@ -46,6 +47,7 @@ export default function HomeScreen() {
   const photoPending = useRef(false)
   const homeFocused = useRef(false)
   const photoLease = useRef<(() => Promise<void>) | null>(null)
+  const openingBlank = useRef(false)
   const levelPending = useRef(false)
   const { drawings } = useDrawingLibrary()
   const { favorites, toggle } = useFavorites()
@@ -56,6 +58,7 @@ export default function HomeScreen() {
 
   useFocusEffect(useCallback(() => {
     homeFocused.current = true
+    openingBlank.current = false
     void photoLease.current?.()
     photoLease.current = null
     let active = true
@@ -111,6 +114,12 @@ export default function HomeScreen() {
     }
   }
 
+  function openBlankPage() {
+    if (openingBlank.current) return
+    openingBlank.current = true
+    router.push({ pathname: '/draw/[id]', params: { id: blankPictureId } })
+  }
+
   const normalizedQuery = query.trim().toLocaleLowerCase()
   const pictures = catalogPictures(level ?? 'simple')
   const favoriteIds = new Set(favorites)
@@ -157,6 +166,22 @@ export default function HomeScreen() {
               />
             )}
             <Text variant="display" accessibilityRole="header" style={contentWidth < theme.layout.threeColumns && styles.phoneTitle}>What do you want to draw?</Text>
+            {!normalizedQuery && (
+              <PressTarget
+                accessibilityLabel="Just Draw"
+                accessibilityHint="Opens a blank page to draw right away."
+                onPress={openBlankPage}
+                style={[styles.justDraw, fontScale >= theme.layout.stackedHeaderFontScale && styles.justDrawStacked]}
+              >
+                <View style={styles.blankBadge}>
+                  <Icon glyph={PencilLineIcon} />
+                </View>
+                <View style={styles.keepText}>
+                  <Text variant="heading" style={styles.bold}>Just Draw</Text>
+                  <Text style={styles.justDrawSubtitle}>Blank page</Text>
+                </View>
+              </PressTarget>
+            )}
             {level === null && <ArtistChoice level={level} onPick={(value) => void chooseArtist(value)} />}
             {recent && (
               <PressTarget
@@ -251,6 +276,16 @@ const styles = StyleSheet.create({
     minHeight: theme.target.child, flexDirection: 'row', alignItems: 'center', padding: theme.space.md,
     gap: theme.space.md, backgroundColor: theme.colors.surface, borderRadius: theme.radius.tile, ...theme.floatingShadow,
   },
+  justDraw: {
+    minHeight: theme.target.child, flexDirection: 'row', alignItems: 'center', padding: theme.space.md,
+    gap: theme.space.md, backgroundColor: theme.colors.coral, borderRadius: theme.radius.tile, ...theme.floatingShadow,
+  },
+  justDrawStacked: { flexDirection: 'column', alignItems: 'flex-start' },
+  blankBadge: {
+    width: theme.target.child, height: theme.target.child, borderRadius: theme.space.lg,
+    alignItems: 'center', justifyContent: 'center', backgroundColor: theme.colors.surface,
+  },
+  justDrawSubtitle: { color: theme.colors.ink },
   thumbnail: { borderRadius: theme.space.lg, overflow: 'hidden' },
   keepText: { flex: 1, gap: theme.space.xs },
   play: { minHeight: theme.target.child, minWidth: theme.target.child, borderRadius: theme.radius.full,
