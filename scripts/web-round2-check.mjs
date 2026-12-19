@@ -6,6 +6,14 @@ import { chromium, webkit } from 'playwright'
 // Reuses audit2/tools/{common,retests,cleanup-resume,extra,matrix}.mjs methods:
 // isolated contexts, actual pointer input, saved-record reconciliation, text Ranges.
 const engine = process.env.CHECK_ENGINE || 'chromium'
+// CHECK_ONLY=<text> runs the tests whose id contains it. CHECK_REPEAT=<n> runs each
+// selected test n times in fresh contexts. A typo in either must fail the run, not
+// pass it with nothing (or a fraction) run; checked before any browser starts.
+const only = process.env.CHECK_ONLY
+const repeatText = process.env.CHECK_REPEAT
+if (repeatText !== undefined && !/^[1-9][0-9]*$/.test(repeatText)) throw new Error(`CHECK_REPEAT must be a positive integer, got ${JSON.stringify(repeatText)}`)
+const repeat = repeatText === undefined ? 1 : Number(repeatText)
+if (!Number.isSafeInteger(repeat)) throw new Error(`CHECK_REPEAT is too large: ${repeatText}`)
 const output = process.env.CHECK_EVIDENCE
 const url = process.env.CHECK_URL || 'http://127.0.0.1:4173'
 const server = await ({ chromium, webkit }[engine]).launchServer({ headless: true, ...(engine === 'chromium' && process.env.CHECK_CHROME ? { executablePath: process.env.CHECK_CHROME } : {}) })
@@ -244,14 +252,6 @@ async function checkConcurrentSave(editors) {
   }
 }
 async function shot(p, name) { if (output) await p.screenshot({ path: `${output}/${engine}-${name}.png` }) }
-// CHECK_ONLY=<text> runs the tests whose id contains it. CHECK_REPEAT=<n> runs each
-// selected test n times in fresh contexts, reports the pass count and fails if any run failed.
-// A typo in either must fail the run, not pass it with nothing (or a fraction) run.
-const only = process.env.CHECK_ONLY
-const repeatText = process.env.CHECK_REPEAT
-if (repeatText !== undefined && !/^[1-9][0-9]*$/.test(repeatText)) throw new Error(`CHECK_REPEAT must be a positive integer, got ${JSON.stringify(repeatText)}`)
-const repeat = repeatText === undefined ? 1 : Number(repeatText)
-if (!Number.isSafeInteger(repeat)) throw new Error(`CHECK_REPEAT is too large: ${repeatText}`)
 let selected = 0
 async function test(id, run) {
   if (only && !id.includes(only)) return
@@ -559,6 +559,23 @@ try {
       return 'The pagehide journal builds on the tab\u2019s own in-flight write.'
     })
   }
+  await test('B01 a newer pagehide journal survives an older save finishing (CR9)', async (c) => {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    await gateFence(a)
+    await draw(a, .1, 0)
+    await releaseUntilRecorded(a, 2) // save S (two strokes) has written, not returned
+    await draw(a, .2, 150)
+    const expected = await ink(a)
+    // pagehide without unloading: journal J (three strokes), J's save queued behind S.
+    await a.evaluate(() => window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true })))
+    assert.equal((await journals(a)).length, 1, 'pagehide journals the third stroke')
+    await a.evaluate(() => window.__releaseFence(false)); await pause(400) // S returns; J's save stays held
+    assert.equal((await journals(a)).length, 1, 'S must not remove the journal of a later snapshot')
+    await a.close()
+    const reopened = await page(c); await reopened.locator('.practice-ink > g > path').nth(2).waitFor({ state: 'attached' }); await pause(300)
+    assert.deepEqual(await ink(reopened), expected)
+    return 'A save removes the pagehide journal only when its snapshot covers it.'
+  })
   await test('B01 an undo journal is not dropped against a stale record (CR4)', async (c) => {
     const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
     const r = await page(c, 'home'); await pause(400)
