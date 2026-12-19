@@ -260,11 +260,21 @@ export async function undoWrite(generation: string, sessionId: string, writeId: 
 }
 
 // Call while holding the work lock, before removing the record. `removed`: the
-// newest version of the drawing this tab knows (null: none). Throws when the
-// tombstone cannot commit; the caller then must not delete.
+// version this tab's localStorage view holds (null: none). The tombstone names the
+// newer of that and what the fence already knows, and an existing tombstone that
+// covers it stays as it is: a second Delete of the same drawing finds no record, and
+// must not lower the version the first one recorded, or a tab whose view lags could
+// save the drawing back (#144, R6-1). Throws when the tombstone cannot commit; the
+// caller then must not delete.
 export async function markDeleted(generation: string, sessionId: string, removed: { revision: number; writeId?: string } | null) {
   await withFenceTransaction('readwrite', async (store) => {
-    const tombstone: SessionTombstone = { deleted: true, revision: removed?.revision ?? 0, ...(removed?.writeId !== undefined ? { writeId: removed.writeId } : {}) }
+    const value = await request(store.get(sessionKey(generation, sessionId)))
+    const existing = isSessionFence(value) ? value : undefined
+    let version = removed
+    if (existing && 'deleted' in existing) {
+      if (!removed || tombstoneCovers(existing, removed)) return
+    } else if (existing && existing.revision > (removed?.revision ?? -1)) version = existing
+    const tombstone: SessionTombstone = { deleted: true, revision: version?.revision ?? 0, ...(version?.writeId !== undefined ? { writeId: version.writeId } : {}) }
     await request(store.put(tombstone, sessionKey(generation, sessionId)))
   })
 }

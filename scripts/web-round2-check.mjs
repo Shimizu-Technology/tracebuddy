@@ -1516,6 +1516,66 @@ async function contain(p, selector) {
     }
     return 'The tab that finishes a stopped Clear drops its live copy of the removed preferences.'
   })
+  // --- #144 round 6: each of these fails on ea2f937. ---
+  await test('B01 a second Delete keeps the tombstone of the first (R6-1, C5-1)', async (c) => {
+    const a = await page(c); await draw(a); await draw(a, .1); await a.locator('.practice-save-status.saved').waitFor()
+    const [saved] = await work(a)
+    assert(saved.revision >= 2)
+    const generation = await a.evaluate((key) => localStorage.getItem(key) ?? '0', generationKey)
+    const fenceKey = `session:${generation}:${saved.sessionId}`
+    // A tab whose view lags (WebKit) keeps reading the drawing as saved.
+    const stale = await page(c); await stale.locator('.practice-ink > g > path').nth(1).waitFor({ state: 'attached' }); await pause(300)
+    await freezeStorage(stale)
+    const b = await page(c, 'pictures'); await pictures(b); await b.locator('.previous-work-card').first().waitFor()
+    await pictures(a); await a.locator('.previous-work-card').first().waitFor(); await pause(400)
+    // Both galleries confirm Delete of the drawing while another tab holds the lock.
+    const blocker = await c.newPage(); await blocker.goto(`${url}/privacy.html`); await holdWorkLock(blocker)
+    for (const p of [a, b]) {
+      p.once('dialog', (dialog) => { void dialog.accept() })
+      await button(p, 'Delete', p.locator('.previous-work-card').first())
+      await waitForPendingWorkLocks(blocker, [p])
+    }
+    await blocker.evaluate(() => window.__releaseWorkLock())
+    for (const p of [a, b]) await p.waitForFunction(() => document.querySelectorAll('.previous-work-card').length === 0)
+    await pause(400)
+    await observeDrawingWrites(stale)
+    await draw(stale, .2); await settled(stale)
+    assert.equal(await stale.evaluate(() => window.__drawingWrites), 0, 'the lagging tab does not save the deleted drawing back')
+    assert.equal(await conflictShown(stale), true, 'the lagging tab shows the conflict')
+    // Its own gallery load may settle the Delete first; drawing is then already off.
+    assert((await ink(stale)).length >= 2, 'its strokes stay on screen')
+    assert.deepEqual(await work(a), [])
+    assert.deepEqual((await fenceEntries(a))[fenceKey], { deleted: true, revision: saved.revision, writeId: saved.writeId }, 'the tombstone still names the deleted version')
+    return 'A Delete that finds the drawing already deleted leaves its tombstone alone.'
+  })
+  await test('B01 a second Delete leaves a tombstone without a revision alone (R6-1)', async (c) => {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const [{ sessionId }] = await work(a)
+    const fenceKey = `session:${await a.evaluate((key) => localStorage.getItem(key) ?? '0', generationKey)}:${sessionId}`
+    await pictures(a); await a.locator('.previous-work-card').first().waitFor(); await pause(400)
+    // 74d4663 deleted it: no record, and a tombstone that covers every version. This
+    // tab's gallery still lists the card.
+    await a.evaluate((id) => localStorage.removeItem(`tracebuddy.previousWork.v1.session.${id}`), sessionId)
+    await putFence(a, { [fenceKey]: { deleted: true } })
+    a.once('dialog', (dialog) => { void dialog.accept() })
+    await button(a, 'Delete', a.locator('.previous-work-card').first())
+    await a.waitForFunction(() => document.querySelectorAll('.previous-work-card').length === 0)
+    assert.deepEqual((await fenceEntries(a))[fenceKey], { deleted: true })
+    return 'It already covers every version.'
+  })
+  await test('B01 a Delete from a lagging view records the newest version the fence knows (R6-1, A1)', async (c) => {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const b = await page(c, 'pictures'); await pictures(b); await b.locator('.previous-work-card').first().waitFor(); await pause(400)
+    await freezeStorage(b)
+    await draw(a, .1); await a.locator('.practice-save-status.saved').waitFor(); await pause(300)
+    const [saved] = await work(a)
+    b.once('dialog', (dialog) => { void dialog.accept() })
+    await button(b, 'Delete', b.locator('.previous-work-card').first())
+    await a.locator('.practice-save-status.conflict').waitFor()
+    const generation = await a.evaluate((key) => localStorage.getItem(key) ?? '0', generationKey)
+    assert.deepEqual((await fenceEntries(a))[`session:${generation}:${saved.sessionId}`], { deleted: true, revision: saved.revision, writeId: saved.writeId })
+    return 'The tombstone covers every save of this build, also one the deleting tab could not see (passes on ea2f937 too).'
+  })
   for (const [name, width, height] of [['390-portrait', 390, 844], ['390-landscape', 844, 390], ['1280-landscape', 1280, 800], ['1280-portrait', 800, 1280]]) {
     await test(`B01 conflict notice ${name} text200`, async (c) => {
       const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
