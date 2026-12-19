@@ -1,0 +1,236 @@
+// The real mobile/src/data/nativeStorage.ts and drawingBackup.ts over in-memory AsyncStorage and Expo file APIs.
+// Synthetic data only. Faults model a failed record removal (a committed Delete all that stops part way).
+import * as practiceOperations from '../mobile/practiceOperations'
+import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
+import * as drawingBackupModel from '../mobile/src/data/drawingBackupModel'
+import * as drawingRecords from '../mobile/src/data/drawingRecords'
+import * as drawingSession from '../mobile/src/data/drawingSession'
+import * as favoritePreference from '../mobile/src/data/favoritePreference'
+import * as imageCompleteness from '../mobile/src/data/imageCompleteness'
+import * as lessonAttempts from '../mobile/src/data/lessonAttempts'
+import * as lessonRestoreReplay from '../mobile/src/data/lessonRestoreReplay'
+import * as libraryReplay from '../mobile/src/data/libraryReplay'
+import * as localSettings from '../mobile/src/data/localSettings'
+import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup'
+import * as practiceSource from '../mobile/src/data/practiceSource'
+import * as previousWork from '../mobile/src/data/previousWork'
+import * as storageKeys from '../mobile/src/data/storageKeys'
+import type { SavedPracticeSession } from '../mobile/practiceStorageModel'
+import { loadHookModule } from './paper-hook-harness'
+
+export const docs = 'file:///sandbox/Documents/'
+export const replayRoot = `${docs}${libraryReplay.libraryReplayFolder}/`
+export const recordRoot = `${docs}${drawingRecords.drawingRecordFolder}/`
+
+type NativeStorage = typeof import('../mobile/src/data/nativeStorage')
+type DrawingBackup = typeof import('../mobile/src/data/drawingBackup')
+type LessonStorage = typeof import('../mobile/src/features/learn/lessonStorage')
+
+/** Pass an earlier env's `kv` and `files` to model a relaunch on the same device. */
+export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string, string> }) {
+  const kv = device?.kv ?? new Map<string, string>()
+  const files = device?.files ?? new Map<string, string>()
+  const faults: {
+    removeFails?: (uri: string) => boolean
+    writeFails?: (uri: string) => boolean
+    /** A failed AsyncStorage write, for example of one setting. */
+    setFails?: (key: string) => boolean
+    skipMove?: (destination: string) => boolean
+    /** Holds a file lookup (for example the clear marker read) until the returned promise settles. */
+    readGate?: (uri: string) => Promise<void> | undefined
+    /** Holds a file write, or a copy to this destination, until the returned promise settles. */
+    writeGate?: (uri: string) => Promise<void> | undefined
+    copyFails?: (destination: string) => boolean
+    /** The move lands, then reports a failure (a lost acknowledgement). */
+    moveLost?: (destination: string) => boolean
+    /** The file is there but its bytes can't be read. */
+    readFails?: (uri: string) => boolean
+    /** Looking the file up throws. */
+    infoFails?: (uri: string) => boolean
+  } = {}
+  /** Every photo read, with how many bytes it returned. */
+  const photoReads: { uri: string; bytes: number }[] = []
+  // Photos are kept here as base64 text. Everything else is the text itself.
+  const isPhoto = (uri: string) => practiceSource.drawingImageFolders.some((folder) => uri.startsWith(`${docs}${folder}/`))
+  /** Every AsyncStorage write and removal, in the order they landed. */
+  const log: string[] = []
+  /** State the gallery hook set, for galleryDrawings. */
+  const gallery: unknown[] = []
+  const children = (dir: string) => [...new Set([...files.keys()].filter((uri) => uri.startsWith(dir)).map((uri) => uri.slice(dir.length).split('/')[0]))]
+  const isDir = (uri: string) => [...files.keys()].some((key) => key.startsWith(uri.endsWith('/') ? uri : `${uri}/`))
+  const asyncStorage = {
+    getAllKeys: async () => [...kv.keys()],
+    getItem: async (key: string) => kv.get(key) ?? null,
+    setItem: async (key: string, value: string) => {
+      if (faults.setFails?.(key)) throw new Error(`injected ENOSPC setting ${key}`)
+      log.push(`set ${key} ${value}`)
+      kv.set(key, value)
+    },
+    removeItem: async (key: string) => { log.push(`remove ${key}`); kv.delete(key) },
+    multiRemove: async (keys: readonly string[]) => { keys.forEach((key) => { if (kv.has(key)) log.push(`remove ${key}`); kv.delete(key) }) },
+    multiGet: async (keys: readonly string[]) => keys.map((key) => [key, kv.get(key) ?? null]),
+  }
+  const fileSystem = {
+    __esModule: true,
+    documentDirectory: docs,
+    cacheDirectory: 'file:///sandbox/Caches/',
+    EncodingType: { Base64: 'base64', UTF8: 'utf8' },
+    async getInfoAsync(uri: string) {
+      await faults.readGate?.(uri)
+      if (!uri.startsWith('file://')) throw new Error(`Unsupported scheme for location '${uri}'`)
+      if (faults.infoFails?.(uri)) throw new Error(`injected EIO looking up ${uri}`)
+      if (files.has(uri)) return { exists: true, isDirectory: false, size: Buffer.byteLength(files.get(uri)!, isPhoto(uri) ? 'base64' : 'utf8'), uri }
+      return isDir(uri) ? { exists: true, isDirectory: true, size: 0, uri } : { exists: false, isDirectory: false, uri }
+    },
+    readDirectoryAsync: async (uri: string) => children(uri.endsWith('/') ? uri : `${uri}/`),
+    async readAsStringAsync(uri: string, options: { position?: number; length?: number } = {}) {
+      await faults.readGate?.(uri)
+      if (!files.has(uri)) throw new Error(`No file ${uri}`)
+      if (faults.readFails?.(uri)) throw new Error(`injected EIO reading ${uri}`)
+      if (!isPhoto(uri)) return files.get(uri)!
+      const all = Buffer.from(files.get(uri)!, 'base64')
+      // Android reads a range only when it gets both.
+      const { position, length } = options
+      const bytes = position !== undefined && length !== undefined ? all.subarray(position, position + length) : all
+      photoReads.push({ uri, bytes: bytes.length })
+      return bytes.toString('base64')
+    },
+    async writeAsStringAsync(uri: string, value: string) {
+      await faults.writeGate?.(uri)
+      if (faults.writeFails?.(uri)) throw new Error(`injected ENOSPC writing ${uri}`)
+      files.set(uri, value)
+    },
+    makeDirectoryAsync: async () => undefined,
+    async copyAsync({ from, to }: { from: string; to: string }) {
+      await faults.writeGate?.(to)
+      if (faults.copyFails?.(to)) throw new Error(`injected ENOSPC copying to ${to}`)
+      if (!files.has(from)) throw new Error(`No file ${from}`)
+      files.set(to, files.get(from)!)
+    },
+    async moveAsync({ from, to }: { from: string; to: string }) {
+      if (faults.skipMove?.(to)) return
+      for (const key of [...files.keys()]) {
+        if (key === from || key.startsWith(`${from}/`)) {
+          files.set(to + key.slice(from.length), files.get(key)!)
+          files.delete(key)
+        }
+      }
+      if (faults.moveLost?.(to)) throw new Error(`injected lost acknowledgement moving to ${to}`)
+    },
+    async deleteAsync(uri: string) {
+      if (faults.removeFails?.(uri)) throw new Error(`injected EIO removing ${uri}`)
+      const dir = uri.endsWith('/') ? uri : `${uri}/`
+      for (const key of [...files.keys()]) if (key === uri || key.startsWith(dir)) files.delete(key)
+    },
+    getFreeDiskStorageAsync: async () => 1e9,
+  }
+  const native = loadHookModule<NativeStorage>('mobile/src/data/nativeStorage.ts', {
+    '@react-native-async-storage/async-storage': { __esModule: true, default: asyncStorage },
+    'expo-file-system/legacy': fileSystem,
+    '../../practiceOperations': practiceOperations,
+    './drawingRecords': drawingRecords,
+    './favoritePreference': favoritePreference,
+    './libraryReplay': libraryReplay,
+    './practiceSource': practiceSource,
+    './previousWork': previousWork,
+    './storageKeys': storageKeys,
+  })
+  /** Every backup shared through backupModule, as the file's text. */
+  const shared: string[] = []
+  /** drawingBackup.ts whose picker returns `backupJson` once. */
+  function backupModule(backupJson: string) {
+    const picked = `file:///sandbox/Caches/picked-${files.size}.json`
+    return loadHookModule<DrawingBackup>('mobile/src/data/drawingBackup.ts', {
+      'expo-document-picker': {
+        __esModule: true,
+        async getDocumentAsync() {
+          files.set(picked, backupJson)
+          return { canceled: false, assets: [{ uri: picked, size: backupJson.length }] }
+        },
+      },
+      'expo-file-system/legacy': fileSystem,
+      'expo-sharing': { __esModule: true, isAvailableAsync: async () => true, shareAsync: async (uri: string) => { shared.push(files.get(uri)!) } },
+      'react-native': {
+        Platform: { OS: 'ios' },
+        // Like iOS and Android, reads the size from a PNG or JPEG header and never notices that the rest is missing.
+        Image: {
+          getSize(uri: string, onSize: (width: number, height: number) => void, onError: (error: unknown) => void) {
+            const bytes = Buffer.from(faults.readFails?.(uri) ? '' : files.get(uri) ?? '', 'base64')
+            const header = bytes.toString('latin1')
+            if ((header.startsWith('\x89PNG') && bytes.length >= 33) || /^\xff\xd8\xff[^]*\xff\xc0[^]{17}/.test(header)) onSize(80, 80)
+            else onError(new Error(`Could not decode ${uri}`))
+          },
+        },
+      },
+      './drawingBackupModel': drawingBackupModel,
+      './drawingImageFiles': { cleanupDrawingImagesInQueue: async () => undefined },
+      './favoritePreference': favoritePreference,
+      './imageCompleteness': imageCompleteness,
+      './lessonAttempts': lessonAttempts,
+      './lessonRestoreReplay': lessonRestoreReplay,
+      './localSettings': localSettings,
+      './nativeStorage': native,
+      './practiceImageCleanup': practiceImageCleanup,
+      './practiceSource': practiceSource,
+      './previousWork': previousWork,
+      './storageKeys': storageKeys,
+    })
+  }
+  /** The real lessonStorage.ts over the same storage. */
+  const lessons = loadHookModule<LessonStorage>('mobile/src/features/learn/lessonStorage.ts', {
+    '../../../practiceOperations': practiceOperations,
+    '../../data/lessonAttempts': lessonAttempts,
+    '../../data/localSettings': localSettings,
+    '../../data/previousWork': previousWork,
+    '../../data/nativeStorage': native,
+    '../../data/storageKeys': storageKeys,
+    './lessonPractice': lessonPractice,
+  })
+  /** The real drawingLibrary.ts (read, save, Delete and the gallery hook) over the same storage. */
+  const library = loadHookModule<typeof import('../mobile/src/data/drawingLibrary')>('mobile/src/data/drawingLibrary.ts', {
+    'expo-router': { useFocusEffect: (effect: () => unknown) => { effect() } },
+    react: { useCallback: (callback: unknown) => callback, useRef: (current: unknown) => ({ current }), useState: () => [undefined, (value: unknown) => { gallery.push(value) }] },
+    'react-native': { useWindowDimensions: () => ({ width: 390, height: 844 }) },
+    './drawingImageFiles': { cleanupDrawingImagesInQueue: async () => undefined, cleanupOrphanedDrawingImages: async () => undefined },
+    './nativeStorage': native,
+    './drawingSession': drawingSession,
+    './previousWork': previousWork,
+    './practiceImageCleanup': practiceImageCleanup,
+    '../features/learn/lessonPractice': lessonPractice,
+    '../features/learn/lessonStorage': lessons,
+  })
+  /** The drawings My drawings shows on focus. */
+  async function galleryDrawings() {
+    gallery.length = 0
+    library.useDrawingLibrary()
+    for (let i = 0; i < 2000 && !gallery.some(Array.isArray); i += 1) await new Promise<void>((resolve) => setImmediate(resolve))
+    const shown = gallery.find(Array.isArray)
+    if (!shown) throw new Error('My drawings never loaded')
+    return shown as SavedPracticeSession[]
+  }
+  const markers = () => [...files.keys()].filter((uri) => uri.startsWith(`${replayRoot}clear`))
+  return { kv, files, faults, log, photoReads, native, backupModule, shared, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem }
+}
+
+/** A valid v1 backup as the app writes it. */
+export async function backupJson(
+  contents: Partial<Parameters<typeof drawingBackupModel.buildDrawingBackup>[0]> = {},
+  readImage: Parameters<typeof drawingBackupModel.buildDrawingBackup>[2] = async () => { throw new Error('No images in this fixture') },
+) {
+  const backup = await drawingBackupModel.buildDrawingBackup(
+    { drawings: [], progress: localSettings.parseLearningProgress(null), artFavorites: [], legacyFavorites: [], ...contents },
+    (uri) => uri,
+    readImage,
+  )
+  return JSON.stringify(backup)
+}
+
+/** Settles queued promises without waiting on timers. A deadlock fails the check instead of hanging. */
+export async function withinTurns<T>(promise: Promise<T>, label: string): Promise<T> {
+  let outcome: { ok: true; value: T } | { ok: false; error: unknown } | undefined
+  void promise.then((value) => { outcome = { ok: true, value } }, (error: unknown) => { outcome = { ok: false, error } })
+  for (let i = 0; i < 2000 && !outcome; i += 1) await new Promise<void>((resolve) => setImmediate(resolve))
+  if (!outcome) throw new Error(`${label} never finished (queue deadlock)`)
+  if (!outcome.ok) throw outcome.error
+  return outcome.value
+}

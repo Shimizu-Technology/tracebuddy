@@ -6,17 +6,42 @@ export type ARAnchorState = 'none' | 'surfaceFound' | 'markerFound' | 'tracked' 
 export type ARPlacementState = 'none' | 'preview' | 'locked'
 
 export type ARNativeState = {
+  /** The mounted view this event came from (Stick to paper's viewKey; 0 when none was given, -1 when unknown). */
+  viewKey: number
+  /** The native AR session generation it was observed in (-1 when unknown). A placement request carries it back. */
+  arSession: number
   resetRevision: number
   /** The latest placement request the native view has acted on (-1 when unknown). */
   placeRevision: number
+  /** The highest placement attempt the native view has voided, acknowledging a cancellation (-1 when unknown). */
+  cancelRevision: number
   guideImageUri: string | null
   session: ARSessionState
   tracking: ARTrackingState
   reason: ARTrackingReason
   anchor: ARAnchorState
   placement: ARPlacementState
+  placementMissed?: boolean
   candidateFresh: boolean
   message?: string
+}
+
+/**
+ * A placement request for the native view (`placeRequest`): the attempt, the view (`viewKey`) and AR session
+ * (`arSession`) of the preview it was based on, and for a relock the held attempt it confirms (0 otherwise).
+ */
+export type ARPlaceRequest = { attempt: number; view: number; session: number; relocks: number }
+
+export const noARPlaceRequest: ARPlaceRequest = { attempt: 0, view: 0, session: 0, relocks: 0 }
+
+/** The private dev kit's Lock tap: the next attempt, bound to the view and AR session of the preview shown. */
+export function nextARPlaceRequest(previous: ARPlaceRequest, preview: Pick<ARNativeState, 'viewKey' | 'arSession'>): ARPlaceRequest {
+  return { attempt: previous.attempt + 1, view: preview.viewKey, session: preview.arSession, relocks: 0 }
+}
+
+/** Whether a native state answers this request: its attempt, from the view and AR session it was sent to. */
+export function answersARPlaceRequest(state: Pick<ARNativeState, 'viewKey' | 'arSession' | 'placeRevision'>, request: ARPlaceRequest) {
+  return request.attempt > 0 && state.placeRevision === request.attempt && state.viewKey === request.view && state.arSession === request.session
 }
 
 export type ARDisplayState =
@@ -34,8 +59,11 @@ export type ARDisplayState =
   | 'unsupported'
 
 export const initialARNativeState: ARNativeState = {
+  viewKey: -1,
+  arSession: -1,
   resetRevision: 0,
   placeRevision: -1,
+  cancelRevision: -1,
   guideImageUri: null,
   session: 'idle',
   tracking: 'unavailable',
@@ -66,9 +94,9 @@ export const arDisplayCopy: Record<ARDisplayState, { title: string; detail: stri
   searchingMarker: { title: 'Show the Paper Lock marker', detail: 'Keep the whole square visible beside the paper.' },
   readyToPlace: { title: 'Ready to place', detail: 'Line up the guide, then lock it to the paper.' },
   locked: { title: 'Guide locked', detail: 'Check alignment before tracing. If it drifts, stop and reset.' },
-  limited: { title: 'Tracking needs a moment', detail: 'Keep the phone still. Do not trace until the lock returns.' },
-  relocalizing: { title: 'Return to the stand position', detail: 'TraceBuddy is looking for the paper again.' },
-  interrupted: { title: 'Tracking paused', detail: 'Come back to TraceBuddy, then wait for the lock.' },
+  limited: { title: 'Tracking needs a moment', detail: 'Do not trace. Check the guide on the paper, then lock it again.' },
+  relocalizing: { title: 'Return to the stand position', detail: 'Do not trace. Check the guide on the paper, then lock it again.' },
+  interrupted: { title: 'Tracking paused', detail: 'Come back to TraceBuddy, then line up and lock the guide again.' },
   lost: { title: 'The paper lock was lost', detail: 'Reset and line up the guide again.' },
   failed: { title: 'Paper Lock could not start', detail: 'You can retry or use regular Camera Trace.' },
   unsupported: { title: 'Paper Lock is not available here', detail: 'Regular Camera Trace still works on this device.' },
@@ -83,6 +111,15 @@ export function arTrackingAdvice(state: ARNativeState) {
   case 'initializing': return 'Hold still for a moment.'
   default: return undefined
   }
+}
+
+/** The status detail: tracking advice when the phone has some. Limited or relocalizing tracking keeps its
+ *  stop-and-relock instructions after the advice instead of losing them to it (#159). */
+export function arStatusDetail(display: ARDisplayState, state: ARNativeState) {
+  const { detail } = arDisplayCopy[display]
+  const advice = arTrackingAdvice(state)
+  if (!advice) return detail
+  return display === 'limited' || display === 'relocalizing' ? `${advice} ${detail}` : advice
 }
 
 export type ARPagePreset = 'letterPortrait' | 'letterLandscape' | 'a4Portrait' | 'a4Landscape'
@@ -132,14 +169,19 @@ export function normalizeARNativeState(value: unknown): ARNativeState {
   const anchors: ARAnchorState[] = ['none', 'surfaceFound', 'markerFound', 'tracked', 'stale']
   const placements: ARPlacementState[] = ['none', 'preview', 'locked']
 
+  const count = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0 ? value as number : -1
   return {
+    viewKey: count(candidate.viewKey),
+    arSession: count(candidate.arSession),
     resetRevision: Number.isSafeInteger(candidate.resetRevision) && (candidate.resetRevision ?? -1) >= 0 ? candidate.resetRevision! : -1,
     placeRevision: Number.isSafeInteger(candidate.placeRevision) && (candidate.placeRevision ?? -1) >= 0 ? candidate.placeRevision! : -1,
+    cancelRevision: Number.isSafeInteger(candidate.cancelRevision) && (candidate.cancelRevision ?? -1) >= 0 ? candidate.cancelRevision! : -1,
     guideImageUri: typeof candidate.guideImageUri === 'string' ? candidate.guideImageUri : null,
     session: sessions.includes(candidate.session as ARSessionState) ? candidate.session as ARSessionState : 'failed',
     tracking: trackingStates.includes(candidate.tracking as ARTrackingState) ? candidate.tracking as ARTrackingState : 'unavailable',
     reason: reasons.includes(candidate.reason as ARTrackingReason) ? candidate.reason as ARTrackingReason : 'unknown',
     anchor: anchors.includes(candidate.anchor as ARAnchorState) ? candidate.anchor as ARAnchorState : 'none',
+    ...(candidate.placementMissed === true ? { placementMissed: true } : {}),
     placement: placements.includes(candidate.placement as ARPlacementState) ? candidate.placement as ARPlacementState : 'none',
     candidateFresh: candidate.candidateFresh === true,
     message: typeof candidate.message === 'string' ? candidate.message.slice(0, 240) : undefined,

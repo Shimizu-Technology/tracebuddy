@@ -9,7 +9,7 @@ import { keepsakeStamps, toggleStamp } from '../../../../shared/finishFind'
 import { KeepsakeStampIcon } from '../../../KeepsakeStamp'
 import type { KeepsakeStamp } from '../../../finishFindModel'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
-import { readDrawing, saveDrawing } from '../../data/drawingLibrary'
+import { nextEditTime, openDrawingLease, readDrawing, saveDrawing } from '../../data/drawingLibrary'
 import { Button } from '../../ui/Button'
 import { Icon } from '../../ui/Icon'
 import { SparkleIcon } from '../../ui/icons'
@@ -56,6 +56,8 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
   const [session, setSession] = useState(initial)
   const [stamping, setStamping] = useState(false)
   const stampWrite = useRef<Promise<boolean> | null>(null)
+  // The drawing exactly as this sheet read it. A stamp is added only while it is still the saved drawing.
+  const [lease] = useState(() => openDrawingLease(initial.sessionId, initial))
   const navigation = useNavigation()
   const { hold: photoSaveHold, saving, returnFocus, captureView } = usePhotoExport(session, { enabled: !stamping })
   const reduceMotion = useReduceMotion()
@@ -69,12 +71,15 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
 
   async function pickStamp(stamp: KeepsakeStamp) {
     if (stampWrite.current || saving) return
-    const next = { ...session, stamp: toggleStamp(session.stamp, stamp), updatedAt: new Date().toISOString() }
+    const next = { ...session, stamp: toggleStamp(session.stamp, stamp), updatedAt: nextEditTime(session.updatedAt) }
     setStamping(true)
-    const write = saveDrawing(next).catch(() => false)
-    stampWrite.current = write
+    const write = saveDrawing(next, lease).catch(() => 'failed' as const)
+    stampWrite.current = write.then((outcome) => outcome === 'saved')
     try {
-      if (await write) setSession(next)
+      const outcome = await write
+      if (outcome === 'saved') setSession(next)
+      else if (outcome === 'deleted') Alert.alert('This drawing was deleted', 'The stamp was not added.')
+      else if (outcome === 'changed') Alert.alert('This drawing changed', 'It was changed somewhere else, so the stamp was not added. Go back to see it.')
       else Alert.alert('Could not save stamp', 'Your drawing is still saved. Try adding the stamp again.')
     } finally {
       stampWrite.current = null

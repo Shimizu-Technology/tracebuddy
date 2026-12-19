@@ -5,8 +5,8 @@
 export type DrawingMenuChangeDeps = {
   setBusy: (busy: boolean) => void
   setClosing: (closing: boolean) => void
-  /** The change returned false or threw. */
-  failed: () => void
+  /** The change returned false (threw = false) or threw (threw = true, which suggests checking storage space). */
+  failed: (threw: boolean) => void
 }
 
 export function createDrawingMenuChange({ setBusy, setClosing, failed }: DrawingMenuChangeDeps) {
@@ -28,9 +28,9 @@ export function createDrawingMenuChange({ setBusy, setClosing, failed }: Drawing
         if (await action()) {
           closing = true
           setClosing(true)
-        } else failed()
+        } else failed(false)
       } catch {
-        failed()
+        failed(true)
       } finally {
         working = false
         setBusy(false)

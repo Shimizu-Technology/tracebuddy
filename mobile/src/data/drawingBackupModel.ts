@@ -1,19 +1,32 @@
 import { drawingById, normalizeLearningProgress } from '../../../shared'
 import type { LearningProgress } from '../../../shared'
-import type { SavedPracticeSession } from '../../practiceStorageModel'
+import { drawingLessonById } from '../../../shared/lessons/drawingLessons'
+import { lessonForSession } from '../features/learn/lessonPractice'
+import { undatedDrawingTime, type SavedPracticeSession } from '../../practiceStorageModel'
 import { canUseDrawingRecordFile } from './drawingRecords'
 import { legacyFavoriteSubjects, mergeLegacyFavoriteSubjects } from './legacyFavoriteSubjects'
 import { isHistoricalLegacyPracticeSessionId } from './legacyPractice'
-import { drawingImageRefs, mapDrawingImageUris, drawingImageUris } from './practiceImageCleanup'
+import { createDrawingRestorePlaces } from './drawingRestoreIdentity'
+import { lessonArchiveParts, lessonDrawingRole, parseBackupLessonAttempts } from './lessonAttempts'
+import type { BackupLessonAttempt } from './lessonAttempts'
+import { restoreLesson } from './lessonRestore'
+import type { IncomingLesson, LessonRestoreIO, ReconciledDrawing } from './lessonRestore'
+import type { StickerPhotos } from './lessonRestoreReplay'
+import { mapDrawingImageUris, drawingImageUris } from './practiceImageCleanup'
 import type { DrawingImageKind } from './practiceImageCleanup'
 import { drawingImageFolders } from './practiceSource'
-import { isUnreadableDrawingRecordError, normalizePreviousWorkSession } from './previousWork'
+import { normalizePreviousWorkSession } from './previousWork'
 
 export const maxDrawingBackupMiB = 32
 export const maxDrawingBackupBytes = maxDrawingBackupMiB * 1024 * 1024
-const maxImageBytes = 24 * 1024 * 1024
-const maxImageCharacters = maxImageBytes / 3 * 4
+const maxDrawingImageBytes = 24 * 1024 * 1024
+const maxImageCharacters = maxDrawingImageBytes / 3 * 4
 const backupFormat = 'TraceBuddy drawings'
+/**
+ * Version 2 of the envelope adds which lesson attempt is active and what it replaced. `version` stays 1: that is the
+ * oldest format that can read the file, and an app that only knows version 1 still opens every drawing in it.
+ */
+const backupEnvelopeVersion = 2
 const maxVectorCharacters = 1024 * 1024
 const drawingSvgElements = new Set([
   'svg', 'g', 'path', 'rect', 'line', 'circle', 'ellipse', 'polygon', 'polyline', 'text', 'tspan',
@@ -26,12 +39,15 @@ export type DrawingBackupSettings = {
   artFavorites: string[]
   legacyFavorites: string[]
 }
-type DrawingBackupContents = DrawingBackupSettings & { drawings: SavedPracticeSession[] }
+type DrawingBackupContents = DrawingBackupSettings & { drawings: SavedPracticeSession[]; lessonAttempts?: BackupLessonAttempt[] }
 export type DrawingBackup = DrawingBackupContents & {
   format: typeof backupFormat
   version: 1
+  envelopeVersion?: number
   artFavoritesMigrated: true
   images: BackupImage[]
+  /** Lessons whose attempt record in the file is damaged or disagrees with its drawings. Only set when there are some. */
+  damagedLessons?: string[]
 }
 
 export class DrawingBackupError extends Error {
@@ -68,13 +84,15 @@ type BackupImageFileIO = {
   readBase64: (uri: string) => Promise<string>
 }
 
-export async function readDrawingBackupImage(uri: string, documentDirectory: string | null, maxBytes: number, io: BackupImageFileIO): Promise<BackupImage> {
-  // Uploads and paper photos (tracebuddy-keepsakes) are the drawing image folders.
+/** Uploads and paper photos (tracebuddy-keepsakes) are the drawing image folders. */
+export function isDrawingImageFile(uri: string, documentDirectory: string | null) {
   const root = documentDirectory ? drawingImageFolders.map((folder) => `${documentDirectory}${folder}/`).find((folder) => uri.startsWith(folder)) : undefined
+  return root !== undefined && /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(uri.slice(root.length))
+}
+
+export async function readDrawingBackupImage(uri: string, documentDirectory: string | null, maxBytes: number, io: BackupImageFileIO): Promise<BackupImage> {
   const extension = /\.([a-z0-9]{1,8})$/i.exec(uri)?.[1].toLowerCase() ?? 'jpg'
-  if (!root || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(uri.slice(root.length))) {
-    return { extension, base64: null }
-  }
+  if (!isDrawingImageFile(uri, documentDirectory)) return { extension, base64: null }
   const info = await io.getInfo(uri)
   if (!info.exists || info.isDirectory || info.size === 0) return { extension, base64: null }
   checkSize(info.size, maxBytes)
@@ -105,11 +123,12 @@ function validImage(image: unknown): BackupImage {
   const { extension, base64 } = object(image)
   if (typeof extension !== 'string' || !/^[a-z0-9]{1,8}$/.test(extension)) return invalid()
   if (base64 === null) return { extension, base64 }
-  if (typeof base64 !== 'string' || base64.length === 0) return invalid()
+  if (typeof base64 !== 'string') return invalid()
   checkSize(base64.length, maxImageCharacters)
   const paddingAt = base64.indexOf('=')
-  if (base64.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(base64)
-    || (paddingAt !== -1 && !/^={1,2}$/.test(base64.slice(paddingAt)))) return invalid()
+  // Damaged bytes cost one photo, not the rest of the backup.
+  if (base64.length === 0 || base64.length % 4 !== 0 || /[^A-Za-z0-9+/=]/.test(base64)
+    || (paddingAt !== -1 && !/^={1,2}$/.test(base64.slice(paddingAt)))) return { extension, base64: null }
   return { extension, base64 }
 }
 
@@ -178,6 +197,7 @@ export function parseDrawingBackup(raw: string): DrawingBackup {
     ids.add(drawing.sessionId)
     return drawing
   })
+  const lessons = parseBackupLessonAttempts(data.lessonAttempts, drawings, typeof data.envelopeVersion === 'number' && data.envelopeVersion >= backupEnvelopeVersion)
   const progress = object(data.progress)
   const steps = object(progress.stepByLessonId)
   stringList(progress.completedLessonIds)
@@ -188,6 +208,9 @@ export function parseDrawingBackup(raw: string): DrawingBackup {
   return {
     format: backupFormat,
     version: 1,
+    ...(typeof data.envelopeVersion === 'number' ? { envelopeVersion: data.envelopeVersion } : {}),
+    ...(data.lessonAttempts === undefined ? {} : { lessonAttempts: lessons.attempts }),
+    ...(lessons.damaged.length ? { damagedLessons: lessons.damaged } : {}),
     artFavoritesMigrated: true,
     drawings,
     images,
@@ -210,7 +233,10 @@ export async function buildDrawingBackup(
     if (!refs.has(resolved)) refs.set(resolved, refs.size)
     return imageReference(refs.get(resolved)!)
   }))
-  const backup: DrawingBackup = { ...contents, format: backupFormat, version: 1, artFavoritesMigrated: true, drawings, images: [] }
+  const backup: DrawingBackup = {
+    ...contents, format: backupFormat, version: 1, envelopeVersion: backupEnvelopeVersion, lessonAttempts: contents.lessonAttempts ?? [],
+    artFavoritesMigrated: true, drawings, images: [],
+  }
   let bytes = utf8ByteLength(JSON.stringify({ ...backup, drawings: [] }))
   for (const [index, drawing] of drawings.entries()) {
     decodeDrawing(drawing, refs.size)
@@ -220,7 +246,7 @@ export async function buildDrawingBackup(
   checkSize(bytes)
   for (const uri of refs.keys()) {
     const remainingBytes = maxDrawingBackupBytes - bytes
-    const image = validImage(await readImage(uri, Math.min(maxImageBytes, Math.floor(remainingBytes / 4) * 3)))
+    const image = validImage(await readImage(uri, Math.min(maxDrawingImageBytes, Math.floor(remainingBytes / 4) * 3)))
     const metadata = { extension: image.extension, base64: image.base64 === null ? null : '' }
     bytes += utf8ByteLength(JSON.stringify(metadata)) + (image.base64?.length ?? 0) + (backup.images.length === 0 ? 0 : 1)
     checkSize(bytes)
@@ -229,6 +255,7 @@ export async function buildDrawingBackup(
   return backup
 }
 
+/** Lessons with a drawing or an attempt here or in the backup aren't in `incoming`: restoring those set their own step. */
 export function mergeDrawingBackupSettings(local: DrawingBackupSettings, incoming: DrawingBackupSettings): DrawingBackupSettings {
   const stepByLessonId = { ...local.progress.stepByLessonId }
   for (const [lesson, step] of Object.entries(incoming.progress.stepByLessonId)) {
@@ -245,7 +272,29 @@ export function mergeDrawingBackupSettings(local: DrawingBackupSettings, incomin
   }
 }
 
-export type DrawingRestoreResult = { added: number; updated: number; kept: number; missingPhotos: number }
+export type DrawingRestoreResult = {
+  added: number
+  /** Replaced by a newer version, or given back a photo that was missing here. */
+  updated: number
+  /** Already here, the same or newer. */
+  unchanged: number
+  /** Newer in the backup, but without a photo the drawing here still has. The drawing here was kept. */
+  skipped: number
+  /** Lesson drawings (or restarts) left out because nothing proves how they relate to the lesson here, which was kept as it is. */
+  conflicts: number
+  /** Of those, lessons the backup has no drawing to leave out for: it only says the lesson was started over. */
+  restartConflicts: number
+  /** The same, but the lesson's record in the backup is damaged, so it doesn't say that either. Only set when there are some. */
+  recordConflicts?: number
+  /** Of the drawings here that the backup covers, those still without a photo. */
+  incomplete: number
+  /** Photos the backup couldn't supply for skipped and incomplete drawings. */
+  missingPhotos: number
+  /** Not reached before the restore stopped. */
+  unfinished: number
+  /** The drawings were restored, but favorites or lesson progress couldn't be saved. */
+  settingsFailed: boolean
+}
 
 export class DrawingRestoreWriteError extends Error {
   constructor(readonly result: DrawingRestoreResult, options: { cause: unknown }) {
@@ -253,48 +302,229 @@ export class DrawingRestoreWriteError extends Error {
   }
 }
 
-type DrawingRestoreIO = {
-  readDrawing: (id: string) => Promise<SavedPracticeSession | null>
+type DrawingRestoreIO = LessonRestoreIO & {
   writeDrawing: (drawing: SavedPracticeSession) => Promise<unknown>
   /** `keepsake` is a photo of a paper drawing, which has its own folder. */
   writeImage: (image: BackupImage, kind: DrawingImageKind) => Promise<string>
+  /** Whether the file is there and holds a whole picture. `written` is what this restore just wrote to it. */
+  isImageReadable: (uri: string, written?: string) => Promise<boolean>
+  /** Whether there is no whole picture any more. False when that can't be told: then nothing may be dropped because of it. */
+  isImageLost: (uri: string) => Promise<boolean>
+  /** Whether the file holds exactly these bytes. Null asks whether there is no file. */
+  hasImage: (uri: string, base64: string | null) => Promise<boolean>
   writeSettings: (contents: DrawingBackupSettings) => Promise<void>
 }
 
-/** The caller holds the drawing and preference queues. Each committed drawing survives a retry. */
+/** A name for each sticker that is the same in every version of its drawing. */
+function stickerSlots({ stickers }: SavedPracticeSession) {
+  return stickers.map(({ stickerId }, i) => `sticker:${stickerId}:${stickers.slice(0, i).filter((other) => other.stickerId === stickerId).length}`)
+}
+
+/** Each image a drawing uses, by the place it has in the drawing. */
+function imageSlots(session: SavedPracticeSession) {
+  const slots = new Map<string, { uri: string; kind: DrawingImageKind }>()
+  if (session.source.uploadedImage) slots.set('source', { uri: session.source.uploadedImage.uri, kind: 'drawing' })
+  if (session.paperPhoto) slots.set('paper', { uri: session.paperPhoto.uri, kind: 'keepsake' })
+  const names = stickerSlots(session)
+  session.stickers.forEach((sticker, i) => {
+    if (sticker.kind === 'image' && sticker.uri) slots.set(names[i], { uri: sticker.uri, kind: 'drawing' })
+  })
+  return slots
+}
+
+function withImages(session: SavedPracticeSession, uris: ReadonlyMap<string, string>): SavedPracticeSession {
+  const { source, paperPhoto } = session
+  const names = stickerSlots(session)
+  return {
+    ...session,
+    source: source.uploadedImage ? { ...source, uploadedImage: { ...source.uploadedImage, uri: uris.get('source') ?? source.uploadedImage.uri } } : source,
+    stickers: session.stickers.map((sticker, i) => uris.has(names[i]) ? { ...sticker, uri: uris.get(names[i]) } : sticker),
+    ...(paperPhoto ? { paperPhoto: { ...paperPhoto, uri: uris.get('paper') ?? paperPhoto.uri } } : {}),
+  }
+}
+
+/** Only a real edit date can prove which version is newer. */
+function isNewer(incoming: SavedPracticeSession, local: SavedPracticeSession) {
+  return local.updatedAt !== undatedDrawingTime && Date.parse(incoming.updatedAt) > Date.parse(local.updatedAt)
+}
+
+/**
+ * The caller holds the drawing and preference queues. Each committed drawing survives a retry. A drawing here changes
+ * only when the backup has a newer version that loses no photo, or has a photo that is missing here.
+ */
 export async function mergeDrawingBackup(backup: DrawingBackup, io: DrawingRestoreIO): Promise<DrawingRestoreResult> {
-  const result = { added: 0, updated: 0, kept: 0, missingPhotos: 0 }
-  const restoredImages = new Map<string, string>()
+  const result: DrawingRestoreResult = {
+    added: 0, updated: 0, unchanged: 0, skipped: 0, conflicts: 0, restartConflicts: 0, incomplete: 0, missingPhotos: 0, unfinished: backup.drawings.length, settingsFailed: false,
+  }
+  const backupImage = (ref: string) => backup.images[referenceIndex(ref, backup.images.length)]
+  const findPlace = createDrawingRestorePlaces({ ...io, isSamePhoto: (uri, ref) => io.hasImage(uri, backupImage(ref).base64) })
+  const restoredImages = new Map<string, { uri: string; readable: boolean }>()
   const missing = new Set<string>()
-  try {
-    for (const drawing of backup.drawings) {
-      const local = await io.readDrawing(drawing.sessionId).catch((error: unknown) => {
-        if (isUnreadableDrawingRecordError(error)) return null
-        throw error
-      })
-      if (local && Date.parse(drawing.updatedAt) <= Date.parse(local.updatedAt)) {
-        result.kept += 1
+  // Nothing else writes photos during a restore, so each file is checked once.
+  const readable = new Map<string, Promise<boolean>>()
+  function isReadable(uri: string, written?: string) {
+    const known = readable.get(uri) ?? io.isImageReadable(uri, written)
+    readable.set(uri, known)
+    return known
+  }
+
+  /** Writes the image once for each folder that needs it. Damaged bytes are kept for a drawing that has nothing better. */
+  async function restoreImage(ref: string, kind: DrawingImageKind) {
+    const key = `${kind}:${ref}`
+    let restored = restoredImages.get(key)
+    if (!restored) {
+      const image = backupImage(ref)
+      const uri = await io.writeImage(image, kind)
+      restored = { uri, readable: image.base64 !== null && await isReadable(uri, image.base64) }
+      restoredImages.set(key, restored)
+    }
+    return restored
+  }
+
+  /**
+   * Which of a lesson's sticker photos are the same, by what is in them. The backup can have one photo twice, and a photo
+   * restored here before has a new file name. One that is here already isn't written again.
+   */
+  async function identifyPhotos(here: readonly SavedPracticeSession[], incoming: readonly SavedPracticeSession[]) {
+    const photos: StickerPhotos = {}
+    const addresses = (drawings: readonly SavedPracticeSession[]) =>
+      [...new Set(drawings.flatMap(({ stickers }) => stickers.flatMap(({ kind, uri }) => kind === 'image' && uri !== undefined ? [uri] : [])))]
+    const refs = addresses(incoming)
+    if (refs.length === 0) return photos
+    for (const uri of addresses(here)) {
+      photos[uri] = uri
+      if (!await isReadable(uri)) {
+        if (await io.isImageLost(uri)) photos[uri] = null
         continue
       }
-      const refs = drawingImageUris(drawing)
-      // Each folder gets its own file: one image used as both a picture and a paper photo is written to both.
-      for (const { uri: ref, kind } of drawingImageRefs(drawing)) {
-        const key = `${kind}:${ref}`
-        if (restoredImages.has(key)) continue
-        const image = backup.images[referenceIndex(ref, backup.images.length)]
-        restoredImages.set(key, await io.writeImage(image, kind))
-      }
-      await io.writeDrawing(mapDrawingImageUris(drawing, (ref, kind) => restoredImages.get(`${kind}:${ref}`)!))
       for (const ref of refs) {
-        if (backup.images[referenceIndex(ref, backup.images.length)].base64 === null) missing.add(ref)
+        const { base64 } = backupImage(ref)
+        if (base64 === null || !await io.hasImage(uri, base64)) continue
+        // Two files here can hold one photo. Either will do for the backup's.
+        photos[uri] = photos[ref] ??= uri
+        if (!restoredImages.has(`drawing:${ref}`)) restoredImages.set(`drawing:${ref}`, { uri, readable: true })
+        break
       }
-      result.missingPhotos = missing.size
-      if (local) result.updated += 1
-      else result.added += 1
     }
-    await io.writeSettings(backup)
-    return result
+    for (const ref of refs) {
+      const { base64 } = backupImage(ref)
+      // Two photos the backup doesn't have aren't known to be one.
+      const twin = base64 === null ? undefined : refs.find((other) => photos[other] && backupImage(other).base64 === base64)
+      const { uri, readable } = await restoreImage(ref, 'drawing')
+      photos[ref] = !readable && await io.isImageLost(uri) ? null : twin ? photos[twin] : ref
+      photos[uri] = photos[ref]
+    }
+    return photos
+  }
+
+  /** The backup's version of a drawing against the one here, with its photos written but not the drawing itself. */
+  async function reconcile(drawing: SavedPracticeSession, local: SavedPracticeSession | null): Promise<ReconciledDrawing> {
+    const incoming = imageSlots(drawing)
+    const here = local ? imageSlots(local) : new Map<string, { uri: string; kind: DrawingImageKind }>()
+    const missingHere = new Set<string>()
+    for (const [slot, { uri }] of here) if (!await isReadable(uri)) missingHere.add(slot)
+    const newer = !local || isNewer(drawing, local)
+
+    const uris = new Map<string, string>()
+    const unreadable = new Set<string>()
+    for (const [slot, { uri: ref, kind }] of incoming) {
+      if (!newer && !missingHere.has(slot)) continue
+      const image = await restoreImage(ref, kind)
+      if (!image.readable) unreadable.add(slot)
+      // Where neither side can show the photo, keep pointing at what is here.
+      uris.set(slot, image.readable ? image.uri : here.get(slot)?.uri ?? image.uri)
+    }
+    if (newer) {
+      // A photo that only the backup's version has can't be lost here.
+      const losesPhoto = local && ((local.paperPhoto && !drawing.paperPhoto) || [...unreadable].some((slot) => here.has(slot) && !missingHere.has(slot)))
+      if (losesPhoto) return { outcome: 'skipped', session: null, newer: false, withoutPhoto: unreadable }
+      return { outcome: local ? 'updated' : 'added', session: withImages(drawing, uris), newer: true, withoutPhoto: unreadable }
+    }
+    const repaired = [...missingHere].filter((slot) => uris.has(slot) && !unreadable.has(slot))
+    if (repaired.length === 0) return { outcome: 'unchanged', session: null, newer: false, withoutPhoto: missingHere }
+    repaired.forEach((slot) => missingHere.delete(slot))
+    return { outcome: 'updated', session: withImages(local, uris), newer: false, withoutPhoto: missingHere }
+  }
+
+  function report(drawing: SavedPracticeSession, id: string, { outcome, withoutPhoto }: ReconciledDrawing) {
+    const incoming = imageSlots(drawing)
+    result[outcome] += 1
+    if (outcome !== 'skipped' && withoutPhoto.size > 0) result.incomplete += 1
+    for (const slot of withoutPhoto) missing.add(incoming.get(slot)?.uri ?? `${id}:${slot}`)
+    result.missingPhotos = missing.size
+  }
+
+  async function restoreDrawing(drawing: SavedPracticeSession) {
+    const { id, local } = await findPlace(drawing)
+    const reconciled = await reconcile(drawing, local)
+    if (reconciled.session) await io.writeDrawing({ ...reconciled.session, sessionId: id })
+    report(drawing, id, reconciled)
+    result.unfinished -= 1
+  }
+
+  // A lesson is restored as a whole, at the place of its first drawing in the file: its active drawing, its step and
+  // the pictures from earlier attempts have to agree.
+  const { stepByLessonId } = backup.progress
+  const lessons = new Map<string, IncomingLesson>()
+  for (const drawing of backup.drawings) {
+    const lesson = lessonDrawingRole(drawing)?.lesson
+    if (!lesson) continue
+    const group = lessons.get(lesson.id)
+    if (group) group.drawings.push(drawing)
+    else lessons.set(lesson.id, {
+      lesson, drawings: [drawing], attempt: backup.lessonAttempts?.find(({ lessonId }) => lessonId === lesson.id),
+      damaged: backup.damagedLessons?.includes(lesson.id) ?? false, step: stepByLessonId[lesson.id],
+    })
+  }
+  // A new attempt still has a place to keep when every picture from before it was deleted.
+  const withoutDrawings: IncomingLesson[] = (backup.lessonAttempts ?? []).filter(({ lessonId }) => !lessons.has(lessonId))
+    .flatMap((attempt) => {
+      const lesson = drawingLessonById(attempt.lessonId)
+      return lesson ? [{ lesson, drawings: [], attempt, damaged: false, step: attempt.step }] : []
+    })
+  for (const id of backup.damagedLessons ?? []) {
+    const lesson = lessons.has(id) ? undefined : drawingLessonById(id)
+    if (lesson) withoutDrawings.push({ lesson, drawings: [], damaged: true, step: undefined })
+  }
+  const restored = new Set<string>()
+  async function restoreWholeLesson(incoming: IncomingLesson) {
+    if (restored.has(incoming.lesson.id)) return
+    await restoreLesson(incoming, io, reconcile, (drawing, outcome) => {
+      if (outcome === 'conflict') result.conflicts += 1
+      else report(drawing, drawing.sessionId, outcome)
+      result.unfinished -= 1
+    }, (restarted) => {
+      result.conflicts += 1
+      if (restarted) result.restartConflicts += 1
+      else result.recordConflicts = (result.recordConflicts ?? 0) + 1
+    }, identifyPhotos)
+    restored.add(incoming.lesson.id)
+  }
+
+  /** Steps of lessons nothing was drawn in. Any other step belongs to one attempt and isn't merged on its own. */
+  async function settingsWithoutLessonSteps(): Promise<DrawingBackupSettings> {
+    // A restored lesson can have gone on with a drawing whose Draw again never finished, so that is over too.
+    for (const id of restored) await io.readLessonProgress(id)
+    const attempts = (await io.readLessonProgress()).lessonAttempts?.byLessonId ?? {}
+    const drawn = new Set([...restored, ...Object.keys(attempts), ...(backup.damagedLessons ?? [])])
+    for (const id of await io.listDrawingIds()) {
+      const lesson = lessonForSession(id) ?? lessonArchiveParts(id)?.lesson
+      if (lesson) drawn.add(lesson.id)
+    }
+    const steps = Object.fromEntries(Object.entries(stepByLessonId).filter(([lessonId]) => !drawn.has(lessonId)))
+    return { ...backup, progress: { ...backup.progress, stepByLessonId: steps } }
+  }
+
+  try {
+    for (const drawing of backup.drawings) {
+      const lesson = lessonDrawingRole(drawing)?.lesson
+      if (lesson) await restoreWholeLesson(lessons.get(lesson.id)!)
+      else await restoreDrawing(drawing)
+    }
+    for (const lesson of withoutDrawings) await restoreWholeLesson(lesson)
   } catch (cause) {
     throw new DrawingRestoreWriteError(result, { cause })
   }
+  try { await io.writeSettings(await settingsWithoutLessonSteps()) } catch { result.settingsFailed = true }
+  return result
 }

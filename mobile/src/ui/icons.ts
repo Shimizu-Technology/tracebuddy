@@ -4,6 +4,7 @@ import type { Icon } from 'phosphor-react-native'
 // and Metro does not tree-shake. require keeps TypeScript from type-checking the package's .tsx sources,
 // which don't pass this project's strict settings. Add new icons here; the lint rule blocks root value imports.
 /* eslint-disable @typescript-eslint/no-require-imports */
+export const FloppyDiskIcon: Icon = require('phosphor-react-native/src/icons/FloppyDisk').FloppyDiskIcon
 export const ArrowCounterClockwiseIcon: Icon = require('phosphor-react-native/src/icons/ArrowCounterClockwise').ArrowCounterClockwiseIcon
 export const CaretDownIcon: Icon = require('phosphor-react-native/src/icons/CaretDown').CaretDownIcon
 export const CaretLeftIcon: Icon = require('phosphor-react-native/src/icons/CaretLeft').CaretLeftIcon

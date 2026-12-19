@@ -7,6 +7,7 @@ import { ActivityIndicator, Alert, ScrollView, StyleSheet, View } from 'react-na
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { paramsForSource } from '../../data/catalog'
 import { copyDrawing, deleteDrawing, readDrawing } from '../../data/drawingLibrary'
+import { checkSpace } from '../../data/libraryRecoveryText'
 import { CanvasButton } from '../../ui/CanvasButton'
 import { HoldButton } from '../../ui/HoldButton'
 import { CameraIcon, CopyIcon, PencilSimpleIcon, TrashIcon } from '../../ui/icons'
@@ -27,7 +28,7 @@ export default function DrawingMenu() {
   const [menu] = useState(() => createDrawingMenuChange({
     setBusy,
     setClosing,
-    failed: () => Alert.alert('Could not update drawing', 'Try again in a moment.'),
+    failed: (threw) => Alert.alert('Could not update drawing', threw ? `${checkSpace}.` : 'Try again in a moment.'),
   }))
   const { hold: photoSaveHold, saving, returnFocus, captureView, end } = usePhotoExport(session, { enabled: !busy && !closing, canStart: menu.canStartPhotos })
   useLayoutEffect(() => { menu.attachPhotos(end) }, [end, menu])
