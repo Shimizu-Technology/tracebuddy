@@ -12,8 +12,8 @@ import { normalizePreviousWorkSession } from './previousWork'
 
 export const maxDrawingBackupMiB = 32
 export const maxDrawingBackupBytes = maxDrawingBackupMiB * 1024 * 1024
-const maxImageBytes = 24 * 1024 * 1024
-const maxImageCharacters = maxImageBytes / 3 * 4
+export const maxDrawingImageBytes = 24 * 1024 * 1024
+const maxImageCharacters = maxDrawingImageBytes / 3 * 4
 const backupFormat = 'TraceBuddy drawings'
 const maxVectorCharacters = 1024 * 1024
 const drawingSvgElements = new Set([
@@ -69,13 +69,15 @@ type BackupImageFileIO = {
   readBase64: (uri: string) => Promise<string>
 }
 
-export async function readDrawingBackupImage(uri: string, documentDirectory: string | null, maxBytes: number, io: BackupImageFileIO): Promise<BackupImage> {
-  // Uploads and paper photos (tracebuddy-keepsakes) are the drawing image folders.
+/** Uploads and paper photos (tracebuddy-keepsakes) are the drawing image folders. */
+export function isDrawingImageFile(uri: string, documentDirectory: string | null) {
   const root = documentDirectory ? drawingImageFolders.map((folder) => `${documentDirectory}${folder}/`).find((folder) => uri.startsWith(folder)) : undefined
+  return root !== undefined && /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(uri.slice(root.length))
+}
+
+export async function readDrawingBackupImage(uri: string, documentDirectory: string | null, maxBytes: number, io: BackupImageFileIO): Promise<BackupImage> {
   const extension = /\.([a-z0-9]{1,8})$/i.exec(uri)?.[1].toLowerCase() ?? 'jpg'
-  if (!root || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*$/.test(uri.slice(root.length))) {
-    return { extension, base64: null }
-  }
+  if (!isDrawingImageFile(uri, documentDirectory)) return { extension, base64: null }
   const info = await io.getInfo(uri)
   if (!info.exists || info.isDirectory || info.size === 0) return { extension, base64: null }
   checkSize(info.size, maxBytes)
@@ -222,7 +224,7 @@ export async function buildDrawingBackup(
   checkSize(bytes)
   for (const uri of refs.keys()) {
     const remainingBytes = maxDrawingBackupBytes - bytes
-    const image = validImage(await readImage(uri, Math.min(maxImageBytes, Math.floor(remainingBytes / 4) * 3)))
+    const image = validImage(await readImage(uri, Math.min(maxDrawingImageBytes, Math.floor(remainingBytes / 4) * 3)))
     const metadata = { extension: image.extension, base64: image.base64 === null ? null : '' }
     bytes += utf8ByteLength(JSON.stringify(metadata)) + (image.base64?.length ?? 0) + (backup.images.length === 0 ? 0 : 1)
     checkSize(bytes)
@@ -277,7 +279,7 @@ type DrawingRestoreIO = {
   writeDrawing: (drawing: SavedPracticeSession) => Promise<unknown>
   /** `keepsake` is a photo of a paper drawing, which has its own folder. */
   writeImage: (image: BackupImage, kind: DrawingImageKind) => Promise<string>
-  /** Whether the file is there and decodes as a picture. */
+  /** Whether the file is there and holds a whole picture. */
   isImageReadable: (uri: string) => Promise<boolean>
   writeSettings: (contents: DrawingBackupSettings) => Promise<void>
 }
@@ -365,7 +367,8 @@ export async function mergeDrawingBackup(backup: DrawingBackup, io: DrawingResto
     }
 
     if (newer) {
-      const losesPhoto = local && ((local.paperPhoto && !drawing.paperPhoto) || [...unreadable].some((slot) => !missingHere.has(slot)))
+      // A photo that only the backup's version has can't be lost here.
+      const losesPhoto = local && ((local.paperPhoto && !drawing.paperPhoto) || [...unreadable].some((slot) => here.has(slot) && !missingHere.has(slot)))
       if (losesPhoto) return report('skipped', unreadable)
       await io.writeDrawing({ ...withImages(drawing, uris), sessionId: id })
       return report(local ? 'updated' : 'added', unreadable)

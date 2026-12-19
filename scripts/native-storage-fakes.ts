@@ -5,6 +5,7 @@ import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
 import * as drawingBackupModel from '../mobile/src/data/drawingBackupModel'
 import * as drawingRecords from '../mobile/src/data/drawingRecords'
 import * as favoritePreference from '../mobile/src/data/favoritePreference'
+import * as imageCompleteness from '../mobile/src/data/imageCompleteness'
 import * as libraryReplay from '../mobile/src/data/libraryReplay'
 import * as localSettings from '../mobile/src/data/localSettings'
 import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup'
@@ -50,6 +51,7 @@ export function nativeEnv() {
     EncodingType: { Base64: 'base64', UTF8: 'utf8' },
     async getInfoAsync(uri: string) {
       await faults.readGate?.(uri)
+      if (!uri.startsWith('file://')) throw new Error(`Unsupported scheme for location '${uri}'`)
       if (files.has(uri)) return { exists: true, isDirectory: false, size: files.get(uri)!.length, uri }
       return isDir(uri) ? { exists: true, isDirectory: true, size: 0, uri } : { exists: false, isDirectory: false, uri }
     },
@@ -106,10 +108,12 @@ export function nativeEnv() {
       'expo-sharing': { __esModule: true, isAvailableAsync: async () => false, shareAsync: async () => undefined },
       'react-native': {
         Platform: { OS: 'ios' },
-        // Decodes only bytes that start like a PNG or JPEG, as a real decoder would reject damaged ones.
+        // Like iOS and Android, reads the size from a PNG or JPEG header and never notices that the rest is missing.
         Image: {
           getSize(uri: string, onSize: (width: number, height: number) => void, onError: (error: unknown) => void) {
-            if (/^(iVBORw0KGgo|\/9j\/)/.test(files.get(uri) ?? '')) onSize(80, 80)
+            const bytes = Buffer.from(files.get(uri) ?? '', 'base64')
+            const header = bytes.toString('latin1')
+            if ((header.startsWith('\x89PNG') && bytes.length >= 33) || /^\xff\xd8\xff[^]*\xff\xc0[^]{17}/.test(header)) onSize(80, 80)
             else onError(new Error(`Could not decode ${uri}`))
           },
         },
@@ -117,6 +121,7 @@ export function nativeEnv() {
       './drawingBackupModel': drawingBackupModel,
       './drawingImageFiles': { cleanupDrawingImagesInQueue: async () => undefined },
       './favoritePreference': favoritePreference,
+      './imageCompleteness': imageCompleteness,
       './localSettings': localSettings,
       './nativeStorage': native,
       './practiceImageCleanup': practiceImageCleanup,

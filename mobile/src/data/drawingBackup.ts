@@ -4,12 +4,13 @@ import * as Sharing from 'expo-sharing'
 import { Image, Platform } from 'react-native'
 
 import {
-  buildDrawingBackup, DrawingBackupError, maxDrawingBackupBytes, mergeDrawingBackup, mergeDrawingBackupSettings,
-  parseDrawingBackup, readDrawingBackupImage,
+  buildDrawingBackup, DrawingBackupError, isDrawingImageFile, maxDrawingBackupBytes, maxDrawingImageBytes,
+  mergeDrawingBackup, mergeDrawingBackupSettings, parseDrawingBackup, readDrawingBackupImage,
 } from './drawingBackupModel'
 import type { DrawingBackupSettings } from './drawingBackupModel'
 import { cleanupDrawingImagesInQueue } from './drawingImageFiles'
 import { parseLegacyFavoritePreferences } from './favoritePreference'
+import { isCompleteImage } from './imageCompleteness'
 import { parseLearningProgress } from './localSettings'
 import {
   artFavoritePreference, previousWorkStorage, queueDrawingPreferencesOperation, readLocalSettingInQueue, writeLocalSettingInQueue,
@@ -47,13 +48,17 @@ const backupImageFiles = {
 }
 
 /**
- * Decodes the picture, so damaged bytes don't count as a photo. Image.getSize, not expo-image's loader: that one keeps
- * its own disk copy, which could outlive a deleted photo.
+ * Whether the whole picture is there. Image.getSize rejects bytes that aren't a picture but reads only the header, so the
+ * file is also checked to its end. Not expo-image's loader: it keeps its own disk copy, which could outlive a deleted photo.
  */
 async function isImageReadable(savedUri: string) {
   const uri = rebasePracticeImageUri(savedUri, FileSystem.documentDirectory)
+  // A URI from outside the photo folders isn't a photo this app keeps, and looking up some schemes throws.
+  if (!isDrawingImageFile(uri, FileSystem.documentDirectory)) return false
   const info = await FileSystem.getInfoAsync(uri)
   if (!info.exists || info.isDirectory || info.size === 0) return false
+  // A larger photo can't have come from a backup. Reading all of it could run out of memory.
+  if (info.size <= maxDrawingImageBytes && !isCompleteImage(await backupImageFiles.readBase64(uri))) return false
   return new Promise<boolean>((resolve) => Image.getSize(uri, (width, height) => resolve(width > 0 && height > 0), () => resolve(false)))
 }
 
