@@ -147,7 +147,8 @@ try {
         window.__restoreClearTransaction = () => { IDBDatabase.prototype.transaction = original }
         IDBDatabase.prototype.transaction = function (...args) {
           const tx = original.apply(this, args)
-          if (args[1] !== 'readwrite') return tx
+          // Hold the image-store clear only; the drawing save fence (#143) is not under test here.
+          if (args[1] !== 'readwrite' || ![].concat(args[0]).includes('uploaded-images')) return tx
           return new Proxy(tx, {
             get(target, property) {
               const value = Reflect.get(target, property, target)
@@ -165,6 +166,8 @@ try {
       await page.waitForFunction(() => Boolean(window.__finishClear))
       await textButton(page, 'Learn', 'nav button')
       await click(page, '.lesson-library button:nth-of-type(3)')
+      // Clear removes preferences right after its fence step, before the photo wipe
+      // (#144, C4-5), so while the wipe is held the key is gone; the click must not recreate it.
       assert.equal(await page.evaluate(() => localStorage.getItem('tracebuddy.learning.active.v1')), null, 'Lesson selection cannot recreate keys during clear')
       assert.equal(await page.$eval('.lesson-library button[aria-current="true"]', (el) => el.dataset.lessonId), lesson, 'Clear guard must also preserve selection state')
       await page.evaluate(() => { window.__restoreClearTransaction(); window.__finishClear() })
@@ -233,8 +236,17 @@ try {
   for (const scenario of ['pictures-new-guide', 'practice-new-guide', 'practice-leave-hydration', 'practice-leave-source-write']) {
     const { context, page } = await setup(390, 844)
     try {
-      await page.evaluate(async (fixture) => {
+      // Seed under the app's work lock: the home page's startup orphan cleanup holds it
+      // from its first look at the drawings until it has deleted what it found
+      // unowned, so seeding outside it can land between the two (#144, R5-1).
+      await page.evaluate((fixture) => navigator.locks.request('tracebuddy.local-work', async () => {
         const image = { imageId: 'delayed-upload', fileName: 'Old upload', originalSrc: 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="420" height="420"/%3E', processedSrc: 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="420" height="420"/%3E' }
+        // The drawing first, then its photo: the home page's startup orphan cleanup
+        // can run in between, and a photo no drawing names yet is an orphan (#144, C3-1).
+        const session = { ...fixture, document: { width: 1000, height: 1000 }, source: { ...fixture.source, kind: 'upload', uploadedImage: { imageId: image.imageId, fileName: image.fileName } } }
+        localStorage.setItem('tracebuddy.previousWork.v1.index', JSON.stringify({ version: 1, ids: [session.sessionId, 'missing-record'] }))
+        localStorage.setItem(`tracebuddy.previousWork.v1.session.${session.sessionId}`, JSON.stringify(session))
+        localStorage.setItem('tracebuddy.practice.active.v1', session.sessionId)
         const db = await new Promise((resolve, reject) => {
           const request = indexedDB.open('tracebuddy-uploaded-images', 1)
           request.onupgradeneeded = () => request.result.createObjectStore('uploaded-images', { keyPath: 'imageId' })
@@ -242,11 +254,7 @@ try {
         })
         await new Promise((resolve) => { const tx = db.transaction('uploaded-images', 'readwrite'); tx.objectStore('uploaded-images').put(image); tx.oncomplete = resolve })
         db.close()
-        const session = { ...fixture, document: { width: 1000, height: 1000 }, source: { ...fixture.source, kind: 'upload', uploadedImage: { imageId: image.imageId, fileName: image.fileName } } }
-        localStorage.setItem('tracebuddy.previousWork.v1.index', JSON.stringify({ version: 1, ids: [session.sessionId, 'missing-record'] }))
-        localStorage.setItem(`tracebuddy.previousWork.v1.session.${session.sessionId}`, JSON.stringify(session))
-        localStorage.setItem('tracebuddy.practice.active.v1', session.sessionId)
-      }, fixture)
+      }), fixture)
       const installDelays = () => {
         window.__reads = []; window.__writes = []; window.__holdReads = true; window.__holdWrites = true
         const get = IDBObjectStore.prototype.get
@@ -263,7 +271,8 @@ try {
         const transaction = IDBDatabase.prototype.transaction
         IDBDatabase.prototype.transaction = function (...args) {
           const tx = transaction.apply(this, args)
-          if (args[1] === 'readwrite') Object.defineProperty(tx, 'oncomplete', { set(fn) {
+          // Delay uploaded-image writes only; the drawing save fence (#143) is not under test here.
+          if (args[1] === 'readwrite' && [].concat(args[0]).includes('uploaded-images')) Object.defineProperty(tx, 'oncomplete', { set(fn) {
             tx.addEventListener('complete', (event) => {
               const run = () => fn.call(tx, event)
               if (window.__holdWrites) window.__writes.push(run); else run()

@@ -8,6 +8,8 @@ import * as previousWork from '../mobile/src/data/previousWork'
 import { createPreviousWorkStorage, openDrawingLease, previousWorkSessionKey, serializePreviousWorkIndex } from '../mobile/src/data/previousWork'
 import { learningProgressKey, lessonMutedKey, previousWorkIndexKey } from '../mobile/src/data/storageKeys'
 import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
+import * as lessonAttempts from '../mobile/src/data/lessonAttempts'
+import { nextEditTime } from '../mobile/src/data/drawingSession'
 import type { SavedPracticeSession } from '../mobile/practiceStorageModel.ts'
 import { createOperationQueue, followLatestSave, operationGuard, shouldPersistResume, writeIfCurrent } from '../mobile/practiceOperations.ts'
 import { createPracticePreviewCache } from '../mobile/practicePreviewCache.ts'
@@ -203,6 +205,7 @@ function mountDrawSession(io: {
         hasDrawingContent: () => true,
         newDrawing: () => ({ ...initial, sessionId: 'after-clear' }),
         drawingCopy: (session: SavedPracticeSession) => ({ ...session, sessionId: `${session.sessionId}-copy` }),
+        nextEditTime,
         openDrawingLease: (id: string, committed: unknown): Lease => ({ id, base: committed ? 'opened' : null, unconfirmed: null }),
         checkDrawing: async () => 'saved',
         async readStampChange(lease: Lease) {
@@ -356,6 +359,7 @@ runInNewContext(restartJs, {
   require(name: string) {
     switch (name) {
       case '@react-native-async-storage/async-storage': return { __esModule: true, default: nativeAdapter }
+      case '../../data/lessonAttempts': return lessonAttempts
       case '../../data/localSettings': return { parseLearningProgress }
       case '../../data/nativeStorage': return {
         previousWorkStorage: lessonDrawingStorage,
@@ -384,9 +388,9 @@ const archived = await lessonDrawingStorage.loadPreviousWorkSessions()
 assert.equal(archived.length, 1, 'A retry reuses the archived drawing')
 assert.equal(archived[0].stamp, 'heart')
 assert.equal(archived[0].lessonFinished, true)
-assert.deepEqual(JSON.parse(lessonRecords.get(learningProgressKey)!), {
-  ...beforeProgress, stepByLessonId: { [lesson.id]: 0, 'easy-flower': 2 },
-})
+const { lessonAttempts: restarted, ...plainProgress } = lessonAttempts.parseLessonProgress(lessonRecords.get(learningProgressKey)!)
+assert.deepEqual(plainProgress, { ...beforeProgress, stepByLessonId: { [lesson.id]: 0, 'easy-flower': 2 } })
+assert.deepEqual(restarted?.byLessonId[lesson.id].ended.map(({ drawing }) => drawing), [savedLesson.createdAt], 'The new attempt names the one it replaced')
 console.log('Lesson Draw again preserves the finished picture, and an interrupted restart can be retried')
 
 const drawScreenSource = readFileSync(new URL('../mobile/src/features/draw/DrawScreen.tsx', import.meta.url), 'utf8')

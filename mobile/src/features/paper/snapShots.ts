@@ -9,6 +9,7 @@
 // review.
 
 import type { PaperShot } from '../../data/paperKeepsake'
+import type { PaperKeepsake } from '../../data/paperKeepsakeModel'
 
 export type SnapShots = ReturnType<typeof createSnapShots>
 
@@ -18,13 +19,19 @@ export function createSnapShots(discard: (uri: string) => void) {
   let pending: string | null = null
   // Counts reviews ending, so a Keep's guard can't be revived by the same file name coming back into review.
   let review = 0
+  // A Keep of the photo in review that may have been saved (its record couldn't be read back). Try again settles it.
+  let unconfirmed: PaperKeepsake | undefined
   // How many settling saves hold each file. A file is deleted only once nothing holds it and review doesn't show it.
   const held = new Map<string, number>()
 
-  /** The photo in review isn't wanted any more. A save holding it deletes it when its copy settles. */
+  /**
+   * The photo in review isn't wanted any more. A save holding it deletes it when its copy settles. An unconfirmed
+   * Keep is only forgotten: if its drawing was saved, it is a real one and stays in My drawings with its photo.
+   */
   function drop() {
     if (pending && !held.has(pending)) discard(pending)
     pending = null
+    unconfirmed = undefined
     review += 1
   }
 
@@ -92,10 +99,17 @@ export function createSnapShots(discard: (uri: string) => void) {
       const mine = review
       let live = open && pending === uri
       const release = live ? hold(uri) : () => undefined
+      function isCurrent() {
+        live = live && open && mine === review && pending === uri
+        return live
+      }
       return {
-        isCurrent() {
-          live = live && open && mine === review && pending === uri
-          return live
+        isCurrent,
+        /** This review's earlier Keep that may have been saved. */
+        earlier: live ? unconfirmed : undefined,
+        /** This Keep may have been saved: remembered for Try again until its review ends. */
+        remember(attempt: PaperKeepsake) {
+          if (isCurrent()) unconfirmed = attempt
         },
         release,
       }
@@ -114,25 +128,33 @@ export function createSnapShots(discard: (uri: string) => void) {
  * a drawing written after its review was retired stays in My drawings, but the family has moved on (aiming again,
  * Keep tracing, another picture) and hears nothing about it.
  */
-export type KeepOutcome = { kind: 'kept'; reviewing: boolean } | { kind: 'failed' } | { kind: 'canceled' }
+export type KeepOutcome =
+  | { kind: 'kept'; reviewing: boolean }
+  | { kind: 'unconfirmed'; reviewing: boolean }
+  | { kind: 'failed' }
+  | { kind: 'canceled' }
 
 /**
  * One Keep it: `save` publishes the photo only while `isCurrent` holds (savePaperKeepsake). `kept` means the drawing
  * is in My drawings, even if review closed while it was writing. `failed` means nothing was kept and the same review
- * is still on screen for Retry. `canceled` means review was retired first: nothing was kept and nothing is reported.
- * A Keep of a photo no longer in review is canceled without saving anything. The temporary file is deleted once,
- * when the save settles, unless review still shows it.
+ * is still on screen for Try again. `unconfirmed` means the drawing may already be in My drawings: the review remembers
+ * that attempt, and Try again passes it to `save` as `earlier` so the photo is never kept twice. `canceled` means
+ * review was retired first: this Keep published nothing and nothing is reported (an earlier unconfirmed Keep of the
+ * photo may still be in My drawings). A Keep of a photo no longer in review is canceled without saving anything. The
+ * temporary file is deleted once, when the save settles, unless review still shows it.
  */
 export async function keepReviewedShot(
   shots: SnapShots,
   shot: PaperShot,
-  save: (isCurrent: () => boolean) => Promise<{ kind: 'kept' | 'canceled' }>,
+  save: (isCurrent: () => boolean, earlier?: PaperKeepsake) => Promise<{ kind: 'kept' | 'canceled' } | { kind: 'unconfirmed'; attempt: PaperKeepsake }>,
 ): Promise<KeepOutcome> {
   const keep = shots.keep(shot.uri)
   if (!keep.isCurrent()) return { kind: 'canceled' }
   try {
-    const result = await save(keep.isCurrent)
-    return result.kind === 'kept' ? { kind: 'kept', reviewing: keep.isCurrent() } : { kind: 'canceled' }
+    const result = await save(keep.isCurrent, keep.earlier)
+    if (result.kind === 'canceled') return { kind: 'canceled' }
+    if (result.kind === 'unconfirmed') keep.remember(result.attempt)
+    return { kind: result.kind, reviewing: keep.isCurrent() }
   } catch {
     return keep.isCurrent() ? { kind: 'failed' } : { kind: 'canceled' }
   } finally {
