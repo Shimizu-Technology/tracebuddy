@@ -543,7 +543,9 @@ async function readUploadedImageOwners() {
     for (const { sessionId, entry } of await readLiveEntries()) {
       const pendingImage = entry.pending === undefined ? null : uploadedImageIdOf(entry.pending)
       if (pendingImage) owners.add(pendingImage)
-      if ('image' in entry) { if (entry.image) owners.add(entry.image) }
+      // An `image` key holding undefined (74d4663 settled such entries that way) is
+      // as unknown as a missing one (#144, R5-2).
+      if (entry.image !== undefined) { if (entry.image) owners.add(entry.image) }
       // An entry from before entries kept their image, whose record this view lacks:
       // its owner is unknown, so delete nothing.
       else if (entry.pending === undefined && !visible.has(sessionId)) return null
@@ -1014,7 +1016,7 @@ async function reconcileWithFence(sessionIds?: string[], startup = false): Promi
       continue
     }
     await finishWrite(generation, sessionId, entry.writeId)
-    fence.entries.set(sessionId, { revision: entry.revision, writeId: entry.writeId, image: entry.image })
+    fence.entries.set(sessionId, { revision: entry.revision, writeId: entry.writeId, ...(entry.image !== undefined ? { image: entry.image } : {}) })
   }
   return { ...fence, generation }
 }
@@ -1247,10 +1249,14 @@ async function commitSessionRecord(generation: string, saved: SavedPracticeSessi
 async function savePreviousWorkSession(session: SavedPracticeSession, base: SaveBase, generation: string, isCurrent: () => boolean = () => true, writeId = createWriteId(), photo: UploadedImageState | null = null) {
   return withWorkLock(async () => {
     if (!isCurrent()) return null
-    await reconcileWithFence([session.sessionId])
+    const fence = await reconcileWithFence([session.sessionId])
     if (workGeneration() !== generation) throw new StaleDrawingError()
     const stored = editorBase(session.sessionId, base)
     if (stored === undefined) throw new StaleDrawingError()
+    // beginWrite would refuse this save (another tab deleted the drawing or saved past
+    // its base): refuse it before writing its photo back, which would leave an
+    // orphan (#144, R5-3).
+    if (fenceDiffers(fence.entries.get(session.sessionId), stored)) throw new StaleDrawingError()
     if (photo) await ensureUploadedImageStored(photo)
     const saved = { ...session, clearGeneration: generation, revision: (stored?.revision ?? 0) + 1, writeId }
     await commitSessionRecord(generation, saved, stored)

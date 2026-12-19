@@ -1325,6 +1325,72 @@ async function contain(p, selector) {
     assert.equal((await work(a))[0].strokes.length, 2)
     return 'Starting a stroke replaces Saved with Saving… until that stroke is saved.'
   })
+  // Hide every drawing record that exists when `r` starts: its localStorage view lags.
+  async function lagRecords(r) {
+    await r.addInitScript(() => {
+      const real = { getItem: Storage.prototype.getItem, key: Storage.prototype.key, setItem: Storage.prototype.setItem }
+      const length = Object.getOwnPropertyDescriptor(Storage.prototype, 'length').get
+      const hidden = new Set()
+      for (let i = 0; i < length.call(localStorage); i++) { const key = real.key.call(localStorage, i); if (key.startsWith('tracebuddy.previousWork.v1.session.')) hidden.add(key) }
+      const visible = (store) => { const keys = []; for (let i = 0; i < length.call(store); i++) { const key = real.key.call(store, i); if (store !== localStorage || !hidden.has(key)) keys.push(key) } return keys }
+      Storage.prototype.getItem = function (key) { return this === localStorage && hidden.has(key) ? null : real.getItem.call(this, key) }
+      Storage.prototype.key = function (index) { return visible(this)[index] ?? null }
+      Object.defineProperty(Storage.prototype, 'length', { configurable: true, get() { return visible(this).length } })
+      Storage.prototype.setItem = function (key, value) { real.setItem.call(this, key, value); if (this === localStorage) hidden.delete(key) }
+    })
+  }
+  async function deleteImage(p, id) {
+    await p.evaluate((imageId) => new Promise((resolve, reject) => {
+      const open = indexedDB.open('tracebuddy-uploaded-images', 1)
+      open.onsuccess = () => { const db = open.result, tx = db.transaction('uploaded-images', 'readwrite'); tx.objectStore('uploaded-images').delete(imageId); tx.oncomplete = () => { db.close(); resolve() }; tx.onabort = () => reject(tx.error) }
+      open.onerror = () => reject(open.error)
+    }), id)
+  }
+  await test('B01 a settled pre-image fence entry still protects its photo (R5-2)', async (c) => {
+    const b = await page(c, 'pictures'); await uploadAndPractice(b); await draw(b); await b.locator('.practice-save-status.saved').waitFor()
+    const [drawing] = await work(b), photo = drawing.source.uploadedImage.imageId
+    const generation = await b.evaluate((key) => localStorage.getItem(key) ?? '0', generationKey)
+    // The save stopped after its fence step, written by a build whose entries had no
+    // `image` key (5c57077, cc5d690): the record is not in localStorage yet.
+    await b.evaluate((id) => { localStorage.removeItem(`tracebuddy.previousWork.v1.session.${id}`); localStorage.setItem('tracebuddy.previousWork.v1.index', JSON.stringify({ version: 1, ids: [] })) }, drawing.sessionId)
+    await putFence(b, { [`session:${generation}:${drawing.sessionId}`]: { revision: drawing.revision, writeId: drawing.writeId, pending: JSON.stringify(drawing) } })
+    await b.close()
+    // A tab of this build writes the record out and settles the entry.
+    const a = await page(c, 'home'); await pause(1200)
+    assert.equal((await work(a)).length, 1)
+    const entry = (await fenceEntries(a))[`session:${generation}:${drawing.sessionId}`]
+    assert.equal(entry.pending, undefined)
+    // A tab whose view does not show that record yet runs its startup orphan cleanup.
+    const r = await c.newPage(); r.on('pageerror', (e) => errors.push(e.message)); await lagRecords(r)
+    await r.goto(`${url}/#home`)
+    for (let i = 0; i < 30 && await r.evaluate(async () => (await navigator.locks.query()).held.length > 0 || document.readyState !== 'complete'); i++) await pause(100)
+    await pause(800)
+    assert((await imageIds(r)).includes(photo), 'the photo of the drawing this view does not show is kept')
+    assert.equal('image' in entry, false, 'the settled entry keeps the image owner unknown')
+    return 'finishWrite keeps a missing image key missing, and cleanup treats image: undefined as unknown.'
+  })
+  await test('B01 a refused first save does not write its photo back (R5-3)', async (c) => {
+    const a = await page(c, 'pictures'); await uploadAndPractice(a); await a.locator('.practice-document').waitFor(); await pause(800)
+    const [photo] = await imageIds(a)
+    await failFenceWrites(a)
+    await draw(a); await a.locator('.practice-save-status.error').filter({ hasText: 'Not saved' }).waitFor()
+    await a.evaluate(() => window.dispatchEvent(new Event('pagehide')))
+    const sessionId = await a.evaluate((prefix) => JSON.parse(localStorage.getItem(Object.keys(localStorage).find((key) => key.startsWith(prefix)))).session.sessionId, pendingPrefix)
+    // pagehide also starts a save; let it fail like the first before the fence works again.
+    await pause(300)
+    for (let i = 0; i < 50 && await a.evaluate(async () => (await navigator.locks.query()).held.some((lock) => lock.name === 'tracebuddy.local-work')); i++) await pause(50)
+    await a.locator('.practice-save-status.error').filter({ hasText: 'Not saved' }).waitFor()
+    await restoreFence(a)
+    // Another tab deleted this drawing and its photo meanwhile.
+    const generation = await a.evaluate((key) => localStorage.getItem(key) ?? '0', generationKey)
+    await putFence(a, { [`session:${generation}:${sessionId}`]: { deleted: true } })
+    await deleteImage(a, photo)
+    await button(a, 'Retry')
+    await a.locator('.practice-save-status.conflict').waitFor()
+    assert.equal((await imageIds(a)).includes(photo), false, 'the refused save did not write the deleted photo back')
+    assert.deepEqual(await work(a), [])
+    return 'A save the fence will refuse is refused before its photo check.'
+  })
   await test('B01 a Clear stopped after publishing its generation is finished (C4-3, R5-5)', async (c) => {
     const p = await page(c, 'home'); await pause(500)
     // Clear all set the new generation and stopped before removing the old drawings,

@@ -236,7 +236,9 @@ export async function finishWrite(generation: string, sessionId: string, writeId
   await withFenceTransaction('readwrite', async (store) => {
     const value = await request(store.get(sessionKey(generation, sessionId)))
     if (isSessionFence(value) && !('deleted' in value) && value.writeId === writeId && value.pending !== undefined) {
-      const next: SessionFence = stored ?? { revision: value.revision, writeId: value.writeId, image: value.image }
+      // An entry from before entries kept their image has no `image` key: keep it
+      // absent, never `image: undefined`, which reads as "no photo" (#144, R5-2).
+      const next: SessionFence = stored ?? { revision: value.revision, writeId: value.writeId, ...(value.image !== undefined ? { image: value.image } : {}) }
       await request(store.put(next, sessionKey(generation, sessionId)))
     }
   })
