@@ -4,6 +4,8 @@ import { useWindowDimensions } from 'react-native'
 
 import type { OperationGuard } from '../../practiceOperations'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
+import { isEmptyLessonAttempt, lessonForSession } from '../features/learn/lessonPractice'
+import { deleteLessonDrawingFromLibraryQueue, settleArchivedRestartFromLibraryQueue, settleInterruptedRestarts } from '../features/learn/lessonStorage'
 import { cleanupDrawingImagesInQueue, cleanupOrphanedDrawingImages } from './drawingImageFiles'
 import { previousWorkStorage } from './nativeStorage'
 import { drawingCopy, hasDrawingContent } from './drawingSession'
@@ -88,13 +90,25 @@ export function readStampChange(lease: DrawingLease) {
   })
 }
 
-/** The gallery's Delete: an adult's explicit choice, so it removes whatever this ID holds now. */
+/**
+ * The gallery's Delete: an adult's explicit choice, so it removes whatever this ID holds now. A lesson's active
+ * drawing takes its resume step with it. An archived one has its own ID and leaves the lesson alone, except to finish
+ * the interrupted Draw again it came from.
+ */
 export function deleteDrawing(id: string, isCurrent = () => true) {
   return previousWorkStorage.queuePreviousWorkWrite(async () => {
     if (!isCurrent()) return false
     const deleted = await previousWorkStorage.readSessionInQueue(id)
     if (!isCurrent()) return false
-    await previousWorkStorage.deleteSessionInQueue(id, deleted)
+    const lesson = lessonForSession(id)
+    // A lesson drawing that is already gone has no step to take along (a Delete all may just have finished).
+    if (lesson && deleted) {
+      if (!await deleteLessonDrawingFromLibraryQueue(lesson, deleted, isCurrent)) return false
+    } else {
+      if (deleted) await settleArchivedRestartFromLibraryQueue(deleted)
+      if (!isCurrent()) return false
+      await previousWorkStorage.deleteSessionInQueue(id, deleted)
+    }
     await cleanupDrawingImagesInQueue(drawingImageUris(deleted))
     return isCurrent()
   })
@@ -143,9 +157,11 @@ export function useDrawingLibrary() {
         if (cause === 'corrupt-clear-marker' || !reason) reason = cause
       }
       try {
-        const sessions = await previousWorkStorage.loadPreviousWorkSessionsWithLegacyMigration(legacySize, () => current, onUnreadable)
+        const loaded = await previousWorkStorage.loadPreviousWorkSessionsWithLegacyMigration(legacySize, () => current, onUnreadable)
         if (!current) return
-        setDrawings(sessions)
+        const sessions = await settleInterruptedRestarts(loaded)
+        if (!current) return
+        setDrawings(sessions.filter((session) => !isEmptyLessonAttempt(session)))
         setFailed(unreadable)
         setBlockedBy(reason)
         if (!unreadable && !orphanSweepStarted) {

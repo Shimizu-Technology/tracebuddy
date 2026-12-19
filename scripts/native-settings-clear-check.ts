@@ -4,6 +4,7 @@ import assert from 'node:assert/strict'
 import type { DrawingLesson } from '../shared/lessons/drawingLessons'
 import { newDrawing } from '../mobile/src/data/drawingSession'
 import { isLibraryReplayRepairError } from '../mobile/src/data/libraryReplay'
+import { openDrawingLease } from '../mobile/src/data/previousWork'
 import { artFavoritesKey, drawingPreferencesKey, learningProgressKey, modePreferenceKey } from '../mobile/src/data/storageKeys'
 import { backupJson, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
 
@@ -82,6 +83,8 @@ await test('a damaged clear marker holds settings reads and writes and removes n
   assert.deepEqual(env.markers(), [`${replayRoot}clear.json`])
 })
 
+const nothingRestored = { added: 0, updated: 0, unchanged: 0, skipped: 0, incomplete: 0, missingPhotos: 0, unfinished: 0, settingsFailed: false }
+
 await test('a settings-only restore waits for admission: a damaged marker writes nothing', async () => {
   const env = nativeEnv()
   env.files.set(`${replayRoot}clear.json`, '{')
@@ -108,7 +111,7 @@ await test('a restore after a stopped confirmed clear finishes the clear first, 
   env.faults.removeFails = undefined
   const backup = env.backupModule(await backupJson({ artFavorites: ['fish'] }))
   const result = await withinTurns(backup.pickAndRestoreDrawingBackup(), 'restore')
-  assert.deepEqual(result, { added: 0, updated: 0, kept: 0, missingPhotos: 0 })
+  assert.deepEqual(result, nothingRestored)
   assert.deepEqual(env.markers(), [])
   assert.deepEqual(JSON.parse(env.kv.get(artFavoritesKey)!), ['fish'])
   assert.equal(env.kv.has(drawingPreferencesKey), false, 'Cleared preferences stay cleared')
@@ -121,7 +124,7 @@ await test('normal restores still work, twice, with drawings and settings', asyn
   const first = await withinTurns(env.backupModule(json).pickAndRestoreDrawingBackup(), 'restore')
   assert.equal(first?.added, 1)
   const second = await withinTurns(env.backupModule(json).pickAndRestoreDrawingBackup(), 'restore again')
-  assert.deepEqual(second, { added: 0, updated: 0, kept: 1, missingPhotos: 0 })
+  assert.deepEqual(second, { ...nothingRestored, unchanged: 1 })
   assert.deepEqual(JSON.parse(env.kv.get(artFavoritesKey)!), ['fish'])
 })
 
@@ -132,7 +135,7 @@ await test('after a transient fault lifts, current choices and lesson progress s
   const { native, lessons } = env
   // While the fault lasts each call is held, and nothing lands.
   await rejection(native.writeLocalSetting(modePreferenceKey, () => '"paper"', () => true), 'mode while failing')
-  await rejection(lessons.saveLessonProgress(lesson, 1), 'progress while failing')
+  await rejection(lessons.saveLessonProgress(lesson, 1, false, openDrawingLease('lesson:simple/cat', null), () => true), 'progress while failing')
   assert.equal(env.kv.has(modePreferenceKey), false, 'Nothing written over the unfinished clear')
   assert.equal(env.markers().length, 1)
 
@@ -141,7 +144,7 @@ await test('after a transient fault lifts, current choices and lesson progress s
   const calls = [
     native.writeLocalSetting(drawingPreferencesKey, () => oldPreferences, () => false), // Captured before Clear: stale.
     native.writeLocalSetting(modePreferenceKey, () => '"paper"', () => true),
-    lessons.saveLessonProgress(lesson, 1),
+    lessons.saveLessonProgress(lesson, 1, false, openDrawingLease('lesson:simple/cat', null), () => true),
     native.writeLocalSetting(modePreferenceKey, () => '"camera"', () => true),
     native.readLocalSetting(modePreferenceKey),
   ]
@@ -162,7 +165,7 @@ await test('a clear that keeps failing holds every settings call and each one re
   const env = await committedClearStopped()
   for (let attempt = 0; attempt < 3; attempt += 1) {
     await rejection(env.native.writeLocalSetting(modePreferenceKey, () => '"paper"', () => true), `write ${attempt}`)
-    await rejection(env.lessons.saveLessonProgress(lesson, 2), `progress ${attempt}`)
+    await rejection(env.lessons.saveLessonProgress(lesson, 2, false, openDrawingLease('lesson:simple/cat', null), () => true), `progress ${attempt}`)
   }
   assert.equal(env.markers().length, 1)
   assert.equal(env.kv.has(learningProgressKey), false)
@@ -171,7 +174,7 @@ await test('a clear that keeps failing holds every settings call and each one re
   const damaged = nativeEnv()
   damaged.kv.set(learningProgressKey, oldProgress)
   damaged.files.set(`${replayRoot}clear.json`, '{')
-  await rejection(damaged.lessons.saveLessonProgress(lesson, 1), 'progress on a damaged marker')
+  await rejection(damaged.lessons.saveLessonProgress(lesson, 1, false, openDrawingLease('lesson:simple/cat', null), () => true), 'progress on a damaged marker')
   assert.equal(damaged.kv.get(learningProgressKey), oldProgress)
   assert.deepEqual(damaged.markers(), [`${replayRoot}clear.json`])
 })
