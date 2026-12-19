@@ -202,7 +202,11 @@ async function openLesson(env: Env) {
 type Player = Awaited<ReturnType<typeof openLesson>>
 
 async function drawToStep(player: Player, step: number) {
-  while (player.state.step < step) { await player.draw('a'.repeat(player.state.step + 1)); await player.next() }
+  for (let from = player.state.step; from < step; from += 1) {
+    await player.draw('a'.repeat(from + 1))
+    await player.next()
+    assert.equal(player.state.step, from + 1, 'Next moves exactly one step on')
+  }
   await player.draw('a'.repeat(step + 1))
 }
 async function finishedFish(home = device()) {
@@ -271,7 +275,7 @@ await test('a Delete that fails or stops part way never leaves a blank page at a
     const after = nativeEnv(home)
     const opened = await loadLesson(after)
     assert.deepEqual(strokesOf(opened?.initial), [1, 2, 3], `${fault}: the drawing is whole`)
-    assert.equal(opened?.progress.step, fault === 'stop' ? 0 : 2, `${fault}: a failure keeps its step`)
+    assert.equal(opened?.progress.step, 2, `${fault}: the drawing keeps its step, even when nothing after the stop could put it back`)
     assert.equal(await after.library.deleteDrawing(fishId), true, `${fault}: retry`)
     await opensBlankAtFirstStep(home, fault)
     othersUntouched(after, fault)

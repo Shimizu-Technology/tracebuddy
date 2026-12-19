@@ -3,6 +3,7 @@ import * as FileSystem from 'expo-file-system/legacy'
 import * as Sharing from 'expo-sharing'
 import { Image, Platform } from 'react-native'
 
+import type { SavedPracticeSession } from '../../practiceStorageModel'
 import {
   buildDrawingBackup, DrawingBackupError, isDrawingImageFile, maxDrawingBackupBytes,
   mergeDrawingBackup, mergeDrawingBackupSettings, parseDrawingBackup, readDrawingBackupImage,
@@ -11,28 +12,58 @@ import type { DrawingBackupSettings } from './drawingBackupModel'
 import { cleanupDrawingImagesInQueue } from './drawingImageFiles'
 import { parseLegacyFavoritePreferences } from './favoritePreference'
 import { fileHasBase64, isCompleteImage, isCompleteImageFile } from './imageCompleteness'
-import { parseLearningProgress } from './localSettings'
+import { exportLessonAttempts, parseLessonProgress, settleUnfinishedLesson } from './lessonAttempts'
+import type { LessonProgress } from './lessonAttempts'
+import { lessonSlotId } from './lessonRestoreReplay'
 import {
   artFavoritePreference, previousWorkStorage, queueDrawingPreferencesOperation, readLocalSettingInQueue, writeLocalSettingInQueue,
 } from './nativeStorage'
 import { drawingImageUris } from './practiceImageCleanup'
+import { isUnreadableDrawingRecordError } from './previousWork'
 import { createPracticeSessionId, keepsakeImageFolder, practiceImageFolder, rebasePracticeImageUri } from './practiceSource'
 import { artFavoritesKey, drawingPreferencesKey, learningProgressKey } from './storageKeys'
 
 async function readBackupSettings() {
   const [progress, art, legacy] = await Promise.all([
-    readLocalSettingInQueue(learningProgressKey).then(parseLearningProgress),
+    readLocalSettingInQueue(learningProgressKey).then(parseLessonProgress),
     artFavoritePreference.readInQueue(),
     readLocalSettingInQueue(drawingPreferencesKey).then(parseLegacyFavoritePreferences),
   ])
   return { progress, artFavorites: art, legacyFavorites: legacy.favoriteIds, preferences: legacy }
 }
 
+/** What each lesson's progress is once an interrupted Draw again or Delete is settled against its drawing. */
+function settleLessons(progress: LessonProgress, drawings: ReadonlyMap<string, SavedPracticeSession | null>) {
+  return Object.keys(progress.unfinishedLessons ?? {}).reduce((settled, id) => {
+    const drawing = drawings.get(id)
+    return drawing === undefined ? settled : settleUnfinishedLesson(settled, id, drawing)
+  }, progress)
+}
+
+/**
+ * Lesson progress for a restore. It is settled on disk first, so the step a failed Delete still owes the lesson is there
+ * when the restore compares and replaces it. A damaged drawing leaves its lesson as it is. Any other read error stops the
+ * restore so it can be tried again: what is still unfinished has to be known before the lesson is replaced.
+ */
+async function readSettledLessonProgress() {
+  const progress = parseLessonProgress(await readLocalSettingInQueue(learningProgressKey))
+  const drawings = new Map<string, SavedPracticeSession | null>()
+  for (const id of Object.keys(progress.unfinishedLessons ?? {})) {
+    await previousWorkStorage.readSessionInQueue(lessonSlotId(id)).then((drawing) => { drawings.set(id, drawing) }, (error: unknown) => {
+      if (!isUnreadableDrawingRecordError(error)) throw error
+    })
+  }
+  const settled = settleLessons(progress, drawings)
+  if (settled !== progress) await writeLocalSettingInQueue(learningProgressKey, JSON.stringify(settled))
+  return settled
+}
+
 async function writeMergedSettings(incoming: DrawingBackupSettings) {
   const local = await readBackupSettings()
   const merged = mergeDrawingBackupSettings(local, incoming)
   const entries = [
-    [learningProgressKey, local.progress, merged.progress],
+    // The merge is of plain progress, so this device's attempt records are carried over.
+    [learningProgressKey, local.progress, { ...local.progress, ...merged.progress }],
     [artFavoritesKey, local.artFavorites, merged.artFavorites],
     [drawingPreferencesKey, local.preferences, { ...local.preferences, favoriteIds: merged.legacyFavorites }],
   ] as const
@@ -84,9 +115,13 @@ export async function shareDrawingBackup(legacyCanvasSize: { width: number; heig
   const backup = await previousWorkStorage.queuePreviousWorkWrite(async () => {
     await previousWorkStorage.migrateLegacyPracticeAutosavesInQueue(legacyCanvasSize, () => true, true)
     return queueDrawingPreferencesOperation(async () => {
-      const drawings = await previousWorkStorage.readSessionsInQueue()
-      const { progress, artFavorites, legacyFavorites } = await readBackupSettings()
-      return buildDrawingBackup({ drawings, progress, artFavorites, legacyFavorites },
+      const saved = await previousWorkStorage.readSessionsInQueue()
+      const { progress: stored, artFavorites, legacyFavorites } = await readBackupSettings()
+      const progress = settleLessons(stored, new Map(Object.keys(stored.unfinishedLessons ?? {}).map((id) =>
+        [id, saved.find(({ sessionId }) => sessionId === lessonSlotId(id)) ?? null])))
+      const { drawings, lessonAttempts } = exportLessonAttempts({ drawings: saved, progress })
+      const plainProgress = { version: progress.version, completedLessonIds: progress.completedLessonIds, stepByLessonId: progress.stepByLessonId }
+      return buildDrawingBackup({ drawings, lessonAttempts, progress: plainProgress, artFavorites, legacyFavorites },
         (uri) => rebasePracticeImageUri(uri, FileSystem.documentDirectory),
         (uri, maxBytes) => readDrawingBackupImage(uri, FileSystem.documentDirectory, maxBytes, backupImageFiles))
     })
@@ -144,6 +179,9 @@ export async function pickAndRestoreDrawingBackup() {
         },
         listDrawingIds: previousWorkStorage.listSessionIdsInQueue,
         writeDrawing: previousWorkStorage.writeSessionInQueue,
+        readLessonProgress: readSettledLessonProgress,
+        commitLesson: previousWorkStorage.commitLessonInQueue,
+        drawingDigest: previousWorkStorage.drawingDigest,
         isImageReadable,
         hasImage,
         async writeImage(image, kind) {
