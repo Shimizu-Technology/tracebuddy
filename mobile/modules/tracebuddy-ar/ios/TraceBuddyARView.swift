@@ -421,7 +421,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
 
   private func applyFailure() {
     guard evidence.takeFailure() else { return }
-    runState.paused()
+    runState.failed()
     invalidateTracking()
     emit(session: "failed", tracking: "unavailable", reason: "unknown", anchor: "none", placement: "none", message: "Tracking stopped. Reset Paper Lock or use Camera Trace.")
   }
