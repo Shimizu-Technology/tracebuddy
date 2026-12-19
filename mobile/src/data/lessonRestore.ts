@@ -2,8 +2,9 @@
 // that belongs with the active one. Nothing is written here until the whole lesson is decided, and then it is one change.
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import type { DrawingLessonMetadata } from '../../../shared/lessons/drawingLessons'
-import { laterRevision, lessonArchiveId } from '../features/learn/lessonPractice'
 import { hasDrawingContent, holdsDrawing } from './drawingSession'
+import { asOwnArchive, placeForArchive } from './lessonArchivePlace'
+import type { LessonArchive } from './lessonArchivePlace'
 import {
   attemptOf, decideLessonRole, isSameLessonDrawing, isSoundLessonRecord, lessonArchiveParts, lessonDrawingOrigin, lessonDrawingRole, lessonPlace,
   lessonSide, mergeLessonRecord, sameLessonPlace, withArchiveOrigins,
@@ -40,7 +41,8 @@ export type IncomingLesson = {
   step: number | undefined
 }
 
-type Kept = { id: string; current: SavedPracticeSession | null }
+/** `added`: this restore brings it, so it isn't an earlier copy of anything else in the backup. */
+type Kept = LessonArchive & { added?: true }
 
 /**
  * `report` gets each backup drawing once, after the lesson is committed: what became of it, or `conflict` when it was
@@ -71,20 +73,19 @@ export async function restoreLesson(
   const progress = await io.readLessonProgress()
   const placeBefore = lessonPlace(progress, lesson.id)
   const here = await read(slotId)
-  const kept = new Map<string, Kept>()
+  // Every archive of the lesson, after the restore. An attempt can have more than one (`placeForArchive`).
+  const kept: Kept[] = []
   const archives: SavedPracticeSession[] = []
   for (const id of await io.listDrawingIds()) {
     const parts = lessonArchiveParts(id)
     if (parts?.lesson.id !== lesson.id) continue
     const current = await read(id)
     if (current && lessonDrawingRole(current)?.archived !== true) continue // Its content isn't what its ID says.
-    if (current) archives.push(current)
-    // An older app can have archived one attempt twice. The newest copy is the one that is kept up to date.
-    const known = kept.get(parts.createdAt)?.current
-    if (!kept.has(parts.createdAt) || (current && (!known || Date.parse(current.updatedAt) > Date.parse(known.updatedAt)))) {
-      kept.set(parts.createdAt, { id, current })
-    }
+    if (!current) continue
+    archives.push(current)
+    kept.push({ id, drawing: current })
   }
+  const keptOf = (createdAt: string) => kept.filter(({ drawing }) => drawing.createdAt === createdAt)
   const local = lessonSide({ slot: here, archives, ...placeBefore })
   const theirs = drawings.filter((drawing) => lessonDrawingRole(drawing)?.archived)
   const incoming = lessonSide({
@@ -96,8 +97,8 @@ export async function restoreLesson(
   // Bytes nobody can read give way to a whole drawing, never to an empty attempt.
   if (slotUnreadable && !incoming.problem && role.by === 'time' && incoming.slot) role = { active: 'incoming', by: 'record' }
   if (slotUnreadable && role.active === 'incoming' && !incoming.slot) role = { active: 'conflict', by: 'record' }
-  const ownArchive = local.slot && kept.get(local.slot.createdAt)?.current
-  if (ownArchive && role.active === 'incoming' && !isSameLessonDrawing(ownArchive, local.slot!)) role = { active: 'conflict', by: 'record' }
+  const ownArchives = local.slot ? keptOf(local.slot.createdAt).filter(({ drawing }) => isSameLessonDrawing(drawing, local.slot!)) : []
+  if (local.slot && role.active === 'incoming' && !ownArchives.length && keptOf(local.slot.createdAt).length) role = { active: 'conflict', by: 'record' }
 
   let fromBackup = role.active === 'incoming' && incoming.slot ? await reconcile(incoming.slot, null) : null
   // An unrelated drawing that lost a photo doesn't take over from one that is whole, even if it is newer.
@@ -112,20 +113,21 @@ export async function restoreLesson(
   let slot = role.active === 'incoming' ? null : role.active === 'conflict' ? here : local.slot
   let step = placeBefore.step
 
-  // This device's attempt leaves the slot: its drawing goes to its one archive. When each has marks the other lacks, no
-  // date makes it right to drop either, so the drawing gets an archive of its own.
-  let ownArchiveToo: SavedPracticeSession | null = null
+  const theirIds = new Set(theirs.map(({ sessionId }) => sessionId))
+  const isTaken = (id: string) => before.has(id) || theirIds.has(id) || kept.some((archive) => archive.id === id)
+
+  // This device's attempt leaves the slot: its drawing goes to My drawings, unless an archive already has all of it.
   if (role.active === 'incoming' && local.slot && hasDrawingContent(local.slot)) {
-    const { createdAt, updatedAt } = local.slot
-    const archive = kept.get(createdAt)
-    const known = archive?.current
-    const edited = known && lessonArchiveParts(archive.id)?.endedAt !== known.updatedAt
-    if (!known || (Date.parse(updatedAt) > Date.parse(known.updatedAt) && (!edited || holdsDrawing(local.slot, known)))) {
-      const id = archive?.id ?? theirs.find((drawing) => drawing.createdAt === createdAt)?.sessionId ?? lessonArchiveId(local.slot)
-      kept.set(createdAt, { id, current: local.slot })
-    } else if (!archives.some((candidate) => holdsDrawing(candidate, local.slot!))) {
-      ownArchiveToo = local.slot
-      while (before.has(lessonArchiveId(ownArchiveToo))) ownArchiveToo = laterRevision(ownArchiveToo)
+    const leaving = local.slot
+    const place = placeForArchive(leaving, ownArchives)
+    if (place.kind === 'replace') place.archive.drawing = leaving
+    if (place.kind !== 'own') place.archive.needed = true
+    if (place.kind === 'own') {
+      // At the ID of the backup's own earlier copy, if it has one, so both devices keep one archive up to date.
+      const copy = theirs.find((drawing) => !before.has(drawing.sessionId) && isSameLessonDrawing(drawing, leaving) && holdsDrawing(leaving, drawing)
+        && (Date.parse(leaving.updatedAt) > Date.parse(drawing.updatedAt) || holdsDrawing(drawing, leaving)))
+      const own = copy ? { ...leaving, sessionId: copy.sessionId } : await asOwnArchive(leaving, slotId, isTaken)
+      kept.push({ id: own.sessionId, drawing: own, needed: true })
     }
   }
 
@@ -133,26 +135,48 @@ export async function restoreLesson(
   const sameContent = (a: SavedPracticeSession, b: SavedPracticeSession | null | undefined) =>
     Boolean(b) && lessonDrawingOrigin(a) === lessonDrawingOrigin(b!)
 
-  /** An attempt that isn't active here: its newest whole version is kept once, outside the lesson. */
-  async function keepArchived(drawing: SavedPracticeSession, id: string): Promise<ReconciledDrawing | 'conflict'> {
+  /**
+   * A drawing whose attempt isn't active here. Every picture is kept outside the lesson, and its newest whole version
+   * only once. `id`: the drawing is one of the backup's archives. Those are separate pictures there, so they are only
+   * compared with what this device had, never with each other.
+   */
+  async function keepArchived(drawing: SavedPracticeSession, id?: string): Promise<ReconciledDrawing | 'conflict'> {
     if (!hasDrawingContent(drawing)) return unchanged
-    if (leaveOut) return sameContent(drawing, kept.get(drawing.createdAt)?.current ?? here) ? unchanged : 'conflict'
+    if (leaveOut) return [here, ...keptOf(drawing.createdAt).map((archive) => archive.drawing)].some((known) => sameContent(drawing, known)) ? unchanged : 'conflict'
     // The backup only shows that it was archived once, not that this device's lesson was started over.
-    if (slot?.createdAt === drawing.createdAt && incoming.slot?.createdAt !== drawing.createdAt && !kept.get(drawing.createdAt)?.current) {
+    if (slot?.createdAt === drawing.createdAt && incoming.slot?.createdAt !== drawing.createdAt && !keptOf(drawing.createdAt).length) {
       return sameContent(drawing, slot) ? unchanged : 'conflict'
     }
-    const archive = kept.get(drawing.createdAt)
-    if (archive?.current && !isSameLessonDrawing(archive.current, drawing, attemptOf(local, drawing.createdAt), attemptOf(incoming, drawing.createdAt))) return 'conflict'
-    const result = await reconcile(drawing, archive?.current ?? null)
-    if (result.session) kept.set(drawing.createdAt, { id: archive?.id ?? id, current: result.session })
+    const known = keptOf(drawing.createdAt).filter((archive) => id === undefined || !archive.added)
+    const own = known.filter((archive) => isSameLessonDrawing(archive.drawing, drawing, attemptOf(local, drawing.createdAt), attemptOf(incoming, drawing.createdAt)))
+    if (known.length && !own.length) return 'conflict'
+    const place = placeForArchive(drawing, own, id, id === undefined ? undefined : theirIds)
+    if (place.kind === 'own') {
+      const result = await reconcile(drawing, null)
+      // Bytes nobody can read give way to the backup's copy of that same archive. Any other file keeps its ID.
+      const free = id !== undefined && (!before.has(id) || before.get(id) === unreadableLessonRecord) && !kept.some((archive) => archive.id === id)
+      const session = result.session!
+      const archive = free ? session : await asOwnArchive(session, slotId, isTaken)
+      kept.push({ id: free ? id : archive.sessionId, drawing: archive, added: true })
+      return result
+    }
+    // An archive that has every mark can still lack a photo the backup has, whichever of them is newer.
+    if (place.archive.id !== id) place.archive.needed = true
+    const version = place.kind === 'held' ? { ...drawing, updatedAt: place.archive.drawing.updatedAt } : drawing
+    const result = await reconcile(version, place.archive.drawing)
+    if (result.session) place.archive.drawing = result.session
     return result
   }
+
+  // The backup's archives first: its lesson drawing can be a newer version of one of them.
+  const archiveResults: typeof results = []
+  for (const drawing of theirs) archiveResults.push([drawing, await keepArchived(drawing, drawing.sessionId)])
 
   if (incoming.slot) {
     const drawing = incoming.slot
     let result: ReconciledDrawing | 'conflict'
     if (role.active === 'conflict') result = sameContent(drawing, here) ? unchanged : 'conflict'
-    else if (role.active === 'local') result = await keepArchived(drawing, theirs.find(({ createdAt }) => createdAt === drawing.createdAt)?.sessionId ?? lessonArchiveId(drawing))
+    else if (role.active === 'local') result = await keepArchived(drawing)
     else {
       result = fromBackup ?? await reconcile(drawing, local.slot)
       slot = result.session ?? slot
@@ -165,8 +189,8 @@ export async function restoreLesson(
   } else if (!incoming.active && !incoming.problem && !local.active && archives.length === 0 && !step) step = incoming.step ?? step // Nothing here to mix it with.
   else if (role.active === 'incoming') step = incoming.problem ? (drawings.length ? 0 : step) : incoming.step ?? 0
   else if (role.active === 'same' && !local.slot) step = Math.max(step ?? 0, incoming.step ?? 0)
-  for (const drawing of theirs) results.push([drawing, await keepArchived(drawing, drawing.sessionId)])
-  if (incoming.leftover) results.push([incoming.leftover, await keepArchived(incoming.leftover, lessonArchiveId(incoming.leftover))])
+  results.push(...archiveResults)
+  if (incoming.leftover) results.push([incoming.leftover, await keepArchived(incoming.leftover)])
 
   let { record } = placeBefore
   if (role.active === 'incoming' && incoming.active) record = mergeLessonRecord(incoming, local, true)
@@ -192,8 +216,7 @@ export async function restoreLesson(
     const earlier = before.get(sessionId) ?? null
     if ((session && io.drawingDigest(session)) !== earlier) records.push({ sessionId, before: earlier, session })
   }
-  for (const { id, current } of kept.values()) if (current) write(id, current)
-  if (ownArchiveToo) write(lessonArchiveId(ownArchiveToo), ownArchiveToo)
+  for (const { id, drawing } of kept) write(id, drawing)
   if (slot || !slotUnreadable) write(slotId, slot)
   const placeAfter: LessonPlace = { ...(step === undefined ? {} : { step }), ...(record ? { record } : {}) }
   let committed = true

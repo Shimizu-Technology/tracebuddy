@@ -299,9 +299,10 @@ export function lessonSide({ slot, archives, record, step, damaged = false }: {
   step?: number
   damaged?: boolean
 }): LessonSide {
-  const archived: EndedLessonAttempt[] = archives.map((archive) => ({
+  // One attempt can have several archives. It ended with the latest revision, in whatever order they are listed.
+  const archived = archives.map((archive) => ({
     id: firstAttemptId(archive.createdAt), drawing: archive.createdAt, updatedAt: lessonArchiveParts(archive.sessionId)?.endedAt ?? archive.updatedAt,
-  }))
+  })).sort((a, b) => revision(b.updatedAt) - revision(a.updatedAt))
   const side = { slot, leftover: null, archives, step, problem: false }
   const endedWith = (refs: EndedLessonAttempt[], extra: EndedLessonAttempt[] = archived) =>
     [...refs, ...extra.filter((ref, index) => ![...refs, ...extra.slice(0, index)].some(({ drawing }) => drawing === ref.drawing))]
@@ -309,9 +310,10 @@ export function lessonSide({ slot, archives, record, step, damaged = false }: {
 
   if (slot) {
     // Without a record only an older app's Draw again can have left this. A record that doesn't say the drawing ended
-    // means it belongs here, even next to an identical archive: a restore can put it there.
+    // means it belongs here, even next to an identical archive: a restore can put it there. The older app can have
+    // colored the archive since, as in `readOlderRestartArchiveInQueue`.
     const exact = !record && slot.lessonFinished === true && archives.some((candidate) =>
-      candidate.sessionId === lessonArchiveId(slot) && lessonDrawingOrigin(candidate) === lessonDrawingOrigin(slot))
+      candidate.sessionId === lessonArchiveId(slot) && archiveCovers(candidate, slot))
     const recorded = !damaged && archives.some(({ createdAt }) => createdAt === slot.createdAt) && endedInRecord(record, slot)
     const covered = recorded && archives.some((candidate) => archiveCovers(candidate, slot))
     if (!damaged && (step ?? 0) === 0 && ((exact && step === 0) || covered)) {
@@ -332,9 +334,9 @@ export function lessonSide({ slot, archives, record, step, damaged = false }: {
   if (damaged) return { ...side, active: null, ended: archived, problem: true }
   if (record) return { ...side, active: { ...record.active, drawing: null }, ended: endedWith(record.ended) }
   // An older app's Draw again leaves a finished archive, no drawing and the first step. A missing drawing alone proves nothing.
-  const latest = [...archived].sort((a, b) => revision(b.updatedAt!) - revision(a.updatedAt!))[0]
-  const finished = latest && archives.find(({ createdAt }) => createdAt === latest.drawing)?.lessonFinished
-  return { ...side, active: finished && step === 0 ? successor(latest.drawing!, latest.updatedAt!) : null, ended: archived }
+  const latest = archived.at(0)
+  const finished = latest && archives.some(({ createdAt, lessonFinished }) => createdAt === latest.drawing && lessonFinished)
+  return { ...side, active: finished && step === 0 ? successor(latest.drawing, latest.updatedAt) : null, ended: archived }
 }
 
 // --- Two libraries ----------------------------------------------------------------------------------------------------
@@ -349,8 +351,9 @@ function ends(side: LessonSide, other: LessonSide, archiveIsEnough: boolean): 'y
   if (!attempt) return 'no'
   const ref = side.ended.find(({ id, drawing }) => drawing !== null && attempt.drawing !== null ? drawing === attempt.drawing : id === attempt.id)
   if (!ref) return 'no'
-  const art = side.archives.find(({ createdAt }) => createdAt === attempt.drawing)
-  if (art && other.slot && !isSameLessonDrawing(art, other.slot, ref, attempt)) return 'unproven'
+  const { slot } = other
+  const art = side.archives.filter(({ createdAt }) => createdAt === attempt.drawing)
+  if (slot && art.length && !art.some((archive) => isSameLessonDrawing(archive, slot, ref, attempt))) return 'unproven'
   return side.active || archiveIsEnough ? 'yes' : 'unproven'
 }
 

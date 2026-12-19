@@ -10,8 +10,8 @@ import { DrawingRestoreWriteError } from '../mobile/src/data/drawingBackupModel'
 import { drawingRestoreText } from '../mobile/src/data/drawingRestoreText'
 import { libraryRecoveryText } from '../mobile/src/data/libraryRecoveryText'
 import { drawingRecordFileName } from '../mobile/src/data/drawingRecords'
-import { newDrawing } from '../mobile/src/data/drawingSession'
-import { archiveCovers, lessonSide, mergeLessonRecord, parseLessonAttemptRecord, parseLessonProgress } from '../mobile/src/data/lessonAttempts'
+import { holdsDrawing, newDrawing } from '../mobile/src/data/drawingSession'
+import { archiveCovers, decideLessonRole, lessonSide, mergeLessonRecord, parseLessonAttemptRecord, parseLessonProgress } from '../mobile/src/data/lessonAttempts'
 import type { BackupLessonAttempt, LessonAttemptRecord } from '../mobile/src/data/lessonAttempts'
 import { openDrawingLease, previousWorkSessionKey } from '../mobile/src/data/previousWork'
 import { learningProgressKey } from '../mobile/src/data/storageKeys'
@@ -1692,6 +1692,308 @@ await test('an older app\'s restart is recognized by any of its archives, and an
   const colored = { ...exact, updatedAt: day(6), strokes: [...exact.strokes, ink('color')] }
   assert.deepEqual([exact, colored].map((archive) => archiveCovers(archive, slot)), [true, true])
   assert.deepEqual([exact, colored, earlier].map((archive) => archiveCovers(archive, more)), [false, false, false])
+})
+
+// --- Gemini review A2 -------------------------------------------------------------------------------------------------------
+const archiveOf = (drawing: SavedPracticeSession, more: Partial<SavedPracticeSession> = {}): SavedPracticeSession => ({ ...drawing, sessionId: lessonArchiveId(drawing), ...more })
+const inks = (names: string) => names.split(' ').map((name) => ink(name))
+const eraser: PracticeStroke = { ...ink('rub'), mode: 'erase' }
+/** A device with these archives, started over, and maybe a drawing in the lesson. */
+async function withArchives(archives: SavedPracticeSession[], open?: SavedPracticeSession, step = 0) {
+  const env = nativeEnv()
+  env.kv.set(learningProgressKey, JSON.stringify({ version: 1, completedLessonIds: [], stepByLessonId: { [butterfly]: 3, [fish.id]: step } }))
+  for (const archive of archives) assert.equal(await env.library.saveNewDrawing(archive), true)
+  if (open) await env.library.saveNewDrawing(open)
+  return env
+}
+/** A finished, Draw again that can't empty the slot, marks saved with the clock moved back, then Draw again: two pictures. */
+async function twoPictures(colored: boolean) {
+  const env = nativeEnv()
+  await save(env, finished('a1 a2', day(1), day(5)), last)
+  env.faults.removeFails = isSlot
+  await assert.rejects(drawAgain(env))
+  env.faults.removeFails = undefined
+  const archiveId = (await all(env)).find(({ sessionId }) => sessionId !== slotId)!.sessionId
+  assert.equal(await env.library.saveDrawing(finished('a1 a2 more', day(1), day(4)), openDrawingLease(slotId, await env.library.readDrawing(slotId))), 'saved')
+  if (colored) {
+    const archive = (await env.library.readDrawing(archiveId))!
+    assert.equal(await env.library.saveDrawing({ ...archive, updatedAt: day(6), strokes: inks('a1 a2 color') }, openDrawingLease(archiveId, archive)), 'saved')
+  }
+  assert.equal(await drawAgain(env), 'current')
+  return env
+}
+
+for (const colored of [false, true]) {
+  await test(`two pictures from one attempt${colored ? ', one colored since,' : ''} both come back from a backup, in any order and stopped at any write`, async () => {
+    const source = await twoPictures(colored)
+    const pictures = [colored ? 'a1 a2 color' : 'a1 a2', 'a1 a2 more']
+    const done = { open: null, step: 0, archives: pictures }
+    assert.deepEqual(await archived(source), pictures)
+    const json = await share(source)
+    const reversed = JSON.parse(json)
+    reversed.drawings.reverse()
+    for (const [order, file] of [['as saved', json], ['reversed', JSON.stringify(reversed)], ['older', asOlderApp(json)]]) {
+      const label = `${colored ? 'colored' : 'plain'}, ${order}`
+      const fresh = nativeEnv()
+      const first = await restore(fresh, file)
+      assert.deepEqual([await archived(fresh), first?.added, first?.conflicts], [pictures, 2, 0], label)
+      const again = await restore(fresh, file)
+      assert.deepEqual([await archived(fresh), again?.unchanged], [pictures, 2], `${label}, again`)
+    }
+    const back = copyOf(source)
+    await back.native.previousWorkStorage.queuePreviousWorkWrite(back.native.previousWorkStorage.clearAllSessionsInQueue)
+    await restore(back, json)
+    assert.deepEqual(await archived(back), pictures, 'after Delete all')
+    await sweep(nativeEnv(), json, done, 'a fresh device')
+    await sweep((await pair())[1], json, done, 'a device with the first picture still in the lesson')
+  })
+}
+
+await test('a newer version of either of two archives is kept up to date, whichever is newer here', async () => {
+  for (const change of ['a1 a2', 'a1 a2 more']) {
+    const source = await twoPictures(false)
+    const device = nativeEnv()
+    await restore(device, await share(source))
+    const picture = (await all(source)).find((drawing) => marks(drawing) === change)!
+    const edited = { ...picture, updatedAt: late(1), strokes: [...picture.strokes, ink('new')] }
+    assert.equal(await source.library.saveDrawing(edited, openDrawingLease(picture.sessionId, picture)), 'saved')
+    const result = await restore(device, await share(source))
+    assert.deepEqual(await archived(device), [`${change} new`, change === 'a1 a2' ? 'a1 a2 more' : 'a1 a2'].sort(), change)
+    assert.deepEqual([result?.updated, result?.unchanged, result?.conflicts], [1, 1, 0], change)
+  }
+})
+
+await test('archives with one ID but different marks on two devices are both kept, and the devices then agree', async () => {
+  const base = finished('a1 a2', day(1), day(5))
+  const version = (strokes: string, updatedAt: string) => archiveOf(base, { updatedAt, strokes: inks(strokes) })
+  for (const [left, right, label] of [
+    [version('a1 a2 left', day(6)), version('a1 a2 right', day(7)), 'both edited'],
+    [version('a1 a2 left', day(5)), version('a1 a2 right', day(5)), 'neither edited'],
+  ] as const) {
+    const [one, two] = [await withArchives([left]), await withArchives([right])]
+    const [fromOne, fromTwo] = [await share(one), await share(two)]
+    for (let time = 0; time < 2; time += 1) {
+      for (const [env, json] of [[one, fromTwo], [two, fromOne]] as const) {
+        assert.equal((await restore(env, json))?.conflicts, 0)
+        assert.deepEqual(await archived(env), ['a1 a2 left', 'a1 a2 right'], `${label}, time ${time + 1}`)
+      }
+    }
+    await restore(one, await share(two))
+    assert.deepEqual(await archived(one), ['a1 a2 left', 'a1 a2 right'], `${label}, both ways`)
+    // Their IDs may be crossed now. Going on with one of them on one device never costs the other device either picture.
+    const picture = (await all(two)).find((drawing) => marks(drawing) === 'a1 a2 left')!
+    assert.equal(await two.library.saveDrawing({ ...picture, updatedAt: late(1), strokes: [...picture.strokes, ink('new')] }, openDrawingLease(picture.sessionId, picture)), 'saved')
+    const json = JSON.parse(await share(two))
+    for (const drawings of [json.drawings, [...json.drawings].reverse()]) {
+      const env = copyOf(one)
+      await restore(env, JSON.stringify({ ...json, drawings }))
+      const pictures = await archived(env)
+      for (const expected of ['a1 a2 left new', 'a1 a2 right']) assert.ok(pictures.includes(expected), `${label}: ${JSON.stringify(pictures)}`)
+    }
+  }
+})
+
+const colorA = finished('a1 a2', day(1), day(2))
+const coloredA = archiveOf(colorA, { updatedAt: day(3), strokes: inks('a1 a2 color') })
+const plainA = archiveOf(finished('a1 a2', day(1), day(1)))
+async function savedInOlderApp(env: Env, drawing: SavedPracticeSession) {
+  const app = olderApp({ kv: env.kv, files: env.files })
+  await app.native.previousWorkStorage.savePreviousWorkSession(drawing, () => true)
+  return relaunch(env)
+}
+// Path A: the lesson holds attempt A, which went on in an older app while the restore of B was unfinished.
+for (const [label, archives] of [['a colored archive', [coloredA]], ['a colored archive listed first', [coloredA, plainA]], ['a colored archive listed last', [plainA, coloredA]]] as const) {
+  await test(`finishing a stopped restore never writes the lesson's old drawing over ${label}`, async () => {
+    const other = nativeEnv()
+    await save(other, fishDrawing('b1', day(10), day(11)), 1)
+    const env = await withArchives([...archives], colorA, last)
+    points['before anything landed'](env)
+    await assert.rejects(restore(env, await share(other)))
+    const after = await savedInOlderApp(env, finished('a1 a2 slotMore', day(1), day(4)))
+    await assertFish(after, { open: 'b1', step: 1, archives: ['a1 a2 color', 'a1 a2 slotMore'] }, label)
+    await restore(after, await share(other))
+    await assertFish(after, { open: 'b1', step: 1, archives: ['a1 a2 color', 'a1 a2 slotMore'] }, `${label}, restored again`)
+  })
+}
+// Path B: the backup has both, and an older app's new attempt keeps its drawing out of the lesson.
+await test('finishing a stopped restore never writes the backup\'s lesson drawing over a colored archive', async () => {
+  const source = await withArchives([coloredA], finished('a1 a2 slotMore', day(1), day(4)), last)
+  const blank = nativeEnv()
+  points['before anything landed'](blank)
+  await assert.rejects(restore(blank, await share(source)))
+  const after = await savedInOlderApp(blank, fishDrawing('c1', late(1), late(2)))
+  for (let time = 0; time < 2; time += 1) {
+    assert.deepEqual((await all(after)).map(marks).sort(), ['a1 a2 color', 'a1 a2 slotMore', 'c1'], `time ${time + 1}`)
+    await restore(after, await share(source))
+  }
+})
+
+await test('a colored archive from before the restore never stands in for the backup\'s newer drawing', async () => {
+  const env = await withArchives([archiveOf(colorA, { updatedAt: day(6), strokes: inks('a1 a2 color') })], finished('a1 a2', day(1), day(4)), last)
+  const source = await withArchives([], finished('a1 a2 more', day(1), day(5)), last)
+  points['with the old drawing out and the new one not in'](env)
+  await assert.rejects(restore(env, await share(source)))
+  assert.deepEqual((await all(relaunch(env))).map(marks).sort(), ['a1 a2 color', 'a1 a2 more'])
+})
+
+await test('a backup\'s colored archive arrives even when that attempt\'s drawing stays in the lesson here', async () => {
+  const source = await withArchives([coloredA], colorA, last)
+  for (const updatedAt of [day(2), day(8)]) {
+    const env = await withArchives([], finished('a1 a2 more', day(1), updatedAt), last)
+    await restore(env, await share(source))
+    assert.deepEqual(await archived(env), ['a1 a2 color'], updatedAt)
+    assert.equal((await opened(env)).marks, 'a1 a2 more')
+  }
+})
+
+await test('two archives in a backup stay two where one of them already is, in any order', async () => {
+  const base = archiveOf(finished('a1 a2', day(1), day(5)))
+  const more = archiveOf(finished('a1 a2 more', day(1), day(6)))
+  for (const archives of [[base, more], [more, base]]) {
+    const json = JSON.parse(await share(await withArchives(archives)))
+    json.drawings.sort((a: SavedPracticeSession) => a.sessionId === archives[0].sessionId ? -1 : 1)
+    const env = await withArchives([base])
+    await restore(env, JSON.stringify(json))
+    assert.deepEqual(await archived(env), ['a1 a2', 'a1 a2 more'])
+  }
+})
+
+await test('which attempt is active doesn\'t depend on which of its archives is listed first', async () => {
+  const done = archiveOf(finished('a1 a2', day(1), day(3)))
+  const open = archiveOf(fishDrawing('a1 a2 more', day(1), day(5)))
+  const other = archiveOf(finished('z1', day(1), day(4)))
+  const incoming = lessonSide({ slot: finished('a1 a2', day(1), day(2)), archives: [], step: last })
+  for (const archives of [[done, open, other], [open, other, done], [other, done, open]]) {
+    const side = lessonSide({ slot: null, archives, step: 0 })
+    assert.deepEqual([side.active?.inferred, side.active?.startedAt], [true, day(5).replace('.000Z', '.001Z')], 'it was started over after the latest one')
+    assert.equal(side.ended.find(({ drawing }) => drawing === day(1))?.updatedAt, day(5), 'it ended with its latest revision')
+    assert.deepEqual(decideLessonRole(side, incoming), { active: 'local', by: 'record' })
+  }
+})
+
+await test('a stopped restore gives a drawing the first free ID, past a file that can\'t be read', async () => {
+  const A = finished('a1 a2', day(1), day(4))
+  const colored = archiveOf(A, { updatedAt: day(6), strokes: inks('a1 a2 color') })
+  const other = nativeEnv()
+  await save(other, fishDrawing('b1', day(10), day(11)), 1)
+  const env = await withArchives([colored], finished('a1 a2', day(1), day(3)), last)
+  const torn = recordRoot + drawingRecordFileName(lessonArchiveId({ ...A, updatedAt: new Date(Date.parse(day(4)) + 1).toISOString() }))
+  env.files.set(torn, '{torn')
+  points['before anything landed'](env)
+  await assert.rejects(restore(env, await share(other)))
+  const app = olderApp({ kv: env.kv, files: env.files })
+  await app.native.previousWorkStorage.savePreviousWorkSession(finished('a1 a2 slotMore', day(1), day(4)), () => true)
+  const after = relaunch(env)
+  const shown = (await settleLibrary(after)).map(marks).sort()
+  assert.equal(after.files.get(torn), '{torn', 'the damaged file is left for repair')
+  assert.deepEqual(shown, ['a1 a2 color', 'a1 a2 slotMore', 'b1'])
+})
+
+await test('a planned archive that an older app changed meanwhile is compared again, and both pictures stay', async () => {
+  const A = finished('a1 a2', day(1), day(2))
+  const mine = archiveOf(A)
+  const source = await withArchives([archiveOf(A, { updatedAt: day(5), strokes: inks('a1 a2 theirs') })])
+  for (const updatedAt of [day(4), day(6)]) {
+    const env = await withArchives([mine])
+    points['before anything landed'](env)
+    await assert.rejects(restore(env, await share(source)))
+    const app = olderApp({ kv: env.kv, files: env.files })
+    await app.native.previousWorkStorage.savePreviousWorkSession({ ...mine, updatedAt, strokes: inks('a1 a2 mine') }, () => true)
+    assert.deepEqual(await archived(relaunch(env)), ['a1 a2 mine', 'a1 a2 theirs'], updatedAt)
+  }
+})
+
+await test('the lesson\'s drawing is kept when the archive the plan relied on is gone before the restore finishes', async () => {
+  const A = finished('a1 a2', day(1), day(2))
+  const other = nativeEnv()
+  await save(other, fishDrawing('b1', day(10), day(11)), 1)
+  const env = await withArchives([archiveOf(A)], A, last)
+  points['with the old drawing archived and still in the lesson'](env)
+  await assert.rejects(restore(env, await share(other)))
+  env.files.delete(recordRoot + drawingRecordFileName(lessonArchiveId(A)))
+  assert.deepEqual((await all(relaunch(env))).map(marks).sort(), ['a1 a2', 'b1'])
+})
+
+await test('a stamp on another attempt\'s archive never stands in for this attempt\'s stamp', async () => {
+  const stamped = (strokes: string, created: string, updated: string) => fishDrawing(strokes, created, updated, { stamp: 'star', lessonFinished: true, finishedAt: updated })
+  const unrelated = archiveOf(stamped('z1', day(1), day(2)))
+  // This attempt has an archive without the stamp and with a later date, so only its own stamp tells them apart.
+  const mine = stamped('', day(3), day(4))
+  const earlier = archiveOf(finished('', day(3), day(5)))
+  const env = await withArchives([unrelated, earlier], mine, last)
+  const other = nativeEnv()
+  await save(other, fishDrawing('b1', day(10), day(11)), 1)
+  await restore(env, await share(other))
+  const kept = (await all(env)).filter(({ createdAt, stamp }) => createdAt === day(3) && stamp === 'star')
+  assert.equal(kept.length, 1, 'the stamp is still in My drawings')
+})
+
+await test('a backup of an older app\'s stopped Draw again stays over when that app colored the archive', async () => {
+  const { env, archiveId } = await stuckRestart(true)
+  const app = olderApp({ kv: env.kv, files: env.files })
+  const archive = (await app.native.previousWorkStorage.readPreviousWorkSession(archiveId))!
+  await app.native.previousWorkStorage.savePreviousWorkSession({ ...archive, updatedAt: late(1), strokes: [...archive.strokes, ink('color')] }, () => true)
+  const json = await share(relaunch(env))
+  for (const file of [json, asOlderApp(json)]) {
+    const there = nativeEnv()
+    await restore(there, file)
+    await assertFish(there, { open: null, step: 0, archives: ['a1 a2 color'] }, 'on another device')
+  }
+})
+
+await test('an archive holds only what it still shows: an eraser hides what came before it', async () => {
+  const drawing = finished('a1 a2', day(1), day(5))
+  const rubbed = (...strokes: PracticeStroke[]) => ({ ...drawing, strokes })
+  const [a1, a2] = drawing.strokes
+  assert.equal(holdsDrawing(rubbed(a1, a2, eraser), drawing), false, 'erased after')
+  assert.equal(holdsDrawing(rubbed(a1, a2, eraser, ink('more')), rubbed(a1, a2, eraser)), true, 'both erased the same')
+  assert.equal(holdsDrawing(rubbed(a1, a2, eraser), rubbed(a1, eraser, a2)), false, 'the same eraser, but over another mark')
+  assert.equal(holdsDrawing(drawing, rubbed(a1, a2, eraser)), false, 'the other way round, the eraser isn\'t there')
+  assert.equal(archiveCovers(archiveOf(drawing, { updatedAt: day(6), strokes: [a1, a2, eraser] }), drawing), false)
+
+  // Erased elsewhere: an older app erased in the archive of a Draw again that still has to empty the lesson.
+  const { env, archiveId } = await stuckRestart()
+  const app = olderApp({ kv: env.kv, files: env.files })
+  const archive = (await app.native.previousWorkStorage.readPreviousWorkSession(archiveId))!
+  await app.native.previousWorkStorage.savePreviousWorkSession({ ...archive, updatedAt: late(1), strokes: [...archive.strokes, eraser] }, () => true)
+  const after = relaunch(env)
+  await opened(after)
+  assert.ok((await all(after)).some(({ strokes }) => strokes.length === 2 && strokes.every(({ mode }) => mode === 'draw')), 'the picture with every mark is still here')
+
+  // Erased on purpose on this device, in the one picture: that is still an edit like any other, here and in a backup.
+  const here = nativeEnv()
+  await save(here, finished('a1 a2', day(1), day(2)), last)
+  await drawAgain(here)
+  const there = nativeEnv()
+  await restore(there, await share(here))
+  const [own] = await all(here)
+  assert.equal(await here.library.saveDrawing({ ...own, updatedAt: late(1), strokes: [...own.strokes, eraser] }, openDrawingLease(own.sessionId, own)), 'saved')
+  await opened(here)
+  assert.deepEqual((await all(here)).map(({ strokes }) => strokes.length), [3], 'the erased marks don\'t come back')
+  await restore(there, await share(here))
+  assert.deepEqual((await all(there)).map(({ strokes }) => strokes.length), [3], 'and the other device gets the edit')
+})
+
+await test('marks erased in the backup\'s archive are not erased from the drawing that leaves the lesson here', async () => {
+  const A = finished('a1 a2', day(1), day(5))
+  const source = await withArchives([archiveOf(A, { updatedAt: day(6), strokes: [...A.strokes, eraser] })], fishDrawing('b1', day(10), day(11)), 1)
+  const json = await share(source)
+  for (const archives of [[], [archiveOf(A)]]) {
+    const env = await withArchives(archives, A, last)
+    await restore(env, json)
+    const pictures = (await all(env)).map(({ strokes }) => strokes.map(({ mode }) => mode).join(' ')).sort()
+    assert.deepEqual(pictures, ['draw', 'draw draw', 'draw draw erase'], `${archives.length} archives here`)
+  }
+})
+
+await test('a mark is the same mark whatever order its fields were written in', async () => {
+  const drawing = finished('a1 a2', day(1), day(5))
+  const sticker = { stickerId: 's', kind: 'shape' as const, label: 'Star', x: 1, y: 1, width: 90, height: 90, rotation: 0, opacity: 1, svg: '<svg/>' }
+  const turned = <T extends object>(value: T) => Object.fromEntries(Object.entries(value).reverse()) as T
+  const one = { ...drawing, stickers: [sticker] }
+  const two = { ...one, strokes: one.strokes.map(turned), stickers: [turned(sticker)] }
+  assert.deepEqual([holdsDrawing(one, two), holdsDrawing(two, one)], [true, true])
+  assert.equal(holdsDrawing(drawing, two), false, 'a missing sticker still counts')
 })
 
 await test('Draw again and Delete stopped at any write, in any order with a restore, keep every picture', async () => {

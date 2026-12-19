@@ -1,5 +1,5 @@
 import { hasKeepsakeContent } from '../../finishFindModel'
-import { defaultMarkerColor, makePracticeSessionTitle } from '../../practiceStorageModel'
+import { defaultMarkerColor, makePracticeSessionTitle, normalizeSavedPracticeSession } from '../../practiceStorageModel'
 import type { PracticeSource, SavedPracticeSession } from '../../practiceStorageModel'
 import { mapDrawingImageUris } from './practiceImageCleanup'
 import { createPracticeSessionId, drawingTitle, photoDrawingName } from './practiceSource'
@@ -14,18 +14,36 @@ export function nextEditTime(previous: string) {
   return new Date(Number.isFinite(before) ? Math.max(Date.now(), before + 1) : Date.now()).toISOString()
 }
 
-/** Whether every mark in `drawing` is also in `other`, which may have more. Dates and photo files say nothing about that. */
-export function holdsDrawing(other: SavedPracticeSession, drawing: SavedPracticeSession) {
-  const marks = (session: SavedPracticeSession) => {
-    const { strokes, stickers, stamp } = mapDrawingImageUris(session, () => '')
-    return [...strokes, ...stickers, ...(stamp ? [stamp] : [])].map((mark) => JSON.stringify(mark))
+/** A drawing's marks as storage writes them, so a stroke just drawn equals the same stroke read back. */
+function canonicalMarks(session: SavedPracticeSession) {
+  const whole = mapDrawingImageUris(session, () => '')
+  const { strokes, stickers, stamp } = normalizeSavedPracticeSession(whole) ?? whole
+  return {
+    strokes: strokes.map((stroke) => ({ erases: stroke.mode === 'erase', mark: JSON.stringify(stroke) })),
+    others: [...stickers, ...(stamp ? [stamp] : [])].map((mark) => JSON.stringify(mark)),
   }
-  const left = new Map<string, number>()
-  for (const mark of marks(other)) left.set(mark, (left.get(mark) ?? 0) + 1)
-  return marks(drawing).every((mark) => {
-    const count = left.get(mark) ?? 0
-    left.set(mark, count - 1)
-    return count > 0
+}
+
+/**
+ * Whether `other` still shows every mark in `drawing`. It may have more. Dates and photo files say nothing about that.
+ *
+ * An eraser is a stroke on top of the ones before it: those are still in the list, but the child no longer sees them. So
+ * `other` holds nothing it erased since, and the shared strokes have to be in the same order, because an eraser only
+ * clears what came before it. Erasing on purpose in one picture is never a reason to drop another picture that still has
+ * the marks: nothing says the child meant both. Erasers that both have change nothing.
+ */
+export function holdsDrawing(other: SavedPracticeSession, drawing: SavedPracticeSession) {
+  const [there, here] = [canonicalMarks(other), canonicalMarks(drawing)]
+  const erasers = ({ strokes }: typeof there) => strokes.filter(({ erases }) => erases).length
+  if (erasers(there) !== erasers(here)) return false
+  let next = 0
+  for (const { mark } of there.strokes) if (mark === here.strokes[next]?.mark) next += 1
+  if (next < here.strokes.length) return false
+  const left = [...there.others]
+  return here.others.every((mark) => {
+    const at = left.indexOf(mark)
+    if (at !== -1) left.splice(at, 1)
+    return at !== -1
   })
 }
 

@@ -2,8 +2,9 @@
 // is staged in the library journal first, so a stop or a full device at any write finishes on the next read instead of
 // leaving one attempt's drawing at another attempt's step. previousWork.ts runs it inside the library queue.
 import type { SavedPracticeSession } from '../../practiceStorageModel'
-import { laterRevision, lessonArchiveId } from '../features/learn/lessonPractice'
 import { hasDrawingContent, holdsDrawing } from './drawingSession'
+import { asOwnArchive, placeForArchive } from './lessonArchivePlace'
+import type { LessonArchive } from './lessonArchivePlace'
 import {
   isSameLessonDrawing, isSoundLessonRecord, lessonArchiveParts, lessonPlace, parseLessonProgress, sameLessonPlace, withActiveDrawing, withLessonPlace,
   withRestartedLesson, withUnfinishedLesson,
@@ -101,32 +102,24 @@ export function createLessonRestoreReplay(deps: {
 
   const isNewer = (a: SavedPracticeSession, b: SavedPracticeSession) => Date.parse(a.updatedAt) > Date.parse(b.updatedAt)
 
-  /** An archive's newest version. One that changed since the plan, or bytes nobody can read, gives way only to a newer one. */
-  async function writeArchive(operationId: string, session: SavedPracticeSession) {
-    const { state, drawing } = await look(session.sessionId)
-    if (state === digest(session)) return
-    if (drawing && (!isSameLessonDrawing(drawing, session) || !isNewer(session, drawing))) return deps.retain(operationId, 'restored', session)
-    if (drawing) await deps.retain(operationId, 'displaced', drawing)
-    await deps.writeVerified(session)
-  }
-
   /**
-   * Puts an attempt's drawing that doesn't stay in the lesson in My drawings: in its one archive, if it has one. An archive
-   * that isn't older but lacks some of its marks stays as it is, and the drawing gets its own.
+   * Puts a drawing that doesn't stay in the lesson in My drawings, next to every archive its attempt has now. `id`: it is
+   * the archive the plan has there.
    */
-  async function archive(operationId: string, lessonId: string, drawing: SavedPracticeSession) {
+  async function archive(operationId: string, lessonId: string, drawing: SavedPracticeSession, id?: string) {
     if (!hasDrawingContent(drawing)) return
-    for (const id of await deps.listIds()) {
-      const parts = lessonArchiveParts(id)
+    const archives: LessonArchive[] = []
+    for (const other of await deps.listIds()) {
+      const parts = lessonArchiveParts(other)
       if (parts?.lesson.id !== lessonId || parts.createdAt !== drawing.createdAt) continue
-      const known = (await look(id)).drawing
-      if (!known || !isSameLessonDrawing(known, drawing)) continue
-      if (isNewer(drawing, known)) return writeArchive(operationId, { ...drawing, sessionId: id })
-      if (holdsDrawing(known, drawing)) return
+      const known = (await look(other)).drawing
+      if (known && isSameLessonDrawing(known, drawing)) archives.push({ id: other, drawing: known })
     }
-    let own = { ...drawing, sessionId: lessonSlotId(lessonId) }
-    for (let taken = await look(lessonArchiveId(own)); taken.drawing; taken = await look(lessonArchiveId(own))) own = laterRevision(own)
-    await writeArchive(operationId, { ...own, sessionId: lessonArchiveId(own) })
+    const place = placeForArchive(drawing, archives, id)
+    if (place.kind === 'held') return
+    if (place.kind === 'own') return deps.writeVerified(await asOwnArchive(drawing, lessonSlotId(lessonId), async (other) => (await look(other)).state !== null))
+    await deps.retain(operationId, 'displaced', place.archive.drawing)
+    await deps.writeVerified({ ...drawing, sessionId: place.archive.id })
   }
 
   /**
@@ -182,7 +175,7 @@ export function createLessonRestoreReplay(deps: {
     async function removeOwnCopies(drawing: SavedPracticeSession | null) {
       for (const { sessionId, before: earlier, session } of records) {
         if (!drawing || !session || sessionId === slotId || earlier !== null || session.createdAt !== drawing.createdAt) continue
-        if (isSameLessonDrawing(session, drawing) && !isNewer(session, drawing) && (await look(sessionId)).state === digest(session)) {
+        if (isSameLessonDrawing(session, drawing) && !isNewer(session, drawing) && holdsDrawing(drawing, session) && (await look(sessionId)).state === digest(session)) {
           await deps.removeRecordVerified(sessionId)
         }
       }
@@ -212,22 +205,30 @@ export function createLessonRestoreReplay(deps: {
     }
     const kept = placeToKeep()
 
-    for (const { sessionId, before: earlier, session } of records) {
+    // What is as the plan left it goes first, so a drawing that has to be compared again sees every other archive.
+    const changed: typeof records = []
+    for (const record of records) {
+      const { sessionId, before: earlier, session } = record
       if (!session || sessionId === slotId) continue
-      if (kept && now.drawing && earlier === null && session.createdAt === now.drawing.createdAt && isSameLessonDrawing(session, now.drawing)) continue
+      if (kept && now.drawing && earlier === null && isSameLessonDrawing(session, now.drawing) && holdsDrawing(now.drawing, session)) continue
       const { state } = await look(sessionId)
-      if (state === earlier) await deps.writeVerified(session)
-      else await writeArchive(operationId, session)
+      if (state === earlier || state === unreadableLessonRecord || state === null) await deps.writeVerified(session)
+      else if (state !== digest(session)) changed.push(record)
     }
+    // An older app changed these since. Bytes nobody can read gave way above.
+    for (const { session } of changed) if (session) await archive(operationId, lessonId, session, session.sessionId)
     if (kept) {
       await removeOwnCopies(now.drawing)
-      if (incoming && !over && !isRestored(now.drawing)) await archive(operationId, lessonId, incoming)
+      // `over` can also be an archive from before the restore, without some of these marks. Only a later version in which
+      // every stroke was replaced stands for this drawing anyway.
+      const redrawn = incoming && over && isNewer(over, incoming) && !isSameLessonDrawing(over, incoming)
+      if (incoming && !redrawn && !isRestored(now.drawing)) await archive(operationId, lessonId, incoming)
     } else if (planned && now.state !== digest(incoming)) {
-      if (now.drawing && now.state !== planned.before) {
-        // Versions of one attempt: the newer one is about to be written. Any other attempt goes to its archive first.
-        if (incoming && isSameLessonDrawing(now.drawing, incoming)) await deps.retain(operationId, 'displaced', now.drawing)
-        else await archive(operationId, lessonId, now.drawing)
-      }
+      // Versions of one attempt: the newer one is about to be written. Any other attempt goes to its archive first, even
+      // when the plan found one that had it all: an older app can have changed or removed that archive since.
+      const wentOn = now.state !== planned.before
+      if (now.drawing && wentOn && incoming && isSameLessonDrawing(now.drawing, incoming)) await deps.retain(operationId, 'displaced', now.drawing)
+      else if (now.drawing && (wentOn || slot.from !== slot.to)) await archive(operationId, lessonId, now.drawing)
       // An older copy of another attempt must never show through under the new drawing.
       if (planned.before !== null || now.state !== null) await deps.removeRecordVerified(slotId)
       if (incoming) await deps.writeVerified(incoming)
