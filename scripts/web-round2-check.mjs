@@ -1711,6 +1711,58 @@ async function contain(p, selector) {
     assert.equal((await work(reopened)).length, 2, 'into the copy itself')
     return 'Only a journal the copy covers is removed (passes on ea2f937 too).'
   })
+  await test('B01 an older build\u2019s Clear retires what the fence still holds (C5-5)', async (c) => {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const [saved] = await work(a)
+    // A save stopped after its fence step, so the fence holds its strokes. Then a tab
+    // on cb41c2a cleared all: it sets a new generation and removes the records, and
+    // never opens the fence.
+    const cleared = `work-${Date.now().toString(36)}-abc123`
+    const pending = JSON.stringify({ ...saved, revision: 5, writeId: 'stopped' })
+    await a.goto(`${url}/privacy.html`)
+    await a.evaluate(({ key, cleared }) => {
+      for (const name of Object.keys(localStorage)) if (name.startsWith('tracebuddy.')) localStorage.removeItem(name)
+      localStorage.setItem(key, cleared)
+    }, { key: generationKey, cleared })
+    await putFence(a, {
+      [`session:0:${saved.sessionId}`]: { revision: 5, writeId: 'stopped', pending, image: null },
+    })
+    const fresh = await page(c); await fresh.locator('.practice-document').waitFor(); await pause(1000)
+    const fence = await fenceEntries(fresh)
+    assert.equal(JSON.stringify(fence).includes(saved.strokes[0].path), false, 'the cleared strokes are gone from the fence')
+    assert.equal(Object.keys(fence).some((key) => key.startsWith('session:0:')), false)
+    assert.deepEqual([fence['retired-generations'], fence['current-generation']], [['0'], cleared])
+    assert.deepEqual(await work(fresh), [], 'nothing comes back')
+    await draw(fresh); await fresh.locator('.practice-save-status.saved').waitFor()
+    await fresh.reload(); await fresh.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' })
+    await draw(fresh, .1); await fresh.locator('.practice-save-status.saved').waitFor()
+    assert.deepEqual((await work(fresh)).map((s) => [s.clearGeneration, s.strokes.length]), [[cleared, 2]], 'drawing goes on in the new generation')
+    return 'The next load of this build retires fence entries of generations older than the one localStorage names.'
+  })
+  await test('B01 a tab whose view lags behind an older build\u2019s Clear never retires the newer generation (C5-5)', async (c) => {
+    const a = await page(c, 'home'); await pause(500)
+    const before = `work-${(Date.now() - 60000).toString(36)}-abc123`, current = `work-${Date.now().toString(36)}-def456`
+    const kept = { ...recordFixture('kept-drawing', 'Kept', current), writeId: 'kept' }
+    await a.evaluate(({ key, current, kept }) => {
+      localStorage.setItem(key, current)
+      localStorage.setItem('tracebuddy.previousWork.v1.session.kept-drawing', JSON.stringify(kept))
+      localStorage.setItem('tracebuddy.previousWork.v1.index', JSON.stringify({ version: 1, ids: ['kept-drawing'] }))
+    }, { key: generationKey, current, kept })
+    // The fence knows the newer generation only from a drawing saved in it.
+    await putFence(a, { 'retired-generations': ['0'], [`session:${current}:kept-drawing`]: { revision: 1, writeId: 'kept', image: null } })
+    // This tab still reads the generation before (WebKit's lag) on its whole load.
+    const lagging = await c.newPage(); lagging.on('pageerror', (e) => errors.push(e.message))
+    await lagging.addInitScript(({ key, before }) => {
+      const getItem = Storage.prototype.getItem
+      Storage.prototype.getItem = function (name) { return this === localStorage && name === key ? before : getItem.call(this, name) }
+    }, { key: generationKey, before })
+    await lagging.goto(`${url}/#pictures`); await pause(1000)
+    const fence = await fenceEntries(a)
+    assert.deepEqual([fence['retired-generations'], fence['current-generation']], [['0'], undefined])
+    assert.deepEqual(fence[`session:${current}:kept-drawing`], { revision: 1, writeId: 'kept', image: null })
+    assert.deepEqual((await work(a)).map((s) => s.sessionId), ['kept-drawing'])
+    return 'Only a generation set later than another proves that one cleared (passes on ea2f937 too).'
+  })
   for (const [name, width, height] of [['390-portrait', 390, 844], ['390-landscape', 844, 390], ['1280-landscape', 1280, 800], ['1280-portrait', 800, 1280]]) {
     await test(`B01 conflict notice ${name} text200`, async (c) => {
       const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()

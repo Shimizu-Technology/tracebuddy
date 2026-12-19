@@ -314,6 +314,44 @@ export async function retireGeneration(cleared: string, next: string, preference
   })
 }
 
+// When a Clear generation was set, from its id (`work-<time in base 36>-<random>`, in
+// every build that has generations; '0' is the one before any Clear). undefined:
+// unknown, so never treated as older or newer.
+function generationTime(generation: string) {
+  if (generation === '0') return 0
+  const time = /^work-([0-9a-z]{8,9})-[0-9a-z]+$/.exec(generation)?.[1]
+  return time === undefined ? undefined : parseInt(time, 36)
+}
+
+// Call while holding the work lock, when localStorage holds `generation`, which the
+// fence neither retired nor knows as current: an older build's Clear all set it, and
+// that build never opens the fence. Retires the generations the fence still has that
+// are older, with their entries: a save stopped after its fence step would otherwise
+// keep the cleared strokes here for good (#144, C5-5). Does nothing while the fence
+// knows a generation newer than this, or one of unknown age: this tab's view then lags
+// (WebKit), and a tab that is up to date does it. Returns whether it changed anything.
+export async function retireOlderGenerations(generation: string) {
+  const time = generationTime(generation)
+  if (!time) return false
+  return withFenceTransaction('readwrite', async (store) => {
+    const retired = await readRetired(store)
+    if (retired.includes(generation)) return false
+    const older = (other: string) => { const otherTime = generationTime(other); return otherTime !== undefined && otherTime < time }
+    const current = await request(store.get(currentKey))
+    const keys = await request(store.getAllKeys(IDBKeyRange.bound('session:', 'session:\uffff')))
+    const known = keys.flatMap((key) => (typeof key === 'string' ? [key.split(':')[1]] : []))
+    const retiring = [...new Set([...(typeof current === 'string' ? [current] : []), ...known])].filter((known) => known !== generation)
+    if (!retiring.every(older)) return false
+    for (const old of retiring) await request(store.delete(generationRange(old)))
+    await request(store.put([...retired.filter((old) => !retiring.includes(old)), ...retiring].slice(-maxRetiredGenerations), retiredKey))
+    await request(store.put(generation, currentKey))
+    // An older Clear that stopped is superseded by this later one.
+    const pending = readClearProgress(await request(store.get(clearProgressKey)))
+    if (pending && older(pending.generation)) await request(store.delete(clearProgressKey))
+    return true
+  })
+}
+
 // The Clear all that set generation `next` has finished.
 export async function finishClear(next: string) {
   await withFenceTransaction('readwrite', async (store) => {

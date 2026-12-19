@@ -38,7 +38,7 @@ import { settleCurrentSave, type SaveOutcome } from './practice/saveCompletion'
 import { SurfaceChoice } from './finishFind/SurfaceChoice'
 import { StampIcon } from './finishFind/StampIcon'
 import { KeepsakeDialog } from './finishFind/KeepsakeDialog'
-import { FenceRejectedError, FenceUnavailableError, beginWrite, fenceAllows, fenceDiffers, finishClear, finishWrite, markDeleted, readFence, readLiveEntries, retireGeneration, reviveDeleted, tombstoneCovers, undoWrite, type FenceSnapshot } from './workFence'
+import { FenceRejectedError, FenceUnavailableError, beginWrite, fenceAllows, fenceDiffers, finishClear, finishWrite, markDeleted, readFence, readLiveEntries, retireGeneration, retireOlderGenerations, reviveDeleted, tombstoneCovers, undoWrite, type FenceSnapshot } from './workFence'
 import './App.css'
 
 type AppMode = 'welcome' | 'picker' | 'drawings' | 'together' | 'learn' | 'trace' | 'practice'
@@ -1001,6 +1001,9 @@ async function reconcileWithFence(sessionIds?: string[], startup = false): Promi
     generation = fence.current
     fence = await readFence(generation, sessionIds)
   }
+  // An older build cleared all (see retireOlderGenerations). Checked on full reconciles
+  // only: every page load, gallery load and photo cleanup (#144, C5-5).
+  if (!sessionIds && generation !== '0' && fence.current !== generation && !fence.retired.includes(generation) && await retireOlderGenerations(generation)) fence = await readFence(generation)
   // A Clear all that stopped before it finished: finish it now. Only that Clear's own
   // generation qualifies, and a Clear that finished removed the marker, so work and
   // preferences saved after a completed Clear stay (#144, C3-4). Its generation key
