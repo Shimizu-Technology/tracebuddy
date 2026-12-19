@@ -238,6 +238,12 @@ try {
     try {
       await page.evaluate(async (fixture) => {
         const image = { imageId: 'delayed-upload', fileName: 'Old upload', originalSrc: 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="420" height="420"/%3E', processedSrc: 'data:image/svg+xml,%3Csvg xmlns="http://www.w3.org/2000/svg" width="420" height="420"/%3E' }
+        // The drawing first, then its photo: the home page's startup orphan cleanup
+        // can run in between, and a photo no drawing names yet is an orphan (#144, C3-1).
+        const session = { ...fixture, document: { width: 1000, height: 1000 }, source: { ...fixture.source, kind: 'upload', uploadedImage: { imageId: image.imageId, fileName: image.fileName } } }
+        localStorage.setItem('tracebuddy.previousWork.v1.index', JSON.stringify({ version: 1, ids: [session.sessionId, 'missing-record'] }))
+        localStorage.setItem(`tracebuddy.previousWork.v1.session.${session.sessionId}`, JSON.stringify(session))
+        localStorage.setItem('tracebuddy.practice.active.v1', session.sessionId)
         const db = await new Promise((resolve, reject) => {
           const request = indexedDB.open('tracebuddy-uploaded-images', 1)
           request.onupgradeneeded = () => request.result.createObjectStore('uploaded-images', { keyPath: 'imageId' })
@@ -245,10 +251,6 @@ try {
         })
         await new Promise((resolve) => { const tx = db.transaction('uploaded-images', 'readwrite'); tx.objectStore('uploaded-images').put(image); tx.oncomplete = resolve })
         db.close()
-        const session = { ...fixture, document: { width: 1000, height: 1000 }, source: { ...fixture.source, kind: 'upload', uploadedImage: { imageId: image.imageId, fileName: image.fileName } } }
-        localStorage.setItem('tracebuddy.previousWork.v1.index', JSON.stringify({ version: 1, ids: [session.sessionId, 'missing-record'] }))
-        localStorage.setItem(`tracebuddy.previousWork.v1.session.${session.sessionId}`, JSON.stringify(session))
-        localStorage.setItem('tracebuddy.practice.active.v1', session.sessionId)
       }, fixture)
       const installDelays = () => {
         window.__reads = []; window.__writes = []; window.__holdReads = true; window.__holdWrites = true
