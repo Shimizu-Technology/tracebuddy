@@ -130,7 +130,8 @@ export function deleteLeasedDrawing(lease: DrawingLease, isCurrent: OperationGua
 
 let orphanSweepStarted = false
 
-export function useDrawingLibrary() {
+/** `showsNotices`: this screen shows why drawings are held, so a lesson conflict it loaded counts as seen. */
+export function useDrawingLibrary({ showsNotices = false } = {}) {
   const { width, height } = useWindowDimensions()
   const [drawings, setDrawings] = useState<SavedPracticeSession[]>()
   const [failed, setFailed] = useState(false)
@@ -164,7 +165,7 @@ export function useDrawingLibrary() {
         setDrawings(sessions.filter((session) => !isEmptyLessonAttempt(session)))
         setFailed(unreadable)
         setBlockedBy(reason)
-        if (reason === 'lesson-conflict') previousWorkStorage.noteLessonConflictShown()
+        if (showsNotices && reason === 'lesson-conflict') previousWorkStorage.noteLessonConflictShown()
         if (!unreadable && !orphanSweepStarted) {
           orphanSweepStarted = true
           void cleanupOrphanedDrawingImages()
@@ -186,7 +187,7 @@ export function useDrawingLibrary() {
       current = false
       retry.current = null
     }
-  }, [width, height]))
+  }, [width, height, showsNotices]))
 
   return { drawings, failed, blockedBy, refreshing, reload: () => { void retry.current?.() } }
 }

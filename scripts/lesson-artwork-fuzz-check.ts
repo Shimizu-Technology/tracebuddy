@@ -33,6 +33,8 @@ globalThis.Date = class extends RealDate {
 } as DateConstructor
 /** Attempt IDs are random. These never repeat within a run, and each run has the same ones. */
 let ids = 0
+/** Set once a step's faulted restore is over, for the clean checks that follow it. */
+let faultPassed = false
 Math.random = () => ((ids += 1) * 0.6180339887498949) % 1
 
 function randomNumbers(seed: number) {
@@ -367,6 +369,8 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       if (result.conflicts) totals.conflicts += 1
       else outcome.brought = drawingsIn(backup).filter(hasDrawingContent)
       if (result.settingsFailed) return `backup ${index}, without its settings`
+      // The fault was only in that restore. What follows runs without one, so any error in it is a failure.
+      faultPassed = true
       // The same file again changes nothing.
       const [one, two] = [copyOf(device), copyOf(device)]
       const again = await withinTurns(two.backupModule(backup).pickAndRestoreDrawingBackup(), 'the same backup again')
@@ -464,12 +468,13 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
     const label = `step ${index}, ${step.kind} on ${step.device ? 'the iPad' : 'the iPhone'}${step.fault ? ` with ${step.fault.kind} at ${step.fault.at}` : ''}`
     const outcome: Outcome = { edits: [], brought: [] }
     let detail: string | undefined
+    faultPassed = false
     try {
       detail = await act(device, step, outcome)
     } catch (error) {
       if (error instanceof assert.AssertionError) { error.message = `${label}: ${error.message}`; throw error }
       // Only a fault or a damaged file may make a step fail. What the child meant to take away may be gone, or not.
-      if (/queue deadlock/.test(String(error)) || (!step.fault && !device.torn.size)) {
+      if (/queue deadlock/.test(String(error)) || ((!step.fault || faultPassed) && !device.torn.size)) {
         throw new Error(`${label} failed: ${error instanceof Error ? error.stack : error}`, { cause: error })
       }
       detail = `failed: ${error instanceof Error ? error.message : error}`
