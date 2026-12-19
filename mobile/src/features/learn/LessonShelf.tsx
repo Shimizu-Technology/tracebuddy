@@ -4,7 +4,7 @@ import { FlatList, StyleSheet, View } from 'react-native'
 import { drawingLessonIndex } from '../../../../shared/lessons/drawingLessons'
 import { resolvePicture } from '../../data/catalog'
 import { Icon } from '../../ui/Icon'
-import { PencilSimpleIcon } from '../../ui/icons'
+import { PencilSimpleIcon, PlayIcon } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
@@ -37,11 +37,17 @@ export function LessonShelf({ width }: { width: number }) {
           if (!picture) return null
           return (
             <PressTarget
-              accessibilityLabel={`Learn to draw ${item.title}`}
+              accessibilityLabel={`Lesson, learn to draw ${item.title}`}
               onPress={() => router.push(lessonDestination(item))}
               style={[styles.card, { width, backgroundColor: theme.pastels[picturePastel[picture.category]] }]}
             >
               <PictureArt picture={picture} />
+              {/* A lesson shows how to draw step by step, unlike a picture to trace. The badge sits under
+                  the picture, so it can grow with the text size and wrap without covering the art. */}
+              <View style={styles.badge}>
+                <Icon glyph={PlayIcon} size={theme.space.lg} />
+                <Text variant="small" style={[styles.bold, styles.badgeText]}>Lesson</Text>
+              </View>
               <Text variant="label" style={[styles.bold, styles.label]}>{item.title}</Text>
             </PressTarget>
           )
@@ -58,4 +64,12 @@ const styles = StyleSheet.create({
   cards: { gap: theme.space.md, paddingBottom: theme.space.xs },
   card: { minWidth: theme.target.child, minHeight: theme.target.child, borderRadius: theme.radius.tile, padding: theme.space.sm, gap: theme.space.xs },
   label: { textAlign: 'center' },
+  // Quiet surface so coral stays the main action's color.
+  badge: {
+    alignSelf: 'center', maxWidth: '100%', flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center',
+    gap: theme.space.xs, paddingHorizontal: theme.space.sm, paddingVertical: theme.space.xs,
+    borderRadius: theme.radius.full, backgroundColor: theme.colors.surface,
+    borderWidth: theme.border.emphasis, borderColor: theme.colors.hairline,
+  },
+  badgeText: { flexShrink: 1 },
 })

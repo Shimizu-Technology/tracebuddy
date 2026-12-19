@@ -13,17 +13,18 @@ const choices = [
 
 export function ArtistChoice({ level, onPick }: { level: ArtLevel | null; onPick: (level: ArtLevel) => void }) {
   const { fontScale } = useWindowDimensions()
+  const stacked = fontScale >= theme.layout.stackedHeaderFontScale
   return (
     <View style={styles.card}>
       <Text variant="label" tone="muted" accessibilityRole="header" style={styles.title}>Who’s drawing?</Text>
-      <View style={[styles.choices, fontScale >= theme.layout.stackedHeaderFontScale && styles.stacked]}>
+      <View style={[styles.choices, stacked && styles.stacked]}>
         {choices.map((choice) => (
           <PressTarget
             key={choice.level}
             onPress={() => onPick(choice.level)}
             selected={level === choice.level}
             accessibilityLabel={`${choice.label}, ${choice.description}`}
-            style={[styles.choice, level === choice.level && styles.selected]}
+            style={[styles.choice, stacked && styles.naturalHeight, level === choice.level && styles.selected]}
           >
             <View style={[styles.badge, choice.level === 'simple' ? styles.simple : styles.detailed]}><Icon glyph={choice.icon} /></View>
             <View style={styles.choiceText}>
@@ -46,6 +47,7 @@ const styles = StyleSheet.create({
     flex: 1, minHeight: theme.target.child, flexDirection: 'row', alignItems: 'center', justifyContent: 'center',
     gap: theme.space.sm, padding: theme.space.sm, borderRadius: theme.space.lg,
   },
+  naturalHeight: { flexGrow: 0, flexBasis: 'auto' },
   selected: { backgroundColor: theme.colors.ink },
   selectedText: { color: theme.colors.surface },
   badge: { padding: theme.space.xs, borderRadius: theme.space.sm },
