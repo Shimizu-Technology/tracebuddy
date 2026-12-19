@@ -5,6 +5,7 @@ import type { DrawingLesson, DrawingLessonMetadata } from '../../../../shared/le
 import { hasDrawingContent } from '../../data/drawingSession'
 import { keepsEveryMark } from '../../data/lessonArtworkInvariant'
 import { isUnreadableDrawingRecordError } from '../../data/previousWorkRecord'
+import { momentAfter, savedTime } from '../../../practiceStorageModel'
 import type { PracticeStroke, SavedPracticeSession } from '../../../practiceStorageModel'
 
 const lessonSessionPrefix = 'lesson:'
@@ -48,12 +49,12 @@ export function endLessonAttempt<T extends LearningProgress>(progress: T, lesson
 
 /** One archive per finished picture: the same attempt and revision always has the same ID. */
 export function lessonArchiveId(drawing: SavedPracticeSession) {
-  return `keepsake-${drawing.sessionId}-${drawing.createdAt}-${drawing.updatedAt}`
+  return `keepsake-${drawing.sessionId}-${savedTime(drawing.createdAt)}-${savedTime(drawing.updatedAt)}`
 }
 
 /** The same drawing one moment later, for when its archive's ID already belongs to an archive without some of its marks. */
 export function laterRevision(drawing: SavedPracticeSession): SavedPracticeSession {
-  return { ...drawing, updatedAt: new Date(Date.parse(drawing.updatedAt) + 1).toISOString() }
+  return { ...drawing, updatedAt: new Date(momentAfter(drawing.updatedAt)).toISOString() }
 }
 
 /** A lesson slot whose marks were all undone or cleared stays resumable, but it is not a picture for the gallery. */

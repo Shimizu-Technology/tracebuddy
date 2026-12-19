@@ -11,6 +11,7 @@ type Report = (reason?: string) => void
 type Read = { resolve: (ids: string[], reason?: string) => void; reject: (reason?: string) => void }
 const reads: Read[] = []
 let sweeps = 0
+let conflictsShown = 0
 const runtime = createHookRuntime()
 let focusEffect: (() => void | (() => void)) | undefined
 const library = loadHookModule<typeof import('../mobile/src/data/drawingLibrary')>('mobile/src/data/drawingLibrary.ts', {
@@ -31,6 +32,7 @@ const library = loadHookModule<typeof import('../mobile/src/data/drawingLibrary'
         },
       })
     }),
+    noteLessonConflictShown: () => { conflictsShown += 1 },
   } },
   './drawingSession': drawingSession,
   './previousWork': previousWork,
@@ -86,5 +88,17 @@ rerender()
 reads[3].resolve(['family-a', 'family-b'])
 await settle()
 assert.deepEqual(state().ids, ['family-a', 'family-b'])
+
+// A lesson that wasn't restored is noted as shown only by a screen that is still there to show it.
+for (const leaves of [true, false]) {
+  if (typeof blur === 'function') blur()
+  blur = focusEffect!()
+  rerender()
+  if (leaves && typeof blur === 'function') blur()
+  reads.at(-1)!.resolve(['family-a'], 'lesson-conflict')
+  await settle()
+  assert.equal(conflictsShown, leaves ? 0 : 1, leaves ? 'left during the read' : 'shown')
+}
+assert.equal(state().blockedBy, 'lesson-conflict')
 if (typeof blur === 'function') blur()
 console.log('My drawings keeps a held notice and its cause through Retry, failed Retry and refocus')

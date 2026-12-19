@@ -164,6 +164,7 @@ export function useDrawingLibrary() {
         setDrawings(sessions.filter((session) => !isEmptyLessonAttempt(session)))
         setFailed(unreadable)
         setBlockedBy(reason)
+        if (reason === 'lesson-conflict') previousWorkStorage.noteLessonConflictShown()
         if (!unreadable && !orphanSweepStarted) {
           orphanSweepStarted = true
           void cleanupOrphanedDrawingImages()

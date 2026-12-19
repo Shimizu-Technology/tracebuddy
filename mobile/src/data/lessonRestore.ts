@@ -3,16 +3,17 @@
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import type { DrawingLessonMetadata } from '../../../shared/lessons/drawingLessons'
 import { hasDrawingContent } from './drawingSession'
+import type { SamePhoto } from './drawingSession'
 import { asOwnArchive, isNewerDrawing, placeForArchive } from './lessonArchivePlace'
 import type { LessonArchive } from './lessonArchivePlace'
 import { keepsEveryMark } from './lessonArtworkInvariant'
 import {
-  decideLessonRole, isSameLessonDrawing, isSoundLessonRecord, lessonArchiveParts, lessonDrawingOrigin, lessonDrawingRole, lessonPlace, lessonSide,
+  canJoinLesson, decideLessonRole, isSoundLessonRecord, lessonArchiveParts, lessonDrawingOrigin, lessonDrawingRole, lessonPlace, lessonSide,
   mergeLessonRecord, sameLessonPlace, sharesAttempt, withArchiveOrigins,
 } from './lessonAttempts'
 import type { BackupLessonAttempt, LessonPlace, LessonProgress } from './lessonAttempts'
-import { lessonSlotId, unreadableLessonRecord } from './lessonRestoreReplay'
-import type { LessonChange, LessonRecordState } from './lessonRestoreReplay'
+import { lessonSlotId, samePhotoIn, unreadableLessonRecord } from './lessonRestoreReplay'
+import type { LessonChange, LessonRecordState, StickerPhotos } from './lessonRestoreReplay'
 import { isUnreadableDrawingRecordError } from './previousWorkRecord'
 
 /** One version of a drawing against the one here. `session` is what to keep instead, or null when nothing changes. */
@@ -27,7 +28,8 @@ export type ReconciledDrawing = {
 export type LessonRestoreIO = {
   readDrawing: (id: string) => Promise<SavedPracticeSession | null>
   listDrawingIds: () => Promise<string[]>
-  readLessonProgress: () => Promise<LessonProgress>
+  /** With a lesson, what an interrupted Draw again or Delete left of that one is settled first. */
+  readLessonProgress: (lessonId?: string) => Promise<LessonProgress>
   /** Commits every part of one lesson, or finishes it on a later read. False: it contradicts itself, so nothing changed. */
   commitLesson: (change: LessonChange) => Promise<boolean>
   /** Compares two versions of one drawing the way the journal does. */
@@ -48,14 +50,16 @@ type Kept = LessonArchive & { added?: true }
 /**
  * `report` gets each backup drawing once, after the lesson is committed: what became of it, or `conflict` when it was
  * left out because nothing proves how it relates to the work here. `reportLesson` is for a conflict that leaves no drawing
- * out: the backup only says that the lesson was started over.
+ * out: the backup says that the lesson was started over (`restarted`), or its record for the lesson is damaged.
+ * `identifyPhotos` compares the sticker photos of both sides. What it returns also gets the photos `reconcile` restores.
  */
 export async function restoreLesson(
   { lesson, drawings, attempt, damaged, step: incomingStep }: IncomingLesson,
   io: LessonRestoreIO,
   reconcile: (incoming: SavedPracticeSession, local: SavedPracticeSession | null) => Promise<ReconciledDrawing>,
   report: (drawing: SavedPracticeSession, result: ReconciledDrawing | 'conflict') => void,
-  reportLesson: () => void,
+  reportLesson: (restarted: boolean) => void,
+  identifyPhotos: (here: readonly SavedPracticeSession[], incoming: readonly SavedPracticeSession[]) => Promise<StickerPhotos>,
 ) {
   const slotId = lessonSlotId(lesson.id)
   const before = new Map<string, LessonRecordState>()
@@ -71,7 +75,7 @@ export async function restoreLesson(
     return drawing
   }
 
-  const progress = await io.readLessonProgress()
+  const progress = await io.readLessonProgress(lesson.id)
   const placeBefore = lessonPlace(progress, lesson.id)
   const here = await read(slotId)
   // Every archive of the lesson, after the restore. An attempt can have more than one (`placeForArchive`).
@@ -86,6 +90,10 @@ export async function restoreLesson(
     archives.push(current)
     kept.push({ id, drawing: current })
   }
+  const photos = await identifyPhotos(here ? [here, ...archives] : archives, drawings)
+  const samePhoto = samePhotoIn(photos)
+  // For a drawing that goes through `reconcile`, which gives the one that stays the photo it lacks or says it can't.
+  const sameOrMissing: SamePhoto = (there, mine) => photos[there] === null || samePhoto(there, mine)
   const keptOf = (createdAt: string) => kept.filter(({ drawing }) => drawing.createdAt === createdAt)
   const slotUnreadable = before.get(slotId) === unreadableLessonRecord
   const side = lessonSide({ slot: here, archives, ...placeBefore })
@@ -115,24 +123,24 @@ export async function restoreLesson(
   const results: [SavedPracticeSession, ReconciledDrawing | 'conflict'][] = []
   let slot = role.active === 'incoming' ? null : role.active === 'conflict' ? here : local.slot
   // One attempt that went on apart: the newer version is in the lesson, and the other is a picture of its own unless the
-  // newer one shows all of it.
+  // newer one shows all of it. A photo from the backup can also replace one here that can't be read for now.
   const sameSlot = role.active === 'same' && incoming.slot !== null
-  const replacesSlot = role.active === 'incoming' || (sameSlot && fromBackup!.newer)
+  const replacesSlot = role.active === 'incoming' || (sameSlot && fromBackup!.session !== null)
   let step = placeBefore.step
 
   const theirIds = new Set(theirs.map(({ sessionId }) => sessionId))
   const isTaken = (id: string) => before.has(id) || theirIds.has(id) || kept.some((archive) => archive.id === id)
 
   // This device's drawing leaves the slot: it goes to My drawings, unless what stays already has all of it.
-  if (replacesSlot && local.slot && hasDrawingContent(local.slot) && !(sameSlot && keepsEveryMark(incoming.slot!, local.slot, true))) {
+  if (replacesSlot && local.slot && hasDrawingContent(local.slot) && !(sameSlot && keepsEveryMark(fromBackup!.session ?? local.slot, local.slot, true, samePhoto))) {
     const leaving = local.slot
-    const place = placeForArchive(leaving, keptOf(leaving.createdAt))
+    const place = placeForArchive(leaving, keptOf(leaving.createdAt), undefined, undefined, samePhoto)
     if (place.kind === 'replace') place.archive.drawing = leaving
     if (place.kind !== 'own') place.archive.needed = true
     if (place.kind === 'own') {
       // At the ID of the backup's own earlier copy, if it has one, so both devices keep one archive up to date.
-      const copy = theirs.find((drawing) => !before.has(drawing.sessionId) && isSameLessonDrawing(drawing, leaving) && keepsEveryMark(leaving, drawing)
-        && (isNewerDrawing(leaving, drawing) || keepsEveryMark(drawing, leaving)))
+      const copy = theirs.find((drawing) => !before.has(drawing.sessionId) && drawing.createdAt === leaving.createdAt && sharesAttempt(local, incoming, leaving.createdAt)
+        && keepsEveryMark(leaving, drawing, false, sameOrMissing) && (isNewerDrawing(leaving, drawing) || keepsEveryMark(drawing, leaving, false, sameOrMissing)))
       const own = copy ? { ...leaving, sessionId: copy.sessionId } : await asOwnArchive(leaving, slotId, isTaken)
       kept.push({ id: own.sessionId, drawing: own, needed: true })
     }
@@ -140,7 +148,7 @@ export async function restoreLesson(
 
   const unchanged: ReconciledDrawing = { outcome: 'unchanged', session: null, newer: false, withoutPhoto: new Set() }
   const sameContent = (a: SavedPracticeSession, b: SavedPracticeSession | null | undefined) =>
-    Boolean(b) && lessonDrawingOrigin(a) === lessonDrawingOrigin(b!)
+    Boolean(b) && lessonDrawingOrigin(a) === lessonDrawingOrigin(b!) && keepsEveryMark(b!, a, false, samePhoto)
 
   /**
    * A drawing whose attempt isn't active here. Every picture is kept outside the lesson, and its newest whole version
@@ -152,19 +160,22 @@ export async function restoreLesson(
     if (leaveOut) return [here, ...keptOf(drawing.createdAt).map((archive) => archive.drawing)].some((known) => sameContent(drawing, known)) ? unchanged : 'conflict'
     // The backup only shows that it was archived once, not that this device's lesson was started over. Or only the time
     // matches, and then it isn't put next to the lesson as if they were one attempt.
-    const unrelated = !sharesAttempt(local, incoming, drawing.createdAt)
+    const unrelated = !canJoinLesson(local, incoming, drawing.createdAt)
     if (slot?.createdAt === drawing.createdAt && (unrelated || (incoming.slot?.createdAt !== drawing.createdAt && !keptOf(drawing.createdAt).length))) {
       return sameContent(drawing, slot) ? unchanged : 'conflict'
     }
     if (role.active === 'conflict' && unrelated && keptOf(drawing.createdAt).some(({ added }) => !added)) return 'conflict'
     const known = keptOf(drawing.createdAt).filter((archive) => id === undefined || !archive.added)
-    const place = placeForArchive(drawing, known, id, id === undefined ? undefined : theirIds)
+    const place = placeForArchive(drawing, known, id, id === undefined ? undefined : theirIds, sameOrMissing)
     if (place.kind !== 'own') {
       // An archive that has every mark can still lack a photo the backup has, whichever of them is newer.
       const version = place.kind === 'held' ? { ...drawing, updatedAt: place.archive.drawing.updatedAt } : drawing
       const result = await reconcile(version, place.archive.drawing)
-      // Newer, but without a photo the archive here still has: neither has everything, so both stay.
-      if (result.outcome !== 'skipped') {
+      // Newer, but without a photo the archive here still has: neither has everything, so both stay. The same when the
+      // photo it lacked went to another of its stickers.
+      const whole = result.session ?? place.archive.drawing
+      const keepsBoth = keepsEveryMark(whole, version, true, samePhoto) && (place.kind === 'held' || keepsEveryMark(whole, place.archive.drawing, true, samePhoto))
+      if (result.outcome !== 'skipped' && keepsBoth) {
         if (place.archive.id !== id) place.archive.needed = true
         if (result.session) place.archive.drawing = result.session
         return result
@@ -187,7 +198,7 @@ export async function restoreLesson(
     const drawing = incoming.slot
     let result: ReconciledDrawing | 'conflict'
     if (role.active === 'conflict') {
-      const shown = !incoming.problem && keptOf(drawing.createdAt).some((archive) => keepsEveryMark(archive.drawing, drawing))
+      const shown = !incoming.problem && keptOf(drawing.createdAt).some((archive) => keepsEveryMark(archive.drawing, drawing, false, samePhoto))
       result = sameContent(drawing, here) || shown ? unchanged : 'conflict'
     }
     else if (role.active === 'local') result = await keepArchived(drawing)
@@ -197,7 +208,7 @@ export async function restoreLesson(
       if (role.active === 'incoming') step = incoming.problem ? 0 : incoming.step ?? 0
       // One attempt: the step goes with the version that won. The same revision on both sides has seen both steps.
       else if (result.newer) step = incoming.step ?? step ?? 0
-      else if (local.slot && !keepsEveryMark(local.slot, drawing, true)) result = await keepArchived(drawing)
+      else if (slot && !keepsEveryMark(slot, drawing, true, samePhoto)) result = await keepArchived(drawing)
       else if (drawing.updatedAt === local.slot?.updatedAt) step = Math.max(step ?? 0, incoming.step ?? 0)
     }
     results.push([drawing, result])
@@ -248,7 +259,7 @@ export async function restoreLesson(
         from: here?.createdAt ?? null, to: open,
         state: unreadable ? unreadableLessonRecord : slot && io.drawingDigest({ ...slot, sessionId: slotId }),
       },
-      progress: { before: placeBefore, after: placeAfter, completed },
+      progress: { before: placeBefore, after: placeAfter, completed }, ...(Object.keys(photos).length ? { photos } : {}),
     })
   }
   // A change that contradicts itself is a conflict like any other: only what was already here is still here.
@@ -258,5 +269,5 @@ export async function restoreLesson(
   // A damaged record can't say that the lesson was started over, so only drawings can be left out, and those are reported
   // above. Without any, the record was all there was.
   const restartLeftOut = role.active === 'conflict' && !incoming.slot && (!incoming.problem || drawings.length === 0)
-  if ((restartLeftOut || !committed) && !reported.some(([, result]) => result === 'conflict')) reportLesson()
+  if ((restartLeftOut || !committed) && !reported.some(([, result]) => result === 'conflict')) reportLesson(restartLeftOut && !incoming.problem)
 }

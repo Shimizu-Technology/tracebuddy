@@ -4,7 +4,8 @@
 import { undatedDrawingTime } from '../../practiceStorageModel'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { laterRevision, lessonArchiveId } from '../features/learn/lessonPractice'
-import { continuesDrawing } from './drawingSession'
+import { continuesDrawing, isSamePhotoFile } from './drawingSession'
+import type { SamePhoto } from './drawingSession'
 import { keepsEveryMark } from './lessonArtworkInvariant'
 
 /** `needed`: another drawing was left out because this archive has its marks, so only one that shows them all may replace it. */
@@ -28,22 +29,23 @@ const markCount = ({ strokes, stickers, stamp }: SavedPracticeSession) => stroke
  * `archives` are the archives of the drawing's own attempt. `id` is the drawing's ID when it is an archive itself. An ID
  * alone proves nothing, because two devices can give different pictures the same one. With the marks it can show that the
  * one here is an earlier version of the same picture. `reserved` IDs belong to other archives in the same backup, so this
- * drawing may not take their place.
+ * drawing may not take their place. `samePhoto`: what is known about the stickers' photos.
  */
 export function placeForArchive(
   drawing: SavedPracticeSession, archives: readonly LessonArchive[], id?: string, reserved: ReadonlySet<string> = new Set(),
+  samePhoto: SamePhoto = isSamePhotoFile,
 ): ArchivePlace {
   // The one with its ID first, then the fullest, which is the closest to it.
   const ordered = [...archives].sort((a, b) => Number(b.id === id) - Number(a.id === id) || markCount(b.drawing) - markCount(a.drawing))
   // The earlier version of this picture. That is the closest one: an earlier restore can have left the archive at its ID as
   // it was, and put the version after that at another ID.
-  const earlier = ordered.filter((archive) => continuesDrawing(drawing, archive.drawing))
+  const earlier = ordered.filter((archive) => continuesDrawing(drawing, archive.drawing, samePhoto))
   const closest = earlier.some((archive) => archive.id === id)
     ? earlier.reduce((best, archive) => markCount(archive.drawing) > markCount(best.drawing) ? archive : best) : undefined
   const replaces = (archive: LessonArchive) => (archive.id === id || !reserved.has(archive.id))
-    && isNewerDrawing(drawing, archive.drawing) && keepsEveryMark(drawing, archive.drawing, archive === closest && !archive.needed)
+    && isNewerDrawing(drawing, archive.drawing) && keepsEveryMark(drawing, archive.drawing, archive === closest && !archive.needed, samePhoto)
 
-  const holder = ordered.find((archive) => keepsEveryMark(archive.drawing, drawing, archive.id === id) && !replaces(archive))
+  const holder = ordered.find((archive) => keepsEveryMark(archive.drawing, drawing, archive.id === id, samePhoto) && !replaces(archive))
   if (holder) return { kind: 'held', archive: holder }
   const older = (closest && replaces(closest) ? closest : undefined) ?? ordered.find(replaces)
   return older ? { kind: 'replace', archive: older } : { kind: 'own' }

@@ -6,9 +6,9 @@
 // write. An older app ignores it and drops it on its next progress write, which leaves exactly what that app always had.
 import { drawingLessonById } from '../../../shared/lessons/drawingLessons'
 import type { LearningProgress } from '../../../shared'
-import { undatedDrawingTime } from '../../practiceStorageModel'
+import { momentAfter, savedTime, undatedDrawingTime } from '../../practiceStorageModel'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
-import { lessonArchiveId } from '../features/learn/lessonPractice'
+import { hasDrawingContent } from './drawingSession'
 import { keepsEveryMark } from './lessonArtworkInvariant'
 import { digestReplayPayload } from './libraryReplay'
 import { parseLearningProgress } from './localSettings'
@@ -33,7 +33,8 @@ export type LessonProgress = LearningProgress & {
 export type LessonPlace = { step?: number; record?: LessonAttemptRecord }
 
 const maxEndedAttempts = 100
-const archivePattern = /^keepsake-(lesson:.+?)-(\d{4}-\d\d-\d\dT[\d:.]+Z)-(\d{4}-\d\d-\d\dT[\d:.]+Z)$/
+// New IDs always end in Z (`savedTime`). Older apps copied a restored drawing's own spelling, which can have an offset.
+const archivePattern = /^keepsake-(lesson:.+?)-((?:\d{4}|[+-]\d{6})-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:?\d\d))-((?:\d{4}|[+-]\d{6})-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:?\d\d))$/
 
 const isTime = (value: unknown): value is string => typeof value === 'string' && value.length <= 40 && Number.isFinite(Date.parse(value))
 const isId = (value: unknown): value is string => typeof value === 'string' && /^[a-zA-Z0-9:._-]{1,160}$/.test(value)
@@ -53,12 +54,13 @@ export function parseLessonAttemptRecord(value: unknown): LessonAttemptRecord | 
     if (!ref || !isId(ref.id) || !isOrigin(ref.origin)) return null
     if (ref.drawing !== null && !isTime(ref.drawing)) return null
     if (ref.updatedAt !== null && !isTime(ref.updatedAt)) return null
-    if (ids.has(ref.id) || (ref.drawing !== null && times.has(ref.drawing))) return null
+    const drawing = ref.drawing && savedTime(ref.drawing)
+    if (ids.has(ref.id) || (drawing !== null && times.has(drawing))) return null
     ids.add(ref.id)
-    if (ref.drawing !== null) times.add(ref.drawing)
-    refs.push({ id: ref.id, drawing: ref.drawing, updatedAt: ref.updatedAt, ...(ref.origin ? { origin: ref.origin } : {}) })
+    if (drawing !== null) times.add(drawing)
+    refs.push({ id: ref.id, drawing, updatedAt: ref.updatedAt && savedTime(ref.updatedAt), ...(ref.origin ? { origin: ref.origin } : {}) })
   }
-  return { active: { id: active.id, startedAt: active.startedAt, ...(active.origin ? { origin: active.origin } : {}) }, ended: refs }
+  return { active: { id: active.id, startedAt: savedTime(active.startedAt), ...(active.origin ? { origin: active.origin } : {}) }, ended: refs }
 }
 
 /** Attempt IDs are random, so lessons that share one were mixed up. (A name made from a creation time can repeat.) */
@@ -77,8 +79,9 @@ function lessonsSharingAttempts(records: Iterable<readonly [lessonId: string, re
 }
 
 function parseUnfinishedLesson(value: unknown): UnfinishedLesson | null {
-  const { action, drawing, before } = (value ?? {}) as { action?: unknown; drawing?: unknown; before?: LessonPlace }
-  if (!isTime(drawing)) return null
+  const { action, drawing: saidDrawing, before } = (value ?? {}) as { action?: unknown; drawing?: unknown; before?: LessonPlace }
+  if (!isTime(saidDrawing)) return null
+  const drawing = savedTime(saidDrawing)
   if (action === 'restart') return { action, drawing }
   if (action !== 'delete' || !before || typeof before !== 'object') return null
   const { step, record: saved } = before
@@ -185,7 +188,13 @@ function newAttemptId() {
 export function lessonArchiveParts(sessionId: string) {
   const match = archivePattern.exec(sessionId)
   const lesson = match && drawingLessonById(match[1].slice('lesson:'.length))
-  return lesson ? { lesson, createdAt: match[2], endedAt: match[3] } : undefined
+  return lesson ? { lesson, createdAt: savedTime(match[2]), endedAt: savedTime(match[3]) } : undefined
+}
+
+/** Whether a record ID is the archive of exactly this revision of a lesson's drawing, however its times are spelled. */
+export function isArchiveIdOf(sessionId: string, slot: SavedPracticeSession) {
+  const parts = lessonArchiveParts(sessionId)
+  return parts !== undefined && slot.sessionId === `lesson:${parts.lesson.id}` && parts.createdAt === savedTime(slot.createdAt) && parts.endedAt === savedTime(slot.updatedAt)
 }
 
 /** What was drawn, without IDs, dates of saving, or photo files: a missing photo doesn't make it another attempt. */
@@ -195,16 +204,22 @@ export function lessonDrawingOrigin(drawing: SavedPracticeSession) {
 }
 
 /**
- * Whether two drawings with one creation time really are one attempt. Time alone could pair two different drawings, so
- * they must also share Draw again's random ID, an origin or a stroke. A hand-drawn stroke never repeats exactly.
+ * Whether two libraries' drawings with one creation time really are one attempt. Time alone could pair two different
+ * drawings, so they must also share Draw again's random ID, an origin or a stroke, or be exactly the same drawing. A
+ * hand-drawn stroke never repeats exactly. Having no strokes shows nothing.
  */
 export function isSameLessonDrawing(a: SavedPracticeSession, b: SavedPracticeSession, attemptA?: AttemptName, attemptB?: AttemptName) {
   if (a.createdAt !== b.createdAt || a.source.drawingId !== b.source.drawingId) return false
   if (attemptA?.id.startsWith(startedIdPrefix) && attemptA.id === attemptB?.id) return true
   if (attemptA?.origin !== undefined && attemptA.origin === attemptB?.origin) return true
-  if (a.createdAt !== undatedDrawingTime && (a.strokes.length === 0 || b.strokes.length === 0)) return true
   const paths = new Set(a.strokes.map(({ path }) => path))
-  return b.strokes.some(({ path }) => paths.has(path))
+  return b.strokes.some(({ path }) => paths.has(path)) || lessonDrawingOrigin(a) === lessonDrawingOrigin(b)
+}
+
+/** The same within one library. One device makes one drawing at a time, so there a drawing without strokes still matches. */
+export function isSameDrawingHere(a: SavedPracticeSession, b: SavedPracticeSession) {
+  const strokeless = a.createdAt !== undatedDrawingTime && (a.strokes.length === 0 || b.strokes.length === 0)
+  return (strokeless && a.createdAt === b.createdAt && a.source.drawingId === b.source.drawingId) || isSameLessonDrawing(a, b)
 }
 
 // --- Draw again and Delete on this device -----------------------------------------------------------------------------
@@ -223,7 +238,7 @@ export function startLessonAttempt(record: LessonAttemptRecord | undefined, draw
     drawing: drawing.createdAt, updatedAt: drawing.updatedAt, ...(origin ? { origin } : {}),
   }
   // Always later than the drawing it replaces, even after the device's clock moved back.
-  const startedAt = new Date(Math.max(now, Date.parse(drawing.updatedAt) + 1)).toISOString()
+  const startedAt = new Date(Math.max(now, momentAfter(drawing.updatedAt))).toISOString()
   const others = record?.ended.filter((ref) => ref !== earlier) ?? []
   return { active: earlier && record ? record.active : { id: newAttemptId(), startedAt }, ended: [...others, ended].slice(-maxEndedAttempts) }
 }
@@ -256,7 +271,7 @@ export function continueLessonAttempt(record: LessonAttemptRecord, drawing: Save
  */
 export function archiveCovers(archive: SavedPracticeSession, slot: SavedPracticeSession) {
   const parts = lessonArchiveParts(archive.sessionId)
-  if (!parts || parts.createdAt !== slot.createdAt || !isSameLessonDrawing(archive, slot) || !keepsEveryMark(archive, slot)) return false
+  if (!parts || parts.createdAt !== slot.createdAt || !isSameDrawingHere(archive, slot) || !keepsEveryMark(archive, slot)) return false
   if (lessonDrawingOrigin(archive) === lessonDrawingOrigin(slot)) return true
   return archive.updatedAt !== parts.endedAt && Date.parse(parts.endedAt) >= Date.parse(slot.updatedAt)
 }
@@ -295,7 +310,7 @@ const revision = (time: string) => Date.parse(time)
 
 /** The empty attempt an older app's Draw again left. Named from what it replaced, so reading it twice agrees. */
 const emptySuccessor = (createdAt: string, endedAt: string) =>
-  ({ id: `after-${createdAt}`, startedAt: new Date(revision(endedAt) + 1).toISOString(), drawing: null })
+  ({ id: `after-${createdAt}`, startedAt: new Date(momentAfter(endedAt)).toISOString(), drawing: null })
 
 export function lessonSide({ slot, archives, record, step, damaged = false }: {
   slot: SavedPracticeSession | null
@@ -318,7 +333,7 @@ export function lessonSide({ slot, archives, record, step, damaged = false }: {
     // means it belongs here, even next to an identical archive: a restore can put it there. The older app can have
     // colored the archive since, as in `readOlderRestartArchiveInQueue`.
     const exact = !record && slot.lessonFinished === true && archives.some((candidate) =>
-      candidate.sessionId === lessonArchiveId(slot) && archiveCovers(candidate, slot))
+      isArchiveIdOf(candidate.sessionId, slot) && archiveCovers(candidate, slot))
     const recorded = !damaged && archives.some(({ createdAt }) => createdAt === slot.createdAt) && endedInRecord(record, slot)
     const covered = recorded && archives.some((candidate) => archiveCovers(candidate, slot))
     if (!damaged && (step ?? 0) === 0 && ((exact && step === 0) || covered)) {
@@ -359,6 +374,11 @@ export function sharesAttempt(a: LessonSide, b: LessonSide, createdAt: string) {
   return drawings(a).some((one) => drawings(b).some((two) => isSameLessonDrawing(one!, two!, attemptOf(a, createdAt), attemptOf(b, createdAt))))
 }
 
+/** Whether the backup's drawing can be put next to the lesson here. A page with nothing on it has nothing to mix up or lose. */
+export function canJoinLesson(local: LessonSide, incoming: LessonSide, createdAt: string) {
+  return sharesAttempt(local, incoming, createdAt) || (local.slot?.createdAt === createdAt && !hasDrawingContent(local.slot))
+}
+
 /** Whether `side` knows the other side's active attempt is over. Unproven: it may be, but the drawings don't agree. */
 function ends(side: LessonSide, other: LessonSide, archiveIsEnough: boolean): 'yes' | 'no' | 'unproven' {
   const attempt = other.active
@@ -392,7 +412,7 @@ export function decideLessonRole(local: LessonSide, incoming: LessonSide): Lesso
   const here = local.active
   if (!here) return role(overThere === 'yes' || (there.inferred && local.step) ? 'local' : 'incoming')
   if (local.slot && incoming.slot && here.drawing === there.drawing) {
-    return role(sharesAttempt(local, incoming, local.slot.createdAt) ? 'same' : 'conflict')
+    return role(canJoinLesson(local, incoming, local.slot.createdAt) ? 'same' : 'conflict')
   }
   if ((here.drawing === null || there.drawing === null) && here.id === there.id) return role('same')
   const overHere = ends(incoming, local, false)
@@ -495,7 +515,7 @@ export function lessonDrawingRole({ sessionId, createdAt }: SavedPracticeSession
   const lesson = sessionId.startsWith('lesson:') ? drawingLessonById(sessionId.slice('lesson:'.length)) : undefined
   if (lesson) return { lesson, archived: false }
   const archive = lessonArchiveParts(sessionId)
-  return archive?.createdAt === createdAt ? { lesson: archive.lesson, archived: true } : undefined
+  return archive?.createdAt === savedTime(createdAt) ? { lesson: archive.lesson, archived: true } : undefined
 }
 
 /**
@@ -523,11 +543,12 @@ export function exportLessonAttempts({ drawings, progress }: Library) {
 
 /**
  * The records a backup carries, checked against its own drawings. One that is damaged or disagrees is listed in
- * `damaged`, and the restore then treats that lesson as ambiguous. Nothing here rejects the other drawings.
+ * `damaged`, and the restore then treats that lesson as ambiguous. Nothing here rejects the other drawings. `expected`: the
+ * app that wrote the file always writes the section, so without it something is missing.
  */
-export function parseBackupLessonAttempts(value: unknown, drawings: readonly SavedPracticeSession[]) {
+export function parseBackupLessonAttempts(value: unknown, drawings: readonly SavedPracticeSession[], expected = false) {
   const lessonsHere = () => [...new Set(drawings.flatMap((drawing) => lessonDrawingRole(drawing)?.lesson.id ?? []))]
-  if (value === undefined) return { attempts: [], damaged: [] }
+  if (value === undefined && !expected) return { attempts: [], damaged: [] }
   if (!Array.isArray(value) || value.length > 5000) return { attempts: [], damaged: lessonsHere() }
   const attempts = new Map<string, BackupLessonAttempt>()
   const damaged = new Set<string>()
@@ -538,14 +559,16 @@ export function parseBackupLessonAttempts(value: unknown, drawings: readonly Sav
     const record = parseLessonAttemptRecord(item)
     const slot = drawings.find(({ sessionId }) => sessionId === `lesson:${lesson.id}`)
     const named = item.drawing
-    const matches = named === null ? !slot : named?.createdAt === slot?.createdAt && named?.updatedAt === slot?.updatedAt
+    // A new attempt that is still empty says so. Leaving the drawing out doesn't.
+    const matches = slot ? isTime(named?.createdAt) && isTime(named?.updatedAt) && savedTime(named.createdAt) === slot.createdAt && savedTime(named.updatedAt) === slot.updatedAt
+      : named === null
     const validStep = typeof item.step === 'number' && Number.isInteger(item.step) && item.step >= 0 && item.step < lesson.stepCount
     if (!record || !matches || !validStep || attempts.has(lesson.id)
-      || (named && record.ended.some(({ drawing }) => drawing === named.createdAt))) {
+      || (slot && record.ended.some(({ drawing }) => drawing === slot.createdAt))) {
       damaged.add(lesson.id)
       continue
     }
-    attempts.set(lesson.id, { lessonId: lesson.id, step: item.step!, drawing: named ? { createdAt: named.createdAt, updatedAt: named.updatedAt } : null, ...record })
+    attempts.set(lesson.id, { lessonId: lesson.id, step: item.step!, drawing: slot ? { createdAt: slot.createdAt, updatedAt: slot.updatedAt } : null, ...record })
   }
   for (const id of lessonsSharingAttempts([...attempts].map(([id, record]) => [id, record] as const))) damaged.add(id)
   return { attempts: [...attempts.values()].filter(({ lessonId }) => !damaged.has(lessonId)), damaged: [...damaged] }

@@ -172,8 +172,9 @@ export function createPreviousWorkStorage(
     if (await readRecordRawInQueue(id, true) !== null) throw new Error(`Replaced drawing ${id} could not be removed`)
   }
 
-  /** Lessons whose unfinished restore was abandoned, until My drawings has said so. */
+  /** Lessons whose unfinished restore was abandoned, until My drawings has said so, and those the last read reported. */
   const abandonedLessons = new Set<string>()
+  let reportedLessons: string[] = []
 
   const lessonRestore = createLessonRestoreReplay({
     storage,
@@ -379,7 +380,7 @@ export function createPreviousWorkStorage(
       if (barrier.all) return []
     } else if (onUnreadable && abandonedLessons.size > 0) {
       onUnreadable('lesson-conflict')
-      abandonedLessons.clear()
+      reportedLessons = [...abandonedLessons]
     }
     // The old index is only a cache. A missing entry or a failed index write
     // cannot hide a committed drawing, even when the index parses correctly.
@@ -669,6 +670,8 @@ export function createPreviousWorkStorage(
     commitLessonInQueue,
     drawingDigest: (session: SavedPracticeSession) => lessonRestore.digest(session)!,
     deleteSessionInQueue,
+    /** The gallery now shows what its read reported. Until then every read reports it again. */
+    noteLessonConflictShown: () => { reportedLessons.splice(0).forEach((lesson) => abandonedLessons.delete(lesson)) },
     checkLeaseInQueue,
     writeLeasedInQueue,
     clearAllSessionsInQueue,

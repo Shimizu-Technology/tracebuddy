@@ -9,15 +9,20 @@
 // one stays asks `keepsEveryMark` first. If it says no, both stay: two pictures from one attempt are fine, a lost one isn't.
 //
 // An undo leaves no trace. A version with fewer marks can come from an undo, or from a device that never had them, so it
-// never replaces the one that has them. Erasing does leave a trace, because the eraser is a stroke of its own.
+// never replaces the one that has them. Erasing does leave a trace, because the eraser is a stroke of its own. But undoing the
+// eraser brings the ink back, so only the later of two versions can say that it was erased.
+//
+// A sticker's photo is part of the mark. Two photos count as one only when something shows that they are.
 import type { SavedPracticeSession } from '../../practiceStorageModel'
-import { continuesDrawing, hasDrawingContent, holdsDrawing } from './drawingSession'
+import { continuesDrawing, hasDrawingContent, holdsDrawing, isSamePhotoFile } from './drawingSession'
+import type { SamePhoto } from './drawingSession'
 
 /**
  * Whether `goes` can go because `stays` is there. `samePicture`: both are versions of one picture (the lesson's drawing, or
  * one archive), so what was erased in the later one was erased on purpose. Between two pictures nothing says that the child
- * meant both.
+ * meant both. `samePhoto`: what is known about their stickers' photos. On one device, one file is one photo.
  */
-export function keepsEveryMark(stays: SavedPracticeSession, goes: SavedPracticeSession, samePicture = false) {
-  return !hasDrawingContent(goes) || holdsDrawing(stays, goes) || (samePicture && continuesDrawing(stays, goes))
+export function keepsEveryMark(stays: SavedPracticeSession, goes: SavedPracticeSession, samePicture = false, samePhoto: SamePhoto = isSamePhotoFile) {
+  const isLater = Date.parse(stays.updatedAt) >= Date.parse(goes.updatedAt)
+  return !hasDrawingContent(goes) || holdsDrawing(stays, goes, samePhoto) || (samePicture && isLater && continuesDrawing(stays, goes, samePhoto))
 }

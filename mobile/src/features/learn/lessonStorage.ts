@@ -3,8 +3,8 @@ import { operationGuard } from '../../../practiceOperations'
 import type { OperationGuard } from '../../../practiceOperations'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import {
-  archiveCovers, continueLessonAttempt, deleteLessonAttempt, endedInRecord, isSameLessonDrawing, lessonArchiveParts, lessonPlace, parseLessonProgress,
-  settleUnfinishedLesson, startLessonAttempt, withLessonRecord, withUnfinishedLesson,
+  archiveCovers, continueLessonAttempt, deleteLessonAttempt, endedInRecord, isArchiveIdOf, isSameDrawingHere, lessonArchiveParts, lessonPlace,
+  parseLessonProgress, settleUnfinishedLesson, startLessonAttempt, withLessonRecord, withUnfinishedLesson,
 } from '../../data/lessonAttempts'
 import type { LessonProgress } from '../../data/lessonAttempts'
 import {
@@ -41,7 +41,7 @@ async function clearUnfinishedInQueue(lesson: LessonId) {
 
 /** `archive` was made from the slot as it is now, and still has everything in it. It may have been colored since. */
 const isArchiveOf = (archive: SavedPracticeSession, slot: SavedPracticeSession) => archiveCovers(archive, slot)
-  || (archive.sessionId === lessonArchiveId(slot) && drawingSignature({ ...archive, sessionId: slot.sessionId }) === drawingSignature(slot))
+  || (isArchiveIdOf(archive.sessionId, slot) && drawingSignature({ ...archive, sessionId: slot.sessionId }) === drawingSignature(slot))
 
 /**
  * An older app's Draw again, which kept no record, that stopped between its archive and emptying the slot. All three have
@@ -49,11 +49,16 @@ const isArchiveOf = (archive: SavedPracticeSession, slot: SavedPracticeSession) 
  * less is left alone: an archive that can't be read never justifies removing, or holding back, the readable copy.
  */
 async function readOlderRestartArchiveInQueue(drawing: SavedPracticeSession) {
-  const archive = await previousWorkStorage.readSessionInQueue(lessonArchiveId(drawing)).catch((error: unknown) => {
-    if (isRecordReadError(error)) return null
-    throw error
-  })
-  return archive && isArchiveOf(archive, drawing) ? archive : null
+  // Its own ID first. An older app can have spelled the same times another way.
+  const ids = new Set([lessonArchiveId(drawing), ...(await previousWorkStorage.listSessionIdsInQueue()).filter((id) => isArchiveIdOf(id, drawing))])
+  for (const id of ids) {
+    const archive = await previousWorkStorage.readSessionInQueue(id).catch((error: unknown) => {
+      if (isRecordReadError(error)) return null
+      throw error
+    })
+    if (archive && isArchiveOf(archive, drawing)) return archive
+  }
+  return null
 }
 
 /**
@@ -71,7 +76,7 @@ async function readAttemptArchivesInQueue(lesson: LessonId, drawing: SavedPracti
       exists ||= !isUnreadableDrawingRecordError(error)
       return null
     })
-    if (!archive || !isSameLessonDrawing(archive, drawing)) continue
+    if (!archive || !isSameDrawingHere(archive, drawing)) continue
     exists = true
     if (archiveCovers(archive, drawing) && (!whole || Date.parse(archive.updatedAt) > Date.parse(whole.updatedAt))) whole = archive
   }
@@ -291,13 +296,14 @@ export function restartSavedLesson(lesson: DrawingLesson, lease: DrawingLease, a
     if (!committed && lease.base !== null) return 'revoked'
     if (committed) {
       if (!await preserveLessonDrawing(previousWorkStorage, committed, isCurrent, () => resetProgress(committed))) return 'revoked'
+      leaseAfterOwnRemoval(lease) // The drawing is gone, whether or not this player still owns the lesson.
       await clearUnfinishedInQueue(lesson)
     } else {
       await resetProgress(null)
       if (!isCurrent()) return 'revoked'
+      leaseAfterOwnRemoval(lease)
     }
-    leaseAfterOwnRemoval(lease)
-    return 'current'
+    return isCurrent() ? 'current' : 'revoked'
   }))
 }
 

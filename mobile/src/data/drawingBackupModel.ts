@@ -11,6 +11,7 @@ import { lessonArchiveParts, lessonDrawingRole, parseBackupLessonAttempts } from
 import type { BackupLessonAttempt } from './lessonAttempts'
 import { restoreLesson } from './lessonRestore'
 import type { IncomingLesson, LessonRestoreIO, ReconciledDrawing } from './lessonRestore'
+import type { StickerPhotos } from './lessonRestoreReplay'
 import { mapDrawingImageUris, drawingImageUris } from './practiceImageCleanup'
 import type { DrawingImageKind } from './practiceImageCleanup'
 import { drawingImageFolders } from './practiceSource'
@@ -196,7 +197,7 @@ export function parseDrawingBackup(raw: string): DrawingBackup {
     ids.add(drawing.sessionId)
     return drawing
   })
-  const lessons = parseBackupLessonAttempts(data.lessonAttempts, drawings)
+  const lessons = parseBackupLessonAttempts(data.lessonAttempts, drawings, typeof data.envelopeVersion === 'number' && data.envelopeVersion >= backupEnvelopeVersion)
   const progress = object(data.progress)
   const steps = object(progress.stepByLessonId)
   stringList(progress.completedLessonIds)
@@ -283,6 +284,8 @@ export type DrawingRestoreResult = {
   conflicts: number
   /** Of those, lessons the backup has no drawing to leave out for: it only says the lesson was started over. */
   restartConflicts: number
+  /** The same, but the lesson's record in the backup is damaged, so it doesn't say that either. Only set when there are some. */
+  recordConflicts?: number
   /** Of the drawings here that the backup covers, those still without a photo. */
   incomplete: number
   /** Photos the backup couldn't supply for skipped and incomplete drawings. */
@@ -305,6 +308,8 @@ type DrawingRestoreIO = LessonRestoreIO & {
   writeImage: (image: BackupImage, kind: DrawingImageKind) => Promise<string>
   /** Whether the file is there and holds a whole picture. `written` is what this restore just wrote to it. */
   isImageReadable: (uri: string, written?: string) => Promise<boolean>
+  /** Whether there is no whole picture any more. False when that can't be told: then nothing may be dropped because of it. */
+  isImageLost: (uri: string) => Promise<boolean>
   /** Whether the file holds exactly these bytes. Null asks whether there is no file. */
   hasImage: (uri: string, base64: string | null) => Promise<boolean>
   writeSettings: (contents: DrawingBackupSettings) => Promise<void>
@@ -374,6 +379,41 @@ export async function mergeDrawingBackup(backup: DrawingBackup, io: DrawingResto
       restoredImages.set(key, restored)
     }
     return restored
+  }
+
+  /**
+   * Which of a lesson's sticker photos are the same, by what is in them. The backup can have one photo twice, and a photo
+   * restored here before has a new file name. One that is here already isn't written again.
+   */
+  async function identifyPhotos(here: readonly SavedPracticeSession[], incoming: readonly SavedPracticeSession[]) {
+    const photos: StickerPhotos = {}
+    const addresses = (drawings: readonly SavedPracticeSession[]) =>
+      [...new Set(drawings.flatMap(({ stickers }) => stickers.flatMap(({ kind, uri }) => kind === 'image' && uri !== undefined ? [uri] : [])))]
+    const refs = addresses(incoming)
+    if (refs.length === 0) return photos
+    for (const uri of addresses(here)) {
+      photos[uri] = uri
+      if (!await isReadable(uri)) {
+        if (await io.isImageLost(uri)) photos[uri] = null
+        continue
+      }
+      for (const ref of refs) {
+        const { base64 } = backupImage(ref)
+        if (base64 === null || !await io.hasImage(uri, base64)) continue
+        // Two files here can hold one photo. Either will do for the backup's.
+        photos[uri] = photos[ref] ??= uri
+        if (!restoredImages.has(`drawing:${ref}`)) restoredImages.set(`drawing:${ref}`, { uri, readable: true })
+        break
+      }
+    }
+    for (const ref of refs) {
+      const { base64 } = backupImage(ref)
+      const twin = refs.find((other) => photos[other] && backupImage(other).base64 === base64)
+      const { uri, readable } = await restoreImage(ref, 'drawing')
+      photos[ref] = !readable && await io.isImageLost(uri) ? null : twin ? photos[twin] : ref
+      photos[uri] = photos[ref]
+    }
+    return photos
   }
 
   /** The backup's version of a drawing against the one here, with its photos written but not the drawing itself. */
@@ -452,15 +492,18 @@ export async function mergeDrawingBackup(backup: DrawingBackup, io: DrawingResto
       if (outcome === 'conflict') result.conflicts += 1
       else report(drawing, drawing.sessionId, outcome)
       result.unfinished -= 1
-    }, () => {
+    }, (restarted) => {
       result.conflicts += 1
-      result.restartConflicts += 1
-    })
+      if (restarted) result.restartConflicts += 1
+      else result.recordConflicts = (result.recordConflicts ?? 0) + 1
+    }, identifyPhotos)
     restored.add(incoming.lesson.id)
   }
 
   /** Steps of lessons nothing was drawn in. Any other step belongs to one attempt and isn't merged on its own. */
   async function settingsWithoutLessonSteps(): Promise<DrawingBackupSettings> {
+    // A restored lesson can have gone on with a drawing whose Draw again never finished, so that is over too.
+    for (const id of restored) await io.readLessonProgress(id)
     const attempts = (await io.readLessonProgress()).lessonAttempts?.byLessonId ?? {}
     const drawn = new Set([...restored, ...Object.keys(attempts), ...(backup.damagedLessons ?? [])])
     for (const id of await io.listDrawingIds()) {

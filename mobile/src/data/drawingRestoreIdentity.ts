@@ -1,8 +1,11 @@
 // Which drawing on this device a backup's drawing is. Most IDs name one drawing. An ID made from a 1.1 autosave key
 // doesn't: it keeps 150 characters with the unusual ones replaced, and it is the same for every device that saved that
 // picture. A drawing at such an ID is the backup's drawing only when its content shows it.
+// A lesson archive's ID belongs to its lesson (lessonRestore.ts). A drawing that has one but isn't that archive gets an ID of
+// its own, so it never takes the place of a lesson's picture.
 import { undatedDrawingTime } from '../../practiceStorageModel'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
+import { lessonArchiveParts, lessonDrawingRole } from './lessonAttempts'
 import { digestReplayPayload } from './libraryReplay'
 import { mapDrawingImageUris } from './practiceImageCleanup'
 import { isUnreadableDrawingRecordError } from './previousWorkRecord'
@@ -89,8 +92,9 @@ export function createDrawingRestorePlaces(io: {
 
   async function locate(drawing: SavedPracticeSession): Promise<DrawingRestorePlace> {
     const id = drawing.sessionId
-    const local = await read(id)
-    if (!idCanBeShared(id)) return { id, local: local === 'unreadable' ? null : local }
+    const reserved = lessonArchiveParts(id) !== undefined && !lessonDrawingRole(drawing)
+    const local = reserved ? 'unreadable' : await read(id)
+    if (!reserved && !idCanBeShared(id)) return { id, local: local === 'unreadable' ? null : local }
     if (local && local !== 'unreadable' && await sameDrawing(local, drawing, io.isSamePhoto)) return { id, local }
 
     // Look at every copy even when this ID is free: its first owner may have been deleted since.

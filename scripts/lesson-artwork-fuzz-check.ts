@@ -1,7 +1,7 @@
 // Random sequences on two devices against the one rule for lesson artwork (lessonArtworkInvariant.ts): a mark a child made
 // is never removed from every picture on a device unless the child removed it, by undo, erase or Delete, on that picture.
 // Each picture is checked whole: its strokes in order (also the ones under an eraser), their lesson steps, where its stickers
-// are, and its stamp.
+// are, what their photos show, and its stamp.
 // The real storage, lesson, library and backup modules run over in-memory fakes. A relaunch is a fresh set of modules.
 // Synthetic data only. No device render.
 //
@@ -19,7 +19,8 @@ import { lessonArchiveParts, parseLessonAttemptRecord, parseLessonProgress } fro
 import { openDrawingLease, previousWorkSessionKey } from '../mobile/src/data/previousWork'
 import { learningProgressKey } from '../mobile/src/data/storageKeys'
 import { lessonArchiveId, lessonSessionId, undoLessonStroke } from '../mobile/src/features/learn/lessonPractice'
-import { backupJson, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
+import { png } from './image-fixtures'
+import { backupJson, docs, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
 import { olderApp } from './older-app'
 
 // --- Time -------------------------------------------------------------------------------------------------------------------
@@ -53,13 +54,42 @@ const stroke = (mark: number, lessonStep: number, mode: 'draw' | 'erase' = 'draw
   path: `M ${mark} 0 L ${mark} 9`, color: '#18243A', width: 4, opacity: 1, mode, lessonStep,
 })
 const sticker = (mark: number): PracticeSticker => ({ stickerId: 'star', kind: 'shape', label: `${mark}`, x: 1, y: 1, width: 90, height: 90, rotation: 0, opacity: 1, svg: '<svg/>' })
+/** A sticker with a photo is always the same one in the same place, so only the photo can tell two of them apart. */
+const photoSticker = (uri: string): PracticeSticker => ({ stickerId: 'shell', kind: 'image', label: 'Shell', x: 5, y: 5, width: 90, height: 90, rotation: 0, opacity: 1, uri })
+/** Whole little pictures that differ in their size, in base64. */
+const photoFiles = [1, 2, 3].map((width) => {
+  const bytes = Buffer.from(png, 'base64')
+  bytes[19] = width
+  return bytes.toString('base64')
+})
+/** What the photo at each address shows, on any device or in a backup. Addresses are never used twice. Null: the file is gone. */
+const photoAt = new Map<string, string | null>()
+const isPhotoFile = (uri: string) => uri.startsWith(`${docs}tracebuddy-uploads/`)
+function seePhotos(files: ReadonlyMap<string, string>) {
+  for (const [uri, bytes] of files) if (isPhotoFile(uri)) photoAt.set(uri, bytes)
+}
+/** A backup's drawings, with each photo's address naming what it shows. */
+function drawingsIn(json: string): SavedPracticeSession[] {
+  const { drawings, images } = JSON.parse(json) as { drawings: SavedPracticeSession[]; images: { base64: string | null }[] }
+  return drawings.map((drawing) => ({ ...drawing, stickers: drawing.stickers.map((item) => {
+    if (item.kind !== 'image') return item
+    const bytes = images[Number(item.uri!.split(':')[1])].base64
+    photoAt.set(`backup photo ${bytes}`, bytes)
+    return { ...item, uri: `backup photo ${bytes}` }
+  }) }))
+}
+const photoText = ({ kind, uri }: PracticeSticker) => {
+  if (kind !== 'image') return ''
+  const bytes = photoAt.get(uri!)
+  return bytes ? ` photo ${photoFiles.indexOf(bytes) + 1}` : ' photo gone'
+}
 const stamps = ['star', 'heart', 'sun'] as const
 const markOf = ({ path }: PracticeStroke) => Number(path.split(' ')[1])
 const strokeText = (item: PracticeStroke) => `${item.mode === 'erase' ? 'E' : ''}${markOf(item)}${item.lessonStep ? `/${item.lessonStep}` : ''}`
 /** Everything on a picture. The app draws strokes in this order, erasers included, and the rest on top (SvgPracticeInk.tsx). */
 const strokesOf = ({ strokes }: SavedPracticeSession) => strokes.map((item) => `${strokeText(item)} ${item.color} ${item.width} ${item.opacity}`)
 const onTopOf = ({ stickers, stamp }: SavedPracticeSession) =>
-  [...stickers.map(({ label, x, y, width, height, rotation }) => `sticker ${label} at ${x},${y} ${width}x${height} turned ${rotation}`), ...(stamp ? [`stamp ${stamp}`] : [])]
+  [...stickers.map((item) => `sticker ${item.label} at ${item.x},${item.y} ${item.width}x${item.height} turned ${item.rotation}${photoText(item)}`), ...(stamp ? [`stamp ${stamp}`] : [])]
 const hasMarks = (drawing: SavedPracticeSession) => strokesOf(drawing).length + onTopOf(drawing).length > 0
 const sameMarks = (a: SavedPracticeSession, b: SavedPracticeSession) =>
   JSON.stringify([strokesOf(a), onTopOf(a).sort()]) === JSON.stringify([strokesOf(b), onTopOf(b).sort()])
@@ -67,11 +97,17 @@ const sameMarks = (a: SavedPracticeSession, b: SavedPracticeSession) =>
 /**
  * Whether `goes` is whole in `stays`: every stroke in the same order, every sticker where it was, and the stamp. Nothing it
  * showed may be under a new eraser, unless `stays` is the same picture (the lesson's drawing, or the archive with that ID)
- * with only more on top. An eraser in any other picture is no excuse. This says what the app has to do without using its code.
+ * with only more on top and no older than it: undoing the eraser brings the ink back. An eraser in any other picture is no
+ * excuse. A photo whose file is gone has nothing to lose. This says what the app has to do without using its code.
  */
 function covers(stays: SavedPracticeSession, goes: SavedPracticeSession) {
   const onTop = onTopOf(stays)
-  if (!onTopOf(goes).every((item) => onTop.includes(item) && onTop.splice(onTop.indexOf(item), 1))) return false
+  const gone = / photo gone$/
+  const found = (item: string) => {
+    const same = onTop.indexOf(item)
+    return same >= 0 || !gone.test(item) ? same : onTop.findIndex((other) => other.replace(/ photo \d$/, '') === item.replace(gone, ''))
+  }
+  if (!onTopOf(goes).every((item) => found(item) >= 0 && onTop.splice(found(item), 1))) return false
   const [there, here] = [strokesOf(stays), strokesOf(goes)]
   let next = 0
   for (const item of there) if (item === here[next]) next += 1
@@ -79,24 +115,25 @@ function covers(stays: SavedPracticeSession, goes: SavedPracticeSession) {
   const shown = (list: string[]) => list.slice(list.findLastIndex((item) => item.startsWith('E')) + 1)
   const seen = shown(there)
   if (shown(here).every((item) => seen.includes(item))) return true
-  return stays.sessionId === goes.sessionId && stays.createdAt === goes.createdAt && here.every((item, i) => item === there[i])
+  return stays.sessionId === goes.sessionId && stays.createdAt === goes.createdAt
+    && Date.parse(stays.updatedAt) >= Date.parse(goes.updatedAt) && here.every((item, i) => item === there[i])
 }
 const missingFrom = (pictures: readonly SavedPracticeSession[], needed: readonly SavedPracticeSession[]) =>
   needed.filter((drawing) => hasMarks(drawing) && !pictures.some((picture) => covers(picture, drawing)))
 const show = (drawing: SavedPracticeSession) =>
-  `${drawing.sessionId === slotId ? 'lesson' : drawing.sessionId.replace(`keepsake-${slotId}-`, 'archive ')} @${drawing.updatedAt}${drawing.lessonFinished ? ' finished' : ''}: ${[...drawing.strokes.map(strokeText), ...drawing.stickers.map(({ label, x, y }) => `s${label}@${x},${y}`), ...(drawing.stamp ? [drawing.stamp] : [])].join(' ')}`
+  `${drawing.sessionId === slotId ? 'lesson' : drawing.sessionId.replace(`keepsake-${slotId}-`, 'archive ')} @${drawing.updatedAt}${drawing.lessonFinished ? ' finished' : ''}: ${[...drawing.strokes.map(strokeText), ...drawing.stickers.map((item) => `s${item.label}@${item.x},${item.y}${photoText(item)}`), ...(drawing.stamp ? [drawing.stamp] : [])].join(' ')}`
 
 // --- A run -------------------------------------------------------------------------------------------------------------------
 type Env = ReturnType<typeof nativeEnv>
-const kinds = ['draw', 'draw on', 'sticker', 'move', 'stamp', 'undo', 'clear', 'erase', 'redraw', 'finish', 'again', 'delete', 'delete all', 'color', 'edit archive',
+const kinds = ['draw', 'draw on', 'sticker', 'move', 'stamp', 'undo', 'clear', 'erase', 'redraw', 'finish', 'again', 'delete', 'delete all', 'color', 'edit archive', 'rub archive', 'undo archive', 'photo', 'photo on archive', 'lose photo',
   'back up', 'older back up', 'damaged back up', 'restore', 'restore twice', 'older draw', 'older finish', 'older again', 'older color', 'older step', 'relaunch', 'clock', 'tear', 'mend'] as const
 type Kind = typeof kinds[number]
 const weights: Record<Kind, number> = {
-  draw: 10, 'draw on': 4, sticker: 2, move: 2, stamp: 3, undo: 4, clear: 1, erase: 3, redraw: 2, finish: 6, again: 9, delete: 4, 'delete all': 1, color: 6, 'edit archive': 5,
+  draw: 10, 'draw on': 4, sticker: 2, move: 2, stamp: 3, undo: 4, clear: 1, erase: 3, redraw: 2, finish: 6, again: 9, delete: 4, 'delete all': 1, color: 6, 'edit archive': 5, 'rub archive': 2, 'undo archive': 2, photo: 3, 'photo on archive': 2, 'lose photo': 1,
   'back up': 12, 'older back up': 3, 'damaged back up': 2, restore: 16, 'restore twice': 4,
   'older draw': 3, 'older finish': 1, 'older again': 2, 'older color': 2, 'older step': 2, relaunch: 3, clock: 5, tear: 1, mend: 2,
 }
-type Fault = { kind: 'stop' | 'one' | 'full' | 'lost' | 'read slot' | 'read archive' | 'look'; at: number }
+type Fault = { kind: 'stop' | 'one' | 'full' | 'lost' | 'read slot' | 'read archive' | 'read photo' | 'look'; at: number }
 /** Everything a step needs, decided up front, so a failing run can leave steps out and still mean the same. */
 type Step = { kind: Kind; device: 0 | 1; pick: number; fault?: Fault }
 type Device = {
@@ -134,6 +171,7 @@ function inject(env: Env, { kind, at: when }: Fault, pick: number) {
   }
   if (kind === 'lost') env.faults.moveLost = fails
   if (kind === 'read slot') env.faults.readFails = (uri) => uri.startsWith(fileOf(slotId))
+  if (kind === 'read photo') env.faults.readFails = isPhotoFile
   if (kind === 'look') env.faults.infoFails = (uri) => uri.startsWith(recordRoot) && fails()
   if (kind === 'read archive') {
     const file = at([...env.files.keys()].filter((uri) => uri.startsWith(`${recordRoot}keepsake`)).sort(), pick)
@@ -156,6 +194,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
 
   /** What a family finds on this device after a relaunch, without changing what is on it. */
   async function look(device: Device) {
+    seePhotos(device.files)
     const env = copyOf(device)
     const gallery = await withinTurns(env.galleryDrawings(), 'My drawings')
     const learn = await withinTurns(nativeEnv(env).lessons.readLessonAttempt(fish), 'Learn').then(({ drawing }) => ({ drawing }), (error: Error) => ({ error }))
@@ -218,6 +257,13 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
         if (how === 'erase') return { strokes: [...strokes, stroke(mark += 1, lessonStep, 'erase')] }
         if (how === 'redraw') return { strokes: [stroke(mark += 1, lessonStep)], stickers: [] }
         if (how === 'move' && stickers.length) return { stickers: [...stickers.slice(0, -1), { ...stickers.at(-1)!, x: mark += 1, y: lessonStep, rotation: lessonStep }] }
+        if (how === 'photo') {
+          // The same sticker with another photo in it, or the first one.
+          const uri = `${docs}tracebuddy-uploads/photo-${mark += 1}.png`
+          device.files.set(uri, at(photoFiles, (pick * 389) % 1)!)
+          seePhotos(device.files)
+          return { stickers: [...stickers.filter((item) => item.kind !== 'image'), photoSticker(uri)] }
+        }
         if (how === 'sticker' || how === 'move') return { stickers: [...stickers, sticker(mark += 1)] }
         if (how === 'stamp') return { stamp: toggleStamp(stamp, at(stamps, pickToo)!) }
         return { strokes: [...strokes, stroke(mark += 1, lessonStep)] }
@@ -229,11 +275,11 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
     /** The last edit was saved. */
     const published = () => { outcome.edits.at(-1)!.saved = true }
 
-    if (['draw', 'draw on', 'sticker', 'move', 'stamp', 'undo', 'clear', 'erase', 'redraw', 'finish'].includes(kind)) {
+    if (['draw', 'draw on', 'sticker', 'photo', 'move', 'stamp', 'undo', 'clear', 'erase', 'redraw', 'finish'].includes(kind)) {
       // `draw on`: the player was open all along, so nothing settled the lesson first.
       const drawing = kind === 'draw on' ? await library.readDrawing(slotId) : (await lessons.readLessonAttempt(fish)).drawing
       // A stamp or a sticker can be all there is.
-      if (!drawing && !['draw', 'draw on', 'stamp', 'sticker'].includes(kind)) return 'nothing to edit'
+      if (!drawing && !['draw', 'draw on', 'stamp', 'sticker', 'photo'].includes(kind)) return 'nothing to edit'
       const next = kind === 'finish' ? edited(drawing!, { lessonFinished: true, finishedAt: new Date().toISOString() }) : edit(drawing ?? newFish(), kind)
       if (kind === 'finish') outcome.edits.push({ from: drawing, to: next, saved: false })
       const lease = openDrawingLease(slotId, drawing)
@@ -247,7 +293,14 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       const drawing = await library.readDrawing(slotId)
       return drawing ? await lessons.restartSavedLesson(fish, openDrawingLease(slotId, drawing), () => true) : 'nothing to start over'
     }
-    if (kind === 'delete' || kind === 'color' || kind === 'edit archive') {
+    if (kind === 'lose photo') {
+      const uri = at([...device.files.keys()].filter(isPhotoFile).sort(), pick)
+      if (!uri) return 'no photo'
+      device.files.delete(uri)
+      photoAt.set(uri, null)
+      return uri
+    }
+    if (kind === 'delete' || kind === 'color' || kind.endsWith(' archive')) {
       const gallery = (await env.galleryDrawings()).sort((a, b) => a.sessionId < b.sessionId ? -1 : 1)
       const picture = at(kind === 'delete' ? gallery : gallery.filter(({ sessionId }) => sessionId !== slotId), pick)
       if (!picture) return 'no picture'
@@ -259,7 +312,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       }
       const open = await lessons.readDrawingToOpen(picture.sessionId)
       if (!open) return 'gone'
-      const next = edit(open, kind === 'color' ? 'draw' : at(['undo', 'erase', 'redraw', 'sticker', 'move', 'stamp'] as const, pickToo)!)
+      const next = edit(open, kind === 'color' ? 'draw' : kind === 'rub archive' ? 'erase' : kind === 'undo archive' ? 'undo' : kind === 'photo on archive' ? 'photo' : at(['undo', 'erase', 'redraw', 'sticker', 'move', 'stamp'] as const, pickToo)!)
       if (await library.saveDrawing(next, openDrawingLease(open.sessionId, open)) === 'saved') published()
       return show(next)
     }
@@ -274,10 +327,11 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
     if (kind === 'older back up') {
       // As an app without attempt records writes it: every drawing it finds, also one a stopped Draw again left.
       const app = olderApp(device)
+      seePhotos(device.files)
       const { completedLessonIds, stepByLessonId } = progressOf(app)
       const older = JSON.parse(await backupJson({
         drawings: await app.native.previousWorkStorage.loadPreviousWorkSessions(), progress: { version: 1, completedLessonIds, stepByLessonId },
-      }))
+      }, async (uri) => ({ extension: 'png', base64: device.files.get(uri) ?? null })))
       delete older.envelopeVersion
       delete older.lessonAttempts
       backups.push(JSON.stringify(older))
@@ -287,11 +341,13 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       const before = (await look(device)).pictures
       await withinTurns(env.backupModule('').shareDrawingBackup(legacySize), 'backup')
       const backup = JSON.parse(env.shared.at(-1)!)
-      const missing = missingFrom(backup.drawings, before)
-      assert.deepEqual(missing.map(show), [], `these are not in the backup:\n  ${backup.drawings.map(show).join('\n  ')}`)
+      const inFile = drawingsIn(env.shared.at(-1)!)
+      const missing = missingFrom(inFile, before)
+      assert.deepEqual(missing.map(show), [], `these are not in the backup:\n  ${inFile.map(show).join('\n  ')}`)
       if (kind === 'damaged back up') {
         const entry = backup.lessonAttempts?.[0]
-        const how = entry ? Math.floor(pick * 5) : 0
+        const how = entry ? Math.floor(pick * 6) : 0
+        if (how === 5) delete backup.lessonAttempts
         if (how === 0) backup.lessonAttempts = 'lost'
         if (how === 1) delete entry.active
         if (how === 2) entry.step = 99
@@ -299,7 +355,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
         if (how === 4) backup.drawings = backup.drawings.filter(({ sessionId }: SavedPracticeSession) => sessionId !== slotId)
       }
       backups.push(JSON.stringify(backup))
-      return `backup ${backups.length - 1}: ${backup.drawings.map(show).join(' | ')} ${JSON.stringify(backup.lessonAttempts)}`
+      return `backup ${backups.length - 1}: ${drawingsIn(backups.at(-1)!).map(show).join(' | ')} ${JSON.stringify(backup.lessonAttempts)}`
     }
     if (kind === 'restore' || kind === 'restore twice') {
       // Mostly a recent one.
@@ -309,19 +365,21 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       const result = (await withinTurns(env.backupModule(backup).pickAndRestoreDrawingBackup(), 'restore'))!
       totals.restores += 1
       if (result.conflicts) totals.conflicts += 1
-      else outcome.brought = (JSON.parse(backup).drawings as SavedPracticeSession[]).filter(hasDrawingContent)
+      else outcome.brought = drawingsIn(backup).filter(hasDrawingContent)
       if (result.settingsFailed) return `backup ${index}, without its settings`
       // The same file again changes nothing.
       const [one, two] = [copyOf(device), copyOf(device)]
       const again = await withinTurns(two.backupModule(backup).pickAndRestoreDrawingBackup(), 'the same backup again')
-      const pictures = async (each: Env) => (await each.native.previousWorkStorage.loadPreviousWorkSessions(() => true, () => undefined)).map(show).sort()
+      const pictures = async (each: Env) => (seePhotos(each.files), await each.native.previousWorkStorage.loadPreviousWorkSessions(() => true, () => undefined)).map(show).sort()
       const places = (each: Env) => {
         const { stepByLessonId, completedLessonIds, unfinishedLessons } = progressOf(each)
         return { stepByLessonId, completedLessonIds, unfinishedLessons }
       }
       const before = [await pictures(one), places(one)]
       assert.deepEqual([await pictures(two), places(two)], before, `backup ${index} restored again changes something`)
-      assert.deepEqual([again?.added, again?.updated, again?.conflicts], [0, 0, result.conflicts], `backup ${index} restored again reports something new`)
+      // Photos that couldn't be compared the first time can be now, and then there is no conflict left.
+      const conflicts = step.fault?.kind === 'read photo' && result.conflicts ? again?.conflicts : result.conflicts
+      assert.deepEqual([again?.added, again?.updated, again?.conflicts], [0, 0, conflicts], `backup ${index} restored again reports something new`)
       // What the first restore brought can show what replaced what, so the second may still note that. After that, nothing.
       const progress = progressOf(two)
       await withinTurns(two.backupModule(backup).pickAndRestoreDrawingBackup(), 'the same backup a third time')
@@ -442,11 +500,19 @@ function makeSteps(seed: number): Step[] {
   } else if (steps.length && opening < 0.4) {
     steps.push(step('again', 0), step(at(['damaged back up', 'older back up'] as const, random())!, 0), step('delete all', 1), latest(1))
   }
+  else if (steps.length && opening < 0.5) {
+    // The picture after Draw again: rubbed out on one, and the eraser undone on the other. Or another photo in its sticker.
+    const photo = random() < 0.4
+    const archiveStep = (kind: Kind, device: 0 | 1): Step => ({ ...step(kind, device), pick: 0.2 + random() * 0.1 })
+    steps.push(step('finish', 0), step('again', 0), ...(photo ? [archiveStep('photo on archive', 0)] : [archiveStep('rub archive', 0)]), step('back up', 0), latest(1),
+      archiveStep(photo ? 'photo on archive' : 'undo archive', 1), step('back up', 1), latest(0))
+    if (random() < 0.5) steps.push(step('back up', 0), latest(1))
+  }
   const length = steps.length + 4 + Math.floor(random() * 22)
   while (steps.length < length) {
     const kind = at(bag, random())!
     const faulty = random() < 0.22 && kind !== 'tear' && kind !== 'mend' && kind !== 'clock' && !kind.startsWith('older')
-    const fault = faulty ? { kind: at(['stop', 'stop', 'one', 'full', 'lost', 'read slot', 'read archive', 'look'] as const, random())!, at: 1 + Math.floor(random() * random() * 24) } : undefined
+    const fault = faulty ? { kind: at(['stop', 'stop', 'one', 'full', 'lost', 'read slot', 'read archive', 'read photo', 'look'] as const, random())!, at: 1 + Math.floor(random() * random() * 24) } : undefined
     const device = random() < 0.5 ? 0 : 1
     steps.push(step(kind, device, fault))
     // An older app that finds a restore unfinished is rare, and the hardest to get right.

@@ -2,12 +2,13 @@
 // is staged in the library journal first, so a stop or a full device at any write finishes on the next read instead of
 // leaving one attempt's drawing at another attempt's step. previousWork.ts runs it inside the library queue.
 import type { SavedPracticeSession } from '../../practiceStorageModel'
-import { hasDrawingContent } from './drawingSession'
+import { hasDrawingContent, isSamePhotoFile } from './drawingSession'
+import type { SamePhoto } from './drawingSession'
 import { asOwnArchive, isNewerDrawing, placeForArchive } from './lessonArchivePlace'
 import type { LessonArchive } from './lessonArchivePlace'
 import { keepsEveryMark } from './lessonArtworkInvariant'
 import {
-  isSameLessonDrawing, isSoundLessonRecord, lessonArchiveParts, lessonPlace, parseLessonProgress, sameLessonPlace, withActiveDrawing, withLessonPlace,
+  isSameDrawingHere, isSoundLessonRecord, lessonArchiveParts, lessonPlace, parseLessonProgress, sameLessonPlace, withActiveDrawing, withLessonPlace,
   withRestartedLesson, withUnfinishedLesson,
 } from './lessonAttempts'
 import type { LessonPlace, LessonProgress } from './lessonAttempts'
@@ -33,6 +34,15 @@ export type LessonChange = {
   /** The lesson's archives as the plan found them. Any other one that isn't in `records` was made since. */
   archives: string[]
   progress: { before: LessonPlace; after: LessonPlace; completed: boolean }
+  /** What the plan knows about sticker photos, by address. A restored photo has a new file, so the address alone can't say. */
+  photos?: StickerPhotos
+}
+
+/** Addresses with one name are one photo. Null: it can't be shown, so nothing is lost with it. */
+export type StickerPhotos = Record<string, string | null>
+
+export function samePhotoIn(photos: StickerPhotos): SamePhoto {
+  return (there, here) => isSamePhotoFile(there, here) || photos[here] === null || (photos[here] !== undefined && photos[here] === photos[there])
 }
 
 /** `abandoned`: the staged change can't be trusted, so the lesson here was kept and the backup's was left out. */
@@ -67,13 +77,14 @@ export function createLessonRestoreReplay(deps: {
   /** Throws for anything this build wouldn't stage. The attempt record is checked on its own, in `isSound`. */
   function parse(raw: string, lessonId: string): LessonChange {
     const invalid = (): never => { throw new Error(`Invalid lesson restore for ${lessonId}`) }
-    const { kind, lessonId: named, records, slot, by, archives, progress } = JSON.parse(raw) as LessonChange
+    const { kind, lessonId: named, records, slot, by, archives, progress, photos } = JSON.parse(raw) as LessonChange
     const isState = (value: unknown) => value === null || typeof value === 'string'
     const isStep = (value: unknown) => value === undefined || (Number.isInteger(value) && (value as number) >= 0)
     if (kind !== 'lesson-restore' || named !== lessonId || !Array.isArray(records) || !Array.isArray(archives) || (by !== 'record' && by !== 'time')
-      || ![slot.from, slot.to, slot.state].every(isState) || !isStep(progress.before.step) || !isStep(progress.after.step)) invalid()
+      || ![slot.from, slot.to, slot.state].every(isState) || !isStep(progress.before.step) || !isStep(progress.after.step)
+      || (photos !== undefined && (!photos || typeof photos !== 'object' || !Object.values(photos).every(isState)))) invalid()
     return {
-      kind, lessonId, slot, by, archives, progress: { ...progress, completed: progress.completed === true },
+      kind, lessonId, slot, by, archives, ...(photos ? { photos } : {}), progress: { ...progress, completed: progress.completed === true },
       records: records.map(({ sessionId, before, session: value }) => {
         const session = value === null ? null : deps.normalize(value)
         if (!isLessonRecordId(sessionId, lessonId) || !isState(before) || (session ? session.sessionId !== sessionId : sessionId !== lessonSlotId(lessonId))) invalid()
@@ -107,16 +118,16 @@ export function createLessonRestoreReplay(deps: {
    * Puts a drawing that doesn't stay in the lesson in My drawings, next to every archive its attempt has now. `id`: it is
    * the archive the plan has there.
    */
-  async function archive(operationId: string, lessonId: string, drawing: SavedPracticeSession, id?: string) {
+  async function archive(operationId: string, lessonId: string, drawing: SavedPracticeSession, samePhoto: SamePhoto, id?: string) {
     if (!hasDrawingContent(drawing)) return
     const archives: LessonArchive[] = []
     for (const other of await deps.listIds()) {
       const parts = lessonArchiveParts(other)
       if (parts?.lesson.id !== lessonId || parts.createdAt !== drawing.createdAt) continue
       const known = (await look(other)).drawing
-      if (known && isSameLessonDrawing(known, drawing)) archives.push({ id: other, drawing: known })
+      if (known && isSameDrawingHere(known, drawing)) archives.push({ id: other, drawing: known })
     }
-    const place = placeForArchive(drawing, archives, id)
+    const place = placeForArchive(drawing, archives, id, undefined, samePhoto)
     if (place.kind === 'held') return
     if (place.kind === 'own') return deps.writeVerified(await asOwnArchive(drawing, lessonSlotId(lessonId), async (other) => (await look(other)).state !== null))
     await deps.retain(operationId, 'displaced', place.archive.drawing)
@@ -132,6 +143,7 @@ export function createLessonRestoreReplay(deps: {
   async function execute(operationId: string, change: LessonChange): Promise<LessonReplayOutcome> {
     const { lessonId, records, slot, by, archives, progress: { before, after, completed } } = change
     const slotId = lessonSlotId(lessonId)
+    const samePhoto = samePhotoIn(change.photos ?? {})
     const saved = await readProgress()
     const here = lessonPlace(saved, lessonId)
     const planned = records.find(({ sessionId }) => sessionId === slotId)
@@ -142,7 +154,7 @@ export function createLessonRestoreReplay(deps: {
      * lesson that had another one, so there the time is enough, even after every stroke was replaced.
      */
     const isRestored = (drawing: SavedPracticeSession | null) => Boolean(drawing && incoming
-      && (isSameLessonDrawing(drawing, incoming) || (slot.from !== slot.to && drawing.createdAt === incoming.createdAt)))
+      && (isSameDrawingHere(drawing, incoming) || (slot.from !== slot.to && drawing.createdAt === incoming.createdAt)))
     const over = await endedSince()
     const landed = planned !== undefined && !over && (now.state === digest(incoming) || now.state === null) && now.state !== planned.before
 
@@ -177,7 +189,7 @@ export function createLessonRestoreReplay(deps: {
     async function removeOwnCopies(drawing: SavedPracticeSession | null) {
       for (const { sessionId, before: earlier, session } of records) {
         if (!drawing || !session || sessionId === slotId || earlier !== null || session.createdAt !== drawing.createdAt) continue
-        const heldBy = isSameLessonDrawing(session, drawing) && !isNewerDrawing(session, drawing) && keepsEveryMark(drawing, session)
+        const heldBy = isSameDrawingHere(session, drawing) && !isNewerDrawing(session, drawing) && keepsEveryMark(drawing, session, false, samePhoto)
         if (heldBy && (await look(sessionId)).state === digest(session)) {
           await deps.removeRecordVerified(sessionId)
         }
@@ -215,25 +227,25 @@ export function createLessonRestoreReplay(deps: {
     for (const record of records) {
       const { sessionId, before: earlier, session } = record
       if (!session || sessionId === slotId) continue
-      if (keptByOlderApp && earlier === null && isSameLessonDrawing(session, keptByOlderApp) && keepsEveryMark(keptByOlderApp, session)) continue
+      if (keptByOlderApp && earlier === null && isSameDrawingHere(session, keptByOlderApp) && keepsEveryMark(keptByOlderApp, session, false, samePhoto)) continue
       const { state } = await look(sessionId)
       if (state === earlier || state === unreadableLessonRecord || state === null) await deps.writeVerified(session)
       else if (state !== digest(session)) changed.push(record)
     }
     // An older app changed these since. Bytes nobody can read gave way above.
-    for (const { session } of changed) if (session) await archive(operationId, lessonId, session, session.sessionId)
+    for (const { session } of changed) if (session) await archive(operationId, lessonId, session, samePhoto, session.sessionId)
     if (kept) {
       await removeOwnCopies(keptByOlderApp)
       // The restored drawing as the older app left it, in the lesson or in the archive its Draw again made. If marks are
       // missing from it, nothing says that they were undone there and not that this version never got that far.
       const wentOn = isRestored(now.drawing) ? now.drawing : over
-      if (incoming && !(wentOn && keepsEveryMark(wentOn, incoming, true))) await archive(operationId, lessonId, incoming)
+      if (incoming && !(wentOn && keepsEveryMark(wentOn, incoming, true, samePhoto))) await archive(operationId, lessonId, incoming, samePhoto)
     } else if (planned && now.state !== digest(incoming)) {
       // What leaves the lesson goes to its archive first, even when the plan found one that had it all: an older app can have
       // changed or removed that archive since. Only a newer version of the same drawing can have all of it already.
-      const covered = now.drawing && incoming && slot.from === slot.to && isRestored(now.drawing) && keepsEveryMark(incoming, now.drawing, true)
+      const covered = now.drawing && incoming && slot.from === slot.to && isRestored(now.drawing) && keepsEveryMark(incoming, now.drawing, true, samePhoto)
       if (now.drawing && covered && now.state !== planned.before) await deps.retain(operationId, 'displaced', now.drawing)
-      else if (now.drawing && !covered) await archive(operationId, lessonId, now.drawing)
+      else if (now.drawing && !covered) await archive(operationId, lessonId, now.drawing, samePhoto)
       // An older copy of another attempt must never show through under the new drawing.
       if (planned.before !== null || now.state !== null) await deps.removeRecordVerified(slotId)
       if (incoming) await deps.writeVerified(incoming)

@@ -41,19 +41,19 @@ function settleLessons(progress: LessonProgress, drawings: ReadonlyMap<string, S
 }
 
 /**
- * Lesson progress for a restore. It is settled on disk first, so the step a failed Delete still owes the lesson is there
- * when the restore compares and replaces it. A damaged drawing leaves its lesson as it is. Any other read error stops the
- * restore so it can be tried again: what is still unfinished has to be known before the lesson is replaced.
+ * Lesson progress for a restore. The lesson it is about to replace is settled on disk first, so the step a failed Delete
+ * still owes it is there to compare. A damaged drawing leaves its lesson as it is. Any other read error stops the restore so
+ * it can be tried again: what is still unfinished has to be known first. Other lessons settle when they are next read.
  */
-async function readSettledLessonProgress() {
+async function readSettledLessonProgress(lessonId?: string) {
   const progress = parseLessonProgress(await readLocalSettingInQueue(learningProgressKey))
-  const drawings = new Map<string, SavedPracticeSession | null>()
-  for (const id of Object.keys(progress.unfinishedLessons ?? {})) {
-    await previousWorkStorage.readSessionInQueue(lessonSlotId(id)).then((drawing) => { drawings.set(id, drawing) }, (error: unknown) => {
-      if (!isUnreadableDrawingRecordError(error)) throw error
-    })
+  if (lessonId === undefined || !progress.unfinishedLessons?.[lessonId]) return progress
+  let drawing: SavedPracticeSession | null
+  try { drawing = await previousWorkStorage.readSessionInQueue(lessonSlotId(lessonId)) } catch (error) {
+    if (!isUnreadableDrawingRecordError(error)) throw error
+    return progress
   }
-  const settled = settleLessons(progress, drawings)
+  const settled = settleUnfinishedLesson(progress, lessonId, drawing)
   if (settled !== progress) await writeLocalSettingInQueue(learningProgressKey, JSON.stringify(settled))
   return settled
 }
@@ -98,6 +98,15 @@ async function isImageReadable(savedUri: string, written?: string) {
     const file = await photoFile(savedUri)
     if (!file || !(written === undefined ? await isCompleteImageFile(file.size, file.read) : isCompleteImage(written))) return false
     return await new Promise<boolean>((resolve) => Image.getSize(file.uri, (width, height) => resolve(width > 0 && height > 0), () => resolve(false)))
+  } catch { return false }
+}
+
+/** Whether a photo is known to be gone or damaged. One that can't be read for now, or that isn't in our folders, isn't. */
+async function isImageLost(savedUri: string) {
+  if (!isDrawingImageFile(rebasePracticeImageUri(savedUri, FileSystem.documentDirectory), FileSystem.documentDirectory)) return false
+  try {
+    const file = await photoFile(savedUri)
+    return !file || !await isCompleteImageFile(file.size, file.read)
   } catch { return false }
 }
 
@@ -183,6 +192,7 @@ export async function pickAndRestoreDrawingBackup() {
         commitLesson: previousWorkStorage.commitLessonInQueue,
         drawingDigest: previousWorkStorage.drawingDigest,
         isImageReadable,
+        isImageLost,
         hasImage,
         async writeImage(image, kind) {
           const directory = directories[kind]
