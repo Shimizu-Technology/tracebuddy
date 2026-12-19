@@ -257,11 +257,15 @@ const { PressTarget } = loadHookModule<typeof import('../mobile/src/ui/PressTarg
   'react-native-reanimated': { __esModule: true, default: { createAnimatedComponent: () => 'Pressable' }, useSharedValue: () => ({}), useAnimatedStyle: () => ({}) },
   './theme': { theme }, './useReduceMotion': { useReduceMotion: () => true },
 })
+const { GuideSwitch } = loadHookModule<typeof import('../mobile/src/features/draw/GuideSwitch')>('mobile/src/features/draw/GuideSwitch.tsx', {
+  'react/jsx-runtime': jsxRuntime, 'react-native': native, '../../ui/Icon': { Icon: 'Icon' }, '../../ui/Text': { Text: 'Text' },
+  '../../ui/icons': { EyeIcon: 'Eye', EyeSlashIcon: 'EyeSlash' }, '../../ui/PressTarget': { PressTarget }, '../../ui/theme': { theme }, './guideVisibility': guideVisibility,
+})
 const tools = loadHookModule<typeof import('../mobile/src/features/draw/DrawTools')>('mobile/src/features/draw/DrawTools.tsx', {
   react: {}, 'react/jsx-runtime': jsxRuntime, 'react-native': native, '../../../practiceStorageModel': practiceStorageModel,
-  '../../ui/CanvasButton': { CanvasButton: 'CanvasButton' }, '../../ui/Icon': { Icon: 'Icon' }, '../../ui/Text': { Text: 'Text' },
-  '../../ui/icons': { EyeIcon: 'Eye', EyeSlashIcon: 'EyeSlash' }, '../../ui/PressTarget': { PressTarget }, '../../ui/theme': { theme },
-  './brushPresentation': { brushGlyphs: {}, drawingBrushes: [{ id: 'marker', label: 'Marker' }] }, './crayonShades': {}, './guideVisibility': guideVisibility,
+  '../../ui/CanvasButton': { CanvasButton: 'CanvasButton' }, '../../ui/Icon': { Icon: 'Icon' }, '../../ui/icons': {},
+  '../../ui/PressTarget': { PressTarget }, '../../ui/theme': { theme }, './GuideSwitch': { GuideSwitch },
+  './brushPresentation': { brushGlyphs: {}, drawingBrushes: [{ id: 'marker', label: 'Marker' }] }, './crayonShades': {},
 })
 
 await check('the Outline switch is an icon and a word in a fixed child-size target, announced as on or off', async () => {
@@ -269,7 +273,7 @@ await check('the Outline switch is an icon and a word in a fixed child-size targ
     let presses = 0
     const all = elements(tools.DrawTools({
       session, lastBrush: 'marker', ...options, onBrushTray() {}, onSize() {}, onTool() {}, onUndo() {}, onDone() {}, onGuide: () => { presses += 1 },
-    }), [tools.GuideSwitch, PressTarget])
+    }), [GuideSwitch, PressTarget])
     const index = all.findIndex(({ props }) => props.accessibilityRole === 'switch')
     const place = all.filter(({ type, props }) => type === 'CanvasButton' || props.accessibilityRole).findIndex(({ props }) => props.accessibilityRole === 'switch')
     const button = all[index]
