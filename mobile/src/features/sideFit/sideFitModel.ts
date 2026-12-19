@@ -87,14 +87,21 @@ export function setSize(draft: SideFitDraft, size: PaperSize, view: SideFitView)
 }
 
 /**
- * Turns the picture on the paper by quarter turns. The marked corners stay where they are; which of them is the
- * page's top left changes, so a tall page becomes a wide one and the picture stays inside the same sheet.
+ * The marked corners stay where they are; which of them is the page's top left changes, so the picture turns and
+ * stays inside the same sheet.
  */
-export function turnPicture(draft: SideFitDraft, quarters: 1 | 2): SideFitDraft {
+function reorder(draft: SideFitDraft, quarters: number, orientation: PageOrientation): SideFitDraft {
   if (draft.corners.length !== 4) return draft
-  const corners = draft.corners.map((_, index) => draft.corners[(index + quarters) % 4])
-  const orientation = quarters === 2 ? draft.orientation : draft.orientation === 'portrait' ? 'landscape' : 'portrait'
-  return { ...draft, corners, orientation }
+  return { ...draft, orientation, corners: draft.corners.map((_, index) => draft.corners[(index + quarters) % 4]) }
+}
+
+/** The child sees the page the other way round: a quarter turn, and choosing the first way again undoes it. */
+export function turnPage(draft: SideFitDraft, orientation: PageOrientation): SideFitDraft {
+  return orientation === draft.orientation ? draft : reorder(draft, orientation === 'landscape' ? 1 : 3, orientation)
+}
+
+export function flipPicture(draft: SideFitDraft): SideFitDraft {
+  return reorder(draft, 2, draft.orientation)
 }
 
 export const fadeStep = 0.1

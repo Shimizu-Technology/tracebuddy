@@ -84,7 +84,7 @@ export function CornerMarks({ view, frame, corners, flagged, dragging }: Props) 
             <Circle cx={point.x} cy={point.y} r={ring} fill="none" stroke={theme.colors.surface} strokeWidth={6} />
             <Circle cx={point.x} cy={point.y} r={ring} fill="none" stroke={index === flagged ? theme.colors.ink : theme.colors.coral} strokeWidth={3} />
             <Circle cx={label.x} cy={label.y} r={badge} fill={index === flagged ? theme.colors.coral : theme.colors.surface} stroke={theme.colors.ink} strokeWidth={2} />
-            <SvgText x={label.x} y={label.y + 5} fontSize={14} fontWeight="800" fill={theme.colors.ink} textAnchor="middle">{index + 1}</SvgText>
+            <SvgText x={label.x} y={label.y + 5} fontSize={14} fontFamily={theme.fontFamily[800]} fill={theme.colors.ink} textAnchor="middle">{index + 1}</SvgText>
           </G>
         )
       })}

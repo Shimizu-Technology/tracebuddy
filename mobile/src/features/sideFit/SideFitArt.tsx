@@ -43,7 +43,8 @@ export function StandArt({ width, hand }: { width: number; hand: Hand }) {
           <Path {...line} d="M41 124v10M30 136h22" />
         </G>
         {/* The child. */}
-        <Circle {...line} cx={112} cy={138} r={13} fill={theme.colors.background} />
+        <Circle {...line} cx={112} cy={138} r={13} fill={theme.pastels.peach} />
+        <Path {...line} strokeWidth={2} d="M107 141q5 5 10 0" />
       </G>
     </Svg>
   )
@@ -64,7 +65,7 @@ export function CameraArt({ width }: { width: number }) {
  * are named from the child's seat, and from the side they look turned: the picture shows which is which.
  */
 export function CornerMap({ width, hand, next }: { width: number; hand: Hand; next: number }) {
-  const box = { x: 8, y: -18, width: 144, height: 192 }
+  const box = { x: 6, y: -16, width: 132, height: 176 }
   const corners = seeSheet('letter', 'portrait', recommendedPose(hand, 'phone')).map((corner) => frameToView(corner, box))
   const child = { x: (corners[2].x + corners[3].x) / 2 + (hand === 'right' ? 18 : -18), y: (corners[2].y + corners[3].y) / 2 + 18 }
   return (
@@ -76,7 +77,7 @@ export function CornerMap({ width, hand, next }: { width: number; hand: Hand; ne
         <G key={index}>
           <Circle cx={x} cy={y} r={14} fill={index === next ? theme.colors.coral : index < next ? theme.pastels.mint : theme.colors.surface}
             stroke={theme.colors.ink} strokeWidth={2.5} />
-          <SvgText x={x} y={y + 5.5} fontSize={16} fontWeight="800" fill={theme.colors.ink} textAnchor="middle">{index + 1}</SvgText>
+          <SvgText x={x} y={y + 5.5} fontSize={16} fontFamily={theme.fontFamily[800]} fill={theme.colors.ink} textAnchor="middle">{index + 1}</SvgText>
         </G>
       ))}
     </Svg>
@@ -86,7 +87,9 @@ export function CornerMap({ width, hand, next }: { width: number; hand: Hand; ne
 /** Where there is no camera (the Simulator): a table and a sheet of Letter paper from the recommended spot. */
 export function SideStandIn({ view, frame, hand }: { view: Size; frame: Box; hand: Hand }) {
   const { table } = paperTheme.colors
-  const pose = recommendedPose(hand, 'phone', frame.width / frame.height)
+  const aspect = frame.width / frame.height
+  // Held sideways, the picture is shorter: from the recommended height it would cut off the near corner.
+  const pose = { ...recommendedPose(hand, 'phone', aspect), ...(aspect > 1 && { heightMm: 360 }) }
   const corners = seeSheet('letter', 'portrait', pose).map((corner) => frameToView(corner, frame))
   return (
     <Svg width={view.width} height={view.height} style={StyleSheet.absoluteFill} {...hidden}>

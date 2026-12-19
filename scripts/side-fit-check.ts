@@ -11,8 +11,8 @@ import {
 import type { Corners, FitProblem, PaperSize } from '../mobile/src/features/sideFit/sideFitGeometry'
 import { panelWidth, sideFitLayout } from '../mobile/src/features/sideFit/sideFitLayout'
 import {
-  checkAgain, draftProblem, fittedCorners, newDraft, parseDraft, previousStep, refit, serializeDraft, setCorner, setSize, shownStep,
-  stepDraftFade, turnPicture, undoCorner,
+  checkAgain, draftProblem, fittedCorners, flipPicture, newDraft, parseDraft, previousStep, refit, serializeDraft, setCorner, setSize, shownStep,
+  stepDraftFade, turnPage, undoCorner,
 } from '../mobile/src/features/sideFit/sideFitModel'
 import type { SideFitDraft, SideFitView } from '../mobile/src/features/sideFit/sideFitModel'
 import { recommendedPose, seePagePoint, seeSheet } from '../mobile/src/features/sideFit/sideFitPose'
@@ -58,6 +58,8 @@ const phone = { width: 390, height: 844 }
     near(shape.tilt, tilt, 0.1, `${name}: the tilt comes back from the corners`)
     near(shape.stretch, 1, 1e-9, `${name}: the sheet has its true shape`)
   }
+  // Why the instructions say to stand the phone upright: sideways, the same spot cuts off the corner nearest the child.
+  assert.equal(reason(fitProblem(seeSheet('letter', 'portrait', recommendedPose('right', 'phone', 4 / 3)), recommendedPose('right', 'phone', 4 / 3), 'letter', 'portrait')), 'clipped')
   // The same corners when the phone doesn't say how wide its lens sees.
   const corners = seeSheet('letter', 'portrait', recommendedPose('right', 'phone'))
   assert.equal(fitProblem(corners, { aspect: 3 / 4, fieldOfView: typicalFieldOfView }, 'letter', 'portrait'), null)
@@ -237,13 +239,16 @@ const mark = (corners: readonly Point[], from = marking) => corners.reduce((draf
   const a4 = setSize(wideDraft, 'a4', view)
   assert.deepEqual([a4.size, a4.orientation, a4.corners], ['a4', 'landscape', wideDraft.corners])
   assert.equal(draftProblem(a4, view), null)
-  for (const quarters of [1, 2] as const) {
-    const turned = turnPicture(a4, quarters)
+  for (const turned of [turnPage(a4, 'portrait'), flipPicture(a4)]) {
     assert.equal(draftProblem(turned, view), null, 'the turned picture still fits the same sheet')
+    assert.notDeepEqual(turned.corners, a4.corners)
     assert.deepEqual([...turned.corners].sort((a, b) => a.x - b.x), [...a4.corners].sort((a, b) => a.x - b.x))
-    assert.equal(turned.orientation, quarters === 1 ? 'portrait' : 'landscape')
   }
-  assert.deepEqual(turnPicture(turnPicture(a4, 2), 2), a4)
+  assert.equal(turnPage(a4, 'portrait').orientation, 'portrait')
+  assert.equal(flipPicture(a4).orientation, 'landscape')
+  assert.equal(turnPage(a4, 'landscape'), a4)
+  assert.deepEqual(turnPage(turnPage(a4, 'portrait'), 'landscape'), a4, 'there and back is the same way up')
+  assert.deepEqual(flipPicture(flipPicture(a4)), a4)
 
   // Turning the phone moves the camera: nothing shows, and no corner goes down, until it is turned back or refit.
   const turnedView: SideFitView = { aspect: 4 / 3, fieldOfView: pose.fieldOfView, turn: 'landscapeLeft' }

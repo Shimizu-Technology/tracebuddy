@@ -22,7 +22,7 @@ import { CameraArt, CornerMap, SheetArt, StandArt } from './SideFitArt'
 import { cornerNames, problemCopy } from './sideFitCopy'
 import { cameraLongOverShort, frameRect, loupe, loupeCenter, shownFrame, typicalFieldOfView } from './sideFitGeometry'
 import { sideFitLayout } from './sideFitLayout'
-import { draftProblem, needsCamera, previousStep, setCorner, setSize, shownStep, stepDraftFade, turnPicture, undoCorner } from './sideFitModel'
+import { draftProblem, flipPicture, needsCamera, previousStep, setCorner, setSize, shownStep, stepDraftFade, turnPage, undoCorner } from './sideFitModel'
 import type { DraftProblem, SideFitDraft, SideFitView } from './sideFitModel'
 import { Action, Choice, FadeRow, HoldStill, Notice, Panel } from './SideFitPanel'
 import { useSideFit } from './useSideFit'
@@ -150,7 +150,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const padding = {
     top: beside || !cameraStep ? insets.top : 0, right: insets.right, bottom: insets.bottom, left: beside ? 0 : insets.left,
   }
-  const artWidth = Math.min(260, window.width * 0.6, window.height * 0.5)
+  const artWidth = Math.min(260, window.width * 0.6, window.height * 0.36)
 
   const nativeLoupe = drag && seen ? (() => {
     const center = loupeCenter(drag.finger, view)
@@ -175,8 +175,8 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             <Choice label="My child draws with" value={draft.hand} onChange={(hand) => update({ ...draft, hand })}
               options={[{ value: 'right', label: 'Right hand' }, { value: 'left', label: 'Left hand' }]} />
             <Text>
-              Put it by the near {draft.hand === 'right' ? 'left' : 'right'} corner, about {Platform.OS === 'ios' && Platform.isPad ? '13 inches (34 cm)' : '11 inches (28 cm)'} up.
-              Tip it down at the page. Use a stand that can’t wobble.
+              Stand it upright by the paper’s bottom {draft.hand === 'right' ? 'left' : 'right'} corner, about {Platform.OS === 'ios' && Platform.isPad ? '13 inches (34 cm)' : '11 inches (28 cm)'} up.
+              Tip it down at the page, on a stand that can’t wobble.
             </Text>
           </Panel>
         ) : null}
@@ -235,7 +235,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
           <Panel title={next < 4 ? `Mark corner ${next + 1}, ${cornerNames[next]}` : 'All four corners'} onBack={back} largeText={largeText} padding={padding}
             footer={(
               <>
-                {next === 4 ? <Action label="Next" disabled={!good} onPress={() => update({ ...draft, step: 'confirm' })} /> : null}
+                {good ? <Action label="Next" onPress={() => update({ ...draft, step: 'confirm' })} /> : null}
                 <Action label="Undo" quiet disabled={next === 0} onPress={() => update(undoCorner(draft))} />
                 {fit.returning || problem?.reason === 'turned' || (problem && next === 4) ? <Action label="Refit" quiet onPress={startRefit} /> : null}
                 <Action label="Cancel" quiet onPress={cancel} />
@@ -243,12 +243,15 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             )}>
             {notice ? <Notice {...notice} /> : null}
             {fit.returning && !notice ? <Notice title="Your corners are still here" line="If the paper or phone moved, tap Refit." /> : null}
-            <View style={styles.markRow}>
-              <CornerMap width={largeText ? 96 : 116} hand={draft.hand} next={next} />
-              <Text style={styles.markText}>{next < 4
-                ? 'Touch the paper’s corner and slide until the cross sits on it. “Top” is the far side from your child.'
-                : 'Drag a corner to fix it.'}</Text>
-            </View>
+            {next < 4 || problem?.reason === 'backwards' ? (
+              <View style={styles.markRow}>
+                <CornerMap width={largeText ? 96 : 116} hand={draft.hand} next={next} />
+                <Text style={styles.markText}>{next < 4
+                  ? 'Touch the paper’s corner and slide until the cross sits on it. “Top” is the far side from your child.'
+                  : 'The numbers go around like this.'}</Text>
+              </View>
+            ) : null}
+            {next === 4 && !notice ? <Text>Drag a corner to fix it, or tap Next.</Text> : null}
             {screenReader && next < 4 ? (
               <Action label={`Put corner ${next + 1} in the picture`} disabled={!seen} onPress={() => placeCorner(next, spareCorners[next])} />
             ) : null}
@@ -267,10 +270,10 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             <Text>{fit.returning ? 'If the paper or phone moved, tap Refit. You can also drag any corner to fix it.' : 'Drag any corner to fix it.'}</Text>
             <Choice label="Paper" value={draft.size} onChange={(size) => { if (seen) update(setSize(draft, size, seen.optics)) }}
               options={[{ value: 'letter', label: 'Letter' }, { value: 'a4', label: 'A4' }]} />
-            <Choice label="Page" value={draft.orientation} onChange={() => update(turnPicture(draft, 1))}
+            <Choice label="Page" value={draft.orientation} onChange={(orientation) => update(turnPage(draft, orientation))}
               options={[{ value: 'portrait', label: 'Tall' }, { value: 'landscape', label: 'Wide' }]} />
             <FadeRow fade={draft.fade} onStep={(direction) => update(stepDraftFade(draft, direction))} />
-            <Action label="Turn the Fish upside down" quiet onPress={() => update(turnPicture(draft, 2))} />
+            <Action label="Turn the Fish upside down" quiet onPress={() => update(flipPicture(draft))} />
           </Panel>
         ) : (
           <Panel title="Keep the paper and phone still" onBack={back} largeText={largeText} padding={padding}
