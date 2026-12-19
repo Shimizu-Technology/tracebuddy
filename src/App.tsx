@@ -424,6 +424,27 @@ function openUploadedImageDb() {
   return uploadedImageDbPromise
 }
 
+// Settles once `tx` commits; rejects on a request error or an abort. A commit can
+// fail with no request error (quota, I/O): then only `abort` fires. A wrapper that
+// listened for `error` alone would wait forever, and with it the work lock every
+// tab needs (#144, C4-1).
+function imageTransactionDone(tx: IDBTransaction, message: string) {
+  return new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => reject(tx.error ?? new Error(message))
+    tx.onabort = () => reject(tx.error ?? new Error(message))
+  })
+}
+
+// The result of one read in `tx`; rejects if the read fails or the transaction aborts.
+function imageRequestResult<T>(tx: IDBTransaction, request: IDBRequest<T>, message: string) {
+  return new Promise<T>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(request.error ?? new Error(message))
+    tx.onabort = () => reject(tx.error ?? new Error(message))
+  })
+}
+
 function uploadedImageRecordSignature(image: UploadedImageState) {
   return JSON.stringify([image.imageId, image.fileName, image.originalSrc, image.processedSrc, image.cleanup])
 }
@@ -432,22 +453,16 @@ async function saveUploadedImageRecord(image: UploadedImageState, shouldSave: ()
   return queueUploadedImageWrite(async () => {
     if (!shouldSave()) return false
     const db = await openUploadedImageDb()
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(uploadedImageStoreName, 'readwrite')
-      tx.objectStore(uploadedImageStoreName).put({ ...image, updatedAt: new Date().toISOString() })
-      tx.oncomplete = () => resolve()
-      tx.onerror = () => reject(tx.error ?? new Error('Could not save uploaded image'))
-    })
+    const tx = db.transaction(uploadedImageStoreName, 'readwrite')
+    tx.objectStore(uploadedImageStoreName).put({ ...image, updatedAt: new Date().toISOString() })
+    await imageTransactionDone(tx, 'Could not save uploaded image')
     if (!shouldSave()) {
       activeUploadedImageIds.delete(image.imageId)
       if (discardIfSuperseded) {
         try {
-          await new Promise<void>((resolve, reject) => {
-            const tx = db.transaction(uploadedImageStoreName, 'readwrite')
-            tx.objectStore(uploadedImageStoreName).delete(image.imageId)
-            tx.oncomplete = () => resolve()
-            tx.onerror = () => reject(tx.error ?? new Error('Could not discard superseded uploaded image'))
-          })
+          const discard = db.transaction(uploadedImageStoreName, 'readwrite')
+          discard.objectStore(uploadedImageStoreName).delete(image.imageId)
+          await imageTransactionDone(discard, 'Could not discard superseded uploaded image')
         } catch {
           // A later orphan cleanup can retry a failed best-effort discard.
         }
@@ -461,17 +476,11 @@ async function saveUploadedImageRecord(image: UploadedImageState, shouldSave: ()
 
 async function loadUploadedImageRecord(imageId: string) {
   const db = await openUploadedImageDb()
-  return new Promise<UploadedImageState | null>((resolve, reject) => {
-    const tx = db.transaction(uploadedImageStoreName, 'readonly')
-    const request = tx.objectStore(uploadedImageStoreName).get(imageId)
-    request.onsuccess = () => {
-      const result = request.result as Partial<UploadedImageState> | undefined
-      resolve(result && typeof result.imageId === 'string' && typeof result.originalSrc === 'string' && typeof result.processedSrc === 'string' && typeof result.fileName === 'string'
-        ? { imageId: result.imageId, originalSrc: result.originalSrc, processedSrc: result.processedSrc, fileName: result.fileName, cleanup: normalizeCleanupSettings(result.cleanup) }
-        : null)
-    }
-    request.onerror = () => reject(request.error ?? new Error('Could not load uploaded image'))
-  })
+  const tx = db.transaction(uploadedImageStoreName, 'readonly')
+  const result = await imageRequestResult(tx, tx.objectStore(uploadedImageStoreName).get(imageId), 'Could not load uploaded image') as Partial<UploadedImageState> | undefined
+  return result && typeof result.imageId === 'string' && typeof result.originalSrc === 'string' && typeof result.processedSrc === 'string' && typeof result.fileName === 'string'
+    ? { imageId: result.imageId, originalSrc: result.originalSrc, processedSrc: result.processedSrc, fileName: result.fileName, cleanup: normalizeCleanupSettings(result.cleanup) }
+    : null
 }
 
 function readAllStoredPracticeSessionsForCleanup() {
@@ -552,18 +561,12 @@ async function readUploadedImageOwners() {
 async function ensureUploadedImageStored(image: UploadedImageState) {
   await queueUploadedImageWrite(async () => {
     const db = await openUploadedImageDb()
-    const present = await new Promise<boolean>((resolve, reject) => {
-      const request = db.transaction(uploadedImageStoreName, 'readonly').objectStore(uploadedImageStoreName).count(image.imageId)
-      request.onsuccess = () => resolve(request.result > 0)
-      request.onerror = () => reject(request.error ?? new Error('Could not inspect image storage'))
-    })
+    const read = db.transaction(uploadedImageStoreName, 'readonly')
+    const present = await imageRequestResult(read, read.objectStore(uploadedImageStoreName).count(image.imageId), 'Could not inspect image storage') > 0
     if (!present) {
-      await new Promise<void>((resolve, reject) => {
-        const tx = db.transaction(uploadedImageStoreName, 'readwrite')
-        tx.objectStore(uploadedImageStoreName).put({ ...image, updatedAt: new Date().toISOString() })
-        tx.oncomplete = () => resolve()
-        tx.onerror = () => reject(tx.error ?? new Error('Could not save uploaded image'))
-      })
+      const tx = db.transaction(uploadedImageStoreName, 'readwrite')
+      tx.objectStore(uploadedImageStoreName).put({ ...image, updatedAt: new Date().toISOString() })
+      await imageTransactionDone(tx, 'Could not save uploaded image')
     }
     activeUploadedImageIds.add(image.imageId)
   })
@@ -588,12 +591,9 @@ async function deleteUploadedImageRecordIfUnused(imageId: string, preserve = fal
         if (owners.has(imageId)) return true
 
         const db = await openUploadedImageDb()
-        await new Promise<void>((resolve, reject) => {
-          const tx = db.transaction(uploadedImageStoreName, 'readwrite')
-          tx.objectStore(uploadedImageStoreName).delete(imageId)
-          tx.oncomplete = () => resolve()
-          tx.onerror = () => reject(tx.error ?? new Error('Could not delete uploaded image'))
-        })
+        const tx = db.transaction(uploadedImageStoreName, 'readwrite')
+        tx.objectStore(uploadedImageStoreName).delete(imageId)
+        await imageTransactionDone(tx, 'Could not delete uploaded image')
         return true
       })
     })
@@ -611,22 +611,16 @@ async function cleanupOrphanedUploadedImageRecords() {
         if (!owners) return
         const referencedImageIds = new Set([...activeUploadedImageIds, ...owners])
         const db = await openUploadedImageDb()
-        const imageIds = await new Promise<string[]>((resolve, reject) => {
-          const tx = db.transaction(uploadedImageStoreName, 'readonly')
-          const request = tx.objectStore(uploadedImageStoreName).getAllKeys()
-          request.onsuccess = () => resolve(request.result.filter((key): key is string => typeof key === 'string'))
-          request.onerror = () => reject(request.error ?? new Error('Could not inspect image storage'))
-        })
+        const read = db.transaction(uploadedImageStoreName, 'readonly')
+        const imageIds = (await imageRequestResult(read, read.objectStore(uploadedImageStoreName).getAllKeys(), 'Could not inspect image storage'))
+          .filter((key): key is string => typeof key === 'string')
         const orphanedIds = imageIds.filter((imageId) => !referencedImageIds.has(imageId))
         if (orphanedIds.length === 0) return
 
-        await new Promise<void>((resolve, reject) => {
-          const tx = db.transaction(uploadedImageStoreName, 'readwrite')
-          const store = tx.objectStore(uploadedImageStoreName)
-          orphanedIds.forEach((imageId) => store.delete(imageId))
-          tx.oncomplete = () => resolve()
-          tx.onerror = () => reject(tx.error ?? new Error('Could not clean image storage'))
-        })
+        const tx = db.transaction(uploadedImageStoreName, 'readwrite')
+        const store = tx.objectStore(uploadedImageStoreName)
+        orphanedIds.forEach((imageId) => store.delete(imageId))
+        await imageTransactionDone(tx, 'Could not clean image storage')
       })
     })
   } catch {
@@ -1290,12 +1284,9 @@ async function deleteAllPreviousWorkSessions() {
       await queueUploadedImageWrite(async () => {
         activeUploadedImageIds.clear()
         const db = await openUploadedImageDb()
-        await new Promise<void>((resolve, reject) => {
-          const tx = db.transaction(uploadedImageStoreName, 'readwrite')
-          tx.objectStore(uploadedImageStoreName).clear()
-          tx.oncomplete = () => resolve()
-          tx.onerror = () => reject(tx.error ?? new Error('Could not clear image storage'))
-        })
+        const tx = db.transaction(uploadedImageStoreName, 'readwrite')
+        tx.objectStore(uploadedImageStoreName).clear()
+        await imageTransactionDone(tx, 'Could not clear image storage')
       })
     } catch {
       imageCleanupPending = true

@@ -1114,6 +1114,42 @@ async function contain(p, selector) {
     await resumeShowsPhoto(await page(c, 'home'))
     return 'The save checks for its photo under the work lock, before its fence step.'
   })
+  await test('B01 an image write that aborts at commit releases the work lock (C4-1)', async (c) => {
+    const a = await page(c, 'pictures'); await uploadAndPractice(a); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const [photo] = await imageIds(a)
+    // Remove the photo, so the next save writes it again under the work lock, and make
+    // the next image write abort at commit with no request error, as a quota or I/O
+    // failure does.
+    await a.evaluate((id) => new Promise((resolve, reject) => {
+      const open = indexedDB.open('tracebuddy-uploaded-images', 1)
+      open.onsuccess = () => { const db = open.result, tx = db.transaction('uploaded-images', 'readwrite'); tx.objectStore('uploaded-images').delete(id); tx.oncomplete = () => { db.close(); resolve() }; tx.onabort = () => reject(tx.error) }
+      open.onerror = () => reject(open.error)
+    }), photo)
+    await a.evaluate(() => {
+      const put = IDBObjectStore.prototype.put
+      window.__restorePut = () => { IDBObjectStore.prototype.put = put }
+      IDBObjectStore.prototype.put = function (...args) {
+        const req = put.apply(this, args)
+        if (this.transaction.db.name === 'tracebuddy-uploaded-images') { const tx = this.transaction; req.addEventListener('success', () => tx.abort()) }
+        return req
+      }
+    })
+    await draw(a, .1, 0)
+    await a.locator('.practice-save-status.error').filter({ hasText: 'Not saved' }).waitFor({ timeout: 5000 })
+    const lockFree = await a.evaluate(async () => {
+      for (let i = 0; i < 50; i++) {
+        if (await navigator.locks.request('tracebuddy.local-work', { ifAvailable: true }, (lock) => lock !== null)) return true
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      return false
+    })
+    assert(lockFree, 'the work lock is released after the aborted image write')
+    await a.evaluate(() => window.__restorePut())
+    await button(a, 'Retry'); await a.locator('.practice-save-status.saved').waitFor()
+    assert((await imageIds(a)).includes(photo), 'Retry writes the photo')
+    assert.equal((await work(a))[0].strokes.length, 2)
+    return 'Image transactions reject on abort, so the save fails visibly and the lock is released.'
+  })
   await test('B01 Clear all deletes the drawing it confirmed, not a replacement (C3-3)', async (c) => {
     const a = await page(c); await a.locator('.practice-document').waitFor(); await pause(400)
     a.on('dialog', (dialog) => { void dialog.accept() })
