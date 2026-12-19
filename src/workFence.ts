@@ -2,8 +2,8 @@
 //
 // Invariant: two tabs editing the same drawing never silently lose strokes. Every
 // save either lands and every other tab with that drawing open learns of it, or
-// fails visibly (conflict notice, work still on screen, Save a copy). When unsure,
-// show the conflict rather than overwrite.
+// fails visibly (conflict notice or Not saved with Retry, work still on screen).
+// When unsure, show the conflict rather than overwrite.
 //
 // Why localStorage alone cannot enforce it: WebKit caches localStorage per
 // WebContent process and copies writes to other tabs asynchronously, and releasing
@@ -13,34 +13,64 @@
 //
 // IndexedDB transactions are run by the browser's storage process, and a readwrite
 // transaction that starts after another tab's transaction completed sees its
-// writes. Each save therefore records the revision it produced here, inside the
-// work lock, before the lock is released. The next writer reads this fence in the
-// same lock and refuses to write when the fence is ahead of what it read from
-// localStorage, however stale its localStorage copy is.
+// writes. So every change to a drawing is first recorded here, inside the work
+// lock, and only then made in localStorage:
 //
-// The fence is only ever a lower bound on what localStorage holds. localStorage is
-// written first and the fence second, so a tab closing between the two, an older
-// build that does not know the fence, or a failed fence write leaves it behind,
-// never ahead. A lagging fence only removes this extra check for one transition;
-// it can never block saving. The drawing record itself, which older builds read,
-// keeps its format: the fence lives in a separate database.
+// - Save: the fence entry becomes { revision, writeId, pending: <the exact
+//   localStorage record> } and commits before localStorage is written. If that
+//   commit fails nothing is written and the save reports failure. Once the record
+//   is in localStorage the payload is dropped. A tab that dies between the two
+//   leaves a pending entry; the next tab to take the lock writes that payload to
+//   localStorage. Writing it again is harmless when it already landed (it is the
+//   same record), so a fence that is ahead of a tab's localStorage view never
+//   blocks saving: it is either rolled forward or the view is only stale.
+// - Delete: a tombstone commits before the record is removed.
+// - Clear all: the generation is retired, and the fence learns the new current
+//   generation, before localStorage is cleared. A tab whose view still shows a
+//   retired generation, whether stale or because the Clear stopped halfway (or its
+//   generation key was lost and fell back to '0'), finishes the Clear locally.
+//
+// Older builds do not know the fence. Their writes leave it behind localStorage,
+// which only removes the extra check for that transition. The drawing record,
+// which older builds read, keeps its format: the fence lives in its own database.
 
 const fenceDbName = 'tracebuddy-work-fence'
 const fenceStoreName = 'fence'
 const retiredKey = 'retired-generations'
+const currentKey = 'current-generation'
 const maxRetiredGenerations = 64
 
-type SessionFence = { revision: number } | { deleted: true }
+export type SessionFence = { revision: number; writeId?: string; pending?: string } | { deleted: true }
+export type FenceSnapshot = { retired: string[]; current?: string; entries: Map<string, SessionFence> }
 
+// The fence shows another tab moved this drawing past the caller's base, deleted
+// it, or retired its generation.
 export class FenceRejectedError extends Error {}
+// This browser has no usable IndexedDB at all (not a passing failure). No tab of
+// this build can save here then, so Delete and Clear do not need a marker.
+export class FenceUnavailableError extends Error {}
 
 let fenceDbPromise: Promise<IDBDatabase> | null = null
 
+export function fenceSupported() {
+  try { return typeof window.indexedDB === 'object' && window.indexedDB !== null } catch { return false }
+}
+
+function unavailable(error: unknown) {
+  return error instanceof DOMException && ['SecurityError', 'InvalidStateError', 'NotSupportedError'].includes(error.name)
+}
+
 function openFenceDb() {
-  if (!('indexedDB' in window)) return Promise.reject(new Error('IndexedDB unavailable'))
   if (fenceDbPromise) return fenceDbPromise
-  fenceDbPromise = new Promise<IDBDatabase>((resolve, reject) => {
-    const request = window.indexedDB.open(fenceDbName, 1)
+  const opening = new Promise<IDBDatabase>((resolve, reject) => {
+    if (!fenceSupported()) { reject(new FenceUnavailableError('IndexedDB unavailable')); return }
+    let request: IDBOpenDBRequest
+    try {
+      request = window.indexedDB.open(fenceDbName, 1)
+    } catch (error) {
+      reject(unavailable(error) ? new FenceUnavailableError(String(error)) : error)
+      return
+    }
     request.onupgradeneeded = () => {
       if (!request.result.objectStoreNames.contains(fenceStoreName)) request.result.createObjectStore(fenceStoreName)
     }
@@ -48,18 +78,26 @@ function openFenceDb() {
       const db = request.result
       // Safari can close a connection (storage process restart, version change).
       // Reopen on the next save instead of failing every later one.
-      db.onclose = () => { fenceDbPromise = null }
-      db.onversionchange = () => { db.close(); fenceDbPromise = null }
+      db.onclose = () => { if (fenceDbPromise === opening) fenceDbPromise = null }
+      db.onversionchange = () => { db.close(); if (fenceDbPromise === opening) fenceDbPromise = null }
       resolve(db)
     }
-    request.onerror = () => { fenceDbPromise = null; reject(request.error ?? new Error('Could not open the save fence')) }
-    request.onblocked = () => { fenceDbPromise = null; reject(new Error('Save fence upgrade was blocked')) }
+    request.onerror = () => reject(unavailable(request.error) ? new FenceUnavailableError(String(request.error)) : request.error ?? new Error('Could not open the save fence'))
+    request.onblocked = () => reject(new Error('Save fence upgrade was blocked'))
   })
-  return fenceDbPromise
+  fenceDbPromise = opening
+  // Never keep a failed open: the next save tries again (a passing failure, or a
+  // synchronous throw from open(), must not disable saving for the tab's lifetime).
+  opening.catch(() => { if (fenceDbPromise === opening) fenceDbPromise = null })
+  return opening
 }
 
 function sessionKey(generation: string, sessionId: string) {
   return `session:${generation}:${sessionId}`
+}
+
+function generationRange(generation: string) {
+  return IDBKeyRange.bound(`session:${generation}:`, `session:${generation}:\uffff`)
 }
 
 function request<T>(req: IDBRequest<T>) {
@@ -69,17 +107,18 @@ function request<T>(req: IDBRequest<T>) {
   })
 }
 
-// Runs one readwrite transaction and settles only after it has committed, so a
-// caller holding the work lock releases it only once the next tab can see the
-// change. If `body` throws, the transaction is aborted and the error rethrown.
-async function withFenceTransaction<T>(body: (store: IDBObjectStore) => Promise<T>) {
+// Runs one transaction and settles only after it has committed, so a caller
+// holding the work lock releases it only once the next tab can see the change.
+// If `body` throws, the transaction is aborted and the error rethrown.
+async function withFenceTransaction<T>(mode: IDBTransactionMode, body: (store: IDBObjectStore) => Promise<T>) {
   const run = async () => {
     const db = await openFenceDb()
-    const tx = db.transaction(fenceStoreName, 'readwrite')
+    const tx = db.transaction(fenceStoreName, mode)
     let aborting = false
     const done = new Promise<void>((resolve, reject) => {
       tx.oncomplete = () => resolve()
       tx.onabort = () => (aborting ? resolve() : reject(tx.error ?? new Error('Save fence transaction aborted')))
+      tx.onerror = () => undefined // reported through onabort
     })
     done.catch(() => undefined) // observed below; avoid an unhandled rejection meanwhile
     try {
@@ -110,68 +149,99 @@ async function readRetired(store: IDBObjectStore) {
   return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
 }
 
-// True when the fence shows a newer write, a delete, or a cleared generation than a
-// writer that read `expectedRevision` (null: no saved record yet) in `generation`.
-async function fenceIsAhead(store: IDBObjectStore, generation: string, sessionId: string, expectedRevision: number | null) {
-  if ((await readRetired(store)).includes(generation)) return true
-  const entry = await request(store.get(sessionKey(generation, sessionId))) as SessionFence | undefined
-  if (!entry) return false
-  if ('deleted' in entry) return true
-  return entry.revision > (expectedRevision ?? 0)
+function isSessionFence(value: unknown): value is SessionFence {
+  if (!value || typeof value !== 'object') return false
+  if ('deleted' in value) return (value as { deleted: unknown }).deleted === true
+  return Number.isSafeInteger((value as { revision?: unknown }).revision)
 }
 
-// Call while holding `tracebuddy.local-work`. Rejects with FenceRejectedError when
-// another tab already moved this drawing past `expectedRevision` (or deleted or
-// cleared it); otherwise runs `write` (the synchronous localStorage write) and then
-// records `nextRevision`. `write` throwing leaves the fence unchanged.
-export async function writeThroughFence<T>(generation: string, sessionId: string, expectedRevision: number | null, nextRevision: number, write: () => T) {
-  let written = false
-  let result: T
-  try {
-    await withFenceTransaction(async (store) => {
-      if (await fenceIsAhead(store, generation, sessionId, expectedRevision)) throw new FenceRejectedError()
-      result = write()
-      written = true
-      await request(store.put({ revision: nextRevision } satisfies SessionFence, sessionKey(generation, sessionId)))
-    })
-  } catch (error) {
-    // localStorage already holds the drawing. A fence that failed to advance is
-    // only behind, which never blocks a later save, so report the save as done.
-    if (!written) throw error
-  }
-  return result!
-}
-
-// Call while holding the work lock, for writes that keep the revision (repairs).
-export async function fenceAllows(generation: string, sessionId: string, revision: number | null) {
-  return withFenceTransaction(async (store) => !(await fenceIsAhead(store, generation, sessionId, revision)))
-}
-
-// Call while holding the work lock. True when this drawing was deleted or its
-// generation was cleared, so pending work for it must not come back as a copy.
-export async function fenceDropsSession(generation: string, sessionId: string) {
-  return withFenceTransaction(async (store) => {
-    if ((await readRetired(store)).includes(generation)) return true
-    const entry = await request(store.get(sessionKey(generation, sessionId))) as SessionFence | undefined
-    return Boolean(entry && 'deleted' in entry)
+// Read-only view of the fence for one generation: retired generations, the newest
+// generation a Clear all set, and the entries of `sessionIds` (all when omitted).
+export async function readFence(generation: string, sessionIds?: string[]): Promise<FenceSnapshot> {
+  return withFenceTransaction('readonly', async (store) => {
+    const retired = await readRetired(store)
+    const current = await request(store.get(currentKey))
+    const entries = new Map<string, SessionFence>()
+    if (sessionIds) {
+      for (const id of sessionIds) {
+        const value = await request(store.get(sessionKey(generation, id)))
+        if (isSessionFence(value)) entries.set(id, value)
+      }
+    } else {
+      const prefix = `session:${generation}:`
+      const [keys, values] = await Promise.all([request(store.getAllKeys(generationRange(generation))), request(store.getAll(generationRange(generation)))])
+      keys.forEach((key, index) => { if (typeof key === 'string' && isSessionFence(values[index])) entries.set(key.slice(prefix.length), values[index]) })
+    }
+    return { retired, current: typeof current === 'string' ? current : undefined, entries }
   })
 }
 
-// After Delete has removed the record: no tab may save this drawing again, even
-// one whose localStorage copy still shows it. Best effort, like every fence write.
-export async function fenceDeleted(generation: string, sessionId: string) {
-  try {
-    await withFenceTransaction(async (store) => { await request(store.put({ deleted: true } satisfies SessionFence, sessionKey(generation, sessionId))) })
-  } catch { /* The record is already gone from localStorage; a lagging fence never blocks. */ }
+// Call while holding the work lock, before writing `next` to localStorage. Rejects
+// with FenceRejectedError when another tab already moved this drawing past
+// `baseRevision` (null: no saved record), deleted it, or retired the generation.
+// Otherwise records the write as pending, with the exact record, and commits.
+// Returns the previous entry for undoWrite.
+export async function beginWrite(generation: string, sessionId: string, baseRevision: number | null, next: { revision: number; writeId: string; record: string }) {
+  return withFenceTransaction('readwrite', async (store) => {
+    if ((await readRetired(store)).includes(generation)) throw new FenceRejectedError()
+    const value = await request(store.get(sessionKey(generation, sessionId)))
+    const previous = isSessionFence(value) ? value : undefined
+    if (previous && ('deleted' in previous || previous.revision > (baseRevision ?? 0))) throw new FenceRejectedError()
+    await request(store.put({ revision: next.revision, writeId: next.writeId, pending: next.record } satisfies SessionFence, sessionKey(generation, sessionId)))
+    return previous
+  })
 }
 
-// After Clear all has switched to a new generation: no tab may save into the old one.
-export async function fenceRetireGeneration(generation: string) {
-  try {
-    await withFenceTransaction(async (store) => {
-      const retired = (await readRetired(store)).filter((item) => item !== generation)
-      await request(store.clear())
-      await request(store.put([...retired, generation].slice(-maxRetiredGenerations), retiredKey))
-    })
-  } catch { /* Clear already happened in localStorage; the fence only adds protection. */ }
+// The record for `writeId` is now in localStorage (or superseded): drop its payload.
+// Protection does not depend on this; the pending entry already carries the revision.
+export async function finishWrite(generation: string, sessionId: string, writeId: string | undefined) {
+  await withFenceTransaction('readwrite', async (store) => {
+    const value = await request(store.get(sessionKey(generation, sessionId)))
+    if (isSessionFence(value) && !('deleted' in value) && value.writeId === writeId && value.pending !== undefined) {
+      await request(store.put({ revision: value.revision, writeId: value.writeId } satisfies SessionFence, sessionKey(generation, sessionId)))
+    }
+  })
+}
+
+// The localStorage write for `writeId` failed: put the previous entry back.
+export async function undoWrite(generation: string, sessionId: string, writeId: string, previous: SessionFence | undefined) {
+  await withFenceTransaction('readwrite', async (store) => {
+    const value = await request(store.get(sessionKey(generation, sessionId)))
+    if (!isSessionFence(value) || 'deleted' in value || value.writeId !== writeId) return
+    if (previous) await request(store.put(previous, sessionKey(generation, sessionId)))
+    else await request(store.delete(sessionKey(generation, sessionId)))
+  })
+}
+
+// Call while holding the work lock, before removing the record. Throws when the
+// tombstone cannot commit; the caller then must not delete.
+export async function markDeleted(generation: string, sessionId: string) {
+  await withFenceTransaction('readwrite', async (store) => {
+    await request(store.put({ deleted: true } satisfies SessionFence, sessionKey(generation, sessionId)))
+  })
+}
+
+// Call while holding the work lock, before Clear all touches localStorage. Retires
+// `cleared` (this tab's view of the generation) and the newest generation the fence
+// knows, so a Clear from a tab with an old view still ends every older generation.
+// Removes only the entries of retired generations. Throws when it cannot commit;
+// the caller then must not clear.
+export async function retireGeneration(cleared: string, next: string) {
+  await withFenceTransaction('readwrite', async (store) => {
+    const retired = await readRetired(store)
+    const current = await request(store.get(currentKey))
+    const retiring = [...new Set([cleared, typeof current === 'string' ? current : cleared])].filter((generation) => generation !== next)
+    for (const generation of retiring) await request(store.delete(generationRange(generation)))
+    await request(store.put([...retired.filter((generation) => !retiring.includes(generation)), ...retiring].slice(-maxRetiredGenerations), retiredKey))
+    await request(store.put(next, currentKey))
+  })
+}
+
+// Read-only: false when the fence shows a newer revision, a delete or a retired
+// generation than `revision`. For writes that keep the revision (repairs).
+export async function fenceAllows(generation: string, sessionId: string, revision: number) {
+  const fence = await readFence(generation, [sessionId])
+  if (fence.retired.includes(generation)) return false
+  const entry = fence.entries.get(sessionId)
+  return !entry || (!('deleted' in entry) && entry.revision <= revision)
 }

@@ -119,6 +119,89 @@ async function freezeStorage(p) {
   })
 }
 async function thawStorage(p) { await p.evaluate(() => window.__thawStorage()) }
+// Hold this tab's save-fence transactions (#143) after they commit: the browser has
+// committed them, but the app does not learn it until release. This opens the
+// window between a save's fence step and the save returning, deterministically.
+async function gateFence(p) {
+  await p.evaluate(() => {
+    window.__fenceHeld = []
+    window.__fenceHold = true
+    const original = IDBDatabase.prototype.transaction
+    IDBDatabase.prototype.transaction = function (...args) {
+      const tx = original.apply(this, args)
+      if (this.name !== 'tracebuddy-work-fence' || args[1] !== 'readwrite') return tx
+      let handler = null
+      Object.defineProperty(tx, 'oncomplete', { configurable: true, get: () => handler, set(fn) { handler = fn } })
+      tx.addEventListener('complete', (event) => {
+        const run = () => handler?.call(tx, event)
+        if (window.__fenceHold) window.__fenceHeld.push(run); else run()
+      })
+      return tx
+    }
+    window.__releaseFence = (all) => {
+      if (all) window.__fenceHold = false
+      for (const run of all ? window.__fenceHeld.splice(0) : window.__fenceHeld.splice(0, 1)) run()
+    }
+  })
+}
+// Release held fence steps one at a time until the drawing record holds `strokes`
+// strokes (the save's localStorage write landed) while its save has not returned.
+async function releaseUntilRecorded(p, strokes) {
+  for (let i = 0; i < 80; i++) {
+    const record = (await work(p))[0]
+    if (record?.strokes.length >= strokes) return record
+    if (await p.evaluate(() => window.__fenceHeld.length)) await p.evaluate(() => window.__releaseFence(false))
+    await pause(50)
+  }
+  throw new Error(`The record never reached ${strokes} strokes`)
+}
+// Make every write to the save fence in this tab fail, until restored.
+async function failFenceWrites(p) {
+  await p.evaluate(() => {
+    const { put, delete: remove } = IDBObjectStore.prototype
+    window.__restoreFence = () => Object.assign(IDBObjectStore.prototype, { put, delete: remove })
+    const failing = (original) => function (...args) {
+      if (this.transaction.db.name === 'tracebuddy-work-fence') throw new DOMException('Simulated fence failure', 'UnknownError')
+      return original.apply(this, args)
+    }
+    IDBObjectStore.prototype.put = failing(put)
+    IDBObjectStore.prototype.delete = failing(remove)
+  })
+}
+async function restoreFence(p) { await p.evaluate(() => window.__restoreFence()) }
+async function fenceEntries(p) {
+  return p.evaluate(() => new Promise((resolve, reject) => {
+    const open = indexedDB.open('tracebuddy-work-fence')
+    open.onerror = () => reject(open.error)
+    open.onsuccess = () => {
+      const db = open.result
+      if (!db.objectStoreNames.contains('fence')) { db.close(); resolve({}); return }
+      const store = db.transaction('fence', 'readonly').objectStore('fence'), keys = store.getAllKeys(), values = store.getAll()
+      values.onsuccess = () => { db.close(); resolve(Object.fromEntries(keys.result.map((key, i) => [key, values.result[i]]))) }
+      values.onerror = () => reject(values.error)
+    }
+  }))
+}
+const pendingPrefix = 'tracebuddy.work.pending.v1.'
+async function expectDialog(dialogs, text) {
+  for (let i = 0; i < 100 && !dialogs.some((message) => message.includes(text)); i++) await pause(50)
+  assert(dialogs.some((message) => message.includes(text)), `expected a dialog with ${JSON.stringify(text)}, saw ${JSON.stringify(dialogs)}`)
+}
+async function journals(p) { return p.evaluate((prefix) => Object.keys(localStorage).filter((key) => key.startsWith(prefix)), pendingPrefix) }
+// Trigger a gallery load (and with it journal recovery) as another tab's write would.
+async function nudgeGallery(p, settle = 800) {
+  await p.evaluate(() => window.dispatchEvent(new StorageEvent('storage', { key: 'tracebuddy.previousWork.v1.index' })))
+  await pause(settle)
+}
+function recordFixture(sessionId, title, clearGeneration) {
+  const now = new Date().toISOString()
+  return { version: 2, sessionId, title, clearGeneration, revision: 1, createdAt: now, updatedAt: now, document: { width: 1000, height: 1000 }, source: { kind: 'drawing', drawingId: 'guam-outline', drawingName: title, drawingTheme: 'Places' }, strokes: [{ path: 'M 100 100 L 400 400', color: '#123456', width: 12, opacity: 0.9, mode: 'draw' }], guideOpacity: 0.26, guideOnTop: true, markerColor: '#123456', markerWidth: 12, brushToolId: 'marker' }
+}
+function contrast(a, b) {
+  const lum = (rgb) => { const [r, g, bl] = rgb.match(/[\d.]+/g).slice(0, 3).map((v) => { const c = Number(v) / 255; return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4 }); return 0.2126 * r + 0.7152 * g + 0.0722 * bl }
+  const [hi, lo] = [lum(a), lum(b)].sort((x, y) => y - x)
+  return (hi + 0.05) / (lo + 0.05)
+}
 async function ink(p) { return p.locator('.practice-ink > g > path').evaluateAll((paths) => paths.map((path) => path.getAttribute('d'))) }
 async function conflictShown(p) { return (await p.getByText(conflictNotice, { exact: false }).count()) > 0 }
 async function settled(p) { await p.waitForFunction(() => !document.querySelector('.practice-save-status.saving')) }
@@ -163,10 +246,16 @@ async function checkConcurrentSave(editors) {
 async function shot(p, name) { if (output) await p.screenshot({ path: `${output}/${engine}-${name}.png` }) }
 // CHECK_ONLY=<text> runs the tests whose id contains it. CHECK_REPEAT=<n> runs each
 // selected test n times in fresh contexts, reports the pass count and fails if any run failed.
+// A typo in either must fail the run, not pass it with nothing (or a fraction) run.
 const only = process.env.CHECK_ONLY
-const repeat = Math.max(1, Number(process.env.CHECK_REPEAT) || 1)
+const repeatText = process.env.CHECK_REPEAT
+if (repeatText !== undefined && !/^[1-9][0-9]*$/.test(repeatText)) throw new Error(`CHECK_REPEAT must be a positive integer, got ${JSON.stringify(repeatText)}`)
+const repeat = repeatText === undefined ? 1 : Number(repeatText)
+if (!Number.isSafeInteger(repeat)) throw new Error(`CHECK_REPEAT is too large: ${repeatText}`)
+let selected = 0
 async function test(id, run) {
   if (only && !id.includes(only)) return
+  selected++
   let passed = 0, firstError = null
   for (let attempt = 1; attempt <= repeat; attempt++) {
     const context = await browser.newContext({ viewport: { width: 390, height: 844 }, hasTouch: true, serviceWorkers: 'block' })
@@ -244,47 +333,58 @@ try {
   await test('B01 stale storage read cannot overwrite another tab', async (c) => {
     const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
     const b = await page(c); await b.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' }); await pause(200)
-    await freezeStorage(b)
+    await freezeStorage(b); await observeDrawingWrites(b)
     await draw(a, .1); await a.locator('.practice-save-status.saved').waitFor()
-    assert.equal((await work(a))[0].strokes.length, 2)
+    const aInk = await ink(a)
+    assert.equal(aInk.length, 2)
     await draw(b, .2); await settled(b)
+    // With a healthy fence the stale tab is refused before it writes: A's save stands
+    // untouched, B (not A) shows the conflict. A same-revision overwrite that A merely
+    // notices afterwards is the lagging-fence outcome, not this one.
+    assert.equal(await b.evaluate(() => window.__drawingWrites), 0, 'the stale tab must not write')
     await thawStorage(b); await pause(300)
-    const inks = [await ink(a), await ink(b)]
-    const saved = (await work(a))[0].strokes.map((stroke) => stroke.path)
-    const conflicts = [await conflictShown(a), await conflictShown(b)]
-    assert(conflicts.some(Boolean), 'a stale overwrite must surface as a conflict in at least one tab')
-    // A tab without a conflict notice must be showing exactly what is saved.
-    inks.forEach((tabInk, i) => { if (!conflicts[i]) assert.deepEqual(tabInk, saved, `tab ${i ? 'B' : 'A'} silently differs from the saved drawing`) })
-    for (const [i, p] of [a, b].entries()) if (conflicts[i]) await saveCopy(p)
-    const histories = (await work(a)).map((s) => JSON.stringify(s.strokes.map((stroke) => stroke.path)))
-    inks.forEach((tabInk) => assert(histories.includes(JSON.stringify(tabInk)), 'both tabs\u2019 strokes end up saved'))
-    return { conflicts, saved: histories.length }
+    const [saved] = await work(a)
+    assert.deepEqual(saved.strokes.map((stroke) => stroke.path), aInk, 'the original keeps exactly A\u2019s strokes')
+    assert.equal(await conflictShown(b), true, 'B shows the conflict')
+    assert.equal(await conflictShown(a), false, 'A is not disturbed')
+    const bInk = await ink(b)
+    await saveCopy(b)
+    const copy = (await work(a)).find((s) => s.sessionId !== saved.sessionId)
+    assert(copy, 'Save a copy makes a separate drawing')
+    assert.deepEqual(copy.strokes.map((stroke) => stroke.path), bInk, 'the copy holds B\u2019s strokes')
+    assert.deepEqual((await work(a)).find((s) => s.sessionId === saved.sessionId).strokes.map((stroke) => stroke.path), aInk)
+    return 'The fence refuses the stale tab before it writes; its strokes are saved only as a copy.'
   })
   await test('B01 lagging fence still surfaces a same-revision overwrite', async (c) => {
-    // The fence can lag localStorage (a tab closed between the two writes, or an older
-    // build saved). Then a stale tab can still write revision N+1 over another tab's
-    // N+1; the differing writeId must make that visible instead of silent.
+    // The fence can lag localStorage (an older build saved, or the fence database was
+    // lost). Then a stale tab can still write revision N+1 over another tab's N+1;
+    // the differing writeId must make that visible instead of silent.
     const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
     const b = await page(c); await b.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' }); await pause(200)
     await freezeStorage(b)
     await draw(a, .1); await a.locator('.practice-save-status.saved').waitFor()
-    await a.evaluate(() => new Promise((resolve) => {
+    const [aSaved] = await work(a)
+    const cleared = await a.evaluate(() => new Promise((resolve, reject) => {
       const open = indexedDB.open('tracebuddy-work-fence')
+      open.onerror = () => reject(open.error)
       open.onsuccess = () => {
         const db = open.result
-        if (!db.objectStoreNames.contains('fence')) { db.close(); resolve(); return }
         const tx = db.transaction('fence', 'readwrite'); tx.objectStore('fence').clear()
-        tx.oncomplete = () => { db.close(); resolve() }
+        tx.oncomplete = () => { db.close(); resolve(true) }
+        tx.onabort = () => reject(tx.error ?? new Error('fence clear aborted'))
       }
-      open.onerror = () => resolve()
     }))
+    assert.equal(cleared, true, 'fault injection must clear the fence')
+    assert.deepEqual(Object.keys(await fenceEntries(a)).filter((key) => key.includes(aSaved.sessionId)), [], 'the fence must be behind A\u2019s save')
     await draw(b, .2); await settled(b)
     await thawStorage(b); await pause(300)
+    const [overwritten] = await work(a)
+    assert.equal(overwritten.revision, aSaved.revision, 'B wrote at A\u2019s revision')
+    assert.notEqual(overwritten.writeId, aSaved.writeId, 'B\u2019s write carries its own writeId')
+    assert.equal(await conflictShown(a), true, 'A notices the overwrite through the writeId')
     const inks = [await ink(a), await ink(b)]
-    const saved = (await work(a))[0].strokes.map((stroke) => stroke.path)
     const conflicts = [await conflictShown(a), await conflictShown(b)]
-    assert(conflicts.some(Boolean), 'a same-revision overwrite must surface as a conflict')
-    inks.forEach((tabInk, i) => { if (!conflicts[i]) assert.deepEqual(tabInk, saved, `tab ${i ? 'B' : 'A'} silently differs from the saved drawing`) })
+    inks.forEach((tabInk, i) => { if (!conflicts[i]) assert.deepEqual(tabInk, overwritten.strokes.map((stroke) => stroke.path), `tab ${i ? 'B' : 'A'} silently differs from the saved drawing`) })
     for (const [i, p] of [a, b].entries()) if (conflicts[i]) await saveCopy(p)
     const histories = (await work(a)).map((s) => JSON.stringify(s.strokes.map((stroke) => stroke.path)))
     inks.forEach((tabInk) => assert(histories.includes(JSON.stringify(tabInk)), 'both tabs\u2019 strokes end up saved'))
@@ -321,13 +421,16 @@ try {
     const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
     const original = (await work(a))[0].sessionId
     const b = await page(c); await b.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' }); await pause(200)
-    const blocker = await page(c, 'home'); await holdWorkLock(blocker)
+    // The lock holder is a same-origin page without the app, so no tab but the
+    // reloaded one can recover the journal: the reload must reopen it itself.
+    const blocker = await c.newPage(); await blocker.goto(`${url}/privacy.html`); await holdWorkLock(blocker)
     await draw(b, .2, 0); await waitForPendingWorkLocks(blocker, [b])
     await draw(a, .1, 0); await a.close({ runBeforeUnload: true })
-    await blocker.waitForFunction(() => Object.keys(localStorage).filter((key) => key.startsWith('tracebuddy.work.pending.v1.')).length === 1)
-    const journaled = await blocker.evaluate(() => JSON.parse(localStorage.getItem(Object.keys(localStorage).find((key) => key.startsWith('tracebuddy.work.pending.v1.')))).session.strokes.map((stroke) => stroke.path))
+    await blocker.waitForFunction((prefix) => Object.keys(localStorage).filter((key) => key.startsWith(prefix)).length === 1, pendingPrefix)
+    const journaled = await blocker.evaluate((prefix) => JSON.parse(localStorage.getItem(Object.keys(localStorage).find((key) => key.startsWith(prefix)))).session.strokes.map((stroke) => stroke.path), pendingPrefix)
     await blocker.evaluate(() => window.__releaseWorkLock())
-    await b.locator('.practice-save-status.saved').waitFor()
+    await b.locator('.practice-save-status.saved').waitFor(); await pause(300)
+    assert.equal((await journals(b)).length, 1, 'no other tab recovered the journal first')
     const bInk = await ink(b)
     const restored = await page(c); await restored.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' }); await pause(300)
     const sessions = await work(restored)
@@ -336,9 +439,9 @@ try {
     assert(copy, 'the journal whose base was overwritten is kept as a separate drawing')
     assert.deepEqual(copy.strokes.map((stroke) => stroke.path), journaled)
     assert.deepEqual(await ink(restored), journaled, 'reload reopens the recovered strokes')
-    assert.equal(await restored.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith('tracebuddy.work.pending.v1.')).length), 0)
+    assert.equal((await journals(restored)).length, 0)
     assert.equal(await conflictShown(b), false)
-    return 'A journal whose base changed is recovered as a copy; the other tab\u2019s save is untouched.'
+    return 'A journal whose base changed is recovered as a copy and reopened by the reload that recovered it.'
   })
   await test('B01 close with a held lock recovers journal; clear rejects old journal', async (c) => {
     const a = await page(c); await draw(a)
@@ -366,6 +469,248 @@ try {
     assert.equal((await work(firstRestored)).length, 1)
     return 'Synchronous pagehide journals recover both an existing history and the first stroke of a new work; old-generation recovery cannot undo Clear.'
   })
+  // --- #144 review round: each of these fails on 811f9e0. ---
+  await test('B01 a failed fence write is not acknowledged as saved (CR1)', async (c) => {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const b = await page(c); await b.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' }); await pause(200)
+    await freezeStorage(b)
+    const [before] = await work(a)
+    await failFenceWrites(a)
+    await draw(a, .1, 0)
+    await a.locator('.practice-save-status.error').filter({ hasText: 'Not saved' }).waitFor()
+    assert.deepEqual(await work(a), [before], 'nothing unprotected reaches localStorage')
+    await restoreFence(a)
+    await button(a, 'Retry'); await a.locator('.practice-save-status.saved').waitFor()
+    const aInk = await ink(a)
+    assert.deepEqual((await work(a))[0].strokes.map((stroke) => stroke.path), aInk)
+    // The retried save is protected: the stale tab is refused.
+    await observeDrawingWrites(b)
+    await draw(b, .2); await settled(b)
+    assert.equal(await b.evaluate(() => window.__drawingWrites), 0)
+    assert.equal(await conflictShown(b), true)
+    assert.deepEqual((await work(a))[0].strokes.map((stroke) => stroke.path), aInk)
+    return 'A save whose fence write fails shows Not saved with Retry and writes nothing; the retry is protected.'
+  })
+  await test('B01 Delete and Clear fail visibly when their marker fails (CR2, G13)', async (c) => {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const [drawing] = await work(a)
+    const b = await page(c); await b.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' }); await pause(200)
+    await freezeStorage(b); await observeDrawingWrites(b)
+    await pictures(a); await a.locator('.previous-work-card').first().waitFor()
+    const dialogs = []
+    a.on('dialog', (dialog) => { dialogs.push(dialog.message()); void dialog.accept() })
+    await failFenceWrites(a)
+    await button(a, 'Delete', a.locator('.previous-work-card').first())
+    await expectDialog(dialogs, 'could not delete')
+    assert.equal((await work(a)).length, 1, 'a Delete without its tombstone deletes nothing')
+    await a.locator('.previous-work-card').first().waitFor()
+    await button(a, 'Clear local work')
+    await expectDialog(dialogs, 'could not clear')
+    assert.equal((await work(a)).length, 1, 'a Clear without its retirement clears nothing')
+    await restoreFence(a)
+    await button(a, 'Delete', a.locator('.previous-work-card').first())
+    await a.waitForFunction((id) => localStorage.getItem(`tracebuddy.previousWork.v1.session.${id}`) === null, drawing.sessionId)
+    // B still sees the drawing (frozen): its save must not bring it back.
+    await draw(b, .2); await settled(b)
+    assert.equal(await b.evaluate(() => window.__drawingWrites), 0, 'the deleted drawing is not saved back')
+    assert.equal(await conflictShown(b), true)
+    assert.equal((await work(a)).length, 0)
+    const bInk = await ink(b)
+    await thawStorage(b); await saveCopy(b)
+    const sessions = await work(a)
+    assert.equal(sessions.length, 1)
+    assert.notEqual(sessions[0].sessionId, drawing.sessionId)
+    assert.deepEqual(sessions[0].strokes.map((stroke) => stroke.path), bInk)
+    return 'Delete and Clear report failure and change nothing when the fence cannot commit; Delete then holds against a stale tab.'
+  })
+  await test('B01 focus during the tab\u2019s own save does not stop saving (G1)', async (c) => {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    await gateFence(a)
+    await draw(a, .1, 0)
+    await releaseUntilRecorded(a, 2)
+    // The record is the tab's own write, its save not yet returned.
+    await a.evaluate(() => window.dispatchEvent(new Event('focus'))); await pause(100)
+    await a.evaluate(() => window.__releaseFence(true))
+    await a.locator('.practice-save-status.saved').waitFor()
+    assert.equal(await conflictShown(a), false, 'the tab\u2019s own write is not another tab\u2019s')
+    await draw(a, .2); await a.locator('.practice-save-status.saved').waitFor()
+    assert.equal((await work(a))[0].strokes.length, 3, 'later strokes still save')
+    return 'A focus check that sees the tab\u2019s own in-flight write does not raise a conflict.'
+  })
+  for (const phase of ['intent', 'payload']) {
+    await test(`B01 a stroke drawn while closing mid-save is kept (CR3, ${phase})`, async (c) => {
+      const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+      await gateFence(a)
+      await draw(a, .1, 0)
+      // intent: the save's fence step committed, localStorage not yet written (this
+      // build); payload: the record is written, the save has not returned.
+      if (phase === 'payload') await releaseUntilRecorded(a, 2)
+      else await a.waitForFunction(() => window.__fenceHeld.length > 0)
+      await draw(a, .2, 150)
+      const expected = await ink(a)
+      assert.equal(expected.length, 3)
+      await a.close({ runBeforeUnload: true })
+      const reopened = await page(c); await reopened.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' }); await pause(400)
+      assert.deepEqual(await ink(reopened), expected, 'the reopened drawing has every stroke')
+      const sessions = await work(reopened)
+      assert.equal(sessions.length, 1, 'recovered in place, not as a copy')
+      assert.deepEqual(sessions[0].strokes.map((stroke) => stroke.path), expected)
+      assert.equal((await journals(reopened)).length, 0)
+      return 'The pagehide journal builds on the tab\u2019s own in-flight write.'
+    })
+  }
+  await test('B01 an undo journal is not dropped against a stale record (CR4)', async (c) => {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const r = await page(c, 'home'); await pause(400)
+    await freezeStorage(r)
+    await draw(a, .1); await a.locator('.practice-save-status.saved').waitFor()
+    const [current] = await work(a)
+    await a.close()
+    // A tab undid the second stroke and closed before saving it.
+    const undo = { session: { ...current, strokes: current.strokes.slice(0, 1) }, revision: current.revision, writeId: current.writeId, ownWriteIds: [], generation: await r.evaluate(() => localStorage.getItem('tracebuddy.work.clearGeneration.v1') ?? '0') }
+    await r.evaluate(([key, value]) => localStorage.setItem(key, value), [`${pendingPrefix}undo-test`, JSON.stringify(undo)])
+    await nudgeGallery(r)
+    assert.deepEqual(await journals(r), [`${pendingPrefix}undo-test`], 'a tab behind the fence keeps the journal')
+    await thawStorage(r); await nudgeGallery(r)
+    assert.deepEqual(await journals(r), [])
+    const sessions = await work(r)
+    assert.equal(sessions.length, 1)
+    assert.deepEqual(sessions[0].strokes, undo.session.strokes, 'the undo is applied')
+    return 'Recovery compares a journal only with a record the fence confirms is current.'
+  })
+  await test('B01 Save a copy of a photo drawing after Clear keeps the photo (CR5, G2)', async (c) => {
+    const a = await page(c, 'pictures')
+    await a.locator('.picker-alternates > summary').click()
+    await a.locator('input[type=file]').setInputFiles(new URL('./fixtures/cleanup-photo.svg', import.meta.url).pathname)
+    await a.locator('.trace-screen').waitFor()
+    if (await a.locator('.setup-coach-backdrop').isVisible()) await button(a, 'Close for now')
+    await button(a, 'Practice on screen'); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const other = await page(c, 'home'); await pictures(other); other.once('dialog', (d) => d.accept()); await button(other, 'Clear local work')
+    await other.waitForFunction(() => document.querySelectorAll('.previous-work-card').length === 0)
+    await a.locator('.practice-save-status.conflict').waitFor()
+    await saveCopy(a)
+    await a.close()
+    const fresh = await page(c, 'home'); const dialogs = []
+    fresh.on('dialog', (dialog) => { dialogs.push(dialog.message()); void dialog.accept() })
+    await pictures(fresh); await button(fresh, 'Resume', fresh.locator('.previous-work-card').first())
+    for (let i = 0; i < 160 && !dialogs.length && !await fresh.locator('.practice-document').isVisible(); i++) await pause(50)
+    assert.deepEqual(dialogs, [], 'the copy reopens without an image error')
+    await fresh.locator('.practice-document').waitFor(); await pause(400)
+    assert((await fresh.locator('.practice-guide-image').first().getAttribute('href')).startsWith('data:image'), 'the copy shows its photo')
+    return 'Save a copy writes the photo again, so the copy reopens after another tab cleared local work.'
+  })
+  await test('B01 gallery lists unindexed drawings of this generation only (CR6, G13)', async (c) => {
+    const p = await page(c, 'home'); await pause(300)
+    await p.evaluate(([current, retired]) => {
+      for (const record of [current, retired]) localStorage.setItem(`tracebuddy.previousWork.v1.session.${record.sessionId}`, JSON.stringify(record))
+    }, [recordFixture('unindexed-current', 'Unindexed current', '0'), recordFixture('unindexed-retired', 'Unindexed retired', 'cleared-generation')])
+    await p.reload(); await pictures(p); await pause(300)
+    const titles = await p.locator('.previous-work-card').allTextContents()
+    assert(titles.some((title) => title.includes('Unindexed current')), 'a drawing missing from the index is still listed')
+    assert(!titles.some((title) => title.includes('Unindexed retired')), 'a drawing left over from a cleared generation is not')
+    return 'Unindexed records are listed only in the current Clear generation.'
+  })
+  await test('B01 an interrupted journal recovery does not duplicate its copy (CR7)', async (c) => {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const [current] = await work(a)
+    // A journal whose base another tab replaced: recovery saves it as a copy.
+    const journal = { session: { ...current, strokes: [...current.strokes, { ...current.strokes[0], path: 'M 10 10 L 20 20' }] }, revision: current.revision, writeId: 'replaced-write', ownWriteIds: [], generation: await a.evaluate(() => localStorage.getItem('tracebuddy.work.clearGeneration.v1') ?? '0') }
+    await a.evaluate(([key, value]) => localStorage.setItem(key, value), [`${pendingPrefix}interrupted`, JSON.stringify(journal)])
+    await a.close()
+    const copies = async (p) => (await work(p)).filter((s) => s.strokes.length === journal.session.strokes.length).length
+    const interrupted = await c.newPage(); interrupted.on('pageerror', (e) => errors.push(e.message))
+    // Recovery stops after writing the copy: the journal cannot be removed.
+    await interrupted.addInitScript((prefix) => {
+      const remove = Storage.prototype.removeItem
+      Storage.prototype.removeItem = function (key) {
+        if (this === localStorage && String(key).startsWith(prefix)) throw new DOMException('Simulated interruption', 'UnknownError')
+        return remove.call(this, key)
+      }
+    }, pendingPrefix)
+    await interrupted.goto(`${url}/#home`); await pause(800)
+    assert.equal(await copies(interrupted), 1, 'the first recovery makes the copy')
+    assert.equal((await journals(interrupted)).length, 1, 'and is interrupted before removing the journal')
+    await interrupted.close()
+    const again = await page(c, 'home'); await pause(800)
+    assert.equal(await copies(again), 1, 'the retry finishes the same copy')
+    assert.equal((await journals(again)).length, 0)
+    return 'Journal-to-copy recovery writes to an id derived from the journal, so a retry finds its copy.'
+  })
+  await test('B01 Clear from a stale tab ends newer generations too (G6)', async (c) => {
+    const x = await page(c, 'home'); await pause(400)
+    await freezeStorage(x) // X keeps seeing the state before the first Clear
+    const a = await page(c, 'home'); await pictures(a); a.once('dialog', (d) => d.accept()); await button(a, 'Clear local work')
+    await a.waitForFunction(() => Boolean(localStorage.getItem('tracebuddy.work.clearGeneration.v1')))
+    await a.goto(`${url}/#practice`); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const [drawing] = await work(a)
+    const y = await page(c); await y.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' }); await pause(200)
+    await freezeStorage(y)
+    await draw(a, .1); await a.locator('.practice-save-status.saved').waitFor()
+    await pictures(x); x.once('dialog', (d) => d.accept()); await button(x, 'Clear local work')
+    await x.locator('.previous-work-section button').filter({ hasText: 'Clear local work' }).waitFor()
+    await observeDrawingWrites(y)
+    await draw(y, .2); await settled(y)
+    assert.equal(await y.evaluate(() => window.__drawingWrites), 0, 'a tab in the cleared generation cannot save into it')
+    assert.equal(await conflictShown(y), true)
+    assert.equal((await work(a)).some((s) => s.sessionId === drawing.sessionId), false, 'the cleared drawing stays cleared')
+    return 'A Clear from a tab with an old view retires the generation other tabs were saving in.'
+  })
+  await test('B01 losing the generation key does not block saving (G3)', async (c) => {
+    const a = await page(c, 'home'); await pictures(a); a.once('dialog', (d) => d.accept()); await button(a, 'Clear local work')
+    await a.waitForFunction(() => Boolean(localStorage.getItem('tracebuddy.work.clearGeneration.v1')))
+    // localStorage is lost while IndexedDB (and the fence) survives.
+    await a.evaluate(() => localStorage.clear())
+    await a.goto(`${url}/#practice`); await a.locator('.practice-document').waitFor(); await pause(400)
+    await draw(a); await settled(a)
+    assert.equal(await conflictShown(a), false)
+    await a.locator('.practice-save-status.saved').waitFor()
+    assert.equal((await work(a)).length, 1, 'saving works again')
+    await a.reload(); await a.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' })
+    await draw(a, .1); await a.locator('.practice-save-status.saved').waitFor()
+    assert.equal((await work(a))[0].strokes.length, 2)
+    return 'A retired fallback generation rolls forward to the generation the fence knows.'
+  })
+  await test('B01 a failed fence open is retried (G7)', async (c) => {
+    const p = await c.newPage(); p.on('pageerror', (e) => errors.push(e.message)); p.setDefaultTimeout(8000)
+    await p.addInitScript(() => {
+      const open = IDBFactory.prototype.open
+      let failed = false
+      IDBFactory.prototype.open = function (name, ...rest) {
+        if (name === 'tracebuddy-work-fence' && !failed) { failed = true; throw new DOMException('Simulated open failure', 'UnknownError') }
+        return open.call(this, name, ...rest)
+      }
+    })
+    await p.goto(`${url}/#practice`)
+    await draw(p); await settled(p)
+    if (await p.locator('.practice-save-status.error').count()) await button(p, 'Retry')
+    await p.locator('.practice-save-status.saved').waitFor()
+    assert.equal((await work(p)).length, 1)
+    return 'One failed open does not disable saving for the tab.'
+  })
+  await test('B01 without IndexedDB saving fails closed; Delete still works (G13)', async (c) => {
+    const seed = await page(c, 'home'); await pause(300)
+    await seed.evaluate((record) => {
+      localStorage.setItem(`tracebuddy.previousWork.v1.session.${record.sessionId}`, JSON.stringify(record))
+      localStorage.setItem('tracebuddy.previousWork.v1.index', JSON.stringify({ version: 1, ids: [record.sessionId] }))
+    }, recordFixture('no-idb-seed', 'No IndexedDB seed', '0'))
+    await seed.close()
+    const p = await c.newPage(); p.on('pageerror', (e) => errors.push(e.message)); p.setDefaultTimeout(8000)
+    await p.addInitScript(() => Object.defineProperty(window, 'indexedDB', { value: undefined, configurable: true }))
+    await p.goto(`${url}/#practice`)
+    await draw(p)
+    await p.locator('.practice-save-status.error').filter({ hasText: 'Not saved' }).getByRole('button', { name: 'Retry', exact: true }).waitFor()
+    assert.deepEqual((await work(p)).map((s) => s.sessionId), ['no-idb-seed'], 'nothing is saved without the fence')
+    // Leaving asks to confirm: the drawing could not be saved.
+    const dialogs = []
+    p.on('dialog', (dialog) => { dialogs.push(dialog.message()); void dialog.accept() })
+    await pictures(p)
+    assert(dialogs.some((message) => message.includes('could not save')), 'leaving warns that the strokes are not saved')
+    await button(p, 'Delete', p.locator('.previous-work-card').filter({ hasText: 'No IndexedDB seed' }))
+    await p.waitForFunction(() => localStorage.getItem('tracebuddy.previousWork.v1.session.no-idb-seed') === null)
+    assert(!dialogs.some((message) => message.includes('could not delete')), JSON.stringify(dialogs))
+    assert.equal(await p.locator('.previous-work-card').filter({ hasText: 'No IndexedDB seed' }).count(), 0)
+    return 'Without IndexedDB, saves show Not saved with Retry; Delete needs no marker because no tab can save.'
+  })
   for (const [name, width, height] of [['390-portrait', 390, 844], ['390-landscape', 844, 390], ['1280-landscape', 1280, 800], ['1280-portrait', 800, 1280]]) {
     await test(`B01 conflict notice ${name} text200`, async (c) => {
       const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
@@ -383,8 +728,12 @@ try {
       }
       await contain(b, '.practice-save-status.conflict button')
       assert.equal(await b.locator('.practice-save-status.conflict[role=status]').count(), 1, 'the notice is announced as a status')
+      for (const edge of await status.locator('button').evaluateAll((buttons) => buttons.map((button) => { const style = getComputedStyle(button); return { width: parseFloat(style.borderTopWidth), border: style.borderTopColor, behind: getComputedStyle(button.closest('.practice-save-status')).backgroundColor } }))) {
+        assert(edge.width >= 1 && contrast(edge.border, edge.behind) >= 3, `button edge needs 3:1 against the notice: ${JSON.stringify(edge)}`)
+      }
       await shot(b, `B01-conflict-${name}`)
       await saveCopy(b)
+      assert.equal(await b.evaluate(() => document.activeElement?.classList.contains('practice-save-status')), true, 'focus moves to the status, not the page')
       return 'Conflict notice, Reload and Save a copy are visible, at least 44px, and inside the viewport at 200% text.'
     })
   }
@@ -481,6 +830,7 @@ try {
       return 'Text bounds, >=44px controls and useful child canvas; no camera horizontal overflow.'
     })
   }
+  if (only && selected === 0) throw new Error(`CHECK_ONLY=${JSON.stringify(only)} matches no test`)
   assert.deepEqual(errors, [])
 } finally {
   if (output) writeFileSync(`${output}/${engine}-round2.json`, JSON.stringify({ results, errors }, null, 2))
