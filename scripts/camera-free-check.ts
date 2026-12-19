@@ -119,6 +119,8 @@ const fromDrawing = (drawParams: object = fish, app = createApp()) => {
   own.onDraw()
   assert.equal(top(colored.app.state()).key, colored.drawing)
   assert.equal(fromDrawing({ id: 'fish', sessionId: 'another' }).app.options()!.steps, 'open')
+  // Start fresh on the finished lesson is a new drawing under the lesson's ID: its step cards are safe to open.
+  assert.equal(fromDrawing({ id: 'fish', sessionId: lessonSessionId(fishLesson), fresh: '1' }).app.options()!.steps, 'open')
 }
 
 // 3. No step cards for this exact picture: on-screen drawing only. Without the 2.0 routes, neither.
@@ -150,7 +152,7 @@ const answer = (status: Permission['status'], canAskAgain = status !== 'denied')
 
 function createCamera(start: Permission, settingsOpen = true) {
   const runtime = createHookRuntime()
-  const phone = { permission: start, answerTo: answer('denied'), asked: 0, read: 0, settings: 0, alerts: [] as string[], failAsk: false }
+  const phone = { permission: start, answerTo: answer('denied'), asked: 0, read: 0, settings: 0, alerts: [] as string[], failAsk: false, slowRead: false }
   let known = start
   const listeners = new Set<(state: string) => void>()
   const { useCameraAccess } = loadHookModule<typeof import('../mobile/src/features/paper/useCameraAccess')>('mobile/src/features/paper/useCameraAccess.ts', {
@@ -179,7 +181,10 @@ function createCamera(start: Permission, settingsOpen = true) {
   }
   async function get() {
     phone.read += 1
-    known = phone.permission
+    // A slow read reports what the phone said when it started, however late it lands.
+    const seen = phone.permission
+    if (phone.slowRead) await ticks(3)
+    known = seen
     return known
   }
   return {
@@ -236,6 +241,35 @@ for (const denied of [answer('denied'), answer('denied', true)]) {
 }
 
 {
+  // The question makes the app inactive; coming back while it's open doesn't read the old answer over the new one.
+  const during = createCamera(answer('undetermined'))
+  during.phone.slowRead = true
+  during.render().retry()
+  await during.comeBack()
+  await ticks(6)
+  assert.equal(during.render().access, 'denied')
+  assert.equal(during.phone.asked, 1)
+  during.render().retry()
+  await ticks(6)
+  assert.equal(during.phone.asked, 1, 'no second question after coming back mid-question')
+  during.close()
+
+  // A read that started before the question and lands after the no still can't reopen the question.
+  const stale = createCamera(answer('undetermined'))
+  stale.phone.slowRead = true
+  stale.render()
+  void stale.comeBack()
+  const tap = stale.render().retry
+  tap()
+  await ticks(8)
+  assert.equal(stale.phone.permission.status, 'denied')
+  assert.equal(stale.render().access, 'denied', 'the late undetermined read does not bring back Turn on camera')
+  tap()
+  stale.render().retry()
+  await ticks(6)
+  assert.equal(stale.phone.asked, 1, 'a queued tap from before the answer asks nothing')
+  stale.close()
+
   // Reopening On paper after a no shows the card at once, without a question.
   const reopened = createCamera(answer('denied', true))
   assert.equal(reopened.render().access, 'denied')

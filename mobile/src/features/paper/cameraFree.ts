@@ -24,8 +24,9 @@ export function cameraFreePlan(appStack: AppStack | undefined, params: PaperPara
   const draw = drawInsteadAction(appStack, params)
   const lesson = drawingLessonForPicture(picture.id, picture.level)
   if (!lesson) return { draw, steps: { kind: 'none' as const } }
-  const below = appStack?.routes[appStack.index - 1]?.params as { sessionId?: unknown } | undefined
-  if (draw.kind === 'back' && below?.sessionId === lessonSessionId(lesson)) return { draw, steps: { kind: 'used' as const } }
+  const below = appStack?.routes[appStack.index - 1]?.params as { sessionId?: unknown; fresh?: unknown } | undefined
+  // Start fresh opens a new drawing under the lesson's ID, so the lesson can't start it over.
+  if (draw.kind === 'back' && below?.sessionId === lessonSessionId(lesson) && below.fresh !== '1') return { draw, steps: { kind: 'used' as const } }
   const { pathname, params: lessonParams } = lessonDestination(lesson)
   return { draw, steps: { kind: 'open' as const, action: StackActions.replace(pathname.slice(1), lessonParams) } }
 }

@@ -25,10 +25,17 @@ function openSettings() {
 export function useCameraAccess(cameraRef?: RefObject<CameraView | null>) {
   const [permission, requestPermission, getPermission] = useCameraPermissions()
   const [camera, setCamera] = useState<CameraState>('starting')
+  const asking = useRef(false)
+  // Set as soon as the question gets a yes or no, before React re-renders: a stale read or a queued tap
+  // can't turn the card back into a second question.
+  const answeredRef = useRef(false)
+  const [answered, setAnswered] = useState(false)
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
-      if (state === 'active') void getPermission().catch(() => undefined)
+      // The system question itself makes the app inactive. Reading while it's open could land after the
+      // answer and put back the old "undetermined".
+      if (state === 'active' && !asking.current) void getPermission().catch(() => undefined)
     })
     return () => subscription.remove()
   }, [getPermission])
@@ -55,10 +62,9 @@ export function useCameraAccess(cameraRef?: RefObject<CameraView | null>) {
 
   const access: CameraAccess | null = !permission ? null
     : permission.granted ? (camera === 'error' ? 'unavailable' : null)
-      : permission.status === 'undetermined' && permission.canAskAgain ? 'ask' : 'denied'
+      : permission.status === 'undetermined' && permission.canAskAgain && !answered ? 'ask' : 'denied'
   const canAsk = access === 'ask'
 
-  const asking = useRef(false)
   const restart = useCallback(() => setCamera('starting'), [])
   /** The native iOS camera's state (PaperCamera); denial reads the permission again. */
   const onNativeCamera = useCallback((next: CameraState, recheckPermission: boolean) => {
@@ -69,13 +75,21 @@ export function useCameraAccess(cameraRef?: RefObject<CameraView | null>) {
   const retry = useCallback(() => {
     setCamera('starting')
     // Only an unanswered question may be asked, once at a time. Otherwise Try again just reads the answer.
-    if (!canAsk) {
+    if (asking.current) return
+    if (!canAsk || answeredRef.current) {
       void getPermission().catch(() => undefined)
       return
     }
-    if (asking.current) return
     asking.current = true
-    void requestPermission().catch(() => undefined).finally(() => { asking.current = false })
+    void requestPermission()
+      .then((result) => {
+        if (result.status !== 'undetermined') {
+          answeredRef.current = true
+          setAnswered(true)
+        }
+      })
+      .catch(() => undefined)
+      .finally(() => { asking.current = false })
   }, [canAsk, getPermission, requestPermission])
 
   return {

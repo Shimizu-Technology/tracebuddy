@@ -82,7 +82,7 @@ export function PermissionCard({ access, reduceMotion, onAllow, onOpenSettings, 
   return (
     // Nothing behind this card needs to stay in view, only Close above it.
     <BottomCard reduceMotion={reduceMotion} accessibilityLabel={title}
-      maxHeight={height - insets.top - insets.bottom - paperTheme.size.topButton - theme.space.xl}>
+      maxHeight={Math.max(0, height - insets.top - insets.bottom - paperTheme.size.topButton - theme.space.xl)}>
       <Text variant="heading" accessibilityRole="header">{title}</Text>
       {denied && cameraFree
         ? <Text tone="muted">{cameraFree.fromDrawing ? 'That’s okay. Your drawing is right where you left it.' : 'That’s okay. You can still draw this picture.'}</Text>
