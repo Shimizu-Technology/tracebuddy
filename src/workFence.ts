@@ -38,11 +38,13 @@ const fenceDbName = 'tracebuddy-work-fence'
 const fenceStoreName = 'fence'
 const retiredKey = 'retired-generations'
 const currentKey = 'current-generation'
-// A Clear all that has not finished: its generation, and the preference values
-// (favorites, lesson progress, ...) it found when it retired the old generation.
-// Removed once the Clear has finished (#144, C3-4). Recovery removes preferences only
-// if the Clear stopped before it did, and only those still holding that value, so one
-// written after the Clear started stays (C4-5, R6-2). A bare string is the generation alone (74d4663, never released).
+// A Clear all that has not finished: its generation, and which preferences (favorites,
+// lesson progress, ...) are still to be removed. Removed once the Clear has finished
+// (#144, C3-4). This build removes the preferences before this commits, so it always
+// writes `{}`: nothing left to remove, and no tab removes one saved since, however old
+// its localStorage view (C4-5, R6-2, R7-1). ea2f937 and 9e4521c (never released) wrote
+// the values the Clear found, to be removed while they still hold them; a bare string
+// (74d4663, never released) or no `preferences` means every one.
 const clearProgressKey = 'clear-progress'
 export type ClearProgress = { generation: string; preferences?: Record<string, string | null> }
 function readClearProgress(value: unknown): ClearProgress | undefined {
@@ -300,9 +302,12 @@ export async function reviveDeleted(generation: string, sessionId: string, next:
 // Call while holding the work lock, before Clear all touches localStorage. Retires
 // `cleared` (this tab's view of the generation) and the newest generation the fence
 // knows, so a Clear from a tab with an old view still ends every older generation.
-// Removes only the entries of retired generations. Records `preferences` (see
-// ClearProgress). Throws when it cannot commit; the caller then must not clear.
-export async function retireGeneration(cleared: string, next: string, preferences: Record<string, string | null>) {
+// Removes only the entries of retired generations. `removePreferences` removes the
+// Clear-all preferences from localStorage, synchronously. It runs last, before the
+// commit: once this Clear can be seen, and finished by another tab, its preferences
+// are gone and recorded as gone (see ClearProgress). Throws when it cannot commit; the
+// caller then must not clear.
+export async function retireGeneration(cleared: string, next: string, removePreferences: () => void) {
   await withFenceTransaction('readwrite', async (store) => {
     const retired = await readRetired(store)
     const current = await request(store.get(currentKey))
@@ -310,7 +315,8 @@ export async function retireGeneration(cleared: string, next: string, preference
     for (const generation of retiring) await request(store.delete(generationRange(generation)))
     await request(store.put([...retired.filter((generation) => !retiring.includes(generation)), ...retiring].slice(-maxRetiredGenerations), retiredKey))
     await request(store.put(next, currentKey))
-    await request(store.put({ generation: next, preferences } satisfies ClearProgress, clearProgressKey))
+    await request(store.put({ generation: next, preferences: {} } satisfies ClearProgress, clearProgressKey))
+    removePreferences()
   })
 }
 
@@ -349,6 +355,19 @@ export async function retireOlderGenerations(generation: string) {
     const pending = readClearProgress(await request(store.get(clearProgressKey)))
     if (pending && older(pending.generation)) await request(store.delete(clearProgressKey))
     return true
+  })
+}
+
+// For a stopped Clear whose marker an earlier build wrote, with preferences still to be
+// removed (see ClearProgress): records that they are removed, and returns the marker as
+// it was. Committed before the caller removes them, so if this fails none were removed
+// and nothing saved since can be removed by a later try. undefined: nothing to remove.
+export async function claimPendingPreferences(next: string) {
+  return withFenceTransaction('readwrite', async (store) => {
+    const pending = readClearProgress(await request(store.get(clearProgressKey)))
+    if (pending?.generation !== next || (pending.preferences && Object.keys(pending.preferences).length === 0)) return undefined
+    await request(store.put({ generation: next, preferences: {} } satisfies ClearProgress, clearProgressKey))
+    return pending
   })
 }
 

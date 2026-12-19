@@ -38,7 +38,7 @@ import { settleCurrentSave, type SaveOutcome } from './practice/saveCompletion'
 import { SurfaceChoice } from './finishFind/SurfaceChoice'
 import { StampIcon } from './finishFind/StampIcon'
 import { KeepsakeDialog } from './finishFind/KeepsakeDialog'
-import { FenceRejectedError, FenceUnavailableError, beginWrite, fenceAllows, fenceDiffers, finishClear, finishWrite, markDeleted, readFence, readLiveEntries, retireGeneration, retireOlderGenerations, reviveDeleted, tombstoneCovers, undoWrite, type FenceSnapshot } from './workFence'
+import { FenceRejectedError, FenceUnavailableError, beginWrite, claimPendingPreferences, fenceAllows, fenceDiffers, finishClear, finishWrite, markDeleted, readFence, readLiveEntries, retireGeneration, retireOlderGenerations, reviveDeleted, tombstoneCovers, undoWrite, type FenceSnapshot } from './workFence'
 import './App.css'
 
 type AppMode = 'welcome' | 'picker' | 'drawings' | 'together' | 'learn' | 'trace' | 'practice'
@@ -957,33 +957,20 @@ function removeRetiredWork(retired: string[]) {
 // the keys removed, so live state that still holds them is reset and not written
 // back (#144, C4-4).
 const preferencesClearedEvent = 'tracebuddy:preferences-cleared'
-// Names the Clear (its generation) that has already removed the preferences. Written in
-// the same synchronous step as the removal, so any preference another tab or a later
-// page writes after it is newer than the Clear, even at the value the Clear found
-// (#144, R6-2). Gone once the Clear has finished.
-const preferencesClearedKey = 'tracebuddy.work.preferencesCleared.v1'
-// Removes the Clear-all preferences for the Clear that set `generation`, once: never
-// again after they were removed. `snapshot` holds the values the Clear found (without
-// one, every value goes): a value that differs was written after the Clear started and
-// stays (#144, C4-5). Returns the keys removed.
-function removeClearedPreferences(generation: string, snapshot?: Record<string, string | null>) {
+// Left in localStorage by 9e4521c (never released). Nothing reads it: what a Clear
+// removed is recorded in the fence, which no tab sees late (#144, R7-1, R7-2).
+const unusedPreferencesClearedKey = 'tracebuddy.work.preferencesCleared.v1'
+// Removes the Clear-all preferences. With `snapshot` (the values an earlier build's
+// Clear found), only those still holding that value. Returns the keys removed.
+function removeClearedPreferences(snapshot?: Record<string, string | null>) {
   const removed: string[] = []
-  if (readLocalValue(preferencesClearedKey) === generation) return removed
   for (const key of clearedPreferenceKeys) {
     const value = readLocalValue(key)
     if (value === null || (snapshot && snapshot[key] !== value)) continue
     window.localStorage.removeItem(key)
     removed.push(key)
   }
-  rememberLocalValue(preferencesClearedKey, generation)
   return removed
-}
-
-// The Clear all that set `generation` is done. The fence marker goes first: without
-// it, nothing removes preferences again.
-async function settleClear(generation: string) {
-  await finishClear(generation)
-  window.localStorage.removeItem(preferencesClearedKey)
 }
 
 // Call while holding the work lock, before any check or write. Brings this tab's
@@ -1009,14 +996,15 @@ async function reconcileWithFence(sessionIds?: string[], startup = false): Promi
   // preferences saved after a completed Clear stay (#144, C3-4). Its generation key
   // may already be published while drawings, journals or legacy autosaves of the
   // retired generations remain (C4-3): remove those, never this generation's. Remove
-  // the preferences only if the Clear stopped before it did (see
-  // removeClearedPreferences), and reset this tab's live copy of them (C4-4).
+  // the preferences only if the fence says they still are to be removed (see
+  // claimPendingPreferences), and reset this tab's live copy of them (C4-4).
   if (fence.clearPending !== undefined && fence.clearPending.generation === fence.current && fence.current === generation) {
     // This tab's gallery or editor may still show them (R6-4).
     removeRetiredWork(fence.retired).forEach(replayed)
-    const removed = removeClearedPreferences(fence.current, fence.clearPending.preferences)
+    const unfinished = await claimPendingPreferences(fence.current)
+    const removed = unfinished ? removeClearedPreferences(unfinished.preferences) : []
     if (removed.length) window.dispatchEvent(new CustomEvent(preferencesClearedEvent, { detail: { keys: removed } }))
-    await settleClear(fence.current)
+    await finishClear(fence.current)
   }
   for (const [sessionId, entry] of fence.entries) {
     if ('deleted' in entry) {
@@ -1165,6 +1153,7 @@ function drawingToRestore(requested: string | null, recovery: JournalRecovery | 
 // the page's first load, whose reconcile may move a fresh editor to a new generation.
 async function loadPreviousWorkSessions(isCurrentRequest: () => boolean, onRecovered?: (recovery: JournalRecovery) => void, startup = false) {
   const recovery = await withWorkLock(async () => {
+    if (startup) try { window.localStorage.removeItem(unusedPreferencesClearedKey) } catch { /* Storage unavailable: nothing to remove. */ }
     try {
       await reconcileWithFence(undefined, startup)
     } catch {
@@ -1340,17 +1329,22 @@ async function deleteAllPreviousWorkSessions() {
     const nextGeneration = createPracticeSessionId()
     // Retire first: once it commits no tab can save into the old generation, however
     // old its localStorage copy, and a tab that sees the old generation finishes this
-    // Clear itself. If it cannot commit, nothing is cleared and the caller reports it.
-    // The marker keeps the preference values found now (see removeClearedPreferences).
-    const preferences = Object.fromEntries(clearedPreferenceKeys.map((key) => [key, readLocalValue(key)]))
+    // Clear itself. Preferences go in that same step, once, so one another tab sets
+    // while the photos are wiped is newer than this Clear and stays (C4-5, R7-1). If it
+    // fails, nothing else is cleared and the caller reports it.
+    let removed: string[] | undefined
+    const removePreferences = () => { removed ??= removeClearedPreferences() }
     try {
-      await retireGeneration(workGeneration(), nextGeneration, preferences)
+      await retireGeneration(workGeneration(), nextGeneration, removePreferences)
     } catch (error) {
-      if (!(error instanceof FenceUnavailableError)) throw error
+      if (!(error instanceof FenceUnavailableError)) {
+        // The commit itself failed: the preferences are gone, the drawings stay. Drop
+        // the live copy too. No marker exists, so nothing saved from now on is removed.
+        if (removed?.length) window.dispatchEvent(new CustomEvent(preferencesClearedEvent, { detail: { keys: removed } }))
+        throw error
+      }
+      removePreferences()
     }
-    // Preferences go at once, as before #144, so one another tab sets while the photos
-    // are wiped is newer than this Clear and stays (C4-5).
-    removeClearedPreferences(nextGeneration, preferences)
     // Then the photos, still before any tab can see the new generation (#144, GR-2,
     // C2-6). Save a copy writes its photo only once it reads the new generation, so
     // no photo written for the new generation can be wiped here. A failed wipe does
@@ -1381,11 +1375,11 @@ async function deleteAllPreviousWorkSessions() {
     // One that stops after it is finished from the marker (#144, C4-3, R5-5).
     window.localStorage.setItem(clearGenerationKey, nextGeneration)
     // If the marker cannot be removed, the next lock holder finishes this Clear again:
-    // it removes only leftovers of the retired generations, and no preference (R6-2),
+    // it removes only leftovers of the retired generations, and no preference (R7-1),
     // so nothing saved since is lost. Report it anyway rather than claim the Clear is
     // done (C4-5).
     let finishPending = false
-    try { await settleClear(nextGeneration) } catch (error) { finishPending = !(error instanceof FenceUnavailableError) }
+    try { await finishClear(nextGeneration) } catch (error) { finishPending = !(error instanceof FenceUnavailableError) }
     return { imageCleanupPending, finishPending }
   })
 }
