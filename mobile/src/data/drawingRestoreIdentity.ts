@@ -24,6 +24,11 @@ function visibleContent(drawing: SavedPracticeSession) {
 }
 
 /** Whether a photo file on this device is the backup's photo. Both missing counts as the same. */
+/** Time and randomness, in record-file-safe characters: unique across devices without coordination. */
+function uniqueCopySuffix() {
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`
+}
+
 export type IsSamePhoto = (localUri: string, backupUri: string) => Promise<boolean>
 
 /**
@@ -100,11 +105,12 @@ export function createDrawingRestorePlaces(io: {
     }
     // Unreadable bytes are replaced only where they can't be a different drawing.
     if (local === null || (local === 'unreadable' && idHasOneKey(id))) return { id, local: null }
-    // The time makes a number no other drawing has had, even one deleted since. An older app restores by ID alone, so a
-    // reused number could put an old backup's drawing over a different one.
-    let number = Date.now()
-    while (used.has(`${family}-${number}`)) number += 1
-    return { id: `${family}-${number}`, local: null }
+    // A suffix no other drawing has had, even one deleted since, on this device or another. An older app restores by ID
+    // alone, so a reused suffix could put an old backup's drawing over a different one. The time alone isn't enough: a
+    // clock can move back, and two devices can restore in the same millisecond.
+    let suffix = uniqueCopySuffix()
+    while (used.has(`${family}-${suffix}`)) suffix = uniqueCopySuffix()
+    return { id: `${family}-${suffix}`, local: null }
   }
 
   /** The ID to restore `drawing` to, and the readable version of that same drawing already there. */

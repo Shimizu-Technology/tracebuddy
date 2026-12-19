@@ -174,8 +174,10 @@ await test('a copy numbered on one device is the same drawing without the number
   const [origin, later] = [nativeEnv(), nativeEnv()]
   for (const path of ['M 1 1 L 2 2', 'M 5 5 L 9 9', 'M 3 3 L 4 4']) await restore(origin, await backupJson({ drawings: [undated('Owl', path)] }))
   const copies = (await list(origin)).filter(({ sessionId }) => sessionId.startsWith('restore-copy-'))
-  const numbered = copies.find(({ sessionId }) => /-\d+$/.test(sessionId))!
-  const plain = { ...numbered, sessionId: numbered.sessionId.replace(/-\d+$/, '') }
+  // A copy ID is `restore-copy-` and 16 hex characters, then `-` and a suffix when that place was taken.
+  const familyLength = 'restore-copy-'.length + 16
+  const numbered = copies.find(({ sessionId }) => sessionId.length > familyLength)!
+  const plain = { ...numbered, sessionId: numbered.sessionId.slice(0, familyLength) }
   for (const copy of [numbered, plain, numbered]) await restore(later, await backupJson({ drawings: [copy] }))
   assert.equal((await list(later)).length, 1)
 })
@@ -214,8 +216,7 @@ const idOf = async (env: Env, path: string) => (await list(env)).find(({ strokes
 const remove = async (env: Env, id: string) => {
   const store = env.native.previousWorkStorage
   await store.queuePreviousWorkWrite(() => store.deleteSessionInQueue(id))
-  // Copy numbers come from the clock, and a person can't delete and restore in the same millisecond.
-  await new Promise((resolve) => setTimeout(resolve, 2))
+  // A deleted copy's suffix is never handed out again (time plus randomness), so no wait is needed.
 }
 
 await test('a deleted copy leaves a gap that hides no other copy', async () => {
@@ -253,6 +254,25 @@ await test('a backup’s own copy ID is not written over when the record there i
   const json = await backupJson({ drawings: [copy] })
   assert.deepEqual([(await restore(env, json))?.added, (await restore(env, json))?.unchanged], [1, 1])
   assert.equal(env.files.get(tornFile), '{torn')
+})
+
+await test('a stopped or backward clock never hands a deleted copy’s ID to a different drawing', async () => {
+  // Two devices can restore in the same millisecond, and a clock can move back to the moment a copy was made.
+  const realNow = Date.now
+  Date.now = () => 1_800_000_000_000
+  try {
+    const env = nativeEnv()
+    const backups = await owlBackups
+    for (const json of backups.slice(0, 3)) await restore(env, json)
+    const deletedId = await idOf(env, owls[2])
+    assert.ok(deletedId.startsWith('restore-copy-'))
+    const store = env.native.previousWorkStorage
+    await store.queuePreviousWorkWrite(() => store.deleteSessionInQueue(deletedId))
+    assert.equal((await restore(env, backups[3]))?.added, 1)
+    assert.notEqual(await idOf(env, owls[3]), deletedId, 'the new copy has an ID no drawing had before')
+  } finally {
+    Date.now = realNow
+  }
 })
 
 await test('a deleted copy’s ID never goes to a different drawing, whichever copy it was', async () => {
