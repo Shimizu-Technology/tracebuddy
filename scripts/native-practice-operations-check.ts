@@ -8,6 +8,7 @@ import * as previousWork from '../mobile/src/data/previousWork'
 import { createPreviousWorkStorage, openDrawingLease, previousWorkSessionKey, serializePreviousWorkIndex } from '../mobile/src/data/previousWork'
 import { learningProgressKey, lessonMutedKey, previousWorkIndexKey } from '../mobile/src/data/storageKeys'
 import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
+import * as drawingHistory from '../mobile/src/features/draw/drawingHistory.ts'
 import type { SavedPracticeSession } from '../mobile/practiceStorageModel.ts'
 import { createOperationQueue, followLatestSave, operationGuard, shouldPersistResume, writeIfCurrent } from '../mobile/practiceOperations.ts'
 import { createPracticePreviewCache } from '../mobile/practicePreviewCache.ts'
@@ -195,6 +196,7 @@ function mountDrawSession(io: {
         useRef: ref, useState: (initialState: unknown) => [initialState, () => undefined],
       }
       if (name === '../../../practiceOperations') return { operationGuard, followLatestSave }
+      if (name === './drawingHistory') return drawingHistory
       assert.equal(name, '../../data/drawingLibrary')
       // The library's lease API over these boolean stand-ins: a write that resolves reached disk (even when its
       // guard was revoked meanwhile), so the lease moves to it as the real queue does.

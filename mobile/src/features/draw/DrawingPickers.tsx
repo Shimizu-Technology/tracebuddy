@@ -1,4 +1,5 @@
-import { StyleSheet, View } from 'react-native'
+import { useState } from 'react'
+import { AccessibilityInfo, ScrollView, StyleSheet, View } from 'react-native'
 
 import { watercolorOpacity } from '../../../practiceStorageModel'
 import type { BrushToolId, PracticeStroke } from '../../../practiceStorageModel'
@@ -8,6 +9,7 @@ import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { brushGlyphs, drawingBrushes } from './brushPresentation'
 import { crayons } from './crayonShades'
+import type { ToolAlternative } from './drawingToolsModel'
 import { PracticeInk } from './PracticeInk'
 import { watercolorPigment } from './watercolor'
 
@@ -34,28 +36,62 @@ const swatches: Partial<Record<BrushToolId, PracticeStroke[]>> = {
   ],
 }
 
-export function BrushTray({ selected, fillAvailable, alignRight, onPick }: {
+export function BrushTray({ selected, fillAvailable, alternative, alignRight, maxHeight, onPick }: {
   selected: BrushToolId
   fillAvailable: boolean
+  alternative: ToolAlternative
   alignRight: boolean
+  maxHeight?: number
   onPick: (tool: BrushToolId) => void
 }) {
+  const [fillExplained, setFillExplained] = useState(false)
+
+  function pressTool(id: BrushToolId) {
+    if (id === 'fill' && !fillAvailable) {
+      setFillExplained(true)
+      AccessibilityInfo.announceForAccessibility(`${alternative.message} ${alternative.alternativeLabel}.`)
+      return
+    }
+    onPick(id)
+  }
+
   return (
-    <View style={[styles.brushTray, alignRight && styles.trayBesideTools]}>
-      <View style={styles.brushRow}>
-        {drawingBrushes.map(({ id, label }) => (
-          <PressTarget key={id} accessibilityLabel={label}
-            accessibilityHint={id === 'fill' && !fillAvailable ? 'Fill works on pictures with outlines.' : undefined}
-            disabled={id === 'fill' && !fillAvailable} selected={selected === id}
-            style={[styles.brush, selected === id && styles.selected]} onPress={() => onPick(id)}>
-            <Icon glyph={brushGlyphs[id]} />
-            <PracticeInk side={swatchSide} strokes={swatches[id] ?? []} />
-            <Text variant="small" numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.78}
-              maxFontSizeMultiplier={1.25} style={styles.brushLabel}>{label}</Text>
-          </PressTarget>
-        ))}
-      </View>
-      {!fillAvailable && <Text variant="small" tone="muted" style={styles.unavailable}>Fill works on pictures with outlines.</Text>}
+    <View style={[styles.brushTray, alignRight && styles.trayBesideTools, maxHeight ? { maxHeight } : undefined]}>
+      <ScrollView bounces={false} showsVerticalScrollIndicator={false} contentContainerStyle={styles.trayContent}>
+        <View style={styles.brushRow}>
+          {drawingBrushes.map(({ id, label }) => {
+            const unavailable = id === 'fill' && !fillAvailable
+            return (
+              <PressTarget key={id}
+                accessibilityLabel={unavailable ? `${label}, not available for this picture` : label}
+                accessibilityHint={unavailable ? `${alternative.message} Tap to see another brush.` : undefined}
+                selected={selected === id && !unavailable}
+                style={[styles.brush, selected === id && !unavailable && styles.selected, unavailable && styles.unavailableBrush]}
+                onPress={() => pressTool(id)}>
+                <Icon glyph={brushGlyphs[id]} />
+                <PracticeInk side={swatchSide} strokes={swatches[id] ?? []} />
+                <Text variant="small" numberOfLines={1} adjustsFontSizeToFit minimumFontScale={0.78}
+                  maxFontSizeMultiplier={1.25} style={styles.brushLabel}>{label}</Text>
+              </PressTarget>
+            )
+          })}
+        </View>
+        {!fillAvailable && (
+          <View style={[styles.alternativeCard, fillExplained && styles.alternativeHighlighted]}
+            accessibilityLiveRegion="polite">
+            <Text variant="small" tone="muted" style={styles.unavailable}>{alternative.message}</Text>
+            <PressTarget
+              accessibilityLabel={alternative.alternativeLabel}
+              accessibilityHint="Switches from Fill to a brush."
+              onPress={() => onPick(alternative.alternativeBrush)}
+              style={styles.alternativeButton}>
+              <Icon glyph={brushGlyphs[alternative.alternativeBrush]} />
+              <PracticeInk side={swatchSide} strokes={swatches[alternative.alternativeBrush] ?? []} />
+              <Text variant="label" style={styles.alternativeLabel}>{alternative.alternativeLabel}</Text>
+            </PressTarget>
+          </View>
+        )}
+      </ScrollView>
     </View>
   )
 }
@@ -89,11 +125,25 @@ export function ShadeFan({ index, selected, anchorX, width, onPick }: {
 const styles = StyleSheet.create({
   brushTray: { alignSelf: 'center', maxWidth: '100%', backgroundColor: theme.colors.surface, borderRadius: theme.radius.tile, ...theme.floatingShadow },
   trayBesideTools: { alignSelf: 'flex-end' },
+  trayContent: { padding: theme.space.xs, gap: theme.space.xs },
   brushRow: { flexDirection: 'row', justifyContent: 'center', flexWrap: 'wrap' },
   brush: { width: buttonWidth + theme.space.sm, minHeight: buttonWidth, justifyContent: 'center', alignItems: 'center', paddingVertical: theme.space.xs, borderRadius: theme.space.lg },
   selected: { backgroundColor: theme.pastels.peach },
+  unavailableBrush: { opacity: theme.opacity.disabled },
   brushLabel: { textAlign: 'center', alignSelf: 'stretch' },
-  unavailable: { textAlign: 'center', marginBottom: theme.space.xs },
+  alternativeCard: {
+    alignItems: 'center', gap: theme.space.xs, padding: theme.space.sm,
+    borderRadius: theme.space.lg, backgroundColor: theme.colors.background,
+    borderWidth: theme.border.emphasis, borderColor: 'transparent',
+  },
+  alternativeHighlighted: { borderColor: theme.colors.ink, backgroundColor: theme.pastels.butter },
+  unavailable: { textAlign: 'center' },
+  alternativeButton: {
+    minHeight: theme.target.adult, paddingHorizontal: theme.space.md, paddingVertical: theme.space.xs,
+    flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: theme.space.sm,
+    borderRadius: theme.radius.full, backgroundColor: theme.pastels.peach,
+  },
+  alternativeLabel: { fontFamily: theme.fontFamily[800] },
   shadeFan: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', alignSelf: 'flex-start', maxWidth: '100%', backgroundColor: theme.colors.surface, borderRadius: theme.radius.tile, ...theme.floatingShadow },
   shadeButton: { width: buttonWidth, height: buttonWidth, alignItems: 'center', justifyContent: 'center' },
   shade: { width: theme.target.minimum, height: theme.target.minimum, borderRadius: theme.radius.full, borderWidth: 1, borderColor: theme.crayon.shading },

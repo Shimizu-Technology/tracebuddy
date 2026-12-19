@@ -28,6 +28,7 @@ assert.deepEqual(localSettingKeys, [
   'tracebuddy.whoIsDrawing.v1',
   'tracebuddy.artFavorites.v1',
   'tracebuddy.artFavorites.v2',
+  'tracebuddy.drawingTools.v1',
 ])
 assert.equal(previousWorkIndexKey, 'tracebuddy.previousWork.v1.index')
 assert.equal(legacyPracticeAutosavePrefix, 'tracebuddy.practice.v1.')

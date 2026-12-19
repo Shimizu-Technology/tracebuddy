@@ -5,33 +5,36 @@ import { Gesture, GestureDetector } from 'react-native-gesture-handler'
 import Animated, { useAnimatedReaction, useAnimatedStyle, useSharedValue, withSpring } from 'react-native-reanimated'
 import { scheduleOnRN, scheduleOnUI } from 'react-native-worklets'
 
-import { documentPoint } from '../../../practiceModel'
-import type { Point, Viewport } from '../../../practiceModel'
-import { coloringBrushTools, documentStrokeWidth } from '../../../practiceStorageModel'
+import type { Point } from '../../../practiceModel'
+import { coloringBrushTools } from '../../../practiceStorageModel'
 import type { PracticeStroke, SavedPracticeSession } from '../../../practiceStorageModel'
 import { CanvasButton } from '../../ui/CanvasButton'
 import { MagnifyingGlassMinusIcon } from '../../ui/icons'
 import { theme } from '../../ui/theme'
+import { saveActionPlacement } from './canvasFeedback'
 import { DrawingDocument } from './DrawingDocument'
+import {
+  createCanvasGestureState,
+  defaultGestureView,
+  emptyLivePath,
+  handleTouchesCancel,
+  handleTouchesDown,
+  handleTouchesMove,
+  handleTouchesUp,
+  nextQuarterTurn,
+  settleCanvasTouches,
+} from './drawingGestures'
+import type { CanvasGestureState, GestureContext, GestureResult } from './drawingGestures'
+import type { ToolUnavailableReason } from './drawingToolsModel'
 import { prepareFillGuide, supportsFill } from './fillGuide'
 import { fillDocumentScale, floodFill } from './floodFill'
 import type { FillGuideIndex } from './floodFill'
 import type { LiveInk } from './inkTypes'
-import { saveActionPlacement } from './canvasFeedback'
 import { SaveRetryButton } from './SaveRetryButton'
 import { saveActionText } from './saveFeedback'
 import type { SaveActionKind } from './saveFeedback'
-import { keepStrokeOnPinch, keepStrokeSample, pointDistance, roundedPoint, strokePath, unturnPoint, withFinalPoint } from './strokeGeometry'
 import { watercolorPigment } from './watercolor'
 
-const emptyPath = 'M 0 0'
-const fit: Viewport = { x: 0, y: 0, scale: 1 }
-
-type Pair = { ids: [number, number]; middle: Point; distance: number; viewport: Viewport }
-type Active = {
-  id: number; serial: number; points: Point[]; startedAt: number
-  lastFinger: Point; travel: number; stroke: PracticeStroke; pending: Point | null
-}
 export type CanvasHandle = {
   fit: () => void
   /** Ends the stroke in progress and resolves after every stroke already sent has reached `onStroke`. */
@@ -44,7 +47,7 @@ export type CanvasHandle = {
 
 type Props = {
   ref: Ref<CanvasHandle>
-  /** The whole space around the square. Pinch and pan work anywhere in it, so a finger just outside the picture still counts. */
+  /** The whole space around the square. Pinch, pan and rotate work anywhere in it, so a finger just outside the picture still counts. */
   area: { width: number; height: number }
   side: number
   session: SavedPracticeSession
@@ -54,6 +57,7 @@ type Props = {
   disabled: boolean
   onStroke: (stroke: PracticeStroke) => void
   onFillHint?: (hint: string | null) => void
+  onFillUnavailable?: (reason: ToolUnavailableReason | null) => void
   onImageError?: (key: string) => void
   /**
    * A save that needs the child's or caregiver's next step: Save again, Save a copy after a change elsewhere, or Go
@@ -63,44 +67,25 @@ type Props = {
   saveAction?: { kind: SaveActionKind; onPress: () => void; disabled?: boolean }
 }
 
+type GestureManager = { begin: () => void; activate: () => void; end: () => void; fail: () => void }
+
 function touchTime() {
   'worklet'
   return performance.now()
 }
 
-function pairPosition(first: Point, second: Point) {
-  'worklet'
-  return {
-    middle: { x: (first.x + second.x) / 2, y: (first.y + second.y) / 2 },
-    distance: Math.max(1, Math.hypot(first.x - second.x, first.y - second.y)),
-  }
-}
-
-function squarePoint(finger: Point, offset: Point) {
-  'worklet'
-  return { x: finger.x - offset.x, y: finger.y - offset.y }
-}
-
-function boundTranslation(value: number, scale: number, side: number) {
-  'worklet'
-  return Math.max(side * (1 - scale), Math.min(0, value))
-}
-
-export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, readOnly, disabled, onStroke, onFillHint, onImageError, saveAction }: Props) {
-  const viewport = useSharedValue(fit)
-  // Counts up so every turn spins clockwise; mapping only uses it modulo four. View only: ink stays upright.
-  const turns = useSharedValue(0)
-  const rotation = useSharedValue(0)
+export function DrawingCanvas({
+  ref, area, side, session, guideSvg, guideLayer, readOnly, disabled,
+  onStroke, onFillHint, onFillUnavailable, onImageError, saveAction,
+}: Props) {
+  const gestureState = useSharedValue<CanvasGestureState>(createCanvasGestureState())
+  // Tracks the displayed rotation; follows two-finger twists immediately and springs on Turn button presses.
+  const visualRotation = useSharedValue(0)
   const [zoomed, setZoomed] = useState(false)
   const offset = { x: (area.width - side) / 2, y: (area.height - side) / 2 }
-  const livePath = useSharedValue(emptyPath)
+  const livePath = useSharedValue(emptyLivePath)
   const liveWidth = useSharedValue(1)
-  const active = useSharedValue<Active | null>(null)
-  const fillTap = useSharedValue<{ id: number; finger: Point } | null>(null)
   const preparedFillGuide = useRef<{ guide: string; index: FillGuideIndex | null }>(null)
-  const sequence = useSharedValue(0)
-  const pair = useSharedValue<Pair | null>(null)
-  const blockedUntilLift = useSharedValue(false)
   const held = useSharedValue(false)
   // `disabled` (busy, a sheet or picker) refuses new touches at once, but the recognizer stays on until the touch
   // under the finger is settled on the UI thread. Switching it off first would cancel that touch and lose a dot.
@@ -113,6 +98,7 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
   const filling = brush.id === 'fill'
   const fillGuide = supportsFill(guideSvg, session.source.kind === 'upload') ? guideSvg : undefined
   const canFill = Boolean(fillGuide)
+
   useEffect(() => {
     if (!filling || readOnly || !fillGuide) return
     let current = true
@@ -143,67 +129,88 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
   }), [brush, color])
   const live = useMemo(() => ({ path: livePath, width: liveWidth, style }), [livePath, liveWidth, style])
 
-  function pictureFinger(finger: Point) {
-    'worklet'
-    const square = squarePoint(finger, offset)
-    // The margin around the picture takes pinches, but only the visible picture takes ink.
-    // Without this, a touch in the margin while zoomed lands on a part of the picture that is scrolled out of view.
-    if (square.x < 0 || square.x > side || square.y < 0 || square.y > side) return null
-    const value = viewport.get()
-    const unzoomed = { x: (square.x - value.x) / value.scale, y: (square.y - value.y) / value.scale }
-    return documentPoint(unturnPoint(unzoomed, side, turns.get()), { width: side, height: side }, fit)
-  }
-
   function commit(stroke: PracticeStroke, serial: number) {
     setLastCommit(serial)
     onStroke(stroke)
   }
 
   function applyFill(point: Point) {
-    if (readOnly || !fillGuide) return
+    if (readOnly) return
+    if (!fillGuide) {
+      onFillHint?.(null)
+      onFillUnavailable?.('unsupported-picture')
+      return
+    }
     const ready = preparedFillGuide.current
     if (ready?.guide !== fillGuide) {
       onFillHint?.('Getting Fill ready. Tap again in a moment.')
       return
     }
     if (!ready.index) {
-      onFillHint?.('Fill couldn’t read this picture. Try a brush.')
+      onFillHint?.(null)
+      onFillUnavailable?.('guide-failed')
       return
     }
-    const result = floodFill(ready.index,
-      point.x / fillDocumentScale, point.y / fillDocumentScale, { scale: fillDocumentScale })
-    if (result.status === 'limit') onFillHint?.('Couldn’t fill this area. Try a brush.')
+    const result = floodFill(
+      ready.index,
+      point.x / fillDocumentScale,
+      point.y / fillDocumentScale,
+      { scale: fillDocumentScale },
+    )
+    if (result.status === 'limit') {
+      onFillHint?.(null)
+      onFillUnavailable?.('region-limit')
+    }
     if (result.status === 'filled') {
       onFillHint?.(null)
+      onFillUnavailable?.(null)
       onStroke({ kind: 'fill', mode: 'draw', path: result.path, color, opacity: 1, width: 1 })
     }
   }
 
-  function finishStroke(reason: 'finish' | 'pinch' | 'cancel') {
+  function applyResult(result: GestureResult, manager?: GestureManager) {
     'worklet'
-    const current = active.get()
-    if (!current) return
-    active.set(null)
-    const points = withFinalPoint(current.points, current.pending)
-    const moved = points.length > 1
-    const keep = reason === 'pinch'
-      ? keepStrokeOnPinch(touchTime() - current.startedAt, current.travel)
-      : moved || reason === 'finish'
-    if (keep) {
-      scheduleOnRN(commit, { ...current.stroke, path: strokePath(points, current.stroke.width) }, current.serial)
-    } else {
-      livePath.set(emptyPath)
+    const previousRotation = gestureState.get().view.rotation
+    gestureState.set(result.state)
+    if (result.effects.snapRotation || result.state.view.rotation !== previousRotation) {
+      visualRotation.set(result.state.view.rotation)
     }
+    if (result.effects.claim && manager) {
+      manager.begin()
+      manager.activate()
+    }
+    if (result.effects.liveWidth !== undefined) liveWidth.set(result.effects.liveWidth)
+    if (result.effects.livePath !== undefined) livePath.set(result.effects.livePath)
+    if (result.effects.commit) {
+      scheduleOnRN(commit, result.effects.commit.stroke, result.effects.commit.serial)
+    }
+    if (result.effects.fillPoint) {
+      scheduleOnRN(applyFill, result.effects.fillPoint)
+    }
+    if (result.effects.end && manager) manager.end()
+    if (result.effects.fail && manager) manager.fail()
+  }
+
+  function settleFingers() {
+    'worklet'
+    applyResult(settleCanvasTouches(gestureState.get(), touchTime()))
   }
 
   useImperativeHandle(ref, () => ({
-    fit: () => viewport.set(fit),
+    fit: () => scheduleOnUI(() => {
+      'worklet'
+      settleFingers()
+      const current = gestureState.get()
+      gestureState.set({ ...current, view: defaultGestureView })
+      visualRotation.set(0)
+    }),
     turn: () => scheduleOnUI(() => {
       'worklet'
       settleFingers()
-      const next = turns.get() + 1
-      turns.set(next)
-      rotation.set(withSpring(next * 90, theme.motion.spring))
+      const current = gestureState.get()
+      const next = nextQuarterTurn(current.view.rotation)
+      gestureState.set({ ...current, view: { ...current.view, rotation: next } })
+      visualRotation.set(withSpring(next, theme.motion.spring))
     }),
     flush: () => settle('flush'),
     hold: () => settle('hold'),
@@ -250,9 +257,10 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
     if (!serial) return
     scheduleOnUI(() => {
       'worklet'
-      if (sequence.get() === serial && !active.get()) livePath.set(emptyPath)
+      const current = gestureState.get()
+      if (current.sequence === serial && !current.active) livePath.set(emptyLivePath)
     })
-  }, [active, lastCommit, livePath, sequence])
+  }, [gestureState, lastCommit, livePath])
 
   const previousSide = useRef(side)
   useLayoutEffect(() => {
@@ -261,159 +269,74 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
     if (ratio === 1) return
     scheduleOnUI(() => {
       'worklet'
-      const old = viewport.get()
-      viewport.set({ ...old, x: old.x * ratio, y: old.y * ratio })
+      const current = gestureState.get()
+      gestureState.set({
+        ...current,
+        view: { ...current.view, x: current.view.x * ratio, y: current.view.y * ratio },
+      })
     })
-  }, [side, viewport])
-
-  // Turn and Zoom out live outside the gesture area, so a second hand can press them mid-stroke or mid-pinch.
-  // End the stroke and ignore the fingers still down, so the view change can't bend a line across the picture.
-  function settleFingers() {
-    'worklet'
-    if (!active.get() && !pair.get() && !fillTap.get()) return
-    finishStroke('finish')
-    fillTap.set(null)
-    pair.set(null)
-    blockedUntilLift.set(true)
-  }
+  }, [gestureState, side])
 
   function zoomOut() {
     scheduleOnUI(() => {
       'worklet'
       settleFingers()
-      viewport.set(fit)
+      const current = gestureState.get()
+      gestureState.set({ ...current, view: { ...current.view, x: 0, y: 0, scale: 1 } })
     })
   }
 
-  useAnimatedReaction(() => viewport.get().scale > 1.01, (now, before) => {
+  useAnimatedReaction(() => gestureState.get().view.scale > 1.01, (now, before) => {
     if (now !== before) scheduleOnRN(setZoomed, now)
   })
 
-  const turned = useAnimatedStyle(() => ({ transform: [{ rotate: `${rotation.get()}deg` }] }))
+  const turned = useAnimatedStyle(() => ({ transform: [{ rotate: `${visualRotation.get()}deg` }] }))
 
   const transform = useAnimatedStyle(() => {
-    const value = viewport.get()
-    return { transform: [{ translateX: value.x }, { translateY: value.y }, { scale: value.scale }] }
+    const view = gestureState.get().view
+    return { transform: [{ translateX: view.x }, { translateY: view.y }, { scale: view.scale }] }
   })
+
+  const gestureContext = (): GestureContext => {
+    'worklet'
+    return {
+      offset,
+      side,
+      now: touchTime(),
+      readOnly: Boolean(readOnly),
+      filling,
+      canFill,
+      brush: {
+        markerWidth,
+        widthMultiplier: brush.widthMultiplier,
+        color: style.color,
+        opacity: style.opacity,
+        mode: style.mode,
+        dasharray: style.dasharray,
+        blend: style.blend,
+      },
+    }
+  }
 
   const gesture = Gesture.Manual()
     .enabled(recognizing)
     .shouldCancelWhenOutside(false)
     .onTouchesDown((event, manager) => {
       if (held.get() || paused.get()) return
-      const [first, second] = event.allTouches
-      if (!first) return
-      if (second) {
-        // Two fingers can land in the same event; claim the gesture so other recognizers can't take the pinch.
-        manager.begin()
-        manager.activate()
-        finishStroke('pinch')
-        fillTap.set(null)
-        blockedUntilLift.set(true)
-        if (!pair.get()) pair.set({ ids: [first.id, second.id], ...pairPosition(squarePoint(first, offset), squarePoint(second, offset)), viewport: viewport.get() })
-        return
-      }
-      if (readOnly || blockedUntilLift.get() || active.get()) return
-      // A new touch during the turn animation meets the picture where it is going, not where it is mid-spin.
-      rotation.set(turns.get() * 90)
-      manager.begin()
-      manager.activate()
-      const point = pictureFinger(first)
-      if (!point) return
-      if (filling) {
-        if (canFill) fillTap.set({ id: first.id, finger: { x: first.x, y: first.y } })
-        return
-      }
-      const width = documentStrokeWidth(markerWidth, brush.widthMultiplier, side, viewport.get().scale)
-      const points = [roundedPoint(point)]
-      // A tiny segment gives an unmoved finger the same round dot in both renderers.
-      const path = strokePath(points, width)
-      const serial = sequence.get() + 1
-      sequence.set(serial)
-      active.set({
-        id: first.id, serial, points, startedAt: touchTime(), lastFinger: { x: first.x, y: first.y },
-        travel: 0, stroke: { ...style, path, width }, pending: null,
-      })
-      liveWidth.set(width)
-      livePath.set(path)
+      applyResult(handleTouchesDown(gestureState.get(), event, gestureContext()), manager)
     })
-    .onTouchesMove(({ allTouches }) => {
+    .onTouchesMove((event) => {
       if (held.get() || paused.get()) return
-      const multi = pair.get()
-      if (multi) {
-        const first = allTouches.find(({ id }) => id === multi.ids[0])
-        const second = allTouches.find(({ id }) => id === multi.ids[1])
-        if (!first || !second) return
-        const next = pairPosition(squarePoint(first, offset), squarePoint(second, offset))
-        const scale = Math.min(5, Math.max(1, multi.viewport.scale * next.distance / multi.distance))
-        const ratio = scale / multi.viewport.scale
-        const x = next.middle.x - (multi.middle.x - multi.viewport.x) * ratio
-        const y = next.middle.y - (multi.middle.y - multi.viewport.y) * ratio
-        viewport.set({ scale, x: boundTranslation(x, scale, side), y: boundTranslation(y, scale, side) })
-        return
-      }
-      const tap = fillTap.get()
-      if (tap) {
-        const finger = allTouches.find(({ id }) => id === tap.id)
-        if (finger && pointDistance(tap.finger, finger) > 12) fillTap.set(null)
-        return
-      }
-      const current = active.get()
-      if (!current || blockedUntilLift.get()) return
-      const finger = allTouches.find(({ id }) => id === current.id)
-      if (!finger) return
-      const point = pictureFinger(finger)
-      if (!point) {
-        finishStroke('finish')
-        blockedUntilLift.set(true)
-        return
-      }
-      const travel = current.travel + pointDistance(current.lastFinger, finger)
-      const lastFinger = { x: finger.x, y: finger.y }
-      const last = current.points[current.points.length - 1]
-      if (!keepStrokeSample(last, point, current.stroke.width)) {
-        active.set({ ...current, travel, lastFinger, pending: roundedPoint(point) })
-        return
-      }
-      const next = roundedPoint(point)
-      const path = current.points.length === 1
-        ? `M ${last.x} ${last.y} L ${next.x} ${next.y}`
-        : `${current.stroke.path} L ${next.x} ${next.y}`
-      active.set({ ...current, points: [...current.points, next], travel, lastFinger, pending: null, stroke: { ...current.stroke, path } })
-      livePath.set(path)
+      applyResult(handleTouchesMove(gestureState.get(), event, gestureContext()))
     })
-    .onTouchesUp(({ changedTouches, allTouches }, manager) => {
-      const left = (id: number) => changedTouches.some((finger) => finger.id === id)
-      const current = active.get()
-      if (current && left(current.id)) finishStroke('finish')
-      const tap = fillTap.get()
-      if (tap && left(tap.id)) {
-        fillTap.set(null)
-        const finger = changedTouches.find(({ id }) => id === tap.id)
-        if (filling && !readOnly && finger && pointDistance(tap.finger, finger) <= 12) {
-          const point = pictureFinger(finger)
-          if (point) scheduleOnRN(applyFill, point)
-        }
-      }
-      const multi = pair.get()
-      if (multi && multi.ids.some(left)) pair.set(null)
-      if (allTouches.every(({ id }) => left(id))) {
-        blockedUntilLift.set(false)
-        manager.end()
-      }
+    .onTouchesUp((event, manager) => {
+      applyResult(handleTouchesUp(gestureState.get(), event, gestureContext()), manager)
     })
     .onTouchesCancelled((_event, manager) => {
-      finishStroke('cancel')
-      fillTap.set(null)
-      pair.set(null)
-      blockedUntilLift.set(false)
-      manager.fail()
+      applyResult(handleTouchesCancel(gestureState.get(), touchTime(), true), manager)
     })
     .onFinalize(() => {
-      finishStroke('cancel')
-      fillTap.set(null)
-      pair.set(null)
-      blockedUntilLift.set(false)
+      applyResult(handleTouchesCancel(gestureState.get(), touchTime(), false))
     })
 
   const showZoomOut = zoomed && !disabled
@@ -426,7 +349,11 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
           collapsable={false}
           accessible
           accessibilityLabel={readOnly ? 'Lesson picture' : 'Drawing canvas'}
-          accessibilityHint={readOnly ? 'Pinch to zoom.' : filling ? 'Tap an area to fill it. Pinch with two fingers to zoom.' : 'Draw with one finger. Pinch and drag with two fingers to zoom and move.'}
+          accessibilityHint={readOnly
+            ? 'Use two fingers to zoom, move, and turn.'
+            : filling
+              ? 'Tap an area to fill it. Use two fingers to zoom, move, and turn.'
+              : 'Draw with one finger or stylus. Use two fingers to zoom, move, and turn.'}
           style={[styles.area, { width: area.width, height: area.height }]}
         >
           <View style={[styles.viewport, { width: side, height: side }]}>
@@ -443,7 +370,7 @@ export function DrawingCanvas({ ref, area, side, session, guideSvg, guideLayer, 
       {saveAction && placement && <SaveRetryButton kind={saveAction.kind} onPress={saveAction.onPress} disabled={saveAction.disabled ?? disabled}
         compact={placement.compact} maxWidth={placement.maxWidth} maxTextScale={placement.maxTextScale} style={[styles.floating, { top: placement.top, left: placement.left }]} />}
       {showZoomOut && (
-        <CanvasButton glyph={MagnifyingGlassMinusIcon} label="Zoom out" haptic onPress={zoomOut}
+        <CanvasButton glyph={MagnifyingGlassMinusIcon} label="Zoom out" accessibilityHint="Returns the picture to full size." haptic onPress={zoomOut}
           style={[styles.floating, { top: offset.y + theme.space.sm, right: offset.x + theme.space.sm }]} />
       )}
     </View>
