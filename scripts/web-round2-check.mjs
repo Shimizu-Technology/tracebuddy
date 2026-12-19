@@ -1391,6 +1391,19 @@ async function contain(p, selector) {
     assert.deepEqual(await work(a), [])
     return 'A save the fence will refuse is refused before its photo check.'
   })
+  await test('B01 a reload reopens the drawing it asked for beside another drawing\u2019s journal (A6)', async (c) => {
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor()
+    const [asked] = await work(a), askedInk = await ink(a)
+    const generation = await a.evaluate((key) => localStorage.getItem(key) ?? '0', generationKey)
+    // The one journal on this load belongs to another drawing, closed before its first save.
+    const unrelated = recordFixture('unrelated-journal', 'Unrelated', generation)
+    await a.evaluate(({ key, journal }) => localStorage.setItem(key, JSON.stringify(journal)), { key: `${pendingPrefix}unrelated`, journal: { session: unrelated, revision: null, generation, ownWriteIds: [] } })
+    await a.reload(); await a.locator('.practice-ink > g > path').first().waitFor({ state: 'attached' }); await pause(600)
+    assert((await work(a)).some((s) => s.sessionId === 'unrelated-journal'), 'the other journal is recovered')
+    assert.deepEqual(await ink(a), askedInk, 'the reload reopens the drawing it asked for')
+    assert.equal(await a.evaluate((key) => localStorage.getItem(key), 'tracebuddy.practice.active.v1'), asked.sessionId)
+    return 'A captured Practice request takes precedence over the single-journal fallback.'
+  })
   await test('B01 a Clear stopped after publishing its generation is finished (C4-3, R5-5)', async (c) => {
     const p = await page(c, 'home'); await pause(500)
     // Clear all set the new generation and stopped before removing the old drawings,

@@ -1117,10 +1117,12 @@ async function recoverPendingPracticeSaves(): Promise<JournalRecovery> {
 }
 
 // The drawing a Practice reload should open after journal recovery (#144, C2-8): the
-// recovery of the drawing it asked for; else, when one journal was recovered, that
-// one (the closed tab was working on it); else the drawing it asked for.
+// recovery of the drawing it asked for, else that drawing itself. A recovered journal
+// of another drawing never takes its place (A6). Only a reload that asked for none
+// opens the one journal it recovered (the closed tab was working on it).
 function drawingToRestore(requested: string | null, recovery: JournalRecovery | null) {
-  const asked = requested ?? recovery?.activeBefore ?? null
+  if (requested !== null) return recovery?.byDrawing.get(requested) ?? requested
+  const asked = recovery?.activeBefore ?? null
   if (!recovery || recovery.byDrawing.size === 0) return asked
   if (asked && recovery.byDrawing.has(asked)) return recovery.byDrawing.get(asked)!
   return recovery.byDrawing.size === 1 ? [...recovery.byDrawing.values()][0] : asked
