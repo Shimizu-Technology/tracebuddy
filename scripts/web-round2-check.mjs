@@ -1500,13 +1500,13 @@ async function contain(p, selector) {
     // The same favorite again, and the setup coach closed again: the same values.
     await a.evaluate((values) => { for (const [key, value] of Object.entries(values)) localStorage.setItem(key, value) }, saved)
     const pendingMarker = (await fenceEntries(a))['clear-progress']
-    assert.deepEqual([pendingMarker?.preferences?.[preferencesKey], pendingMarker?.preferences?.[setupSeenKey]], [later, '1'], 'the marker is still pending, with the same values')
+    assert.deepEqual(Object.keys(pendingMarker?.preferences ?? { missing: true }), [], 'the marker is still pending, with no preference left to remove')
     await a.close()
     const fresh = await page(c, 'home'); await pause(1000)
     assert.equal((await fenceEntries(fresh))['clear-progress'], undefined, 'the next lock holder finishes the Clear')
     assert.deepEqual(await stored(fresh), saved, 'preferences saved after the Clear stay, at the same values')
     assert.equal(await fresh.evaluate((key) => localStorage.getItem(key), preferencesClearedKey), null, 'nothing is left of the Clear')
-    return 'Clear removes preferences right after retiring the generation, once, only while they hold the value it found, and reports a marker it could not remove.'
+    return 'Clear removes preferences once, as it retires the generation, and reports a marker it could not remove.'
   })
   await test('B01 finishing a stopped Clear resets the live favorites and keeps newer progress (C4-4, C4-5)', async (c) => {
     const before = favorites(['guam-outline'])
@@ -1762,6 +1762,144 @@ async function contain(p, selector) {
     assert.deepEqual(fence[`session:${current}:kept-drawing`], { revision: 1, writeId: 'kept', image: null })
     assert.deepEqual((await work(a)).map((s) => s.sessionId), ['kept-drawing'])
     return 'Only a generation set later than another proves that one cleared (passes on ea2f937 too).'
+  })
+  // --- #144 round 7: each fails on 9e4521c except the one marked "guard". ---
+  // The fence cannot drop this tab's clear-progress marker, and localStorage has no room
+  // for `quotaKey`.
+  async function failFinishClear(p, quotaKey = null) {
+    await p.evaluate((full) => {
+      const remove = IDBObjectStore.prototype.delete, set = Storage.prototype.setItem
+      IDBObjectStore.prototype.delete = function (key) {
+        if (this.transaction.db.name === 'tracebuddy-work-fence' && key === 'clear-progress') throw new DOMException('Simulated fence failure', 'UnknownError')
+        return remove.call(this, key)
+      }
+      Storage.prototype.setItem = function (key, value) {
+        if (this === localStorage && key === full) throw new DOMException('Simulated full storage', 'QuotaExceededError')
+        return set.call(this, key, value)
+      }
+    }, quotaKey)
+  }
+  const storedValues = (p, keys) => p.evaluate((names) => Object.fromEntries(names.map((key) => [key, localStorage.getItem(key)])), keys)
+  const saveValues = (p, values) => p.evaluate((entries) => { for (const [key, value] of Object.entries(entries)) localStorage.setItem(key, value) }, values)
+  for (const same of [true, false]) {
+    await test(`B01 a tab with a stale view keeps ${same ? 'the same' : 'another'} preference saved after a Clear (R7-1)`, async (c) => {
+      const before = { [preferencesKey]: favorites(['guam-outline']), [setupSeenKey]: '1', [learningKey]: JSON.stringify({ version: 1, completedLessonIds: [], stepByLessonId: {} }) }
+      const after = same ? before : { ...before, [preferencesKey]: favorites(['later-pick']), [learningKey]: JSON.stringify({ version: 1, completedLessonIds: [], stepByLessonId: {}, note: 'after' }) }
+      const a = await page(c, 'home'); await pause(500)
+      await saveValues(a, before)
+      // B has the site open without the app, so it never finishes the Clear itself.
+      const b = await c.newPage(); await b.goto(`${url}/privacy.html`)
+      const old = await b.evaluate(() => Object.fromEntries(Object.keys(localStorage).map((key) => [key, localStorage.getItem(key)])))
+      const dialogs = []
+      a.on('dialog', (dialog) => { dialogs.push(dialog.message()); void dialog.accept() })
+      await pictures(a); await failFinishClear(a)
+      await button(a, 'Clear local work'); await clearFinished(a)
+      await expectDialog(dialogs, 'could not record that clearing finished')
+      await a.close()
+      assert.deepEqual(await storedValues(b, Object.keys(before)), Object.fromEntries(Object.keys(before).map((key) => [key, null])), 'the Clear removed them')
+      await saveValues(b, after)
+      // C reads all of localStorage as it was before the Clear, and sees only its own writes.
+      const stale = await c.newPage(); stale.on('pageerror', (e) => errors.push(e.message))
+      await stale.addInitScript((snapshot) => {
+        const real = { getItem: Storage.prototype.getItem, setItem: Storage.prototype.setItem, removeItem: Storage.prototype.removeItem }
+        const view = new Map(Object.entries(snapshot)), local = localStorage
+        Storage.prototype.getItem = function (key) { return this === local ? view.get(key) ?? null : real.getItem.call(this, key) }
+        Storage.prototype.setItem = function (key, value) { real.setItem.call(this, key, value); if (this === local) view.set(key, String(value)) }
+        Storage.prototype.removeItem = function (key) { real.removeItem.call(this, key); if (this === local) view.delete(key) }
+      }, old)
+      await stale.goto(`${url}/#home`)
+      for (let i = 0; i < 80 && (await fenceEntries(b))['clear-progress'] !== undefined; i++) await pause(100)
+      assert.equal((await fenceEntries(b))['clear-progress'], undefined, 'the stale tab finished the Clear')
+      assert.deepEqual(await storedValues(b, Object.keys(after)), after, 'the preferences saved after the Clear stay')
+      return 'The fence, not localStorage, says the Clear already removed its preferences.'
+    })
+  }
+  await test('B01 a full localStorage does not lose a preference saved again after a Clear (R7-1, C6-1)', async (c) => {
+    const values = { [preferencesKey]: favorites(['guam-outline']), [setupSeenKey]: '1' }
+    const a = await page(c, 'home'); await pause(500); await saveValues(a, values)
+    const dialogs = []
+    a.on('dialog', (dialog) => { dialogs.push(dialog.message()); void dialog.accept() })
+    await pictures(a); await failFinishClear(a, preferencesClearedKey)
+    await button(a, 'Clear local work'); await clearFinished(a)
+    await expectDialog(dialogs, 'could not record that clearing finished')
+    assert.deepEqual(await storedValues(a, Object.keys(values)), { [preferencesKey]: null, [setupSeenKey]: null }, 'the Clear removed both')
+    await saveValues(a, values); await a.close()
+    const fresh = await page(c, 'home'); await pause(1000)
+    assert.equal((await fenceEntries(fresh))['clear-progress'], undefined, 'the next lock holder finishes the Clear')
+    assert.deepEqual(await storedValues(fresh, Object.keys(values)), values, 'the same values, saved after the Clear, stay')
+    return 'No localStorage write is needed to protect them.'
+  })
+  await test('B01 a Clear whose fence step does not commit fails and leaves nothing to replay (R7-1)', async (c) => {
+    const values = { [preferencesKey]: favorites(['guam-outline']), [setupSeenKey]: '1' }
+    const a = await page(c); await draw(a); await a.locator('.practice-save-status.saved').waitFor(); await saveValues(a, values)
+    const before = await fenceEntries(a)
+    const dialogs = []
+    a.on('dialog', (dialog) => { dialogs.push(dialog.message()); void dialog.accept() })
+    await pictures(a); await a.locator('.previous-work-card').first().waitFor(); await pause(400)
+    // The browser aborts the transaction that records the removal, after the removal.
+    await a.evaluate((key) => {
+      const put = IDBObjectStore.prototype.put, remove = Storage.prototype.removeItem
+      let tx = null
+      IDBObjectStore.prototype.put = function (value, name) { if (name === 'clear-progress') tx = this.transaction; return put.call(this, value, name) }
+      Storage.prototype.removeItem = function (name) {
+        remove.call(this, name)
+        if (this === localStorage && name === key) try { tx?.abort() } catch { /* Committed already (9e4521c). */ }
+      }
+    }, setupSeenKey)
+    await button(a, 'Clear local work'); await clearFinished(a)
+    await expectDialog(dialogs, 'could not clear all local work')
+    assert.deepEqual(await fenceEntries(a), before, 'the fence has no trace of the Clear')
+    assert.equal((await work(a)).length, 1, 'the drawing stays')
+    await saveValues(a, values); await a.close()
+    const fresh = await page(c, 'home'); await pause(1000)
+    assert.deepEqual(await storedValues(fresh, Object.keys(values)), values, 'the same values, saved after the failed Clear, stay')
+    return 'The removal and its record commit together, or Clear is reported failed and no tab repeats it.'
+  })
+  await test('B01 a marker an earlier build left is claimed before its preferences go (R7-1, guard)', async (c) => {
+    const value = favorites(['guam-outline'])
+    for (const marker of ['stopped-clear', { generation: 'stopped-clear', preferences: { [preferencesKey]: value } }]) {
+      const b = await c.newPage(); await b.goto(`${url}/privacy.html`)
+      await page(c, 'home').then(async (p) => { await pause(800); await p.close() })
+      await b.evaluate(() => localStorage.clear()); await saveValues(b, { [preferencesKey]: value, [generationKey]: 'stopped-clear' })
+      await putFence(b, { 'retired-generations': ['0'], 'current-generation': 'stopped-clear', 'clear-progress': marker })
+      // The first tab to finish it cannot remove the marker.
+      const p = await c.newPage(); p.on('pageerror', (e) => errors.push(e.message))
+      await p.addInitScript(() => {
+        const remove = IDBObjectStore.prototype.delete
+        IDBObjectStore.prototype.delete = function (key) { if (key === 'clear-progress') throw new DOMException('Simulated fence failure', 'UnknownError'); return remove.call(this, key) }
+      })
+      await p.goto(`${url}/#home`)
+      await b.waitForFunction((key) => localStorage.getItem(key) === null, preferencesKey); await pause(500); await p.close()
+      await saveValues(b, { [preferencesKey]: value })
+      const fresh = await page(c, 'home'); await pause(1000)
+      assert.equal((await fenceEntries(b))['clear-progress'], undefined)
+      assert.equal((await storedValues(b, [preferencesKey]))[preferencesKey], value, 'the same value saved after that stays')
+      await fresh.close(); await b.close()
+    }
+    return 'Markers of 74d4663 and ea2f937 are still finished, and only once.'
+  })
+  await test('B01 Clear without IndexedDB leaves no key behind (R7-2)', async (c) => {
+    const p = await c.newPage(); p.on('pageerror', (e) => errors.push(e.message))
+    await p.addInitScript(() => Object.defineProperty(window, 'indexedDB', { value: undefined, configurable: true }))
+    await p.goto(`${url}/#home`); await pause(800)
+    await saveValues(p, { [preferencesKey]: favorites(['guam-outline']) })
+    p.on('dialog', (dialog) => { void dialog.accept() })
+    await pictures(p); await button(p, 'Clear local work'); await clearFinished(p); await pause(300)
+    const left = () => p.evaluate(() => Object.keys(localStorage).filter((key) => key.startsWith('tracebuddy.')))
+    assert.deepEqual(await left(), [generationKey], 'only the new generation is left')
+    return 'Clear removes the preferences and writes nothing but its generation.'
+  })
+  await test('B01 a leftover preferences-cleared key is removed on load (R7-2)', async (c) => {
+    const b = await c.newPage(); await b.goto(`${url}/privacy.html`)
+    for (const indexedDb of [true, false]) {
+      await saveValues(b, { [preferencesClearedKey]: 'work-left-over' })
+      const p = await c.newPage(); p.on('pageerror', (e) => errors.push(e.message))
+      if (!indexedDb) await p.addInitScript(() => Object.defineProperty(window, 'indexedDB', { value: undefined, configurable: true }))
+      await p.goto(`${url}/#home`); await pause(1000)
+      assert.equal((await storedValues(b, [preferencesClearedKey]))[preferencesClearedKey], null, `gone ${indexedDb ? 'with' : 'without'} IndexedDB`)
+      await p.close()
+    }
+    return 'The key 9e4521c could leave is cleaned up.'
   })
   for (const [name, width, height] of [['390-portrait', 390, 844], ['390-landscape', 844, 390], ['1280-landscape', 1280, 800], ['1280-portrait', 800, 1280]]) {
     await test(`B01 conflict notice ${name} text200`, async (c) => {
