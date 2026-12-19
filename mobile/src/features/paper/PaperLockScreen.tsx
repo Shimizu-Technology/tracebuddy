@@ -8,7 +8,7 @@ import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake'
 import { Redirect, router, useFocusEffect, useNavigation } from 'expo-router'
 import { StatusBar } from 'expo-status-bar'
 import { GestureDetector } from 'react-native-gesture-handler'
-import { useAnimatedReaction, useSharedValue } from 'react-native-reanimated'
+import { useAnimatedReaction } from 'react-native-reanimated'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import { SvgXml } from 'react-native-svg'
 import { captureRef, releaseCapture } from 'react-native-view-shot'
@@ -40,6 +40,7 @@ import { paperTheme } from './paperTheme'
 import { PermissionCard } from './PermissionCard'
 import { pictureRouteParams, resolvePaperPicture } from './paperPicture'
 import type { PaperParams, PaperPicture } from './paperPicture'
+import { readPose, useSyncedValue } from './syncedValue'
 import { useCameraAccess } from './useCameraAccess'
 import { useChildModeGuard } from './useChildModeGuard'
 import { useGuideGesture } from './useGuideGesture'
@@ -117,17 +118,21 @@ function PaperLockSession({ picture, params }: { picture: PaperPicture; params: 
   // From Lock on, the guide is fixed in meters on the paper; see arPoseToSend.
   const [frozen, setFrozen] = useState<ARPose | null>(null)
   const frozenRef = useRef<ARPose | null>(null)
-  const livePose = useRef<ARPose | null>(null)
   const [owner] = useState(() => ({}))
   const navigation = useNavigation()
   const [toast, setToast] = useState<string | null>(null)
   const [opacity, setOpacity] = useState<number>(paperTheme.fade.initial)
-  const fade = useSharedValue<number>(paperTheme.fade.initial)
-  const x = useSharedValue(0)
-  const y = useSharedValue(0)
-  const scale = useSharedValue(arStartScale)
-  const rotation = useSharedValue(0)
-  const values = useMemo(() => ({ x, y, scale, rotation }), [rotation, scale, x, y])
+  // Going back to adjusting restores the placed fade, also under a slider that stayed on screen while placing.
+  const [fadeKey, setFadeKey] = useState(0)
+  const fadeSync = { key: fadeKey, opacity }
+  const fade = useSyncedValue(paperTheme.fade.initial)
+  const x = useSyncedValue(0)
+  const y = useSyncedValue(0)
+  const scale = useSyncedValue(arStartScale)
+  const rotation = useSyncedValue(0)
+  // JS code reads and writes the guide through `guide`; `values` are the same shared values, for worklets only.
+  const guide = useMemo(() => ({ x, y, scale, rotation }), [rotation, scale, x, y])
+  const values = useMemo(() => ({ x: x.shared, y: y.shared, scale: scale.shared, rotation: rotation.shared }), [rotation, scale, x, y])
   const expectedReset = useRef(0)
   const target = useRef<View>(null)
   const page = arPagePresets[preset]
@@ -148,10 +153,7 @@ function PaperLockSession({ picture, params }: { picture: PaperPicture; params: 
   // Screen points to meters on the paper, roughly, from how big a page looks on this screen.
   const metersPerPoint = page.widthMeters / fitPage(window, preset === 'letterPortrait' ? 'portrait' : 'landscape').width
   const metersPerPointRef = useRef(metersPerPoint)
-  useLayoutEffect(() => {
-    metersPerPointRef.current = metersPerPoint
-    livePose.current = arPoseFor(pose, metersPerPoint, arOffsetLimit, opacity)
-  }, [metersPerPoint, opacity, pose])
+  useLayoutEffect(() => { metersPerPointRef.current = metersPerPoint }, [metersPerPoint])
 
   const setChildMode = useChildModeGuard(owner, childMode, useCallback(() => setToast('Hold the lock to unlock first'), []))
   const dispatch = useCallback((event: StickEvent) => {
@@ -162,20 +164,23 @@ function PaperLockSession({ picture, params }: { picture: PaperPicture; params: 
     if ((before.phase === 'child') !== (next.state.phase === 'child')) setChildMode(next.state.phase === 'child')
     setStick(next.state)
     if (before.phase === 'adjusting' && (next.state.phase === 'placing' || next.state.phase === 'child')) {
-      frozenRef.current = livePose.current
-      setFrozen(livePose.current)
+      // The guide as it is right now: `pose` and `opacity` follow it through the UI thread, so they can lag.
+      const placed = arPoseFor(readPose(guide), metersPerPointRef.current, arOffsetLimit, fade.read())
+      frozenRef.current = placed
+      setFrozen(placed)
     }
     const held = frozenRef.current
     if (before.phase !== 'adjusting' && next.state.phase === 'adjusting' && held) {
       // Back to adjusting: carry on from where the guide is on the paper, at this screen size.
       const restored = screenPoseFrom(held, metersPerPointRef.current)
-      x.set(restored.x)
-      y.set(restored.y)
-      scale.set(restored.scale)
-      rotation.set(restored.rotation)
-      fade.set(held.opacity)
+      guide.x.write(restored.x)
+      guide.y.write(restored.y)
+      guide.scale.write(restored.scale)
+      guide.rotation.write(restored.rotation)
+      fade.write(held.opacity)
       setPose(restored)
       setOpacity(held.opacity)
+      setFadeKey((key) => key + 1)
       frozenRef.current = null
       setFrozen(null)
     }
@@ -186,15 +191,16 @@ function PaperLockSession({ picture, params }: { picture: PaperPicture; params: 
     if (next.effect === 'trackingLost') setToast('The picture may have moved. Check it, then lock again.')
     if (next.effect === 'notFound') setToast('Couldn’t find the paper. Try again.')
     return next
-  }, [fade, rotation, scale, setChildMode, x, y])
+  }, [fade, guide, setChildMode])
 
   // Gestures and the fade write shared values; only changes made while adjusting reach ARKit, so a late frame
   // can't move or fade a placed guide.
+  const fadeValue = fade.shared
   const applyOpacity = useCallback((next: number) => { if (canAdjust(stickRef.current.phase)) setOpacity(next) }, [])
-  useAnimatedReaction(() => fade.get(), (value, previous) => { if (value !== previous) scheduleOnRN(applyOpacity, value) })
+  useAnimatedReaction(() => fadeValue.get(), (value, previous) => { if (value !== previous) scheduleOnRN(applyOpacity, value) })
   const applyPose = useCallback((next: ScreenPose) => { if (canAdjust(stickRef.current.phase)) setPose(next) }, [])
   useAnimatedReaction(
-    () => ({ x: x.get(), y: y.get(), scale: scale.get(), rotation: rotation.get() }),
+    () => ({ x: values.x.get(), y: values.y.get(), scale: values.scale.get(), rotation: values.rotation.get() }),
     (next, previous) => { if (previous && (next.x !== previous.x || next.y !== previous.y || next.scale !== previous.scale || next.rotation !== previous.rotation)) scheduleOnRN(applyPose, next) },
   )
 
@@ -283,9 +289,9 @@ function PaperLockSession({ picture, params }: { picture: PaperPicture; params: 
 
   function onAccessibilityAction(event: AccessibilityActionEvent) {
     if (!canAdjust(stickRef.current.phase)) return
-    const next = accessibilityPose({ x: x.get(), y: y.get(), scale: scale.get(), rotation: rotation.get() }, event.nativeEvent.actionName, arScaleLimits)
-    scale.set(next.scale)
-    rotation.set(next.rotation)
+    const next = accessibilityPose(readPose(guide), event.nativeEvent.actionName, arScaleLimits)
+    guide.scale.write(next.scale)
+    guide.rotation.write(next.rotation)
   }
 
   const livePoseNow = arPoseFor(pose, metersPerPoint, arOffsetLimit, opacity)
@@ -371,7 +377,7 @@ function PaperLockSession({ picture, params }: { picture: PaperPicture; params: 
       {controls ? (
         <FadeSlider
           opacity={fade}
-          syncKey={0}
+          fadeSync={fadeSync}
           onChangeEnd={noop}
           style={[styles.absolute, { right: insets.right + theme.space.md, top: (window.height - faderHeight) / 2, height: faderHeight }]}
         />
