@@ -5,6 +5,7 @@ import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
 import * as drawingBackupModel from '../mobile/src/data/drawingBackupModel'
 import * as drawingRecords from '../mobile/src/data/drawingRecords'
 import * as favoritePreference from '../mobile/src/data/favoritePreference'
+import * as imageCompleteness from '../mobile/src/data/imageCompleteness'
 import * as libraryReplay from '../mobile/src/data/libraryReplay'
 import * as localSettings from '../mobile/src/data/localSettings'
 import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup'
@@ -35,7 +36,15 @@ export function nativeEnv() {
     copyFails?: (destination: string) => boolean
     /** The move lands, then reports a failure (a lost acknowledgement). */
     moveLost?: (destination: string) => boolean
+    /** The file is there but its bytes can't be read. */
+    readFails?: (uri: string) => boolean
+    /** Looking the file up throws. */
+    infoFails?: (uri: string) => boolean
   } = {}
+  /** Every photo read, with how many bytes it returned. */
+  const photoReads: { uri: string; bytes: number }[] = []
+  // Photos are kept here as base64 text. Everything else is the text itself.
+  const isPhoto = (uri: string) => practiceSource.drawingImageFolders.some((folder) => uri.startsWith(`${docs}${folder}/`))
   /** Every AsyncStorage write and removal, in the order they landed. */
   const log: string[] = []
   const children = (dir: string) => [...new Set([...files.keys()].filter((uri) => uri.startsWith(dir)).map((uri) => uri.slice(dir.length).split('/')[0]))]
@@ -55,14 +64,23 @@ export function nativeEnv() {
     EncodingType: { Base64: 'base64', UTF8: 'utf8' },
     async getInfoAsync(uri: string) {
       await faults.readGate?.(uri)
-      if (files.has(uri)) return { exists: true, isDirectory: false, size: files.get(uri)!.length, uri }
+      if (!uri.startsWith('file://')) throw new Error(`Unsupported scheme for location '${uri}'`)
+      if (faults.infoFails?.(uri)) throw new Error(`injected EIO looking up ${uri}`)
+      if (files.has(uri)) return { exists: true, isDirectory: false, size: Buffer.byteLength(files.get(uri)!, isPhoto(uri) ? 'base64' : 'utf8'), uri }
       return isDir(uri) ? { exists: true, isDirectory: true, size: 0, uri } : { exists: false, isDirectory: false, uri }
     },
     readDirectoryAsync: async (uri: string) => children(uri.endsWith('/') ? uri : `${uri}/`),
-    async readAsStringAsync(uri: string) {
+    async readAsStringAsync(uri: string, options: { position?: number; length?: number } = {}) {
       await faults.readGate?.(uri)
       if (!files.has(uri)) throw new Error(`No file ${uri}`)
-      return files.get(uri)!
+      if (faults.readFails?.(uri)) throw new Error(`injected EIO reading ${uri}`)
+      if (!isPhoto(uri)) return files.get(uri)!
+      const all = Buffer.from(files.get(uri)!, 'base64')
+      // Android reads a range only when it gets both.
+      const { position, length } = options
+      const bytes = position !== undefined && length !== undefined ? all.subarray(position, position + length) : all
+      photoReads.push({ uri, bytes: bytes.length })
+      return bytes.toString('base64')
     },
     async writeAsStringAsync(uri: string, value: string) {
       await faults.writeGate?.(uri)
@@ -117,10 +135,22 @@ export function nativeEnv() {
       },
       'expo-file-system/legacy': fileSystem,
       'expo-sharing': { __esModule: true, isAvailableAsync: async () => false, shareAsync: async () => undefined },
-      'react-native': { Platform: { OS: 'ios' } },
+      'react-native': {
+        Platform: { OS: 'ios' },
+        // Like iOS and Android, reads the size from a PNG or JPEG header and never notices that the rest is missing.
+        Image: {
+          getSize(uri: string, onSize: (width: number, height: number) => void, onError: (error: unknown) => void) {
+            const bytes = Buffer.from(faults.readFails?.(uri) ? '' : files.get(uri) ?? '', 'base64')
+            const header = bytes.toString('latin1')
+            if ((header.startsWith('\x89PNG') && bytes.length >= 33) || /^\xff\xd8\xff[^]*\xff\xc0[^]{17}/.test(header)) onSize(80, 80)
+            else onError(new Error(`Could not decode ${uri}`))
+          },
+        },
+      },
       './drawingBackupModel': drawingBackupModel,
       './drawingImageFiles': { cleanupDrawingImagesInQueue: async () => undefined },
       './favoritePreference': favoritePreference,
+      './imageCompleteness': imageCompleteness,
       './localSettings': localSettings,
       './nativeStorage': native,
       './practiceImageCleanup': practiceImageCleanup,
@@ -138,15 +168,18 @@ export function nativeEnv() {
     './lessonPractice': lessonPractice,
   })
   const markers = () => [...files.keys()].filter((uri) => uri.startsWith(`${replayRoot}clear`))
-  return { kv, files, faults, log, native, backupModule, lessons, markers, asyncStorage, fileSystem }
+  return { kv, files, faults, log, photoReads, native, backupModule, lessons, markers, asyncStorage, fileSystem }
 }
 
 /** A valid v1 backup as the app writes it. */
-export async function backupJson(contents: Partial<Parameters<typeof drawingBackupModel.buildDrawingBackup>[0]> = {}) {
+export async function backupJson(
+  contents: Partial<Parameters<typeof drawingBackupModel.buildDrawingBackup>[0]> = {},
+  readImage: Parameters<typeof drawingBackupModel.buildDrawingBackup>[2] = async () => { throw new Error('No images in this fixture') },
+) {
   const backup = await drawingBackupModel.buildDrawingBackup(
     { drawings: [], progress: localSettings.parseLearningProgress(null), artFavorites: [], legacyFavorites: [], ...contents },
     (uri) => uri,
-    async () => { throw new Error('No images in this fixture') },
+    readImage,
   )
   return JSON.stringify(backup)
 }
