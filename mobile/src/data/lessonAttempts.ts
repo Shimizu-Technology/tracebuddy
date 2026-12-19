@@ -206,11 +206,13 @@ export function lessonDrawingOrigin(drawing: SavedPracticeSession) {
 /**
  * Whether two libraries' drawings with one creation time really are one attempt. Time alone could pair two different
  * drawings, so they must also share Draw again's random ID, an origin or a stroke, or be exactly the same drawing. A
- * hand-drawn stroke never repeats exactly. Having no strokes shows nothing.
+ * hand-drawn stroke never repeats exactly. Having no strokes shows nothing. Two different Draw again IDs are two attempts,
+ * whatever their drawings hold.
  */
 export function isSameLessonDrawing(a: SavedPracticeSession, b: SavedPracticeSession, attemptA?: AttemptName, attemptB?: AttemptName) {
   if (a.createdAt !== b.createdAt || a.source.drawingId !== b.source.drawingId) return false
-  if (attemptA?.id.startsWith(startedIdPrefix) && attemptA.id === attemptB?.id) return true
+  const restarts = Boolean(attemptA?.id.startsWith(startedIdPrefix) && attemptB?.id.startsWith(startedIdPrefix))
+  if (restarts) return attemptA!.id === attemptB!.id
   if (attemptA?.origin !== undefined && attemptA.origin === attemptB?.origin) return true
   const paths = new Set(a.strokes.map(({ path }) => path))
   return b.strokes.some(({ path }) => paths.has(path)) || lessonDrawingOrigin(a) === lessonDrawingOrigin(b)
@@ -379,7 +381,7 @@ export function canJoinLesson(local: LessonSide, incoming: LessonSide, createdAt
   if (sharesAttempt(local, incoming, createdAt)) return true
   // Two Draw agains each have their own random ID, so different IDs are different attempts. No date proves nothing.
   const [mine, theirs] = [attemptOf(local, createdAt)?.id, attemptOf(incoming, createdAt)?.id]
-  const twoRestarts = Boolean(mine?.startsWith(startedIdPrefix) && theirs?.startsWith(startedIdPrefix) && mine !== theirs)
+  const twoRestarts = Boolean(mine?.startsWith(startedIdPrefix) && theirs?.startsWith(startedIdPrefix))
   return createdAt !== undatedDrawingTime && !twoRestarts && local.slot?.createdAt === createdAt && !hasDrawingContent(local.slot)
 }
 

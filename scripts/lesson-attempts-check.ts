@@ -2756,13 +2756,24 @@ await test('C1-3: two photos the backup doesn\'t have stay two, even when this d
 })
 
 await test('C1-4: two Draw agains that started at the same moment are never one attempt, even when the page here is blank', async () => {
-  const [first, second] = await pair()
-  await drawAgain(first)
-  await drawAgain(second)
-  await save(second, fishDrawing('b1', day(10), day(12)), 2)
-  await save(first, fishDrawing('', day(10), day(11)), 1)
-  assert.notEqual(recordOf(first)?.active?.id, recordOf(second)?.active?.id)
-  await assertLeftAlone(first, await share(second), 'a blank page in another Draw again')
+  for (const [label, theirs] of [['a drawing there', 'b1'], ['a blank page there too', '']]) {
+    const [first, second] = await pair()
+    await drawAgain(first)
+    await drawAgain(second)
+    await save(second, fishDrawing(theirs, day(10), day(12)), 2)
+    await save(first, fishDrawing('', day(10), day(11)), 1)
+    assert.notEqual(recordOf(first)?.active?.id, recordOf(second)?.active?.id)
+    const json = await share(second)
+    if (theirs) {
+      await assertLeftAlone(first, json, label)
+      continue
+    }
+    // A blank page there has nothing to leave out, so nothing is reported. The step here still stays its own.
+    const before = await state(first)
+    assert.equal((await restore(first, json))?.conflicts, 0, label)
+    assert.equal(await state(first), before, label)
+    await assertFish(first, { open: '', step: 1, archives: ['a1 a2'] }, label)
+  }
 })
 
 if (failed.length) {
