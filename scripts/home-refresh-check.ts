@@ -33,8 +33,7 @@ async function queuedStyle(succeeds: boolean) {
   const artist = loadHookModule<typeof import('../mobile/src/data/artistLevel')>('mobile/src/data/artistLevel.ts', {
     './storageKeys': { whoIsDrawingKey: 'artist' },
     './nativeStorage': {
-      queueDrawingPreferencesOperation: queue,
-      readLocalSetting: async () => { reads++; return stored },
+      readLocalSetting: () => queue(async () => { reads++; return stored }),
       writeLocalSetting: (_key: string, value: () => string) => queue(async () => {
         await gate.promise
         stored = value()
@@ -102,7 +101,10 @@ async function libraryRefresh() {
   const { useDrawingLibrary } = loadHookModule<typeof import('../mobile/src/data/drawingLibrary')>(
     'mobile/src/data/drawingLibrary.ts', {
       react: runtime.React, 'expo-router': router, 'react-native': { useWindowDimensions: () => ({ width: 390, height: 844 }) },
-      './drawingSession': {}, './practiceImageCleanup': {}, './drawingImageFiles': { cleanupOrphanedDrawingImages() { sweeps++ } },
+      './drawingSession': {}, './previousWork': {}, './practiceImageCleanup': {},
+      '../features/learn/lessonPractice': { isEmptyLessonAttempt: () => false },
+      '../features/learn/lessonStorage': { settleInterruptedRestarts: async (sessions: unknown[]) => sessions },
+      './drawingImageFiles': { cleanupOrphanedDrawingImages() { sweeps++ } },
       './nativeStorage': { previousWorkStorage: {
         loadPreviousWorkSessionsWithLegacyMigration(_size: unknown, _guard: unknown, onPartial: () => void) {
           const read = deferred<string[]>()
