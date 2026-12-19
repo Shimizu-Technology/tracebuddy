@@ -96,11 +96,11 @@ function firstPathPoint(path: string) {
 
 // ── 1. Gesture sequences ─────────────────────────────────────────────────────────────────────────────────────
 
-await test('pinch that starts as a one-finger stroke leaves no stray ink and allows drawing afterwards', () => {
+await test('pinch starting after a one-finger move (70 ms, 200 ms, or 400 ms) withdraws the tentative stroke and allows drawing afterwards', () => {
   let state = createCanvasGestureState()
   const committed: PracticeStroke[] = []
 
-  // Quick moving first finger, then second finger lands for pinch/zoom.
+  // Quick moving first finger, then second finger lands 70 ms later for pinch/zoom.
   let res = handleTouchesDown(state, { allTouches: [{ id: 1, x: 100, y: 120 }], pointerType: touchPointerType }, makeCtx(1000))
   state = res.state
   assert.ok(state.active, 'first finger starts a tentative stroke')
@@ -109,7 +109,7 @@ await test('pinch that starts as a one-finger stroke leaves no stray ink and all
   state = res.state
   assert.equal(res.effects.commit, undefined)
 
-  // Second finger lands 70 ms after first -> tentative stroke must be discarded.
+  // Second finger lands 70 ms after first -> tentative stroke must be withdrawn.
   res = handleTouchesDown(state, {
     allTouches: [{ id: 1, x: 112, y: 126 }, { id: 2, x: 210, y: 126 }],
     changedTouches: [{ id: 2, x: 210, y: 126 }],
@@ -117,7 +117,7 @@ await test('pinch that starts as a one-finger stroke leaves no stray ink and all
   }, makeCtx(1070))
   state = res.state
   if (res.effects.commit) committed.push(res.effects.commit.stroke)
-  assert.equal(committed.length, 0, 'tentative stroke is dropped when pinch begins')
+  assert.equal(committed.length, 0, 'tentative stroke is dropped when pinch begins at 70 ms')
   assert.equal(res.effects.livePath, emptyLivePath, 'live stroke preview is cleared')
   assert.ok(state.pair, 'two-finger gesture owns the canvas')
 
@@ -140,7 +140,33 @@ await test('pinch that starts as a one-finger stroke leaves no stray ink and all
   assert.equal(committed.length, 0, 'pinch leaves zero ink')
   assert.equal(state.blockedUntilLift, false, 'canvas unlocks after both fingers lift')
 
-  // Now draw with a stylus (and then a single finger) -> draws cleanly.
+  // Pinches at 200 ms and 400 ms after 20 pt of one-finger movement must ALSO withdraw the stroke (zero stray ink).
+  for (const elapsedMs of [200, 400]) {
+    let pinchState = createCanvasGestureState()
+    const base = 1000 + elapsedMs * 10
+    pinchState = handleTouchesDown(pinchState, { allTouches: [{ id: 10, x: 100, y: 120 }], pointerType: touchPointerType }, makeCtx(base)).state
+    pinchState = handleTouchesMove(pinchState, { allTouches: [{ id: 10, x: 120, y: 120 }], pointerType: touchPointerType }, makeCtx(base + elapsedMs - 20)).state
+    const pinchDown = handleTouchesDown(pinchState, {
+      allTouches: [{ id: 10, x: 120, y: 120 }, { id: 11, x: 220, y: 120 }],
+      changedTouches: [{ id: 11, x: 220, y: 120 }],
+      pointerType: touchPointerType,
+    }, makeCtx(base + elapsedMs))
+    assert.equal(pinchDown.effects.commit, undefined, `pinch at ${elapsedMs} ms after 20 pt move commits zero stray strokes`)
+    assert.equal(pinchDown.effects.livePath, emptyLivePath, `pinch at ${elapsedMs} ms clears live stroke preview`)
+    const moved = handleTouchesMove(pinchDown.state, {
+      allTouches: [{ id: 10, x: 90, y: 120 }, { id: 11, x: 250, y: 120 }],
+      pointerType: touchPointerType,
+    }, makeCtx(base + elapsedMs + 40))
+    assert.ok(moved.state.view.scale > 1.3, `pinch at ${elapsedMs} ms still zooms cleanly`)
+    const lifted = handleTouchesUp(moved.state, {
+      allTouches: [{ id: 10, x: 90, y: 120 }, { id: 11, x: 250, y: 120 }],
+      changedTouches: [{ id: 10, x: 90, y: 120 }, { id: 11, x: 250, y: 120 }],
+      pointerType: touchPointerType,
+    }, makeCtx(base + elapsedMs + 80))
+    assert.equal(lifted.effects.commit, undefined, `lifting after ${elapsedMs} ms pinch commits zero strokes`)
+  }
+
+  // Now draw with a stylus -> draws cleanly.
   res = handleTouchesDown(state, { allTouches: [{ id: 3, x: 150, y: 150 }], changedTouches: [{ id: 3, x: 150, y: 150 }], pointerType: stylusPointerType }, makeCtx(1300))
   state = res.state
   res = handleTouchesMove(state, { allTouches: [{ id: 3, x: 200, y: 180 }], pointerType: stylusPointerType }, makeCtx(1350))
@@ -325,9 +351,120 @@ await test('palm plus stylus: stylus-first, palm-first, resting palm between str
   let palmOnly = createCanvasGestureState()
   palmOnly = handleTouchesDown(palmOnly, { allTouches: [{ id: 20, x: 220, y: 220 }], pointerType: touchPointerType }, makeCtx(800)).state
   palmOnly = handleTouchesMove(palmOnly, { allTouches: [{ id: 20, x: 230, y: 226 }], pointerType: touchPointerType }, makeCtx(830)).state
-  const cancelled = handleTouchesCancel(palmOnly, 850, true)
+  const cancelled = handleTouchesCancel(palmOnly, true)
   assert.equal(cancelled.effects.commit, undefined, 'cancelled palm touch commits zero ink')
   assert.equal(cancelled.effects.livePath, emptyLivePath, 'cancelled palm preview is cleared')
+
+  // Case D: Palm first contact drifts ~12 pt over 250 ms, second palm contact arrives, then Pencil lands -> zero stray palm ink.
+  let driftState = createCanvasGestureState()
+  const driftCommitted: PracticeStroke[] = []
+  res = handleTouchesDown(driftState, { allTouches: [{ id: 30, x: 240, y: 240 }], changedTouches: [{ id: 30, x: 240, y: 240 }], pointerType: touchPointerType }, makeCtx(1000))
+  driftState = res.state
+  res = handleTouchesMove(driftState, { allTouches: [{ id: 30, x: 252, y: 242 }], pointerType: touchPointerType }, makeCtx(1250))
+  driftState = res.state
+  res = handleTouchesDown(driftState, {
+    allTouches: [{ id: 30, x: 252, y: 242 }, { id: 31, x: 265, y: 255 }],
+    changedTouches: [{ id: 31, x: 265, y: 255 }],
+    pointerType: touchPointerType,
+  }, makeCtx(1260))
+  driftState = res.state
+  if (res.effects.commit) driftCommitted.push(res.effects.commit.stroke)
+  assert.equal(driftCommitted.length, 0, 'second palm contact withdraws drifting first palm contact instead of committing it')
+  res = handleTouchesDown(driftState, {
+    allTouches: [{ id: 30, x: 252, y: 242 }, { id: 31, x: 265, y: 255 }, { id: 32, x: 100, y: 110 }],
+    changedTouches: [{ id: 32, x: 100, y: 110 }],
+    pointerType: stylusPointerType,
+  }, makeCtx(1290))
+  driftState = res.state
+  if (res.effects.commit) driftCommitted.push(res.effects.commit.stroke)
+  assert.equal(driftState.active?.id, 32, 'Pencil takes over drawing')
+  driftState = handleTouchesMove(driftState, {
+    allTouches: [{ id: 30, x: 253, y: 242 }, { id: 31, x: 266, y: 256 }, { id: 32, x: 160, y: 140 }],
+    pointerType: stylusPointerType,
+  }, makeCtx(1330)).state
+  res = handleTouchesUp(driftState, {
+    allTouches: [{ id: 30, x: 253, y: 242 }, { id: 31, x: 266, y: 256 }, { id: 32, x: 160, y: 140 }],
+    changedTouches: [{ id: 32, x: 160, y: 140 }],
+    pointerType: stylusPointerType,
+  }, makeCtx(1370))
+  if (res.effects.commit) driftCommitted.push(res.effects.commit.stroke)
+  assert.equal(driftCommitted.length, 1, 'only the Pencil stroke is saved, zero stray palm marks')
+
+  // Case E: Resting palm stays down after Pencil lifts, then a finger lands -> no zoom/pan and no ink.
+  let palmFinger = createCanvasGestureState()
+  const pfCommitted: PracticeStroke[] = []
+  palmFinger = handleTouchesDown(palmFinger, { allTouches: [{ id: 40, x: 90, y: 90 }], changedTouches: [{ id: 40, x: 90, y: 90 }], pointerType: stylusPointerType }, makeCtx(2000)).state
+  palmFinger = handleTouchesDown(palmFinger, {
+    allTouches: [{ id: 40, x: 90, y: 90 }, { id: 41, x: 250, y: 250 }],
+    changedTouches: [{ id: 41, x: 250, y: 250 }],
+    pointerType: touchPointerType,
+  }, makeCtx(2020)).state
+  palmFinger = handleTouchesMove(palmFinger, { allTouches: [{ id: 40, x: 140, y: 120 }, { id: 41, x: 250, y: 250 }], pointerType: stylusPointerType }, makeCtx(2060)).state
+  res = handleTouchesUp(palmFinger, {
+    allTouches: [{ id: 40, x: 140, y: 120 }, { id: 41, x: 250, y: 250 }],
+    changedTouches: [{ id: 40, x: 140, y: 120 }],
+    pointerType: stylusPointerType,
+  }, makeCtx(2100))
+  palmFinger = res.state
+  if (res.effects.commit) pfCommitted.push(res.effects.commit.stroke)
+  assert.equal(pfCommitted.length, 1, 'Pencil stroke committed')
+  const viewBeforeFinger = { ...palmFinger.view }
+  // Palm (41) stays down, new finger (42) lands and drags.
+  res = handleTouchesDown(palmFinger, {
+    allTouches: [{ id: 41, x: 250, y: 250 }, { id: 42, x: 110, y: 130 }],
+    changedTouches: [{ id: 42, x: 110, y: 130 }],
+    pointerType: touchPointerType,
+  }, makeCtx(2150))
+  palmFinger = res.state
+  assert.equal(palmFinger.pair, null, 'resting palm plus new finger never starts a pinch pair')
+  assert.equal(palmFinger.active, null, 'new finger stays blocked while resting palm is down')
+  res = handleTouchesMove(palmFinger, {
+    allTouches: [{ id: 41, x: 260, y: 260 }, { id: 42, x: 180, y: 200 }],
+    pointerType: touchPointerType,
+  }, makeCtx(2200))
+  palmFinger = res.state
+  assert.deepEqual(palmFinger.view, viewBeforeFinger, 'view does not zoom, pan, or rotate')
+  res = handleTouchesUp(palmFinger, {
+    allTouches: [{ id: 41, x: 260, y: 260 }, { id: 42, x: 180, y: 200 }],
+    changedTouches: [{ id: 42, x: 180, y: 200 }],
+    pointerType: touchPointerType,
+  }, makeCtx(2240))
+  palmFinger = res.state
+  if (res.effects.commit) pfCommitted.push(res.effects.commit.stroke)
+  assert.equal(pfCommitted.length, 1, 'no stray ink from finger while palm rests')
+  res = handleTouchesUp(palmFinger, {
+    allTouches: [{ id: 41, x: 260, y: 260 }],
+    changedTouches: [{ id: 41, x: 260, y: 260 }],
+    pointerType: touchPointerType,
+  }, makeCtx(2280))
+  assert.equal(res.state.blockedUntilLift, false, 'lifting remaining palm unlocks the canvas')
+
+  // Case F: Palm and Pencil land in the same event -> prefer per-touch stylus pointerType, or untracked touch over tracked palm.
+  const sameEvent = createCanvasGestureState()
+  res = handleTouchesDown(sameEvent, {
+    allTouches: [
+      { id: 50, x: 110, y: 110, pointerType: stylusPointerType },
+      { id: 51, x: 260, y: 260, pointerType: touchPointerType },
+    ],
+    changedTouches: [
+      { id: 50, x: 110, y: 110, pointerType: stylusPointerType },
+      { id: 51, x: 260, y: 260, pointerType: touchPointerType },
+    ],
+    pointerType: stylusPointerType,
+  }, makeCtx(3000))
+  assert.equal(res.state.active?.id, 50, 'per-touch stylus pointerType wins even when listed before palm in changedTouches')
+  assert.deepEqual(res.state.ignoredIds, [51], 'simultaneous palm touch is ignored')
+
+  // Without per-touch pointerType, an untracked touch wins over a palm already tracked in ignoredIds or pair.
+  let trackedPalm = createCanvasGestureState()
+  trackedPalm = { ...trackedPalm, ignoredIds: [61] }
+  res = handleTouchesDown(trackedPalm, {
+    allTouches: [{ id: 60, x: 120, y: 120 }, { id: 61, x: 260, y: 260 }],
+    changedTouches: [{ id: 60, x: 120, y: 120 }, { id: 61, x: 260, y: 260 }],
+    pointerType: stylusPointerType,
+  }, makeCtx(3100))
+  assert.equal(res.state.active?.id, 60, 'untracked touch wins over already-tracked palm even when listed first in changedTouches')
+  assert.deepEqual(res.state.ignoredIds, [61])
 })
 
 await test('rotate then draw: two-finger twist and Turn button map strokes accurately with zero stray ink', () => {
@@ -420,6 +557,123 @@ await test('drawingGestures compiles cleanly under Metro Babel Worklets without 
   const start = (worklets.createCanvasGestureState as typeof createCanvasGestureState)()
   const down = (worklets.handleTouchesDown as typeof handleTouchesDown)(start, { allTouches: [{ id: 1, x: 100, y: 100 }] }, makeCtx(100))
   assert.ok(down.state.active, 'compiled worklet starts a stroke')
+})
+
+await test('mounted DrawingCanvas wires pinch, animated Fit, and stylus+palm through applyResult and manager without stray strokes', async () => {
+  let clock = 1000
+  const pen = mountCanvas(blank(), { now: () => clock })
+
+  // 1. One-finger drag (20 pt over 250 ms) that turns into a two-finger pinch -> zero stray strokes, canvas zooms, manager claims and ends.
+  pen.touchesDown({ allTouches: [{ id: 1, x: 100, y: 120 }], changedTouches: [{ id: 1, x: 100, y: 120 }], pointerType: touchPointerType })
+  clock += 230
+  pen.touchesMove({ allTouches: [{ id: 1, x: 120, y: 120 }], pointerType: touchPointerType })
+  clock += 20
+  pen.touchesDown({
+    allTouches: [{ id: 1, x: 120, y: 120 }, { id: 2, x: 220, y: 120 }],
+    changedTouches: [{ id: 2, x: 220, y: 120 }],
+    pointerType: touchPointerType,
+  })
+  clock += 40
+  pen.touchesMove({ allTouches: [{ id: 1, x: 70, y: 120 }, { id: 2, x: 270, y: 120 }], pointerType: touchPointerType })
+  assert.equal(pen.zoomed, true, 'mounted canvas zoomed during two-finger pinch')
+  clock += 40
+  pen.touchesUp({
+    allTouches: [{ id: 1, x: 70, y: 120 }, { id: 2, x: 270, y: 120 }],
+    changedTouches: [{ id: 1, x: 70, y: 120 }, { id: 2, x: 270, y: 120 }],
+    pointerType: touchPointerType,
+  })
+  await settle()
+  assert.equal(pen.strokes.length, 0, 'mounted canvas commits zero stray strokes on 250 ms pinch')
+  assert.ok(pen.managerEvents.includes('begin') && pen.managerEvents.includes('activate') && pen.managerEvents.includes('end'), 'manager begin/activate/end ran for pinch')
+
+  // 2. Turn then Fit animates translation, scale, and rotation with springs.
+  pen.springs.length = 0
+  pen.handle.turn()
+  assert.deepEqual(pen.springs, [90], 'Turn springs rotation to 90°')
+  pen.springs.length = 0
+  pen.handle.fit()
+  assert.equal(pen.zoomed, false, 'Fit resets zoom state')
+  assert.deepEqual(pen.springs, [0, 0, 1, 0], 'Fit animates x, y, scale, and rotation back to default with springs')
+
+  // 3. Stylus + resting palm sequence through real DrawingCanvas wiring:
+  //    palm drifts 12 pt over 250 ms -> second palm contact -> Pencil draws & lifts -> finger lands while palm rests -> all lift.
+  pen.managerEvents.length = 0
+  clock += 100
+  pen.touchesDown({ allTouches: [{ id: 10, x: 240, y: 240 }], changedTouches: [{ id: 10, x: 240, y: 240 }], pointerType: touchPointerType })
+  clock += 250
+  pen.touchesMove({ allTouches: [{ id: 10, x: 252, y: 242 }], pointerType: touchPointerType })
+  clock += 10
+  pen.touchesDown({
+    allTouches: [{ id: 10, x: 252, y: 242 }, { id: 11, x: 264, y: 254 }],
+    changedTouches: [{ id: 11, x: 264, y: 254 }],
+    pointerType: touchPointerType,
+  })
+  clock += 20
+  pen.touchesDown({
+    allTouches: [
+      { id: 10, x: 252, y: 242, pointerType: touchPointerType },
+      { id: 11, x: 264, y: 254, pointerType: touchPointerType },
+      { id: 12, x: 90, y: 100, pointerType: stylusPointerType },
+    ],
+    changedTouches: [{ id: 12, x: 90, y: 100, pointerType: stylusPointerType }],
+    pointerType: stylusPointerType,
+  })
+  clock += 40
+  pen.touchesMove({
+    allTouches: [
+      { id: 10, x: 252, y: 242 },
+      { id: 11, x: 264, y: 254 },
+      { id: 12, x: 160, y: 140 },
+    ],
+    pointerType: stylusPointerType,
+  })
+  clock += 40
+  pen.touchesUp({
+    allTouches: [
+      { id: 10, x: 252, y: 242 },
+      { id: 11, x: 264, y: 254 },
+      { id: 12, x: 160, y: 140 },
+    ],
+    changedTouches: [{ id: 12, x: 160, y: 140 }],
+    pointerType: stylusPointerType,
+  })
+  // One palm lifts, one stays resting, then a stray finger lands and moves -> no zoom, no ink.
+  clock += 20
+  pen.touchesUp({
+    allTouches: [{ id: 10, x: 252, y: 242 }, { id: 11, x: 264, y: 254 }],
+    changedTouches: [{ id: 11, x: 264, y: 254 }],
+    pointerType: touchPointerType,
+  })
+  clock += 20
+  pen.touchesDown({
+    allTouches: [{ id: 10, x: 252, y: 242 }, { id: 13, x: 110, y: 140 }],
+    changedTouches: [{ id: 13, x: 110, y: 140 }],
+    pointerType: touchPointerType,
+  })
+  clock += 30
+  pen.touchesMove({
+    allTouches: [{ id: 10, x: 260, y: 250 }, { id: 13, x: 190, y: 200 }],
+    pointerType: touchPointerType,
+  })
+  clock += 30
+  pen.touchesUp({
+    allTouches: [{ id: 10, x: 260, y: 250 }, { id: 13, x: 190, y: 200 }],
+    changedTouches: [{ id: 10, x: 260, y: 250 }, { id: 13, x: 190, y: 200 }],
+    pointerType: touchPointerType,
+  })
+  await settle()
+  assert.equal(pen.strokes.length, 1, 'mounted canvas saves only the Pencil stroke, zero stray palm or finger marks')
+  assert.equal(pen.zoomed, false, 'resting palm plus finger never zoomed the mounted canvas')
+  assert.ok(pen.managerEvents.includes('begin') && pen.managerEvents.includes('activate') && pen.managerEvents.includes('end'))
+
+  // 4. Cancelled palm touch triggers manager.fail() and commits zero ink.
+  pen.managerEvents.length = 0
+  pen.touchesDown({ allTouches: [{ id: 20, x: 200, y: 200 }], changedTouches: [{ id: 20, x: 200, y: 200 }], pointerType: touchPointerType })
+  pen.touchesMove({ allTouches: [{ id: 20, x: 215, y: 205 }], pointerType: touchPointerType })
+  pen.cancel()
+  await settle()
+  assert.equal(pen.strokes.length, 1, 'cancelled palm touch adds zero strokes')
+  assert.ok(pen.managerEvents.includes('fail'), 'cancelled touch drives manager.fail()')
 })
 
 // ── 2. Undo, Redo, and Redo clearing ─────────────────────────────────────────────────────────────────────────
@@ -520,16 +774,23 @@ await test('pure undo/redo history and useDrawSession undo/redo, redo clearing, 
   assert.deepEqual(strokesOf(reopened.render().session), [1])
   assert.equal(reopened.render().canRedo, true)
 
-  // Start over clears strokes and Redo, while preserving artist's tool, size, and color.
+  // Start over clears strokes and Redo, preserves size and color, and maps Eraser back to the last brush so a fresh canvas never opens on Eraser.
   reopened.view.change((value) => ({ ...value, brushToolId: 'eraser', markerWidth: 32, markerColor: '#2959C4' }))
   assert.equal(await reopened.view.clear(), 'cleared')
   const afterClear = reopened.render()
   assert.equal(afterClear.session.strokes.length, 0)
   assert.equal(afterClear.canRedo, false, 'Start over clears Redo')
-  assert.equal(afterClear.session.brushToolId, 'eraser', 'Start over preserves eraser choice')
+  assert.equal(afterClear.session.brushToolId, 'crayon', 'Start over maps Eraser back to last drawing brush')
   assert.equal(afterClear.session.markerWidth, 32, 'Start over preserves brush size')
   assert.equal(afterClear.session.markerColor, '#2959C4', 'Start over preserves color')
   reopened.unmount()
+
+  // Opening a drawing already saved on Eraser and calling Start over with an explicit lastBrush maps Eraser to that brush.
+  const savedOnEraser = { ...blank(), sessionId: 'eraser-session', brushToolId: 'eraser' as const, markerWidth: 16, markerColor: '#23854F' }
+  const eraserEditor = mountEditor(library, savedOnEraser, false)
+  assert.equal(await eraserEditor.view.clear(undefined, 'paint'), 'cleared')
+  assert.equal(eraserEditor.render().session.brushToolId, 'paint', 'Start over uses provided lastBrush when drawing opened on Eraser')
+  eraserEditor.unmount()
 })
 
 // ── 3. Broad crayon default for new Simple drawings (never inferring age) ────────────────────────────────────
@@ -589,7 +850,7 @@ await test('new Simple drawing defaults to broad crayon only when no tool was ch
   assert.equal(simpleWithPencil.markerWidth, 5)
   assert.equal(simpleWithPencil.markerColor, lightBlue)
 
-  // Eraser choice is preserved too, along with lastBrush so picking a color returns to the artist's brush.
+  // Saved Eraser never opens a new drawing on Eraser: it maps back to lastBrush (or broad crayon on Simple when no brush was chosen).
   const choseEraser = rememberToolChoice(chosePencil, 'eraser')
   const simpleWithEraser = resolveInitialDrawingTools({
     isNewDrawing: true,
@@ -598,9 +859,52 @@ await test('new Simple drawing defaults to broad crayon only when no tool was ch
     savedSession: freshSession,
     preferences: choseEraser,
   })
-  assert.equal(simpleWithEraser.brushToolId, 'eraser')
+  assert.equal(simpleWithEraser.brushToolId, 'pencil', 'new drawing maps saved eraser to lastBrush')
   assert.equal(simpleWithEraser.lastBrush, 'pencil')
   assert.equal(simpleWithEraser.lastStrokeBrush, 'pencil')
+
+  // Saved Eraser with no prior drawing brush chosen -> broad crayon on a new Simple drawing, standard marker on Detailed.
+  const onlyEraser = rememberToolChoice(emptyDrawingToolPreferences, 'eraser')
+  const simpleOnlyEraser = resolveInitialDrawingTools({
+    isNewDrawing: true,
+    level: 'simple',
+    fillAvailable: true,
+    savedSession: freshSession,
+    preferences: onlyEraser,
+  })
+  assert.equal(simpleOnlyEraser.brushToolId, simpleDefaultBrush, 'new Simple drawing with only eraser saved uses broad crayon')
+  assert.equal(simpleOnlyEraser.markerWidth, simpleDefaultWidth)
+  const detailedOnlyEraser = resolveInitialDrawingTools({
+    isNewDrawing: true,
+    level: 'detailed',
+    fillAvailable: true,
+    savedSession: freshSession,
+    preferences: onlyEraser,
+  })
+  assert.equal(detailedOnlyEraser.brushToolId, standardDefaultBrush)
+  assert.equal(detailedOnlyEraser.markerWidth, standardDefaultWidth)
+
+  // Saved Eraser whose lastBrush was Fill on a photo -> maps to fallbackStrokeBrush instead of Fill or Eraser.
+  const choseFillThenEraser = rememberToolChoice(
+    rememberToolChoice(rememberToolChoice(emptyDrawingToolPreferences, 'paint'), 'fill'),
+    'eraser',
+  )
+  const photoWithFillThenEraser = resolveInitialDrawingTools({
+    isNewDrawing: true,
+    level: undefined,
+    fillAvailable: false,
+    savedSession: freshSession,
+    preferences: choseFillThenEraser,
+  })
+  assert.equal(photoWithFillThenEraser.brushToolId, 'paint')
+  assert.equal(photoWithFillThenEraser.lastBrush, 'paint')
+
+  // Picking a color while erasing switches back to lastBrush AND saves that brush alongside the color.
+  const switchedByColor = rememberColorChoice(choseEraser, crayons[3].shades[2].value, 3, 'pencil')
+  assert.equal(switchedByColor.brushToolId, 'pencil', 'pickColor while erasing persists the restored brush')
+  assert.equal(switchedByColor.lastBrush, 'pencil')
+  assert.equal(switchedByColor.markerColor, crayons[3].shades[2].value)
+  assert.equal(switchedByColor.colorChoices?.[3], crayons[3].shades[2].value)
 
   // Fill chosen previously -> on an unsupported picture (photo), starts on the artist's last stroke brush instead of a dead tool.
   const choseFill = rememberToolChoice(rememberToolChoice(emptyDrawingToolPreferences, 'paint'), 'fill')
@@ -665,27 +969,30 @@ await test('tool preferences persist through the shared settings queue and follo
   env.kv.set(whoIsDrawingKey, 'simple')
   const { drawingToolPreference } = env.native
 
-  // Rapid concurrent updates merge in call order without clobbering one another.
+  // Rapid concurrent updates merge in call order without clobbering one another, including color pick switching out of Eraser.
   const warmShade = crayons[2].shades[3].value
   const skinShade = crayons[14].shades[1].value
+  const redShade = crayons[1].shades[2].value
   await withinTurns(Promise.all([
     drawingToolPreference.update((current) => rememberToolChoice(current, 'paint')),
     drawingToolPreference.update((current) => rememberSizeChoice(current, 32)),
     drawingToolPreference.update((current) => rememberColorChoice(current, warmShade, 2)),
     drawingToolPreference.update((current) => rememberColorChoice(current, skinShade, 14)),
     drawingToolPreference.update((current) => rememberToolChoice(current, 'eraser')),
+    drawingToolPreference.update((current) => rememberColorChoice(current, redShade, 1, 'paint')),
   ]), 'concurrent tool updates')
 
-  // Relaunch on the same device: all preferences restore cleanly!
+  // Relaunch on the same device: all preferences restore cleanly (including the brush saved when picking a color out of Eraser)!
   const relaunched = nativeEnv({ kv: env.kv, files: env.files })
   const restored = (await withinTurns(relaunched.native.drawingToolPreference.read(), 'read after relaunch')).value
-  assert.equal(restored.brushToolId, 'eraser')
+  assert.equal(restored.brushToolId, 'paint')
   assert.equal(restored.lastBrush, 'paint')
   assert.equal(restored.lastStrokeBrush, 'paint')
   assert.equal(restored.markerWidth, 32)
-  assert.equal(restored.markerColor, skinShade)
+  assert.equal(restored.markerColor, redShade)
   assert.equal(restored.colorChoices?.[2], warmShade)
   assert.equal(restored.colorChoices?.[14], skinShade)
+  assert.equal(restored.colorChoices?.[1], redShade)
 
   // During an unfinished Delete all, writes are held and cleared once the fault lifts.
   const drawing = { ...blank(), sessionId: 'clear-check' }

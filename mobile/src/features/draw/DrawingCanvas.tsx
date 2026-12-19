@@ -22,6 +22,7 @@ import {
   handleTouchesMove,
   handleTouchesUp,
   nextQuarterTurn,
+  normalizeAngleDelta,
   settleCanvasTouches,
 } from './drawingGestures'
 import type { CanvasGestureState, GestureContext, GestureResult } from './drawingGestures'
@@ -79,7 +80,10 @@ export function DrawingCanvas({
   onStroke, onFillHint, onFillUnavailable, onImageError, saveAction,
 }: Props) {
   const gestureState = useSharedValue<CanvasGestureState>(createCanvasGestureState())
-  // Tracks the displayed rotation; follows two-finger twists immediately and springs on Turn button presses.
+  // Tracks the displayed transform; follows two-finger gestures immediately and springs on Fit, Zoom out, and Turn.
+  const visualX = useSharedValue(0)
+  const visualY = useSharedValue(0)
+  const visualScale = useSharedValue(1)
   const visualRotation = useSharedValue(0)
   const [zoomed, setZoomed] = useState(false)
   const offset = { x: (area.width - side) / 2, y: (area.height - side) / 2 }
@@ -170,10 +174,15 @@ export function DrawingCanvas({
 
   function applyResult(result: GestureResult, manager?: GestureManager) {
     'worklet'
-    const previousRotation = gestureState.get().view.rotation
+    const previousView = gestureState.get().view
     gestureState.set(result.state)
-    if (result.effects.snapRotation || result.state.view.rotation !== previousRotation) {
-      visualRotation.set(result.state.view.rotation)
+    const nextView = result.state.view
+    const snapView = Boolean(result.effects.claim || result.effects.snapRotation)
+    if (snapView || nextView.x !== previousView.x) visualX.set(nextView.x)
+    if (snapView || nextView.y !== previousView.y) visualY.set(nextView.y)
+    if (snapView || nextView.scale !== previousView.scale) visualScale.set(nextView.scale)
+    if (snapView || nextView.rotation !== previousView.rotation) {
+      visualRotation.set(nextView.rotation)
     }
     if (result.effects.claim && manager) {
       manager.begin()
@@ -193,7 +202,7 @@ export function DrawingCanvas({
 
   function settleFingers() {
     'worklet'
-    applyResult(settleCanvasTouches(gestureState.get(), touchTime()))
+    applyResult(settleCanvasTouches(gestureState.get()))
   }
 
   useImperativeHandle(ref, () => ({
@@ -202,7 +211,16 @@ export function DrawingCanvas({
       settleFingers()
       const current = gestureState.get()
       gestureState.set({ ...current, view: defaultGestureView })
-      visualRotation.set(0)
+      visualX.set(withSpring(defaultGestureView.x, theme.motion.spring))
+      visualY.set(withSpring(defaultGestureView.y, theme.motion.spring))
+      visualScale.set(withSpring(defaultGestureView.scale, theme.motion.spring))
+      const startRotation = normalizeAngleDelta(visualRotation.get())
+      if (startRotation === 0) {
+        visualRotation.set(0)
+      } else {
+        visualRotation.set(startRotation)
+        visualRotation.set(withSpring(0, theme.motion.spring))
+      }
     }),
     turn: () => scheduleOnUI(() => {
       'worklet'
@@ -270,12 +288,16 @@ export function DrawingCanvas({
     scheduleOnUI(() => {
       'worklet'
       const current = gestureState.get()
+      const nextX = current.view.x * ratio
+      const nextY = current.view.y * ratio
       gestureState.set({
         ...current,
-        view: { ...current.view, x: current.view.x * ratio, y: current.view.y * ratio },
+        view: { ...current.view, x: nextX, y: nextY },
       })
+      visualX.set(nextX)
+      visualY.set(nextY)
     })
-  }, [gestureState, side])
+  }, [gestureState, side, visualX, visualY])
 
   function zoomOut() {
     scheduleOnUI(() => {
@@ -283,6 +305,9 @@ export function DrawingCanvas({
       settleFingers()
       const current = gestureState.get()
       gestureState.set({ ...current, view: { ...current.view, x: 0, y: 0, scale: 1 } })
+      visualX.set(withSpring(0, theme.motion.spring))
+      visualY.set(withSpring(0, theme.motion.spring))
+      visualScale.set(withSpring(1, theme.motion.spring))
     })
   }
 
@@ -292,10 +317,13 @@ export function DrawingCanvas({
 
   const turned = useAnimatedStyle(() => ({ transform: [{ rotate: `${visualRotation.get()}deg` }] }))
 
-  const transform = useAnimatedStyle(() => {
-    const view = gestureState.get().view
-    return { transform: [{ translateX: view.x }, { translateY: view.y }, { scale: view.scale }] }
-  })
+  const transform = useAnimatedStyle(() => ({
+    transform: [
+      { translateX: visualX.get() },
+      { translateY: visualY.get() },
+      { scale: visualScale.get() },
+    ],
+  }))
 
   const gestureContext = (): GestureContext => {
     'worklet'
@@ -333,10 +361,10 @@ export function DrawingCanvas({
       applyResult(handleTouchesUp(gestureState.get(), event, gestureContext()), manager)
     })
     .onTouchesCancelled((_event, manager) => {
-      applyResult(handleTouchesCancel(gestureState.get(), touchTime(), true), manager)
+      applyResult(handleTouchesCancel(gestureState.get(), true), manager)
     })
     .onFinalize(() => {
-      applyResult(handleTouchesCancel(gestureState.get(), touchTime(), false))
+      applyResult(handleTouchesCancel(gestureState.get(), false))
     })
 
   const showZoomOut = zoomed && !disabled

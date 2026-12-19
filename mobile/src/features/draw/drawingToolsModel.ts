@@ -128,9 +128,10 @@ export type ResolvedDrawingTools = {
 
 /**
  * Resolves the starting tool, size, color and saved shades for a drawing.
- * - For a new Simple drawing, defaults to a broad crayon (Crayon + Big size) ONLY when the artist
- *   has not yet chosen a tool. Never infers age from household settings.
- * - Preserves the artist's saved brush, eraser, size, color, and per-crayon shades.
+ * - For a new Simple drawing, defaults to a broad crayon (Crayon + Big size) ONLY when no drawing brush
+ *   has been chosen yet. Never infers age from household settings.
+ * - For a new drawing, maps a saved `'eraser'` back to `lastBrush` so a fresh picture never starts on Eraser.
+ * - Preserves the artist's saved brush, size, color, and per-crayon shades.
  * - For an existing saved drawing, keeps that drawing's saved tool/size/color while restoring shades.
  */
 export function resolveInitialDrawingTools({
@@ -154,12 +155,13 @@ export function resolveInitialDrawingTools({
   let markerColor: string
 
   if (isNewDrawing) {
-    const useSimpleBroadCrayon = level === 'simple' && preferences.brushToolId === undefined
+    const savedTool = preferences.brushToolId === 'eraser' ? preferences.lastBrush : preferences.brushToolId
+    const useSimpleBroadCrayon = level === 'simple' && savedTool === undefined
     if (useSimpleBroadCrayon) {
       brushToolId = simpleDefaultBrush
       markerWidth = preferences.markerWidth ?? simpleDefaultWidth
     } else {
-      const preferred = preferences.brushToolId ?? standardDefaultBrush
+      const preferred = savedTool ?? standardDefaultBrush
       // On a new picture that doesn't support Fill, start on a usable brush without overwriting the saved preference.
       brushToolId = preferred === 'fill' && !fillAvailable ? fallbackStrokeBrush : preferred
       markerWidth = preferences.markerWidth ?? standardDefaultWidth
@@ -214,13 +216,15 @@ export function rememberColorChoice(
   current: DrawingToolPreferences,
   markerColor: string,
   crayonIndex?: number,
+  switchedToBrush?: DrawBrushId,
 ): DrawingToolPreferences {
   const index = crayonIndex ?? selectedCrayon(markerColor)
-  return normalizeDrawingToolPreferences({
+  const next = normalizeDrawingToolPreferences({
     ...current,
     markerColor,
     colorChoices: { ...(current.colorChoices ?? {}), [index]: markerColor },
   })
+  return switchedToBrush ? rememberToolChoice(next, switchedToBrush) : next
 }
 
 export type ToolUnavailableReason = 'unsupported-picture' | 'guide-failed' | 'region-limit'

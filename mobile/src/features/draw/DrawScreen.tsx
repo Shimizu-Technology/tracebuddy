@@ -341,13 +341,15 @@ function ActiveDrawing({
       },
       onClear: () => transact(async () => {
         await canvas.current?.hold()
-        const outcome = await clear()
+        const resetBrush: DrawBrushId = lastBrush === 'fill' && !fillAvailable ? lastStrokeBrush : lastBrush
+        const outcome = await clear(undefined, resetBrush)
         if (outcome === 'failed') { alertStartOverFailure(); return false }
         if (outcome === 'deleted') afterMore.current = 'leave'
         if (outcome === 'changed') afterMore.current = 'changed'
         if (outcome !== 'cleared') return true // Close the sheet; this screen takes it from there.
         setFillHint(null)
-        setUnavailableReason(!fillAvailable && session.brushToolId === 'fill' ? 'unsupported-picture' : null)
+        const nextBrush = session.brushToolId === 'eraser' ? resetBrush : session.brushToolId
+        setUnavailableReason(!fillAvailable && nextBrush === 'fill' ? 'unsupported-picture' : null)
         canvas.current?.fit()
         return true
       }),
@@ -413,10 +415,18 @@ function ActiveDrawing({
   function pickColor(markerColor: string, crayonIndex?: number) {
     setPicker(null)
     const nextBrush: DrawBrushId = lastBrush === 'fill' && !fillAvailable ? lastStrokeBrush : lastBrush
+    const switchedBrush = session.brushToolId !== nextBrush ? nextBrush : undefined
     if (session.brushToolId === 'fill' && !fillAvailable) setUnavailableReason(null)
     change((value) => ({ ...value, markerColor, brushToolId: nextBrush }))
     if (crayonIndex !== undefined) setColorChoices((choices) => ({ ...choices, [crayonIndex]: markerColor }))
-    void drawingToolPreference.update((current) => rememberColorChoice(current, markerColor, crayonIndex)).catch(() => undefined)
+    void drawingToolPreference.update((current) => (
+      rememberColorChoice(
+        current,
+        markerColor,
+        crayonIndex,
+        switchedBrush ?? (current.brushToolId === 'eraser' ? nextBrush : undefined),
+      )
+    )).catch(() => undefined)
   }
 
   const surface = editorSurface({ busy, deleted, changedElsewhere, saveFailed })

@@ -2,7 +2,7 @@ import { documentPoint } from '../../../practiceModel'
 import type { Point, Viewport } from '../../../practiceModel'
 import { documentStrokeWidth } from '../../../practiceStorageModel'
 import type { PracticeStroke } from '../../../practiceStorageModel'
-import { keepStrokeOnPinch, keepStrokeSample, pointDistance, roundedPoint, strokePath, withFinalPoint } from './strokeGeometry'
+import { keepStrokeSample, pointDistance, roundedPoint, strokePath, withFinalPoint } from './strokeGeometry'
 
 // Pure gesture and viewport state machine for the drawing canvas.
 // Every function runs on both the Reanimated UI worklet thread and Node checks.
@@ -12,7 +12,7 @@ export const emptyLivePath = 'M 0 0'
 export const touchPointerType = 0
 export const stylusPointerType = 1
 
-export type TouchPoint = { id: number; x: number; y: number }
+export type TouchPoint = { id: number; x: number; y: number; pointerType?: number }
 
 export type GestureView = {
   x: number
@@ -233,7 +233,6 @@ export function transformPairView(pair: CanvasPair, firstSquare: Point, secondSq
 function finalizeStroke(
   active: ActiveStroke | null,
   reason: 'finish' | 'pinch' | 'cancel' | 'discard',
-  now: number,
 ): Pick<GestureEffects, 'commit' | 'livePath'> {
   'worklet'
   if (!active) return {}
@@ -241,7 +240,7 @@ function finalizeStroke(
   const moved = points.length > 1
   let keep = false
   if (reason === 'finish') keep = true
-  else if (reason === 'pinch') keep = keepStrokeOnPinch(now - active.startedAt, active.travel)
+  // A stroke ended by a second touch (pinch/pan/turn or second palm contact) is always withdrawn.
   else if (reason === 'cancel') keep = active.pointerType === stylusPointerType && moved
   if (keep) {
     return {
@@ -262,6 +261,31 @@ function addUniqueIds(existing: number[], incoming: number[]) {
     if (!result.includes(id)) result.push(id)
   }
   return result
+}
+
+function isTrackedTouch(state: CanvasGestureState, id: number) {
+  'worklet'
+  return state.ignoredIds.includes(id)
+    || id === state.active?.id
+    || id === state.fillTap?.id
+    || (state.pair !== null && (state.pair.ids[0] === id || state.pair.ids[1] === id))
+}
+
+function findStylusTouch(state: CanvasGestureState, all: TouchPoint[], changed: TouchPoint[]): TouchPoint {
+  'worklet'
+  for (let i = 0; i < changed.length; i += 1) {
+    if (changed[i].pointerType === stylusPointerType) return changed[i]
+  }
+  for (let i = 0; i < all.length; i += 1) {
+    if (all[i].pointerType === stylusPointerType) return all[i]
+  }
+  for (let i = changed.length - 1; i >= 0; i -= 1) {
+    if (!isTrackedTouch(state, changed[i].id)) return changed[i]
+  }
+  for (let i = all.length - 1; i >= 0; i -= 1) {
+    if (!isTrackedTouch(state, all[i].id)) return all[i]
+  }
+  return changed.length > 0 ? changed[changed.length - 1] : all[all.length - 1]
 }
 
 function beginInkTouch(
@@ -321,33 +345,47 @@ export function handleTouchesDown(state: CanvasGestureState, input: GestureTouch
   'worklet'
   const all = input.allTouches
   if (all.length === 0) return { state, effects: {} }
+  const changed = input.changedTouches ?? []
   const pointerType = input.pointerType ?? touchPointerType
-  const isStylus = pointerType === stylusPointerType
+  let hasStylusTouch = false
+  for (let i = 0; i < changed.length; i += 1) {
+    if (changed[i].pointerType === stylusPointerType) {
+      hasStylusTouch = true
+      break
+    }
+  }
+  if (!hasStylusTouch) {
+    for (let i = 0; i < all.length; i += 1) {
+      if (all[i].pointerType === stylusPointerType) {
+        hasStylusTouch = true
+        break
+      }
+    }
+  }
+  const isStylus = pointerType === stylusPointerType || hasStylusTouch
 
-  // Stylus already owns the stroke: any additional touch is a resting palm and is ignored completely.
-  if (state.active && state.active.pointerType === stylusPointerType) {
+  // Stylus already owns the stroke or fill tap: any additional touch is a resting palm and is ignored completely.
+  if ((state.active && state.active.pointerType === stylusPointerType)
+    || (state.fillTap && state.fillTap.pointerType === stylusPointerType)) {
+    const ownedId = state.active ? state.active.id : state.fillTap!.id
     const palmIds: number[] = []
     for (let i = 0; i < all.length; i += 1) {
-      if (all[i].id !== state.active.id) palmIds.push(all[i].id)
+      if (all[i].id !== ownedId) palmIds.push(all[i].id)
     }
-    return { state: { ...state, ignoredIds: addUniqueIds(state.ignoredIds, palmIds) }, effects: {} }
+    return {
+      state: {
+        ...state,
+        ignoredIds: addUniqueIds(state.ignoredIds, palmIds),
+        blockedUntilLift: palmIds.length > 0 ? true : state.blockedUntilLift,
+      },
+      effects: {},
+    }
   }
 
   // Stylus landing takes priority over any resting palm (even if the palm landed first).
   if (isStylus) {
-    const changed = input.changedTouches ?? []
-    let stylusTouch: TouchPoint | undefined = changed.length > 0 ? changed[changed.length - 1] : undefined
-    if (!stylusTouch) {
-      for (let i = all.length - 1; i >= 0; i -= 1) {
-        const candidate = all[i]
-        if (!state.ignoredIds.includes(candidate.id) && candidate.id !== state.active?.id && candidate.id !== state.fillTap?.id) {
-          stylusTouch = candidate
-          break
-        }
-      }
-      stylusTouch = stylusTouch ?? all[all.length - 1]
-    }
-    const discardEffects = finalizeStroke(state.active, 'discard', ctx.now)
+    const stylusTouch = findStylusTouch(state, all, changed)
+    const discardEffects = finalizeStroke(state.active, 'discard')
     const palmIds: number[] = []
     for (let i = 0; i < all.length; i += 1) {
       if (all[i].id !== stylusTouch.id) palmIds.push(all[i].id)
@@ -357,16 +395,24 @@ export function handleTouchesDown(state: CanvasGestureState, input: GestureTouch
       active: null,
       fillTap: null,
       pair: null,
+      blockedUntilLift: palmIds.length > 0 ? true : state.blockedUntilLift,
       ignoredIds: addUniqueIds(state.ignoredIds, palmIds),
     }
     if (ctx.readOnly) return { state: nextState, effects: discardEffects }
     return beginInkTouch(nextState, stylusTouch, stylusPointerType, ctx, discardEffects)
   }
 
-  // Two or more finger touches: pan, zoom, and rotate with zero extra ink.
-  if (all.length >= 2) {
-    const [first, second] = all
-    const pinchEffects = finalizeStroke(state.active, 'pinch', ctx.now)
+  // Leave out resting palms in ignoredIds when deciding between pinch and single-finger input.
+  const nonIgnored: TouchPoint[] = []
+  for (let i = 0; i < all.length; i += 1) {
+    if (!state.ignoredIds.includes(all[i].id)) nonIgnored.push(all[i])
+  }
+  if (nonIgnored.length === 0) return { state, effects: {} }
+
+  // Two or more non-ignored finger touches: pan, zoom, and rotate with zero extra ink.
+  if (nonIgnored.length >= 2) {
+    const [first, second] = nonIgnored
+    const pinchEffects = finalizeStroke(state.active, 'pinch')
     const pair = state.pair ?? {
       ids: [first.id, second.id] as [number, number],
       ...pairMetrics(squarePoint(first, ctx.offset), squarePoint(second, ctx.offset)),
@@ -385,9 +431,9 @@ export function handleTouchesDown(state: CanvasGestureState, input: GestureTouch
     }
   }
 
-  // Single finger touch.
-  const [first] = all
-  if (ctx.readOnly || state.blockedUntilLift || state.active || state.ignoredIds.includes(first.id)) {
+  // Single non-ignored finger touch.
+  const [first] = nonIgnored
+  if (ctx.readOnly || state.blockedUntilLift || state.active || state.ignoredIds.length > 0) {
     return { state, effects: {} }
   }
   return beginInkTouch(state, first, pointerType, ctx, {})
@@ -426,7 +472,7 @@ export function handleTouchesMove(state: CanvasGestureState, input: GestureTouch
   if (!finger) return { state, effects: {} }
   const point = screenToDocumentPoint(finger, state.view, ctx.offset, ctx.side)
   if (!point) {
-    const finishEffects = finalizeStroke(current, 'finish', ctx.now)
+    const finishEffects = finalizeStroke(current, 'finish')
     return {
       state: {
         ...state,
@@ -480,13 +526,14 @@ export function handleTouchesUp(state: CanvasGestureState, input: GestureTouchIn
   let effects: GestureEffects = {}
 
   if (nextState.active && left(nextState.active.id)) {
-    const strokeEffects = finalizeStroke(nextState.active, 'finish', ctx.now)
+    const strokeEffects = finalizeStroke(nextState.active, 'finish')
     effects = { ...effects, ...strokeEffects }
     const remainingIds = remaining.map(({ id }) => id)
     nextState = {
       ...nextState,
       active: null,
-      // Any touch still resting (such as a palm left behind when the stylus lifts) cannot start drawing.
+      // Any touch still resting (such as a palm left behind when the stylus lifts) cannot start drawing or pinching.
+      blockedUntilLift: remainingIds.length > 0 ? true : nextState.blockedUntilLift,
       ignoredIds: remainingIds.length > 0 ? addUniqueIds(nextState.ignoredIds, remainingIds) : nextState.ignoredIds,
     }
   }
@@ -520,9 +567,9 @@ export function handleTouchesUp(state: CanvasGestureState, input: GestureTouchIn
   return { state: nextState, effects }
 }
 
-export function handleTouchesCancel(state: CanvasGestureState, now: number, fail: boolean): GestureResult {
+export function handleTouchesCancel(state: CanvasGestureState, fail: boolean): GestureResult {
   'worklet'
-  const cancelEffects = finalizeStroke(state.active, 'cancel', now)
+  const cancelEffects = finalizeStroke(state.active, 'cancel')
   return {
     state: {
       ...state,
@@ -536,12 +583,12 @@ export function handleTouchesCancel(state: CanvasGestureState, now: number, fail
   }
 }
 
-export function settleCanvasTouches(state: CanvasGestureState, now: number): GestureResult {
+export function settleCanvasTouches(state: CanvasGestureState): GestureResult {
   'worklet'
   if (!state.active && !state.pair && !state.fillTap && state.ignoredIds.length === 0) {
     return { state, effects: {} }
   }
-  const finishEffects = finalizeStroke(state.active, 'finish', now)
+  const finishEffects = finalizeStroke(state.active, 'finish')
   return {
     state: {
       ...state,

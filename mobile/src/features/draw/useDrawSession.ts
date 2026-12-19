@@ -3,12 +3,13 @@ import type { RefObject } from 'react'
 
 import { operationGuard } from '../../../practiceOperations'
 import type { OperationGuard } from '../../../practiceOperations'
-import type { SavedPracticeSession } from '../../../practiceStorageModel'
+import type { BrushToolId, SavedPracticeSession } from '../../../practiceStorageModel'
 import { checkDrawing, deleteLeasedDrawing, drawingCopy, newDrawing, openDrawingLease, readStampChange, saveDrawing } from '../../data/drawingLibrary'
 import type { DrawingLease, DrawingWriteOutcome } from '../../data/drawingLibrary'
 import type { CanvasHandle } from './DrawingCanvas'
 import { canRedoHistory, clearDrawingRedo, emptyDrawingHistory, redoLastStroke, undoLastStroke } from './drawingHistory'
 import type { DrawingHistory } from './drawingHistory'
+import type { DrawBrushId } from './drawingToolsModel'
 
 const autosaveMs = 120
 
@@ -33,6 +34,9 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
   const [deleted, setDeleted] = useState(false)
   const [canRedo, setCanRedo] = useState(false)
   const current = useRef(initial)
+  const lastDrawBrush = useRef<DrawBrushId | undefined>(
+    initial.brushToolId && initial.brushToolId !== 'eraser' ? initial.brushToolId : undefined,
+  )
   const history = useRef<DrawingHistory>(emptyDrawingHistory)
   const generation = useRef(0)
   const revision = useRef(0)
@@ -62,6 +66,9 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     if (next.strokes !== current.current.strokes && canRedoHistory(history.current)) {
       history.current = clearDrawingRedo()
       setCanRedo(false)
+    }
+    if (next.brushToolId && next.brushToolId !== 'eraser') {
+      lastDrawBrush.current = next.brushToolId
     }
     current.current = { ...next, updatedAt: new Date().toISOString(), guideOnTop: true }
     revision.current += 1
@@ -319,7 +326,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
   }, [canvas, save])
 
   /** Start over. A failure keeps the drawing and its save state as they were; it never asks for a save retry. */
-  const clear = useCallback(async (restartLesson?: RestartLesson): Promise<ClearOutcome> => {
+  const clear = useCallback(async (restartLesson?: RestartLesson, fallbackBrush?: DrawBrushId): Promise<ClearOutcome> => {
     if (clearing.current) return 'failed'
     // A stamp the Done sheet saved may not be read yet. Until it is, this editor's lease names the record before the
     // stamp, and Start over would mistake its own stamped drawing for someone else's. Read it first (readStamp skips
@@ -342,9 +349,12 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     let cleared = false
     try {
       const baseReset = newDrawing(old.source)
+      const resetBrush: BrushToolId = old.brushToolId === 'eraser'
+        ? (fallbackBrush ?? lastDrawBrush.current ?? baseReset.brushToolId)
+        : (old.brushToolId ?? baseReset.brushToolId)
       const reset: SavedPracticeSession = {
         ...baseReset,
-        ...(old.brushToolId ? { brushToolId: old.brushToolId } : {}),
+        brushToolId: resetBrush,
         ...(old.markerWidth !== undefined ? { markerWidth: old.markerWidth } : {}),
         ...(old.markerColor ? { markerColor: old.markerColor } : {}),
       }
@@ -370,6 +380,9 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
         return 'failed'
       }
       current.current = next
+      if (next.brushToolId && next.brushToolId !== 'eraser') {
+        lastDrawBrush.current = next.brushToolId
+      }
       lease.current = nextLease
       history.current = clearDrawingRedo()
       setCanRedo(false)

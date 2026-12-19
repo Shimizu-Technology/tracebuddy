@@ -10,11 +10,6 @@ export function keepStrokeSample(from: Point, to: Point, width: number) {
   return pointDistance(from, to) >= Math.min(6, Math.max(1.25, width * 0.2))
 }
 
-export function keepStrokeOnPinch(elapsedMs: number, travelPt: number) {
-  'worklet'
-  return elapsedMs >= 180 && travelPt >= 9
-}
-
 // Sampling skips small moves, so the finger's final position can be unsaved when it lifts.
 export function withFinalPoint(points: Point[], pending: Point | null) {
   'worklet'
