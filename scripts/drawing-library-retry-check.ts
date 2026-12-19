@@ -41,8 +41,11 @@ const library = loadHookModule<typeof import('../mobile/src/data/drawingLibrary'
   '../features/learn/lessonStorage': { settleInterruptedRestarts: async (sessions: unknown[]) => sessions },
 })
 
-let view = runtime.render(library.useDrawingLibrary)
-const rerender = () => { view = runtime.render(library.useDrawingLibrary) }
+// My drawings shows the library's notices. Home only lists drawings.
+let showsNotices = true
+const hook = () => library.useDrawingLibrary({ showsNotices })
+let view = runtime.render(hook)
+const rerender = () => { view = runtime.render(hook) }
 const settle = async () => { for (let i = 0; i < 5; i += 1) await new Promise<void>((resolve) => setImmediate(resolve)); rerender() }
 const state = () => ({ ids: view.drawings?.map((item) => item.sessionId), failed: view.failed, blockedBy: view.blockedBy, refreshing: view.refreshing })
 let blur = focusEffect!()
@@ -89,15 +92,17 @@ reads[3].resolve(['family-a', 'family-b'])
 await settle()
 assert.deepEqual(state().ids, ['family-a', 'family-b'])
 
-// A lesson that wasn't restored is noted as shown only by a screen that is still there to show it.
-for (const leaves of [true, false]) {
+// A lesson that wasn't restored is noted as shown only by a screen that shows it and is still there to.
+for (const [screen, expected] of [['Home', 0], ['left during the read', 0], ['shown', 1]] as const) {
   if (typeof blur === 'function') blur()
+  showsNotices = screen !== 'Home'
+  rerender()
   blur = focusEffect!()
   rerender()
-  if (leaves && typeof blur === 'function') blur()
+  if (screen === 'left during the read' && typeof blur === 'function') blur()
   reads.at(-1)!.resolve(['family-a'], 'lesson-conflict')
   await settle()
-  assert.equal(conflictsShown, leaves ? 0 : 1, leaves ? 'left during the read' : 'shown')
+  assert.equal(conflictsShown, expected, screen)
 }
 assert.equal(state().blockedBy, 'lesson-conflict')
 if (typeof blur === 'function') blur()
