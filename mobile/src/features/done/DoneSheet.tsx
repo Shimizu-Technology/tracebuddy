@@ -9,7 +9,7 @@ import { keepsakeStamps, toggleStamp } from '../../../../shared/finishFind'
 import { KeepsakeStampIcon } from '../../../KeepsakeStamp'
 import type { KeepsakeStamp } from '../../../finishFindModel'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
-import { openDrawingLease, readDrawing, saveDrawing } from '../../data/drawingLibrary'
+import { nextEditTime, openDrawingLease, readDrawing, saveDrawing } from '../../data/drawingLibrary'
 import { Button } from '../../ui/Button'
 import { CanvasButton } from '../../ui/CanvasButton'
 import { Icon } from '../../ui/Icon'
@@ -69,7 +69,7 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
 
   async function pickStamp(stamp: KeepsakeStamp) {
     if (stampWrite.current || saving) return
-    const next = { ...session, stamp: toggleStamp(session.stamp, stamp), updatedAt: new Date().toISOString() }
+    const next = { ...session, stamp: toggleStamp(session.stamp, stamp), updatedAt: nextEditTime(session.updatedAt) }
     setStamping(true)
     const write = saveDrawing(next, lease).catch(() => 'failed' as const)
     stampWrite.current = write.then((outcome) => outcome === 'saved')
