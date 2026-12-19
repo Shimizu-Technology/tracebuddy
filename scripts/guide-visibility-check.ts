@@ -6,11 +6,12 @@ import { readFileSync } from 'node:fs'
 import * as captureUtils from '../mobile/captureUtils'
 import { documentCapture } from '../mobile/nativeSafetyModel'
 import * as practiceStorageModel from '../mobile/practiceStorageModel'
-import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
+import type { PracticeSource, PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
 import { drawingCopy, newDrawing } from '../mobile/src/data/drawingSession'
 import { normalizePreviousWorkSession } from '../mobile/src/data/previousWork'
 import { guideName, toggleGuide, withGuideOpacity } from '../mobile/src/features/draw/guideVisibility'
 import * as guideVisibility from '../mobile/src/features/draw/guideVisibility'
+import * as drawingToolsModel from '../mobile/src/features/draw/drawingToolsModel'
 import { theme } from '../mobile/src/ui/theme'
 import { mountCanvas } from './native-canvas-harness'
 import { check, createDisk, failed, mountEditor, openLibrary, passed, relaunchRead, settle } from './native-draw-save-fixtures'
@@ -266,13 +267,15 @@ const tools = loadHookModule<typeof import('../mobile/src/features/draw/DrawTool
   '../../ui/CanvasButton': { CanvasButton: 'CanvasButton' }, '../../ui/Icon': { Icon: 'Icon' }, '../../ui/icons': {},
   '../../ui/PressTarget': { PressTarget }, '../../ui/theme': { theme }, './GuideSwitch': { GuideSwitch },
   './brushPresentation': { brushGlyphs: {}, drawingBrushes: [{ id: 'marker', label: 'Marker' }] }, './crayonShades': {},
+  './drawingToolsModel': drawingToolsModel,
 })
 
 await check('the Outline switch is an icon and a word in a fixed child-size target, announced as on or off', async () => {
   const draw = (session: SavedPracticeSession, options: { compact: boolean; vertical: boolean; busy: boolean }) => {
     let presses = 0
     const all = elements(tools.DrawTools({
-      session, lastBrush: 'marker', ...options, onBrushTray() {}, onSize() {}, onTool() {}, onUndo() {}, onDone() {}, onGuide: () => { presses += 1 },
+      session, lastBrush: 'marker', lastStrokeBrush: 'marker', fillAvailable: true, canRedo: false, ...options,
+      onBrushTray() {}, onSize() {}, onTool() {}, onUndo() {}, onRedo() {}, onDone() {}, onGuide: () => { presses += 1 },
     }), [GuideSwitch, PressTarget])
     const index = all.findIndex(({ props }) => props.accessibilityRole === 'switch')
     const place = all.filter(({ type, props }) => type === 'CanvasButton' || props.accessibilityRole).findIndex(({ props }) => props.accessibilityRole === 'switch')
@@ -302,49 +305,63 @@ await check('the Outline switch is an icon and a word in a fixed child-size targ
   assert.equal(plain.props.accessibilityRole, 'button', 'other targets stay buttons')
 })
 
-await check('the drawing screen connects the switch and the strength slider to this drawing only', async () => {
-  let session: SavedPracticeSession = { ...fish(), strokes: [fill] }
-  let more: { guideHint?: string; onOpacity: (value: number) => void } | undefined
-  const runtimes = [createHookRuntime(), createHookRuntime()]
-  let active = runtimes[0]
+type More = { guideHint?: string; guideOpacity: number; onOpacity: (value: number) => void }
+/** The real drawing screen at one window size. `guide` is the picture's line art: a blank page has none. */
+async function openScreen(source: PracticeSource, { width = 390, height = 844, fontScale = 1, guide = outline } = {}) {
+  const state: { session: SavedPracticeSession; more?: More } = { session: { ...newDrawing(source), strokes: [fill] } }
+  let active = createHookRuntime()
   const React = new Proxy({}, { get: (_target, name) => (active.React as unknown as Record<string | symbol, unknown>)[name] })
   const { default: DrawScreen } = loadHookModule<typeof import('../mobile/src/features/draw/DrawScreen')>('mobile/src/features/draw/DrawScreen.tsx', stubbedModules({
     react: React, 'react/jsx-runtime': jsxRuntime,
-    'react-native': { ...native, useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }), Platform: { OS: 'ios' }, AppState: { addEventListener: () => ({ remove() {} }) } },
+    'react-native': { ...native, useWindowDimensions: () => ({ width, height, fontScale }), Platform: { OS: 'ios' }, AppState: { addEventListener: () => ({ remove() {} }) } },
     'expo-router': { useLocalSearchParams: () => ({ id: 'fish' }), useNavigation: () => ({}), useFocusEffect: () => undefined, router: { push() {} } },
     'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
     'react-native-gesture-handler': { Gesture: { Pan: () => ({ activeOffsetY: () => ({ failOffsetX: () => ({ onEnd: () => ({}) }) }) }) } },
-    '../../data/usePictureLine': { usePictureLine: () => ({ status: 'ready', xml: outline }) },
-    '../../data/catalog': { resolvePicture: () => ({}), sourceForPicture: () => session.source, paramsForSource: () => ({}), lineForSource: () => ({}) },
-    '../../data/drawingLibrary': { newDrawing }, '../../ui/theme': { theme }, './DrawTools': { DrawTools: 'DrawTools' }, './DrawingCanvas': { DrawingCanvas: 'DrawingCanvas' },
+    '../../data/usePictureLine': { usePictureLine: () => ({ status: 'ready', xml: guide }) },
+    '../../data/catalog': { resolvePicture: () => ({}), sourceForPicture: () => source, paramsForSource: () => ({}), lineForSource: () => ({}) },
+    '../../data/nativeStorage': { drawingToolPreference: { read: async () => ({ value: drawingToolsModel.emptyDrawingToolPreferences }), update: async () => undefined } },
+    '../../data/drawingLibrary': { newDrawing }, '../../ui/theme': { theme }, './DrawTools': { DrawTools: 'DrawTools', ColorRail: 'ColorRail' }, './DrawingCanvas': { DrawingCanvas: 'DrawingCanvas' },
     '../../ui/CanvasButton': { CanvasButton: 'CanvasButton' }, '../../ui/PageHeader': { PageHeader: 'PageHeader' }, './crayonShades': { selectedCrayon: () => 0 },
     './canvasFeedback': { editorSurface: () => ({ canvasDisabled: false }) }, './guideVisibility': guideVisibility,
-    './drawMoreState': { useDrawMore: () => ({ setMore: (value: typeof more) => { more = value } }) },
-    './useDrawSession': { useDrawSession: () => ({ session, change: (update: (value: SavedPracticeSession) => SavedPracticeSession) => { session = update(session) } }) },
+    './drawingToolsModel': drawingToolsModel, './fillGuide': { supportsFill: (svg: string, uploaded: boolean) => Boolean(svg) && !uploaded },
+    './drawMoreState': { useDrawMore: () => ({ setMore: (value: More) => { state.more = value } }) },
+    './useDrawSession': { useDrawSession: () => ({ session: state.session, change: (update: (value: SavedPracticeSession) => SavedPracticeSession) => { state.session = update(state.session) } }) },
   }))
-  const opened = runtimes[0].render(DrawScreen as () => unknown) as Element
-  active = runtimes[1]
-  const inner = (opened.type as (props: unknown) => Element)(opened.props)
-  const screen = createHookRuntime()
-  active = screen
-  const render = () => elements(screen.render(inner.type as (props: unknown) => unknown, inner.props))
-  const find = (type: string) => render().find((element) => element.type === type)!
-  const openMore = () => {
-    const header = find('PageHeader')
-    const button = elements(header.props.trailing).find(({ props }) => props.label === 'More')!
-    ;(button.props.onPress as () => void)()
+  // DrawScreen, NewDrawing and PrepareDrawing each hand over to the next; the last one waits for the saved tool choice.
+  let screen: Element = jsx(DrawScreen, {})
+  for (let step = 0; step < 3; step += 1) {
+    active = createHookRuntime()
+    const open = () => active.render(screen.type as (props: unknown) => Element, screen.props)
+    open()
+    await settle(1)
+    screen = open()
   }
-  const toggle = () => (find('DrawTools').props.onGuide as () => void)()
+  active = createHookRuntime()
+  const render = () => elements(active.render(screen.type as (props: unknown) => unknown, screen.props))
+  const find = (type: string) => render().find((element) => element.type === type)!
+  return Object.assign(state, {
+    render, find,
+    openMore() {
+      const button = elements(find('PageHeader').props.trailing).find(({ props }) => props.label === 'More')!
+      ;(button.props.onPress as () => void)()
+      return state.more!
+    },
+  })
+}
+
+await check('the drawing screen connects the switch and the strength slider to this drawing only', async () => {
+  const screen = await openScreen(fish().source)
+  const toggle = () => (screen.find('DrawTools').props.onGuide as () => void)()
   toggle()
-  assert.equal(session.guideHidden, true)
-  assert.deepEqual(session.strokes, [fill])
+  assert.equal(screen.session.guideHidden, true)
+  assert.deepEqual(screen.session.strokes, [fill])
   toggle()
-  assert.equal(session.guideHidden, undefined)
+  assert.equal(screen.session.guideHidden, undefined)
   toggle()
-  openMore()
-  assert.equal(more?.guideHint, 'Move this to show the hidden outline again.')
-  more!.onOpacity(0.5)
-  assert.deepEqual([session.guideHidden, session.guideOpacity], [undefined, 0.5])
+  const more = screen.openMore()
+  assert.equal(more.guideHint, 'Move this to show the hidden outline again.')
+  more.onOpacity(0.5)
+  assert.deepEqual([screen.session.guideHidden, screen.session.guideOpacity], [undefined, 0.5])
 })
 
 if (failed.length) {
