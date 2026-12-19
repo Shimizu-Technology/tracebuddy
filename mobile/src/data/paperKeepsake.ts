@@ -24,8 +24,9 @@ export type PaperKeepOutcome = { kind: 'kept'; keepsake: PaperKeepsake } | { kin
  * is checked at the point of publication, inside that turn. A Keep canceled before the record is written publishes
  * nothing, even when its copy is already staged, and the staged copy is removed in the same turn. A Keep whose record
  * was written is kept even if the review closed while it was writing: the caller reports it, it is not undone. When
- * a write fails the record is read back: only a copy that no record uses is removed, so a lost acknowledgement never
- * leaves a drawing without its photo.
+ * the record write itself fails the record is read back: only a copy that no record uses is removed, so a lost
+ * acknowledgement never leaves a drawing without its photo. A failure before the record write started removes the copy
+ * at once, and a library that can't admit writes refuses the Keep before copying anything.
  */
 export async function savePaperKeepsake(picture: Picture, guideSvg: string, shot: PaperShot, isCurrent: OperationGuard): Promise<PaperKeepOutcome> {
   if (!FileSystem.documentDirectory) throw new Error('App storage is unavailable')
@@ -40,11 +41,20 @@ export async function savePaperKeepsake(picture: Picture, guideSvg: string, shot
       if (!isCurrent()) return { kind: 'canceled' }
       const lease = openDrawingLease(keepsake.sessionId, null)
       let status: Awaited<ReturnType<typeof previousWorkStorage.writeLeasedInQueue>>
+      // A library held by unfinished work (a damaged Delete all marker, a failed clear, blocked replay) refuses the
+      // Keep before anything is copied. The Keep fails; the same review stays for Try again or Retake.
+      await previousWorkStorage.admitSessionInQueue(keepsake.sessionId)
       try {
         await FileSystem.makeDirectoryAsync(directory, { intermediates: true })
         await FileSystem.copyAsync({ from: shot.uri, to: uri })
         status = await previousWorkStorage.writeLeasedInQueue(lease, keepsake, isCurrent)
       } catch (error) {
+        // The record write never started (the copy failed, or admission or the lease check threw): nothing can use
+        // the copy, so it goes now, even if a readback would fail the same way.
+        if (lease.unconfirmed === null) {
+          await removeStagedCopy(uri)
+          throw error
+        }
         const published = await publishedInQueue(keepsake)
         if (published === 'yes') return { kind: 'kept', keepsake }
         if (published === 'no') await removeStagedCopy(uri)

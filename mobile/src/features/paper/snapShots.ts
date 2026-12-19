@@ -16,7 +16,8 @@ export function createSnapShots(discard: (uri: string) => void) {
   let attempt = 0
   let open = true
   let pending: string | null = null
-  const held = new Set<string>()
+  // How many settling saves hold each file. A file is deleted only once nothing holds it and review doesn't show it.
+  const held = new Map<string, number>()
 
   /** The photo in review isn't wanted any more. A save holding it deletes it when its copy settles. */
   function drop() {
@@ -24,10 +25,21 @@ export function createSnapShots(discard: (uri: string) => void) {
     pending = null
   }
 
-  /** Keep it holds the photo until its copy settles. The returned release deletes it unless review still shows it. */
+  /**
+   * Keep it holds the photo until its copy settles. The returned release runs once (later calls do nothing); the last
+   * release deletes the file unless review still shows it.
+   */
   function hold(uri: string) {
-    held.add(uri)
+    held.set(uri, (held.get(uri) ?? 0) + 1)
+    let released = false
     return () => {
+      if (released) return
+      released = true
+      const left = (held.get(uri) ?? 1) - 1
+      if (left > 0) {
+        held.set(uri, left)
+        return
+      }
       held.delete(uri)
       if (pending !== uri) discard(uri)
     }
@@ -70,10 +82,12 @@ export function createSnapShots(discard: (uri: string) => void) {
     /**
      * Keep it on the photo in review: holds its file (see `hold`) and returns the Keep's guard. The guard is checked
      * where the drawing is published. Retake, Back, an interruption, camera loss or closing the screen cancel it.
+     * A Keep of a photo that isn't in review (a stale tap after Retake) is never current, holds nothing and its
+     * release does nothing: that file is not this Keep's to delete.
      */
     keep(uri: string) {
       let live = open && pending === uri
-      const release = hold(uri)
+      const release = live ? hold(uri) : () => undefined
       return {
         isCurrent() {
           live = live && open && pending === uri
@@ -91,13 +105,19 @@ export function createSnapShots(discard: (uri: string) => void) {
   }
 }
 
-export type KeepOutcome = { kind: 'kept' } | { kind: 'failed' } | { kind: 'canceled' }
+/**
+ * `reviewing` says whether the review this Keep came from is still the one on screen. Only then may the screen react:
+ * a drawing written after its review was retired stays in My drawings, but the family has moved on (aiming again,
+ * Keep tracing, another picture) and hears nothing about it.
+ */
+export type KeepOutcome = { kind: 'kept'; reviewing: boolean } | { kind: 'failed' } | { kind: 'canceled' }
 
 /**
  * One Keep it: `save` publishes the photo only while `isCurrent` holds (savePaperKeepsake). `kept` means the drawing
  * is in My drawings, even if review closed while it was writing. `failed` means nothing was kept and the same review
  * is still on screen for Retry. `canceled` means review was retired first: nothing was kept and nothing is reported.
- * The temporary file is deleted once, when the save settles, unless review still shows it.
+ * A Keep of a photo no longer in review is canceled without saving anything. The temporary file is deleted once,
+ * when the save settles, unless review still shows it.
  */
 export async function keepReviewedShot(
   shots: SnapShots,
@@ -105,9 +125,10 @@ export async function keepReviewedShot(
   save: (isCurrent: () => boolean) => Promise<{ kind: 'kept' | 'canceled' }>,
 ): Promise<KeepOutcome> {
   const keep = shots.keep(shot.uri)
+  if (!keep.isCurrent()) return { kind: 'canceled' }
   try {
     const result = await save(keep.isCurrent)
-    return { kind: result.kind }
+    return result.kind === 'kept' ? { kind: 'kept', reviewing: keep.isCurrent() } : { kind: 'canceled' }
   } catch {
     return keep.isCurrent() ? { kind: 'failed' } : { kind: 'canceled' }
   } finally {

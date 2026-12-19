@@ -90,16 +90,17 @@ export function SnapReview({ shot, saving, keepFailed = false, onRetake, onKeep 
             accessible accessibilityRole="image" accessibilityLabel="The photo of your drawing" onError={() => setFailed(true)} />
         )}
       </View>
-      {wide ? (
-        // Held sideways at the largest text sizes the column can be taller than the screen: it scrolls, so Keep
-        // it (or Try again) and Retake are always reachable.
-        <ScrollView style={styles.side} contentContainerStyle={styles.sideContent}>{actions}</ScrollView>
-      ) : <View style={styles.actions}>{actions}</View>}
+      {/* At the largest text sizes the actions can be taller than the room left beside or under the photo: they
+          scroll, so Retake and Keep it (or Try again) are always reachable. One ScrollView in both orientations, so
+          turning the device doesn't remount the failure message (VoiceOver would announce it again). */}
+      <ScrollView style={wide ? styles.side : styles.below} contentContainerStyle={wide ? styles.sideContent : styles.actions}>
+        {actions}
+      </ScrollView>
     </View>
   )
 }
 
-/** Announced once when it appears; it sits with the buttons so Try again is the next thing VoiceOver reaches. */
+/** Announced once when it appears. It comes just before the buttons, so VoiceOver reads it, then Retake, then Try again. */
 function KeepFailed({ wide }: { wide: boolean }) {
   const message = 'Couldn’t keep the photo. It’s still here: try again, or retake it.'
   useEffect(() => { AccessibilityInfo.announceForAccessibility(message) }, [])
@@ -145,7 +146,9 @@ const styles = StyleSheet.create({
   side: { width: size.sideColumn, flexGrow: 0 },
   sideContent: { flexGrow: 1, justifyContent: 'center', gap: theme.space.md },
   photoArea: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  actions: { flexDirection: 'row', flexWrap: 'wrap', gap: theme.space.md, alignSelf: 'center', width: '100%', maxWidth: size.cardMaxWidth },
+  // Upright: under the photo, as tall as its buttons until the room runs out, then it scrolls.
+  below: { flexGrow: 0, flexShrink: 1, alignSelf: 'center', width: '100%', maxWidth: size.cardMaxWidth },
+  actions: { flexDirection: 'row', flexWrap: 'wrap', gap: theme.space.md },
   action: { flexGrow: 1 },
   fullRow: { width: '100%' },
 })
