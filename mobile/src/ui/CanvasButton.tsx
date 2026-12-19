@@ -11,6 +11,7 @@ import { theme } from './theme'
 type Props = {
   glyph: IconGlyph
   label: string
+  accessibilityHint?: string
   onPress: () => void
   selected?: boolean
   disabled?: boolean
@@ -21,11 +22,12 @@ type Props = {
   style?: StyleProp<ViewStyle>
 }
 
-export function CanvasButton({ glyph, label, onPress, selected, disabled, primary, showLabel, haptic, children, style }: Props) {
+export function CanvasButton({ glyph, label, accessibilityHint, onPress, selected, disabled, primary, showLabel, haptic, children, style }: Props) {
   return (
     <PressTarget
       onPress={onPress}
       accessibilityLabel={label}
+      accessibilityHint={accessibilityHint}
       selected={selected}
       disabled={disabled}
       haptic={haptic}

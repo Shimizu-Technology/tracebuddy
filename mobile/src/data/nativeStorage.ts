@@ -4,6 +4,7 @@ import * as FileSystem from 'expo-file-system/legacy'
 import { createOperationQueue, writeIfCurrent } from '../../practiceOperations'
 import type { OperationGuard } from '../../practiceOperations'
 import { createDrawingRecords, drawingRecordFolder } from './drawingRecords'
+import { createDrawingToolPreference } from './drawingToolPreferences'
 import { createArtFavoritePreference } from './favoritePreference'
 import { createLibraryReplayStore, LibraryReplayRepairError, libraryReplayFolder } from './libraryReplay'
 import { practiceImageFolder } from './practiceSource'
@@ -146,4 +147,12 @@ export const artFavoritePreference = {
   readInQueue: artFavorites.readInQueue,
   read: artFavorites.read,
   toggle: artFavorites.toggle,
+}
+
+const drawingTools = createDrawingToolPreference(readLocalSettingInQueue, writeLocalSettingInQueue, queueSettingsOperation)
+
+export const drawingToolPreference = {
+  readInQueue: drawingTools.readInQueue,
+  read: drawingTools.read,
+  update: drawingTools.update,
 }

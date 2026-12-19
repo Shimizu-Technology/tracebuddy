@@ -7,16 +7,26 @@ import * as practiceModel from '../mobile/practiceModel'
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
 import * as practiceStorageModel from '../mobile/practiceStorageModel'
 import type { CanvasHandle } from '../mobile/src/features/draw/DrawingCanvas'
+import * as drawingGestures from '../mobile/src/features/draw/drawingGestures'
 import * as strokeGeometry from '../mobile/src/features/draw/strokeGeometry'
 import * as watercolor from '../mobile/src/features/draw/watercolor'
 import * as canvasFeedback from '../mobile/src/features/draw/canvasFeedback'
 import { theme } from '../mobile/src/ui/theme'
 import { createHookRuntime, loadHookModule } from './paper-hook-harness'
 
-type Finger = { id: number; x: number; y: number }
+type Finger = { id: number; x: number; y: number; pointerType?: number }
+type TouchEventInput = { allTouches: Finger[]; changedTouches?: Finger[]; pointerType?: number }
+type ManagerEvent = 'begin' | 'activate' | 'end' | 'fail'
 type Callbacks = Partial<Record<'onTouchesDown' | 'onTouchesMove' | 'onTouchesUp' | 'onTouchesCancelled' | 'onFinalize', (event: never, manager: never) => void>>
 
-export function mountCanvas(session: SavedPracticeSession, options: { fill?: boolean; readOnly?: boolean; ui?: 'sync' | 'queued'; onStroke?: (stroke: PracticeStroke) => void } = {}) {
+export function mountCanvas(session: SavedPracticeSession, options: {
+  fill?: boolean
+  readOnly?: boolean
+  ui?: 'sync' | 'queued'
+  now?: () => number
+  onStroke?: (stroke: PracticeStroke) => void
+  onFillUnavailable?: (reason: string | null) => void
+} = {}) {
   const runtime = createHookRuntime()
   let zoomed: () => boolean = () => false
   const shared = <T,>(initial: T) => {
@@ -44,6 +54,8 @@ export function mountCanvas(session: SavedPracticeSession, options: { fill?: boo
   const uiQueue: (() => void)[] = []
   const scheduleOnUI = (run: () => void) => { if (options.ui === 'queued') uiQueue.push(run); else run() }
   const strokes: PracticeStroke[] = []
+  const springs: number[] = []
+  const managerEvents: ManagerEvent[] = []
   const jsQueue = (run: (...args: never[]) => void, ...args: never[]) => setImmediate(() => run(...args))
   const React = {
     ...runtime.React,
@@ -56,7 +68,8 @@ export function mountCanvas(session: SavedPracticeSession, options: { fill?: boo
     'react-native': { StyleSheet: { create: <T,>(styles: T) => styles }, View: 'View' },
     'react-native-gesture-handler': { Gesture: { Manual: builder }, GestureDetector: 'GestureDetector' },
     'react-native-reanimated': {
-      __esModule: true, default: { View: 'Animated.View' }, useSharedValue: shared, withSpring: <T,>(value: T) => value,
+      __esModule: true, default: { View: 'Animated.View' }, useSharedValue: shared,
+      withSpring: <T,>(value: T) => { if (typeof value === 'number') springs.push(value); return value },
       useAnimatedReaction: (read: () => boolean) => { zoomed = read }, useAnimatedStyle: () => ({}),
     },
     'react-native-worklets': { scheduleOnUI, scheduleOnRN: jsQueue },
@@ -67,6 +80,7 @@ export function mountCanvas(session: SavedPracticeSession, options: { fill?: boo
     '../../ui/theme': { theme },
     './canvasFeedback': canvasFeedback,
     './DrawingDocument': { DrawingDocument: 'DrawingDocument' },
+    './drawingGestures': drawingGestures,
     './fillGuide': { prepareFillGuide: async () => ({}), supportsFill: () => Boolean(options.fill) },
     './floodFill': { fillDocumentScale: 1, floodFill: () => ({ status: 'filled', path: 'M 1 1 Z' }) },
     './saveFeedback': { saveActionText: {} },
@@ -76,13 +90,21 @@ export function mountCanvas(session: SavedPracticeSession, options: { fill?: boo
   }, {
     requestAnimationFrame: (run: () => void) => setImmediate(run),
     cancelAnimationFrame: (handle: NodeJS.Immediate) => clearImmediate(handle),
+    ...(options.now ? { performance: { now: options.now } } : {}),
   })
   const ref: { current: CanvasHandle | null } = { current: null }
   const props: { disabled: boolean } & Record<string, unknown> = {
     ref, area: { width: 300, height: 300 }, side: 300, session, guideSvg: options.fill ? '<svg/>' : undefined,
-    disabled: false, readOnly: options.readOnly, onStroke: (stroke: PracticeStroke) => { strokes.push(stroke); options.onStroke?.(stroke) },
+    disabled: false, readOnly: options.readOnly,
+    onStroke: (stroke: PracticeStroke) => { strokes.push(stroke); options.onStroke?.(stroke) },
+    onFillUnavailable: options.onFillUnavailable,
   }
-  const manager = { begin() {}, activate() {}, end() {}, fail() {} }
+  const manager = {
+    begin() { managerEvents.push('begin') },
+    activate() { managerEvents.push('activate') },
+    end() { managerEvents.push('end') },
+    fail() { managerEvents.push('fail') },
+  }
   const call = (name: keyof Callbacks, event: unknown) => { if (enabled) callbacks[name]?.(event as never, manager as never) }
   const down = new Set<number>()
   /** Renders with the current props. A recognizer switched off with a finger down is cancelled, as on device. */
@@ -98,6 +120,8 @@ export function mountCanvas(session: SavedPracticeSession, options: { fill?: boo
   render()
   return {
     strokes,
+    springs,
+    managerEvents,
     get zoomed() { return zoomed() },
     get handle() { return ref.current! },
     get enabled() { return enabled },
@@ -109,6 +133,15 @@ export function mountCanvas(session: SavedPracticeSession, options: { fill?: boo
     runUI() { while (uiQueue.length) uiQueue.shift()!() },
     /** The system takes the touches (a call, Control Center): cancelled without a lift. */
     cancel() { call('onTouchesCancelled', { changedTouches: [], allTouches: [] }); call('onFinalize', {}); down.clear() },
+    touchesDown(event: TouchEventInput) {
+      if (enabled) for (const touch of event.allTouches) down.add(touch.id)
+      call('onTouchesDown', event)
+    },
+    touchesMove(event: TouchEventInput) { call('onTouchesMove', event) },
+    touchesUp(event: TouchEventInput) {
+      call('onTouchesUp', event)
+      for (const touch of event.changedTouches ?? event.allTouches) down.delete(touch.id)
+    },
     down(finger: Finger) { if (enabled) down.add(finger.id); call('onTouchesDown', { allTouches: [finger] }) },
     move(finger: Finger) { call('onTouchesMove', { allTouches: [finger] }) },
     up(finger: Finger) { call('onTouchesUp', { changedTouches: [finger], allTouches: [finger] }); down.delete(finger.id) },
