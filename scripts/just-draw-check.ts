@@ -13,9 +13,13 @@ import {
   catalogPictures, isBlankPicture, lineForSource, paramsForSource, pictureLevels, resolvePicture, sourceForPicture,
 } from '../mobile/src/data/catalog.ts'
 import { buildDrawingBackup, parseDrawingBackup } from '../mobile/src/data/drawingBackupModel.ts'
+import * as drawingSession from '../mobile/src/data/drawingSession.ts'
 import { drawingCopy, hasDrawingContent, isUntouchedBlankDrawing, newDrawing } from '../mobile/src/data/drawingSession.ts'
 import { createPictureLineCache } from '../mobile/src/data/pictureLineModel.ts'
+import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup.ts'
 import { drawingFromPracticeSource } from '../mobile/src/data/practiceSource.ts'
+import * as previousWork from '../mobile/src/data/previousWork.ts'
+import * as lessonPractice from '../mobile/src/features/learn/lessonPractice.ts'
 import {
   emptyDrawingToolPreferences, pictureLevelFromSource, rememberSizeChoice, rememberToolChoice,
   resolveInitialDrawingTools, unavailableToolAlternative,
@@ -24,7 +28,8 @@ import { supportsFill } from '../mobile/src/features/draw/fillGuide.ts'
 import { strokePath } from '../mobile/src/features/draw/strokeGeometry.ts'
 import { resolvePaperPicture } from '../mobile/src/features/paper/paperPicture.ts'
 import { backupJson, nativeEnv } from './native-storage-fakes.ts'
-import { createDisk, mountEditor, openLibrary, settle } from './native-draw-save-fixtures.ts'
+import { createDisk, deferred, loadLessonStorage, mountEditor, openLibrary, relaunchRead, settle } from './native-draw-save-fixtures.ts'
+import { loadHookModule } from './paper-hook-harness.ts'
 
 const blankSourceFixture: PracticeSource = {
   kind: 'drawing',
@@ -67,6 +72,34 @@ async function flushAutosave(editor: ReturnType<typeof mountEditor>) {
   editor.timers.advance(120)
   await settle(20)
   editor.render()
+}
+
+async function galleryDrawingsFrom(
+  storage: ReturnType<typeof openLibrary>['storage'],
+  rows: ReturnType<typeof openLibrary>['rows'],
+) {
+  const shown: unknown[] = []
+  const galleryLib = loadHookModule<typeof import('../mobile/src/data/drawingLibrary')>('mobile/src/data/drawingLibrary.ts', {
+    'expo-router': { useFocusEffect: (effect: () => unknown) => { effect() } },
+    react: {
+      useCallback: (cb: unknown) => cb,
+      useRef: (v: unknown) => ({ current: v }),
+      useState: () => [undefined, (value: unknown) => { shown.push(value) }],
+    },
+    'react-native': { useWindowDimensions: () => ({ width: 390, height: 844 }) },
+    './drawingImageFiles': { cleanupDrawingImagesInQueue: async () => undefined, cleanupOrphanedDrawingImages: async () => undefined },
+    './nativeStorage': { previousWorkStorage: storage },
+    './drawingSession': drawingSession,
+    './previousWork': previousWork,
+    './practiceImageCleanup': practiceImageCleanup,
+    '../features/learn/lessonPractice': lessonPractice,
+    '../features/learn/lessonStorage': loadLessonStorage(rows, storage),
+  })
+  galleryLib.useDrawingLibrary()
+  for (let i = 0; i < 2000 && !shown.some(Array.isArray); i += 1) await new Promise<void>((resolve) => setImmediate(resolve))
+  const result = shown.find(Array.isArray)
+  assert.ok(result, 'useDrawingLibrary must load drawings')
+  return result as SavedPracticeSession[]
 }
 
 function collectElementNodes(tree: unknown) {
@@ -524,7 +557,7 @@ await check('undo after 120 ms autosave deletes emptied blank on Done, Back, and
 
     editor.view.undoStroke()
     editor.render()
-    assert.equal(await editor.view.saveLatest('leave'), 'changed', 'Undo + Back must not delete a record replaced elsewhere')
+    assert.equal(await editor.view.saveLatest('leave'), 'empty', 'Undo + Back leaves cleanly without deleting a record replaced elsewhere')
     assert.equal(disk.files.size, 1, 'replaced record stays intact on disk')
     assert.equal((await library.readDrawing(initial.sessionId))?.strokes.length, 2)
     editor.unmount()
@@ -1023,6 +1056,366 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
   // Double-tap before focus returns must not push a second blank screen.
   ;(justDrawButton.props.onPress as () => void)()
   assert.equal(pushed.length, 1, 'double-tapping Just Draw must not push twice')
+})
+
+const plainStrokes = (strokes: PracticeStroke[] | undefined) => (
+  strokes?.map(({ path, color, width, opacity, mode }) => ({ path, color, width, opacity, mode }))
+)
+
+// 12. J2-1: Emptied page that changed elsewhere returns 'empty' on Back, Done, and Save a copy, leaving the replacing record intact.
+await check('Back and Done on an emptied blank page that changed elsewhere return empty and keep the replacing record intact (J2-1)', async () => {
+  const secondStroke: PracticeStroke = { ...sampleDot, path: 'M 200 200 L 240 240' }
+
+  // 12a. Delete-time 'changed': dot -> autosave -> replaced elsewhere -> Undo -> Back and Done return 'empty'.
+  {
+    const { disk, io } = createDisk()
+    const { library } = openLibrary(io)
+    const initial = newDrawing(blankSourceFixture)
+    const editor = mountEditor(library, initial, false)
+    editor.view.change((s) => ({ ...s, strokes: [sampleDot] }))
+    editor.render()
+    await flushAutosave(editor)
+    assert.equal(disk.files.size, 1)
+
+    const committed = (await library.readDrawing(initial.sessionId))!
+    const replaced: SavedPracticeSession = { ...committed, strokes: [sampleDot, secondStroke] }
+    assert.equal(await library.saveDrawing(replaced, library.openDrawingLease(initial.sessionId, committed)), 'saved')
+
+    editor.view.undoStroke()
+    editor.render()
+    assert.equal(await editor.view.saveLatest('leave'), 'empty', 'Back on emptied page changed elsewhere must return empty')
+    editor.view.release()
+    assert.equal(await editor.view.saveLatest((v) => ({ ...v, finishedAt: '2026-12-19T10:00:00.000Z' })), 'empty', 'Done on emptied page changed elsewhere must return empty')
+    editor.view.release()
+    assert.equal(disk.files.size, 1, 'replacing record stays intact on disk')
+    assert.deepEqual(plainStrokes((await relaunchRead(io, initial.sessionId))?.strokes), [sampleDot, secondStroke])
+    editor.unmount()
+  }
+
+  // 12b. changed.current already set (e.g. verify() on focus return) before Undo: Back hits changed.current and returns 'empty'.
+  {
+    const { disk, io } = createDisk()
+    const { library } = openLibrary(io)
+    const initial = newDrawing(blankSourceFixture)
+    const editor = mountEditor(library, initial, false)
+    editor.view.change((s) => ({ ...s, strokes: [sampleDot] }))
+    editor.render()
+    await flushAutosave(editor)
+
+    const committed = (await library.readDrawing(initial.sessionId))!
+    const replaced: SavedPracticeSession = { ...committed, strokes: [sampleDot, secondStroke] }
+    assert.equal(await library.saveDrawing(replaced, library.openDrawingLease(initial.sessionId, committed)), 'saved')
+
+    await editor.view.verify()
+    assert.equal(editor.render().changedElsewhere, true, 'verify detects the replacing record')
+
+    editor.view.undoStroke()
+    editor.render()
+    assert.equal(await editor.view.saveLatest('leave'), 'empty', 'Back with changed.current already set on emptied page must return empty')
+    editor.view.release()
+    assert.equal(disk.files.size, 1, 'replacing record stays intact on disk')
+    assert.deepEqual(plainStrokes((await relaunchRead(io, initial.sessionId))?.strokes), [sampleDot, secondStroke])
+    editor.unmount()
+  }
+})
+
+await check('Save a copy from an emptied blank page that changed elsewhere returns empty and keeps the replacing record intact (J2-1)', async () => {
+  const secondStroke: PracticeStroke = { ...sampleDot, path: 'M 200 200 L 240 240' }
+  const { disk, io } = createDisk()
+  const { library } = openLibrary(io)
+  const initial = newDrawing(blankSourceFixture)
+  const editor = mountEditor(library, initial, false)
+  editor.view.change((s) => ({ ...s, strokes: [sampleDot] }))
+  editor.render()
+  await flushAutosave(editor)
+
+  const committed = (await library.readDrawing(initial.sessionId))!
+  const replaced: SavedPracticeSession = { ...committed, strokes: [sampleDot, secondStroke] }
+  assert.equal(await library.saveDrawing(replaced, library.openDrawingLease(initial.sessionId, committed)), 'saved')
+
+  await editor.view.verify()
+  assert.equal(editor.render().changedElsewhere, true, 'verify detects the replacing record')
+
+  editor.view.undoStroke()
+  editor.render()
+  assert.equal(await editor.view.saveCopy(), 'empty', 'Save a copy from emptied page that changed elsewhere must return empty')
+  editor.view.release()
+  assert.equal(disk.files.size, 1, 'no empty copy is written and replacing record stays intact')
+  assert.deepEqual(plainStrokes((await relaunchRead(io, initial.sessionId))?.strokes), [sampleDot, secondStroke])
+
+  // If the user stays and taps Redo, Save a copy still saves the restored dot without touching the replacement.
+  editor.view.redoStroke()
+  editor.render()
+  assert.equal(await editor.view.saveCopy(), 'saved', 'Redo then Save a copy saves the restored mark as a new drawing')
+  editor.view.release()
+  const copyId = editor.render().session.sessionId
+  assert.notEqual(copyId, initial.sessionId)
+  assert.equal(disk.files.size, 2)
+  assert.deepEqual(plainStrokes((await relaunchRead(io, copyId))?.strokes), [sampleDot])
+  assert.deepEqual(plainStrokes((await relaunchRead(io, initial.sessionId))?.strokes), [sampleDot, secondStroke])
+  editor.unmount()
+})
+
+// 13. J2-2: Back on an emptied, already-saved page with failing storage returns 'empty', and no tile or backup entry appears.
+await check('Back on an emptied, already-saved blank page with failing storage returns empty and shows no tile or backup entry (J2-2)', async () => {
+  for (const failOn of ['read', 'remove'] as const) {
+    const { disk, io } = createDisk()
+    const { library, storage, rows } = openLibrary(io)
+    const initial = newDrawing(blankSourceFixture)
+    const editor = mountEditor(library, initial, false)
+    editor.view.change((s) => ({ ...s, strokes: [sampleDot] }))
+    editor.render()
+    await flushAutosave(editor)
+    assert.equal(disk.files.size, 1)
+
+    editor.view.undoStroke()
+    editor.render()
+    await flushAutosave(editor)
+    assert.equal(editor.view.dirty, false, `${failOn}: emptied page is already saved`)
+
+    disk.before = async (op) => {
+      if (op === failOn) throw new Error(`Storage failed on ${failOn}`)
+    }
+    const outcome = await editor.view.saveLatest('leave')
+    assert.equal(outcome, 'empty', `${failOn}: Back on already-saved emptied page must return empty when storage fails`)
+    assert.equal(editor.render().saveFailed, false, `${failOn}: Back must not flag saveFailed`)
+    editor.view.release()
+
+    // Once storage recovers, confirm the leftover empty record on disk produces zero gallery tiles and zero backup entries.
+    disk.before = async () => undefined
+    assert.equal(disk.files.size, 1, `${failOn}: leftover empty record remains on disk after failed delete`)
+    const rawStored = await storage.loadPreviousWorkSessions()
+    assert.equal(rawStored.length, 1, `${failOn}: raw storage still contains the leftover empty record`)
+    assert.equal(rawStored[0].strokes.length, 0)
+
+    const gallery = await galleryDrawingsFrom(storage, rows)
+    assert.deepEqual(gallery, [], `${failOn}: gallery filters out the leftover empty record`)
+    assert.equal(continueDrawing(gallery), undefined, `${failOn}: Continue hides the leftover empty record`)
+
+    const backup = await buildDrawingBackup(
+      { drawings: rawStored, ...emptyBackupSettings },
+      (uri) => uri,
+      async () => { throw new Error('No images expected') },
+    )
+    assert.deepEqual(backup.drawings, [], `${failOn}: backup excludes the leftover empty record`)
+    editor.unmount()
+  }
+
+  // Contrast: if the Undo has NOT been saved yet (disk still holds the dot), failing storage must still return 'failed'.
+  {
+    const { disk, io } = createDisk()
+    const { library } = openLibrary(io)
+    const editor = mountEditor(library, newDrawing(blankSourceFixture), false)
+    editor.view.change((s) => ({ ...s, strokes: [sampleDot] }))
+    editor.render()
+    await flushAutosave(editor)
+    editor.view.undoStroke()
+    editor.render()
+    disk.before = async () => { throw new Error('Storage down') }
+    assert.equal(await editor.view.saveLatest('leave'), 'failed', 'unsaved Undo with failing storage must not silently leave dot on disk')
+    editor.unmount()
+  }
+
+  // Contrast: deleted elsewhere stays separate from storage throws and still returns 'deleted'.
+  {
+    const { io } = createDisk()
+    const { library } = openLibrary(io)
+    const initial = newDrawing(blankSourceFixture)
+    const editor = mountEditor(library, initial, false)
+    editor.view.change((s) => ({ ...s, strokes: [sampleDot] }))
+    editor.render()
+    await flushAutosave(editor)
+    editor.view.undoStroke()
+    editor.render()
+    await flushAutosave(editor)
+    assert.equal(await library.deleteDrawing(initial.sessionId), true)
+    assert.equal(await editor.view.saveLatest('leave'), 'deleted', 'deleted elsewhere must still return deleted')
+    editor.unmount()
+  }
+})
+
+// 14. Races: a stroke or a Redo during each disk step of the empty-page delete always leaves final ink on disk.
+await check('stroke or Redo during each disk step of empty-page delete leaves final ink on disk', async () => {
+  const newStroke: PracticeStroke = { ...sampleDot, path: 'M 250 250 L 350 350', color: '#D53540' }
+  for (const action of ['stroke', 'redo'] as const) {
+    let steps = 0
+    for (let pauseAt = 1; ; pauseAt += 1) {
+      const { disk, io } = createDisk()
+      const { library } = openLibrary(io)
+      const initial = newDrawing(blankSourceFixture)
+      const editor = mountEditor(library, initial, false)
+      editor.view.change((s) => ({ ...s, strokes: [sampleDot] }))
+      editor.render()
+      await flushAutosave(editor)
+      assert.equal(disk.files.size, 1)
+
+      editor.view.undoStroke()
+      editor.render()
+
+      disk.log.length = 0
+      const gate = deferred()
+      let paused = false
+      let pausedOp = ''
+      disk.before = async (op, name) => {
+        if (!paused && disk.log.length === pauseAt) {
+          paused = true
+          pausedOp = `${op} ${name}`
+          await gate.promise
+        }
+      }
+
+      const discarding = editor.view.saveInBackground()
+      await settle(24)
+      if (!paused) {
+        assert.equal(await discarding, 'empty')
+        editor.unmount()
+        break
+      }
+      steps += 1
+
+      if (action === 'stroke') {
+        editor.view.change((s) => ({ ...s, strokes: [...s.strokes, newStroke] }))
+      } else {
+        editor.view.redoStroke()
+      }
+      editor.render()
+
+      disk.before = async () => undefined
+      gate.resolve()
+      assert.equal(await discarding, 'saved', `${action} during step ${pauseAt} (${pausedOp}) must save final ink`)
+      await settle(24)
+
+      const saved = await relaunchRead(io, initial.sessionId)
+      assert.ok(saved, `${action} during step ${pauseAt} (${pausedOp}): record must exist on disk`)
+      assert.deepEqual(
+        plainStrokes(saved.strokes),
+        action === 'stroke' ? [newStroke] : [sampleDot],
+        `${action} during step ${pauseAt} (${pausedOp}): final ink must be on disk`,
+      )
+      editor.unmount()
+    }
+    assert.ok(steps >= 4, `${action}: must exercise every disk step of empty-page delete (read + 3 removes), saw ${steps}`)
+  }
+})
+
+// 15. Pending stamp: a later Redo after emptying the blank page restores both the dot and the stamp.
+await check('pending stamp on an emptied blank page is restored alongside the dot on a later Redo', async () => {
+  const { disk, io } = createDisk()
+  const { library } = openLibrary(io)
+  const initial = newDrawing(blankSourceFixture)
+  const editor = mountEditor(library, initial, false)
+  editor.view.change((s) => ({ ...s, strokes: [sampleDot] }))
+  editor.render()
+  assert.equal(await editor.view.saveLatest((v) => ({ ...v, finishedAt: '2026-12-19T10:00:00.000Z' })), 'saved')
+  editor.view.release()
+
+  const committed = (await library.readDrawing(initial.sessionId))!
+  const sheetLease = library.openDrawingLease(initial.sessionId, committed)
+  assert.equal(
+    await library.saveDrawing({ ...committed, stamp: 'star', updatedAt: '2026-12-19T10:00:05.000Z' }, sheetLease),
+    'saved',
+  )
+
+  const gate = deferred()
+  let gated = false
+  disk.before = async (op) => {
+    if (op === 'read' && !gated) {
+      gated = true
+      await gate.promise
+    }
+  }
+
+  const stampSync = editor.view.refreshStamp(initial.sessionId)
+  await settle(10)
+  assert.equal(gated, true, 'stamp read is pending on disk')
+
+  editor.view.undoStroke()
+  editor.render()
+  const discarding = editor.view.saveInBackground()
+  await settle(10)
+
+  disk.before = async () => undefined
+  gate.resolve()
+  assert.equal(await stampSync, true, 'pending stamp read completes')
+  assert.equal(await discarding, 'empty', 'backgrounding emptied page deletes the stamped record')
+  assert.equal(disk.files.size, 0, 'disk has zero files while page is empty')
+
+  editor.view.redoStroke()
+  editor.render()
+  assert.deepEqual(editor.view.session.strokes, [sampleDot], 'Redo restores the dot')
+  assert.equal(editor.view.session.stamp, 'star', 'Redo preserves the pending stamp')
+
+  assert.equal(await editor.view.saveLatest('leave'), 'saved', 'saving after Redo persists both dot and stamp')
+  const reopened = await relaunchRead(io, initial.sessionId)
+  assert.ok(reopened)
+  assert.deepEqual(plainStrokes(reopened.strokes), [sampleDot], 'reopened drawing holds the dot')
+  assert.equal(reopened.stamp, 'star', 'reopened drawing holds the stamp')
+  editor.unmount()
+})
+
+// 16. Emptying a copy deletes only the copy (both gallery copy and Save-a-copy after changedElsewhere).
+await check('emptying a copied blank page deletes only the copy and leaves the original intact', async () => {
+  // 16a. Gallery copy opened, emptied, and left.
+  {
+    const { disk, io } = createDisk()
+    const { library, storage } = openLibrary(io)
+    const initial = newDrawing(blankSourceFixture)
+    const first = mountEditor(library, initial, false)
+    first.view.change((s) => ({ ...s, strokes: [sampleDot] }))
+    first.render()
+    assert.equal(await first.view.saveLatest('leave'), 'saved')
+    first.unmount()
+
+    const original = (await library.readDrawing(initial.sessionId))!
+    assert.equal(await library.copyDrawing(original), true)
+    assert.equal(disk.files.size, 2)
+    const copy = (await storage.loadPreviousWorkSessions()).find((s) => s.sessionId !== original.sessionId)!
+    assert.ok(copy)
+
+    const copyEditor = mountEditor(library, copy, true)
+    copyEditor.view.undoStroke()
+    copyEditor.render()
+    assert.equal(await copyEditor.view.saveLatest('leave'), 'empty', 'emptying a gallery copy returns empty')
+    assert.equal(disk.files.size, 1, 'only the copy is deleted')
+    assert.equal(await relaunchRead(io, copy.sessionId), null, 'the copy is gone from disk')
+    assert.deepEqual(plainStrokes((await relaunchRead(io, original.sessionId))?.strokes), [sampleDot], 'the original drawing stays intact')
+    copyEditor.unmount()
+  }
+
+  // 16b. Copy created via saveCopy() after changedElsewhere, then emptied and left.
+  {
+    const secondStroke: PracticeStroke = { ...sampleDot, path: 'M 200 200 L 240 240' }
+    const { disk, io } = createDisk()
+    const { library } = openLibrary(io)
+    const initial = newDrawing(blankSourceFixture)
+    const editor = mountEditor(library, initial, false)
+    editor.view.change((s) => ({ ...s, strokes: [sampleDot] }))
+    editor.render()
+    await flushAutosave(editor)
+
+    const committed = (await library.readDrawing(initial.sessionId))!
+    const replaced: SavedPracticeSession = { ...committed, strokes: [sampleDot, secondStroke] }
+    assert.equal(await library.saveDrawing(replaced, library.openDrawingLease(initial.sessionId, committed)), 'saved')
+
+    editor.view.change((s) => ({ ...s, strokes: [...s.strokes, secondStroke] }))
+    editor.render()
+    assert.equal(await editor.view.save(), 'changed')
+    assert.equal(await editor.view.saveCopy(), 'saved')
+    editor.view.release()
+    const copyId = editor.render().session.sessionId
+    assert.notEqual(copyId, initial.sessionId)
+    assert.equal(disk.files.size, 2)
+
+    editor.view.undoStroke()
+    editor.view.undoStroke()
+    editor.render()
+    assert.equal(editor.view.session.strokes.length, 0)
+    assert.equal(await editor.view.saveLatest('leave'), 'empty', 'emptying a saveCopy() drawing returns empty')
+    assert.equal(disk.files.size, 1, 'only the copy is deleted')
+    assert.equal(await relaunchRead(io, copyId), null, 'the copy is gone from disk')
+    assert.deepEqual(plainStrokes((await relaunchRead(io, initial.sessionId))?.strokes), [sampleDot, secondStroke], 'the original slot stays intact')
+    editor.unmount()
+  }
 })
 
 if (failures.length > 0) {
