@@ -6,6 +6,9 @@ import * as captureUtils from '../mobile/captureUtils'
 import { documentCapture } from '../mobile/nativeSafetyModel'
 import * as practiceStorageModel from '../mobile/practiceStorageModel'
 import type { PracticeSource, PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
+import * as blankPage from '../mobile/src/data/blankPage'
+import * as catalog from '../mobile/src/data/catalog'
+import type { PictureLine } from '../mobile/src/data/pictureLineModel'
 import { drawingCopy, newDrawing } from '../mobile/src/data/drawingSession'
 import { normalizePreviousWorkSession } from '../mobile/src/data/previousWork'
 import { guideName, toggleGuide, withGuideOpacity } from '../mobile/src/features/draw/guideVisibility'
@@ -322,27 +325,38 @@ await check('the Outline switch is an icon and a word in a child-size target, an
   assert.equal(plain.props.accessibilityRole, 'button', 'other targets stay buttons')
 })
 
-type More = { guideHint?: string; guideOpacity: number; onOpacity: (value: number) => void }
-/** The real drawing screen at one window size. `guide` is the picture's line art: a blank page has none. */
-async function openScreen(source: PracticeSource, { width = 390, height = 844, fontScale = 1, guide = outline } = {}) {
+type More = { guideHint?: string; guideOpacity?: number; onOpacity?: (value: number) => void; onPaper?: () => unknown }
+/**
+ * The real drawing screen at one window size. `guide` is the picture's line art: a blank page has none.
+ * `justDraw` opens the route Home's Just Draw card does, with the real catalog choosing the page and its line art.
+ */
+async function openScreen(source: PracticeSource, { width = 390, height = 844, fontScale = 1, guide = outline, justDraw = false } = {}) {
   const state: { session: SavedPracticeSession; more?: More } = { session: { ...newDrawing(source), strokes: [fill] } }
+  // Just Draw starts from the page the screen itself made, plus one mark.
+  let started = !justDraw
+  const start = (initial: SavedPracticeSession) => {
+    if (!started) state.session = { ...initial, strokes: [tail] }
+    started = true
+    return state.session
+  }
   let active = createHookRuntime()
   const React = new Proxy({}, { get: (_target, name) => (active.React as unknown as Record<string | symbol, unknown>)[name] })
   const { default: DrawScreen } = loadHookModule<typeof import('../mobile/src/features/draw/DrawScreen')>('mobile/src/features/draw/DrawScreen.tsx', stubbedModules({
     react: React, 'react/jsx-runtime': jsxRuntime,
     'react-native': { ...native, useWindowDimensions: () => ({ width, height, fontScale }), Platform: { OS: 'ios' }, AppState: { addEventListener: () => ({ remove() {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) } },
-    'expo-router': { useLocalSearchParams: () => ({ id: 'fish' }), useNavigation: () => ({}), useFocusEffect: () => undefined, router: { push() {} } },
+    'expo-router': { useLocalSearchParams: () => ({ id: justDraw ? blankPage.blankPictureId : 'fish' }), useNavigation: () => ({}), useFocusEffect: () => undefined, router: { push() {} } },
     'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
     'react-native-gesture-handler': { Gesture: { Pan: () => ({ activeOffsetY: () => ({ failOffsetX: () => ({ onEnd: () => ({}) }) }) }) } },
-    '../../data/usePictureLine': { usePictureLine: () => ({ status: 'ready', xml: guide }) },
-    '../../data/catalog': { resolvePicture: () => ({}), sourceForPicture: () => source, paramsForSource: () => ({}), lineForSource: () => ({}) },
+    '../../data/usePictureLine': { usePictureLine: (from?: { line?: PictureLine }) => ({ status: 'ready', xml: justDraw ? (from?.line as { xml: string }).xml : guide }) },
+    '../../data/blankPage': blankPage,
+    '../../data/catalog': justDraw ? catalog : { resolvePicture: () => ({}), sourceForPicture: () => source, paramsForSource: () => ({}), lineForSource: () => ({}) },
     '../../data/nativeStorage': { drawingToolPreference: { read: async () => ({ value: drawingToolsModel.emptyDrawingToolPreferences }), update: async () => undefined } },
     '../../data/drawingLibrary': { newDrawing }, '../../ui/theme': { theme }, './DrawTools': { DrawTools: 'DrawTools', ColorRail: 'ColorRail' }, './DrawingCanvas': { DrawingCanvas: 'DrawingCanvas' }, './BrushSizes': { BrushSizes: 'BrushSizes' }, './DrawingPickers': { BrushTray: 'BrushTray', ShadeFan: 'ShadeFan' },
     '../../ui/CanvasButton': { CanvasButton: 'CanvasButton' }, '../../ui/PageHeader': { PageHeader: 'PageHeader' }, './crayonShades': { selectedCrayon: () => 0 },
     './canvasFeedback': { editorSurface: () => ({ canvasDisabled: false }) }, './guideVisibility': guideVisibility,
     './drawingToolsModel': drawingToolsModel, './fillGuide': { supportsFill: (svg: string, uploaded: boolean) => Boolean(svg) && !uploaded },
     './drawMoreState': { useDrawMore: () => ({ setMore: (value: More) => { state.more = value } }) },
-    './useDrawSession': { useDrawSession: () => ({ session: state.session, change: (update: (value: SavedPracticeSession) => SavedPracticeSession) => { state.session = update(state.session) } }) },
+    './useDrawSession': { useDrawSession: (initial: SavedPracticeSession) => ({ session: start(initial), change: (update: (value: SavedPracticeSession) => SavedPracticeSession) => { state.session = update(state.session) } }) },
   }))
   // DrawScreen, NewDrawing and PrepareDrawing each hand over to the next; the last one waits for the saved tool choice.
   let screen: Element = jsx(DrawScreen, {})
@@ -383,15 +397,12 @@ await check('the drawing screen connects the switch and the strength slider to t
   toggle()
   const more = screen.openMore()
   assert.equal(more.guideHint, 'Move this to show the hidden outline again.')
-  more.onOpacity(0.5)
+  more.onOpacity!(0.5)
   assert.deepEqual([screen.session.guideHidden, screen.session.guideOpacity], [undefined, 0.5])
 })
 
-await check('moving Guide strength in More shows the outline and takes the hint away, on screen and for VoiceOver', async () => {
-  const screen = await openScreen(fish().source)
-  const strength = screen.session.guideOpacity
-  ;(screen.find('DrawTools').props.onGuide as () => void)()
-  const more = screen.openMore()
+/** The real More sheet over what the screen gave it. */
+function openSheet(more: More) {
   const runtime = createHookRuntime()
   const { default: DrawMoreSheet } = loadHookModule<typeof import('../mobile/src/features/draw/DrawMoreSheet')>('mobile/src/features/draw/DrawMoreSheet.tsx', stubbedModules({
     react: runtime.React, 'react/jsx-runtime': jsxRuntime,
@@ -400,8 +411,16 @@ await check('moving Guide strength in More shows the outline and takes the hint 
     '../../ui/CanvasButton': { CanvasButton }, '../../ui/HoldButton': { HoldButton: 'HoldButton' }, '../../ui/Text': { Text: 'Text' }, '../../ui/theme': { theme },
     './drawMoreState': { useDrawMore: () => ({ more }) },
   }))
+  return () => elements(runtime.render(DrawMoreSheet as () => unknown))
+}
+
+await check('moving Guide strength in More shows the outline and takes the hint away, on screen and for VoiceOver', async () => {
+  const screen = await openScreen(fish().source)
+  const strength = screen.session.guideOpacity
+  ;(screen.find('DrawTools').props.onGuide as () => void)()
+  const open = openSheet(screen.openMore())
   const sheet = () => {
-    const all = elements(runtime.render(DrawMoreSheet as () => unknown))
+    const all = open()
     const slider = all.find(({ type }) => type === 'Slider')!
     return {
       move: slider.props.onValueChange as (value: number) => void, hint: slider.props.accessibilityHint,
@@ -429,7 +448,7 @@ const windows = [
 ]
 const fontScales = [1, 1.35, 2, 3.12]
 /** The toolbar as the drawing screen sets it up for a window: its own props, in the width its container leaves. */
-async function toolbar(source: PracticeSource, size: { width: number; height: number; fontScale: number; guide?: string }, hidden = false) {
+async function toolbar(source: PracticeSource, size: { width: number; height: number; fontScale: number; guide?: string; justDraw?: boolean }, hidden = false) {
   const screen = await openScreen(source, size)
   if (hidden) (screen.find('DrawTools').props.onGuide as () => void)()
   const props = screen.find('DrawTools').props as Parameters<typeof tools.DrawTools>[0]
@@ -449,7 +468,7 @@ function headerHeight(fontScale: number) {
 }
 
 /** Checks one page's toolbar in one window at every text size, with its guide shown and hidden. */
-async function checkToolbar(source: PracticeSource, size: (typeof windows)[number], expected: string[], guide?: string) {
+async function checkToolbar(source: PracticeSource, size: (typeof windows)[number] & { justDraw?: boolean }, expected: string[], guide?: string) {
   const places: string[] = []
   const landscape = size.width > size.height
   for (const fontScale of fontScales) for (const hidden of guide === '' && source.kind !== 'upload' ? [false] : [false, true]) {
@@ -478,12 +497,12 @@ async function checkToolbar(source: PracticeSource, size: (typeof windows)[numbe
   assert.equal(new Set(places).size, 1, 'no tool moves sideways when the outline hides or the text grows')
 }
 
-const blank: PracticeSource = { kind: 'drawing', drawingId: 'tb2-simple-blank', drawingName: 'Blank page', drawingTheme: 'Blank page', drawingSvg: '' }
+const blank = blankPage.blankPracticeSource()
 for (const size of windows) {
   await check(`${size.name}: every tool fits, at least 64 pt, with its whole word and Done widest, at every text size`, () =>
     checkToolbar(fish().source, size, ['Brush', 'Fill', 'Eraser', 'Outline', 'Undo', 'Redo', 'Done']))
-  await check(`${size.name}: a blank page has no Outline switch, and its toolbar fits the same way`, () =>
-    checkToolbar(blank, size, ['Brush', 'Eraser', 'Undo', 'Redo', 'Done'], ''))
+  await check(`${size.name}: the Just Draw page has no Outline switch, and its toolbar fits the same way`, () =>
+    checkToolbar(blank, { ...size, justDraw: true }, ['Brush', 'Eraser', 'Undo', 'Redo', 'Done'], ''))
   await check(`${size.name}: a photo has a Photo switch though it has no line art, and its toolbar fits the same way`, () =>
     checkToolbar(photo().source, size, ['Brush', 'Eraser', 'Photo', 'Undo', 'Redo', 'Done'], ''))
 }
@@ -534,6 +553,54 @@ await check('turning the phone, or growing the window to tablet size, closes the
     screen.resize(to)
     assert.ok(screen.find('BrushTray'), 'the brush tray has no copy in the toolbar, so it stays')
   }
+})
+
+await check('a Just Draw page has no Outline switch, hint or strength in More, and never draws a guide, even with a stray hidden choice', async () => {
+  for (const guideHidden of [undefined, true] as const) {
+    const screen = await openScreen(blank, { justDraw: true })
+    assert.equal(screen.find('PageHeader').props.title, blankPage.blankDrawingName)
+    assert.deepEqual(screen.session.strokes, [tail], 'the session is the one the screen made')
+    screen.session = { ...screen.session, guideHidden }
+    const props = screen.find('DrawTools').props as Parameters<typeof tools.DrawTools>[0]
+    assert.equal(props.onGuide, undefined)
+    const toolbarParts = elements(tools.DrawTools(props), toolParts)
+    assert.ok(toolbarParts.some(({ props: { accessibilityLabel } }) => accessibilityLabel === 'Done'), 'the toolbar is there')
+    assert.equal(toolbarParts.some(({ props: { accessibilityRole } }) => accessibilityRole === 'switch'), false)
+    const more = screen.openMore()
+    assert.deepEqual([more.guideHint, more.guideOpacity, more.onOpacity, more.onPaper], [undefined, undefined, undefined, undefined])
+    const sheet = openSheet(more)()
+    assert.ok(sheet.some(({ type }) => type === 'HoldButton'), 'the sheet is there, with Start over')
+    assert.equal(sheet.some(({ type, props: { children } }) => type === 'Slider' || children === 'Guide strength'), false)
+    const { guideSvg } = screen.find('DrawingCanvas').props as { guideSvg: string }
+    const page = shown(screen.session, { guideSvg })
+    assert.equal(page.all.some(({ type }) => type === 'SvgXml' || type === 'Image'), false, 'no empty guide is mounted')
+    assert.deepEqual(page.ink, [[tail]])
+  }
+})
+
+await check('hiding the outline on the screen leaves its fills, and the next Fill, identical', async () => {
+  const screen = await openScreen(fish().source)
+  async function page() {
+    const { session, guideSvg } = screen.find('DrawingCanvas').props as { session: SavedPracticeSession; guideSvg: string }
+    const canvas = mountCanvas({ ...session, brushToolId: 'fill' }, { fill: true })
+    await settle()
+    canvas.down({ id: 1, x: 100, y: 100 })
+    canvas.up({ id: 1, x: 100, y: 100 })
+    await settle()
+    const { guides, ink } = shown(session, { guideSvg })
+    return { guides: guides.length, fills: { ink, next: canvas.strokes, boundaries: guideSvg } }
+  }
+  const toggle = () => (screen.find('DrawTools').props.onGuide as () => void)()
+  const before = await page()
+  assert.equal(before.guides, 2)
+  assert.deepEqual(before.fills.ink, [[fill]])
+  assert.deepEqual(before.fills.next.map(({ kind }) => kind), ['fill'])
+  toggle()
+  const hidden = await page()
+  assert.equal(hidden.guides, 0)
+  assert.deepEqual(hidden.fills, before.fills)
+  toggle()
+  assert.deepEqual(await page(), before)
 })
 
 await check('line art that is only spaces is no guide', async () => {
