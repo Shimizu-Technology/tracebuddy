@@ -66,7 +66,7 @@ export function createLessonCue(timers: Timers) {
   let spoken: string | undefined
   let timer: unknown
   // The step showing when the latest stroke started. The canvas draws one stroke at a time and sends its start
-  // before its end, so the next end always belongs to the latest start.
+  // before its one end (a commit or a cancel), so the next end always belongs to the latest start.
   let owner: number | undefined
   const listeners = new Set<() => void>()
 
@@ -120,6 +120,14 @@ export function createLessonCue(timers: Timers) {
     strokeStarted() {
       owner = view.step
       yieldDemo(view.demo)
+    },
+
+    /**
+     * The started stroke was withdrawn without a commit (a pinch, a palm under the Pencil, a system cancel). Its step
+     * is forgotten, so a later commit with no start of its own (a fill) belongs to the step showing then.
+     */
+    strokeCancelled() {
+      owner = undefined
     },
 
     /** The step a finished stroke belongs to. A stroke with no start (a fill) belongs to the step showing now. */
