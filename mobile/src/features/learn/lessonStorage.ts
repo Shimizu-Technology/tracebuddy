@@ -121,7 +121,8 @@ export async function settleInterruptedRestarts(sessions: SavedPracticeSession[]
   for (const slot of sessions) {
     const lesson = slot.lessonFinished && lessonForSession(slot.sessionId)
     if (!lesson || !sessions.some((archive) => isArchiveOf(archive, slot))) continue
-    const left = await readLessonAttempt(lesson).then(({ drawing }) => drawing !== null, () => false)
+    // A damaged drawing whose old copy shows through keeps its tile: deleting it there is what gets the lesson going again.
+    const left = await readLessonAttempt(lesson).then(({ drawing }) => drawing !== null, isUnreadableDrawingRecordError)
     if (!left) over.add(slot.sessionId)
   }
   return over.size ? sessions.filter(({ sessionId }) => !over.has(sessionId)) : sessions
@@ -153,7 +154,10 @@ export async function settleArchivedRestartFromLibraryQueue(archive: SavedPracti
     return
   }
   if (!slot?.lessonFinished || !isArchiveOf(archive, slot)) return
-  await queueDrawingPreferencesOperation(() => settleLessonAttemptInQueue(lesson, slot))
+  await queueDrawingPreferencesOperation(() => settleLessonAttemptInQueue(lesson, slot)).catch((error: unknown) => {
+    // The drawing of a later attempt is damaged and this one's old copy shows through: no Draw again waits for the archive.
+    if (!isUnreadableDrawingRecordError(error)) throw error
+  })
 }
 
 /**

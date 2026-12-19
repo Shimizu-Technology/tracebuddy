@@ -1,13 +1,13 @@
 // Where an attempt's drawing goes in My drawings. One attempt can have several archives: each then has marks the others
-// lack, or the child edited them apart. A restore's plan and the replay that finishes it both decide here, so they can't
-// come to different answers. Dates alone never drop a picture: a clock can move back.
+// lack, or the child edited them apart. A restore's plan, the replay that finishes it and Draw again all decide here, and
+// `keepsEveryMark` has the last word, so they can't come to different answers.
 import { undatedDrawingTime } from '../../practiceStorageModel'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { laterRevision, lessonArchiveId } from '../features/learn/lessonPractice'
-import { holdsDrawing } from './drawingSession'
-import { isSameLessonDrawing, lessonArchiveParts } from './lessonAttempts'
+import { continuesDrawing } from './drawingSession'
+import { keepsEveryMark } from './lessonArtworkInvariant'
 
-/** `needed`: another drawing was left out because this archive has its marks, so only one with all of them may replace it. */
+/** `needed`: another drawing was left out because this archive has its marks, so only one that shows them all may replace it. */
 export type LessonArchive = { id: string; drawing: SavedPracticeSession; needed?: true }
 export type ArchivePlace =
   /** `archive` already has every mark, so nothing is written. */
@@ -18,34 +18,31 @@ export type ArchivePlace =
   | { kind: 'own' }
 
 /** Only a real edit date can prove which version is newer. */
-const isNewer = (a: SavedPracticeSession, b: SavedPracticeSession) =>
+export const isNewerDrawing = (a: SavedPracticeSession, b: SavedPracticeSession) =>
   b.updatedAt !== undatedDrawingTime && Date.parse(a.updatedAt) > Date.parse(b.updatedAt)
 
-const isUnedited = ({ id, drawing }: LessonArchive) => lessonArchiveParts(id)?.endedAt === drawing.updatedAt
-
 /**
- * `archives` are the archives of the drawing's own attempt. `id` is the drawing's ID when it is an archive itself: the
- * one here with that ID began as the same picture, so a newer version of it can replace it once nobody edited it here.
- * `reserved` IDs belong to other archives in the same backup, so this drawing may not take their place.
+ * `archives` are the archives of the drawing's own attempt. `id` is the drawing's ID when it is an archive itself. An ID
+ * alone proves nothing, because two devices can give different pictures the same one. With the marks it can show that the
+ * one here is an earlier version of the same picture. `reserved` IDs belong to other archives in the same backup, so this
+ * drawing may not take their place.
  */
 export function placeForArchive(
   drawing: SavedPracticeSession, archives: readonly LessonArchive[], id?: string, reserved: ReadonlySet<string> = new Set(),
 ): ArchivePlace {
-  const newestFirst = [...archives].sort((a, b) => Date.parse(b.drawing.updatedAt) - Date.parse(a.drawing.updatedAt))
-  const same = archives.find((archive) => archive.id === id)
-  const related = newestFirst.filter((archive) => isSameLessonDrawing(archive.drawing, drawing))
-  // Every stroke was replaced since, and only the attempt record still connects the two. As for the drawing in the
-  // lesson, the newest version is the picture. Another archive in the backup is a picture of its own instead.
-  const redrawn = id === undefined ? (related.length ? undefined : newestFirst.at(0)) : same && !related.includes(same) ? same : undefined
-  if (redrawn && isNewer(drawing, redrawn.drawing)) return redrawn.needed ? { kind: 'own' } : { kind: 'replace', archive: redrawn }
-  if (redrawn) return { kind: 'held', archive: redrawn }
-  if (same && isUnedited(same) && !same.needed && isNewer(drawing, same.drawing)) return { kind: 'replace', archive: same }
-  const ordered = same ? [same, ...related.filter((archive) => archive !== same)] : related
-  const replaces = (archive: LessonArchive) => (archive === same || !reserved.has(archive.id))
-    && isNewer(drawing, archive.drawing) && holdsDrawing(drawing, archive.drawing)
-  const holder = ordered.find((archive) => holdsDrawing(archive.drawing, drawing) && !replaces(archive))
+  // The one with its ID first, then the fullest, which is the closest to it.
+  const ordered = [...archives].sort((a, b) => Number(b.id === id) - Number(a.id === id) || b.drawing.strokes.length - a.drawing.strokes.length)
+  // The earlier version of this picture. That is the closest one: an earlier restore can have left the archive at its ID as
+  // it was, and put the version after that at another ID.
+  const earlier = ordered.filter((archive) => continuesDrawing(drawing, archive.drawing))
+  const closest = earlier.some((archive) => archive.id === id)
+    ? earlier.reduce((best, archive) => archive.drawing.strokes.length > best.drawing.strokes.length ? archive : best) : undefined
+  const replaces = (archive: LessonArchive) => (archive.id === id || !reserved.has(archive.id))
+    && isNewerDrawing(drawing, archive.drawing) && keepsEveryMark(drawing, archive.drawing, archive === closest && !archive.needed)
+
+  const holder = ordered.find((archive) => keepsEveryMark(archive.drawing, drawing, archive.id === id) && !replaces(archive))
   if (holder) return { kind: 'held', archive: holder }
-  const older = ordered.find(replaces)
+  const older = (closest && replaces(closest) ? closest : undefined) ?? ordered.find(replaces)
   return older ? { kind: 'replace', archive: older } : { kind: 'own' }
 }
 

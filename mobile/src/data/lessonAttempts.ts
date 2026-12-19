@@ -9,7 +9,7 @@ import type { LearningProgress } from '../../../shared'
 import { undatedDrawingTime } from '../../practiceStorageModel'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { lessonArchiveId } from '../features/learn/lessonPractice'
-import { holdsDrawing } from './drawingSession'
+import { keepsEveryMark } from './lessonArtworkInvariant'
 import { digestReplayPayload } from './libraryReplay'
 import { parseLearningProgress } from './localSettings'
 import { mapDrawingImageUris } from './practiceImageCleanup'
@@ -256,9 +256,9 @@ export function continueLessonAttempt(record: LessonAttemptRecord, drawing: Save
  */
 export function archiveCovers(archive: SavedPracticeSession, slot: SavedPracticeSession) {
   const parts = lessonArchiveParts(archive.sessionId)
-  if (!parts || parts.createdAt !== slot.createdAt || !isSameLessonDrawing(archive, slot)) return false
+  if (!parts || parts.createdAt !== slot.createdAt || !isSameLessonDrawing(archive, slot) || !keepsEveryMark(archive, slot)) return false
   if (lessonDrawingOrigin(archive) === lessonDrawingOrigin(slot)) return true
-  return archive.updatedAt !== parts.endedAt && Date.parse(parts.endedAt) >= Date.parse(slot.updatedAt) && holdsDrawing(archive, slot)
+  return archive.updatedAt !== parts.endedAt && Date.parse(parts.endedAt) >= Date.parse(slot.updatedAt)
 }
 
 /**
@@ -284,6 +284,11 @@ export type LessonSide = {
   step: number | undefined
   /** The record can't be trusted: it is damaged, or it disagrees with the drawings. */
   problem: boolean
+  /**
+   * Set when the record is sound but the active attempt's drawing can't be read, and an old copy of one that ended shows
+   * through in the slot. `slot` is that copy, so it is never taken for this attempt's drawing.
+   */
+  hidden?: LessonAttemptRecord
 }
 
 const revision = (time: string) => Date.parse(time)
@@ -323,7 +328,7 @@ export function lessonSide({ slot, archives, record, step, damaged = false }: {
     const others = (refs: EndedLessonAttempt[]) => refs.filter(({ drawing }) => drawing !== slot.createdAt)
     const first = { id: firstAttemptId(slot.createdAt), startedAt: slot.createdAt, drawing: slot.createdAt }
     // A later step with the ended drawing in the slot: the newer attempt's drawing is gone and an old copy shows through.
-    if (damaged || (recorded && step)) return { ...side, active: first, ended: others(archived), problem: true }
+    if (damaged || (recorded && step)) return { ...side, active: first, ended: others(archived), problem: true, ...(damaged || !record ? {} : { hidden: record }) }
     const current = record && continueLessonAttempt(record, slot)
     return {
       ...side,
@@ -345,15 +350,23 @@ export function attemptOf(side: LessonSide, createdAt: string): AttemptName | un
   return side.active?.drawing === createdAt ? side.active : side.ended.find(({ drawing }) => drawing === createdAt)
 }
 
+/**
+ * Whether the two sides' drawings with this creation time are one attempt. On one device they always are, so one pair that
+ * shows it is enough for all of them: a picture can have been drawn over until none of its first strokes are left.
+ */
+export function sharesAttempt(a: LessonSide, b: LessonSide, createdAt: string) {
+  const drawings = ({ slot, leftover, archives }: LessonSide) => [slot, leftover, ...archives].filter((drawing) => drawing?.createdAt === createdAt)
+  return drawings(a).some((one) => drawings(b).some((two) => isSameLessonDrawing(one!, two!, attemptOf(a, createdAt), attemptOf(b, createdAt))))
+}
+
 /** Whether `side` knows the other side's active attempt is over. Unproven: it may be, but the drawings don't agree. */
 function ends(side: LessonSide, other: LessonSide, archiveIsEnough: boolean): 'yes' | 'no' | 'unproven' {
   const attempt = other.active
   if (!attempt) return 'no'
   const ref = side.ended.find(({ id, drawing }) => drawing !== null && attempt.drawing !== null ? drawing === attempt.drawing : id === attempt.id)
   if (!ref) return 'no'
-  const { slot } = other
-  const art = side.archives.filter(({ createdAt }) => createdAt === attempt.drawing)
-  if (slot && art.length && !art.some((archive) => isSameLessonDrawing(archive, slot, ref, attempt))) return 'unproven'
+  const art = side.archives.some(({ createdAt }) => createdAt === attempt.drawing)
+  if (other.slot && art && !sharesAttempt(side, other, attempt.drawing!)) return 'unproven'
   return side.active || archiveIsEnough ? 'yes' : 'unproven'
 }
 
@@ -368,6 +381,9 @@ export function decideLessonRole(local: LessonSide, incoming: LessonSide): Lesso
   const role = (active: LessonRole['active'], by: LessonRole['by'] = 'record') => ({ active, by })
   const untouched = !local.slot && !local.active && local.archives.length === 0 && !local.step
   if (incoming.problem) return role(untouched ? 'incoming' : 'conflict')
+  // The drawing that can't be read gives way to a whole one of the same attempt, or of one that replaced it.
+  const { hidden } = local
+  if (hidden && incoming.slot && (incoming.active?.id === hidden.active.id || incoming.ended.some(({ id }) => id === hidden.active.id))) return role('incoming')
   if (local.problem) return role(incoming.active ? 'conflict' : 'local')
   const there = incoming.active
   if (!there) return role('local')
@@ -376,7 +392,7 @@ export function decideLessonRole(local: LessonSide, incoming: LessonSide): Lesso
   const here = local.active
   if (!here) return role(overThere === 'yes' || (there.inferred && local.step) ? 'local' : 'incoming')
   if (local.slot && incoming.slot && here.drawing === there.drawing) {
-    return role(isSameLessonDrawing(local.slot, incoming.slot, here, there) ? 'same' : 'conflict')
+    return role(sharesAttempt(local, incoming, local.slot.createdAt) ? 'same' : 'conflict')
   }
   if ((here.drawing === null || there.drawing === null) && here.id === there.id) return role('same')
   const overHere = ends(incoming, local, false)

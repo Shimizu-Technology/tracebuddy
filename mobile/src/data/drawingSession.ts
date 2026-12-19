@@ -38,9 +38,22 @@ export function holdsDrawing(other: SavedPracticeSession, drawing: SavedPractice
   if (erasers(there) !== erasers(here)) return false
   let next = 0
   for (const { mark } of there.strokes) if (mark === here.strokes[next]?.mark) next += 1
-  if (next < here.strokes.length) return false
-  const left = [...there.others]
-  return here.others.every((mark) => {
+  return next === here.strokes.length && hasAll(there.others, here.others)
+}
+
+/**
+ * Whether `later` is `earlier` with only more strokes on top, erasers included, so whatever it no longer shows was erased
+ * in this same picture. A hand-drawn stroke never repeats, so two pictures that went on apart can't look like this.
+ */
+export function continuesDrawing(later: SavedPracticeSession, earlier: SavedPracticeSession) {
+  const [there, here] = [canonicalMarks(later), canonicalMarks(earlier)]
+  return here.strokes.every(({ mark }, i) => mark === there.strokes[i]?.mark) && hasAll(there.others, here.others)
+}
+
+/** Whether `marks` has each of `needed`, as many times as it is there. */
+function hasAll(marks: readonly string[], needed: readonly string[]) {
+  const left = [...marks]
+  return needed.every((mark) => {
     const at = left.indexOf(mark)
     if (at !== -1) left.splice(at, 1)
     return at !== -1

@@ -2,9 +2,10 @@
 // is staged in the library journal first, so a stop or a full device at any write finishes on the next read instead of
 // leaving one attempt's drawing at another attempt's step. previousWork.ts runs it inside the library queue.
 import type { SavedPracticeSession } from '../../practiceStorageModel'
-import { hasDrawingContent, holdsDrawing } from './drawingSession'
-import { asOwnArchive, placeForArchive } from './lessonArchivePlace'
+import { hasDrawingContent } from './drawingSession'
+import { asOwnArchive, isNewerDrawing, placeForArchive } from './lessonArchivePlace'
 import type { LessonArchive } from './lessonArchivePlace'
+import { keepsEveryMark } from './lessonArtworkInvariant'
 import {
   isSameLessonDrawing, isSoundLessonRecord, lessonArchiveParts, lessonPlace, parseLessonProgress, sameLessonPlace, withActiveDrawing, withLessonPlace,
   withRestartedLesson, withUnfinishedLesson,
@@ -29,6 +30,8 @@ export type LessonChange = {
   slot: { from: string | null; to: string | null; state: LessonRecordState }
   /** What chose the active attempt: the record of what replaced what, or only which one is newer. */
   by: 'record' | 'time'
+  /** The lesson's archives as the plan found them. Any other one that isn't in `records` was made since. */
+  archives: string[]
   progress: { before: LessonPlace; after: LessonPlace; completed: boolean }
 }
 
@@ -64,13 +67,13 @@ export function createLessonRestoreReplay(deps: {
   /** Throws for anything this build wouldn't stage. The attempt record is checked on its own, in `isSound`. */
   function parse(raw: string, lessonId: string): LessonChange {
     const invalid = (): never => { throw new Error(`Invalid lesson restore for ${lessonId}`) }
-    const { kind, lessonId: named, records, slot, by, progress } = JSON.parse(raw) as LessonChange
+    const { kind, lessonId: named, records, slot, by, archives, progress } = JSON.parse(raw) as LessonChange
     const isState = (value: unknown) => value === null || typeof value === 'string'
     const isStep = (value: unknown) => value === undefined || (Number.isInteger(value) && (value as number) >= 0)
-    if (kind !== 'lesson-restore' || named !== lessonId || !Array.isArray(records) || (by !== 'record' && by !== 'time')
+    if (kind !== 'lesson-restore' || named !== lessonId || !Array.isArray(records) || !Array.isArray(archives) || (by !== 'record' && by !== 'time')
       || ![slot.from, slot.to, slot.state].every(isState) || !isStep(progress.before.step) || !isStep(progress.after.step)) invalid()
     return {
-      kind, lessonId, slot, by, progress: { ...progress, completed: progress.completed === true },
+      kind, lessonId, slot, by, archives, progress: { ...progress, completed: progress.completed === true },
       records: records.map(({ sessionId, before, session: value }) => {
         const session = value === null ? null : deps.normalize(value)
         if (!isLessonRecordId(sessionId, lessonId) || !isState(before) || (session ? session.sessionId !== sessionId : sessionId !== lessonSlotId(lessonId))) invalid()
@@ -100,8 +103,6 @@ export function createLessonRestoreReplay(deps: {
     if (await deps.storage.getItem(learningProgressKey) !== value) throw new Error(`Lesson progress for ${lessonId} failed readback verification`)
   }
 
-  const isNewer = (a: SavedPracticeSession, b: SavedPracticeSession) => Date.parse(a.updatedAt) > Date.parse(b.updatedAt)
-
   /**
    * Puts a drawing that doesn't stay in the lesson in My drawings, next to every archive its attempt has now. `id`: it is
    * the archive the plan has there.
@@ -129,7 +130,7 @@ export function createLessonRestoreReplay(deps: {
    * other drawing in My drawings.
    */
   async function execute(operationId: string, change: LessonChange): Promise<LessonReplayOutcome> {
-    const { lessonId, records, slot, by, progress: { before, after, completed } } = change
+    const { lessonId, records, slot, by, archives, progress: { before, after, completed } } = change
     const slotId = lessonSlotId(lessonId)
     const saved = await readProgress()
     const here = lessonPlace(saved, lessonId)
@@ -161,12 +162,12 @@ export function createLessonRestoreReplay(deps: {
       let newest: SavedPracticeSession | null = null
       for (const id of await deps.listIds()) {
         const parts = lessonArchiveParts(id)
-        // An archive this change brought is no sign of a Draw again here.
-        if (parts?.lesson.id !== lessonId || parts.createdAt !== incoming.createdAt || records.some(({ sessionId }) => sessionId === id)) continue
+        // An archive that was here before, or that this change brought, is no sign of a Draw again here.
+        if (parts?.lesson.id !== lessonId || parts.createdAt !== incoming.createdAt) continue
+        if (archives.includes(id) || records.some(({ sessionId }) => sessionId === id)) continue
         const { drawing } = await look(id)
-        // Between two versions of one attempt, an older archive can be from before the restore.
-        if (!drawing || !isRestored(drawing) || (slot.from === slot.to && isNewer(incoming, drawing))) continue
-        if (!newest || isNewer(drawing, newest)) newest = drawing
+        if (!drawing || !isRestored(drawing)) continue
+        if (!newest || isNewerDrawing(drawing, newest)) newest = drawing
       }
       return newest
     }
@@ -175,7 +176,8 @@ export function createLessonRestoreReplay(deps: {
     async function removeOwnCopies(drawing: SavedPracticeSession | null) {
       for (const { sessionId, before: earlier, session } of records) {
         if (!drawing || !session || sessionId === slotId || earlier !== null || session.createdAt !== drawing.createdAt) continue
-        if (isSameLessonDrawing(session, drawing) && !isNewer(session, drawing) && holdsDrawing(drawing, session) && (await look(sessionId)).state === digest(session)) {
+        const heldBy = isSameLessonDrawing(session, drawing) && !isNewerDrawing(session, drawing) && keepsEveryMark(drawing, session)
+        if (heldBy && (await look(sessionId)).state === digest(session)) {
           await deps.removeRecordVerified(sessionId)
         }
       }
@@ -194,7 +196,7 @@ export function createLessonRestoreReplay(deps: {
       if (landed || state === planned.before || state === digest(incoming)) return undefined
       if (!drawing) return incoming ? undefined : here // Bytes nobody can read give way to a whole drawing only.
       if (incoming && isRestored(drawing)) {
-        if (slot.from === slot.to) return isNewer(drawing, incoming) ? { ...after, step: here.step } : undefined
+        if (slot.from === slot.to) return isNewerDrawing(drawing, incoming) ? { ...after, step: here.step } : undefined
         return { ...after, step: stepHere } // The restored drawing went on.
       }
       if (!hasDrawingContent(drawing)) return undefined
@@ -204,13 +206,15 @@ export function createLessonRestoreReplay(deps: {
       return { step: here.step, ...(after.record ? { record: withActiveDrawing(after.record, over ?? incoming, drawing) } : {}) }
     }
     const kept = placeToKeep()
+    /** An older app put this drawing in the lesson, or went on with it there, against the plan. */
+    const keptByOlderApp = kept && now.state !== slot.state ? now.drawing : null
 
     // What is as the plan left it goes first, so a drawing that has to be compared again sees every other archive.
     const changed: typeof records = []
     for (const record of records) {
       const { sessionId, before: earlier, session } = record
       if (!session || sessionId === slotId) continue
-      if (kept && now.drawing && earlier === null && isSameLessonDrawing(session, now.drawing) && holdsDrawing(now.drawing, session)) continue
+      if (keptByOlderApp && earlier === null && isSameLessonDrawing(session, keptByOlderApp) && keepsEveryMark(keptByOlderApp, session)) continue
       const { state } = await look(sessionId)
       if (state === earlier || state === unreadableLessonRecord || state === null) await deps.writeVerified(session)
       else if (state !== digest(session)) changed.push(record)
@@ -218,17 +222,17 @@ export function createLessonRestoreReplay(deps: {
     // An older app changed these since. Bytes nobody can read gave way above.
     for (const { session } of changed) if (session) await archive(operationId, lessonId, session, session.sessionId)
     if (kept) {
-      await removeOwnCopies(now.drawing)
-      // `over` can also be an archive from before the restore, without some of these marks. Only a later version in which
-      // every stroke was replaced stands for this drawing anyway.
-      const redrawn = incoming && over && isNewer(over, incoming) && !isSameLessonDrawing(over, incoming)
-      if (incoming && !redrawn && !isRestored(now.drawing)) await archive(operationId, lessonId, incoming)
+      await removeOwnCopies(keptByOlderApp)
+      // The restored drawing as the older app left it, in the lesson or in the archive its Draw again made. If marks are
+      // missing from it, nothing says that they were undone there and not that this version never got that far.
+      const wentOn = isRestored(now.drawing) ? now.drawing : over
+      if (incoming && !(wentOn && keepsEveryMark(wentOn, incoming, true))) await archive(operationId, lessonId, incoming)
     } else if (planned && now.state !== digest(incoming)) {
-      // Versions of one attempt: the newer one is about to be written. Any other attempt goes to its archive first, even
-      // when the plan found one that had it all: an older app can have changed or removed that archive since.
-      const wentOn = now.state !== planned.before
-      if (now.drawing && wentOn && incoming && isSameLessonDrawing(now.drawing, incoming)) await deps.retain(operationId, 'displaced', now.drawing)
-      else if (now.drawing && (wentOn || slot.from !== slot.to)) await archive(operationId, lessonId, now.drawing)
+      // What leaves the lesson goes to its archive first, even when the plan found one that had it all: an older app can have
+      // changed or removed that archive since. Only a newer version of the same drawing can have all of it already.
+      const covered = now.drawing && incoming && slot.from === slot.to && isRestored(now.drawing) && keepsEveryMark(incoming, now.drawing, true)
+      if (now.drawing && covered && now.state !== planned.before) await deps.retain(operationId, 'displaced', now.drawing)
+      else if (now.drawing && !covered) await archive(operationId, lessonId, now.drawing)
       // An older copy of another attempt must never show through under the new drawing.
       if (planned.before !== null || now.state !== null) await deps.removeRecordVerified(slotId)
       if (incoming) await deps.writeVerified(incoming)

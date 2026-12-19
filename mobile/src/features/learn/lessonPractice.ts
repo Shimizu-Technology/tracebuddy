@@ -2,7 +2,9 @@ import { completeGuidedLesson, normalizeLearningProgress, updateLearningStep } f
 import type { LearningProgress } from '../../../../shared/lessons'
 import { drawingLessonById } from '../../../../shared/lessons/drawingLessons'
 import type { DrawingLesson, DrawingLessonMetadata } from '../../../../shared/lessons/drawingLessons'
-import { hasDrawingContent, holdsDrawing } from '../../data/drawingSession'
+import { hasDrawingContent } from '../../data/drawingSession'
+import { keepsEveryMark } from '../../data/lessonArtworkInvariant'
+import { isUnreadableDrawingRecordError } from '../../data/previousWorkRecord'
 import type { PracticeStroke, SavedPracticeSession } from '../../../practiceStorageModel'
 
 const lessonSessionPrefix = 'lesson:'
@@ -74,7 +76,7 @@ type LessonDrawingRecords = {
  * The step is reset before the archive exists. So once a stop leaves both the archive and the slot behind, the step
  * already says which of them is over (`readLessonAttempt` finishes that restart), and a stop before the archive
  * changes nothing: the finished drawing is still in its slot. An archive already at this revision's ID is only enough when
- * it has every mark: two versions can share a time.
+ * it has every mark: two versions can share a time. One nobody can read stays for repair, and its ID is taken.
  */
 export async function preserveLessonDrawing(
   records: LessonDrawingRecords,
@@ -88,11 +90,15 @@ export async function preserveLessonDrawing(
   if (!isCurrent()) return false
   await resetProgress()
   if (!isCurrent()) return false
+  const at = async (id: string) => records.readSessionInQueue(id).catch((error: unknown) => {
+    if (!isUnreadableDrawingRecordError(error)) throw error
+    return 'unreadable' as const
+  })
   let kept = original
-  let archive = await records.readSessionInQueue(lessonArchiveId(kept))
-  while (archive && !holdsDrawing(archive, original)) {
+  let archive = await at(lessonArchiveId(kept))
+  while (archive && (archive === 'unreadable' || !keepsEveryMark(archive, original))) {
     kept = laterRevision(kept)
-    archive = await records.readSessionInQueue(lessonArchiveId(kept))
+    archive = await at(lessonArchiveId(kept))
   }
   if (!archive) {
     if (!isCurrent()) return false
