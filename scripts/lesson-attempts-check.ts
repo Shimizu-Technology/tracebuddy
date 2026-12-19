@@ -2372,6 +2372,178 @@ await test('Delete all replaces an unfinished lesson restore, and nothing of it 
   }
 })
 
+// --- A Delete all that was interrupted, with an older app in between (#166) -----------------------------------------------
+const marker = `${replayRoot}clear.json`
+/** Runs Delete all and stops it: at its `stopAt`th removal or write, or (by default) at the first drawing file. */
+async function stopDeleteAll(env: Env, stopAt?: number) {
+  const writes = stopAt === undefined ? undefined : stops(env, stopAt)
+  if (!writes) env.faults.removeFails = (uri) => uri.startsWith(recordRoot)
+  const storage = env.native.previousWorkStorage
+  const stopped = await storage.queuePreviousWorkWrite(storage.clearAllSessionsInQueue).then(() => false, () => true)
+  works(env)
+  return { stopped, finished: writes !== undefined && writes() < stopAt! }
+}
+const onDisk = (env: Env) => [...env.files.keys()].filter((uri) => uri.startsWith(docs)).sort()
+const older = (env: Env) => olderApp({ kv: env.kv, files: env.files })
+/** What the marker written before #166 looks like: it has no set of drawings. */
+const markerWithoutSet = () => {
+  const body = { version: 1, kind: 'clear', clearId: 'clear-old' }
+  return JSON.stringify({ ...body, check: digestReplayPayload(JSON.stringify(body)) })
+}
+const doodle = (strokes: string, created: string, more: Partial<SavedPracticeSession> = {}) => fishDrawing(strokes, created, created, { sessionId: `work-${strokes.replaceAll(' ', '-')}`, title: 'Doodle', ...more })
+
+await test('#166: a drawing an older app made after Delete all stopped survives when Delete all finishes, stopped at any write', async () => {
+  let checked = 0
+  for (let stopAt = 1; ; stopAt += 1) {
+    const [env] = await pair()
+    await drawAgain(env)
+    await save(env, fishDrawing('b1', day(10), day(11)), 1)
+    await env.native.previousWorkStorage.savePreviousWorkSession(doodle('old', day(3)), () => true)
+    const { stopped, finished: ended } = await stopDeleteAll(env, stopAt)
+    if (ended) break
+    const interrupted = env.markers().includes(marker)
+    if (!stopped || !interrupted) continue
+    checked += 1
+    const label = `stopped at write ${stopAt}`
+    const app = older(env)
+    await app.native.previousWorkStorage.savePreviousWorkSession(doodle('new', day(20)), () => true)
+    const again = relaunch(env)
+    assert.deepEqual((await all(again)).map(marks), ['new'], `${label}: only the new drawing is there`)
+    assert.deepEqual(again.markers(), [], `${label}: Delete all is finished`)
+    assert.deepEqual(onDisk(again), [recordRoot + drawingRecordFileName('work-new')], `${label}: nothing else is left`)
+    assert.equal(again.kv.has(learningProgressKey), false, `${label}: progress is cleared as before`)
+    assert.deepEqual((await all(relaunch(again))).map(marks), ['new'], `${label}: and it stays`)
+  }
+  assert.ok(checked > 3, `${checked} interrupted stops were checked`)
+})
+
+await test('#166: a lesson started again in an older app keeps its drawing and step, though the deleted one had the same ID', async () => {
+  const [env] = await pair()
+  await stopDeleteAll(env)
+  // The deleted drawing's file is gone, but the marker isn't retired yet.
+  env.files.delete(recordRoot + drawingRecordFileName(slotId))
+  await put(older(env), fishDrawing('n1 n2', day(20), day(21)), 2)
+  const again = relaunch(env)
+  await assertFish(again, { open: 'n1 n2', step: 2, archives: [] }, 'the new lesson drawing')
+  assert.deepEqual(progressOf(again).completedLessonIds, [])
+  assert.equal(progressOf(again).stepByLessonId[butterfly], undefined, 'a lesson without a new drawing is cleared')
+  assert.deepEqual(again.markers(), [])
+})
+
+await test('#166: what existed when Delete all started still goes, also after an older app edited it or drew it again', async () => {
+  const [env] = await pair()
+  await stopDeleteAll(env)
+  const app = older(env)
+  const edited = finished('a1 a2 more', day(1), day(20))
+  await put(app, edited, last)
+  await app.lessons.restartSavedLesson(fish, edited, () => true)
+  await put(app, fishDrawing('n1', day(21), day(22)), 1)
+  assert.equal((await app.native.previousWorkStorage.loadPreviousWorkSessions()).length, 2, 'that app moved the old picture to a new ID')
+  const again = relaunch(env)
+  await assertFish(again, { open: 'n1', step: 1, archives: [] }, 'only the new attempt')
+  assert.deepEqual(onDisk(again), [recordRoot + drawingRecordFileName(slotId)])
+})
+
+await test('#166: a new drawing keeps its photo, and the deleted drawings\' photos go', async () => {
+  const env = nativeEnv()
+  const photo = (name: string) => `${docs}tracebuddy-uploads/${name}.png`
+  const withPhoto = (strokes: string, created: string) => doodle(strokes, created, {
+    stickers: [{ stickerId: 'shell', kind: 'image', label: 'Shell', x: 5, y: 5, width: 90, height: 90, rotation: 0, opacity: 1, uri: photo(strokes) }],
+  })
+  env.files.set(photo('old'), png)
+  await env.native.previousWorkStorage.savePreviousWorkSession(withPhoto('old', day(1)), () => true)
+  await stopDeleteAll(env)
+  env.files.set(photo('new'), png)
+  await older(env).native.previousWorkStorage.savePreviousWorkSession(withPhoto('new', day(20)), () => true)
+  const again = relaunch(env)
+  assert.deepEqual((await all(again)).map(marks), ['new'])
+  assert.deepEqual(onDisk(again), [recordRoot + drawingRecordFileName('work-new'), photo('new')].sort())
+})
+
+await test('#166: a 1.x autosave row that an older app upgraded is still the same drawing, and one it wrote since stays', async () => {
+  const env = nativeEnv()
+  const row = (name: string, updatedAt: string) => JSON.stringify({ drawingId: 'fish', drawingName: name, updatedAt, strokes: [ink('row')] })
+  env.kv.set('tracebuddy.practice.v1.fish', row('Fish', day(1)))
+  env.faults.removeFails = undefined
+  env.asyncStorage.removeItem = async () => { throw new Error('injected EIO') }
+  await assert.rejects(env.native.previousWorkStorage.queuePreviousWorkWrite(env.native.previousWorkStorage.clearAllSessionsInQueue))
+  assert.equal(env.markers().length, 1)
+  const upgraded = nativeEnv({ kv: new Map(env.kv), files: new Map(env.files) })
+  const app = older(upgraded).native.previousWorkStorage as unknown as { loadPreviousWorkSessionsWithLegacyMigration: (size: { width: number; height: number }) => Promise<SavedPracticeSession[]> }
+  assert.equal((await app.loadPreviousWorkSessionsWithLegacyMigration({ width: 370, height: 564 })).length, 1)
+  assert.deepEqual(await all(relaunch(upgraded)), [], 'the upgraded row goes')
+  const rewritten = nativeEnv({ kv: new Map(env.kv), files: new Map(env.files) })
+  rewritten.kv.set('tracebuddy.practice.v1.fish', row('Fish', day(20)))
+  await all(rewritten)
+  assert.ok(rewritten.kv.has('tracebuddy.practice.v1.fish'), 'the row written since stays')
+})
+
+await test('#166: a drawing made over one that couldn\'t be read when Delete all started survives', async () => {
+  const [env] = await pair()
+  env.files.set(recordRoot + drawingRecordFileName(slotId), '{torn')
+  await stopDeleteAll(env)
+  const torn = copyOf(env)
+  assert.deepEqual([await all(torn), onDisk(torn)], [[], []], 'the torn one goes')
+  await put(older(env), fishDrawing('n1', day(20), day(21)), 1)
+  await assertFish(relaunch(env), { open: 'n1', step: 1, archives: [] }, 'the new one')
+})
+
+await test('#166: a new Delete all covers what was drawn since the one that stopped', async () => {
+  for (const stopAgain of [false, true]) {
+    const [env] = await pair()
+    await stopDeleteAll(env)
+    await older(env).native.previousWorkStorage.savePreviousWorkSession(doodle('new', day(20)), () => true)
+    const again = relaunch(env)
+    if (stopAgain) await stopDeleteAll(again)
+    else await again.native.previousWorkStorage.queuePreviousWorkWrite(again.native.previousWorkStorage.clearAllSessionsInQueue)
+    const after = relaunch(again)
+    assert.deepEqual([await all(after), onDisk(after), after.markers()], [[], [], []], `stopped again: ${stopAgain}`)
+  }
+})
+
+await test('#166: a marker without the set still finishes as before, and a damaged set removes nothing', async () => {
+  const [source] = await pair()
+  await stopDeleteAll(source)
+  await older(source).native.previousWorkStorage.savePreviousWorkSession(doodle('new', day(20)), () => true)
+  const before = copyOf(source)
+  before.files.set(marker, markerWithoutSet())
+  assert.deepEqual([await all(before), onDisk(before)], [[], []], 'an old marker covers everything, as when it was written')
+
+  const raw = source.files.get(marker)!
+  const body = JSON.parse(raw) as { check?: string; version: number; drawings: unknown[] }
+  delete body.check
+  const signed = (value: object) => JSON.stringify({ ...value, check: digestReplayPayload(JSON.stringify(value)) })
+  assert.equal(signed(body), raw)
+  const damaged = {
+    'one entry gone': JSON.stringify({ ...JSON.parse(raw), drawings: body.drawings.slice(1) }),
+    'no set': signed({ version: 2, kind: 'clear', clearId: 'clear-x' }),
+    'a set of another shape': signed({ ...body, drawings: [['lesson:simple/fish', 'x']] }),
+    'a version from later': signed({ ...body, version: 3 }),
+    torn: raw.slice(0, -5),
+  }
+  for (const [label, value] of Object.entries(damaged)) {
+    const env = copyOf(source)
+    env.files.set(marker, value)
+    const files = onDisk(env)
+    await assert.rejects(all(env), (error: { reason?: string }) => error.reason === 'corrupt-clear-marker', label)
+    assert.deepEqual(onDisk(env), files, `${label}: nothing is removed`)
+    const storage = env.native.previousWorkStorage
+    await storage.queuePreviousWorkWrite(storage.clearAllSessionsInQueue)
+    assert.deepEqual(onDisk(env), [], `${label}: a new Delete all clears`)
+  }
+})
+
+await test('#166: a drawing that can\'t be read for now never keeps Delete all from finishing', async () => {
+  const [env] = await pair()
+  env.faults.readFails = (uri) => uri.startsWith(recordRoot)
+  env.faults.removeFails = (uri) => uri.startsWith(recordRoot)
+  const storage = env.native.previousWorkStorage
+  await assert.rejects(storage.queuePreviousWorkWrite(storage.clearAllSessionsInQueue))
+  env.faults.removeFails = undefined
+  await all(env)
+  assert.deepEqual([onDisk(env), env.markers()], [[], []], 'even while it still can\'t be read')
+})
+
 // --- Other app versions -----------------------------------------------------------------------------------------------------------------
 await test('a new backup keeps the format older apps check, and an older app\'s save loses nothing that can\'t be worked out', async () => {
   const [first, second] = await pair()

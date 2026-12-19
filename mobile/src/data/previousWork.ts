@@ -1,8 +1,11 @@
 import type AsyncStorage from '@react-native-async-storage/async-storage'
 import { createOperationQueue, writeIfCurrent } from '../../practiceOperations'
 import type { OperationGuard } from '../../practiceOperations'
+import { savedTime } from '../../practiceStorageModel'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
-import { canUseDrawingRecordFile } from './drawingRecords'
+import { scopeHas } from './clearScope'
+import type { ClearScope } from './clearScope'
+import { canUseDrawingRecordFile, drawingRecordFileName } from './drawingRecords'
 import type { createDrawingRecords } from './drawingRecords'
 import { historicalLegacyPracticeSessionId, legacyIdBelongsToKeyAlone, legacyPracticeSessionId, normalizeLegacyPracticeAutosave } from './legacyPractice'
 import {
@@ -10,10 +13,12 @@ import {
   legacyUpgradeOperationPrefix, legacyUpgradeScope, makeStagedImageSentinel, openBarrier,
 } from './legacyUpgradeReplay'
 import type { LibraryBarrier, StagedLegacyUpgradePayload } from './legacyUpgradeReplay'
+import { lessonArchiveParts } from './lessonAttempts'
 import { createLessonRestoreReplay, isLessonRecordId, lessonRestoreOperationPrefix, lessonSlotId } from './lessonRestoreReplay'
 import type { LessonChange } from './lessonRestoreReplay'
 import { isLibraryReplayRepairError, LibraryReplayRepairError, safeReplayOperationId } from './libraryReplay'
 import type { LibraryReplayIntent, LibraryReplayRepairReason, LibraryReplayStore } from './libraryReplay'
+import { parseLearningProgress } from './localSettings'
 import { drawingImageUris } from './practiceImageCleanup'
 import { normalizePreviousWorkSession, parseRecord, UnreadableDrawingRecordError, isUnreadableDrawingRecordError } from './previousWorkRecord'
 import { learningProgressKey, legacyPracticeAutosavePrefix, previousWorkIndexKey, previousWorkSessionPrefix } from './storageKeys'
@@ -92,11 +97,18 @@ export type LeaseStatus = 'current' | 'changed' | 'deleted'
 type PreviousWorkIO = Pick<typeof AsyncStorage, 'getAllKeys' | 'getItem' | 'setItem' | 'removeItem'>
 
 export type PreviousWorkOptions = {
-  /** Local settings Clear all also removes, verified. Runs only once the clear is durably confirmed. */
-  clearSettingsInQueue?: () => Promise<void>
-  /** Stored drawing images Clear all also removes, verified absent before the marker retires. */
-  clearImagesInQueue?: () => Promise<void>
+  /** Local settings Clear all also removes except `kept`, verified. Runs only once the clear is durably confirmed. */
+  clearSettingsInQueue?: (kept: readonly string[]) => Promise<void>
+  /** Stored drawing images Clear all also removes except `kept`, verified absent before the marker retires. */
+  clearImagesInQueue?: (kept: KeptImages) => Promise<void>
 }
+
+/** The images of drawings that stay. `unknown`: one of those can't be read, so no image can be shown to be unused. */
+export type KeptImages = readonly string[] | 'unknown'
+
+/** What was drawn after an interrupted Delete all started: the stored keys and files that stay, and what goes with them. */
+type DrawnSince = { names: ReadonlySet<string>; lessonIds: ReadonlySet<string>; images: KeptImages }
+const nothingDrawnSince: DrawnSince = { names: new Set(), lessonIds: new Set(), images: [] }
 
 /**
  * Told when the gallery leaves work out. `reason` is set when unfinished library work is holding drawings back (so a
@@ -197,36 +209,136 @@ export function createPreviousWorkStorage(
     removeRecordVerified: removeRecordVerifiedInQueue,
   })
 
+  type StoredCopy = { name: string; id: string; read: () => Promise<SavedPracticeSession | null> }
+
+  /** Every stored copy of a drawing, by its storage key or file name. A leftover staging file isn't one. */
+  async function listCopiesInQueue(): Promise<StoredCopy[]> {
+    const copies: StoredCopy[] = []
+    for (const key of await storage.getAllKeys()) {
+      if (key.startsWith(previousWorkSessionPrefix)) {
+        const id = key.slice(previousWorkSessionPrefix.length)
+        copies.push({ name: key, id, read: async () => {
+          const raw = await storage.getItem(key)
+          return raw === null ? null : parseRecord(raw, id, true)
+        } })
+      } else if (key.startsWith(legacyPracticeAutosavePrefix)) {
+        copies.push({ name: key, id: key, read: async () => {
+          const raw = await storage.getItem(key)
+          const row = raw === null ? null : parseLegacyRow(raw, key, { width: 1000, height: 1000 })
+          if (raw !== null && !row) throw new UnreadableDrawingRecordError('Old autosave is not readable')
+          return row
+        } })
+      }
+    }
+    for (const id of await files?.listIds() ?? []) {
+      for (const copy of ['primary', 'previous'] as const) {
+        copies.push({ name: drawingRecordFileName(id) + (copy === 'primary' ? '' : '.previous'), id, read: async () => {
+          const raw = await files!.read(id, copy)
+          return raw === null ? null : parseRecord(raw, id, false)
+        } })
+      }
+    }
+    return copies
+  }
+
+  /** What exists as Delete all starts. A drawing that can't be read never keeps it from starting. */
+  async function readClearScopeInQueue(): Promise<ClearScope> {
+    const scope = new Map<string, string[] | null>()
+    const add = (id: string, createdAt: string | null | undefined) => {
+      const times = scope.get(id)
+      if (createdAt === null || times === null) scope.set(id, null)
+      else scope.set(id, [...new Set([...(times ?? []), ...(createdAt === undefined ? [] : [createdAt])])])
+    }
+    for (const { id, read } of await listCopiesInQueue()) {
+      const createdAt = await read().then((session) => session ? savedTime(session.createdAt) : undefined, (error: unknown) =>
+        isUnreadableDrawingRecordError(error) ? undefined : null)
+      add(id, createdAt)
+      // An older app can still upgrade this row to a drawing, which then has the row's date.
+      if (id.startsWith(legacyPracticeAutosavePrefix)) legacyUpgradeScope(id).ids.forEach((upgraded) => add(upgraded, createdAt))
+    }
+    return scope
+  }
+
+  /**
+   * What an older app drew since the Delete all that recorded `scope`. A covered drawing stays covered when that app edited
+   * it or moved it from its lesson to an archive. A covered ID with unreadable bytes goes too: nothing there can be shown.
+   */
+  async function readDrawnSinceInQueue(scope: ClearScope): Promise<DrawnSince> {
+    const names = new Set<string>()
+    const lessonIds = new Set<string>()
+    const images: string[] = []
+    let imagesKnown = true
+    for (const { name, id, read } of await listCopiesInQueue()) {
+      if (scope.get(id) === null) continue
+      const archive = lessonArchiveParts(id)
+      const isCovered = (createdAt: string) => scopeHas(scope, id, createdAt)
+        || (archive !== undefined && scopeHas(scope, lessonSlotId(archive.lesson.id), createdAt))
+      let session: SavedPracticeSession | null
+      try { session = await read() } catch (error) {
+        const known = scope.has(id) || (archive !== undefined && isCovered(archive.createdAt))
+        if (known && isUnreadableDrawingRecordError(error)) continue
+        // It may be the covered drawing or a later one. Hold until it can be read, or until a new Delete all covers it.
+        if (known) throw error
+        names.add(name)
+        imagesKnown = false
+        continue
+      }
+      if (!session || isCovered(savedTime(session.createdAt))) continue
+      names.add(name)
+      images.push(...drawingImageUris(session))
+      if (id.startsWith(lessonSlotId(''))) lessonIds.add(id.slice(lessonSlotId('').length))
+    }
+    return { names, lessonIds, images: imagesKnown ? images : 'unknown' }
+  }
+
+  /** Settings go as always, except the step of a lesson whose drawing stays. Returns the settings to leave in place. */
+  async function keepLessonStepsInQueue(lessonIds: ReadonlySet<string>) {
+    if (lessonIds.size === 0) return []
+    const raw = await storage.getItem(learningProgressKey)
+    const steps = Object.entries(parseLearningProgress(raw).stepByLessonId).filter(([id]) => lessonIds.has(id))
+    if (steps.length === 0) return []
+    const kept = JSON.stringify({ version: 1, completedLessonIds: [], stepByLessonId: Object.fromEntries(steps) })
+    if (raw !== kept) await storage.setItem(learningProgressKey, kept)
+    return [learningProgressKey]
+  }
+
   /** Removes everything Clear all covers in this store. Idempotent, so an unfinished clear can run again. */
-  async function clearLibraryDataInQueue() {
+  async function clearLibraryDataInQueue(kept: ReadonlySet<string>) {
     // Pending operations go first: nothing staged can publish over the clear.
     await replay?.clearOperations()
     abandonedLessons.clear()
     for (const key of await storage.getAllKeys()) {
-      if (isLibraryKey(key)) {
+      if (isLibraryKey(key) && !kept.has(key)) {
         if (key.startsWith(previousWorkSessionPrefix)) noteRemoval(key.slice(previousWorkSessionPrefix.length))
         if (key.startsWith(legacyPracticeAutosavePrefix)) noteRemoval(legacyPracticeSessionId(key))
         await storage.removeItem(key)
       }
     }
     for (const id of await files?.listIds() ?? []) {
+      const file = drawingRecordFileName(id)
+      if (kept.has(file) || kept.has(`${file}.previous`)) continue // A covered copy beside it goes below.
       noteRemoval(id)
       await files?.remove(id)
     }
     // Abandoned staging has no committed name, so listIds skips it (and only tries to tidy it). Clear removes it too.
-    for (const name of await files?.listOwnedFiles() ?? []) await files?.removeOwnedFile(name)
+    for (const name of await files?.listOwnedFiles() ?? []) if (!kept.has(name)) await files?.removeOwnedFile(name)
   }
 
   function isLibraryKey(key: string) {
     return key === previousWorkIndexKey || key.startsWith(previousWorkSessionPrefix) || key.startsWith(legacyPracticeAutosavePrefix)
   }
 
-  /** Settings, then library data, then an independent check that all of it is gone. The marker is retired last. */
-  async function finishClearInQueue() {
-    await options.clearSettingsInQueue?.()
-    await clearLibraryDataInQueue()
-    await options.clearImagesInQueue?.()
-    if ((await storage.getAllKeys()).some(isLibraryKey) || (await files?.listOwnedFiles() ?? []).length > 0) {
+  /**
+   * Settings, then library data, then an independent check that all of it is gone. The marker is retired last. `scope` is
+   * what an earlier turn's Delete all covers. Null, and a Delete all confirmed in this very turn, cover everything.
+   */
+  async function finishClearInQueue(scope: ClearScope | null) {
+    const { names, lessonIds, images } = scope ? await readDrawnSinceInQueue(scope) : nothingDrawnSince
+    await options.clearSettingsInQueue?.(await keepLessonStepsInQueue(lessonIds))
+    await clearLibraryDataInQueue(names)
+    await options.clearImagesInQueue?.(images)
+    if ((await storage.getAllKeys()).some((key) => isLibraryKey(key) && !names.has(key))
+      || (await files?.listOwnedFiles() ?? []).some((name) => !names.has(name))) {
       throw new Error('Some library data could not be removed')
     }
     await replay?.endClear()
@@ -235,19 +347,20 @@ export function createPreviousWorkStorage(
   /**
    * The confirmed grown-up Delete all. Its marker is published and verified before anything is removed: if that
    * fails, nothing is removed and the error (`clear-not-started`) says so. Once confirmed, an interruption at any
-   * later step finishes the clear before anything is read on the next launch.
+   * later step finishes the clear before anything is read on the next launch. The marker records what exists now, so
+   * finishing it later never removes what an older app, which doesn't know the marker, drew in between.
    */
   async function clearAllSessionsInQueue() {
     // Counted at the request, before the marker: work captured earlier is obsolete whether or not this one lands.
     clearsConfirmed += 1
     try {
-      await replay?.beginClear()
+      await replay?.beginClear(readClearScopeInQueue)
     } catch (error) {
       // A lookup can fail before publication or after a successful move. Only a later read can distinguish them.
       if (repairReason(error) === 'clear-not-started' || repairReason(error) === 'corrupt-clear-marker') throw error
       throw new LibraryReplayRepairError('clear-unverified', 'Could not verify the Clear all marker')
     }
-    await finishClearInQueue()
+    await finishClearInQueue(null)
   }
 
   /**
@@ -272,7 +385,7 @@ export function createPreviousWorkStorage(
       return blockAll(new LibraryReplayRepairError('corrupt-clear-marker', 'An unfinished Delete all could not be read'))
     }
     if (state.clear === 'confirmed') {
-      try { await finishClearInQueue() } catch (error) { return blockAll(error) }
+      try { await finishClearInQueue(state.scope) } catch (error) { return blockAll(error) }
       return barrier
     }
     for (const operation of state.operations) {
