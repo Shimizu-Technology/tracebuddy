@@ -65,8 +65,9 @@ export default function DrawMoreSheet() {
       {more.onOpacity && more.guideOpacity !== undefined && (
         <View style={styles.guide}>
           <Text variant="body" style={styles.label}>Guide strength</Text>
+          {more.guideHint && <Text variant="label" tone="muted">{more.guideHint}</Text>}
           <Slider
-            accessibilityLabel="Guide strength"
+            accessibilityLabel="Guide strength" accessibilityHint={more.guideHint}
             accessibilityValue={{ min: 8, max: 66, now: Math.round(opacity * 100) }}
             minimumValue={8} maximumValue={66} step={1} value={opacity * 100}
             disabled={busy} onValueChange={(value) => { setOpacity(value / 100); onOpacity?.(value / 100) }}

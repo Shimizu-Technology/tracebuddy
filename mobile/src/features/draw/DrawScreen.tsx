@@ -51,6 +51,7 @@ import {
 } from './drawingToolsModel'
 import type { DrawBrushId, DrawingToolPreferences, ResolvedDrawingTools, StrokeBrushId, ToolUnavailableReason } from './drawingToolsModel'
 import { supportsFill } from './fillGuide'
+import { guideName, toggleGuide, withGuideOpacity } from './guideVisibility'
 import { alertChangedElsewhere, alertSaveFailure, alertStartOverFailure, reportSaveRetry } from './saveFeedback'
 import { useDrawSession } from './useDrawSession'
 import type { SaveOutcome } from './useDrawSession'
@@ -332,7 +333,8 @@ function ActiveDrawing({
     setMore({
       ...(!isBlank ? {
         guideOpacity: session.guideOpacity,
-        onOpacity: (guideOpacity) => change((value) => ({ ...value, guideOpacity })),
+        guideHint: session.guideHidden ? `Move this to show the hidden ${guideName(session).toLowerCase()} again.` : undefined,
+        onOpacity: (guideOpacity) => change((value) => withGuideOpacity(value, guideOpacity)),
         onPaper: async () => {
           const result = await transact(async () => {
             const outcome = await saveLatest()
@@ -458,6 +460,7 @@ function ActiveDrawing({
       onBrushTray={() => setPicker({ kind: 'brushes' })}
       onSize={pickSize}
       onTool={pickTool}
+      onGuide={() => change(toggleGuide)}
       onUndo={undo}
       onRedo={redo}
       onDone={finish}

@@ -4,14 +4,16 @@ import { brushSizes } from '../../../practiceStorageModel'
 import type { BrushToolId, SavedPracticeSession } from '../../../practiceStorageModel'
 import { CanvasButton } from '../../ui/CanvasButton'
 import { Icon } from '../../ui/Icon'
-import { ArrowUUpLeftIcon, ArrowUUpRightIcon, CheckIcon, DotsThreeIcon, EraserIcon, PaintBucketIcon } from '../../ui/icons'
+import { ArrowUUpLeftIcon, ArrowUUpRightIcon, CheckIcon, DotsThreeIcon, EraserIcon, EyeIcon, EyeSlashIcon, PaintBucketIcon } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
+import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 
 import { brushGlyphs, drawingBrushes } from './brushPresentation'
 import { crayons, selectedCrayon } from './crayonShades'
 import { brushLabelFor, isStrokeBrush } from './drawingToolsModel'
 import type { DrawBrushId, StrokeBrushId } from './drawingToolsModel'
+import { guideName } from './guideVisibility'
 
 export function ColorRail({ selected, choices, vertical, disabled, erasing, onPick, onShades }: {
   selected: string
@@ -64,6 +66,22 @@ function Crayon({ crayon, value, active, disabled, shadesOnTap, onPick, onShades
   )
 }
 
+/**
+ * Shows or hides the guide. The word stays the same and the icon says which way it is, so the button never changes size
+ * or moves. Its text stops growing where it would widen the button and push the other tools out of a 390 pt row.
+ */
+export function GuideSwitch({ session, disabled, onPress }: { session: SavedPracticeSession; disabled: boolean; onPress: () => void }) {
+  const name = guideName(session)
+  const hidden = session.guideHidden === true
+  return (
+    <PressTarget accessibilityLabel={name} accessibilityHint={hidden ? 'Shows it again, just as it was.' : 'Hides it. Your coloring stays.'}
+      checked={!hidden} haptic onPress={onPress} disabled={disabled} style={[styles.guide, hidden && styles.guideHidden]}>
+      <Icon glyph={hidden ? EyeSlashIcon : EyeIcon} />
+      <Text variant="small" numberOfLines={1} maxFontSizeMultiplier={1.15}>{name}</Text>
+    </PressTarget>
+  )
+}
+
 type ToolsProps = {
   session: SavedPracticeSession
   lastBrush: DrawBrushId
@@ -76,6 +94,7 @@ type ToolsProps = {
   onBrushTray: () => void
   onSize: (size: number) => void
   onTool: (id: BrushToolId) => void
+  onGuide: () => void
   onUndo: () => void
   onRedo: () => void
   onDone: () => void
@@ -83,7 +102,7 @@ type ToolsProps = {
 
 export function DrawTools({
   session, lastBrush, lastStrokeBrush, fillAvailable, canRedo, busy, compact, vertical,
-  onBrushTray, onSize, onTool, onUndo, onRedo, onDone,
+  onBrushTray, onSize, onTool, onGuide, onUndo, onRedo, onDone,
 }: ToolsProps) {
   const currentBrush = drawingBrushes.find(({ id }) => id === lastStrokeBrush) ?? drawingBrushes[0]
   const eraser = session.brushToolId === 'eraser'
@@ -116,6 +135,7 @@ export function DrawTools({
         <CanvasButton glyph={EraserIcon} label="Eraser"
           accessibilityHint={eraser ? `Tap again to use ${brushLabelFor(lastBrush)}.` : 'Erase marks.'}
           onPress={() => onTool(eraser ? lastBrush : 'eraser')} selected={eraser} disabled={busy} />
+        <GuideSwitch session={session} disabled={busy} onPress={onGuide} />
         <CanvasButton glyph={ArrowUUpLeftIcon} label="Undo" accessibilityHint="Undo last mark."
           showLabel={showHistoryLabel} onPress={onUndo} disabled={busy || session.strokes.length === 0} haptic />
         <CanvasButton glyph={ArrowUUpRightIcon} label="Redo" accessibilityHint="Bring back undone mark."
@@ -147,4 +167,6 @@ const styles = StyleSheet.create({
   sizeSelected: { backgroundColor: theme.pastels.peach },
   dot: { borderRadius: theme.radius.full },
   done: { flexGrow: 1 },
+  guide: { width: theme.target.child, height: theme.target.child, borderRadius: theme.radius.full, alignItems: 'center', justifyContent: 'center', backgroundColor: theme.colors.surface },
+  guideHidden: { backgroundColor: theme.pastels.peach },
 })
