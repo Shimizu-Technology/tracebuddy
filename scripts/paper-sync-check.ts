@@ -416,19 +416,22 @@ function recordGenerations(generations: number[]) {
   let runtime = createHookRuntime()
   const react = new Proxy({}, { get: (_target, name) => (runtime.React as Record<string | symbol, unknown>)[name] })
   const { modules, find, settle, rendered } = fakes({ ...runtime, React: react as Runtime['React'] }, ui)
+  const timers = createFakeTimers()
+  const arState = { ...arTraceState, currentARGuide: () => 'file:///guide.png' }
   const { PaperLockScreen } = loadHookModule<typeof import('../mobile/src/features/paper/PaperLockScreen')>('mobile/src/features/paper/PaperLockScreen.tsx', stubbedModules({
     ...modules,
     'expo-haptics': { impactAsync: async () => {}, ImpactFeedbackStyle: {} },
     'expo-keep-awake': { activateKeepAwakeAsync: async () => {}, deactivateKeepAwake: async () => {} },
     '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { isTraceBuddyARSupported: () => true },
     '../../data/usePictureLine': { usePictureLine: () => ({ status: 'ready', xml: '<svg/>' }) },
-    '../ar/arTraceState': { ...arTraceState, currentARGuide: () => 'file:///guide.png', canLockARPlacement: () => true },
+    '../ar/arTraceState': arState,
     './FadeSlider': { FadeSlider: 'FadeSlider' },
     './PaperControls': { BottomBar: 'BottomBar', Pill: 'Pill', TopBar: 'TopBar' },
     './paperPicture': { resolvePaperPicture: () => ({ key: 'fish', kind: 'drawing', name: 'Fish', aspect: 1, picture: { id: 'fish' } }), stickHandoffIntent: () => 0 },
     './useCameraAccess': { useCameraAccess: () => ({ granted: true, access: null }) },
     './useChildModeGuard': { useChildModeGuard: () => () => {} },
-  }), createFakeTimers())
+    './useStickPlacement': loadHookModule('mobile/src/features/paper/useStickPlacement.ts', stubbedModules({ ...modules, '../ar/arTraceState': arState }), timers),
+  }), timers)
   const session = runtime.render(PaperLockScreen as never, { params: { id: 'fish' } } as never) as unknown as { type: (props: unknown) => unknown; props: unknown }
   runtime = createHookRuntime()
   const render = () => { rendered.length = 0; runtime.render(session.type as never, session.props as never) }
@@ -442,6 +445,14 @@ function recordGenerations(generations: number[]) {
     render()
   }
 
+  render()
+  // The mounted AR view sees the paper, so Lock can place.
+  const arView = find((element) => element.props.guideImageUri !== undefined)!.props as { attach: (key: number) => void; onStateChange: (event: unknown) => void }
+  arView.attach(1)
+  arView.onStateChange({ nativeEvent: {
+    viewKey: 1, arSession: 1, resetRevision: 0, placeRevision: 0, cancelRevision: 0, guideImageUri: 'file:///guide.png',
+    session: 'running', tracking: 'normal', reason: 'none', anchor: 'surfaceFound', placement: 'preview', candidateFresh: true,
+  } })
   render()
   settle()
   act('decrement')

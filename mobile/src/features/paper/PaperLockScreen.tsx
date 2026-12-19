@@ -15,15 +15,13 @@ import { captureRef, releaseCapture } from 'react-native-view-shot'
 import { scheduleOnRN } from 'react-native-worklets'
 
 import TraceBuddyARView from '../../../modules/tracebuddy-ar/src/TraceBuddyARView'
+import type { TraceBuddyARViewProps } from '../../../modules/tracebuddy-ar/src/TraceBuddyAR.types'
 import { endCameraHandoff, isTraceBuddyARSupported } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
 import { prepareARGuide } from '../ar/arGuideCapture'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
 import { usePictureLine } from '../../data/usePictureLine'
-import {
-  arDisplayCopy, arPagePresets, arTrackingAdvice, canEnterARChildMode, canLockARPlacement,
-  currentARGuide, deriveARDisplayState, initialARNativeState, isCurrentAREvent, normalizeARNativeState,
-} from '../ar/arTraceState'
-import type { ARGuideCapture, ARNativeState, ARPagePreset } from '../ar/arTraceState'
+import { arDisplayCopy, arPagePresets, arTrackingAdvice, currentARGuide, deriveARDisplayState } from '../ar/arTraceState'
+import type { ARGuideCapture, ARPagePreset } from '../ar/arTraceState'
 import { ArrowCounterClockwiseIcon } from '../../ui/icons'
 import { theme } from '../../ui/theme'
 import { useReduceMotion } from '../../ui/useReduceMotion'
@@ -32,8 +30,8 @@ import { FadeSlider } from './FadeSlider'
 import { accessibilityPose, guideAccessibilityActions } from './guideMotion'
 import { LockBadge } from './LockBadge'
 import { BottomBar, Pill, TopBar } from './PaperControls'
-import { arPoseFor, arPoseToSend, canAdjust, initialStickState, screenPoseFrom, showsControls, stickTransition } from './paperLockModel'
-import type { ARPose, ScreenPose, StickEvent, StickState } from './paperLockModel'
+import { arPoseFor, arPoseToSend, canAdjust, screenPoseFrom, showsControls } from './paperLockModel'
+import type { ARPose, ScreenPose, StickResult, StickState } from './paperLockModel'
 import { fitPage } from './paperModel'
 import { canDrawInstead, drawOnScreenInstead } from './paperNavigation'
 import { paperTheme } from './paperTheme'
@@ -46,6 +44,8 @@ import { useStickExit } from './useStickExit'
 import { useChildModeGuard } from './useChildModeGuard'
 import { useGuideGesture } from './useGuideGesture'
 import { usePhotoLease } from './usePhotoLease'
+import { nextARViewKey, useStickPlacement } from './useStickPlacement'
+import type { StickTransitionHandler } from './useStickPlacement'
 
 const captureWidth = 720
 // The texture page is laid out off screen, out of sight, before capture.
@@ -96,6 +96,13 @@ export function PaperLockScreen({ params }: { params: PaperParams }) {
   return <PaperLockSession key={picture.key} picture={picture} params={params} handoff={handoff} />
 }
 
+/** One mounted AR view with its own key: the placement hook ignores every other view's events (#94). */
+function StickARView({ attach, ...props }: TraceBuddyARViewProps & { attach: (key: number) => () => void }) {
+  const [viewKey] = useState(nextARViewKey)
+  useLayoutEffect(() => attach(viewKey), [attach, viewKey])
+  return <TraceBuddyARView {...props} viewKey={viewKey} />
+}
+
 /**
  * On paper with "Stick to paper" on: ARKit keeps the guide on the table even if the phone moves.
  * The same gestures, fade slider and bar as On paper, plus a tracking status that is always honest.
@@ -107,7 +114,6 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
   const window = useWindowDimensions()
   const reduceMotion = useReduceMotion()
   const camera = useCameraAccess()
-  const [nativeState, setNativeState] = useState<ARNativeState>(initialARNativeState)
   const [preset, setPreset] = useState<ARPagePreset>('letterPortrait')
   const [capture, setCapture] = useState<ARGuideCapture | null>(null)
   const [readyKey, setReadyKey] = useState<string | null>(null)
@@ -115,10 +121,6 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
   const [captureAttempt, setCaptureAttempt] = useState(0)
   const line = usePictureLine(picture.picture, captureAttempt)
   const [pose, setPose] = useState<ScreenPose>({ x: 0, y: 0, scale: arStartScale, rotation: 0 })
-  const [resetRevision, setResetRevision] = useState(0)
-  const [stick, setStick] = useState<StickState>(initialStickState)
-  const stickRef = useRef<StickState>(initialStickState)
-  const phase = stick.phase
   // From Lock on, the guide is fixed in meters on the paper; see arPoseToSend.
   const [frozen, setFrozen] = useState<ARPose | null>(null)
   const frozenRef = useRef<ARPose | null>(null)
@@ -137,7 +139,6 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
   // JS code reads and writes the guide through `guide`; `values` are the same shared values, for worklets only.
   const guide = useMemo(() => ({ x, y, scale, rotation }), [rotation, scale, x, y])
   const values = useMemo(() => ({ x: x.shared, y: y.shared, scale: scale.shared, rotation: rotation.shared }), [rotation, scale, x, y])
-  const expectedReset = useRef(0)
   const target = useRef<View>(null)
   const page = arPagePresets[preset]
   const guideKey = JSON.stringify([picture.key, preset, captureAttempt])
@@ -145,12 +146,14 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
   const expectedGuide = useRef({ key: guideKey, uri: guideUri })
   useLayoutEffect(() => { expectedGuide.current = { key: guideKey, uri: guideUri } }, [guideKey, guideUri])
 
-  const current = isCurrentAREvent(nativeState, resetRevision, guideUri) ? nativeState : initialARNativeState
+  // Placement attempts, their cancellation on both sides of the bridge, and the native answers (#94).
+  const transition = useRef<StickTransitionHandler>(noop)
+  const placement = useStickPlacement(guideUri, transition)
+  const { stick, stickRef, dispatch, current, placementReady, childModeReady } = placement
+  const phase = stick.phase
   const display = deriveARDisplayState(current, 'surface')
   const status = arDisplayCopy[display]
   const advice = arTrackingAdvice(current)
-  const placementReady = canLockARPlacement(current, 'surface')
-  const childModeReady = canEnterARChildMode(current)
   const childMode = phase === 'child'
   const stage = useMemo(() => ({ width: window.width, height: window.height }), [window.height, window.width])
   const rest = useMemo(() => ({ x: window.width / 2, y: window.height / 2 }), [window.height, window.width])
@@ -160,20 +163,17 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
   useLayoutEffect(() => { metersPerPointRef.current = metersPerPoint }, [metersPerPoint])
 
   const setChildMode = useChildModeGuard(owner, childMode, useCallback(() => setToast('Hold the lock to unlock first'), []))
-  const exit = useStickExit(handoff, owner, childMode)
+  // An accepted exit cancels placement at once, before navigation is queued (#94).
+  const exit = useStickExit(handoff, owner, childMode, placement.depart)
   const backToPaper = useCallback(() => {
     if (router.canGoBack()) router.back()
     else router.replace({ pathname: '/paper/[id]', params: pictureRouteParams(params) })
   }, [params])
   const close = () => exit(backToPaper)
   useEffect(() => { if (handoff < 0) exit(backToPaper, 'expired') }, [handoff, exit, backToPaper])
-  const dispatch = useCallback((event: StickEvent) => {
-    const before = stickRef.current
-    const next = stickTransition(before, event)
-    stickRef.current = next.state
+  const onTransition = useCallback((before: StickState, next: StickResult) => {
     // Child mode is armed (or disarmed) in the same step as the state, before the locked UI renders.
     if ((before.phase === 'child') !== (next.state.phase === 'child')) setChildMode(next.state.phase === 'child')
-    setStick(next.state)
     if (before.phase === 'adjusting' && (next.state.phase === 'placing' || next.state.phase === 'child')) {
       // The guide as it is right now: `pose` and `opacity` follow it through the UI thread, so they can lag.
       const placed = arPoseFor(readPose(guide), metersPerPointRef.current, arOffsetLimit, fade.read())
@@ -201,15 +201,15 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
     }
     if (next.effect === 'trackingLost') setToast('The picture may have moved. Check it, then lock again.')
     if (next.effect === 'notFound') setToast('Couldn’t find the paper. Try again.')
-    return next
   }, [fade, guide, setChildMode])
+  useLayoutEffect(() => { transition.current = onTransition }, [onTransition])
 
   // Gestures and the fade write shared values; only changes made while adjusting reach ARKit, so a late frame
   // can't move or fade a placed guide.
   const fadeValue = fade.shared
-  const applyOpacity = useCallback((next: number) => { if (canAdjust(stickRef.current.phase)) setOpacity(next) }, [])
+  const applyOpacity = useCallback((next: number) => { if (canAdjust(stickRef.current.phase)) setOpacity(next) }, [stickRef])
   useAnimatedReaction(() => fadeValue.get(), (value, previous) => { if (value !== previous) scheduleOnRN(applyOpacity, value) })
-  const applyPose = useCallback((next: ScreenPose) => { if (canAdjust(stickRef.current.phase)) setPose(next) }, [])
+  const applyPose = useCallback((next: ScreenPose) => { if (canAdjust(stickRef.current.phase)) setPose(next) }, [stickRef])
   useAnimatedReaction(
     () => ({ x: values.x.get(), y: values.y.get(), scale: values.scale.get(), rotation: values.rotation.get() }),
     (next, previous) => { if (previous && (next.x !== previous.x || next.y !== previous.y || next.scale !== previous.scale || next.rotation !== previous.rotation)) scheduleOnRN(applyPose, next) },
@@ -232,12 +232,8 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
     return () => clearTimeout(hide)
   }, [toast])
 
-  const reset = useCallback(() => {
-    dispatch({ type: 'reset' })
-    expectedReset.current += 1
-    setResetRevision(expectedReset.current)
-    setNativeState(initialARNativeState)
-  }, [dispatch])
+  // Reset starts a new placement session and cancels the current attempt on the phone too.
+  const reset = useCallback(() => { dispatch({ type: 'reset' }) }, [dispatch])
 
   useEffect(() => {
     if (readyKey !== guideKey || !target.current) return undefined
@@ -250,7 +246,6 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
         release: releaseCapture,
       })
       if (!uri) return
-      setNativeState(initialARNativeState)
       dispatch({ type: 'reset' })
       setCapture({ key: guideKey, uri })
       setErrorKey(null)
@@ -265,18 +260,11 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
 
   useEffect(() => () => { if (capture) releaseCapture(capture.uri) }, [capture])
 
-  // If the native view never answers this placement attempt, give Lock back instead of waiting forever.
-  useEffect(() => {
-    if (phase !== 'placing') return undefined
-    const attempt = stick.attempt
-    const giveUp = setTimeout(() => dispatch({ type: 'placementTimeout', attempt }), paperTheme.timing.placementTimeoutMs)
-    return () => clearTimeout(giveUp)
-  }, [dispatch, phase, stick.attempt])
-
+  const placeLock = placement.lock
   const lock = useCallback(() => {
-    const next = dispatch({ type: 'lock', placementReady, childModeReady, nativeAttempt: current.placeRevision })
-    if (next.effect === 'waiting') setToast(status.title)
-  }, [childModeReady, current.placeRevision, dispatch, placementReady, status.title])
+    // Waiting: the status says what to do next (find the paper, or let the phone finish a cancellation).
+    if (placeLock().effect === 'waiting') setToast(status.title)
+  }, [placeLock, status.title])
 
   const changePage = useCallback(() => {
     reset()
@@ -334,8 +322,9 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
       <GestureDetector gesture={gesture}>
         <View style={StyleSheet.absoluteFill}>
           {guideUri && handoff >= 0 ? (
-            <TraceBuddyARView
+            <StickARView
               key={guideUri}
+              attach={placement.attach}
               style={StyleSheet.absoluteFill}
               active
               guideImageUri={guideUri}
@@ -347,25 +336,16 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
               offsetYmeters={arPose.offsetYmeters}
               paperWidthMeters={page.widthMeters}
               paperHeightMeters={page.heightMeters}
-              placeRevision={stick.attempt}
-              resetRevision={resetRevision}
+              resetRevision={placement.revisions.resetRevision}
+              placeRequest={placement.revisions.placeRequest}
+              cancelRevision={placement.revisions.cancelRevision}
               handoffIntent={handoff}
               onStateChange={(event) => {
                 if (event.nativeEvent.handoff === 'expired') {
                   exit(backToPaper, 'expired')
                   return
                 }
-                const next = normalizeARNativeState(event.nativeEvent)
-                // Events from an earlier reset or guide belong to another session; ignore them.
-                if (!isCurrentAREvent(next, expectedReset.current, expectedGuide.current.uri)) return
-                setNativeState(next)
-                dispatch({
-                  type: 'tracking',
-                  childModeReady: canEnterARChildMode(next),
-                  trackingOk: next.session === 'running' && next.tracking === 'normal',
-                  placement: next.placement,
-                  nativeAttempt: next.placeRevision,
-                })
+                placement.receive(event.nativeEvent)
               }}
             />
           ) : null}

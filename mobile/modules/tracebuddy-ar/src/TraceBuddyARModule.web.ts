@@ -2,6 +2,11 @@ export function isTraceBuddyARSupported() {
   return false;
 }
 
+/** No native AR view on the web: nothing is ever held. */
+export function holdsARPlacement(): boolean {
+  return false;
+}
+
 export function hasTraceBuddyCamera() {
   return false;
 }

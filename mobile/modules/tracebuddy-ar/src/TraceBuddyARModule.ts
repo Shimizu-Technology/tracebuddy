@@ -2,12 +2,24 @@ import { NativeModule, requireOptionalNativeModule } from 'expo';
 
 declare class TraceBuddyARModule extends NativeModule<Record<string, never>> {
   isSupported(): boolean;
+  holdsPlacement?(view: number, session: number, attempt: number): boolean;
 }
 
 const module = requireOptionalNativeModule<TraceBuddyARModule>('TraceBuddyAR');
 
 export function isTraceBuddyARSupported() {
   return module?.isSupported() ?? false;
+}
+
+/**
+ * Whether the mounted AR view `view` still holds exactly placement `attempt` from its AR session `session`, read
+ * synchronously without waiting for the main thread (#94). A placement answer can still be queued after the phone
+ * lost that hold; child mode starts only if this says yes. False when unknown.
+ */
+export function holdsARPlacement(view: number, session: number, attempt: number): boolean {
+  const holds = module?.holdsPlacement;
+  if (typeof holds !== 'function') return false;
+  return call(() => holds.call(module, view, session, attempt), false) === true;
 }
 
 const camera = requireOptionalNativeModule<{
