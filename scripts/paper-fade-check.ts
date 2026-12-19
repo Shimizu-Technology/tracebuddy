@@ -72,9 +72,9 @@ for (const keepMounted of [false, true]) {
       react: runtime.React,
       'react-native': { AppState: { addEventListener: () => ({ remove() {} }) } },
       '../../data/nativeStorage': {
-        readLocalSetting: async () => { await tick(); return stored },
-        writeLocalSettingInQueue: async (_key: string, raw: string) => { await tick(); stored = raw },
-        queueDrawingPreferencesOperation: createOperationQueue(),
+        readLocalSettingInQueue: async () => { await tick(); return stored },
+        writeLocalSettingInQueue: async (_key: string, raw: string) => { await tick(); stored = raw; return true },
+        queueSettingsOperation: createOperationQueue(),
       },
       '../../data/storageKeys': { savedAlignmentKey: 'tracebuddy.savedAlignment.v1' },
       './paperModel': paperModel,
