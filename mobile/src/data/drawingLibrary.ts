@@ -8,7 +8,7 @@ import { isEmptyLessonAttempt, lessonForSession } from '../features/learn/lesson
 import { deleteLessonDrawingFromLibraryQueue, settleArchivedRestartFromLibraryQueue, settleInterruptedRestarts } from '../features/learn/lessonStorage'
 import { cleanupDrawingImagesInQueue, cleanupOrphanedDrawingImages } from './drawingImageFiles'
 import { previousWorkStorage, queueDrawingPreferencesOperation } from './nativeStorage'
-import { drawingCopy, hasDrawingContent, hasDrawingMarks, isUntouchedDraft } from './drawingSession'
+import { drawingCopy, hasDrawingContent, hasDrawingMarks, isUntouchedDraft, nextEditTime } from './drawingSession'
 import { drawingSignature, holdOpenDrawing, leaseAfterOwnRemoval, leaseRevoked, openDrawingLease } from './previousWork'
 import type { DrawingLease, HeldDrawing, LeaseStatus, UnreadableReportCause } from './previousWork'
 import { drawingImageUris } from './practiceImageCleanup'
@@ -64,6 +64,16 @@ async function writeResetInQueue(blank: SavedPracticeSession, lease: DrawingLeas
     lease.base = reset
     return 'saved'
   }
+}
+
+/** Replay must be able to distinguish this reset from every record the journal could see before the write. */
+async function distinctResetInQueue(blank: SavedPracticeSession) {
+  const copies = await previousWorkStorage.readEveryCopyInQueue(blank.sessionId)
+  const signature = drawingSignature(blank)
+  if (!copies.some((drawing) => drawingSignature(drawing) === signature)) return blank
+  const latest = copies.reduce((time, { createdAt }) => Date.parse(createdAt) > Date.parse(time) ? createdAt : time, blank.createdAt)
+  const resetAt = nextEditTime(latest)
+  return { ...blank, createdAt: resetAt, updatedAt: resetAt }
 }
 
 /** Saves a drawing under a fresh ID. */
@@ -172,13 +182,14 @@ export function startOverDrawing(page: SavedPracticeSession, lease: DrawingLease
       if (blank || !hasDrawingMarks(page) || await isStoredInQueue(page, committed)) return status
       return await previousWorkStorage.keepDeletedInQueue(drawingCopy(page), 'start-over', async () => isCurrent(), Boolean) ? status : 'revoked'
     }
+    const reset = blank && await distinctResetInQueue(blank)
     const outcome = await previousWorkStorage.keepDeletedInQueue(hasDrawingMarks(page) ? page : committed, 'start-over', async () => {
       if (!isCurrent()) return 'revoked'
-      if (blank) return writeResetInQueue(blank, lease, isCurrent)
+      if (reset) return writeResetInQueue(reset, lease, isCurrent)
       if (committed) await previousWorkStorage.deleteSessionInQueue(lease.id, committed)
       leaseAfterOwnRemoval(lease)
       return 'saved'
-    }, (result) => result === 'saved', blank)
+    }, (result) => result === 'saved')
     if (outcome === 'saved') await cleanupDrawingImagesInQueue(drawingImageUris(committed))
     return outcome
   })

@@ -670,6 +670,36 @@ function inject(env: Env, kind: Stop, at: number) {
   else Object.assign(env.faults, { writeFails: fails, setFails: fails, removeFails: fails, copyFails: fails })
   return () => writes
 }
+
+await test('an interrupted second Start over at the same time returns unsaved ink to the lesson', async () => {
+  const start = nativeEnv()
+  const stamped = lessonDrawing([], 1, { lessonFinished: true, stamp: 'star' })
+  const blank = lessonDrawing([], 2, { lessonFinished: true })
+  await saveDrawing(start, stamped)
+  assert.equal(await start.library.startOverDrawing(stamped, openDrawingLease(slotId, stamped), () => true, blank), 'saved')
+
+  for (let at = 3; at <= 10; at += 1) {
+    const env = copyOf(start)
+    const page = { ...blank, strokes: [ink(102)] }
+    // Let the second journal publish, then interrupt a disk operation while the slot is being replaced.
+    let operations = 0
+    const stops = () => itemFiles(env).length === 2 && (operations += 1) >= at
+    Object.assign(env.faults, { readFails: stops, infoFails: stops, writeFails: stops, removeFails: stops })
+    const move = env.fileSystem.moveAsync
+    env.fileSystem.moveAsync = async (paths) => {
+      if (stops()) throw new Error('Process stopped before move')
+      await move(paths)
+    }
+    await env.library.startOverDrawing(page, openDrawingLease(slotId, blank), () => true, blank).catch(() => undefined)
+    assert.ok(operations >= at, `stop at ${at}: reached the interrupted operation`)
+
+    const next = relaunch(env)
+    const { drawing } = await next.lessons.readLessonAttempt(fish)
+    assert.deepEqual(marks(drawing), [102], `stop at ${at}: the interrupted reset returns the ink to the lesson`)
+    assert.deepEqual((await items(next)).map(({ session }) => session.stamp), ['star'], `stop at ${at}: only the first page stays in Recently Deleted`)
+  }
+})
+
 const interrupted: Record<string, { setUp: () => Promise<Env>; run: (env: Env) => Promise<unknown>; before: number[]; after: number[]; step?: number }> = {
   'Delete of a saved drawing': {
     setUp: async () => { const env = nativeEnv(); await saveDrawing(env, { ...picture([1, 2]), sessionId: 'cat' }); return env },

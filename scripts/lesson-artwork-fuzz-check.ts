@@ -265,7 +265,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
     return { kept: items.map(({ session }) => session), env: nativeEnv(env), gallery, learn, pictures, replayed }
   }
 
-  async function check(device: Device, { edits, brought, moved = [], cleared, deleteAll, inBackup }: Outcome, label: string) {
+  async function check(device: Device, { edits, brought, moved = [], cleared, deleteAll, inBackup }: Outcome, label: string, older: boolean) {
     const { env, gallery, learn, pictures, kept, replayed } = await look(device)
     const list = (drawings: readonly SavedPracticeSession[]) => drawings.map((drawing) => `\n  ${show(drawing)}`).join('')
     // Once a Delete all has saved its marker, what existed then goes, whatever an older app did to it since. Everything
@@ -286,10 +286,11 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       const either = [...(to ? [to] : []), ...(from && !saved ? [from] : [])]
       assert.ok(!to || missingFrom(pictures, either).length < either.length, `${label}: no picture has the edited one:${list(either)}\nThere are:${list(pictures)}`)
     }
-    const lost = missingFrom(pictures, [...others.filter((drawing) => !device.replayed.has(drawing)), ...brought])
+    // A probe replays on a copy of the files. Only the older app skips replay on the device itself.
+    const stillKept = (drawing: SavedPracticeSession) => older && device.replayed.has(drawing)
+    const lost = missingFrom(pictures, [...others.filter((drawing) => !stillKept(drawing)), ...brought])
     // Deleted work is in one place: never nowhere, and never in both.
-    // A probe that replayed an interrupted Start over left the real files alone. An older app can still see the old slot.
-    const safe = missingFrom([...pictures, ...kept], [...device.kept, ...moved, ...others.filter((drawing) => device.replayed.has(drawing))].filter((drawing) => !goes(drawing)))
+    const safe = missingFrom([...pictures, ...kept], [...device.kept, ...moved, ...others.filter(stillKept)].filter((drawing) => !goes(drawing)))
     assert.ok(safe.length === 0, `${label}: neither My drawings nor Recently Deleted has all of:${list(safe)}\nMy drawings:${list(pictures)}\nRecently Deleted:${list(kept)}`)
     if (cleared && hasMarks(cleared)) assert.ok(kept.some((item) => isItem(cleared, item)), `${label}: the cleared page is missing from Recently Deleted:${list([cleared])}`)
     const twice = kept.filter((item) => pictures.some((drawing) => isItem(item, drawing)))
@@ -666,7 +667,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
     }
     trace?.(`${label}: ${detail ?? 'done'}`)
     for (const id of device.torn) if (device.files.get(fileOf(id)) !== '{torn') device.torn.delete(id)
-    const pictures = await check(device, outcome, label)
+    const pictures = await check(device, outcome, label, step.kind.startsWith('older'))
     if (device.env.markers().length === 0) device.deleting = undefined
     trace?.(pictures.map((drawing) => `     ${show(drawing)}`).join('\n'))
   }

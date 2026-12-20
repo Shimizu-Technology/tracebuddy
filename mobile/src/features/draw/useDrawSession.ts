@@ -536,8 +536,11 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
           outcome = status === 'current' ? 'saved' : status
           next = { ...reset, sessionId: old.sessionId, title: old.title }
         } else {
-          next = { ...reset, sessionId: old.sessionId, lessonFinished: true }
+          const resetAt = nextEditTime(old.updatedAt)
+          next = { ...reset, sessionId: old.sessionId, lessonFinished: true, createdAt: resetAt, updatedAt: resetAt }
           outcome = await startOverDrawing(old, oldLease, isCurrent, next)
+          // The library can advance the reset time again if a fallback copy still has those dates.
+          if (outcome === 'saved' && oldLease.base) next = JSON.parse(oldLease.base) as SavedPracticeSession
         }
         if (outcome === 'deleted') return markRemoved()
         if (outcome === 'changed') return markChanged()
