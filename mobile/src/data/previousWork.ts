@@ -922,6 +922,7 @@ export function createPreviousWorkStorage(
     admitLibraryInQueue,
     /** Throws while unfinished library work may still change this drawing. In-queue only. */
     admitSessionInQueue: admitInQueue,
+    readEveryCopyInQueue,
     readSessionInQueue,
     readSessionsInQueue,
     listSessionIdsInQueue,
