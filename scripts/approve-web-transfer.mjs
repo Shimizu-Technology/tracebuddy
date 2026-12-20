@@ -6,9 +6,11 @@ export async function approveWebTransfer(page, label) {
     const operands = question.textContent.match(/\d+/g).map(Number)
     return String(operands[0] + operands[1])
   })
-  await page.evaluate(({ sheet, answer }) => {
-    [...document.querySelectorAll(`${sheet} .transfer-choices button`)].find((button) => button.textContent === answer).click()
-  }, { sheet, answer })
+  const choices = `${sheet} .transfer-choices button`
+  const answerIndex = await page.$$eval(choices, (buttons, expected) =>
+    buttons.findIndex((button) => button.textContent.trim() === expected), answer)
+  if (answerIndex === -1) throw new Error(`Missing answer ${answer} in grown-up question`)
+  await page.click(`${choices}:nth-of-type(${answerIndex + 1})`)
   await page.waitForSelector(`${sheet} .primary-button`)
   const actual = await page.$eval(`${sheet} .primary-button`, (button) => button.textContent)
   if (actual !== label) throw new Error(`Expected ${label}, got ${actual}`)

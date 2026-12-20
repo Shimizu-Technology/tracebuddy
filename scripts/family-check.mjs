@@ -2,22 +2,12 @@ import { approveWebTransfer } from './approve-web-transfer.mjs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { launchBrowser, clickByText, closeBrowser, findChromeExecutable, waitForSelector } from './browser-utils.mjs'
+import { launchBrowser, clickByText, closeBrowser, findChromeExecutable, waitForDownload, waitForSelector } from './browser-utils.mjs'
 
 const url = process.env.CHECK_URL || 'http://127.0.0.1:5173'
 
 function assert(condition, message) {
   if (!condition) throw new Error(message)
-}
-
-async function waitForDownload(directory, suffix) {
-  for (let attempt = 0; attempt < 40; attempt += 1) {
-    const files = await fs.readdir(directory)
-    const match = files.find((file) => file.endsWith(suffix) && !file.endsWith('.crdownload'))
-    if (match) return path.join(directory, match)
-    await new Promise((resolve) => setTimeout(resolve, 100))
-  }
-  throw new Error(`Timed out waiting for ${suffix} download`)
 }
 
 const downloadDirectory = await fs.mkdtemp(path.join(os.tmpdir(), 'tracebuddy-family-check-'))
@@ -56,7 +46,7 @@ try {
   await page.click('[data-family-activity-id="guam-memory-map"]')
   assert(await page.$eval('.family-feature h2', (node) => node.textContent?.trim()) === 'Guam Memory Map', 'Selecting an activity did not update the feature')
   assert(await page.$$eval('.family-feature ol li', (steps) => steps.length) === 3, 'Selected activity did not show three steps')
-  await clickByText(page, 'Download SVG')
+  await page.locator('.family-actions ::-p-aria([name="Download SVG"][role="button"])').click()
   await approveWebTransfer(page, 'Download SVG')
   const worksheetPath = await waitForDownload(downloadDirectory, '.svg')
   const worksheet = await fs.readFile(worksheetPath, 'utf8')
@@ -66,7 +56,7 @@ try {
   await waitForSelector(page, '.practice-screen')
   assert(await page.$eval('.practice-header h1', (node) => node.textContent?.trim()) === 'Guam Outline', 'Activity did not open its starter drawing')
   await page.click('.practice-toolbar-more > summary')
-  await clickByText(page, 'Save image')
+  await page.locator('.practice-toolbar-more[open] .primary-button').click()
   await approveWebTransfer(page, 'Download PNG')
   const keepsakePath = await waitForDownload(downloadDirectory, '.png')
   const keepsake = await fs.readFile(keepsakePath)
