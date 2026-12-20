@@ -106,16 +106,19 @@ export default function RecentlyDeletedScreen() {
 
   function restoreMarks(item: RecentlyDeletedItem, title: string) {
     decide('restore-marks', title, async (isCurrent) => {
-      let outcome: RestoreOutcome
+      let outcome: RestoreOutcome | 'changed'
       try { outcome = await restoreDeletedDrawing(item.key, { item, isCurrent }) } catch (error) {
         outcome = isLibraryReplayRepairError(error) && error.reason === 'insufficient-space' ? 'full' : 'failed'
       }
-      outcome = settledRestore(item, outcome, focused.current ? await reload() : undefined)
+      const found = focused.current ? await reload() : undefined
+      if (outcome === 'changed') return outcome
+      outcome = settledRestore(item, outcome, found)
       if (outcome === 'restored') {
         if (focused.current && isCurrent()) receipt.current = restoreMessage(item, outcome)
         return 'done'
       }
-      if (outcome === 'taken' || outcome === 'full') return outcome
+      if (outcome === 'taken') return restoreMessage(item, outcome)
+      if (outcome === 'full') return outcome
       return outcome === 'failed' || outcome === 'unconfirmed' ? 'failed' : 'changed'
     })
   }

@@ -13,7 +13,7 @@ import { drawingSignature, holdOpenDrawing, leaseAfterOwnRemoval, leaseRevoked, 
 import type { DrawingLease, HeldDrawing, LeaseStatus, UnreadableReportCause } from './previousWork'
 import { drawingImageUris } from './practiceImageCleanup'
 import type { LibraryReplayRepairReason } from './libraryReplay'
-import type { RemoveDeletedOutcome, RemoveDeletedTarget, RestoreMarksApproval } from './recentlyDeleted'
+import type { RecoverOutcome, RemoveDeletedOutcome, RemoveDeletedTarget, RestoreMarksApproval } from './recentlyDeleted'
 
 export function readDrawing(sessionId: string) {
   return previousWorkStorage.readPreviousWorkSession(sessionId)
@@ -197,6 +197,8 @@ export function readRecentlyDeleted() {
 }
 
 /** Puts one drawing back where it was, with its lesson's step. Never over another drawing (`taken`). */
+export function restoreDeletedDrawing(key: string): Promise<Exclude<RecoverOutcome, 'changed'>>
+export function restoreDeletedDrawing(key: string, marksApproval: RestoreMarksApproval): Promise<RecoverOutcome>
 export function restoreDeletedDrawing(key: string, marksApproval?: RestoreMarksApproval) {
   return previousWorkStorage.queuePreviousWorkWrite(() =>
     queueDrawingPreferencesOperation(async () => {

@@ -51,7 +51,7 @@ export function recentlyDeletedLabel({ session, deletedAt, reason }: RecentlyDel
 }
 
 /** `failed`: it threw, with `full` when the device has no space for it. `unconfirmed`: and nothing shows where the drawing is now. */
-export type RestoreOutcome = RecoverOutcome | 'failed' | 'full' | 'unconfirmed'
+export type RestoreOutcome = Exclude<RecoverOutcome, 'changed'> | 'failed' | 'full' | 'unconfirmed'
 
 /**
  * What came of a Restore, once the list was read again. That read finishes one that only failed at its last step, and then
@@ -71,12 +71,12 @@ export function restoreMessage({ session }: RecentlyDeletedItem, outcome: Restor
   if (outcome === 'restored') return { title: `${title} is back`, detail: 'You can find it in My drawings.' }
   if (outcome === 'missing') return { title: `${title} isn’t here anymore`, detail: 'Look in My drawings. It may already be back.' }
   if (outcome === 'taken') {
-    return lessonForSession(session.sessionId)
-      ? { title: 'This lesson has a newer drawing', detail: `Both drawings are safe. To bring ${title} back, finish the newer one and choose Draw again, or delete it. Then restore this one.` }
-      : { title: 'A newer drawing is in its place', detail: `Both drawings are safe. To bring ${title} back, delete the newer one from My drawings. Then restore this one.` }
+    const detail = lessonForSession(session.sessionId)
+      ? 'Open the lesson to check its progress. If there’s a newer drawing, finish it and choose Draw again, or delete it. Then try restoring this one again.'
+      : 'Look in My drawings. If there’s a newer drawing in its place, delete that drawing, then try restoring this one again.'
+    return { title: `Couldn’t restore ${title}`, detail }
   }
   if (outcome === 'photo-lost') return { title: `Couldn’t restore ${title}`, detail: 'One of its photos is missing or damaged and can’t be put back. The drawing is still in Recently Deleted.' }
-  if (outcome === 'changed') return { title: 'Recently Deleted changed', detail: 'Check the list before you try again.' }
   if (outcome === 'unconfirmed') return { title: `Couldn’t finish restoring ${title}`, detail: `Look in My drawings and in Recently Deleted. ${checkSpace}.` }
   if (outcome === 'full') return { title: 'This device is full', detail: `${title} is still in Recently Deleted. Free up some space, then try again.` }
   return { title: `Couldn’t restore ${title}`, detail: `It’s still in Recently Deleted. ${checkSpace}.` }

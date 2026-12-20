@@ -5,7 +5,7 @@ import { createGrownUpQuestion } from '../photos/photoSaveFlow'
 import type { GrownUpQuestion } from '../../../../shared/approvalItem'
 
 /** `changed`: the drawing isn't the one that was approved any more. `full`: there is no space to keep it. */
-export type RemovalProblem = 'failed' | 'full' | 'changed' | 'taken'
+export type RemovalProblem = 'failed' | 'full' | 'changed' | { title: string; detail: string }
 
 /** The one drawing the check is about. `remove` acts on exactly the version that was read. */
 export type RemovalTarget = {
@@ -140,10 +140,10 @@ export const recentlyDeletedNote = (kept: boolean) => kept
   : 'Nothing is drawn on it, so it won’t be in Recently Deleted.'
 
 export function removalProblemText(action: RemovalAction, problem: RemovalProblem) {
+  if (typeof problem !== 'string') return problem
   const { failed, untouched } = removalText[action]
   if (isRecoveryDecision(action)) {
     if (problem === 'changed') return { title: 'Recently Deleted changed', detail: 'Go back and check the list before you try again.' }
-    if (problem === 'taken') return { title: 'A newer drawing is in its place', detail: 'Both drawings are safe. Make room in My drawings, then try again.' }
     if (problem === 'full') return { title: 'This device is full', detail: 'Free up some space, then try again.' }
     return { title: failed, detail: 'Go back to Recently Deleted to see what’s still there.' }
   }

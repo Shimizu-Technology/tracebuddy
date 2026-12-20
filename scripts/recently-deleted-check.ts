@@ -8,13 +8,15 @@ import { hasKeepsakeContent } from '../mobile/finishFindModel'
 import { drawingLessonById } from '../shared/lessons/drawingLessons'
 import type { DrawingLesson } from '../shared/lessons/drawingLessons'
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
+import { undatedDrawingTime } from '../mobile/practiceStorageModel'
 import { blankPracticeSource } from '../mobile/src/data/blankPage'
 import * as drawingWork from '../mobile/src/data/drawingWork'
 import { drawingCopy, newDrawing } from '../mobile/src/data/drawingSession'
 import { drawingRecordFileName } from '../mobile/src/data/drawingRecords'
-import { DrawingBackupError } from '../mobile/src/data/drawingBackupModel'
-import { drawingRestoreText } from '../mobile/src/data/drawingRestoreText'
+import * as drawingBackupModel from '../mobile/src/data/drawingBackupModel'
+import * as restoreText from '../mobile/src/data/drawingRestoreText'
 import { parseLessonProgress } from '../mobile/src/data/lessonAttempts'
+import * as libraryRecoveryText from '../mobile/src/data/libraryRecoveryText'
 import { isLibraryReplayRepairError, recentlyDeletedPhotoPrefix, recentlyDeletedPrefix } from '../mobile/src/data/libraryReplay'
 import { makePaperCopyDrawing } from '../mobile/src/data/paperCopyModel'
 import { makePaperKeepsake } from '../mobile/src/data/paperKeepsakeModel'
@@ -38,6 +40,8 @@ import { olderApp } from './older-app'
 import { createHookRuntime, loadHookModule, stubbedModules } from './paper-hook-harness'
 
 const { recentlyDeletedLabel, recentlyDeletedView, restoreMessage } = recentlyDeletedModel
+const { DrawingBackupError } = drawingBackupModel
+const { drawingRestoreText } = restoreText
 const passed: string[] = []
 const failed: string[] = []
 async function test(name: string, run: () => Promise<void> | void) {
@@ -405,7 +409,7 @@ await test('when a newer drawing has the place, both stay, and the lesson keeps 
   const [item] = await items(env)
   assert.equal(await env.library.restoreDeletedDrawing(item.key), 'taken')
   assert.deepEqual([await live(env), await kept(env), stepOf(env)], [[[7]], [[1, 2]], 1])
-  assert.match(restoreMessage(item, 'taken').detail, /Both drawings are safe/)
+  assert.match(restoreMessage(item, 'taken').detail, /choose Draw again, or delete it/)
   // The newer one goes, and the place is free again.
   await env.library.deleteDrawing(slotId)
   assert.equal(await env.library.restoreDeletedDrawing(item.key), 'restored')
@@ -734,6 +738,20 @@ for (const [name, { setUp, run, before, after, step }] of Object.entries(interru
 const share = async (env: Env) => { await withinTurns(env.backupModule('').shareDrawingBackup({ width: 370, height: 564 }), 'backup'); return env.shared.at(-1)! }
 const restore = async (env: Env, json: string) => (await withinTurns(env.backupModule(json).pickAndRestoreDrawingBackup(), 'restore'))!
 
+async function reviewBackup(env: Env, json: string) {
+  const api = env.backupModule(json)
+  const { restoreTransfer } = loadHookModule<typeof import('../mobile/src/features/transfers/backupTransfer')>(
+    'mobile/src/features/transfers/backupTransfer.ts', {
+      '../../data/drawingBackup': api, '../../data/drawingBackupModel': drawingBackupModel,
+      '../../data/drawingRestoreText': restoreText, '../../data/libraryReplay': { isLibraryReplayRepairError },
+      '../../data/libraryRecoveryText': libraryRecoveryText,
+    },
+  )
+  const selection = (await api.pickDrawingBackup(() => true))!
+  const request = restoreTransfer(selection)
+  return { api, selection, request, decision: await request.prepare() }
+}
+
 await test('a backup has nothing from Recently Deleted, and an older one can’t bring it back', async () => {
   const env = nativeEnv()
   const cat = picture([1])
@@ -792,8 +810,7 @@ await test('#109: a backup confirmation queued before the unlink expires even if
   const older = await share(env)
   await env.library.deleteDrawing('cat')
   const [item] = await items(env)
-  const api = env.backupModule(older)
-  const selected = (await api.pickDrawingBackup(() => true))!
+  const { api, selection, request, decision } = await reviewBackup(env, older)
   let atUnlink!: () => void
   let resume!: () => void
   const unlink = new Promise<void>((resolve) => { atUnlink = resolve })
@@ -806,14 +823,47 @@ await test('#109: a backup confirmation queued before the unlink expires even if
   const removing = env.library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true)
   await withinTurns(unlink, 'removal arrives at unlink')
   let committed = false
-  const importing = api.restoreDrawingBackup(selected.backup, () => { committed = true; return true })
-  const rejected = assert.rejects(importing, (error) => error instanceof api.DrawingRestoreNeedsConfirmation)
+  const importing = Promise.resolve(decision.execute(() => { committed = true; return true }))
+  const rejected = assert.rejects(importing, (error) => {
+    assert.ok(error instanceof api.DrawingRestoreNeedsConfirmation)
+    assert.deepEqual(request.failure(error), {
+      title: 'Confirm the restore again',
+      detail: 'A drawing was removed from Recently Deleted. Choose the backup again to review what could come back.',
+    })
+    return true
+  })
   resume()
   assert.equal(await removing, 'removed')
   await rejected
   assert.equal(committed, false)
   assert.deepEqual(await live(env), [])
-  assert.equal((await api.restoreDrawingBackup(selected.backup, () => true))?.added, 1)
+  assert.equal((await api.restoreDrawingBackup(selection.backup, () => true))?.added, 1)
+})
+
+await test('#109: a temporary photo-read stop asks to retry the same backup without removing a readable recovery record', async () => {
+  const env = nativeEnv()
+  env.files.set(chosenFile, png)
+  const drawing = picture([], {
+    sessionId: 'legacy-retry-photo', createdAt: undatedDrawingTime, updatedAt: undatedDrawingTime,
+    source: { ...source, kind: 'upload', drawingId: 'my-photo', uploadedImage: chosenPhoto },
+  })
+  await saveDrawing(env, drawing)
+  const older = await share(env)
+  await env.library.deleteDrawing(drawing.sessionId)
+  env.faults.readFails = (uri) => uri === chosenFile
+  await assert.rejects(env.fileSystem.readAsStringAsync(chosenFile))
+  const { items, unreadable } = await env.library.readRecentlyDeleted()
+  assert.deepEqual([items.map(({ photo }) => photo), unreadable], [['available'], 0])
+  const { request } = await reviewBackup(env, older)
+  // #192 throws this reason for an uncertain photo match without an unreadable recovery record.
+  const receipt = request.failure(new DrawingBackupError('unreadable-deleted'))
+  assert.deepEqual(receipt, {
+    title: 'Could not restore drawings',
+    detail: 'Nothing was restored. A photo couldn’t be read. Try the same backup again.',
+  })
+  assert.doesNotMatch(receipt.detail, /remove|Recently Deleted/i)
+  env.faults.readFails = undefined
+  assert.equal((await restore(env, older)).recentlyDeleted, 1)
 })
 
 await test('#109: a stop at any removal write leaves the reviewed copy intact or gone, with shared photos still usable', async () => {
@@ -888,7 +938,15 @@ await test('#109: removal follows either #108 recovery name and removes only the
       testDevice.files.delete(base)
       testDevice.files.set(newFile, JSON.stringify(marked))
       if (phase !== 'renamed') testDevice.files.set(oldFile, original)
-      if (phase === 'staged') testDevice.files.set(archiveFile + '.pending', JSON.stringify(planned))
+      const unlinks: string[] = []
+      if (phase === 'staged') {
+        testDevice.files.set(archiveFile + '.pending', JSON.stringify(planned))
+        const unlink = testDevice.fileSystem.deleteAsync
+        testDevice.fileSystem.deleteAsync = async (uri) => {
+          unlinks.push(uri)
+          await unlink(uri)
+        }
+      }
       if (phase === 'landed') testDevice.files.set(archiveFile, JSON.stringify(planned))
       if (phase === 'edited') testDevice.files.set(archiveFile, JSON.stringify({ ...planned, strokes: [ink(99)] }))
       if (phase === 'unreadable alias') testDevice.faults.readFails = (uri) => uri === newFile
@@ -904,6 +962,11 @@ await test('#109: removal follows either #108 recovery name and removes only the
       const removal = await testDevice.library.permanentlyRemoveDeleted(target, () => true)
       const changed = phase === 'edited' || phase === 'unreadable alias' || phase === 'new deletion'
       assert.equal(removal, changed ? 'changed' : 'removed', `${phase} from ${target.item.key}`)
+      if (phase === 'staged') {
+        const archiveUnlink = unlinks.indexOf(archiveFile + '.pending')
+        assert.ok(archiveUnlink >= 0 && archiveUnlink < unlinks.indexOf(oldFile),
+          'startup settlement leaves both recovery names intact until the approved removal clears the unfinished write')
+      }
       if (changed) {
         assert.ok(testDevice.files.has(newFile))
         if (phase === 'edited') assert.deepEqual(marks(await testDevice.library.readDrawing(planned.sessionId)), [99])
@@ -1141,13 +1204,52 @@ await test('while something in Recently Deleted can’t be read, a backup restor
     for (const file of damaged) device.files.set(file, '{torn')
     for (const json of [older, JSON.stringify({ ...stepOnly, images: [] })]) {
       const before = JSON.stringify([[...device.kv], [...device.files]].map((entries) => entries.filter(([key]) => !key.includes('picked-'))))
-      const error = await restore(device, json).then(() => null, (cause: unknown) => cause)
+      const { request, decision } = await reviewBackup(device, json)
+      const error = await Promise.resolve(decision.execute(() => true)).then(() => null, (cause: unknown) => cause)
       assert.ok(error instanceof DrawingBackupError && error.reason === 'unreadable-deleted', String(error))
+      assert.deepEqual(request.failure(error), {
+        title: 'Could not restore drawings',
+        detail: 'Nothing was restored. Open Recently Deleted in Grown-ups. Try again there, or remove the unreadable drawing before you restore this backup.',
+      })
       assert.equal(JSON.stringify([[...device.kv], [...device.files]].map((entries) => entries.filter(([key]) => !key.includes('picked-')))), before, 'nothing is written')
       assert.deepEqual([await live(device), stepOf(device)], [[], 0])
     }
   }
   assert.equal((await restore(env, older)).recentlyDeleted, 2, 'a complete list is left out as before')
+})
+
+await test('#109: a repeated delete cannot overwrite an unreadable recovery file', async () => {
+  const env = nativeEnv()
+  const drawing = picture([1], { sessionId: 'cat' })
+  await saveDrawing(env, drawing)
+  await env.library.deleteDrawing(drawing.sessionId)
+  const [file] = itemFiles(env)
+  const other = file.replace(/\.json$/, '.again.json')
+  env.files.set(other, env.files.get(file)!)
+  const before = [env.files.get(file), env.files.get(other)]
+  env.faults.readFails = (uri) => uri === file || uri === other
+  await saveDrawing(env, drawing)
+  await assert.rejects(env.library.deleteDrawing(drawing.sessionId), /An earlier recovery copy could not be read/)
+  assert.deepEqual([env.files.get(file), env.files.get(other)], before)
+  assert.deepEqual(marks(await env.library.readDrawing(drawing.sessionId)), [1])
+})
+
+await test('#109: reopening retires a leftover marks-only plan after its recovery file is gone', async () => {
+  const { env, uri } = await lessonWithPhotos()
+  await env.library.deleteDrawing(slotId)
+  const [mirror] = photoCopies(env)
+  env.files.delete(uri)
+  env.files.delete(mirror)
+  const [item] = await items(relaunch(env))
+  const plan = `${replayRoot}repair/deleted-marks-return-${item.key}`
+  env.faults.removeFails = (path) => path === plan
+  await assert.rejects(env.library.restoreDeletedDrawing(item.key, { item, isCurrent: () => true }))
+  assert.equal(env.files.has(plan), true, 'the interrupted unlink left the actual marks-only plan behind')
+  assert.deepEqual(itemFiles(env), [], 'the recovery item is already gone')
+  const next = relaunch(env)
+  assert.deepEqual(await kept(next), [])
+  assert.equal(next.files.has(plan), false)
+  assert.deepEqual([marks(await next.library.readDrawing(slotId)), stepOf(next), next.files.has(uri)], [[1, 2], 2, false])
 })
 
 await test('1.x Clear drawing: a save that starts while the page is taken away can’t bring it back, and runs again if Clear fails', async () => {
@@ -1571,10 +1673,57 @@ await test('#109: removal warnings explain old backups and the marks decision ex
     const root = sheetIn('ios', { step: 'decide', title: 'Cat', kept: false }, () => undefined, action)
     const text = textOf(root)
     assert.match(text, action === 'restore-marks' ? /Missing photos will be left out/ : /older backup could bring/)
+    assert.doesNotMatch(text, /Nothing is drawn on it, so it won’t be in Recently Deleted/)
     assert.ok(flatten(root).some(({ props }) => props.label === 'Cancel'))
   }
   const notice = recentlyDeletedView({ items: [], unreadable: 1 })
   assert.ok(notice.kind === 'failed' && notice.unreadable && /remove an unreadable drawing/.test(notice.detail))
+})
+
+await test('#109: the recovery sheets give the right next step after a failure, full device or stale decision', () => {
+  for (const [action, title] of [
+    ['remove-forever', 'Couldn’t finish removing this drawing'],
+    ['remove-unreadable', 'Couldn’t finish removing the unreadable drawing'],
+    ['restore-marks', 'Couldn’t finish restoring the marks'],
+  ] as const) {
+    for (const [problem, heading, detail] of [
+      ['failed', title, 'Go back to Recently Deleted to see what’s still there.'],
+      ['full', 'This device is full', 'Free up some space, then try again.'],
+      ['changed', 'Recently Deleted changed', 'Go back and check the list before you try again.'],
+    ] as const) {
+      const tree = sheetIn('ios', { step: 'problem', problem }, () => undefined, action)
+      const visible = flatten(tree).filter(({ type }) => type === 'Text').map(({ props }) => props.children)
+      assert.deepEqual(visible, [heading, detail], `${action} ${problem}`)
+    }
+  }
+})
+
+await test('#109: marks-only restore reuses lesson-aware guidance when the lesson advanced without a newer drawing', async () => {
+  const { env, uri } = await lessonWithPhotos()
+  await env.library.deleteDrawing(slotId)
+  env.kv.set(learningProgressKey, JSON.stringify({ ...parseLessonProgress(env.kv.get(learningProgressKey)!), stepByLessonId: { [fish.id]: 3 } }))
+  env.files.delete(uri)
+  for (const mirror of photoCopies(env)) env.files.delete(mirror)
+  const { list, sheet, turns } = mountRecentlyDeleted(relaunch(env))
+  await turns(() => list().data.length === 1)
+  const [item] = list().data
+  const restoreMarks = flatten(list().renderItem({ item })).find(({ props }) => props.label === 'Restore marks without the photo')
+  assert.ok(restoreMarks)
+  ;(restoreMarks.props.onPress as () => void)()
+  const { flow } = sheet().check
+  await turns(() => flow.state.step === 'question')
+  const state = flow.state
+  assert.equal(state.step, 'question')
+  flow.answer(state.question.id, state.question.answer)
+  assert.equal(await flow.decide(), false)
+  const tree = sheetIn('ios', sheet().check.state, () => undefined, 'restore-marks')
+  const visible = flatten(tree).filter(({ type }) => type === 'Text').map(({ props }) => props.children)
+  const message = restoreMessage(item, 'taken')
+  assert.deepEqual(visible, [message.title, message.detail])
+  assert.match(message.detail, /If there’s a newer drawing, finish it and choose Draw again, or delete it/)
+  assert.doesNotMatch(textOf(tree), /Both drawings are safe|Make room/)
+  assert.equal(await env.library.readDrawing(slotId), null)
+  assert.equal(stepOf(env), 3)
 })
 
 if (failed.length) {
