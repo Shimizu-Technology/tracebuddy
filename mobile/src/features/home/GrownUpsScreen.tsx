@@ -95,7 +95,7 @@ export default function GrownUpsScreen() {
           <ArtistChoice level={level} onPick={(value) => void pick(value)} />
           <View style={styles.section}>
             <Text variant="heading" accessibilityRole="header">Recently Deleted</Text>
-            <Text tone="muted">Bring back a drawing that was deleted or started over. Drawings stay there until you bring them back.</Text>
+            <Text tone="muted">Bring back a drawing that was deleted or started over, or remove it for good.</Text>
             <Button label="Open Recently Deleted" target="adult" variant="secondary" disabled={transferDisabled}
               onPress={() => router.push('/recently-deleted')} />
           </View>

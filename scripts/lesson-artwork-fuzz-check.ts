@@ -1,6 +1,7 @@
 // Random sequences on two devices against the one rule for lesson artwork (lessonArtworkInvariant.ts): a mark a child made
 // is never removed from every picture on a device unless the child removed it, by undo or erase, on that picture. Delete and
 // Start over take a picture to Recently Deleted (#107): afterwards it is there or in My drawings, whole, and never in both.
+// A lesson that has started again since isn't touched when the older work comes back, which makes one picture (#108).
 // Each picture is checked whole: its strokes in order (also the ones under an eraser), their lesson steps, where its stickers
 // are, what their photos show, and its stamp.
 // The real storage, lesson, library and backup modules run over in-memory fakes. A relaunch is a fresh set of modules.
@@ -135,12 +136,13 @@ const show = (drawing: SavedPracticeSession) =>
 // --- A run -------------------------------------------------------------------------------------------------------------------
 type Env = ReturnType<typeof nativeEnv>
 const kinds = ['draw', 'draw on', 'sticker', 'move', 'stamp', 'undo', 'clear', 'erase', 'redraw', 'finish', 'again', 'delete', 'start over', 'recover', 'delete all', 'color', 'edit archive', 'rub archive', 'undo archive', 'photo', 'photo on archive', 'lose photo',
-  'back up', 'older back up', 'damaged back up', 'restore', 'restore twice', 'older draw', 'older finish', 'older again', 'older color', 'older step', 'relaunch', 'clock', 'tear', 'mend'] as const
+  'back up', 'older back up', 'damaged back up', 'restore', 'restore twice', 'older draw', 'older finish', 'older again', 'older color', 'older step', 'relaunch', 'clock', 'tear', 'mend', 'recover through'] as const
 type Kind = typeof kinds[number]
 const weights: Record<Kind, number> = {
   draw: 10, 'draw on': 4, sticker: 2, move: 2, stamp: 3, undo: 4, clear: 1, erase: 3, redraw: 2, finish: 6, again: 9, delete: 4, 'start over': 3, recover: 6, 'delete all': 1, color: 6, 'edit archive': 5, 'rub archive': 2, 'undo archive': 2, photo: 3, 'photo on archive': 2, 'lose photo': 1,
   'back up': 12, 'older back up': 3, 'damaged back up': 2, restore: 16, 'restore twice': 4,
   'older draw': 3, 'older finish': 1, 'older again': 2, 'older color': 2, 'older step': 2, relaunch: 3, clock: 5, tear: 1, mend: 2,
+  'recover through': 0, // Only in the sequences that `makeSteps` adds at the end.
 }
 /** `read kept`: one drawing in Recently Deleted can't be compared with My drawings, so it stays unsettled (#107). */
 type Unread = 'read slot' | 'read archive' | 'read photo' | 'look' | 'read kept'
@@ -173,7 +175,7 @@ type Outcome = {
   /** The drawings in the file a restore read. If it finished an earlier Delete all first, it can bring deleted ones back. */
   inBackup?: SavedPracticeSession[]
 }
-const totals = { steps: 0, restores: 0, conflicts: 0, faults: 0, learnBlocked: 0, deletedAll: 0, deleteAllStopped: 0, deleteAllNotRecorded: 0, deleteAllUnread: 0, drawnBeforeDeleteAll: 0, keptThroughDeleteAll: 0, recentlyDeleted: 0, recovered: 0, placeTaken: 0, leftOut: 0, keptUnread: 0 }
+const totals = { steps: 0, restores: 0, conflicts: 0, faults: 0, learnBlocked: 0, deletedAll: 0, deleteAllStopped: 0, deleteAllNotRecorded: 0, deleteAllUnread: 0, drawnBeforeDeleteAll: 0, keptThroughDeleteAll: 0, recentlyDeleted: 0, recovered: 0, copied: 0, recoveredThrough: 0, placeTaken: 0, leftOut: 0, keptUnread: 0 }
 
 const at = <T>(list: readonly T[], pick: number) => list[Math.floor(pick * list.length)] as T | undefined
 const copyOf = ({ kv, files }: { kv: Map<string, string>; files: Map<string, string> }) => nativeEnv({ kv: new Map(kv), files: copyFiles(files) })
@@ -227,6 +229,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
   clock = RealDate.parse('2026-03-01T00:00:00.000Z')
   const clocks = [clock, clock]
   ids = 0
+  photoAt.clear() // IDs start over too, so another run's photo can have the same address.
   let mark = 100
   const devices = [0, 1].map((): Device => {
     const env = nativeEnv()
@@ -369,12 +372,49 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       totals.recentlyDeleted += 1
       return show(page)
     }
-    if (kind === 'recover') {
-      const item = at((await library.readRecentlyDeleted()).items, pick)
+    if (kind === 'recover' || kind === 'recover through') {
+      const { items } = await library.readRecentlyDeleted()
+      // The second stays with the lesson's own drawing, which is what can meet a newer one.
+      const item = at(kind === 'recover' ? items : items.filter(({ session }) => session.sessionId === slotId), pick)
       if (!item) return 'nothing to recover'
       const stepBefore = progressOf(env).stepByLessonId[fish.id]
-      const recovered = await library.restoreDeletedDrawing(item.key)
-      if (recovered === 'taken') totals.placeTaken += 1
+      /** Every byte of the lesson: its drawing and all that is saved about its progress. */
+      const lesson = ({ files, kv } = device) => JSON.stringify([files.get(fileOf(slotId)), kv.get(previousWorkSessionKey(slotId)), kv.get(learningProgressKey)])
+      // As it is once a backup restore that stopped earlier is finished, which comes before anything else in the library.
+      const settled = copyOf(device)
+      await settled.library.readRecentlyDeleted()
+      const lessonBefore = lesson({ ...device, files: settled.files, kv: settled.kv })
+      let recovered: string
+      if (kind === 'recover') recovered = await library.restoreDeletedDrawing(item.key)
+      else {
+        // It can stop anywhere. Then the same app, or a relaunched one, tries twice more with what the screen showed.
+        const archives = async (each: Env) => (await each.native.previousWorkStorage.loadPreviousWorkSessions()).filter(({ sessionId }) => sessionId !== slotId)
+        const before = await archives(settled)
+        recovered = await library.restoreDeletedDrawing(item.key).catch(() => 'stopped')
+        for (const name of Object.keys(env.faults)) delete env.faults[name as keyof Env['faults']]
+        env.fileSystem.getFreeDiskStorageAsync = async () => 1e9
+        faultPassed = true
+        const next = pickToo < 0.5 ? env : nativeEnv(device)
+        for (let again = 0; again < 2; again += 1) {
+          const outcome = await withinTurns(next.library.restoreDeletedDrawing(item.key), 'Restore again')
+          assert.notEqual(outcome, 'taken')
+          if (recovered === 'stopped') recovered = outcome
+        }
+        const added = (await archives(next)).filter(({ sessionId }) => !before.some((known) => known.sessionId === sessionId))
+        assert.ok(added.length <= 1, `recovering it three times made ${added.length} pictures`)
+        if (recovered === 'missing') recovered = added.length || lesson() === lessonBefore ? 'copied' : 'restored'
+        totals.recoveredThrough += 1
+      }
+      if (recovered === 'taken') {
+        totals.placeTaken += 1
+        assert.notEqual(item.session.sessionId, slotId, 'a lesson that started again never stops the older work from coming back')
+      }
+      if (recovered === 'copied') {
+        totals.copied += 1
+        outcome.brought.push(item.session)
+        assert.equal(lesson(), lessonBefore, 'the lesson stays exactly as it was')
+        return `as a picture: ${show(item.session)}`
+      }
       if (recovered !== 'restored') return recovered
       totals.recovered += 1
       outcome.brought.push(item.session)
@@ -664,10 +704,35 @@ function makeSteps(seed: number): Step[] {
     steps.push(extra('draw'), extra('finish'), extra('again'), extra('draw'), extra('delete'), extra('draw'))
     for (let left = 2; left > 0; left -= 1) steps.push(extra(at(['delete', 'start over'] as const, also())!, { kind: 'read kept', at: 1 }), ...(also() < 0.5 ? [extra('recover')] : []))
   }
+  // From numbers of its own again: the lesson is deleted and starts again, and recovering the older work is interrupted, with
+  // backups from before and after that read in between, on this device or the other one (#108).
+  const recovery = randomNumbers(seed ^ 0x2f6b1c3d)
+  if (recovery() < 0.4) {
+    const on = recovery() < 0.5 ? 0 : 1
+    const extra = (kind: Kind, fault?: Fault, device: 0 | 1 = on): Step => ({ kind, device, pick: recovery(), ...(fault ? { fault } : {}) })
+    const stops = (): Fault | undefined => recovery() < 0.7 ? { kind: at(['stop', 'stop', 'one', 'lost', 'full'] as const, recovery())!, at: 1 + Math.floor(recovery() * 10) } : undefined
+    const other = on ? 0 : 1
+    const backUp = () => extra(at(['back up', 'back up', 'older back up'] as const, recovery())!)
+    steps.push(extra('draw'), extra('draw'), backUp())
+    // The older work is also a picture on the other device, where the lesson went on.
+    if (recovery() < 0.5) steps.push({ ...extra('restore', undefined, other), pick: 0 }, extra('finish', undefined, other), extra('again', undefined, other), extra('draw', undefined, other), extra('back up', undefined, other))
+    steps.push(extra('delete'), extra('draw'))
+    if (recovery() < 0.3) steps.push(extra('finish'), extra('again', stops()), ...(recovery() < 0.7 ? [extra('draw')] : []))
+    if (recovery() < 0.3) steps.push(backUp())
+    for (let left = 1 + Math.floor(recovery() * 3); left > 0; left -= 1) {
+      steps.push(extra(at(['recover', 'recover through', 'restore', 'restore twice', 'again', 'delete', 'draw'] as const, recovery())!, stops()))
+    }
+    steps.push(extra('recover through', stops()), extra('restore'))
+  }
   return steps
 }
 /** Sequences that failed once, and that the seeds missed then. */
 const fixed: Step[][] = [
+  // A recovered copy whose file couldn't leave Recently Deleted, and a backup restore that went ahead meanwhile (#108).
+  makeSteps(600771),
+  [{ kind: 'draw', device: 1, pick: 0.8482553428038955 }, { kind: 'older back up', device: 1, pick: 0.2907012680079788 }, { kind: 'delete', device: 1, pick: 0.5802898476831615 },
+    { kind: 'draw', device: 1, pick: 0.354408782441169 }, { kind: 'recover', device: 1, pick: 0.30438933172263205, fault: { kind: 'stop', at: 7 } },
+    { kind: 'restore twice', device: 1, pick: 0.0975422493647784, fault: { kind: 'stop', at: 3 } }],
   // After Start over, the lesson's new page has only an eraser and a photo on it, and Restore went over it (#107).
   [{ kind: 'photo', device: 0, pick: 0.18205421091988683 }, { kind: 'clear', device: 0, pick: 0.33705593668855727 }, { kind: 'start over', device: 0, pick: 0.151399168651551 },
     { kind: 'erase', device: 0, pick: 0.43419800978153944 }, { kind: 'recover', device: 0, pick: 0.39552523801103234 }],
@@ -717,6 +782,19 @@ if (replay) {
     if (!await failureOf(steps)) continue
     failures += 1
     await report(steps, 'A fixed sequence loses a mark or gets stuck')
+  }
+  // Seed 951467 has a sticker whose photo's file is gone, at an address where an earlier seed had a photo.
+  const neverThere = new Set<string>()
+  const lookUp = photoAt.get.bind(photoAt)
+  photoAt.get = (uri) => { if (!photoAt.has(uri)) neverThere.add(uri); return lookUp(uri) }
+  await run(makeSteps(951467))
+  photoAt.get = lookUp
+  assert.ok(neverThere.size > 0)
+  for (const uri of neverThere) photoAt.set(uri, photoFiles[0])
+  const after = await failureOf(makeSteps(951467))
+  if (after) {
+    failures += 1
+    console.error(`A seed depends on the photos of the one before it\n${after.stack}`)
   }
   for (let seed = Number(first); seed < Number(first) + Number(count) && failures < 3; seed += 1) {
     const steps = makeSteps(seed)
