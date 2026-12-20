@@ -329,6 +329,35 @@ A cancelled placement must lose all authority on the phone and on the screen. Th
 
 Pass if no cancelled placement ever reappears or enters child mode, every waiting state says what to do next, and an intentional unlock and relock still works.
 
+### 9. Find the right drawing tomorrow (#106)
+
+Verify on a real iPhone (~390 pt width) and iPad (~1280 pt landscape) in both portrait and landscape, at default text size and iOS Larger Accessibility Sizes (200%+), and with VoiceOver enabled:
+
+- **Reopen all three destinations after relaunch (and the next day):**
+  - Save an ordinary drawing (with strokes and a Done stamp), draw partway through a lesson (for example Fish step 2), and keep a snapped paper keepsake photo.
+  - Force-quit and relaunch TraceBuddy (and repeat on a later calendar day).
+  - From Home (`Keep going` and the `My drawings` preview) and from `My drawings`, reopen each item:
+    - The unfinished lesson opens directly in the lesson player at its saved step with prior strokes intact (no flash of the ordinary Draw screen).
+    - The ordinary drawing opens in Draw with its saved strokes, guide opacity, and stamp intact.
+    - The paper keepsake opens in the photo viewer with the saved photo, `Save to Photos`, `Trace again`, and `Close`.
+  - Confirm yesterday's drawings show their saved date rather than `Just now`.
+- **Favorites, search, and return paths:**
+  - Heart a subject on Home, enter a search query, open `My drawings` or a drawing, and press `Back`.
+  - Confirm favorites survive relaunch and reopen, `Back` returns to the exact collection that opened the item (`Home` or `My drawings`), and Home's search query stays intact on return.
+- **Distinct states and Retry:**
+  - Open `My drawings` on a fresh install: verify the empty state explains how to start (`Pick a picture`).
+  - Confirm loading shows `Loading your drawings…` with `Back` reachable.
+  - Exercise an unreadable-item fixture and a failed-load / low-storage condition if available in a test build: confirm unreadable-item and failed-load messages are distinct, saved photos are never deleted, and `Try again` stays in `My drawings` without jumping to Home or flashing empty.
+- **Canceled actions and discarded photos:**
+  - In `On paper`, snap a photo and tap `Retake`, or leave review before keeping it; in `Drawing options`, release `Delete` early or cancel the confirmation.
+  - Relaunch and confirm no discarded photo or canceled action ever appears in Home or `My drawings`.
+- **390 pt / 1280 pt layout, large text, and VoiceOver:**
+  - Switch to Larger Accessibility Sizes (200%+) in portrait and landscape on iPhone and iPad.
+  - Confirm `My drawings` stacks its header and adjusts columns (1 column on 390 pt phones) so captions never clip, `Keep going` and `My drawings` cards on Home wrap cleanly, and `PaperKeepsakeScreen` scrolls its buttons beside/below the photo so `Close`, `Save to Photos`, and `Trace again` remain reachable.
+  - With VoiceOver on, swipe through Home `RecentWork`, `My drawings` tiles, `DrawingMenu`, and `PaperKeepsakeScreen`: confirm each tile announces its title, lesson/photo type, date, and the custom `Drawing options` rotor action, and that error/recovery notices announce politely with reachable `Try again` and `Go back` controls.
+
+Pass if every saved picture reopens at the right screen after relaunch and the next day, favorites and return paths survive, discarded photos never return, and every control stays reachable under large text and VoiceOver.
+
 ## Browser-specific notes
 
 ### iOS Safari
