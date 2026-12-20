@@ -536,13 +536,13 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   /// file. JavaScript hears only the request and the size. A still that is late for its request is zeroed.
   func capturePaper(requestId: String, promise: Promise) {
     let store = TraceBuddyPaperReviewStore.shared
-    guard let generation = holding, showingLiveFrames, store.mayCapture(requestId, from: .camera) else {
+    guard let generation = holding, showingLiveFrames, let pending = store.expectStill(requestId, from: .camera) else {
       promise.reject("ERR_CAMERA_NOT_READY", "The camera is not ready")
       return
     }
     let runs = coordinator.engine.runs
     let revision = runs.stillRevision
-    coordinator.engine.captureFrame(generation: generation, revision: revision, orientation: videoOrientation) { result in
+    coordinator.engine.captureFrame(generation: generation, revision: revision, orientation: videoOrientation, pending: pending) { result in
       Task { @MainActor [weak self] in
         switch result {
         case .success(let pixels):

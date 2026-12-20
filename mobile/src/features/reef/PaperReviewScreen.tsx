@@ -1,5 +1,6 @@
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
 import { useCallback, useEffect, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { AccessibilityInfo, ActivityIndicator, AppState, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import type { GestureResponderEvent, LayoutChangeEvent, ViewStyle } from 'react-native'
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
@@ -8,6 +9,7 @@ import type { NativeCameraEvent, TraceBuddyCameraHandle } from '../../../modules
 import TraceBuddyCameraView from '../../../modules/tracebuddy-ar/src/TraceBuddyCameraView'
 import { TraceBuddyPaperReviewView } from '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
 import type { PaperReviewPart } from '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
+import type { GrownUpQuestion } from '../../../../shared/approvalItem'
 import { reefPaperEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
 import { CheckIcon, LockIcon } from '../../ui/icons'
@@ -20,8 +22,7 @@ import { CornerHandles, CornerMarks, LoupeRim } from '../sideFit/FitOverlay'
 import { frameToView, insideFrame, loupe, loupeCenter, viewToFrame } from '../sideFit/sideFitGeometry'
 import type { Rect } from '../sideFit/sideFitGeometry'
 import { takePaperEntry } from './paperEntry'
-import { previewFailed, readImageFrame, readViewState, shownPreview } from './paperReviewContract'
-import type { PaperViewReport } from './paperReviewContract'
+import { readImageFrame, readViewState } from './paperReviewContract'
 import { PaperReviewFlow, returnsToPlay } from './paperReviewModel'
 import type { CameraEvent, PaperEnd, PaperGesture, PaperReviewState, Point } from './paperReviewModel'
 import { createPaperReviewPort, onPaperReviewEnded, paperSyntheticAllowed } from './paperReviewNative'
@@ -62,8 +63,6 @@ export default function PaperReviewScreen() {
   const [overlay, setOverlay] = useState<Size | null>(null)
   const [drag, setDrag] = useState<Drag | null>(null)
   const [cornerProblem, setCornerProblem] = useState(false)
-  // The latest report from each review part, per request.
-  const [reports, setReports] = useState<PaperViewReport[]>([])
   const held = useRef<{ index: number; grab: Point } | null>(null)
 
   const leave = useCallback(() => {
@@ -102,25 +101,21 @@ export default function PaperReviewScreen() {
     }
   }, [entry, leave]))
 
-  // VoiceOver hears what changed without moving to it: a wrong answer, a checked page or a cleared photo.
+  // VoiceOver hears what changed without moving to it: a question, a wrong answer, a checked page or a cleared photo.
+  const recheck = state.step === 'review' ? state.recheck : null
   const spoken = state.step === 'check' && state.wrong ? `That isn’t right. Try this one: ${state.question.text.replace('+', 'plus')}`
-    : state.step === 'approved' ? 'Page checked'
-      : state.step === 'ended' && !returnsToPlay(state) ? `The photo was cleared. ${endedText[state.reason] ?? ''}` : null
+    : recheck ? `${recheck.wrong ? 'That isn’t right. ' : ''}Grown-ups only. ${recheck.question.text.replace('+', 'plus')}`
+      : state.step === 'approved' ? 'Page checked'
+        : state.step === 'ended' && !returnsToPlay(state) ? `The photo was cleared. ${endedText[state.reason] ?? ''}` : null
   useEffect(() => {
     if (spoken) AccessibilityInfo.announceForAccessibility(spoken)
   }, [spoken])
 
-  // The hold wakes only once the page and all four edges show one preview version of this exact crop.
-  const review = state.step === 'review' ? state : null
-  const shown = review ? shownPreview(reports, review.requestId, review.crop.revision) : null
-  useEffect(() => {
-    if (review && shown && review.preview !== shown) flow?.previewShown(review.requestId, review.crop.revision, shown)
-  }, [flow, review, shown])
-
+  // Every page and edge report goes to the flow, which wakes the hold only while all five show one preview version
+  // of this exact crop.
   function report({ nativeEvent }: { nativeEvent: unknown }) {
     const read = readViewState(nativeEvent)
-    if (!read) return
-    setReports((list) => [...list.filter((other) => other.requestId === read.requestId && other.part !== read.part), read])
+    if (read) flow?.previewReport(read)
   }
 
   const contentWidth = Math.max(1, Math.min(760, window.width - insets.left - insets.right - 2 * theme.space.lg))
@@ -194,6 +189,28 @@ export default function PaperReviewScreen() {
     )
   }
 
+  /** The grown-up question: before the photo, and again when "Use this page" was activated with VoiceOver. */
+  function question(asked: { question: GrownUpQuestion; wrong: boolean }, why: string, answer: (questionId: number, choice: number) => void, after?: ReactNode) {
+    const { question: { id, text, choices }, wrong } = asked
+    return <View style={styles.question}>
+      <Text variant="heading" accessibilityRole="header">Grown-ups only</Text>
+      <Text tone="muted">{why}</Text>
+      <Text variant="title" style={styles.center} accessibilityLabel={text.replace('+', 'plus')}>{text}</Text>
+      <Text style={[styles.center, !wrong && styles.reserved]} accessibilityLiveRegion={wrong ? 'polite' : 'none'}
+        accessibilityElementsHidden={!wrong} importantForAccessibility={wrong ? 'auto' : 'no-hide-descendants'}>
+        That isn’t right. Try this one.
+      </Text>
+      <View style={styles.choices}>
+        {choices.map((choice, slot) => (
+          <View key={`answer-${slot}`} style={styles.choiceSlot}>
+            <Button label={String(choice)} target="adult" variant="secondary" onPress={() => answer(id, choice)} />
+          </View>
+        ))}
+      </View>
+      {after}
+    </View>
+  }
+
   function body() {
     switch (state.step) {
       case 'closed': return <>
@@ -207,23 +224,9 @@ export default function PaperReviewScreen() {
         {backButton}
       </>
       case 'check': return <>
-        <Text variant="heading" accessibilityRole="header">Grown-ups only</Text>
-        <Text tone="muted">{state.after === 'retake' ? 'Answer again to take a new photo.'
+        {question(state, state.after === 'retake' ? 'Answer again to take a new photo.'
           : state.after === 'source' ? 'Answer again to use the other picture.'
-            : 'A grown-up answers this first. Nothing has been taken yet.'}</Text>
-        <Text variant="title" style={styles.center} accessibilityLabel={state.question.text.replace('+', 'plus')}>{state.question.text}</Text>
-        <Text style={[styles.center, !state.wrong && styles.reserved]} accessibilityLiveRegion={state.wrong ? 'polite' : 'none'}
-          accessibilityElementsHidden={!state.wrong} importantForAccessibility={state.wrong ? 'auto' : 'no-hide-descendants'}>
-          That isn’t right. Try this one.
-        </Text>
-        <View style={styles.choices}>
-          {state.question.choices.map((choice, slot) => {
-            const questionId = state.question.id
-            return <View key={`answer-${slot}`} style={styles.choiceSlot}>
-              <Button label={String(choice)} target="adult" variant="secondary" onPress={() => flow?.answer(questionId, choice)} />
-            </View>
-          })}
-        </View>
+            : 'A grown-up answers this first. Nothing has been taken yet.', (questionId, choice) => flow?.answer(questionId, choice))}
         {paperSyntheticAllowed && (
           <Button label={state.source === 'synthetic' ? 'Use the camera' : 'Use a test page'} target="adult" variant="secondary"
             onPress={() => flow?.changeSource(state.source === 'synthetic' ? 'camera' : 'synthetic')} />
@@ -332,7 +335,6 @@ export default function PaperReviewScreen() {
         const page = { width: pageWidth, height: pageWidth / aspect }
         const strip = { width: Math.min(contentWidth, pageWidth * 2.5), height: edgeDepth }
         const column = { width: edgeDepth, height: page.height * 2 }
-        const failed = previewFailed(reports, state.requestId, crop.revision)
         const part = (name: PaperReviewPart, label: string, style: ViewStyle) => (
           <View key={name} style={[styles.frame, style]} accessible accessibilityRole="image" accessibilityLabel={label}>
             <TraceBuddyPaperReviewView requestId={state.requestId} part={name} revision={crop.revision} style={StyleSheet.absoluteFill}
@@ -349,15 +351,19 @@ export default function PaperReviewScreen() {
           <Text variant="heading" accessibilityRole="header">Check the page</Text>
           <Text tone="muted">Look along every edge. If a hand, a face or anything else is on the page, retake the photo.</Text>
           {part('page', 'The page, cropped', page)}
-          {failed && <Text accessibilityLiveRegion="polite">The page couldn’t be shown. Move the corners or retake the photo.</Text>}
+          {state.failed && <Text accessibilityLiveRegion="polite">The page couldn’t be shown. Move the corners or retake the photo.</Text>}
           {part(edges[0].part, edges[0].label, strip)}
           {part(edges[1].part, edges[1].label, strip)}
           <View style={styles.columns}>
             {part(edges[2].part, edges[2].label, column)}
             {part(edges[3].part, edges[3].label, column)}
           </View>
-          {!state.preview && !failed && <Text tone="muted" accessibilityLiveRegion="polite">Getting the page ready…</Text>}
-          <PaperHold label="Use this page" glyph={CheckIcon} disabled={state.confirming || failed || !state.preview} onGesture={confirm} />
+          {!state.preview && !state.failed && <Text tone="muted" accessibilityLiveRegion="polite">Getting the page ready…</Text>}
+          {state.recheck ? question(state.recheck, 'Answer to use this page.',
+            (questionId, choice) => flow?.answerRecheck(questionId, choice),
+            <Button label="Not now" target="adult" variant="quiet" onPress={() => flow?.cancelRecheck()} />) : (
+            <PaperHold label="Use this page" glyph={CheckIcon} disabled={state.confirming || state.failed || !state.preview} onGesture={confirm} />
+          )}
           <Button label="Move the corners" target="adult" variant="secondary" disabled={state.confirming} onPress={() => flow?.adjust()} />
           {retakeButton}
           {cancelButton}
@@ -394,6 +400,7 @@ const styles = StyleSheet.create({
   state: { gap: theme.space.md, alignItems: 'center', padding: theme.space.lg },
   center: { textAlign: 'center' },
   reserved: { opacity: 0 },
+  question: { gap: theme.space.md },
   choices: { flexDirection: 'row', flexWrap: 'wrap', gap: theme.space.md, justifyContent: 'center' },
   choiceSlot: { minWidth: 96 },
 })

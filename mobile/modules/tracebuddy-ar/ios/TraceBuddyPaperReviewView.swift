@@ -45,8 +45,7 @@ final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
   func setPart(_ name: String) {
     let next = Part(rawValue: name) ?? .frame
     guard next != part else { return }
-    // The part this view drew before is no longer on screen.
-    if !requestId.isEmpty, let shown = TraceBuddyPaperPart(rawValue: part.rawValue) { store.hidden(requestId, part: shown) }
+    // The vault moves this view's place from the part it drew before to the new one.
     part = next
     refresh()
   }
@@ -63,49 +62,44 @@ final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
     refresh()
   }
 
-  /// Draw what is current now, or nothing. A page or edge needs its crop revision (revision 0 is "not set yet": props
-  /// arrive one at a time) and reports the preview version it drew, so a confirmation can name what was seen.
+  /// Draw what the vault says is current now, or nothing, and report it (TraceBuddyPaperVault.present decides both:
+  /// what is on screen, the revision and preview version it names, and the crop to start off the main thread).
   func refresh() {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     defer { CATransaction.commit() }
     // The store hears willResignActive before applicationState changes.
-    guard window != nil, store.appActive, bounds.width > 0, bounds.height > 0 else { return clear("concealed") }
-    guard !requestId.isEmpty, store.isCurrent(requestId) else { return clear("missing") }
-    if part == .frame {
-      guard let pixels = store.frame(requestId) else { return clear("missing") }
-      let rect = Self.fit(CGSize(width: pixels.width, height: pixels.height), in: bounds)
+    let visible = window != nil && bounds.width > 0 && bounds.height > 0
+    let shown = store.present(self, id: requestId, part: part.rawValue, revision: revision, visible: visible)
+    if let pixels = shown.pixels {
+      let size = CGSize(width: pixels.width, height: pixels.height)
       picture.contents = pixels.image
-      picture.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-      picture.frame = rect
-      placeLoupe(pixels, picture: rect)
-      emitFrame(rect)
-      return emitState("showing", preview: nil)
-    }
-    guard revision > 0 else { return clear("waiting") }
-    guard let (pixels, version) = store.page(requestId, revision: revision), let shown = TraceBuddyPaperPart(rawValue: part.rawValue) else {
-      return clear("failed")
-    }
-    let size = CGSize(width: pixels.width, height: pixels.height)
-    picture.contents = pixels.image
-    loupe.isHidden = true
-    if part == .page {
-      picture.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-      picture.frame = Self.fit(size, in: bounds)
+      if part == .frame {
+        let rect = Self.fit(size, in: bounds)
+        picture.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+        picture.frame = rect
+        placeLoupe(pixels, picture: rect)
+        emitFrame(rect)
+      } else {
+        loupe.isHidden = true
+        loupePicture.contents = nil
+        if part == .page {
+          picture.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+          picture.frame = Self.fit(size, in: bounds)
+        } else {
+          picture.contentsRect = Self.band(part, page: size, view: bounds.size)
+          picture.frame = bounds
+        }
+      }
     } else {
-      picture.contentsRect = Self.band(part, page: size, view: bounds.size)
-      picture.frame = bounds
+      picture.contents = nil
+      loupePicture.contents = nil
+      loupe.isHidden = true
     }
-    store.displayed(requestId, revision: revision, version: version, part: shown)
-    emitState("showing", preview: version)
-  }
-
-  private func clear(_ state: String) {
-    picture.contents = nil
-    loupePicture.contents = nil
-    loupe.isHidden = true
-    if !requestId.isEmpty, let shown = TraceBuddyPaperPart(rawValue: part.rawValue) { store.hidden(requestId, part: shown) }
-    emitState(state, preview: nil)
+    if let report = shown.report, shown.key != lastState {
+      lastState = shown.key
+      onReviewState(report)
+    }
   }
 
   private func placeLoupe(_ pixels: TraceBuddyPaperPixels, picture rect: CGRect) {
@@ -142,14 +136,6 @@ final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
     default:
       return CGRect(x: 0, y: 0, width: 1, height: 1)
     }
-  }
-
-  private func emitState(_ state: String, preview: String?) {
-    guard !requestId.isEmpty else { return }
-    let key = "\(requestId)|\(part.rawValue)|\(revision)|\(state)|\(preview ?? "")"
-    guard key != lastState else { return }
-    lastState = key
-    onReviewState(TraceBuddyPaperBridge.viewState(id: requestId, part: part.rawValue, revision: revision, state: state, preview: preview))
   }
 
   private func emitFrame(_ rect: CGRect) {

@@ -167,13 +167,116 @@ enum TraceBuddyPaperPart: String, CaseIterable {
   case page, top, right, bottom, left
 }
 
+/// Stops one crop that is being made off the main thread. The vault cancels it the moment the request, the crop or
+/// the app state it was made for changes; the resampler checks it between rows.
+final class TraceBuddyPaperCropTicket: @unchecked Sendable {
+  private let lock = NSLock()
+  private var cancelled = false
+
+  var isCancelled: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return cancelled
+  }
+
+  func cancel() {
+    lock.lock()
+    defer { lock.unlock() }
+    cancelled = true
+  }
+}
+
+/// The camera's still between its two callbacks: AVFoundation delivers the processed photo, then, a moment or a long
+/// suspension later, says the capture finished. The copy waits here, registered with the vault under its request, so
+/// ending that request (cancel, retake, resign, background) wipes it at once instead of at the second callback.
+/// Thread-safe: the camera calls `hold` and `finish` on its own queue, the vault `revoke` on the main thread.
+final class TraceBuddyPaperPendingStill<Frame: TraceBuddyWipeable>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var frame: Frame?
+  private var revoked = false
+  private var finished = false
+
+  var isRevoked: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return revoked
+  }
+
+  /// The processed photo. Wiped at once if the request is already gone, the capture is over or one is already held.
+  func hold(_ frame: Frame) {
+    lock.lock()
+    let keep = !revoked && !finished && self.frame == nil
+    if keep { self.frame = frame }
+    lock.unlock()
+    if !keep { frame.wipe() }
+  }
+
+  /// The request ended: wipe what is held now, and anything that arrives later.
+  func revoke() {
+    lock.lock()
+    revoked = true
+    let held = frame
+    frame = nil
+    lock.unlock()
+    held?.wipe()
+  }
+
+  /// The capture finished. Hands the photo over once, unless it failed. A revoked still holds nothing to hand over.
+  func finish(failed: Bool) -> Frame? {
+    lock.lock()
+    finished = true
+    let held = frame
+    frame = nil
+    lock.unlock()
+    if !failed { return held }
+    held?.wipe()
+    return nil
+  }
+
+  var isDone: Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return revoked || finished
+  }
+}
+
+/// A crop to make off the main thread: the photo, the corners, and the ticket that stops it.
+struct TraceBuddyPaperCropJob<Frame>: @unchecked Sendable {
+  let id: String
+  let revision: Int
+  let frame: Frame
+  let quad: TraceBuddyPaperQuad
+  let ticket: TraceBuddyPaperCropTicket
+}
+
+/// What one review view should draw now, and the state it reports to JavaScript (nil: no request to report for).
+struct TraceBuddyPaperPresentation<Frame> {
+  let pixels: Frame?
+  let state: String
+  let preview: String?
+  let report: [String: Any]?
+  /// A crop the caller starts off the main thread; `TraceBuddyPaperVault.cropped` takes its result.
+  let crop: TraceBuddyPaperCropJob<Frame>?
+
+  /// What changed since the last report, for a view that reports only changes.
+  var key: String { report.map { "\($0["requestId"] ?? "")|\($0["part"] ?? "")|\($0["revision"] ?? "")|\(state)|\(preview ?? "")" } ?? "" }
+}
+
 /// The ledger and every bitmap it holds. Whatever a request, crop or preview drops is wiped here, on every path: end
 /// (cancel, retake, source change, Finish, failure), a replacing request, a refused photo, a new crop, resigning
-/// active and the background. The store only adds UIKit around it. A confirmation counts only for the exact preview
-/// version whose page and four edges the views reported drawing for that crop.
+/// active and the background, including a photo still in the camera's hands and a crop still being made. The page
+/// preview is made off the main thread (`present` hands out the job, `cropped` takes the result), so ending never
+/// waits for it. A confirmation counts only for the exact preview version whose page and four edges are on screen.
 struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
   private(set) var ledger: TraceBuddyPaperRequestLedger<Frame>
-  private(set) var preview: (id: String, revision: Int, version: String, pixels: Frame, shown: Set<TraceBuddyPaperPart>)?
+  /// The finished preview of one crop revision, and which view (by identity) shows each part of it.
+  private(set) var preview: (id: String, revision: Int, version: String, pixels: Frame, shown: [TraceBuddyPaperPart: ObjectIdentifier])?
+  /// The crop being made now, if any.
+  private(set) var rendering: (id: String, revision: Int, ticket: TraceBuddyPaperCropTicket)?
+  /// A revision whose crop couldn't be made, so views say so instead of trying again.
+  private var failed: (id: String, revision: Int)?
+  /// Stills between the camera's two callbacks, by request.
+  private var pending: [(id: String, still: TraceBuddyPaperPendingStill<Frame>)] = []
 
   init(appActive: Bool) {
     ledger = TraceBuddyPaperRequestLedger(appActive: appActive)
@@ -197,8 +300,18 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
     return true
   }
 
+  /// Where the camera keeps this request's still until its capture finishes; nil when no photo may be taken.
+  mutating func expectStill(_ id: String, from source: TraceBuddyPaperSource) -> TraceBuddyPaperPendingStill<Frame>? {
+    guard ledger.mayCapture(id, from: source) else { return nil }
+    pending.removeAll { $0.still.isDone }
+    let still = TraceBuddyPaperPendingStill<Frame>()
+    pending.append((id, still))
+    return still
+  }
+
   /// False: too late or not wanted, and the frame is already wiped.
   mutating func deposit(_ id: String, from source: TraceBuddyPaperSource, frame: Frame) -> Bool {
+    pending.removeAll { $0.still.isDone }
     guard ledger.deposit(id, from: source, frame: frame) else {
       frame.wipe()
       return false
@@ -214,33 +327,61 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
     return true
   }
 
-  /// The page-only preview of exactly this crop revision and its version, made once by `make`. Nil for any other.
-  mutating func preview(_ id: String, revision: Int, version: () -> String, make: (Frame, TraceBuddyPaperQuad) -> Frame?) -> (pixels: Frame, version: String)? {
-    guard appActive, let quad = ledger.quad(id, revision: revision), let frame = ledger.frame(id) else { return nil }
-    if let preview, preview.id == id, preview.revision == revision { return (preview.pixels, preview.version) }
+  /// One view's part of the review: what it draws and reports. `viewer` is the view's identity, so a part counts as
+  /// on screen only while the view that drew it still shows it. A page or edge of a revision with no preview yet
+  /// starts its crop (returned in `crop`) and waits.
+  mutating func present(_ viewer: ObjectIdentifier, id: String, part name: String, revision: Int, visible: Bool) -> TraceBuddyPaperPresentation<Frame> {
+    func shown(_ state: String, _ pixels: Frame? = nil, preview: String? = nil, crop: TraceBuddyPaperCropJob<Frame>? = nil) -> TraceBuddyPaperPresentation<Frame> {
+      let report = id.isEmpty ? nil : TraceBuddyPaperBridge.viewState(id: id, part: name, revision: revision, state: state, preview: preview)
+      return TraceBuddyPaperPresentation(pixels: pixels, state: state, preview: preview, report: report, crop: crop)
+    }
+    guard let part = TraceBuddyPaperPart(rawValue: name) else {
+      // The whole photo, while the corners move.
+      hide(viewer)
+      guard visible, appActive else { return shown("concealed") }
+      guard !id.isEmpty, let frame = frame(id) else { return shown("missing") }
+      return shown("showing", frame)
+    }
+    guard visible, appActive else { hide(viewer); return shown("concealed") }
+    guard !id.isEmpty, ledger.isCurrent(id) else { hide(viewer); return shown("missing") }
+    // Revision 0 is "not set yet": props arrive one at a time.
+    guard revision > 0 else { hide(viewer); return shown("waiting") }
+    if let current = preview, current.id == id, current.revision == revision {
+      hide(viewer)
+      preview?.shown[part] = viewer
+      return shown("showing", current.pixels, preview: current.version)
+    }
+    hide(viewer)
+    if let failed, failed.id == id, failed.revision == revision { return shown("failed") }
+    if let rendering, rendering.id == id, rendering.revision == revision { return shown("waiting") }
+    guard let quad = ledger.quad(id, revision: revision), let frame = ledger.frame(id) else { return shown("failed") }
     dropPreview()
-    guard let pixels = make(frame, quad) else { return nil }
-    let made = version()
-    preview = (id, revision, made, pixels, [])
-    return (pixels, made)
+    let ticket = TraceBuddyPaperCropTicket()
+    rendering = (id, revision, ticket)
+    return shown("waiting", crop: TraceBuddyPaperCropJob(id: id, revision: revision, frame: frame, quad: quad, ticket: ticket))
   }
 
-  /// A view drew `part` of this preview version.
-  mutating func displayed(_ id: String, revision: Int, version: String, part: TraceBuddyPaperPart) {
-    guard appActive, let current = preview, current.id == id, current.revision == revision, current.version == version else { return }
-    preview?.shown.insert(part)
-  }
-
-  /// A view stopped drawing `part`.
-  mutating func hidden(_ id: String, part: TraceBuddyPaperPart) {
-    guard preview?.id == id else { return }
-    preview?.shown.remove(part)
+  /// A crop finished. True when it is now the preview (or a failure to show); a crop for anything that has since
+  /// changed is wiped and dropped.
+  mutating func cropped(_ job: TraceBuddyPaperCropJob<Frame>, pixels: Frame?, version: String) -> Bool {
+    guard let current = rendering, current.ticket === job.ticket, !job.ticket.isCancelled, appActive,
+          ledger.quad(job.id, revision: job.revision) != nil else {
+      pixels?.wipe()
+      return false
+    }
+    rendering = nil
+    if let pixels {
+      preview = (job.id, job.revision, version, pixels, [:])
+    } else {
+      failed = (job.id, job.revision)
+    }
+    return true
   }
 
   /// The grown-up's hold, for the exact corners, revision and preview version that is on screen in full.
   mutating func confirm(_ id: String, revision: Int, quad: TraceBuddyPaperQuad, version: String) -> Bool {
     guard let current = preview, current.id == id, current.revision == revision, current.version == version,
-          current.shown == Set(TraceBuddyPaperPart.allCases) else { return false }
+          Set(current.shown.keys) == Set(TraceBuddyPaperPart.allCases) else { return false }
     return ledger.confirm(id, revision: revision, quad: quad)
   }
 
@@ -249,7 +390,8 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
   mutating func beginPrompt(_ id: String) -> Bool { ledger.beginPrompt(id) }
   mutating func promptAnswered(_ id: String) -> Bool { ledger.promptAnswered(id) }
 
-  /// The request this ended, already wiped. The preview is wiped either way: nothing stays drawable while inactive.
+  /// The request this ended, already wiped (with any still waiting for it). Everything drawable goes either way:
+  /// nothing shows while inactive. A request kept through its own camera prompt has no still: none is taken then.
   mutating func resignedActive() -> String? {
     let ended = ledger.resignedActive()
     wipe(ended)
@@ -266,13 +408,24 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
     return ended?.id
   }
 
+  /// A view no longer shows the part it showed.
+  private mutating func hide(_ viewer: ObjectIdentifier) {
+    guard let shown = preview?.shown else { return }
+    preview?.shown = shown.filter { $0.value != viewer }
+  }
+
   private mutating func wipe(_ request: TraceBuddyPaperRequest<Frame>?) {
     guard let request else { return }
     request.frame?.wipe()
-    if preview?.id == request.id { dropPreview() }
+    // Revoked stills hold nothing; they leave the list at the next request's photo.
+    for entry in pending where entry.id == request.id { entry.still.revoke() }
+    if preview?.id == request.id || rendering?.id == request.id || failed?.id == request.id { dropPreview() }
   }
 
   private mutating func dropPreview() {
+    rendering?.ticket.cancel()
+    rendering = nil
+    failed = nil
     preview?.pixels.wipe()
     preview = nil
   }

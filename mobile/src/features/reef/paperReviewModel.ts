@@ -1,5 +1,7 @@
 import { createGrownUpQuestion } from '../../../../shared/approvalItem'
 import type { GrownUpQuestion } from '../../../../shared/approvalItem'
+import { previewFailed, shownPreview } from './paperReviewContract'
+import type { PaperViewReport } from './paperReviewContract'
 
 // A grown-up photographs a paper drawing and checks a page-only crop before anything of it can reach the reef (#128).
 // A private trial behind EXPO_PUBLIC_REEF_PAPER. This file has no React Native imports so the scripts can drive it.
@@ -8,9 +10,11 @@ import type { GrownUpQuestion } from '../../../../shared/approvalItem'
 // question, and only the right answer asks the native camera package for a request: an unguessable ID that names the
 // photo, which stays in native memory. JavaScript holds only that ID, the crop corners, revisions and approvals.
 //
-// - The crop confirmation is a second, separate decision: a hold of at least `paperHoldMs` or the accessible activate
-//   action, on the page-only preview with its magnified edges. A tap never confirms anything, and nothing can be
-//   confirmed until native code has drawn that exact crop's preview: the confirmation names its preview version.
+// - The crop confirmation is a second, separate decision: a hold of at least `paperHoldMs` on the page-only preview
+//   with its magnified edges. The accessible activation (VoiceOver's double-tap, the actions rotor) can't approve on
+//   its own, since anyone can make one: it asks the grown-up question again, for that same crop and preview, and
+//   only the right answer confirms. A tap never confirms anything, and nothing can be confirmed while native code
+//   isn't showing that exact crop's page and four edges: the confirmation names the preview version they all show.
 // - Moving a corner makes a new crop revision and clears both approvals (the crop's and, from #129, the result's).
 // - Retake, a source change, cancel, finishing, backgrounding or an interruption ends the request. Native code erases
 //   the photo and every preview of it, and starting again needs a fresh question.
@@ -33,6 +37,7 @@ export type CameraProblem = 'none' | 'failed'
 export type CameraEvent = 'starting' | 'live' | 'none' | 'failed' | 'blocked' | 'interrupted' | 'denied'
 
 type Request = { requestId: string; source: PaperSource }
+export type Recheck = { question: GrownUpQuestion; wrong: boolean; revision: number; preview: string }
 type Photo = Request & { frame: PaperFrame; crop: PaperCrop; approvals: PaperApprovals }
 
 export type PaperReviewState =
@@ -47,8 +52,12 @@ export type PaperReviewState =
   /** `missed`: the last shot didn't work (nothing was kept), so say so beside Take photo. */
   | (Request & { step: 'camera'; live: boolean; capturing: boolean; missed: boolean; problem: CameraProblem | null })
   | (Photo & { step: 'crop' })
-  /** `preview`: the preview version whose page and four edges native code has drawn for this crop, or null until then. */
-  | (Photo & { step: 'review'; confirming: boolean; preview: string | null })
+  /**
+   * `reports`: the latest report from each part for this crop. `preview`: the version the page and all four edges show
+   * now, or null whenever they don't all agree. `failed`: the page couldn't be made. `recheck`: the grown-up question
+   * an accessible activation asked, bound to the crop revision and preview version it was asked for.
+   */
+  | (Photo & { step: 'review'; confirming: boolean; reports: readonly PaperViewReport[]; preview: string | null; failed: boolean; recheck: Recheck | null })
   /** The crop is confirmed. #129 continues from here with the postcard or cutout and its own final confirmation. */
   | (Photo & { step: 'approved' })
   | { step: 'ended'; reason: PaperEnd }
@@ -117,6 +126,11 @@ const requestSteps = new Set<PaperReviewState['step']>(['permission', 'camera', 
 
 function requestOf(state: PaperReviewState): Request | null {
   return requestSteps.has(state.step) ? state as PaperReviewState & Request : null
+}
+
+/** Just the photo's own fields, so a step never carries another step's (a review's reports into the corners). */
+function photoFields(photo: Photo): Photo {
+  return { requestId: photo.requestId, source: photo.source, frame: photo.frame, crop: photo.crop, approvals: photo.approvals }
 }
 
 function photoOf(state: PaperReviewState): (Photo & { step: 'crop' | 'review' | 'approved' }) | null {
@@ -258,7 +272,7 @@ export class PaperReviewFlow {
   /** A new crop revision: both approvals go, and the grown-up is back to adjusting the corners. */
   private setPhoto(photo: Photo, revision: number, quad: Quad) {
     const operation = ++this.operation
-    const next: Photo = { requestId: photo.requestId, source: photo.source, frame: photo.frame, crop: { revision, quad }, approvals: { crop: null, result: null } }
+    const next: Photo = { ...photoFields(photo), crop: { revision, quad }, approvals: { crop: null, result: null } }
     this.set({ step: 'crop', ...next })
     void this.deps.port!.setCrop(next.requestId, revision, quad).then((saved) => {
       if (!saved && operation === this.operation && this.requestId === next.requestId) this.end('failed')
@@ -275,19 +289,25 @@ export class PaperReviewFlow {
     return true
   }
 
-  /** From the corners to the page-only preview with its magnified edges. */
+  /** From the corners to the page-only preview with its magnified edges, which starts unseen every time. */
   checkPage() {
     const state = this.current
     if (state.step !== 'crop' || !validQuad(state.crop.quad)) return
-    this.set({ ...state, step: 'review', confirming: false, preview: null })
+    this.set({ ...photoFields(state), step: 'review', confirming: false, reports: [], preview: null, failed: false, recheck: null })
   }
 
-  /** Native code drew this preview version of this crop's page and four edges. Only then can it be confirmed. */
-  previewShown(requestId: string, revision: number, preview: string) {
+  /**
+   * One review part's report from native code. The hold wakes only while the page and all four edges show one
+   * preview version of this exact crop, and sleeps again the moment one stops (concealed, missing, waiting, failed).
+   */
+  previewReport(report: PaperViewReport) {
     const state = this.current
-    if (state.step !== 'review' || state.requestId !== requestId || state.crop.revision !== revision || !preview || state.preview === preview) return
-    if (state.confirming) return
-    this.set({ ...state, preview })
+    if (state.step !== 'review' || report.requestId !== state.requestId || report.revision !== state.crop.revision) return
+    const reports = [...state.reports.filter((other) => other.part !== report.part), report]
+    const preview = shownPreview(reports, state.requestId, state.crop.revision)
+    // A question asked for another preview (or none) no longer stands.
+    const recheck = state.recheck && state.recheck.preview === preview ? state.recheck : null
+    this.set({ ...state, reports, preview, failed: previewFailed(reports, state.requestId, state.crop.revision), recheck })
   }
 
   /** Back to the corners without changing them. */
@@ -295,22 +315,57 @@ export class PaperReviewFlow {
     const state = this.current
     if (state.step !== 'review' || state.confirming) return
     this.operation += 1
-    this.set({ ...state, step: 'crop', approvals: { crop: null, result: null } })
+    this.set({ ...photoFields(state), step: 'crop', approvals: { crop: null, result: null } })
   }
 
+  /**
+   * The grown-up's hold on "Use this page" confirms the crop. The accessible activation only asks the grown-up
+   * question again, bound to this crop and preview (`answerRecheck`). A tap does nothing.
+   */
   confirmCrop(gesture: PaperGesture) {
     const state = this.current
-    if (state.step !== 'review' || state.confirming || !state.preview || !isDeliberate(gesture, this.deps.holdMs) || !this.deps.port) return false
+    if (state.step !== 'review' || state.confirming || state.recheck || !state.preview || !this.deps.port) return false
+    if (gesture.kind === 'accessibility') {
+      this.questions += 1
+      const question = createGrownUpQuestion(this.questions, this.deps.random)
+      this.set({ ...state, recheck: { question, wrong: false, revision: state.crop.revision, preview: state.preview } })
+      return true
+    }
+    if (gesture.kind !== 'hold' || !isDeliberate(gesture, this.deps.holdMs)) return false
+    this.sendConfirmation(state, state.preview)
+    return true
+  }
+
+  /** The answer to the question the accessible activation asked. Only the right one, for the same crop and preview, confirms. */
+  answerRecheck(questionId: number, choice: number) {
+    const state = this.current
+    if (state.step !== 'review' || !state.recheck || state.recheck.question.id !== questionId || state.confirming) return
+    const { recheck } = state
+    if (choice !== recheck.question.answer) {
+      this.questions += 1
+      this.set({ ...state, recheck: { ...recheck, question: createGrownUpQuestion(this.questions, this.deps.random), wrong: true } })
+      return
+    }
+    if (recheck.revision !== state.crop.revision || recheck.preview !== state.preview) return this.set({ ...state, recheck: null })
+    this.sendConfirmation({ ...state, recheck: null }, recheck.preview)
+  }
+
+  /** Not now: back to the page, nothing confirmed. */
+  cancelRecheck() {
+    const state = this.current
+    if (state.step === 'review' && state.recheck) this.set({ ...state, recheck: null })
+  }
+
+  private sendConfirmation(state: PaperReviewState & { step: 'review' }, preview: string) {
     const operation = ++this.operation
-    const { requestId, crop, preview } = state
+    const { requestId, crop } = state
     this.set({ ...state, confirming: true })
-    void this.deps.port.confirmCrop(requestId, crop.revision, crop.quad, preview).then((confirmed) => {
+    void this.deps.port!.confirmCrop(requestId, crop.revision, crop.quad, preview).then((confirmed) => {
       const now = this.current
       if (operation !== this.operation || now.step !== 'review' || now.requestId !== requestId || now.crop.revision !== crop.revision) return
       if (!confirmed) return this.end('failed')
-      this.set({ ...now, step: 'approved', approvals: { crop: crop.revision, result: null } })
+      this.set({ ...photoFields(now), step: 'approved', approvals: { crop: crop.revision, result: null } })
     }, () => { if (operation === this.operation) this.end('failed') })
-    return true
   }
 
   /**
@@ -319,7 +374,8 @@ export class PaperReviewFlow {
    */
   confirmResult(gesture: PaperGesture, result: string) {
     const state = this.current
-    if (state.step !== 'approved' || state.approvals.crop !== state.crop.revision || !result || !isDeliberate(gesture, this.deps.holdMs)) return false
+    // A timed hold only: #129 gives the accessible activation its own grown-up question here too.
+    if (state.step !== 'approved' || state.approvals.crop !== state.crop.revision || !result || gesture.kind !== 'hold' || !isDeliberate(gesture, this.deps.holdMs)) return false
     this.set({ ...state, approvals: { crop: state.approvals.crop, result } })
     return true
   }

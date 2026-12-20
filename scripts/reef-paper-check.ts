@@ -7,6 +7,8 @@ import { PaperReviewFlow, defaultQuad, isDeliberate, paperEntryAllowed, paperHol
 import type {
   PaperAccess, PaperCapture, PaperEnd, PaperGesture, PaperReviewPort, PaperReviewState, PaperSource, Quad,
 } from '../mobile/src/features/reef/paperReviewModel.ts'
+import ts from 'typescript'
+
 import { createHookRuntime, loadHookModule } from './paper-hook-harness.ts'
 
 // The grown-up paper review (#128). The flow runs against an in-memory synthetic port in place of the camera and the
@@ -16,6 +18,18 @@ import { createHookRuntime, loadHookModule } from './paper-hook-harness.ts'
 const title = (message: string) => console.log(`✓ ${message}`)
 const read = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
 const settle = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
+
+/** A plain .ts module (no JSX, so `<T>` stays a type) with its imports answered from `modules`. */
+function loadPlainModule<T>(file: string, modules: Record<string, unknown>) {
+  const { outputText } = ts.transpileModule(read(file), { fileName: file, compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2022, esModuleInterop: true } })
+  const module = { exports: {} as T }
+  const require = (name: string) => {
+    if (!(name in modules)) throw new Error(`${file} imports ${name}, which the check doesn't provide`)
+    return modules[name]
+  }
+  new Function('require', 'module', 'exports', outputText)(require, module, module.exports)
+  return module.exports
+}
 
 type Deferred<T> = { promise: Promise<T>; resolve: (value: T) => void }
 function deferred<T>(): Deferred<T> {
@@ -175,11 +189,20 @@ async function toReview(flow: PaperReviewFlow) {
   show(flow)
 }
 
-/** What the screen does once all five native parts report the same preview version. */
+/** The five native parts each report showing the same preview version, as the screen hands their reports on. */
 function show(flow: PaperReviewFlow) {
   const { requestId, revision, preview } = (flow as unknown as { deps: { port: SyntheticPort } }).deps.port.showPreview()
-  flow.previewShown(requestId, revision, preview)
+  for (const part of contract.previewParts) flow.previewReport({ requestId, part, revision, state: 'showing', preview })
   assert.ok(flow.state.step === 'review' && flow.state.preview === preview)
+  return preview
+}
+
+/** The question on screen (review's recheck or the check step), answered right or wrong. */
+function answerRecheck(flow: PaperReviewFlow, right: boolean) {
+  const state = flow.state
+  if (state.step !== 'review' || !state.recheck) throw new Error('no recheck question')
+  const { question } = state.recheck
+  flow.answerRecheck(question.id, right ? question.answer : question.choices.find((choice) => choice !== question.answer)!)
 }
 
 async function toApproved(flow: PaperReviewFlow) {
@@ -260,10 +283,18 @@ async function toApproved(flow: PaperReviewFlow) {
   assert.equal(flow.state.step, 'review')
   assert.ok(!port.calls.some((call) => call.startsWith('confirm')), 'native code is never asked to confirm a tap')
   assert.equal(port.current?.confirmed, undefined)
-  assert.ok(flow.confirmCrop(voiceOver), 'VoiceOver’s activate action is the accessible hold')
+  // One accessible activation (VoiceOver's double-tap) never approves: it only asks the grown-up question again.
+  assert.ok(flow.confirmCrop(voiceOver))
   await settle()
-  assert.equal(flow.state.step, 'approved')
+  assert.ok(flow.state.step === 'review' && flow.state.recheck !== null, 'the grown-up question, not an approval')
+  assert.equal(flow.confirmCrop(voiceOver), false, 'nor does a second one')
+  assert.ok(!port.calls.some((call) => call.startsWith('confirm')), 'native code is never asked')
+  assert.equal(port.current?.confirmed, undefined)
+  answerRecheck(flow, true)
+  await settle()
+  assert.equal(flow.state.step, 'approved', 'the right answer confirms')
   assert.equal(flow.confirmResult(tap, 'postcard-1'), false, 'nor the final confirmation (#129)')
+  assert.equal(flow.confirmResult(voiceOver, 'postcard-1'), false, 'which needs a timed hold until #129 asks its own question')
   title('a child tap can’t open the review, answer for a grown-up or confirm a crop')
 }
 
@@ -327,22 +358,45 @@ async function toApproved(flow: PaperReviewFlow) {
   assert.equal(flow.confirmCrop(hold), false, 'no preview on screen yet')
   assert.ok(!port.calls.some((call) => call.startsWith('confirm')), 'native code is never asked')
   const shown = port.showPreview()
-  flow.previewShown('00000000-0000-4000-8000-000000000999', shown.revision, shown.preview)
-  flow.previewShown(shown.requestId, shown.revision + 1, shown.preview)
-  flow.previewShown(shown.requestId, shown.revision, '')
+  const send = (part: contract.PaperViewPart, state: contract.PaperViewState, extra: Partial<contract.PaperViewReport> = {}) =>
+    flow.previewReport({ requestId: shown.requestId, part, revision: shown.revision, state, ...(state === 'showing' ? { preview: shown.preview } : {}), ...extra })
+  for (const part of contract.previewParts) send(part, 'showing', { requestId: '00000000-0000-4000-8000-000000000999' })
+  for (const part of contract.previewParts) send(part, 'showing', { revision: shown.revision + 1 })
   assert.ok(flow.state.step === 'review' && flow.state.preview === null, 'another request’s or revision’s preview doesn’t count')
-  flow.previewShown(shown.requestId, shown.revision, shown.preview)
+  for (const part of ['page', 'top', 'right', 'bottom'] as const) send(part, 'showing')
+  assert.ok(flow.state.step === 'review' && flow.state.preview === null, 'four of five parts')
+  send('left', 'showing', { preview: '22222222-2222-4222-8222-222222222222' })
+  assert.ok(flow.state.step === 'review' && flow.state.preview === null, 'mixed versions')
+  send('left', 'showing')
+  assert.ok(flow.state.step === 'review' && flow.state.preview === shown.preview, 'all five agree: the hold wakes')
+  send('left', 'concealed', { revision: shown.revision + 1 })
+  send('top', 'missing', { requestId: '00000000-0000-4000-8000-000000000999' })
+  assert.ok(flow.state.step === 'review' && flow.state.preview === shown.preview, 'a report for another revision or request changes nothing')
+  // An edge that stops showing puts the hold back to sleep until all five agree again (Codex review 2, P2 4).
+  for (const lost of ['concealed', 'missing', 'waiting', 'failed'] as const) {
+    send('left', lost)
+    assert.ok(flow.state.step === 'review' && flow.state.preview === null, `left edge ${lost}: asleep`)
+    assert.equal(flow.confirmCrop(hold), false, `left edge ${lost}: nothing to confirm`)
+    send('left', 'showing')
+    assert.ok(flow.state.step === 'review' && flow.state.preview === shown.preview, `left edge back after ${lost}: awake`)
+  }
+  send('page', 'failed')
+  assert.ok(flow.state.step === 'review' && flow.state.failed && flow.state.preview === null, 'a page that failed says so')
+  send('page', 'showing')
+  assert.ok(flow.state.step === 'review' && !flow.state.failed && flow.state.preview === shown.preview, 'failed, then showing: awake')
   assert.ok(flow.confirmCrop(hold))
   await settle()
   assert.equal(flow.state.step, 'approved')
 
-  // Back to the corners: the next review starts unseen again, even with no corner moved.
+  // Back to the corners: the next review starts unseen again, even with no corner moved and the same native preview.
   const again = setup()
   await toReview(again.flow)
   again.flow.adjust()
   again.flow.checkPage()
-  assert.ok(again.flow.state.step === 'review' && again.flow.state.preview === null)
-  assert.equal(again.flow.confirmCrop(hold), false)
+  assert.ok(again.flow.state.step === 'review' && again.flow.state.preview === null && again.flow.state.reports.length === 0)
+  assert.equal(again.flow.confirmCrop(hold), false, 'reopened: asleep until the new views report')
+  show(again.flow)
+  assert.ok(again.flow.confirmCrop(hold), 'awake once they have')
 
   // Native code holds to the version: one the views didn't draw is refused.
   const stale = setup()
@@ -368,12 +422,7 @@ async function toApproved(flow: PaperReviewFlow) {
   assert.equal(contract.previewFailed(recovered, id, 3), false, 'failed, then showing: not failed any more')
   assert.equal(contract.shownPreview(recovered, id, 3), v1, 'and the hold wakes')
   assert.equal(contract.previewFailed([...allShowing, reportOf('page', 'failed')], id, 3), true)
-  // The screen keeps the hold asleep until then and feeds the model only what shownPreview found.
-  const screen = read('mobile/src/features/reef/PaperReviewScreen.tsx')
-  assert.match(screen, /disabled=\{state\.confirming \|\| failed \|\| !state\.preview\}/)
-  assert.match(screen, /const shown = review \? shownPreview\(reports, review\.requestId, review\.crop\.revision\) : null/)
-  assert.equal((screen.match(/onReviewState=\{report\}/g) ?? []).length, 1, 'every page and edge view reports')
-  title('a crop can be confirmed only for the preview version drawn in full for it')
+  title('a crop can be confirmed only while the page and all four edges show one preview version of it')
 }
 
 // 3c. Retake while a confirmation is on its way ends the request at once; the late answer approves nothing.
@@ -467,6 +516,227 @@ async function toApproved(flow: PaperReviewFlow) {
   disabled.props.onAccessibilityTap()
   assert.equal(gestures.length, 3, 'nothing while disabled')
   title('VoiceOver’s double-tap and actions rotor reach the hold as the accessible activation')
+}
+
+// 3g. VoiceOver's ordinary activation of "Use this page" asks the grown-up question again, bound to the crop revision
+//     and preview version it was asked for. Only the right answer confirms (Codex review 2, P2 3).
+{
+  const { flow, port } = setup()
+  await toReview(flow)
+  assert.ok(flow.confirmCrop(voiceOver))
+  const asked = flow.state
+  assert.ok(asked.step === 'review' && asked.recheck && asked.recheck.revision === asked.crop.revision && asked.recheck.preview === asked.preview)
+  answerRecheck(flow, false)
+  await settle()
+  assert.ok(flow.state.step === 'review' && flow.state.recheck?.wrong, 'a wrong answer asks a new question')
+  assert.ok(flow.state.step === 'review' && asked.step === 'review' && flow.state.recheck!.question.id !== asked.recheck!.question.id)
+  flow.answerRecheck(asked.step === 'review' ? asked.recheck!.question.id : 0, asked.step === 'review' ? asked.recheck!.question.answer : 0)
+  await settle()
+  assert.equal(flow.state.step, 'review', 'the earlier question’s right answer counts for nothing')
+  assert.equal(flow.confirmCrop(hold), false, 'the hold waits while the question is up')
+  flow.cancelRecheck()
+  assert.ok(flow.state.step === 'review' && flow.state.recheck === null, 'Not now')
+  assert.ok(!port.calls.some((call) => call.startsWith('confirm')), 'nothing was confirmed')
+  // An edge that stops showing takes the question away: it was asked for a preview no longer on screen.
+  flow.confirmCrop(voiceOver)
+  const requestId = flow.requestId!, revision = port.current!.revision
+  flow.previewReport({ requestId, part: 'left', revision, state: 'concealed' })
+  assert.ok(flow.state.step === 'review' && flow.state.recheck === null, 'the question goes with the preview')
+  // A new preview version (the views drew again): the question asked for the old one can't approve the new one.
+  const first = show(flow)
+  flow.confirmCrop(voiceOver)
+  const second = show(flow)
+  assert.notEqual(first, second)
+  assert.ok(flow.state.step === 'review' && flow.state.recheck === null, 'asked for another version: gone')
+  // The right answer for this crop and version confirms that version, through native code.
+  flow.confirmCrop(voiceOver)
+  answerRecheck(flow, true)
+  assert.ok(flow.state.step === 'review' && flow.state.confirming)
+  await settle()
+  assert.ok(flow.state.step === 'approved' && port.current?.confirmed === revision)
+  // Adjusting the corners drops a question that is up.
+  const adjust = setup()
+  await toReview(adjust.flow)
+  adjust.flow.confirmCrop(voiceOver)
+  adjust.flow.adjust()
+  adjust.flow.checkPage()
+  show(adjust.flow)
+  assert.ok(adjust.flow.state.step === 'review' && adjust.flow.state.recheck === null, 'a fresh review asks nothing yet')
+  title('VoiceOver’s activation asks the grown-up question again; only the right answer, for that crop and preview, confirms')
+}
+
+// 3h. The screen itself, in the hook harness with fake native views: copy, the reports reaching the flow, the hold
+//     waking and sleeping with them, and the VoiceOver question in place of the hold.
+{
+  type Element = { type: unknown; props: Record<string, unknown> & { children?: unknown } }
+  const runtime = createHookRuntime()
+  const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
+  const port = new SyntheticPort()
+  const model = await import('../mobile/src/features/reef/paperReviewModel.ts')
+  const geometry = {
+    frameToView: (point: { x: number; y: number }) => point, viewToFrame: (point: { x: number; y: number }) => point,
+    insideFrame: () => true, loupe: { radius: 40, zoom: 2 }, loupeCenter: () => null,
+  }
+  const style = new Proxy({}, { get: () => ({}) })
+  const { default: PaperReviewScreen } = loadHookModule<typeof import('../mobile/src/features/reef/PaperReviewScreen')>('mobile/src/features/reef/PaperReviewScreen.tsx', {
+    react: runtime.React, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+    'expo-router': {
+      router: { canGoBack: () => true, back: () => undefined, replace: () => undefined },
+      useFocusEffect: (effect: () => void | (() => void)) => runtime.React.useEffect(effect, [effect]),
+      useLocalSearchParams: () => ({ entry: 'from-the-reef' }),
+    },
+    'react-native': {
+      AccessibilityInfo: { announceForAccessibility: () => undefined }, ActivityIndicator: 'ActivityIndicator',
+      AppState: { addEventListener: () => ({ remove: () => undefined }) }, ScrollView: 'ScrollView', View: 'View',
+      StyleSheet: { create: () => style, absoluteFill: {} }, useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }),
+    },
+    'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
+    '../../../modules/tracebuddy-ar/src/TraceBuddyCameraView': { __esModule: true, default: 'CameraView' },
+    '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { TraceBuddyPaperReviewView: 'PaperReviewView' },
+    '../../devKit': { reefPaperEnabled: true },
+    '../../ui/Button': { Button: 'Button' }, '../../ui/icons': { CheckIcon: 'CheckIcon', LockIcon: 'LockIcon' },
+    '../../ui/PageHeader': { PageHeader: 'PageHeader' }, '../../ui/Text': { Text: 'Text' },
+    '../../ui/theme': { theme: { space: { sm: 8, md: 12, lg: 16, xl: 24 }, target: { child: 64 }, colors: {}, layout: { stackedHeaderFontScale: 2 } } },
+    '../paper/paperTheme': { paperTheme: { colors: {} } },
+    '../sideFit/FitOverlay': { CornerHandles: 'CornerHandles', CornerMarks: 'CornerMarks', LoupeRim: 'LoupeRim' },
+    '../sideFit/sideFitGeometry': geometry,
+    './paperEntry': { takePaperEntry: (entry: string | undefined) => (entry === 'from-the-reef' ? hold : undefined) },
+    './paperReviewContract': contract,
+    './paperReviewModel': model,
+    './paperReviewNative': { createPaperReviewPort: () => port, onPaperReviewEnded: () => () => undefined, paperSyntheticAllowed: true },
+    './PaperHold': { PaperHold: 'PaperHold' },
+  })
+  const render = () => runtime.render(PaperReviewScreen) as unknown as Element
+  function all(node: unknown, found: Element[] = []): Element[] {
+    if (Array.isArray(node)) node.forEach((child) => all(child, found))
+    else if (node && typeof node === 'object' && 'props' in node) {
+      found.push(node as Element)
+      all((node as Element).props.children, found)
+    }
+    return found
+  }
+  const text = (tree: Element) => {
+    const words: string[] = []
+    const walk = (node: unknown) => {
+      if (typeof node === 'string') words.push(node)
+      else if (Array.isArray(node)) node.forEach(walk)
+      else if (node && typeof node === 'object' && 'props' in node) walk((node as Element).props.children)
+    }
+    walk(tree)
+    return words.join(' ')
+  }
+  const find = (tree: Element, type: string, label?: string) => all(tree).filter((node) => node.type === type && (label === undefined || node.props.label === label))
+  const press = (tree: Element, label: string) => (find(tree, 'Button', label)[0]!.props.onPress as () => void)()
+  async function answer(tree: Element, right = true) {
+    const asked = text(tree).match(/What is (\d+) \+ (\d+)\?/)!
+    const sum = Number(asked[1]) + Number(asked[2])
+    const choices = find(tree, 'Button').filter((button) => /^\d+$/.test(String(button.props.label)))
+    const pick = choices.find((button) => (Number(button.props.label) === sum) === right)!
+    ;(pick.props.onPress as () => void)()
+    await settle()
+  }
+  const holdOf = (tree: Element) => find(tree, 'PaperHold', 'Use this page')[0]
+  const views = (tree: Element) => find(tree, 'PaperReviewView').filter((view) => view.props.part !== 'frame')
+  function report(tree: Element, state: contract.PaperViewState, parts?: readonly string[], preview?: string) {
+    for (const view of views(tree)) {
+      if (parts && !parts.includes(String(view.props.part))) continue
+      const event = { requestId: view.props.requestId, part: view.props.part, revision: view.props.revision, state, ...(state === 'showing' ? { preview } : {}) }
+      ;(view.props.onReviewState as (event: { nativeEvent: unknown }) => void)({ nativeEvent: event })
+    }
+  }
+
+  let tree = render()
+  assert.match(text(tree), /Grown-ups only/, 'the reef’s hold opened the question')
+  press(tree, 'Use a test page')
+  tree = render()
+  await answer(tree)
+  tree = render()
+  press(tree, 'Take photo')
+  await settle()
+  tree = render()
+  // The corners: the copy says what the preview shows, and nothing about keeping.
+  assert.match(text(tree), /The preview shows what is inside the corners\./)
+  assert.doesNotMatch(text(tree), /Only what is inside is kept|is kept/)
+  press(tree, 'Check the page')
+  tree = render()
+  assert.equal(views(tree).length, 5, 'the page and four edges')
+  assert.ok(views(tree).every((view) => view.props.onReviewState && view.props.revision === 1 && view.props.requestId === port.current!.id),
+    'each reports, for this request and revision')
+  assert.equal(holdOf(tree)!.props.disabled, true, 'asleep before any report')
+  const { preview } = port.showPreview()
+  report(tree, 'showing', ['page', 'top', 'right', 'bottom'], preview)
+  tree = render()
+  assert.equal(holdOf(tree)!.props.disabled, true, 'asleep with four of five')
+  report(tree, 'showing', ['left'], preview)
+  tree = render()
+  assert.equal(holdOf(tree)!.props.disabled, false, 'awake once all five report one version')
+  report(tree, 'concealed', ['left'])
+  tree = render()
+  assert.equal(holdOf(tree)!.props.disabled, true, 'an edge that stops showing puts it back to sleep')
+  report(tree, 'showing', ['left'], preview)
+  tree = render()
+  assert.equal(holdOf(tree)!.props.disabled, false, 'and it wakes when the edge is back')
+  // Back to the corners and in again: asleep until the new views report, even for the same crop.
+  press(tree, 'Move the corners')
+  tree = render()
+  press(tree, 'Check the page')
+  tree = render()
+  assert.equal(holdOf(tree)!.props.disabled, true, 'reopened: asleep')
+  report(tree, 'showing', undefined, preview)
+  tree = render()
+  assert.equal(holdOf(tree)!.props.disabled, false)
+  // VoiceOver's double-tap: the question in place of the hold, never an approval by itself.
+  ;(holdOf(tree)!.props.onGesture as (gesture: PaperGesture) => void)(voiceOver)
+  await settle()
+  tree = render()
+  assert.equal(holdOf(tree), undefined, 'the question replaces the hold')
+  assert.match(text(tree), /Answer to use this page\./)
+  assert.doesNotMatch(text(tree), /Page checked/)
+  assert.ok(!port.calls.some((call) => call.startsWith('confirm')))
+  await answer(tree, false)
+  tree = render()
+  assert.match(text(tree), /Answer to use this page\./, 'a wrong answer asks again')
+  await answer(tree)
+  await settle()
+  tree = render()
+  assert.match(text(tree), /Page checked/, 'the right answer confirms')
+  assert.equal(port.current?.confirmed, 1)
+  press(tree, 'Finish')
+  assert.equal(port.current, null, 'Finish ends the request')
+  runtime.unmount()
+  title('the screen hands every part’s report to the flow, keeps the hold asleep until all five agree, and asks VoiceOver users the question')
+}
+
+// 3i. The port hands native code the preview version and revision, not the request ID in their place.
+{
+  const calls: unknown[][] = []
+  const id = '8F14E45F-CEEA-467A-9575-1A1B2C3D4E5F'
+  const native = {
+    syntheticAllowed: () => true,
+    begin: async () => id, end: async () => undefined, requestAccess: async () => 'granted', loadSynthetic: async () => null,
+    setCrop: async (...args: unknown[]) => { calls.push(['setCrop', ...args]); return true },
+    confirmCrop: async (...args: unknown[]) => { calls.push(['confirmCrop', ...args]); return true },
+    addListener: () => ({ remove: () => undefined }),
+  }
+  const { createPaperReviewPort } = loadPlainModule<typeof import('../mobile/src/features/reef/paperReviewNative')>('mobile/src/features/reef/paperReviewNative.ts', {
+    '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { hasTraceBuddyCamera: () => true },
+    '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { paperReviewModule: native },
+    './paperReviewContract': contract,
+  })
+  const port = createPaperReviewPort(async () => null)!
+  const preview = '11111111-1111-4111-8111-111111111111'
+  assert.equal(await port.setCrop(id, 3, defaultQuad), true)
+  assert.equal(await port.confirmCrop(id, 3, defaultQuad, preview), true)
+  const flat = defaultQuad.flatMap(({ x, y }) => [x, y])
+  assert.deepEqual(calls, [['setCrop', id, 3, flat], ['confirmCrop', id, 3, flat, preview]], 'request, revision, corners and preview, each in its place')
+  // The Swift module passes them on the same way (it can't run here, so its one line is checked as written).
+  const module = read('mobile/modules/tracebuddy-ar/ios/TraceBuddyPaperReviewModule.swift')
+  assert.match(module, /AsyncFunction\("confirmCrop"\) \{ \(id: String, revision: Int, values: \[Double\], preview: String\) -> Bool in/)
+  assert.match(module, /TraceBuddyPaperReviewStore\.shared\.confirm\(id, revision: revision, quad: quad, preview: preview\)/)
+  assert.match(module, /TraceBuddyPaperReviewStore\.shared\.setCrop\(id, revision: revision, quad: quad\)/)
+  assert.match(module, /Prop\("revision"\) \{ \(view, revision: Int\?\) in view\.setRevision\(revision \?\? 0\) \}/)
+  assert.match(module, /Prop\("requestId"\) \{ \(view, id: String\?\) in view\.setRequestId\(id \?\? ""\) \}/)
+  title('the port and the module forward the request, revision, corners and preview version unchanged')
 }
 
 // 4. Retake, an interruption, backgrounding or a source change ends the request, erases the photo and needs a fresh check.
@@ -758,8 +1028,10 @@ async function toApproved(flow: PaperReviewFlow) {
   // payload is built by TraceBuddyPaperBridge (tests/PaperReviewChecks.swift checks those payloads natively).
   const ios = 'mobile/modules/tracebuddy-ar/ios/'
   const paperFiles = readdirSync(new URL(`../${ios}`, import.meta.url)).filter((name) => /^TraceBuddyPaper.*\.swift$/.test(name))
-  assert.deepEqual(paperFiles.sort(), ['TraceBuddyPaperPixels.swift', 'TraceBuddyPaperRequestLedger.swift', 'TraceBuddyPaperReviewModule.swift',
-    'TraceBuddyPaperReviewStore.swift', 'TraceBuddyPaperReviewView.swift'])
+  assert.deepEqual(paperFiles.sort(), ['TraceBuddyPaperPixels.swift', 'TraceBuddyPaperRequestLedger.swift', 'TraceBuddyPaperReviewCore.swift',
+    'TraceBuddyPaperReviewModule.swift', 'TraceBuddyPaperReviewStore.swift', 'TraceBuddyPaperReviewView.swift'])
+  // Memory about to be freed or handed back is zeroed with memset_s, which the optimiser keeps (Codex review 2, 6).
+  for (const name of paperFiles) assert.doesNotMatch(read(ios + name), /\bmemset\(|\bbzero\(/, `${name}: no plain memset`)
   const forbidden = /FileManager|\.write\(to|writeToFile|absoluteString|base64EncodedString|URLCache|NSCache|UIImageView|UIImageWriteToSavedPhotosAlbum|PHPhotoLibrary|PHAsset|UIPasteboard|temporaryDirectory|cachesDirectory|CGImageDestination|jpegData|pngData|NSURL|URL\(/
   for (const name of paperFiles) assert.doesNotMatch(read(ios + name), forbidden, name)
   const module = read(`${ios}TraceBuddyPaperReviewModule.swift`)
@@ -767,35 +1039,61 @@ async function toApproved(flow: PaperReviewFlow) {
   assert.match(module, /sendEvent\("onPaperReviewEnded", TraceBuddyPaperBridge\.ended\(/)
   assert.match(module, /TraceBuddyPaperBridge\.capture\(id: id/)
   const view = read(`${ios}TraceBuddyPaperReviewView.swift`)
-  assert.match(view, /onReviewState\(TraceBuddyPaperBridge\.viewState\(/)
+  // The view draws and reports what the vault decides (tests/PaperReviewChecks.swift drives TraceBuddyPaperVault.present
+  // and TraceBuddyPaperReviewCore with the same arguments): its own props, its identity and whether it is on screen.
+  assert.match(view, /let visible = window != nil && bounds\.width > 0 && bounds\.height > 0\s*let shown = store\.present\(self, id: requestId, part: part\.rawValue, revision: revision, visible: visible\)/)
+  assert.match(view, /if let report = shown\.report, shown\.key != lastState \{\s*lastState = shown\.key\s*onReviewState\(report\)/)
   assert.match(view, /onImageFrame\(TraceBuddyPaperBridge\.imageFrame\(/)
   assert.equal((view.match(/on(ReviewState|ImageFrame)\(/g) ?? []).length, 2)
+  assert.match(view, /override func didMoveToWindow\(\) \{\s*super\.didMoveToWindow\(\)\s*refresh\(\)/, 'leaving the window reports and hides its part')
+  assert.match(view, /func setRevision\(_ value: Int\) \{ guard revision != value else \{ return \}; revision = value; refresh\(\) \}/)
+  assert.match(read(`${ios}TraceBuddyPaperRequestLedger.swift`), /TraceBuddyPaperBridge\.viewState\(id: id, part: name, revision: revision, state: state, preview: preview\)/)
+  assert.match(read(`${ios}TraceBuddyPaperReviewStore.swift`), /core\.present\(ObjectIdentifier\(view\), id: id, part: part, revision: revision, visible: visible\)/)
   // The still: uncompressed, copied into an owned bitmap and zeroed, never encoded or handed to Snap's file writer.
   const coordinator = read(`${ios}TraceBuddyCameraCoordinator.swift`)
   const captureFrame = coordinator.slice(coordinator.indexOf('func captureFrame('), coordinator.indexOf('static func discard('))
   assert.match(captureFrame, /AVCapturePhotoSettings\(format: \[kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA\]\)/)
   assert.match(captureFrame, /availablePhotoPixelFormatTypes\.contains\(kCVPixelFormatType_32BGRA\) else \{\s*return completion\(\.failure\(\.failed\)\)/,
     'no uncompressed format: refuse rather than use a codec')
-  assert.match(captureFrame, /TraceBuddyPaperPhotoCapture \{/)
+  assert.match(captureFrame, /pending: TraceBuddyPaperPendingStill<TraceBuddyPaperPixels>,/)
+  assert.match(captureFrame, /TraceBuddyPaperPhotoCapture\(pending: pending\) \{/)
+  assert.match(coordinator, /func revokeStills\(\) \{\s*runs\.revokeStills\(\)\s*queue\.async \{\s*for capture in self\.paperCaptures\.values \{ capture\.pending\.revoke\(\) \}/,
+    'the camera’s own revocation wipes a waiting paper still too')
   assert.match(captureFrame, /guard revision == self\.runs\.stillRevision, self\.liveGeneration == generation else \{\s*pixels\.wipe\(\)/, 'a stale still is zeroed')
   assert.doesNotMatch(captureFrame, /Self\.write|shotDirectory|\buri\b|fileDataRepresentation|AVVideoCodecKey|decode/)
   const delegate = coordinator.slice(coordinator.indexOf('private final class TraceBuddyPaperPhotoCapture'))
   assert.match(delegate, /TraceBuddyPaperPixels\.take\(buffer/, 'the camera buffer goes through take, which zeroes it')
-  assert.match(delegate, /if error == nil, pixels == nil \{\s*pixels = taken\s*\} else \{\s*taken\?\.wipe\(\)/, 'a failed or extra still is zeroed')
-  assert.match(delegate, /if error != nil \{\s*result\?\.wipe\(\)/, 'a failed capture zeroes what it took')
+  // Between the two callbacks the copy waits in the vault's pending still, never in the delegate (Codex review 2, P1 1).
+  assert.match(delegate, /if error == nil \{\s*pending\.hold\(taken\)\s*\} else \{\s*taken\.wipe\(\)/, 'a failed still is zeroed; an extra one is zeroed by hold')
+  assert.match(delegate, /didFinishCaptureFor[^\n]*\{\s*finished\(pending\.finish\(failed: error != nil\)\)\s*\}/, 'a failed or revoked capture hands nothing on')
+  assert.doesNotMatch(delegate, /var pixels|var result|var frame/, 'the delegate keeps no copy of its own')
   assert.doesNotMatch(delegate, /fileDataRepresentation|cgImageRepresentation|previewPixelBuffer/)
   // The crop is our own interior-only resampler: Core Image would sample across the crop edge (Codex review 1).
   const ownPixels = read(`${ios}TraceBuddyPaperPixels.swift`)
   assert.doesNotMatch(ownPixels, /CoreImage|CIFilter|CIImage|CIContext|CGImageSource|kCGImageSource/)
-  assert.match(ownPixels, /CVPixelBufferGetBaseAddress\(buffer\) \{ memset\(base, 0, CVPixelBufferGetDataSize\(buffer\)\) \}/, 'take zeroes the camera buffer on every path')
+  assert.match(ownPixels, /guard CVPixelBufferLockBaseAddress\(buffer, \[\]\) == kCVReturnSuccess else \{ return nil \}\s*defer \{\s*zeroPlanes\(buffer\)/, 'take zeroes every plane of the camera buffer on every path')
+  assert.match(ownPixels, /func traceBuddyZero\([^)]*\) \{\s*guard count > 0 else \{ return \}\s*_ = memset_s\(bytes, count, 0, count\)/)
+  assert.match(ownPixels, /releaseData: \{ _, data, size in\s*let bytes = UnsafeMutableRawPointer\(mutating: data\)\s*traceBuddyZero\(bytes, size\)\s*bytes\.deallocate\(\)/, 'zeroed again as it is freed')
   // Every exit wipes through the vault (tests/PaperReviewChecks.swift exercises each one with real bitmaps).
+  // The store connects UIKit to TraceBuddyPaperReviewCore, which tests/PaperReviewChecks.swift drives: each
+  // notification reaches its core call, and the page is made on the crop queue, never on the main thread.
   const vaultStore = read(`${ios}TraceBuddyPaperReviewStore.swift`)
-  assert.match(vaultStore, /private var vault = TraceBuddyPaperVault<TraceBuddyPaperPixels>/)
-  assert.doesNotMatch(vaultStore, /ledger\./, 'the store never goes around the vault')
+  assert.match(vaultStore, /private let core: TraceBuddyPaperReviewCore<TraceBuddyPaperPixels>/)
+  assert.doesNotMatch(vaultStore, /vault|ledger\./, 'the store never goes around the core')
+  for (const [notification, call] of [['willResignActiveNotification', 'resignedActive'], ['didBecomeActiveNotification', 'becameActive'], ['didEnterBackgroundNotification', 'enteredBackground']]) {
+    assert.match(vaultStore, new RegExp(`forName: UIApplication\\.${notification}, object: nil, queue: \\.main\\) \\{ _ in\\s*MainActor\\.assumeIsolated \\{ TraceBuddyPaperReviewStore\\.shared\\.core\\.${call}\\(\\) \\}`), notification)
+  }
+  assert.match(vaultStore, /func end\(_ id: String\) \{ core\.end\(id\) \}/)
+  assert.match(vaultStore, /Self\.cropQueue\.async \{\s*let page = job\.frame\.page\(job\.quad, ticket: job\.ticket\)\s*DispatchQueue\.main\.async \{\s*MainActor\.assumeIsolated \{ done\(page\) \}/)
+  assert.equal((vaultStore.match(/\.page\(/g) ?? []).length, 1, 'the only crop is the queued one')
+  assert.match(vaultStore, /core\.refresh = \{\s*for view in views\.allObjects \{ view\.refresh\(\) \}/)
+  assert.match(vaultStore, /core\.expectStill\(id, from: source\)/)
   assert.match(read('package.json'), /npm run check:paper-native/)
   const cameraView = read(`${ios}TraceBuddyCameraView.swift`)
   const capturePaper = cameraView.slice(cameraView.indexOf('func capturePaper('), cameraView.indexOf('// MARK: State'))
   assert.match(capturePaper, /promise\.resolve\(TraceBuddyPaperBridge\.capture\(id: requestId/)
+  assert.match(capturePaper, /let pending = store\.expectStill\(requestId, from: \.camera\)/)
+  assert.match(capturePaper, /captureFrame\(generation: generation, revision: revision, orientation: videoOrientation, pending: pending\)/)
   assert.doesNotMatch(capturePaper, /\buri\b/)
   // The synthetic page exists only in development builds.
   const pixels = read(`${ios}TraceBuddyPaperPixels.swift`)

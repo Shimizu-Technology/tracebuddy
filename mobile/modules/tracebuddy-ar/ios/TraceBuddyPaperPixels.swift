@@ -3,6 +3,14 @@ import CoreVideo
 import Foundation
 import ImageIO
 
+/// Zeroes memory that is about to be freed or handed back, in a way the optimiser may not drop as a dead store
+/// (memset_s, C11 Annex K), unlike a plain memset before deallocation.
+@inline(never)
+func traceBuddyZero(_ bytes: UnsafeMutableRawPointer, _ count: Int) {
+  guard count > 0 else { return }
+  _ = memset_s(bytes, count, 0, count)
+}
+
 /// A bitmap the paper review owns in memory (#128): the photo, or a preview made from it. Nothing here touches the
 /// disk, a cache, a codec or the photo library. The bytes are this object's own, so `wipe` can zero them the moment a
 /// request ends, before the last reference (a layer still on screen) lets them go. Every bitmap made from the photo
@@ -15,6 +23,10 @@ final class TraceBuddyPaperPixels: TraceBuddyWipeable, @unchecked Sendable {
   private let count: Int
   private let lock = NSLock()
   private(set) var wiped = false
+  /// Set before `wipe` waits for `lock`, so a reader (the crop, between rows) stops taking it: a lock is not fair,
+  /// and a reader taking it back row after row could otherwise keep the wipe waiting for the whole crop.
+  private let wantedLock = NSLock()
+  private var wipeWanted = false
 
   private static let colorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
   private static let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue
@@ -26,20 +38,22 @@ final class TraceBuddyPaperPixels: TraceBuddyWipeable, @unchecked Sendable {
     let count = rowBytes * height
     let bytes = UnsafeMutableRawPointer.allocate(byteCount: count, alignment: 16)
     bytes.initializeMemory(as: UInt8.self, repeating: 0, count: count)
-    // The image releases the bytes when the last reference to it goes.
+    // The image releases the bytes when the last reference to it goes, zeroed again first.
     guard fill(bytes.assumingMemoryBound(to: UInt8.self), rowBytes),
-          let provider = CGDataProvider(dataInfo: nil, data: bytes, size: count, releaseData: { _, data, _ in
-            UnsafeMutableRawPointer(mutating: data).deallocate()
+          let provider = CGDataProvider(dataInfo: nil, data: bytes, size: count, releaseData: { _, data, size in
+            let bytes = UnsafeMutableRawPointer(mutating: data)
+            traceBuddyZero(bytes, size)
+            bytes.deallocate()
           }) else {
-      memset(bytes, 0, count)
+      traceBuddyZero(bytes, count)
       bytes.deallocate()
       return nil
     }
     guard let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: rowBytes,
                               space: Self.colorSpace, bitmapInfo: CGBitmapInfo(rawValue: Self.bitmapInfo), provider: provider,
                               decode: nil, shouldInterpolate: true, intent: .defaultIntent) else {
-      // The provider owns the bytes now: zero them before it lets them go.
-      memset(bytes, 0, count)
+      // The provider owns the bytes now and zeroes them before it lets them go.
+      traceBuddyZero(bytes, count)
       return nil
     }
     self.width = width
@@ -51,15 +65,22 @@ final class TraceBuddyPaperPixels: TraceBuddyWipeable, @unchecked Sendable {
 
   /// Zero the pixels. Whatever still shows them shows nothing from now on.
   func wipe() {
+    wantedLock.lock()
+    wipeWanted = true
+    wantedLock.unlock()
     lock.lock()
     defer { lock.unlock() }
     guard !wiped else { return }
     wiped = true
-    memset(bytes, 0, count)
+    traceBuddyZero(bytes, count)
   }
 
-  /// Reads the pixels (tests and the resampler). Nil once wiped.
+  /// Reads the pixels (tests and the resampler), holding off `wipe` only while `read` runs. Nil once wiped.
   func withPixels<T>(_ read: (UnsafePointer<UInt8>) -> T) -> T? {
+    wantedLock.lock()
+    let wanted = wipeWanted
+    wantedLock.unlock()
+    if wanted { return nil }
     lock.lock()
     defer { lock.unlock() }
     return wiped ? nil : read(UnsafePointer(bytes.assumingMemoryBound(to: UInt8.self)))
@@ -71,7 +92,7 @@ final class TraceBuddyPaperPixels: TraceBuddyWipeable, @unchecked Sendable {
   static func take(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> TraceBuddyPaperPixels? {
     guard CVPixelBufferLockBaseAddress(buffer, []) == kCVReturnSuccess else { return nil }
     defer {
-      if let base = CVPixelBufferGetBaseAddress(buffer) { memset(base, 0, CVPixelBufferGetDataSize(buffer)) }
+      zeroPlanes(buffer)
       CVPixelBufferUnlockBaseAddress(buffer, [])
     }
     guard CVPixelBufferGetPixelFormatType(buffer) == kCVPixelFormatType_32BGRA, !CVPixelBufferIsPlanar(buffer),
@@ -114,11 +135,27 @@ final class TraceBuddyPaperPixels: TraceBuddyWipeable, @unchecked Sendable {
     }
   }
 
+  /// Zeroes every plane of a locked buffer: one for BGRA, two for a planar format such as NV12 (each with its own
+  /// base address, row length and height), so a buffer refused for its format keeps nothing either.
+  static func zeroPlanes(_ buffer: CVPixelBuffer) {
+    if CVPixelBufferIsPlanar(buffer) {
+      for plane in 0..<CVPixelBufferGetPlaneCount(buffer) {
+        guard let base = CVPixelBufferGetBaseAddressOfPlane(buffer, plane) else { continue }
+        traceBuddyZero(base, CVPixelBufferGetBytesPerRowOfPlane(buffer, plane) * CVPixelBufferGetHeightOfPlane(buffer, plane))
+      }
+    } else if let base = CVPixelBufferGetBaseAddress(buffer) {
+      traceBuddyZero(base, CVPixelBufferGetDataSize(buffer))
+    }
+  }
+
   /// The page inside `quad` drawn flat into a new bitmap no longer than `maxSide`. Only source pixels whose centres lie
   /// inside the quad are ever read: each output pixel averages a few samples, each a bilinear blend of just the inside
   /// neighbours of its point, so no interpolation or downsampling footprint can carry anything from outside the
   /// approved crop. A sample with no inside neighbour (at a corner) is transparent, with no colour underneath.
-  func page(_ quad: TraceBuddyPaperQuad, maxSide: Int = 1600) -> TraceBuddyPaperPixels? {
+  ///
+  /// It runs off the main thread and reads the photo one output row at a time, so `wipe` never waits for more than a
+  /// row. A cancelled `ticket` or a wiped photo stops it between rows; the half-made page is zeroed and nil returned.
+  func page(_ quad: TraceBuddyPaperQuad, maxSide: Int = 1600, ticket: TraceBuddyPaperCropTicket? = nil) -> TraceBuddyPaperPixels? {
     let w = Double(width), h = Double(height)
     let p = quad.points.map { (x: Double($0.x) * w, y: Double($0.y) * h) }
     let span = { (a: Int, b: Int) in hypot(p[a].x - p[b].x, p[a].y - p[b].y) }
@@ -132,22 +169,23 @@ final class TraceBuddyPaperPixels: TraceBuddyWipeable, @unchecked Sendable {
     let edges = (0..<4).map { (x: p[$0].x, y: p[$0].y, dx: p[($0 + 1) % 4].x - p[$0].x, dy: p[($0 + 1) % 4].y - p[$0].y) }
     let rowBytes = width * 4
     let sourceWidth = width, sourceHeight = height
-    return withPixels { source -> TraceBuddyPaperPixels? in
-      // One source pixel: its premultiplied RGBA added in with `weight`, only if its centre is inside the crop.
-      func add(_ nx: Int, _ ny: Int, _ weight: Double, _ acc: inout (Double, Double, Double, Double, Double)) {
-        guard weight > 0, nx >= 0, ny >= 0, nx < sourceWidth, ny < sourceHeight else { return }
-        let cx = Double(nx) + 0.5, cy = Double(ny) + 0.5
-        for edge in edges where edge.dx * (cy - edge.y) - edge.dy * (cx - edge.x) < 0 { return }
-        let at = source + ny * rowBytes + nx * 4
-        acc.0 += Double(at[0]) * weight
-        acc.1 += Double(at[1]) * weight
-        acc.2 += Double(at[2]) * weight
-        acc.3 += Double(at[3]) * weight
-        acc.4 += weight
-      }
-      return TraceBuddyPaperPixels(width: outWidth, height: outHeight) { out, outRow in
-        let samples = Double(k * k)
-        for oy in 0..<outHeight {
+    // One source pixel: its premultiplied RGBA added in with `weight`, only if its centre is inside the crop.
+    func add(_ source: UnsafePointer<UInt8>, _ nx: Int, _ ny: Int, _ weight: Double, _ acc: inout (Double, Double, Double, Double, Double)) {
+      guard weight > 0, nx >= 0, ny >= 0, nx < sourceWidth, ny < sourceHeight else { return }
+      let cx = Double(nx) + 0.5, cy = Double(ny) + 0.5
+      for edge in edges where edge.dx * (cy - edge.y) - edge.dy * (cx - edge.x) < 0 { return }
+      let at = source + ny * rowBytes + nx * 4
+      acc.0 += Double(at[0]) * weight
+      acc.1 += Double(at[1]) * weight
+      acc.2 += Double(at[2]) * weight
+      acc.3 += Double(at[3]) * weight
+      acc.4 += weight
+    }
+    return TraceBuddyPaperPixels(width: outWidth, height: outHeight) { out, outRow in
+      let samples = Double(k * k)
+      for oy in 0..<outHeight {
+        if ticket?.isCancelled == true { return false }
+        let drawn = withPixels { source -> Bool in
           for ox in 0..<outWidth {
             var sum = (0.0, 0.0, 0.0, 0.0)
             for sy in 0..<k {
@@ -159,10 +197,10 @@ final class TraceBuddyPaperPixels: TraceBuddyWipeable, @unchecked Sendable {
                 let ix = Int(fx.rounded(.down)), iy = Int(fy.rounded(.down))
                 let tx = fx - Double(ix), ty = fy - Double(iy)
                 var acc = (0.0, 0.0, 0.0, 0.0, 0.0)
-                add(ix, iy, (1 - tx) * (1 - ty), &acc)
-                add(ix + 1, iy, tx * (1 - ty), &acc)
-                add(ix, iy + 1, (1 - tx) * ty, &acc)
-                add(ix + 1, iy + 1, tx * ty, &acc)
+                add(source, ix, iy, (1 - tx) * (1 - ty), &acc)
+                add(source, ix + 1, iy, tx * (1 - ty), &acc)
+                add(source, ix, iy + 1, (1 - tx) * ty, &acc)
+                add(source, ix + 1, iy + 1, tx * ty, &acc)
                 guard acc.4 > 0 else { continue }
                 sum.0 += acc.0 / acc.4
                 sum.1 += acc.1 / acc.4
@@ -177,10 +215,13 @@ final class TraceBuddyPaperPixels: TraceBuddyWipeable, @unchecked Sendable {
             to[2] = byte(sum.2)
             to[3] = byte(sum.3)
           }
+          return true
         }
-        return true
+        // The photo was wiped meanwhile: the request ended.
+        if drawn != true { return false }
       }
-    } ?? nil
+      return ticket?.isCancelled != true
+    }
   }
 
   /// The projective map from the unit square (top left, top right, bottom right, bottom left) to four points.

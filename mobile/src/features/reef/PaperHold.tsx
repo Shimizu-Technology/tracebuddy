@@ -15,7 +15,8 @@ const paperHoldHint = 'Grown-ups: touch and hold. With VoiceOver, double-tap.'
 /**
  * A grown-up's deliberate hold for the paper review. It reports what happened, measured here (a tap, a hold and how
  * long, or the accessible activation that VoiceOver's double-tap, its actions rotor, Switch Control and keyboards use) and
- * the flow decides: a tap never counts.
+ * the flow decides: a tap never counts, and the accessible activation opens the grown-up question rather than
+ * approving anything by itself.
  */
 export function PaperHold({ label, glyph, disabled, onGesture }: {
   label: string
