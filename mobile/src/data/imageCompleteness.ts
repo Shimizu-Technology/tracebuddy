@@ -119,11 +119,21 @@ function* heifIsComplete(length: number): Check {
   return found.has('meta') && found.has('mdat')
 }
 
+/** A valid PNG begins with the 8-byte signature and a 13-byte IHDR chunk with non-zero dimensions, then ends with IEND. */
+function* pngIsComplete(length: number): Check {
+  if (length < 45) return false
+  const header = yield [0, 33]
+  if (header.number(0, 4) !== 0x89504e47 || header.number(4, 4) !== 0x0d0a1a0a) return false
+  if (header.number(8, 4) !== 13 || header.text(12, 4) !== 'IHDR') return false
+  if (header.number(16, 4) === 0 || header.number(20, 4) === 0) return false
+  return yield* endsWithin(length, 33, pngEnd)
+}
+
 /** False for a file that was cut off, and for a format that can't show it is whole. */
 function* imageIsComplete(length: number): Check {
   if (length < 12) return false
   const { number, text } = yield [0, 12]
-  if (number(0, 4) === 0x89504e47) return yield* endsWithin(length, 8, pngEnd)
+  if (number(0, 4) === 0x89504e47) return yield* pngIsComplete(length)
   if (number(0, 3) === 0xffd8ff) return yield* jpegIsComplete(length)
   if (text(0, 4) === 'GIF8') return yield* gifIsComplete(length)
   if (text(4, 4) === 'ftyp') return yield* heifIsComplete(length)

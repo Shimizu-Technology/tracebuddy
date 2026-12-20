@@ -2,6 +2,7 @@
 // that belongs with the active one. Nothing is written here until the whole lesson is decided, and then it is one change.
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import type { DrawingLessonMetadata } from '../../../shared/lessons/drawingLessons'
+import { DrawingPhotoReadError } from './drawingRestoreIdentity'
 import { hasDrawingContent } from './drawingSession'
 import type { SamePhoto } from './drawingSession'
 import { asOwnArchive, isNewerDrawing, placeForArchive } from './lessonArchivePlace'
@@ -32,10 +33,8 @@ export type ReconciledDrawing = {
 
 export type IdentifiedPhotos = {
   photos: StickerPhotos
-  /** Local or incoming photo URIs/refs whose content could not be read due to a transient I/O failure. */
+  /** Local or incoming photo URIs/refs whose content or decodability could not be resolved due to a transient failure. */
   unknown: ReadonlySet<string>
-  /** Incoming backup photo refs/URIs whose decode failed due to a transient I/O failure. */
-  unknownIncoming: ReadonlySet<string>
 }
 
 export type LessonRestoreIO = {
@@ -103,13 +102,13 @@ export async function restoreLesson(
     archives.push(current)
     kept.push({ id, drawing: current })
   }
-  const { photos, unknown, unknownIncoming } = await identifyPhotos(here ? [here, ...archives] : archives, drawings)
+  const { photos, unknown } = await identifyPhotos(here ? [here, ...archives] : archives, drawings)
   const samePhoto = samePhotoIn(photos)
   // For a drawing that goes through `reconcile`, which gives the one that stays the photo it lacks or says it can't.
   const sameOrMissing: SamePhoto = (there, mine) => photos[there] === null || samePhoto(there, mine)
   const sameOrUnknown: SamePhoto = (there, mine) => samePhoto(there, mine) || unknown.has(there) || unknown.has(mine)
   const photoIdentityDecidesArchive = (stays: SavedPracticeSession, goes: SavedPracticeSession) =>
-    unknownIncoming.size > 0 && !keepsEveryMark(stays, goes, true, samePhoto) && keepsEveryMark(stays, goes, true, sameOrUnknown)
+    unknown.size > 0 && !keepsEveryMark(stays, goes, true, samePhoto) && keepsEveryMark(stays, goes, true, sameOrUnknown)
   const keptOf = (createdAt: string) => kept.filter(({ drawing }) => drawing.createdAt === createdAt)
   const slotUnreadable = before.get(slotId) === unreadableLessonRecord
   const side = lessonSide({ slot: here, archives, ...placeBefore })
@@ -129,14 +128,14 @@ export async function restoreLesson(
     : role.active === 'incoming' ? await reconcile(incoming.slot, null)
       : role.active === 'same' ? await reconcile(incoming.slot, local.slot) : null
   // An unrelated drawing whose photo isn't verified readable never takes over from one that is here, even if it is newer.
-  // When that photo failed only because of a transient read failure, stop before staging so a clean retry can decide.
+  // When that photo failed only because of a transient read or decode failure, stop before staging so a clean retry can decide.
   if (fromBackup && !photoAllowsTakeover({ readable: fromBackup.withoutPhoto.size === 0 }) && role.by === 'time' && local.slot) {
-    if (fromBackup.unknownPhoto.size) throw new Error(`Photo readability is unknown for lesson ${lesson.id}`)
+    if (fromBackup.unknownPhoto.size) throw new DrawingPhotoReadError(`Photo readability is unknown for lesson ${lesson.id}`)
     role = { active: 'local', by: 'time' }
     fromBackup = null
   }
   if (role.active === 'same' && fromBackup?.outcome === 'skipped' && fromBackup.unknownPhoto.size) {
-    throw new Error(`Photo readability is unknown for lesson ${lesson.id}`)
+    throw new DrawingPhotoReadError(`Photo readability is unknown for lesson ${lesson.id}`)
   }
 
   // With a damaged record nothing from the backup's lesson can be placed next to the one here, so all of it stays out.
@@ -155,7 +154,7 @@ export async function restoreLesson(
   // This device's drawing leaves the slot: it goes to My drawings, unless what stays already has all of it.
   if (replacesSlot && local.slot && hasDrawingContent(local.slot) && !(sameSlot && keepsEveryMark(fromBackup!.session ?? local.slot, local.slot, true, samePhoto))) {
     if (sameSlot && photoIdentityDecidesArchive(fromBackup!.session ?? local.slot, local.slot)) {
-      throw new Error(`Photo identity is unknown for lesson ${lesson.id}`)
+      throw new DrawingPhotoReadError(`Photo identity is unknown for lesson ${lesson.id}`)
     }
     const leaving = local.slot
     const place = placeForArchive(leaving, keptOf(leaving.createdAt), undefined, undefined, samePhoto)
@@ -191,17 +190,14 @@ export async function restoreLesson(
     if (role.active === 'conflict' && unrelated && keptOf(drawing.createdAt).some(({ added }) => !added)) return 'conflict'
     const known = keptOf(drawing.createdAt).filter((archive) => id === undefined || !archive.added)
     const place = placeForArchive(drawing, known, id, id === undefined ? undefined : theirIds, sameOrMissing)
-    if (place.kind === 'own' && unknownIncoming.size > 0
+    if (place.kind === 'own' && unknown.size > 0
       && placeForArchive(drawing, known, id, id === undefined ? undefined : theirIds, sameOrUnknown).kind !== 'own') {
-      throw new Error(`Photo identity is unknown for lesson ${lesson.id}`)
+      throw new DrawingPhotoReadError(`Photo identity is unknown for lesson ${lesson.id}`)
     }
     if (place.kind !== 'own') {
       // An archive that has every mark can still lack a photo the backup has, whichever of them is newer.
       const version = place.kind === 'held' ? { ...drawing, updatedAt: place.archive.drawing.updatedAt } : drawing
       const result = await reconcile(version, place.archive.drawing)
-      if (result.outcome === 'skipped' && result.unknownPhoto.size > 0) {
-        throw new Error(`Photo readability is unknown for lesson ${lesson.id}`)
-      }
       // Newer, but without a photo the archive here still has: neither has everything, so both stay. The same when the
       // photo it lacked went to another of its stickers.
       const whole = result.session ?? place.archive.drawing
@@ -211,6 +207,7 @@ export async function restoreLesson(
         if (result.session) place.archive.drawing = result.session
         return result
       }
+      if (result.unknownPhoto.size > 0) throw new DrawingPhotoReadError(`Photo readability is unknown for lesson ${lesson.id}`)
     }
     const result = await reconcile(drawing, null)
     // Bytes nobody can read give way to the backup's copy of that same archive. Any other file keeps its ID.
@@ -240,7 +237,7 @@ export async function restoreLesson(
       // One attempt: the step goes with the version that won. The same revision on both sides has seen both steps.
       else if (result.newer) step = incoming.step ?? step ?? 0
       else if (slot && !keepsEveryMark(slot, drawing, true, samePhoto)) {
-        if (photoIdentityDecidesArchive(slot, drawing)) throw new Error(`Photo identity is unknown for lesson ${lesson.id}`)
+        if (photoIdentityDecidesArchive(slot, drawing)) throw new DrawingPhotoReadError(`Photo identity is unknown for lesson ${lesson.id}`)
         result = await keepArchived(drawing)
       }
       else if (drawing.updatedAt === local.slot?.updatedAt) step = Math.max(step ?? 0, incoming.step ?? 0)

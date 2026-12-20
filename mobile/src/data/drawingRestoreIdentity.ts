@@ -32,6 +32,12 @@ function uniqueCopySuffix() {
   return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`
 }
 
+export class DrawingPhotoReadError extends Error {
+  constructor(message = 'A photo could not be read right now') {
+    super(message)
+  }
+}
+
 export type PhotoMatch = boolean | 'unknown'
 export type IsSamePhoto = (localUri: string, backupUri: string) => Promise<PhotoMatch>
 
@@ -78,7 +84,7 @@ export async function isDeletedDrawing(deleted: SavedPracticeSession, incoming: 
   if (here || there) return here !== undefined && here.lesson.id === there?.lesson.id && deleted.createdAt === incoming.createdAt
   if (!idCanBeShared(deleted.sessionId) && !idCanBeShared(incoming.sessionId)) return deleted.sessionId === incoming.sessionId
   const related = deleted.sessionId === incoming.sessionId || restoreCopyFamily(deleted) === restoreCopyFamily(incoming)
-  return related ? sameDrawing(deleted, incoming, isSamePhoto) : false
+  return related && sameDrawing(deleted, incoming, isSamePhoto)
 }
 
 export type DrawingRestorePlace = { id: string; local: SavedPracticeSession | null }
@@ -114,10 +120,11 @@ export function createDrawingRestorePlaces(io: {
     const reserved = lessonArchiveParts(id) !== undefined && !lessonDrawingRole(drawing)
     const local = reserved ? 'unreadable' : await read(id)
     if (!reserved && !idCanBeShared(id)) return { id, local: local === 'unreadable' ? null : local }
+    let unknown = false
     if (local && local !== 'unreadable') {
       const match = await sameDrawing(local, drawing, io.isSamePhoto)
-      if (match === 'unknown') throw new Error(`Could not read photo to match drawing ${id}`)
-      if (match) return { id, local }
+      if (match === true) return { id, local }
+      if (match === 'unknown') unknown = true
     }
 
     // Look at every copy even when this ID is free: its first owner may have been deleted since.
@@ -130,10 +137,11 @@ export function createDrawingRestorePlaces(io: {
       const existing = await read(candidate)
       if (existing && existing !== 'unreadable') {
         const match = await sameDrawing(existing, drawing, io.isSamePhoto)
-        if (match === 'unknown') throw new Error(`Could not read photo to match drawing ${candidate}`)
-        if (match) return { id: candidate, local: existing }
+        if (match === true) return { id: candidate, local: existing }
+        if (match === 'unknown') unknown = true
       }
     }
+    if (unknown) throw new DrawingPhotoReadError(`Could not read photo to match drawing ${id}`)
     // Unreadable bytes are replaced only where they can't be a different drawing.
     if (local === null || (local === 'unreadable' && idHasOneKey(id))) return { id, local: null }
     // A suffix no other drawing has had, even one deleted since, on this device or another. An older app restores by ID

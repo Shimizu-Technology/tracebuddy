@@ -25,11 +25,13 @@ export function drawingRestoreDetails(result: DrawingRestoreResult) {
 
 /** The message for a restore that reached the end of the file. */
 export function drawingRestoreText(result: DrawingRestoreResult) {
-  const { skipped, conflicts, incomplete, settingsFailed, recentlyDeleted } = result
+  const { skipped, conflicts, incomplete, settingsFailed, recentlyDeleted, retryablePhotos = 0, photoReadFailed } = result
+  const retrySameFile = Boolean(settingsFailed || retryablePhotos || photoReadFailed)
+  const needsNewBackup = skipped + incomplete > retryablePhotos
   const next = [
     recentlyDeleted && `To bring ${recentlyDeleted === 1 ? 'it' : 'them'} back, open Recently Deleted in Grown-ups.`,
-    settingsFailed && 'Restore the same file again to finish.',
-    (skipped || incomplete) && 'To bring the photos back, make a new backup on a device that still has them.',
+    retrySameFile && 'Restore the same file again to finish.',
+    needsNewBackup && 'To bring the photos back, make a new backup on a device that still has them.',
   ].filter(Boolean)
   return {
     title: next.length || conflicts ? 'Some things weren’t restored' : 'Restore complete',

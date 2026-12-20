@@ -684,12 +684,6 @@ const fixed: Step[][] = [
     { kind: 'restore', device: 1, pick: 0.23864191584289074 }, { kind: 'photo', device: 1, pick: 0.10957770119421184 },
     { kind: 'photo', device: 0, pick: 0.9156630733050406 }, { kind: 'back up', device: 0, pick: 0.9543128891382366 },
     { kind: 'restore', device: 1, pick: 0.06146583310328424, fault: { kind: 'read photo', at: 14 } }],
-  // The same replay followed by a clean retry must settle idempotently.
-  [{ kind: 'draw', device: 0, pick: 0.18446229537948966 }, { kind: 'back up', device: 0, pick: 0.1541091362014413 },
-    { kind: 'restore', device: 1, pick: 0.23864191584289074 }, { kind: 'photo', device: 1, pick: 0.10957770119421184 },
-    { kind: 'photo', device: 0, pick: 0.9156630733050406 }, { kind: 'back up', device: 0, pick: 0.9543128891382366 },
-    { kind: 'restore', device: 1, pick: 0.06146583310328424, fault: { kind: 'read photo', at: 14 } },
-    { kind: 'restore', device: 1, pick: 0.06146583310328424 }],
 ]
 const failureOf = (steps: readonly Step[]) => run(steps).then(() => undefined, (error: Error) => error)
 

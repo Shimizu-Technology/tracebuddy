@@ -1,5 +1,5 @@
 import { pickDrawingBackup, prepareDrawingBackup, restoreDrawingBackup, shareDrawingBackup } from '../../data/drawingBackup'
-import { DrawingBackupError, DrawingRestoreWriteError, maxDrawingBackupMiB } from '../../data/drawingBackupModel'
+import { DrawingBackupError, DrawingPhotoReadError, DrawingRestoreWriteError, maxDrawingBackupMiB } from '../../data/drawingBackupModel'
 import { drawingRestoreDetails, drawingRestoreText } from '../../data/drawingRestoreText'
 import { isLibraryReplayRepairError } from '../../data/libraryReplay'
 import { libraryRecoveryText } from '../../data/libraryRecoveryText'
@@ -36,9 +36,15 @@ export function backupProblem(action: 'backup' | 'restore', error: unknown) {
     const done = error instanceof DrawingRestoreWriteError ? drawingRestoreDetails(error.result) : ''
     return { title, detail: [done, libraryRecoveryText(blocked.reason, false).detail].filter(Boolean).join(' ') }
   }
+  if (error instanceof DrawingPhotoReadError) {
+    return { title, detail: 'A photo on this device couldn’t be read right now. Nothing was restored or removed. Try the same backup again.' }
+  }
   if (error instanceof DrawingBackupError) return { title, detail: messages[action][error.reason] }
   if (error instanceof DrawingRestoreWriteError) {
-    return { title: 'Restore stopped', detail: [drawingRestoreDetails(error.result), 'Try the same file again when there’s space on this device.'].filter(Boolean).join(' ') }
+    const retry = error.cause instanceof DrawingPhotoReadError
+      ? 'A photo couldn’t be read right now. Try the same backup again.'
+      : 'Try the same file again when there’s space on this device.'
+    return { title: 'Restore stopped', detail: [drawingRestoreDetails(error.result), retry].filter(Boolean).join(' ') }
   }
   return { title, detail: action === 'backup'
     ? 'Check that file sharing is available and there’s space on this device, then try again.'

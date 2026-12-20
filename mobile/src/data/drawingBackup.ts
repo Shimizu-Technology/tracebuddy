@@ -90,10 +90,6 @@ async function photoFile(savedUri: string) {
   return { uri, size: info.size, read }
 }
 
-function canDecodeImage(uri: string) {
-  return new Promise<boolean>((resolve) => Image.getSize(uri, (width, height) => resolve(width > 0 && height > 0), () => resolve(false)))
-}
-
 /**
  * Whether the whole picture is there. Image.getSize rejects bytes that aren't a picture but reads only the header, so the
  * file is also checked to its end. Not expo-image's loader: it keeps its own disk copy, which could outlive a deleted photo.
@@ -102,22 +98,19 @@ async function isImageReadable(savedUri: string, written?: string) {
   try {
     const file = await photoFile(savedUri)
     if (!file || !(written === undefined ? await isCompleteImageFile(file.size, file.read) : isCompleteImage(written))) return false
-    return await canDecodeImage(file.uri)
+    return await new Promise<boolean>((resolve) => Image.getSize(file.uri, (width, height) => resolve(width > 0 && height > 0), () => resolve(false)))
   } catch { return false }
 }
 
-/** Whether a photo is known to be gone or damaged. One that can't be read for now, or that isn't in our folders, isn't. */
+/**
+ * Whether a photo is structurally known to be gone or damaged (missing, empty, truncated, invalid container, or outside
+ * our photo folders). Transient read errors and decoder rejections of structurally complete files are unknown (false).
+ */
 async function isImageLost(savedUri: string, written?: string) {
   if (written !== undefined && !isCompleteImage(written)) return true
-  if (!isDrawingImageFile(rebasePracticeImageUri(savedUri, FileSystem.documentDirectory), FileSystem.documentDirectory)) return false
   try {
     const file = await photoFile(savedUri)
-    if (!file) return true
-    if (written === undefined && !await isCompleteImageFile(file.size, file.read)) return true
-    if (await canDecodeImage(file.uri)) return false
-    // Decoding failed: read one byte to distinguish an undecodable file from a transient I/O read failure.
-    await file.read(0, 1)
-    return true
+    return !file || (written === undefined && !await isCompleteImageFile(file.size, file.read))
   } catch { return false }
 }
 

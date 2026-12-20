@@ -7,8 +7,9 @@ import { isUntouchedDraft } from './paperCopyIdentity'
 import { canUseDrawingRecordFile } from './drawingRecords'
 import { legacyFavoriteSubjects, mergeLegacyFavoriteSubjects } from './legacyFavoriteSubjects'
 import { isHistoricalLegacyPracticeSessionId } from './legacyPractice'
-import { createDrawingRestorePlaces, isDeletedDrawing } from './drawingRestoreIdentity'
+import { createDrawingRestorePlaces, DrawingPhotoReadError, isDeletedDrawing } from './drawingRestoreIdentity'
 import type { PhotoMatch } from './drawingRestoreIdentity'
+export { DrawingPhotoReadError }
 import { lessonArchiveParts, lessonDrawingRole, parseBackupLessonAttempts } from './lessonAttempts'
 import type { BackupLessonAttempt } from './lessonAttempts'
 import { photoAllowsTakeover, restoreLesson } from './lessonRestore'
@@ -297,6 +298,10 @@ export type DrawingRestoreResult = {
   incomplete: number
   /** Photos the backup couldn't supply for skipped and incomplete drawings. */
   missingPhotos: number
+  /** Skipped or incomplete drawings whose only photo issue is a temporary read or decode failure. Only set when non-zero. */
+  retryablePhotos?: number
+  /** True when at least one skipped or incomplete drawing hit a temporary photo read or decode failure. */
+  photoReadFailed?: boolean
   /** Not reached before the restore stopped. */
   unfinished: number
   /** The drawings were restored, but favorites or lesson progress couldn't be saved. */
@@ -344,7 +349,7 @@ async function withoutRecentlyDeleted(backup: DrawingBackup, io: DrawingRestoreI
       if (match === true) { isDeleted = true; break }
       if (match === 'unknown') isDeleted = 'unknown'
     }
-    if (isDeleted === 'unknown') throw new DrawingBackupError('unreadable-deleted')
+    if (isDeleted === 'unknown') throw new DrawingPhotoReadError('Could not read a photo to match Recently Deleted')
     const role = lessonDrawingRole(drawing)
     if (!isDeleted) drawings.push(drawing)
     else if (role && !role.archived) lessons.add(role.lesson.id)
@@ -442,11 +447,10 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
   async function identifyPhotos(here: readonly SavedPracticeSession[], incoming: readonly SavedPracticeSession[]): Promise<IdentifiedPhotos> {
     const photos: StickerPhotos = {}
     const unknown = new Set<string>()
-    const unknownIncoming = new Set<string>()
     const addresses = (drawings: readonly SavedPracticeSession[]) =>
       [...new Set(drawings.flatMap(({ stickers }) => stickers.flatMap(({ kind, uri }) => kind === 'image' && uri !== undefined ? [uri] : [])))]
     const refs = addresses(incoming)
-    if (refs.length === 0) return { photos, unknown, unknownIncoming }
+    if (refs.length === 0) return { photos, unknown }
     for (const uri of addresses(here)) {
       photos[uri] = uri
       if (!await isReadable(uri)) {
@@ -476,11 +480,9 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
       if (!imageReadable && !imageLost) {
         unknown.add(ref)
         unknown.add(uri)
-        unknownIncoming.add(ref)
-        unknownIncoming.add(uri)
       }
     }
-    return { photos, unknown, unknownIncoming }
+    return { photos, unknown }
   }
 
   /** The backup's version of a drawing against the one here, with its photos written but not the drawing itself. */
@@ -489,24 +491,24 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
     const here = local ? imageSlots(local) : new Map<string, { uri: string; kind: DrawingImageKind }>()
     const missingHere = new Set<string>()
     const lostHere = new Set<string>()
+    const unknownHere = new Set<string>()
     for (const [slot, { uri }] of here) {
       if (await isReadable(uri)) continue
       missingHere.add(slot)
       if (await isLost(uri)) lostHere.add(slot)
+      else unknownHere.add(slot)
     }
     const newer = !local || isNewer(drawing, local)
 
     const uris = new Map<string, string>()
     const unreadable = new Set<string>()
-    const lostIncoming = new Set<string>()
     const unknownIncoming = new Set<string>()
     for (const [slot, { uri: ref, kind }] of incoming) {
       if (!newer && !missingHere.has(slot)) continue
       const image = await restoreImage(ref, kind)
       if (!photoAllowsTakeover(image)) {
         unreadable.add(slot)
-        if (image.lost) lostIncoming.add(slot)
-        else unknownIncoming.add(slot)
+        if (!image.lost) unknownIncoming.add(slot)
       }
       // Keep the backup's written file when it isn't known lost; only fall back to the local URI when the backup lost it.
       uris.set(slot, image.lost ? here.get(slot)?.uri ?? image.uri : image.uri)
@@ -518,20 +520,29 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
       if (losesPhoto) return { outcome: 'skipped', session: null, newer: false, withoutPhoto: unreadable, unknownPhoto: unknownIncoming }
       return { outcome: local ? 'updated' : 'added', session: withImages(drawing, uris), newer: true, withoutPhoto: unreadable, unknownPhoto: unknownIncoming }
     }
-    const repaired = [...missingHere].filter((slot) => uris.has(slot) && (!unreadable.has(slot) || (lostHere.has(slot) && !lostIncoming.has(slot))))
-    if (repaired.length === 0) return { outcome: 'unchanged', session: null, newer: false, withoutPhoto: missingHere, unknownPhoto: unknownIncoming }
+    // Only a structurally lost local photo may be replaced by an older/equal backup, and only with a verified readable photo.
+    const repaired = [...lostHere].filter((slot) => uris.has(slot) && !unreadable.has(slot))
+    if (repaired.length === 0) {
+      const retryable = new Set([...unknownHere, ...[...lostHere].filter((slot) => unknownIncoming.has(slot))])
+      return { outcome: 'unchanged', session: null, newer: false, withoutPhoto: missingHere, unknownPhoto: retryable }
+    }
     const repairedUris = new Map(repaired.map((slot) => [slot, uris.get(slot)!]))
     repaired.forEach((slot) => {
-      if (!unreadable.has(slot)) missingHere.delete(slot)
+      missingHere.delete(slot)
       lostHere.delete(slot)
     })
-    return { outcome: 'updated', session: withImages(local, repairedUris), newer: false, withoutPhoto: missingHere, unknownPhoto: unknownIncoming }
+    const retryable = new Set([...unknownHere, ...[...lostHere].filter((slot) => unknownIncoming.has(slot))])
+    return { outcome: 'updated', session: withImages(local, repairedUris), newer: false, withoutPhoto: missingHere, unknownPhoto: retryable }
   }
 
-  function report(drawing: SavedPracticeSession, id: string, { outcome, withoutPhoto }: ReconciledDrawing) {
+  function report(drawing: SavedPracticeSession, id: string, { outcome, withoutPhoto, unknownPhoto }: ReconciledDrawing) {
     const incoming = imageSlots(drawing)
     result[outcome] += 1
     if (outcome !== 'skipped' && withoutPhoto.size > 0) result.incomplete += 1
+    if ((outcome === 'skipped' || withoutPhoto.size > 0) && unknownPhoto.size > 0) {
+      result.photoReadFailed = true
+      if ([...withoutPhoto].every((slot) => unknownPhoto.has(slot))) result.retryablePhotos = (result.retryablePhotos ?? 0) + 1
+    }
     for (const slot of withoutPhoto) missing.add(incoming.get(slot)?.uri ?? `${id}:${slot}`)
     result.missingPhotos = missing.size
   }
