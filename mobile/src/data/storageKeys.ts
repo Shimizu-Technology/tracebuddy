@@ -11,6 +11,8 @@ export const resumeContextKey = 'tracebuddy.resumeContext.v1'
 export const familyActivityKey = 'tracebuddy.familyActivity.v1'
 export const savedAlignmentKey = 'tracebuddy.savedAlignment.v1'
 export const sideFitKey = 'tracebuddy.sideFit.v1'
+/** Set while a discarded side fit may still be stored, so a relaunch clears it before anything is restored. */
+export const sideFitDiscardKey = 'tracebuddy.sideFitDiscard.v1'
 export const whoIsDrawingKey = 'tracebuddy.whoIsDrawing.v1'
 export const legacyArtFavoritesKey = 'tracebuddy.artFavorites.v1'
 export const artFavoritesKey = 'tracebuddy.artFavorites.v2'
@@ -25,6 +27,7 @@ export const localSettingKeys = [
   parentSetupSeenKey,
   savedAlignmentKey,
   sideFitKey,
+  sideFitDiscardKey,
   familyActivityKey,
   modePreferenceKey,
   whoIsDrawingKey,

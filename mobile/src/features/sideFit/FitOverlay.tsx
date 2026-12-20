@@ -1,5 +1,5 @@
 import { useMemo } from 'react'
-import { StyleSheet, View } from 'react-native'
+import { Platform, StyleSheet, View } from 'react-native'
 import Svg, { Circle, G, Line, Path, Polygon, Text as SvgText } from 'react-native-svg'
 
 import { theme } from '../../ui/theme'
@@ -112,28 +112,50 @@ export function LoupeRim({ center }: { center: Point }) {
 }
 
 const nudges = [
-  { name: 'left', label: 'Move left', x: -1, y: 0 },
-  { name: 'right', label: 'Move right', x: 1, y: 0 },
-  { name: 'up', label: 'Move up', x: 0, y: -1 },
-  { name: 'down', label: 'Move down', x: 0, y: 1 },
+  { name: 'left', label: 'Move left', key: 'ArrowLeft', x: -1, y: 0 },
+  { name: 'right', label: 'Move right', key: 'ArrowRight', x: 1, y: 0 },
+  { name: 'up', label: 'Move up', key: 'ArrowUp', x: 0, y: -1 },
+  { name: 'down', label: 'Move down', key: 'ArrowDown', x: 0, y: 1 },
 ] as const
 const nudgePoints = 4
 
-/** VoiceOver's way to each corner: its name, and small moves in the actions rotor. Touches go past it. */
+type KeyEvent = { nativeEvent: { key?: string; altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean }; preventDefault: () => void }
+
+/**
+ * Each corner by name, for VoiceOver and the keyboard: small moves in the actions rotor, and in the browser a tab
+ * stop that the arrow keys move. Touches go past it.
+ */
 export function CornerHandles({ frame, corners, onMove }: { frame: Rect; corners: readonly Point[]; onMove: (index: number, point: Point) => void }) {
+  const web = Platform.OS === 'web'
   return corners.map((corner, index) => {
     const { x, y } = frameToView(corner, frame)
+    const move = (nudge: typeof nudges[number]) =>
+      onMove(index, { x: corner.x + (nudge.x * nudgePoints) / frame.width, y: corner.y + (nudge.y * nudgePoints) / frame.height })
+    // The browser has no rotor. Its own props, so the native view gets none of them.
+    const keyboard = web ? {
+      focusable: true,
+      onKeyDown: (event: KeyEvent) => {
+        const { key: pressed, altKey, ctrlKey, metaKey } = event.nativeEvent
+        // Cmd, Ctrl or Alt with an arrow is the browser's own (Back, Forward, a word or line at a time).
+        if (altKey || ctrlKey || metaKey) return
+        const nudge = nudges.find(({ key }) => key === pressed)
+        if (!nudge) return
+        event.preventDefault()
+        move(nudge)
+      },
+    } : {}
     return (
       <View
         key={index}
         accessible
         accessibilityLabel={`Corner ${index + 1}, ${cornerNames[index]}`}
-        accessibilityHint="Use the actions rotor to move it a little."
+        accessibilityHint={web ? 'Use the arrow keys to move it a little.' : 'Use the actions rotor to move it a little.'}
         accessibilityActions={nudges.map(({ name, label }) => ({ name, label }))}
         onAccessibilityAction={({ nativeEvent }) => {
           const nudge = nudges.find(({ name }) => name === nativeEvent.actionName)
-          if (nudge) onMove(index, { x: corner.x + (nudge.x * nudgePoints) / frame.width, y: corner.y + (nudge.y * nudgePoints) / frame.height })
+          if (nudge) move(nudge)
         }}
+        {...keyboard}
         style={[styles.handle, { left: x - theme.target.child / 2, top: y - theme.target.child / 2 }]}
       />
     )

@@ -1,4 +1,18 @@
-/** Keep a view-shot tmpfile alive until Photos finishes, including rejected saves. */
+/**
+ * How a Photos export is captured. Android keeps it in memory (a data: URI the native gate decodes): view-shot
+ * 5.1.0's tmpfile can land in external cache, which other apps with storage permission can read on Android 9 and
+ * earlier. iOS writes it to the app's own temporary folder.
+ */
+export function photoCaptureResult(os: string): 'data-uri' | 'tmpfile' {
+  return os === 'android' ? 'data-uri' : 'tmpfile'
+}
+
+/** Releases a captured temporary file; an in-memory capture has nothing to release. */
+export function releaseFileCapture(release: (uri: string) => void) {
+  return (uri: string) => { if (!uri.startsWith('data:')) release(uri) }
+}
+
+/** Keep a view-shot capture alive until Photos finishes, including rejected saves. */
 export async function saveTemporaryCapture(
   capture: () => Promise<string>,
   save: (uri: string) => Promise<void>,

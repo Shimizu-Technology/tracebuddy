@@ -74,6 +74,27 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const [drag, setDrag] = useState<Drag | null>(null)
   // A corner that couldn't be put down. Four corners that don't fit speak for themselves (draftProblem).
   const [refused, setRefused] = useState<DraftProblem | null>(null)
+  // Cancel or Done was tapped. The screen goes once the fit is cleared from storage.
+  const [leaving, setLeaving] = useState(false)
+  // A clear is still running: Cancel, Done and Try again wait for it, so a second tap can't clear or leave twice.
+  const [clearing, setClearing] = useState(false)
+  // Try again on "This fit wasn't cleared": that panel stays while it runs, so the step behind it never flashes.
+  const [retryingLeave, setRetryingLeave] = useState(false)
+  const clearingNow = useRef(false)
+  // Navigation happens at most once, and never after the screen is gone: a clear that finishes after Back must not take
+  // the family away from wherever they are now.
+  const mounted = useRef(false)
+  const left = useRef(false)
+  useEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
+  const gone = () => left.current || !mounted.current
+  const leaveOnce = useCallback(() => {
+    if (left.current || !mounted.current) return
+    left.current = true
+    leave()
+  }, [])
 
   const step = shownStep(draft.step, camera.granted)
   const cameraStep = step !== 'camera' && needsCamera(step)
@@ -109,13 +130,14 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   }, [change])
 
   const back = useCallback(() => {
+    if (leaving) return leaveOnce()
     setDrag(null)
     setRefused(null)
     // The camera question stands in for the corner step, so Back from it goes to the stand too.
     const before = previousStep(step === 'camera' ? 'mark' : draft.step)
     if (before) update({ ...draft, step: before })
-    else leave()
-  }, [draft, step, update])
+    else leaveOnce()
+  }, [draft, leaveOnce, leaving, step, update])
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -130,16 +152,47 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     checked()
     const result = setCorner(draft, index, point, seen.optics)
     if (result.draft !== draft) change(result.draft)
-    setRefused(result.draft === draft ? result.problem : null)
+    // Refused: nothing changed, or the corners went so they can all be marked again.
+    setRefused(result.draft === draft || result.draft.corners.length < draft.corners.length ? result.problem : null)
   }
   const startRefit = () => {
     setDrag(null)
     setRefused(null)
     fit.refit(draft)
   }
+  const askRefit = () => {
+    const title = 'Mark the corners again?'
+    const line = 'The Fish goes away until you mark all four.'
+    // React Native Web's Alert does nothing, so use the browser's confirm there.
+    if (Platform.OS === 'web') {
+      const confirm = (globalThis as { confirm?: (message: string) => boolean }).confirm
+      if (confirm?.(`${title}\n${line}`)) startRefit()
+      return
+    }
+    Alert.alert(title, line, [
+      { text: 'Keep this fit', style: 'cancel' },
+      { text: 'Refit', onPress: startRefit },
+    ])
+  }
+  /** One clear at a time. With `then: 'leave'`, the screen goes once storage is clear. */
+  const clear = (run: () => Promise<boolean>, then?: 'leave') => {
+    if (clearingNow.current || gone()) return
+    clearingNow.current = true
+    setClearing(true)
+    void run().catch(() => false).then((cleared) => {
+      clearingNow.current = false
+      if (gone()) return
+      setClearing(false)
+      setRetryingLeave(false)
+      if (cleared && then === 'leave') leaveOnce()
+    })
+  }
   const cancel = () => {
-    discard()
-    leave()
+    if (clearingNow.current) return
+    setDrag(null)
+    setRefused(null)
+    setLeaving(true)
+    clear(discard, 'leave')
   }
 
   const problem = cameraStep ? refused ?? (seen && draftProblem(draft, seen.optics)) : null
@@ -151,6 +204,14 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     top: beside || !cameraStep ? insets.top : 0, right: insets.right, bottom: insets.bottom, left: beside ? 0 : insets.left,
   }
   const artWidth = Math.min(260, window.width * 0.6, window.height * 0.36)
+  const unsaved = fit.saveFailed ? <Notice title="This fit isn’t saved" line="You can keep going. If you leave, you’ll mark the corners again." /> : null
+  // Refit couldn't clear the old corners from storage. The store keeps them hidden, but say so until they are gone.
+  const uncleared = fit.clearFailed ? (
+    <>
+      <Notice title="The old corners weren’t cleared" line="Tap Try again." />
+      <Action label="Try again" disabled={clearing} onPress={() => clear(fit.clearAgain)} />
+    </>
+  ) : null
 
   const nativeLoupe = drag && seen ? (() => {
     const center = loupeCenter(drag.finger, view)
@@ -164,6 +225,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
           <Panel title="Put the paper down" onBack={back} largeText={largeText} padding={insets}
             footer={<Action label="Next" onPress={() => update({ ...draft, step: 'stand' })} />}>
             {fit.loadFailed ? <Notice title="Your last fit couldn’t open" line="Start again from here." /> : null}
+            {unsaved}
             <View style={styles.art}><SheetArt width={artWidth} /></View>
             <Text>Use one blank sheet, Letter or A4. Lay it flat and tape it down so it can’t slide.</Text>
           </Panel>
@@ -171,6 +233,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
         {step === 'stand' ? (
           <Panel title="Stand the phone by the paper" onBack={back} largeText={largeText} padding={insets}
             footer={<Action label="Next" onPress={() => update({ ...draft, step: 'mark' })} />}>
+            {unsaved}
             <View style={styles.art}><StandArt width={artWidth} hand={draft.hand} /></View>
             <Choice label="My child draws with" value={draft.hand} onChange={(hand) => update({ ...draft, hand })}
               options={[{ value: 'right', label: 'Right hand' }, { value: 'left', label: 'Left hand' }]} />
@@ -230,7 +293,16 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
         {!seen && !cameraFailed ? <View style={styles.waiting}><Text style={styles.onCamera}>Starting the camera…</Text></View> : null}
       </FitCamera>
       <View style={{ width: panel.width, height: panel.height }}>
-        {cameraFailed ? (
+        {leaving && ((fit.clearFailed && !clearing) || retryingLeave) ? (
+          <Panel title="This fit wasn’t cleared" onBack={leaveOnce} largeText={largeText} padding={padding}
+            footer={<Action label="Try again" disabled={clearing} onPress={() => {
+              if (clearingNow.current) return
+              setRetryingLeave(true)
+              clear(fit.clearAgain, 'leave')
+            }} />}>
+            <Text>Your phone couldn’t clear these corners. Tap Try again.</Text>
+          </Panel>
+        ) : cameraFailed ? (
           <Panel title="The camera didn’t start" onBack={back} largeText={largeText} padding={padding}
             footer={<Action label="Try again" onPress={camera.retry} />}>
             <Text>Close other camera apps and try again.{next > 0 ? ' Your corners are still here.' : ''}</Text>
@@ -242,10 +314,11 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
                 {good ? <Action label="Next" onPress={() => update({ ...draft, step: 'confirm' })} /> : null}
                 <Action label="Undo" quiet disabled={next === 0} onPress={() => update(undoCorner(draft))} />
                 {fit.returning || problem?.reason === 'turned' || (problem && next === 4) ? <Action label="Refit" quiet onPress={startRefit} /> : null}
-                <Action label="Cancel" quiet onPress={cancel} />
+                <Action label="Cancel" quiet disabled={clearing} onPress={cancel} />
               </>
             )}>
-            {fit.saveFailed ? <Notice title="This fit isn’t saved" line="You can keep going. If you leave, you’ll mark the corners again." /> : null}
+            {unsaved}
+            {uncleared}
             {notice ? <Notice {...notice} /> : null}
             {fit.returning && !notice ? <Notice title="Your corners are still here" line="If the paper or phone moved, tap Refit." /> : null}
             {next < 4 || problem?.reason === 'backwards' ? (
@@ -268,10 +341,10 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
               <>
                 <Action label="Looks right" disabled={!good || !outlines} onPress={() => { checked(); update({ ...draft, step: 'trace' }) }} />
                 <Action label="Refit" quiet onPress={startRefit} />
-                <Action label="Cancel" quiet onPress={cancel} />
+                <Action label="Cancel" quiet disabled={clearing} onPress={cancel} />
               </>
             )}>
-            {fit.saveFailed ? <Notice title="This fit isn’t saved" line="You can keep going. If you leave, you’ll mark the corners again." /> : null}
+            {unsaved}
             {notice ? <Notice {...notice} /> : null}
             <ArtStatus status={art.status} onRetry={() => setAttempt(attempt + 1)} />
             <Text>{fit.returning ? 'If the paper or phone moved, tap Refit. You can also drag any corner to fix it.' : 'Drag any corner to fix it.'}</Text>
@@ -285,13 +358,11 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
           <Panel title="Keep the paper and phone still" onBack={back} largeText={largeText} padding={padding}
             footer={(
               <>
-                <Action label="Done" onPress={cancel} />
-                <Action label="Refit" quiet onPress={() => Alert.alert('Mark the corners again?', 'The Fish goes away until you mark all four.', [
-                  { text: 'Keep this fit', style: 'cancel' },
-                  { text: 'Refit', onPress: startRefit },
-                ])} />
+                <Action label="Done" disabled={clearing} onPress={cancel} />
+                <Action label="Refit" quiet onPress={askRefit} />
               </>
             )}>
+            {unsaved}
             {notice ? <Notice {...notice} /> : null}
             <HoldStill />
             <FadeRow fade={draft.fade} onStep={(direction) => update(stepDraftFade(draft, direction))} />

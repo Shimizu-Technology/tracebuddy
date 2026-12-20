@@ -11,37 +11,39 @@ import type { KeepsakeStamp } from '../../../finishFindModel'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { nextEditTime, openDrawingLease, readDrawing, saveDrawing } from '../../data/drawingLibrary'
 import { Button } from '../../ui/Button'
-import { CanvasButton } from '../../ui/CanvasButton'
 import { Icon } from '../../ui/Icon'
-import { DownloadSimpleIcon, SparkleIcon } from '../../ui/icons'
+import { SparkleIcon } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { useReduceMotion } from '../../ui/useReduceMotion'
 import { usePhotoExport } from '../draw/usePhotoExport'
+import { PhotoSaveButton } from '../photos/PhotoSaveButton'
 import { DrawingThumbnail } from '../drawings/DrawingThumbnail'
 
 const celebration = FadeInDown.duration(260).reduceMotion(ReduceMotion.System)
 
 export default function DoneSheet() {
   const { sessionId } = useLocalSearchParams<{ sessionId: string }>()
-  const [session, setSession] = useState<SavedPracticeSession | null>()
+  // The loaded drawing counts only for the id it was read for: a new requested id shows loading, never the old one.
+  const [loaded, setLoaded] = useState<{ id: string; session: SavedPracticeSession | null }>()
+  const session = loaded?.id === sessionId ? loaded.session : undefined
   const hapticPlayed = useRef(false)
 
   useEffect(() => {
     let active = true
     void readDrawing(sessionId).then((saved) => {
       if (!active) return
-      setSession(saved)
+      setLoaded({ id: sessionId, session: saved })
       if (saved && !hapticPlayed.current) {
         hapticPlayed.current = true
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined)
       }
-    }).catch(() => { if (active) setSession(null) })
+    }).catch(() => { if (active) setLoaded({ id: sessionId, session: null }) })
     return () => { active = false }
   }, [sessionId])
 
-  if (session) return <Keepsake initial={session} />
+  if (session) return <Keepsake key={session.sessionId} initial={session} />
   return <View style={styles.content}>
     {session === undefined ? <ActivityIndicator color={theme.colors.ink} /> : <>
       <Text variant="heading">This drawing could not open.</Text>
@@ -57,7 +59,7 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
   // The drawing exactly as this sheet read it. A stamp is added only while it is still the saved drawing.
   const [lease] = useState(() => openDrawingLease(initial.sessionId, initial))
   const navigation = useNavigation()
-  const { saveToPhotos, saving, captureView } = usePhotoExport()
+  const { hold: photoSaveHold, saving, returnFocus, captureView } = usePhotoExport(session, { enabled: !stamping })
   const reduceMotion = useReduceMotion()
   const { width, height, fontScale } = useWindowDimensions()
   const stacked = fontScale >= theme.layout.stackedHeaderFontScale
@@ -103,8 +105,7 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
             </PressTarget>
           ))}
         </View>
-        <CanvasButton glyph={DownloadSimpleIcon} label={saving ? 'Saving…' : 'Save to Photos'} onPress={() => void saveToPhotos(session)}
-          primary showLabel disabled={saving || stamping} />
+        <PhotoSaveButton ref={returnFocus} hold={photoSaveHold} busy={saving} primary disabled={stamping} />
         <View style={[styles.next, stacked && styles.stacked]}>
           <Button label="Keep drawing" variant="quiet" onPress={() => router.back()} style={styles.secondary} disabled={stamping} />
           <Button label="New picture" variant="quiet" onPress={() => router.dismissTo('/')} style={styles.secondary} disabled={stamping} />
