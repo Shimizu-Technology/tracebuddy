@@ -11,6 +11,7 @@ import * as practiceStorageModel from '../mobile/practiceStorageModel'
 import type { PracticeSticker, PracticeStroke } from '../mobile/practiceStorageModel'
 import * as strokeGeometry from '../mobile/src/features/draw/strokeGeometry'
 import { createDrawingToolPreference } from '../mobile/src/data/drawingToolPreferences'
+import { keepsEveryMark } from '../mobile/src/data/lessonArtworkInvariant'
 import { isLibraryReplayRepairError } from '../mobile/src/data/libraryReplay'
 import { drawingToolsKey, whoIsDrawingKey } from '../mobile/src/data/storageKeys'
 import { crayons } from '../mobile/src/features/draw/crayonShades'
@@ -51,7 +52,7 @@ import {
   unavailableToolAlternative,
 } from '../mobile/src/features/draw/drawingToolsModel'
 import { mountCanvas } from './native-canvas-harness'
-import { blank, createDisk, mountEditor, openLibrary, relaunchRead, settle, strokesOf } from './native-draw-save-fixtures'
+import { blank, createDisk, ink, mountEditor, openLibrary, relaunchRead, settle, strokesOf } from './native-draw-save-fixtures'
 import { nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
 
 const passed: string[] = []
@@ -791,6 +792,36 @@ await test('pure undo/redo history and useDrawSession undo/redo, redo clearing, 
   assert.equal(await eraserEditor.view.clear(undefined, 'paint'), 'cleared')
   assert.equal(eraserEditor.render().session.brushToolId, 'paint', 'Start over uses provided lastBrush when drawing opened on Eraser')
   eraserEditor.unmount()
+})
+
+await test('Undo and Redo always move the edit time forward, even when the drawing was last saved in the future', () => {
+  const t0 = '2099-01-01T00:00:00.000Z'
+  const draw = ink('a')
+  const erase: PracticeStroke = { ...ink('bb'), mode: 'erase' }
+  const { library } = openLibrary(createDisk().io)
+  const erasedSnapshot = { ...blank(), updatedAt: t0, strokes: [draw, erase] }
+  const editor = mountEditor(library, erasedSnapshot, true)
+
+  // Nothing to redo yet: not an edit.
+  editor.view.redoStroke()
+  assert.equal(editor.render().session.updatedAt, t0, 'a no-op Redo leaves the edit time alone')
+
+  editor.view.undoStroke()
+  const afterUndo = editor.render().session
+  assert.deepEqual(afterUndo.strokes, [draw])
+  assert.ok(Date.parse(afterUndo.updatedAt) > Date.parse(t0), 'Undo is a later edit than the drawing it changed')
+  assert.equal(keepsEveryMark(erasedSnapshot, afterUndo, true), false, 'the erased drawing cannot replace the one Undo brought back')
+
+  editor.view.redoStroke()
+  const afterRedo = editor.render().session
+  assert.deepEqual(afterRedo.strokes, [draw, erase])
+  assert.ok(Date.parse(afterRedo.updatedAt) > Date.parse(afterUndo.updatedAt), 'Redo is a later edit than the Undo before it')
+  editor.unmount()
+
+  const empty = mountEditor(library, { ...blank(), updatedAt: t0 }, false)
+  empty.view.undoStroke()
+  assert.equal(empty.render().session.updatedAt, t0, 'a no-op Undo leaves the edit time alone')
+  empty.unmount()
 })
 
 // ── 3. Broad crayon default for new Simple drawings (never inferring age) ────────────────────────────────────
