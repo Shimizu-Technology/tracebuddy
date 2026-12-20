@@ -8,8 +8,7 @@ import { canUseDrawingRecordFile } from './drawingRecords'
 import { legacyFavoriteSubjects, mergeLegacyFavoriteSubjects } from './legacyFavoriteSubjects'
 import { isHistoricalLegacyPracticeSessionId } from './legacyPractice'
 import { createDrawingRestorePlaces, DrawingPhotoReadError, isDeletedDrawing } from './drawingRestoreIdentity'
-import type { PhotoMatch } from './drawingRestoreIdentity'
-export { DrawingPhotoReadError }
+import type { DrawingRestorePlace, PhotoMatch } from './drawingRestoreIdentity'
 import { lessonArchiveParts, lessonDrawingRole, parseBackupLessonAttempts } from './lessonAttempts'
 import type { BackupLessonAttempt } from './lessonAttempts'
 import { photoAllowsTakeover, restoreLesson } from './lessonRestore'
@@ -302,6 +301,8 @@ export type DrawingRestoreResult = {
   incomplete: number
   /** Photos the backup couldn't supply for skipped and incomplete drawings. */
   missingPhotos: number
+  /** Drawings still waiting because a photo couldn't be opened or verified. Only set when non-zero. */
+  deferred?: number
   /** Skipped or incomplete drawings whose only photo issue is a temporary read or decode failure. Only set when non-zero. */
   retryablePhotos?: number
   /** True when at least one skipped or incomplete drawing hit a temporary photo read or decode failure. */
@@ -353,7 +354,7 @@ async function withoutRecentlyDeleted(backup: DrawingBackup, io: DrawingRestoreI
       if (match === true) { isDeleted = true; break }
       if (match === 'unknown') isDeleted = 'unknown'
     }
-    if (isDeleted === 'unknown') throw new DrawingPhotoReadError('Could not read a photo to match Recently Deleted')
+    if (isDeleted === 'unknown') throw new DrawingBackupError('unreadable-deleted')
     const role = lessonDrawingRole(drawing)
     if (!isDeleted) drawings.push(drawing)
     else if (role && !role.archived) lessons.add(role.lesson.id)
@@ -519,9 +520,15 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
     }
     if (newer) {
       // Unverified photo data never authorizes replacing a local photo that isn't known to be lost.
-      const losesPhoto = local && ((local.paperPhoto && !drawing.paperPhoto)
-        || [...unreadable].some((slot) => here.has(slot) && !lostHere.has(slot)))
-      if (losesPhoto) return { outcome: 'skipped', session: null, newer: false, withoutPhoto: unreadable, unknownPhoto: unknownIncoming }
+      const droppedPaperPhoto = Boolean(local?.paperPhoto && !drawing.paperPhoto)
+      const losesPhoto = Boolean(local && (droppedPaperPhoto
+        || [...unreadable].some((slot) => here.has(slot) && !lostHere.has(slot))))
+      if (losesPhoto) {
+        return {
+          outcome: 'skipped', session: null, newer: false, withoutPhoto: unreadable, unknownPhoto: unknownIncoming,
+          ...(droppedPaperPhoto ? { permanentSkip: true } : {}),
+        }
+      }
       return { outcome: local ? 'updated' : 'added', session: withImages(drawing, uris), newer: true, withoutPhoto: unreadable, unknownPhoto: unknownIncoming }
     }
     // Only a structurally lost local photo may be replaced by an older/equal backup, and only with a verified readable photo.
@@ -539,23 +546,33 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
     return { outcome: 'updated', session: withImages(local, repairedUris), newer: false, withoutPhoto: missingHere, unknownPhoto: retryable }
   }
 
-  function report(drawing: SavedPracticeSession, id: string, { outcome, withoutPhoto, unknownPhoto }: ReconciledDrawing) {
+  function report(drawing: SavedPracticeSession, id: string, { outcome, withoutPhoto, unknownPhoto, permanentSkip }: ReconciledDrawing) {
     const incoming = imageSlots(drawing)
     result[outcome] += 1
     if (outcome !== 'skipped' && withoutPhoto.size > 0) result.incomplete += 1
     if ((outcome === 'skipped' || withoutPhoto.size > 0) && unknownPhoto.size > 0) {
       result.photoReadFailed = true
-      if ([...withoutPhoto].every((slot) => unknownPhoto.has(slot))) result.retryablePhotos = (result.retryablePhotos ?? 0) + 1
+      if (!permanentSkip && [...withoutPhoto].every((slot) => unknownPhoto.has(slot))) {
+        result.retryablePhotos = (result.retryablePhotos ?? 0) + 1
+      }
     }
     for (const slot of withoutPhoto) missing.add(incoming.get(slot)?.uri ?? `${id}:${slot}`)
     result.missingPhotos = missing.size
   }
 
   async function restoreDrawing(drawing: SavedPracticeSession) {
-    const { id, local } = await findPlace(drawing)
-    const reconciled = await reconcile(drawing, local)
-    if (reconciled.session) await io.writeDrawing({ ...reconciled.session, sessionId: id })
-    report(drawing, id, reconciled)
+    let place: DrawingRestorePlace
+    try { place = await findPlace(drawing) } catch (error) {
+      if (error instanceof DrawingPhotoReadError) {
+        result.deferred = (result.deferred ?? 0) + 1
+        result.unfinished -= 1
+        return
+      }
+      throw error
+    }
+    const reconciled = await reconcile(drawing, place.local)
+    if (reconciled.session) await io.writeDrawing({ ...reconciled.session, sessionId: place.id })
+    report(drawing, place.id, reconciled)
     result.unfinished -= 1
   }
 
@@ -583,19 +600,29 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
     const lesson = lessons.has(id) ? undefined : drawingLessonById(id)
     if (lesson) withoutDrawings.push({ lesson, drawings: [], damaged: true, step: undefined })
   }
+  const handled = new Set<string>()
   const restored = new Set<string>()
+  const deferredLessons = new Set<string>()
   async function restoreWholeLesson(incoming: IncomingLesson) {
-    if (restored.has(incoming.lesson.id)) return
-    await restoreLesson(incoming, io, reconcile, (drawing, outcome) => {
-      if (outcome === 'conflict') result.conflicts += 1
-      else report(drawing, drawing.sessionId, outcome)
-      result.unfinished -= 1
-    }, (restarted) => {
-      result.conflicts += 1
-      if (restarted) result.restartConflicts += 1
-      else result.recordConflicts = (result.recordConflicts ?? 0) + 1
-    }, identifyPhotos)
-    restored.add(incoming.lesson.id)
+    if (handled.has(incoming.lesson.id)) return
+    handled.add(incoming.lesson.id)
+    try {
+      await restoreLesson(incoming, io, reconcile, (drawing, outcome) => {
+        if (outcome === 'conflict') result.conflicts += 1
+        else report(drawing, drawing.sessionId, outcome)
+        result.unfinished -= 1
+      }, (restarted) => {
+        result.conflicts += 1
+        if (restarted) result.restartConflicts += 1
+        else result.recordConflicts = (result.recordConflicts ?? 0) + 1
+      }, identifyPhotos)
+      restored.add(incoming.lesson.id)
+    } catch (error) {
+      if (!(error instanceof DrawingPhotoReadError)) throw error
+      result.deferred = (result.deferred ?? 0) + Math.max(1, incoming.drawings.length)
+      result.unfinished -= incoming.drawings.length
+      deferredLessons.add(incoming.lesson.id)
+    }
   }
 
   /** Steps of lessons nothing was drawn in. Any other step belongs to one attempt and isn't merged on its own. */
@@ -603,7 +630,7 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
     // A restored lesson can have gone on with a drawing whose Draw again never finished, so that is over too.
     for (const id of restored) await io.readLessonProgress(id)
     const attempts = (await io.readLessonProgress()).lessonAttempts?.byLessonId ?? {}
-    const drawn = new Set([...restored, ...Object.keys(attempts), ...(backup.damagedLessons ?? [])])
+    const drawn = new Set([...restored, ...deferredLessons, ...Object.keys(attempts), ...(backup.damagedLessons ?? [])])
     for (const id of await io.listDrawingIds()) {
       const lesson = lessonForSession(id) ?? lessonArchiveParts(id)?.lesson
       if (lesson) drawn.add(lesson.id)

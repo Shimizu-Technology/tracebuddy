@@ -35,7 +35,6 @@ type Bytes = ReturnType<typeof bytesFrom>
 type Check = Generator<[position: number, count: number], boolean, Bytes>
 
 const windowBytes = 48 * 1024
-const pngEnd = [0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82]
 const jpegEnd = [0xff, 0xd9]
 /**
  * How far from the end of the file to look for the end of the picture, because phones add their own data after it.
@@ -119,14 +118,31 @@ function* heifIsComplete(length: number): Check {
   return found.has('meta') && found.has('mdat')
 }
 
-/** A valid PNG begins with the 8-byte signature and a 13-byte IHDR chunk with non-zero dimensions, then ends with IEND. */
+const isPngChunkType = (bytes: Bytes, at: number) =>
+  [0, 1, 2, 3].every((offset) => {
+    const code = bytes.at(at + offset)
+    return (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+  })
+
+/**
+ * PNG: 8-byte signature, then a 13-byte IHDR with non-zero dimensions, then chunks whose declared boundaries fit inside
+ * the file up to the first zero-length IEND. Extra phone data after IEND is allowed.
+ */
 function* pngIsComplete(length: number): Check {
   if (length < 45) return false
   const header = yield [0, 33]
   if (header.number(0, 4) !== 0x89504e47 || header.number(4, 4) !== 0x0d0a1a0a) return false
   if (header.number(8, 4) !== 13 || header.text(12, 4) !== 'IHDR') return false
   if (header.number(16, 4) === 0 || header.number(20, 4) === 0) return false
-  return yield* endsWithin(length, 33, pngEnd)
+  let i = 33
+  while (i + 12 <= length) {
+    const chunk = yield [i, 8]
+    const size = chunk.number(i, 4)
+    if (size > 0x7fffffff || !isPngChunkType(chunk, i + 4) || i + 12 + size > length) return false
+    if (chunk.text(i + 4, 4) === 'IEND') return size === 0
+    i += 12 + size
+  }
+  return false
 }
 
 /** False for a file that was cut off, and for a format that can't show it is whole. */

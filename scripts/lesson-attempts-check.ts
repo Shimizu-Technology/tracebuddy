@@ -3034,7 +3034,8 @@ await test('CodeRabbit 2: a photo that only can\'t be read for now is never take
       if (inLesson) await save(other, { ...A, updatedAt: theirs, stickers: [shell(shellFile('theirs'))] }, last)
       const backup = await share(other)
       env.faults.readFails = (uri) => uri === shellFile('mine')
-      await assert.rejects(restore(env, backup), (error) => error instanceof DrawingRestoreWriteError)
+      const deferred = await restore(env, backup)
+      assert.equal(deferred?.deferred, 1, `${inLesson ? 'lesson' : 'archive'}, ${theirs}: deferred while unreadable`)
       env.faults.readFails = undefined
       assert.deepEqual(await photosOn(env), ['a1 small'], `${inLesson ? 'lesson' : 'archive'}, ${theirs}: kept untouched while unreadable`)
       await restore(env, backup)

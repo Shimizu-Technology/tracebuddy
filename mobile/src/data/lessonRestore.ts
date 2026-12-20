@@ -29,6 +29,8 @@ export type ReconciledDrawing = {
   withoutPhoto: ReadonlySet<string>
   /** Slots whose backup photo failed verification because of a transient read failure rather than known loss/corruption. */
   unknownPhoto: ReadonlySet<string>
+  /** Skipped for a permanent reason (such as an omitted paperPhoto), even if another photo also failed verification. */
+  permanentSkip?: true
 }
 
 export type IdentifiedPhotos = {
@@ -158,6 +160,10 @@ export async function restoreLesson(
     }
     const leaving = local.slot
     const place = placeForArchive(leaving, keptOf(leaving.createdAt), undefined, undefined, samePhoto)
+    if (place.kind === 'own' && unknown.size > 0
+      && placeForArchive(leaving, keptOf(leaving.createdAt), undefined, undefined, sameOrUnknown).kind !== 'own') {
+      throw new DrawingPhotoReadError(`Photo identity is unknown for lesson ${lesson.id}`)
+    }
     if (place.kind === 'replace') place.archive.drawing = leaving
     if (place.kind !== 'own') place.archive.needed = true
     if (place.kind === 'own') {
