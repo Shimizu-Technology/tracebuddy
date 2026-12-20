@@ -1132,6 +1132,27 @@ for (const hand of ['right', 'left'] as const) {
     await ticks()
     assert.equal(screen.calls.left, 1, `${label}, then Back: the clear finishing later goes nowhere`)
   }
+  // Review round 2: while Try again runs, "This fit wasn't cleared" stays with Try again waiting, and the step behind it
+  // never shows; a Try again that fails again keeps the same panel.
+  {
+    const screen = open(tracing, 'ios')
+    screen.results.discard = false
+    press(screen.render(), 'Done')
+    await ticks()
+    screen.results.clearAgain = false
+    const { gate, release } = held()
+    screen.gates.clearAgain = gate
+    press(screen.render(), 'Try again')
+    const busy = screen.render()
+    assert.deepEqual(found(busy, 'Panel').map(({ props }) => props.title), ['This fit wasn’t cleared'], 'only the failure panel while Try again runs')
+    assert.equal(found(busy, 'Action', { label: 'Try again' })[0]?.props.disabled, true, 'Try again waits')
+    assert.equal(found(busy, 'Action', { label: 'Refit' }).length, 0, 'the tracing step\'s Refit is not offered')
+    release()
+    await ticks()
+    const after = screen.render()
+    assert.deepEqual(found(after, 'Panel').map(({ props }) => props.title), ['This fit wasn’t cleared'])
+    assert.deepEqual([screen.calls.clearAgain, screen.calls.left], [1, 0])
+  }
   // 2: a warning left over from a failed Refit doesn't show as "wasn't cleared" while Cancel is still clearing.
   {
     const screen = open(four, 'ios')

@@ -78,6 +78,8 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const [leaving, setLeaving] = useState(false)
   // A clear is still running: Cancel, Done and Try again wait for it, so a second tap can't clear or leave twice.
   const [clearing, setClearing] = useState(false)
+  // Try again on "This fit wasn't cleared": that panel stays while it runs, so the step behind it never flashes.
+  const [retryingLeave, setRetryingLeave] = useState(false)
   const clearingNow = useRef(false)
   // Navigation happens at most once, and never after the screen is gone: a clear that finishes after Back must not take
   // the family away from wherever they are now.
@@ -177,10 +179,11 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     if (clearingNow.current || gone()) return
     clearingNow.current = true
     setClearing(true)
-    void run().then((cleared) => {
+    void run().catch(() => false).then((cleared) => {
       clearingNow.current = false
       if (gone()) return
       setClearing(false)
+      setRetryingLeave(false)
       if (cleared && then === 'leave') leaveOnce()
     })
   }
@@ -290,9 +293,13 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
         {!seen && !cameraFailed ? <View style={styles.waiting}><Text style={styles.onCamera}>Starting the camera…</Text></View> : null}
       </FitCamera>
       <View style={{ width: panel.width, height: panel.height }}>
-        {leaving && fit.clearFailed && !clearing ? (
+        {leaving && ((fit.clearFailed && !clearing) || retryingLeave) ? (
           <Panel title="This fit wasn’t cleared" onBack={leaveOnce} largeText={largeText} padding={padding}
-            footer={<Action label="Try again" onPress={() => clear(fit.clearAgain, 'leave')} />}>
+            footer={<Action label="Try again" disabled={clearing} onPress={() => {
+              if (clearingNow.current) return
+              setRetryingLeave(true)
+              clear(fit.clearAgain, 'leave')
+            }} />}>
             <Text>Your phone couldn’t clear these corners. Tap Try again.</Text>
           </Panel>
         ) : cameraFailed ? (
