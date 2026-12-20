@@ -53,7 +53,7 @@
       [
         "expo-media-library",
         {
-          "savePhotosPermission": "Save a copy of your drawing to your photo library when you tap Save to Photos.",
+          "savePhotosPermission": "Save a copy of a drawing to your photo library, only after a grown-up chooses Save to Photos and confirms.",
           "isAccessMediaLocationEnabled": false
         }
       ],

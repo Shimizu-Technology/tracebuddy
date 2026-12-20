@@ -13,6 +13,7 @@ import { newDrawing } from '../mobile/src/data/drawingSession'
 import * as libraryRecoveryText from '../mobile/src/data/libraryRecoveryText'
 import { openDrawingLease } from '../mobile/src/data/previousWork'
 import { learningProgressKey } from '../mobile/src/data/storageKeys'
+import { createDrawingMenuChange } from '../mobile/src/features/drawings/drawingMenuChange'
 import * as drawingsModel from '../mobile/src/features/drawings/drawingsModel'
 import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
 import { ink, mountEditor, strokesOf } from './native-draw-save-fixtures'
@@ -46,6 +47,20 @@ function functionNamed(file: ts.SourceFile, name: string) {
   walk(file, (node) => { if (ts.isFunctionDeclaration(node) && node.name?.text === name) found = node })
   assert.ok(found, `${file.fileName} keeps ${name} as a named function`)
   return found
+}
+// The failed callback DrawingMenu hands to createDrawingMenuChange.
+function menuFailedText() {
+  let failed: string | undefined
+  walk(drawingMenu, (node) => {
+    if (!ts.isCallExpression(node) || node.expression.getText() !== 'createDrawingMenuChange') return
+    const [deps] = node.arguments
+    if (!deps || !ts.isObjectLiteralExpression(deps)) return
+    for (const property of deps.properties) {
+      if (ts.isPropertyAssignment(property) && property.name.getText() === 'failed') failed = property.initializer.getText()
+    }
+  })
+  assert.ok(failed, 'DrawingMenu passes its own failed message to createDrawingMenuChange')
+  return failed
 }
 function loaderOf(component: ts.FunctionDeclaration) {
   let effect: string | undefined
@@ -643,11 +658,12 @@ await test('a full device is named in what Learn, My drawings and Delete say', a
   await drawToStep(player, 2)
   full.faults.setFails = settings
   const dialogs: Dialog[] = []
-  const working = { current: false }
-  const change = evaluate<(action: () => Promise<boolean>) => Promise<void>>(functionNamed(drawingMenu, 'change').getText(), 'change', {
-    ...libraryRecoveryText, working, setBusy() {}, setClosing() {}, Alert: { alert: (title: string, message: string) => { dialogs.push({ title, message, buttons: [] }) } },
+  // My drawings' Copy and Delete run through drawingMenuChange; the screen supplies the words of a failure.
+  const failed = evaluate<(threw: boolean) => void>('', menuFailedText(), {
+    ...libraryRecoveryText, Alert: { alert: (title: string, message: string) => { dialogs.push({ title, message, buttons: [] }) } },
   })
-  await change(() => full.library.deleteDrawing(fishId))
+  const menu = createDrawingMenuChange({ setBusy() {}, setClosing() {}, failed })
+  await menu.change(() => full.library.deleteDrawing(fishId))
   assert.equal(dialogs.length, 1)
   assert.match(dialogs[0].message, space, 'Delete')
   await player.next()

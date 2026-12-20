@@ -14,12 +14,15 @@ import { normalizePreviousWorkSession } from '../mobile/src/data/previousWork'
 import { guideName, toggleGuide, withGuideOpacity } from '../mobile/src/features/draw/guideVisibility'
 import * as guideVisibility from '../mobile/src/features/draw/guideVisibility'
 import * as drawingToolsModel from '../mobile/src/features/draw/drawingToolsModel'
+import * as exportRevision from '../mobile/src/features/photos/exportRevision'
+import type { PhotoSaveInputs } from '../mobile/src/features/photos/photoSession'
 import { theme } from '../mobile/src/ui/theme'
 import { mountCanvas } from './native-canvas-harness'
 import { layout, targets } from './native-layout-harness'
 import { check, createDisk, failed, mountEditor, openLibrary, passed, relaunchRead, settle } from './native-draw-save-fixtures'
 import { backupJson, nativeEnv, recordRoot, withinTurns } from './native-storage-fakes'
 import { createHookRuntime, loadHookModule, stubbedModules } from './paper-hook-harness'
+import { mount as mountPhotos } from './photo-approval-session-harness'
 
 const outline = '<svg viewBox="0 0 9 9"><path d="M 1 1 L 8 8 Z"/></svg>'
 const fish = () => newDrawing({ kind: 'drawing', drawingId: 'fish', drawingName: 'Fish', drawingTheme: 'Ocean' })
@@ -222,42 +225,85 @@ await check('the thumbnail in My drawings, on Home and in Done matches the saved
   assert.equal(guides({ ...toggleGuide(fish()), strokes: [fill] }), 0)
 })
 
-await check('Save to Photos exports the hidden guide as hidden, without waiting for a photo it never draws', async () => {
+await check('Save to Photos previews and exports the hidden guide as hidden, without waiting for a photo it never draws', async () => {
+  /** Opens every component in a tree, so a preview made of nested components shows what it draws. */
+  function expand(node: unknown): Element[] {
+    if (Array.isArray(node)) return node.flatMap(expand)
+    if (!node || typeof node !== 'object' || !('props' in node)) return []
+    const element = node as Element
+    if (typeof element.type === 'function') return expand((element.type as (props: unknown) => unknown)(element.props))
+    return [element, ...expand(element.props.children)]
+  }
+  const load = (all: Element[]) => { for (const { props } of all) (props.onLoad as undefined | (() => void))?.() }
+
   async function exported(session: SavedPracticeSession) {
     const runtime = createHookRuntime()
+    const previewRuntime = createHookRuntime()
     const refs: { current: unknown }[] = []
-    const alerts: string[] = []
-    let photos = 0
     let keys: readonly string[] = []
-    const { usePhotoExport } = loadHookModule<typeof import('../mobile/src/features/draw/usePhotoExport')>('mobile/src/features/draw/usePhotoExport.tsx', {
-      react: { ...runtime.React, useRef: (initial: unknown) => { const ref = runtime.React.useRef(initial); refs.push(ref); return ref } },
-      'react/jsx-runtime': jsxRuntime,
-      'react-native': { ...native, Alert: { alert: (title: string) => { alerts.push(title) } }, PixelRatio: { get: () => 2 } },
-      'react-native-view-shot': { captureRef: async () => 'file:///shot.png', releaseCapture: () => undefined },
-      '../../../captureUtils': { ...captureUtils, createCaptureReadiness: (wanted: readonly string[]) => { keys = wanted; return captureUtils.createCaptureReadiness(wanted, 50) } },
-      '../../../nativeSafetyModel': { documentCapture },
-      '../../data/catalog': { lineForSource: () => ({}) },
-      '../../data/drawingPhotos': { currentDrawingImageUri: (uri: string) => uri, requestDrawingPhotoExport: async () => true, saveToLibraryAsync: async () => { photos += 1 } },
-      '../../data/usePictureLine': { readPictureLine: async () => ({ status: 'ready', xml: outline }) },
-      './DrawingDocument': { DrawingDocument }, './createInkExport': { createInkExport: () => undefined },
-    }, { requestAnimationFrame: (run: () => void) => setImmediate(run) })
-    const saving = runtime.render(usePhotoExport).saveToPhotos(session)
-    refs[0].current = {} // The offscreen view, once mounted.
-    let { captureView } = runtime.render(usePhotoExport)
-    for (let i = 0; i < 50 && !captureView; i += 1) {
-      await settle(1)
-      captureView = runtime.render(usePhotoExport).captureView
+    let previewKeys: readonly string[] = []
+    let inputs!: PhotoSaveInputs & { renderPreview: (side: number, events: { onReady: () => void; onError: () => void }) => unknown }
+    const readiness = (record: (wanted: readonly string[]) => void) => ({
+      ...captureUtils, createCaptureReadiness: (wanted: readonly string[]) => { record(wanted); return captureUtils.createCaptureReadiness(wanted, 50) },
+    })
+    const shared = {
+      'react/jsx-runtime': jsxRuntime, '../../data/catalog': { lineForSource: () => ({}) },
+      '../../data/drawingPhotos': { currentDrawingImageUri: (uri: string) => uri }, './DrawingDocument': { DrawingDocument },
     }
-    const documents = elements(captureView).filter(({ type }) => type === DrawingDocument)
-    // The document decodes what it draws, and only that, as Image.onLoad would.
-    for (const { props } of elements(documents, [DrawingDocument])) (props.onLoad as undefined | (() => void))?.()
+    const previewUtils = readiness((wanted) => { previewKeys = wanted })
+    const ApprovalPreview = loadHookModule<typeof import('../mobile/src/features/draw/ApprovalPreview')>('mobile/src/features/draw/ApprovalPreview.tsx', {
+      ...shared, react: previewRuntime.React, 'react-native': native, '../../../captureUtils': previewUtils,
+      '../../data/usePictureLine': { usePictureLine: () => ({ status: 'ready', xml: outline }) },
+      '../photos/usePreviewReadiness': loadHookModule('mobile/src/features/photos/usePreviewReadiness.ts', { react: previewRuntime.React, '../../../captureUtils': previewUtils }),
+    })
+    const { usePhotoExport } = loadHookModule<typeof import('../mobile/src/features/draw/usePhotoExport')>('mobile/src/features/draw/usePhotoExport.tsx', {
+      ...shared,
+      react: { ...runtime.React, useRef: (initial: unknown) => { const ref = runtime.React.useRef(initial); refs.push(ref); return ref } },
+      'react-native': { ...native, PixelRatio: { get: () => 2 }, Platform: { OS: 'ios' } },
+      'react-native-view-shot': { captureRef: async () => 'file:///shot.png', releaseCapture: () => undefined },
+      '../../../captureUtils': readiness((wanted) => { keys = wanted }),
+      '../../../nativeSafetyModel': { documentCapture }, '../../data/practiceSource': { drawingTitle: () => '' },
+      '../../data/usePictureLine': { readPictureLine: async () => ({ status: 'ready', xml: outline }) },
+      '../photos/exportRevision': exportRevision, './ApprovalPreview': ApprovalPreview, './createInkExport': { createInkExport: () => undefined },
+      '../photos/usePhotoSave': { usePhotoSave: (given: typeof inputs) => { inputs = given; return { sheet: null } } },
+    }, { requestAnimationFrame: (run: () => void) => setImmediate(run) })
+    const render = () => elements(runtime.render(usePhotoExport, session).captureView).filter(({ type }) => type === DrawingDocument)
+    render()
+    refs[0].current = {} // The offscreen view, once mounted.
+
+    // The production approval session, from the hold to Photos, with the hook's own item, stage and preview.
+    const photos = mountPhotos('ios', { item: inputs.item, stage: inputs.stage, enabled: true })
+    photos.flow.start()
+    await photos.runFrames()
+    await photos.answer()
+    assert.equal(photos.flow.current.step, 'decide')
+    let preview = 'loading'
+    const drawn = previewRuntime.render(() => expand(inputs.renderPreview(300, { onReady: () => { preview = 'ready' }, onError: () => { preview = 'error' } })))
+    // Each document decodes what it draws, and only that, as Image.onLoad would.
+    load(drawn)
+    await settle(1)
+    assert.equal(preview, 'ready', 'the preview answers from what it draws, so Save enables')
+    previewRuntime.unmount()
+    photos.flow.previewReady(photos.flowId(), inputs.item!.revision)
+    const saving = photos.flow.decide(photos.flowId())
+    let documents = render()
+    for (let i = 0; i < 50 && !documents.length; i += 1) {
+      await settle(1)
+      documents = render()
+    }
+    load(elements(documents, [DrawingDocument]))
     await saving
-    return { guides: shown(documents[0].props.session as SavedPracticeSession).guides, keys, photos, alerts }
+    await settle(1)
+    return {
+      guides: shown(documents[0].props.session as SavedPracticeSession).guides, keys, previewKeys,
+      photos: photos.native.saved.map(({ file }) => file), step: photos.flow.current.step,
+    }
   }
-  assert.deepEqual(await exported({ ...fish(), strokes: [fill] }), { guides: [0.24, 0.48], keys: [], photos: 1, alerts: ['Saved to Photos'] })
-  assert.deepEqual(await exported({ ...toggleGuide(fish()), strokes: [fill] }), { guides: [], keys: [], photos: 1, alerts: ['Saved to Photos'] })
-  assert.deepEqual(await exported(photo()), { guides: [0.24], keys: ['guide-base'], photos: 1, alerts: ['Saved to Photos'] })
-  assert.deepEqual(await exported(toggleGuide(photo())), { guides: [], keys: [], photos: 1, alerts: ['Saved to Photos'] })
+  const saved = { photos: ['file:///shot.png'], step: 'saved' }
+  assert.deepEqual(await exported({ ...fish(), strokes: [fill] }), { guides: [0.24, 0.48], keys: [], previewKeys: [], ...saved })
+  assert.deepEqual(await exported({ ...toggleGuide(fish()), strokes: [fill] }), { guides: [], keys: [], previewKeys: [], ...saved })
+  assert.deepEqual(await exported(photo()), { guides: [0.24], keys: ['guide-base'], previewKeys: ['guide-base'], ...saved })
+  assert.deepEqual(await exported(toggleGuide(photo())), { guides: [], keys: [], previewKeys: [], ...saved })
 })
 
 const { PressTarget } = loadHookModule<typeof import('../mobile/src/ui/PressTarget')>('mobile/src/ui/PressTarget.tsx', {

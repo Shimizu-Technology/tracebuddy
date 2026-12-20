@@ -1,5 +1,5 @@
-import type { ReactNode } from 'react'
-import type { PressableProps, StyleProp, ViewStyle } from 'react-native'
+import type { ReactNode, Ref } from 'react'
+import type { PressableProps, StyleProp, View, ViewStyle } from 'react-native'
 import { Pressable } from 'react-native'
 import * as Haptics from 'expo-haptics'
 import Animated, { ReduceMotion, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated'
@@ -14,6 +14,8 @@ export type PressTargetProps = Pick<PressableProps, 'accessibilityLabel' | 'acce
   /** Makes the target a switch that screen readers announce as on or off. */
   checked?: boolean
   style?: StyleProp<ViewStyle>
+  /** For returning focus to this target (React 19 passes ref as a prop). */
+  ref?: Ref<View>
 }
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable)

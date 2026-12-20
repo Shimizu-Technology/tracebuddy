@@ -1,0 +1,48 @@
+import { NativeModule, requireOptionalNativeModule } from 'expo'
+import { Platform } from 'react-native'
+
+import type { PhotoActionsNative, PhotoBinding, PhotoRevokeResult } from '../../../src/features/photos/photoSaveFlow'
+
+declare class TraceBuddyActionsModule extends NativeModule<{ onSurfaceInterrupted: (event: { flowId: string; reason?: string }) => void }> {
+  isAvailable(): boolean
+  /** Android only: watch the sheet's own window for this flow; `order` increases per flow. True: watched and focused. */
+  watch(flowId: string, surface: number | null, order: number): Promise<boolean>
+  /** `surface`: the decision sheet's view tag (Android watches that window's focus; iOS ignores it). */
+  open(binding: PhotoBinding, surface: number | null): Promise<string | null>
+  decide(id: string, binding: PhotoBinding): Promise<boolean>
+  requestAccess(id: string, binding: PhotoBinding): Promise<'granted' | 'denied' | 'revoked'>
+  check(id: string, binding: PhotoBinding): Promise<boolean>
+  save(id: string, binding: PhotoBinding, source: string): Promise<'saved' | 'denied' | 'revoked' | 'failed' | 'uncertain'>
+  /** Synchronous: recorded natively before it returns. */
+  revoke(id: string): PhotoRevokeResult
+  /** Android only: true once the window of view `view` has focus (a newer call answers an older one false). */
+  whenFocused(view: number): Promise<boolean>
+}
+
+// iOS and Android binaries built with modules/tracebuddy-actions have the gate. Web never does.
+const module = Platform.OS === 'ios' || Platform.OS === 'android'
+  ? requireOptionalNativeModule<TraceBuddyActionsModule>('TraceBuddyActions')
+  : null
+
+/**
+ * The native final gate for saving to Photos, or null where it isn't built in (web, or an older binary without the
+ * module). There is no fallback: without it, Save to Photos explains that it isn't available.
+ */
+export const traceBuddyPhotoActions: PhotoActionsNative | null = module?.isAvailable() ? {
+  open: (binding, surface) => module.open(binding, surface),
+  decide: (id, binding) => module.decide(id, binding),
+  requestAccess: (id, binding) => module.requestAccess(id, binding),
+  check: (id, binding) => module.check(id, binding),
+  save: (id, binding, source) => module.save(id, binding, source),
+  revoke: (id) => module.revoke(id),
+  // Android watches the sheet's window (the notification shade over the question). iOS hears that as inactive.
+  ...(Platform.OS === 'android' ? {
+    watch: (flowId: string, surface: number | null, order: number) => module.watch(flowId, surface, order),
+    whenFocused: typeof module.whenFocused === 'function' ? (view: number) => module.whenFocused(view) : undefined,
+    // `reason` tells the sheet's own dismissal ('expired') from an interruption; an older binary sends none.
+    onInterrupted: (listener: (flowId: string, reason: string) => void) => {
+      const subscription = module.addListener('onSurfaceInterrupted', ({ flowId, reason }) => listener(flowId, reason ?? 'unknown'))
+      return () => subscription.remove()
+    },
+  } : {}),
+} : null
