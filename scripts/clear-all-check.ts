@@ -311,6 +311,10 @@ await test('stuck repair exits the live namespace and can never settle into a fr
     assert.equal(await library.savePreviousWorkSession(drawing, () => true), true)
     assert.equal((await library.loadPreviousWorkSessions()).length, 1)
     assert.ok(await restarted.backupModule('').shareDrawingBackup(size))
+    const repaired = nativeEnv(restarted)
+    await open(repaired)
+    assert.equal(repaired.files.has(`${replayRoot}discarded-repair/0/stuck.json`), false, 'normal startup retries physical cleanup')
+    assert.equal((await repaired.native.previousWorkStorage.loadPreviousWorkSessions()).length, 1)
   }
 })
 
