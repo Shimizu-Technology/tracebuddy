@@ -17,6 +17,7 @@ export const whoIsDrawingKey = 'tracebuddy.whoIsDrawing.v1'
 export const legacyArtFavoritesKey = 'tracebuddy.artFavorites.v1'
 export const artFavoritesKey = 'tracebuddy.artFavorites.v2'
 export const drawingToolsKey = 'tracebuddy.drawingTools.v1'
+export const reefSceneKey = 'tracebuddy.reefScene'
 export { modePreferenceKey }
 
 export const localSettingKeys = [
@@ -34,6 +35,7 @@ export const localSettingKeys = [
   legacyArtFavoritesKey,
   artFavoritesKey,
   drawingToolsKey,
+  reefSceneKey,
 ] as const
 
 export type LocalSettingKey = typeof localSettingKeys[number]
