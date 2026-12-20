@@ -23,11 +23,13 @@ assert.deepEqual(localSettingKeys, [
   'tracebuddy.lessonMuted.v1',
   'tracebuddy.parentSetupSeen.v1',
   'tracebuddy.savedAlignment.v1',
+  'tracebuddy.sideFit.v1',
   'tracebuddy.familyActivity.v1',
   'tracebuddy.modePreference.v1',
   'tracebuddy.whoIsDrawing.v1',
   'tracebuddy.artFavorites.v1',
   'tracebuddy.artFavorites.v2',
+  'tracebuddy.drawingTools.v1',
 ])
 assert.equal(previousWorkIndexKey, 'tracebuddy.previousWork.v1.index')
 assert.equal(legacyPracticeAutosavePrefix, 'tracebuddy.practice.v1.')

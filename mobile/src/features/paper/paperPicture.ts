@@ -1,4 +1,4 @@
-import { resolvePicture } from '../../data/catalog'
+import { isBlankPicture, resolvePicture } from '../../data/catalog'
 import type { Picture } from '../../data/catalog'
 
 /** The route params, exactly as the Picture sheet sends them (see PictureSheet and paramsForPicture). */
@@ -22,7 +22,7 @@ function first(value: string | string[] | undefined) {
  */
 export function resolvePaperPicture(params: PaperParams, rebase: (uri: string) => string = (uri) => uri): PaperPicture | null {
   const picture = resolvePicture(params)
-  if (!picture) return null
+  if (!picture || isBlankPicture(picture)) return null
   const photo = picture.uploadedImage
   if (photo) {
     const aspect = photo.width && photo.height ? photo.width / photo.height : 1

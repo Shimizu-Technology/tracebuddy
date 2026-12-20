@@ -4,13 +4,15 @@ import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
 import { continueDrawing } from '../../../finishFindModel'
+import { blankPictureId } from '../../data/blankPage'
+import { sideFitEnabled } from '../../devKit'
 import { catalogPictures, resolvePicture } from '../../data/catalog'
 import type { ArtLevel, Picture } from '../../data/catalog'
 import { useDrawingLibrary } from '../../data/drawingLibrary'
 import { pickDrawingPhoto } from '../../data/drawingPhotos'
 import { groupsForPictures } from '../../data/pictureGroups'
 import { Icon } from '../../ui/Icon'
-import { ImageIcon, TextAaIcon } from '../../ui/icons'
+import { FishSimpleIcon, ImageIcon, PencilLineIcon, TextAaIcon } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
@@ -50,6 +52,7 @@ export default function HomeScreen() {
   const photoPending = useRef(false)
   const homeFocused = useRef(false)
   const photoLease = useRef<(() => Promise<void>) | null>(null)
+  const openingBlank = useRef(false)
   // Pictures wait for the stored style. Until this visit's read confirms it, nothing can open in the wrong
   // version: on a return (say from a change in Grown-ups) the pictures keep their place in the last confirmed
   // style (`shown`) while tiles wait, and a failed check disables them beside Try again.
@@ -57,7 +60,7 @@ export default function HomeScreen() {
   const style = artist.style
   const shown = artist.layoutStyle
   const favorites = useFavorites()
-  const { drawings, failed, refreshing, reload } = useDrawingLibrary()
+  const { drawings, failed, loadFailed, unreadableCount, blockedBy, refreshing, reload } = useDrawingLibrary()
   // A photo of a paper drawing is finished work, not something to keep going on.
   const recent = recentWork(drawings, failed, (saved) => continueDrawing(saved.filter((drawing) => !drawing.paperPhoto)))
 
@@ -65,6 +68,7 @@ export default function HomeScreen() {
 
   useFocusEffect(useCallback(() => {
     homeFocused.current = true
+    openingBlank.current = false
     void photoLease.current?.()
     photoLease.current = null
     return () => { homeFocused.current = false }
@@ -109,6 +113,12 @@ export default function HomeScreen() {
     } finally {
       photoPending.current = false
     }
+  }
+
+  function openBlankPage() {
+    if (openingBlank.current) return
+    openingBlank.current = true
+    router.push({ pathname: '/draw/[id]', params: { id: blankPictureId } })
   }
 
   const pictures = shown ? catalogPictures(shown) : []
@@ -156,6 +166,22 @@ export default function HomeScreen() {
             <View style={styles.header}>
               {!wordmarkInBar && <Wordmark />}
               <Text variant="display" accessibilityRole="header" style={contentWidth < theme.layout.threeColumns && styles.phoneTitle}>What do you want to draw?</Text>
+              {!normalizedQuery && (
+                <PressTarget
+                  accessibilityLabel="Just Draw"
+                  accessibilityHint="Opens a blank page to draw right away."
+                  onPress={openBlankPage}
+                  style={[styles.justDraw, largeText && styles.justDrawStacked]}
+                >
+                  <View style={styles.blankBadge}>
+                    <Icon glyph={PencilLineIcon} />
+                  </View>
+                  <View style={styles.justDrawText}>
+                    <Text variant="heading" style={styles.bold}>Just Draw</Text>
+                    <Text style={styles.justDrawSubtitle}>Blank page</Text>
+                  </View>
+                </PressTarget>
+              )}
               {styleFailed && (
                 <RetryNotice card message={shown ? 'Pictures could not update.' : 'Pictures could not load.'}
                   retrying={artist.reading.status === 'retrying'} onRetry={artist.retry} />
@@ -170,7 +196,8 @@ export default function HomeScreen() {
                     favorites={favorites} opening={artist.opening} />}
                   {stylePending && <PictureShelfPlaceholder title="Try a picture" width={shelfWidth} available={sectionWidth} />}
                   {artist.needsChoice && <ArtistChoice level={shown ?? null} onPick={(value) => void artist.choose(value)} />}
-                  <RecentWork state={recent} retrying={refreshing} onRetry={reload} width={sectionWidth} />
+                  <RecentWork state={recent} loadFailed={loadFailed} unreadableCount={unreadableCount} blockedBy={blockedBy}
+                    retrying={refreshing} onRetry={reload} width={sectionWidth} />
                   <PictureShelf title="Favorites" pictures={favoritePictures} width={shelfWidth} favorites={favorites} opening={artist.opening} />
                   <LessonShelf width={shelfWidth} />
                   <View style={styles.row}>
@@ -184,6 +211,13 @@ export default function HomeScreen() {
                         <Text style={[styles.bold, styles.center]}>{label}</Text>
                       </PressTarget>
                     ))}
+                    {/* The side-fit trial (#114) only exists in private dev-kit builds. */}
+                    {sideFitEnabled && (
+                      <PressTarget style={styles.special} accessibilityLabel="Fish from the side, private trial" onPress={() => router.push('/side-fit')}>
+                        <View style={[styles.specialBadge, { backgroundColor: theme.pastels.mint }]}><Icon glyph={FishSimpleIcon} /></View>
+                        <Text style={[styles.bold, styles.center]}>Fish from the side</Text>
+                      </PressTarget>
+                    )}
                   </View>
                 </>
               )}
@@ -219,6 +253,17 @@ const styles = StyleSheet.create({
   header: { gap: theme.space.lg },
   bold: { fontFamily: theme.fontFamily[800] },
   phoneTitle: { maxWidth: theme.layout.homeTitleWidth },
+  justDraw: {
+    minHeight: theme.target.child, flexDirection: 'row', alignItems: 'center', padding: theme.space.md,
+    gap: theme.space.md, backgroundColor: theme.colors.coral, borderRadius: theme.radius.tile, ...theme.floatingShadow,
+  },
+  justDrawStacked: { flexDirection: 'column', alignItems: 'flex-start' },
+  blankBadge: {
+    width: theme.target.child, height: theme.target.child, borderRadius: theme.space.lg,
+    alignItems: 'center', justifyContent: 'center', backgroundColor: theme.colors.surface,
+  },
+  justDrawText: { flex: 1, gap: theme.space.xs },
+  justDrawSubtitle: { color: theme.colors.ink },
   search: {
     marginHorizontal: theme.space.lg, marginBottom: theme.space.md, minHeight: theme.target.child, borderRadius: theme.radius.tile, paddingHorizontal: theme.space.lg,
     backgroundColor: theme.colors.surface, color: theme.colors.ink, fontSize: theme.type.body.fontSize,

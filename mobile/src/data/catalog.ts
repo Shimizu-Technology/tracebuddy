@@ -3,6 +3,7 @@ import { createTextDrawing, drawingById, sanitizeTraceText } from '../../../shar
 import type { Drawing } from '../../../shared'
 import type { PracticeSource, UploadedImage } from '../../practiceStorageModel'
 import { generatedArt } from './art.generated'
+import { blankDrawingName, blankPictureId, blankPracticeSource, isBlankId, isBlankSource } from './blankPage'
 import { letterPictures, textStyleForLevel } from './letterPictures'
 import type { PictureLine } from './pictureLineModel'
 import { drawingFromPracticeSource, makePracticeSource } from './practiceSource'
@@ -95,7 +96,20 @@ const picturesByLevel: Record<ArtLevel, readonly Picture[]> = {
   detailed: [...curatedPictures('detailed'), ...letterPictures('detailed')],
 }
 
+const blankPicture: Picture = {
+  id: blankPictureId,
+  name: blankDrawingName,
+  category: 'fun',
+  level: 'simple',
+  line: { kind: 'inline', xml: '' },
+}
+
+export function isBlankPicture(picture: Pick<Picture, 'id'> | null | undefined) {
+  return Boolean(picture && isBlankId(picture.id))
+}
+
 export function pictureLevels(id: string) {
+  if (isBlankId(id)) return []
   return id === 'my-name' ? artLevels : artLevels.filter((level) => picturesByLevel[level]
     .some((picture) => picture.id === id && picture.level === level))
 }
@@ -132,6 +146,7 @@ export function resolvePicture(params: IncomingParams): Picture | null {
 
   const id = readParam(params.id)
   if (!id) return null
+  if (isBlankId(id)) return blankPicture
   if (!legacy) {
     const selected = picturesByLevel[level].find((picture) => picture.id === id)
     if (selected) return selected
@@ -154,6 +169,7 @@ export function paramsForPicture(picture: Picture): PictureParams {
 }
 
 export function sourceForPicture(picture: Picture, guideSvg: string): PracticeSource {
+  if (isBlankPicture(picture)) return blankPracticeSource()
   // A typed guide keeps the full text for cross-mode navigation. Legacy slugs never contain colons.
   const drawingId = picture.text ? `custom-text-tb2:${picture.level}:${picture.text}`
     : picture.level ? `tb2-${picture.level}-${picture.id}` : picture.id
@@ -176,6 +192,7 @@ function catalogDrawingParams(drawingId: string): PictureParams | undefined {
 }
 
 export function lineForSource(source: PracticeSource): PictureLine {
+  if (isBlankSource(source)) return { kind: 'inline', xml: '' }
   if (source.kind === 'upload' && source.uploadedImage) return { kind: 'inline', xml: '' }
   if (source.drawingSvg === undefined) {
     const params = catalogDrawingParams(source.drawingId)
@@ -186,6 +203,7 @@ export function lineForSource(source: PracticeSource): PictureLine {
 }
 
 export function paramsForSource(source: PracticeSource): PictureParams {
+  if (isBlankSource(source)) return { id: blankPictureId, level: 'simple' }
   const { drawing, uploadedImage } = drawingFromPracticeSource(source)
   if (uploadedImage) return paramsForPicture({ ...legacyPicture(drawing), uploadedImage })
   const params = catalogDrawingParams(source.drawingId)
