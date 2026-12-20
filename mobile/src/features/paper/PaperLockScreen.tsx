@@ -33,7 +33,7 @@ import { BottomBar, Pill, TopBar } from './PaperControls'
 import { arPoseFor, arPoseToSend, canAdjust, screenPoseFrom, showsControls } from './paperLockModel'
 import type { ARPose, ScreenPose, StickResult, StickState } from './paperLockModel'
 import { fitPage } from './paperModel'
-import { canDrawInstead, drawOnScreenInstead } from './paperNavigation'
+import { cameraFreeOptions } from './paperNavigation'
 import { paperTheme } from './paperTheme'
 import { CameraPermissionScreen } from './PermissionCard'
 import { pictureRouteParams, resolvePaperPicture, stickHandoffIntent } from './paperPicture'
@@ -298,13 +298,14 @@ function PaperLockSession({ picture, params, handoff }: { picture: PaperPicture;
 
   // Never in child mode: the permission card leads away from the screen. Close goes back to On paper.
   if (!camera.granted && camera.access && !childMode) {
+    const cameraFree = cameraFreeOptions(navigation, params, picture.picture, photoUri)
     return (
       <CameraPermissionScreen
         access={camera.access}
         reduceMotion={reduceMotion}
         onAllow={camera.retry}
         onOpenSettings={camera.openSettings}
-        onDrawOnScreen={canDrawInstead ? () => exit(() => drawOnScreenInstead(navigation, params, photoUri)) : undefined}
+        cameraFree={cameraFree && { ...cameraFree, onDraw: () => exit(cameraFree.onDraw), onSteps: () => exit(cameraFree.onSteps) }}
         onClose={close}
       />
     )
