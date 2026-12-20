@@ -197,6 +197,12 @@ function show(flow: PaperReviewFlow) {
   return preview
 }
 
+/** The grown-up's hold on "Use this page", begun while the current preview was on screen (its session). */
+function holdOn(flow: PaperReviewFlow): PaperGesture {
+  const state = flow.state
+  return { kind: 'hold', heldMs: paperHoldMs, ...(state.step === 'review' ? { session: state.armed } : {}) }
+}
+
 /** The question on screen (review's recheck or the check step), answered right or wrong. */
 function answerRecheck(flow: PaperReviewFlow, right: boolean) {
   const state = flow.state
@@ -207,7 +213,7 @@ function answerRecheck(flow: PaperReviewFlow, right: boolean) {
 
 async function toApproved(flow: PaperReviewFlow) {
   await toReview(flow)
-  assert.ok(flow.confirmCrop(hold))
+  assert.ok(flow.confirmCrop(holdOn(flow)))
   await settle()
   assert.equal(flow.state.step, 'approved')
 }
@@ -279,7 +285,7 @@ async function toApproved(flow: PaperReviewFlow) {
   flow.checkPage()
   show(flow)
   assert.equal(flow.confirmCrop(tap), false)
-  assert.equal(flow.confirmCrop({ kind: 'hold', heldMs: paperHoldMs - 1 }), false)
+  assert.equal(flow.confirmCrop({ ...holdOn(flow), heldMs: paperHoldMs - 1 }), false)
   assert.equal(flow.state.step, 'review')
   assert.ok(!port.calls.some((call) => call.startsWith('confirm')), 'native code is never asked to confirm a tap')
   assert.equal(port.current?.confirmed, undefined)
@@ -316,7 +322,7 @@ async function toApproved(flow: PaperReviewFlow) {
   flow.checkPage()
   show(flow)
   port.confirms = []
-  assert.ok(flow.confirmCrop(hold))
+  assert.ok(flow.confirmCrop(holdOn(flow)))
   assert.equal(flow.moveCorner(1, { x: 0.85, y: 0.1 }), false, 'corners hold still while confirming')
   const pending = port.confirms[0]!
   // Back to adjusting is refused meanwhile too; the answer arrives for the crop that was shown.
@@ -329,7 +335,7 @@ async function toApproved(flow: PaperReviewFlow) {
   assert.ok(flow.moveCorner(1, { x: 0.85, y: 0.1 }))
   flow.checkPage()
   show(flow)
-  assert.ok(flow.confirmCrop(hold))
+  assert.ok(flow.confirmCrop(holdOn(flow)))
   const late = port.confirms[1]!
   assert.ok(flow.state.step === 'review' && flow.state.confirming)
   flow.cancel()
@@ -355,7 +361,7 @@ async function toApproved(flow: PaperReviewFlow) {
   await settle()
   flow.checkPage()
   assert.ok(flow.state.step === 'review' && flow.state.preview === null)
-  assert.equal(flow.confirmCrop(hold), false, 'no preview on screen yet')
+  assert.equal(flow.confirmCrop(holdOn(flow)), false, 'no preview on screen yet')
   assert.ok(!port.calls.some((call) => call.startsWith('confirm')), 'native code is never asked')
   const shown = port.showPreview()
   const send = (part: contract.PaperViewPart, state: contract.PaperViewState, extra: Partial<contract.PaperViewReport> = {}) =>
@@ -376,7 +382,7 @@ async function toApproved(flow: PaperReviewFlow) {
   for (const lost of ['concealed', 'missing', 'waiting', 'failed'] as const) {
     send('left', lost)
     assert.ok(flow.state.step === 'review' && flow.state.preview === null, `left edge ${lost}: asleep`)
-    assert.equal(flow.confirmCrop(hold), false, `left edge ${lost}: nothing to confirm`)
+    assert.equal(flow.confirmCrop(holdOn(flow)), false, `left edge ${lost}: nothing to confirm`)
     send('left', 'showing')
     assert.ok(flow.state.step === 'review' && flow.state.preview === shown.preview, `left edge back after ${lost}: awake`)
   }
@@ -384,7 +390,7 @@ async function toApproved(flow: PaperReviewFlow) {
   assert.ok(flow.state.step === 'review' && flow.state.failed && flow.state.preview === null, 'a page that failed says so')
   send('page', 'showing')
   assert.ok(flow.state.step === 'review' && !flow.state.failed && flow.state.preview === shown.preview, 'failed, then showing: awake')
-  assert.ok(flow.confirmCrop(hold))
+  assert.ok(flow.confirmCrop(holdOn(flow)))
   await settle()
   assert.equal(flow.state.step, 'approved')
 
@@ -394,15 +400,15 @@ async function toApproved(flow: PaperReviewFlow) {
   again.flow.adjust()
   again.flow.checkPage()
   assert.ok(again.flow.state.step === 'review' && again.flow.state.preview === null && again.flow.state.reports.length === 0)
-  assert.equal(again.flow.confirmCrop(hold), false, 'reopened: asleep until the new views report')
+  assert.equal(again.flow.confirmCrop(holdOn(again.flow)), false, 'reopened: asleep until the new views report')
   show(again.flow)
-  assert.ok(again.flow.confirmCrop(hold), 'awake once they have')
+  assert.ok(again.flow.confirmCrop(holdOn(again.flow)), 'awake once they have')
 
   // Native code holds to the version: one the views didn't draw is refused.
   const stale = setup()
   await toReview(stale.flow)
   stale.port.current!.preview = '00000000-0000-4000-9000-000000000999'
-  assert.ok(stale.flow.confirmCrop(hold))
+  assert.ok(stale.flow.confirmCrop(holdOn(stale.flow)))
   await settle()
   assert.deepEqual(stale.flow.state, { step: 'ended', reason: 'failed' }, 'a mismatched preview never approves')
 
@@ -431,7 +437,7 @@ async function toApproved(flow: PaperReviewFlow) {
   await toReview(flow)
   const first = flow.requestId!
   port.confirms = []
-  assert.ok(flow.confirmCrop(hold))
+  assert.ok(flow.confirmCrop(holdOn(flow)))
   const pending = port.confirms[0]!
   port.confirms = null
   flow.retake()
@@ -515,6 +521,49 @@ async function toApproved(flow: PaperReviewFlow) {
     { props: Record<string, () => void> }
   disabled.props.onAccessibilityTap()
   assert.equal(gestures.length, 3, 'nothing while disabled')
+
+  // A press that spans a moment when the button was disabled, or a new session, is over (Codex review 3, P3).
+  const held = createHookRuntime()
+  const { PaperHold: Hold } = loadHookModule<typeof import('../mobile/src/features/reef/PaperHold')>('mobile/src/features/reef/PaperHold.tsx', {
+    react: held.React, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+    'react-native': { Pressable: 'Pressable', View: 'View', StyleSheet: { create: <T>(value: T) => value } },
+    'react-native-reanimated': {
+      __esModule: true, default: { View: 'AnimatedView' }, cancelAnimation: () => undefined, withTiming: (value: number) => value,
+      useSharedValue: () => ({ get: () => 0, set: () => undefined }), useAnimatedStyle: () => ({}),
+      Easing: { linear: 'linear' }, ReduceMotion: { Never: 'never' },
+    },
+    '../../ui/Icon': { Icon: 'Icon' }, '../../ui/Text': { Text: 'Text' },
+    '../../ui/theme': { theme: { target: {}, space: {}, radius: {}, colors: {}, pastels: {}, fontFamily: {}, opacity: {} } },
+    '../../ui/useReduceMotion': { useReduceMotion: () => false },
+    './paperReviewModel': { paperHoldMs },
+  })
+  const holds: PaperGesture[] = []
+  type HoldProps = { disabled?: boolean; session?: number }
+  const renderHold = ({ disabled: off, session }: HoldProps) => held.render(Hold, { label: 'Use this page', glyph: 'Check' as never, disabled: off, session,
+    onGesture: (gesture: PaperGesture) => holds.push(gesture) }) as unknown as { props: Record<string, () => void> }
+  const first = renderHold({ session: 1 })
+  first.props.onPressIn()
+  renderHold({ disabled: true, session: 1 })
+  const back = renderHold({ session: 2 })
+  first.props.onLongPress()
+  back.props.onLongPress()
+  assert.deepEqual(holds, [], 'the press begun before the edge went counts for nothing, from either render’s callback')
+  const again = renderHold({ session: 2 })
+  again.props.onPressIn()
+  renderHold({ session: 3 })
+  again.props.onLongPress()
+  assert.deepEqual(holds, [], 'nor one that spans a new session without being disabled')
+  const same = renderHold({ session: 3 })
+  same.props.onPressIn()
+  renderHold({ disabled: true, session: 3 })
+  renderHold({ session: 3 })
+  same.props.onLongPress()
+  assert.deepEqual(holds, [], 'nor one that spans a moment disabled, even in the same session')
+  const fresh = renderHold({ session: 3 })
+  fresh.props.onPressIn()
+  fresh.props.onLongPress()
+  assert.equal(holds.length, 1)
+  assert.ok(holds[0]!.kind === 'hold' && holds[0]!.session === 3, 'a fresh press reports the session it began under')
   title('VoiceOver’s double-tap and actions rotor reach the hold as the accessible activation')
 }
 
@@ -533,7 +582,7 @@ async function toApproved(flow: PaperReviewFlow) {
   flow.answerRecheck(asked.step === 'review' ? asked.recheck!.question.id : 0, asked.step === 'review' ? asked.recheck!.question.answer : 0)
   await settle()
   assert.equal(flow.state.step, 'review', 'the earlier question’s right answer counts for nothing')
-  assert.equal(flow.confirmCrop(hold), false, 'the hold waits while the question is up')
+  assert.equal(flow.confirmCrop(holdOn(flow)), false, 'the hold waits while the question is up')
   flow.cancelRecheck()
   assert.ok(flow.state.step === 'review' && flow.state.recheck === null, 'Not now')
   assert.ok(!port.calls.some((call) => call.startsWith('confirm')), 'nothing was confirmed')
@@ -563,6 +612,25 @@ async function toApproved(flow: PaperReviewFlow) {
   show(adjust.flow)
   assert.ok(adjust.flow.state.step === 'review' && adjust.flow.state.recheck === null, 'a fresh review asks nothing yet')
   title('VoiceOver’s activation asks the grown-up question again; only the right answer, for that crop and preview, confirms')
+}
+
+// 3j. A hold that spans a moment when the preview stopped qualifying confirms nothing: it began under an earlier
+//     session, so the grown-up holds again once everything is back (Codex review 3, P3).
+{
+  const { flow, port } = setup()
+  await toReview(flow)
+  const started = holdOn(flow)
+  const requestId = flow.requestId!, revision = port.current!.revision, preview = port.current!.preview!
+  flow.previewReport({ requestId, part: 'left', revision, state: 'concealed' })
+  flow.previewReport({ requestId, part: 'left', revision, state: 'showing', preview })
+  assert.ok(flow.state.step === 'review' && flow.state.preview === preview, 'the same version is back')
+  assert.equal(flow.confirmCrop(started), false, 'the hold begun before the edge went confirms nothing')
+  assert.equal(flow.confirmCrop({ kind: 'hold', heldMs: paperHoldMs }), false, 'nor a hold that names no session')
+  assert.ok(!port.calls.some((call) => call.startsWith('confirm')), 'native code is never asked')
+  assert.ok(flow.confirmCrop(holdOn(flow)), 'a fresh hold does')
+  await settle()
+  assert.equal(flow.state.step, 'approved')
+  title('a hold that spans a moment without the full preview confirms nothing; a fresh hold does')
 }
 
 // 3h. The screen itself, in the hook harness with fake native views: copy, the reports reaching the flow, the hold
@@ -670,12 +738,19 @@ async function toApproved(flow: PaperReviewFlow) {
   report(tree, 'showing', ['left'], preview)
   tree = render()
   assert.equal(holdOf(tree)!.props.disabled, false, 'awake once all five report one version')
+  const awake = holdOf(tree)!.props.session
   report(tree, 'concealed', ['left'])
   tree = render()
   assert.equal(holdOf(tree)!.props.disabled, true, 'an edge that stops showing puts it back to sleep')
   report(tree, 'showing', ['left'], preview)
   tree = render()
   assert.equal(holdOf(tree)!.props.disabled, false, 'and it wakes when the edge is back')
+  assert.notEqual(holdOf(tree)!.props.session, awake, 'as a new session')
+  ;(holdOf(tree)!.props.onGesture as (gesture: PaperGesture) => void)({ kind: 'hold', heldMs: paperHoldMs, session: awake as number })
+  await settle()
+  tree = render()
+  assert.doesNotMatch(text(tree), /Page checked/, 'a hold from before the edge went confirms nothing')
+  assert.ok(!port.calls.some((call) => call.startsWith('confirm')))
   // Back to the corners and in again: asleep until the new views report, even for the same crop.
   press(tree, 'Move the corners')
   tree = render()
@@ -864,7 +939,7 @@ async function toApproved(flow: PaperReviewFlow) {
   const again = setup()
   await toReview(again.flow)
   again.port.confirms = []
-  assert.ok(again.flow.confirmCrop(hold))
+  assert.ok(again.flow.confirmCrop(holdOn(again.flow)))
   const stale = again.port.confirms[0]!
   again.flow.cancel()
   again.port.confirms = null
@@ -1059,7 +1134,13 @@ async function toApproved(flow: PaperReviewFlow) {
   assert.match(captureFrame, /TraceBuddyPaperPhotoCapture\(pending: pending\) \{/)
   assert.match(coordinator, /func revokeStills\(\) \{\s*runs\.revokeStills\(\)\s*queue\.async \{\s*for capture in self\.paperCaptures\.values \{ capture\.pending\.revoke\(\) \}/,
     'the camera’s own revocation wipes a waiting paper still too')
-  assert.match(captureFrame, /guard revision == self\.runs\.stillRevision, self\.liveGeneration == generation else \{\s*pixels\.wipe\(\)/, 'a stale still is zeroed')
+  assert.match(captureFrame, /guard revision == self\.runs\.stillRevision, self\.liveGeneration == generation else \{\s*pending\.revoke\(\)/, 'a stale still is zeroed')
+  // The photo stays in its pending holder, revocable, all the way to the vault (Codex review 3, P1).
+  assert.match(captureFrame, /completion\(\.success\(pending\)\)/)
+  for (const [name, source] of [['the coordinator', coordinator], ['the camera view', read(`${ios}TraceBuddyCameraView.swift`)]]) {
+    assert.doesNotMatch(source, /\.take\(\)/, `${name} never takes the photo out of its holder: only the vault does`)
+  }
+  assert.match(captureFrame, /completion: @escaping @Sendable \(Result<TraceBuddyPaperPendingStill<TraceBuddyPaperPixels>, TraceBuddyCaptureError>\) -> Void/)
   assert.doesNotMatch(captureFrame, /Self\.write|shotDirectory|\buri\b|fileDataRepresentation|AVVideoCodecKey|decode/)
   const delegate = coordinator.slice(coordinator.indexOf('private final class TraceBuddyPaperPhotoCapture'))
   assert.match(delegate, /TraceBuddyPaperPixels\.take\(buffer/, 'the camera buffer goes through take, which zeroes it')
@@ -1084,7 +1165,8 @@ async function toApproved(flow: PaperReviewFlow) {
     assert.match(vaultStore, new RegExp(`forName: UIApplication\\.${notification}, object: nil, queue: \\.main\\) \\{ _ in\\s*MainActor\\.assumeIsolated \\{ TraceBuddyPaperReviewStore\\.shared\\.core\\.${call}\\(\\) \\}`), notification)
   }
   assert.match(vaultStore, /func end\(_ id: String\) \{ core\.end\(id\) \}/)
-  assert.match(vaultStore, /Self\.cropQueue\.async \{\s*let page = job\.frame\.page\(job\.quad, ticket: job\.ticket\)\s*DispatchQueue\.main\.async \{\s*MainActor\.assumeIsolated \{ done\(page\) \}/)
+  // The finished page goes into the ticket, which a cancel wipes, never into the main-thread closure (Codex review 3, P2).
+  assert.match(vaultStore, /Self\.cropQueue\.async \{\s*\/\/[^\n]*\n\s*job\.ticket\.deliver\(job\.frame\.page\(job\.quad, ticket: job\.ticket\)\)\s*DispatchQueue\.main\.async \{\s*MainActor\.assumeIsolated \{ done\(\) \}/)
   assert.equal((vaultStore.match(/\.page\(/g) ?? []).length, 1, 'the only crop is the queued one')
   assert.match(vaultStore, /core\.refresh = \{\s*for view in views\.allObjects \{ view\.refresh\(\) \}/)
   assert.match(vaultStore, /core\.expectStill\(id, from: source\)/)
@@ -1094,6 +1176,7 @@ async function toApproved(flow: PaperReviewFlow) {
   assert.match(capturePaper, /promise\.resolve\(TraceBuddyPaperBridge\.capture\(id: requestId/)
   assert.match(capturePaper, /let pending = store\.expectStill\(requestId, from: \.camera\)/)
   assert.match(capturePaper, /captureFrame\(generation: generation, revision: revision, orientation: videoOrientation, pending: pending\)/)
+  assert.match(capturePaper, /let pixels = store\.deposit\(requestId, from: \.camera, still: pending\) else \{\s*pending\.revoke\(\)/, 'the main thread takes it out of its holder only in the vault')
   assert.doesNotMatch(capturePaper, /\buri\b/)
   // The synthetic page exists only in development builds.
   const pixels = read(`${ios}TraceBuddyPaperPixels.swift`)

@@ -545,10 +545,10 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     coordinator.engine.captureFrame(generation: generation, revision: revision, orientation: videoOrientation, pending: pending) { result in
       Task { @MainActor [weak self] in
         switch result {
-        case .success(let pixels):
+        case .success(let pending):
           guard let self, self.holding == generation, self.showingLiveFrames, revision == runs.stillRevision,
-                store.deposit(requestId, from: .camera, pixels: pixels) else {
-            pixels.wipe()
+                let pixels = store.deposit(requestId, from: .camera, still: pending) else {
+            pending.revoke()
             promise.reject("ERR_CAMERA_STALE", "The photo was cancelled")
             return
           }

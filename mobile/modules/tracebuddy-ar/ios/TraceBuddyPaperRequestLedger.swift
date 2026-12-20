@@ -167,11 +167,15 @@ enum TraceBuddyPaperPart: String, CaseIterable {
   case page, top, right, bottom, left
 }
 
-/// Stops one crop that is being made off the main thread. The vault cancels it the moment the request, the crop or
-/// the app state it was made for changes; the resampler checks it between rows.
-final class TraceBuddyPaperCropTicket: @unchecked Sendable {
+/// One crop made off the main thread, from start to the moment the vault takes its page. The vault cancels it the
+/// moment the request, the crop or the app state it was made for changes; the resampler checks it between rows. The
+/// finished page waits here (`deliver`) while the main thread gets round to it, so a cancel in that gap wipes it at
+/// once: the page is never outside something the vault can revoke.
+final class TraceBuddyPaperCropTicket<Frame: TraceBuddyWipeable>: @unchecked Sendable {
   private let lock = NSLock()
   private var cancelled = false
+  private var page: Frame?
+  private var delivered = false
 
   var isCancelled: Bool {
     lock.lock()
@@ -179,17 +183,42 @@ final class TraceBuddyPaperCropTicket: @unchecked Sendable {
     return cancelled
   }
 
+  /// Stop the crop, and wipe its page if it is already made.
   func cancel() {
     lock.lock()
-    defer { lock.unlock() }
     cancelled = true
+    let made = page
+    page = nil
+    lock.unlock()
+    made?.wipe()
+  }
+
+  /// The crop finished: its page (nil if it couldn't be made) waits for the vault. Wiped at once if cancelled.
+  func deliver(_ made: Frame?) {
+    lock.lock()
+    let keep = !cancelled && !delivered
+    delivered = true
+    if keep { page = made }
+    lock.unlock()
+    if !keep { made?.wipe() }
+  }
+
+  /// The vault takes the page on the main thread. Nil: none was made, or the ticket was cancelled.
+  func take() -> Frame? {
+    lock.lock()
+    defer { lock.unlock() }
+    let made = page
+    page = nil
+    return made
   }
 }
 
-/// The camera's still between its two callbacks: AVFoundation delivers the processed photo, then, a moment or a long
-/// suspension later, says the capture finished. The copy waits here, registered with the vault under its request, so
-/// ending that request (cancel, retake, resign, background) wipes it at once instead of at the second callback.
-/// Thread-safe: the camera calls `hold` and `finish` on its own queue, the vault `revoke` on the main thread.
+/// The camera's still from the moment it is copied until the vault owns it: AVFoundation delivers the processed photo,
+/// then, a moment or a long suspension later, says the capture finished, and the camera's queue and then the main
+/// thread pass the result on to the vault's `deposit`. The copy waits here the whole way, registered with the vault
+/// under its request, so ending that request (cancel, retake, resign, background) wipes it at once, whichever of those
+/// hops it is in. Thread-safe: the camera calls `hold` and `finish` on its own queue; the vault calls `revoke` and
+/// `take` on the main thread.
 final class TraceBuddyPaperPendingStill<Frame: TraceBuddyWipeable>: @unchecked Sendable {
   private let lock = NSLock()
   private var frame: Frame?
@@ -221,36 +250,46 @@ final class TraceBuddyPaperPendingStill<Frame: TraceBuddyWipeable>: @unchecked S
     held?.wipe()
   }
 
-  /// The capture finished. Hands the photo over once, unless it failed. A revoked still holds nothing to hand over.
-  func finish(failed: Bool) -> Frame? {
+  /// The capture finished. True when a photo now waits for the vault to take it; a failed capture wipes its copy.
+  /// The photo stays here, revocable, until `take`.
+  func finish(failed: Bool) -> Bool {
     lock.lock()
     finished = true
     let held = frame
-    frame = nil
+    if failed { frame = nil }
     lock.unlock()
-    if !failed { return held }
-    held?.wipe()
-    return nil
+    if failed { held?.wipe() }
+    return !failed && held != nil
   }
 
+  /// The vault takes the photo, on the main thread. Nil once revoked (it is already wiped) or if none came.
+  func take() -> Frame? {
+    lock.lock()
+    defer { lock.unlock() }
+    let held = frame
+    frame = nil
+    return held
+  }
+
+  /// Revoked, or finished with nothing left to take: nothing here needs wiping any more.
   var isDone: Bool {
     lock.lock()
     defer { lock.unlock() }
-    return revoked || finished
+    return revoked || (finished && frame == nil)
   }
 }
 
 /// A crop to make off the main thread: the photo, the corners, and the ticket that stops it.
-struct TraceBuddyPaperCropJob<Frame>: @unchecked Sendable {
+struct TraceBuddyPaperCropJob<Frame: TraceBuddyWipeable>: @unchecked Sendable {
   let id: String
   let revision: Int
   let frame: Frame
   let quad: TraceBuddyPaperQuad
-  let ticket: TraceBuddyPaperCropTicket
+  let ticket: TraceBuddyPaperCropTicket<Frame>
 }
 
 /// What one review view should draw now, and the state it reports to JavaScript (nil: no request to report for).
-struct TraceBuddyPaperPresentation<Frame> {
+struct TraceBuddyPaperPresentation<Frame: TraceBuddyWipeable> {
   let pixels: Frame?
   let state: String
   let preview: String?
@@ -272,7 +311,7 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
   /// The finished preview of one crop revision, and which view (by identity) shows each part of it.
   private(set) var preview: (id: String, revision: Int, version: String, pixels: Frame, shown: [TraceBuddyPaperPart: ObjectIdentifier])?
   /// The crop being made now, if any.
-  private(set) var rendering: (id: String, revision: Int, ticket: TraceBuddyPaperCropTicket)?
+  private(set) var rendering: (id: String, revision: Int, ticket: TraceBuddyPaperCropTicket<Frame>)?
   /// A revision whose crop couldn't be made, so views say so instead of trying again.
   private var failed: (id: String, revision: Int)?
   /// Stills between the camera's two callbacks, by request.
@@ -307,6 +346,16 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
     let still = TraceBuddyPaperPendingStill<Frame>()
     pending.append((id, still))
     return still
+  }
+
+  /// The camera's still, taken out of its pending holder here on the main thread, so it is revocable until the vault
+  /// owns it. Nil: revoked meanwhile, too late or not wanted (and wiped either way).
+  mutating func deposit(_ id: String, from source: TraceBuddyPaperSource, still: TraceBuddyPaperPendingStill<Frame>) -> Frame? {
+    guard let frame = still.take() else {
+      pending.removeAll { $0.still.isDone }
+      return nil
+    }
+    return deposit(id, from: source, frame: frame) ? frame : nil
   }
 
   /// False: too late or not wanted, and the frame is already wiped.
@@ -356,21 +405,21 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
     if let rendering, rendering.id == id, rendering.revision == revision { return shown("waiting") }
     guard let quad = ledger.quad(id, revision: revision), let frame = ledger.frame(id) else { return shown("failed") }
     dropPreview()
-    let ticket = TraceBuddyPaperCropTicket()
+    let ticket = TraceBuddyPaperCropTicket<Frame>()
     rendering = (id, revision, ticket)
     return shown("waiting", crop: TraceBuddyPaperCropJob(id: id, revision: revision, frame: frame, quad: quad, ticket: ticket))
   }
 
-  /// A crop finished. True when it is now the preview (or a failure to show); a crop for anything that has since
-  /// changed is wiped and dropped.
-  mutating func cropped(_ job: TraceBuddyPaperCropJob<Frame>, pixels: Frame?, version: String) -> Bool {
+  /// A crop finished and its page waits in the job's ticket. True when it is now the preview (or a failure to show);
+  /// a crop for anything that has since changed is wiped and dropped.
+  mutating func cropped(_ job: TraceBuddyPaperCropJob<Frame>, version: String) -> Bool {
     guard let current = rendering, current.ticket === job.ticket, !job.ticket.isCancelled, appActive,
           ledger.quad(job.id, revision: job.revision) != nil else {
-      pixels?.wipe()
+      job.ticket.cancel()
       return false
     }
     rendering = nil
-    if let pixels {
+    if let pixels = job.ticket.take() {
       preview = (job.id, job.revision, version, pixels, [:])
     } else {
       failed = (job.id, job.revision)

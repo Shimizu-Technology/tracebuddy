@@ -136,6 +136,7 @@ struct PaperReviewChecks {
     coreWiresTheLifecycle()
     coreReportsWhatIsShown()
     coreMakesThePageOffTheMainThread()
+    stillStaysRevocableUntilDeposited()
     cropKeepsOutsidePixelsOut()
     cropStopsAtOnce()
     takeZeroesTheCameraBuffer()
@@ -152,7 +153,8 @@ struct PaperReviewChecks {
                           make: () -> Frame?, parts: [TraceBuddyPaperPart] = TraceBuddyPaperPart.allCases) -> Bool {
     let asked = vault.present(viewer(0), id: id, part: "page", revision: revision, visible: true)
     guard asked.state == "waiting", let job = asked.crop else { return false }
-    guard vault.cropped(job, pixels: make(), version: version) else { return false }
+    job.ticket.deliver(make())
+    guard vault.cropped(job, version: version) else { return false }
     for (index, part) in parts.enumerated() {
       let shown = vault.present(viewer(index), id: id, part: part.rawValue, revision: revision, visible: true)
       guard shown.state == "showing", shown.preview == version else { return false }
@@ -200,7 +202,9 @@ struct PaperReviewChecks {
       exit(&making, "A")
       expect(job.ticket.isCancelled && making.rendering == nil, "\(name): the crop being made is cancelled")
       let late = Frame()
-      expect(!making.cropped(job, pixels: late, version: "LATE") && late.wiped && making.preview == nil, "\(name): a late page is wiped")
+      job.ticket.deliver(late)
+      expect(late.wiped, "\(name): a page finished after the cancel is wiped as it arrives")
+      expect(!making.cropped(job, version: "LATE") && making.preview == nil, "\(name): and never shown")
     }
     // A new crop wipes the old preview and cancels a crop still being made; a refused late photo is wiped at once.
     made.removeAll()
@@ -212,7 +216,8 @@ struct PaperReviewChecks {
     guard let job2 = vault.present(viewer(0), id: "A", part: "page", revision: 2, visible: true).crop else { return expect(false, "crop 2 starts") }
     expect(vault.setCrop("A", revision: 3, quad: quad), "crop 3")
     let stale = Frame()
-    expect(job2.ticket.isCancelled && !vault.cropped(job2, pixels: stale, version: "OLD") && stale.wiped, "a page for an old crop is wiped")
+    job2.ticket.deliver(stale)
+    expect(job2.ticket.isCancelled && !vault.cropped(job2, version: "OLD") && stale.wiped, "a page for an old crop is wiped")
     let late = frame()
     expect(!vault.deposit("A", from: .camera, frame: late) && late.wiped, "a second photo is wiped, never kept")
     _ = vault.end("A")
@@ -276,7 +281,7 @@ struct PaperReviewChecks {
       expect(!photo.wiped, "\(name): held while the capture finishes")
       exit(&vault)
       expect(photo.wiped, "\(name): wiped the moment the request ends, before the capture finishes")
-      expect(still.finish(failed: false) == nil, "\(name): nothing is handed over afterwards")
+      expect(!still.finish(failed: false) && still.take() == nil, "\(name): nothing is handed over afterwards")
       let later = Frame()
       still.hold(later)
       expect(later.wiped, "\(name): a still that arrives even later is wiped")
@@ -289,7 +294,7 @@ struct PaperReviewChecks {
       let arriving = Frame()
       waiting.hold(arriving)
       expect(arriving.wiped, "\(name): a photo for an ended request is wiped as it arrives")
-      expect(waiting.finish(failed: false) == nil, "\(name): and never handed over")
+      expect(!waiting.finish(failed: false) && waiting.take() == nil, "\(name): and never handed over")
     }
     // The real bitmap reads zero, not just flagged.
     var vault = TraceBuddyPaperVault<TraceBuddyPaperPixels>(appActive: true)
@@ -307,7 +312,7 @@ struct PaperReviewChecks {
     next.hold(first)
     next.hold(second)
     expect(second.wiped && !first.wiped, "a second still from one capture is wiped")
-    expect(next.finish(failed: false) === first && ordinary.deposit("A", from: .camera, frame: first), "the photo lands")
+    expect(next.finish(failed: false) && ordinary.deposit("A", from: .camera, still: next) === first, "the photo lands")
     expect(ordinary.expectStill("A", from: .camera) == nil, "no second photo is expected")
     // A capture that fails after processing wipes its copy.
     var failing = TraceBuddyPaperVault<Frame>(appActive: true)
@@ -315,7 +320,7 @@ struct PaperReviewChecks {
     let broken = failing.expectStill("A", from: .camera)!
     let copy = Frame()
     broken.hold(copy)
-    expect(broken.finish(failed: true) == nil && copy.wiped, "a failed capture wipes its copy")
+    expect(!broken.finish(failed: true) && broken.take() == nil && copy.wiped, "a failed capture wipes its copy")
   }
 
   // 11. The store's lifecycle, through the core it wraps: each exit wipes through the vault, redraws and says why.
@@ -333,10 +338,9 @@ struct PaperReviewChecks {
       guard let id = review.begin(.camera) else { return expect(false, "\(exit): begin") }
       let photo = Frame()
       let still = review.expectStill(id, from: .camera)!
-      let waiting = Frame()
-      still.hold(waiting)
-      _ = still.finish(failed: false)
-      expect(review.deposit(id, from: .camera, frame: photo), "\(exit): the photo lands")
+      still.hold(photo)
+      expect(still.finish(failed: false), "\(exit): the capture finished")
+      expect(review.deposit(id, from: .camera, still: still) === photo, "\(exit): the photo lands")
       let next = review.expectStill(id, from: .camera)
       expect(next == nil, "\(exit): one photo per request")
       refreshed = 0
@@ -368,7 +372,7 @@ struct PaperReviewChecks {
   // 12. Each view reports exactly what the vault shows it: the request, part, revision and preview version, never a
   //     failure before its revision is known, and a part counts as on screen only while its view shows it.
   static func coreReportsWhatIsShown() {
-    var jobs: [(TraceBuddyPaperCropJob<Frame>, @MainActor (Frame?) -> Void)] = []
+    var jobs: [(TraceBuddyPaperCropJob<Frame>, @MainActor () -> Void)] = []
     let review = TraceBuddyPaperReviewCore<Frame>(appActive: true, newID: { UUID().uuidString }) { job, done in jobs.append((job, done)) }
     let id = review.begin(.camera)!
     _ = review.deposit(id, from: .camera, frame: Frame())
@@ -387,7 +391,8 @@ struct PaperReviewChecks {
     expect(jobs.count == 1, "the other parts wait for the same crop")
     var refreshed = 0
     review.refresh = { refreshed += 1 }
-    jobs[0].1(Frame())
+    jobs[0].0.ticket.deliver(Frame())
+    jobs[0].1()
     expect(refreshed == 1, "a finished page redraws the views")
     let shown = report(0, "page", revision: 2)
     let version = shown["preview"] as? String
@@ -411,32 +416,86 @@ struct PaperReviewChecks {
     expect(report(0, "page", revision: 2)["state"] as? String == "missing", "an ended request shows nothing")
   }
 
-  // 13. The page is made off the main thread: ending, resigning or a new crop never waits for it, and a page that
-  //     finishes late is wiped and dropped.
+  /// A bitmap of 255s: wiped, it reads zero.
+  static func filled(_ width: Int = 8, _ height: Int = 8) -> TraceBuddyPaperPixels {
+    TraceBuddyPaperPixels(width: width, height: height) { bytes, row in
+      for index in 0..<(row * height) { bytes[index] = 255 }
+      return true
+    }!
+  }
+
+  // 13. The page is made off the main thread: ending, resigning or a new crop never waits for it. A page that finishes
+  //     after that is wiped as it arrives, and one that finished but hasn't reached the main thread yet is wiped the
+  //     moment the request, app state or crop changes, before its delivery runs.
   static func coreMakesThePageOffTheMainThread() {
     for exit in ["end", "resign", "background", "crop"] {
-      var jobs: [(TraceBuddyPaperCropJob<Frame>, @MainActor (Frame?) -> Void)] = []
-      let review = TraceBuddyPaperReviewCore<Frame>(appActive: true) { job, done in jobs.append((job, done)) }
-      var refreshed = 0
-      review.refresh = { refreshed += 1 }
-      let id = review.begin(.camera)!
-      let photo = Frame()
-      _ = review.deposit(id, from: .camera, frame: photo)
-      _ = review.setCrop(id, revision: 1, quad: TraceBuddyPaperQuad(corners)!)
-      let asked = review.present(viewer(0), id: id, part: "page", revision: 1, visible: true)
-      expect(asked.state == "waiting" && asked.pixels == nil && jobs.count == 1, "\(exit): the page is being made elsewhere")
-      switch exit {
-      case "end": review.end(id)
-      case "resign": review.resignedActive()
-      case "background": review.enteredBackground()
-      default: _ = review.setCrop(id, revision: 2, quad: TraceBuddyPaperQuad(moved)!)
+      for finishedFirst in [false, true] {
+        let name = "\(exit), crop \(finishedFirst ? "finished, delivery queued" : "still running")"
+        var jobs: [(TraceBuddyPaperCropJob<TraceBuddyPaperPixels>, @MainActor () -> Void)] = []
+        let review = TraceBuddyPaperReviewCore<TraceBuddyPaperPixels>(appActive: true) { job, done in jobs.append((job, done)) }
+        var refreshed = 0
+        review.refresh = { refreshed += 1 }
+        let id = review.begin(.camera)!
+        let photo = filled()
+        _ = review.deposit(id, from: .camera, frame: photo)
+        _ = review.setCrop(id, revision: 1, quad: TraceBuddyPaperQuad(corners)!)
+        let asked = review.present(viewer(0), id: id, part: "page", revision: 1, visible: true)
+        expect(asked.state == "waiting" && asked.pixels == nil && jobs.count == 1, "\(name): the page is being made elsewhere")
+        let (job, done) = jobs[0]
+        let page = filled()
+        // The crop queue finished and handed the page to the ticket; its main-thread delivery hasn't run yet.
+        if finishedFirst { job.ticket.deliver(page) }
+        switch exit {
+        case "end": review.end(id)
+        case "resign": review.resignedActive()
+        case "background": review.enteredBackground()
+        default: _ = review.setCrop(id, revision: 2, quad: TraceBuddyPaperQuad(moved)!)
+        }
+        expect(job.ticket.isCancelled, "\(name): the crop is told to stop at once")
+        expect(exit == "crop" || allZero(photo), "\(name): the photo reads zero without waiting for the crop")
+        if finishedFirst {
+          expect(allZero(page), "\(name): the finished page reads zero before its delivery runs")
+        } else {
+          job.ticket.deliver(page)
+          expect(allZero(page), "\(name): a page finished after that reads zero as it arrives")
+        }
+        refreshed = 0
+        done()
+        expect(review.vault.preview == nil && refreshed == 0, "\(name): the stale page is never shown")
       }
-      expect(jobs[0].0.ticket.isCancelled, "\(exit): the crop is told to stop at once")
-      expect(exit == "crop" || photo.wiped, "\(exit): the photo is wiped without waiting for the crop")
-      refreshed = 0
-      let late = Frame()
-      jobs[0].1(late)
-      expect(late.wiped && review.vault.preview == nil && refreshed == 0, "\(exit): the late page is wiped and never shown")
+    }
+  }
+
+  // 15. The camera's still stays revocable until the vault owns it: ending the request after the capture finished
+  //     but before the main thread deposits it wipes it at once; once deposited, the vault wipes it.
+  static func stillStaysRevocableUntilDeposited() {
+    for exit in ["end", "resign", "background", "replace"] {
+      for deposited in [false, true] {
+        let name = "\(exit), \(deposited ? "after" : "before") the deposit"
+        let review = TraceBuddyPaperReviewCore<TraceBuddyPaperPixels>(appActive: true) { _, _ in }
+        let id = review.begin(.camera)!
+        let still = review.expectStill(id, from: .camera)!
+        let photo = filled()
+        still.hold(photo)
+        // didFinishCaptureFor ran: the camera's queue and the main thread are still to pass it on.
+        expect(still.finish(failed: false), "\(name): the capture finished")
+        if deposited {
+          expect(review.deposit(id, from: .camera, still: still) === photo, "\(name): deposited")
+        } else {
+          // Another shot asked for meanwhile tidies the vault's list: the waiting photo must stay on it.
+          _ = review.expectStill(id, from: .camera)
+        }
+        switch exit {
+        case "end": review.end(id)
+        case "resign": review.resignedActive()
+        case "background": review.enteredBackground()
+        default: _ = review.begin(.camera)
+        }
+        expect(allZero(photo), "\(name): the photo reads zero at once")
+        if !deposited {
+          expect(review.deposit(id, from: .camera, still: still) == nil, "\(name): the delayed deposit finds nothing")
+        }
+      }
     }
   }
 
@@ -448,7 +507,7 @@ struct PaperReviewChecks {
       return true
     }) else { return expect(false, "big photo") }
     let quad = TraceBuddyPaperQuad([0.02, 0.02, 0.98, 0.02, 0.98, 0.98, 0.02, 0.98])!
-    func run(_ ticket: TraceBuddyPaperCropTicket) -> (started: DispatchSemaphore, finished: DispatchSemaphore, result: () -> TraceBuddyPaperPixels?) {
+    func run(_ ticket: TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>) -> (started: DispatchSemaphore, finished: DispatchSemaphore, result: () -> TraceBuddyPaperPixels?) {
       let started = DispatchSemaphore(value: 0), finished = DispatchSemaphore(value: 0)
       let box = ResultBox()
       Thread.detachNewThread {
@@ -466,7 +525,7 @@ struct PaperReviewChecks {
     full?.wipe()
     expect(wholeTime > 0.3, "the crop is long enough to interrupt (\(wholeTime) s)")
     // A cancelled ticket stops it, and the photo stays for the next crop.
-    let ticket = TraceBuddyPaperCropTicket()
+    let ticket = TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>()
     let cancelled = run(ticket)
     cancelled.started.wait()
     Thread.sleep(forTimeInterval: wholeTime / 4)
@@ -476,7 +535,7 @@ struct PaperReviewChecks {
     expect(Date().timeIntervalSince(cancelAt) < 0.2 && cancelled.result() == nil, "a cancelled crop stops within a row")
     expect(photo.withPixels { _ in true } == true, "cancelling leaves the photo")
     // Wiping the photo mid-crop waits for one row at most, and the crop stops.
-    let wiping = run(TraceBuddyPaperCropTicket())
+    let wiping = run(TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>())
     wiping.started.wait()
     Thread.sleep(forTimeInterval: wholeTime / 4)
     let wipeAt = Date()

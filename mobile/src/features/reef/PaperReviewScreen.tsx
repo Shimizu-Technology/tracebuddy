@@ -362,7 +362,8 @@ export default function PaperReviewScreen() {
           {state.recheck ? question(state.recheck, 'Answer to use this page.',
             (questionId, choice) => flow?.answerRecheck(questionId, choice),
             <Button label="Not now" target="adult" variant="quiet" onPress={() => flow?.cancelRecheck()} />) : (
-            <PaperHold label="Use this page" glyph={CheckIcon} disabled={state.confirming || state.failed || !state.preview} onGesture={confirm} />
+            <PaperHold label="Use this page" glyph={CheckIcon} disabled={state.confirming || state.failed || !state.preview} session={state.armed}
+              onGesture={confirm} />
           )}
           <Button label="Move the corners" target="adult" variant="secondary" disabled={state.confirming} onPress={() => flow?.adjust()} />
           {retakeButton}

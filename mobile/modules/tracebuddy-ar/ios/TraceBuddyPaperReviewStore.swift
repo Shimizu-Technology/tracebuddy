@@ -25,9 +25,10 @@ final class TraceBuddyPaperReviewStore {
   private init() {
     core = TraceBuddyPaperReviewCore(appActive: UIApplication.shared.applicationState == .active) { job, done in
       Self.cropQueue.async {
-        let page = job.frame.page(job.quad, ticket: job.ticket)
+        // The page waits in the ticket, which a cancel wipes, until the core takes it on the main thread.
+        job.ticket.deliver(job.frame.page(job.quad, ticket: job.ticket))
         DispatchQueue.main.async {
-          MainActor.assumeIsolated { done(page) }
+          MainActor.assumeIsolated { done() }
         }
       }
     }
@@ -69,7 +70,12 @@ final class TraceBuddyPaperReviewStore {
     core.expectStill(id, from: source)
   }
 
-  /// The still for this request. False: too late, and the pixels are already zeroed.
+  /// The camera's still, taken out of its pending holder here: the photo, or nil (revoked meanwhile, too late; zeroed).
+  func deposit(_ id: String, from source: TraceBuddyPaperSource, still: TraceBuddyPaperPendingStill<TraceBuddyPaperPixels>) -> TraceBuddyPaperPixels? {
+    core.deposit(id, from: source, still: still)
+  }
+
+  /// The development test page. False: too late, and the pixels are already zeroed.
   func deposit(_ id: String, from source: TraceBuddyPaperSource, pixels: TraceBuddyPaperPixels) -> Bool {
     core.deposit(id, from: source, frame: pixels)
   }

@@ -7,8 +7,8 @@ import Foundation
 @MainActor
 final class TraceBuddyPaperReviewCore<Frame: TraceBuddyWipeable> {
   private(set) var vault: TraceBuddyPaperVault<Frame>
-  /// Makes the page off the main thread, then calls back on the main thread with the page or nil.
-  private let crop: (TraceBuddyPaperCropJob<Frame>, @escaping @MainActor (Frame?) -> Void) -> Void
+  /// Makes the page off the main thread and hands it to the job's ticket, then calls back on the main thread.
+  private let crop: (TraceBuddyPaperCropJob<Frame>, @escaping @MainActor () -> Void) -> Void
   private let newID: () -> String
   /// Every review view redraws from the vault.
   var refresh: @MainActor () -> Void = {}
@@ -16,7 +16,7 @@ final class TraceBuddyPaperReviewCore<Frame: TraceBuddyWipeable> {
   var onEnded: (@MainActor (String, TraceBuddyPaperEnd) -> Void)?
 
   init(appActive: Bool, newID: @escaping () -> String = { UUID().uuidString },
-       crop: @escaping (TraceBuddyPaperCropJob<Frame>, @escaping @MainActor (Frame?) -> Void) -> Void) {
+       crop: @escaping (TraceBuddyPaperCropJob<Frame>, @escaping @MainActor () -> Void) -> Void) {
     vault = TraceBuddyPaperVault(appActive: appActive)
     self.newID = newID
     self.crop = crop
@@ -44,6 +44,13 @@ final class TraceBuddyPaperReviewCore<Frame: TraceBuddyWipeable> {
     vault.expectStill(id, from: source)
   }
 
+  /// The camera's still, out of its pending holder now: the frame, or nil (revoked, too late; already zeroed).
+  func deposit(_ id: String, from source: TraceBuddyPaperSource, still: TraceBuddyPaperPendingStill<Frame>) -> Frame? {
+    guard let frame = vault.deposit(id, from: source, still: still) else { return nil }
+    refresh()
+    return frame
+  }
+
   /// The still for this request. False: too late, and the pixels are already zeroed.
   func deposit(_ id: String, from source: TraceBuddyPaperSource, frame: Frame) -> Bool {
     guard vault.deposit(id, from: source, frame: frame) else { return false }
@@ -68,9 +75,9 @@ final class TraceBuddyPaperReviewCore<Frame: TraceBuddyWipeable> {
   func present(_ viewer: ObjectIdentifier, id: String, part: String, revision: Int, visible: Bool) -> TraceBuddyPaperPresentation<Frame> {
     let shown = vault.present(viewer, id: id, part: part, revision: revision, visible: visible)
     if let job = shown.crop {
-      crop(job) { [weak self] pixels in
-        guard let self else { pixels?.wipe(); return }
-        if self.vault.cropped(job, pixels: pixels, version: self.newID()) { self.refresh() }
+      crop(job) { [weak self] in
+        guard let self else { return job.ticket.cancel() }
+        if self.vault.cropped(job, version: self.newID()) { self.refresh() }
       }
     }
     return shown

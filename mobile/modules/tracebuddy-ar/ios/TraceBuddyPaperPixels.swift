@@ -155,7 +155,7 @@ final class TraceBuddyPaperPixels: TraceBuddyWipeable, @unchecked Sendable {
   ///
   /// It runs off the main thread and reads the photo one output row at a time, so `wipe` never waits for more than a
   /// row. A cancelled `ticket` or a wiped photo stops it between rows; the half-made page is zeroed and nil returned.
-  func page(_ quad: TraceBuddyPaperQuad, maxSide: Int = 1600, ticket: TraceBuddyPaperCropTicket? = nil) -> TraceBuddyPaperPixels? {
+  func page(_ quad: TraceBuddyPaperQuad, maxSide: Int = 1600, ticket: TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>? = nil) -> TraceBuddyPaperPixels? {
     let w = Double(width), h = Double(height)
     let p = quad.points.map { (x: Double($0.x) * w, y: Double($0.y) * h) }
     let span = { (a: Int, b: Int) in hypot(p[a].x - p[b].x, p[a].y - p[b].y) }

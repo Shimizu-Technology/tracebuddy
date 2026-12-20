@@ -322,7 +322,7 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
   /// copy waits in `pending`, which the paper review's vault revokes (and so wipes) the moment its request ends.
   func captureFrame(generation: Int, revision: Int, orientation: AVCaptureVideoOrientation,
                     pending: TraceBuddyPaperPendingStill<TraceBuddyPaperPixels>,
-                    completion: @escaping @Sendable (Result<TraceBuddyPaperPixels, TraceBuddyCaptureError>) -> Void) {
+                    completion: @escaping @Sendable (Result<TraceBuddyPaperPendingStill<TraceBuddyPaperPixels>, TraceBuddyCaptureError>) -> Void) {
     queue.async {
       guard self.liveGeneration == generation, self.session.isRunning, !self.session.isInterrupted else {
         return completion(.failure(.notRunning))
@@ -337,18 +337,19 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
       }
       let settings = AVCapturePhotoSettings(format: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
       let id = settings.uniqueID
-      let delegate = TraceBuddyPaperPhotoCapture(pending: pending) { pixels in
+      let delegate = TraceBuddyPaperPhotoCapture(pending: pending) { delivered in
         self.queue.async {
           defer {
             self.paperCaptures[id] = nil
             self.drain.leave()
           }
-          guard let pixels else { return completion(.failure(pending.isRevoked ? .stale : .failed)) }
+          guard delivered else { return completion(.failure(pending.isRevoked ? .stale : .failed)) }
           guard revision == self.runs.stillRevision, self.liveGeneration == generation else {
-            pixels.wipe()
+            pending.revoke()
             return completion(.failure(.stale))
           }
-          completion(.success(pixels))
+          // The photo stays in `pending`, revocable, until the vault takes it on the main thread.
+          completion(.success(pending))
         }
       }
       self.paperCaptures[id] = delegate
@@ -428,14 +429,13 @@ private final class TraceBuddyPhotoCapture: NSObject, AVCapturePhotoCaptureDeleg
 }
 
 /// The paper review's still (#128). The uncompressed buffer is copied into a TraceBuddyPaperPixels and zeroed the
-/// moment it arrives, on every path. The copy is never kept here: it waits in the vault's `pending` still, which wipes
-/// it if the request ends before the capture finishes, on an error, or if a second still arrives. Only the copy is
-/// ever handed on.
+/// moment it arrives, on every path. The copy is never kept here: it waits in the vault's `pending` still until the
+/// vault takes it, and that wipes it if the request ends first, on an error, or if a second still arrives.
 private final class TraceBuddyPaperPhotoCapture: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
   let pending: TraceBuddyPaperPendingStill<TraceBuddyPaperPixels>
-  private let finished: @Sendable (TraceBuddyPaperPixels?) -> Void
+  private let finished: @Sendable (Bool) -> Void
 
-  init(pending: TraceBuddyPaperPendingStill<TraceBuddyPaperPixels>, finished: @escaping @Sendable (TraceBuddyPaperPixels?) -> Void) {
+  init(pending: TraceBuddyPaperPendingStill<TraceBuddyPaperPixels>, finished: @escaping @Sendable (Bool) -> Void) {
     self.pending = pending
     self.finished = finished
   }

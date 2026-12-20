@@ -27,7 +27,11 @@ export type Point = { x: number; y: number }
 export type Quad = readonly [Point, Point, Point, Point]
 export type PaperSource = 'camera' | 'synthetic'
 /** What the confirm control saw. Only a long enough hold or the accessible activate action counts. */
-export type PaperGesture = { kind: 'tap' } | { kind: 'hold'; heldMs: number } | { kind: 'accessibility' }
+/**
+ * `session`: for the crop's hold, the `armed` number the hold started under. A hold that began before the preview last
+ * stopped qualifying belongs to an earlier session and confirms nothing.
+ */
+export type PaperGesture = { kind: 'tap' } | { kind: 'hold'; heldMs: number; session?: number } | { kind: 'accessibility' }
 export type PaperEnd = 'canceled' | 'denied' | 'interrupted' | 'background' | 'source' | 'failed' | 'done' | 'left'
 export type PaperFrame = { width: number; height: number }
 export type PaperCrop = { revision: number; quad: Quad }
@@ -55,9 +59,10 @@ export type PaperReviewState =
   /**
    * `reports`: the latest report from each part for this crop. `preview`: the version the page and all four edges show
    * now, or null whenever they don't all agree. `failed`: the page couldn't be made. `recheck`: the grown-up question
-   * an accessible activation asked, bound to the crop revision and preview version it was asked for.
+   * an accessible activation asked, bound to the crop revision and preview version it was asked for. `armed`: a new
+   * number each time `preview` becomes available, so a hold that spans a moment without it can't confirm.
    */
-  | (Photo & { step: 'review'; confirming: boolean; reports: readonly PaperViewReport[]; preview: string | null; failed: boolean; recheck: Recheck | null })
+  | (Photo & { step: 'review'; confirming: boolean; reports: readonly PaperViewReport[]; preview: string | null; failed: boolean; recheck: Recheck | null; armed: number })
   /** The crop is confirmed. #129 continues from here with the postcard or cutout and its own final confirmation. */
   | (Photo & { step: 'approved' })
   | { step: 'ended'; reason: PaperEnd }
@@ -142,6 +147,7 @@ export class PaperReviewFlow {
   /** Bumped by every change an answer from native code could be late for. */
   private operation = 0
   private questions = 0
+  private armings = 0
   private disposed = false
 
   constructor(private readonly deps: PaperReviewDeps) {}
@@ -293,7 +299,7 @@ export class PaperReviewFlow {
   checkPage() {
     const state = this.current
     if (state.step !== 'crop' || !validQuad(state.crop.quad)) return
-    this.set({ ...photoFields(state), step: 'review', confirming: false, reports: [], preview: null, failed: false, recheck: null })
+    this.set({ ...photoFields(state), step: 'review', confirming: false, reports: [], preview: null, failed: false, recheck: null, armed: 0 })
   }
 
   /**
@@ -307,7 +313,9 @@ export class PaperReviewFlow {
     const preview = shownPreview(reports, state.requestId, state.crop.revision)
     // A question asked for another preview (or none) no longer stands.
     const recheck = state.recheck && state.recheck.preview === preview ? state.recheck : null
-    this.set({ ...state, reports, preview, failed: previewFailed(reports, state.requestId, state.crop.revision), recheck })
+    // Whenever the hold wakes again, it is a new session: a hold already under way doesn't carry over.
+    const armed = preview && preview !== state.preview ? ++this.armings : state.armed
+    this.set({ ...state, reports, preview, failed: previewFailed(reports, state.requestId, state.crop.revision), recheck, armed })
   }
 
   /** Back to the corners without changing them. */
@@ -319,8 +327,9 @@ export class PaperReviewFlow {
   }
 
   /**
-   * The grown-up's hold on "Use this page" confirms the crop. The accessible activation only asks the grown-up
-   * question again, bound to this crop and preview (`answerRecheck`). A tap does nothing.
+   * The grown-up's hold on "Use this page" confirms the crop, if it began while the current preview was already on
+   * screen (its `session` is `armed`). The accessible activation only asks the grown-up question again, bound to this
+   * crop and preview (`answerRecheck`). A tap does nothing.
    */
   confirmCrop(gesture: PaperGesture) {
     const state = this.current
@@ -331,7 +340,7 @@ export class PaperReviewFlow {
       this.set({ ...state, recheck: { question, wrong: false, revision: state.crop.revision, preview: state.preview } })
       return true
     }
-    if (gesture.kind !== 'hold' || !isDeliberate(gesture, this.deps.holdMs)) return false
+    if (gesture.kind !== 'hold' || gesture.session !== state.armed || !isDeliberate(gesture, this.deps.holdMs)) return false
     this.sendConfirmation(state, state.preview)
     return true
   }

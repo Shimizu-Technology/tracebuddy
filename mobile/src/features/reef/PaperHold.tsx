@@ -1,4 +1,4 @@
-import { useRef } from 'react'
+import { useEffect, useRef } from 'react'
 import { Pressable, StyleSheet, View } from 'react-native'
 import Animated, { cancelAnimation, Easing, ReduceMotion, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated'
 
@@ -17,17 +17,33 @@ const paperHoldHint = 'Grown-ups: touch and hold. With VoiceOver, double-tap.'
  * long, or the accessible activation that VoiceOver's double-tap, its actions rotor, Switch Control and keyboards use) and
  * the flow decides: a tap never counts, and the accessible activation opens the grown-up question rather than
  * approving anything by itself.
+ *
+ * A hold counts only if nothing interrupted it: if the button is disabled, or `session` changes (the screen's sign
+ * that what the hold is for changed), while a finger is down, that press is over. Only a fresh press can count, and
+ * the hold reports the session it began under.
  */
-export function PaperHold({ label, glyph, disabled, onGesture }: {
+export function PaperHold({ label, glyph, disabled, session, onGesture }: {
   label: string
   glyph: IconGlyph
   disabled?: boolean
+  session?: number
   onGesture: (gesture: PaperGesture) => void
 }) {
   const progress = useSharedValue(0)
   const reduceMotion = useReduceMotion()
   const fill = useAnimatedStyle(() => ({ width: `${progress.get() * 100}%` }))
-  const pressedAt = useRef<number | null>(null)
+  const pressed = useRef<{ at: number; session?: number } | null>(null)
+  // What the button is now, for a long-press callback created by an earlier render.
+  const now = useRef({ disabled, session })
+  useEffect(() => {
+    const before = now.current
+    now.current = { disabled, session }
+    if (!disabled && session === before.session) return
+    // Disabled, or for something new: a press under way is over.
+    pressed.current = null
+    cancelAnimation(progress)
+    progress.set(0)
+  }, [disabled, session, progress])
 
   return (
     <Pressable
@@ -39,7 +55,7 @@ export function PaperHold({ label, glyph, disabled, onGesture }: {
       onAccessibilityTap={() => { if (!disabled) onGesture({ kind: 'accessibility' }) }}
       disabled={disabled} delayLongPress={paperHoldMs}
       onPressIn={() => {
-        pressedAt.current = Date.now()
+        pressed.current = { at: Date.now(), session: now.current.session }
         if (!reduceMotion) progress.set(withTiming(1, { duration: paperHoldMs, easing: Easing.linear, reduceMotion: ReduceMotion.Never }))
       }}
       onPressOut={() => {
@@ -47,12 +63,13 @@ export function PaperHold({ label, glyph, disabled, onGesture }: {
         progress.set(0)
       }}
       onLongPress={() => {
-        const at = pressedAt.current
-        pressedAt.current = null
-        if (!disabled && at !== null) onGesture({ kind: 'hold', heldMs: Date.now() - at })
+        const press = pressed.current
+        pressed.current = null
+        if (!press || now.current.disabled || press.session !== now.current.session) return
+        onGesture(press.session === undefined ? { kind: 'hold', heldMs: Date.now() - press.at } : { kind: 'hold', heldMs: Date.now() - press.at, session: press.session })
       }}
       onPress={() => {
-        pressedAt.current = null
+        pressed.current = null
         if (!disabled) onGesture({ kind: 'tap' })
       }}
       style={({ pressed }) => [styles.button, pressed && styles.pressed, disabled && styles.disabled]}
