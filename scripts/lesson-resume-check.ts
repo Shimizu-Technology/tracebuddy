@@ -13,6 +13,7 @@ import { newDrawing } from '../mobile/src/data/drawingSession'
 import * as libraryRecoveryText from '../mobile/src/data/libraryRecoveryText'
 import { openDrawingLease } from '../mobile/src/data/previousWork'
 import { learningProgressKey } from '../mobile/src/data/storageKeys'
+import * as drawingsModel from '../mobile/src/features/drawings/drawingsModel'
 import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
 import { ink, mountEditor, strokesOf } from './native-draw-save-fixtures'
 import { nativeEnv, recordRoot, withinTurns } from './native-storage-fakes'
@@ -615,7 +616,7 @@ await test('a full device is named in what Learn, My drawings and Delete say', a
   const env = nativeEnv(home)
   env.faults.setFails = settings
   const shared = {
-    ...lessonPractice, ...env.lessons, ...libraryRecoveryText, readDrawing: env.library.readDrawing, newDrawing, theme: { colors: {}, space: {}, target: {} },
+    ...lessonPractice, ...env.lessons, ...libraryRecoveryText, ...drawingsModel, readDrawing: env.library.readDrawing, newDrawing, theme: { colors: {}, space: {}, target: {} },
     resolvePicture: () => ({}), sourceForPicture: () => source, lineForSource: () => '', router: {}, leaveLesson() {},
   }
   const lessonText = (status: 'ready' | 'error') => screenText(lessonScreen, ['LoadLesson', 'LessonLoading'], { lesson: fish }, { ...shared, usePictureLine: () => ({ status, xml: '' }) })

@@ -98,11 +98,16 @@ export type PreviousWorkOptions = {
   clearImagesInQueue?: () => Promise<void>
 }
 
+/** In-memory callback cause for a single record whose stored bytes are unreadable (distinct from I/O errors). */
+export const unreadableRecordCause = 'unreadable-record' as const
+export type UnreadableReportCause = LibraryReplayRepairReason | typeof unreadableRecordCause
+
 /**
- * Told when the gallery leaves work out. `reason` is set when unfinished library work is holding drawings back (so a
- * backup restore can't run either); without it, single drawings couldn't be read.
+ * Told when the gallery leaves work out. A `LibraryReplayRepairReason` means unfinished library work holds drawings
+ * back (so a backup restore can't run either); `'unreadable-record'` means a record's stored bytes couldn't be
+ * parsed; `undefined` means a read failed (for example a transient I/O error).
  */
-export type UnreadableReport = (reason?: LibraryReplayRepairReason) => void
+export type UnreadableReport = (reason?: UnreadableReportCause) => void
 
 /**
  * Whether reading one record failed, its bytes or its content, while the library itself is open. Anything that holds the
@@ -111,6 +116,9 @@ export type UnreadableReport = (reason?: LibraryReplayRepairReason) => void
 export const isRecordReadError = (error: unknown) => !isLibraryReplayRepairError(error)
 
 const repairReason = (error: unknown) => isLibraryReplayRepairError(error) ? error.reason : undefined
+
+const reportCause = (error: unknown): UnreadableReportCause | undefined =>
+  repairReason(error) ?? (isUnreadableDrawingRecordError(error) ? unreadableRecordCause : undefined)
 
 export function createPreviousWorkStorage(
   storage: PreviousWorkIO,
@@ -418,7 +426,7 @@ export function createPreviousWorkStorage(
           return session
         } catch (error) {
           if (!onUnreadable) throw error
-          onUnreadable()
+          onUnreadable(reportCause(error))
           return null
         }
       }))
@@ -536,7 +544,7 @@ export function createPreviousWorkStorage(
     const holdRow = (key: string) => legacyUpgradeScope(key).ids.forEach((id) => held.add(id))
     const reportOrThrow = (error: unknown) => {
       if (requireWritable) throw error
-      onUnreadable?.(repairReason(error))
+      onUnreadable?.(reportCause(error))
     }
     // No second upgrade starts while an intent is pending. Its unexamined siblings can also have aliases.
     const barrier = await settleInQueue()
@@ -562,7 +570,7 @@ export function createPreviousWorkStorage(
       const session = parseLegacyRow(raw, key, legacyCanvasSize)
       if (!session) {
         // Keep unreadable legacy bytes without blocking healthy drawings, and say that something couldn't open.
-        onUnreadable?.()
+        onUnreadable?.(unreadableRecordCause)
         continue
       }
       if (!isCurrent()) continue

@@ -5,13 +5,14 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 
 import { continueDrawing } from '../../../finishFindModel'
 import { blankPictureId } from '../../data/blankPage'
+import { sideFitEnabled } from '../../devKit'
 import { catalogPictures, resolvePicture } from '../../data/catalog'
 import type { ArtLevel, Picture } from '../../data/catalog'
 import { useDrawingLibrary } from '../../data/drawingLibrary'
 import { pickDrawingPhoto } from '../../data/drawingPhotos'
 import { groupsForPictures } from '../../data/pictureGroups'
 import { Icon } from '../../ui/Icon'
-import { ImageIcon, PencilLineIcon, TextAaIcon } from '../../ui/icons'
+import { FishSimpleIcon, ImageIcon, PencilLineIcon, TextAaIcon } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
@@ -59,7 +60,7 @@ export default function HomeScreen() {
   const style = artist.style
   const shown = artist.layoutStyle
   const favorites = useFavorites()
-  const { drawings, failed, refreshing, reload } = useDrawingLibrary()
+  const { drawings, failed, loadFailed, unreadableCount, blockedBy, refreshing, reload } = useDrawingLibrary()
   // A photo of a paper drawing is finished work, not something to keep going on.
   const recent = recentWork(drawings, failed, (saved) => continueDrawing(saved.filter((drawing) => !drawing.paperPhoto)))
 
@@ -195,7 +196,8 @@ export default function HomeScreen() {
                     favorites={favorites} opening={artist.opening} />}
                   {stylePending && <PictureShelfPlaceholder title="Try a picture" width={shelfWidth} available={sectionWidth} />}
                   {artist.needsChoice && <ArtistChoice level={shown ?? null} onPick={(value) => void artist.choose(value)} />}
-                  <RecentWork state={recent} retrying={refreshing} onRetry={reload} width={sectionWidth} />
+                  <RecentWork state={recent} loadFailed={loadFailed} unreadableCount={unreadableCount} blockedBy={blockedBy}
+                    retrying={refreshing} onRetry={reload} width={sectionWidth} />
                   <PictureShelf title="Favorites" pictures={favoritePictures} width={shelfWidth} favorites={favorites} opening={artist.opening} />
                   <LessonShelf width={shelfWidth} />
                   <View style={styles.row}>
@@ -209,6 +211,13 @@ export default function HomeScreen() {
                         <Text style={[styles.bold, styles.center]}>{label}</Text>
                       </PressTarget>
                     ))}
+                    {/* The side-fit trial (#114) only exists in private dev-kit builds. */}
+                    {sideFitEnabled && (
+                      <PressTarget style={styles.special} accessibilityLabel="Fish from the side, private trial" onPress={() => router.push('/side-fit')}>
+                        <View style={[styles.specialBadge, { backgroundColor: theme.pastels.mint }]}><Icon glyph={FishSimpleIcon} /></View>
+                        <Text style={[styles.bold, styles.center]}>Fish from the side</Text>
+                      </PressTarget>
+                    )}
                   </View>
                 </>
               )}

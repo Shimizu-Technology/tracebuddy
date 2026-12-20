@@ -25,3 +25,7 @@ export function departCameraHandoff(): boolean {
 }
 
 export function endCameraHandoff() {}
+
+export function hasTraceBuddySideFit() {
+  return false;
+}

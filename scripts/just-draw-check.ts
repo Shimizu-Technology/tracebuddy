@@ -1056,7 +1056,8 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
       if (name === '../../data/drawingPhotos') return { pickDrawingPhoto: async () => null }
       if (name === '../../data/pictureGroups') return { groupsForPictures: () => [] }
       if (name === '../../ui/Icon') return { Icon: { name: 'Icon' } }
-      if (name === '../../ui/icons') return { ImageIcon: 'Img', PencilLineIcon: 'PencilLine', TextAaIcon: 'Text' }
+      if (name === '../../devKit') return { sideFitEnabled: false }
+      if (name === '../../ui/icons') return { FishSimpleIcon: 'Fish', ImageIcon: 'Img', PencilLineIcon: 'PencilLine', TextAaIcon: 'Text' }
       if (name === '../../ui/PressTarget') return { PressTarget: { name: 'PressTarget' } }
       if (name === '../../ui/Text') return { Text: { name: 'Text' } }
       if (name === '../../ui/theme') return {
