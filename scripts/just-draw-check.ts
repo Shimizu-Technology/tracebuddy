@@ -4,6 +4,8 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 
 import { drawings } from '../shared/index.ts'
+import { drawingLessonById } from '../shared/lessons/drawingLessons.ts'
+import type { DrawingLesson } from '../shared/lessons/drawingLessons.ts'
 import { captureImageKeys } from '../mobile/captureUtils.ts'
 import { continueDrawing } from '../mobile/finishFindModel.ts'
 import { documentStrokeWidth } from '../mobile/practiceStorageModel.ts'
@@ -15,10 +17,12 @@ import {
 import { buildDrawingBackup, parseDrawingBackup } from '../mobile/src/data/drawingBackupModel.ts'
 import * as drawingSession from '../mobile/src/data/drawingSession.ts'
 import { drawingCopy, hasDrawingContent, isUntouchedBlankDrawing, newDrawing } from '../mobile/src/data/drawingSession.ts'
+import { parseLessonProgress } from '../mobile/src/data/lessonAttempts.ts'
 import { createPictureLineCache } from '../mobile/src/data/pictureLineModel.ts'
 import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup.ts'
 import { drawingFromPracticeSource } from '../mobile/src/data/practiceSource.ts'
 import * as previousWork from '../mobile/src/data/previousWork.ts'
+import { learningProgressKey } from '../mobile/src/data/storageKeys.ts'
 import * as lessonPractice from '../mobile/src/features/learn/lessonPractice.ts'
 import {
   emptyDrawingToolPreferences, pictureLevelFromSource, rememberSizeChoice, rememberToolChoice,
@@ -588,6 +592,51 @@ await check('undo after 120 ms autosave deletes emptied blank on Done, Back, and
     ['blank-kept'],
     'buildDrawingBackup must exclude leftover empty or eraser-only blank records',
   )
+})
+
+// 5f. A lesson's drawing is named by its attempt record, so a backup can't leave it out, whatever page it is on.
+await check('a lesson drawing with a blank source and no marks stays in the backup, and its attempt restores undamaged', async () => {
+  const metadata = drawingLessonById('simple/fish')!
+  const lesson = { ...metadata, strokeWidth: 9, steps: Array.from({ length: metadata.stepCount }, () => ({ say: 'Draw', strokes: [], dots: [] })) } as DrawingLesson
+  const id = lessonPractice.lessonSessionId(lesson)
+  const env = nativeEnv()
+  // Draw again on a finished picture is what starts the lesson's attempt record.
+  const first: SavedPracticeSession = {
+    ...newDrawing(blankSourceFixture), sessionId: id, strokes: [sampleDot], lessonFinished: true,
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z', finishedAt: '2026-01-02T00:00:00.000Z',
+  }
+  const firstLease = env.library.openDrawingLease(id, null)
+  assert.equal(await env.library.saveDrawing(first, firstLease), 'saved')
+  assert.equal(await env.lessons.saveLessonProgress(lesson, lesson.steps.length - 1, true, firstLease, () => true), 'current')
+  assert.equal(await env.lessons.restartSavedLesson(lesson, firstLease, () => true), 'current')
+
+  // The new attempt's only mark is undone, so its drawing looks like an untouched blank page.
+  const lease = env.library.openDrawingLease(id, null)
+  const drawn: SavedPracticeSession = { ...newDrawing(blankSourceFixture), sessionId: id, strokes: [{ ...sampleDot, lessonStep: 0 }] }
+  assert.equal(await env.library.saveDrawing(drawn, lease), 'saved')
+  const undone: SavedPracticeSession = { ...drawn, strokes: [], updatedAt: drawingSession.nextEditTime(drawn.updatedAt) }
+  assert.equal(isUntouchedBlankDrawing(undone), true, 'the fixture looks like an untouched blank page')
+  assert.equal(await env.library.saveDrawing(undone, lease, () => true, 'edit'), 'saved')
+  assert.equal(await env.lessons.saveLessonProgress(lesson, 2, false, lease, () => true), 'current')
+
+  await env.backupModule('').shareDrawingBackup({ width: 370, height: 564 })
+  const file = env.shared.at(-1)!
+  const backup = parseDrawingBackup(file)
+  assert.ok(backup.drawings.some(({ sessionId }) => sessionId === id), 'the lesson drawing stays in the backup')
+  assert.equal(backup.drawings.length, 2, 'beside the finished picture')
+  assert.equal(backup.damagedLessons, undefined, 'its attempt is not damaged')
+  assert.equal(backup.lessonAttempts?.length, 1)
+  const attempt = backup.lessonAttempts[0]
+  assert.equal(attempt.drawing?.createdAt, drawn.createdAt, 'its attempt names it')
+
+  const other = nativeEnv()
+  const result = await other.backupModule(file).pickAndRestoreDrawingBackup()
+  assert.deepEqual([result?.added, result?.conflicts, result?.recordConflicts], [2, 0, undefined])
+  const restored = await other.lessons.readLessonAttempt(lesson)
+  assert.equal(restored.drawing?.createdAt, drawn.createdAt)
+  const progress = parseLessonProgress(other.kv.get(learningProgressKey) ?? null)
+  assert.equal(progress.stepByLessonId[lesson.id], 2, 'the lesson resumes at its step')
+  assert.equal(progress.lessonAttempts?.byLessonId[lesson.id]?.active.id, attempt.active.id, 'as the same attempt')
 })
 
 // 6. Actual useDrawSession + DrawScreen finish() exits cleanly on untouched blank without saving or pushing /done,
