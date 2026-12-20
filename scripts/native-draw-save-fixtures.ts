@@ -13,6 +13,7 @@ import * as previousWork from '../mobile/src/data/previousWork'
 import { createPreviousWorkStorage } from '../mobile/src/data/previousWork'
 import * as storageKeys from '../mobile/src/data/storageKeys'
 import type { CanvasHandle } from '../mobile/src/features/draw/DrawingCanvas'
+import * as drawingHistory from '../mobile/src/features/draw/drawingHistory'
 import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
 import { createFakeTimers, createHookRuntime, loadHookModule } from './paper-hook-harness'
 
@@ -93,7 +94,7 @@ export function mountEditor(library: DrawingLibrary, initial: SavedPracticeSessi
   const runtime = createHookRuntime()
   const { useDrawSession } = loadHookModule<typeof import('../mobile/src/features/draw/useDrawSession')>(
     'mobile/src/features/draw/useDrawSession.ts',
-    { react: runtime.React, '../../../practiceOperations': practiceOperations, '../../data/drawingLibrary': library },
+    { react: runtime.React, '../../../practiceOperations': practiceOperations, '../../data/drawingLibrary': library, './drawingHistory': drawingHistory },
     { setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout },
   )
   const done = { current: null as string | null }

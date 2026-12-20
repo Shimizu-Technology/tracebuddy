@@ -5,7 +5,8 @@ import { runInNewContext } from 'node:vm'
 import { capturePixelWidth, saveTemporaryCapture } from '../mobile/captureUtils.ts'
 import { documentFrame, documentPoint, goBack, navigate, normalizeResumeContext, ownedTouch, photoAccessAllowed } from '../mobile/practiceModel.ts'
 import type { NavigationState } from '../mobile/practiceModel.ts'
-import { keepStrokeOnPinch, keepStrokeSample, strokePath, unturnPoint, withFinalPoint } from '../mobile/src/features/draw/strokeGeometry.ts'
+import { createCanvasGestureState, emptyLivePath, handleTouchesDown, handleTouchesMove, touchPointerType } from '../mobile/src/features/draw/drawingGestures.ts'
+import { keepStrokeSample, strokePath, unturnPoint, withFinalPoint } from '../mobile/src/features/draw/strokeGeometry.ts'
 
 let navigation: NavigationState = { current: 'picker', history: [] }
 navigation = navigate(navigation, 'learn')
@@ -128,10 +129,27 @@ assert.equal(normalizeSavedPracticeStroke({ path: 'M 0 0', width: maxPracticeStr
 console.log(`Native Previous Work widths passed: ${widthRoundTrips} brush/size/canvas/zoom round trips and persisted eraser widths only (no render or native mask coverage)`)
 
 
-// A pinch can start either with a quick moving finger or a slowly resting one.
-assert.equal(keepStrokeOnPinch(140, 20), false)
-assert.equal(keepStrokeOnPinch(275, 7), false)
-assert.equal(keepStrokeOnPinch(180, 9), true)
+// A second touch always withdraws the tentative one-finger stroke (regardless of duration or travel) so pan/pinch/turn leaves zero stray marks.
+const pinchCtx = (now: number) => ({
+  offset: { x: 0, y: 0 },
+  side: 300,
+  now,
+  readOnly: false,
+  filling: false,
+  canFill: true,
+  brush: { markerWidth: 9, widthMultiplier: 1, color: '#18243A', opacity: 1, mode: 'draw' as const },
+})
+for (const { elapsedMs, travelPt } of [{ elapsedMs: 140, travelPt: 20 }, { elapsedMs: 275, travelPt: 7 }, { elapsedMs: 200, travelPt: 20 }]) {
+  let state = handleTouchesDown(createCanvasGestureState(), { allTouches: [{ id: 1, x: 100, y: 120 }], pointerType: touchPointerType }, pinchCtx(1000)).state
+  state = handleTouchesMove(state, { allTouches: [{ id: 1, x: 100 + travelPt, y: 120 }], pointerType: touchPointerType }, pinchCtx(1000 + elapsedMs - 20)).state
+  const pinched = handleTouchesDown(state, {
+    allTouches: [{ id: 1, x: 100 + travelPt, y: 120 }, { id: 2, x: 220, y: 120 }],
+    changedTouches: [{ id: 2, x: 220, y: 120 }],
+    pointerType: touchPointerType,
+  }, pinchCtx(1000 + elapsedMs))
+  assert.equal(pinched.effects.commit, undefined, `pinch at ${elapsedMs}ms / ${travelPt}pt withdraws tentative stroke`)
+  assert.equal(pinched.effects.livePath, emptyLivePath)
+}
 assert.deepEqual(withFinalPoint([{ x: 0, y: 0 }], { x: 4, y: 0 }), [{ x: 0, y: 0 }, { x: 4, y: 0 }], 'A short flick keeps the lift point instead of saving a dot')
 assert.deepEqual(withFinalPoint([{ x: 0, y: 0 }, { x: 9, y: 0 }], { x: 9, y: 0 }), [{ x: 0, y: 0 }, { x: 9, y: 0 }])
 assert.deepEqual(withFinalPoint([{ x: 0, y: 0 }], null), [{ x: 0, y: 0 }], 'A tap with no movement stays a dot')

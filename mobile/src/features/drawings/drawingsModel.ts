@@ -182,11 +182,21 @@ export function drawFallbackViewState(input: {
     const missing = singleItemViewState('missing', 'drawing')
     if (missing.kind === 'missing') return missing
   }
+  if (!sessionId) {
+    // A new drawing from a picture: its line failed to load, or the picture isn't in the catalog.
+    const canRetry = lineStatus === 'error'
+    return {
+      kind: 'error',
+      title: 'This picture couldn’t open.',
+      detail: canRetry ? 'Try again, or go back to pick another picture.' : 'Go back to pick another picture.',
+      canRetry,
+    }
+  }
   return {
     kind: 'error',
     title: 'This drawing couldn’t open.',
     detail: `${readFailed ? checkSpace : 'Try again'}, or go back to My drawings.`,
-    canRetry: Boolean(sessionId || lineStatus === 'error'),
+    canRetry: true,
   }
 }
 

@@ -167,6 +167,9 @@ assert.equal(drawNewGuideError.canRetry, true)
 const drawMissingPicture = drawFallbackViewState({ loaded: undefined, readFailed: false, lineStatus: 'ready' })
 assert.equal(drawMissingPicture.kind, 'error')
 assert.equal(drawMissingPicture.canRetry, false)
+assert.deepEqual([drawNewGuideError.title, drawNewGuideError.detail], ['This picture couldn’t open.', 'Try again, or go back to pick another picture.'], 'a picture says picture, not drawing')
+assert.deepEqual([drawMissingPicture.title, drawMissingPicture.detail], ['This picture couldn’t open.', 'Go back to pick another picture.'], 'no Try again is offered or promised')
+assert.equal(drawGuideError.title, 'This drawing couldn’t open.')
 
 // --- 2. Distinct states: loading, empty, unreadable-item, failed-load, blocked ---
 assert.deepEqual(drawingsViewState({ drawings: undefined, failed: false }), { kind: 'loading' })
