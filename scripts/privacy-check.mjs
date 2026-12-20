@@ -1,3 +1,4 @@
+import { approveWebTransfer } from './approve-web-transfer.mjs'
 import assert from 'node:assert/strict'
 import { preview } from 'vite'
 import { execFileSync } from 'node:child_process'
@@ -191,6 +192,7 @@ async function exerciseDrawingSession(page, origin, stopPreview) {
   })
   await page.setViewportSize({ width: 800, height: 1280 })
   await button(page, 'Print worksheet').click()
+  await approveWebTransfer(page, 'Open printable worksheet')
   const printedHtml = await page.evaluate(() => window.__traceBuddyPrintedHtml)
   assert(
     printedHtml.includes('Guam Memory Map') && printedHtml.includes('TRACEBUDDY WORKSHEET'),

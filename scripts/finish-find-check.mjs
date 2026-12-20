@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict'
 import { mkdirSync, writeFileSync } from 'node:fs'
+import { approveWebTransfer } from './approve-web-transfer.mjs'
 import { browserLifecycle } from './browser-lifecycle.mjs'
 import { chromium, webkit } from 'playwright'
 const engine = process.env.CHECK_ENGINE || 'chromium'
@@ -51,7 +52,8 @@ try {
    await press(p,'Star',p.locator('.keepsake-dialog'));await pause(450)
    assert.equal((await saved(p))[0].stamp,'star');assert.equal(await p.locator('.keepsake-picture .keepsake-stamp').count(),1)
    await shot(p,`${name}-${enlarged?'text200':'default'}-keepsake`)
-   const downloadPromise=p.waitForEvent('download');await press(p,'Save picture',p.locator('.keepsake-dialog'));const download=await downloadPromise
+   await press(p,'Save picture',p.locator('.keepsake-dialog'))
+   const [download]=await Promise.all([p.waitForEvent('download'),approveWebTransfer(p,'Download PNG')])
    assert(download.suggestedFilename().endsWith('-tracebuddy.png'));if(output)await download.saveAs(`${output}/${engine}-${name}-${enlarged?'text200':'default'}-stamped.png`)
    const chunks=[]; for await (const chunk of await download.createReadStream()) chunks.push(chunk); const png=Buffer.concat(chunks).toString('base64')
    const canonical=await p.locator('.keepsake-picture svg').evaluate(el=>{const svg=el.cloneNode(true);svg.setAttribute('width','1000');svg.setAttribute('height','1000');return new XMLSerializer().serializeToString(svg)})
@@ -71,7 +73,7 @@ try {
    await done.click();await p.locator('.keepsake-dialog[open]').waitFor();await p.keyboard.press('Escape');await p.locator('.keepsake-dialog').waitFor({state:'detached'})
    await done.click();await p.locator('.keepsake-dialog[open]').waitFor();await p.goBack();await p.locator('.keepsake-dialog').waitFor({state:'detached'});assert.equal(new URL(p.url()).hash,'#practice')
    await nav(p,'My drawings');await p.locator('.previous-work-card').waitFor();assert.equal(await p.locator('.stamp-badge').count(),1);await bounds(p,'.previous-work-actions button, .previous-work-summary button');await shot(p,`${name}-${enlarged?'text200':'default'}-drawings`)
-   return {continueTaps:1,doneToSaveTaps:2,withOptionalStampTaps:3,pngDifferingChannels:delta,stamp:'star',savedId:original.sessionId}
+   return {continueTaps:1,doneToSaveTaps:4,withOptionalStampTaps:5,pngDifferingChannels:delta,stamp:'star',savedId:original.sessionId}
   },{viewport:{width,height},hasTouch:name!=='desktop',reducedMotion:enlarged?'reduce':'no-preference',...(output&&name==='small-phone'?{recordVideo:{dir:output+'/motion',size:{width,height}}}:{})})
  }
  await run('F03-save-failure-retry-stamp-toggle-and-clear',async p=>{

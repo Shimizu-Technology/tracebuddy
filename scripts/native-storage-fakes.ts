@@ -51,6 +51,8 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     getFails?: (key: string) => boolean
     /** Looking the file up throws. */
     infoFails?: (uri: string) => boolean
+    pickerGate?: Promise<void>
+    shareAccessGate?: Promise<boolean>
   } = {}
   /** Every photo read, with how many bytes it returned. */
   const photoReads: { uri: string; bytes: number }[] = []
@@ -149,16 +151,17 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
   /** drawingBackup.ts whose picker returns `backupJson` once. */
   function backupModule(backupJson: string) {
     const picked = `file:///sandbox/Caches/picked-${files.size}.json`
-    return loadHookModule<DrawingBackup>('mobile/src/data/drawingBackup.ts', {
+    const api = loadHookModule<DrawingBackup>('mobile/src/data/drawingBackup.ts', {
       'expo-document-picker': {
         __esModule: true,
         async getDocumentAsync() {
+          await faults.pickerGate
           files.set(picked, backupJson)
-          return { canceled: false, assets: [{ uri: picked, size: backupJson.length }] }
+          return { canceled: false, assets: [{ uri: picked, name: 'TraceBuddy-drawings-2026-12-01.json', size: backupJson.length }] }
         },
       },
       'expo-file-system/legacy': fileSystem,
-      'expo-sharing': { __esModule: true, isAvailableAsync: async () => true, shareAsync: async (uri: string) => { shared.push(files.get(uri)!) } },
+      'expo-sharing': { __esModule: true, isAvailableAsync: async () => faults.shareAccessGate ?? true, shareAsync: async (uri: string) => { shared.push(files.get(uri)!) } },
       'react-native': {
         Platform: { OS: 'ios' },
         // Like iOS and Android, reads the size from a PNG or JPEG header and never notices that the rest is missing.
@@ -184,6 +187,17 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
       './previousWork': previousWork,
       './storageKeys': storageKeys,
     })
+    return {
+      ...api,
+      // The storage suites start at the already-approved boundary.
+      shareDrawingBackup: async (size: { width: number; height: number }) =>
+        api.shareDrawingBackup(await api.prepareDrawingBackup(size), () => true),
+      sharePreparedBackup: api.shareDrawingBackup,
+      async pickAndRestoreDrawingBackup() {
+        const selection = await api.pickDrawingBackup(() => true)
+        return selection ? api.restoreDrawingBackup(selection.backup, () => true) : null
+      },
+    }
   }
   /** The real lessonStorage.ts over the same storage. */
   const lessons = loadHookModule<LessonStorage>('mobile/src/features/learn/lessonStorage.ts', {

@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { Alert, Platform, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { useFocusEffect } from 'expo-router'
 import { usePreventRemove } from 'expo-router/react-navigation'
@@ -6,11 +6,10 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 
 import { readArtistLevel, writeArtistLevel } from '../../data/artistLevel'
 import type { ArtLevel } from '../../data/catalog'
-import { pickAndRestoreDrawingBackup, shareDrawingBackup } from '../../data/drawingBackup'
-import { DrawingBackupError, DrawingRestoreWriteError, maxDrawingBackupMiB } from '../../data/drawingBackupModel'
-import { drawingRestoreDetails, drawingRestoreText } from '../../data/drawingRestoreText'
-import { isLibraryReplayRepairError } from '../../data/libraryReplay'
-import { libraryRecoveryText } from '../../data/libraryRecoveryText'
+import { pickDrawingBackup } from '../../data/drawingBackup'
+import { backupContents, backupProblem, backupTransfer, drawingCount, restoreTransfer } from '../transfers/backupTransfer'
+import type { PickedDrawingBackup } from '../transfers/backupTransfer'
+import { drawingBackupApproval, transferHold, useNativeTransfer } from '../transfers/useNativeTransfer'
 import { Button } from '../../ui/Button'
 import { HoldButton } from '../../ui/HoldButton'
 import { LockIcon } from '../../ui/icons'
@@ -19,34 +18,35 @@ import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { ArtistChoice } from './ArtistChoice'
 
-const backupErrorMessages = {
-  backup: {
-    invalid: 'A saved drawing could not be read. Open My drawings and try again.',
-    'too-large': `Your library is larger than TraceBuddy’s ${maxDrawingBackupMiB} MB backup limit. You can save individual drawings to Photos from My drawings.`,
-  },
-  restore: {
-    invalid: 'Choose a drawings backup made by TraceBuddy.',
-    'too-large': `This file is larger than TraceBuddy’s ${maxDrawingBackupMiB} MB restore limit.`,
-  },
-}
-
-function photoNote(count: number) {
-  return count === 1 ? 'One photo was missing.' : `${count} photos were missing.`
-}
-
 export default function GrownUpsScreen() {
   const [level, setLevel] = useState<ArtLevel | null>(null)
   const [unlocked, setUnlocked] = useState(false)
-  const [working, setWorking] = useState<'backup' | 'restore' | null>(null)
-  const busy = useRef(false)
+  const [fileChoice, setFileChoice] = useState<'choosing' | 'settling' | null>(null)
+  const [selection, setSelection] = useState<PickedDrawingBackup | null>(null)
+  const [fileProblem, setFileProblem] = useState('')
+  const pickSequence = useRef(0)
+  const pickerOpen = useRef(false)
+  const mounted = useRef(false)
+  const transfer = useNativeTransfer(unlocked ? 'drawing backups' : null, drawingBackupApproval)
+  usePreventRemove(transfer.finishing, () => undefined)
+  const transferBusy = transfer.finishing || transfer.restoring
+  const transferDisabled = fileChoice !== null || transferBusy
   const { width, height } = useWindowDimensions()
-  usePreventRemove(working !== null, () => undefined)
+
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
 
   useFocusEffect(useCallback(() => {
     let active = true
     void readArtistLevel().then((value) => { if (active) setLevel(value) }).catch(() => undefined)
     return () => {
       active = false
+      pickSequence.current += 1
+      if (pickerOpen.current) setFileChoice('settling')
+      setSelection(null)
+      setFileProblem('')
       setUnlocked(false)
     }
   }, []))
@@ -60,40 +60,31 @@ export default function GrownUpsScreen() {
     }
   }
 
-  async function run(operation: 'backup' | 'restore') {
-    if (!unlocked || busy.current) return
-    busy.current = true
-    setWorking(operation)
+  async function chooseFile() {
+    if (!unlocked || pickerOpen.current || transferBusy) return
+    pickerOpen.current = true
+    const id = ++pickSequence.current
+    const isCurrent = () => mounted.current && id === pickSequence.current
+    setFileChoice('choosing')
+    setFileProblem('')
+    setSelection(null)
     try {
-      if (operation === 'backup') {
-        const { missingPhotos } = await shareDrawingBackup({ width: Math.max(1, width - 20), height: Math.max(430, height - 280) })
-        if (missingPhotos) Alert.alert('Some photos were missing', `${photoNote(missingPhotos)} The backup still includes the saved drawings.`)
-      } else {
-        const result = await pickAndRestoreDrawingBackup()
-        if (result) {
-          const { title, message } = drawingRestoreText(result)
-          Alert.alert(title, message)
-        }
-      }
+      // Android's document picker backgrounds TraceBuddy. It can only populate an unapproved selection.
+      // A fresh hold and grown-up decision are required after returning before any library write can start.
+      const picked = await pickDrawingBackup(isCurrent)
+      if (isCurrent()) setSelection(picked)
     } catch (error) {
-      const title = operation === 'backup' ? 'Could not back up drawings' : 'Could not restore drawings'
-      const blocked = isLibraryReplayRepairError(error) ? error
-        : error instanceof DrawingRestoreWriteError && isLibraryReplayRepairError(error.cause) ? error.cause : undefined
-      if (blocked) {
-        // Unfinished library work held this back: nothing (or only what the summary says) was written.
-        const done = error instanceof DrawingRestoreWriteError ? drawingRestoreDetails(error.result) : ''
-        Alert.alert(title, [done, libraryRecoveryText(blocked.reason, false).detail].filter(Boolean).join(' '))
-      } else if (error instanceof DrawingBackupError) {
-        Alert.alert(title, backupErrorMessages[operation][error.reason])
-      } else if (error instanceof DrawingRestoreWriteError) {
-        Alert.alert('Restore stopped', [drawingRestoreDetails(error.result), 'Try the same file again when there’s space on this device.'].filter(Boolean).join(' '))
-      } else {
-        Alert.alert(title, 'Check that there’s space on this device and try again.')
-      }
+      if (isCurrent()) setFileProblem(backupProblem('restore', error).detail)
     } finally {
-      busy.current = false
-      setWorking(null)
+      pickerOpen.current = false
+      if (mounted.current) setFileChoice(null)
     }
+  }
+
+  function discardSelection() {
+    pickSequence.current += 1
+    setSelection(null)
+    if (pickerOpen.current) setFileChoice('settling')
   }
 
   return (
@@ -105,15 +96,29 @@ export default function GrownUpsScreen() {
           {Platform.OS !== 'web' && (
             <View style={styles.backup}>
               <Text variant="heading" accessibilityRole="header">Drawing backups</Text>
-              <Text tone="muted">Save a copy of your drawings, lesson progress, and favorites to Files, or bring them back from a backup.</Text>
-              <Button label={working === 'backup' ? 'Getting your backup ready…' : 'Back up drawings'} target="adult"
-                onPress={() => void run('backup')} disabled={working !== null} />
-              <Button label={working === 'restore' ? 'Restoring drawings…' : 'Restore drawings'} target="adult"
-                variant="secondary" onPress={() => void run('restore')} disabled={working !== null} />
+              <Text tone="muted">{backupContents} Choose a file to review before restoring it.</Text>
+              <Button label="Back up drawings" target="adult" disabled={transferDisabled}
+                {...transferHold('Back up drawings', (tag) => transfer.start(tag, backupTransfer({
+                  width: Math.max(1, width - 20), height: Math.max(430, height - 280),
+                })), !transferDisabled)} />
+              <Text tone="muted">Hold to back up</Text>
+              {selection && <Text>{selection.name} · {selection.date} · {drawingCount(selection.backup.drawings.length)}</Text>}
+              <Button label={selection ? 'Review restore' : 'Choose backup file'} target="adult" variant="secondary" disabled={transferDisabled}
+                {...(selection ? transferHold('Review restore', (tag) => {
+                  if (transfer.start(tag, restoreTransfer(selection))) setSelection(null)
+                }, !transferDisabled) : { onPress: () => { void chooseFile() } })} />
+              {selection && <Text tone="muted">Hold to review the restore</Text>}
+              {transfer.restoring && <Text accessibilityLiveRegion="polite">A restore is still running. You can back up or restore drawings when it finishes.</Text>}
+              {fileChoice === 'choosing' && <Text accessibilityLiveRegion="polite">Getting the backup ready. Choose a file, or cancel to go back.</Text>}
+              {fileChoice === 'settling' && <Text accessibilityLiveRegion="polite">Finishing the file choice…</Text>}
+              {(fileChoice === 'choosing' || selection) && <Button label={fileChoice === 'choosing' ? 'Cancel file choice' : 'Clear selection'} target="adult"
+                variant="quiet" onPress={discardSelection} />}
+              {fileProblem ? <Text accessibilityLiveRegion="polite">{fileProblem}</Text> : null}
             </View>
           )}
         </> : <HoldButton label="Open grown-up settings" glyph={LockIcon} parentGate onConfirm={() => setUnlocked(true)} />}
       </ScrollView>
+      {transfer.sheet}
     </SafeAreaView>
   )
 }
