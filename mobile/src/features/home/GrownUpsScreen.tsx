@@ -1,6 +1,7 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { Alert, Platform, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { useFocusEffect } from 'expo-router'
+import { usePreventRemove } from 'expo-router/react-navigation'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
 import { readArtistLevel, writeArtistLevel } from '../../data/artistLevel'
@@ -20,13 +21,21 @@ import { ArtistChoice } from './ArtistChoice'
 export default function GrownUpsScreen() {
   const [level, setLevel] = useState<ArtLevel | null>(null)
   const [unlocked, setUnlocked] = useState(false)
-  const [choosing, setChoosing] = useState(false)
+  const [fileChoice, setFileChoice] = useState<'choosing' | 'settling' | null>(null)
   const [selection, setSelection] = useState<PickedDrawingBackup | null>(null)
   const [fileProblem, setFileProblem] = useState('')
   const pickSequence = useRef(0)
   const pickerOpen = useRef(false)
+  const mounted = useRef(false)
   const transfer = useNativeTransfer(unlocked ? 'drawing backups' : null)
+  usePreventRemove(transfer.finishing, () => undefined)
+  const transferDisabled = fileChoice !== null || transfer.finishing
   const { width, height } = useWindowDimensions()
+
+  useLayoutEffect(() => {
+    mounted.current = true
+    return () => { mounted.current = false }
+  }, [])
 
   useFocusEffect(useCallback(() => {
     let active = true
@@ -34,7 +43,7 @@ export default function GrownUpsScreen() {
     return () => {
       active = false
       pickSequence.current += 1
-      setChoosing(false)
+      if (pickerOpen.current) setFileChoice('settling')
       setSelection(null)
       setFileProblem('')
       setUnlocked(false)
@@ -51,11 +60,11 @@ export default function GrownUpsScreen() {
   }
 
   async function chooseFile() {
-    if (!unlocked || pickerOpen.current) return
+    if (!unlocked || pickerOpen.current || transfer.finishing) return
     pickerOpen.current = true
     const id = ++pickSequence.current
-    const isCurrent = () => id === pickSequence.current
-    setChoosing(true)
+    const isCurrent = () => mounted.current && id === pickSequence.current
+    setFileChoice('choosing')
     setFileProblem('')
     setSelection(null)
     try {
@@ -67,14 +76,14 @@ export default function GrownUpsScreen() {
       if (isCurrent()) setFileProblem(backupProblem('restore', error).detail)
     } finally {
       pickerOpen.current = false
-      if (isCurrent()) setChoosing(false)
+      if (mounted.current) setFileChoice(null)
     }
   }
 
   function discardSelection() {
     pickSequence.current += 1
     setSelection(null)
-    setChoosing(false)
+    if (pickerOpen.current) setFileChoice('settling')
   }
 
   return (
@@ -87,19 +96,20 @@ export default function GrownUpsScreen() {
             <View style={styles.backup}>
               <Text variant="heading" accessibilityRole="header">Drawing backups</Text>
               <Text tone="muted">{backupContents} Choose a file to review before restoring it.</Text>
-              <Button label="Back up drawings" target="adult" disabled={choosing}
+              <Button label="Back up drawings" target="adult" disabled={transferDisabled}
                 {...transferHold('Back up drawings', (tag) => transfer.start(tag, backupTransfer({
                   width: Math.max(1, width - 20), height: Math.max(430, height - 280),
-                })))} />
+                })), !transferDisabled)} />
               <Text tone="muted">Hold to back up</Text>
               {selection && <Text>{selection.name} · {selection.date} · {drawingCount(selection.backup.drawings.length)}</Text>}
-              <Button label={selection ? 'Review restore' : 'Choose backup file'} target="adult" variant="secondary" disabled={choosing}
+              <Button label={selection ? 'Review restore' : 'Choose backup file'} target="adult" variant="secondary" disabled={transferDisabled}
                 {...(selection ? transferHold('Review restore', (tag) => {
                   if (transfer.start(tag, restoreTransfer(selection))) setSelection(null)
-                }) : { onPress: () => { void chooseFile() } })} />
+                }, !transferDisabled) : { onPress: () => { void chooseFile() } })} />
               {selection && <Text tone="muted">Hold to review the restore</Text>}
-              {choosing && <Text accessibilityLiveRegion="polite">Getting the backup ready. Choose a file, or cancel to go back.</Text>}
-              {(choosing || selection) && <Button label={choosing ? 'Cancel file choice' : 'Clear selection'} target="adult"
+              {fileChoice === 'choosing' && <Text accessibilityLiveRegion="polite">Getting the backup ready. Choose a file, or cancel to go back.</Text>}
+              {fileChoice === 'settling' && <Text accessibilityLiveRegion="polite">Finishing the file choice…</Text>}
+              {(fileChoice === 'choosing' || selection) && <Button label={fileChoice === 'choosing' ? 'Cancel file choice' : 'Clear selection'} target="adult"
                 variant="quiet" onPress={discardSelection} />}
               {fileProblem ? <Text accessibilityLiveRegion="polite">{fileProblem}</Text> : null}
             </View>

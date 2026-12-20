@@ -5338,7 +5338,7 @@ function PracticeScreen({
     if (!snapshot) return
     const failure = () => ({ title: 'Could not save the image', detail: 'Check that your drawing is saved and try again.' })
     imageApproval.start({
-      action: 'share',
+      action: 'download',
       currentItem: () => readImageSnapshot()?.item ?? null,
       failure,
       prepare: () => ({

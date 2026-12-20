@@ -4,7 +4,7 @@ import type { ApprovalItem, GrownUpQuestion } from './approvalItem'
 export type TransferItem = ApprovalItem
 export type TransferCommit = () => boolean
 export type TransferReceipt = { title: string; detail: string }
-type TransferAction = 'backup' | 'restore' | 'print' | 'share'
+type TransferAction = 'backup' | 'restore' | 'print' | 'share' | 'download'
 
 export type TransferDecision = TransferReceipt & {
   item: TransferItem
@@ -33,6 +33,7 @@ const labels = {
   restore: ['Checking the backup…', 'Restoring drawings…'],
   print: ['Getting the page ready…', 'Opening print options…'],
   share: ['Getting the file ready…', 'Getting the file ready to share…'],
+  download: ['Getting the file ready…', 'Getting the file ready to download…'],
 }
 
 /** As with Photos, the compact revision identifies the request and the full contents guard against a collision. */
@@ -50,7 +51,8 @@ export class TransferApproval {
   private sequence = 0
   private scope: string | null = null
   private request: TransferRequest | null = null
-  private finishing = false
+  // Retain a committed handoff and its receipt until it finishes or the grown-up dismisses the receipt.
+  private committedId: number | null = null
   private listeners = new Set<() => void>()
 
   private readonly active: () => boolean
@@ -75,12 +77,17 @@ export class TransferApproval {
   }
 
   invalidate = () => {
+    if (this.committedId === null) this.reset()
+  }
+
+  private reset() {
+    this.committedId = null
     this.request = null
     if (this.view.step !== 'idle') this.show(idle)
   }
 
   start(request: TransferRequest, scope: string | null): boolean {
-    if (this.finishing || this.view.step !== 'idle' || !scope || scope !== this.scope || !this.active()) return false
+    if (this.view.step !== 'idle' || !scope || scope !== this.scope || !this.active()) return false
     const id = ++this.sequence
     this.request = request
     this.show({ step: 'challenge', id, question: createGrownUpQuestion(id) })
@@ -92,7 +99,9 @@ export class TransferApproval {
   }
 
   cancel(id: number) {
-    if (this.view.step !== 'idle' && this.view.id === id && !this.finishing) this.invalidate()
+    if (this.view.step === 'idle' || this.view.id !== id) return
+    if (this.view.step === 'working' && this.committedId === id) return
+    this.reset()
   }
 
   async answer(id: number, choice: number) {
@@ -128,27 +137,23 @@ export class TransferApproval {
       return
     }
     this.show({ step: 'working', id, title: labels[request.action][1] })
-    let committed = false
     const commit = () => {
-      if (committed || !this.current(id) || this.view.step !== 'working' || !sameItem(item, currentItem())) return false
-      committed = true
-      this.finishing = true
+      if (this.committedId !== null || !this.current(id) || this.view.step !== 'working' || !sameItem(item, currentItem())) return false
+      this.committedId = id
       // Publish after the synchronous handoff, so no subscriber runs between the final check and the OS call.
       queueMicrotask(() => {
-        if (this.current(id) && this.view.step === 'working') this.show({ ...this.view, committed: true })
+        if (this.committedId === id && this.view.step === 'working') this.show({ ...this.view, committed: true })
       })
       return true
     }
     try {
       const receipt = await decision.execute(commit)
-      if (this.current(id)) {
+      if (this.committedId === id || this.current(id)) {
         if (receipt) this.notice(id, receipt)
-        else this.invalidate()
+        else this.reset()
       }
     } catch (error) {
-      if (this.current(id)) this.notice(id, request.failure(error))
-    } finally {
-      if (committed) this.finishing = false
+      if (this.committedId === id || this.current(id)) this.notice(id, request.failure(error))
     }
   }
 

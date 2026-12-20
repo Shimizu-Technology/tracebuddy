@@ -5,12 +5,17 @@ import { AccessibilityInfo, AppState, Platform, findNodeHandle } from 'react-nat
 import type { AccessibilityActionEvent, GestureResponderEvent, View } from 'react-native'
 
 import { TransferApproval } from '../../../../shared/transferApproval'
-import type { TransferRequest } from '../../../../shared/transferApproval'
+import type { TransferRequest, TransferView } from '../../../../shared/transferApproval'
+import { traceBuddyPhotoActions } from '../../../modules/tracebuddy-actions/src/TraceBuddyActions'
+import { nextSurfaceWatchOrder } from '../photos/photoSession'
 import { createSheetDismissal } from '../photos/sheetDismissal'
 import { photoSaveHoldMs } from '../photos/usePhotoSave'
 import { NativeTransferSheet } from './NativeTransferSheet'
 
-export function transferHold(label: string, start: (tag: number | null) => void) {
+export function transferHold(label: string, start: (tag: number | null) => void, enabled = true) {
+  if (!enabled) return {
+    accessibilityActions: [], onAccessibilityAction: undefined, onLongPress: undefined, onPress: undefined,
+  }
   // The event's currentTarget is the host Pressable. RN's findNodeHandle type omits that host-instance type.
   const begin = (event: GestureResponderEvent | AccessibilityActionEvent) =>
     start(findNodeHandle(event.currentTarget as unknown as ComponentRef<typeof View>))
@@ -27,12 +32,21 @@ export function transferHold(label: string, start: (tag: number | null) => void)
   }
 }
 
+const idle: TransferView = { step: 'idle' }
+const isAppActive = () => Platform.OS === 'web' || AppState.currentState === 'active'
+
 export function useNativeTransfer(scope: string | null) {
   const focused = useRef(false)
+  const [routeFocused, setRouteFocused] = useState(false)
+  const [appActive, setAppActive] = useState(isAppActive)
   const opener = useRef<{ id: number; tag: number } | null>(null)
-  const [approval] = useState(() => new TransferApproval(() => Platform.OS === 'web' || AppState.currentState === 'active'))
+  const [approval] = useState(() => new TransferApproval(isAppActive))
   const state = useSyncExternalStore(approval.subscribe, approval.snapshot)
   const [dismissal] = useState(createSheetDismissal)
+  const sheet = useRef<ComponentRef<typeof View>>(null)
+  const watched = useRef<{ flowId: string; id: number } | null>(null)
+  const [watchedId, setWatchedId] = useState<number | null>(null)
+  const watch = traceBuddyPhotoActions?.watch
 
   const invalidate = useCallback(() => {
     opener.current = null
@@ -41,8 +55,10 @@ export function useNativeTransfer(scope: string | null) {
 
   useFocusEffect(useCallback(() => {
     focused.current = true
+    setRouteFocused(true)
     return () => {
       focused.current = false
+      setRouteFocused(false)
       invalidate()
     }
   }, [invalidate]))
@@ -56,20 +72,67 @@ export function useNativeTransfer(scope: string | null) {
   }, [approval, scope])
 
   useLayoutEffect(() => {
-    const sub = AppState.addEventListener('change', (next) => { if (next !== 'active') invalidate() })
+    const sub = AppState.addEventListener('change', (next) => {
+      if (next !== 'active') invalidate()
+      setAppActive(Platform.OS === 'web' || next === 'active')
+    })
     return () => sub.remove()
   }, [invalidate])
+
+  useLayoutEffect(() => traceBuddyPhotoActions?.onInterrupted?.((flowId) => {
+    const current = approval.snapshot()
+    if (watched.current?.flowId === flowId && current.step !== 'idle' && current.id === watched.current.id) invalidate()
+  }), [approval, invalidate])
+
+  // Only present the result on its own screen in the foreground. Preserve it in the approval until then.
+  const presented = routeFocused && appActive ? state : idle
+  const presentation = presented.step === 'idle' ? null : presented.id
+  const finishing = state.step === 'working' && state.committed === true
+  const decisionId = presented.step !== 'notice' && !finishing ? presentation : null
+
+  useLayoutEffect(() => {
+    if (!watch || decisionId === null) return
+    const order = nextSurfaceWatchOrder()
+    const flowId = `transfer:${order}`
+    const id = decisionId
+    const token = { flowId, id }
+    watched.current = token
+    let frame: number
+    let tries = 0
+    const attempt = async () => {
+      if (watched.current !== token) return
+      try {
+        const tag = sheet.current && findNodeHandle(sheet.current)
+        const ready = await watch(flowId, tag, order)
+        if (watched.current !== token) return
+        if (ready) setWatchedId(id)
+        else if (++tries < 600) frame = requestAnimationFrame(attempt)
+        else invalidate()
+      } catch {
+        if (watched.current === token) invalidate()
+      }
+    }
+    frame = requestAnimationFrame(attempt)
+    return () => {
+      watched.current = null
+      cancelAnimationFrame(frame)
+    }
+  }, [decisionId, invalidate, watch])
 
   const dismissed = useCallback((id: number) => {
     const target = opener.current
     if (target?.id !== id) return
-    opener.current = null
-    if (focused.current && (Platform.OS === 'web' || AppState.currentState === 'active') && approval.snapshot().step === 'idle') {
-      AccessibilityInfo.setAccessibilityFocus(target.tag)
+    const canRestoreFocus = () => focused.current && isAppActive() && approval.snapshot().step === 'idle'
+    const finish = (ready: boolean) => {
+      if (opener.current !== target) return
+      opener.current = null
+      if (ready && canRestoreFocus()) AccessibilityInfo.setAccessibilityFocus(target.tag)
     }
+    const whenFocused = traceBuddyPhotoActions?.whenFocused
+    if (whenFocused && canRestoreFocus()) void whenFocused(target.tag).then(finish, () => finish(false))
+    else finish(!whenFocused)
   }, [approval])
 
-  const presentation = state.step === 'idle' ? null : state.id
   useLayoutEffect(() => {
     if (!dismissal.committed(presentation !== null, presentation, Platform.OS === 'ios', dismissed)) return
     const frame = requestAnimationFrame(() => dismissal.frame(dismissed))
@@ -79,12 +142,14 @@ export function useNativeTransfer(scope: string | null) {
   function start(tag: number | null, request: TransferRequest) {
     if (!focused.current || !approval.start(request, scope)) return false
     const opened = approval.snapshot()
-    if (opened.step !== 'idle' && tag !== null) opener.current = { id: opened.id, tag }
+    opener.current = opened.step !== 'idle' && tag !== null ? { id: opened.id, tag } : null
     return true
   }
 
   return {
     start,
-    sheet: <NativeTransferSheet state={state} approval={approval} onDismiss={() => dismissal.nativeDismissed(dismissed)} />,
+    finishing,
+    sheet: <NativeTransferSheet state={presented} approval={approval} surfaceRef={sheet}
+      ready={!watch || watchedId === presentation} onDismiss={() => dismissal.nativeDismissed(dismissed)} />,
   }
 }

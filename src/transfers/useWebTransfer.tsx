@@ -5,7 +5,7 @@ import type { TransferRequest } from '../../shared/transferApproval'
 import './transfer.css'
 
 export function useWebTransfer(scope: string | null) {
-  const [approval] = useState(() => new TransferApproval(() => document.visibilityState === 'visible'))
+  const [approval] = useState(() => new TransferApproval(() => document.visibilityState === 'visible' && document.hasFocus()))
   const state = useSyncExternalStore(approval.subscribe, approval.snapshot)
   const dialog = useRef<HTMLDialogElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
@@ -36,8 +36,16 @@ export function useWebTransfer(scope: string | null) {
 
   useLayoutEffect(() => {
     const element = dialog.current
-    if (open && !element?.open) element?.showModal()
-    if (!open && element?.open) element.close()
+    if (!open || !element) return
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    element.showModal()
+    return () => {
+      element.close()
+      if (opener?.isConnected) opener.focus()
+    }
+  }, [open])
+
+  useLayoutEffect(() => {
     if (open) heading.current?.focus()
   }, [open, title])
 

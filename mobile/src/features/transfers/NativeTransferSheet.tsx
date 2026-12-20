@@ -1,5 +1,5 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import type { ComponentRef } from 'react'
+import type { ComponentRef, Ref } from 'react'
 import { AccessibilityInfo, ActivityIndicator, Modal, ScrollView, StyleSheet, View, findNodeHandle } from 'react-native'
 import type { ModalProps, Text as NativeText } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
@@ -13,8 +13,8 @@ import { theme } from '../../ui/theme'
 
 const orientations: ModalProps['supportedOrientations'] = ['portrait', 'portrait-upside-down', 'landscape', 'landscape-left', 'landscape-right']
 
-export function NativeTransferSheet({ state, approval, onDismiss }: {
-  state: TransferView; approval: TransferApproval; onDismiss: () => void
+export function NativeTransferSheet({ state, approval, surfaceRef, ready, onDismiss }: {
+  state: TransferView; approval: TransferApproval; surfaceRef: Ref<ComponentRef<typeof View>>; ready: boolean; onDismiss: () => void
 }) {
   const heading = useRef<ComponentRef<typeof NativeText>>(null)
   const [focus] = useState(() => createSheetFocus({
@@ -38,19 +38,19 @@ export function NativeTransferSheet({ state, approval, onDismiss }: {
     <SafeAreaView style={styles.page} accessibilityViewIsModal onAccessibilityEscape={close}>
       {open && <KeepsakeEscape onEscape={close} />}
       <ScrollView contentContainerStyle={styles.scroll}>
-        {open && <View style={styles.card}>
+        {open && <View ref={surfaceRef} collapsable={false} style={styles.card}>
           <Text ref={heading} variant="heading" accessibilityRole="header">{title}</Text>
           {state.step === 'challenge' && <>
             <Text tone="muted">Ask a grown-up to answer before continuing.</Text>
             <Text variant="title" accessibilityLabel={state.question.text.replace('+', 'plus')}>{state.question.text}</Text>
             <View style={styles.choices}>
-              {state.question.choices.map((value) => <Button key={value} label={String(value)} variant="secondary" target="adult"
+              {state.question.choices.map((value) => <Button key={value} label={String(value)} variant="secondary" target="adult" disabled={!ready}
                 onPress={() => { void approval.answer(state.id, value) }} />)}
             </View>
           </>}
           {state.step === 'decide' && <>
             <Text>{state.decision.detail}</Text>
-            <Button label={state.decision.confirmLabel} target="adult"
+            <Button label={state.decision.confirmLabel} target="adult" disabled={!ready}
               onPress={() => { void approval.confirm(state.id, state.decision.item) }} />
           </>}
           {state.step === 'notice' && <Text>{state.detail}</Text>}
