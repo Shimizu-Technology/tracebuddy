@@ -236,7 +236,10 @@ export async function restoreDrawingBackup(backup: DrawingBackup, commit: Transf
           return destination
         },
         writeSettings: writeMergedSettings,
-        readRecentlyDeleted: async () => (await previousWorkStorage.listRecentlyDeletedInQueue()).items.map(({ session }) => session),
+        async readRecentlyDeleted() {
+          const { items, unreadable } = await previousWorkStorage.listRecentlyDeletedInQueue()
+          return { drawings: items.map(({ session }) => session), unreadable }
+        },
       })
     } finally {
       await cleanupDrawingImagesInQueue([...imageCandidates])

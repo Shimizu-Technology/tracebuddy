@@ -52,8 +52,8 @@ export type DrawingBackup = DrawingBackupContents & {
 }
 
 export class DrawingBackupError extends Error {
-  constructor(readonly reason: 'invalid' | 'too-large') {
-    super(reason === 'invalid' ? 'Invalid drawing backup' : 'Drawing backup is too large')
+  constructor(readonly reason: 'invalid' | 'too-large' | 'unreadable-deleted') {
+    super({ invalid: 'Invalid drawing backup', 'too-large': 'Drawing backup is too large', 'unreadable-deleted': 'A deleted drawing could not be read' }[reason])
   }
 }
 
@@ -319,16 +319,19 @@ type DrawingRestoreIO = LessonRestoreIO & {
   /** Whether the file holds exactly these bytes. Null asks whether there is no file. */
   hasImage: (uri: string, base64: string | null) => Promise<boolean>
   writeSettings: (contents: DrawingBackupSettings) => Promise<void>
-  /** The drawings in Recently Deleted. A backup never brings one of these back. */
-  readRecentlyDeleted?: () => Promise<readonly SavedPracticeSession[]>
+  /** The drawings in Recently Deleted, and how many more can't be read. A backup never brings one of these back. */
+  readRecentlyDeleted?: () => Promise<{ drawings: readonly SavedPracticeSession[]; unreadable: number }>
 }
 
 /**
  * The backup without the drawings that are in Recently Deleted here. A lesson whose current drawing is left out also loses
- * its step and attempt, which belong to that drawing. Pictures from its other attempts stay.
+ * its step and attempt, which belong to that drawing. Pictures from its other attempts stay. While something in Recently
+ * Deleted can't be read, nothing shows which drawings and steps have to stay out, so the whole restore stops here, before
+ * anything is written.
  */
 async function withoutRecentlyDeleted(backup: DrawingBackup, io: DrawingRestoreIO) {
-  const deleted = await io.readRecentlyDeleted?.() ?? []
+  const { drawings: deleted, unreadable } = await io.readRecentlyDeleted?.() ?? { drawings: [], unreadable: 0 }
+  if (unreadable > 0) throw new DrawingBackupError('unreadable-deleted')
   if (deleted.length === 0) return { backup, left: 0 }
   const isSamePhoto = (uri: string, ref: string) => io.hasImage(uri, backup.images[referenceIndex(ref, backup.images.length)].base64)
   const drawings: SavedPracticeSession[] = []

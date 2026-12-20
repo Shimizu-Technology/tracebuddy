@@ -12,8 +12,8 @@ import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { DrawingThumbnail } from './DrawingThumbnail'
 import { drawingsGridLayout } from './drawingsModel'
-import { recentlyDeletedLabel, recentlyDeletedView, restoreMessage } from './recentlyDeletedModel'
-import type { RecentlyDeletedLoad } from './recentlyDeletedModel'
+import { recentlyDeletedLabel, recentlyDeletedView, restoreMessage, settledRestore } from './recentlyDeletedModel'
+import type { RecentlyDeletedLoad, RestoreOutcome } from './recentlyDeletedModel'
 
 function leave() {
   if (router.canGoBack()) router.back()
@@ -32,16 +32,19 @@ export default function RecentlyDeletedScreen() {
   const view = recentlyDeletedView(load)
   usePreventRemove(restoring !== null, () => undefined)
 
+  /** What is there now, or undefined when that can't be read. */
   const reload = useCallback(async () => {
     const current = request.current += 1
     setRefreshing(true)
     try {
       const { items, unreadable } = await readRecentlyDeleted()
       if (current === request.current) setLoad({ items, unreadable })
+      return { items, unreadable }
     } catch (error) {
-      if (current !== request.current) return
+      if (current !== request.current) return undefined
       const reason = isLibraryReplayRepairError(error) ? error.reason : undefined
       setLoad((earlier) => ({ ...earlier, failed: { reason } }))
+      return undefined
     } finally {
       if (current === request.current) setRefreshing(false)
     }
@@ -53,11 +56,11 @@ export default function RecentlyDeletedScreen() {
     if (busy.current) return
     busy.current = true
     setRestoring(item.key)
-    let outcome: Parameters<typeof restoreMessage>[1]
+    let outcome: RestoreOutcome
     try { outcome = await restoreDeletedDrawing(item.key) } catch (error) {
       outcome = isLibraryReplayRepairError(error) && error.reason === 'insufficient-space' ? 'full' : 'failed'
     }
-    await reload()
+    outcome = settledRestore(item, outcome, await reload())
     busy.current = false
     setRestoring(null)
     const { title, detail } = restoreMessage(item, outcome)

@@ -1,16 +1,15 @@
 // Whether a drawing holds anything a family could lose. Recently Deleted (#107) asks this both ways: what is worth keeping
 // when a drawing goes, and what another drawing must never be put over.
 import type { SavedPracticeSession } from '../../practiceStorageModel'
-import { hasVisibleBlankMark, isBlankSource } from './blankPage'
-import { isPaperCopySource } from './paperCopyIdentity'
+import { isPaperCopySource, isUntouchedDraft } from './paperCopyIdentity'
 
 /**
- * Whether the child put anything on the page: a stroke, also an eraser's, a sticker or a stamp. Only an eraser on a blank
- * page or a paper copy is nothing: My drawings never lists such a page, and its editor removes it on leaving.
+ * Whether the child put anything on the page: a stroke, also an eraser's, a sticker or a stamp. A page that My drawings
+ * never lists has nothing: a blank page or a paper copy with only an eraser or a stamp. Its editor removes it on leaving.
+ * So whatever Restore brings back can be found there, and whatever has its place can be too.
  */
-export function hasDrawingMarks({ source, strokes, stickers, stamp }: Pick<SavedPracticeSession, 'source' | 'strokes' | 'stickers' | 'stamp'>) {
-  if (stamp || hasVisibleBlankMark({ strokes, stickers })) return true
-  return strokes.length > 0 && !isBlankSource(source) && !isPaperCopySource(source)
+export function hasDrawingMarks(session: Pick<SavedPracticeSession, 'source' | 'strokes' | 'stickers' | 'stamp' | 'paperPhoto'>) {
+  return !isUntouchedDraft(session) && Boolean(session.stamp || session.strokes.length || session.stickers.length)
 }
 
 /** Marks, a photo of a paper drawing, or a photo the child chose. An untouched paper copy's photo belongs to the original. */

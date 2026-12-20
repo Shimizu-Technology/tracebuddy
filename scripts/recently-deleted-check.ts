@@ -3,12 +3,15 @@
 // settings. A relaunch is a fresh set of modules on the same device. Synthetic data only. No device render.
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { followLatestSave } from '../mobile/practiceOperations'
+import { hasKeepsakeContent } from '../mobile/finishFindModel'
 import { drawingLessonById } from '../shared/lessons/drawingLessons'
 import type { DrawingLesson } from '../shared/lessons/drawingLessons'
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
 import { blankPracticeSource } from '../mobile/src/data/blankPage'
 import * as drawingWork from '../mobile/src/data/drawingWork'
 import { drawingCopy, newDrawing } from '../mobile/src/data/drawingSession'
+import { DrawingBackupError } from '../mobile/src/data/drawingBackupModel'
 import { drawingRestoreText } from '../mobile/src/data/drawingRestoreText'
 import { parseLessonProgress } from '../mobile/src/data/lessonAttempts'
 import { isLibraryReplayRepairError, recentlyDeletedPhotoPrefix, recentlyDeletedPrefix } from '../mobile/src/data/libraryReplay'
@@ -16,9 +19,9 @@ import { makePaperCopyDrawing } from '../mobile/src/data/paperCopyModel'
 import { makePaperKeepsake } from '../mobile/src/data/paperKeepsakeModel'
 import { createPracticeImageCleanup, drawingImageUris } from '../mobile/src/data/practiceImageCleanup'
 import { drawingSignature, openDrawingLease } from '../mobile/src/data/previousWork'
-import { learningProgressKey } from '../mobile/src/data/storageKeys'
+import { artFavoritesKey, learningProgressKey } from '../mobile/src/data/storageKeys'
 import { drawingsGridLayout } from '../mobile/src/features/drawings/drawingsModel'
-import { recentlyDeletedLabel, recentlyDeletedView, restoreMessage } from '../mobile/src/features/drawings/recentlyDeletedModel'
+import * as recentlyDeletedModel from '../mobile/src/features/drawings/recentlyDeletedModel'
 import * as removalFlow from '../mobile/src/features/drawings/removalFlow'
 import type { RemovalState, RemovalTarget } from '../mobile/src/features/drawings/removalFlow'
 import { lessonArchiveId, lessonSessionId } from '../mobile/src/features/learn/lessonPractice'
@@ -33,6 +36,7 @@ import { docs, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-s
 import { olderApp } from './older-app'
 import { createHookRuntime, loadHookModule, stubbedModules } from './paper-hook-harness'
 
+const { recentlyDeletedLabel, recentlyDeletedView, restoreMessage } = recentlyDeletedModel
 const passed: string[] = []
 const failed: string[] = []
 async function test(name: string, run: () => Promise<void> | void) {
@@ -162,7 +166,7 @@ await test('a problem says what happened and what to do, for each action', () =>
 // --- The three ways to take a drawing away, with ink that isn't saved ------------------------------------------------------------
 type Ink = 'a stroke in progress' | 'a failed save' | 'a draft that was never saved'
 const inks: Ink[] = ['a stroke in progress', 'a failed save', 'a draft that was never saved']
-type Page = { edit: (mark: number) => void; read: () => Promise<RemovalTarget | null>; expected: number[]; release: () => void; shown: () => number[]; draw: (mark: number) => Promise<boolean> }
+type Page = { autosave?: () => Promise<boolean>; edit: (mark: number) => void; read: () => Promise<RemovalTarget | null>; expected: number[]; release: () => void; shown: () => number[]; draw: (mark: number) => Promise<boolean> }
 
 async function openEditor(env: Env, unsaved: Ink) {
   const initial = picture(unsaved === 'a draft that was never saved' ? [] : [1])
@@ -183,7 +187,7 @@ async function openEditor(env: Env, unsaved: Ink) {
   return { editor, add, expected: saved ? [1, 2] : [2] }
 }
 
-const actions: Record<'Delete' | 'Start over' | 'Clear drawing (1.x)', (env: Env, unsaved: Ink) => Promise<Page>> = {
+const actions: Record<'Delete' | 'Start over' | 'Clear drawing (1.x)', (env: Env, unsaved: Ink, realSave?: boolean) => Promise<Page>> = {
   async Delete(env, unsaved) {
     const { editor, add, expected } = await openEditor(env, unsaved)
     const { sessionId } = editor.view.session
@@ -219,12 +223,13 @@ const actions: Record<'Delete' | 'Start over' | 'Clear drawing (1.x)', (env: Env
       },
     }
   },
-  async 'Clear drawing (1.x)'(env, unsaved) {
+  async 'Clear drawing (1.x)'(env, unsaved, realSave) {
     const page = picture(unsaved === 'a draft that was never saved' ? [] : [1])
     if (page.strokes.length) await saveDrawing(env, page)
     const ref = <T,>(current: T) => ({ current })
     const ignore = () => undefined
     const strokesRef = ref(page.strokes)
+    const active = ref(unsaved === 'a stroke in progress')
     const bindings: Record<string, unknown> = {
       previousWorkStorage: env.native.previousWorkStorage, queuePreviousWorkWrite: env.native.previousWorkStorage.queuePreviousWorkWrite,
       drawingSignature, isLibraryReplayRepairError, isWorthKeeping: drawingWork.isWorthKeeping,
@@ -232,11 +237,11 @@ const actions: Record<'Delete' | 'Start over' | 'Clear drawing (1.x)', (env: Env
       cleanupUploadedImageIfUnused: async () => undefined, cleanupStoredImageUrisIfUnusedBestEffort: ignore, activeStoredImageUris: new Set(),
       sessionIdRef: ref(page.sessionId), sessionCreatedAtRef: ref(page.createdAt), stampRef: ref(undefined), finishedAtRef: ref(undefined),
       sessionTitle: page.title, practiceSource: page.source, guideOpacity: 0.24, guideOnTop: true, markerColor: '#18243A', markerWidth: 9, brushToolId: 'marker',
-      practiceStrokesRef: strokesRef, stickersRef: ref([]), touchOwnerRef: ref(null), drawingActiveRef: ref(unsaved === 'a stroke in progress'),
-      materializeActivePracticeStroke: () => ink(2), activePathRef: ref(''), activePointsRef: ref([]), activePointCountRef: ref(0), lastPointRef: ref(null),
+      practiceStrokesRef: strokesRef, stickersRef: ref([]), touchOwnerRef: ref(null), drawingActiveRef: active,
+      materializeActivePracticeStroke: () => active.current ? ink(2) : null, activePathRef: ref(''), activePointsRef: ref([]), activePointCountRef: ref(0), lastPointRef: ref(null),
       cancelActivePathUpdate: ignore, setActivePath: ignore, setActiveStrokeRender: ignore, setPracticeStrokes: ignore, setStickers: ignore, setStamp: ignore,
       setSelectedStickerId: ignore, setPhotoSessionId: ignore, setSaveStatus: ignore, setKeepsakeDate: ignore,
-      saveRequestRef: ref(0), saveGenerationRef: ref(0), workOperationGeneration: 0, isWorkOperationCurrent: () => true,
+      saveRequestRef: ref(0), saveGenerationRef: ref(0), clearingGenerationRef: ref(null), workOperationGeneration: 0, isWorkOperationCurrent: () => true,
       persistedSessionRef: ref(true), savedStickerUrisRef: ref([]), lastSavedSignatureRef: ref(''), rememberPendingImageCleanup: ignore,
       createPracticeSessionId: () => `fresh-${Math.random()}`, onSessionDeleted: ignore,
     }
@@ -245,9 +250,18 @@ const actions: Record<'Delete' | 'Start over' | 'Clear drawing (1.x)', (env: Env
       return env.native.previousWorkStorage.savePreviousWorkSession(session(strokesRef.current, []), () => true).catch(() => false)
     }
     bindings.savePracticeSessionNow = save
+    // The save that autosave and going to the background start. The app's own, over the same storage.
+    Object.assign(bindings, {
+      autosaveReadyRef: ref(true), retryPendingImageCleanup: async () => undefined, hasKeepsakeContent, onSessionSaved: ignore, Alert: { alert: ignore },
+      makePracticeSaveSignature: JSON.stringify, cleanupStoredImageUrisIfUnused: async () => undefined, followLatestSave, latestSaveRef: ref(null),
+      savePreviousWorkSession: env.native.previousWorkStorage.savePreviousWorkSession,
+    })
     // One context, so the error class one function throws is the one the other recognizes.
     Object.assign(bindings, moduleFunctions(['deletePreviousWorkSession', 'removalProblem', 'approvedWorkSignature', 'ApprovedWorkChangedError'], bindings))
-    for (const name of ['snapshotPracticeSession', 'finishPracticeStroke', 'clearPracticeStrokes', 'readClear']) bindings[name] = callback(name, bindings)
+    for (const name of ['snapshotPracticeSession', 'finishPracticeStroke', 'attemptPracticeSave']) bindings[name] = callback(name, bindings)
+    const autosave = callback('savePracticeSessionNow', bindings) as () => Promise<boolean>
+    if (realSave) bindings.savePracticeSessionNow = autosave
+    for (const name of ['clearPracticeStrokes', 'readClear']) bindings[name] = callback(name, bindings)
     if (unsaved !== 'a stroke in progress') strokesRef.current = [...strokesRef.current, ink(2)]
     if (unsaved === 'a failed save') {
       env.faults.writeFails = (uri) => uri.startsWith(recordRoot)
@@ -255,7 +269,7 @@ const actions: Record<'Delete' | 'Start over' | 'Clear drawing (1.x)', (env: Env
       env.faults.writeFails = undefined
     }
     return {
-      read: bindings.readClear as Page['read'], expected: page.strokes.length ? [1, 2] : [2], release: ignore,
+      autosave, read: bindings.readClear as Page['read'], expected: page.strokes.length ? [1, 2] : [2], release: ignore,
       edit: (mark) => { strokesRef.current = [...strokesRef.current, ink(mark)] },
       shown: () => Array.from(strokesRef.current, ({ path }) => Number(path.split(' ')[1])),
       draw: async (mark) => { strokesRef.current = [...strokesRef.current, ink(mark)]; return save() },
@@ -768,6 +782,220 @@ await test('a picture of a lesson in Recently Deleted doesn’t come back as the
   assert.deepEqual([await live(env), await kept(env)], [[], [[1, 2]]])
 })
 
+/** A component from source, with plain elements for everything it draws. */
+type Shown = { type: unknown; props: Record<string, unknown> }
+const jsx = (type: unknown, props: Record<string, unknown>): Shown => ({ type, props })
+const flatten = (node: unknown): Shown[] => Array.isArray(node) ? node.flatMap(flatten)
+  : node && typeof node === 'object' && 'props' in node ? [node as Shown, ...flatten((node as Shown).props.children)] : []
+const textOf = (node: unknown): string => Array.isArray(node) ? node.map(textOf).join('') : typeof node === 'string' || typeof node === 'number' ? String(node)
+  : node && typeof node === 'object' && 'props' in node ? textOf((node as Shown).props.children) : ''
+
+// --- Review round 2 -----------------------------------------------------------------------------------------------------------------
+for (const action of ['Delete', 'Start over'] as const) {
+  await test(`${action} while another deleted drawing can't be settled: the drawing is in Recently Deleted, not nowhere`, async () => {
+    for (const unsaved of [false, true]) {
+      const env = nativeEnv()
+      await saveDrawing(env, picture([8], { sessionId: 'other' }))
+      await env.library.deleteDrawing('other')
+      const drawing = picture([1], { sessionId: 'cat' })
+      await saveDrawing(env, drawing)
+      const next = relaunch(env)
+      next.faults.infoFails = (uri) => uri.startsWith(`${recordRoot}other`)
+      const page = unsaved ? { ...drawing, strokes: [ink(1), ink(2)], updatedAt: '2090-01-01T00:00:00.000Z' } : drawing
+      if (action === 'Delete') assert.equal(await next.library.deleteDrawing('cat'), true)
+      else assert.equal(await next.library.startOverDrawing(page, openDrawingLease('cat', await next.library.readDrawing('cat')), () => true), 'saved')
+      next.faults.infoFails = undefined
+      const label = `${action}, ${unsaved ? 'unsaved' : 'saved'}`
+      const expected = action === 'Start over' && unsaved ? [1, 2] : [1]
+      for (const here of [next, relaunch(next)]) assert.deepEqual([await live(here), (await kept(here)).sort()], [[], [expected, [8]].sort()], label)
+    }
+  })
+}
+
+await test('Start over of a finished lesson keeps its page while another deleted drawing can’t be settled', async () => {
+  const { env } = await lessonWithPhotos()
+  await saveDrawing(env, picture([8], { sessionId: 'other' }))
+  await env.library.deleteDrawing('other')
+  const next = relaunch(env)
+  next.faults.infoFails = (uri) => uri.startsWith(`${recordRoot}other`)
+  const drawing = (await next.library.readDrawing(slotId))!
+  assert.equal(await next.library.startOverDrawing(drawing, openDrawingLease(slotId, drawing), () => true, lessonDrawing([], 6, { lessonFinished: true })), 'saved')
+  next.faults.infoFails = undefined
+  assert.deepEqual((await kept(relaunch(next))).sort(), [[1, 2], [8]])
+})
+
+await test('while something in Recently Deleted can’t be read, a backup restores nothing: no drawing, step or favorite', async () => {
+  const { env } = await lessonWithPhotos()
+  await saveDrawing(env, picture([5], { sessionId: 'cat' }))
+  env.kv.set(artFavoritesKey, JSON.stringify(['simple/fish']))
+  const older = await share(env)
+  env.kv.delete(artFavoritesKey)
+  await env.library.deleteDrawing(slotId)
+  await env.library.deleteDrawing('cat')
+  const stepOnly = JSON.parse(older)
+  stepOnly.drawings = []
+  delete stepOnly.lessonAttempts
+  for (const damaged of [itemFiles(env), itemFiles(env).slice(0, 1)]) {
+    const device = copyOf(env)
+    for (const file of damaged) device.files.set(file, '{torn')
+    for (const json of [older, JSON.stringify({ ...stepOnly, images: [] })]) {
+      const before = JSON.stringify([[...device.kv], [...device.files]].map((entries) => entries.filter(([key]) => !key.includes('picked-'))))
+      const error = await restore(device, json).then(() => null, (cause: unknown) => cause)
+      assert.ok(error instanceof DrawingBackupError && error.reason === 'unreadable-deleted', String(error))
+      assert.equal(JSON.stringify([[...device.kv], [...device.files]].map((entries) => entries.filter(([key]) => !key.includes('picked-')))), before, 'nothing is written')
+      assert.deepEqual([await live(device), stepOf(device)], [[], 0])
+    }
+  }
+  assert.equal((await restore(env, older)).recentlyDeleted, 2, 'a complete list is left out as before')
+})
+
+await test('1.x Clear drawing: a save that starts while the page is taken away can’t bring it back, and runs again if Clear fails', async () => {
+  for (const fails of [false, true]) for (const unsaved of inks) {
+    const env = nativeEnv()
+    const page = await actions['Clear drawing (1.x)'](env, unsaved, true)
+    const target = (await page.read())!
+    let during: Promise<boolean> | undefined
+    // The app goes to the background while the page is being written to Recently Deleted.
+    env.faults.writeGate = async (uri) => { if (uri.startsWith(replayRoot)) during ??= page.autosave!() }
+    if (fails) env.faults.writeFails = (uri) => uri.startsWith(replayRoot)
+    const result = await target.remove(() => true)
+    assert.ok(during, 'a save started')
+    await withinTurns(during, 'the save')
+    Object.assign(env.faults, { writeGate: undefined, writeFails: undefined })
+    await env.native.previousWorkStorage.queuePreviousWorkWrite(async () => undefined)
+    for (let turn = 0; turn < 50; turn += 1) await new Promise<void>((resolve) => setImmediate(resolve))
+    const label = `${unsaved}, ${fails ? 'fails' : 'works'}`
+    assert.equal(result, fails ? 'failed' : 'done', label)
+    assert.deepEqual([page.shown(), await live(relaunch(env)), await kept(relaunch(env))], fails ? [page.expected, [page.expected], []] : [[], [], [page.expected]], label)
+    // The page works again either way.
+    page.edit(9)
+    assert.equal(await page.autosave!(), true, label)
+    assert.deepEqual(await live(relaunch(env)), [fails ? [...page.expected, 9] : [9]], label)
+  }
+})
+
+await test('a blank page or paper copy with only a stamp is nothing to keep, and never in another drawing’s way', async () => {
+  const paper = makePaperKeepsake({ ...newDrawing(source), sessionId: 'paper' }, { uri: paperFile, width: 80, height: 80 })
+  const { env: photos } = await photoDrawings()
+  for (const [name, page] of Object.entries({ blank: picture([], { source: blankPracticeSource() }), 'paper copy': makePaperCopyDrawing(paper) })) {
+    const env = copyOf(photos)
+    for (const id of ['paper', 'copy', 'chosen']) await env.library.deleteDrawing(id)
+    const before = (await items(env)).length
+    const drawn = { ...page, sessionId: 'page', strokes: [ink(1)], stamp: 'heart' as const }
+    await saveDrawing(env, drawn)
+    const editor = mountEditor(env.library, drawn, true)
+    editor.view.change((value) => ({ ...value, strokes: [] }))
+    assert.equal(await editor.render().save(), 'saved', name)
+    assert.deepEqual(await live(env), [], `${name}: My drawings doesn't list it`)
+    assert.equal(await editor.render().clear(), 'cleared', name)
+    assert.deepEqual([(await items(env)).length, await live(relaunch(env))], [before, []], `${name}: so it isn't kept either`)
+    // Where a hidden page has the place, Restore isn't told to make room for a drawing nobody can find.
+    await saveDrawing(env, drawn)
+    await env.library.deleteDrawing('page')
+    await env.native.previousWorkStorage.savePreviousWorkSession({ ...drawn, strokes: [], createdAt: '2026-02-02T00:00:00.000Z' }, () => true)
+    const item = (await items(env)).find(({ session }) => session.sessionId === 'page')!
+    assert.equal(await env.library.restoreDeletedDrawing(item.key), 'restored', name)
+    assert.deepEqual(await live(env), [[1]], name)
+  }
+})
+
+await test('a photo that couldn’t be put back for a moment comes back with the next read, and holds nothing up', async () => {
+  const { env, photos } = await photoDrawings()
+  await env.library.deleteDrawing('paper')
+  env.files.delete(paperFile)
+  const next = relaunch(env)
+  next.faults.writeFails = (uri) => uri.includes('recently-deleted-photo/')
+  assert.deepEqual([(await items(next)).length, idsOf(await next.galleryDrawings())], [1, ['chosen', 'copy']])
+  assert.equal(next.files.has(paperFile), false)
+  next.faults.writeFails = undefined
+  assert.equal((await items(next)).length, 1)
+  assert.equal(next.files.get(paperFile), photos.get(paperFile))
+})
+
+await test('Restore never says a drawing is back without a photo that was kept for it', async () => {
+  for (const copy of ['missing', 'damaged'] as const) {
+    const { env } = await photoDrawings()
+    await env.library.deleteDrawing('paper')
+    const [file] = photoCopies(env)
+    if (copy === 'missing') env.files.delete(file)
+    else env.files.set(file, '{torn')
+    env.files.delete(paperFile)
+    const next = relaunch(env)
+    const [item] = await items(next)
+    assert.equal(await next.library.restoreDeletedDrawing(item.key), 'photo-lost', copy)
+    assert.match(restoreMessage(item, 'photo-lost').detail, /still in Recently Deleted/)
+    // Other work goes on, and other drawings leaving doesn't take the damaged copy along.
+    await next.library.deleteDrawing('chosen')
+    const chosen = (await items(next)).find(({ session }) => session.sessionId === 'chosen')!
+    assert.equal(await next.library.restoreDeletedDrawing(chosen.key), 'restored')
+    const after = relaunch(next)
+    assert.deepEqual([idsOf((await items(after)).map(({ session }) => session)), await after.library.readDrawing('paper')], [['paper'], null], copy)
+    assert.deepEqual(photoCopies(after).map((uri) => after.files.get(uri)), copy === 'missing' ? [] : ['{torn'], copy)
+  }
+})
+
+await test('a photo that was already gone when the drawing was deleted doesn’t stop Restore', async () => {
+  const { env } = await photoDrawings()
+  env.files.delete(paperFile)
+  await env.library.deleteDrawing('paper')
+  const next = relaunch(env)
+  assert.equal(await next.library.restoreDeletedDrawing((await items(next))[0].key), 'restored')
+  assert.deepEqual([idsOf(await next.galleryDrawings()), itemFiles(next)], [['chosen', 'copy', 'paper'], []])
+})
+
+await test('a drawing that is still in My drawings stays usable when its kept photo is lost', async () => {
+  const { env } = await photoDrawings()
+  const before = copyOf(env)
+  await env.library.deleteDrawing('paper')
+  // As after a stop between keeping the drawing and removing it, and then the photo and its copy go bad.
+  for (const uri of itemFiles(env)) before.files.set(uri, env.files.get(uri)!)
+  for (const uri of photoCopies(env)) before.files.set(uri, '{torn')
+  before.files.delete(paperFile)
+  const next = relaunch(before)
+  assert.deepEqual(idsOf(await next.galleryDrawings()), ['chosen', 'copy', 'paper'])
+  assert.ok(await next.library.readDrawing('paper'))
+  assert.equal((await items(next)).length, 1)
+  await saveDrawing(next, picture([6]))
+})
+
+await test('after a Restore that failed at its last step, the message says where the drawing really is', async () => {
+  for (const how of ['finishes', 'fails before the write', 'stays unknown'] as const) {
+    const env = nativeEnv()
+    await saveDrawing(env, picture([1], { sessionId: 'cat' }))
+    await env.library.deleteDrawing('cat')
+    const alerts: string[][] = []
+    const runtime = createHookRuntime()
+    const { default: Screen } = loadHookModule<typeof import('../mobile/src/features/drawings/RecentlyDeletedScreen')>('mobile/src/features/drawings/RecentlyDeletedScreen.tsx', stubbedModules({
+      react: runtime.React, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+      'expo-router': { router: {}, useFocusEffect: (effect: () => void) => runtime.React.useEffect(effect, [effect]) }, 'expo-router/react-navigation': { usePreventRemove() {} },
+      'react-native': {
+        ActivityIndicator: 'ActivityIndicator', Alert: { alert: (...text: string[]) => { alerts.push(text) } }, FlatList: 'FlatList',
+        StyleSheet: { create: (styles: unknown) => styles }, View: 'View', useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }),
+      },
+      'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
+      '../../data/drawingLibrary': { ...env.library, isLibraryReplayRepairError },
+      '../../ui/Button': { Button: 'Button' }, '../../ui/PageHeader': { PageHeader: 'PageHeader' }, '../../ui/Text': { Text: 'Text' }, '../../ui/theme': { theme },
+      './DrawingThumbnail': { DrawingThumbnail: 'DrawingThumbnail' }, './drawingsModel': { drawingsGridLayout }, './recentlyDeletedModel': recentlyDeletedModel,
+    }))
+    const turns = async (until: () => boolean) => { for (let turn = 0; turn < 2000 && !until(); turn += 1) await new Promise<void>((resolve) => setImmediate(resolve)) }
+    const list = () => flatten(runtime.render(Screen as () => unknown)).find(({ type }) => type === 'FlatList')!.props as { data: unknown[]; renderItem: (row: { item: unknown }) => unknown }
+    list()
+    await turns(() => list().data.length === 1)
+    let failures = 0
+    if (how === 'fails before the write') env.faults.writeFails = (uri) => uri.startsWith(recordRoot)
+    else env.faults.removeFails = (uri) => uri.includes(recentlyDeletedPrefix) && uri.includes('/repair/') && (failures += 1) === 1
+    if (how === 'stays unknown') env.faults.infoFails = (uri) => failures > 0 && uri.startsWith(replayRoot)
+    const { renderItem, data } = list()
+    ;(flatten(renderItem({ item: data[0] })).find(({ type }) => type === 'Button')!.props.onPress as () => void)()
+    await turns(() => alerts.length > 0)
+    env.faults.infoFails = undefined
+    const [[title, detail]] = alerts
+    if (how === 'finishes') assert.deepEqual([title, await live(env), await kept(env)], ['Cat is back', [[1]], []])
+    else if (how === 'fails before the write') assert.ok(/^Couldn’t restore/.test(title) && /still in Recently Deleted/.test(detail), detail)
+    else assert.ok(!/still in Recently Deleted/.test(detail) && /Look in My drawings/.test(detail), `${title}: ${detail}`)
+  }
+})
+
 // --- Older apps and Delete all ---------------------------------------------------------------------------------------------------------
 await test('the released app doesn’t list deleted work, leaves it alone, and the next version still recovers it', async () => {
   const { env } = await lessonWithPhotos()
@@ -822,7 +1050,7 @@ await test('Recently Deleted says what it is doing in every state, and what to d
   assert.ok(stale.kind === 'ready' && stale.notice, 'a failed refresh keeps what is shown and says so')
   assert.deepEqual(recentlyDeletedLabel(found[0]).title, 'Cat')
   assert.match(recentlyDeletedLabel(found[0]).restore, /^Restore Cat, deleted: /)
-  for (const outcome of ['restored', 'taken', 'missing', 'failed', 'full'] as const) assert.ok(restoreMessage(found[0], outcome).detail.length > 10)
+  for (const outcome of ['restored', 'taken', 'missing', 'failed', 'full', 'photo-lost', 'unconfirmed'] as const) assert.ok(restoreMessage(found[0], outcome).detail.length > 10)
   // A damaged file is reported and left where it is.
   const [file] = itemFiles(env)
   env.files.set(file, '{torn')
@@ -830,13 +1058,6 @@ await test('Recently Deleted says what it is doing in every state, and what to d
   assert.deepEqual([after.items.length, after.unreadable, env.files.get(file)], [0, 1, '{torn'])
 })
 
-/** A component from source, with plain elements for everything it draws. */
-type Shown = { type: unknown; props: Record<string, unknown> }
-const jsx = (type: unknown, props: Record<string, unknown>): Shown => ({ type, props })
-const flatten = (node: unknown): Shown[] => Array.isArray(node) ? node.flatMap(flatten)
-  : node && typeof node === 'object' && 'props' in node ? [node as Shown, ...flatten((node as Shown).props.children)] : []
-const textOf = (node: unknown): string => Array.isArray(node) ? node.map(textOf).join('') : typeof node === 'string' || typeof node === 'number' ? String(node)
-  : node && typeof node === 'object' && 'props' in node ? textOf((node as Shown).props.children) : ''
 function sheetIn(os: 'ios' | 'android', state: RemovalState, cancel: () => void, action: 'delete' | 'start-over' | 'clear' = 'delete') {
   const runtime = createHookRuntime()
   const exports = loadHookModule<typeof import('../mobile/src/features/drawings/RemovalSheet')>('mobile/src/features/drawings/RemovalSheet.tsx', {

@@ -17,7 +17,7 @@ import type { PracticeSticker, PracticeStroke, SavedPracticeSession } from '../m
 import { drawingRecordFileName } from '../mobile/src/data/drawingRecords'
 import { hasDrawingContent, newDrawing, nextEditTime } from '../mobile/src/data/drawingSession'
 import { lessonArchiveParts, parseLessonAttemptRecord, parseLessonProgress } from '../mobile/src/data/lessonAttempts'
-import { recentlyDeletedPrefix } from '../mobile/src/data/libraryReplay'
+import { recentlyDeletedPhotoPrefix, recentlyDeletedPrefix } from '../mobile/src/data/libraryReplay'
 import { openDrawingLease, previousWorkSessionKey } from '../mobile/src/data/previousWork'
 import { learningProgressKey } from '../mobile/src/data/storageKeys'
 import { lessonArchiveId, lessonSessionId, undoLessonStroke } from '../mobile/src/features/learn/lessonPractice'
@@ -142,7 +142,8 @@ const weights: Record<Kind, number> = {
   'back up': 12, 'older back up': 3, 'damaged back up': 2, restore: 16, 'restore twice': 4,
   'older draw': 3, 'older finish': 1, 'older again': 2, 'older color': 2, 'older step': 2, relaunch: 3, clock: 5, tear: 1, mend: 2,
 }
-type Unread = 'read slot' | 'read archive' | 'read photo' | 'look'
+/** `read kept`: one drawing in Recently Deleted can't be compared with My drawings, so it stays unsettled (#107). */
+type Unread = 'read slot' | 'read archive' | 'read photo' | 'look' | 'read kept'
 /** `unread`: something can't be read either, all through the same step. */
 type Fault = { kind: 'stop' | 'one' | 'full' | 'lost' | 'no marker' | Unread; at: number; unread?: Unread }
 /** Everything a step needs, decided up front, so a failing run can leave steps out and still mean the same. */
@@ -172,7 +173,7 @@ type Outcome = {
   /** The drawings in the file a restore read. If it finished an earlier Delete all first, it can bring deleted ones back. */
   inBackup?: SavedPracticeSession[]
 }
-const totals = { steps: 0, restores: 0, conflicts: 0, faults: 0, learnBlocked: 0, deletedAll: 0, deleteAllStopped: 0, deleteAllNotRecorded: 0, deleteAllUnread: 0, drawnBeforeDeleteAll: 0, keptThroughDeleteAll: 0, recentlyDeleted: 0, recovered: 0, placeTaken: 0, leftOut: 0 }
+const totals = { steps: 0, restores: 0, conflicts: 0, faults: 0, learnBlocked: 0, deletedAll: 0, deleteAllStopped: 0, deleteAllNotRecorded: 0, deleteAllUnread: 0, drawnBeforeDeleteAll: 0, keptThroughDeleteAll: 0, recentlyDeleted: 0, recovered: 0, placeTaken: 0, leftOut: 0, keptUnread: 0 }
 
 const at = <T>(list: readonly T[], pick: number) => list[Math.floor(pick * list.length)] as T | undefined
 const copyOf = ({ kv, files }: { kv: Map<string, string>; files: Map<string, string> }) => nativeEnv({ kv: new Map(kv), files: copyFiles(files) })
@@ -206,6 +207,14 @@ function inject(env: Env, { kind, at: when, unread }: Fault, pick: number) {
   if (kind === 'read slot') env.faults.readFails = (uri) => uri.startsWith(fileOf(slotId))
   if (kind === 'read photo') env.faults.readFails = isPhotoFile
   if (kind === 'look') env.faults.infoFails = (uri) => uri.startsWith(recordRoot) && fails()
+  if (kind === 'read kept') {
+    const ids = [...env.files].filter(([uri]) => uri.startsWith(`${replayRoot}repair/${recentlyDeletedPrefix}`) && !uri.includes(recentlyDeletedPhotoPrefix))
+      .map(([, raw]) => (JSON.parse(raw) as { session: SavedPracticeSession }).session.sessionId).sort()
+    const id = at(ids, pick)
+    if (id === undefined) return
+    totals.keptUnread += 1
+    env.faults.infoFails = (uri) => uri.startsWith(fileOf(id))
+  }
   if (kind === 'read archive') {
     const file = at([...env.files.keys()].filter((uri) => uri.startsWith(`${recordRoot}keepsake`)).sort(), pick)
     env.faults.readFails = (uri) => uri === file
@@ -646,6 +655,14 @@ function makeSteps(seed: number): Step[] {
     steps.push(step(kind, device, fault))
     // An older app that finds a restore unfinished is rare, and the hardest to get right.
     if (fault && kind.startsWith('restore') && random() < 0.5) steps.push(step(at(['older draw', 'older draw', 'older again', 'older color', 'older step', 'delete all'] as const, random())!, device))
+  }
+  // From its own numbers, so the steps above stay what they always were for each seed: one drawing in Recently Deleted can't
+  // be settled, and stays like that while another one is deleted or started over.
+  const also = randomNumbers(seed ^ 0x5bd1e995)
+  if (also() < 0.3) {
+    const extra = (kind: Kind, fault?: Fault): Step => ({ kind, device: 0, pick: also(), ...(fault ? { fault } : {}) })
+    steps.push(extra('draw'), extra('finish'), extra('again'), extra('draw'), extra('delete'), extra('draw'))
+    for (let left = 2; left > 0; left -= 1) steps.push(extra(at(['delete', 'start over'] as const, also())!, { kind: 'read kept', at: 1 }), ...(also() < 0.5 ? [extra('recover')] : []))
   }
   return steps
 }

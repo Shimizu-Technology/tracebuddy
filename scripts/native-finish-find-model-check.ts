@@ -96,7 +96,7 @@ for (const phase of ['cleanup', 'write'] as const) {
     let cleanupCalls = 0
     let writeCalls = 0
     const bindings: Record<string, unknown> = {
-      autosaveReadyRef: ref(true), saveRequestRef: ref(0), saveGenerationRef: ref(0),
+      autosaveReadyRef: ref(true), saveRequestRef: ref(0), saveGenerationRef: ref(0), clearingGenerationRef: ref<number | null>(null),
       workOperationGeneration: 7, isWorkOperationCurrent: () => currentWork,
       completingRef: ref(false), finishLifetimeRef: ref({ mounted: true, token: 0 }),
       endPracticePhotosRef: ref(() => { events.push('photos-ended') }),

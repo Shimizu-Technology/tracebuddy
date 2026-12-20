@@ -2608,6 +2608,8 @@ function PracticeScreen({
   const persistedSessionRef = useRef(Boolean(initialSession))
   const saveGenerationRef = useRef(0)
   const saveRequestRef = useRef(0)
+  // The save generation an approved Clear drawing is taking away right now. Nothing saves that page meanwhile.
+  const clearingGenerationRef = useRef<number | null>(null)
   const appStateRef = useRef(AppState.currentState)
   const pendingImageCleanupUrisRef = useRef<string[]>([])
   const activeStrokeStyleRef = useRef<PracticeStroke>({ path: '', color: markerColor, width: markerWidth, opacity: 0.9, mode: 'draw' })
@@ -2781,7 +2783,7 @@ function PracticeScreen({
   }), [brushToolId, guideOnTop, guideOpacity, markerColor, markerWidth, practiceSource, sessionTitle])
 
   const attemptPracticeSave = useCallback(async () => {
-    if (!autosaveReadyRef.current) return false
+    if (!autosaveReadyRef.current || clearingGenerationRef.current === saveGenerationRef.current) return false
     const requestId = saveRequestRef.current + 1
     saveRequestRef.current = requestId
     const generation = saveGenerationRef.current
@@ -3217,6 +3219,8 @@ function PracticeScreen({
     if (!approved()) return 'failed'
     saveRequestRef.current += 1
     const generation = saveGenerationRef.current += 1
+    clearingGenerationRef.current = generation
+    const endClearing = () => { if (clearingGenerationRef.current === generation) clearingGenerationRef.current = null }
     const isCurrent = () => approved() && isWorkOperationCurrent(workOperationGeneration) && generation === saveGenerationRef.current
     // What was on the page and what was stored when the grown-up was asked. Saving that same page meanwhile is no change.
     const isSamePage = () => !drawingActiveRef.current
@@ -3228,15 +3232,20 @@ function PracticeScreen({
     try {
       removed = await deletePreviousWorkSession(page.sessionId, preservedGuideUris, isCurrent, { session: page, reason: 'start-over', isApproved })
     } catch (error) {
-      // This clear stopped any save that was waiting, so the marks on the page are saved again. Not over a stored drawing
-      // that someone else changed: that stays until the next edit here, and the page says it isn't saved.
+      endClearing()
+      // This clear stopped any save that was waiting, and any that began since, so the marks on the page are saved again.
+      // Not over a stored drawing that someone else changed: that stays until the next edit here, and the page says it
+      // isn't saved.
       if (generation === saveGenerationRef.current) {
         if (error instanceof ApprovedWorkChangedError && isSamePage()) setSaveStatus('error')
         else void savePracticeSessionNow()
       }
       return removalProblem(error)
     }
-    if (generation !== saveGenerationRef.current) return 'done'
+    if (generation !== saveGenerationRef.current) {
+      endClearing()
+      return 'done'
+    }
     if (removed.imageCleanupPending) rememberPendingImageCleanup(removed.pendingImageUris)
     if (removedStickerUris.length > 0) cleanupStoredImageUrisIfUnusedBestEffort(removedStickerUris)
     practiceStrokesRef.current = []
@@ -3253,6 +3262,7 @@ function PracticeScreen({
     sessionCreatedAtRef.current = new Date().toISOString()
     savedStickerUrisRef.current = []
     lastSavedSignatureRef.current = ''
+    endClearing()
     setSaveStatus('saved')
     onSessionDeleted(page.sessionId)
     return 'done'
