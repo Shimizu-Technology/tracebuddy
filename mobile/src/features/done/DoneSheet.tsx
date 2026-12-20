@@ -2,8 +2,8 @@ import { useEffect, useRef, useState } from 'react'
 import * as Haptics from 'expo-haptics'
 import { router, useLocalSearchParams, useNavigation } from 'expo-router'
 import { usePreventRemove } from 'expo-router/react-navigation'
-import { ActivityIndicator, Alert, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
-import Animated, { FadeInDown, ReduceMotion } from 'react-native-reanimated'
+import { AccessibilityInfo, ActivityIndicator, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
+import Animated, { Easing, FadeInDown, ReduceMotion, useAnimatedStyle, useReducedMotion, useSharedValue, withDelay, withSpring, withTiming } from 'react-native-reanimated'
 
 import { keepsakeStamps, toggleStamp } from '../../../../shared/finishFind'
 import { KeepsakeStampIcon } from '../../../KeepsakeStamp'
@@ -12,75 +12,181 @@ import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { nextEditTime, openDrawingLease, readDrawing, saveDrawing } from '../../data/drawingLibrary'
 import { Button } from '../../ui/Button'
 import { Icon } from '../../ui/Icon'
-import { SparkleIcon } from '../../ui/icons'
+import { CheckIcon, ImagesSquareIcon, SparkleIcon } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { useReduceMotion } from '../../ui/useReduceMotion'
 import { usePhotoExport } from '../draw/usePhotoExport'
-import { PhotoSaveButton } from '../photos/PhotoSaveButton'
 import { DrawingThumbnail } from '../drawings/DrawingThumbnail'
+import { singleItemReadStatus, singleItemViewState } from '../drawings/drawingsModel'
+import type { SingleItemStatus } from '../drawings/drawingsModel'
+import { PhotoSaveButton } from '../photos/PhotoSaveButton'
+import {
+  createFinishConfirmation,
+  doneSheetLayout,
+  finishDestinationPresentation,
+  stampFailureFeedback,
+} from './finishDestinationModel'
+import type { StampFeedback } from './finishDestinationModel'
 
 const celebration = FadeInDown.duration(260).reduceMotion(ReduceMotion.System)
 
+type LoadedDone = {
+  id: string
+  attempt: number
+  session: SavedPracticeSession | null
+  status: Exclude<SingleItemStatus, 'loading'>
+}
+
+function leaveDone() {
+  if (router.canGoBack?.() === false) router.replace?.('/drawings')
+  else router.back()
+}
+
 export default function DoneSheet() {
-  const { sessionId } = useLocalSearchParams<{ sessionId: string }>()
+  const { sessionId } = useLocalSearchParams<{ sessionId: string; confirm?: string }>()
+  const [reloadToken, setReloadToken] = useState(0)
   // The loaded drawing counts only for the id it was read for: a new requested id shows loading, never the old one.
-  const [loaded, setLoaded] = useState<{ id: string; session: SavedPracticeSession | null }>()
+  const [loaded, setLoaded] = useState<LoadedDone>()
+  const current = loaded?.id === sessionId && loaded.attempt === reloadToken ? loaded : undefined
   const session = loaded?.id === sessionId ? loaded.session : undefined
-  const hapticPlayed = useRef(false)
+  const status: SingleItemStatus = current ? current.status : 'loading'
+  const hapticPlayed = useRef<string | null>(null)
 
   useEffect(() => {
     let active = true
     void readDrawing(sessionId).then((saved) => {
       if (!active) return
-      setLoaded({ id: sessionId, session: saved })
-      if (saved && !hapticPlayed.current) {
-        hapticPlayed.current = true
+      const nextStatus = singleItemReadStatus({ ok: true, session: saved })
+      setLoaded({ id: sessionId, attempt: reloadToken, session: saved, status: nextStatus })
+      if (saved && hapticPlayed.current !== sessionId) {
+        hapticPlayed.current = sessionId
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined)
       }
-    }).catch(() => { if (active) setLoaded({ id: sessionId, session: null }) })
+    }).catch((error: unknown) => {
+      if (!active) return
+      const nextStatus = singleItemReadStatus({ ok: false, error })
+      setLoaded({ id: sessionId, attempt: reloadToken, session: null, status: nextStatus })
+    })
     return () => { active = false }
-  }, [sessionId])
+  }, [reloadToken, sessionId])
 
-  if (session) return <Keepsake key={session.sessionId} initial={session} />
-  return <View style={styles.content}>
-    {session === undefined ? <ActivityIndicator color={theme.colors.ink} /> : <>
-      <Text variant="heading">This drawing could not open.</Text>
-      <Button label="Keep drawing" onPress={() => router.back()} />
-    </>}
-  </View>
+  if (status === 'ready' && session) return <Keepsake key={session.sessionId} initial={session} />
+  const view = singleItemViewState(status, 'drawing')
+  return (
+    <ScrollView contentContainerStyle={styles.state}>
+      {view.kind === 'loading' ? (
+        <View style={styles.stateGroup} accessibilityRole="progressbar" accessibilityLabel={view.label}>
+          <ActivityIndicator color={theme.colors.ink} />
+          <Text tone="muted">{view.label}</Text>
+        </View>
+      ) : view.kind !== 'ready' ? (
+        <View style={styles.stateGroup}>
+          <Text variant="heading" style={styles.center} accessibilityLiveRegion="polite">{view.title}</Text>
+          <Text tone="muted" style={styles.center}>{view.detail}</Text>
+          <View style={styles.stateActions}>
+            {view.canRetry && (
+              <Button label="Try again" target="adult" onPress={() => { setLoaded(undefined); setReloadToken((token) => token + 1) }} />
+            )}
+            <Button label={view.canRetry ? 'Keep drawing' : 'Go back'} target="adult" variant={view.canRetry ? 'secondary' : 'primary'} onPress={leaveDone} />
+          </View>
+        </View>
+      ) : null}
+    </ScrollView>
+  )
 }
 
 function Keepsake({ initial }: { initial: SavedPracticeSession }) {
+  const { confirm } = useLocalSearchParams<{ sessionId: string; confirm?: string }>()
   const [session, setSession] = useState(initial)
   const [stamping, setStamping] = useState(false)
+  const [stampFeedback, setStampFeedback] = useState<StampFeedback | null>(null)
   const stampWrite = useRef<Promise<boolean> | null>(null)
   // The drawing exactly as this sheet read it. A stamp is added only while it is still the saved drawing.
   const [lease] = useState(() => openDrawingLease(initial.sessionId, initial))
   const navigation = useNavigation()
   const { hold: photoSaveHold, saving, returnFocus, captureView } = usePhotoExport(session, { enabled: !stamping })
-  const reduceMotion = useReduceMotion()
+  const systemReduceMotion = useReducedMotion()
+  const reduceMotion = useReduceMotion(systemReduceMotion)
   const { width, height, fontScale } = useWindowDimensions()
-  const stacked = fontScale >= theme.layout.stackedHeaderFontScale
-  const preview = Math.min(theme.layout.keepsakePreviewMax, width - theme.space.xxl * 2, height * 0.29)
+  const layout = doneSheetLayout({ width, height, fontScale })
+  const presentation = finishDestinationPresentation(reduceMotion)
+  const confirmationKey = `${initial.sessionId}:${confirm ?? initial.finishedAt ?? ''}`
+  const [confirmation] = useState(() => createFinishConfirmation())
+  const [decision] = useState(() => confirmation.confirm(confirmationKey, reduceMotion))
+  const flightDistance = layout.flightDistance
+
+  const progress = useSharedValue(decision.animate ? 0 : 1)
+  const badgePop = useSharedValue(decision.animate ? 0 : 1)
+  const animated = useRef<string | null>(null)
+  const announced = useRef<string | null>(null)
+
+  useEffect(() => {
+    if (reduceMotion) {
+      progress.set(1)
+      badgePop.set(1)
+      return
+    }
+    if (decision.animate && animated.current !== confirmationKey) {
+      animated.current = confirmationKey
+      progress.set(withTiming(1, { duration: 520, easing: Easing.out(Easing.cubic) }))
+      badgePop.set(withDelay(400, withSpring(1, theme.motion.spring)))
+    }
+  }, [badgePop, confirmationKey, decision.animate, progress, reduceMotion])
+
+  useEffect(() => {
+    if (announced.current === confirmationKey) return
+    const message = decision.announce
+    if (!message) return
+    announced.current = confirmationKey
+    AccessibilityInfo.announceForAccessibility(message)
+  }, [confirmationKey, decision.announce])
 
   usePreventRemove(stamping, ({ data }) => {
     void stampWrite.current?.then((saved) => { if (saved) navigation.dispatch(data.action) })
   })
 
+  const enteringThumbStyle = useAnimatedStyle(() => {
+    const t = progress.get()
+    return {
+      opacity: 0.85 + t * 0.15,
+      transform: [
+        { translateY: (1 - t) * -flightDistance },
+        { scale: 1 + (1 - t) * 0.45 },
+      ],
+    }
+  })
+
+  const arrivedBadgeStyle = useAnimatedStyle(() => {
+    const s = badgePop.get()
+    return {
+      opacity: s,
+      transform: [{ scale: 0.72 + s * 0.28 }],
+    }
+  })
+
   async function pickStamp(stamp: KeepsakeStamp) {
     if (stampWrite.current || saving) return
-    const next = { ...session, stamp: toggleStamp(session.stamp, stamp), updatedAt: nextEditTime(session.updatedAt) }
+    const nextStamp = toggleStamp(session.stamp, stamp)
+    const next = { ...session, stamp: nextStamp, updatedAt: nextEditTime(session.updatedAt) }
     setStamping(true)
     const write = saveDrawing(next, lease).catch(() => 'failed' as const)
     stampWrite.current = write.then((outcome) => outcome === 'saved')
     try {
       const outcome = await write
-      if (outcome === 'saved') setSession(next)
-      else if (outcome === 'deleted') Alert.alert('This drawing was deleted', 'The stamp was not added.')
-      else if (outcome === 'changed') Alert.alert('This drawing changed', 'It was changed somewhere else, so the stamp was not added. Go back to see it.')
-      else Alert.alert('Could not save stamp', 'Your drawing is still saved. Try adding the stamp again.')
+      if (outcome === 'saved') {
+        setSession(next)
+        setStampFeedback(null)
+        const stampLabel = keepsakeStamps.find((item) => item.id === nextStamp)?.label
+        AccessibilityInfo.announceForAccessibility(stampLabel ? `${stampLabel} stamp added.` : 'Stamp removed.')
+      } else if (outcome === 'deleted') {
+        setStampFeedback(stampFailureFeedback('deleted', stamp))
+      } else if (outcome === 'changed') {
+        setStampFeedback(stampFailureFeedback('changed', stamp))
+      } else {
+        setStampFeedback(stampFailureFeedback('failed', stamp))
+      }
     } finally {
       stampWrite.current = null
       setStamping(false)
@@ -90,25 +196,82 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
   return (
     <View style={styles.page}>
       {captureView}
-      <ScrollView contentContainerStyle={styles.content}>
+      <ScrollView contentContainerStyle={[styles.content, layout.twoColumn && styles.contentWide]}>
         <Animated.View entering={reduceMotion ? undefined : celebration} style={styles.celebration}>
           <Icon glyph={SparkleIcon} />
           <Text accessibilityRole="header" variant="title" style={styles.heading}>You did it!</Text>
           <Icon glyph={SparkleIcon} />
         </Animated.View>
-        <View style={styles.preview}><DrawingThumbnail side={Math.max(1, preview)} session={session} /></View>
-        <View style={styles.stamps}>
-          {keepsakeStamps.map(({ id, label }) => (
-            <PressTarget key={id} accessibilityLabel={`${label} stamp`} selected={session.stamp === id} disabled={stamping || saving}
-              onPress={() => void pickStamp(id)} style={[styles.stamp, session.stamp === id && styles.selected]}>
-              <KeepsakeStampIcon stamp={id} size={theme.icon.size + theme.space.xs} />
-            </PressTarget>
-          ))}
-        </View>
-        <PhotoSaveButton ref={returnFocus} hold={photoSaveHold} busy={saving} primary disabled={stamping} />
-        <View style={[styles.next, stacked && styles.stacked]}>
-          <Button label="Keep drawing" variant="quiet" onPress={() => router.back()} style={styles.secondary} disabled={stamping} />
-          <Button label="New picture" variant="quiet" onPress={() => router.dismissTo('/')} style={styles.secondary} disabled={stamping} />
+
+        <View style={[styles.body, layout.twoColumn && styles.bodyWide]}>
+          <View style={[styles.visualColumn, layout.twoColumn && styles.columnHalf]}>
+            <View style={styles.preview} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+              <DrawingThumbnail side={Math.max(1, layout.previewSide)} session={session} />
+            </View>
+
+            <View
+              style={styles.destinationCard}
+              accessible
+              accessibilityLabel={`${presentation.statusLabel}. ${presentation.detailLabel}`}
+            >
+              <View style={[styles.destinationSlot, { width: layout.destinationThumbSide, height: layout.destinationThumbSide }]}>
+                <Animated.View
+                  style={[styles.enteringThumb, enteringThumbStyle]}
+                  accessibilityElementsHidden
+                  importantForAccessibility="no-hide-descendants"
+                >
+                  <DrawingThumbnail side={layout.destinationThumbSide} session={session} />
+                </Animated.View>
+                <Animated.View
+                  style={[styles.arrivedBadge, arrivedBadgeStyle]}
+                  accessibilityElementsHidden
+                  importantForAccessibility="no-hide-descendants"
+                >
+                  <Icon glyph={CheckIcon} size={14} />
+                </Animated.View>
+              </View>
+              <View style={styles.destinationCopy}>
+                <View style={styles.destinationHeading}>
+                  <Icon glyph={ImagesSquareIcon} size={20} />
+                  <Text variant="body" style={styles.destinationTitle}>{presentation.statusLabel}</Text>
+                </View>
+                <Text variant="small" tone="muted">{presentation.detailLabel}</Text>
+              </View>
+            </View>
+          </View>
+
+          <View style={[styles.controlsColumn, layout.twoColumn && styles.columnHalf]}>
+            <View style={styles.stampsSection}>
+              <Text variant="label" tone="muted" style={styles.stampsLabel}>Add a stamp (optional)</Text>
+              <View style={styles.stamps}>
+                {keepsakeStamps.map(({ id, label }) => (
+                  <PressTarget key={id} accessibilityLabel={`${label} stamp`} selected={session.stamp === id} disabled={stamping || saving}
+                    onPress={() => void pickStamp(id)} style={[styles.stamp, session.stamp === id && styles.selected]}>
+                    <KeepsakeStampIcon stamp={id} size={theme.icon.size + theme.space.xs} />
+                  </PressTarget>
+                ))}
+              </View>
+              {stampFeedback && (
+                <View style={styles.stampError} accessibilityLiveRegion="polite">
+                  <Text variant="label" style={styles.stampErrorTitle}>{stampFeedback.title}</Text>
+                  <Text variant="small" tone="muted" style={styles.stampErrorDetail}>{stampFeedback.detail}</Text>
+                  {stampFeedback.canRetry && (
+                    <Button label="Try again" target="adult" variant="secondary" disabled={stamping || saving}
+                      onPress={() => void pickStamp(stampFeedback.stamp)} />
+                  )}
+                </View>
+              )}
+            </View>
+
+            <View style={[styles.next, layout.stackedActions && styles.stacked]}>
+              <Button label="Keep drawing" variant="secondary" onPress={() => router.back()} style={styles.action} disabled={stamping} />
+              <Button label="Draw another" variant="primary" haptic onPress={() => router.dismissTo('/')} style={styles.action} disabled={stamping} />
+            </View>
+
+            <View style={styles.exportSection}>
+              <PhotoSaveButton ref={returnFocus} hold={photoSaveHold} busy={saving} disabled={stamping} style={styles.secondaryExport} />
+            </View>
+          </View>
         </View>
       </ScrollView>
     </View>
@@ -118,14 +281,61 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
 const styles = StyleSheet.create({
   page: { flex: 1 },
   content: { width: '100%', maxWidth: theme.sample.maxContentWidth, alignSelf: 'center', padding: theme.space.lg, paddingTop: theme.space.xl, gap: theme.space.md },
+  contentWide: { maxWidth: 860 },
+  state: { flexGrow: 1, padding: theme.space.lg, paddingTop: theme.space.xl, justifyContent: 'center', alignItems: 'center' },
+  stateGroup: { alignItems: 'center', justifyContent: 'center', gap: theme.space.md, maxWidth: theme.sample.maxContentWidth },
+  stateActions: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', alignItems: 'center', gap: theme.space.sm },
+  center: { textAlign: 'center' },
   celebration: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', gap: theme.space.md },
   heading: { fontFamily: theme.fontFamily[800], textAlign: 'center', flexShrink: 1 },
-  preview: { alignSelf: 'center', overflow: 'hidden', borderRadius: theme.radius.tile, backgroundColor: theme.colors.surface },
+  body: { gap: theme.space.md },
+  bodyWide: { flexDirection: 'row', alignItems: 'flex-start', gap: theme.space.xl },
+  columnHalf: { flex: 1, minWidth: 0 },
+  visualColumn: { alignItems: 'center', gap: theme.space.md },
+  controlsColumn: { gap: theme.space.md },
+  preview: { alignSelf: 'center', overflow: 'hidden', borderRadius: theme.radius.tile, backgroundColor: theme.colors.surface, ...theme.floatingShadow },
+  destinationCard: {
+    width: '100%', flexDirection: 'row', alignItems: 'center', gap: theme.space.md,
+    padding: theme.space.md, borderRadius: theme.radius.tile,
+    backgroundColor: theme.pastels.mint, borderColor: theme.colors.hairline, borderWidth: theme.border.emphasis,
+  },
+  destinationSlot: {
+    position: 'relative', alignItems: 'center', justifyContent: 'center',
+    borderRadius: theme.space.md, backgroundColor: theme.colors.surface,
+    borderColor: theme.colors.hairline, borderWidth: 1,
+  },
+  enteringThumb: { borderRadius: theme.space.sm, overflow: 'hidden' },
+  arrivedBadge: {
+    position: 'absolute', right: -theme.space.xs, bottom: -theme.space.xs,
+    width: 22, height: 22, borderRadius: theme.radius.full,
+    backgroundColor: theme.pastels.butter, borderColor: theme.colors.ink, borderWidth: 1.5,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  destinationCopy: { flex: 1, minWidth: 0, gap: 2 },
+  destinationHeading: { flexDirection: 'row', alignItems: 'center', gap: theme.space.xs, flexWrap: 'wrap' },
+  destinationTitle: { fontFamily: theme.fontFamily[800], flexShrink: 1 },
+  stampsSection: { gap: theme.space.xs },
+  stampsLabel: { textAlign: 'center' },
   stamps: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', gap: theme.space.xs },
-  stamp: { width: theme.target.child, height: theme.target.child, alignItems: 'center', justifyContent: 'center',
-    backgroundColor: theme.colors.background, borderColor: theme.colors.hairline, borderWidth: theme.border.emphasis, borderRadius: theme.space.lg },
+  stamp: {
+    width: theme.target.child, height: theme.target.child, alignItems: 'center', justifyContent: 'center',
+    backgroundColor: theme.colors.background, borderColor: theme.colors.hairline, borderWidth: theme.border.emphasis, borderRadius: theme.space.lg,
+  },
   selected: { backgroundColor: theme.pastels.peach, borderColor: theme.colors.ink },
+  stampError: {
+    alignItems: 'center', gap: theme.space.xs, padding: theme.space.md, marginTop: theme.space.xs,
+    borderRadius: theme.radius.tile, backgroundColor: theme.pastels.butter,
+    borderColor: theme.colors.hairline, borderWidth: theme.border.emphasis,
+  },
+  stampErrorTitle: { fontFamily: theme.fontFamily[800], textAlign: 'center' },
+  stampErrorDetail: { textAlign: 'center' },
   next: { flexDirection: 'row', gap: theme.space.sm },
   stacked: { flexDirection: 'column' },
-  secondary: { flexGrow: 1, borderColor: theme.colors.hairline, borderWidth: theme.border.emphasis },
+  action: { flexGrow: 1 },
+  exportSection: { alignItems: 'stretch' },
+  secondaryExport: {
+    backgroundColor: theme.colors.background,
+    borderColor: theme.colors.hairline,
+    borderWidth: theme.border.emphasis,
+  },
 })
