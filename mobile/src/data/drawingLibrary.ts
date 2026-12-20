@@ -178,7 +178,7 @@ export function startOverDrawing(page: SavedPracticeSession, lease: DrawingLease
       if (committed) await previousWorkStorage.deleteSessionInQueue(lease.id, committed)
       leaseAfterOwnRemoval(lease)
       return 'saved'
-    }, (result) => result === 'saved')
+    }, (result) => result === 'saved', blank)
     if (outcome === 'saved') await cleanupDrawingImagesInQueue(drawingImageUris(committed))
     return outcome
   })

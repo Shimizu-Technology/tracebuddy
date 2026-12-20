@@ -154,6 +154,8 @@ type Device = {
   kv: Map<string, string>; files: Map<string, string>; env: Env
   /** What a family found here after the last step. */
   pictures: SavedPracticeSession[]
+  /** Pictures a probe moved out of Recently Deleted on its copy of the files. */
+  replayed: Set<SavedPracticeSession>
   /** What was in Recently Deleted then. */
   kept: SavedPracticeSession[]
   /** The lesson's saved step then. */
@@ -171,6 +173,8 @@ type Outcome = {
   brought: SavedPracticeSession[]
   /** Pictures a grown-up deleted or started over. Each has to be in My drawings or in Recently Deleted. */
   moved?: SavedPracticeSession[]
+  /** A successful Start over keeps this page in Recently Deleted. */
+  cleared?: SavedPracticeSession
   deleteAll?: 'asked' | 'done'
   /** The drawings in the file a restore read. If it finished an earlier Delete all first, it can bring deleted ones back. */
   inBackup?: SavedPracticeSession[]
@@ -234,7 +238,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
   let mark = 100
   const devices = [0, 1].map((): Device => {
     const env = nativeEnv()
-    return { kv: env.kv, files: env.files, env, pictures: [], kept: [], torn: new Set() }
+    return { kv: env.kv, files: env.files, env, pictures: [], replayed: new Set(), kept: [], torn: new Set() }
   })
   const backups: string[] = []
 
@@ -247,11 +251,22 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
     const drawing = 'drawing' in learn ? learn.drawing : null
     const { items, unreadable } = await withinTurns(env.library.readRecentlyDeleted(), 'Recently Deleted')
     assert.equal(unreadable, 0, 'everything in Recently Deleted can be read')
-    return { kept: items.map(({ session }) => session), env: nativeEnv(env), gallery, learn, pictures: [...gallery.filter(({ sessionId }) => sessionId !== drawing?.sessionId), ...(drawing ? [drawing] : [])] }
+    const pictures = [...gallery.filter(({ sessionId }) => sessionId !== drawing?.sessionId), ...(drawing ? [drawing] : [])]
+    const replayed = new Set<SavedPracticeSession>()
+    for (const [uri, raw] of device.files) {
+      if (!uri.startsWith(`${replayRoot}repair/${recentlyDeletedPrefix}`)
+        || uri.startsWith(`${replayRoot}repair/${recentlyDeletedPhotoPrefix}`) || env.files.has(uri)) continue
+      const { session } = JSON.parse(raw) as { session: SavedPracticeSession }
+      const file = fileOf(session.sessionId)
+      if (env.files.get(file) === device.files.get(file)) continue
+      const restored = pictures.find((picture) => isItem(session, picture))
+      if (restored) replayed.add(restored)
+    }
+    return { kept: items.map(({ session }) => session), env: nativeEnv(env), gallery, learn, pictures, replayed }
   }
 
-  async function check(device: Device, { edits, brought, moved = [], deleteAll, inBackup }: Outcome, label: string) {
-    const { env, gallery, learn, pictures, kept } = await look(device)
+  async function check(device: Device, { edits, brought, moved = [], cleared, deleteAll, inBackup }: Outcome, label: string) {
+    const { env, gallery, learn, pictures, kept, replayed } = await look(device)
     const list = (drawings: readonly SavedPracticeSession[]) => drawings.map((drawing) => `\n  ${show(drawing)}`).join('')
     // Once a Delete all has saved its marker, what existed then goes, whatever an older app did to it since. Everything
     // else stays. If this step finished it, what the step then drew or restored is new, also with the same creation time.
@@ -271,13 +286,16 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       const either = [...(to ? [to] : []), ...(from && !saved ? [from] : [])]
       assert.ok(!to || missingFrom(pictures, either).length < either.length, `${label}: no picture has the edited one:${list(either)}\nThere are:${list(pictures)}`)
     }
-    const lost = missingFrom(pictures, [...others, ...brought])
+    const lost = missingFrom(pictures, [...others.filter((drawing) => !device.replayed.has(drawing)), ...brought])
     // Deleted work is in one place: never nowhere, and never in both.
-    const safe = missingFrom([...pictures, ...kept], [...device.kept, ...moved].filter((drawing) => !goes(drawing)))
+    // A probe that replayed an interrupted Start over left the real files alone. An older app can still see the old slot.
+    const safe = missingFrom([...pictures, ...kept], [...device.kept, ...moved, ...others.filter((drawing) => device.replayed.has(drawing))].filter((drawing) => !goes(drawing)))
     assert.ok(safe.length === 0, `${label}: neither My drawings nor Recently Deleted has all of:${list(safe)}\nMy drawings:${list(pictures)}\nRecently Deleted:${list(kept)}`)
+    if (cleared && hasMarks(cleared)) assert.ok(kept.some((item) => isItem(cleared, item)), `${label}: the cleared page is missing from Recently Deleted:${list([cleared])}`)
     const twice = kept.filter((item) => pictures.some((drawing) => isItem(item, drawing)))
     assert.deepEqual(twice.map(show), [], `${label}: in My drawings and in Recently Deleted`)
     device.kept = kept
+    device.replayed = replayed
     if (deleteAll === 'done') assert.deepEqual([pictures, kept, progressOf(env).stepByLessonId[fish.id] ?? 0], [[], [], 0], `${label}: something is left`)
     assert.ok(lost.length === 0, `${label}: no picture has all of:${list(lost)}\nThere are:${list(pictures)}`)
     const lessonStep = progressOf(env).stepByLessonId[fish.id]
@@ -370,6 +388,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       const blank = drawing.sessionId === slotId ? { ...newFish(), lessonFinished: true } : undefined
       if (await library.startOverDrawing(page, openDrawingLease(drawing.sessionId, drawing), () => true, blank) !== 'saved') return 'not started over'
       outcome.moved = [page]
+      outcome.cleared = page
       totals.recentlyDeleted += 1
       return show(page)
     }
@@ -742,6 +761,13 @@ function makeSteps(seed: number): Step[] {
 }
 /** Sequences that failed once, and that the seeds missed then. */
 const fixed: Step[][] = [
+  // A restored stamped drawing, two Start overs, and a finish in the older app (#199).
+  [{ kind: 'stamp', device: 0, pick: 0.8329448204021901 }, { kind: 'back up', device: 0, pick: 0.6422657689545304 },
+    { kind: 'restore', device: 1, pick: 0 }, { kind: 'start over', device: 1, pick: 0.7901524459011853 },
+    { kind: 'start over', device: 1, pick: 0.12137266458012164 }, { kind: 'older finish', device: 1, pick: 0.257132449420169 }],
+  // Older Finish uses the actual slot after an interrupted Start over, even if the probe replayed it (seed 2500887).
+  [{ kind: 'stamp', device: 0, pick: 0.4698464716784656 }, { kind: 'start over', device: 0, pick: 0.4366887437645346, fault: { kind: 'stop', at: 4 } },
+    { kind: 'older finish', device: 0, pick: 0.5890678623691201 }],
   // A recovered copy whose file couldn't leave Recently Deleted, and a backup restore that went ahead meanwhile (#108).
   makeSteps(600771),
   [{ kind: 'draw', device: 1, pick: 0.8482553428038955 }, { kind: 'older back up', device: 1, pick: 0.2907012680079788 }, { kind: 'delete', device: 1, pick: 0.5802898476831615 },

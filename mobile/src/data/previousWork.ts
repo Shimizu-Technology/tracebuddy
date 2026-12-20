@@ -538,11 +538,11 @@ export function createPreviousWorkStorage(
    * saved. It is kept in Recently Deleted first, and `replace` runs only once it is. `done` says whether `replace` took the
    * stored drawing away: if not, nothing stays in Recently Deleted. An empty page is never kept.
    */
-  async function keepDeletedInQueue<T>(session: SavedPracticeSession | null, reason: DeletedReason, replace: () => Promise<T>, done: (result: T) => boolean) {
+  async function keepDeletedInQueue<T>(session: SavedPracticeSession | null, reason: DeletedReason, replace: () => Promise<T>, done: (result: T) => boolean, replacement?: SavedPracticeSession) {
     // Only a device without a documents folder has no store, and it has no drawing files either.
     if (!session || !isWorthKeeping(session, reason) || !recentlyDeleted) return replace()
     await admitInQueue(session.sessionId)
-    return recentlyDeleted.keepWhile(session, reason, replace, done)
+    return recentlyDeleted.keepWhile(session, reason, replace, done, replacement)
   }
 
   /** Newest first. Throws while the library itself is on hold. */

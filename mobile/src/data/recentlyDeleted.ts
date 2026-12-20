@@ -470,7 +470,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
    * whether it did. When it didn't, or threw while the drawing is still there, the drawing stays and nothing is kept.
    * If the copy can't be kept, `replace` never runs.
    */
-  async function keepWhile<T>(session: SavedPracticeSession, reason: DeletedReason, replace: () => Promise<T>, done: (result: T) => boolean): Promise<T> {
+  async function keepWhile<T>(session: SavedPracticeSession, reason: DeletedReason, replace: () => Promise<T>, done: (result: T) => boolean, replacement?: SavedPracticeSession): Promise<T> {
     const id = session.sessionId
     const lesson = lessonOf(id)
     const copies = await readCopies(id)
@@ -486,7 +486,12 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     const copied = await copyPhotos(session)
     // What an earlier file of this drawing answers for, this one does too.
     const photoList = [...new Set([...copied.photos, ...earlierItems.flatMap((item) => item.photos ?? [])])]
-    const value = contentsOf({ session, deletedAt: new Date().toISOString(), reason, replaces, photos: photoList, place })
+    // Two Start overs can leave the same blank lesson page. Replay must accept that page as already in place.
+    const replacementDigest = replacement && digest(replacement)
+    const value = contentsOf({
+      session, deletedAt: new Date().toISOString(), reason, photos: photoList, place,
+      replaces: replaces.filter((name) => name !== replacementDigest),
+    })
     // While an older version is in My drawings, the file has to name that one, so an earlier file can't stand in for it.
     // Nor can one that doesn't answer for all the photos.
     const reused = copies.length === 0 && earlier.length > 0 && photoList.every((path) => earlierItems[0].photos?.includes(path))
