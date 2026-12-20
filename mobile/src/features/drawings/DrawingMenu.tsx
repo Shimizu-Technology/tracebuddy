@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useState } from 'react'
 import { router, useLocalSearchParams } from 'expo-router'
 import { usePreventRemove } from 'expo-router/react-navigation'
 import { ActivityIndicator, Alert, ScrollView, StyleSheet, View } from 'react-native'
@@ -13,11 +13,13 @@ import { drawingTitle } from '../../data/practiceSource'
 import { Button } from '../../ui/Button'
 import { CanvasButton } from '../../ui/CanvasButton'
 import { HoldButton } from '../../ui/HoldButton'
-import { CameraIcon, CopyIcon, DownloadSimpleIcon, PencilSimpleIcon, TrashIcon } from '../../ui/icons'
+import { CameraIcon, CopyIcon, PencilSimpleIcon, TrashIcon } from '../../ui/icons'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { usePhotoExport } from '../draw/usePhotoExport'
 import { photoHandoff } from '../paper/usePhotoLease'
+import { PhotoSaveButton } from '../photos/PhotoSaveButton'
+import { createDrawingMenuChange } from './drawingMenuChange'
 import { singleItemReadStatus, singleItemViewState } from './drawingsModel'
 import type { SingleItemStatus } from './drawingsModel'
 
@@ -33,10 +35,20 @@ export default function DrawingMenu() {
   const [reloadToken, setReloadToken] = useState(0)
   const requestKey = `${sessionId}:${reloadToken}`
   const [loaded, setLoaded] = useState<LoadedDrawing>()
+  // The loaded drawing counts only for the id and attempt it was read for: a new requested id shows loading, never the old one.
+  const current = loaded?.requestKey === requestKey ? loaded : undefined
+  const status: SingleItemStatus = current ? current.status : 'loading'
+  const session = current?.session ?? null
   const [busy, setBusy] = useState(false)
   const [closing, setClosing] = useState(false)
-  const working = useRef(false)
-  const { saveToPhotos, saving, captureView } = usePhotoExport()
+  // Copy and Delete disarm Save to Photos at once and end a flow a queued hold already started (drawingMenuChange).
+  const [menu] = useState(() => createDrawingMenuChange({
+    setBusy,
+    setClosing,
+    failed: (threw) => Alert.alert('Could not update drawing', threw ? `${checkSpace}.` : 'Try again in a moment.'),
+  }))
+  const { hold: photoSaveHold, saving, returnFocus, captureView, end } = usePhotoExport(session, { enabled: !busy && !closing, canStart: menu.canStartPhotos })
+  useLayoutEffect(() => { menu.attachPhotos(end) }, [end, menu])
 
   useEffect(() => {
     let active = true
@@ -50,10 +62,6 @@ export default function DrawingMenu() {
     return () => { active = false }
   }, [requestKey, sessionId])
 
-  const current = loaded?.requestKey === requestKey ? loaded : undefined
-  const status: SingleItemStatus = current ? current.status : 'loading'
-  const session = current?.session ?? null
-
   useEffect(() => {
     if (!session) return undefined
     const release = keepDrawingImages(drawingImageUris(session))
@@ -63,20 +71,7 @@ export default function DrawingMenu() {
   usePreventRemove(busy, () => undefined)
   useEffect(() => { if (closing && !busy) leaveMenu() }, [busy, closing])
 
-  async function change(action: () => Promise<boolean>) {
-    if (working.current) return
-    working.current = true
-    setBusy(true)
-    try {
-      if (await action()) setClosing(true)
-      else Alert.alert('Could not update drawing', 'Try again in a moment.')
-    } catch {
-      Alert.alert('Could not update drawing', `${checkSpace}.`)
-    } finally {
-      working.current = false
-      setBusy(false)
-    }
-  }
+  const change = (action: () => Promise<boolean>) => menu.change(action)
 
   if (status !== 'ready' || !session) {
     const view = singleItemViewState(status, 'drawing')
@@ -119,8 +114,7 @@ export default function DrawingMenu() {
           <CanvasButton glyph={PencilSimpleIcon} label="Start fresh" showLabel disabled={busy || saving} style={styles.option}
             onPress={() => router.replace({ pathname: '/draw/[id]', params: { id: session.source.drawingId, sessionId, fresh: '1' } })} />
         </>}
-        <CanvasButton glyph={DownloadSimpleIcon} label={saving ? 'Saving…' : 'Save to Photos'} showLabel disabled={busy || saving} style={styles.option}
-          onPress={() => void saveToPhotos(session)} />
+        <PhotoSaveButton ref={returnFocus} hold={photoSaveHold} busy={saving} disabled={busy || closing} style={styles.option} />
         <HoldButton glyph={TrashIcon} label="Delete" disabled={busy || saving} onConfirm={() => void change(() => deleteDrawing(sessionId))} />
       </ScrollView>
     </View>

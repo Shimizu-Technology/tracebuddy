@@ -12,10 +12,11 @@ import { drawingImageUris } from '../../data/practiceImageCleanup'
 import { drawingTitle } from '../../data/practiceSource'
 import { Button } from '../../ui/Button'
 import { CanvasButton } from '../../ui/CanvasButton'
-import { DownloadSimpleIcon, XIcon } from '../../ui/icons'
+import { XIcon } from '../../ui/icons'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { usePhotoExport } from '../draw/usePhotoExport'
+import { PhotoSaveButton } from '../photos/PhotoSaveButton'
 import { paperTheme } from '../paper/paperTheme'
 import { photoHandoff } from '../paper/usePhotoLease'
 import { resolveKeepsakeRead, singleItemViewState } from './drawingsModel'
@@ -33,6 +34,7 @@ export default function PaperKeepsakeScreen() {
   const { sessionId } = useLocalSearchParams<{ sessionId: string }>()
   const [reloadToken, setReloadToken] = useState(0)
   const requestKey = `${sessionId}:${reloadToken}`
+  // The loaded photo counts only for the id and attempt it was read for: a new requested id shows loading, never the old one.
   const [loaded, setLoaded] = useState<LoadedKeepsake>()
 
   useEffect(() => {
@@ -81,9 +83,9 @@ export default function PaperKeepsakeScreen() {
 
 function Keepsake({ session }: { session: PaperKeepsake }) {
   const insets = useSafeAreaInsets()
-  const { saveToPhotos, saving, captureView } = usePhotoExport()
   const [failed, setFailed] = useState(false)
   const [imageAttempt, setImageAttempt] = useState(0)
+  const { hold: photoSaveHold, saving, returnFocus, captureView } = usePhotoExport(session, { enabled: !failed })
   const { width, height, fontScale } = useWindowDimensions()
   // Held sideways, the buttons move beside the photo so it keeps the full height.
   const wide = width > height
@@ -131,13 +133,13 @@ function Keepsake({ session }: { session: PaperKeepsake }) {
             accessible accessibilityRole="image" accessibilityLabel={`Photo of your drawing: ${title}`} onError={() => setFailed(true)} />
         )}
       </View>
+      {/* Held sideways, the 240 pt column scrolls so every control stays reachable at large text sizes. */}
       <ScrollView alwaysBounceVertical={false} style={wide ? styles.side : styles.below} contentContainerStyle={wide ? styles.sideContent : styles.actions}>
         {wide ? <>
           <CanvasButton glyph={XIcon} label="Close" onPress={leaveKeepsake} style={styles.close} />
           <Text variant="heading" accessibilityRole="header" numberOfLines={3} style={[styles.onDark, styles.sideTitle]}>{title}</Text>
         </> : null}
-        <CanvasButton glyph={DownloadSimpleIcon} label={saving ? 'Saving…' : 'Save to Photos'} showLabel disabled={saving || failed}
-          onPress={() => void saveToPhotos(session)} style={!wide && styles.action} />
+        <PhotoSaveButton ref={returnFocus} hold={photoSaveHold} busy={saving} disabled={failed} style={!wide && styles.action} />
         <Button label="Trace again" haptic accessibilityHint="Opens this picture on paper"
           onPress={traceAgain} style={!wide && styles.action} />
       </ScrollView>

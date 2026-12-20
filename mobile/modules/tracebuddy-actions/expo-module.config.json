@@ -1,0 +1,5 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": { "modules": ["TraceBuddyActionsModule"] },
+  "android": { "modules": ["expo.modules.tracebuddyactions.TraceBuddyActionsModule"] }
+}
