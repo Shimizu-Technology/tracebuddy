@@ -63,5 +63,14 @@ export function createArtFavoritePreference(
       await writeInQueue(value)
       return { value, revision: ++revision }
     }),
+    // Applies what the person asked for (add or remove), so a heart drawn from a stale or unknown list
+    // can never flip a saved favorite the other way. Writes nothing when the record already agrees.
+    set: (id: string, favorite: boolean) => queue(async (): Promise<PreferenceSnapshot<string[]>> => {
+      const ids = await readInQueue()
+      if (ids.includes(id) === favorite) return { value: ids, revision: ++revision }
+      const value = favorite ? [...ids, id] : ids.filter((item) => item !== id)
+      await writeInQueue(value)
+      return { value, revision: ++revision }
+    }),
   }
 }
