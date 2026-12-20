@@ -104,21 +104,24 @@ async function isImageReadable(savedUri: string, written?: string) {
   } catch { return false }
 }
 
-/** Whether a photo is known to be gone or damaged. One that can't be read for now, or that isn't in our folders, isn't. */
-async function isImageLost(savedUri: string) {
-  if (!isDrawingImageFile(rebasePracticeImageUri(savedUri, FileSystem.documentDirectory), FileSystem.documentDirectory)) return false
+/**
+ * Whether a photo is structurally known to be gone or damaged (missing, empty, truncated, invalid container, or outside
+ * our photo folders). Transient read errors and decoder rejections of structurally complete files are unknown (false).
+ */
+async function isImageLost(savedUri: string, written?: string) {
+  if (written !== undefined && !isCompleteImage(written)) return true
   try {
     const file = await photoFile(savedUri)
-    return !file || !await isCompleteImageFile(file.size, file.read)
+    return !file || (written === undefined && !await isCompleteImageFile(file.size, file.read))
   } catch { return false }
 }
 
-/** Whether a saved photo is exactly the backup's, or neither has one. A photo that can't be read isn't known to be the same. */
-async function hasImage(savedUri: string, base64: string | null) {
+/** Whether a saved photo is exactly the backup's, or neither has one. Returns 'unknown' when a read fails. */
+async function hasImage(savedUri: string, base64: string | null): Promise<boolean | 'unknown'> {
   try {
     const file = await photoFile(savedUri)
     return file && base64 !== null ? await fileHasBase64(file.size, file.read, base64) : !file && base64 === null
-  } catch { return false }
+  } catch { return 'unknown' }
 }
 
 export async function prepareDrawingBackup(legacyCanvasSize: { width: number; height: number }) {
