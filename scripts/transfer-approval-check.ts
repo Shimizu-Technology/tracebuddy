@@ -290,6 +290,23 @@ for (const [receipt, rejects] of [[restoreReceipt, false], [restoreError, true]]
   })
 }
 
+for (const [receipt, rejects] of [[restoreReceipt, false], [restoreError, true]] as const) {
+  await round2(`${receipt.title} on screen survives a brief trip out of the app until it is closed`, async () => {
+    const test = await commitTransfer('restore', receipt, rejects)
+    await test.finish()
+    assert.deepEqual(test.approval.snapshot(), { step: 'notice', id: test.id, ...receipt })
+    test.background()
+    test.foreground()
+    assert.deepEqual(test.approval.snapshot(), { step: 'notice', id: test.id, ...receipt }, 'Control Center or a call banner does not dismiss it')
+    test.approval.cancel(test.id)
+    assert.equal(test.approval.snapshot().step, 'idle')
+    test.background()
+    test.foreground()
+    assert.equal(test.approval.snapshot().step, 'idle', 'once closed it does not come back')
+    test.start()
+  })
+}
+
 await round2('a newer transfer replaces an older pending restore receipt', async () => {
   const test = await commitTransfer('restore', restoreReceipt)
   test.approval.setScope('a different screen')

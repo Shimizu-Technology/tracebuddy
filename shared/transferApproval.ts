@@ -61,7 +61,8 @@ export class TransferApproval {
   private scope: string | null = null
   private scopeVisit = 0
   private request: TransferRequest | null = null
-  private committed: { id: number; scope: string; timer: ReturnType<typeof setTimeout> } | null = null
+  // A committed transfer, or a restore result on screen: neither is dropped by a brief trip out of the app.
+  private committed: { id: number; scope: string; timer?: ReturnType<typeof setTimeout> } | null = null
   // The restore owns the write until it settles, even after the sheet or route closes.
   private restoring = false
   private pendingRestore: { id: number; scope: string; receipt: TransferReceipt; dismissedVisit: number | null } | null = null
@@ -106,6 +107,8 @@ export class TransferApproval {
     if (this.view.step !== 'idle' && this.view.id !== pending.id) return false
     this.pendingRestore = null
     this.notice(pending.id, pending.receipt)
+    // Shown once: it stays until the grown-up closes it or leaves, not just until the app loses focus.
+    this.committed = { id: pending.id, scope: pending.scope }
     return true
   }
 
