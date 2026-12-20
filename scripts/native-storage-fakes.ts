@@ -17,6 +17,7 @@ import * as practiceSource from '../mobile/src/data/practiceSource'
 import * as previousWork from '../mobile/src/data/previousWork'
 import * as storageKeys from '../mobile/src/data/storageKeys'
 import type { SavedPracticeSession } from '../mobile/practiceStorageModel'
+import { deleteFile, modificationTime, moveFile, noteWrite } from './file-times'
 import { loadHookModule } from './paper-hook-harness'
 
 export const docs = 'file:///sandbox/Documents/'
@@ -46,6 +47,8 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     moveLost?: (destination: string) => boolean
     /** The file is there but its bytes can't be read. */
     readFails?: (uri: string) => boolean
+    /** The row is there but can't be read, for example because it is too large for Android. */
+    getFails?: (key: string) => boolean
     /** Looking the file up throws. */
     infoFails?: (uri: string) => boolean
     pickerGate?: Promise<void>
@@ -63,7 +66,10 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
   const isDir = (uri: string) => [...files.keys()].some((key) => key.startsWith(uri.endsWith('/') ? uri : `${uri}/`))
   const asyncStorage = {
     getAllKeys: async () => [...kv.keys()],
-    getItem: async (key: string) => kv.get(key) ?? null,
+    getItem: async (key: string) => {
+      if (faults.getFails?.(key)) throw new Error(`injected EIO getting ${key}`)
+      return kv.get(key) ?? null
+    },
     setItem: async (key: string, value: string) => {
       if (faults.setFails?.(key)) throw new Error(`injected ENOSPC setting ${key}`)
       log.push(`set ${key} ${value}`)
@@ -82,8 +88,8 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
       await faults.readGate?.(uri)
       if (!uri.startsWith('file://')) throw new Error(`Unsupported scheme for location '${uri}'`)
       if (faults.infoFails?.(uri)) throw new Error(`injected EIO looking up ${uri}`)
-      if (files.has(uri)) return { exists: true, isDirectory: false, size: Buffer.byteLength(files.get(uri)!, isPhoto(uri) ? 'base64' : 'utf8'), uri }
-      return isDir(uri) ? { exists: true, isDirectory: true, size: 0, uri } : { exists: false, isDirectory: false, uri }
+      if (files.has(uri)) return { exists: true, isDirectory: false, size: Buffer.byteLength(files.get(uri)!, isPhoto(uri) ? 'base64' : 'utf8'), modificationTime: modificationTime(files, uri), uri }
+      return isDir(uri) ? { exists: true, isDirectory: true, size: 0, modificationTime: 1, uri } : { exists: false, isDirectory: false, uri }
     },
     readDirectoryAsync: async (uri: string) => children(uri.endsWith('/') ? uri : `${uri}/`),
     async readAsStringAsync(uri: string, options: { position?: number; length?: number } = {}) {
@@ -102,6 +108,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
       await faults.writeGate?.(uri)
       if (faults.writeFails?.(uri)) throw new Error(`injected ENOSPC writing ${uri}`)
       files.set(uri, value)
+      noteWrite(files, uri)
     },
     makeDirectoryAsync: async () => undefined,
     async copyAsync({ from, to }: { from: string; to: string }) {
@@ -109,13 +116,13 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
       if (faults.copyFails?.(to)) throw new Error(`injected ENOSPC copying to ${to}`)
       if (!files.has(from)) throw new Error(`No file ${from}`)
       files.set(to, files.get(from)!)
+      noteWrite(files, to)
     },
     async moveAsync({ from, to }: { from: string; to: string }) {
       if (faults.skipMove?.(to)) return
       for (const key of [...files.keys()]) {
         if (key === from || key.startsWith(`${from}/`)) {
-          files.set(to + key.slice(from.length), files.get(key)!)
-          files.delete(key)
+          moveFile(files, key, to + key.slice(from.length))
         }
       }
       if (faults.moveLost?.(to)) throw new Error(`injected lost acknowledgement moving to ${to}`)
@@ -123,7 +130,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     async deleteAsync(uri: string) {
       if (faults.removeFails?.(uri)) throw new Error(`injected EIO removing ${uri}`)
       const dir = uri.endsWith('/') ? uri : `${uri}/`
-      for (const key of [...files.keys()]) if (key === uri || key.startsWith(dir)) files.delete(key)
+      for (const key of [...files.keys()]) if (key === uri || key.startsWith(dir)) deleteFile(files, key)
     },
     getFreeDiskStorageAsync: async () => 1e9,
   }

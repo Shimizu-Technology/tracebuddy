@@ -1237,7 +1237,9 @@ function TraceBuddyMobile() {
               if (clearRemovedNothing(error)) {
                 // Nothing was removed: keep saving the current work as before.
                 resumePersistenceEnabledRef.current = resumePersistenceWasEnabled
-                Alert.alert('Could not clear local work', 'Nothing was removed. Check that there’s space on this device, then try Clear all again.')
+                Alert.alert('Could not clear local work', isLibraryReplayRepairError(error) && error.reason === 'clear-unreadable-drawing'
+                  ? 'A drawing couldn’t be read, so nothing was removed. Try Clear all again. If it keeps happening, restart this device and try once more.'
+                  : 'Nothing was removed. Check that there’s space on this device, then try Clear all again.')
               } else {
                 // Empty lists are authoritative only after confirmation. If the marker is damaged or
                 // unverified, wait for a fresh read before editing either list, even after Back.

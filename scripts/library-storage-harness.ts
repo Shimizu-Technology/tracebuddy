@@ -6,6 +6,7 @@ import { createPracticeImageCleanup, drawingImageUris } from '../mobile/src/data
 import { practiceImageFolder } from '../mobile/src/data/practiceSource'
 import { createPreviousWorkStorage } from '../mobile/src/data/previousWork'
 import { drawingPreferencesKey } from '../mobile/src/data/storageKeys'
+import { moveFile, statOf } from './file-times'
 
 export const documents = 'file:///sandbox/Documents/'
 const canvas = { width: 1000, height: 1000 }
@@ -13,6 +14,8 @@ const canvas = { width: 1000, height: 1000 }
 type Faults = {
   recordWriteFails?: (name: string) => boolean
   recordReadThrows?: (name: string) => boolean
+  /** Not even the size and date of any drawing file can be read. */
+  recordStatFails?: boolean
   recordDamage?: (name: string) => boolean
   recordRemoveFails?: boolean
   aliasRemoveFails?: (key: string) => boolean
@@ -87,6 +90,10 @@ export function harness() {
   const files = createDrawingRecords({
     list: async () => [...records.keys()],
     exists: async (name) => records.has(name),
+    async stat(name) {
+      if (faults.recordStatFails) throw new Error(`injected EIO looking up ${name}`)
+      return statOf(records, name)
+    },
     async read(name) {
       if (faults.recordReadThrows?.(name)) throw new Error(`injected EIO reading ${name}`)
       return records.get(name) ?? null
@@ -96,8 +103,7 @@ export function harness() {
       records.set(name, faults.recordDamage?.(name) ? JSON.stringify({ ...JSON.parse(value), strokes: [] }) : value)
     },
     async move(from, to) {
-      records.set(to, records.get(from)!)
-      records.delete(from)
+      moveFile(records, from, to)
     },
     async remove(name) {
       if (faults.recordRemoveFails) throw new Error(`injected EIO removing ${name}`)

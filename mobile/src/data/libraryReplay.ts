@@ -1,3 +1,5 @@
+import { joinClearScopes, parseClearScope, scopeIncludes } from './clearScope'
+import type { ClearScope } from './clearScope'
 import { drawingImageUris } from './practiceImageCleanup'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 
@@ -28,6 +30,8 @@ export type LibraryReplayRepairReason =
   | 'changed-input'
   | 'corrupt-clear-marker'
   | 'clear-not-started'
+  /** Like clear-not-started, because a drawing couldn't be read well enough to record it. */
+  | 'clear-unreadable-drawing'
   | 'clear-unverified'
 
 export class LibraryReplayRepairError extends Error {
@@ -192,26 +196,33 @@ export type PendingLibraryOperation = {
 const clearMarkerPath = 'clear.json'
 const clearStagingPath = 'clear.pending'
 /**
- * Replacement confirmations for a damaged clear.json. A damaged marker is never removed to make room: the new
- * confirmation publishes beside it, so some marker holds the barrier at every step.
+ * Replacement confirmations for a damaged clear.json, and later ones that cover more than it does. An existing marker is
+ * never removed to make room: the new confirmation publishes beside it, so some marker holds the barrier at every step.
  */
 const clearConfirmationFolder = 'clear-confirmations'
 
-/** The confirmed Delete all record. Its check covers every field, so torn or partial bytes never authorize removal. */
-function makeClearMarker(clearId: string) {
-  const body = { version: 1, kind: 'clear', clearId }
+/**
+ * The confirmed Delete all record. Its check covers every field, so torn or partial bytes never authorize removal.
+ * Version 2 also records what existed when it started. Version 1 has no such set and covers everything. A build that only
+ * knows version 1 reads version 2 as damaged: it removes nothing until a grown-up confirms Delete all there.
+ */
+function makeClearMarker(clearId: string, scope: ClearScope | null) {
+  const body = scope ? { version: 2, kind: 'clear', clearId, drawings: [...scope] } : { version: 1, kind: 'clear', clearId }
   return JSON.stringify({ ...body, check: digestReplayPayload(JSON.stringify(body)) })
 }
 
-function isValidClearMarker(raw: string) {
+/** Undefined when the bytes don't prove a confirmed clear. Otherwise what it covers: null is everything. */
+function parseClearMarker(raw: string): ClearScope | null | undefined {
   try {
     const parsed = JSON.parse(raw) as Record<string, unknown>
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return false
-    if (Object.keys(parsed).sort().join(',') !== 'check,clearId,kind,version') return false
-    // Exact bytes: a marker this build would write for the same ID, check included.
-    return typeof parsed.clearId === 'string' && safeOperationIdPattern.test(parsed.clearId) && raw === makeClearMarker(parsed.clearId)
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined
+    if (typeof parsed.clearId !== 'string' || !safeOperationIdPattern.test(parsed.clearId)) return undefined
+    const scope = parsed.version === 1 ? null : parseClearScope(parsed.drawings)
+    if (parsed.version !== 1 && !scope) return undefined
+    // Exact bytes: a marker this build would write for the same ID and drawings, version and check included.
+    return raw === makeClearMarker(parsed.clearId, scope) ? scope : undefined
   } catch {
-    return false
+    return undefined
   }
 }
 
@@ -230,15 +241,23 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     return paths
   }
 
-  /** Confirmed when any marker reads back exactly. A listing or read error rejects: it never counts as none. */
-  async function readClearMarker(): Promise<ClearMarkerState> {
+  /**
+   * Confirmed when any marker reads back exactly. `scope` is what the confirmed ones cover together: null is everything.
+   * A listing or read error rejects: it never counts as none.
+   */
+  async function readClear(): Promise<{ clear: ClearMarkerState; scope: ClearScope | null }> {
     const paths = await markerPaths()
+    const scopes: (ClearScope | null)[] = []
     for (const path of paths) {
       const raw = await io.read(path)
-      if (raw !== null && isValidClearMarker(raw)) return 'confirmed'
+      const scope = raw === null ? undefined : parseClearMarker(raw)
+      if (scope !== undefined) scopes.push(scope)
     }
-    return paths.length > 0 ? 'damaged' : 'none'
+    if (scopes.length > 0) return { clear: 'confirmed', scope: joinClearScopes(scopes) }
+    return { clear: paths.length > 0 ? 'damaged' : 'none', scope: null }
   }
+
+  const readClearMarker = async () => (await readClear()).clear
 
   /** Any marker, valid or not, holds new operations back. */
   async function isClearPending() {
@@ -280,9 +299,9 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
   }
 
   /** The clear decision is read first: a confirmed clear never waits on an unrelated intent. */
-  async function listPending(): Promise<{ clear: ClearMarkerState; operations: PendingLibraryOperation[] }> {
-    const clear = await readClearMarker()
-    return { clear, operations: clear === 'none' ? await listOperations() : [] }
+  async function listPending(): Promise<{ clear: ClearMarkerState; scope: ClearScope | null; operations: PendingLibraryOperation[] }> {
+    const { clear, scope } = await readClear()
+    return { clear, scope, operations: clear === 'none' ? await listOperations() : [] }
   }
 
   async function stageAndPublish(request: StageReplayRequest): Promise<LibraryReplayIntent> {
@@ -414,49 +433,83 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     }
   }
 
+  /** Stages the marker, reads it back and publishes it at `target`. */
+  async function publishMarker(target: string, marker: string) {
+    await io.remove(clearStagingPath)
+    await io.write(clearStagingPath, marker)
+    if (await io.read(clearStagingPath) !== marker) {
+      throw new LibraryReplayRepairError('clear-not-started', 'Clear marker failed readback verification')
+    }
+    await io.moveNoOverwrite(clearStagingPath, target)
+  }
+
+  /** A free path beside the existing markers. */
+  async function confirmationPath(clearId: string) {
+    const taken = new Set(await markerPaths())
+    for (let attempt = 0; ; attempt += 1) {
+      const path = `${clearConfirmationFolder}/${clearId}${attempt ? `-${attempt}` : ''}.json`
+      if (!taken.has(path)) return path
+    }
+  }
+
   /**
+   * `readScope` reads what exists now, in the same queue turn. Without it the marker covers everything. Beside an earlier
+   * marker it is told what that one covers.
    * A retry can find a clear that already removed some drawings. Keep its marker until cleanup verifies.
-   * Report clear-not-started only when we know there is no published marker. A damaged marker stays in place:
-   * its replacement publishes under its own name, so the barrier never lapses, even if the move fails.
+   * Report clear-not-started (or pass on why `readScope` failed) only when we know there is no published marker.
+   * A damaged marker stays in place: its replacement publishes under its own name, so the barrier never lapses, even if the move fails.
+   *
+   * Resolves only when verified markers cover everything `readScope` found. With an earlier clear still pending, a marker
+   * that can't be saved rejects as pending-operation: only what the earlier one covers may be removed.
    */
-  async function beginClear(clearId = `clear-${Date.now().toString(36)}`) {
-    const fail = (message: string) => new LibraryReplayRepairError('clear-not-started', message)
-    const prior = await readClearMarker().catch(async (error: unknown) => {
+  async function beginClear(readScope?: (covered?: ClearScope) => Promise<ClearScope>, clearId = `clear-${Date.now().toString(36)}`) {
+    let prior: ClearMarkerState = 'none'
+    let scope: ClearScope | null = null
+    const isCovered = (by: ClearScope | null) => !by || (scope !== null && scopeIncludes(by, scope))
+    const fail = (message: string) => new LibraryReplayRepairError(prior === 'confirmed' ? 'pending-operation' : 'clear-not-started', message)
+    const earlier = await readClear().catch(async (error: unknown) => {
       // No write has started. Only return a cached editor if a second lookup proves there is no earlier clear.
       if (!await isClearPending().catch(() => true)) throw fail('Could not check for an earlier clear')
       throw error
     })
-    if (prior === 'confirmed') return
+    prior = earlier.clear
     if (!safeOperationIdPattern.test(clearId)) throw fail('Invalid clear ID')
-    let target = clearMarkerPath
-    if (prior === 'damaged') {
-      const taken = new Set(await markerPaths())
-      let attempt = 0
-      do {
-        target = `${clearConfirmationFolder}/${clearId}${attempt ? `-${attempt}` : ''}.json`
-        attempt += 1
-      } while (taken.has(target))
+    if (prior === 'confirmed') {
+      // This confirmation also covers what was drawn since the earlier one.
+      const covered = earlier.scope
+      if (!covered) return
+      try {
+        scope = await readScope?.(covered) ?? null
+        if (isCovered(covered)) return
+        // A move can land and report a failure, or the reverse. Only what reads back counts.
+        const failure = await publishMarker(await confirmationPath(clearId), makeClearMarker(clearId, scope)).then(() => undefined, (error: unknown) => error)
+        const published = await readClear()
+        if (published.clear === 'confirmed' && isCovered(published.scope)) return
+        throw failure ?? new Error('Clear marker missing after publication')
+      } catch (error) {
+        await io.remove(clearStagingPath).catch(() => undefined)
+        throw fail(`An earlier clear is pending and this one could not be saved: ${(error as Error).message}`)
+      }
     }
+    const target = prior === 'damaged' ? await confirmationPath(clearId) : clearMarkerPath
     try {
-      await io.remove(clearStagingPath)
-      const marker = makeClearMarker(clearId)
-      await io.write(clearStagingPath, marker)
-      if (await io.read(clearStagingPath) !== marker) throw fail('Clear marker failed readback verification')
-      await io.moveNoOverwrite(clearStagingPath, target)
+      scope = await readScope?.() ?? null
+      await publishMarker(target, makeClearMarker(clearId, scope))
     } catch (error) {
       // A move can succeed before reporting failure. A failed read must leave that decision intact.
-      const published = await readClearMarker()
-      if (published === 'confirmed') return
+      const published = await readClear()
+      if (published.clear === 'confirmed' && isCovered(published.scope)) return
       await io.remove(clearStagingPath).catch(() => undefined)
-      if (published === 'damaged') throw new LibraryReplayRepairError('corrupt-clear-marker', 'Unverified clear marker')
+      if (published.clear === 'confirmed') throw new LibraryReplayRepairError('clear-unverified', 'The clear marker there covers something else')
+      if (published.clear === 'damaged') throw new LibraryReplayRepairError('corrupt-clear-marker', 'Unverified clear marker')
       throw isLibraryReplayRepairError(error) ? error : fail(`Clear marker could not be saved: ${(error as Error).message}`)
     }
-    const published = await readClearMarker()
-    if (published === 'none') {
+    const published = await readClear()
+    if (published.clear === 'none' || (published.clear === 'confirmed' && !isCovered(published.scope))) {
       // A successful move without a visible destination doesn't prove that either copy is authoritative.
-      throw new LibraryReplayRepairError('clear-unverified', 'Clear marker missing after publication')
+      throw new LibraryReplayRepairError('clear-unverified', 'Clear marker missing or different after publication')
     }
-    if (published === 'damaged') {
+    if (published.clear === 'damaged') {
       throw new LibraryReplayRepairError('corrupt-clear-marker', 'Clear marker failed readback verification')
     }
   }
@@ -480,7 +533,7 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     const valid: string[] = []
     for (const path of paths) {
       const raw = await io.read(path)
-      if (raw !== null && isValidClearMarker(raw)) valid.push(path)
+      if (raw !== null && parseClearMarker(raw) !== undefined) valid.push(path)
       else await io.remove(path)
     }
     for (const path of valid) await io.remove(path)

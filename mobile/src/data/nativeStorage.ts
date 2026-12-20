@@ -7,7 +7,7 @@ import { createDrawingRecords, drawingRecordFolder } from './drawingRecords'
 import { createDrawingToolPreference } from './drawingToolPreferences'
 import { createArtFavoritePreference } from './favoritePreference'
 import { createLibraryReplayStore, LibraryReplayRepairError, libraryReplayFolder } from './libraryReplay'
-import { practiceImageFolder } from './practiceSource'
+import { practiceImageFolder, rebasePracticeImageUri } from './practiceSource'
 import { createPreviousWorkStorage } from './previousWork'
 import { localSettingKeys } from './storageKeys'
 import type { LocalSettingKey } from './storageKeys'
@@ -21,6 +21,10 @@ const files = directory ? createDrawingRecords({
   async read(name) {
     const uri = directory + name
     return (await FileSystem.getInfoAsync(uri)).exists ? FileSystem.readAsStringAsync(uri) : null
+  },
+  async stat(name) {
+    const info = await FileSystem.getInfoAsync(directory + name)
+    return info.exists ? { size: info.size, modificationTime: info.modificationTime } : null
   },
   async write(name, value) {
     await FileSystem.makeDirectoryAsync(directory, { intermediates: true })
@@ -69,9 +73,10 @@ export const queueDrawingPreferencesOperation = createOperationQueue()
  * queue, sometimes already inside a preferences turn (a lesson restart or backup settles first), so it never
  * re-enters the preferences queue. The confirmed Delete all drains that queue before it starts.
  */
-async function clearLocalSettingsInQueue() {
-  await AsyncStorage.multiRemove(localSettingKeys)
-  const left = (await AsyncStorage.multiGet(localSettingKeys)).filter(([, value]) => value !== null)
+async function clearLocalSettingsInQueue(kept: readonly string[]) {
+  const keys = localSettingKeys.filter((key) => !kept.includes(key))
+  await AsyncStorage.multiRemove(keys)
+  const left = (await AsyncStorage.multiGet(keys)).filter(([, value]) => value !== null)
   if (left.length > 0) throw new Error('Some settings could not be removed')
 }
 
@@ -79,10 +84,19 @@ const storedImageDirectory = FileSystem.documentDirectory && `${FileSystem.docum
 
 /**
  * The stored TraceBuddy images Clear all has always removed. Part of the durable clear: the marker retires only after
- * the folder is verifiably gone, so an interruption or failure retries on the next launch.
+ * the folder is verifiably gone, so an interruption or failure retries on the next launch. Images of drawings that stay
+ * are left in it. While a drawing that stays can't be read, its images aren't known, so the clear holds before this.
  */
-async function clearStoredImagesInQueue() {
+async function clearStoredImagesInQueue(kept: readonly string[]) {
   if (!storedImageDirectory) return
+  const uris = new Set(kept.map((uri) => rebasePracticeImageUri(uri, FileSystem.documentDirectory)))
+  const listUnused = async () => (await FileSystem.getInfoAsync(storedImageDirectory)).exists
+    ? (await FileSystem.readDirectoryAsync(storedImageDirectory)).map((name) => storedImageDirectory + name).filter((uri) => !uris.has(uri)) : []
+  if ([...uris].some((uri) => uri.startsWith(storedImageDirectory))) {
+    for (const uri of await listUnused()) await FileSystem.deleteAsync(uri, { idempotent: true })
+    if ((await listUnused()).length > 0) throw new Error('Stored images could not be removed')
+    return
+  }
   await FileSystem.deleteAsync(storedImageDirectory, { idempotent: true })
   if ((await FileSystem.getInfoAsync(storedImageDirectory)).exists) throw new Error('Stored images could not be removed')
 }

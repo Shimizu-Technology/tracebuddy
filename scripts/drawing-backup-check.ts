@@ -14,6 +14,7 @@ import { artFavoritesKey, drawingPreferencesKey, legacyPracticeAutosavePrefix, p
 import { withLessonPlace } from '../mobile/src/data/lessonAttempts'
 import type { LessonChange } from '../mobile/src/data/lessonRestoreReplay'
 import { preserveLessonDrawing } from '../mobile/src/features/learn/lessonPractice'
+import { moveFile, statOf } from './file-times'
 
 const saved = (id: string, updatedAt = '2026-11-26T09:30:00.000Z'): SavedPracticeSession => ({
   ...newDrawing({
@@ -51,6 +52,7 @@ const makeStore = () => createPreviousWorkStorage({
 }, createDrawingRecords({
   list: async () => [...files.keys()],
   exists: async (name) => files.has(name),
+  stat: async (name) => statOf(files, name),
   read: async (name) => {
     if (name === failReadFile) throw nativeReadError
     return files.get(name) ?? null
@@ -65,8 +67,7 @@ const makeStore = () => createPreviousWorkStorage({
   async move(from, to) {
     if (failPublish && from.endsWith('.pending')) throw new Error('Could not publish staged drawing')
     assert.ok(files.has(from))
-    files.set(to, files.get(from)!)
-    files.delete(from)
+    moveFile(files, from, to)
   },
   async remove(name) { files.delete(name) },
 }))
