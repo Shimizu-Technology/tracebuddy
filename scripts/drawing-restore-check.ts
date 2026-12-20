@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict'
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
 import { undatedDrawingTime } from '../mobile/practiceStorageModel'
-import { DrawingRestoreWriteError, parseDrawingBackup } from '../mobile/src/data/drawingBackupModel'
+import { DrawingBackupError, DrawingRestoreWriteError, parseDrawingBackup } from '../mobile/src/data/drawingBackupModel'
 import { drawingRecordFileName } from '../mobile/src/data/drawingRecords'
 import { newDrawing } from '../mobile/src/data/drawingSession'
 import { historicalLegacyPracticeSessionId } from '../mobile/src/data/legacyPractice'
@@ -617,12 +617,14 @@ await test('a newer backup photo restored during a photo read fault keeps its ow
   const faulted = await setupOrdinary()
   faulted.faults.readFails = (uri) => uri.startsWith(uploads)
   const first = await restore(faulted, newerJson)
-  assert.deepEqual([first?.updated, first?.incomplete, first?.missingPhotos], [1, 1, 1])
+  assert.deepEqual([first?.updated, first?.skipped, first?.missingPhotos], [0, 1, 1])
   faulted.faults.readFails = undefined
-  assert.deepEqual(await photoOf(faulted), await photoOf(clean), 'The backup photo is written even when decode fails')
+  assert.deepEqual(await photoOf(faulted), { ink: ['M 1 1 L 2 2'], bytes: widePng }, 'Unverified backup photo leaves local photo untouched')
   const retry = await restore(faulted, newerJson)
-  assert.deepEqual([retry?.added, retry?.updated, retry?.unchanged, retry?.incomplete], [0, 0, 1, 0])
+  assert.deepEqual([retry?.added, retry?.updated, retry?.unchanged, retry?.skipped, retry?.incomplete], [0, 1, 0, 0, 0])
   assert.deepEqual(await photoOf(faulted), await photoOf(clean))
+  const settled = await restore(faulted, newerJson)
+  assert.deepEqual([settled?.added, settled?.updated, settled?.unchanged], [0, 0, 1])
 
   // A newer backup missing or damaging its photo must not replace a local photo that only failed to read.
   for (const broken of [null, cutOff] as const) {
@@ -655,15 +657,16 @@ await test('a newer backup photo restored during a photo read fault keeps its ow
   await restore(cleanLesson, lessonBackup)
   const faultedLesson = await setupLesson()
   faultedLesson.faults.readFails = (uri) => uri.startsWith(uploads)
-  await restore(faultedLesson, lessonBackup)
+  await assert.rejects(restore(faultedLesson, lessonBackup), (error) => error instanceof DrawingRestoreWriteError)
   faultedLesson.faults.readFails = undefined
-  const afterFault = await describe(faultedLesson)
   const retryLesson = await restore(faultedLesson, lessonBackup)
-  assert.deepEqual([retryLesson?.added, retryLesson?.updated, retryLesson?.unchanged], [0, 0, 1])
-  assert.deepEqual(await describe(faultedLesson), afterFault, 'Retry is idempotent')
+  assert.deepEqual([retryLesson?.added, retryLesson?.updated, retryLesson?.unchanged], [0, 1, 0])
   assert.deepEqual(await describe(faultedLesson), await describe(cleanLesson), 'Settles to the same library as one clean restore')
+  const settledLesson = await restore(faultedLesson, lessonBackup)
+  assert.deepEqual([settledLesson?.added, settledLesson?.updated, settledLesson?.unchanged], [0, 0, 1])
+  assert.deepEqual(await describe(faultedLesson), await describe(cleanLesson), 'Retry is idempotent')
 
-  // Unrelated newer lesson attempt with a valid photo still takes the slot during a photo read fault.
+  // Unrelated newer lesson attempt with a valid photo stays retryable during a photo read fault and settles to the clean result.
   const unrelatedBackup = await backupJson({
     drawings: [{ ...baseLesson, createdAt: june(4), updatedAt: june(5), stickers: [sticker(`${uploads}backup-shell.png`)] }],
   }, async () => ({ extension: 'png', base64: png }))
@@ -671,7 +674,8 @@ await test('a newer backup photo restored during a photo read fault keeps its ow
   await restore(cleanUnrelated, unrelatedBackup)
   const faultedUnrelated = await setupLesson()
   faultedUnrelated.faults.readFails = (uri) => uri.startsWith(uploads)
-  await restore(faultedUnrelated, unrelatedBackup)
+  await assert.rejects(restore(faultedUnrelated, unrelatedBackup), (error) => error instanceof DrawingRestoreWriteError)
+  assert.equal((await list(faultedUnrelated)).length, 1, 'Nothing staged or archived during the read fault')
   faultedUnrelated.faults.readFails = undefined
   await restore(faultedUnrelated, unrelatedBackup)
   assert.deepEqual(await describe(faultedUnrelated), await describe(cleanUnrelated), 'Unrelated newer lesson settles to the same library as one clean restore')
@@ -693,6 +697,201 @@ await test('a newer backup photo restored during a photo read fault keeps its ow
   const repairRetry = await restore(faultedLost, repairBackup)
   assert.deepEqual([repairRetry?.added, repairRetry?.updated, repairRetry?.unchanged, repairRetry?.incomplete], [0, 0, 1, 0])
   assert.deepEqual(await photoOf(faultedLost), await photoOf(cleanLost))
+})
+
+await test('PR #192 finding 1: older repair applies only approved slots, never overwriting an intact base photo or newer sticker', async () => {
+  const wideBytes = Buffer.from(png, 'base64')
+  wideBytes[19] = 2
+  const widePng = wideBytes.toString('base64')
+  const tallBytes = Buffer.from(png, 'base64')
+  tallBytes[23] = 2
+  const tallPng = tallBytes.toString('base64')
+  const sticker = (stickerId: string, uri: string) =>
+    ({ kind: 'image' as const, stickerId, label: stickerId, uri, x: 5, y: 5, width: 90, height: 90, rotation: 0, opacity: 1 })
+
+  // Codex scenario: newer drawing with intact base photo + missing sticker; older backup has different base photo + complete sticker.
+  const setupBaseAndSticker = async () => {
+    const env = nativeEnv()
+    env.files.set(`${uploads}local-base.png`, widePng)
+    await put(env, { ...photoDrawing(5, 'M 5 5 L 9 9', `${uploads}local-base.png`), stickers: [sticker('shell', `${uploads}gone-sticker.png`)] })
+    return env
+  }
+  const olderBaseBackup = await backupJson({
+    drawings: [{ ...photoDrawing(2, 'M 1 1 L 2 2', `${uploads}old-base.png`), stickers: [sticker('shell', `${uploads}old-sticker.png`)] }],
+  }, async (uri) => ({ extension: 'png', base64: uri.endsWith('old-base.png') ? png : tallPng }))
+  const readBaseAndSticker = async (env: Env) => {
+    const saved = await read(env, 'work-photo')
+    return {
+      ink: saved?.strokes.map(({ path }) => path),
+      base: env.files.get(saved?.source.uploadedImage?.uri ?? ''),
+      sticker: env.files.get(saved?.stickers[0]?.uri ?? ''),
+    }
+  }
+  const cleanBase = await setupBaseAndSticker()
+  await restore(cleanBase, olderBaseBackup)
+  const faultedBase = await setupBaseAndSticker()
+  faultedBase.faults.readFails = (uri) => uri.startsWith(uploads)
+  await restore(faultedBase, olderBaseBackup)
+  faultedBase.faults.readFails = undefined
+  await restore(faultedBase, olderBaseBackup)
+  assert.deepEqual(await readBaseAndSticker(faultedBase), await readBaseAndSticker(cleanBase))
+  assert.equal((await readBaseAndSticker(faultedBase)).base, widePng, 'Intact base photo must not be replaced by older backup photo')
+  assert.equal((await readBaseAndSticker(faultedBase)).sticker, tallPng, 'Missing sticker photo is repaired')
+
+  // CodeRabbit two-sticker scenario: local A has a newer photo (temporarily unreadable), local B is genuinely missing,
+  // and both older backup photos are temporarily unreadable.
+  const setupTwoStickers = async () => {
+    const env = nativeEnv()
+    env.files.set(`${uploads}local-a.png`, widePng)
+    await put(env, {
+      ...drawing('work-two', 'Owl', 'M 5 5 L 9 9', 1), updatedAt: june(5),
+      stickers: [sticker('a', `${uploads}local-a.png`), sticker('b', `${uploads}gone-b.png`)],
+    })
+    return env
+  }
+  const olderTwoBackup = await backupJson({
+    drawings: [{
+      ...drawing('work-two', 'Owl', 'M 1 1 L 2 2', 1), updatedAt: june(2),
+      stickers: [sticker('a', `${uploads}old-a.png`), sticker('b', `${uploads}old-b.png`)],
+    }],
+  }, async (uri) => ({ extension: 'png', base64: uri.endsWith('old-a.png') ? png : tallPng }))
+  const readTwoStickers = async (env: Env) => {
+    const saved = await read(env, 'work-two')
+    return {
+      ink: saved?.strokes.map(({ path }) => path),
+      a: env.files.get(saved?.stickers[0]?.uri ?? ''),
+      b: env.files.get(saved?.stickers[1]?.uri ?? ''),
+    }
+  }
+  const cleanTwo = await setupTwoStickers()
+  await restore(cleanTwo, olderTwoBackup)
+  const faultedTwo = await setupTwoStickers()
+  faultedTwo.faults.readFails = (uri) => uri.startsWith(uploads)
+  await restore(faultedTwo, olderTwoBackup)
+  faultedTwo.faults.readFails = undefined
+  await restore(faultedTwo, olderTwoBackup)
+  assert.deepEqual(await readTwoStickers(faultedTwo), await readTwoStickers(cleanTwo))
+  assert.equal((await readTwoStickers(faultedTwo)).a, widePng, 'Newer local sticker A stays intact')
+  assert.equal((await readTwoStickers(faultedTwo)).b, tallPng, 'Missing local sticker B is repaired')
+})
+
+await test('PR #192 finding 2: byte-identical lesson sticker restored during a read fault leaves no extra archive after retry', async () => {
+  const lessonSlot = 'lesson:simple/fish'
+  const sticker = (uri: string) => ({ kind: 'image' as const, stickerId: 'shell', label: 'Shell', uri, x: 5, y: 5, width: 90, height: 90, rotation: 0, opacity: 1 })
+  const baseLesson = { ...newDrawing({ kind: 'drawing', drawingId: 'fish', drawingName: 'Fish', drawingTheme: 'Ocean' }), sessionId: lessonSlot, title: 'Fish', createdAt: june(1), strokes: [ink('M 1 1 L 2 2')] }
+  const setupSamePhoto = async () => {
+    const env = nativeEnv()
+    env.files.set(`${uploads}local-shell.png`, png)
+    await put(env, { ...baseLesson, updatedAt: june(2), stickers: [sticker(`${uploads}local-shell.png`)] })
+    return env
+  }
+  const newerSamePhoto = await backupJson({
+    drawings: [{ ...baseLesson, updatedAt: june(3), strokes: [ink('M 1 1 L 2 2'), ink('M 3 3 L 4 4')], stickers: [sticker(`${uploads}backup-shell.png`)] }],
+  }, async () => ({ extension: 'png', base64: png }))
+  const summarize = async (env: Env) => (await list(env))
+    .map((item) => [item.sessionId, item.strokes.map(({ path }) => path), item.stickers.map((s) => env.files.get(s.uri ?? '') === png ? 'png' : 'other')])
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+
+  const clean = await setupSamePhoto()
+  await restore(clean, newerSamePhoto)
+  assert.equal((await list(clean)).length, 1, 'Clean restore updates in place without archiving')
+
+  const faulted = await setupSamePhoto()
+  faulted.faults.readFails = (uri) => uri.startsWith(uploads)
+  await assert.rejects(restore(faulted, newerSamePhoto), (error) => error instanceof DrawingRestoreWriteError)
+  assert.equal((await list(faulted)).length, 1, 'Faulted restore does not create a premature archive')
+  faulted.faults.readFails = undefined
+  await restore(faulted, newerSamePhoto)
+  assert.deepEqual(await summarize(faulted), await summarize(clean), 'Clean retry settles to only the active drawing')
+})
+
+await test('PR #192 finding 3: an unrelated lesson with an undecodable signature+IEND PNG cannot displace a readable active lesson or stage a takeover', async () => {
+  const lessonSlot = 'lesson:simple/fish'
+  const sticker = (uri: string) => ({ kind: 'image' as const, stickerId: 'shell', label: 'Shell', uri, x: 5, y: 5, width: 90, height: 90, rotation: 0, opacity: 1 })
+  const baseLesson = { ...newDrawing({ kind: 'drawing', drawingId: 'fish', drawingName: 'Fish', drawingTheme: 'Ocean' }), sessionId: lessonSlot, title: 'Fish', createdAt: june(1), strokes: [ink('M 1 1 L 2 2')] }
+  // PNG signature + IEND only (20 bytes, no IHDR or image data): passes truncation check, rejected by Image.getSize.
+  const noIhdrPng = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+    0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+  ]).toString('base64')
+  assert.equal(isCompleteImage(noIhdrPng), true)
+
+  const env = nativeEnv()
+  env.files.set(`${uploads}local-shell.png`, png)
+  await put(env, { ...baseLesson, updatedAt: june(2), stickers: [sticker(`${uploads}local-shell.png`)] })
+  const badAttempt = await backupJson({
+    drawings: [{ ...baseLesson, createdAt: june(4), updatedAt: june(5), strokes: [ink('M 8 8 L 9 9')], stickers: [sticker(`${uploads}bad-shell.png`)] }],
+  }, async () => ({ extension: 'png', base64: noIhdrPng }))
+
+  // Even without any read fault, the undecodable PNG must not displace the readable active lesson.
+  await restore(env, badAttempt)
+  assert.equal((await read(env, lessonSlot))?.createdAt, june(1), 'Readable active lesson stays in the slot')
+  assert.equal(env.files.get((await read(env, lessonSlot))?.stickers[0]?.uri ?? ''), png)
+  // Relaunch and retry to confirm no journal takeover was staged.
+  const relaunched = nativeEnv(env)
+  await restore(relaunched, badAttempt)
+  assert.equal((await read(relaunched, lessonSlot))?.createdAt, june(1), 'Active lesson stays in the slot across relaunch and retry')
+})
+
+await test('PR #192 finding 4: a photo read fault never revives a Recently Deleted undated legacy upload', async () => {
+  const env = nativeEnv()
+  const uploadUri = `${uploads}deleted-legacy.png`
+  env.files.set(uploadUri, png)
+  const legacyUpload = undatedPhoto(uploadUri)
+  await put(env, legacyUpload)
+  const backup = await photoBackup(legacyUpload, png)
+  assert.equal(await env.library.deleteDrawing(legacyUpload.sessionId), true)
+  assert.equal((await list(env)).length, 0)
+
+  env.faults.readFails = (uri) => uri.startsWith(uploads)
+  await assert.rejects(restore(env, backup), (error) => error instanceof DrawingBackupError && error.reason === 'unreadable-deleted')
+  assert.equal((await list(env)).length, 0, 'Recently Deleted upload is never revived during a read fault')
+
+  env.faults.readFails = undefined
+  const clean = await restore(env, backup)
+  assert.deepEqual([clean?.added, clean?.recentlyDeleted], [0, 1])
+  assert.equal((await list(env)).length, 0)
+})
+
+await test('PR #192 hunk coverage: lesson photo loss cache (:445) and cut-off backup photo under read fault (:461)', async () => {
+  const lessonSlot = 'lesson:simple/fish'
+  const sticker = (uri: string) => ({ kind: 'image' as const, stickerId: 'shell', label: 'Shell', uri, x: 5, y: 5, width: 90, height: 90, rotation: 0, opacity: 1 })
+  const baseLesson = { ...newDrawing({ kind: 'drawing', drawingId: 'fish', drawingName: 'Fish', drawingTheme: 'Ocean' }), sessionId: lessonSlot, title: 'Fish', createdAt: june(1), strokes: [ink('M 1 1 L 2 2')] }
+
+  // :445 — caching isLost(uri) avoids re-reading a cut-off local lesson sticker across identifyPhotos and reconcile.
+  const cachedEnv = nativeEnv()
+  const cutUri = `${uploads}cut-local.png`
+  cachedEnv.files.set(cutUri, cutOff)
+  await put(cachedEnv, { ...baseLesson, updatedAt: june(2), stickers: [sticker(cutUri)] })
+  const repairLesson = await backupJson({
+    drawings: [{ ...baseLesson, updatedAt: june(3), stickers: [sticker(`${uploads}whole.png`)] }],
+  }, async () => ({ extension: 'png', base64: png }))
+  await restore(cachedEnv, repairLesson)
+  const localReads = cachedEnv.photoReads.filter(({ uri }) => uri === cutUri).length
+  assert.equal(localReads, 2, 'Cut-off local sticker is read once for isReadable and once for cached isLost')
+
+  // :461 — a cut-off backup sticker under a photo read fault is still known lost (null in photos),
+  // so restoring it over a readable local lesson with the same marks leaves no bogus archive.
+  const setupReadable = async () => {
+    const env = nativeEnv()
+    env.files.set(`${uploads}local-shell.png`, png)
+    await put(env, { ...baseLesson, updatedAt: june(2), stickers: [sticker(`${uploads}local-shell.png`)] })
+    return env
+  }
+  const cutBackup = await backupJson({
+    drawings: [{ ...baseLesson, updatedAt: june(3), stickers: [sticker(`${uploads}cut-backup.png`)] }],
+  }, async () => ({ extension: 'png', base64: cutOff }))
+  const cleanCut = await setupReadable()
+  await restore(cleanCut, cutBackup)
+  assert.equal((await list(cleanCut)).length, 1)
+
+  const faultedCut = await setupReadable()
+  faultedCut.faults.readFails = (uri) => uri.startsWith(uploads)
+  await restore(faultedCut, cutBackup)
+  faultedCut.faults.readFails = undefined
+  assert.equal((await list(faultedCut)).length, 1, 'Cut-off backup photo does not spawn an extra archive under a read fault')
+  await restore(faultedCut, cutBackup)
+  assert.equal((await list(faultedCut)).length, 1)
 })
 
 await test('a newer backup repairs a missing photo even when a sticker it adds has none', async () => {

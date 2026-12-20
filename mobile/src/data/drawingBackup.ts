@@ -90,6 +90,10 @@ async function photoFile(savedUri: string) {
   return { uri, size: info.size, read }
 }
 
+function canDecodeImage(uri: string) {
+  return new Promise<boolean>((resolve) => Image.getSize(uri, (width, height) => resolve(width > 0 && height > 0), () => resolve(false)))
+}
+
 /**
  * Whether the whole picture is there. Image.getSize rejects bytes that aren't a picture but reads only the header, so the
  * file is also checked to its end. Not expo-image's loader: it keeps its own disk copy, which could outlive a deleted photo.
@@ -98,7 +102,7 @@ async function isImageReadable(savedUri: string, written?: string) {
   try {
     const file = await photoFile(savedUri)
     if (!file || !(written === undefined ? await isCompleteImageFile(file.size, file.read) : isCompleteImage(written))) return false
-    return await new Promise<boolean>((resolve) => Image.getSize(file.uri, (width, height) => resolve(width > 0 && height > 0), () => resolve(false)))
+    return await canDecodeImage(file.uri)
   } catch { return false }
 }
 
@@ -108,16 +112,21 @@ async function isImageLost(savedUri: string, written?: string) {
   if (!isDrawingImageFile(rebasePracticeImageUri(savedUri, FileSystem.documentDirectory), FileSystem.documentDirectory)) return false
   try {
     const file = await photoFile(savedUri)
-    return !file || (written === undefined && !await isCompleteImageFile(file.size, file.read))
+    if (!file) return true
+    if (written === undefined && !await isCompleteImageFile(file.size, file.read)) return true
+    if (await canDecodeImage(file.uri)) return false
+    // Decoding failed: read one byte to distinguish an undecodable file from a transient I/O read failure.
+    await file.read(0, 1)
+    return true
   } catch { return false }
 }
 
-/** Whether a saved photo is exactly the backup's, or neither has one. A photo that can't be read isn't known to be the same. */
-async function hasImage(savedUri: string, base64: string | null) {
+/** Whether a saved photo is exactly the backup's, or neither has one. Returns 'unknown' when a read fails. */
+async function hasImage(savedUri: string, base64: string | null): Promise<boolean | 'unknown'> {
   try {
     const file = await photoFile(savedUri)
     return file && base64 !== null ? await fileHasBase64(file.size, file.read, base64) : !file && base64 === null
-  } catch { return false }
+  } catch { return 'unknown' }
 }
 
 export async function prepareDrawingBackup(legacyCanvasSize: { width: number; height: number }) {
