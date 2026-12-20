@@ -1,7 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { RefObject } from 'react'
 import {
-  Alert,
   Image,
   Linking,
   Platform,
@@ -11,7 +10,6 @@ import {
   Text,
   View,
 } from 'react-native'
-import * as Print from 'expo-print'
 import { StatusBar } from 'expo-status-bar'
 import { SvgXml } from 'react-native-svg'
 import { captureRef, releaseCapture } from 'react-native-view-shot'
@@ -20,6 +18,8 @@ import type { Drawing } from '@tracebuddy/shared'
 import TraceBuddyARView from '../../../modules/tracebuddy-ar/src/TraceBuddyARView'
 import type { TraceBuddyARViewProps } from '../../../modules/tracebuddy-ar/src/TraceBuddyAR.types'
 import { holdsARPlacement, isTraceBuddyARSupported } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
+import { nativeWorksheetTransfer } from '../transfers/nativeWorksheetTransfer'
+import { transferHold, useNativeTransfer } from '../transfers/useNativeTransfer'
 import { nextARViewKey } from '../paper/useStickPlacement'
 import {
   answersARPlaceRequest,
@@ -272,13 +272,13 @@ function ARTraceSession(props: Props) {
     setOffsetY(nextMode === 'marker' ? page.heightMeters / 2 - 0.025 : 0)
   }, [page.heightMeters, page.widthMeters, resetPlacement])
 
-  const printMarker = useCallback(async () => {
-    try {
-      await Print.printAsync({ html: `<!doctype html><html><body style="font-family:-apple-system;margin:20mm;color:#18243a"><h1>TraceBuddy Paper Lock marker</h1><p>Print at 100% scale. Cut out the 50 mm square. Align its top edge with the paper’s top edge and leave a 15 mm gap between its right edge and the paper’s left edge. Keep the printed top upright.</p><div style="width:50mm;height:50mm">${markerSvg}</div><p>Keep the entire marker visible to the camera while tracing. Marker Lock tries to follow the marker. Attach it to the page and check alignment after any movement.</p></body></html>` })
-    } catch {
-      Alert.alert('Could not print marker', 'Try again, or use Surface Lock without a marker.')
-    }
-  }, [])
+  const childModeActive = childRequest === placeRequest && childModeReady
+  const markerTransfer = useNativeTransfer(
+    setupComplete && permissionGranted && controlsOpen && !childModeActive && placementMode === 'marker' ? 'paper lock marker' : null,
+  )
+  const requestMarker = (tag: number | null) => markerTransfer.start(tag, nativeWorksheetTransfer(
+    'print', 'paper-lock-marker', '50 mm TraceBuddy Paper Lock marker', `<!doctype html><html><body style="font-family:-apple-system;margin:20mm;color:#18243a"><h1>TraceBuddy Paper Lock marker</h1><p>Print at 100% scale. Cut out the 50 mm square. Align its top edge with the paper’s top edge and leave a 15 mm gap between its right edge and the paper’s left edge. Keep the printed top upright.</p><div style="width:50mm;height:50mm">${markerSvg}</div><p>Keep the entire marker visible to the camera while tracing. Marker Lock tries to follow the marker. Attach it to the page and check alignment after any movement.</p></body></html>`, true,
+  ))
 
   const requestCamera = useCallback(async () => {
     if (!canAskPermissionAgain) {
@@ -333,10 +333,9 @@ function ARTraceSession(props: Props) {
     )
   }
 
-  const childModeActive = childRequest === placeRequest && childModeReady
-
   return (
     <View style={styles.shell}>
+      {markerTransfer.sheet}
       <StatusBar style="light" hidden={childModeActive} />
       <GuideTexture key={guideKey} captureTarget={captureTarget} pagePreset={pagePreset} selectedDrawing={selectedDrawing} uploadedImage={uploadedImage} onReady={handleCaptureReady} onError={() => { if (expectedGuide.current.key === guideKey) setCaptureErrorKey(guideKey) }} />
       {guideUri ? (
@@ -400,7 +399,7 @@ function ARTraceSession(props: Props) {
                 <ARControlButton label="Surface Lock" selected={placementMode === 'surface'} onPress={() => changePlacementMode('surface')} />
                 <ARControlButton label="Marker Lock" selected={placementMode === 'marker'} onPress={() => changePlacementMode('marker')} />
               </View>
-              {placementMode === 'marker' ? <Pressable style={styles.markerButton} onPress={() => { void printMarker() }} accessibilityRole="button"><Text style={styles.markerButtonText}>Print the 50 mm Paper Lock marker</Text></Pressable> : <Text style={styles.modeNote}>Surface Lock stays on the table and cannot detect a covered or moved page. Stay with your child; stop if the page is hidden, and reset if it moves.</Text>}
+              {placementMode === 'marker' ? <Pressable style={styles.markerButton} {...transferHold('Print the 50 mm Paper Lock marker', requestMarker)} accessibilityRole="button"><Text style={styles.markerButtonText}>Hold to print the 50 mm Paper Lock marker</Text></Pressable> : <Text style={styles.modeNote}>Surface Lock stays on the table and cannot detect a covered or moved page. Stay with your child; stop if the page is hidden, and reset if it moves.</Text>}
               <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.presetRow} accessibilityLabel="Paper size">
                 {(Object.keys(arPagePresets) as ARPagePreset[]).map((preset) => <ARControlButton key={preset} label={arPagePresets[preset].label} selected={pagePreset === preset} onPress={() => { if (preset === pagePreset) return; const nextPage = arPagePresets[preset]; resetPlacement(); setGuideCapture(null); setCaptureReadyKey(null); setCaptureErrorKey(null); setCaptureAttempt((value) => value + 1); expectedGuide.current.uri = null; setPagePreset(preset); if (placementMode === 'marker') { setOffsetX(nextPage.widthMeters / 2 + 0.04); setOffsetY(nextPage.heightMeters / 2 - 0.025) } }} />)}
               </ScrollView>
@@ -456,7 +455,7 @@ const styles = StyleSheet.create({
   controlButtonSelected: { backgroundColor: colors.ink, borderColor: colors.ink },
   controlButtonText: { color: colors.ink, fontSize: 12, fontWeight: '900', textAlign: 'center' },
   controlButtonTextSelected: { color: '#fff' },
-  markerButton: { minHeight: 46, borderRadius: 16, paddingHorizontal: 14, backgroundColor: '#EAF5FB', alignItems: 'center', justifyContent: 'center' },
+  markerButton: { minHeight: 48, borderRadius: 16, paddingHorizontal: 14, paddingVertical: 8, backgroundColor: '#EAF5FB', alignItems: 'center', justifyContent: 'center' },
   markerButtonText: { color: colors.ink, fontSize: 13, fontWeight: '900' },
   modeNote: { color: colors.muted, fontSize: 12, lineHeight: 17, fontWeight: '700' },
   presetRow: { gap: 8 },

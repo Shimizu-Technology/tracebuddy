@@ -401,7 +401,7 @@ await check('drawn copy saves, reopens with marks and full-opacity base photo, h
 })
 
 // 6. Single-file image reference counting: deleting original keeps copy's photo; deleting copy keeps original's; deleting both cleans up.
-await check('deleting original keeps copy image, deleting copy keeps original image, deleting both cleans up', async () => {
+await check('deleting original keeps copy image, deleting copy keeps original image, deleting both keeps it for Recently Deleted', async () => {
   const keepsake = makeSampleKeepsake()
   const drawnCopy: SavedPracticeSession = { ...makePaperCopyDrawing(keepsake), strokes: [sampleStroke] }
 
@@ -460,7 +460,13 @@ await check('deleting original keeps copy image, deleting copy keeps original im
   const remaining = await realLibrary.readDrawing(drawnCopy.sessionId)
   assert.ok(remaining && isPaperCopy(remaining) && remaining.strokes.length === 1)
   assert.equal(await realLibrary.deleteDrawing(drawnCopy.sessionId), true)
-  assert.equal(env.files.has(keepsakePhotoUri), false, 'deleting the last reference removes the photo')
+  // Both are in Recently Deleted (#107) and can come back, so their photo stays until nothing can need it.
+  assert.ok(env.files.has(keepsakePhotoUri), 'the photo of drawings in Recently Deleted stays')
+  const { items } = await realLibrary.readRecentlyDeleted()
+  assert.deepEqual(items.map(({ session }) => session.sessionId).sort(), [keepsake.sessionId, drawnCopy.sessionId].sort())
+  for (const { key } of items) assert.equal(await realLibrary.restoreDeletedDrawing(key), 'restored')
+  for (const { sessionId } of items.map(({ session }) => session)) assert.ok((await realLibrary.readDrawing(sessionId)), 'both are back')
+  assert.ok(env.files.has(keepsakePhotoUri), 'the photo is there for both')
 })
 
 // 7. Backup and restore round trip: photo stored once, both original and copy survive, marks survive, and copy-only survives.

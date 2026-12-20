@@ -3,12 +3,13 @@ import * as FileSystem from 'expo-file-system/legacy'
 import * as Sharing from 'expo-sharing'
 import { Image, Platform } from 'react-native'
 
+import type { TransferCommit } from '../../../shared/transferApproval'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import {
   buildDrawingBackup, DrawingBackupError, isDrawingImageFile, maxDrawingBackupBytes,
   mergeDrawingBackup, mergeDrawingBackupSettings, parseDrawingBackup, readDrawingBackupImage,
 } from './drawingBackupModel'
-import type { DrawingBackupSettings } from './drawingBackupModel'
+import type { DrawingBackup, DrawingBackupSettings } from './drawingBackupModel'
 import { cleanupDrawingImagesInQueue } from './drawingImageFiles'
 import { parseLegacyFavoritePreferences } from './favoritePreference'
 import { fileHasBase64, isCompleteImage, isCompleteImageFile } from './imageCompleteness'
@@ -118,9 +119,7 @@ async function hasImage(savedUri: string, base64: string | null) {
   } catch { return false }
 }
 
-export async function shareDrawingBackup(legacyCanvasSize: { width: number; height: number }) {
-  const cache = FileSystem.cacheDirectory
-  if (!cache || !await Sharing.isAvailableAsync()) throw new Error('File sharing is unavailable')
+export async function prepareDrawingBackup(legacyCanvasSize: { width: number; height: number }) {
   const backup = await previousWorkStorage.queuePreviousWorkWrite(async () => {
     await previousWorkStorage.migrateLegacyPracticeAutosavesInQueue(legacyCanvasSize, () => true, true)
     return queueDrawingPreferencesOperation(async () => {
@@ -136,41 +135,73 @@ export async function shareDrawingBackup(legacyCanvasSize: { width: number; heig
     })
   })
 
-  const directory = `${cache}drawing-backup-${createPracticeSessionId()}/`
   const date = new Date()
   const day = [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((part) => String(part).padStart(2, '0')).join('-')
-  const uri = `${directory}TraceBuddy-drawings-${day}.json`
+  const json = JSON.stringify(backup)
+  return {
+    id: createPracticeSessionId(),
+    name: `TraceBuddy-drawings-${day}.json`,
+    count: backup.drawings.length,
+    missingPhotos: backup.images.filter((image) => image.base64 === null).length,
+    json,
+  }
+}
+
+export async function shareDrawingBackup(backup: Awaited<ReturnType<typeof prepareDrawingBackup>>, commit: TransferCommit) {
+  const cache = FileSystem.cacheDirectory
+  if (!cache || !await Sharing.isAvailableAsync()) throw new Error('File sharing is unavailable')
+  const directory = `${cache}drawing-backup-${backup.id}/`
+  const uri = `${directory}${backup.name}`
   try {
     await FileSystem.makeDirectoryAsync(directory, { intermediates: true })
-    await FileSystem.writeAsStringAsync(uri, JSON.stringify(backup))
+    await FileSystem.writeAsStringAsync(uri, backup.json)
     const info = await FileSystem.getInfoAsync(uri)
     if (!info.exists || info.isDirectory) throw new Error('Backup file is unavailable')
     if (info.size > maxDrawingBackupBytes) throw new DrawingBackupError('too-large')
+    if (!commit()) return null
     await Sharing.shareAsync(uri, { mimeType: 'application/json', UTI: 'public.json', dialogTitle: 'Back up drawings' })
-    return { missingPhotos: backup.images.filter((image) => image.base64 === null).length }
+    return { missingPhotos: backup.missingPhotos }
   } finally {
     await FileSystem.deleteAsync(directory, { idempotent: true }).catch(() => undefined)
   }
 }
 
-export async function pickAndRestoreDrawingBackup() {
+/** The format has no creation timestamp. Use the generated filename or the file provider’s modification date. */
+export function drawingBackupDate(name: string, lastModified: number | undefined) {
+  const day = /^TraceBuddy-drawings-(\d{4}-\d{2}-\d{2})(?:[ .(]|$)/i.exec(name)?.[1]
+  const date = day ? new Date(`${day}T12:00:00Z`) : null
+  if (date && Number.isFinite(date.valueOf()) && date.toISOString().startsWith(day!)) {
+    return `Backup dated ${date.toLocaleDateString(undefined, { dateStyle: 'long', timeZone: 'UTC' })}`
+  }
+  const modified = lastModified ? new Date(lastModified) : null
+  return modified && Number.isFinite(modified.valueOf())
+    ? `File modified ${modified.toLocaleDateString(undefined, { dateStyle: 'long' })}`
+    : 'Backup date unavailable'
+}
+
+export async function pickDrawingBackup(isCurrent: () => boolean) {
   // iOS already imports a private copy in its picker. Android's content URI
   // may need the Expo cache copy before the file can be inspected and read.
   const picked = await DocumentPicker.getDocumentAsync({ type: 'application/json', copyToCacheDirectory: Platform.OS !== 'ios' })
   if (picked.canceled) return null
 
-  const { uri, size } = picked.assets[0]
-  let backup
+  const { uri, name, size, lastModified } = picked.assets[0]
   try {
+    if (!isCurrent()) return null
     if (size !== undefined && size > maxDrawingBackupBytes) throw new DrawingBackupError('too-large')
     const info = await FileSystem.getInfoAsync(uri)
     if (!info.exists || info.isDirectory || info.size === 0) throw new DrawingBackupError('invalid')
     if (info.size > maxDrawingBackupBytes) throw new DrawingBackupError('too-large')
-    backup = parseDrawingBackup(await FileSystem.readAsStringAsync(uri))
+    const raw = await FileSystem.readAsStringAsync(uri)
+    if (!isCurrent()) return null
+    const backup = parseDrawingBackup(raw)
+    return { id: createPracticeSessionId(), name, date: drawingBackupDate(name, lastModified), backup }
   } finally {
     await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined)
   }
+}
 
+export async function restoreDrawingBackup(backup: DrawingBackup, commit: TransferCommit) {
   const root = FileSystem.documentDirectory
   if (!root) throw new Error('App storage is unavailable')
   const directories = { drawing: `${root}${practiceImageFolder}/`, keepsake: `${root}${keepsakeImageFolder}/` }
@@ -178,6 +209,7 @@ export async function pickAndRestoreDrawingBackup() {
     // Admission comes first, inside both queues, before any drawing, image or setting is written or a favorite list
     // is migrated: even a backup with no drawings waits while a clear or any other library work is unfinished.
     await previousWorkStorage.admitLibraryInQueue()
+    if (!commit()) return null
     const imageCandidates = new Set<string>()
     try {
       return await mergeDrawingBackup(backup, {

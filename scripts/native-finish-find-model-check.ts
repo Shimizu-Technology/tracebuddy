@@ -135,7 +135,7 @@ for (const phase of ['cleanup', 'write'] as const) {
     const finishing = done()
     await flush()
     assert.ok(!events.includes('keepsake') && !events.includes('haptic'), 'Pending storage cannot finish')
-    if (interruption === 'clear') assert.equal(await callback('clearPracticeStrokes', bindings)(snapshot(old.strokes, []), () => true), 'done')
+    if (interruption === 'clear') assert.equal(await callback('clearPracticeStrokes', bindings)(snapshot(old.strokes, []), null, () => true), 'done')
     if (interruption === 'navigation') {
       const beforeLeave = events.length
       await callback('leavePractice', bindings)(() => { events.push('navigate') })

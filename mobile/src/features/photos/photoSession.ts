@@ -32,6 +32,7 @@ export type PhotoSessionEnv<V> = {
 // whichever screen asked. Seeded from the clock (microseconds, exact as a double) so it keeps increasing even if a
 // JavaScript reload kept the same native module.
 let watchOrder = Date.now() * 1000
+export const nextSurfaceWatchOrder = () => ++watchOrder
 // About ten seconds of frames for the sheet's window to be watched with focus.
 const watchTries = 600
 
@@ -101,7 +102,7 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
     // rejected call, or no ready watch within about ten seconds, stops the flow.
     watchSurface: (flowId) => {
       if (!native?.watch) return
-      const order = ++watchOrder
+      const order = nextSurfaceWatchOrder()
       watchedFlow = flowId
       let tries = 0
       const attempt = () => {

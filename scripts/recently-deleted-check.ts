@@ -880,6 +880,7 @@ await test('the check can be left by its button, Back and the screen reader’s 
 
 await test('while the check is open, nothing else in the More sheet works and it can’t be dismissed', async () => {
   const states: RemovalState[] = [{ step: 'idle' }, ...sheetStates]
+  const owners: string[] = []
   for (const state of states) {
     const runtime = createHookRuntime()
     let prevented: unknown
@@ -902,8 +903,9 @@ await test('while the check is open, nothing else in the More sheet works and it
     // A press that was already on its way when the check opened.
     await (controls.find(({ props }) => props.label === 'Trace on paper instead')!.props.onPress as () => unknown)()
     assert.equal(acted, locked ? 0 : 1, state.step)
-    assert.ok(items[0].includes('cat'), 'the check belongs to this drawing')
+    owners.push(...items)
   }
+  assert.ok(owners.every((item) => item.includes('cat')), 'the check belongs to this drawing')
 })
 
 await test('a check ends when the drawing on the screen, or its version of the work, is another one', async () => {
@@ -922,7 +924,7 @@ await test('a check ends when the drawing on the screen, or its version of the w
   runtime.render(useRemovalCheck, 'cat-2')
   assert.deepEqual([still!(), flow.state.step], [false, 'idle'])
   // App.tsx is too large to mount here: its Clear drawing names the drawing and the generation of the work.
-  assert.match(readFileSync('mobile/App.tsx', 'utf8'), /clearCheck = useRemovalCheck\(`[^`]*\$\{photoSessionId\}[^`]*\$\{workOperationGeneration\}`\)/)
+  assert.ok(/clearCheck = useRemovalCheck\(`[^`]*\$\{photoSessionId\}[^`]*\$\{workOperationGeneration\}`\)/.test(readFileSync('mobile/App.tsx', 'utf8')), 'Clear drawing’s check names its drawing')
 })
 
 await test('at 320 to 1280 px and up to the largest text, the check’s buttons and the list’s tiles fit', () => {

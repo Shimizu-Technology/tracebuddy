@@ -2,7 +2,7 @@
 // Holding the button only opens it. Every way out but the decision leaves the drawing as it was, and the next time starts
 // with a new question. No React Native imports, so the scripts drive this in Node.
 import { createGrownUpQuestion } from '../photos/photoSaveFlow'
-import type { GrownUpQuestion } from '../photos/photoSaveFlow'
+import type { GrownUpQuestion } from '../../../../shared/approvalItem'
 
 /** `changed`: the drawing isn't the one that was approved any more. `full`: there is no space to keep it. */
 export type RemovalProblem = 'failed' | 'full' | 'changed'
