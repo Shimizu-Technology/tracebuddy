@@ -142,6 +142,18 @@ await test('a clear that never started keeps saving resume as before', async () 
   assert.equal(app.state.resumeWrites.length, 1, 'Persistence resumes after a proven precommit failure')
 })
 
+await test('a drawing that can\'t be read never sends the grown-up to look for space', async () => {
+  const app = screen()
+  app.h.faults.recordReadThrows = () => true
+  app.h.faults.recordStatFails = true
+  await app.confirmClear()
+  assert.equal(app.state.alerts.length, 1)
+  assert.match(app.state.alerts[0].detail ?? '', /drawing couldn’t be read, so nothing was removed/)
+  assert.doesNotMatch(app.state.alerts[0].detail ?? '', /space/)
+  assert.equal(app.h.replayFiles.size, 0)
+  assert.equal(app.state.resumeWrites.length, 1, 'the original editor stays, as when the marker can\'t be saved')
+})
+
 await test('an initial marker lookup failure never promises that Retry will delete drawings', async () => {
   const app = screen()
   let lookups = 0
