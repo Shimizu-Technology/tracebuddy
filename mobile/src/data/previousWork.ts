@@ -251,6 +251,7 @@ export function createPreviousWorkStorage(
     readRecord: (id) => readRecordRawInQueue(id, false),
     listIds: listSessionIdsInQueue,
     writeVerified: writeVerifiedInQueue,
+    removeRecordVerified: removeRecordVerifiedInQueue,
     photoFiles: options.photoFiles,
   })
 

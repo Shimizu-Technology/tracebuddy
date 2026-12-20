@@ -608,8 +608,12 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       if (kind === 'older again' && drawing) {
         // That app takes any archive with this ID for this drawing. What it loses there is not this app's to keep.
         const archive = await storage.readPreviousWorkSession(lessonArchiveId(drawing)).catch(() => null)
+        const tornSlot = device.torn.has(slotId)
         if (archive) takes(drawing)
         await app.lessons.restartSavedLesson(fish, drawing, () => true)
+        if (!archive && tornSlot && device.files.get(fileOf(slotId)) !== '{torn' && device.kept.some((item) => covers(item, drawing))) {
+          takes(drawing)
+        }
       }
       if (kind === 'older color') {
         const archives = (await storage.loadPreviousWorkSessions().catch(() => []))
