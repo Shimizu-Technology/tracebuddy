@@ -4,7 +4,7 @@ import { pictureRouteParams } from './paperPicture'
 import type { PaperParams } from './paperPicture'
 
 /** The app's stack, as far as this decision needs it. */
-export type AppStack = { index: number; routes: readonly { name: string }[] }
+export type AppStack = { index: number; routes: readonly { name: string; params?: object }[] }
 
 /**
  * Where "Draw on the screen instead" goes, as an action for the app's stack (On paper's routes are one group

@@ -1,5 +1,5 @@
 import { useEffect } from 'react'
-import { AccessibilityInfo, StyleSheet, View } from 'react-native'
+import { AccessibilityInfo, StyleSheet, useWindowDimensions, View } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { Button } from '../../ui/Button'
@@ -11,13 +11,23 @@ import { paperTheme } from './paperTheme'
 
 export type CameraAccess = 'ask' | 'denied' | 'unavailable'
 
+/** Drawing the same picture without the camera (see cameraFreeOptions). */
+export type CameraFree = {
+  /** A drawing started On paper: on screen means going back to it. */
+  fromDrawing: boolean
+  /** `open`: this picture has step cards. `used`: the drawing underneath already came from them. */
+  steps: 'open' | 'none' | 'used'
+  onDraw: () => void
+  onSteps: () => void
+}
+
 type Props = {
   access: CameraAccess
   reduceMotion: boolean
   onAllow: () => void
   onOpenSettings: () => void
-  /** Left out where there is no Draw route (the 2.0 flag is off): the option is hidden. */
-  onDrawOnScreen?: () => void
+  /** Left out where there is no Draw route (the 2.0 flag is off): the options are hidden. */
+  cameraFree?: CameraFree
 }
 
 const copy: Record<CameraAccess, { title: string; line: string }> = {
@@ -31,7 +41,7 @@ const copy: Record<CameraAccess, { title: string; line: string }> = {
   },
   unavailable: {
     title: 'The camera didn’t start',
-    line: 'Close other camera apps and try again, or draw on the screen.',
+    line: 'Close other camera apps and try again.',
   },
 }
 
@@ -44,20 +54,48 @@ function useAnnounce(text: string) {
 // sizes in a short landscape card a pinned footer could take all the room and push the way out of sight.
 // Reading order stays title, explanation, then actions.
 
-/** Explains the camera in one sentence before the system asks, and offers a way forward if it stays off. */
-export function PermissionCard({ access, reduceMotion, onAllow, onOpenSettings, onDrawOnScreen }: Props) {
+/**
+ * Explains the camera in one sentence before the system asks, and always offers the same picture without it.
+ * Once the family has said no, drawing comes first and Settings last: nothing here asks again.
+ */
+export function PermissionCard({ access, reduceMotion, onAllow, onOpenSettings, cameraFree }: Props) {
+  const insets = useSafeAreaInsets()
+  const { width, height, fontScale } = useWindowDimensions()
   const { title, line } = copy[access]
+  const denied = access === 'denied'
+  // Sideways there is little height: the two ways to draw share a row, unless large text needs the width.
+  const sideBySide = width > height && fontScale < theme.layout.stackedHeaderFontScale && cameraFree?.steps === 'open'
   useAnnounce(title)
+
+  const draw = cameraFree ? (
+    <View style={[styles.actions, sideBySide && styles.row]}>
+      <Button label={cameraFree.fromDrawing ? 'Back to your drawing' : 'Draw on the screen'} variant={denied ? 'primary' : 'secondary'} target="adult"
+        onPress={cameraFree.onDraw} style={sideBySide && styles.half} />
+      {cameraFree.steps === 'open' ? (
+        <Button label="Follow step cards" variant="secondary" target="adult" accessibilityHint="Shows how to draw it one step at a time, without the camera"
+          onPress={cameraFree.onSteps} style={sideBySide && styles.half} />
+      ) : null}
+      {cameraFree.steps === 'none' ? <Text variant="small" tone="muted">This picture doesn’t have step cards.</Text> : null}
+    </View>
+  ) : null
+
   return (
-    <BottomCard reduceMotion={reduceMotion} accessibilityLabel={title}>
+    // Nothing behind this card needs to stay in view, only Close above it.
+    <BottomCard reduceMotion={reduceMotion} accessibilityLabel={title}
+      maxHeight={Math.max(0, height - insets.top - insets.bottom - paperTheme.size.topButton - theme.space.xl)}>
       <Text variant="heading" accessibilityRole="header">{title}</Text>
+      {denied && cameraFree
+        ? <Text tone="muted">{cameraFree.fromDrawing ? 'That’s okay. Your drawing is right where you left it.' : 'That’s okay. You can still draw this picture.'}</Text>
+        : null}
+      {denied ? draw : null}
       <Text tone="muted">{line}</Text>
       <View style={styles.actions}>
         {access === 'ask' ? <Button label="Turn on camera" target="adult" onPress={onAllow} /> : null}
-        {access === 'denied' ? <Button label="Open Settings" target="adult" onPress={onOpenSettings} /> : null}
+        {denied ? <Button label="Open Settings" variant={cameraFree ? 'quiet' : 'primary'} target="adult" onPress={onOpenSettings} /> : null}
         {access === 'unavailable' ? <Button label="Try again" target="adult" onPress={onAllow} /> : null}
-        {onDrawOnScreen ? <Button label="Draw on the screen instead" variant="quiet" target="adult" onPress={onDrawOnScreen} /> : null}
       </View>
+      {!denied && cameraFree ? <Text tone="muted">Or draw it without the camera.</Text> : null}
+      {denied ? null : draw}
     </BottomCard>
   )
 }
@@ -112,5 +150,7 @@ export function CameraSwitchingCard({ reduceMotion, onBack }: { reduceMotion: bo
 
 const styles = StyleSheet.create({
   actions: { gap: theme.space.sm },
+  row: { flexDirection: 'row' },
+  half: { flex: 1 },
   screen: { flex: 1, backgroundColor: paperTheme.colors.backdrop },
 })
