@@ -32,7 +32,8 @@ type ReefView =
 type Approval = { source: ReefVisitSource; appearance: ReefAppearance; swap?: { slot: ReefSlot; expected: ReefSlots } }
 
 const swapLabels = ['Swap the swimmer', 'Swap the rock friend'] as const
-const artworkLabels = ['Your drawing in the reef', 'Your drawing on the rock'] as const
+// Same words as the swap buttons, so VoiceOver users can match them.
+const artworkLabels = ['The swimmer, your drawing', 'The rock friend, your drawing'] as const
 const emptyScene = { kind: 'scene', drawings: [null, null] } as const
 
 async function readAppearance(source: ReefSource | null, isCurrent: () => boolean) {

@@ -10,7 +10,7 @@ export type ReefSlots<T = ReefSource> = readonly [T | null, T | null]
 export const reefSlotIndexes = [0, 1] as const
 export type ReefSlot = typeof reefSlotIndexes[number]
 
-type Scene = { slots: ReefSlots; unreadable?: true }
+type Scene = { slots: ReefSlots; unreadable?: true; newer?: true }
 const emptySlots = [null, null] as const
 
 export function reefSource(drawing: SavedPracticeSession): ReefSource {
@@ -38,6 +38,8 @@ function parseScene(raw: string | null): Scene {
   if (raw === null) return { slots: emptySlots }
   try {
     const { version, slots } = JSON.parse(raw)
+    // A record from a newer app is shown as unreadable but never written over, so going back a version keeps it.
+    if (typeof version === 'number' && version > 1) return { slots: emptySlots, unreadable: true, newer: true }
     if (version !== 1 || !Array.isArray(slots) || slots.length !== 2) throw new Error('Invalid reef scene')
     const first = readSlot(slots[0])
     const second = readSlot(slots[1])
@@ -70,8 +72,8 @@ export function saveReefSlot(slot: ReefSlot, expected: ReefSlots, drawing: Saved
     if (!isCurrent()) return false
     const saved = await previousWorkStorage.readSessionInQueue(drawing.sessionId)
     if (!saved || drawingSignature(saved) !== drawingSignature(drawing)) return false
-    const { slots } = parseScene(await readLocalSettingInQueue(reefSceneKey))
-    if (!sameReefSlots(slots, expected) || slots[1 - slot]?.sessionId === drawing.sessionId) return false
+    const { slots, newer } = parseScene(await readLocalSettingInQueue(reefSceneKey))
+    if (newer || !sameReefSlots(slots, expected) || slots[1 - slot]?.sessionId === drawing.sessionId) return false
     const source = reefSource(saved)
     const next = slot === 0 ? [source, slots[1]] : [slots[0], source]
     return writeLocalSettingInQueue(reefSceneKey, JSON.stringify({ version: 1, slots: next }), isCurrent)

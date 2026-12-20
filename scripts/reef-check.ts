@@ -451,7 +451,7 @@ for (const [width, height] of [[390, 844], [844, 390], [1024, 1280], [1280, 1024
     assert.equal(tree.find((node) => node.type === 'PageHeader')?.props.stacked, fontScale >= 2)
     assert.equal(tree[1].type, 'ScrollView', 'Back, the scene and controls share a scroll view')
     assert.equal(swimmers(tree).length, 2)
-    assert.ok(findControl(tree, 'Your drawing in the reef') && findControl(tree, 'Your drawing on the rock'))
+    assert.ok(findControl(tree, 'The swimmer, your drawing') && findControl(tree, 'The rock friend, your drawing'))
     screen.unmount()
   }
 }
@@ -550,11 +550,36 @@ for (const stored of ['{broken', JSON.stringify({ version: 2, slots: [null, null
 }
 assert.ok(await app.device.library.saveNewDrawing({ ...blank, strokes: [dot] }), 'bad reef storage does not block saving ink')
 app.device.faults.getFails = undefined
+const newerRecord = JSON.stringify({ version: 2, slots: [null, null], later: true })
+app.device.kv.set(reefSceneKey, newerRecord)
+assert.equal(await app.scene.saveReefSlot(0, [null, null], mixed, () => true), false,
+  'an older app never writes over a reef record from a newer app')
+const newer = mountScreen(app, { offer: offerDrawing(app, mixed) })
+const newerTree = await newer.load()
+if (findControl(newerTree, 'Send to the reef')) {
+  tap(newerTree, 'Send to the reef')
+  await newer.load()
+}
+assert.equal(app.device.kv.get(reefSceneKey), newerRecord, 'sending from an older app leaves the newer record alone')
+newer.unmount()
 app.device.kv.set(reefSceneKey, '{broken')
 const repair = mountScreen(app, { offer: offerDrawing(app, mixed) })
 tap(await repair.load(), 'Send to the reef')
 assert.equal(swimmers(await repair.load()).length, 1, 'an explicit send can start over after corrupt scene bytes')
 repair.unmount()
+const repaired = await slots()
+assert.equal(await app.scene.saveReefSlot(1, repaired, mixed, () => true), false, 'one drawing never takes both places')
+assert.equal(await app.scene.saveReefSlot(1, repaired, { ...paperCopy, strokes: [scribble] }, () => true), false,
+  'a drawing that changed after its preview is not saved')
+assert.deepEqual(await slots(), repaired)
+app.device.faults.setFails = (key) => key === reefSceneKey
+const resend = mountScreen(app, { offer: offerDrawing(app, mixed) })
+const resent = await resend.load()
+assert.ok(!findControl(resent, 'Try again') && !findControl(resent, 'Send to the reef') && swimmers(resent).length === 1,
+  'sending a drawing that is already in the reef, unchanged, writes nothing')
+resend.unmount()
+app.device.faults.setFails = undefined
+assert.ok(await app.scene.saveReefSlot(1, repaired, paperCopy, () => true), 'the free place still takes a different, unchanged drawing')
 title('Invalid, unknown and unreadable scene records fall back inside the reef. The gallery and drawing stay available')
 
 const cleared = boot()
