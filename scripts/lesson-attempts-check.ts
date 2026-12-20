@@ -19,7 +19,7 @@ import { learningProgressKey } from '../mobile/src/data/storageKeys'
 import { clearRemovedNothing } from '../mobile/src/data/legacyClearSession'
 import { isEmptyLessonAttempt, lessonArchiveId, lessonResume, lessonSessionId } from '../mobile/src/features/learn/lessonPractice'
 import { png } from './image-fixtures'
-import { createLibraryReplayStore, digestReplayPayload } from '../mobile/src/data/libraryReplay'
+import { createLibraryReplayStore, digestReplayPayload, recentlyDeletedPrefix } from '../mobile/src/data/libraryReplay'
 import { copyFiles } from './file-times'
 import { backupJson, docs, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
 import { changedFixtures, olderApp } from './older-app'
@@ -98,6 +98,12 @@ async function assertFish(env: Env, expected: { open: string | null; step: numbe
   assert.deepEqual(await archived(env), expected.archives, `${label}: every other picture, once`)
   assert.equal((await relaunch(env).galleryDrawings()).some(isEmptyLessonAttempt), false, `${label}: no empty tile`)
   assert.equal(progressOf(env).stepByLessonId[butterfly] ?? 3, 3, `${label}: another lesson keeps its step`)
+}
+/** The marks of everything in Recently Deleted. */
+const recentlyDeleted = async (env: Env) => (await relaunch(env).library.readRecentlyDeleted()).items.map(({ session }) => marks(session)).sort()
+/** As on a device whose last app had no Recently Deleted: what was deleted there is gone, so a backup can bring it back. */
+function forgetDeleted(env: Env) {
+  for (const uri of [...env.files.keys()]) if (uri.startsWith(`${replayRoot}repair/${recentlyDeletedPrefix}`)) env.files.delete(uri)
 }
 const state = async (env: Env) => JSON.stringify([await all(env), progressOf(env)])
 
@@ -211,6 +217,10 @@ await test('the same drawing and step survive Delete here and a restore', async 
   const json = await share(first)
   assert.equal(await first.library.deleteDrawing(slotId), true)
   await assertFish(first, { open: null, step: 0, archives: ['a1 a2'] }, 'deleted')
+  assert.equal((await restore(first, json))?.recentlyDeleted, 1)
+  await assertFish(first, { open: null, step: 0, archives: ['a1 a2'] }, 'a backup leaves it in Recently Deleted')
+  assert.deepEqual(await recentlyDeleted(first), ['b1 b2'])
+  forgetDeleted(first)
   await restore(first, json)
   await assertFish(first, { open: 'b1 b2', step: 1, archives: ['a1 a2'] }, 'brought back')
 })
@@ -706,6 +716,7 @@ await test('a drawing made after Delete is its own attempt: it syncs both ways, 
     }
     assert.equal(await first.library.deleteDrawing(slotId), true, label)
     first.faults.setFails = undefined
+    forgetDeleted(first)
     const fresh = recordOf(first)!
     assert.deepEqual([fresh.active.id === old.id, fresh.active.origin === old.origin, fresh.ended.length], rotates ? [false, false, 0] : [true, true, 0], label)
     await save(first, fishDrawing('x1', day(10), day(11)), 1)
@@ -1346,6 +1357,7 @@ await test('a Delete that worked is never undone, even if a restore brings the s
   const next = copyOf(env)
   assert.equal(await next.library.saveDrawing(fishDrawing('c1', day(20), day(21)), openDrawingLease(slotId, null)), 'saved')
   await assertFish(next, { open: 'c1', step: 0, archives: [] }, 'the next drawing doesn\'t get the deleted one\'s step')
+  forgetDeleted(env)
   await restore(env, json)
   await assertFish(env, { open: 'b1 b2', step: 1, archives: [] }, 'the backup\'s drawing at the backup\'s step')
 })
@@ -1535,6 +1547,7 @@ await test('a restore waits for a lesson drawing that can\'t be read for now, in
   assert.equal(await env.library.deleteDrawing(slotId), true)
   env.faults.setFails = undefined
   assert.equal(unfinishedOf(env)?.action, 'delete')
+  forgetDeleted(env)
   const before = [new Map(env.kv), new Map(env.files)]
   let failed = false
   env.faults.infoFails = (uri) => !failed && isSlot(uri) && (failed = true)
@@ -2023,7 +2036,7 @@ await test('Draw again and Delete stopped at any write, in any order with a rest
           const here = await opened(after)
           assert.ok(here.marks === null ? here.step === 0 : here.marks === 'a1 a2' && here.finished, `${label}: ${JSON.stringify(here)}`)
           const pictures = (await all(after)).map(marks)
-          if (action === 'draw again' || restored) assert.deepEqual(pictures, ['a1 a2'], `${label}, restored ${restored}`)
+          assert.deepEqual([...pictures, ...await recentlyDeleted(after)], ['a1 a2'], `${label}, restored ${restored}: in one place`)
           assertSound(after, label)
           if (here.marks === null) assert.equal(unfinishedOf(after), undefined, `${label}: nothing is left unfinished`)
         }

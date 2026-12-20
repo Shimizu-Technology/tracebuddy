@@ -7,8 +7,9 @@ import { createDrawingRecords, drawingRecordFolder } from './drawingRecords'
 import { createDrawingToolPreference } from './drawingToolPreferences'
 import { createArtFavoritePreference } from './favoritePreference'
 import { createLibraryReplayStore, LibraryReplayRepairError, libraryReplayFolder } from './libraryReplay'
-import { practiceImageFolder, rebasePracticeImageUri } from './practiceSource'
+import { drawingImagePath, practiceImageFolder, rebasePracticeImageUri } from './practiceSource'
 import { createPreviousWorkStorage } from './previousWork'
+import type { DeletedPhotoFiles } from './recentlyDeleted'
 import { localSettingKeys } from './storageKeys'
 import type { LocalSettingKey } from './storageKeys'
 
@@ -101,9 +102,34 @@ async function clearStoredImagesInQueue(kept: readonly string[]) {
   if ((await FileSystem.getInfoAsync(storedImageDirectory)).exists) throw new Error('Stored images could not be removed')
 }
 
+const stagedPhoto = replayDirectory && `${replayDirectory}staging/recently-deleted-photo/photo.pending`
+const base64 = { encoding: FileSystem.EncodingType.Base64 }
+
+/** Photos by their place under Documents. A restored one appears whole: it is read back before the move that publishes it. */
+const photoFiles: DeletedPhotoFiles | undefined = FileSystem.documentDirectory && stagedPhoto ? {
+  path: (uri) => drawingImagePath(uri, FileSystem.documentDirectory),
+  exists: async (path) => (await FileSystem.getInfoAsync(FileSystem.documentDirectory + path)).exists,
+  read: (path) => FileSystem.readAsStringAsync(FileSystem.documentDirectory + path, base64),
+  async restore(path, bytes) {
+    const uri = FileSystem.documentDirectory + path
+    try {
+      await FileSystem.makeDirectoryAsync(stagedPhoto.slice(0, stagedPhoto.lastIndexOf('/') + 1), { intermediates: true })
+      await FileSystem.writeAsStringAsync(stagedPhoto, bytes, base64)
+      if (await FileSystem.readAsStringAsync(stagedPhoto, base64) !== bytes) throw new Error('A photo failed readback verification')
+      await FileSystem.makeDirectoryAsync(uri.slice(0, uri.lastIndexOf('/') + 1), { intermediates: true })
+      // A move can land and still report a failure. Only what is there counts.
+      await FileSystem.moveAsync({ from: stagedPhoto, to: uri }).catch(() => undefined)
+      if (!(await FileSystem.getInfoAsync(uri)).exists) throw new Error('A photo could not be put back')
+    } finally {
+      await FileSystem.deleteAsync(stagedPhoto, { idempotent: true }).catch(() => undefined)
+    }
+  },
+} : undefined
+
 export const previousWorkStorage = createPreviousWorkStorage(AsyncStorage, files, libraryReplay, {
   clearSettingsInQueue: clearLocalSettingsInQueue,
   clearImagesInQueue: clearStoredImagesInQueue,
+  photoFiles,
 })
 
 /**

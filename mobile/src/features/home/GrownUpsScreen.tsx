@@ -1,6 +1,6 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { Alert, Platform, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
-import { useFocusEffect } from 'expo-router'
+import { router, useFocusEffect } from 'expo-router'
 import { usePreventRemove } from 'expo-router/react-navigation'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
@@ -93,6 +93,12 @@ export default function GrownUpsScreen() {
       <ScrollView contentContainerStyle={styles.content}>
         {unlocked ? <>
           <ArtistChoice level={level} onPick={(value) => void pick(value)} />
+          <View style={styles.section}>
+            <Text variant="heading" accessibilityRole="header">Recently Deleted</Text>
+            <Text tone="muted">Bring back a drawing that was deleted or started over. Drawings stay there until you bring them back.</Text>
+            <Button label="Open Recently Deleted" target="adult" variant="secondary" disabled={transferDisabled}
+              onPress={() => router.push('/recently-deleted')} />
+          </View>
           {Platform.OS !== 'web' && (
             <View style={styles.backup}>
               <Text variant="heading" accessibilityRole="header">Drawing backups</Text>
@@ -126,5 +132,6 @@ export default function GrownUpsScreen() {
 const styles = StyleSheet.create({
   page: { flex: 1, backgroundColor: theme.colors.background },
   content: { padding: theme.space.lg, width: '100%', maxWidth: theme.sample.maxContentWidth, alignSelf: 'center', gap: theme.space.xl },
+  section: { gap: theme.space.md },
   backup: { gap: theme.space.md, paddingBottom: theme.space.xl },
 })

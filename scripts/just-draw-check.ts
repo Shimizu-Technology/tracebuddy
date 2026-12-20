@@ -918,8 +918,10 @@ await check('BrushTray offers tappable visual brush alternative when Fill is una
           fontFamily: { 800: 'Nunito_800ExtraBold' }, layout: { stackedHeaderFontScale: 2 },
         },
       }
+      if (name === '../drawings/RemovalSheet') return { RemovalSheet: { name: 'RemovalSheet' } }
+      if (name === '../drawings/useRemovalCheck') return { useRemovalCheck: () => ({ state: { step: 'idle' }, open: () => undefined }) }
       if (name === './drawMoreState') return {
-        useDrawMore: () => ({ more: { onFit: () => undefined, onClear: async () => true } }),
+        useDrawMore: () => ({ more: { onFit: () => undefined, startOver: async () => null, endStartOver: () => undefined } }),
       }
       if (name === './saveFeedback') return { alertSaveFailure: () => undefined }
       throw new Error(`Unexpected DrawMoreSheet import ${name}`)

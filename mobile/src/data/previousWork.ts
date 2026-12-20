@@ -20,6 +20,9 @@ import type { LessonChange } from './lessonRestoreReplay'
 import { digestReplayPayload, isLibraryReplayRepairError, LibraryReplayRepairError, safeReplayOperationId } from './libraryReplay'
 import type { LibraryReplayIntent, LibraryReplayRepairReason, LibraryReplayStore } from './libraryReplay'
 import { parseLearningProgress } from './localSettings'
+import { isWorthKeeping } from './drawingWork'
+import { createRecentlyDeleted } from './recentlyDeleted'
+import type { DeletedPhotoFiles, DeletedReason, RecoverOutcome } from './recentlyDeleted'
 import { drawingImageUris } from './practiceImageCleanup'
 import { normalizePreviousWorkSession, parseRecord, UnreadableDrawingRecordError, isUnreadableDrawingRecordError } from './previousWorkRecord'
 import { learningProgressKey, legacyPracticeAutosavePrefix, previousWorkIndexKey, previousWorkSessionPrefix } from './storageKeys'
@@ -36,6 +39,7 @@ export function serializePreviousWorkIndex(ids: string[]) {
   return JSON.stringify({ version: 1, ids })
 }
 
+export { isLibraryReplayRepairError } from './libraryReplay'
 export { isUnreadableDrawingRecordError, normalizePreviousWorkSession, parsePreviousWorkSession, UnreadableDrawingRecordError } from './previousWorkRecord'
 
 /**
@@ -92,6 +96,21 @@ export function leaseAfterOwnRemoval(lease: DrawingLease) {
   lease.removals = removalsOf(lease.id)
 }
 
+/** An editor held still: what is on its page now, saved or not, and the lease it writes with. */
+export type HeldDrawing = { session: SavedPracticeSession; lease: DrawingLease; release: () => void }
+const openEditors = new Map<string, () => Promise<HeldDrawing>>()
+
+/** While an editor is open, a Delete made somewhere else can ask it for marks that aren't saved yet. Memory only. */
+export function registerOpenDrawing(id: string, hold: () => Promise<HeldDrawing>) {
+  openEditors.set(id, hold)
+  return () => { if (openEditors.get(id) === hold) openEditors.delete(id) }
+}
+
+/** Ends the stroke in progress and stops new ones until `release`. Null when no editor has this drawing open. */
+export async function holdOpenDrawing(id: string) {
+  return await openEditors.get(id)?.() ?? null
+}
+
 /** `current`: the committed record is the lease's. `changed`: another writer replaced it. `deleted`: it is gone. */
 export type LeaseStatus = 'current' | 'changed' | 'deleted'
 
@@ -102,6 +121,8 @@ export type PreviousWorkOptions = {
   clearSettingsInQueue?: (kept: readonly string[]) => Promise<void>
   /** Stored drawing images Clear all also removes except `kept`, verified absent before the marker retires. */
   clearImagesInQueue?: (kept: readonly string[]) => Promise<void>
+  /** The stored photos, so Recently Deleted can keep a copy of each one it needs. */
+  photoFiles?: DeletedPhotoFiles
 }
 
 /** In-memory callback cause for a single record whose stored bytes are unreadable (distinct from I/O errors). */
@@ -204,6 +225,37 @@ export function createPreviousWorkStorage(
     listIds: listSessionIdsInQueue,
     retain: async (operationId, label, session) => { await replay?.retainForRepair(operationId, label, session) },
   })
+
+  const recentlyDeleted = replay && createRecentlyDeleted({
+    replay,
+    storage,
+    normalize: normalizePreviousWorkSession,
+    signature: drawingSignature,
+    readCopies: readEveryCopyInQueue,
+    readRecord: (id) => readRecordRawInQueue(id, false),
+    writeVerified: writeVerifiedInQueue,
+    photoFiles: options.photoFiles,
+  })
+
+  /** The stored versions of one drawing that can be read, the current one first. A failed read rejects. */
+  async function readEveryCopyInQueue(id: string) {
+    const copies: SavedPracticeSession[] = []
+    const add = (raw: string | null) => {
+      if (raw === null) return
+      try {
+        const session = parseRecord(raw, id, true)
+        if (session) copies.push(session)
+      } catch (error) {
+        if (!isUnreadableDrawingRecordError(error)) throw error
+      }
+    }
+    if (files && canUseDrawingRecordFile(id)) {
+      add(await files.read(id, 'primary'))
+      add(await files.read(id, 'previous'))
+    }
+    add(await storage.getItem(previousWorkSessionKey(id)))
+    return copies
+  }
 
   const legacyUpgrade = replay && createLegacyUpgradeReplay({
     storage,
@@ -469,7 +521,42 @@ export function createPreviousWorkStorage(
         if (intent.kind === 'legacy-autosave-upgrade') barrier.copies = true
       }
     }
+    if (barrier.all) return barrier
+    try {
+      await recentlyDeleted?.settle((error, { session: { sessionId } }) => {
+        barrier.pending = true
+        barrier.ids.add(sessionId)
+        barrier.errors.push(asRepairError(error, undefined, [sessionId]))
+      })
+    } catch (error) { return blockAll(error) }
     return barrier
+  }
+
+  /**
+   * Every way a grown-up takes a drawing out of My drawings. `session` is its newest version, which may never have been
+   * saved. It is kept in Recently Deleted first, and `replace` runs only once it is. `done` says whether `replace` took the
+   * stored drawing away: if not, nothing stays in Recently Deleted. An empty page is never kept.
+   */
+  async function keepDeletedInQueue<T>(session: SavedPracticeSession | null, reason: DeletedReason, replace: () => Promise<T>, done: (result: T) => boolean) {
+    // Only a device without a documents folder has no store, and it has no drawing files either.
+    if (!session || !isWorthKeeping(session, reason) || !recentlyDeleted) return replace()
+    await admitInQueue(session.sessionId)
+    return recentlyDeleted.keepWhile(session, reason, replace, done)
+  }
+
+  /** Newest first. Throws while the library itself is on hold. */
+  async function listRecentlyDeletedInQueue() {
+    const barrier = await settleInQueue()
+    if (barrier.all) throw barrierError(barrier)
+    return await recentlyDeleted?.list() ?? { items: [], unreadable: 0 }
+  }
+
+  /** The caller also holds the preferences queue: a lesson's step comes back with its drawing. */
+  async function recoverDeletedInQueue(key: string): Promise<RecoverOutcome> {
+    const item = (await listRecentlyDeletedInQueue()).items.find((candidate) => candidate.key === key)
+    if (!item || !recentlyDeleted) return 'missing'
+    await admitInQueue(item.session.sessionId)
+    return recentlyDeleted.recover(key)
   }
 
   /** A lesson restore always targets its slot, so a stop holds every record of that lesson. */
@@ -825,6 +912,9 @@ export function createPreviousWorkStorage(
     commitLessonInQueue,
     drawingDigest: (session: SavedPracticeSession) => lessonRestore.digest(session)!,
     deleteSessionInQueue,
+    keepDeletedInQueue,
+    listRecentlyDeletedInQueue,
+    recoverDeletedInQueue,
     /** The gallery now shows what its read reported. Until then every read reports it again. */
     noteLessonConflictShown: () => { reportedLessons.splice(0).forEach((lesson) => abandonedLessons.delete(lesson)) },
     checkLeaseInQueue,

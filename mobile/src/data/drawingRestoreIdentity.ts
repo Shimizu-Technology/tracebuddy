@@ -62,6 +62,19 @@ function restoreCopyFamily({ sessionId, source, createdAt }: SavedPracticeSessio
   return restoreCopyPrefix + digestReplayPayload(JSON.stringify([sessionId, source.kind, source.drawingId, source.drawingName, createdAt])).slice(0, 16)
 }
 
+/**
+ * Whether the backup's drawing is this one, which is in Recently Deleted. A lesson's picture is known by its lesson and the
+ * time its attempt began, in the lesson and as an archive alike. Nothing more can be told about two that share both, so
+ * the backup's stays out then too.
+ */
+export async function isDeletedDrawing(deleted: SavedPracticeSession, incoming: SavedPracticeSession, isSamePhoto: IsSamePhoto) {
+  const [here, there] = [lessonDrawingRole(deleted), lessonDrawingRole(incoming)]
+  if (here || there) return here !== undefined && here.lesson.id === there?.lesson.id && deleted.createdAt === incoming.createdAt
+  if (!idCanBeShared(deleted.sessionId) && !idCanBeShared(incoming.sessionId)) return deleted.sessionId === incoming.sessionId
+  const related = deleted.sessionId === incoming.sessionId || restoreCopyFamily(deleted) === restoreCopyFamily(incoming)
+  return related && sameDrawing(deleted, incoming, isSamePhoto)
+}
+
 export type DrawingRestorePlace = { id: string; local: SavedPracticeSession | null }
 
 export function createDrawingRestorePlaces(io: {

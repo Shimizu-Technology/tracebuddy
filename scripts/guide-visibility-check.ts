@@ -11,6 +11,7 @@ import * as paperCopyIdentity from '../mobile/src/data/paperCopyIdentity'
 import * as catalog from '../mobile/src/data/catalog'
 import type { PictureLine } from '../mobile/src/data/pictureLineModel'
 import { drawingCopy, newDrawing } from '../mobile/src/data/drawingSession'
+import { isWorthKeeping } from '../mobile/src/data/drawingWork'
 import { normalizePreviousWorkSession } from '../mobile/src/data/previousWork'
 import * as finishDestinationModel from '../mobile/src/features/done/finishDestinationModel'
 import { guideName, toggleGuide, withGuideOpacity } from '../mobile/src/features/draw/guideVisibility'
@@ -373,13 +374,13 @@ await check('the Outline switch is an icon and a word in a child-size target, an
   assert.equal(plain.props.accessibilityRole, 'button', 'other targets stay buttons')
 })
 
-type More = { guideHint?: string; guideOpacity?: number; onOpacity?: (value: number) => void; onPaper?: () => unknown }
+type More = { sessionId?: string; startOver?: () => Promise<{ remove: (isCurrent: () => boolean) => Promise<string> }>; guideHint?: string; guideOpacity?: number; onOpacity?: (value: number) => void; onPaper?: () => unknown }
 /**
  * The real drawing screen at one window size. `guide` is the picture's line art: a blank page has none.
  * `justDraw` opens the route Home's Just Draw card does, with the real catalog choosing the page and its line art.
  */
 async function openScreen(source: PracticeSource, { width = 390, height = 844, fontScale = 1, guide = outline, justDraw = false } = {}) {
-  const state: { session: SavedPracticeSession; more?: More } = { session: { ...newDrawing(source), strokes: [fill] } }
+  const state: { session: SavedPracticeSession; more?: More; clears: unknown[][]; outcome: string } = { clears: [], outcome: 'cleared', session: { ...newDrawing(source), strokes: [fill] } }
   // Just Draw starts from the page the screen itself made, plus one mark.
   let started = !justDraw
   const start = (initial: SavedPracticeSession) => {
@@ -401,12 +402,12 @@ async function openScreen(source: PracticeSource, { width = 390, height = 844, f
     '../paper/usePhotoLease': { photoHandoff: { hold: () => async () => undefined } },
     '../../data/catalog': justDraw ? catalog : { resolvePicture: () => ({}), sourceForPicture: () => source, paramsForSource: () => ({}), lineForSource: () => ({}) },
     '../../data/nativeStorage': { drawingToolPreference: { read: async () => ({ value: drawingToolsModel.emptyDrawingToolPreferences }), update: async () => undefined } },
-    '../../data/drawingLibrary': { newDrawing }, '../../ui/theme': { theme }, '../done/finishDestinationModel': finishDestinationModel, './DrawTools': { DrawTools: 'DrawTools', ColorRail: 'ColorRail' }, './DrawingCanvas': { DrawingCanvas: 'DrawingCanvas' }, './BrushSizes': { BrushSizes: 'BrushSizes' }, './DrawingPickers': { BrushTray: 'BrushTray', ShadeFan: 'ShadeFan' },
+    '../../data/drawingLibrary': { newDrawing, isWorthKeeping }, '../../ui/theme': { theme }, '../done/finishDestinationModel': finishDestinationModel, './DrawTools': { DrawTools: 'DrawTools', ColorRail: 'ColorRail' }, './DrawingCanvas': { DrawingCanvas: 'DrawingCanvas' }, './BrushSizes': { BrushSizes: 'BrushSizes' }, './DrawingPickers': { BrushTray: 'BrushTray', ShadeFan: 'ShadeFan' },
     '../../ui/CanvasButton': { CanvasButton: 'CanvasButton' }, '../../ui/PageHeader': { PageHeader: 'PageHeader' }, './crayonShades': { selectedCrayon: () => 0 },
     './canvasFeedback': { editorSurface: () => ({ canvasDisabled: false }) }, './guideVisibility': guideVisibility,
     './drawingToolsModel': drawingToolsModel, './fillGuide': { supportsFill: (svg: string, uploaded: boolean) => Boolean(svg) && !uploaded },
     './drawMoreState': { useDrawMore: () => ({ setMore: (value: More) => { state.more = value } }) },
-    './useDrawSession': { useDrawSession: (initial: SavedPracticeSession) => ({ session: start(initial), change: (update: (value: SavedPracticeSession) => SavedPracticeSession) => { state.session = update(state.session) } }) },
+    './useDrawSession': { useDrawSession: (initial: SavedPracticeSession) => ({ session: start(initial), change: (update: (value: SavedPracticeSession) => SavedPracticeSession) => { state.session = update(state.session) }, freeze: async () => state.session, release() {}, clear: async (...args: unknown[]) => { state.clears.push(args); return state.outcome } }) },
   }))
   // DrawScreen, NewDrawing and PrepareDrawing each hand over to the next; the last one waits for the saved tool choice.
   let screen: Element = jsx(DrawScreen, {})
@@ -451,6 +452,22 @@ await check('the drawing screen connects the switch and the strength slider to t
   assert.deepEqual([screen.session.guideHidden, screen.session.guideOpacity], [undefined, 0.5])
 })
 
+await check('Start over in More clears only the page that was read, and only while its check is open', async () => {
+  const screen = await openScreen(fish().source)
+  const more = screen.openMore()
+  assert.equal(more.sessionId, screen.session.sessionId)
+  const page = screen.session
+  const target = await more.startOver!()
+  assert.equal(await target.remove(() => false), 'failed')
+  assert.deepEqual(screen.clears, [], 'a check that is over never reaches the editor')
+  const isCurrent = () => true
+  assert.equal(await target.remove(isCurrent), 'done')
+  const approval = screen.clears[0][2] as { page: unknown; isCurrent: unknown }
+  assert.deepEqual([approval.page === page, approval.isCurrent === isCurrent], [true, true])
+  screen.outcome = 'edited'
+  assert.equal(await target.remove(isCurrent), 'changed')
+})
+
 /** The real More sheet over what the screen gave it. */
 function openSheet(more: More) {
   const runtime = createHookRuntime()
@@ -459,7 +476,7 @@ function openSheet(more: More) {
     'react-native': { ...native, Platform: { OS: 'ios' }, useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }) },
     '@react-native-community/slider': { __esModule: true, default: 'Slider' }, 'expo-router': { router: {} },
     '../../ui/CanvasButton': { CanvasButton }, '../../ui/HoldButton': { HoldButton: 'HoldButton' }, '../../ui/Text': { Text: 'Text' }, '../../ui/theme': { theme },
-    './drawMoreState': { useDrawMore: () => ({ more }) },
+    './drawMoreState': { useDrawMore: () => ({ more }) }, '../drawings/useRemovalCheck': { useRemovalCheck: () => ({ state: { step: 'idle' } }) },
   }))
   return () => elements(runtime.render(DrawMoreSheet as () => unknown))
 }

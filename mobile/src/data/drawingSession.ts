@@ -7,6 +7,7 @@ import { mapDrawingImageUris } from './practiceImageCleanup'
 import { createPracticeSessionId, drawingTitle, photoDrawingName, rebasePracticeImageUri } from './practiceSource'
 
 export { isUntouchedBlankDrawing } from './blankPage'
+export { hasDrawingMarks, isWorthKeeping } from './drawingWork'
 export { isUntouchedDraft, isUntouchedPaperCopy } from './paperCopyIdentity'
 
 export function hasDrawingContent(session: SavedPracticeSession) {

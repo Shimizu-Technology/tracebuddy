@@ -13,14 +13,18 @@ export function drawingCount(count: number) {
   return `${count} ${count === 1 ? 'drawing' : 'drawings'}`
 }
 
+const unreadableDeleted = 'A drawing in Recently Deleted can’t be read, so we can’t tell what to leave out. Nothing was restored or removed. Open Recently Deleted in Grown-ups to check it, then try again.'
+
 const messages = {
   backup: {
     invalid: 'A saved drawing could not be read. Open My drawings and try again.',
     'too-large': `Your library is larger than TraceBuddy’s ${maxDrawingBackupMiB} MB backup limit. You can save individual drawings to Photos from My drawings.`,
+    'unreadable-deleted': unreadableDeleted,
   },
   restore: {
     invalid: 'Choose a drawings backup made by TraceBuddy.',
     'too-large': `This file is larger than TraceBuddy’s ${maxDrawingBackupMiB} MB restore limit. Choose a smaller backup.`,
+    'unreadable-deleted': unreadableDeleted,
   },
 }
 

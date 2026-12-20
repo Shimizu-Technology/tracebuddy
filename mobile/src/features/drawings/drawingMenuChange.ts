@@ -19,8 +19,9 @@ export function createDrawingMenuChange({ setBusy, setClosing, failed }: Drawing
     attachPhotos(end: () => void) { endPhotos = end },
     /** Read at Photos entry (usePhotoSave canStart). */
     canStartPhotos: () => !working && !closing,
-    async change(action: () => Promise<boolean>) {
-      if (working || closing) return
+    /** `onFailed` replaces the menu's own message, for a change that shows its problems itself. Resolves true once it worked. */
+    async change(action: () => Promise<boolean>, onFailed: (threw: boolean, error?: unknown) => void = failed) {
+      if (working || closing) return false
       working = true
       endPhotos()
       setBusy(true)
@@ -28,13 +29,14 @@ export function createDrawingMenuChange({ setBusy, setClosing, failed }: Drawing
         if (await action()) {
           closing = true
           setClosing(true)
-        } else failed(false)
-      } catch {
-        failed(true)
+        } else onFailed(false)
+      } catch (error) {
+        onFailed(true, error)
       } finally {
         working = false
         setBusy(false)
       }
+      return closing
     },
   }
 }

@@ -127,7 +127,7 @@ await check('a failed Start over keeps the drawing and never becomes a save retr
   const { library } = openLibrary(io)
   const first = blank()
   let deletes = 0
-  const failingDelete: DrawingLibrary = { ...library, deleteLeasedDrawing: async () => { deletes += 1; throw new Error('Disk busy') } }
+  const failingDelete: DrawingLibrary = { ...library, startOverDrawing: async () => { deletes += 1; throw new Error('Disk busy') } }
   const editor = mountEditor(failingDelete, first, false)
   editor.stroke('a')
   assert.equal(await editor.view.save(), 'saved')

@@ -55,6 +55,8 @@ export default function RootLayout() {
         <DrawMoreProvider>
           <Stack screenOptions={{ headerShown: false, animation: reduceMotion ? 'none' : 'default' }}>
             <Stack.Screen name="index" />
+            {/* The 1.x screen opens this too, so what was deleted there can come back. */}
+            <Stack.Screen name="recently-deleted" />
             <Stack.Protected guard={traceBuddy2Enabled}>
               <Stack.Screen name="grown-ups" />
               <Stack.Screen name="drawings" />
