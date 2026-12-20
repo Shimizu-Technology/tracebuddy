@@ -12,7 +12,9 @@ import { PracticeInk } from './PracticeInk'
 
 type Props = {
   side: number
-  session: SavedPracticeSession
+  session: Pick<SavedPracticeSession, 'strokes' | 'stickers' | 'guideHidden' | 'guideOpacity' | 'stamp'>
+    & Partial<Pick<SavedPracticeSession, 'source'>>
+  transparent?: boolean
   guideSvg?: string
   guideLayer?: ReactNode
   live?: LiveInk
@@ -21,13 +23,13 @@ type Props = {
   onImageError?: (key: string) => void
 }
 
-export const DrawingDocument = memo(function DrawingDocument({ side, session, guideSvg, guideLayer, live, inkUri, onImageLoad, onImageError }: Props) {
-  const uploadedImage = session.source.kind === 'upload' ? session.source.uploadedImage : undefined
+export const DrawingDocument = memo(function DrawingDocument({ side, session, transparent, guideSvg, guideLayer, live, inkUri, onImageLoad, onImageError }: Props) {
+  const uploadedImage = session.source?.kind === 'upload' ? session.source.uploadedImage : undefined
   // Only the picture's own guide hides. Lesson art (`guideLayer`) belongs to the lesson, not the saved drawing.
   // A blank page has no line art, so it never mounts an empty SvgXml.
   const hasGuide = !session.guideHidden && (Boolean(uploadedImage) || Boolean(guideSvg))
   return (
-    <View pointerEvents="none" style={[styles.page, { width: side, height: side }]}>
+    <View pointerEvents="none" style={[styles.page, !transparent && styles.background, { width: side, height: side }]}>
       {guideLayer !== undefined ? <View style={styles.cover}>{guideLayer}</View> : (hasGuide && <View style={[styles.cover, { opacity: session.guideOpacity }]}>
         {uploadedImage ? (
           <Image source={{ uri: currentDrawingImageUri(uploadedImage.uri) }} resizeMode="contain" style={styles.cover}
@@ -61,6 +63,7 @@ export const DrawingDocument = memo(function DrawingDocument({ side, session, gu
 })
 
 const styles = StyleSheet.create({
-  page: { overflow: 'hidden', backgroundColor: theme.colors.surface },
+  page: { overflow: 'hidden' },
+  background: { backgroundColor: theme.colors.surface },
   cover: StyleSheet.absoluteFill,
 })

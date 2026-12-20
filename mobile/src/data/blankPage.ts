@@ -1,4 +1,4 @@
-import type { PracticeSource, SavedPracticeSession } from '../../practiceStorageModel'
+import type { PracticeSource, PracticeStroke, SavedPracticeSession } from '../../practiceStorageModel'
 
 export const blankPictureId = 'blank'
 export const blankDrawingId = 'tb2-simple-blank'
@@ -16,7 +16,12 @@ export function isBlankSource(source: Pick<PracticeSource, 'drawingId'> | null |
 export function hasVisibleBlankMark(
   session: Pick<SavedPracticeSession, 'strokes' | 'stickers'>,
 ) {
-  return session.strokes.some((stroke) => stroke.mode !== 'erase') || session.stickers.length > 0
+  return hasChildInk(session.strokes) || session.stickers.length > 0
+}
+
+/** A drawing has child ink to replay. The gallery keeps its history even if a later erasure hides it. */
+export function hasChildInk(strokes: readonly PracticeStroke[]) {
+  return strokes.some((stroke) => stroke.mode !== 'erase')
 }
 
 export function isUntouchedBlankDrawing(

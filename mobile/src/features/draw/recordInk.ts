@@ -1,5 +1,5 @@
-import { BlendMode, ImageFormat, PaintStyle, Skia, StrokeCap, StrokeJoin } from '@shopify/react-native-skia'
-import type { SkPaint, SkPath } from '@shopify/react-native-skia'
+import { AlphaType, BlendMode, ColorType, ImageFormat, PaintStyle, Skia, StrokeCap, StrokeJoin } from '@shopify/react-native-skia'
+import type { SkImage, SkPaint, SkPath } from '@shopify/react-native-skia'
 import type { PracticeStroke } from '../../../practiceStorageModel'
 
 const parsedStrokes = new WeakMap<PracticeStroke, { path: SkPath; paint: SkPaint } | null>()
@@ -48,6 +48,24 @@ export function recordInk(strokes: readonly PracticeStroke[]) {
 }
 
 export function renderInkPng(strokes: readonly PracticeStroke[], size: number) {
+  return readInkSurface(strokes, size, (image) => image.encodeToBytes(ImageFormat.PNG))
+}
+
+export function hasVisibleInk(strokes: readonly PracticeStroke[]) {
+  const size = 1000
+  return readInkSurface(strokes, size, (image) => {
+    const pixels = image.readPixels(0, 0, {
+      width: size, height: size, alphaType: AlphaType.Unpremul, colorType: ColorType.RGBA_8888,
+    })
+    if (!(pixels instanceof Uint8Array)) throw new Error('Could not read ink surface')
+    for (let alpha = 3; alpha < pixels.length; alpha += 4) {
+      if (pixels[alpha] > 0) return true
+    }
+    return false
+  })
+}
+
+function readInkSurface<T>(strokes: readonly PracticeStroke[], size: number, read: (image: SkImage) => T): T {
   const surface = Skia.Surface.Make(size, size)
   if (!surface) throw new Error('Could not create ink surface')
   try {
@@ -60,7 +78,7 @@ export function renderInkPng(strokes: readonly PracticeStroke[], size: number) {
       surface.flush()
       const image = surface.makeImageSnapshot()
       try {
-        return image.encodeToBytes(ImageFormat.PNG)
+        return read(image)
       } finally {
         image.dispose()
       }

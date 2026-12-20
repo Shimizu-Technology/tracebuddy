@@ -512,6 +512,7 @@ await check('repeated Done deduplicates in-flight taps, ignores stale attempts, 
 // VoiceOver once + focus order, stamp failure keeping drawing + Retry, Keep drawing & Draw another,
 // secondary Save to Photos never auto-opening, and loading/missing/failed states.
 function mountDoneSheet(options: {
+  reefEnabled?: boolean
   sessionId?: string
   confirm?: string
   reduceMotion?: boolean
@@ -577,6 +578,7 @@ function mountDoneSheet(options: {
         back: () => navigated.push('back'),
         replace: (to: unknown) => navigated.push(`replace:${JSON.stringify(to)}`),
         dismissTo: (to: unknown) => navigated.push(`dismissTo:${JSON.stringify(to)}`),
+        push: (to: unknown) => navigated.push(`push:${JSON.stringify(to)}`),
       },
       useLocalSearchParams: () => ({ sessionId: options.sessionId ?? 's1', confirm: options.confirm ?? 's1:1' }),
       useNavigation: () => ({ dispatch: (a: unknown) => navigated.push(`dispatch:${JSON.stringify(a)}`) }),
@@ -621,6 +623,7 @@ function mountDoneSheet(options: {
     '../drawings/DrawingThumbnail': { DrawingThumbnail: 'DrawingThumbnail' },
     '../drawings/drawingsModel': drawingsModel,
     '../photos/PhotoSaveButton': { PhotoSaveButton: 'PhotoSaveButton' },
+    '../reef/SendToReefButton': { SendToReefButton: options.reefEnabled ? 'SendToReefButton' : () => null },
     './finishDestinationModel': finishDestinationModel,
   })
 
@@ -673,6 +676,23 @@ function mountDoneSheet(options: {
     },
   }
 }
+
+await check('DoneSheet places the optional reef action below the confirmed save and drawing choices', async () => {
+  const saved = { ...blank(), sessionId: 'reef-done' }
+  const read = deferred<SavedPracticeSession>()
+  const sheet = mountDoneSheet({ sessionId: saved.sessionId, reefEnabled: true, readDrawing: () => read.promise })
+  assert.ok(!walkTree(sheet.renderShell()).some((node) => node.type === 'SendToReefButton'))
+  read.resolve(saved)
+  await settle(10)
+  const nodes = walkTree(sheet.renderKeepsake())
+  const confirmation = nodes.findIndex((node) => node.props.children === savedToMyDrawingsText)
+  const keep = nodes.findIndex((node) => node.props.label === 'Keep drawing')
+  const another = nodes.findIndex((node) => node.props.label === 'Draw another')
+  const reef = nodes.findIndex((node) => node.type === 'SendToReefButton')
+  assert.ok(confirmation >= 0 && confirmation < keep && keep < another && another < reef, 'reef follows the save and both drawing choices')
+  assert.deepEqual(sheet.navigated, [], 'save never opens the reef')
+  sheet.unmount()
+})
 
 await check('DoneSheet on iPad lays out from the sheet width, not the window width', async () => {
   const saved: SavedPracticeSession = { ...blank(), sessionId: 'ipad-sheet-1', finishedAt: '2026-12-20T10:00:00.000Z' }

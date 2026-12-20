@@ -5,6 +5,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { useDrawingLibrary } from '../../data/drawingLibrary'
 import { drawingTitle } from '../../data/practiceSource'
+import { reefEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
 import { Icon } from '../../ui/Icon'
 import { ImagesSquareIcon } from '../../ui/icons'
@@ -12,6 +13,7 @@ import { PageHeader } from '../../ui/PageHeader'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
+import { ReefTile } from '../reef/ReefTile'
 import { DrawingThumbnail } from './DrawingThumbnail'
 import { drawingAccessibility, drawingDateLabel, drawingsGridLayout, drawingsViewState, reopenDestination } from './drawingsModel'
 
@@ -23,6 +25,7 @@ function leaveDrawings() {
 export default function DrawingsScreen() {
   const { drawings, failed, loadFailed, unreadableCount, blockedBy, refreshing, reload } = useDrawingLibrary({ showsNotices: true })
   const view = drawingsViewState({ drawings, failed, loadFailed, unreadableCount, blockedBy })
+  const notice = view.kind === 'ready' ? view.notice : null
   const { width, fontScale } = useWindowDimensions()
   const insets = useSafeAreaInsets()
   const contentWidth = width - insets.left - insets.right
@@ -47,14 +50,19 @@ export default function DrawingsScreen() {
         numColumns={columns}
         columnWrapperStyle={columns > 1 ? styles.row : undefined}
         contentContainerStyle={styles.grid}
-        ListHeaderComponent={view.kind === 'ready' && view.notice ? (
-          <View style={styles.notice}>
-            <Text style={styles.label} accessibilityLiveRegion="polite">{view.notice.title}</Text>
-            <Text tone="muted">{view.notice.detail}</Text>
-            <View style={styles.noticeActions}>
-              <Button label={refreshing ? 'Checking…' : 'Try again'} reserveLabel="Checking…" target="adult" variant="secondary" disabled={refreshing} onPress={reload} />
-              {view.notice.offerRestore && <Button label="Grown-ups" target="adult" variant="quiet" onPress={() => router.push('/grown-ups')} />}
-            </View>
+        ListHeaderComponent={reefEnabled || notice ? (
+          <View style={styles.headerContent}>
+            {reefEnabled && <ReefTile />}
+            {notice && (
+              <View style={styles.notice}>
+                <Text style={styles.label} accessibilityLiveRegion="polite">{notice.title}</Text>
+                <Text tone="muted">{notice.detail}</Text>
+                <View style={styles.noticeActions}>
+                  <Button label={refreshing ? 'Checking…' : 'Try again'} reserveLabel="Checking…" target="adult" variant="secondary" disabled={refreshing} onPress={reload} />
+                  {notice.offerRestore && <Button label="Grown-ups" target="adult" variant="quiet" onPress={() => router.push('/grown-ups')} />}
+                </View>
+              </View>
+            )}
           </View>
         ) : null}
         ListEmptyComponent={view.kind === 'unreadable' || view.kind === 'failed' ? (
@@ -107,6 +115,7 @@ export default function DrawingsScreen() {
 const styles = StyleSheet.create({
   page: { flex: 1, backgroundColor: theme.colors.background },
   grid: { padding: theme.space.lg, gap: theme.space.md, flexGrow: 1 },
+  headerContent: { gap: theme.space.md },
   row: { gap: theme.space.md },
   tile: { borderRadius: theme.radius.tile, backgroundColor: theme.colors.surface, padding: theme.space.sm, ...theme.floatingShadow },
   thumbnailWrap: { alignItems: 'center' },
