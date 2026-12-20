@@ -1,5 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import * as FileSystem from 'expo-file-system/legacy'
+import { Image } from 'expo-image'
+import { Platform } from 'react-native'
 
 import { clearNativeTemporaryFiles } from '../../modules/tracebuddy-actions/src/TraceBuddyActions'
 import { createOperationQueue, writeIfCurrent } from '../../practiceOperations'
@@ -111,6 +113,21 @@ async function clearPrivateCachesInQueue() {
     if ((await cacheEntries(cache)).some(owned)) throw new Error('Some private cache files could not be removed')
   }
   await clearNativeTemporaryFiles()
+  if (Platform.OS === 'ios' || Platform.OS === 'android') {
+    const diskCleared = await Image.clearDiskCache()
+    const memoryCleared = await Image.clearMemoryCache()
+    if (!diskCleared || !memoryCleared) throw new Error('Image caches could not be cleared')
+
+    if (cache) {
+      const diskCache = cache + (Platform.OS === 'ios' ? 'com.hackemist.SDImageCache/' : 'image_manager_disk_cache/')
+      const entries = await cacheEntries(diskCache)
+      // SDWebImage can leave its empty default namespace in place after clearing.
+      const empty = Platform.OS === 'ios' && entries.length === 1 && entries[0] === 'default'
+        ? (await cacheEntries(diskCache + 'default/')).length === 0
+        : entries.length === 0
+      if (!empty) throw new Error('Image disk cache is not empty')
+    }
+  }
 }
 
 /**

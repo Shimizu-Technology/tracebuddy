@@ -96,7 +96,7 @@ export function GuideLayer({ picture, guideSvg, values, renderScale, page, cente
       <Animated.View pointerEvents="none" style={[styles.art, artStyle]}>
         {picture.kind === 'drawing'
           ? <SvgXml xml={xml} width="100%" height="100%" />
-          : <Image source={{ uri: picture.uri }} contentFit="contain" style={styles.fill} />}
+          : <Image source={{ uri: picture.uri }} contentFit="contain" cachePolicy="memory" style={styles.fill} />}
       </Animated.View>
       <Animated.View pointerEvents="none" style={[styles.frameBox, frameStyle, frameVisibility]}>
         <View style={styles.frame} />

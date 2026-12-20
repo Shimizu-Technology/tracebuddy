@@ -4,6 +4,8 @@ import { spawnSync } from 'node:child_process'
 import { test } from 'node:test'
 
 import { TransferApproval } from '../shared/transferApproval'
+import * as captureUtils from '../mobile/captureUtils'
+import { documentCapture } from '../mobile/nativeSafetyModel'
 import { photoAccessAllowed } from '../mobile/practiceModel'
 import * as legacyClear from '../mobile/src/data/legacyClearSession'
 import * as admission from '../mobile/src/data/localClearAdmission'
@@ -13,11 +15,14 @@ import { drawingImageFolders } from '../mobile/src/data/practiceSource'
 import * as practiceSource from '../mobile/src/data/practiceSource'
 import { drawingPreferencesKey, learningProgressKey, legacyPracticeAutosavePrefix, localSettingKeys, reefSceneKey } from '../mobile/src/data/storageKeys'
 import * as focusReturn from '../mobile/src/features/photos/focusReturn'
+import * as paperCopyIdentity from '../mobile/src/data/paperCopyIdentity'
+import * as exportRevision from '../mobile/src/features/photos/exportRevision'
 import * as photoSaveFlow from '../mobile/src/features/photos/photoSaveFlow'
+import type { PhotoStage } from '../mobile/src/features/photos/photoSaveFlow'
 import { NativeDouble } from './photo-approval-native-double'
-import { docs, nativeEnv, recordRoot, replayRoot } from './native-storage-fakes'
+import { docs, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
 import { createHookRuntime, loadHookModule, tick } from './paper-hook-harness'
-import { moduleFunctions } from './app-callback-harness'
+import { callback, moduleFunctions } from './app-callback-harness'
 
 type Env = ReturnType<typeof nativeEnv>
 const size = { width: 390, height: 844 }
@@ -198,6 +203,54 @@ await test('startup ages out Android chooser sources but Clear all also verifies
   assert.deepEqual([...env.files.keys()], [cache + 'unrelated/sibling'])
 })
 
+await test('Clear all holds its marker until Expo Image clears memory and both native disk caches verify empty', async () => {
+  for (const [platform, cacheFile] of [
+    ['ios', 'com.hackemist.SDImageCache/default/photo.jpg'],
+    ['android', 'image_manager_disk_cache/photo.0'],
+  ] as const) {
+    const env = nativeEnv({ kv: new Map(), files: new Map(), platform })
+    const photo = env.fileSystem.cacheDirectory + cacheFile
+    const app = await open(env)
+    env.faults.imageDiskClear = 'fails'
+    assert.equal((await app.runLocalClear('clear')).kind, 'failed', `${platform}: disk API failure even with an empty directory`)
+    assert.equal(app.localClearState().phase, 'held', platform)
+    assert.ok(env.files.has(marker), platform)
+    assert.deepEqual(env.cacheCalls, ['native-temporary', 'image-disk', 'image-memory'], platform)
+
+    env.files.set(photo, 'previously rendered child photo')
+    env.faults.imageDiskClear = 'leaves-files'
+    assert.equal((await app.runLocalClear('retry')).kind, 'failed', `${platform}: native success with files still present`)
+    assert.ok(env.files.has(marker) && env.files.has(photo), platform)
+
+    env.faults.imageDiskClear = undefined
+    env.faults.imageMemoryClearFails = true
+    assert.equal((await app.runLocalClear('retry')).kind, 'failed', `${platform}: memory cache failure`)
+    assert.ok(env.files.has(marker), platform)
+    assert.equal(env.files.has(photo), false, platform)
+
+    env.faults.imageMemoryClearFails = false
+    assert.equal((await app.runLocalClear('retry')).kind, 'complete', platform)
+    assert.equal(app.localClearState().phase, 'ready', platform)
+    assert.equal(env.files.has(marker), false, platform)
+  }
+})
+
+await test('Clear all calls native temporary cleanup once per attempt and holds on rejection', async () => {
+  const env = nativeEnv()
+  const app = await open(env)
+  const calls = () => env.cacheCalls.filter((call) => call === 'native-temporary')
+  assert.deepEqual(calls(), [], 'ordinary startup has no clear to complete')
+  env.faults.nativeTemporaryClearFails = true
+  assert.equal((await app.runLocalClear('clear')).kind, 'failed')
+  assert.equal(app.localClearState().phase, 'held')
+  assert.ok(env.files.has(marker))
+  assert.equal(calls().length, 1)
+  env.faults.nativeTemporaryClearFails = false
+  assert.equal((await app.runLocalClear('retry')).kind, 'complete')
+  assert.equal(calls().length, 2)
+  assert.equal(env.files.has(marker), false)
+})
+
 await test('storage admission refuses a new queue turn before the busy clear has even written its marker', async () => {
   const env = nativeEnv()
   const app = await open(env)
@@ -273,9 +326,8 @@ await test('background cancellation returns focus once after the app becomes act
   initial.open()
   const dialog = render().dialog!
   dialog.advance()
-  const armed = render().dialog!
+  assert.ok(render().dialog)
   change('background')
-  armed.cancel()
   const cancelled = render()
   assert.equal(cancelled.dialog, null)
   Object.assign(cancelled.opener, { current: 21 })
@@ -287,6 +339,213 @@ await test('background cancellation returns focus once after the app becomes act
   flush()
   assert.deepEqual(focused, [21])
   runtime.unmount()
+})
+
+function legacyPicker(env: Env) {
+  const source = env.fileSystem.cacheDirectory + 'ImagePicker/picked.jpg'
+  const directory = `${docs}${practiceSource.practiceImageFolder}/`
+  const destination = directory + 'legacy-pick.jpg'
+  const activeStoredImageUris = new Set<string>()
+  const { discardPickedPhoto } = loadHookModule<typeof import('../mobile/src/data/drawingPhotos')>('mobile/src/data/drawingPhotos.ts', {
+    'expo-file-system/legacy': env.fileSystem,
+    'expo-image-picker': {},
+    'react-native': {},
+    '../../practiceModel': { photoAccessAllowed },
+    './drawingImageFiles': env.drawingImageFiles,
+    './localClearAdmission': admission,
+    './nativeStorage': env.native,
+    './practiceSource': practiceSource,
+  })
+  const { persistUploadedImage } = moduleFunctions(['persistUploadedImage', 'uploadedImageFileName', 'uploadedImageExtension'], {
+    FileSystem: env.fileSystem,
+    queuePreviousWorkWrite: env.native.previousWorkStorage.queuePreviousWorkWrite,
+    uploadedWorkDirectory: directory,
+    activeStoredImageUris,
+    createPracticeSessionId: () => 'legacy-pick',
+    discardPickedPhoto,
+  }) as { persistUploadedImage: (uri: string, name: string, isCurrent: () => boolean) => Promise<string | null> }
+  env.files.set(source, 'picker photo')
+  return { source, directory, destination, persistUploadedImage, activeStoredImageUris }
+}
+
+await test('1.x persistUploadedImage discards the picker copy after both success and copy failure', async () => {
+  for (const fail of [false, true]) {
+    const env = nativeEnv()
+    await open(env)
+    const { source, destination, persistUploadedImage, activeStoredImageUris } = legacyPicker(env)
+    env.faults.copyFails = (uri) => fail && uri === destination
+    assert.equal(await persistUploadedImage(source, 'picked.jpg', admission.currentLocalWork()), fail ? null : destination)
+    assert.equal(env.files.has(source), false, 'the original picker cache file was discarded')
+    assert.equal(env.files.has(destination), !fail)
+    assert.equal(activeStoredImageUris.has(destination), !fail)
+  }
+})
+
+await test('1.x persistUploadedImage checks the clear again inside its queue turn before copying', async () => {
+  const env = nativeEnv()
+  const app = await open(env)
+  const { source, directory, destination, persistUploadedImage } = legacyPicker(env)
+  const makingDirectory = deferred()
+  const finishMkdir = deferred()
+  let copies = 0
+  env.faults.makeDirectoryGate = (uri) => {
+    if (uri !== directory) return
+    makingDirectory.resolve()
+    return finishMkdir.promise
+  }
+  env.faults.writeGate = (uri) => { if (uri === destination) copies += 1; return undefined }
+  const pick = persistUploadedImage(source, 'picked.jpg', admission.currentLocalWork())
+  await withinTurns(makingDirectory.promise, 'legacy upload mkdir')
+  const clear = app.runLocalClear('clear')
+  finishMkdir.resolve()
+  const [uri, result] = await Promise.all([pick, clear])
+  assert.equal(result.kind, 'complete')
+  assert.equal(uri, null)
+  assert.equal(copies, 0)
+  assert.equal(env.files.has(source), false)
+  assert.equal(env.files.has(destination), false)
+})
+
+await test('1.x Clear all mid-copy removes picker and stored copies without publishing a photo or sticker', async () => {
+  for (const name of ['pickLocalImage', 'addImageSticker'] as const) {
+    const env = nativeEnv()
+    const app = await open(env)
+    const { source, destination, persistUploadedImage } = legacyPicker(env)
+    const copying = deferred()
+    const finishCopy = deferred()
+    env.faults.writeGate = (uri) => {
+      if (uri !== destination) return
+      copying.resolve()
+      return finishCopy.promise
+    }
+    const published: unknown[] = []
+    const released: string[] = []
+    const alerts: string[] = []
+    const pick = callback(name, {
+      currentLocalWork: admission.currentLocalWork,
+      photoAccessAllowed,
+      ImagePicker: {
+        requestMediaLibraryPermissionsAsync: async () => ({ granted: true }),
+        launchImageLibraryAsync: async () => ({
+          canceled: false, assets: [{ uri: source, width: 100, height: 100, fileName: 'picked.jpg' }],
+        }),
+      },
+      persistUploadedImage,
+      cleanupStoredImageUrisIfUnusedBestEffort: (uris: string[]) => { released.push(...uris) },
+      setUploadedImage: (photo: unknown) => published.push(photo),
+      addSticker: (sticker: unknown) => published.push(sticker),
+      createPracticeSessionId: () => 'sticker',
+      clamp: (value: number) => value,
+      uploadedImage: null,
+      latestPracticeSessionRef: { current: null },
+      traceSurface: 'screen',
+      setActivePracticeSession: () => undefined,
+      setMode: () => undefined,
+      setControlsOpen: () => undefined,
+      resetOverlay: () => undefined,
+      setIsPickingImage: () => undefined,
+      Alert: { alert: (title: string) => alerts.push(title) },
+    }) as () => Promise<void>
+    const picking = pick()
+    await withinTurns(copying.promise, `${name} entered copy`)
+    const clear = app.runLocalClear('clear')
+    finishCopy.resolve()
+    const [, result] = await Promise.all([picking, clear])
+    assert.equal(result.kind, 'complete', name)
+    assert.deepEqual(published, [], name)
+    assert.deepEqual(alerts, [], name)
+    assert.deepEqual(released, [destination], name)
+    assert.equal(env.files.has(source), false, name)
+    assert.equal(env.files.has(destination), false, name)
+  }
+})
+
+await test('Clear all revokes waiting 1.x and 2.0 view-shot captures before captureRef runs', async () => {
+  for (const experience of ['1.x', '2.0']) {
+    const env = nativeEnv()
+    const app = await open(env)
+    const store = env.native.previousWorkStorage
+    const releaseQueue = deferred()
+    const queued = deferred()
+    const captured = deferred()
+    const requestAnimationFrame = (run: () => void) => setImmediate(run)
+    let captures = 0
+    let handoffs = 0
+    const captureRef = async () => {
+      captures += 1
+      captured.resolve()
+      return 'file:///sandbox/Caches/ReactNative-snapshot-image.png'
+    }
+    const queuePreviousWorkWrite: typeof store.queuePreviousWorkWrite = (run) => {
+      const pending = store.queuePreviousWorkWrite(run)
+      queued.resolve()
+      return pending
+    }
+    const releaseCapture = () => undefined
+    const runtime = createHookRuntime()
+    const item = exportRevision.drawingPhotoItem(drawing)!
+    let stage!: PhotoStage
+    if (experience === '1.x') {
+      const setState = () => undefined
+      stage = callback('stagePracticeImage', {
+        ...captureUtils, documentCapture, requestAnimationFrame, captureRef, releaseCapture, queuePreviousWorkWrite,
+        imageExportRef: { current: { token: 0, readiness: null } },
+        leaveInProgressRef: { current: false },
+        selectedStickerIdRef: { current: null }, exportDocumentRef: { current: {} },
+        uploadedImage: null, guideOnTop: false, stickers: [],
+        setExportReadiness: setState, setIsSavingImage: setState, setSelectedStickerId: setState,
+        Platform: { OS: 'ios' },
+      }) as PhotoStage
+    } else {
+      const refs: { current: unknown }[] = []
+      const { usePhotoExport } = loadHookModule<typeof import('../mobile/src/features/draw/usePhotoExport')>('mobile/src/features/draw/usePhotoExport.tsx', {
+        react: { ...runtime.React, useRef: (value: unknown) => { const ref = runtime.React.useRef(value); refs.push(ref); return ref } },
+        'react/jsx-runtime': { jsx: () => null, jsxs: () => null },
+        'react-native': { StyleSheet: { create: (value: unknown) => value }, PixelRatio: { get: () => 2 }, Platform: { OS: 'ios' } },
+        'react-native-view-shot': { captureRef, releaseCapture },
+        '../../../captureUtils': captureUtils,
+        '../../../nativeSafetyModel': { documentCapture },
+        '../../data/catalog': { lineForSource: () => ({}) },
+        '../../data/drawingPhotos': {},
+        '../../data/nativeStorage': { previousWorkStorage: { queuePreviousWorkWrite } },
+        '../../data/paperCopyIdentity': paperCopyIdentity,
+        '../../data/practiceSource': practiceSource,
+        '../../data/usePictureLine': { readPictureLine: async () => ({ status: 'ready', xml: '<svg/>' }) },
+        '../photos/exportRevision': exportRevision,
+        '../photos/usePhotoSave': { usePhotoSave: (input: { stage: PhotoStage }) => { stage = input.stage; return { sheet: null } } },
+        './ApprovalPreview': {},
+        './DrawingDocument': {},
+        './createInkExport': { createInkExport: () => undefined },
+      }, { requestAnimationFrame })
+      runtime.render(usePhotoExport, drawing)
+      refs[0].current = {} // The capture node is mounted by the renderer.
+    }
+
+    const blocked = store.queuePreviousWorkWrite(() => releaseQueue.promise)
+    const staging = stage({
+      item, isCurrent: admission.currentLocalWork(), onEnd: () => undefined,
+      handOff: async () => { handoffs += 1 },
+    }).then(() => 'returned', (error: Error) => error.message)
+    try {
+      const first = await withinTurns(Promise.race([
+        queued.promise.then(() => 'queued'), captured.promise.then(() => 'captured'), staging,
+      ]), `${experience} reached capture`)
+      assert.equal(first, 'queued', experience)
+      assert.equal(captures, 0, experience)
+      const clear = app.runLocalClear('clear')
+      releaseQueue.resolve()
+      const [outcome, result] = await Promise.all([staging, clear])
+      assert.equal(captures, 0, experience)
+      assert.equal(handoffs, 0, experience)
+      assert.equal(outcome, 'Capture cancelled', experience)
+      assert.equal(result.kind, 'complete', experience)
+    } finally {
+      releaseQueue.resolve()
+      await blocked
+      await staging
+      runtime.unmount()
+    }
+  }
 })
 
 function stuckRepair(uri: string) {

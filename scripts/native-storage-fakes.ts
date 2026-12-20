@@ -31,9 +31,10 @@ type DrawingBackup = typeof import('../mobile/src/data/drawingBackup')
 type LessonStorage = typeof import('../mobile/src/features/learn/lessonStorage')
 
 /** Pass an earlier env's `kv` and `files` to model a relaunch on the same device. */
-export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string, string>; imageCleanup?: boolean }) {
+export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string, string>; imageCleanup?: boolean; platform?: 'ios' | 'android' }) {
   const kv = device?.kv ?? new Map<string, string>()
   const files = device?.files ?? new Map<string, string>()
+  const platform = device?.platform ?? 'ios'
   const faults: {
     removeFails?: (uri: string) => boolean
     writeFails?: (uri: string) => boolean
@@ -63,6 +64,9 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     cacheModifiedAt?: (uri: string) => number | undefined
     removeIgnored?: (uri: string) => boolean
     getObserved?: (key: string) => void
+    imageDiskClear?: 'fails' | 'leaves-files'
+    imageMemoryClearFails?: boolean
+    nativeTemporaryClearFails?: boolean
   } = {}
   /** Every photo read, with how many bytes it returned. */
   const photoReads: { uri: string; bytes: number }[] = []
@@ -70,6 +74,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
   const isPhoto = (uri: string) => practiceSource.drawingImageFolders.some((folder) => uri.startsWith(`${docs}${folder}/`))
   /** Every AsyncStorage write and removal, in the order they landed. */
   const log: string[] = []
+  const cacheCalls: ('image-disk' | 'image-memory' | 'native-temporary')[] = []
   /** State the gallery hook set, for galleryDrawings. */
   const gallery: unknown[] = []
   const children = (dir: string) => [...new Set([...files.keys()].filter((uri) => uri.startsWith(dir)).map((uri) => uri.slice(dir.length).split('/')[0]))]
@@ -167,7 +172,28 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
   const native = loadHookModule<NativeStorage>('mobile/src/data/nativeStorage.ts', {
     '@react-native-async-storage/async-storage': { __esModule: true, default: asyncStorage },
     'expo-file-system/legacy': fileSystem,
-    '../../modules/tracebuddy-actions/src/TraceBuddyActions': { clearNativeTemporaryFiles: async () => undefined },
+    'expo-image': { Image: {
+      async clearDiskCache() {
+        cacheCalls.push('image-disk')
+        if (faults.imageDiskClear === 'fails') return false
+        if (faults.imageDiskClear !== 'leaves-files') {
+          const dir = platform === 'ios' ? 'com.hackemist.SDImageCache/default/' : 'image_manager_disk_cache/'
+          for (const path of files.keys()) if (path.startsWith(fileSystem.cacheDirectory + dir)) deleteFile(files, path)
+        }
+        return true
+      },
+      async clearMemoryCache() {
+        cacheCalls.push('image-memory')
+        return !faults.imageMemoryClearFails
+      },
+    } },
+    'react-native': { Platform: { OS: platform } },
+    '../../modules/tracebuddy-actions/src/TraceBuddyActions': {
+      async clearNativeTemporaryFiles() {
+        cacheCalls.push('native-temporary')
+        if (faults.nativeTemporaryClearFails) throw new Error('injected EIO clearing native temporary files')
+      },
+    },
     '../../practiceOperations': practiceOperations,
     './drawingRecords': drawingRecords,
     './drawingToolPreferences': drawingToolPreferences,
@@ -292,7 +318,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     return shown as SavedPracticeSession[]
   }
   const markers = () => [...files.keys()].filter((uri) => uri.startsWith(`${replayRoot}clear`))
-  return { kv, files, faults, log, photoReads, native, nativeFileTransfers, backupModule, shared, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem, imageCleanup, drawingImageFiles }
+  return { kv, files, faults, log, cacheCalls, photoReads, native, nativeFileTransfers, backupModule, shared, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem, imageCleanup, drawingImageFiles }
 }
 
 /** A valid v1 backup as the app writes it. */
