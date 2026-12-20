@@ -52,7 +52,7 @@ export default function DrawScreen() {
   // Only a failed read suggests checking space; a drawing that isn't there (deleted, or a stale link) just says so.
   const [readFailed, setReadFailed] = useState(false)
   const [picture] = useState(() => sessionId ? null : resolvePicture(params))
-  const line = usePictureLine(sessionId && loaded ? { line: lineForSource(loaded.source) } : picture)
+  const line = usePictureLine(sessionId && loaded ? { line: lineForSource(loaded.source) } : picture, reloadToken)
 
   useEffect(() => {
     if (!sessionId) return
@@ -90,8 +90,8 @@ export default function DrawScreen() {
         <Text variant="heading" style={styles.emptyText}>This drawing couldn’t open.</Text>
         <Text tone="muted" style={styles.emptyText}>{readFailed ? checkSpace : 'It may have been deleted. Try again'}, or go back to My drawings.</Text>
         <View style={styles.emptyActions}>
-          {sessionId && <Button label="Try again" onPress={() => { setLoaded(undefined); setReloadToken((token) => token + 1) }} />}
-          <Button label="Go back" target="adult" variant="secondary" onPress={() => router.back()} />
+          {(sessionId || line.status === 'error') && <Button label="Try again" onPress={() => { if (sessionId) setLoaded(undefined); setReloadToken((token) => token + 1) }} />}
+          <Button label="Go back" target="adult" variant="secondary" onPress={() => router.canGoBack() ? router.back() : router.replace('/drawings')} />
         </View>
       </>}
     </View>

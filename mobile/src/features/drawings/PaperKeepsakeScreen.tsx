@@ -1,9 +1,8 @@
 import { useEffect, useState } from 'react'
 import { router, useLocalSearchParams } from 'expo-router'
-import { ActivityIndicator, Image, StyleSheet, View, useWindowDimensions } from 'react-native'
+import { ActivityIndicator, Image, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
-import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { paramsForSource } from '../../data/catalog'
 import { keepDrawingImages } from '../../data/drawingImageFiles'
 import { readDrawing } from '../../data/drawingLibrary'
@@ -12,6 +11,7 @@ import { isPaperKeepsake } from '../../data/paperKeepsakeModel'
 import type { PaperKeepsake } from '../../data/paperKeepsakeModel'
 import { drawingImageUris } from '../../data/practiceImageCleanup'
 import { drawingTitle } from '../../data/practiceSource'
+import { isUnreadableDrawingRecordError } from '../../data/previousWorkRecord'
 import { Button } from '../../ui/Button'
 import { CanvasButton } from '../../ui/CanvasButton'
 import { DownloadSimpleIcon, XIcon } from '../../ui/icons'
@@ -19,27 +19,67 @@ import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { usePhotoExport } from '../draw/usePhotoExport'
 import { paperTheme } from '../paper/paperTheme'
+import { photoHandoff } from '../paper/usePhotoLease'
+import { reopenDestination, singleItemViewState } from './drawingsModel'
+import type { SingleItemStatus } from './drawingsModel'
+
+function leaveKeepsake() {
+  if (router.canGoBack()) router.back()
+  else router.replace('/drawings')
+}
+
+type LoadedKeepsake = { requestKey: string; session: PaperKeepsake | null; status: Exclude<SingleItemStatus, 'loading'> }
 
 /** A photo of a drawing made On paper, shown whole, with Trace again and Save to Photos. */
 export default function PaperKeepsakeScreen() {
   const { sessionId } = useLocalSearchParams<{ sessionId: string }>()
-  const [session, setSession] = useState<SavedPracticeSession | null>()
+  const [reloadToken, setReloadToken] = useState(0)
+  const requestKey = `${sessionId}:${reloadToken}`
+  const [loaded, setLoaded] = useState<LoadedKeepsake>()
 
   useEffect(() => {
     let active = true
-    void readDrawing(sessionId).then((saved) => { if (active) setSession(saved) })
-      .catch(() => { if (active) setSession(null) })
+    void readDrawing(sessionId).then((saved) => {
+      if (!active) return
+      if (saved && isPaperKeepsake(saved)) {
+        setLoaded({ requestKey, session: saved, status: 'ready' })
+      } else if (saved) {
+        router.replace(reopenDestination(saved).href)
+      } else {
+        setLoaded({ requestKey, session: null, status: 'missing' })
+      }
+    }).catch((error: unknown) => {
+      if (!active) return
+      setLoaded({ requestKey, session: null, status: isUnreadableDrawingRecordError(error) ? 'unreadable' : 'failed' })
+    })
     return () => { active = false }
-  }, [sessionId])
+  }, [requestKey, sessionId])
 
-  if (session && isPaperKeepsake(session)) return <Keepsake session={session} />
+  const current = loaded?.requestKey === requestKey ? loaded : undefined
+  const status: SingleItemStatus = current ? current.status : 'loading'
+  const session = current?.session ?? null
+
+  if (status === 'ready' && session) return <Keepsake session={session} />
+  const view = singleItemViewState(status, 'photo')
   return (
-    <View style={[styles.page, styles.centered]}>
-      {session === undefined ? <ActivityIndicator color={paperTheme.colors.onCamera} /> : <>
-        <Text variant="heading" style={styles.onDark}>This photo isn’t here anymore.</Text>
-        <Button label="Go back" target="adult" onPress={() => router.back()} />
-      </>}
-    </View>
+    <ScrollView style={styles.page} contentContainerStyle={styles.centered}>
+      {view.kind === 'loading' ? (
+        <View style={styles.statusGroup} accessibilityRole="progressbar" accessibilityLabel={view.label}>
+          <ActivityIndicator color={paperTheme.colors.onCamera} />
+          <Text style={[styles.onDark, styles.center]}>{view.label}</Text>
+          <Button label="Go back" target="adult" variant="secondary" onPress={leaveKeepsake} />
+        </View>
+      ) : view.kind !== 'ready' ? (
+        <View style={styles.statusGroup}>
+          <Text variant="heading" style={[styles.onDark, styles.center]} accessibilityLiveRegion="polite">{view.title}</Text>
+          <Text style={[styles.onDark, styles.center]}>{view.detail}</Text>
+          <View style={styles.stateActions}>
+            {view.canRetry && <Button label="Try again" onPress={() => setReloadToken((token) => token + 1)} />}
+            <Button label="Go back" target="adult" variant={view.canRetry ? 'secondary' : 'primary'} onPress={leaveKeepsake} />
+          </View>
+        </View>
+      ) : null}
+    </ScrollView>
   )
 }
 
@@ -47,16 +87,24 @@ function Keepsake({ session }: { session: PaperKeepsake }) {
   const insets = useSafeAreaInsets()
   const { saveToPhotos, saving, captureView } = usePhotoExport()
   const [failed, setFailed] = useState(false)
-  const { width, height } = useWindowDimensions()
+  const [imageAttempt, setImageAttempt] = useState(0)
+  const { width, height, fontScale } = useWindowDimensions()
   // Held sideways, the buttons move beside the photo so it keeps the full height.
   const wide = width > height
+  const stackedHeader = fontScale >= theme.layout.stackedHeaderFontScale && width < theme.layout.threeColumns
   const title = drawingTitle(session)
+  const photoUri = currentDrawingImageUri(session.paperPhoto.uri)
 
   // Hold the photo and its picture's files while they're on screen.
   useEffect(() => {
     const release = keepDrawingImages(drawingImageUris(session))
     return () => { void release() }
   }, [session])
+
+  function traceAgain() {
+    photoHandoff.handOff(session.source.uploadedImage?.uri)
+    router.push({ pathname: '/paper/[id]', params: paramsForSource(session.source) })
+  }
 
   return (
     <View style={[styles.page, wide && styles.wide, {
@@ -67,28 +115,36 @@ function Keepsake({ session }: { session: PaperKeepsake }) {
     }]}>
       {captureView}
       {wide ? null : (
-        <View style={styles.header}>
-          <CanvasButton glyph={XIcon} label="Close" onPress={() => router.back()} style={styles.close} />
-          <Text variant="heading" accessibilityRole="header" numberOfLines={2} style={[styles.onDark, styles.title]}>{title}</Text>
-          <View style={styles.close} />
+        <View style={[styles.header, stackedHeader && styles.stackedHeader]}>
+          <CanvasButton glyph={XIcon} label="Close" onPress={leaveKeepsake} style={styles.close} />
+          <Text variant="heading" accessibilityRole="header" numberOfLines={stackedHeader ? 3 : 2}
+            style={[styles.onDark, stackedHeader ? styles.stackedTitle : styles.title]}>{title}</Text>
+          {!stackedHeader && <View style={styles.close} />}
         </View>
       )}
-      <View style={styles.photo}>
-        {failed ? <Text style={[styles.onDark, styles.center]}>This photo couldn’t open.</Text> : (
-          <Image source={{ uri: currentDrawingImageUri(session.paperPhoto.uri) }} resizeMode="contain" style={StyleSheet.absoluteFill}
+      <View style={[styles.photo, !wide && styles.photoUpright]}>
+        {failed ? (
+          <View style={styles.statusGroup}>
+            <Text variant="heading" style={[styles.onDark, styles.center]} accessibilityLiveRegion="polite">This photo couldn’t open.</Text>
+            <Text style={[styles.onDark, styles.center]}>Try again, trace this picture again, or go back.</Text>
+            <Button label="Try again" target="adult" variant="secondary"
+              onPress={() => { setFailed(false); setImageAttempt((attempt) => attempt + 1) }} />
+          </View>
+        ) : (
+          <Image key={`${photoUri}-${imageAttempt}`} source={{ uri: photoUri }} resizeMode="contain" style={StyleSheet.absoluteFill}
             accessible accessibilityRole="image" accessibilityLabel={`Photo of your drawing: ${title}`} onError={() => setFailed(true)} />
         )}
       </View>
-      <View style={wide ? styles.side : styles.actions}>
+      <ScrollView alwaysBounceVertical={false} style={wide ? styles.side : styles.below} contentContainerStyle={wide ? styles.sideContent : styles.actions}>
         {wide ? <>
-          <CanvasButton glyph={XIcon} label="Close" onPress={() => router.back()} style={styles.close} />
+          <CanvasButton glyph={XIcon} label="Close" onPress={leaveKeepsake} style={styles.close} />
           <Text variant="heading" accessibilityRole="header" numberOfLines={3} style={[styles.onDark, styles.sideTitle]}>{title}</Text>
         </> : null}
         <CanvasButton glyph={DownloadSimpleIcon} label={saving ? 'Saving…' : 'Save to Photos'} showLabel disabled={saving || failed}
           onPress={() => void saveToPhotos(session)} style={!wide && styles.action} />
         <Button label="Trace again" haptic accessibilityHint="Opens this picture on paper"
-          onPress={() => router.push({ pathname: '/paper/[id]', params: paramsForSource(session.source) })} style={!wide && styles.action} />
-      </View>
+          onPress={traceAgain} style={!wide && styles.action} />
+      </ScrollView>
     </View>
   )
 }
@@ -96,15 +152,22 @@ function Keepsake({ session }: { session: PaperKeepsake }) {
 const styles = StyleSheet.create({
   page: { flex: 1, backgroundColor: paperTheme.colors.backdrop, gap: theme.space.md },
   wide: { flexDirection: 'row' },
-  side: { width: paperTheme.size.sideColumn, justifyContent: 'center', gap: theme.space.md },
-  sideTitle: { flex: 1, textAlignVertical: 'center' },
-  centered: { alignItems: 'center', justifyContent: 'center', padding: theme.space.xl },
+  side: { width: paperTheme.size.sideColumn, flexGrow: 0 },
+  sideContent: { flexGrow: 1, justifyContent: 'center', gap: theme.space.md },
+  sideTitle: { textAlignVertical: 'center' },
+  centered: { flexGrow: 1, alignItems: 'center', justifyContent: 'center', padding: theme.space.xl },
+  statusGroup: { alignItems: 'center', justifyContent: 'center', gap: theme.space.md, maxWidth: paperTheme.size.cardMaxWidth },
+  stateActions: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', alignItems: 'center', gap: theme.space.sm },
   header: { flexDirection: 'row', alignItems: 'center', gap: theme.space.md },
+  stackedHeader: { flexDirection: 'column', alignItems: 'flex-start', gap: theme.space.sm },
+  stackedTitle: { textAlign: 'left' },
   close: { width: theme.target.child },
   title: { flex: 1, textAlign: 'center' },
   onDark: { color: paperTheme.colors.onCamera },
   center: { textAlign: 'center' },
   photo: { flex: 1, alignItems: 'center', justifyContent: 'center' },
-  actions: { flexDirection: 'row', flexWrap: 'wrap', gap: theme.space.md, alignSelf: 'center', width: '100%', maxWidth: paperTheme.size.cardMaxWidth },
+  photoUpright: { minHeight: paperTheme.size.reviewPhotoMin },
+  below: { flexGrow: 0, flexShrink: 1, alignSelf: 'center', width: '100%', maxWidth: paperTheme.size.cardMaxWidth },
+  actions: { flexDirection: 'row', flexWrap: 'wrap', gap: theme.space.md },
   action: { flexGrow: 1 },
 })

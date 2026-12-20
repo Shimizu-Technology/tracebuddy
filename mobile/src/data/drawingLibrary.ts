@@ -135,6 +135,10 @@ export function useDrawingLibrary({ showsNotices = false } = {}) {
   const { width, height } = useWindowDimensions()
   const [drawings, setDrawings] = useState<SavedPracticeSession[]>()
   const [failed, setFailed] = useState(false)
+  // True when the library read itself failed (distinct from individual unreadable items).
+  const [loadFailed, setLoadFailed] = useState(false)
+  // Number of individual drawings reported unreadable during the last completed read.
+  const [unreadableCount, setUnreadableCount] = useState(0)
   // Set when unfinished library work holds drawings back, so the screen doesn't point to a restore that can't run.
   const [blockedBy, setBlockedBy] = useState<LibraryReplayRepairReason>()
   // A read is running. The last result, its notice and its cause stay until the read settles.
@@ -152,10 +156,12 @@ export function useDrawingLibrary({ showsNotices = false } = {}) {
       pending = true
       setRefreshing(true)
       let unreadable = false
+      let unreadableItems = 0
       let reason: LibraryReplayRepairReason | undefined
       const onUnreadable = (cause?: LibraryReplayRepairReason) => {
         unreadable = true
-        if (cause === 'corrupt-clear-marker' || !reason) reason = cause
+        if (cause === undefined) unreadableItems += 1
+        else if (cause === 'corrupt-clear-marker' || !reason) reason = cause
       }
       try {
         const loaded = await previousWorkStorage.loadPreviousWorkSessionsWithLegacyMigration(legacySize, () => current, onUnreadable)
@@ -164,6 +170,8 @@ export function useDrawingLibrary({ showsNotices = false } = {}) {
         if (!current) return
         setDrawings(sessions.filter((session) => !isEmptyLessonAttempt(session)))
         setFailed(unreadable)
+        setLoadFailed(false)
+        setUnreadableCount(unreadableItems)
         setBlockedBy(reason)
         if (showsNotices && reason === 'lesson-conflict') previousWorkStorage.noteLessonConflictShown()
         if (!unreadable && !orphanSweepStarted) {
@@ -173,6 +181,8 @@ export function useDrawingLibrary({ showsNotices = false } = {}) {
       } catch {
         if (!current) return
         setFailed(true)
+        setLoadFailed(true)
+        setUnreadableCount(0)
         // A read that failed without naming a cause keeps the last one: a restore is never offered while held.
         setBlockedBy((previous) => reason ?? previous)
       } finally {
@@ -189,5 +199,5 @@ export function useDrawingLibrary({ showsNotices = false } = {}) {
     }
   }, [width, height, showsNotices]))
 
-  return { drawings, failed, blockedBy, refreshing, reload: () => { void retry.current?.() } }
+  return { drawings, failed, loadFailed, unreadableCount, blockedBy, refreshing, reload: () => { void retry.current?.() } }
 }
