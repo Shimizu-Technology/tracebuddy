@@ -1,3 +1,4 @@
+import { approveWebTransfer } from './approve-web-transfer.mjs'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -56,6 +57,7 @@ try {
   assert(await page.$eval('.family-feature h2', (node) => node.textContent?.trim()) === 'Guam Memory Map', 'Selecting an activity did not update the feature')
   assert(await page.$$eval('.family-feature ol li', (steps) => steps.length) === 3, 'Selected activity did not show three steps')
   await clickByText(page, 'Download SVG')
+  await approveWebTransfer(page, 'Download SVG')
   const worksheetPath = await waitForDownload(downloadDirectory, '.svg')
   const worksheet = await fs.readFile(worksheetPath, 'utf8')
   assert(worksheet.includes('Guam Memory Map') && worksheet.includes('TRACEBUDDY WORKSHEET'), 'Downloaded worksheet did not contain the selected activity')
@@ -63,7 +65,9 @@ try {
   await clickByText(page, 'Practice together')
   await waitForSelector(page, '.practice-screen')
   assert(await page.$eval('.practice-header h1', (node) => node.textContent?.trim()) === 'Guam Outline', 'Activity did not open its starter drawing')
+  await page.click('.practice-toolbar-more > summary')
   await clickByText(page, 'Save image')
+  await approveWebTransfer(page, 'Download PNG')
   const keepsakePath = await waitForDownload(downloadDirectory, '.png')
   const keepsake = await fs.readFile(keepsakePath)
   assert(keepsake.length > 10_000, 'PNG keepsake was unexpectedly small')

@@ -1,9 +1,7 @@
-import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { PointerEvent, WheelEvent } from 'react'
 import {
   addRecentDrawing,
-  buildWorksheetHtml,
-  buildWorksheetSvg,
   completeGuidedLesson,
   createTextDrawing,
   drawingById,
@@ -26,7 +24,6 @@ import {
   sanitizeTraceText,
   toggleFavoriteDrawing,
   updateLearningStep,
-  worksheetFileName,
 } from './drawings'
 import type { Drawing, DrawingDifficultyFilter, DrawingFilterId, DrawingPreferences, FamilyActivity, GuidedLesson, LearningProgress, TraceAlignment, WorksheetOptions } from './drawings'
 import { PracticeDocument } from './practice/PracticeDocument'
@@ -39,6 +36,9 @@ import { SurfaceChoice } from './finishFind/SurfaceChoice'
 import { StampIcon } from './finishFind/StampIcon'
 import { KeepsakeDialog } from './finishFind/KeepsakeDialog'
 import { FenceRejectedError, FenceUnavailableError, beginWrite, claimPendingPreferences, fenceAllows, fenceDiffers, finishClear, finishWrite, markDeleted, readFence, readLiveEntries, retireGeneration, retireOlderGenerations, reviveDeleted, tombstoneCovers, undoWrite, type FenceSnapshot } from './workFence'
+import { transferItem } from '../shared/transferApproval'
+import { useWebTransfer } from './transfers/useWebTransfer'
+import { downloadTransferFile, worksheetTransfer } from './transfers/worksheetTransfer'
 import './App.css'
 
 type AppMode = 'welcome' | 'picker' | 'drawings' | 'together' | 'learn' | 'trace' | 'practice'
@@ -1462,28 +1462,6 @@ function familyWorksheetOptions(activity: FamilyActivity): WorksheetOptions {
   return { title: activity.title, subtitle: activity.description, steps: activity.steps }
 }
 
-function printWorksheet(drawing: Drawing, options: WorksheetOptions = {}) {
-  const popup = window.open('', '_blank', 'popup,width=900,height=1100')
-  if (!popup) {
-    window.alert('Allow pop-ups for TraceBuddy to open the printable worksheet.')
-    return
-  }
-  popup.opener = null
-  popup.document.open()
-  popup.document.write(buildWorksheetHtml(drawing, options))
-  popup.document.close()
-}
-
-function downloadWorksheet(drawing: Drawing, options: WorksheetOptions = {}) {
-  const title = options.title ?? drawing.name
-  const url = URL.createObjectURL(new Blob([buildWorksheetSvg(drawing, options)], { type: 'image/svg+xml' }))
-  const link = document.createElement('a')
-  link.href = url
-  link.download = worksheetFileName(title)
-  link.click()
-  window.setTimeout(() => URL.revokeObjectURL(url), 0)
-}
-
 function loadImage(src: string) {
   return new Promise<HTMLImageElement>((resolve, reject) => {
     const image = new Image()
@@ -1931,6 +1909,9 @@ function App() {
   const [selectedLesson, setSelectedLesson] = useState<GuidedLesson>(() => guidedLessons.find((lesson) => lesson.id === readLocalValue(activeLessonKey)) ?? guidedLessons[0])
   const [savedAlignment, setSavedAlignment] = useState<TraceAlignment | null>(loadSavedAlignment)
   const [selectedActivityId, setSelectedActivityId] = useState(familyActivities[0].id)
+  const worksheetApproval = useWebTransfer(mode === 'picker' && !drawingPreferencesClearInProgress
+    ? JSON.stringify([mode, pickerState, pickerState.favoritesOnly ? drawingPreferences.favoriteIds : []])
+    : mode === 'together' ? `activity:${selectedActivityId}` : null)
   const [practiceActivityId, setPracticeActivityId] = useState<string | undefined>()
   const [traceSurface, setTraceSurface] = useState<TraceSurface>(() => { try { return normalizeModePreference(JSON.parse(readLocalValue(modePreferenceKey) ?? 'null')).mode } catch { return 'camera' } })
   const [uploadCleanupMode, setUploadCleanupMode] = useState<UploadCleanupMode>('original')
@@ -3094,6 +3075,7 @@ function App() {
 
   return (
     <main className={mode === 'practice' ? 'app-shell practice-active' : 'app-shell'}>
+      {worksheetApproval.sheet}
       <canvas ref={paperCanvasRef} className="paper-scan-canvas" aria-hidden="true" />
       <header className="topbar">
         <button className="brand" type="button" onClick={() => navigateWithPracticeFlush(() => setMode('welcome'))} aria-label="TraceBuddy home">
@@ -3148,8 +3130,8 @@ function App() {
           onMyDrawings={() => setMode('drawings')}
           onOpenLesson={openGuidedLesson}
           onTogether={openTogether}
-          onPrintDrawing={(drawing) => printWorksheet(drawing)}
-          onDownloadDrawing={(drawing) => downloadWorksheet(drawing)}
+          onPrintDrawing={(drawing) => worksheetApproval.start(worksheetTransfer('print', drawing))}
+          onDownloadDrawing={(drawing) => worksheetApproval.start(worksheetTransfer('share', drawing))}
           learningProgress={learningProgress}
         />
       )}
@@ -3158,8 +3140,8 @@ function App() {
         <FamilyActivitiesScreen selectedId={selectedActivityId} onSelectActivity={setSelectedActivityId}
           onPractice={(activity) => openFamilyActivity(activity, 'screen')}
           onPaper={(activity) => openFamilyActivity(activity, 'camera')}
-          onPrint={(activity) => printWorksheet(drawingForFamilyActivity(activity), familyWorksheetOptions(activity))}
-          onDownload={(activity) => downloadWorksheet(drawingForFamilyActivity(activity), familyWorksheetOptions(activity))}
+          onPrint={(activity) => worksheetApproval.start(worksheetTransfer('print', drawingForFamilyActivity(activity), familyWorksheetOptions(activity)))}
+          onDownload={(activity) => worksheetApproval.start(worksheetTransfer('share', drawingForFamilyActivity(activity), familyWorksheetOptions(activity)))}
           onPictures={() => setMode('picker')}
         />
       )}
@@ -4491,7 +4473,6 @@ function PracticeScreen({
   const [toolSheet, setToolSheet] = useState<'color' | 'brush' | null>(null)
   const toolDialogRef = useRef<HTMLDialogElement | null>(null)
   const [saveStatus, setSaveStatus] = useState<LocalSaveStatus>('saved')
-  const [isExportingImage, setIsExportingImage] = useState(false)
   const visibleSaveStatus: LocalSaveStatus = uploadedImageSaveFailed ? 'error' : saveStatus
   const [viewportLocked, setViewportLocked] = useState(true)
   const [viewport, setViewport] = useState<PracticeViewport>(defaultPracticeViewport)
@@ -5335,42 +5316,57 @@ function PracticeScreen({
     })
   }
 
-  const savePracticeImage = async () => {
-    if (isExportingImage) return
-    setIsExportingImage(true)
-    try {
-      if (!await savePracticeSessionNow(false, true)) return
-      const svg = documentRef.current?.cloneNode(true) as SVGSVGElement | undefined
-      if (!svg) throw new Error('Drawing is unavailable.')
-      const size = documentSizeRef.current
-      svg.setAttribute('width', String(size.width))
-      svg.setAttribute('height', String(size.height))
-      svg.removeAttribute('class')
-      const svgUrl = URL.createObjectURL(new Blob([new XMLSerializer().serializeToString(svg)], { type: 'image/svg+xml;charset=utf-8' }))
-      const output = document.createElement('canvas')
-      output.width = Math.round(size.width)
-      output.height = Math.round(size.height)
-      try {
-        const image = await loadImage(svgUrl)
-        const context = output.getContext('2d')
-        if (!context) throw new Error('Canvas is unavailable.')
-        context.drawImage(image, 0, 0, output.width, output.height)
-      } finally {
-        URL.revokeObjectURL(svgUrl)
-      }
-      const blob = await new Promise<Blob>((resolve, reject) => output.toBlob((value) => value ? resolve(value) : reject(new Error('Could not create image.')), 'image/png'))
-      const url = URL.createObjectURL(blob)
-      const link = document.createElement('a')
-      const safeTitle = sessionTitle.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'my-drawing'
-      link.href = url
-      link.download = `${safeTitle}-tracebuddy.png`
-      link.click()
-      window.setTimeout(() => URL.revokeObjectURL(url), 0)
-    } catch {
-      window.alert('TraceBuddy could not make the image. Try again in a moment.')
-    } finally {
-      setIsExportingImage(false)
-    }
+  const imageApproval = useWebTransfer(keepsakeOpen ? 'keepsake image' : moreToolsOpen ? 'drawing image' : null)
+  const exportTitle = useRef(sessionTitle)
+  useLayoutEffect(() => { exportTitle.current = sessionTitle }, [sessionTitle])
+
+  const readImageSnapshot = () => {
+    if (conflictRef.current || drawingRef.current) return null
+    const svg = documentRef.current?.cloneNode(true) as SVGSVGElement | undefined
+    if (!svg) return null
+    const size = documentSizeRef.current
+    svg.setAttribute('width', String(size.width))
+    svg.setAttribute('height', String(size.height))
+    svg.removeAttribute('class')
+    const content = new XMLSerializer().serializeToString(svg)
+    const item = transferItem(sessionIdRef.current, JSON.stringify([exportTitle.current, content]))
+    return { item, content, size, title: exportTitle.current }
+  }
+
+  const savePracticeImage = () => {
+    const snapshot = readImageSnapshot()
+    if (!snapshot) return
+    const failure = () => ({ title: 'Could not save the image', detail: 'Check that your drawing is saved and try again.' })
+    imageApproval.start({
+      action: 'share',
+      currentItem: () => readImageSnapshot()?.item ?? null,
+      failure,
+      prepare: () => ({
+        item: snapshot.item,
+        title: 'Download this drawing?',
+        detail: `${snapshot.title}. A PNG copy goes to your browser’s download folder. It can leave this device if the folder syncs or you share the file.`,
+        confirmLabel: 'Download PNG',
+        async execute(commit) {
+          if (!await savePracticeSessionNow(false, true)) return failure()
+          const svgUrl = URL.createObjectURL(new Blob([snapshot.content], { type: 'image/svg+xml;charset=utf-8' }))
+          const output = document.createElement('canvas')
+          output.width = Math.round(snapshot.size.width)
+          output.height = Math.round(snapshot.size.height)
+          try {
+            const image = await loadImage(svgUrl)
+            const context = output.getContext('2d')
+            if (!context) throw new Error('Canvas is unavailable.')
+            context.drawImage(image, 0, 0, output.width, output.height)
+          } finally {
+            URL.revokeObjectURL(svgUrl)
+          }
+          const blob = await new Promise<Blob>((resolve, reject) => output.toBlob((value) => value ? resolve(value) : reject(new Error('Could not create image.')), 'image/png'))
+          if (!commit()) return
+          const safeTitle = snapshot.title.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'my-drawing'
+          downloadTransferFile(blob, `${safeTitle}-tracebuddy.png`)
+        },
+      }),
+    })
   }
 
   // The conflict's way out (#143): save the strokes on screen as a new drawing,
@@ -5433,9 +5429,10 @@ function PracticeScreen({
 
   return (
     <section className="practice-screen coloring-studio">
-      {keepsakeOpen && <KeepsakeDialog title={sessionTitle} date={keepsakeDate} stamp={stamp} onStamp={pickStamp} saving={isExportingImage || visibleSaveStatus === 'saving'} onSave={() => { void savePracticeImage() }} onClose={closeKeepsake} onGallery={() => { setKeepsakeOpen(false); leavePractice(onMyDrawings) }} status={<p className={`keepsake-save-status ${shownSaveStatus}`} role="status" tabIndex={-1} ref={(element) => { if (element) saveStatusRef.current = element }}>{shownSaveStatus === 'conflict' ? conflictNotice : visibleSaveStatus === 'error' ? <>Not saved <button type="button" onClick={() => { void savePracticeSessionNow(false, true) }}>Retry</button></> : visibleSaveStatus === 'saving' ? 'Saving…' : 'Saved on this device'}</p>}>
+      {keepsakeOpen && <KeepsakeDialog title={sessionTitle} date={keepsakeDate} stamp={stamp} onStamp={pickStamp} saving={visibleSaveStatus === 'saving'} onSave={savePracticeImage} onClose={closeKeepsake} onGallery={() => { setKeepsakeOpen(false); leavePractice(onMyDrawings) }} status={<p className={`keepsake-save-status ${shownSaveStatus}`} role="status" tabIndex={-1} ref={(element) => { if (element) saveStatusRef.current = element }}>{shownSaveStatus === 'conflict' ? conflictNotice : visibleSaveStatus === 'error' ? <>Not saved <button type="button" onClick={() => { void savePracticeSessionNow(false, true) }}>Retry</button></> : visibleSaveStatus === 'saving' ? 'Saving…' : 'Saved on this device'}</p>}>
         <PracticeDocument size={documentSize} guide={overlaySrc} guideOpacity={guideOpacity} guideOnTop={guideOnTop} strokes={strokes} stamp={stamp} />
       </KeepsakeDialog>}
+      {imageApproval.sheet}
       <div className="practice-header">
         <div>
           <p className="eyebrow">Practice</p>
@@ -5543,7 +5540,7 @@ function PracticeScreen({
           <summary>Parent tools · save, pictures, guide and zoom</summary>
           <div className="trace-header-actions">
             {activityId && <button className="secondary-button" type="button" onClick={() => leavePractice(onActivity)}>Return to activity</button>}
-            <button className="primary-button compact" type="button" disabled={isExportingImage} onClick={() => { void savePracticeImage() }}>{isExportingImage ? 'Saving…' : 'Save image'}</button>
+            <button className="primary-button compact" type="button" onClick={savePracticeImage}>Save image</button>
             <button className="secondary-button compact" type="button" onClick={() => leavePractice(onPicker)}>Pictures</button>
             <button className="secondary-button compact" type="button" onClick={() => leavePractice(onCameraTrace)}>Camera</button>
             <label className="secondary-button compact file-button">

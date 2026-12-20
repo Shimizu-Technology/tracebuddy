@@ -25,8 +25,6 @@ import * as FileSystem from 'expo-file-system/legacy'
 import * as ImagePicker from 'expo-image-picker'
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake'
 import * as Haptics from 'expo-haptics'
-import * as Print from 'expo-print'
-import * as Sharing from 'expo-sharing'
 import { StatusBar } from 'expo-status-bar'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import Svg, { Circle, Defs, G, Mask, Path, Rect, SvgXml } from 'react-native-svg'
@@ -63,7 +61,6 @@ import {
 import { createPracticePreviewCache } from './practicePreviewCache'
 
 import { captureImageKeys, createCaptureReadiness, photoCaptureResult, releaseFileCapture, saveTemporaryCapture } from './captureUtils'
-import { isDismissedPrintSheet } from './printUtils'
 import KeepsakeView from './KeepsakeView'
 import { KeepsakeStampBadge } from './KeepsakeStamp'
 import { continueDrawing, finishAfterSave, hasKeepsakeContent, newestDrawings, normalizeModePreference, toggleStamp } from './finishFindModel'
@@ -76,6 +73,8 @@ import type { PhotoStage } from './src/features/photos/photoSaveFlow'
 import type { PhotoPreviewEvents } from './src/features/photos/PhotoSaveSheet'
 import { usePreviewReadiness } from './src/features/photos/usePreviewReadiness'
 import { photoSaveHoldWhen, usePhotoSave } from './src/features/photos/usePhotoSave'
+import { nativeWorksheetTransfer } from './src/features/transfers/nativeWorksheetTransfer'
+import { transferHold, useNativeTransfer } from './src/features/transfers/useNativeTransfer'
 import { theme } from './src/ui/theme'
 
 import {
@@ -560,7 +559,6 @@ function TraceBuddyMobile() {
       .then(() => { if (isCurrent()) setTraceModeMessage('') })
       .catch(() => { if (isCurrent()) setTraceModeMessage('This tracing mode will last for this visit only.') })
   }, [arSupported, captureWorkOperation])
-  const worksheetActionInProgressRef = useRef(false)
   const legacyMigrationCanvasSizeRef = useRef({
     width: Math.max(1, width - 20),
     height: Math.max(430, height - 280),
@@ -1346,40 +1344,15 @@ function TraceBuddyMobile() {
     resetOverlay()
   }, [setTraceSurface, maybeOpenParentSetup, resetOverlay, saveDrawingPreferences, uploadedImage])
 
-  const printDrawingWorksheet = useCallback(
-    /** Opens the native print sheet while treating an explicit iOS dismissal as cancellation. */
-    async (drawing: Drawing, options: WorksheetOptions = {}) => {
-      if (worksheetActionInProgressRef.current) return
-      worksheetActionInProgressRef.current = true
-      try {
-        await Print.printAsync({ html: buildWorksheetHtml(drawing, options) })
-      } catch (error) {
-        if (isDismissedPrintSheet(error, Platform.OS)) return
-        Alert.alert('Could not print worksheet', 'Try again in a moment or share the PDF instead.')
-      } finally {
-        worksheetActionInProgressRef.current = false
-      }
-    },
-    [],
-  )
+  const worksheetTransfer = useNativeTransfer(mode === 'picker' && !drawingPreferencesClearInProgress
+    ? JSON.stringify([mode, activeCategory, difficulty, drawingQuery, favoritesOnly, visibleDrawings.map(({ id }) => id)])
+    : mode === 'together' ? `activity:${selectedActivityId}` : null)
 
-  const shareDrawingWorksheet = useCallback(async (drawing: Drawing, options: WorksheetOptions = {}) => {
-    if (worksheetActionInProgressRef.current) return
-    worksheetActionInProgressRef.current = true
-    try {
-      const available = await Sharing.isAvailableAsync()
-      if (!available) {
-        Alert.alert('Sharing is unavailable', 'This device cannot open the share sheet right now. Try Print instead.')
-        return
-      }
-      const file = await Print.printToFileAsync({ html: buildWorksheetHtml(drawing, options) })
-      await Sharing.shareAsync(file.uri, { mimeType: 'application/pdf', UTI: 'com.adobe.pdf', dialogTitle: `Share ${options.title ?? drawing.name} worksheet` })
-    } catch {
-      Alert.alert('Could not share worksheet', 'Try again in a moment.')
-    } finally {
-      worksheetActionInProgressRef.current = false
-    }
-  }, [])
+  function requestWorksheet(tag: number | null, action: 'print' | 'share', drawing: Drawing, options: WorksheetOptions = {}) {
+    worksheetTransfer.start(tag, nativeWorksheetTransfer(
+      action, drawing.id, `${options.title ?? drawing.name} worksheet`, buildWorksheetHtml(drawing, options),
+    ))
+  }
 
   const openInfoPage = useCallback(async (url: string, label: string) => {
     try {
@@ -1684,11 +1657,11 @@ function TraceBuddyMobile() {
                 <Text style={styles.drawingTheme}>{item.difficulty}</Text>
               </Pressable>
               <View style={styles.drawingExportRow} accessibilityLabel={`${item.name} actions`}>
-                <Pressable style={styles.drawingExportButton} onPress={() => { void printDrawingWorksheet(item) }} accessibilityRole="button" accessibilityLabel={`Print ${item.name} worksheet`}>
-                  <Text style={styles.drawingExportButtonText}>Print</Text>
+                <Pressable style={styles.drawingExportButton} {...transferHold(`Print ${item.name} worksheet`, (tag) => requestWorksheet(tag, 'print', item))} accessibilityRole="button" accessibilityLabel={`Print ${item.name} worksheet`}>
+                  <Text style={styles.drawingExportButtonText}>Print</Text><Text style={styles.drawingExportButtonHint}>Hold</Text>
                 </Pressable>
-                <Pressable style={styles.drawingExportButton} onPress={() => { void shareDrawingWorksheet(item) }} accessibilityRole="button" accessibilityLabel={`Share ${item.name} worksheet PDF`}>
-                  <Text style={styles.drawingExportButtonText}>PDF</Text>
+                <Pressable style={styles.drawingExportButton} {...transferHold(`Share ${item.name} worksheet PDF`, (tag) => requestWorksheet(tag, 'share', item))} accessibilityRole="button" accessibilityLabel={`Share ${item.name} worksheet PDF`}>
+                  <Text style={styles.drawingExportButtonText}>PDF</Text><Text style={styles.drawingExportButtonHint}>Hold</Text>
                 </Pressable>
                 <Pressable
                   style={[styles.favoriteButton, favoriteIds.has(item.id) && styles.favoriteButtonActive]}
@@ -1704,12 +1677,13 @@ function TraceBuddyMobile() {
             </View>
           )}
         />
+        {worksheetTransfer.sheet}
       </View>
     )
   }
 
   if (mode === 'together') {
-    return (
+    return (<>
       <FamilyActivitiesScreen
         insetsTop={insets.top}
         insetsBottom={insets.bottom}
@@ -1718,11 +1692,11 @@ function TraceBuddyMobile() {
         onSelect={chooseFamilyActivity}
         onPractice={(activity) => openFamilyActivity(activity, 'screen')}
         onPaper={(activity) => openFamilyActivity(activity, 'camera')}
-        onPrint={(activity) => { void printDrawingWorksheet(drawingForFamilyActivity(activity), familyWorksheetOptions(activity)) }}
-        onShare={(activity) => { void shareDrawingWorksheet(drawingForFamilyActivity(activity), familyWorksheetOptions(activity)) }}
+        onWorksheet={(tag, action, activity) => requestWorksheet(tag, action, drawingForFamilyActivity(activity), familyWorksheetOptions(activity))}
         onPicker={navigateBack}
       />
-    )
+      {worksheetTransfer.sheet}
+    </>)
   }
 
   if (mode === 'learn') {
@@ -1989,8 +1963,7 @@ function FamilyActivitiesScreen({
   onSelect,
   onPractice,
   onPaper,
-  onPrint,
-  onShare,
+  onWorksheet,
   onPicker,
 }: {
   insetsTop: number
@@ -2000,8 +1973,7 @@ function FamilyActivitiesScreen({
   onSelect: (id: string) => void
   onPractice: (activity: FamilyActivity) => void
   onPaper: (activity: FamilyActivity) => void
-  onPrint: (activity: FamilyActivity) => void
-  onShare: (activity: FamilyActivity) => void
+  onWorksheet: (tag: number | null, action: 'print' | 'share', activity: FamilyActivity) => void
   onPicker: () => void
 }) {
   const reduceMotion = useReduceMotion()
@@ -2050,8 +2022,8 @@ function FamilyActivitiesScreen({
           <View style={styles.familyActionGrid}>
             <Pressable style={styles.familyPrimaryAction} onPress={() => onPractice(activity)} accessibilityRole="button"><Text style={styles.familyPrimaryActionText}>Practice together</Text></Pressable>
             <Pressable style={styles.familySecondaryAction} onPress={() => onPaper(activity)} accessibilityRole="button"><Text style={styles.familySecondaryActionText}>Trace on paper</Text></Pressable>
-            <Pressable style={styles.familySecondaryAction} onPress={() => onPrint(activity)} accessibilityRole="button"><Text style={styles.familySecondaryActionText}>Print worksheet</Text></Pressable>
-            <Pressable style={styles.familySecondaryAction} onPress={() => onShare(activity)} accessibilityRole="button"><Text style={styles.familySecondaryActionText}>Share PDF</Text></Pressable>
+            <Pressable style={styles.familySecondaryAction} {...transferHold('Print worksheet', (tag) => onWorksheet(tag, 'print', activity))} accessibilityRole="button"><Text style={styles.familySecondaryActionText}>Hold to print worksheet</Text></Pressable>
+            <Pressable style={styles.familySecondaryAction} {...transferHold('Share PDF', (tag) => onWorksheet(tag, 'share', activity))} accessibilityRole="button"><Text style={styles.familySecondaryActionText}>Hold to share PDF</Text></Pressable>
           </View>
         </View>
       </ScrollView>
@@ -3961,9 +3933,10 @@ const styles = StyleSheet.create({
   familyCalloutCopy: { color: palette.muted, fontSize: 14, lineHeight: 20, marginTop: 7 },
   familyCalloutButton: { minHeight: 48, borderRadius: 17, alignItems: 'center', justifyContent: 'center', backgroundColor: palette.coral, marginTop: 14 },
   familyCalloutButtonText: { color: palette.ink, fontSize: 14, fontWeight: '900' },
-  drawingExportRow: { flexDirection: 'row', gap: 6, paddingHorizontal: 7, paddingBottom: 7 },
-  drawingExportButton: { flex: 1, minHeight: 44, borderWidth: 1, borderColor: palette.border, borderRadius: 13, alignItems: 'center', justifyContent: 'center', backgroundColor: '#FFFFFF' },
-  drawingExportButtonText: { color: palette.ink, fontSize: 12, fontWeight: '900' },
+  drawingExportRow: { flexDirection: 'row', flexWrap: 'wrap', gap: 6, paddingHorizontal: 7, paddingBottom: 7 },
+  drawingExportButton: { flexGrow: 1, minWidth: 44, padding: 3, minHeight: 44, borderWidth: 1, borderColor: palette.border, borderRadius: 13, alignItems: 'center', justifyContent: 'center', backgroundColor: '#FFFFFF' },
+  drawingExportButtonText: { color: palette.ink, fontSize: 12, fontWeight: '900', textAlign: 'center' },
+  drawingExportButtonHint: { color: palette.muted, fontSize: 11, textAlign: 'center' },
   familyScreen: { flex: 1, backgroundColor: palette.paper },
   familyScreenContent: { paddingHorizontal: 14 },
   familyScreenHeader: { marginBottom: 16 },

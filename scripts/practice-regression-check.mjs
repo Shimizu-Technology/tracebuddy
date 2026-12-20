@@ -1,3 +1,4 @@
+import { approveWebTransfer } from './approve-web-transfer.mjs'
 import assert from 'node:assert/strict'
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { browserLifecycle } from './browser-lifecycle.mjs'
@@ -108,6 +109,7 @@ async function exportPng(page) {
     }
   })
   await parent(page, true); await click(page, '.practice-toolbar-more .primary-button')
+  await approveWebTransfer(page, 'Download PNG')
   await page.waitForFunction(() => Boolean(window.__png))
   return page.evaluate(() => window.__png)
 }
