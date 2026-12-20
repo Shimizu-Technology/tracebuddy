@@ -1,8 +1,10 @@
+import { approveWebTransfer } from './approve-web-transfer.mjs'
 import assert from 'node:assert/strict'
-import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { browserLifecycle } from './browser-lifecycle.mjs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { launchBrowser, closeBrowser, findChromeExecutable } from './browser-utils.mjs'
+import { launchBrowser, closeBrowser, findChromeExecutable, waitForDownload } from './browser-utils.mjs'
 
 // Chromium runs in CI without another dependency. For the Safari-engine pass,
 // install Playwright outside the repo and set PRACTICE_PLAYWRIGHT to its module.
@@ -97,19 +99,31 @@ async function rasterDelta(page, a, b, png = false) {
     return delta
   }, { a, b, png })
 }
+async function approvePngDownload(page) {
+  await parent(page, true)
+  await page.click('.practice-toolbar-more .primary-button')
+  await approveWebTransfer(page, 'Download PNG')
+}
 async function exportPng(page) {
-  await page.evaluate(() => {
-    window.__png = null
-    HTMLAnchorElement.prototype.click = function () {
-      if (!this.download.endsWith('.png')) return
-      void fetch(this.href).then((r) => r.blob()).then((blob) => {
-        const reader = new FileReader(); reader.onload = () => { window.__png = reader.result }; reader.readAsDataURL(blob)
-      })
-    }
-  })
-  await parent(page, true); await click(page, '.practice-toolbar-more .primary-button')
-  await page.waitForFunction(() => Boolean(window.__png))
-  return page.evaluate(() => window.__png)
+  if (webkit) {
+    const [download] = await Promise.all([page.waitForEvent('download'), approvePngDownload(page)])
+    assert.match(download.suggestedFilename(), /-tracebuddy\.png$/)
+    const chunks = []
+    for await (const chunk of await download.createReadStream()) chunks.push(chunk)
+    return `data:image/png;base64,${Buffer.concat(chunks).toString('base64')}`
+  }
+
+  const downloads = mkdtempSync(join(tmpdir(), 'tracebuddy-practice-regression-'))
+  const client = await page.createCDPSession()
+  try {
+    await client.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads })
+    await approvePngDownload(page)
+    const file = await waitForDownload(downloads, '-tracebuddy.png')
+    return `data:image/png;base64,${readFileSync(file).toString('base64')}`
+  } finally {
+    await client.detach()
+    rmSync(downloads, { recursive: true, force: true })
+  }
 }
 try {
   {

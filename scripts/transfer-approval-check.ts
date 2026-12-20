@@ -1,0 +1,821 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+import { mock } from 'node:test'
+
+const baseline = process.argv[2]
+const read = (path: string) => baseline
+  ? execFileSync('git', ['show', `${baseline}:${path}`], { encoding: 'utf8' })
+  : readFileSync(path, 'utf8')
+const grownUps = read('mobile/src/features/home/GrownUpsScreen.tsx')
+const backups = read('mobile/src/data/drawingBackup.ts')
+const native = read('mobile/App.tsx')
+const marker = read('mobile/src/features/ar/ARTraceScreen.tsx')
+const web = read('src/App.tsx')
+const worksheet = read('shared/worksheets.ts')
+const webAdapter = baseline ? '' : read('src/transfers/useWebTransfer.tsx')
+const nativeAdapter = baseline ? '' : read('mobile/src/features/transfers/useNativeTransfer.tsx')
+const worksheetAdapter = baseline ? '' : read('mobile/src/features/transfers/nativeWorksheetTransfer.ts')
+
+const wiringChecks: [string, boolean][] = [
+  ['backup starts with a hold and a per-file decision', grownUps.includes("transferHold('Back up drawings'") && /if \(!commit\(\)\) return null\s+await Sharing\.shareAsync/.test(backups)],
+  ['restore picker reads the chosen file without writing the library', grownUps.includes('pickDrawingBackup(isCurrent)') && grownUps.includes('restoreTransfer(selection)') && !backups.includes('pickAndRestoreDrawingBackup')],
+  ['restore checks approval when the write reaches the head of both queues', /admitLibraryInQueue\(\)\s+if \(!commit\(\)\) return null/.test(backups)],
+  ['picker and Family Activities print through approval', native.includes("requestWorksheet(tag, 'print', item)") && native.includes("onWorksheet(tag, 'print', activity)") && !native.includes('Print.printAsync')],
+  ['Paper Lock marker prints through approval', marker.includes('markerTransfer.start(tag, nativeWorksheetTransfer') && !marker.includes('Print.printAsync')],
+  ['picker and Family Activities share through approval', native.includes("requestWorksheet(tag, 'share', item)") && native.includes("onWorksheet(tag, 'share', activity)") && !native.includes('Sharing.shareAsync')],
+  ['native print and share validate before their only OS handoff', /if \(!commit\(\)\) return\s+await Print\.printAsync/.test(worksheetAdapter) && /if \(!commit\(\)\) return\s+await Sharing\.shareAsync/.test(worksheetAdapter)],
+  ['web worksheet printing and downloads route through approval', web.match(/worksheetApproval\.start\(worksheetTransfer\(/g)?.length === 4 && !web.includes('window.open(\'\', \'_blank\', \'popup')],
+  ['web studio and keepsake PNG downloads go through download approval', /imageApproval\.start\(\{\s*action: 'download'/.test(web) && web.includes('onSave={savePracticeImage}') && /if \(!commit\(\)\) return\s+const safeTitle/.test(web)],
+  ['native app background and web page hiding invalidate approvals', nativeAdapter.includes("if (next !== 'active') invalidate()") && webAdapter.includes("document.addEventListener('visibilitychange', visibility)")],
+  ['browser owns its ordinary print command', !/beforeprint|afterprint|window\.print\s*=/.test(web + webAdapter) && worksheet.includes('onclick="window.print()"')],
+]
+
+let failures = 0
+for (const [name, passed] of wiringChecks) {
+  console.log(`${passed ? 'PASS' : 'FAIL'} ${name}`)
+  if (!passed) failures += 1
+}
+assert.equal(failures, 0, 'transfer entry point and hand-off checks')
+
+const { TransferApproval, transferItem } = await import('../shared/transferApproval')
+const { nativeEnv } = await import('./native-storage-fakes')
+const { createHookRuntime, loadHookModule, stubbedModules, tick } = await import('./paper-hook-harness')
+const { createSheetDismissal } = await import('../mobile/src/features/photos/sheetDismissal')
+const { buildDrawingBackup } = await import('../mobile/src/data/drawingBackupModel')
+type Request = import('../shared/transferApproval').TransferRequest
+type Commit = import('../shared/transferApproval').TransferCommit
+type Action = Request['action']
+type Receipt = import('../shared/transferApproval').TransferReceipt
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((done) => { resolve = done })
+  return { promise, resolve }
+}
+
+function harness(action: Action, execute?: (commit: Commit) => Promise<Receipt | void>, failure?: Request['failure']) {
+  let active = true
+  let count = 0
+  let shownItem = transferItem('same id and date', 'the approved drawing')
+  const approval = new TransferApproval(() => active)
+  approval.setScope('the original screen')
+  const request: Request = {
+    action,
+    currentItem: () => shownItem,
+    prepare: () => ({
+      item: shownItem, title: action, detail: 'The transfer target', confirmLabel: action,
+      execute: execute ?? ((commit) => {
+        if (commit()) count += 1
+        assert.equal(commit(), false, 'a commitment can be consumed only once')
+      }),
+    }),
+    failure: failure ?? (() => ({ title: 'Try again', detail: 'Start a new request.' })),
+  }
+  const start = () => {
+    assert.equal(approval.start(request, 'the original screen'), true)
+    const view = approval.snapshot()
+    assert.equal(view.step, 'challenge')
+    return view.question
+  }
+  const answer = async (question: ReturnType<typeof start>) => {
+    await approval.answer(question.id, question.answer)
+    const view = approval.snapshot()
+    assert.equal(view.step, 'decide')
+    return view
+  }
+  return {
+    approval, request, start, answer,
+    completions: () => count,
+    changeItem: () => { shownItem = { ...shownItem, content: 'replacement at the same id and revision' } },
+    background: () => { active = false; approval.invalidate() },
+    foreground: () => { active = true; approval.resume?.() },
+  }
+}
+
+for (const action of ['backup', 'restore', 'print', 'share', 'download'] as const) {
+  {
+    const test = harness(action)
+    const question = test.start()
+    assert.equal(test.approval.start(test.request, 'the original screen'), false)
+    const decision = await test.answer(question)
+    await Promise.all([
+      test.approval.confirm(decision.id, decision.decision.item),
+      test.approval.confirm(decision.id, decision.decision.item),
+      test.approval.answer(question.id, question.answer),
+    ])
+    assert.equal(test.completions(), 1, `${action}: valid double taps finish once`)
+  }
+  {
+    const test = harness(action)
+    const question = test.start()
+    await test.approval.answer(question.id, question.choices.find((choice) => choice !== question.answer)!)
+    await test.approval.answer(question.id, question.answer)
+    assert.equal(test.approval.snapshot().step, 'notice')
+    assert.equal(test.completions(), 0, `${action}: wrong answer voids that question`)
+  }
+  {
+    const test = harness(action)
+    const decision = await test.answer(test.start())
+    test.approval.cancel(decision.id)
+    const next = await test.answer(test.start())
+    await test.approval.confirm(decision.id, decision.decision.item)
+    assert.equal(test.completions(), 0, `${action}: cancel stays canceled after reopening`)
+    await test.approval.confirm(next.id, next.decision.item)
+    assert.equal(test.completions(), 1)
+  }
+  for (const interruption of ['change', 'background', 'leave', 'cancel'] as const) {
+    const os = deferred<boolean>()
+    let completions = 0
+    const test = harness(action, async (commit) => {
+      if (await os.promise && commit()) completions += 1
+    })
+    const decision = await test.answer(test.start())
+    const processing = test.approval.confirm(decision.id, decision.decision.item)
+    if (interruption === 'change') test.changeItem()
+    if (interruption === 'background') {
+      test.background()
+      test.foreground()
+    }
+    if (interruption === 'leave') {
+      test.approval.setScope('a different screen')
+      test.approval.setScope('the original screen')
+    }
+    if (interruption === 'cancel') test.approval.cancel(decision.id)
+    os.resolve(true)
+    await processing
+    assert.equal(completions, 0, `${action}: ${interruption} invalidates a delayed system result`)
+  }
+  {
+    const test = harness(action)
+    const item = transferItem('same id and date', 'the approved drawing')
+    await test.approval.confirm(1, item)
+    test.start()
+    await test.approval.confirm(1, item)
+    assert.equal(test.completions(), 0, `${action}: direct activation and an unanswered question grant nothing`)
+  }
+  console.log(`PASS ${action}: approve once, wrong answer, cancel and reopen, exact revision, late system result, route return, double tap and direct activation`)
+}
+
+const restoreReceipt = { title: 'Drawings restored', detail: '1 conflict, 2 skipped items, 3 missing photos.' }
+const restoreError = { title: 'Could not finish restoring drawings', detail: 'Keep your backup and try again.' }
+const committedCases = [
+  ['interrupted restore delivers its summary', 'restore', restoreReceipt, false],
+  ['interrupted restore delivers its error', 'restore', restoreError, true],
+  ['Android share rejection after backgrounding delivers its error', 'share', { title: 'Could not share', detail: 'Try again.' }, true],
+  ['another transfer is refused with visible progress while finishing', 'restore', null, false],
+] as const
+const committedFailures: unknown[] = []
+for (const [name, action, receipt, reject] of committedCases) {
+  const interrupted = new Error('operation interrupted')
+  const os = deferred<void>()
+  const test = harness(action, async (commit) => {
+    assert.equal(commit(), true)
+    await os.promise
+    if (reject) throw interrupted
+    return receipt ?? undefined
+  }, (error) => {
+    assert.equal(error, interrupted)
+    assert.ok(receipt)
+    return receipt
+  })
+  const decision = await test.answer(test.start())
+  const processing = test.approval.confirm(decision.id, decision.decision.item)
+  test.background()
+  try {
+    if (!receipt) {
+      test.foreground()
+      await Promise.resolve()
+      test.approval.cancel(decision.id)
+      assert.equal(test.approval.start(test.request, 'the original screen'), false)
+      assert.deepEqual(test.approval.snapshot(), {
+        step: 'working', id: decision.id, committed: true, title: 'Restoring drawings…',
+      })
+    }
+    os.resolve()
+    await processing
+    test.foreground()
+    if (receipt) {
+      assert.deepEqual(test.approval.snapshot(), { step: 'notice', id: decision.id, ...receipt })
+      test.approval.cancel(decision.id)
+    }
+    test.start()
+    console.log(`PASS ${name}`)
+  } catch (error) {
+    console.error(`FAIL ${name}`, error)
+    committedFailures.push(error)
+  } finally {
+    os.resolve()
+    await processing
+  }
+}
+assert.equal(committedFailures.length, 0, 'committed transfers survive interruption')
+
+const round2Failures: unknown[] = []
+async function round2(name: string, run: () => Promise<void> | void) {
+  try {
+    await run()
+    console.log(`PASS ${name}`)
+  } catch (error) {
+    console.error(`FAIL ${name}: ${(error as Error).message}`)
+    round2Failures.push(error)
+  }
+}
+
+await round2('both web worksheet SVG entry points use download approval', () => {
+  assert.equal(web.match(/worksheetApproval\.start\(worksheetTransfer\('download',/g)?.length, 2)
+})
+
+async function commitTransfer(action: Action, receipt: Receipt, rejects = false) {
+  const os = deferred<void>()
+  const test = harness(action, async (commit) => {
+    assert.equal(commit(), true)
+    await os.promise
+    assert.equal(commit(), false, 'a retired grant stays spent')
+    if (rejects) throw new Error(receipt.title)
+    return receipt
+  }, () => receipt)
+  const decision = await test.answer(test.start())
+  const processing = test.approval.confirm(decision.id, decision.decision.item)
+  await Promise.resolve()
+  return {
+    ...test, id: decision.id,
+    async finish() {
+      os.resolve()
+      await processing
+    },
+  }
+}
+
+const printError = { title: 'Could not print', detail: 'Try again.' }
+const transientCases = [
+  ['web popup blocked, then Back to home', 'print', null, true, { title: 'The worksheet did not open', detail: 'Allow pop-ups and try again.' }],
+  ['web popup blocked, then activity or filter changes', 'print', 'another activity or filter', true, printError],
+  ['late native worksheet share error after switching to another activity', 'share', 'activity:two', false, printError],
+  ['late native worksheet print error after switching to the picker', 'print', 'picker', false, printError],
+  ['late marker print error after switching to Surface Lock', 'print', null, false, printError],
+  ['marker print error before entering Child Mode', 'print', null, true, printError],
+] as const
+for (const [name, action, nextScope, doneBeforeLeaving, receipt] of transientCases) {
+  await round2(name, async () => {
+    const test = await commitTransfer(action, receipt, !doneBeforeLeaving)
+    if (doneBeforeLeaving) {
+      await test.finish()
+      assert.equal(test.approval.snapshot().step, 'notice')
+    }
+    test.approval.setScope(nextScope)
+    await test.finish()
+    assert.equal(test.approval.snapshot().step, 'idle', 'the handoff result never overlays the changed scope')
+    test.approval.setScope('the original screen')
+    assert.equal(test.approval.snapshot().step, 'idle', 'returning cannot resurrect a dropped result')
+    test.start()
+  })
+}
+
+for (const [receipt, rejects] of [[restoreReceipt, false], [restoreError, true]] as const) {
+  await round2(`${receipt.title} waits behind the Grown-ups gate and is presented once`, async () => {
+    const test = await commitTransfer('restore', receipt, rejects)
+    test.background()
+    await test.finish()
+    test.approval.setScope(null)
+    test.foreground()
+    assert.equal(test.approval.snapshot().step, 'idle', 'locked Grown-ups shows no restore result')
+    test.approval.setScope('another screen')
+    assert.equal(test.approval.snapshot().step, 'idle')
+    test.approval.setScope('the original screen')
+    assert.deepEqual(test.approval.snapshot(), { step: 'notice', id: test.id, ...receipt })
+    test.approval.setScope(null)
+    test.approval.setScope('the original screen')
+    assert.equal(test.approval.snapshot().step, 'idle', 'a shown receipt is consumed even if the route closes it')
+  })
+}
+
+for (const [receipt, rejects] of [[restoreReceipt, false], [restoreError, true]] as const) {
+  await round2(`${receipt.title} on screen survives a brief trip out of the app until it is closed`, async () => {
+    const test = await commitTransfer('restore', receipt, rejects)
+    await test.finish()
+    assert.deepEqual(test.approval.snapshot(), { step: 'notice', id: test.id, ...receipt })
+    test.background()
+    test.foreground()
+    assert.deepEqual(test.approval.snapshot(), { step: 'notice', id: test.id, ...receipt }, 'Control Center or a call banner does not dismiss it')
+    test.approval.cancel(test.id)
+    assert.equal(test.approval.snapshot().step, 'idle')
+    test.background()
+    test.foreground()
+    assert.equal(test.approval.snapshot().step, 'idle', 'once closed it does not come back')
+    test.start()
+  })
+}
+
+await round2('a newer transfer replaces an older pending restore receipt', async () => {
+  const test = await commitTransfer('restore', restoreReceipt)
+  test.approval.setScope('a different screen')
+  await test.finish()
+  assert.equal(test.approval.start({ ...test.request, action: 'backup' }, 'a different screen'), true)
+  test.approval.setScope('the original screen')
+  assert.equal(test.approval.snapshot().step, 'idle')
+})
+
+await round2('a timed-out restore that finishes before leaving waits for another unlock', async () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  const test = await commitTransfer('restore', restoreError, true)
+  try {
+    mock.timers.tick(12_000)
+    test.approval.cancel(test.id)
+    await test.finish()
+    assert.equal(test.approval.snapshot().step, 'idle')
+    test.background()
+    test.foreground()
+    assert.equal(test.approval.snapshot().step, 'idle', 'returning to the foreground is not a fresh unlock')
+    test.approval.setScope(null)
+    test.approval.setScope('the original screen')
+    assert.deepEqual(test.approval.snapshot(), { step: 'notice', id: test.id, ...restoreError })
+  } finally {
+    await test.finish()
+    mock.timers.reset()
+  }
+})
+
+for (const action of ['restore', 'share', 'print'] as const) {
+  await round2(`a hanging ${action} can be left after 12 seconds`, async () => {
+    mock.timers.enable({ apis: ['setTimeout'] })
+    const test = await commitTransfer(action, action === 'restore' ? restoreReceipt : printError, action !== 'restore')
+    try {
+      mock.timers.tick(11_999)
+      test.approval.cancel(test.id)
+      const before = test.approval.snapshot()
+      assert.equal(before.step, 'working', 'the committed transfer cannot close before the timeout')
+      assert.equal('exit' in before, false)
+      mock.timers.tick(1)
+      const after = test.approval.snapshot()
+      assert.equal(after.step, 'working')
+      assert.ok('exit' in after && after.exit, 'the timeout exposes status and an exit action')
+      test.approval.cancel(test.id)
+      assert.equal(test.approval.snapshot().step, 'idle', 'leaving retires the working sheet')
+      if (action === 'restore') {
+        for (const next of ['restore', 'backup'] as const) {
+          assert.equal(test.approval.start({ ...test.request, action: next }, 'the original screen'), false, `a live write blocks ${next}`)
+        }
+        test.approval.setScope('another screen')
+        await test.finish()
+        assert.equal(test.approval.snapshot().step, 'idle', 'late restore does not open on another screen')
+        test.approval.setScope('the original screen')
+        assert.deepEqual(test.approval.snapshot(), { step: 'notice', id: test.id, ...restoreReceipt })
+        test.approval.cancel(test.id)
+        test.start()
+      } else {
+        test.approval.setScope('another screen')
+        assert.equal(test.approval.start(test.request, 'another screen'), true)
+        const newer = test.approval.snapshot()
+        await test.finish()
+        assert.deepEqual(test.approval.snapshot(), newer, 'late handoff cannot change the newer approval')
+      }
+    } finally {
+      await test.finish()
+      mock.timers.reset()
+    }
+  })
+}
+
+type Element = { type: unknown; props: Record<string, unknown> }
+const jsx = (type: unknown, props: Element['props']): Element => ({ type, props })
+const jsxRuntime = { jsx, jsxs: jsx, Fragment: 'Fragment' }
+const useSyncExternalStore = <T,>(_subscribe: unknown, snapshot: () => T) => snapshot()
+
+function elements(tree: unknown): Element[] {
+  if (Array.isArray(tree)) return tree.flatMap(elements)
+  if (!tree || typeof tree !== 'object' || !('props' in tree)) return []
+  const element = tree as Element
+  return [element, ...elements(element.props.children)]
+}
+
+await round2('native working sheet renders Close and allows hardware Back and Escape after the timeout', async () => {
+  const runtime = createHookRuntime()
+  const { NativeTransferSheet } = loadHookModule<typeof import('../mobile/src/features/transfers/NativeTransferSheet')>('mobile/src/features/transfers/NativeTransferSheet.tsx', {
+    react: runtime.React, 'react/jsx-runtime': jsxRuntime,
+    'react-native': {
+      AccessibilityInfo: {}, StyleSheet: { create: (styles: unknown) => styles },
+      ActivityIndicator: 'ActivityIndicator', Modal: 'Modal', ScrollView: 'ScrollView', View: 'View',
+    },
+    'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView' },
+    '../../../KeepsakeEscape': { __esModule: true, default: 'Escape' },
+    '../photos/sheetFocus': { createSheetFocus: () => ({ committed() {}, unmounted() {}, shown() {} }) },
+    '../../ui/Button': { Button: 'Button' }, '../../ui/Text': { Text: 'Text' },
+    '../../ui/theme': { theme: { colors: {}, space: {} } },
+  }, { requestAnimationFrame() {}, cancelAnimationFrame() {} })
+  for (const control of ['Close', 'hardware Back', 'Escape'] as const) {
+    mock.timers.enable({ apis: ['setTimeout'] })
+    const test = await commitTransfer('share', printError, true)
+    const render = () => elements(runtime.render(NativeTransferSheet, {
+      state: test.approval.snapshot(), approval: test.approval, surfaceRef: null, ready: true, onDismiss() {},
+    }))
+    function dismiss() {
+      const tree = render()
+      if (control === 'Close') {
+        const close = tree.find(({ props }) => props.label === 'Close')
+        assert.ok(close, 'Close button appears after the timeout')
+        ;(close.props.onPress as () => void)()
+      } else {
+        const elt = tree.find(({ type }) => type === (control === 'hardware Back' ? 'Modal' : 'Escape'))
+        assert.ok(elt)
+        ;(elt.props[control === 'hardware Back' ? 'onRequestClose' : 'onEscape'] as () => void)()
+      }
+    }
+    try {
+      if (control !== 'Close') dismiss()
+      assert.equal(test.approval.snapshot().step, 'working')
+      mock.timers.tick(12_000)
+      assert.ok(render().some(({ props }) => props.children === 'Sharing didn’t finish. You can close this.'), 'the sheet explains the timed-out share')
+      dismiss()
+      assert.equal(test.approval.snapshot().step, 'idle', control)
+      await test.finish()
+      assert.equal(test.approval.snapshot().step, 'idle', `${control} drops the late handoff error`)
+    } finally {
+      await test.finish()
+      mock.timers.reset()
+    }
+  }
+  runtime.unmount()
+})
+
+{
+  const runtime = createHookRuntime()
+  let hasFocus = false
+  const document = {
+    visibilityState: 'visible', hasFocus: () => hasFocus, activeElement: null as FakeElement | null,
+    addEventListener() {}, removeEventListener() {},
+  }
+  class FakeElement {
+    isConnected = true
+    focus() { document.activeElement = this }
+  }
+  const opener = new FakeElement()
+  const heading = new FakeElement()
+  const dialog = {
+    open: false,
+    showModal() { this.open = true },
+    close() { this.open = false; document.activeElement = null },
+  }
+  const renderElement = (type: string, props: Element['props']) => {
+    const ref = props.ref as { current: unknown } | undefined
+    if (ref) ref.current = type === 'dialog' ? dialog : heading
+    return jsx(type, props)
+  }
+  const { useWebTransfer } = loadHookModule<typeof import('../src/transfers/useWebTransfer')>('src/transfers/useWebTransfer.tsx', {
+    react: { ...runtime.React, useId: () => 'heading-id', useSyncExternalStore },
+    'react/jsx-runtime': { ...jsxRuntime, jsx: renderElement, jsxs: renderElement },
+    '../../shared/transferApproval': { TransferApproval }, './transfer.css': {},
+  }, { document, window: document, HTMLElement: FakeElement })
+  const render = (scope: string | null = 'image') => runtime.render(useWebTransfer, scope)
+  const request = harness('download').request
+  assert.equal(render().start(request), false, 'a visible web document without focus cannot start approval')
+  hasFocus = true
+  opener.focus()
+  assert.equal(render().start(request), true)
+  const sheet = render().sheet as Element
+  assert.equal(document.activeElement, heading)
+  const cancel = sheet.props.onCancel as (event: { preventDefault: () => void }) => void
+  cancel({ preventDefault() {} })
+  render()
+  assert.equal(dialog.open, false)
+  assert.equal(document.activeElement, opener, 'cancel returns web focus to the connected opener')
+
+  assert.equal(render().start(request), true)
+  const reopened = render().sheet as Element
+  opener.isConnected = false
+  const cancelReopened = reopened.props.onCancel as typeof cancel
+  cancelReopened({ preventDefault() {} })
+  render()
+  assert.equal(document.activeElement, null, 'cancel skips a disconnected opener')
+  await round2('web hook closes an actual blocked worksheet popup on Back', async () => {
+    const { worksheetTransfer } = loadHookModule<typeof import('../src/transfers/worksheetTransfer')>('src/transfers/worksheetTransfer.ts', {
+      '../drawings': { buildWorksheetHtml: () => '<html/>', buildWorksheetSvg: () => '<svg/>' },
+      '../../shared/transferApproval': { transferItem },
+    }, { window: { open: () => null } })
+    const drawing = { id: 'fish', name: 'Fish' } as Parameters<typeof worksheetTransfer>[1]
+    assert.equal(render().start(worksheetTransfer('print', drawing)), true)
+    const choices = elements(render().sheet).filter(({ type, props }) => type === 'button' && typeof props.children === 'number')
+    const question = elements(render().sheet).find(({ props }) => props.className === 'transfer-question')
+    const sum = String(question?.props.children).match(/\d+/g)?.reduce((total, term) => total + Number(term), 0)
+    const correct = choices.find(({ props }) => props.children === sum)
+    assert.ok(correct)
+    ;(correct.props.onClick as () => void)()
+    await tick()
+    const confirm = elements(render().sheet).find(({ props }) => props.children === 'Open printable worksheet')
+    assert.ok(confirm)
+    ;(confirm.props.onClick as () => void)()
+    await tick()
+    assert.ok(elements(render().sheet).some(({ props }) => props.children === 'The worksheet did not open'))
+    render(null)
+    render(null)
+    assert.equal(dialog.open, false, 'Back to Home closes the blocked-popup notice')
+  })
+  runtime.unmount()
+  console.log('PASS web transfer requires a focused document and restores focus to a connected opener')
+}
+
+{
+  const runtime = createHookRuntime()
+  const frames = new Map<number, () => void>()
+  let frameSequence = 0
+  let windowOrder = 0
+  let watchId = ''
+  let interrupt: (id: string, reason: string) => void = () => undefined
+  const windowFocus = deferred<boolean>()
+  const focusRequests: number[] = []
+  const accessibilityFocus: number[] = []
+  let appStateListener: (next: string) => void = () => undefined
+  const appState = {
+    currentState: 'active',
+    addEventListener(_event: string, listener: typeof appStateListener) {
+      appStateListener = listener
+      return { remove() {} }
+    },
+  }
+  const { transferHold, useNativeTransfer } = loadHookModule<typeof import('../mobile/src/features/transfers/useNativeTransfer')>('mobile/src/features/transfers/useNativeTransfer.tsx', {
+    react: { ...runtime.React, useSyncExternalStore }, 'react/jsx-runtime': jsxRuntime,
+    'expo-router': { useFocusEffect: (effect: () => () => void) => runtime.React.useEffect(effect, [effect]) },
+    'react-native': { Platform: { OS: 'android' }, AppState: appState, findNodeHandle: (tag: number) => tag,
+      AccessibilityInfo: { setAccessibilityFocus: (tag: number) => accessibilityFocus.push(tag) } },
+    '../../../../shared/transferApproval': { TransferApproval },
+    '../../../modules/tracebuddy-actions/src/TraceBuddyActions': { traceBuddyPhotoActions: {
+      watch: async (id: string, tag: number) => { assert.equal(tag, 42); watchId = id; return true },
+      onInterrupted: (listener: typeof interrupt) => { interrupt = listener; return () => undefined },
+      whenFocused: (tag: number) => { focusRequests.push(tag); return windowFocus.promise },
+    } },
+    '../photos/photoSession': { nextSurfaceWatchOrder: () => ++windowOrder },
+    '../photos/sheetDismissal': { createSheetDismissal }, '../photos/usePhotoSave': { photoSaveHoldMs: 1500 },
+    './NativeTransferSheet': { NativeTransferSheet: 'NativeTransferSheet' },
+  }, {
+    requestAnimationFrame: (run: () => void) => { const id = ++frameSequence; frames.set(id, run); return id },
+    cancelAnimationFrame: (id: number) => frames.delete(id),
+  })
+  let scope: string | null = 'activity:fish'
+  const render = () => runtime.render(useNativeTransfer, scope)
+  const sheet = () => {
+    const props = (render().sheet as Element).props as unknown as Parameters<typeof import('../mobile/src/features/transfers/NativeTransferSheet').NativeTransferSheet>[0]
+    if (props.surfaceRef && typeof props.surfaceRef !== 'function' && props.state.step !== 'idle') {
+      Object.assign(props.surfaceRef, { current: 42 })
+    }
+    return props
+  }
+  const frame = async () => {
+    const pending = [...frames.values()]
+    frames.clear()
+    pending.forEach((run) => run())
+    await tick()
+  }
+  const disabled = transferHold('Back up drawings', () => assert.fail('disabled hold started a transfer'), false)
+  assert.deepEqual(disabled.accessibilityActions, [])
+  assert.equal(disabled.onAccessibilityAction, undefined)
+  assert.equal(disabled.onLongPress, undefined)
+  assert.equal(disabled.onPress, undefined)
+  console.log('PASS disabled native holds expose no activation or press handlers')
+
+  const request = harness('share').request
+  assert.equal(render().start(11, request), true)
+  assert.equal(sheet().ready, false)
+  await frame()
+  assert.equal(sheet().ready, true)
+  const previousWatch = watchId
+  interrupt(watchId, 'focus')
+  assert.equal(sheet().state.step, 'idle', 'notification shade cancels while Android AppState is active')
+  await frame()
+  assert.deepEqual(focusRequests, [], 'interruption does not move accessibility focus')
+
+  assert.equal(render().start(12, request), true)
+  sheet()
+  await frame()
+  interrupt(previousWatch, 'focus')
+  const current = sheet()
+  assert.equal(current.state.step, 'challenge', 'a late event cannot cancel a newer transfer')
+  current.approval.cancel(current.state.id)
+  sheet()
+  await frame()
+  assert.deepEqual(focusRequests, [12])
+  assert.deepEqual(accessibilityFocus, [], 'a frame does not prove the opener window regained focus')
+  windowFocus.resolve(true)
+  await tick()
+  assert.deepEqual(accessibilityFocus, [12])
+
+  const share = deferred<void>()
+  const androidWorksheets = loadHookModule<typeof import('../mobile/src/features/transfers/nativeWorksheetTransfer')>('mobile/src/features/transfers/nativeWorksheetTransfer.ts', {
+    'expo-file-system/legacy': { deleteAsync: async () => undefined },
+    'expo-print': { printToFileAsync: async () => ({ uri: 'file:///app/cache/worksheet.pdf' }) },
+    'expo-sharing': { isAvailableAsync: async () => true, shareAsync: async () => {
+      appState.currentState = 'background'
+      appStateListener('background')
+      await share.promise
+      throw new Error('Android share rejected')
+    } },
+    'react-native': { Platform: { OS: 'android' } },
+    '../../../../shared/transferApproval': { transferItem },
+    '../../../printUtils': { isDismissedPrintSheet: () => false },
+  })
+  assert.equal(render().start(13, androidWorksheets.nativeWorksheetTransfer('share', 'fish', 'Fish worksheet', '<svg/>')), true)
+  sheet()
+  await frame()
+  const question = sheet()
+  assert.equal(question.state.step, 'challenge')
+  await question.approval.answer(question.state.id, question.state.question.answer)
+  const decision = sheet()
+  assert.equal(decision.state.step, 'decide')
+  const sharing = decision.approval.confirm(decision.state.id, decision.state.decision.item)
+  await tick()
+  assert.equal(appState.currentState, 'background')
+  assert.equal(sheet().state.step, 'idle', 'a backgrounded Android screen presents no sheet')
+  share.resolve()
+  await sharing
+  assert.equal(sheet().state.step, 'idle')
+  appState.currentState = 'active'
+  appStateListener('active')
+  const notice = sheet().state
+  assert.equal(notice.step, 'notice')
+  assert.match(notice.title, /could not share/i)
+  await round2('native hook drops the Android share notice when switching from activity to picker', () => {
+    scope = 'picker'
+    sheet()
+    assert.equal(sheet().state.step, 'idle')
+  })
+  runtime.unmount()
+  console.log('PASS Android watches the modal, waits for the opener window, and shows native share failure on return')
+}
+
+await round2('the native backup hook keeps the write and receipt across a Grown-ups remount', async () => {
+  const mount = () => {
+    const runtime = createHookRuntime()
+    const hook = loadHookModule<typeof import('../mobile/src/features/transfers/useNativeTransfer')>('mobile/src/features/transfers/useNativeTransfer.tsx', {
+      react: { ...runtime.React, useSyncExternalStore }, 'react/jsx-runtime': jsxRuntime,
+      'expo-router': { useFocusEffect: (effect: () => () => void) => runtime.React.useEffect(effect, [effect]) },
+      'react-native': { Platform: { OS: 'android' }, AppState: {
+        currentState: 'active', addEventListener: () => ({ remove() {} }),
+      } },
+      '../../../../shared/transferApproval': { TransferApproval },
+      '../../../modules/tracebuddy-actions/src/TraceBuddyActions': {},
+      '../photos/photoSession': {}, '../photos/sheetDismissal': { createSheetDismissal },
+      '../photos/usePhotoSave': { photoSaveHoldMs: 1500 }, './NativeTransferSheet': { NativeTransferSheet: 'NativeTransferSheet' },
+    }, { requestAnimationFrame: () => 1, cancelAnimationFrame() {} })
+    const render = (scope: string | null, approval = hook.drawingBackupApproval) => {
+      const result = runtime.render(hook.useNativeTransfer, scope, approval)
+      const { state } = (result.sheet as Element).props as { state: ReturnType<InstanceType<typeof TransferApproval>['snapshot']> }
+      return { ...result, state }
+    }
+    return { approval: hook.drawingBackupApproval, render, unmount: runtime.unmount }
+  }
+  const original = mount()
+  const next = mount()
+  const write = deferred<void>()
+  const request = harness('restore', async (commit) => {
+    assert.equal(commit(), true)
+    await write.promise
+    return restoreReceipt
+  }).request
+  const scope = 'drawing backups'
+  assert.equal(original.render(scope).start(null, request), true)
+  const props = (original.render(scope).sheet as Element).props as unknown as { approval: InstanceType<typeof TransferApproval> }
+  const approval = props.approval
+  const question = approval.snapshot()
+  assert.equal(question.step, 'challenge')
+  await approval.answer(question.id, question.question.answer)
+  const decision = approval.snapshot()
+  assert.equal(decision.step, 'decide')
+  mock.timers.enable({ apis: ['setTimeout'] })
+  const restoring = approval.confirm(decision.id, decision.decision.item)
+  try {
+    await Promise.resolve()
+    assert.equal(original.render(scope).finishing, true)
+    mock.timers.tick(12_000)
+    assert.equal(original.render(scope).finishing, false, 'header Back becomes available after the timeout')
+    original.unmount()
+    const locked = next.render(null, original.approval)
+    assert.equal(locked.state.step, 'idle')
+    assert.equal(locked.restoring, true)
+    const unlocked = next.render(scope, original.approval)
+    assert.equal(unlocked.start(null, { ...request, action: 'backup' }), false)
+    next.render(null, original.approval)
+    write.resolve()
+    await restoring
+    assert.equal(next.render(null, original.approval).state.step, 'idle')
+    // The fake useSyncExternalStore reads on render only. Unlock sets scope in the layout effect.
+    next.render(scope, original.approval)
+    assert.deepEqual(next.render(scope, original.approval).state, { step: 'notice', id: decision.id, ...restoreReceipt })
+  } finally {
+    write.resolve()
+    await restoring
+    mock.timers.reset()
+    next.unmount()
+  }
+})
+
+{
+  const runtime = createHookRuntime()
+  const picker = deferred<void>()
+  let opened = 0
+  let finishing = false
+  let restoring = false
+  let preventsBack = false
+  const { default: GrownUpsScreen } = loadHookModule<typeof import('../mobile/src/features/home/GrownUpsScreen')>('mobile/src/features/home/GrownUpsScreen.tsx', stubbedModules({
+    react: runtime.React, 'react/jsx-runtime': jsxRuntime,
+    'expo-router': { useFocusEffect: (effect: () => () => void) => runtime.React.useEffect(effect, [effect]) },
+    'expo-router/react-navigation': { usePreventRemove: (busy: boolean) => { preventsBack = busy } },
+    'react-native': { StyleSheet: { create: (styles: unknown) => styles }, Platform: { OS: 'android' },
+      useWindowDimensions: () => ({ width: 390, height: 844 }) },
+    '../../data/artistLevel': { readArtistLevel: async () => null },
+    '../../data/drawingBackup': { pickDrawingBackup: async (isCurrent: () => boolean) => {
+      opened += 1
+      await picker.promise
+      assert.equal(isCurrent(), false, 'cancel invalidates the in-flight file choice')
+      return null
+    } },
+    '../transfers/useNativeTransfer': { useNativeTransfer: () => ({ finishing, restoring, sheet: null }), transferHold: () => ({}) },
+    '../../ui/theme': { theme: { colors: {}, space: {}, sample: {} } },
+  }))
+  const control = (label: string) => {
+    const match = elements(runtime.render(GrownUpsScreen)).find(({ props }) => props.label === label)
+    assert.ok(match, label)
+    return match.props
+  }
+  const activate = (label: string, handler: 'onConfirm' | 'onPress') => (control(label)[handler] as () => void)()
+  activate('Open grown-up settings', 'onConfirm')
+  activate('Choose backup file', 'onPress')
+  activate('Cancel file choice', 'onPress')
+  assert.equal(control('Choose backup file').disabled, true)
+  assert.ok(elements(runtime.render(GrownUpsScreen)).some(({ props }) => props.children === 'Finishing the file choice…'))
+  assert.equal(opened, 1)
+  picker.resolve()
+  await tick()
+  assert.equal(control('Choose backup file').disabled, false)
+  finishing = true
+  assert.equal(control('Choose backup file').disabled, true)
+  assert.equal(control('Back up drawings').disabled, true)
+  assert.equal(preventsBack, true, 'Grown-ups prevents route removal while a committed transfer finishes')
+  await round2('Grown-ups gives a visible reason for disabling backup and restore after Back is enabled', () => {
+    finishing = false
+    restoring = true
+    assert.equal(control('Choose backup file').disabled, true)
+    assert.equal(control('Back up drawings').disabled, true)
+    assert.equal(preventsBack, false)
+    assert.ok(elements(runtime.render(GrownUpsScreen)).some(({ props }) => String(props.children).startsWith('A restore is still running.')))
+  })
+  runtime.unmount()
+  console.log('PASS Grown-ups shows a cancelled picker settling and prevents Back while finishing')
+}
+
+const fixture = await buildDrawingBackup({
+  drawings: [], progress: { version: 1, completedLessonIds: [], stepByLessonId: {} },
+  artFavorites: ['fish'], legacyFavorites: [],
+}, (uri) => uri, async () => { throw new Error('No photos were selected') })
+const device = nativeEnv()
+const data = device.backupModule(JSON.stringify(fixture))
+const selected = await data.pickDrawingBackup(() => true)
+assert.ok(selected)
+assert.match(selected.date, /2026/)
+assert.equal(selected.backup.drawings.length, 0)
+assert.deepEqual([...device.kv], [], 'choosing a valid file does not import even its favorites')
+assert.equal(await data.restoreDrawingBackup(selected.backup, () => false), null)
+assert.deepEqual([...device.kv], [], 'a stale restore at the real write boundary imports nothing')
+assert.ok(await data.restoreDrawingBackup(selected.backup, () => true))
+assert.ok(device.log.some((operation) => operation.includes('fish')), 'approved restore imports the selected contents')
+assert.equal([...device.files.keys()].some((key) => key.includes('/picked-')), false)
+
+const picker = deferred<void>()
+device.faults.pickerGate = picker.promise
+let picking = true
+const latePick = data.pickDrawingBackup(() => picking)
+picking = false
+picker.resolve()
+assert.equal(await latePick, null, 'a late document result after cancel does not restore the selection')
+
+const access = deferred<boolean>()
+device.faults.shareAccessGate = access.promise
+const prepared = await data.prepareDrawingBackup({ width: 370, height: 564 })
+const backup = data.sharePreparedBackup(prepared, () => false)
+access.resolve(true)
+assert.equal(await backup, null, 'real backup code checks the revoked approval after sharing availability and file IO')
+assert.equal(device.shared.length, 0)
+assert.equal([...device.files.keys()].some((key) => key.includes('/drawing-backup-')), false, 'stale backup removes its app-cache copy')
+assert.ok(await data.sharePreparedBackup(prepared, () => true))
+assert.deepEqual(device.shared, [prepared.json], 'only the approved immutable backup reaches the share sheet')
+
+const pdf = deferred<{ uri: string }>()
+const effects: string[] = []
+const worksheets = loadHookModule<typeof import('../mobile/src/features/transfers/nativeWorksheetTransfer')>('mobile/src/features/transfers/nativeWorksheetTransfer.ts', {
+  'expo-file-system/legacy': { deleteAsync: async () => { effects.push('cleanup') } },
+  'expo-print': { printAsync: async () => { effects.push('print') }, printToFileAsync: () => pdf.promise },
+  'expo-sharing': { isAvailableAsync: async () => true, shareAsync: async () => { effects.push('share') } },
+  'react-native': { Platform: { OS: 'ios' } },
+  '../../../../shared/transferApproval': { transferItem },
+  '../../../printUtils': { isDismissedPrintSheet: () => false },
+})
+const share = await worksheets.nativeWorksheetTransfer('share', 'fish', 'Fish worksheet', '<svg/>').prepare()
+const latePDF = share.execute(() => false)
+pdf.resolve({ uri: 'file:///app/cache/worksheet.pdf' })
+await latePDF
+assert.deepEqual(effects, ['cleanup'])
+const print = await worksheets.nativeWorksheetTransfer('print', 'fish', 'Fish worksheet', '<svg/>').prepare()
+await print.execute(() => false)
+await print.execute(() => true)
+await share.execute(() => true)
+assert.deepEqual(effects, ['cleanup', 'cleanup', 'print', 'cleanup', 'share', 'cleanup'])
+console.log('PASS production handoffs: document selection and cleanup, read-only summary, restore write admission, backup cache cleanup, native print and PDF sharing')
+assert.equal(round2Failures.length, 0, 'round 2 transfer scope and timeout regressions')

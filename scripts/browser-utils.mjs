@@ -1,6 +1,8 @@
 import { browserLifecycle } from './browser-lifecycle.mjs'
 import puppeteer from 'puppeteer-core'
 import { existsSync } from 'node:fs'
+import { readdir } from 'node:fs/promises'
+import { join } from 'node:path'
 import { execFileSync } from 'node:child_process'
 
 const chromeCandidates = [
@@ -34,6 +36,16 @@ export async function clickByText(page, text, selector = 'button, label') {
 
 export async function waitForSelector(page, selector) {
   await page.waitForSelector(selector, { timeout: 5_000 })
+}
+
+export async function waitForDownload(directory, suffix) {
+  for (let attempt = 0; attempt < 40; attempt += 1) {
+    const files = await readdir(directory)
+    const match = files.find((file) => file.endsWith(suffix))
+    if (match) return join(directory, match)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+  }
+  throw new Error(`Timed out waiting for ${suffix} download`)
 }
 
 export async function launchBrowser(options) {

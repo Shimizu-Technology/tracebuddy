@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict'
-import { readFileSync, mkdirSync, mkdtempSync, writeFileSync, existsSync } from 'node:fs'
+import { readFileSync, mkdirSync, mkdtempSync, readdirSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { launchBrowser, closeBrowser, findChromeExecutable } from './browser-utils.mjs'
+import { approveWebTransfer } from './approve-web-transfer.mjs'
+import { launchBrowser, closeBrowser, findChromeExecutable, waitForDownload } from './browser-utils.mjs'
 
 const url = process.env.CHECK_URL || 'http://127.0.0.1:4173'
 const output = process.env.PRACTICE_EVIDENCE || mkdtempSync(join(tmpdir(), 'tracebuddy-practice-'))
@@ -280,9 +281,24 @@ try {
     const downloads = mkdtempSync(join(output, 'downloads-'))
     await client.send('Page.setDownloadBehavior', { behavior: 'allow', downloadPath: downloads })
     await parentTools(page)
-    await page.click('.practice-toolbar-more .primary-button')
-    for (let i = 0; i < 40 && !existsSync(join(downloads, 'compositing-tracebuddy.png')); i++) await pause(100)
-    const exported = readFileSync(join(downloads, 'compositing-tracebuddy.png')).toString('base64')
+    const saveImage = '.practice-toolbar-more .primary-button'
+    const approval = '.transfer-dialog[open]'
+    await page.click(saveImage)
+    await page.waitForSelector(`${approval} .transfer-question`)
+    // Give an ungated canvas export time to reach the download directory.
+    await pause(750)
+    assert.deepEqual(readdirSync(downloads), [], 'Starting a PNG download without grown-up approval must produce no file')
+    await page.click(`${approval} .transfer-content > .secondary-button`)
+    await page.waitForSelector(approval, { hidden: true })
+    assert.deepEqual(readdirSync(downloads), [], 'Canceling grown-up approval must leave the download directory empty')
+    results.push({ scenario: 'png-download-requires-grown-up-approval' })
+
+    await parentTools(page)
+    await page.click(saveImage)
+    await approveWebTransfer(page, 'Download PNG')
+    const exportedPath = await waitForDownload(downloads, '.png')
+    assert.equal(exportedPath, join(downloads, 'compositing-tracebuddy.png'))
+    const exported = readFileSync(exportedPath).toString('base64')
     await page.goto(`${url}/#drawings`, { waitUntil: 'networkidle0' })
     await page.waitForSelector('.previous-work-preview svg')
     const thumbnail = await page.$eval('.previous-work-preview svg', (svg) => {

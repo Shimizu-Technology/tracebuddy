@@ -1,0 +1,238 @@
+import { contentFingerprint, createGrownUpQuestion, sameApprovalItem } from './approvalItem'
+import type { ApprovalItem, GrownUpQuestion } from './approvalItem'
+
+export type TransferItem = ApprovalItem
+export type TransferCommit = () => boolean
+export type TransferReceipt = { title: string; detail: string }
+type TransferAction = 'backup' | 'restore' | 'print' | 'share' | 'download'
+
+export type TransferDecision = TransferReceipt & {
+  item: TransferItem
+  confirmLabel: string
+  execute: (commit: TransferCommit) => Promise<TransferReceipt | void> | TransferReceipt | void
+}
+
+export type TransferRequest = {
+  action: TransferAction
+  prepare: () => TransferDecision | Promise<TransferDecision>
+  /** For a live editor, the revision on screen can change independently of the approved snapshot. */
+  currentItem?: () => TransferItem | null
+  failure: (error: unknown) => TransferReceipt
+}
+
+export type TransferView =
+  | { step: 'idle' }
+  | { step: 'challenge'; id: number; question: GrownUpQuestion }
+  | { step: 'preparing'; id: number; title: string }
+  | { step: 'working'; id: number; title: string; committed?: true; exit?: { label: string; detail: string } }
+  | { step: 'decide'; id: number; decision: TransferDecision }
+  | ({ step: 'notice'; id: number } & TransferReceipt)
+
+const idle: TransferView = { step: 'idle' }
+const labels = {
+  backup: ['Getting your backup ready…', 'Opening the share sheet…'],
+  restore: ['Checking the backup…', 'Restoring drawings…'],
+  print: ['Getting the page ready…', 'Opening print options…'],
+  share: ['Getting the file ready…', 'Getting the file ready to share…'],
+  download: ['Getting the file ready…', 'Getting the file ready to download…'],
+}
+const transferWaitMs = 12_000
+const workingExits = {
+  backup: { label: 'Close', detail: 'Sharing didn’t finish. You can close this.' },
+  restore: { label: 'Leave', detail: 'The restore is taking longer than usual. You can leave while it keeps going. Reopen and unlock Grown-ups to see the result.' },
+  print: { label: 'Close', detail: 'Printing didn’t finish. You can close this.' },
+  share: { label: 'Close', detail: 'Sharing didn’t finish. You can close this.' },
+  download: { label: 'Close', detail: 'The download didn’t finish. You can close this.' },
+}
+
+/** As with Photos, the compact revision identifies the request and the full contents guard against a collision. */
+export function transferItem(itemId: string, content: string): TransferItem {
+  return { itemId, revision: contentFingerprint(content), content }
+}
+
+function sameItem(approved: TransferItem, current: TransferItem | null) {
+  return sameApprovalItem(approved, current) && approved.content === current?.content
+}
+
+/** A question, an exact item and a decision belong to one request. Async work can only cross the final boundary once. */
+export class TransferApproval {
+  private view: TransferView = idle
+  private sequence = 0
+  private scope: string | null = null
+  private scopeVisit = 0
+  private request: TransferRequest | null = null
+  // A committed transfer, or a restore result on screen: neither is dropped by a brief trip out of the app.
+  private committed: { id: number; scope: string; timer?: ReturnType<typeof setTimeout> } | null = null
+  // The restore owns the write until it settles, even after the sheet or route closes.
+  private restoring = false
+  private pendingRestore: { id: number; scope: string; receipt: TransferReceipt; dismissedVisit: number | null } | null = null
+  private listeners = new Set<() => void>()
+
+  private readonly active: () => boolean
+
+  constructor(active: () => boolean) { this.active = active }
+
+  snapshot = () => this.view
+  snapshotForScope = (scope: string | null) => scope !== null && scope === this.scope ? this.view : idle
+  isRestoring = () => this.restoring
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener)
+    return () => { this.listeners.delete(listener) }
+  }
+
+  private show(view: TransferView) {
+    this.view = view
+    this.notify()
+  }
+
+  private notify() {
+    this.listeners.forEach((listener) => listener())
+  }
+
+  setScope(scope: string | null) {
+    if (scope === this.scope) return
+    this.scope = scope
+    this.scopeVisit += 1
+    this.reset()
+    this.resume()
+  }
+
+  resume() {
+    this.showRestoreReceipt()
+  }
+
+  private showRestoreReceipt() {
+    const pending = this.pendingRestore
+    if (!pending || pending.scope !== this.scope || pending.dismissedVisit === this.scopeVisit || !this.active()) return false
+    if (this.view.step !== 'idle' && this.view.id !== pending.id) return false
+    this.pendingRestore = null
+    this.notice(pending.id, pending.receipt)
+    // Shown once: it stays until the grown-up closes it or leaves, not just until the app loses focus.
+    this.committed = { id: pending.id, scope: pending.scope }
+    return true
+  }
+
+  invalidate = () => {
+    // A system print or share sheet can take focus or background the app after commit.
+    if (this.committed === null) this.reset()
+  }
+
+  private reset() {
+    this.clearCommit()
+    this.request = null
+    if (this.view.step !== 'idle') this.show(idle)
+  }
+
+  private clearCommit() {
+    if (!this.committed) return
+    clearTimeout(this.committed.timer)
+    this.committed = null
+  }
+
+  start(request: TransferRequest, scope: string | null): boolean {
+    if (this.restoring || this.view.step !== 'idle' || !scope || scope !== this.scope || !this.active()) return false
+    const id = ++this.sequence
+    this.pendingRestore = null
+    this.request = request
+    this.show({ step: 'challenge', id, question: createGrownUpQuestion(id) })
+    return true
+  }
+
+  private current(id: number) {
+    return this.active() && this.view.step !== 'idle' && this.view.id === id
+  }
+
+  cancel(id: number) {
+    if (this.view.step === 'idle' || this.view.id !== id) return
+    if (this.view.step === 'working' && this.committed?.id === id && !this.view.exit) return
+    this.reset()
+  }
+
+  async answer(id: number, choice: number) {
+    const request = this.request
+    const view = this.view
+    if (!request || view.step !== 'challenge' || !this.current(id)) return
+    if (choice !== view.question.answer) {
+      this.notice(id, { title: 'That answer didn’t match', detail: 'Nothing changed. Close this message and start again when a grown-up is ready.' })
+      return
+    }
+    this.show({ step: 'preparing', id, title: labels[request.action][0] })
+    try {
+      const decision = await request.prepare()
+      if (!this.current(id)) return
+      if (request.currentItem && !sameItem(decision.item, request.currentItem())) {
+        this.invalidate()
+        return
+      }
+      this.show({ step: 'decide', id, decision })
+    } catch (error) {
+      if (this.current(id)) this.notice(id, request.failure(error))
+    }
+  }
+
+  async confirm(id: number, item: TransferItem) {
+    const request = this.request
+    const view = this.view
+    const scope = this.scope
+    const visit = this.scopeVisit
+    if (!scope || !request || view.step !== 'decide' || !this.current(id) || !sameItem(view.decision.item, item)) return
+    const { decision } = view
+    const currentItem = () => request.currentItem ? request.currentItem() : decision.item
+    if (!sameItem(item, currentItem())) {
+      this.invalidate()
+      return
+    }
+    this.show({ step: 'working', id, title: labels[request.action][1] })
+    let didCommit = false
+    const ownsPresentation = () => this.committed?.id === id && this.committed.scope === this.scope
+    const commit = () => {
+      if (didCommit || !this.current(id) || this.view.step !== 'working' || !sameItem(item, currentItem())) return false
+      didCommit = true
+      if (request.action === 'restore') this.restoring = true
+      const timer = setTimeout(() => {
+        if (ownsPresentation() && this.view.step === 'working') {
+          this.show({ ...this.view, exit: workingExits[request.action] })
+        }
+      }, transferWaitMs)
+      this.committed = { id, scope, timer }
+      // Publish after the synchronous handoff, so no subscriber runs between the final check and the OS call.
+      queueMicrotask(() => {
+        if (ownsPresentation() && this.view.step === 'working') this.show({ ...this.view, committed: true })
+        else if (request.action === 'restore' && this.restoring) this.notify()
+      })
+      return true
+    }
+    const finish = (receipt: TransferReceipt | void) => {
+      if (didCommit && request.action === 'restore') {
+        const presented = ownsPresentation()
+        this.restoring = false
+        if (receipt) {
+          // A dismissed restore waits for another unlock, even if it finishes before the user leaves.
+          this.pendingRestore = { id, scope, receipt, dismissedVisit: presented ? null : visit }
+        }
+        if (presented) this.clearCommit()
+        if (this.showRestoreReceipt()) return
+        if (presented) this.reset()
+        else this.notify()
+      } else if (didCommit ? ownsPresentation() : this.current(id)) {
+        if (receipt) {
+          if (this.committed) clearTimeout(this.committed.timer)
+          this.notice(id, receipt)
+        } else this.reset()
+      }
+    }
+    let receipt: TransferReceipt | void
+    try {
+      receipt = await decision.execute(commit)
+    } catch (error) {
+      if (didCommit ? request.action === 'restore' || ownsPresentation() : this.current(id)) finish(request.failure(error))
+      return
+    }
+    finish(receipt)
+  }
+
+  private notice(id: number, receipt: TransferReceipt) {
+    this.request = null
+    this.show({ step: 'notice', id, ...receipt })
+  }
+}
