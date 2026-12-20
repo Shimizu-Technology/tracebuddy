@@ -43,6 +43,7 @@ import type { OperationGuard } from './practiceOperations'
 
 import { createPracticeSessionId, drawingFromPracticeSource, makePracticeSource } from './src/data/practiceSource'
 import { makePracticeSaveSignature } from './src/data/previousWork'
+import type { UnreadableReportCause } from './src/data/previousWork'
 import {
   drawingPreferencesKey, familyActivityKey, learningProgressKey,
   modePreferenceKey, parentSetupSeenKey,
@@ -607,7 +608,8 @@ function TraceBuddyMobile() {
       const priority = reason === 'corrupt-clear-marker' ? reason : problem?.reason ?? reason
       problem = { ...problem, [area]: true, reason: priority }
     }
-    const onUnreadable = (reason?: LibraryReplayRepairReason) => report('drawingsFailed', reason)
+    const onUnreadable = (reason?: UnreadableReportCause) =>
+      report('drawingsFailed', reason === 'unreadable-record' ? undefined : reason)
     const loadTask = legacyMigrationCompleteRef.current
       ? loadPreviousWorkSessions(isCurrent, onUnreadable)
       : loadPreviousWorkSessionsWithLegacyMigration(legacyMigrationCanvasSizeRef.current, isCurrent, onUnreadable).then((sessions) => {

@@ -76,8 +76,12 @@ assert.match(exportHook, /hold: photos\.holdProps/)
 assert.match(exportHook, /const approved = item\.snapshot as SavedPracticeSession/, 'staging exports the approved snapshot only')
 assert.doesNotMatch(exportHook, /sessionRef/, 'never the latest session on screen')
 assert.match(exportHook, /onEnd\(clear\)/)
-for (const screen of ['src/features/drawings/DrawingMenu.tsx', 'src/features/drawings/PaperKeepsakeScreen.tsx', 'src/features/done/DoneSheet.tsx']) {
-  assert.match(read(screen), /const session = loaded\?\.id === sessionId \? loaded\.session : undefined/, `${screen} never shows the previous drawing for a new id`)
+assert.match(read('src/features/done/DoneSheet.tsx'), /const session = loaded\?\.id === sessionId \? loaded\.session : undefined/, 'Done never shows the previous drawing for a new id')
+// These two key each read by id and Try again attempt. photo-approval-screen-cases.ts drives both.
+for (const screen of ['src/features/drawings/DrawingMenu.tsx', 'src/features/drawings/PaperKeepsakeScreen.tsx']) {
+  assert.match(read(screen), /const requestKey = `\$\{sessionId\}:\$\{reloadToken\}`/, `${screen}: a read belongs to its id and attempt`)
+  assert.match(read(screen), /const current = loaded\?\.requestKey === requestKey \? loaded : undefined/, `${screen} never shows the previous drawing for a new id`)
+  assert.match(read(screen), /const session = current\?\.session \?\? null/, `${screen}: the only session it uses is the current read's`)
 }
 assert.match(read('src/features/done/DoneSheet.tsx'), /<Keepsake key=\{session\.sessionId\} initial=\{session\} \/>/, 'the mounted keepsake remounts for a new drawing')
 const app = read('App.tsx')
@@ -214,7 +218,7 @@ assert.match(read('App.tsx'), /useLayoutEffect\(\(\) => endPracticePhotos, \[end
 }
 assert.match(read('App.tsx'), /const practicePhotoCanStart = useCallback\(\(\) => !leaveInProgressRef\.current && !completingRef\.current, \[\]\)/, 'leaving or Done under way disarms at once')
 assert.match(read('App.tsx'), /if \(completingRef\.current \|\| leaveInProgressRef\.current \|\| imageExportRef\.current\.readiness \|\| practicePhotosActive\(\)\) return/, 'Done refuses while a Photos flow or its sheet is present')
-assert.match(read('src/features/drawings/PaperKeepsakeScreen.tsx'), /<ScrollView style=\{wide \? styles\.side : styles\.actionsScroll\}/, 'the 240 pt side column scrolls')
+assert.match(read('src/features/drawings/PaperKeepsakeScreen.tsx'), /<ScrollView [^>]*style=\{wide \? styles\.side : styles\.below\}/, 'the 240 pt side column scrolls')
 const sheet = read('src/features/photos/PhotoSaveSheet.tsx')
 assert.match(sheet, /const focusKey = state\.step === 'working' \? state\.phase : /, 'focus moves per heading, not per question')
 assert.match(sheet, /if \(!question \|\| !wrong \|\| announced\.current === question\.id\) return\n\s+announced\.current = question\.id/, 'each new question is announced once, by id')
@@ -242,3 +246,4 @@ await import('./photo-approval-session-cases.ts')
 await import('./photo-approval-notice-cases.ts')
 await import('./photo-approval-close-cases.ts')
 await import('./photo-approval-sheet-cases.ts')
+await import('./photo-approval-screen-cases.ts')

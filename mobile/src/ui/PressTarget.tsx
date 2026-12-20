@@ -11,6 +11,8 @@ export type PressTargetProps = Pick<PressableProps, 'accessibilityLabel' | 'acce
   children: ReactNode
   haptic?: boolean
   selected?: boolean
+  /** Makes the target a switch that screen readers announce as on or off. */
+  checked?: boolean
   style?: StyleProp<ViewStyle>
   /** For returning focus to this target (React 19 passes ref as a prop). */
   ref?: Ref<View>
@@ -18,7 +20,7 @@ export type PressTargetProps = Pick<PressableProps, 'accessibilityLabel' | 'acce
 
 const AnimatedPressable = Animated.createAnimatedComponent(Pressable)
 
-export function PressTarget({ disabled, haptic, onPress, selected, style, ...props }: PressTargetProps) {
+export function PressTarget({ disabled, haptic, onPress, selected, checked, style, ...props }: PressTargetProps) {
   const reduceMotion = useReduceMotion()
   const scale = useSharedValue(1)
   const animatedStyle = useAnimatedStyle(() => ({ transform: [{ scale: scale.get() }] }))
@@ -35,8 +37,8 @@ export function PressTarget({ disabled, haptic, onPress, selected, style, ...pro
   return (
     <AnimatedPressable
       {...props}
-      accessibilityRole="button"
-      accessibilityState={{ disabled: isDisabled, selected }}
+      accessibilityRole={checked === undefined ? 'button' : 'switch'}
+      accessibilityState={{ disabled: isDisabled, selected, checked }}
       disabled={isDisabled}
       onPress={(event) => {
         if (haptic) void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light).catch(() => undefined)

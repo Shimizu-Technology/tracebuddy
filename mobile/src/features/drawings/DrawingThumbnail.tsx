@@ -1,4 +1,4 @@
-import { memo } from 'react'
+import { memo, useState } from 'react'
 import { Image, View } from 'react-native'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { lineForSource } from '../../data/catalog'
@@ -9,11 +9,22 @@ import { PictureLineFeedback } from '../picture/PictureLineFeedback'
 
 export const DrawingThumbnail = memo(function DrawingThumbnail({ side, session }: { side: number; session: SavedPracticeSession }) {
   if (session.paperPhoto) {
-    return <Image accessibilityElementsHidden importantForAccessibility="no-hide-descendants" resizeMode="cover"
-      source={{ uri: currentDrawingImageUri(session.paperPhoto.uri) }} style={{ width: side, height: side }} />
+    const uri = currentDrawingImageUri(session.paperPhoto.uri)
+    return <PhotoThumbnail key={uri} side={side} uri={uri} />
   }
   return <InkThumbnail side={side} session={session} />
 })
+
+function PhotoThumbnail({ side, uri }: { side: number; uri: string }) {
+  const [failed, setFailed] = useState(false)
+  return (
+    <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={{ width: side, height: side }}>
+      {failed ? <PictureLineFeedback status="error" /> : (
+        <Image resizeMode="cover" source={{ uri }} style={{ width: side, height: side }} onError={() => setFailed(true)} />
+      )}
+    </View>
+  )
+}
 
 function InkThumbnail({ side, session }: { side: number; session: SavedPracticeSession }) {
   const line = usePictureLine({ line: lineForSource(session.source) })

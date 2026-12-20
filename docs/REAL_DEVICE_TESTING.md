@@ -269,8 +269,8 @@ On paper's ordinary preview and guide-free Snap now run on the native camera coo
 - In a private build with `EXPO_PUBLIC_PAPER_LOCK=1`, switch between On paper and Stick to paper ten times quickly, including taps during the switch. Confirm the preview never freezes, no black screen remains, the subject and setup stay the same, and AR opens only after the preview stops. Close More mid-switch and confirm AR still waits for it.
 - Start Stick to paper and immediately go back, background the app, or open Control Center. Confirm the ordinary preview returns and AR doesn't open later by itself. If "The camera is still busy" appears, confirm Try again and Back to the camera both work.
 - Take a photo and, before review appears, background the app, pull down Notification Center, or receive a call. Confirm no review appears for that photo and that `Library/Caches/TraceBuddyCamera` holds no leftover file after returning.
-- Turn Camera off for TraceBuddy in Settings, return, and confirm On paper and Stick to paper show the camera card with Open Settings and Draw on the screen instead, and no system camera prompt appears without tapping Turn on camera. Turn it back on and confirm the preview resumes.
-- With "The camera is still busy" showing, turn Camera off in Settings and return. Confirm the camera card (Open Settings, Draw on the screen instead) and Close show straight away with no busy card over them, and that Stick to paper doesn't open later by itself. Do the same with the well-done card or a photo in review on screen.
+- Turn Camera off for TraceBuddy in Settings, return, and confirm On paper and Stick to paper show the camera card with Draw on the screen and Open Settings, and no system camera prompt appears without tapping Turn on camera. Turn it back on and confirm the preview resumes.
+- With "The camera is still busy" showing, turn Camera off in Settings and return. Confirm the camera card (Draw on the screen, Open Settings) and Close show straight away with no busy card over them, and that Stick to paper doesn't open later by itself. Do the same with the well-done card or a photo in review on screen.
 - Tap Keep it and immediately open Control Center. Confirm review closes back to aiming, no success or failure message appears for that photo when you return, and Snap takes a new photo normally.
 - Keep only the confirmed photo (#95). Tap Keep it and immediately swipe On paper away (or tap Keep it and open Control Center). Open My drawings. Two results are correct, depending on when the interruption lands: no drawing for that photo if it lands before publication starts, or the drawing, with its photo, if the record write was already underway and succeeds. You can't choose the order by hand; the gated cases in `scripts/paper-keep-check.ts` (`npm run check:paper-model`) control both: case 2 interrupts before publication, case 4 during the write. Either way there is never more than one drawing of that photo, and no drawing is missing its photo. Back on On paper, Snap takes and keeps a new photo once. With storage nearly full (or a failed save), Keep it shows "Couldn’t keep the photo" with Try again and Retake on the same photo; Try again keeps it once. Keep it and Back from aiming both return to the well-done card on the same picture, and Keep tracing returns to the ordinary preview. Check the review in both orientations at 390 and 1280 points wide with the largest accessibility text and VoiceOver: Retake and Keep it (or Try again) are reachable (the actions scroll in both orientations, and upright the photo stays visible), and the failure is announced once.
 - Start the app for the first time held in landscape and open On paper. Confirm the first frames are already the right way up, also when you turn the device while the camera is still starting.
@@ -283,6 +283,17 @@ On paper's ordinary preview and guide-free Snap now run on the native camera coo
 - Tap Stick to paper and, the moment the screen changes, lock and unlock the device (or pull Control Center down and up). Confirm Stick to paper never starts its camera, returns to On paper with the same picture and the preview running, and doesn't start AR when you come back later. A new tap on Stick to paper then works.
 - Interrupt the ordinary camera repeatedly while it is starting (Control Center, a call, Siri), including on a cold start in landscape. Confirm the preview always ends showing frames or offering Try again, never a stuck black preview, and that switching to Stick to paper and back right afterwards also ends with a live preview.
 - Open the private dev kit's "Open Stick to paper" entry and confirm AR still starts there without going through On paper.
+
+### 8a. Drawing without the camera (#113)
+
+`npm run check:camera-free` covers the routes and the permission rules with fakes. Check these on an iPhone and an iPad, in both orientations.
+
+- On a fresh install, open the simple Fish On paper, tap Turn on camera and choose Don't Allow. Confirm "The camera is off" offers Draw on the screen, Follow step cards and Open Settings. Each of the first two opens the Fish in one tap, and no second camera question appears, also after leaving and choosing On paper again.
+- Draw a few lines on the Fish, then More, Trace on paper instead. With the camera off, confirm Back to your drawing returns to the same lines. Then open More, Trace on paper instead again, choose Follow step cards, then Close, and confirm it returns to the same lines too.
+- Finish the Fish lesson, tap Color it, add color, then trace on paper with the camera off. Confirm Back to your drawing is the only drawing choice (Open Settings is still offered), and the color is intact.
+- Open a picture without step cards (the detailed Fish, a word, a photo). Confirm the card says so and Draw on the screen still works.
+- Tap Open Settings and come back without changing anything: the same card, no system question. Then turn Camera on and come back. iOS may close an app when its camera setting changes: if TraceBuddy is still on the card, the preview must start; if it reopened at Home, choosing On paper must go straight to the preview, and the drawing must still be in My drawings.
+- With VoiceOver and the largest accessibility text, confirm the card's title is announced once, every button can be reached by scrolling, and Close stays visible above the card. In the step cards, turn read-aloud off and confirm the steps still work with Next and Close.
 - Repeat the switch and photo cases in landscape, with Larger Text at the largest accessibility size and with VoiceOver: the waiting, busy and camera cards scroll to their buttons, each card's title is announced once, and no locked control is reachable.
 
 Pass if only one camera runs at a time, no stale frame or photo appears, every failure has Try again or a way back, and no cancelled photo or switch comes back.
@@ -317,6 +328,51 @@ A cancelled placement must lose all authority on the phone and on the screen. Th
 - **Tracking failure.** If ARKit reports that tracking stopped (Paper Lock could not start or a tracking-stopped message), nothing locks and child mode doesn't start, even if the camera picture looks normal. Start over restarts it and the next Lock places.
 
 Pass if no cancelled placement ever reappears or enters child mode, every waiting state says what to do next, and an intentional unlock and relock still works.
+
+### 9. Find the right drawing tomorrow (#106)
+
+Verify on a real iPhone (~390 pt width) and iPad (~1280 pt landscape) in both portrait and landscape, at default text size and iOS Larger Accessibility Sizes (200%+), and with VoiceOver enabled:
+
+- **Reopen all three destinations after relaunch (and the next day):**
+  - Save an ordinary drawing (with strokes and a Done stamp), draw partway through a lesson (for example Fish step 2), and keep a snapped paper keepsake photo.
+  - Force-quit and relaunch TraceBuddy (and repeat on a later calendar day).
+  - From Home (`Keep going` and the `My drawings` preview) and from `My drawings`, reopen each item:
+    - The unfinished lesson opens directly in the lesson player at its saved step with prior strokes intact (no flash of the ordinary Draw screen).
+    - The ordinary drawing opens in Draw with its saved strokes, guide opacity, and stamp intact.
+    - The paper keepsake opens in the photo viewer with the saved photo, `Save to Photos`, `Trace again`, and `Close`.
+  - Confirm yesterday's drawings show their saved date rather than `Just now`.
+- **Favorites, search, and return paths:**
+  - Heart a subject on Home, enter a search query, open `My drawings` or a drawing, and press `Back`.
+  - Confirm favorites survive relaunch and reopen, `Back` returns to the exact collection that opened the item (`Home` or `My drawings`), and Home's search query stays intact on return.
+- **Distinct states and Retry:**
+  - Open `My drawings` on a fresh install: verify the empty state explains how to start (`Pick a picture`).
+  - Confirm loading shows `Loading your drawings…` with `Back` reachable.
+  - Exercise an unreadable-item fixture and a failed-load / low-storage condition if available in a test build: confirm unreadable-item and failed-load messages are distinct, saved photos are never deleted, and `Try again` stays in `My drawings` without jumping to Home or flashing empty.
+- **Canceled actions and discarded photos:**
+  - In `On paper`, snap a photo and tap `Retake`, or leave review before keeping it; in `Drawing options`, release `Delete` early or cancel the confirmation.
+  - Relaunch and confirm no discarded photo or canceled action ever appears in Home or `My drawings`.
+- **390 pt / 1280 pt layout, large text, and VoiceOver:**
+  - Switch to Larger Accessibility Sizes (200%+) in portrait and landscape on iPhone and iPad.
+  - Confirm `My drawings` stacks its header and adjusts columns (1 column on 390 pt phones) so captions never clip, `Keep going` and `My drawings` cards on Home wrap cleanly, and `PaperKeepsakeScreen` scrolls its buttons beside/below the photo so `Close`, `Save to Photos`, and `Trace again` remain reachable.
+  - With VoiceOver on, swipe through Home `RecentWork`, `My drawings` tiles, `DrawingMenu`, and `PaperKeepsakeScreen`: confirm each tile announces its title, lesson/photo type, date, and the custom `Drawing options` rotor action, and that error/recovery notices announce politely with reachable `Try again` and `Go back` controls.
+
+Pass if every saved picture reopens at the right screen after relaunch and the next day, favorites and return paths survive, discarded photos never return, and every control stays reachable under large text and VoiceOver.
+
+### 10. Fish from the side, private trial (#114)
+
+Build with `EXPO_PUBLIC_TB2=1 EXPO_PUBLIC_SIDE_FIT=1`. The flag is off by default; without it there is no row on Home and `/side-fit` goes Home. Use an iPhone 15 Pro Max, an iPad mini 6 and an iPad Air 4.
+
+- [ ] Open "Fish from the side" on a fresh install: no camera question before the camera step. Deny it, use Open Settings, allow it, and return.
+- [ ] Tape down Letter paper, stand the phone as shown, and confirm all four corners are in the picture. Repeat with A4, Wide pages and both hands. Note the height that worked.
+- [ ] Mark the corners with the magnifier: it shows the live paper under the finger, and the mark lands where the cross was. Time the setup; the goal is under 60 seconds.
+- [ ] Check the guide against a printed page with nine marked points. Note the largest error in millimetres near and far.
+- [ ] Drag one wrong corner; the other three stay. Try crossed and cut-off corners and read the reason.
+- [ ] Move the paper, then the phone: the Fish stays put on the screen and Refit starts over.
+- [ ] Put the first corner down: the picture doesn't refocus under the finger, and the corner marks land sharp. Watch for the picture shifting as a hand moves over the page (focus should hold). Afterwards, open On paper and Snap: both focus normally.
+- [ ] The picture and "Mark corner 1" are ready together: the screen never stays on "Starting the camera…". Go Back to the stand step and Next again, five times.
+- [ ] Turn the device, including straight from one side to the other and upside down: the picture stays upright and the screen says the phone turned. Use iPad split view. Take a call, lock and reopen: one camera, and the fit is kept but asks to be checked.
+- [ ] Cancel, close the app, and reopen: no old fit returns. Put the app away with two corners marked: they are kept, with a Refit button.
+- [ ] Repeat with VoiceOver (place and nudge each corner) and with the largest text size.
 
 ## Browser-specific notes
 

@@ -67,7 +67,8 @@ export function usePhotoExport(session: SavedPracticeSession | null | undefined,
       // replaced with a decoded transparent ink image for native view-shot.
       ink = createInkExport(approved.strokes, capturePixelWidth(documentCapture.width, PixelRatio.get()))
       const inkUri = ink?.uri
-      const keys = captureImageKeys(approved.source.uploadedImage?.uri, false, approved.stickers)
+      // A hidden photo is never drawn, so waiting for it to load would time the export out.
+      const keys = captureImageKeys(approved.guideHidden ? undefined : approved.source.uploadedImage?.uri, false, approved.stickers)
       readiness = createCaptureReadiness(inkUri ? [...keys, 'ink'] : keys)
       pendingReadiness.current = readiness
       setCapture({ session: approved, guideSvg: guide.xml, inkUri, readiness })

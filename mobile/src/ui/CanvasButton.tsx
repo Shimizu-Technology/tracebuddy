@@ -12,6 +12,7 @@ import { theme } from './theme'
 type Props = {
   glyph: IconGlyph
   label: string
+  accessibilityHint?: string
   onPress: () => void
   selected?: boolean
   disabled?: boolean
@@ -29,13 +30,14 @@ type Props = {
   ref?: Ref<View>
 }
 
-export function CanvasButton({ glyph, label, onPress, selected, disabled, primary, showLabel, haptic, children, style, hold, subLabel, subLabelHidden, ref }: Props) {
+export function CanvasButton({ glyph, label, accessibilityHint, onPress, selected, disabled, primary, showLabel, haptic, children, style, hold, subLabel, subLabelHidden, ref }: Props) {
   return (
     <PressTarget
       {...hold}
       ref={ref}
       onPress={onPress}
       accessibilityLabel={label}
+      accessibilityHint={accessibilityHint ?? hold?.accessibilityHint}
       selected={selected}
       disabled={disabled}
       haptic={haptic}

@@ -10,9 +10,11 @@ export const parentSetupSeenKey = 'tracebuddy.parentSetupSeen.v1'
 export const resumeContextKey = 'tracebuddy.resumeContext.v1'
 export const familyActivityKey = 'tracebuddy.familyActivity.v1'
 export const savedAlignmentKey = 'tracebuddy.savedAlignment.v1'
+export const sideFitKey = 'tracebuddy.sideFit.v1'
 export const whoIsDrawingKey = 'tracebuddy.whoIsDrawing.v1'
 export const legacyArtFavoritesKey = 'tracebuddy.artFavorites.v1'
 export const artFavoritesKey = 'tracebuddy.artFavorites.v2'
+export const drawingToolsKey = 'tracebuddy.drawingTools.v1'
 export { modePreferenceKey }
 
 export const localSettingKeys = [
@@ -22,11 +24,13 @@ export const localSettingKeys = [
   lessonMutedKey,
   parentSetupSeenKey,
   savedAlignmentKey,
+  sideFitKey,
   familyActivityKey,
   modePreferenceKey,
   whoIsDrawingKey,
   legacyArtFavoritesKey,
   artFavoritesKey,
+  drawingToolsKey,
 ] as const
 
 export type LocalSettingKey = typeof localSettingKeys[number]
