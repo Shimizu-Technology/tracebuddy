@@ -145,7 +145,7 @@ const weights: Record<Kind, number> = {
   'recover through': 0, // Only in the sequences that `makeSteps` adds at the end.
 }
 /** `read kept`: one drawing in Recently Deleted can't be compared with My drawings, so it stays unsettled (#107). */
-type Unread = 'read slot' | 'read archive' | 'read photo' | 'look' | 'read kept'
+type Unread = 'read slot' | 'read archive' | 'read photo' | 'decode photo' | 'look' | 'read kept'
 /** `unread`: something can't be read either, all through the same step. */
 type Fault = { kind: 'stop' | 'one' | 'full' | 'lost' | 'no marker' | Unread; at: number; unread?: Unread }
 /** Everything a step needs, decided up front, so a failing run can leave steps out and still mean the same. */
@@ -208,6 +208,7 @@ function inject(env: Env, { kind, at: when, unread }: Fault, pick: number) {
   if (kind === 'lost') env.faults.moveLost = fails
   if (kind === 'read slot') env.faults.readFails = (uri) => uri.startsWith(fileOf(slotId))
   if (kind === 'read photo') env.faults.readFails = isPhotoFile
+  if (kind === 'decode photo') env.faults.decodeFails = isPhotoFile
   if (kind === 'look') env.faults.infoFails = (uri) => uri.startsWith(recordRoot) && fails()
   if (kind === 'read kept') {
     const ids = [...env.files].filter(([uri]) => uri.startsWith(`${replayRoot}repair/${recentlyDeletedPrefix}`) && !uri.includes(recentlyDeletedPhotoPrefix))
@@ -512,17 +513,17 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       // A lesson's picture is known by when its attempt began. Those that are in Recently Deleted here stay there.
       const { kept } = await look(device)
       const isDeleted = ({ createdAt }: SavedPracticeSession) => kept.some((item) => item.createdAt === createdAt)
+      const pre = step.fault?.kind === 'read photo' || step.fault?.kind === 'decode photo' ? copyOf(device) : undefined
       outcome.inBackup = drawingsIn(backup)
       const result = (await withinTurns(env.backupModule(backup).pickAndRestoreDrawingBackup(), 'restore'))!
       totals.restores += 1
       assert.equal(result.recentlyDeleted ?? 0, outcome.inBackup.filter(isDeleted).length, 'the restore says what it left out')
       totals.leftOut += result.recentlyDeleted ?? 0
       if (result.conflicts) totals.conflicts += 1
-      else outcome.brought = drawingsIn(backup).filter((drawing) => hasDrawingContent(drawing) && !isDeleted(drawing))
+      else if (!result.deferred) outcome.brought = drawingsIn(backup).filter((drawing) => hasDrawingContent(drawing) && !isDeleted(drawing))
       if (result.settingsFailed) return `backup ${index}, without its settings`
       // The fault was only in that restore. What follows runs without one, so any error in it is a failure.
       faultPassed = true
-      // The same file again changes nothing.
       const [one, two] = [copyOf(device), copyOf(device)]
       const again = await withinTurns(two.backupModule(backup).pickAndRestoreDrawingBackup(), 'the same backup again')
       const pictures = async (each: Env) => (seePhotos(each.files), await each.native.previousWorkStorage.loadPreviousWorkSessions(() => true, () => undefined)).map(show).sort()
@@ -530,10 +531,23 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
         const { stepByLessonId, completedLessonIds, unfinishedLessons } = progressOf(each)
         return { stepByLessonId, completedLessonIds, unfinishedLessons }
       }
+      if (result.deferred) {
+        assert.ok(pre, 'only a photo read or decode fault defers a lesson')
+        assert.equal(again?.deferred, undefined, `backup ${index} clean retry settles the deferred lesson`)
+        await withinTurns(pre.backupModule(backup).pickAndRestoreDrawingBackup(), 'one clean restore')
+        assert.deepEqual([await pictures(two), places(two)], [await pictures(pre), places(pre)], `backup ${index} deferred then retried matches one clean restore`)
+        const progress = progressOf(two)
+        const settled = await pictures(two)
+        const third = await withinTurns(two.backupModule(backup).pickAndRestoreDrawingBackup(), 'the same backup a third time')
+        assert.deepEqual([await pictures(two), progressOf(two)], [settled, progress], `backup ${index} restored a third time changes something`)
+        assert.deepEqual([third?.added, third?.updated, third?.deferred], [0, 0, undefined], `backup ${index} restored a third time reports something new`)
+        return `backup ${index}, ${JSON.stringify(result)}`
+      }
+      // The same file again changes nothing.
       const before = [await pictures(one), places(one)]
       assert.deepEqual([await pictures(two), places(two)], before, `backup ${index} restored again changes something`)
       // Photos that couldn't be compared the first time can be now, and then there is no conflict left.
-      const conflicts = step.fault?.kind === 'read photo' && result.conflicts ? again?.conflicts : result.conflicts
+      const conflicts = (step.fault?.kind === 'read photo' || step.fault?.kind === 'decode photo') && result.conflicts ? again?.conflicts : result.conflicts
       assert.deepEqual([again?.added, again?.updated, again?.conflicts], [0, 0, conflicts], `backup ${index} restored again reports something new`)
       // What the first restore brought can show what replaced what, so the second may still note that. After that, nothing.
       const progress = progressOf(two)
@@ -690,7 +704,7 @@ function makeSteps(seed: number): Step[] {
   while (steps.length < length) {
     const kind = at(bag, random())!
     const faulty = random() < 0.22 && kind !== 'tear' && kind !== 'mend' && kind !== 'clock' && !kind.startsWith('older')
-    const fault = faulty ? { kind: at(['stop', 'stop', 'one', 'full', 'lost', 'read slot', 'read archive', 'read photo', 'look'] as const, random())!, at: 1 + Math.floor(random() * random() * 24) } : undefined
+    const fault = faulty ? { kind: at(['stop', 'stop', 'one', 'full', 'lost', 'read slot', 'read archive', 'read photo', 'decode photo', 'look'] as const, random())!, at: 1 + Math.floor(random() * random() * 24) } : undefined
     const device = random() < 0.5 ? 0 : 1
     steps.push(step(kind, device, fault))
     // An older app that finds a restore unfinished is rare, and the hardest to get right.
@@ -744,6 +758,11 @@ const fixed: Step[][] = [
   // The same, stopped again at any point.
   ...Array.from({ length: 24 }, (_, i): Step[] => [{ kind: 'draw', device: 0, pick: 0.1 }, { kind: 'delete all', device: 0, pick: 0.1, fault: { kind: 'stop', at: 10 } },
     { kind: 'older draw', device: 0, pick: 0.5 }, { kind: 'delete all', device: 0, pick: 0.5, fault: { kind: 'stop', at: i + 1, unread: 'read slot' } }, { kind: 'relaunch', device: 0, pick: 0.5 }]),
+  // A newer lesson drawing with another photo restored during a photo read fault must not keep the local photo (#188).
+  [{ kind: 'draw', device: 0, pick: 0.18446229537948966 }, { kind: 'back up', device: 0, pick: 0.1541091362014413 },
+    { kind: 'restore', device: 1, pick: 0.23864191584289074 }, { kind: 'photo', device: 1, pick: 0.10957770119421184 },
+    { kind: 'photo', device: 0, pick: 0.9156630733050406 }, { kind: 'back up', device: 0, pick: 0.9543128891382366 },
+    { kind: 'restore', device: 1, pick: 0.06146583310328424, fault: { kind: 'read photo', at: 14 } }],
 ]
 const failureOf = (steps: readonly Step[]) => run(steps).then(() => undefined, (error: Error) => error)
 

@@ -52,6 +52,8 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     getFails?: (key: string) => boolean
     /** Looking the file up throws. */
     infoFails?: (uri: string) => boolean
+    /** Native image decode (`Image.getSize`) rejects even when file reads succeed. */
+    decodeFails?: (uri: string) => boolean
     pickerGate?: Promise<void>
     shareAccessGate?: Promise<boolean>
   } = {}
@@ -178,6 +180,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
         // Like iOS and Android, reads the size from a PNG or JPEG header and never notices that the rest is missing.
         Image: {
           getSize(uri: string, onSize: (width: number, height: number) => void, onError: (error: unknown) => void) {
+            if (faults.decodeFails?.(uri)) return onError(new Error(`Could not decode ${uri}`))
             const bytes = Buffer.from(faults.readFails?.(uri) ? '' : files.get(uri) ?? '', 'base64')
             const header = bytes.toString('latin1')
             if ((header.startsWith('\x89PNG') && bytes.length >= 33) || /^\xff\xd8\xff[^]*\xff\xc0[^]{17}/.test(header)) onSize(80, 80)

@@ -169,6 +169,7 @@ const result = await mergeDrawingBackup(parsed, {
   readDrawing: async (id) => library.get(id) ?? null,
   listDrawingIds: async () => [...library.keys()],
   isImageReadable: async (uri) => disk.has(uri),
+  isImageLost: async (uri) => !disk.has(uri),
   hasImage: async (uri, base64) => (disk.get(uri) ?? null) === base64,
   writeDrawing: async (drawing) => { library.set(drawing.sessionId, roundTrip(drawing)!) },
   async writeImage(image, kind) {
@@ -216,6 +217,7 @@ async function restoreInto(drawings: SavedPracticeSession[]) {
     readDrawing: async () => null,
     listDrawingIds: async () => [],
     isImageReadable: async () => true,
+    isImageLost: async () => false,
     hasImage: async () => false,
     writeDrawing: async (drawing) => { saved.set(drawing.sessionId, drawing) },
     async writeImage(image, kind) {
