@@ -4,6 +4,7 @@ import type { Drawing } from '../../../shared'
 import type { PracticeSource, UploadedImage } from '../../practiceStorageModel'
 import { generatedArt } from './art.generated'
 import { blankDrawingName, blankPictureId, blankPracticeSource, isBlankId, isBlankSource } from './blankPage'
+import { isPaperCopyId, isPaperCopySource, paperCopyDrawingId, paperCopyDrawingTheme } from './paperCopyIdentity'
 import { letterPictures, textStyleForLevel } from './letterPictures'
 import type { PictureLine } from './pictureLineModel'
 import { drawingFromPracticeSource, makePracticeSource } from './practiceSource'
@@ -133,6 +134,22 @@ export function resolvePicture(params: IncomingParams): Picture | null {
   const uri = readParam(params.photo)
   if (uri) {
     if (!uri.startsWith('file://')) return null
+    const id = readParam(params.id)
+    if (isPaperCopyId(id)) {
+      const name = readParam(params.photoName)?.trim() || `${photoDrawingName} (on paper) copy`
+      return {
+        id: paperCopyDrawingId,
+        name,
+        category: 'fun',
+        line: { kind: 'inline', xml: '' },
+        uploadedImage: {
+          uri,
+          name,
+          width: Number(readParam(params.photoWidth)) || undefined,
+          height: Number(readParam(params.photoHeight)) || undefined,
+        },
+      }
+    }
     const name = photoDrawingName
     return {
       id: 'my-photo', name, category: 'fun', line: { kind: 'inline', xml: '' },
@@ -170,6 +187,16 @@ export function paramsForPicture(picture: Picture): PictureParams {
 
 export function sourceForPicture(picture: Picture, guideSvg: string): PracticeSource {
   if (isBlankPicture(picture)) return blankPracticeSource()
+  if (isPaperCopyId(picture.id) && picture.uploadedImage) {
+    return {
+      kind: 'upload',
+      drawingId: paperCopyDrawingId,
+      drawingName: picture.name,
+      drawingTheme: paperCopyDrawingTheme,
+      drawingSvg: '',
+      uploadedImage: picture.uploadedImage,
+    }
+  }
   // A typed guide keeps the full text for cross-mode navigation. Legacy slugs never contain colons.
   const drawingId = picture.text ? `custom-text-tb2:${picture.level}:${picture.text}`
     : picture.level ? `tb2-${picture.level}-${picture.id}` : picture.id
@@ -221,6 +248,16 @@ export function bundledLineForSource(source: PracticeSource): PictureLine | unde
 
 export function paramsForSource(source: PracticeSource): PictureParams {
   if (isBlankSource(source)) return { id: blankPictureId, level: 'simple' }
+  if (isPaperCopySource(source) && source.uploadedImage) {
+    const photo = source.uploadedImage
+    return {
+      id: paperCopyDrawingId,
+      photo: photo.uri,
+      photoName: source.drawingName,
+      ...(photo.width ? { photoWidth: String(photo.width) } : {}),
+      ...(photo.height ? { photoHeight: String(photo.height) } : {}),
+    }
+  }
   const { drawing, uploadedImage } = drawingFromPracticeSource(source)
   if (uploadedImage) return paramsForPicture({ ...legacyPicture(drawing), uploadedImage })
   const params = catalogDrawingParams(source.drawingId)

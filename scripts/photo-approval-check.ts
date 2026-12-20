@@ -188,7 +188,7 @@ const button = read('src/features/photos/PhotoSaveButton.tsx')
 assert.match(button, /const unavailable = !!disabled \|\| busy\n\s+const \{ onPress, \.\.\.hold \} = photoSaveHoldWhen\(holdProps, !unavailable\)/)
 assert.match(button, /subLabel="Hold to save" subLabelHidden=\{busy\}/, 'Hold to save stacks under the label and keeps its space while busy')
 assert.match(read('src/ui/CanvasButton.tsx'), /<View style=\{styles\.stack\}>/)
-for (const [path, disabled] of [['src/features/done/DoneSheet.tsx', 'stamping'], ['src/features/drawings/DrawingMenu.tsx', 'busy \\|\\| closing'], ['src/features/drawings/PaperKeepsakeScreen.tsx', 'failed']] as const) {
+for (const [path, disabled] of [['src/features/done/DoneSheet.tsx', 'stamping'], ['src/features/drawings/DrawingMenu.tsx', 'busy \\|\\| closing(?: \\|\\| copyingPaper)?'], ['src/features/drawings/PaperKeepsakeScreen.tsx', 'failed(?: \\|\\| copyingPaper)?']] as const) {
   assert.match(read(path), new RegExp(`<PhotoSaveButton ref=\\{returnFocus\\} hold=\\{photoSaveHold\\} busy=\\{saving\\}[^>]*disabled=\\{${disabled}\\}`), `${path}: disabled while ${disabled}, focus returns`)
 }
 assert.match(read('App.tsx'), /const practicePhotoHold = photoSaveHoldWhen\(toolsPhotoHold, !\(practicePhotos\.busy \|\| isSavingImage\)\)/)

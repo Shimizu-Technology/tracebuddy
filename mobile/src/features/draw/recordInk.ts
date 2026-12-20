@@ -51,15 +51,20 @@ export function renderInkPng(strokes: readonly PracticeStroke[], size: number) {
   return readInkSurface(strokes, size, (image) => image.encodeToBytes(ImageFormat.PNG))
 }
 
+// RGBA_8888 puts alpha in the fourth byte, independent of the host's word order.
+const inkAlphaMask = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1 ? 0xff000000 : 0x000000ff
+
 export function hasVisibleInk(strokes: readonly PracticeStroke[]) {
   const size = 1000
   return readInkSurface(strokes, size, (image) => {
+    // The surface already stores premultiplied colors, and eligibility only needs alpha.
     const pixels = image.readPixels(0, 0, {
-      width: size, height: size, alphaType: AlphaType.Unpremul, colorType: ColorType.RGBA_8888,
+      width: size, height: size, alphaType: AlphaType.Premul, colorType: ColorType.RGBA_8888,
     })
     if (!(pixels instanceof Uint8Array)) throw new Error('Could not read ink surface')
-    for (let alpha = 3; alpha < pixels.length; alpha += 4) {
-      if (pixels[alpha] > 0) return true
+    const words = new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength / Uint32Array.BYTES_PER_ELEMENT)
+    for (let index = 0; index < words.length; index += 1) {
+      if ((words[index] & inkAlphaMask) !== 0) return true
     }
     return false
   })

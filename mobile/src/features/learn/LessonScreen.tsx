@@ -550,7 +550,7 @@ function LessonFinish({ lesson, session, busy, reduceMotion, color, again, more 
         <Icon glyph={SparkleIcon} size={32} />
       </Animated.View>
       <Text variant="title" accessibilityRole="header" style={styles.title}>You finished the lesson!</Text>
-      {reefEnabled && <Text variant="label" style={styles.title}>Saved to My drawings</Text>}
+      <Text variant="label" style={styles.title}>Saved to My drawings</Text>
       <View style={[styles.finishArt, { width: side, height: side }]}>
         {session.strokes.length ? <PracticeInk strokes={session.strokes} side={side} />
           : <LessonArt lesson={lesson} step={lesson.steps.length - 1} startDots={false} allInk />}

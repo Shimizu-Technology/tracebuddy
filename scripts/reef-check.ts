@@ -7,6 +7,7 @@ import { blankPracticeSource, isUntouchedBlankDrawing } from '../mobile/src/data
 import { resolvePicture, sourceForPicture } from '../mobile/src/data/catalog.ts'
 import type { PictureLine } from '../mobile/src/data/pictureLineModel.ts'
 import { newDrawing } from '../mobile/src/data/drawingSession.ts'
+import { isPaperCopy } from '../mobile/src/data/paperCopyIdentity.ts'
 import { practiceStickerShapes } from '../mobile/src/data/practiceStickerShapes.ts'
 import { strokePath } from '../mobile/src/features/draw/strokeGeometry.ts'
 import * as drawingsModel from '../mobile/src/features/drawings/drawingsModel.ts'
@@ -82,6 +83,14 @@ const pictureLines = new Map([
 const readLine = async (line: PictureLine) => line.kind === 'inline' ? line.xml : pictureLines.get(line)
 const sanitized = (drawing: SavedPracticeSession) => model.reefAppearance(drawing, hasVisibleInk, readLine)
 
+const uploadOnly = { ...photo, strokes: [dot], stickers: [] }
+assert.equal((await sanitized(uploadOnly))?.needsPreview, true, 'upload with only ink still requires a safe-marks preview')
+
+const paperCopy = { ...fixture({ id: 'tb2-paper-copy', photo: paperPhoto.uri, photoName: 'Fish copy' }, ''), strokes: [dot] }
+assert.equal(paperCopy.source.kind, 'upload')
+assert.equal(paperCopy.source.drawingId, 'tb2-paper-copy')
+assert.ok(isPaperCopy(paperCopy))
+
 const appearance = await sanitized(saved)
 assert.ok(appearance)
 assert.equal(appearance.guideSvg, fishXml)
@@ -136,15 +145,41 @@ const svg = { SvgXml: 'SvgXml' }
 const { DrawingDocument } = loadHookModule<typeof import('../mobile/src/features/draw/DrawingDocument')>('mobile/src/features/draw/DrawingDocument.tsx', {
   react: { memo: (component: unknown) => component },
   'react/jsx-runtime': jsxRuntime, 'react-native': { ...plain, Image: 'Image' }, 'react-native-svg': svg,
-  '../../../KeepsakeStamp': { KeepsakeStampBadge: 'Stamp' }, '../../data/drawingPhotos': {},
+  '../../../KeepsakeStamp': { KeepsakeStampBadge: 'Stamp' },
+  '../../data/drawingPhotos': { currentDrawingImageUri: (uri: string) => uri },
+  '../../data/paperCopyIdentity': { isPaperCopy },
   '../../ui/theme': { theme }, './PracticeInk': { PracticeInk: 'PracticeInk' },
 })
-const renderDocument = DrawingDocument as unknown as (props: { session: model.ReefAppearance['document']; side: number; guideSvg?: string; transparent: boolean }) => Node
-const document = renderDocument({ session: projected.document, side: 270, transparent: true })
+let reduceMotion = true
+let repeats = 0
+let cancellations = 0
+const motion = createHookRuntime()
+const { ReefArtwork, SwimmingDrawing } = loadHookModule<typeof import('../mobile/src/features/reef/ReefArtwork')>('mobile/src/features/reef/ReefArtwork.tsx', {
+  react: motion.React, 'react/jsx-runtime': jsxRuntime, 'react-native': plain,
+  'react-native-reanimated': {
+    __esModule: true, default: { View: 'AnimatedView' },
+    useSharedValue: (initial: number) => {
+      const ref = motion.React.useRef({ get: () => initial, set: () => undefined })
+      return ref.current
+    },
+    useAnimatedStyle: () => ({}), withDelay: (_duration: number, value: number) => value, withTiming: (value: number) => value,
+    withRepeat: (value: number) => { repeats += 1; return value }, cancelAnimation: () => { cancellations += 1 },
+    Easing: { inOut: (value: unknown) => value, sin: 'sin' }, ReduceMotion: { System: 'system' },
+  },
+  '../../ui/theme': { theme }, '../../ui/useReduceMotion': { useReduceMotion: () => reduceMotion },
+  '../draw/DrawingDocument': { DrawingDocument },
+})
+const renderDocument = DrawingDocument as unknown as (props: Record<string, unknown>) => Node
+function renderReefArtwork(appearance: model.ReefAppearance) {
+  const element = ReefArtwork({ appearance, side: 270 }) as unknown as Node
+  assert.equal(element.type, DrawingDocument)
+  return renderDocument(element.props)
+}
+const document = renderReefArtwork(projected)
 assert.equal(nodes(document).filter((node) => node.type === 'Image').length, 0)
-assert.doesNotMatch(JSON.stringify(document.props.style), /backgroundColor/)
+assert.doesNotMatch(JSON.stringify(document.props.style), /backgroundColor/, 'ReefArtwork must omit the page background')
 assert.equal(nodes(document).find((node) => node.type === 'PracticeInk')?.props.strokes, projected.document.strokes)
-const withGuide = renderDocument({ session: appearance.document, guideSvg: appearance.guideSvg, side: 270, transparent: true })
+const withGuide = renderReefArtwork(appearance)
 assert.deepEqual(nodes(withGuide).filter((node) => node.type === 'SvgXml').map((node) => node.props.xml), [fishXml, star.svg, fishXml])
 assert.deepEqual(nodes(withGuide).filter((node) => node.type === 'View').flatMap((node) => [node.props.style].flat() as { opacity?: number }[])
   .map((style) => style?.opacity).filter(Boolean),
@@ -182,7 +217,7 @@ const visit = loadHookModule<typeof import('../mobile/src/features/reef/reefVisi
 const appNav: unknown[] = []
 const router = {
   push: (href: unknown) => appNav.push(href), back: () => appNav.push('back'), canGoBack: () => true,
-  replace: (href: unknown) => appNav.push(href),
+  replace: (href: unknown) => appNav.splice(-1, 1, href),
 }
 const navModule = { router }
 const readFlag = (value: string | undefined, os = 'ios') =>
@@ -197,7 +232,11 @@ assert.match(read('mobile/app/_layout.tsx'), /<Stack.Protected guard=\{traceBudd
 assert.ok(read('mobile/src/features/home/HomeBar.tsx').includes("router.push('/drawings')"))
 const eas = JSON.parse(read('mobile/eas.json')).build
 assert.equal(eas.production.env.EXPO_PUBLIC_REEF, '0')
-for (const build of ['development', 'preview', 'testflight-2']) assert.equal(eas[build].env.EXPO_PUBLIC_REEF, '1')
+assert.equal(eas['testflight-2'].env.EXPO_PUBLIC_REEF, '1')
+for (const build of ['development', 'preview']) {
+  assert.equal(eas[build].env?.EXPO_PUBLIC_TB2, undefined, `${build} keeps its original app variant`)
+  assert.notEqual(eas[build].env?.EXPO_PUBLIC_REEF, '1', `${build} keeps the reef off`)
+}
 
 function mountEntry(reefEnabled: boolean) {
   const common = { ...ui, 'react/jsx-runtime': jsxRuntime, 'react-native': plain, 'expo-router': navModule, '../../devKit': { reefEnabled } }
@@ -271,6 +310,14 @@ const tap = (tree: Node[], label: string) => {
   assert.ok(button, `missing button ${label}`)
   ;(button.props.onPress as () => void)()
 }
+const drawFishHref = { pathname: '/draw/[id]', params: { id: 'fish', level: 'simple' } }
+const empty = mountScreen()
+appNav.push('/drawings', '/reef')
+tap(empty.render(), 'Draw a fish')
+assert.deepEqual(appNav, ['/drawings', drawFishHref], 'Draw a fish replaces the reef so a second send cannot stack reef screens')
+appNav.length = 0
+empty.unmount()
+
 for (const [width, height] of [[390, 844], [844, 390], [1024, 1280], [1280, 1024], [1280, 390]]) {
   for (const fontScale of [1, 2, 3]) {
     const screen = mountScreen(width, height, fontScale)
@@ -310,6 +357,19 @@ await settle(8)
 assert.ok(one.render().some((node) => node.type === 'SwimmingDrawing'))
 assert.equal(visit.reefOccupant()?.sessionId, saved.sessionId)
 one.unmount()
+
+offer = undefined
+const nextRevision = (drawing: SavedPracticeSession) => new Date(Date.parse(drawing.updatedAt) + 1000).toISOString()
+const edited = { ...saved, updatedAt: nextRevision(saved), stamp: 'heart' as const }
+current = edited
+const reopened = mountScreen()
+reopened.render()
+await settle(8)
+const updatedFish = reopened.render().find((node) => node.type === 'SwimmingDrawing')
+assert.equal((updatedFish?.props.appearance as model.ReefAppearance | undefined)?.document.stamp, edited.stamp,
+  'reopening the reef shows the eligible edited drawing')
+assert.equal(visit.reefOccupant()?.sessionId, saved.sessionId)
+reopened.unmount()
 
 current = mixed
 offer = visit.offerReefDrawing(model.reefSource(mixed))
@@ -358,9 +418,47 @@ current = null
 error.render()
 await settle(8)
 assert.ok(has(error.render(), 'Draw a fish'), 'a missing source does not show an earlier drawing')
+const hasReturnedMessage = (tree: Node[]) => tree.some((node) => node.props.children === 'Your fish swam back to My drawings.')
+assert.ok(hasReturnedMessage(error.render()), 'the empty reef explains a deleted drawing')
+assert.equal(visit.reefOccupant(), undefined)
 tap(error.render(), 'Draw a fish')
-assert.deepEqual(appNav.pop(), { pathname: '/draw/[id]', params: { id: 'fish', level: 'simple' } })
+assert.deepEqual(appNav.pop(), drawFishHref)
 error.unmount()
+
+assert.ok(nodes(renderDocument({ session: paperCopy, side: 270 })).some((node) => node.type === 'Image'),
+  'the regular drawing still renders the paper copy base photo')
+current = paperCopy
+offer = visit.offerReefDrawing(model.reefSource(paperCopy))
+const paperSend = mountScreen()
+paperSend.render()
+await settle(8)
+const paperPreview = paperSend.render().find((node) => node.type === 'ReefArtwork')
+assert.ok(paperPreview, 'a paper copy must go through the safe-marks preview')
+assert.equal(visit.reefOccupant(), undefined, 'preview waits for an explicit send')
+const paperAppearance = paperPreview.props.appearance as model.ReefAppearance
+assert.equal(Object.hasOwn(paperAppearance.document, 'source'), false)
+const paperTree = nodes(renderReefArtwork(paperAppearance))
+assert.ok(!paperTree.some((node) => node.type === 'Image'), 'paper copy preview has no base photo')
+assert.equal(paperTree.find((node) => node.type === 'PracticeInk')?.props.strokes, paperCopy.strokes)
+tap(paperSend.render(), 'Send to the reef')
+paperSend.render()
+await settle(8)
+const paperFish = paperSend.render().find((node) => node.type === 'SwimmingDrawing')
+assert.ok(paperFish, 'the paper copy sends its safe marks')
+assert.ok(!nodes(renderReefArtwork(paperFish.props.appearance as model.ReefAppearance)).some((node) => node.type === 'Image'),
+  'a swimming paper copy has no base photo')
+paperSend.unmount()
+title('A decorated paper copy previews and swims with its ink and no base photo')
+
+current = { ...paperCopy, updatedAt: nextRevision(paperCopy), strokes: [dot, erase] }
+offer = undefined
+const erasedFish = mountScreen()
+erasedFish.render()
+await settle(8)
+assert.ok(hasReturnedMessage(erasedFish.render()) && has(erasedFish.render(), 'Draw a fish'),
+  'the empty reef explains a drawing whose marks have been erased')
+assert.equal(visit.reefOccupant(), undefined)
+erasedFish.unmount()
 
 const stale = visit.offerReefDrawing(model.reefSource(saved))
 const staleSource = visit.takeReefOffer(stale)!
@@ -371,25 +469,6 @@ assert.equal(visit.reefOccupant(), undefined)
 title('Entry uses saved records, preview accepts or cancels, and gallery reopen handles empty, loading, retry and missing sources')
 title('390pt and 1280pt layout models keep Back and drawing controls in reach in both orientations with large text')
 
-let reduceMotion = true
-let repeats = 0
-let cancellations = 0
-const motion = createHookRuntime()
-const { SwimmingDrawing } = loadHookModule<typeof import('../mobile/src/features/reef/ReefArtwork')>('mobile/src/features/reef/ReefArtwork.tsx', {
-  react: motion.React, 'react/jsx-runtime': jsxRuntime, 'react-native': plain,
-  'react-native-reanimated': {
-    __esModule: true, default: { View: 'AnimatedView' },
-    useSharedValue: (initial: number) => {
-      const ref = motion.React.useRef({ get: () => initial, set: () => undefined })
-      return ref.current
-    },
-    useAnimatedStyle: () => ({}), withDelay: (_duration: number, value: number) => value, withTiming: (value: number) => value,
-    withRepeat: (value: number) => { repeats += 1; return value }, cancelAnimation: () => { cancellations += 1 },
-    Easing: { inOut: (value: unknown) => value, sin: 'sin' }, ReduceMotion: { System: 'system' },
-  },
-  '../../ui/theme': { theme }, '../../ui/useReduceMotion': { useReduceMotion: () => reduceMotion },
-  '../draw/DrawingDocument': { DrawingDocument: 'DrawingDocument' },
-})
 const swim = () => motion.render(SwimmingDrawing, { appearance, side: 220, distance: 45 }) as unknown as Node
 assert.notEqual(swim().type, 'AnimatedView')
 assert.equal(repeats, 0)

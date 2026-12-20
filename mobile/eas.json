@@ -6,12 +6,10 @@
   "build": {
     "development": {
       "developmentClient": true,
-      "distribution": "internal",
-      "env": { "EXPO_PUBLIC_TB2": "1", "EXPO_PUBLIC_REEF": "1" }
+      "distribution": "internal"
     },
     "preview": {
-      "distribution": "internal",
-      "env": { "EXPO_PUBLIC_TB2": "1", "EXPO_PUBLIC_REEF": "1" }
+      "distribution": "internal"
     },
     "production": {
       "autoIncrement": true,

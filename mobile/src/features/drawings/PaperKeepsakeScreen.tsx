@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { router, useLocalSearchParams } from 'expo-router'
 import { ActivityIndicator, Image, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
@@ -12,7 +12,7 @@ import { drawingImageUris } from '../../data/practiceImageCleanup'
 import { drawingTitle } from '../../data/practiceSource'
 import { Button } from '../../ui/Button'
 import { CanvasButton } from '../../ui/CanvasButton'
-import { XIcon } from '../../ui/icons'
+import { PaintBrushIcon, XIcon } from '../../ui/icons'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { usePhotoExport } from '../draw/usePhotoExport'
@@ -21,6 +21,7 @@ import { paperTheme } from '../paper/paperTheme'
 import { photoHandoff } from '../paper/usePhotoLease'
 import { resolveKeepsakeRead, singleItemViewState } from './drawingsModel'
 import type { SingleItemStatus } from './drawingsModel'
+import { usePaperCopy } from './usePaperCopy'
 
 function leaveKeepsake() {
   if (router.canGoBack()) router.back()
@@ -85,7 +86,16 @@ function Keepsake({ session }: { session: PaperKeepsake }) {
   const insets = useSafeAreaInsets()
   const [failed, setFailed] = useState(false)
   const [imageAttempt, setImageAttempt] = useState(0)
-  const { hold: photoSaveHold, saving, returnFocus, captureView } = usePhotoExport(session, { enabled: !failed })
+  const paperCopyBusy = useRef(false)
+  const { open: openPaperCopy, busy: copyingPaper, returnFocus: paperCopyFocus, modal: paperCopyModal } = usePaperCopy(
+    session.sessionId,
+    { navigation: 'push', enabled: !failed, onMissingBack: leaveKeepsake },
+  )
+  useLayoutEffect(() => { paperCopyBusy.current = copyingPaper }, [copyingPaper])
+  const { hold: photoSaveHold, saving, returnFocus, captureView, end: endPhotos } = usePhotoExport(session, {
+    enabled: !failed && !copyingPaper,
+    canStart: () => !paperCopyBusy.current,
+  })
   const { width, height, fontScale } = useWindowDimensions()
   // Held sideways, the buttons move beside the photo so it keeps the full height.
   const wide = width > height
@@ -112,6 +122,7 @@ function Keepsake({ session }: { session: PaperKeepsake }) {
       paddingRight: insets.right + theme.space.lg,
     }]}>
       {captureView}
+      {paperCopyModal}
       {wide ? null : (
         <View style={[styles.header, stackedHeader && styles.stackedHeader]}>
           <CanvasButton glyph={XIcon} label="Close" onPress={leaveKeepsake} style={styles.close} />
@@ -139,9 +150,12 @@ function Keepsake({ session }: { session: PaperKeepsake }) {
           <CanvasButton glyph={XIcon} label="Close" onPress={leaveKeepsake} style={styles.close} />
           <Text variant="heading" accessibilityRole="header" numberOfLines={3} style={[styles.onDark, styles.sideTitle]}>{title}</Text>
         </> : null}
-        <PhotoSaveButton ref={returnFocus} hold={photoSaveHold} busy={saving} disabled={failed} style={!wide && styles.action} />
+        <PhotoSaveButton ref={returnFocus} hold={photoSaveHold} busy={saving} disabled={failed || copyingPaper} style={!wide && styles.action} />
+        <CanvasButton ref={paperCopyFocus} glyph={PaintBrushIcon} label="Decorate a copy" showLabel
+          accessibilityHint="Opens a separate editable copy of this photo."
+          disabled={failed || saving || copyingPaper} onPress={() => { endPhotos(); openPaperCopy() }} style={!wide && styles.action} />
         <Button label="Trace again" haptic accessibilityHint="Opens this picture on paper"
-          onPress={traceAgain} style={!wide && styles.action} />
+          disabled={saving || copyingPaper} onPress={traceAgain} style={!wide && styles.action} />
       </ScrollView>
     </View>
   )

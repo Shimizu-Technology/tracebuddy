@@ -5,6 +5,7 @@ import { captureImageKeys } from '../../../captureUtils'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { lineForSource } from '../../data/catalog'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
+import { isPaperCopy } from '../../data/paperCopyIdentity'
 import { usePictureLine } from '../../data/usePictureLine'
 import type { PhotoPreviewEvents } from '../photos/PhotoSaveSheet'
 import { usePreviewDeadline, usePreviewReadiness } from '../photos/usePreviewReadiness'
@@ -37,7 +38,9 @@ function InkPreview({ side, session, events }: { side: number; session: SavedPra
 
 function LoadedInkPreview({ side, session, guideSvg, events }: { side: number; session: SavedPracticeSession; guideSvg: string; events: PhotoPreviewEvents }) {
   // A hidden photo is never drawn, so waiting for it would end in an error and Save would never enable (as in usePhotoExport).
-  const keys = captureImageKeys(session.guideHidden ? undefined : session.source.uploadedImage?.uri, false, session.stickers)
+  // A paper copy's base photo is always drawn.
+  const photoUri = isPaperCopy(session) ? session.source.uploadedImage?.uri : (session.guideHidden ? undefined : session.source.uploadedImage?.uri)
+  const keys = captureImageKeys(photoUri, false, session.stickers)
   const readiness = usePreviewReadiness(keys, events)
   return <DrawingDocument side={side} session={session} guideSvg={guideSvg} onImageLoad={readiness.loaded} onImageError={readiness.failed} />
 }

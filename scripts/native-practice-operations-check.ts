@@ -206,6 +206,7 @@ function mountDrawSession(io: {
       return {
         hasDrawingContent: () => true,
         isUntouchedBlankDrawing: () => false,
+        isUntouchedDraft: () => false,
         newDrawing: () => ({ ...initial, sessionId: 'after-clear' }),
         drawingCopy: (session: SavedPracticeSession) => ({ ...session, sessionId: `${session.sessionId}-copy` }),
         nextEditTime,

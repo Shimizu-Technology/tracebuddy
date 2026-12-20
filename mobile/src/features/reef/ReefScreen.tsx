@@ -14,13 +14,14 @@ import { Tile } from '../../ui/Tile'
 import { hasVisibleInk } from './inkCoverage'
 import { ReefArtwork, SwimmingDrawing } from './ReefArtwork'
 import { ReefFishPrompt, ReefTurtle, ReefWater } from './ReefIllustration'
-import { matchesReefSource, reefAppearance, reefLayout } from './reefModel'
+import { matchesReefDrawing, matchesReefSource, reefAppearance, reefLayout } from './reefModel'
 import type { ReefAppearance } from './reefModel'
 import { forgetReefDrawing, reefOccupant, selectReefDrawing, takeReefOffer } from './reefVisit'
 import type { ReefVisitSource } from './reefVisit'
 
 type ReefView =
-  | { kind: 'loading' | 'empty' | 'error' }
+  | { kind: 'loading' | 'error' }
+  | { kind: 'empty'; returned?: true }
   | { kind: 'preview' | 'swimming'; appearance: ReefAppearance }
 
 function leaveReef() {
@@ -29,7 +30,7 @@ function leaveReef() {
 }
 
 function drawFish() {
-  router.push({ pathname: '/draw/[id]', params: { id: 'fish', level: 'simple' } })
+  router.replace({ pathname: '/draw/[id]', params: { id: 'fish', level: 'simple' } })
 }
 
 export default function ReefScreen() {
@@ -57,17 +58,20 @@ export default function ReefScreen() {
       if (!source) return
       forgetReefDrawing(source)
       if (request.current) request.current.source = undefined
-      setView({ kind: 'empty' })
+      setView({ kind: 'empty', returned: true })
     }
 
     async function load() {
       if (!source) return
+      if (source.clearCount !== libraryClearCount()) return unavailable()
       const saved = await readDrawing(source.sessionId)
       if (!isCurrent()) return
-      if (!saved || !matchesReefSource(source, saved) || source.clearCount !== libraryClearCount()) {
+      const matches = incoming ? matchesReefSource : matchesReefDrawing
+      if (!saved || !matches(source, saved) || source.clearCount !== libraryClearCount()) {
         unavailable()
         return
       }
+      // p5.03 (#125) can compare an occupant's sent revision here before applying Update or Keep.
       const appearance = await reefAppearance(saved, hasVisibleInk, readOfflinePictureLine)
       if (!isCurrent()) return
       if (!appearance || source.clearCount !== libraryClearCount()) {
@@ -136,7 +140,12 @@ export default function ReefScreen() {
                 )}
               </View>
               {view.kind === 'empty' && (
-                <Tile label="Draw a fish" image={<ReefFishPrompt />} pastel="butter" onPress={drawFish} />
+                <>
+                  {view.returned && (
+                    <Text accessibilityLiveRegion="polite" style={styles.center}>Your fish swam back to My drawings.</Text>
+                  )}
+                  <Tile label="Draw a fish" image={<ReefFishPrompt />} pastel="butter" onPress={drawFish} />
+                </>
               )}
             </>
           )}

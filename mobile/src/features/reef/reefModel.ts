@@ -12,7 +12,11 @@ export function reefSource({ sessionId, createdAt, updatedAt }: ReefSource): Ree
 }
 
 export function matchesReefSource(source: ReefSource, drawing: ReefSource) {
-  return source.sessionId === drawing.sessionId && source.createdAt === drawing.createdAt && source.updatedAt === drawing.updatedAt
+  return matchesReefDrawing(source, drawing) && source.updatedAt === drawing.updatedAt
+}
+
+export function matchesReefDrawing(source: ReefSource, drawing: ReefSource) {
+  return source.sessionId === drawing.sessionId && source.createdAt === drawing.createdAt
 }
 
 export type InkCoverage = (strokes: readonly PracticeStroke[]) => boolean
@@ -23,7 +27,7 @@ export function hasReefMarks(drawing: Pick<SavedPracticeSession, 'strokes'>, has
 
 export type ReefAppearance = {
   document: Pick<SavedPracticeSession, 'strokes' | 'guideOpacity' | 'guideHidden' | 'stamp'>
-    & { stickers: (Pick<PracticeSticker, 'stickerId' | 'label' | 'x' | 'y' | 'width' | 'height' | 'opacity' | 'rotation'>
+    & { source?: never; paperPhoto?: never; stickers: (Pick<PracticeSticker, 'stickerId' | 'label' | 'x' | 'y' | 'width' | 'height' | 'opacity' | 'rotation'>
       & { kind: 'shape'; svg: string })[] }
   guideSvg?: string
   needsPreview: boolean

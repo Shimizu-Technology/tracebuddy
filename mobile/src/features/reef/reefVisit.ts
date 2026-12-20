@@ -22,7 +22,6 @@ export function takeReefOffer(token: string | undefined) {
 }
 
 export function reefOccupant() {
-  if (occupant?.clearCount !== libraryClearCount()) occupant = undefined
   return occupant
 }
 

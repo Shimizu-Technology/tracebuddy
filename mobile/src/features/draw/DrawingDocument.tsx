@@ -6,6 +6,7 @@ import { SvgXml } from 'react-native-svg'
 import { KeepsakeStampBadge } from '../../../KeepsakeStamp'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
+import { isPaperCopy } from '../../data/paperCopyIdentity'
 import { theme } from '../../ui/theme'
 import type { LiveInk } from './inkTypes'
 import { PracticeInk } from './PracticeInk'
@@ -13,7 +14,7 @@ import { PracticeInk } from './PracticeInk'
 type Props = {
   side: number
   session: Pick<SavedPracticeSession, 'strokes' | 'stickers' | 'guideHidden' | 'guideOpacity' | 'stamp'>
-    & Partial<Pick<SavedPracticeSession, 'source'>>
+    & Partial<Pick<SavedPracticeSession, 'source' | 'paperPhoto'>>
   transparent?: boolean
   guideSvg?: string
   guideLayer?: ReactNode
@@ -25,12 +26,18 @@ type Props = {
 
 export const DrawingDocument = memo(function DrawingDocument({ side, session, transparent, guideSvg, guideLayer, live, inkUri, onImageLoad, onImageError }: Props) {
   const uploadedImage = session.source?.kind === 'upload' ? session.source.uploadedImage : undefined
+  const basePhoto = isPaperCopy(session) ? uploadedImage : undefined
   // Only the picture's own guide hides. Lesson art (`guideLayer`) belongs to the lesson, not the saved drawing.
-  // A blank page has no line art, so it never mounts an empty SvgXml.
-  const hasGuide = !session.guideHidden && (Boolean(uploadedImage) || Boolean(guideSvg))
+  // A paper copy's photo is its base image, always shown at full strength; a blank page has no line art.
+  const hasGuide = !basePhoto && !session.guideHidden && (Boolean(uploadedImage) || Boolean(guideSvg))
   return (
     <View pointerEvents="none" style={[styles.page, !transparent && styles.background, { width: side, height: side }]}>
-      {guideLayer !== undefined ? <View style={styles.cover}>{guideLayer}</View> : (hasGuide && <View style={[styles.cover, { opacity: session.guideOpacity }]}>
+      {basePhoto ? (
+        <View style={styles.cover}>
+          <Image source={{ uri: currentDrawingImageUri(basePhoto.uri) }} resizeMode="contain" style={styles.cover}
+            onLoad={() => onImageLoad?.('guide-base')} onError={() => onImageError?.('guide-base')} />
+        </View>
+      ) : guideLayer !== undefined ? <View style={styles.cover}>{guideLayer}</View> : (hasGuide && <View style={[styles.cover, { opacity: session.guideOpacity }]}>
         {uploadedImage ? (
           <Image source={{ uri: currentDrawingImageUri(uploadedImage.uri) }} resizeMode="contain" style={styles.cover}
             onLoad={() => onImageLoad?.('guide-base')} onError={() => onImageError?.('guide-base')} />
