@@ -133,6 +133,8 @@ Opens as a native sheet over Home or the current picture group. On iPad it opens
 - Completed Learn drawings stay here when a child chooses Draw again.
 - A photo of a paper drawing (a saved drawing with `paperPhoto`; its `source` is the picture traced) shows its photo as the thumbnail. Tapping it opens the photo full screen with **Trace again** (On paper, same picture and level) and **Save to Photos**, not the drawing canvas. Its long-press menu has Trace again, Save to Photos and Delete. Keep going on Home skips it. Its photo lives in `Documents/tracebuddy-keepsakes` (a folder no 1.x build sweeps), follows the same cleanup, lease and backup rules as other drawing images. The 1.x screens never list or resume a keepsake, and a save without a paper photo can't replace one. A record whose `paperPhoto` is present but unreadable counts as an unreadable record, so the image sweep stops rather than deleting its photo.
 - Long-press opens a gated menu: Copy, Start fresh, Save to Photos, Delete.
+- **Delete, Start over and the 1.x Clear drawing** take a hold (or the screen reader, switch or keyboard activate action), then a grown-up addition question, then one decision that names the drawing and where it goes. A tap, the hold alone, a wrong answer, Cancel, Back, leaving the app or a drawing that changed meanwhile removes nothing. The page is held still from the hold to the decision, so the stroke in progress and marks that were never saved go with it.
+- **Recently Deleted** (Grown-ups, and the 1.x gallery) keeps those drawings on the device with no time limit, until they are restored or all work is cleared. Restore brings back the marks, photos and lesson step, only into a free place; if a newer drawing is there, both stay. Empty pages are never kept. Backups leave these drawings out, and restoring an older backup skips them and says so. Each is one file, `tracebuddy-library-ops-v1/repair/recently-deleted-<digest>.json`, published before the drawing is removed.
 - The empty state shows a friendly picture and a button to pick a picture.
 
 ### Grown-ups (gated)
@@ -141,6 +143,7 @@ Opens as a native sheet over Home or the current picture group. On iPad it opens
 - Contents:
   - who's drawing (Little artist / Big artist)
   - drawing backups (native app): save a single file to Files or share it, then choose that file to restore drawings, lesson progress, and favorites. Newer drawings win when the same drawing is in both places, unless the backup is missing a photo the drawing here still has. Different drawings that share an old ID are both kept.
+  - Recently Deleted
   - read-aloud on/off
   - sounds and haptics
   - words and names (handwriting) setup

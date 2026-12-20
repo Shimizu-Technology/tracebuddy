@@ -37,3 +37,8 @@ export function blankPracticeSource(): PracticeSource {
     drawingSvg: '',
   }
 }
+
+/** Whether the child put anything on the page. A finished page with nothing on it has none. */
+export function hasDrawingMarks({ strokes, stickers, stamp }: Pick<SavedPracticeSession, 'strokes' | 'stickers' | 'stamp'>) {
+  return hasVisibleBlankMark({ strokes, stickers }) || Boolean(stamp)
+}

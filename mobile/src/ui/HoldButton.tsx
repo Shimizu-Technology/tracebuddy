@@ -8,12 +8,14 @@ import { Text } from './Text'
 import { theme } from './theme'
 import { useReduceMotion } from './useReduceMotion'
 
-export function HoldButton({ label, glyph, disabled, onConfirm, parentGate = false }: {
+export function HoldButton({ label, glyph, disabled, onConfirm, parentGate = false, opensCheck = false }: {
   label: string
   glyph: IconGlyph
   disabled?: boolean
   onConfirm: () => void
   parentGate?: boolean
+  /** The hold only opens the grown-up question (RemovalSheet), which asks for the decision itself. */
+  opensCheck?: boolean
 }) {
   const holdMs = parentGate ? 2000 : 1500
   const progress = useSharedValue(0)
@@ -25,6 +27,10 @@ export function HoldButton({ label, glyph, disabled, onConfirm, parentGate = fal
 
   function askToConfirm() {
     if (disabled || dialogOpen.current) return
+    if (opensCheck) {
+      onConfirm()
+      return
+    }
     // React Native Web's Alert does nothing, so use the browser's confirm there.
     if (Platform.OS === 'web') {
       const confirm = (globalThis as { confirm?: (message: string) => boolean }).confirm
@@ -55,8 +61,8 @@ export function HoldButton({ label, glyph, disabled, onConfirm, parentGate = fal
   return (
     <Pressable
       accessibilityRole="button" accessibilityLabel={label}
-      accessibilityHint="Opens a confirmation."
-      accessibilityActions={[{ name: 'activate', label: `Confirm ${label}` }]}
+      accessibilityHint={opensCheck ? 'Opens a question for grown-ups.' : 'Opens a confirmation.'}
+      accessibilityActions={[{ name: 'activate', label: opensCheck ? label : `Confirm ${label}` }]}
       onAccessibilityAction={({ nativeEvent }) => { if (nativeEvent.actionName === 'activate') askToConfirm() }}
       accessibilityState={{ disabled }}
       disabled={disabled} delayLongPress={holdMs}
@@ -84,7 +90,7 @@ export function HoldButton({ label, glyph, disabled, onConfirm, parentGate = fal
           <Icon glyph={glyph} />
           <View style={styles.text}>
             <Text variant="body" style={styles.label}>{label}</Text>
-            <Text variant="label" tone="muted">{reduceMotion && pressed ? 'Keep holding…' : 'Hold to confirm'}</Text>
+            <Text variant="label" tone="muted">{reduceMotion && pressed ? 'Keep holding…' : opensCheck ? 'Grown-ups: touch and hold' : 'Hold to confirm'}</Text>
           </View>
         </>
       )}

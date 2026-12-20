@@ -236,7 +236,7 @@ Pass if on-screen practice works smoothly and remains separate from the camera p
 - Return to TraceBuddy, open Previous Work, and confirm the visible partial stroke was saved once.
 - Resume it, add strokes and image stickers, background through both iOS `inactive` and `background` transitions, and confirm there is still one session card.
 - Remove a sticker while autosave is active, leave Practice immediately, and confirm reopening never shows a missing-image placeholder.
-- Use Clear in Practice, then Clear local work in the picker; relaunch and confirm sessions and app-owned images are gone.
+- Hold Clear in Practice with a stroke under another finger, answer and decide; relaunch, open Recently Deleted and restore it. Then use Clear local work in the picker; relaunch and confirm sessions, Recently Deleted and app-owned images are gone.
 - Simulate low storage if practical and confirm the visible status changes to Not saved with a working Retry action.
 
 Pass if saves never duplicate, resurrect cleared work, silently fail, or lose the stroke under the finger.

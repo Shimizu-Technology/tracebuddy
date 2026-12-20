@@ -6,7 +6,7 @@ import { ActivityIndicator, Alert, ScrollView, StyleSheet, View } from 'react-na
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { paramsForSource } from '../../data/catalog'
 import { keepDrawingImages } from '../../data/drawingImageFiles'
-import { copyDrawing, deleteDrawing, readDrawing } from '../../data/drawingLibrary'
+import { copyDrawing, deleteDrawingVersion, hasDrawingMarks, isLibraryReplayRepairError, readDrawing, readDrawingToDelete } from '../../data/drawingLibrary'
 import { checkSpace } from '../../data/libraryRecoveryText'
 import { drawingImageUris } from '../../data/practiceImageCleanup'
 import { drawingTitle } from '../../data/practiceSource'
@@ -22,6 +22,9 @@ import { PhotoSaveButton } from '../photos/PhotoSaveButton'
 import { createDrawingMenuChange } from './drawingMenuChange'
 import { singleItemReadStatus, singleItemViewState } from './drawingsModel'
 import type { SingleItemStatus } from './drawingsModel'
+import type { RemovalProblem, RemovalTarget } from './removalFlow'
+import { RemovalSheet } from './RemovalSheet'
+import { useRemovalCheck } from './useRemovalCheck'
 
 function leaveMenu() {
   if (router.canGoBack()) router.back()
@@ -69,9 +72,34 @@ export default function DrawingMenu() {
   }, [session])
 
   usePreventRemove(busy, () => undefined)
-  useEffect(() => { if (closing && !busy) leaveMenu() }, [busy, closing])
+  // Delete's own sheet closes first, so the menu never goes away under it.
+  const removal = useRemovalCheck(requestKey)
+  const [removalShown, setRemovalShown] = useState(false)
+  useEffect(() => { if (closing && !busy && !removalShown) leaveMenu() }, [busy, closing, removalShown])
 
   const change = (action: () => Promise<boolean>) => menu.change(action)
+
+  /** Reads what is there now, with marks an open page hasn't saved yet. Only exactly that can then be deleted. */
+  async function readRemoval(): Promise<RemovalTarget | null> {
+    const found = await readDrawingToDelete(sessionId)
+    if (!found) {
+      setReloadToken((token) => token + 1)
+      return null
+    }
+    return {
+      title: drawingTitle(found.session),
+      kept: hasDrawingMarks(found.session) || Boolean(found.session.paperPhoto || found.session.source.uploadedImage),
+      async remove(isCurrent) {
+        let problem: RemovalProblem = 'failed'
+        const done = await menu.change(async () => {
+          const outcome = await deleteDrawingVersion(sessionId, found.version, isCurrent)
+          if (outcome === 'changed') problem = 'changed'
+          return outcome === 'deleted'
+        }, (_threw, error) => { if (isLibraryReplayRepairError(error) && error.reason === 'insufficient-space') problem = 'full' })
+        return done ? 'done' : problem
+      },
+    }
+  }
 
   if (status !== 'ready' || !session) {
     const view = singleItemViewState(status, 'drawing')
@@ -115,8 +143,10 @@ export default function DrawingMenu() {
             onPress={() => router.replace({ pathname: '/draw/[id]', params: { id: session.source.drawingId, sessionId, fresh: '1' } })} />
         </>}
         <PhotoSaveButton ref={returnFocus} hold={photoSaveHold} busy={saving} disabled={busy || closing} style={styles.option} />
-        <HoldButton glyph={TrashIcon} label="Delete" disabled={busy || saving} onConfirm={() => void change(() => deleteDrawing(sessionId))} />
+        <HoldButton glyph={TrashIcon} label="Delete" opensCheck disabled={busy || saving || closing}
+          onConfirm={() => { setRemovalShown(true); removal.open(readRemoval) }} />
       </ScrollView>
+      <RemovalSheet check={removal} action="delete" onClosed={() => setRemovalShown(false)} />
     </View>
   )
 }

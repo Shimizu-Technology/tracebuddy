@@ -76,6 +76,8 @@ export type StageReplayRequest = {
 const validKinds = new Set<LibraryReplayKind>(['legacy-autosave-upgrade', 'lesson-restart', 'lesson-restore', 'snap-keep'])
 const safeOperationIdPattern = /^[a-zA-Z0-9._-]{1,160}$/
 const minFreeSpaceBytes = 64 * 1024
+export const recentlyDeletedPrefix = 'recently-deleted-'
+const recentlyDeletedStaging = 'staging/recently-deleted'
 
 function utf8ByteLength(value: string) {
   let bytes = value.length
@@ -433,6 +435,51 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     }
   }
 
+  function hasRoomFor(value: string, free: number | undefined) {
+    return free === undefined || (Number.isFinite(free) && free >= Math.max(minFreeSpaceBytes, utf8ByteLength(value) * 3))
+  }
+
+  /**
+   * Recently Deleted. Each item is one file beside the repair copies, with the drawing under `session`. Builds that know
+   * this folder never list it as drawings, keep the photos it names and remove it with Delete all.
+   */
+  async function listRecentlyDeleted() {
+    const items: { name: string; raw: string | null }[] = []
+    for (const name of (await io.list('repair')).sort()) {
+      if (name.startsWith(recentlyDeletedPrefix)) items.push({ name, raw: await io.read(`repair/${name}`) })
+    }
+    return items
+  }
+
+  /** The whole item appears at once or not at all: it is written and read back before the move that publishes it. */
+  async function publishRecentlyDeleted(name: string, value: string) {
+    const staged = `${recentlyDeletedStaging}/item.pending`
+    const target = `repair/${name}`
+    if (!hasRoomFor(value, await io.getFreeDiskSpace?.())) {
+      throw new LibraryReplayRepairError('insufficient-space', 'Not enough free storage space to keep a deleted drawing')
+    }
+    await io.remove(recentlyDeletedStaging)
+    try {
+      await io.write(staged, value)
+      if (await io.read(staged) !== value) throw new Error('A deleted drawing failed readback verification')
+      try { await io.moveNoOverwrite(staged, target) } catch (error) {
+        // A move can land and still report a failure. Only what reads back counts.
+        if (await io.read(target) !== value) throw error
+      }
+      if (await io.read(target) !== value) throw new Error('A deleted drawing was not kept')
+    } finally {
+      await io.remove(recentlyDeletedStaging).catch(() => undefined)
+    }
+  }
+
+  async function removeRecentlyDeleted(name: string) {
+    await io.remove(`repair/${name}`)
+    if (await io.exists(`repair/${name}`)) throw new Error('A recovered drawing could not leave Recently Deleted')
+  }
+
+  /** Whether a write that failed did so because the device is full. */
+  const isOutOfSpace = async (value: string) => !hasRoomFor(value, await io.getFreeDiskSpace?.())
+
   /** Stages the marker, reads it back and publishes it at `target`. */
   async function publishMarker(target: string, marker: string) {
     await io.remove(clearStagingPath)
@@ -579,6 +626,10 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     readVerifiedPayload,
     completeIntent,
     retainForRepair,
+    listRecentlyDeleted,
+    publishRecentlyDeleted,
+    removeRecentlyDeleted,
+    isOutOfSpace,
     readClearMarker,
     beginClear,
     clearOperations,

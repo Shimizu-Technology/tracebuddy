@@ -204,6 +204,7 @@ export async function pickAndRestoreDrawingBackup() {
           return destination
         },
         writeSettings: writeMergedSettings,
+        readRecentlyDeleted: async () => (await previousWorkStorage.listRecentlyDeletedInQueue()).items.map(({ session }) => session),
       })
     } finally {
       await cleanupDrawingImagesInQueue([...imageCandidates])

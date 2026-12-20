@@ -104,7 +104,7 @@ for (const phase of ['cleanup', 'write'] as const) {
       sessionIdRef: ref('original'), sessionCreatedAtRef: ref('2026-10-27T10:00:00Z'),
       finishedAtRef: ref<string | undefined>(undefined), stampRef: ref<string | undefined>('heart'),
       persistedSessionRef: ref(true), lastSavedSignatureRef: ref('old'), savedStickerUrisRef: ref([]),
-      pendingClearRef: ref(null), practiceStrokesRef: ref(old.strokes), stickersRef: ref([]),
+      practiceStrokesRef: ref(old.strokes), stickersRef: ref([]),
       activePathRef: ref(''), activePointsRef: ref([]), activePointCountRef: ref(0), lastPointRef: ref(null), drawingActiveRef: ref(false), touchOwnerRef: ref(null),
       practiceSource: loaded.source, sessionTitle: 'Flower', guideOpacity: 0.24, guideOnTop: true, markerColor: '#18243A', markerWidth: 9, brushToolId: 'marker', stickers: [],
       setSaveStatus: () => undefined, setCompleting: () => { events.push('completing') },
@@ -121,10 +121,11 @@ for (const phase of ['cleanup', 'write'] as const) {
       Alert: { alert: () => { events.push('alert') } }, cancelActivePathUpdate: () => undefined,
       setActivePath: () => undefined, setActiveStrokeRender: () => undefined, setPracticeStrokes: () => undefined,
       setStickers: () => undefined, setStamp: () => undefined, setSelectedStickerId: () => undefined,
-      createPracticeSessionId: () => 'replacement',
+      createPracticeSessionId: () => 'replacement', removalProblem: () => 'failed', cleanupStoredImageUrisIfUnusedBestEffort: () => undefined,
     }
     const saveResults: unknown[] = []
     // The real save body plus its leave/Done wrapper, which follows superseding attempts.
+    const snapshot = bindings.snapshotPracticeSession = callback('snapshotPracticeSession', bindings)
     bindings.attemptPracticeSave = callback('attemptPracticeSave', bindings)
     bindings.followLatestSave = followLatestSave
     bindings.latestSaveRef = ref(null)
@@ -134,7 +135,7 @@ for (const phase of ['cleanup', 'write'] as const) {
     const finishing = done()
     await flush()
     assert.ok(!events.includes('keepsake') && !events.includes('haptic'), 'Pending storage cannot finish')
-    if (interruption === 'clear') await callback('clearPracticeStrokes', bindings)()
+    if (interruption === 'clear') assert.equal(await callback('clearPracticeStrokes', bindings)(snapshot(old.strokes, []), () => true), 'done')
     if (interruption === 'navigation') {
       const beforeLeave = events.length
       await callback('leavePractice', bindings)(() => { events.push('navigate') })

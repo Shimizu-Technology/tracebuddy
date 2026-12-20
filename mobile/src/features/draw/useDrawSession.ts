@@ -4,7 +4,10 @@ import type { RefObject } from 'react'
 import { operationGuard } from '../../../practiceOperations'
 import type { OperationGuard } from '../../../practiceOperations'
 import type { BrushToolId, SavedPracticeSession } from '../../../practiceStorageModel'
-import { checkDrawing, deleteLeasedDrawing, drawingCopy, isUntouchedBlankDrawing, newDrawing, nextEditTime, openDrawingLease, readStampChange, saveDrawing } from '../../data/drawingLibrary'
+import {
+  checkDrawing, deleteLeasedDrawing, drawingCopy, hasDrawingMarks, isLibraryReplayRepairError, isUntouchedBlankDrawing, newDrawing, nextEditTime,
+  openDrawingLease, readStampChange, registerOpenDrawing, saveDrawing, startOverDrawing,
+} from '../../data/drawingLibrary'
 import type { DrawingLease, DrawingWriteOutcome } from '../../data/drawingLibrary'
 import type { CanvasHandle } from './DrawingCanvas'
 import {
@@ -22,8 +25,11 @@ const autosaveMs = 120
  * never written over the newer drawing, and `saveCopy` keeps them as a separate drawing.
  */
 export type SaveOutcome = 'saved' | 'empty' | 'failed' | 'deleted' | 'changed'
-/** Start over. `cleared`: a fresh drawing is open. Anything else leaves the drawing as it was. */
-export type ClearOutcome = 'cleared' | 'failed' | 'deleted' | 'changed'
+/**
+ * Start over. `cleared`: a fresh drawing is open, and what was on the page is in Recently Deleted. Anything else leaves the
+ * drawing as it was. `full`: there is no space to keep it there.
+ */
+export type ClearOutcome = 'cleared' | 'failed' | 'full' | 'deleted' | 'changed'
 type LeasedWriteStatus = 'current' | 'changed' | 'deleted' | 'revoked'
 /** Draw again for a lesson: archives and empties the slot only while it still holds what `lease` knew. */
 export type RestartLesson = (lease: DrawingLease, isCurrent: OperationGuard) => Promise<LeasedWriteStatus>
@@ -423,6 +429,21 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     canvas.current?.release()
   }, [canvas])
 
+  /** Ends the stroke in progress and refuses edits until `release`, so what a grown-up approves is what is on the page. */
+  const freeze = useCallback(async () => {
+    await canvas.current?.hold()
+    held.current = true
+    return current.current
+  }, [canvas])
+
+  // A Delete made on another screen takes the marks here that aren't saved yet, too.
+  const { sessionId } = session
+  useEffect(() => registerOpenDrawing(sessionId, async () => {
+    const wasHeld = held.current
+    const page = await freeze()
+    return { session: page, lease: lease.current!, release: () => { if (!wasHeld) release() } }
+  }), [freeze, release, sessionId])
+
   /** Backgrounding: commit the stroke in progress without stopping the drawing. */
   const saveInBackground = useCallback(async (): Promise<SaveOutcome | undefined> => {
     await canvas.current?.flush()
@@ -511,13 +532,13 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
           next = { ...reset, sessionId: old.sessionId, title: old.title }
         } else {
           next = { ...reset, sessionId: old.sessionId, lessonFinished: true }
-          outcome = await saveDrawing(next, oldLease, isCurrent, 'reset')
+          outcome = await startOverDrawing(old, oldLease, isCurrent, next)
         }
         if (outcome === 'deleted') return markRemoved()
         if (outcome === 'changed') return markChanged()
         if (outcome !== 'saved') return 'failed'
         nextLease = oldLease
-      } else if (!removed.current && !changed.current && mayExist() && await deleteLeasedDrawing(oldLease, isCurrent) === 'revoked') {
+      } else if (!removed.current && (mayExist() || hasDrawingMarks(old)) && await startOverDrawing(old, oldLease, isCurrent) === 'revoked') {
         // A drawing deleted or replaced elsewhere isn't this editor's to remove: Start over just begins a new one.
         return 'failed'
       }
@@ -543,8 +564,8 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
       setSaveFailed(false)
       cleared = true
       return 'cleared'
-    } catch {
-      return 'failed'
+    } catch (error) {
+      return isLibraryReplayRepairError(error) && error.reason === 'insufficient-space' ? 'full' : 'failed'
     } finally {
       clearing.current = false
       // Clear revoked any save in flight. The marks are still on screen, so save them again.
@@ -587,6 +608,6 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
 
   return {
     session, change, undoStroke, redoStroke, canRedo, lessonHistory, clearLessonStep, undoLessonStep, redoLessonStep,
-    save, saveLatest, saveInBackground, saveCopy, release, clear, withLease, refreshStamp, verify, saveFailed, changedElsewhere, deleted, dirty,
+    save, saveLatest, saveInBackground, saveCopy, freeze, release, clear, withLease, refreshStamp, verify, saveFailed, changedElsewhere, deleted, dirty,
   }
 }

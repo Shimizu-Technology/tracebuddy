@@ -10,6 +10,8 @@ import { HoldButton } from '../../ui/HoldButton'
 import { CameraIcon, CornersOutIcon, TrashIcon } from '../../ui/icons'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
+import { RemovalSheet } from '../drawings/RemovalSheet'
+import { useRemovalCheck } from '../drawings/useRemovalCheck'
 import { useDrawMore } from './drawMoreState'
 import { alertSaveFailure } from './saveFeedback'
 
@@ -25,6 +27,7 @@ export default function DrawMoreSheet() {
   const [busy, setBusy] = useState(false)
   const pending = useRef(false)
   const [destination, setDestination] = useState<Destination | null>(null)
+  const removal = useRemovalCheck('start-over', more?.endStartOver)
 
   // Keep the sheet in place until a save or clear has settled. Navigate
   // after releasing the guard so a dismissal cannot accidentally pop Draw.
@@ -70,6 +73,7 @@ export default function DrawMoreSheet() {
 
   return (
     <ScrollView contentContainerStyle={styles.content}>
+      <RemovalSheet check={removal} action="start-over" onClosed={(done) => { if (done) setDestination('back') }} />
       {more.onOpacity && more.guideOpacity !== undefined && (
         <View style={styles.guide}>
           <Text variant="body" style={styles.label}>Guide strength</Text>
@@ -92,7 +96,7 @@ export default function DrawMoreSheet() {
             onPress={tracePaper} style={[styles.option, wide && styles.wideOption]} />
         )}
       </View>
-      <HoldButton label="Start over" glyph={TrashIcon} disabled={busy} onConfirm={() => void act(async () => await more.onClear() ? 'back' : null)} />
+      <HoldButton label="Start over" glyph={TrashIcon} opensCheck disabled={busy || destination !== null} onConfirm={() => removal.open(more.startOver)} />
     </ScrollView>
   )
 }

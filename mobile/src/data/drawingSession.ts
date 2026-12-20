@@ -5,7 +5,7 @@ import { blankPracticeSource, hasVisibleBlankMark, isBlankSource } from './blank
 import { mapDrawingImageUris } from './practiceImageCleanup'
 import { createPracticeSessionId, drawingTitle, photoDrawingName, rebasePracticeImageUri } from './practiceSource'
 
-export { isUntouchedBlankDrawing } from './blankPage'
+export { hasDrawingMarks, isUntouchedBlankDrawing } from './blankPage'
 
 export function hasDrawingContent(session: SavedPracticeSession) {
   if (isBlankSource(session.source) && !session.paperPhoto) {

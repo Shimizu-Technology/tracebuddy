@@ -4,11 +4,12 @@ import type { DrawingRestoreResult } from './drawingBackupModel'
 const drawings = (count: number) => `${count} ${count === 1 ? 'drawing' : 'drawings'}`
 
 export function drawingRestoreDetails(result: DrawingRestoreResult) {
-  const { added, updated, unchanged, skipped, conflicts, restartConflicts, recordConflicts = 0, incomplete, missingPhotos, unfinished, settingsFailed } = result
+  const { added, updated, unchanged, skipped, conflicts, restartConflicts, recordConflicts = 0, incomplete, missingPhotos, unfinished, settingsFailed, recentlyDeleted = 0 } = result
   const details = []
   if (added) details.push(`Added ${drawings(added)}.`)
   if (updated) details.push(`Updated ${drawings(updated)}.`)
   if (unchanged) details.push(`Kept ${drawings(unchanged)} already on this device.`)
+  if (recentlyDeleted) details.push(`Left out ${drawings(recentlyDeleted)} because ${recentlyDeleted === 1 ? 'it’s' : 'they’re'} in Recently Deleted on this device.`)
   if (skipped) details.push(`Skipped ${drawings(skipped)} because a photo in the backup is missing or unreadable. ${skipped === 1 ? 'The version' : 'The versions'} on this device ${skipped === 1 ? 'is' : 'are'} safe.`)
   const left = conflicts - restartConflicts - recordConflicts
   if (left) details.push(`Left out ${left} lesson ${left === 1 ? 'drawing' : 'drawings'} because we couldn’t tell how ${left === 1 ? 'it matches' : 'they match'} the lesson here.`)
@@ -24,8 +25,9 @@ export function drawingRestoreDetails(result: DrawingRestoreResult) {
 
 /** The message for a restore that reached the end of the file. */
 export function drawingRestoreText(result: DrawingRestoreResult) {
-  const { skipped, conflicts, incomplete, settingsFailed } = result
+  const { skipped, conflicts, incomplete, settingsFailed, recentlyDeleted } = result
   const next = [
+    recentlyDeleted && `To bring ${recentlyDeleted === 1 ? 'it' : 'them'} back, open Recently Deleted in Grown-ups.`,
     settingsFailed && 'Restore the same file again to finish.',
     (skipped || incomplete) && 'To bring the photos back, make a new backup on a device that still has them.',
   ].filter(Boolean)

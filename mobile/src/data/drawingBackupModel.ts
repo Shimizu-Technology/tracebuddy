@@ -7,7 +7,7 @@ import { isUntouchedBlankDrawing } from './blankPage'
 import { canUseDrawingRecordFile } from './drawingRecords'
 import { legacyFavoriteSubjects, mergeLegacyFavoriteSubjects } from './legacyFavoriteSubjects'
 import { isHistoricalLegacyPracticeSessionId } from './legacyPractice'
-import { createDrawingRestorePlaces } from './drawingRestoreIdentity'
+import { createDrawingRestorePlaces, isDeletedDrawing } from './drawingRestoreIdentity'
 import { lessonArchiveParts, lessonDrawingRole, parseBackupLessonAttempts } from './lessonAttempts'
 import type { BackupLessonAttempt } from './lessonAttempts'
 import { restoreLesson } from './lessonRestore'
@@ -290,6 +290,8 @@ export type DrawingRestoreResult = {
   restartConflicts: number
   /** The same, but the lesson's record in the backup is damaged, so it doesn't say that either. Only set when there are some. */
   recordConflicts?: number
+  /** Drawings that are in Recently Deleted here, so the backup's copies stayed out. Only set when there are some. */
+  recentlyDeleted?: number
   /** Of the drawings here that the backup covers, those still without a photo. */
   incomplete: number
   /** Photos the backup couldn't supply for skipped and incomplete drawings. */
@@ -317,6 +319,36 @@ type DrawingRestoreIO = LessonRestoreIO & {
   /** Whether the file holds exactly these bytes. Null asks whether there is no file. */
   hasImage: (uri: string, base64: string | null) => Promise<boolean>
   writeSettings: (contents: DrawingBackupSettings) => Promise<void>
+  /** The drawings in Recently Deleted. A backup never brings one of these back. */
+  readRecentlyDeleted?: () => Promise<readonly SavedPracticeSession[]>
+}
+
+/**
+ * The backup without the drawings that are in Recently Deleted here. A lesson whose current drawing is left out also loses
+ * its step and attempt, which belong to that drawing. Pictures from its other attempts stay.
+ */
+async function withoutRecentlyDeleted(backup: DrawingBackup, io: DrawingRestoreIO) {
+  const deleted = await io.readRecentlyDeleted?.() ?? []
+  if (deleted.length === 0) return { backup, left: 0 }
+  const isSamePhoto = (uri: string, ref: string) => io.hasImage(uri, backup.images[referenceIndex(ref, backup.images.length)].base64)
+  const drawings: SavedPracticeSession[] = []
+  const lessons = new Set<string>()
+  for (const drawing of backup.drawings) {
+    let isDeleted = false
+    for (const item of deleted) if (!isDeleted) isDeleted = await isDeletedDrawing(item, drawing, isSamePhoto)
+    const role = lessonDrawingRole(drawing)
+    if (!isDeleted) drawings.push(drawing)
+    else if (role && !role.archived) lessons.add(role.lesson.id)
+  }
+  const stepByLessonId = Object.fromEntries(Object.entries(backup.progress.stepByLessonId).filter(([id]) => !lessons.has(id)))
+  return {
+    backup: {
+      ...backup, drawings, progress: { ...backup.progress, stepByLessonId },
+      ...(backup.lessonAttempts ? { lessonAttempts: backup.lessonAttempts.filter(({ lessonId }) => !lessons.has(lessonId)) } : {}),
+      ...(backup.damagedLessons ? { damagedLessons: backup.damagedLessons.filter((id) => !lessons.has(id)) } : {}),
+    },
+    left: backup.drawings.length - drawings.length,
+  }
 }
 
 /** A name for each sticker that is the same in every version of its drawing. */
@@ -356,8 +388,10 @@ function isNewer(incoming: SavedPracticeSession, local: SavedPracticeSession) {
  * The caller holds the drawing and preference queues. Each committed drawing survives a retry. A drawing here changes
  * only when the backup has a newer version that loses no photo, or has a photo that is missing here.
  */
-export async function mergeDrawingBackup(backup: DrawingBackup, io: DrawingRestoreIO): Promise<DrawingRestoreResult> {
+export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestoreIO): Promise<DrawingRestoreResult> {
+  const { backup, left } = await withoutRecentlyDeleted(whole, io)
   const result: DrawingRestoreResult = {
+    ...(left ? { recentlyDeleted: left } : {}),
     added: 0, updated: 0, unchanged: 0, skipped: 0, conflicts: 0, restartConflicts: 0, incomplete: 0, missingPhotos: 0, unfinished: backup.drawings.length, settingsFailed: false,
   }
   const backupImage = (ref: string) => backup.images[referenceIndex(ref, backup.images.length)]

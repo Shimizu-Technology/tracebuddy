@@ -27,6 +27,7 @@ import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake'
 import * as Haptics from 'expo-haptics'
 import * as Print from 'expo-print'
 import * as Sharing from 'expo-sharing'
+import { router, useFocusEffect } from 'expo-router'
 import { StatusBar } from 'expo-status-bar'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 import Svg, { Circle, Defs, G, Mask, Path, Rect, SvgXml } from 'react-native-svg'
@@ -41,9 +42,11 @@ import type { BrushToolId, PracticeSource, PracticeSticker, PracticeStroke, Save
 import { followLatestSave, operationGuard, shouldPersistResume } from './practiceOperations'
 import type { OperationGuard } from './practiceOperations'
 
+import { hasDrawingMarks } from './src/data/blankPage'
 import { createPracticeSessionId, drawingFromPracticeSource, makePracticeSource } from './src/data/practiceSource'
-import { makePracticeSaveSignature } from './src/data/previousWork'
+import { drawingSignature, makePracticeSaveSignature } from './src/data/previousWork'
 import type { UnreadableReportCause } from './src/data/previousWork'
+import type { DeletedReason } from './src/data/recentlyDeleted'
 import {
   drawingPreferencesKey, familyActivityKey, learningProgressKey,
   modePreferenceKey, parentSetupSeenKey,
@@ -72,6 +75,10 @@ import ARTraceScreen from './src/features/ar/ARTraceScreen'
 import { isTraceBuddyARSupported } from './modules/tracebuddy-ar/src/TraceBuddyARModule'
 import { adjustUnlocked, childExitHoldMs, documentCapture, holdProgress, parentModeHelp, placeholderColor } from './nativeSafetyModel'
 import ARTraceSurfaceSelector from './src/features/ar/ARTraceSurfaceSelector'
+import type { RemovalProblem } from './src/features/drawings/removalFlow'
+import { RemovalHold } from './src/features/drawings/RemovalHold'
+import { RemovalSheet } from './src/features/drawings/RemovalSheet'
+import { useRemovalCheck } from './src/features/drawings/useRemovalCheck'
 import type { PhotoStage } from './src/features/photos/photoSaveFlow'
 import type { PhotoPreviewEvents } from './src/features/photos/PhotoSaveSheet'
 import { usePreviewReadiness } from './src/features/photos/usePreviewReadiness'
@@ -336,7 +343,17 @@ async function cleanupOrphanedStoredImages(preserveUris: string[] = []) {
   })
 }
 
-async function deletePreviousWorkSession(sessionId: string, preserveUris: string[], isCurrent: OperationGuard) {
+/** The drawing isn't the one that was approved any more, so nothing was deleted. */
+class ApprovedWorkChangedError extends Error {}
+
+/**
+ * `approved` is a grown-up's Delete or Clear drawing: exactly this drawing goes to Recently Deleted first, and if it can't,
+ * nothing is deleted. `saved: false` is a page whose marks may not be saved yet. Without `approved`, only an emptied page goes.
+ */
+async function deletePreviousWorkSession(
+  sessionId: string, preserveUris: string[], isCurrent: OperationGuard,
+  approved?: { session: SavedPracticeSession; reason: DeletedReason; saved: boolean },
+) {
   return queuePreviousWorkWrite(async () => {
     if (!isCurrent()) return { imageCleanupPending: false, pendingImageUris: [] }
     let sessionInspectionFailed = false
@@ -345,7 +362,16 @@ async function deletePreviousWorkSession(sessionId: string, preserveUris: string
       return null
     })
     if (!isCurrent()) return { imageCleanupPending: false, pendingImageUris: [] }
-    await previousWorkStorage.deleteSessionInQueue(sessionId)
+    if (approved) {
+      if (sessionInspectionFailed) throw new Error('The saved drawing could not be read')
+      if (approved.saved && (!deletedSession || drawingSignature(deletedSession) !== drawingSignature(approved.session))) throw new ApprovedWorkChangedError()
+      const removed = await previousWorkStorage.keepDeletedInQueue(approved.session, approved.reason, async () => {
+        if (!isCurrent()) return false
+        await previousWorkStorage.deleteSessionInQueue(sessionId, deletedSession)
+        return true
+      }, Boolean)
+      if (!removed) throw new Error('The drawing is no longer open')
+    } else await previousWorkStorage.deleteSessionInQueue(sessionId)
     const preservedUris = new Set(preserveUris.filter(isStoredUploadedImageUri))
     const pendingImageUris = storedUploadedImageUrisFromSession(deletedSession).filter((uri) => !preservedUris.has(uri))
     preservedUris.forEach((uri) => activeStoredImageUris.add(uri))
@@ -357,6 +383,11 @@ async function deletePreviousWorkSession(sessionId: string, preserveUris: string
       return { imageCleanupPending: true, pendingImageUris }
     }
   })
+}
+
+function removalProblem(error: unknown): RemovalProblem {
+  if (error instanceof ApprovedWorkChangedError) return 'changed'
+  return isLibraryReplayRepairError(error) && error.reason === 'insufficient-space' ? 'full' : 'failed'
 }
 
 async function deleteAllPreviousWorkSessions() {
@@ -660,6 +691,13 @@ function TraceBuddyMobile() {
   useEffect(() => {
     refreshPreviousWork()
   }, [refreshPreviousWork])
+
+  const recentlyDeletedOpenRef = useRef(false)
+  useFocusEffect(useCallback(() => {
+    if (!recentlyDeletedOpenRef.current) return
+    recentlyDeletedOpenRef.current = false
+    refreshPreviousWork()
+  }, [refreshPreviousWork]))
 
   useEffect(() => {
     let cancelled = false
@@ -1148,32 +1186,40 @@ function TraceBuddyMobile() {
       })
   }, [isWorkOperationCurrent, workOperationGeneration])
 
+  // A Clear all in between makes the work behind an open check obsolete.
+  const removal = useRemovalCheck(`${mode}-${workOperationGeneration}`)
+  const { open: openRemoval } = removal
+  const openRecentlyDeleted = useCallback(() => {
+    // A restored lesson brings its step back, so the copy kept here is read again afterwards.
+    householdStatusRef.current.progress = 'failed'
+    recentlyDeletedOpenRef.current = true
+    router.push('/recently-deleted')
+  }, [])
+
   const deletePreviousWork = useCallback((session: SavedPracticeSession) => {
     const operationGeneration = workOperationGeneration
     if (!isWorkOperationCurrent(operationGeneration)) return
-    Alert.alert('Delete previous work?', `Remove ${session.title} from this phone.`, [
-      { text: 'Cancel', style: 'cancel' },
-      {
-        text: 'Delete',
-        style: 'destructive',
-        onPress: () => {
-          if (operationGeneration !== previousWorkOperationGenerationRef.current || drawingPreferencesClearInProgressRef.current) return
-          const preservedGuideUris = [uploadedImage?.uri].filter((uri): uri is string => Boolean(uri))
-          void deletePreviousWorkSession(session.sessionId, preservedGuideUris, () => isWorkOperationCurrent(operationGeneration))
-            .then(({ imageCleanupPending }) => {
-              if (operationGeneration !== previousWorkOperationGenerationRef.current || drawingPreferencesClearInProgressRef.current) return
-              setPreviousWorkSessions((current) => current.filter((item) => item.sessionId !== session.sessionId))
-              if (activePracticeSession?.sessionId === session.sessionId) setActivePracticeSession(null)
-              if (latestPracticeSessionRef.current?.sessionId === session.sessionId) latestPracticeSessionRef.current = null
-              if (imageCleanupPending) Alert.alert('Work deleted', 'The saved drawing was removed, but TraceBuddy could not finish deleting one or more private image files. Use Clear local work to retry cleanup.')
-            })
-            .catch(() => {
-              if (operationGeneration === previousWorkOperationGenerationRef.current && !drawingPreferencesClearInProgressRef.current) Alert.alert('Could not delete work', 'Try again in a moment.')
-            })
-        },
+    openRemoval(async () => ({
+      title: session.title,
+      kept: hasDrawingMarks(session) || Boolean(session.source.uploadedImage),
+      async remove(isCurrent) {
+        const stillCurrent = () => isCurrent() && isWorkOperationCurrent(operationGeneration)
+        if (!stillCurrent()) return 'failed'
+        const preservedGuideUris = [uploadedImage?.uri].filter((uri): uri is string => Boolean(uri))
+        try {
+          const { imageCleanupPending } = await deletePreviousWorkSession(session.sessionId, preservedGuideUris, stillCurrent, { session, reason: 'delete', saved: true })
+          if (!isWorkOperationCurrent(operationGeneration)) return 'done'
+          setPreviousWorkSessions((current) => current.filter((item) => item.sessionId !== session.sessionId))
+          if (activePracticeSession?.sessionId === session.sessionId) setActivePracticeSession(null)
+          if (latestPracticeSessionRef.current?.sessionId === session.sessionId) latestPracticeSessionRef.current = null
+          if (imageCleanupPending) Alert.alert('Work deleted', 'The saved drawing was removed, but TraceBuddy could not finish deleting one or more private image files. Use Clear local work to retry cleanup.')
+          return 'done'
+        } catch (error) {
+          return removalProblem(error)
+        }
       },
-    ])
-  }, [activePracticeSession?.sessionId, isWorkOperationCurrent, uploadedImage?.uri, workOperationGeneration])
+    }))
+  }, [activePracticeSession, isWorkOperationCurrent, openRemoval, uploadedImage?.uri, workOperationGeneration])
 
   const deleteAllPreviousWork = useCallback(() => {
     Alert.alert('Clear all local work?', 'This removes all drawings, stamps, favorites, recent picks, lesson progress, stored TraceBuddy images, and tracing preferences on this device. Images already saved to Photos stay there.', [
@@ -1423,7 +1469,8 @@ function TraceBuddyMobile() {
       <Pressable style={styles.familyPrimaryAction} disabled={drawingPreferencesClearInProgress} onPress={refreshPreviousWork} accessibilityRole="button"><Text style={styles.familyPrimaryActionText}>Try again</Text></Pressable>
     </View>}
     {orderedSessions.length === 0 && !previousWorkProblem && !drawingPreferencesClearInProgress && <View style={{ padding: 16, gap: 12 }}><Text style={styles.previousWorkEmpty}>Your drawings will appear here</Text><Pressable style={styles.familyPrimaryAction} onPress={() => setMode('picker')} accessibilityRole="button"><Text style={styles.familyPrimaryActionText}>Pictures</Text></Pressable></View>}
-    <PreviousWorkSection grid sessions={orderedSessions} disabled={drawingPreferencesClearInProgress} onResume={openPreviousWorkSession} onStartFresh={startFreshFromPreviousWork} onDuplicate={duplicatePreviousWorkSession} onDelete={deletePreviousWork} onDeleteAll={deleteAllPreviousWork} />
+    <PreviousWorkSection grid sessions={orderedSessions} disabled={drawingPreferencesClearInProgress} onResume={openPreviousWorkSession} onStartFresh={startFreshFromPreviousWork} onDuplicate={duplicatePreviousWorkSession} onDelete={deletePreviousWork} onDeleteAll={deleteAllPreviousWork} onRecentlyDeleted={openRecentlyDeleted} />
+    <RemovalSheet check={removal} action="delete" />
   </View>
 
   if (mode === 'picker') {
@@ -2252,6 +2299,7 @@ function PreviousWorkSection({
   onDuplicate,
   onDelete,
   onDeleteAll,
+  onRecentlyDeleted,
 }: {
   grid?: boolean
   sessions: SavedPracticeSession[]
@@ -2261,6 +2309,7 @@ function PreviousWorkSection({
   onDuplicate: (session: SavedPracticeSession) => void
   onDelete: (session: SavedPracticeSession) => void
   onDeleteAll: () => void
+  onRecentlyDeleted: () => void
 }) {
   const { width, fontScale } = useWindowDimensions()
   const columns = width < 600 && fontScale >= 1.5 ? 1 : 2
@@ -2275,6 +2324,9 @@ function PreviousWorkSection({
           <View style={styles.previousWorkCount}>
             <Text style={styles.previousWorkCountText}>{sessions.length}</Text>
           </View>
+          <Pressable style={[styles.previousWorkClear, disabled && styles.previousWorkActionDisabled]} disabled={disabled} onPress={onRecentlyDeleted} accessibilityRole="button" accessibilityState={{ disabled }}>
+            <Text style={styles.previousWorkClearText}>Recently Deleted</Text>
+          </Pressable>
           <Pressable style={[styles.previousWorkClear, disabled && styles.previousWorkActionDisabled]} disabled={disabled} onPress={onDeleteAll} accessibilityRole="button" accessibilityState={{ disabled }} accessibilityLabel="Clear all local Previous Work">
             <Text style={styles.previousWorkClearText}>{disabled ? 'Clearing...' : 'Clear local work'}</Text>
           </Pressable>
@@ -2315,9 +2367,9 @@ function PreviousWorkSection({
               <Pressable style={[styles.previousWorkAction, disabled && styles.previousWorkActionDisabled]} disabled={disabled} onPress={() => onDuplicate(session)} accessibilityRole="button" accessibilityState={{ disabled }} accessibilityLabel={`Copy ${session.title}`}>
                 <Text style={styles.previousWorkActionText}>Copy</Text>
               </Pressable>
-              <Pressable style={[styles.previousWorkAction, disabled && styles.previousWorkActionDisabled]} disabled={disabled} onPress={() => onDelete(session)} accessibilityRole="button" accessibilityState={{ disabled }} accessibilityLabel={`Delete ${session.title}`}>
-                <Text style={styles.previousWorkActionText}>Delete</Text>
-              </Pressable>
+              <RemovalHold style={[styles.previousWorkAction, disabled && styles.previousWorkActionDisabled]} disabled={disabled} onOpen={() => onDelete(session)} accessibilityLabel={`Delete ${session.title}`}>
+                <Text style={styles.previousWorkActionText}>Hold to delete</Text>
+              </RemovalHold>
             </View>
           </View>
         )}
@@ -2570,7 +2622,6 @@ function PracticeScreen({
   const saveGenerationRef = useRef(0)
   const saveRequestRef = useRef(0)
   const appStateRef = useRef(AppState.currentState)
-  const pendingClearRef = useRef<{ sessionId: string; imageUris: string[] } | null>(null)
   const pendingImageCleanupUrisRef = useRef<string[]>([])
   const activeStrokeStyleRef = useRef<PracticeStroke>({ path: '', color: markerColor, width: markerWidth, opacity: 0.9, mode: 'draw' })
   const lastPointRef = useRef<PracticePoint | null>(null)
@@ -2721,6 +2772,27 @@ function PracticeScreen({
     }
   }, [])
 
+  /** The page as it is now, as it would be saved. */
+  const snapshotPracticeSession = useCallback((strokes: PracticeStroke[], pieces: PracticeSticker[]): SavedPracticeSession => ({
+    version: 2,
+    sessionId: sessionIdRef.current,
+    title: sessionTitle,
+    source: practiceSource,
+    createdAt: sessionCreatedAtRef.current,
+    updatedAt: new Date().toISOString(),
+    strokes,
+    stickers: pieces,
+    canvasWidth: 1000,
+    canvasHeight: 1000,
+    guideOpacity,
+    guideOnTop,
+    markerColor,
+    markerWidth,
+    brushToolId,
+    stamp: stampRef.current,
+    finishedAt: finishedAtRef.current,
+  }), [brushToolId, guideOnTop, guideOpacity, markerColor, markerWidth, practiceSource, sessionTitle])
+
   const attemptPracticeSave = useCallback(async () => {
     if (!autosaveReadyRef.current) return false
     const requestId = saveRequestRef.current + 1
@@ -2733,33 +2805,6 @@ function PracticeScreen({
     setSaveStatus('saving')
     await retryPendingImageCleanup()
     if (!isCurrent() || requestId !== saveRequestRef.current) return false
-    const pendingClear = pendingClearRef.current
-    if (pendingClear) {
-      pendingClearRef.current = null
-      try {
-        const preservedGuideUris = [practiceSource.uploadedImage?.uri].filter((uri): uri is string => Boolean(uri))
-        const { imageCleanupPending, pendingImageUris } = await deletePreviousWorkSession(pendingClear.sessionId, preservedGuideUris, isCurrent)
-        savedStickerUrisRef.current = []
-        let unsavedImageCleanupPending = false
-        if (pendingClear.imageUris.length > 0) {
-          try {
-            await cleanupStoredImageUrisIfUnused(pendingClear.imageUris)
-          } catch {
-            unsavedImageCleanupPending = true
-          }
-        }
-        if (imageCleanupPending) rememberPendingImageCleanup(pendingImageUris)
-        if (unsavedImageCleanupPending) rememberPendingImageCleanup(pendingClear.imageUris)
-        if (!isCurrent() || requestId !== saveRequestRef.current) return false
-        onSessionDeleted(pendingClear.sessionId)
-        if (imageCleanupPending || unsavedImageCleanupPending) Alert.alert('Drawing cleared', 'The saved drawing was removed, but TraceBuddy could not finish deleting one or more private image files. Use Clear local work in the picker to retry cleanup.')
-        if (!isCurrent() || requestId !== saveRequestRef.current) return false
-      } catch {
-        if (!pendingClearRef.current) pendingClearRef.current = pendingClear
-        if (isCurrent() && requestId === saveRequestRef.current) setSaveStatus('error')
-        return false
-      }
-    }
     const activeStroke = materializeActivePracticeStroke()
     const snapshotStrokes = activeStroke ? [...practiceStrokesRef.current, activeStroke] : practiceStrokesRef.current
     const snapshotStickers = stickersRef.current
@@ -2794,28 +2839,7 @@ function PracticeScreen({
       }
     }
 
-    const now = new Date().toISOString()
-    const nextSessionId = sessionIdRef.current
-    const savedSession: SavedPracticeSession = {
-      version: 2,
-      sessionId: nextSessionId,
-      title: sessionTitle,
-      source: practiceSource,
-      createdAt: sessionCreatedAtRef.current,
-      updatedAt: now,
-      strokes: snapshotStrokes,
-      stickers: snapshotStickers,
-      canvasWidth: 1000,
-      canvasHeight: 1000,
-      guideOpacity,
-      guideOnTop,
-      markerColor,
-      markerWidth,
-      brushToolId,
-      stamp: stampRef.current,
-      finishedAt: finishedAtRef.current,
-    }
-
+    const savedSession = snapshotPracticeSession(snapshotStrokes, snapshotStickers)
     const nextSignature = makePracticeSaveSignature(savedSession)
     if (nextSignature === lastSavedSignatureRef.current) {
       setSaveStatus('saved')
@@ -2846,7 +2870,7 @@ function PracticeScreen({
       if (isCurrent() && requestId === saveRequestRef.current) setSaveStatus('error')
       return false
     }
-  }, [isWorkOperationCurrent, workOperationGeneration, brushToolId, guideOnTop, guideOpacity, markerColor, markerWidth, materializeActivePracticeStroke, onSessionDeleted, onSessionSaved, practiceSource, rememberPendingImageCleanup, retryPendingImageCleanup, sessionTitle])
+  }, [isWorkOperationCurrent, workOperationGeneration, materializeActivePracticeStroke, onSessionDeleted, onSessionSaved, practiceSource, rememberPendingImageCleanup, retryPendingImageCleanup, snapshotPracticeSession])
 
   // Leave and Done need the newest snapshot's outcome, not a superseded attempt's.
   const latestSaveRef = useRef<Promise<boolean> | null>(null)
@@ -3198,20 +3222,27 @@ function PracticeScreen({
     setPracticeStrokes(nextStrokes)
   }, [])
 
-  const clearPracticeStrokes = useCallback(() => {
-    const deletedSessionId = sessionIdRef.current
-    saveGenerationRef.current += 1
+  /**
+   * The approved Clear drawing. `page` goes to Recently Deleted, then its saved copy goes, and only then does the screen
+   * change. Anything that fails leaves the page and its saved copy as they were.
+   */
+  const clearPracticeStrokes = useCallback(async (page: SavedPracticeSession, approved: () => boolean): Promise<'done' | RemovalProblem> => {
     saveRequestRef.current += 1
-    cancelActivePathUpdate()
-    activePathRef.current = ''
-    activePointsRef.current = []
-    activePointCountRef.current = 0
-    lastPointRef.current = null
-    drawingActiveRef.current = false
-    touchOwnerRef.current = null
-    setActivePath('')
-    setActiveStrokeRender(null)
-    const removedStickerUris = storedUploadedImageUrisFromStickers(stickers)
+    const generation = saveGenerationRef.current += 1
+    const isCurrent = () => approved() && isWorkOperationCurrent(workOperationGeneration) && generation === saveGenerationRef.current
+    const removedStickerUris = storedUploadedImageUrisFromStickers(page.stickers)
+    const preservedGuideUris = [practiceSource.uploadedImage?.uri].filter((uri): uri is string => Boolean(uri))
+    let removed: { imageCleanupPending: boolean; pendingImageUris: string[] }
+    try {
+      removed = await deletePreviousWorkSession(page.sessionId, preservedGuideUris, isCurrent, { session: page, reason: 'start-over', saved: false })
+    } catch (error) {
+      // This clear stopped any save that was waiting, so the marks on the page are saved again.
+      if (generation === saveGenerationRef.current) void savePracticeSessionNow()
+      return removalProblem(error)
+    }
+    if (generation !== saveGenerationRef.current) return 'done'
+    if (removed.imageCleanupPending) rememberPendingImageCleanup(removed.pendingImageUris)
+    if (removedStickerUris.length > 0) cleanupStoredImageUrisIfUnusedBestEffort(removedStickerUris)
     practiceStrokesRef.current = []
     stickersRef.current = []
     setPracticeStrokes([])
@@ -3224,21 +3255,21 @@ function PracticeScreen({
     sessionIdRef.current = createPracticeSessionId()
     setPhotoSessionId(sessionIdRef.current)
     sessionCreatedAtRef.current = new Date().toISOString()
+    savedStickerUrisRef.current = []
     lastSavedSignatureRef.current = ''
-    pendingClearRef.current = { sessionId: deletedSessionId, imageUris: removedStickerUris }
-    void savePracticeSessionNow().then((cleared) => {
-      if (!cleared) Alert.alert('Could not fully clear work', 'The drawing is cleared on screen, but TraceBuddy could not remove its saved copy. Use Retry or clear local work from the picker.')
-    })
-  }, [cancelActivePathUpdate, savePracticeSessionNow, stickers])
+    setSaveStatus('saved')
+    onSessionDeleted(page.sessionId)
+    return 'done'
+  }, [isWorkOperationCurrent, onSessionDeleted, practiceSource.uploadedImage?.uri, rememberPendingImageCleanup, savePracticeSessionNow, workOperationGeneration])
 
-  const confirmClearPracticeStrokes = useCallback(() => {
-    if (practiceStrokes.length === 0 && stickers.length === 0 && !activePath && !stamp) return
-
-    Alert.alert('Clear drawing?', 'This removes all coloring and added pieces saved in this work.', [
-      { text: 'Cancel', style: 'cancel' },
-      { text: 'Clear all', style: 'destructive', onPress: clearPracticeStrokes },
-    ])
-  }, [activePath, clearPracticeStrokes, practiceStrokes.length, stamp, stickers.length])
+  /** Clear drawing's grown-up check. The stroke in progress is finished first, so it is part of what goes. */
+  const readClear = useCallback(async () => {
+    finishPracticeStroke()
+    const page = snapshotPracticeSession(practiceStrokesRef.current, stickersRef.current)
+    if (page.strokes.length === 0 && page.stickers.length === 0 && !page.stamp) return null
+    return { title: page.title, kept: hasDrawingMarks(page), remove: (isCurrent: () => boolean) => clearPracticeStrokes(page, isCurrent) }
+  }, [clearPracticeStrokes, finishPracticeStroke, snapshotPracticeSession])
+  const clearCheck = useRemovalCheck('clear')
 
   const lightenGuide = useCallback(() => {
     setGuideOpacity((current) => clamp(current - 0.06, 0.08, 0.66))
@@ -3507,6 +3538,7 @@ function PracticeScreen({
         </View>
       </View>}
       {!keepsakeOpen && practicePhotos.sheet}
+      <RemovalSheet check={clearCheck} action="clear" />
       {keepsakeOpen && <KeepsakeView title={sessionTitle} date={keepsakeDate} stamp={stamp} reduceMotion={reduceMotion} saving={practicePhotoBusy} saveFailed={saveStatus === 'error'} onClose={closeKeepsake} onClosing={beginCloseKeepsake} saveHold={keepsakePhotoHold} saveRef={practicePhotos.returnFocus} photoSheet={practicePhotos.sheet} photoSheetOpen={practicePhotos.sheetPresent} onGallery={() => leavePractice(onGallery)} onStamp={chooseStamp} onRetry={() => void savePracticeSessionNow()} renderDocument={(side) => <PracticeDocument side={side} uploadedImage={uploadedImage} selectedDrawing={selectedDrawing} guideOpacity={guideOpacity} guideOnTop={guideOnTop} stickers={stickers} practiceStrokes={practiceStrokes} stamp={stamp} idPrefix="keepsake" />} />}
       <StatusBar style="dark" />
       <View style={[styles.practiceHeader, { paddingTop: insetsTop + (compact ? 2 : 8) }]}>
@@ -3767,9 +3799,10 @@ function PracticeScreen({
         <Pressable style={[styles.practiceToolButton, practiceStrokes.length === 0 && styles.practiceToolButtonDisabled]} onPress={undoPracticeStroke} disabled={practiceStrokes.length === 0} accessibilityRole="button">
           <Text style={styles.practiceToolButtonText}>Undo</Text>
         </Pressable>
-        <Pressable style={[styles.practiceToolButton, practiceStrokes.length === 0 && stickers.length === 0 && !activePath && !stamp && styles.practiceToolButtonDisabled]} onPress={confirmClearPracticeStrokes} disabled={practiceStrokes.length === 0 && stickers.length === 0 && !activePath && !stamp} accessibilityRole="button">
+        <RemovalHold style={[styles.practiceToolButton, practiceStrokes.length === 0 && stickers.length === 0 && !activePath && !stamp && styles.practiceToolButtonDisabled]} onOpen={() => clearCheck.open(readClear)} disabled={practiceStrokes.length === 0 && stickers.length === 0 && !activePath && !stamp} accessibilityLabel="Clear drawing">
           <Text style={styles.practiceToolButtonText}>Clear</Text>
-        </Pressable>
+          <Text style={styles.practiceToolButtonHint}>Hold</Text>
+        </RemovalHold>
         <Pressable ref={keepsakeOpen ? undefined : practicePhotos.returnFocus} style={[styles.practiceToolButton, practicePhotoBusy && styles.practiceToolButtonDisabled]} {...practicePhotoHold} disabled={practicePhotoBusy} accessibilityRole="button" accessibilityLabel="Save drawing image to Photos">
           <Text style={styles.practiceToolButtonText}>{practicePhotoBusy ? 'Saving' : 'Save image'}</Text>
           <Text style={[styles.practiceToolButtonHint, practicePhotoBusy && styles.practiceToolButtonHintHidden]} accessibilityElementsHidden={practicePhotoBusy} importantForAccessibility={practicePhotoBusy ? 'no-hide-descendants' : 'auto'}>Hold</Text>

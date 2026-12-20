@@ -1,4 +1,4 @@
-import { photoDrawingName } from '../../data/practiceSource'
+import { drawingTitle, photoDrawingName } from '../../data/practiceSource'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Redirect, router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router'
 import { usePreventRemove } from 'expo-router/react-navigation'
@@ -14,8 +14,9 @@ import type { ArtLevel, Picture, PictureParams } from '../../data/catalog'
 import { keepDrawingImages } from '../../data/drawingImageFiles'
 import { drawingImageUris } from '../../data/practiceImageCleanup'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
-import { newDrawing } from '../../data/drawingLibrary'
+import { hasDrawingMarks, newDrawing } from '../../data/drawingLibrary'
 import { drawFallbackViewState } from '../drawings/drawingsModel'
+import type { RemovalProblem } from '../drawings/removalFlow'
 import { serializeModePreference } from '../../data/localSettings'
 import { drawingToolPreference, writeLocalSetting } from '../../data/nativeStorage'
 import { modePreferenceKey } from '../../data/storageKeys'
@@ -53,7 +54,7 @@ import {
 import type { DrawBrushId, DrawingToolPreferences, ResolvedDrawingTools, StrokeBrushId, ToolUnavailableReason } from './drawingToolsModel'
 import { supportsFill } from './fillGuide'
 import { guideName, hasGuide, toggleGuide, withGuideOpacity } from './guideVisibility'
-import { alertChangedElsewhere, alertSaveFailure, alertStartOverFailure, reportSaveRetry } from './saveFeedback'
+import { alertChangedElsewhere, alertSaveFailure, reportSaveRetry } from './saveFeedback'
 import { useDrawSession } from './useDrawSession'
 import type { SaveOutcome } from './useDrawSession'
 
@@ -196,7 +197,7 @@ function ActiveDrawing({
   const canvas = useRef<CanvasHandle>(null)
   const returningFromDone = useRef<string | null>(null)
   const {
-    session, change, undoStroke, redoStroke, canRedo, saveLatest, saveInBackground, saveCopy, release, clear,
+    session, change, undoStroke, redoStroke, canRedo, saveLatest, saveInBackground, saveCopy, freeze, release, clear,
     refreshStamp, verify, saveFailed, changedElsewhere, deleted,
   } = useDrawSession(initial, wasSaved, canvas, returningFromDone)
   const { setMore } = useDrawMore()
@@ -329,6 +330,22 @@ function ActiveDrawing({
     leave(data.action)
   })
 
+  /** The approved Start over. A drawing deleted or changed elsewhere closes the sheet, and this screen takes it from there. */
+  async function startOver(): Promise<'done' | RemovalProblem> {
+    await canvas.current?.hold()
+    const resetBrush: DrawBrushId = lastBrush === 'fill' && !fillAvailable ? lastStrokeBrush : lastBrush
+    const outcome = await clear(undefined, resetBrush)
+    if (outcome === 'failed' || outcome === 'full') return outcome
+    if (outcome === 'deleted') afterMore.current = 'leave'
+    if (outcome === 'changed') afterMore.current = 'changed'
+    if (outcome !== 'cleared') return 'done'
+    setFillHint(null)
+    const nextBrush = session.brushToolId === 'eraser' ? resetBrush : session.brushToolId
+    setUnavailableReason(!fillAvailable && nextBrush === 'fill' ? 'unsupported-picture' : null)
+    canvas.current?.fit()
+    return 'done'
+  }
+
   function openMore() {
     if (running.current || moreOpen) return
     setMore({
@@ -350,20 +367,15 @@ function ActiveDrawing({
         },
       } : {}),
       onFit: () => canvas.current?.fit(),
-      onClear: () => transact(async () => {
-        await canvas.current?.hold()
-        const resetBrush: DrawBrushId = lastBrush === 'fill' && !fillAvailable ? lastStrokeBrush : lastBrush
-        const outcome = await clear(undefined, resetBrush)
-        if (outcome === 'failed') { alertStartOverFailure(); return false }
-        if (outcome === 'deleted') afterMore.current = 'leave'
-        if (outcome === 'changed') afterMore.current = 'changed'
-        if (outcome !== 'cleared') return true // Close the sheet; this screen takes it from there.
-        setFillHint(null)
-        const nextBrush = session.brushToolId === 'eraser' ? resetBrush : session.brushToolId
-        setUnavailableReason(!fillAvailable && nextBrush === 'fill' ? 'unsupported-picture' : null)
-        canvas.current?.fit()
-        return true
-      }),
+      startOver: async () => {
+        const page = await freeze()
+        return {
+          title: drawingTitle(page),
+          kept: hasDrawingMarks(page),
+          remove: async () => await transact(startOver) || 'failed',
+        }
+      },
+      endStartOver: release,
     })
     setMoreOpen(true)
     router.push('/draw-more')

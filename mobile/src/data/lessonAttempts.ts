@@ -78,17 +78,23 @@ function lessonsSharingAttempts(records: Iterable<readonly [lessonId: string, re
   return mixed
 }
 
+/** Null for a place that can't be trusted. */
+export function parseLessonPlace(value: unknown): LessonPlace | null {
+  if (!value || typeof value !== 'object') return null
+  const { step, record: saved } = value as LessonPlace
+  if (step !== undefined && (!Number.isInteger(step) || step < 0)) return null
+  const record = saved === undefined ? undefined : parseLessonAttemptRecord(saved)
+  if (record === null) return null
+  return { ...(step === undefined ? {} : { step }), ...(record ? { record } : {}) }
+}
+
 function parseUnfinishedLesson(value: unknown): UnfinishedLesson | null {
   const { action, drawing: saidDrawing, before } = (value ?? {}) as { action?: unknown; drawing?: unknown; before?: LessonPlace }
   if (!isTime(saidDrawing)) return null
   const drawing = savedTime(saidDrawing)
   if (action === 'restart') return { action, drawing }
-  if (action !== 'delete' || !before || typeof before !== 'object') return null
-  const { step, record: saved } = before
-  if (step !== undefined && (!Number.isInteger(step) || step < 0)) return null
-  const record = saved === undefined ? undefined : parseLessonAttemptRecord(saved)
-  if (record === null) return null
-  return { action: 'delete', drawing, before: { ...(step === undefined ? {} : { step }), ...(record ? { record } : {}) } }
+  const place = action === 'delete' ? parseLessonPlace(before) : null
+  return place && { action: 'delete', drawing, before: place }
 }
 
 /** The saved progress with its attempt records. A damaged one is dropped, and that lesson is read as an older app's. */
@@ -253,6 +259,25 @@ export function deleteLessonAttempt(record: LessonAttemptRecord, drawing: SavedP
   // A Draw again that stopped part way already started the next attempt.
   if (record.ended.some((ref) => ref.drawing === drawing.createdAt)) return record
   return { active: { id: newAttemptId(), startedAt: undatedDrawingTime }, ended: record.ended }
+}
+
+/**
+ * The lesson once `drawing`, back from Recently Deleted, is in its slot again. `before` is the place it had when it was
+ * deleted. A step or an attempt the lesson has reached since stays, and so does everything known to have ended since.
+ */
+export function withRecoveredLesson(progress: LessonProgress, lessonId: string, drawing: SavedPracticeSession, before: LessonPlace): LessonProgress {
+  const now = lessonPlace(progress, lessonId)
+  let { record } = now
+  if (record?.active.id !== before.record?.active.id) {
+    const name = before.record?.active ?? { id: firstAttemptId(drawing.createdAt), startedAt: drawing.createdAt }
+    const merged = mergeLessonRecord(
+      { active: { ...name, drawing: drawing.createdAt }, ended: before.record?.ended ?? [], slot: drawing },
+      { active: record ? { ...record.active, drawing: null } : null, ended: record?.ended ?? [], slot: null }, false,
+    )
+    record = isSoundLessonRecord(progress, lessonId, merged, drawing.createdAt) ? merged : undefined
+  }
+  const place = { step: now.step || before.step, record }
+  return sameLessonPlace(now, place) ? progress : withLessonPlace(progress, lessonId, place)
 }
 
 /** The slot's drawing goes on after a Draw again that never finished: it is the active attempt again. */

@@ -17,6 +17,7 @@ const generation = { current: 0 }
 const clearing = { current: false }
 let confirm!: () => void
 let refreshRequested = false
+let checksOpened = 0
 const opened: string[] = []
 const ignore = () => undefined
 const bindings = {
@@ -40,6 +41,7 @@ const bindings = {
   preparePracticeSessionForOpen: async () => stale, preparePracticeSourceForOpen: async () => stale.source,
   applyPracticeSource: ignore,
   setMode: (mode: string) => { if (mode !== 'picker') opened.push(mode) },
+  openRemoval: () => { checksOpened += 1 },
   createPracticeSessionId: () => 'late-copy', savePreviousWorkSession: store.savePreviousWorkSession,
 }
 const resume = callback('openPreviousWorkSession', bindings)
@@ -62,9 +64,8 @@ const replay = h.gallery(store)
 resume(stale)
 startFresh(stale)
 duplicate(stale)
-const originalConfirm = confirm
 remove(stale)
-assert.equal(confirm, originalConfirm, 'the old Delete action cannot open a new confirmation')
+assert.equal(checksOpened, 0, 'the old Delete action cannot open the grown-up check')
 await replay
 await settle()
 const after = await h.gallery(h.boot())

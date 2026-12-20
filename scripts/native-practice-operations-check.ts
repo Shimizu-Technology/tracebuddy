@@ -205,6 +205,9 @@ function mountDrawSession(io: {
       type Lease = { id: string; base: string | null; unconfirmed: string | null }
       return {
         hasDrawingContent: () => true,
+        hasDrawingMarks: () => true,
+        isLibraryReplayRepairError: () => false,
+        registerOpenDrawing: () => () => undefined,
         isUntouchedBlankDrawing: () => false,
         newDrawing: () => ({ ...initial, sessionId: 'after-clear' }),
         drawingCopy: (session: SavedPracticeSession) => ({ ...session, sessionId: `${session.sessionId}-copy` }),
@@ -222,7 +225,9 @@ function mountDrawSession(io: {
           lease.unconfirmed = null
           return saved ? 'saved' : 'revoked'
         },
-        async deleteLeasedDrawing(lease: Lease, isCurrent: () => boolean) {
+        async startOverDrawing(_page: SavedPracticeSession, lease: Lease, isCurrent: () => boolean) {
+          // A page that was never saved has no record to remove.
+          if (lease.base === null && lease.unconfirmed === null) return 'saved'
           return await io.deleteDrawing(lease.id, isCurrent) ? 'saved' : 'revoked'
         },
       }
@@ -549,7 +554,7 @@ function holdButtonHarness(os: 'ios' | 'web', browserConfirm = true) {
   const alerts: AlertButton[][] = []
   const state = { destructiveCalls: 0, browserPrompts: 0 }
   const bindings: Record<string, unknown> = {
-    disabled: false, parentGate: false, label: 'Delete', held: { current: false }, dialogOpen: { current: false },
+    disabled: false, parentGate: false, opensCheck: false, label: 'Delete', held: { current: false }, dialogOpen: { current: false },
     Platform: { OS: os },
     confirm: () => { state.browserPrompts += 1; return browserConfirm },
     Alert: { alert: (_title: string, _message: string | undefined, buttons: AlertButton[]) => { alerts.push(buttons) } },
