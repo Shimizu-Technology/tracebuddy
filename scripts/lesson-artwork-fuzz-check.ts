@@ -803,6 +803,16 @@ const fixed: Step[][] = [
     { kind: 'older color', device: 0, pick: 0.11670204112306237 }, { kind: 'draw', device: 0, pick: 0.9674814727623016 },
     { kind: 'tear', device: 0, pick: 0.9709243138786405 }, { kind: 'delete', device: 0, pick: 0.041332532884553075 },
     { kind: 'again', device: 0, pick: 0.8460954143665731 }],
+  // Deleting a damaged lesson tile and restoring it from Recently Deleted leaves a healthy lesson that opens in Learn (#202 review).
+  [{ kind: 'draw', device: 0, pick: 0.1513897837139666 }, { kind: 'again', device: 0, pick: 0.8913227517623454 },
+    { kind: 'draw', device: 0, pick: 0.9674814727623016 }, { kind: 'tear', device: 0, pick: 0.9709243138786405 },
+    { kind: 'delete', device: 0, pick: 0.041332532884553075 }, { kind: 'delete', device: 0, pick: 0.22155645489692688 },
+    { kind: 'recover through', device: 0, pick: 0.8174662590026855 }],
+  // An older app's Draw again on a damaged slot re-archiving onto a Recently Deleted archive ID settles to one place (#202 review).
+  [{ kind: 'draw', device: 0, pick: 0.1513897837139666 }, { kind: 'again', device: 0, pick: 0.8913227517623454 },
+    { kind: 'older color', device: 0, pick: 0.11670204112306237 }, { kind: 'draw', device: 0, pick: 0.9674814727623016 },
+    { kind: 'tear', device: 0, pick: 0.9709243138786405 }, { kind: 'delete', device: 0, pick: 0.041332532884553075 },
+    { kind: 'older again', device: 0, pick: 0.47572529315948486 }],
 ]
 const failureOf = (steps: readonly Step[]) => run(steps).then(() => undefined, (error: Error) => error)
 

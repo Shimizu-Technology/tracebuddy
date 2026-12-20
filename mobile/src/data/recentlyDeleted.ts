@@ -17,6 +17,7 @@ import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { hasDrawingMarks, holdsWork } from './drawingWork'
 import { asOwnArchive, placeForArchive } from './lessonArchivePlace'
 import type { LessonArchive } from './lessonArchivePlace'
+import { keepsEveryMark } from './lessonArtworkInvariant'
 import {
   isSameDrawingHere, lessonArchiveParts, lessonPlace, parseLessonPlace, parseLessonProgress, settleUnfinishedLesson, withRecoveredLesson,
 } from './lessonAttempts'
@@ -400,6 +401,16 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     if (live && signature(live) === signature(item.session)) return finishReturn(item)
     const leaving = live ? files.filter(({ replaces }) => replaces.includes(digest(live))) : []
     if (leaving.length === 0) {
+      // An older app's Draw again can re-archive a stale slot copy onto an archive ID held in Recently Deleted.
+      // Settle to one place without losing marks or photos.
+      if (live && lessonArchiveParts(item.session.sessionId) && live.createdAt === item.session.createdAt && isSameDrawingHere(live, item.session)) {
+        if (keepsEveryMark(live, item.session)) return finishReturn(item)
+        if (keepsEveryMark(item.session, live)) {
+          await restorePhotos(item)
+          await writeVerified(item.session)
+          return finishReturn(item)
+        }
+      }
       // It is gone, or another drawing has the place now.
       const extra = files.filter((file) => file !== item).map(({ key }) => key)
       return extra.length ? remove(extra) : undefined
@@ -679,6 +690,17 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
   return {
     settle, keepWhile, recover, permanentlyRemove,
     removalRevision: () => removalRevision,
+    /** The drawing IDs held in Recently Deleted, without reading or checking photos. Rejects when a kept file can't be read. */
+    async reservedIds() {
+      const { items, unreadableKeys, failedKeys } = await readItems()
+      if (failedKeys.length > 0 || unreadableKeys.length > 0) throw new Error('A recovery copy could not be read')
+      const ids = new Set<string>()
+      for (const { session, copy } of items) {
+        ids.add(session.sessionId)
+        if (copy !== undefined) ids.add(copy)
+      }
+      return ids
+    },
     /** `copied`: the keys of drawings that came back as pictures of their own in this run, and are still there. */
     async list() {
       const { items, unreadableKeys } = await readItems()

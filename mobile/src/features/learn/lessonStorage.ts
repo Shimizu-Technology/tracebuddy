@@ -6,7 +6,7 @@ import {
   archiveCovers, continueLessonAttempt, deleteLessonAttempt, endedInRecord, isArchiveIdOf, isSameDrawingHere, lessonArchiveParts, lessonPlace,
   parseLessonProgress, settleUnfinishedLesson, startLessonAttempt, withLessonRecord, withUnfinishedLesson,
 } from '../../data/lessonAttempts'
-import type { LessonProgress } from '../../data/lessonAttempts'
+import type { LessonAttemptRecord, LessonProgress } from '../../data/lessonAttempts'
 import {
   drawingSignature, isRecordReadError, isUnreadableDrawingRecordError, leaseAfterOwnRemoval, libraryClearCount, UnreadableDrawingRecordError,
 } from '../../data/previousWork'
@@ -83,21 +83,41 @@ async function readAttemptArchivesInQueue(lesson: LessonId, drawing: SavedPracti
   return { whole, exists }
 }
 
+/**
+ * One rule for Learn and Draw again: a slot holding an ended attempt with a visible archive at a later step, or a
+ * damaged record file falling back to an older row with no covering archive, is unreadable and must not be opened or
+ * re-archived. A healthy restored slot without a covering archive is allowed.
+ */
+async function inspectEndedSlotInQueue(
+  lesson: LessonId,
+  drawing: SavedPracticeSession,
+  step: number | undefined,
+  record: LessonAttemptRecord | undefined,
+) {
+  const damaged = await previousWorkStorage.isRecordFileDamagedInQueue?.(drawing.sessionId) ?? false
+  if (endedInRecord(record, drawing)) {
+    const { whole, exists } = await readAttemptArchivesInQueue(lesson, drawing)
+    // The newer attempt got past its first step, so its drawing was here. This older one only shows because that can't
+    // be read: opening it as the lesson would put the new attempt's step on the old picture.
+    if (exists && step) throw new UnreadableDrawingRecordError('The lesson’s current drawing can’t be read')
+    const archive = step ? null : whole
+    if (!archive && damaged) throw new UnreadableDrawingRecordError('The lesson’s current drawing can’t be read')
+    return { archive, damaged }
+  }
+  return { archive: null as SavedPracticeSession | null, damaged }
+}
+
 /** Inside both queues, with the slot's `drawing` read in this same turn. See `readLessonAttempt`. */
 async function settleLessonAttemptInQueue(lesson: LessonId, drawing: SavedPracticeSession | null) {
   const stored = await readLessonProgressInQueue()
   const saved = settleUnfinishedLesson(stored, lesson.id, drawing)
   const { step, record } = lessonPlace(saved, lesson.id)
   let archive: SavedPracticeSession | null = null
-  if (drawing && endedInRecord(record, drawing)) {
-    // The newer attempt got past its first step, so its drawing was here. This older one only shows because that can't
-    // be read: opening it as the lesson would put the new attempt's step on the old picture.
-    if (step) throw new UnreadableDrawingRecordError('The lesson’s current drawing can’t be read')
-    const { whole } = await readAttemptArchivesInQueue(lesson, drawing)
-    archive = whole
-  } else if (drawing?.lessonFinished && !record && step === 0) archive = await readOlderRestartArchiveInQueue(drawing)
-  if (drawing && !archive && await previousWorkStorage.isRecordFileDamagedInQueue?.(drawing.sessionId)) {
-    throw new UnreadableDrawingRecordError('The lesson’s current drawing can’t be read')
+  if (drawing) {
+    const inspected = await inspectEndedSlotInQueue(lesson, drawing, step, record)
+    archive = inspected.archive
+    if (!archive && drawing.lessonFinished && !record && step === 0) archive = await readOlderRestartArchiveInQueue(drawing)
+    if (!archive && inspected.damaged) throw new UnreadableDrawingRecordError('The lesson’s current drawing can’t be read')
   }
   const progress = drawing?.lessonFinished ? recordLessonCompletion(saved, lesson) : saved
   if (progress !== saved) await writeLessonProgressInQueue(progress)
@@ -302,12 +322,9 @@ export function restartSavedLesson(lesson: DrawingLesson, lease: DrawingLease, a
       if (!isCurrent()) return 'revoked'
       const progress = settleUnfinishedLesson(stored, lesson.id, committed)
       const { step, record } = lessonPlace(progress, lesson.id)
-      const ended = endedInRecord(record, committed)
-      if ((ended && step) || await previousWorkStorage.isRecordFileDamagedInQueue?.(committed.sessionId)) {
-        throw new UnreadableDrawingRecordError('The lesson’s current drawing can’t be read')
-      }
-      const existingArchive = ended ? (await readAttemptArchivesInQueue(lesson, committed)).whole : null
+      const { archive: existingArchive, damaged } = await inspectEndedSlotInQueue(lesson, committed, step, record)
       if (!isCurrent()) return 'revoked'
+      if (!existingArchive && damaged) throw new UnreadableDrawingRecordError('The lesson’s current drawing can’t be read')
       if (existingArchive) {
         if (progress !== stored) await writeLessonProgressInQueue(progress, isCurrent)
         if (!isCurrent()) return 'revoked'
@@ -315,9 +332,8 @@ export function restartSavedLesson(lesson: DrawingLesson, lease: DrawingLease, a
         leaseAfterOwnRemoval(lease)
         await clearUnfinishedInQueue(lesson)
       } else {
-        const deleted = await previousWorkStorage.listRecentlyDeletedInQueue?.()
+        const deletedIds = await previousWorkStorage.listRecentlyDeletedIdsInQueue?.() ?? new Set<string>()
         if (!isCurrent()) return 'revoked'
-        const deletedIds = new Set(deleted?.items.map(({ session }) => session.sessionId) ?? [])
         if (!await preserveLessonDrawing(previousWorkStorage, committed, isCurrent, () => resetProgress(committed), (id) => deletedIds.has(id))) return 'revoked'
         leaseAfterOwnRemoval(lease) // The drawing is gone, whether or not this player still owns the lesson.
         await clearUnfinishedInQueue(lesson)

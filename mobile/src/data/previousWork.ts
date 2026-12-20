@@ -238,7 +238,7 @@ export function createPreviousWorkStorage(
     writeVerified: writeVerifiedInQueue,
     removeRecordVerified: removeRecordVerifiedInQueue,
     listIds: listSessionIdsInQueue,
-    listDeletedIds: async () => new Set((await recentlyDeleted?.list())?.items.map(({ session }) => session.sessionId) ?? []),
+    listDeletedIds: () => recentlyDeleted?.reservedIds() ?? Promise.resolve(new Set<string>()),
     retain: async (operationId, label, session) => { await replay?.retainForRepair(operationId, label, session) },
   })
 
@@ -566,6 +566,13 @@ export function createPreviousWorkStorage(
     const barrier = await settleInQueue()
     if (barrier.all) throw barrierError(barrier)
     return await recentlyDeleted?.list() ?? { items: [], unreadable: 0, unreadableKeys: [], copied: [] }
+  }
+
+  /** Drawing IDs reserved by Recently Deleted, without photo I/O. Rejects while any kept file can't be read. */
+  async function listRecentlyDeletedIdsInQueue() {
+    const barrier = await settleInQueue()
+    if (barrier.all) throw barrierError(barrier)
+    return await recentlyDeleted?.reservedIds() ?? new Set<string>()
   }
 
   /** The caller also holds the preferences queue: a lesson's step comes back with its drawing. */
@@ -950,6 +957,7 @@ export function createPreviousWorkStorage(
     deleteSessionInQueue,
     keepDeletedInQueue,
     listRecentlyDeletedInQueue,
+    listRecentlyDeletedIdsInQueue,
     recoverDeletedInQueue,
     permanentlyRemoveDeletedInQueue,
     deletedRemovalRevision: () => recentlyDeleted?.removalRevision() ?? 0,

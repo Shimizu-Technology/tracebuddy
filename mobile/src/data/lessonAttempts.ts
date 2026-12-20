@@ -268,7 +268,7 @@ export function deleteLessonAttempt(record: LessonAttemptRecord, drawing: SavedP
 export function withRecoveredLesson(progress: LessonProgress, lessonId: string, drawing: SavedPracticeSession, before: LessonPlace): LessonProgress {
   const now = lessonPlace(progress, lessonId)
   let { record } = now
-  if (record?.active.id !== before.record?.active.id) {
+  if (record?.active.id !== before.record?.active.id || record?.ended.some((ref) => ref.drawing === drawing.createdAt)) {
     const name = before.record?.active ?? { id: firstAttemptId(drawing.createdAt), startedAt: drawing.createdAt }
     const merged = mergeLessonRecord(
       { active: { ...name, drawing: drawing.createdAt }, ended: before.record?.ended ?? [], slot: drawing },
