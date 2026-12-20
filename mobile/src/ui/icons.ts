@@ -16,6 +16,7 @@ export const DotsThreeIcon: Icon = require('phosphor-react-native/src/icons/Dots
 export const FileIcon: Icon = require('phosphor-react-native/src/icons/File').FileIcon
 export const FlipHorizontalIcon: Icon = require('phosphor-react-native/src/icons/FlipHorizontal').FlipHorizontalIcon
 export const InfoIcon: Icon = require('phosphor-react-native/src/icons/Info').InfoIcon
+export const HandPalmIcon: Icon = require('phosphor-react-native/src/icons/HandPalm').HandPalmIcon
 export const LockIcon: Icon = require('phosphor-react-native/src/icons/Lock').LockIcon
 export const PushPinIcon: Icon = require('phosphor-react-native/src/icons/PushPin').PushPinIcon
 export const SunIcon: Icon = require('phosphor-react-native/src/icons/Sun').SunIcon

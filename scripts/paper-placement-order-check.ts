@@ -170,6 +170,7 @@ struct Phone {
       _ = flow.ledger.sessionEnded(now: now)
       shown = "interrupted"
     }
+    applyFailure()
     guard !interruption.active, runState.takeResume() else { return }
     restart()
   }
@@ -552,6 +553,36 @@ for failedFirst in [false, true] {
   expect(phone.running && phone.starts == 1, "#165: Reset restarts it")
 }
 
+// #169. A recorded failure must not be lost when an interruption's end runs before applyFailure:
+//  - Order 1: interruption start, failure and interruption end all arrive before the main actor runs any task.
+//  - Order 2: sessionWasInterrupted has already run, then failure and interruption end are queued and end runs first.
+// Either way applyInterruption applies the failure instead of resuming (starts == 0), and Reset recovers the run.
+for interruptionAppliedFirst in [false, true] {
+  var phone = lockedSession()
+  phone.interrupt(true)
+  if interruptionAppliedFirst {
+    phone.applyInterruption()
+    expect(!phone.running && phone.starts == 0 && phone.shown == "interrupted",
+           "#169: interrupted before failure and end are queued")
+  }
+  phone.fail()
+  phone.interrupt(false)
+  phone.applyInterruption()
+  expect(!phone.running && phone.starts == 0 && phone.shown == "failed" && !phone.flow.ledger.holdsLock,
+         "#169: stays failed instead of resuming (interruption applied first: \(interruptionAppliedFirst), running: \(phone.running), starts: \(phone.starts), shown: \(String(describing: phone.shown)))")
+  phone.applyFailure()
+  if !interruptionAppliedFirst { phone.applyInterruption() }
+  expect(!phone.running && phone.starts == 0 && phone.shown == "failed",
+         "#169: remaining queued tasks keep it failed (interruption applied first: \(interruptionAppliedFirst), starts: \(phone.starts))")
+  phone.now = 10.2
+  phone.restart() // Reset
+  expect(phone.running && phone.starts == 1, "#169: Reset recovers it (interruption applied first: \(interruptionAppliedFirst))")
+  for i in 0...3 { phone.show(10.25 + Double(i) * hz); phone.deliver(10.25 + Double(i) * hz) }
+  phone.place(.init(attempt: 2, origin: phone.flow.ledger.origin))
+  expect(phone.everLocked == [1, 2] && phone.flow.ledger.holdsLock,
+         "#169: Reset run locks again (interruption applied first: \(interruptionAppliedFirst))")
+}
+
 // O1 (review of d782127). A relock confirms the hold only through the frame that is newest when it arrives.
 do {
   var phone = lockedSession()
@@ -813,6 +844,13 @@ const lock = (state: StickState, overrides: Partial<Extract<StickEvent, { type: 
   const start = body('startSessionIfPossible')
   assert.ok(start.indexOf('runState.started()') > start.indexOf('arView.session.run('), '#159: the run state follows the actual start')
   assert.match(body('applyInterruption'), /guard !interruption\.active, runState\.takeResume\(\) else \{ return \}/)
+  const interruption = body('applyInterruption')
+  assert.ok(
+    interruption.indexOf('applyFailure()') >= 0
+    && interruption.indexOf('applyFailure()') > interruption.indexOf('runState.interrupted()')
+    && interruption.indexOf('applyFailure()') < interruption.indexOf('runState.takeResume()'),
+    '#169: a recorded failure is applied before an interruption can resume the run',
+  )
   assert.doesNotMatch(view, /sessionRunning = |interruptedRun/, '#159: only TraceBuddyARRunState changes whether a run is current')
   assert.match(body('emitPlacementState'), /reason: report\.reason,.*message: report\.message/)
   assert.match(body('observe'), /placementMissed: result == \.retired\(flow\.ledger\.requested\)/)
