@@ -205,6 +205,7 @@ function mountDrawSession(io: {
       type Lease = { id: string; base: string | null; unconfirmed: string | null }
       return {
         hasDrawingContent: () => true,
+        isUntouchedBlankDrawing: () => false,
         newDrawing: () => ({ ...initial, sessionId: 'after-clear' }),
         drawingCopy: (session: SavedPracticeSession) => ({ ...session, sessionId: `${session.sessionId}-copy` }),
         nextEditTime,
