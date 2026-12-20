@@ -679,6 +679,11 @@ const fixed: Step[][] = [
   // The same, stopped again at any point.
   ...Array.from({ length: 24 }, (_, i): Step[] => [{ kind: 'draw', device: 0, pick: 0.1 }, { kind: 'delete all', device: 0, pick: 0.1, fault: { kind: 'stop', at: 10 } },
     { kind: 'older draw', device: 0, pick: 0.5 }, { kind: 'delete all', device: 0, pick: 0.5, fault: { kind: 'stop', at: i + 1, unread: 'read slot' } }, { kind: 'relaunch', device: 0, pick: 0.5 }]),
+  // A newer lesson drawing with another photo restored during a photo read fault must not keep the local photo (#188).
+  [{ kind: 'draw', device: 0, pick: 0.18446229537948966 }, { kind: 'back up', device: 0, pick: 0.1541091362014413 },
+    { kind: 'restore', device: 1, pick: 0.23864191584289074 }, { kind: 'photo', device: 1, pick: 0.10957770119421184 },
+    { kind: 'photo', device: 0, pick: 0.9156630733050406 }, { kind: 'back up', device: 0, pick: 0.9543128891382366 },
+    { kind: 'restore', device: 1, pick: 0.06146583310328424, fault: { kind: 'read photo', at: 14 } }],
 ]
 const failureOf = (steps: readonly Step[]) => run(steps).then(() => undefined, (error: Error) => error)
 

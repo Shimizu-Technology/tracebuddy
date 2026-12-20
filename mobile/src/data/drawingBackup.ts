@@ -103,11 +103,12 @@ async function isImageReadable(savedUri: string, written?: string) {
 }
 
 /** Whether a photo is known to be gone or damaged. One that can't be read for now, or that isn't in our folders, isn't. */
-async function isImageLost(savedUri: string) {
+async function isImageLost(savedUri: string, written?: string) {
+  if (written !== undefined && !isCompleteImage(written)) return true
   if (!isDrawingImageFile(rebasePracticeImageUri(savedUri, FileSystem.documentDirectory), FileSystem.documentDirectory)) return false
   try {
     const file = await photoFile(savedUri)
-    return !file || !await isCompleteImageFile(file.size, file.read)
+    return !file || (written === undefined && !await isCompleteImageFile(file.size, file.read))
   } catch { return false }
 }
 

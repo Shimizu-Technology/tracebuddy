@@ -23,6 +23,8 @@ export type ReconciledDrawing = {
   /** The backup's version won, not only a photo it supplied. */
   newer: boolean
   withoutPhoto: ReadonlySet<string>
+  /** Slots whose photo is known to be missing or damaged, not merely unreadable for now. */
+  lostPhoto: ReadonlySet<string>
 }
 
 export type LessonRestoreIO = {
@@ -113,7 +115,7 @@ export async function restoreLesson(
     : role.active === 'incoming' ? await reconcile(incoming.slot, null)
       : role.active === 'same' ? await reconcile(incoming.slot, local.slot) : null
   // An unrelated drawing that lost a photo doesn't take over from one that is whole, even if it is newer.
-  if (fromBackup?.withoutPhoto.size && role.by === 'time' && local.slot) {
+  if (fromBackup?.lostPhoto.size && role.by === 'time' && local.slot) {
     role = { active: 'local', by: 'time' }
     fromBackup = null
   }
@@ -146,7 +148,7 @@ export async function restoreLesson(
     }
   }
 
-  const unchanged: ReconciledDrawing = { outcome: 'unchanged', session: null, newer: false, withoutPhoto: new Set() }
+  const unchanged: ReconciledDrawing = { outcome: 'unchanged', session: null, newer: false, withoutPhoto: new Set(), lostPhoto: new Set() }
   const sameContent = (a: SavedPracticeSession, b: SavedPracticeSession | null | undefined) =>
     Boolean(b) && lessonDrawingOrigin(a) === lessonDrawingOrigin(b!) && keepsEveryMark(b!, a, false, samePhoto)
 

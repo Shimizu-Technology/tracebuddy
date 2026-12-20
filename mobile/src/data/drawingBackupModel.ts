@@ -315,7 +315,7 @@ type DrawingRestoreIO = LessonRestoreIO & {
   /** Whether the file is there and holds a whole picture. `written` is what this restore just wrote to it. */
   isImageReadable: (uri: string, written?: string) => Promise<boolean>
   /** Whether there is no whole picture any more. False when that can't be told: then nothing may be dropped because of it. */
-  isImageLost: (uri: string) => Promise<boolean>
+  isImageLost: (uri: string, written?: string) => Promise<boolean>
   /** Whether the file holds exactly these bytes. Null asks whether there is no file. */
   hasImage: (uri: string, base64: string | null) => Promise<boolean>
   writeSettings: (contents: DrawingBackupSettings) => Promise<void>
@@ -399,13 +399,19 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
   }
   const backupImage = (ref: string) => backup.images[referenceIndex(ref, backup.images.length)]
   const findPlace = createDrawingRestorePlaces({ ...io, isSamePhoto: (uri, ref) => io.hasImage(uri, backupImage(ref).base64) })
-  const restoredImages = new Map<string, { uri: string; readable: boolean }>()
+  const restoredImages = new Map<string, { uri: string; readable: boolean; lost: boolean }>()
   const missing = new Set<string>()
   // Nothing else writes photos during a restore, so each file is checked once.
   const readable = new Map<string, Promise<boolean>>()
   function isReadable(uri: string, written?: string) {
     const known = readable.get(uri) ?? io.isImageReadable(uri, written)
     readable.set(uri, known)
+    return known
+  }
+  const lost = new Map<string, Promise<boolean>>()
+  function isLost(uri: string, written?: string) {
+    const known = lost.get(uri) ?? io.isImageLost(uri, written)
+    lost.set(uri, known)
     return known
   }
 
@@ -416,7 +422,8 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
     if (!restored) {
       const image = backupImage(ref)
       const uri = await io.writeImage(image, kind)
-      restored = { uri, readable: image.base64 !== null && await isReadable(uri, image.base64) }
+      const ok = image.base64 !== null && await isReadable(uri, image.base64)
+      restored = { uri, readable: ok, lost: !ok && (image.base64 === null || await isLost(uri, image.base64)) }
       restoredImages.set(key, restored)
     }
     return restored
@@ -435,7 +442,7 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
     for (const uri of addresses(here)) {
       photos[uri] = uri
       if (!await isReadable(uri)) {
-        if (await io.isImageLost(uri)) photos[uri] = null
+        if (await isLost(uri)) photos[uri] = null
         continue
       }
       for (const ref of refs) {
@@ -443,7 +450,7 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
         if (base64 === null || !await io.hasImage(uri, base64)) continue
         // Two files here can hold one photo. Either will do for the backup's.
         photos[uri] = photos[ref] ??= uri
-        if (!restoredImages.has(`drawing:${ref}`)) restoredImages.set(`drawing:${ref}`, { uri, readable: true })
+        if (!restoredImages.has(`drawing:${ref}`)) restoredImages.set(`drawing:${ref}`, { uri, readable: true, lost: false })
         break
       }
     }
@@ -451,8 +458,8 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
       const { base64 } = backupImage(ref)
       // Two photos the backup doesn't have aren't known to be one.
       const twin = base64 === null ? undefined : refs.find((other) => photos[other] && backupImage(other).base64 === base64)
-      const { uri, readable } = await restoreImage(ref, 'drawing')
-      photos[ref] = !readable && await io.isImageLost(uri) ? null : twin ? photos[twin] : ref
+      const { uri, lost: imageLost } = await restoreImage(ref, 'drawing')
+      photos[ref] = imageLost ? null : twin ? photos[twin] : ref
       photos[uri] = photos[ref]
     }
     return photos
@@ -463,28 +470,40 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
     const incoming = imageSlots(drawing)
     const here = local ? imageSlots(local) : new Map<string, { uri: string; kind: DrawingImageKind }>()
     const missingHere = new Set<string>()
-    for (const [slot, { uri }] of here) if (!await isReadable(uri)) missingHere.add(slot)
+    const lostHere = new Set<string>()
+    for (const [slot, { uri }] of here) {
+      if (await isReadable(uri)) continue
+      missingHere.add(slot)
+      if (await isLost(uri)) lostHere.add(slot)
+    }
     const newer = !local || isNewer(drawing, local)
 
     const uris = new Map<string, string>()
     const unreadable = new Set<string>()
+    const lostIncoming = new Set<string>()
     for (const [slot, { uri: ref, kind }] of incoming) {
       if (!newer && !missingHere.has(slot)) continue
       const image = await restoreImage(ref, kind)
       if (!image.readable) unreadable.add(slot)
-      // Where neither side can show the photo, keep pointing at what is here.
-      uris.set(slot, image.readable ? image.uri : here.get(slot)?.uri ?? image.uri)
+      if (image.lost) lostIncoming.add(slot)
+      // Keep the backup's written file when it holds a whole photo; only fall back to the local URI when the backup lost it.
+      uris.set(slot, image.lost ? here.get(slot)?.uri ?? image.uri : image.uri)
     }
     if (newer) {
-      // A photo that only the backup's version has can't be lost here.
-      const losesPhoto = local && ((local.paperPhoto && !drawing.paperPhoto) || [...unreadable].some((slot) => here.has(slot) && !missingHere.has(slot)))
-      if (losesPhoto) return { outcome: 'skipped', session: null, newer: false, withoutPhoto: unreadable }
-      return { outcome: local ? 'updated' : 'added', session: withImages(drawing, uris), newer: true, withoutPhoto: unreadable }
+      // A photo that only the backup's version has can't be lost here. A local photo that merely can't be read for now
+      // isn't known to be lost either, so a backup that lacks the photo still skips it.
+      const losesPhoto = local && ((local.paperPhoto && !drawing.paperPhoto)
+        || [...unreadable].some((slot) => here.has(slot) && (!missingHere.has(slot) || (!lostHere.has(slot) && lostIncoming.has(slot)))))
+      if (losesPhoto) return { outcome: 'skipped', session: null, newer: false, withoutPhoto: unreadable, lostPhoto: lostIncoming }
+      return { outcome: local ? 'updated' : 'added', session: withImages(drawing, uris), newer: true, withoutPhoto: unreadable, lostPhoto: lostIncoming }
     }
-    const repaired = [...missingHere].filter((slot) => uris.has(slot) && !unreadable.has(slot))
-    if (repaired.length === 0) return { outcome: 'unchanged', session: null, newer: false, withoutPhoto: missingHere }
-    repaired.forEach((slot) => missingHere.delete(slot))
-    return { outcome: 'updated', session: withImages(local, uris), newer: false, withoutPhoto: missingHere }
+    const repaired = [...missingHere].filter((slot) => uris.has(slot) && (!unreadable.has(slot) || (lostHere.has(slot) && !lostIncoming.has(slot))))
+    if (repaired.length === 0) return { outcome: 'unchanged', session: null, newer: false, withoutPhoto: missingHere, lostPhoto: lostHere }
+    repaired.forEach((slot) => {
+      if (!unreadable.has(slot)) missingHere.delete(slot)
+      lostHere.delete(slot)
+    })
+    return { outcome: 'updated', session: withImages(local, uris), newer: false, withoutPhoto: missingHere, lostPhoto: lostHere }
   }
 
   function report(drawing: SavedPracticeSession, id: string, { outcome, withoutPhoto }: ReconciledDrawing) {

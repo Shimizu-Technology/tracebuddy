@@ -598,6 +598,103 @@ await test('a photo file that can’t be read counts as missing and doesn’t st
   assert.deepEqual(await photoOf(env), { ink: ['M 5 5 L 9 9'], bytes: png })
 })
 
+await test('a newer backup photo restored during a photo read fault keeps its own photo and settles to the clean result (#188)', async () => {
+  const wideBytes = Buffer.from(png, 'base64')
+  wideBytes[19] = 2
+  const widePng = wideBytes.toString('base64')
+  assert.equal(isCompleteImage(widePng), true)
+
+  // Ordinary drawing: newer backup with another valid photo, then retried cleanly.
+  const setupOrdinary = async () => {
+    const env = nativeEnv()
+    env.files.set(`${uploads}local.png`, widePng)
+    await put(env, photoDrawing(1, 'M 1 1 L 2 2'))
+    return env
+  }
+  const newerJson = await photoBackup(photoDrawing(3, 'M 5 5 L 9 9'), png)
+  const clean = await setupOrdinary()
+  await restore(clean, newerJson)
+  const faulted = await setupOrdinary()
+  faulted.faults.readFails = (uri) => uri.startsWith(uploads)
+  const first = await restore(faulted, newerJson)
+  assert.deepEqual([first?.updated, first?.incomplete, first?.missingPhotos], [1, 1, 1])
+  faulted.faults.readFails = undefined
+  assert.deepEqual(await photoOf(faulted), await photoOf(clean), 'The backup photo is written even when decode fails')
+  const retry = await restore(faulted, newerJson)
+  assert.deepEqual([retry?.added, retry?.updated, retry?.unchanged, retry?.incomplete], [0, 0, 1, 0])
+  assert.deepEqual(await photoOf(faulted), await photoOf(clean))
+
+  // A newer backup missing or damaging its photo must not replace a local photo that only failed to read.
+  for (const broken of [null, cutOff] as const) {
+    const env = await setupOrdinary()
+    env.faults.readFails = (uri) => uri.startsWith(uploads)
+    const skipped = await restore(env, await photoBackup(photoDrawing(3, 'M 5 5 L 9 9'), broken))
+    assert.deepEqual([skipped?.updated, skipped?.skipped], [0, 1])
+    env.faults.readFails = undefined
+    assert.deepEqual(await photoOf(env), { ink: ['M 1 1 L 2 2'], bytes: widePng })
+  }
+
+  // Same lesson attempt with different sticker photos: faulted restore + retry matches one clean restore.
+  const lessonSlot = 'lesson:simple/fish'
+  const sticker = (uri: string) => ({ kind: 'image' as const, stickerId: 'shell', label: 'Shell', uri, x: 5, y: 5, width: 90, height: 90, rotation: 0, opacity: 1 })
+  const baseLesson = { ...newDrawing({ kind: 'drawing', drawingId: 'fish', drawingName: 'Fish', drawingTheme: 'Ocean' }), sessionId: lessonSlot, title: 'Fish', createdAt: june(1), strokes: [ink('M 1 1 L 2 2')] }
+  const setupLesson = async () => {
+    const env = nativeEnv()
+    env.files.set(`${uploads}local-shell.png`, widePng)
+    await put(env, { ...baseLesson, updatedAt: june(2), stickers: [sticker(`${uploads}local-shell.png`)] })
+    return env
+  }
+  const lessonBackup = await backupJson({
+    drawings: [{ ...baseLesson, updatedAt: june(3), stickers: [sticker(`${uploads}backup-shell.png`)] }],
+  }, async () => ({ extension: 'png', base64: png }))
+  const describe = async (env: Env) => (await list(env))
+    .map((item) => [item.sessionId, item.updatedAt, item.stickers.map((s) => env.files.get(s.uri ?? '') === png ? 'png' : env.files.get(s.uri ?? '') === widePng ? 'wide' : 'missing')])
+    .sort((a, b) => String(a[0]).localeCompare(String(b[0])))
+
+  const cleanLesson = await setupLesson()
+  await restore(cleanLesson, lessonBackup)
+  const faultedLesson = await setupLesson()
+  faultedLesson.faults.readFails = (uri) => uri.startsWith(uploads)
+  await restore(faultedLesson, lessonBackup)
+  faultedLesson.faults.readFails = undefined
+  const afterFault = await describe(faultedLesson)
+  const retryLesson = await restore(faultedLesson, lessonBackup)
+  assert.deepEqual([retryLesson?.added, retryLesson?.updated, retryLesson?.unchanged], [0, 0, 1])
+  assert.deepEqual(await describe(faultedLesson), afterFault, 'Retry is idempotent')
+  assert.deepEqual(await describe(faultedLesson), await describe(cleanLesson), 'Settles to the same library as one clean restore')
+
+  // Unrelated newer lesson attempt with a valid photo still takes the slot during a photo read fault.
+  const unrelatedBackup = await backupJson({
+    drawings: [{ ...baseLesson, createdAt: june(4), updatedAt: june(5), stickers: [sticker(`${uploads}backup-shell.png`)] }],
+  }, async () => ({ extension: 'png', base64: png }))
+  const cleanUnrelated = await setupLesson()
+  await restore(cleanUnrelated, unrelatedBackup)
+  const faultedUnrelated = await setupLesson()
+  faultedUnrelated.faults.readFails = (uri) => uri.startsWith(uploads)
+  await restore(faultedUnrelated, unrelatedBackup)
+  faultedUnrelated.faults.readFails = undefined
+  await restore(faultedUnrelated, unrelatedBackup)
+  assert.deepEqual(await describe(faultedUnrelated), await describe(cleanUnrelated), 'Unrelated newer lesson settles to the same library as one clean restore')
+
+  // An older or same-time backup photo still repairs a genuinely lost local photo during a photo read fault.
+  const setupLost = async () => {
+    const env = nativeEnv()
+    await put(env, photoDrawing(5, 'M 5 5 L 9 9', `${uploads}gone.png`))
+    return env
+  }
+  const repairBackup = await photoBackup(photoDrawing(2, 'M 1 1 L 2 2'), png)
+  const cleanLost = await setupLost()
+  await restore(cleanLost, repairBackup)
+  const faultedLost = await setupLost()
+  faultedLost.faults.readFails = (uri) => uri.startsWith(uploads)
+  const repaired = await restore(faultedLost, repairBackup)
+  assert.deepEqual([repaired?.updated, repaired?.incomplete, repaired?.missingPhotos], [1, 1, 1])
+  faultedLost.faults.readFails = undefined
+  const repairRetry = await restore(faultedLost, repairBackup)
+  assert.deepEqual([repairRetry?.added, repairRetry?.updated, repairRetry?.unchanged, repairRetry?.incomplete], [0, 0, 1, 0])
+  assert.deepEqual(await photoOf(faultedLost), await photoOf(cleanLost))
+})
+
 await test('a newer backup repairs a missing photo even when a sticker it adds has none', async () => {
   const env = nativeEnv()
   await put(env, photoDrawing(1, 'M 1 1 L 2 2', `${uploads}gone.png`))
