@@ -6,8 +6,11 @@ import assert from 'node:assert/strict'
 import type { DrawingLesson } from '../shared/lessons/drawingLessons'
 import { newDrawing } from '../mobile/src/data/drawingSession'
 import { openDrawingLease } from '../mobile/src/data/previousWork'
-import { artFavoritesKey, learningProgressKey, modePreferenceKey } from '../mobile/src/data/storageKeys'
+import * as keys from '../mobile/src/data/storageKeys'
 import { backupJson, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
+import { loadHookModule } from './paper-hook-harness'
+
+const { artFavoritesKey, learningProgressKey, modePreferenceKey } = keys
 
 const passed: string[] = []
 const failed: string[] = []
@@ -171,6 +174,19 @@ await test('a new lesson action after a confirmed Clear finishes the clear and s
   assert.deepEqual(env.markers(), [])
   assert.equal(stepOf(env), 1)
   assert.equal(JSON.parse(env.kv.get(learningProgressKey)!).stepByLessonId.circle, undefined, 'Old progress stays cleared')
+})
+
+await test('artist level reads after a pending write return the new choice without deadlocking later library work', async () => {
+  const env = nativeEnv()
+  const artist = loadHookModule<typeof import('../mobile/src/data/artistLevel')>('mobile/src/data/artistLevel.ts', {
+    './storageKeys': keys, './nativeStorage': env.native,
+  })
+  await withinTurns(artist.writeArtistLevel('simple'), 'seed')
+  const write = artist.writeArtistLevel('detailed')
+  const reads = Array.from({ length: 3 }, () => artist.readArtistLevel())
+  const next = env.native.previousWorkStorage.queuePreviousWorkWrite(async () => true)
+  assert.deepEqual(await withinTurns(Promise.all([write, ...reads, next]), 'refocus'),
+    [true, 'detailed', 'detailed', 'detailed', true])
 })
 
 if (failed.length) {
