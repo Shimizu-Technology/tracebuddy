@@ -1,5 +1,6 @@
 import { isBlankPicture, resolvePicture } from '../../data/catalog'
 import type { Picture } from '../../data/catalog'
+import { isPaperCopyId } from '../../data/paperCopyIdentity'
 
 /** The route params, exactly as the Picture sheet sends them (see PictureSheet and paramsForPicture). */
 export type PaperParams = Record<string, string | string[] | undefined>
@@ -22,7 +23,7 @@ function first(value: string | string[] | undefined) {
  */
 export function resolvePaperPicture(params: PaperParams, rebase: (uri: string) => string = (uri) => uri): PaperPicture | null {
   const picture = resolvePicture(params)
-  if (!picture || isBlankPicture(picture)) return null
+  if (!picture || isBlankPicture(picture) || isPaperCopyId(picture.id)) return null
   const photo = picture.uploadedImage
   if (photo) {
     const aspect = photo.width && photo.height ? photo.width / photo.height : 1

@@ -28,7 +28,7 @@ struct TraceBuddyLoupeSpot: Equatable, Sendable {
 /// The round magnifier over the side fit's preview (#114). A session shows frames in one preview layer, so this
 /// draws the same session's video frames in a display layer of its own. It keeps none: each frame replaces the
 /// last, and hiding the loupe clears it.
-final class TraceBuddyLoupe: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
+final class TraceBuddyLoupe: @unchecked Sendable {
   /// Main thread.
   let container = CALayer()
   private let display = AVSampleBufferDisplayLayer()
@@ -36,8 +36,7 @@ final class TraceBuddyLoupe: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
   private var showing = false
   private var waiting: (@Sendable () -> Void)?
 
-  override init() {
-    super.init()
+  init() {
     container.isHidden = true
     container.masksToBounds = true
     container.backgroundColor = UIColor.black.cgColor
@@ -84,7 +83,7 @@ final class TraceBuddyLoupe: NSObject, AVCaptureVideoDataOutputSampleBufferDeleg
   }
 
   /// On the engine's frame queue.
-  func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
+  func frame(_ sampleBuffer: CMSampleBuffer) {
     lock.lock()
     defer { lock.unlock() }
     if let action = waiting {

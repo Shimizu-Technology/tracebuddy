@@ -1,0 +1,335 @@
+@preconcurrency import AVFoundation
+import CoreVideo
+import Foundation
+import Metal
+
+// The upright page's frames, from the camera to the GPU, without UIKit, so tests/UprightPageCheck.swift runs this exact
+// path on a Mac. Nothing here runs on the main thread: the view only says what to show and hears what happened.
+
+/// At most `slots` passes on the GPU at once. A frame that finds none free is dropped, never waited for.
+final class TraceBuddyFrameGate: Sendable {
+  private let slots: DispatchSemaphore
+
+  init(slots: Int) {
+    self.slots = DispatchSemaphore(value: slots)
+  }
+
+  /// Takes a slot if one is free, without waiting.
+  func enter() -> Bool {
+    slots.wait(timeout: .now()) == .success
+  }
+
+  func leave() {
+    slots.signal()
+  }
+}
+
+/// One pass's place in the gate, given back exactly once: when the GPU has run a committed pass, or when the pass is
+/// never committed.
+final class TraceBuddyPassSlot: @unchecked Sendable {
+  private let lock = NSLock()
+  private let gate: TraceBuddyFrameGate
+  private var sent = false
+  private var held = true
+
+  init(_ gate: TraceBuddyFrameGate) {
+    self.gate = gate
+  }
+
+  func committed() {
+    lock.withLock { sent = true }
+  }
+
+  /// From the buffer's completed handler. True only for a committed pass, the first time.
+  func release() -> Bool {
+    let mine = lock.withLock {
+      guard held, sent else { return false }
+      held = false
+      return true
+    }
+    if mine { gate.leave() }
+    return mine
+  }
+
+  /// The pass won't be committed.
+  func abandon() {
+    let mine = lock.withLock {
+      guard held, !sent else { return false }
+      held = false
+      return true
+    }
+    if mine { gate.leave() }
+  }
+}
+
+/// The frames of the one camera session, on their way to the upright page. It holds at most one, and none while closed.
+final class TraceBuddyUprightFeed: @unchecked Sendable {
+  private let lock = NSLock()
+  private var turn: AVCaptureVideoOrientation?
+  private var latest: TraceBuddyHeld<CVPixelBuffer>?
+  private var scheduled = false
+  private let deliver: @Sendable () -> Void
+
+  /// `deliver` asks for `nextFrame`, once for any number of frames offered before it does.
+  init(deliver: @escaping @Sendable () -> Void) {
+    self.deliver = deliver
+  }
+
+  /// Frames turned any other way are ignored: the corners were marked in a picture that was this way up.
+  func open(for turn: AVCaptureVideoOrientation) {
+    lock.lock()
+    defer { lock.unlock() }
+    if self.turn != turn { latest = nil }
+    self.turn = turn
+  }
+
+  func close() {
+    lock.lock()
+    defer { lock.unlock() }
+    turn = nil
+    latest = nil
+  }
+
+  func nextFrame() -> CVPixelBuffer? {
+    lock.lock()
+    defer { lock.unlock() }
+    scheduled = false
+    defer { latest = nil }
+    return latest?.value
+  }
+
+  /// On the engine's frame queue.
+  func offer(_ sampleBuffer: CMSampleBuffer, turn: AVCaptureVideoOrientation) {
+    guard let frame = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+    offer(frame, turn: turn)
+  }
+
+  /// A newer frame replaces one not drawn yet, so none pile up.
+  func offer(_ frame: CVPixelBuffer, turn: AVCaptureVideoOrientation) {
+    lock.lock()
+    defer { lock.unlock() }
+    guard self.turn == turn else { return }
+    latest = TraceBuddyHeld(frame)
+    guard !scheduled else { return }
+    scheduled = true
+    deliver()
+  }
+}
+
+/// What a pass draws into: the layer's next drawable on a device, a plain texture in the Mac check.
+struct TraceBuddyUprightTargetTexture {
+  let texture: MTLTexture
+  let drawable: MTLDrawable?
+}
+
+protocol TraceBuddyUprightTarget: AnyObject, Sendable {
+  /// On the render queue. Nil when there is nothing to draw into now.
+  func nextTarget() -> TraceBuddyUprightTargetTexture?
+}
+
+/// What the view hears, each for the showing it names (`ticket`). Only changes are sent, never one per frame.
+enum TraceBuddyUprightEvent: Sendable, Equatable {
+  /// The first pass of this showing is on the screen.
+  case shown(ticket: Int)
+  /// Passes keep failing: no drawable, or the GPU didn't draw.
+  case failed(ticket: Int)
+}
+
+/// Draws each camera frame the feed delivers, on its own serial queue (#115 review). The main thread only opens and closes
+/// it: after `close` returns, no further pass is committed, so nothing reaches the GPU once the app is leaving.
+final class TraceBuddyUprightPipeline: @unchecked Sendable {
+  /// Two passes on the GPU while the third frame is drawn into: more only adds delay.
+  static let framesInFlight = 2
+  /// Passes that fail in a row before the page is given up.
+  static let failuresAllowed = 5
+  /// The page is showing, the camera is live, and no frame has reached the screen for this long.
+  static let stallSeconds = 2.0
+
+  private let target: TraceBuddyUprightTarget
+  private let queue: DispatchQueue
+  private let gate: TraceBuddyFrameGate
+  private let events: @Sendable (TraceBuddyUprightEvent) -> Void
+  /// Made in `init` and never replaced. It exists before the renderer: the camera may start first.
+  private(set) var feed: TraceBuddyUprightFeed!
+
+  // Under `lock`: set from the main thread, read here.
+  private let lock = NSLock()
+  private var ticket = 0
+  private var open = false
+  private var page: TraceBuddyUprightPage?
+  private var turn = AVCaptureVideoOrientation.portrait
+  private var lastAlive = DispatchTime.now()
+
+  // On the queue only.
+  private var renderer: TraceBuddyUprightRenderer?
+  /// The last frame drawn and the way it was turned: Pause keeps it, and a resized page is drawn again from it.
+  private var last: (picture: TraceBuddyUprightPicture, turn: AVCaptureVideoOrientation)?
+  private var failures = 0
+  private var failing: Int?
+  private var announced: Int?
+  private var redrawWanted = false
+  /// Frames let go because the GPU still had `framesInFlight` passes. For the checks.
+  private(set) var dropped = 0
+  /// Texture cache flushes. For the checks.
+  private(set) var flushes = 0
+
+  /// `queue` is the pipeline's own serial queue; `events` runs on it.
+  init(target: TraceBuddyUprightTarget, queue: DispatchQueue, gate: TraceBuddyFrameGate = TraceBuddyFrameGate(slots: framesInFlight),
+       events: @escaping @Sendable (TraceBuddyUprightEvent) -> Void) {
+    self.target = target
+    self.gate = gate
+    self.queue = queue
+    self.events = events
+    feed = TraceBuddyUprightFeed { [weak self] in
+      guard let self else { return }
+      self.queue.async { self.drawNext() }
+    }
+  }
+
+  /// Compiles the shader on the queue. `done` runs there, with whether the page can be drawn at all.
+  func build(device: MTLDevice, done: @escaping @Sendable (Bool) -> Void) {
+    queue.async {
+      if self.renderer == nil { self.renderer = try? TraceBuddyUprightRenderer(device: device) }
+      done(self.renderer != nil)
+    }
+  }
+
+  // MARK: From the main thread
+
+  /// Shows `page` for the showing `ticket`. Passes may be committed until `close`.
+  func show(_ page: TraceBuddyUprightPage, turn: AVCaptureVideoOrientation, ticket: Int) {
+    lock.lock()
+    defer { lock.unlock() }
+    if !open || self.ticket != ticket { lastAlive = .now() }
+    open = true
+    self.page = page
+    self.turn = turn
+    self.ticket = ticket
+  }
+
+  /// No pass is committed after this returns. It waits at most for a commit already under way, never for the GPU.
+  /// `keepLast` keeps a paused frame for when the page comes back.
+  func close(keepLast: Bool) {
+    feed.close()
+    lock.lock()
+    open = false
+    page = nil
+    lock.unlock()
+    queue.async {
+      if !keepLast { self.last = nil }
+      self.redrawWanted = false
+      self.flush()
+    }
+  }
+
+  /// The live picture starts (again) now: a stall is counted from here.
+  func markAlive() {
+    lock.lock()
+    defer { lock.unlock() }
+    lastAlive = .now()
+  }
+
+  /// Whether no frame has reached the screen for `stallSeconds` since the last one, or since `markAlive`.
+  func stalled(now: DispatchTime = .now()) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    guard open else { return false }
+    return Double(now.uptimeNanoseconds &- lastAlive.uptimeNanoseconds) / 1e9 >= Self.stallSeconds
+  }
+
+  /// Draws the kept frame again with the current page: after a resize, or when a paused page comes back.
+  func redraw() {
+    queue.async { self.drawLast() }
+  }
+
+  // MARK: On the queue
+
+  private func current() -> (page: TraceBuddyUprightPage, turn: AVCaptureVideoOrientation, ticket: Int)? {
+    lock.lock()
+    defer { lock.unlock() }
+    guard open, let page else { return nil }
+    return (page, turn, ticket)
+  }
+
+  private func drawNext() {
+    guard let frame = feed.nextFrame(), let now = current(), let renderer else { return }
+    guard let picture = renderer.picture(of: frame) else { return failed(now.ticket) }
+    last = (picture, now.turn)
+    redrawWanted = false
+    draw(picture, page: now.page, ticket: now.ticket)
+  }
+
+  private func drawLast() {
+    guard let now = current(), let last, last.turn == now.turn else { return }
+    redrawWanted = false
+    draw(last.picture, page: now.page, ticket: now.ticket)
+  }
+
+  private func draw(_ picture: TraceBuddyUprightPicture, page: TraceBuddyUprightPage, ticket: Int) {
+    guard let renderer else { return }
+    // Under GPU load or heat, frames are dropped here rather than waited for. A kept frame that has to be drawn again
+    // is drawn when a pass finishes.
+    guard gate.enter() else {
+      dropped += 1
+      if last?.picture === picture { redrawWanted = true }
+      return
+    }
+    // Lets go of textures for frames already drawn, every pass, so none pile up in the cache.
+    defer { flush() }
+    guard let into = target.nextTarget() else {
+      gate.leave()
+      return failed(ticket)
+    }
+    let pass = MTLRenderPassDescriptor()
+    pass.colorAttachments[0].texture = into.texture
+    pass.colorAttachments[0].loadAction = .clear
+    pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+    pass.colorAttachments[0].storeAction = .store
+    let slot = TraceBuddyPassSlot(gate)
+    guard let commands = renderer.encode(picture, page: page, pass: pass, drawable: into.drawable, finished: { [weak self] drew in
+      // Metal can call this for a buffer let go without being committed: that pass says nothing.
+      guard slot.release() else { return }
+      guard let self else { return }
+      self.queue.async { self.finished(drew, ticket: ticket) }
+    }) else {
+      slot.abandon()
+      return failed(ticket)
+    }
+    lock.lock()
+    let sent = open && self.ticket == ticket
+    if sent {
+      slot.committed()
+      commands.commit()
+    }
+    lock.unlock()
+    if !sent { slot.abandon() }
+  }
+
+  private func finished(_ drew: Bool, ticket: Int) {
+    guard drew else { return failed(ticket) }
+    failures = 0
+    markAlive()
+    if announced != ticket {
+      announced = ticket
+      events(.shown(ticket: ticket))
+    }
+    if redrawWanted { drawLast() }
+  }
+
+  private func flush() {
+    guard let renderer else { return }
+    renderer.flush()
+    flushes += 1
+  }
+
+  /// Counted for each showing: an earlier one's failures don't count against the next.
+  private func failed(_ ticket: Int) {
+    if failing != ticket {
+      failing = ticket
+      failures = 0
+    }
+    failures += 1
+    guard failures == Self.failuresAllowed else { return }
+    events(.failed(ticket: ticket))
+  }
+}

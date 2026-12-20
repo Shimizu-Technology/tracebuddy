@@ -25,6 +25,7 @@ export function holdsARPlacement(view: number, session: number, attempt: number)
 const camera = requireOptionalNativeModule<{
   hasCameraCoordinator?: () => boolean;
   hasSideFit?: () => boolean;
+  hasUprightPage?: () => boolean;
   beginCameraHandoff?: () => number;
   departCameraHandoff?: (intent: number) => boolean;
   endCameraHandoff?: (intent: number) => void;
@@ -35,9 +36,12 @@ export function hasTraceBuddyCamera() {
   return camera?.hasCameraCoordinator?.() ?? false;
 }
 
-/** This build's camera can show its whole picture and say where it is, which side fitting needs (#114). */
+/**
+ * This build's camera can show its whole picture and say where it is (#114), and pause it or lay its page upright
+ * (#115). The trial needs all of it: on a build with only the first part Pause would do nothing.
+ */
 export function hasTraceBuddySideFit() {
-  return camera?.hasSideFit?.() ?? false;
+  return (camera?.hasSideFit?.() && camera.hasUprightPage?.()) ?? false;
 }
 
 /** This build can bind a switch to Stick to paper to the native active period. Older builds never open it. */

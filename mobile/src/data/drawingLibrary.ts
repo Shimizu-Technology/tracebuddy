@@ -8,7 +8,7 @@ import { isEmptyLessonAttempt, lessonForSession } from '../features/learn/lesson
 import { deleteLessonDrawingFromLibraryQueue, settleArchivedRestartFromLibraryQueue, settleInterruptedRestarts } from '../features/learn/lessonStorage'
 import { cleanupDrawingImagesInQueue, cleanupOrphanedDrawingImages } from './drawingImageFiles'
 import { previousWorkStorage } from './nativeStorage'
-import { drawingCopy, hasDrawingContent, isUntouchedBlankDrawing } from './drawingSession'
+import { drawingCopy, hasDrawingContent, isUntouchedDraft } from './drawingSession'
 import { drawingSignature, leaseAfterOwnRemoval, leaseRevoked, openDrawingLease } from './previousWork'
 import type { DrawingLease, LeaseStatus, UnreadableReportCause } from './previousWork'
 import { drawingImageUris } from './practiceImageCleanup'
@@ -34,8 +34,8 @@ export function saveDrawing(
   mode: 'publish' | 'edit' | 'reset' = 'publish',
 ) {
   return previousWorkStorage.queuePreviousWorkWrite(async (): Promise<DrawingWriteOutcome> => {
-    // An untouched blank page must never be published as an empty saved drawing.
-    if (mode === 'publish' && isUntouchedBlankDrawing(session) && lease.base === null) return 'revoked'
+    // An untouched blank page or untouched paper copy must never be published as an empty saved drawing.
+    if (mode === 'publish' && isUntouchedDraft(session) && lease.base === null) return 'revoked'
     // Only the queue knows whether an earlier autosave published the stroke Undo just removed.
     if (mode === 'edit' && !hasDrawingContent(session) && lease.base === null) {
       const { status, committed } = await previousWorkStorage.checkLeaseInQueue(lease)
@@ -64,7 +64,7 @@ export async function saveNewDrawing(session: SavedPracticeSession) {
   return await saveDrawing(session, openDrawingLease(session.sessionId, null)) === 'saved'
 }
 
-export { drawingCopy, hasDrawingContent, isUntouchedBlankDrawing, newDrawing, nextEditTime } from './drawingSession'
+export { drawingCopy, hasDrawingContent, isUntouchedBlankDrawing, isUntouchedDraft, isUntouchedPaperCopy, newDrawing, nextEditTime } from './drawingSession'
 export { openDrawingLease } from './previousWork'
 export type { DrawingLease } from './previousWork'
 
@@ -172,7 +172,7 @@ export function useDrawingLibrary({ showsNotices = false } = {}) {
         if (!current) return
         const sessions = await settleInterruptedRestarts(loaded)
         if (!current) return
-        setDrawings(sessions.filter((session) => !isEmptyLessonAttempt(session) && !isUntouchedBlankDrawing(session)))
+        setDrawings(sessions.filter((session) => !isEmptyLessonAttempt(session) && !isUntouchedDraft(session)))
         setFailed(incomplete)
         setLoadFailed(readFailed)
         setUnreadableCount(unreadableItems)
