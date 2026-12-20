@@ -209,6 +209,7 @@ function mountDrawSession(io: {
         isLibraryReplayRepairError: () => false,
         registerOpenDrawing: () => () => undefined,
         isUntouchedBlankDrawing: () => false,
+        isUntouchedDraft: () => false,
         newDrawing: () => ({ ...initial, sessionId: 'after-clear' }),
         drawingCopy: (session: SavedPracticeSession) => ({ ...session, sessionId: `${session.sessionId}-copy` }),
         nextEditTime,

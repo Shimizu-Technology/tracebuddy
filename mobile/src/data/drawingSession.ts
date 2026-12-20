@@ -2,13 +2,15 @@ import { hasKeepsakeContent } from '../../finishFindModel'
 import { defaultMarkerColor, makePracticeSessionTitle, momentAfter, normalizeSavedPracticeSession } from '../../practiceStorageModel'
 import type { PracticeSource, SavedPracticeSession } from '../../practiceStorageModel'
 import { blankPracticeSource, hasVisibleBlankMark, isBlankSource } from './blankPage'
+import { isPaperCopySource } from './paperCopyIdentity'
 import { mapDrawingImageUris } from './practiceImageCleanup'
 import { createPracticeSessionId, drawingTitle, photoDrawingName, rebasePracticeImageUri } from './practiceSource'
 
 export { hasDrawingMarks, isUntouchedBlankDrawing } from './blankPage'
+export { isUntouchedDraft, isUntouchedPaperCopy } from './paperCopyIdentity'
 
 export function hasDrawingContent(session: SavedPracticeSession) {
-  if (isBlankSource(session.source) && !session.paperPhoto) {
+  if ((isBlankSource(session.source) || isPaperCopySource(session.source)) && !session.paperPhoto) {
     return hasVisibleBlankMark(session)
   }
   return Boolean(session.lessonFinished) || hasKeepsakeContent(session.strokes.length, session.stickers.length, session.stamp, session.finishedAt)
@@ -83,11 +85,15 @@ function hasAll(marks: readonly Mark[], needed: readonly Mark[], samePhoto: Same
 export function newDrawing(source: PracticeSource): SavedPracticeSession {
   const now = new Date().toISOString()
   const normalizedSource = isBlankSource(source) ? { ...blankPracticeSource(), drawingName: source.drawingName || blankPracticeSource().drawingName } : source
+  const paperCopy = isPaperCopySource(normalizedSource)
   return {
     version: 2,
     sessionId: createPracticeSessionId(),
     // 2.0 uses "Practice" for a letter style, so typed words keep their own name instead of the 1.x "… practice" title.
-    title: normalizedSource.kind === 'upload' ? photoDrawingName : normalizedSource.kind === 'custom' ? normalizedSource.drawingName : makePracticeSessionTitle(normalizedSource),
+    // Paper photo copies also keep their own "<original> copy" name.
+    title: normalizedSource.kind === 'upload'
+      ? (paperCopy ? normalizedSource.drawingName : photoDrawingName)
+      : normalizedSource.kind === 'custom' ? normalizedSource.drawingName : makePracticeSessionTitle(normalizedSource),
     source: normalizedSource,
     createdAt: now,
     updatedAt: now,
@@ -95,7 +101,7 @@ export function newDrawing(source: PracticeSource): SavedPracticeSession {
     stickers: [],
     canvasWidth: 1000,
     canvasHeight: 1000,
-    guideOpacity: 0.24,
+    guideOpacity: paperCopy ? 0.66 : 0.24,
     guideOnTop: true,
     markerColor: defaultMarkerColor,
     markerWidth: 9,

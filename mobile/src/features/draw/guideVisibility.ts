@@ -1,4 +1,5 @@
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
+import { isPaperCopySource } from '../../data/paperCopyIdentity'
 
 /**
  * Hides or shows the picture's guide. Like its strength, this is how the drawing looks rather than a mark on it: the
@@ -18,7 +19,8 @@ export function guideName(session: Pick<SavedPracticeSession, 'source'>) {
   return session.source.kind === 'upload' ? 'Photo' : 'Outline'
 }
 
-/** Whether the page has anything to hide: line art or an uploaded photo. A blank page has neither. */
+/** Whether the page has anything to hide: line art or an uploaded photo. A blank page or paper copy base photo has neither. */
 export function hasGuide(source: SavedPracticeSession['source'], guideSvg: string | undefined) {
+  if (isPaperCopySource(source)) return false
   return Boolean(guideSvg?.trim()) || Boolean(source.kind === 'upload' && source.uploadedImage)
 }

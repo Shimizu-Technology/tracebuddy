@@ -36,6 +36,7 @@ for (const name of ['DrawingMenu', 'PaperKeepsakeScreen'] as const) {
     '../photos/PhotoSaveButton': { PhotoSaveButton: 'PhotoSaveButton' },
     './drawingMenuChange': { createDrawingMenuChange: () => ({ attachPhotos: () => undefined, canStartPhotos: () => true }) },
     './drawingsModel': drawingsModel,
+    './usePaperCopy': { usePaperCopy: () => ({ open: () => undefined, cancel: () => undefined, busy: false, preparing: false, returnFocus: { current: null }, modal: null }) },
   }))
   /** The drawing whose Save to Photos the menu holds, or the keepsake on screen. */
   let offered: string | null = null

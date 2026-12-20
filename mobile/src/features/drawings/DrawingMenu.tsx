@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useState } from 'react'
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { router, useLocalSearchParams } from 'expo-router'
 import { usePreventRemove } from 'expo-router/react-navigation'
 import { ActivityIndicator, Alert, ScrollView, StyleSheet, View } from 'react-native'
@@ -13,7 +13,7 @@ import { drawingTitle } from '../../data/practiceSource'
 import { Button } from '../../ui/Button'
 import { CanvasButton } from '../../ui/CanvasButton'
 import { HoldButton } from '../../ui/HoldButton'
-import { CameraIcon, CopyIcon, PencilSimpleIcon, TrashIcon } from '../../ui/icons'
+import { CameraIcon, CopyIcon, PaintBrushIcon, PencilSimpleIcon, TrashIcon } from '../../ui/icons'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { usePhotoExport } from '../draw/usePhotoExport'
@@ -25,6 +25,7 @@ import type { SingleItemStatus } from './drawingsModel'
 import type { RemovalProblem, RemovalTarget } from './removalFlow'
 import { RemovalSheet } from './RemovalSheet'
 import { useRemovalCheck } from './useRemovalCheck'
+import { usePaperCopy } from './usePaperCopy'
 
 function leaveMenu() {
   if (router.canGoBack()) router.back()
@@ -50,7 +51,16 @@ export default function DrawingMenu() {
     setClosing,
     failed: (threw) => Alert.alert('Could not update drawing', threw ? `${checkSpace}.` : 'Try again in a moment.'),
   }))
-  const { hold: photoSaveHold, saving, returnFocus, captureView, end } = usePhotoExport(session, { enabled: !busy && !closing, canStart: menu.canStartPhotos })
+  const paperCopyBusy = useRef(false)
+  const { open: openPaperCopy, busy: copyingPaper, returnFocus: paperCopyFocus, modal: paperCopyModal } = usePaperCopy(
+    session?.paperPhoto ? session.sessionId : undefined,
+    { navigation: 'replace', enabled: Boolean(session?.paperPhoto) && !busy && !closing, onMissingBack: leaveMenu },
+  )
+  useLayoutEffect(() => { paperCopyBusy.current = copyingPaper }, [copyingPaper])
+  const { hold: photoSaveHold, saving, returnFocus, captureView, end } = usePhotoExport(session, {
+    enabled: !busy && !closing && !copyingPaper,
+    canStart: () => menu.canStartPhotos() && !paperCopyBusy.current,
+  })
   useLayoutEffect(() => { menu.attachPhotos(end) }, [end, menu])
 
   useEffect(() => {
@@ -127,23 +137,31 @@ export default function DrawingMenu() {
   return (
     <View style={styles.page}>
       {captureView}
+      {paperCopyModal}
       <ScrollView contentContainerStyle={styles.content}>
         <Text variant="heading" accessibilityRole="header">{drawingTitle(session)}</Text>
-        {/* A paper keepsake is a photo: it can be traced again, not copied or redrawn. */}
-        {session.paperPhoto ? (
-          <CanvasButton glyph={CameraIcon} label="Trace again" showLabel disabled={busy || saving} style={styles.option}
+        {/* A paper keepsake is a photo: it can be decorated as a separate copy or traced again. */}
+        {session.paperPhoto ? <>
+          <CanvasButton ref={paperCopyFocus} glyph={PaintBrushIcon} label="Decorate a copy" showLabel
+            accessibilityHint="Opens a separate editable copy of this photo."
+            disabled={busy || saving || copyingPaper} style={styles.option}
+            onPress={() => { end(); openPaperCopy() }} />
+          <CanvasButton glyph={CameraIcon} label="Trace again" showLabel disabled={busy || saving || copyingPaper} style={styles.option}
             onPress={() => {
               photoHandoff.handOff(session.source.uploadedImage?.uri)
               router.replace({ pathname: '/paper/[id]', params: paramsForSource(session.source) })
             }} />
-        ) : <>
+        </> : <>
           <CanvasButton glyph={CopyIcon} label="Copy" showLabel disabled={busy || saving} style={styles.option}
             onPress={() => void change(() => copyDrawing(session))} />
           <CanvasButton glyph={PencilSimpleIcon} label="Start fresh" showLabel disabled={busy || saving} style={styles.option}
-            onPress={() => router.replace({ pathname: '/draw/[id]', params: { id: session.source.drawingId, sessionId, fresh: '1' } })} />
+            onPress={() => {
+              photoHandoff.handOff(session.source.uploadedImage?.uri)
+              router.replace({ pathname: '/draw/[id]', params: { id: session.source.drawingId, sessionId, fresh: '1' } })
+            }} />
         </>}
-        <PhotoSaveButton ref={returnFocus} hold={photoSaveHold} busy={saving} disabled={busy || closing} style={styles.option} />
-        <HoldButton glyph={TrashIcon} label="Delete" opensCheck disabled={busy || saving || closing}
+        <PhotoSaveButton ref={returnFocus} hold={photoSaveHold} busy={saving} disabled={busy || closing || copyingPaper} style={styles.option} />
+        <HoldButton glyph={TrashIcon} label="Delete" opensCheck disabled={busy || saving || closing || copyingPaper}
           onConfirm={() => { setRemovalShown(true); removal.open(readRemoval) }} />
       </ScrollView>
       <RemovalSheet check={removal} action="delete" onClosed={() => setRemovalShown(false)} />

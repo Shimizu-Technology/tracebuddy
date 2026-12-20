@@ -2,6 +2,7 @@ import { drawingById, drawings } from '../../../shared'
 import type { Drawing } from '../../../shared'
 import type { PracticeSource, SavedPracticeSession, UploadedImage } from '../../practiceStorageModel'
 import { blankDrawingId, blankDrawingName, blankDrawingTheme, isBlankSource } from './blankPage'
+import { isPaperCopySource } from './paperCopyIdentity'
 
 export const practiceImageFolder = 'tracebuddy-uploads'
 // Photos of paper drawings live apart from the uploads: the 1.x startup sweep deletes any file in
@@ -12,7 +13,8 @@ export const photoDrawingName = 'My photo'
 
 export function drawingTitle({ source, title, paperPhoto }: Pick<SavedPracticeSession, 'source' | 'title' | 'paperPhoto'>) {
   // A paper keepsake of a photo is titled "My photo (on paper)" when it is made.
-  if (source.kind !== 'upload' || paperPhoto) return title
+  // A decorated copy of a paper keepsake keeps its own title too.
+  if (source.kind !== 'upload' || paperPhoto || isPaperCopySource(source)) return title
   const copySuffix = /(?: copy)+$/.exec(title)?.[0] ?? ''
   return photoDrawingName + copySuffix
 }
