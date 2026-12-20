@@ -11,6 +11,7 @@ import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceSto
 import { blankPracticeSource } from '../mobile/src/data/blankPage'
 import * as drawingWork from '../mobile/src/data/drawingWork'
 import { drawingCopy, newDrawing } from '../mobile/src/data/drawingSession'
+import { drawingRecordFileName } from '../mobile/src/data/drawingRecords'
 import { DrawingBackupError } from '../mobile/src/data/drawingBackupModel'
 import { drawingRestoreText } from '../mobile/src/data/drawingRestoreText'
 import { parseLessonProgress } from '../mobile/src/data/lessonAttempts'
@@ -865,6 +866,100 @@ await test('#109: a stop at any removal write leaves the reviewed copy intact or
     }
   }
   assert.ok(points.has(file) && points.has(other) && points.has(chosenFile) && photoCopies(env).some((path) => points.has(path)))
+})
+
+await test('#109: removal follows either #108 recovery name and removes only the unfinished archive', async () => {
+  const { env } = await lessonWithPhotos()
+  await env.library.deleteDrawing(slotId)
+  const [item] = await items(env)
+  const [base] = itemFiles(env)
+  const again = base.replace(/\.json$/, '.again.json')
+  const original = env.files.get(base)!
+  const newer = lessonDrawing([9], 2)
+  await saveLesson(env, newer, 3)
+  const revision = { ...item.session, updatedAt: new Date(Date.parse(item.session.updatedAt) + 1).toISOString() }
+  const planned = { ...revision, sessionId: lessonArchiveId(revision) }
+  const archiveFile = recordRoot + drawingRecordFileName(planned.sessionId)
+  const marked = JSON.parse(original)
+  marked.deleted.copy = planned.sessionId
+  for (const [oldFile, newFile] of [[base, again], [again, base]]) {
+    for (const phase of ['renamed', 'planned', 'staged', 'landed', 'edited', 'unreadable alias', 'new deletion'] as const) {
+      const testDevice = copyOf(env)
+      testDevice.files.delete(base)
+      testDevice.files.set(newFile, JSON.stringify(marked))
+      if (phase !== 'renamed') testDevice.files.set(oldFile, original)
+      if (phase === 'staged') testDevice.files.set(archiveFile + '.pending', JSON.stringify(planned))
+      if (phase === 'landed') testDevice.files.set(archiveFile, JSON.stringify(planned))
+      if (phase === 'edited') testDevice.files.set(archiveFile, JSON.stringify({ ...planned, strokes: [ink(99)] }))
+      if (phase === 'unreadable alias') testDevice.faults.readFails = (uri) => uri === newFile
+      if (phase === 'new deletion') {
+        testDevice.files.delete(oldFile)
+        testDevice.files.set(newFile, JSON.stringify({ ...marked, deleted: { ...marked.deleted, at: new Date(Date.parse(item.deletedAt) + 5).toISOString() } }))
+      }
+      const target = { kind: 'drawing' as const, item: { ...item, key: oldFile.slice(oldFile.lastIndexOf('/') + 1) } }
+      if (phase === 'planned') {
+        const [current] = await items(relaunch(testDevice))
+        assert.ok(newFile.endsWith(current.key), 'a relaunch keeps the copy plan whichever name holds it')
+      }
+      const removal = await testDevice.library.permanentlyRemoveDeleted(target, () => true)
+      const changed = phase === 'edited' || phase === 'unreadable alias' || phase === 'new deletion'
+      assert.equal(removal, changed ? 'changed' : 'removed', `${phase} from ${target.item.key}`)
+      if (changed) {
+        assert.ok(testDevice.files.has(newFile))
+        if (phase === 'edited') assert.deepEqual(marks(await testDevice.library.readDrawing(planned.sessionId)), [99])
+      } else {
+        assert.equal(testDevice.files.has(archiveFile + '.pending'), false)
+        assert.deepEqual(itemFiles(testDevice), [])
+        const reopened = relaunch(testDevice)
+        assert.equal(await reopened.library.readDrawing(planned.sessionId), null, phase)
+        assert.deepEqual(await kept(reopened), [])
+      }
+      assert.deepEqual([marks(await testDevice.library.readDrawing(slotId)), stepOf(testDevice)], [[9], 3])
+    }
+  }
+})
+
+await test('#109: every stop while removing a #108 archive leaves its plan intact or retires both names and the archive', async () => {
+  const { env } = await lessonWithPhotos()
+  await env.library.deleteDrawing(slotId)
+  const [item] = await items(env)
+  const [base] = itemFiles(env)
+  const again = base.replace(/\.json$/, '.again.json')
+  const archived = { ...item.session, sessionId: lessonArchiveId(item.session) }
+  const archiveFile = recordRoot + drawingRecordFileName(archived.sessionId)
+  const marked = JSON.parse(env.files.get(base)!)
+  marked.deleted.copy = archived.sessionId
+  env.files.set(again, JSON.stringify(marked))
+  env.files.set(archiveFile, JSON.stringify(archived))
+  env.files.set(archiveFile + '.pending', JSON.stringify(archived))
+  env.files.set(archiveFile + '.previous', JSON.stringify(archived))
+  await saveLesson(env, lessonDrawing([9], 2), 3)
+  const target = { kind: 'drawing' as const, item }
+  const points = new Set<string>()
+  for (const kind of ['stops', 'one unlink fails'] as const) {
+    for (let at = 1; at <= 20; at += 1) {
+      const device = copyOf(env)
+      let writes = 0
+      device.faults.removeFails = (uri) => {
+        writes += 1
+        if (writes === at) points.add(uri)
+        return kind === 'stops' ? writes >= at : writes === at
+      }
+      await device.library.permanentlyRemoveDeleted(target, () => true).catch(() => undefined)
+      const committed = !device.files.has(again)
+      if (committed) {
+        assert.deepEqual(itemFiles(device), [])
+        for (const name of [archiveFile, archiveFile + '.pending', archiveFile + '.previous']) assert.equal(device.files.has(name), false, name)
+      }
+      const reopened = relaunch(device)
+      assert.deepEqual(await kept(reopened), committed ? [] : [[1, 2]], `${kind} at ${at}`)
+      if (!committed) assert.equal(await reopened.library.permanentlyRemoveDeleted(target, () => true), 'removed')
+      assert.deepEqual([await reopened.library.readDrawing(archived.sessionId), marks(await reopened.library.readDrawing(slotId)), stepOf(reopened)], [null, [9], 3])
+      if (writes < at) break
+      assert.ok(at < 20, 'all archive removal writes were visited')
+    }
+  }
+  for (const name of [base, again, archiveFile, archiveFile + '.pending', archiveFile + '.previous']) assert.ok(points.has(name), name)
 })
 
 await test('#109: unreadable recovery files can be removed one at a time, allowing a confirmed import', async () => {

@@ -11,7 +11,7 @@
 // already gone then is never mistaken for one that was lost here.
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { hasDrawingMarks, holdsWork } from './drawingWork'
-import { lessonPlace, parseLessonPlace, parseLessonProgress, settleUnfinishedLesson, withRecoveredLesson } from './lessonAttempts'
+import { lessonArchiveParts, lessonPlace, parseLessonPlace, parseLessonProgress, settleUnfinishedLesson, withRecoveredLesson } from './lessonAttempts'
 import type { LessonPlace } from './lessonAttempts'
 import { lessonSlotId } from './lessonRestoreReplay'
 import { digestReplayPayload, LibraryReplayRepairError, recentlyDeletedPhotoPrefix, recentlyDeletedPrefix } from './libraryReplay'
@@ -34,8 +34,8 @@ export type RecentlyDeletedItem = {
   photo: 'available' | 'lost' | 'marks-only'
 }
 
-/** `photos`: what was copied for it. A file from before that was recorded has none. */
-type StoredItem = Omit<RecentlyDeletedItem, 'photo'> & { replaces: readonly string[]; photos?: readonly string[] }
+/** `photos`: what was mirrored. `copy`: an archive ID reserved by an unfinished lesson recovery (#108). */
+type StoredItem = Omit<RecentlyDeletedItem, 'photo'> & { replaces: readonly string[]; photos?: readonly string[]; copy?: string }
 
 /** A photo that was copied for a drawing is gone, and so is its copy. Trying again doesn't change that. */
 class LostPhotoError extends Error {}
@@ -171,7 +171,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     try {
       const value = JSON.parse(raw ?? '') as { session?: unknown; deleted?: Partial<StoredItem> & { at?: unknown } }
       const session = normalize(value.session)
-      const { at, reason, replaces, place, photos } = value.deleted ?? {}
+      const { at, reason, replaces, place, photos, copy } = value.deleted ?? {}
       if (!session || typeof at !== 'string' || !Number.isFinite(Date.parse(at))) return undefined
       const lesson = place === undefined ? undefined : parseLessonPlace(place) ?? undefined
       return {
@@ -179,6 +179,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
         replaces: Array.isArray(replaces) ? replaces.filter((item) => typeof item === 'string') : [],
         ...(lesson ? { place: lesson } : {}),
         ...(Array.isArray(photos) ? { photos: photos.filter((path) => typeof path === 'string') } : {}),
+        ...(typeof copy === 'string' ? { copy } : {}),
       }
     } catch { return undefined }
   }
@@ -194,7 +195,8 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
   }
   const newestOf = (files: readonly StoredItem[]) => files.reduce((newest, file) => {
     if (cancelled.has(newest.key) !== cancelled.has(file.key)) return cancelled.has(newest.key) ? file : newest
-    return Date.parse(file.deletedAt) > Date.parse(newest.deletedAt) ? file : newest
+    const later = Date.parse(file.deletedAt) - Date.parse(newest.deletedAt)
+    return later > 0 || (later === 0 && file.copy && !newest.copy) ? file : newest
   })
 
   async function readItems() {
@@ -208,23 +210,44 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     return { items, unreadableKeys }
   }
 
-  const sameItem = (stored: StoredItem, shown: RecentlyDeletedItem) =>
-    stored.key === shown.key && stored.deletedAt === shown.deletedAt && signature(stored.session) === signature(shown.session)
+  const sameVersion = (stored: StoredItem, shown: RecentlyDeletedItem) =>
+    stored.deletedAt === shown.deletedAt && signature(stored.session) === signature(shown.session)
 
-  async function permanentlyRemove(target: RemoveDeletedTarget, isCurrent: () => boolean): Promise<RemoveDeletedOutcome> {
+  async function permanentlyRemove(
+    target: RemoveDeletedTarget, isCurrent: () => boolean,
+    removeCopies: (copies: readonly SavedPracticeSession[]) => Promise<RemoveDeletedOutcome>,
+  ): Promise<RemoveDeletedOutcome> {
     if (!isCurrent()) return 'revoked'
     const { items, unreadableKeys } = await readItems()
-    const key = target.kind === 'drawing' ? target.item.key : target.key
+    let key: string
     if (target.kind === 'drawing') {
-      const files = byDrawing(items).find((group) => group.some((item) => item.key === key))
-      const item = files && newestOf(files)
-      if (!files || !item || !sameItem(item, target.item)) return 'changed'
-      // Retire any superseded copy first. The reviewed copy is the last link and its unlink is the commit point.
-      // Even #186 then sees no copy. A stop before that point leaves the reviewed item intact.
-      for (const other of new Set([...files.map((file) => file.key), ...namesFor(item.session)])) {
+      const names = new Set([target.item.key, ...namesFor(target.item.session)])
+      const files = items.filter((candidate) => names.has(candidate.key))
+      // An unreadable alias could hold a copy plan we can't verify. A fresh read can make the removal safe.
+      if (!files.length || unreadableKeys.some((name) => names.has(name))) return 'changed'
+      const item = newestOf(files)
+      if (!sameVersion(item, target.item) || files.some((file) => signature(file.session) !== signature(item.session))) return 'changed'
+      const copies = new Map<string, SavedPracticeSession>()
+      for (const file of files) {
+        if (file.copy === undefined || file.deletedAt !== item.deletedAt) continue
+        const archive = lessonArchiveParts(file.copy)
+        if (!archive || file.session.sessionId !== lessonSlotId(archive.lesson.id) || archive.createdAt !== file.session.createdAt) return 'changed'
+        // #108 can advance the archive revision until it finds a free ID. Everything else must still match the kept drawing.
+        copies.set(file.copy, { ...file.session, sessionId: file.copy, updatedAt: archive.endedAt })
+      }
+      if (copies.size > 0) {
+        const result = await removeCopies([...copies.values()])
+        if (result !== 'removed') return result
+      }
+      // The actual current name is the last link. Keep the copy plan until the archive and superseded alias are gone.
+      key = item.key
+      for (const other of names) {
         if (other !== key && !await replay.removeRecentlyDeleted(other, isCurrent)) return 'revoked'
       }
-    } else if (!unreadableKeys.includes(key)) return 'changed'
+    } else {
+      key = target.key
+      if (!unreadableKeys.includes(key)) return 'changed'
+    }
     if (!isCurrent()) return 'revoked'
     try {
       if (!await replay.removeRecentlyDeleted(key, isCurrent)) return 'revoked'
@@ -312,14 +335,23 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
   }
 
   /** Before anything reads the library in this run. `failed` gets each drawing that couldn't be settled yet. */
-  async function settle(failed: (error: unknown, item: Pick<RecentlyDeletedItem, 'session'>) => void) {
+  async function settle(
+    failed: (error: unknown, item: Pick<RecentlyDeletedItem, 'session'>) => void,
+    removing?: RecentlyDeletedItem,
+  ) {
     if (settled) return
     settled = true
     const { items, unreadableKeys } = await readItems().catch((error: unknown) => { settled = false; throw error })
     const plans = new Set(await replay.listMarksReturns().catch((error: unknown) => { settled = false; throw error }))
+    const removalNames = removing && new Set([removing.key, ...namesFor(removing.session)])
     let left = false
     for (const files of byDrawing(items)) {
       const item = newestOf(files)
+      // An explicit removal needs the #108 plan intact until it can verify and remove the unfinished archive.
+      if (removalNames?.has(item.key) && (files.some((file) => file.copy !== undefined) || unreadableKeys.some((key) => removalNames.has(key)))) {
+        left = true
+        continue
+      }
       // It is being taken away right now, inside `keepWhile`, which finishes or undoes that itself.
       if (item.session.sessionId === leavingId) { left = true; continue }
       try { await settleItem(files, plans, () => { left = true }) } catch (error) {
@@ -430,7 +462,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
       if (isUnreadableDrawingRecordError(error)) return 'taken'
       throw error
     }
-    if (marksApproval && (!sameItem(item, marksApproval.item) || !marksApproval.isCurrent())) return 'changed'
+    if (marksApproval && (key !== marksApproval.item.key || !sameVersion(item, marksApproval.item) || !marksApproval.isCurrent())) return 'changed'
     if (!live || signature(live) !== signature(session)) {
       if (live && holdsWork(live)) return 'taken'
       const lesson = lessonOf(session.sessionId)

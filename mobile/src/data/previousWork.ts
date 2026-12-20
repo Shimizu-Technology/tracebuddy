@@ -22,7 +22,7 @@ import type { LibraryReplayIntent, LibraryReplayRepairReason, LibraryReplayStore
 import { parseLearningProgress } from './localSettings'
 import { isWorthKeeping } from './drawingWork'
 import { createRecentlyDeleted } from './recentlyDeleted'
-import type { DeletedPhotoFiles, DeletedReason, RecoverOutcome, RemoveDeletedTarget, RestoreMarksApproval } from './recentlyDeleted'
+import type { DeletedPhotoFiles, DeletedReason, RecentlyDeletedItem, RecoverOutcome, RemoveDeletedTarget, RestoreMarksApproval } from './recentlyDeleted'
 import { drawingImageUris } from './practiceImageCleanup'
 import { normalizePreviousWorkSession, parseRecord, UnreadableDrawingRecordError, isUnreadableDrawingRecordError } from './previousWorkRecord'
 import { learningProgressKey, legacyPracticeAutosavePrefix, previousWorkIndexKey, previousWorkSessionPrefix } from './storageKeys'
@@ -463,7 +463,7 @@ export function createPreviousWorkStorage(
    * retires only after exact verification, and a failure blocks its own targets. `scope` limits replay to
    * operations touching one drawing; without it every operation runs.
    */
-  async function settleInQueue(scope?: { sessionId: string }): Promise<LibraryBarrier> {
+  async function settleInQueue(scope?: { sessionId: string }, removing?: RecentlyDeletedItem): Promise<LibraryBarrier> {
     const barrier = openBarrier()
     if (!replay) return barrier
     const blockAll = (error: unknown) => {
@@ -527,7 +527,7 @@ export function createPreviousWorkStorage(
         barrier.pending = true
         barrier.ids.add(sessionId)
         barrier.errors.push(asRepairError(error, undefined, [sessionId]))
-      })
+      }, removing)
     } catch (error) { return blockAll(error) }
     return barrier
   }
@@ -561,9 +561,22 @@ export function createPreviousWorkStorage(
 
   async function permanentlyRemoveDeletedInQueue(target: RemoveDeletedTarget, isCurrent: OperationGuard) {
     if (!isCurrent()) return 'revoked'
-    const barrier = await settleInQueue()
+    // Let a pending clear or library journal settle first, but keep the recovery files and their copy plan for removal.
+    const barrier = await settleInQueue(undefined, target.kind === 'drawing' ? target.item : undefined)
     if (barrier.all) throw barrierError(barrier)
-    return await recentlyDeleted?.permanentlyRemove(target, isCurrent) ?? 'changed'
+    return await recentlyDeleted?.permanentlyRemove(target, isCurrent, async (copies) => {
+      for (const copy of copies) {
+        if (barrierBlocksId(barrier, copy.sessionId)) throw barrierError(barrier)
+        const stored = await readRecordRawInQueue(copy.sessionId, true)
+        // The child may have edited an already recovered copy, or this ID may now belong to another drawing.
+        if (stored && drawingSignature(stored) !== drawingSignature(copy)) return 'changed'
+      }
+      for (const copy of copies) {
+        if (!isCurrent()) return 'revoked'
+        await removeRecordVerifiedInQueue(copy.sessionId)
+      }
+      return 'removed'
+    }) ?? 'changed'
   }
 
   /** A lesson restore always targets its slot, so a stop holds every record of that lesson. */
