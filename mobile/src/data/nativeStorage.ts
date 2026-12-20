@@ -9,7 +9,6 @@ import { createArtFavoritePreference } from './favoritePreference'
 import { createLibraryReplayStore, LibraryReplayRepairError, libraryReplayFolder } from './libraryReplay'
 import { practiceImageFolder, rebasePracticeImageUri } from './practiceSource'
 import { createPreviousWorkStorage } from './previousWork'
-import type { KeptImages } from './previousWork'
 import { localSettingKeys } from './storageKeys'
 import type { LocalSettingKey } from './storageKeys'
 
@@ -82,10 +81,10 @@ const storedImageDirectory = FileSystem.documentDirectory && `${FileSystem.docum
 /**
  * The stored TraceBuddy images Clear all has always removed. Part of the durable clear: the marker retires only after
  * the folder is verifiably gone, so an interruption or failure retries on the next launch. Images of drawings that stay
- * are left in it. If those aren't known, the usual cleanup removes unused ones once every drawing can be read.
+ * are left in it. While a drawing that stays can't be read, its images aren't known, so the clear holds before this.
  */
-async function clearStoredImagesInQueue(kept: KeptImages) {
-  if (!storedImageDirectory || kept === 'unknown') return
+async function clearStoredImagesInQueue(kept: readonly string[]) {
+  if (!storedImageDirectory) return
   const uris = new Set(kept.map((uri) => rebasePracticeImageUri(uri, FileSystem.documentDirectory)))
   const listUnused = async () => (await FileSystem.getInfoAsync(storedImageDirectory)).exists
     ? (await FileSystem.readDirectoryAsync(storedImageDirectory)).map((name) => storedImageDirectory + name).filter((uri) => !uris.has(uri)) : []

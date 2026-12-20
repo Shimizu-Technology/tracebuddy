@@ -451,7 +451,8 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
   }
 
   /**
-   * `readScope` reads what exists now, in the same queue turn. Without it the marker covers everything.
+   * `readScope` reads what exists now, in the same queue turn. Without it the marker covers everything. Beside an earlier
+   * marker it is told what that one covers.
    * A retry can find a clear that already removed some drawings. Keep its marker until cleanup verifies.
    * Report clear-not-started only when we know there is no published marker. A damaged marker stays in place:
    * its replacement publishes under its own name, so the barrier never lapses, even if the move fails.
@@ -459,7 +460,7 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
    * Resolves only when verified markers cover everything `readScope` found. With an earlier clear still pending, a marker
    * that can't be saved rejects as pending-operation: only what the earlier one covers may be removed.
    */
-  async function beginClear(readScope?: () => Promise<ClearScope>, clearId = `clear-${Date.now().toString(36)}`) {
+  async function beginClear(readScope?: (covered?: ClearScope) => Promise<ClearScope>, clearId = `clear-${Date.now().toString(36)}`) {
     let prior: ClearMarkerState = 'none'
     const fail = (message: string) => new LibraryReplayRepairError(prior === 'confirmed' ? 'pending-operation' : 'clear-not-started', message)
     const earlier = await readClear().catch(async (error: unknown) => {
@@ -474,7 +475,7 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
       const covered = earlier.scope
       if (!covered) return
       try {
-        const scope = await readScope?.() ?? null
+        const scope = await readScope?.(covered) ?? null
         const isCovered = (by: ClearScope | null) => !by || (scope !== null && scopeIncludes(by, scope))
         if (isCovered(covered)) return
         // A move can land and report a failure, or the reverse. Only what reads back counts.

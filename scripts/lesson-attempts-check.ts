@@ -16,6 +16,7 @@ import { archiveCovers, decideLessonRole, lessonSide, mergeLessonRecord, parseLe
 import type { BackupLessonAttempt, LessonAttemptRecord } from '../mobile/src/data/lessonAttempts'
 import { openDrawingLease, previousWorkSessionKey } from '../mobile/src/data/previousWork'
 import { learningProgressKey } from '../mobile/src/data/storageKeys'
+import { clearRemovedNothing } from '../mobile/src/data/legacyClearSession'
 import { isEmptyLessonAttempt, lessonArchiveId, lessonResume, lessonSessionId } from '../mobile/src/features/learn/lessonPractice'
 import { png } from './image-fixtures'
 import { createLibraryReplayStore, digestReplayPayload } from '../mobile/src/data/libraryReplay'
@@ -2383,6 +2384,7 @@ async function stopDeleteAll(env: Env, stopAt?: number) {
   works(env)
   return { stopped, finished: writes !== undefined && writes() < stopAt! }
 }
+const reason = (expected: string) => (error: { reason?: string }) => error.reason === expected
 const onDisk = (env: Env) => [...env.files.keys()].filter((uri) => uri.startsWith(docs)).sort()
 const older = (env: Env) => olderApp({ kv: env.kv, files: env.files })
 /** What the marker written before #166 looks like: it has no set of drawings. */
@@ -2533,15 +2535,18 @@ await test('#166: a marker without the set still finishes as before, and a damag
   }
 })
 
-await test('#166: a drawing that can\'t be read for now never keeps Delete all from finishing', async () => {
+await test('#166: a drawing that can\'t be read for now keeps Delete all from starting, so a later drawing with its ID is never covered', async () => {
   const [env] = await pair()
+  const before = [[...env.files], [...env.kv]]
   env.faults.readFails = (uri) => uri.startsWith(recordRoot)
-  env.faults.removeFails = (uri) => uri.startsWith(recordRoot)
   const storage = env.native.previousWorkStorage
-  await assert.rejects(storage.queuePreviousWorkWrite(storage.clearAllSessionsInQueue))
-  env.faults.removeFails = undefined
-  await all(env)
-  assert.deepEqual([onDisk(env), env.markers()], [[], []], 'even while it still can\'t be read')
+  // Before: its creation time was recorded as "any", so a lesson drawing an older app made at that ID later went too.
+  const error = await storage.queuePreviousWorkWrite(storage.clearAllSessionsInQueue).then(() => undefined, (failure: unknown) => failure)
+  assert.ok(clearRemovedNothing(error), 'Delete all says nothing was removed, so the grown-up can try again')
+  assert.deepEqual([[...env.files], [...env.kv], env.markers()], [...before, []], 'no marker, and nothing is removed')
+  env.faults.readFails = undefined
+  await storage.queuePreviousWorkWrite(storage.clearAllSessionsInQueue)
+  assert.deepEqual([await all(env), onDisk(env), env.markers()], [[], [], []], 'Delete all again, once it can be read')
 })
 
 /** Delete all stopped after one drawing was recorded, and then an older app started the lesson again (step 3) and drew a doodle. */
@@ -2556,7 +2561,6 @@ async function stoppedThenDrawn() {
   return relaunch(env)
 }
 const deleteAll = (env: Env) => env.native.previousWorkStorage.queuePreviousWorkWrite(env.native.previousWorkStorage.clearAllSessionsInQueue)
-const reason = (expected: string) => (error: { reason?: string }) => error.reason === expected
 const oldFile = recordRoot + drawingRecordFileName('work-old')
 const isMarker = (uri: string) => uri.startsWith(`${replayRoot}clear`)
 
@@ -2660,15 +2664,47 @@ await test('#166: a recorded drawing that can\'t be read when Delete all resumes
   assert.deepEqual([held.files.has(oldFile), held.markers()], [false, []])
 })
 
-await test('#166: a lesson drawn since Delete all that can\'t be read when it resumes keeps its drawing and its step', async () => {
+await test('#166: a lesson drawn since Delete all that can\'t be read when it resumes holds Delete all, and keeps its drawing and step', async () => {
   const env = await stoppedThenDrawn()
   env.faults.readFails = (uri) => uri === recordRoot + drawingRecordFileName(slotId)
-  // Delete all finishes first; the library read after it still meets the same unreadable drawing.
-  await assert.rejects(all(env))
-  assert.deepEqual([env.files.has(oldFile), env.markers()], [false, []], 'the earlier Delete all finishes')
+  const held = await all(env).then(() => undefined, (error: unknown) => error)
+  assert.deepEqual([env.files.has(oldFile), env.markers()], [true, [marker]], 'Delete all waits, with nothing removed')
+  assert.ok(reason('pending-operation')(held as { reason?: string }), 'the library is held, with Retry')
   assert.equal(progressOf(env).stepByLessonId[fish.id], 3, 'the kept lesson drawing keeps its step')
   env.faults.readFails = undefined
-  await assertFish(env, { open: 'n1', step: 3, archives: ['new'] }, 'once it can be read')
+  await assertFish(env, { open: 'n1', step: 3, archives: ['new'] }, 'Retry once it can be read')
+  assert.deepEqual([env.files.has(oldFile), env.markers()], [false, []], 'and the earlier Delete all finishes')
+})
+
+await test('#166: a drawing made since Delete all that can\'t be read when it resumes never lets the deleted drawings\' photos stay behind', async () => {
+  const env = nativeEnv()
+  const photo = (name: string) => `${docs}tracebuddy-uploads/${name}.png`
+  const withPhoto = (strokes: string, created: string) => doodle(strokes, created, {
+    stickers: [{ stickerId: 'shell', kind: 'image', label: 'Shell', x: 5, y: 5, width: 90, height: 90, rotation: 0, opacity: 1, uri: photo(strokes) }],
+  })
+  env.files.set(photo('old'), png)
+  await env.native.previousWorkStorage.savePreviousWorkSession(withPhoto('old', day(1)), () => true)
+  await stopDeleteAll(env)
+  env.files.set(photo('new'), png)
+  await older(env).native.previousWorkStorage.savePreviousWorkSession(withPhoto('new', day(20)), () => true)
+  const newFile = recordRoot + drawingRecordFileName('work-new')
+  for (const how of ['Retry', 'a new Delete all']) {
+    const again = copyOf(env)
+    again.faults.readFails = (uri) => uri === newFile
+    const held = await all(again).then(() => undefined, (error: unknown) => error)
+    // Before: the marker was retired here and the old photo was left to a cleanup that needs every drawing to read.
+    assert.deepEqual(again.markers(), [marker], `${how}: Delete all stays unfinished while the photos can't be told apart`)
+    assert.ok(reason('pending-operation')(held as { reason?: string }), `${how}: the library is held, with Retry`)
+    assert.deepEqual([again.files.has(newFile), again.files.has(photo('new'))], [true, true], `${how}: the new drawing and its photo stay`)
+    again.faults.readFails = undefined
+    if (how === 'Retry') {
+      assert.deepEqual((await all(again)).map(marks), ['new'])
+      assert.deepEqual([onDisk(again), again.markers()], [[newFile, photo('new')].sort(), []], 'Retry removes the old photo, then finishes')
+    } else {
+      await deleteAll(again)
+      assert.deepEqual([await all(again), onDisk(again), again.markers()], [[], [], []], 'a new Delete all removes everything')
+    }
+  }
 })
 
 // --- Other app versions -----------------------------------------------------------------------------------------------------------------

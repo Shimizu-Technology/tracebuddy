@@ -100,18 +100,15 @@ export type PreviousWorkOptions = {
   /** Local settings Clear all also removes except `kept`, verified. Runs only once the clear is durably confirmed. */
   clearSettingsInQueue?: (kept: readonly string[]) => Promise<void>
   /** Stored drawing images Clear all also removes except `kept`, verified absent before the marker retires. */
-  clearImagesInQueue?: (kept: KeptImages) => Promise<void>
+  clearImagesInQueue?: (kept: readonly string[]) => Promise<void>
 }
 
 /** In-memory callback cause for a single record whose stored bytes are unreadable (distinct from I/O errors). */
 export const unreadableRecordCause = 'unreadable-record' as const
 export type UnreadableReportCause = LibraryReplayRepairReason | typeof unreadableRecordCause
 
-/** The images of drawings that stay. `unknown`: one of those can't be read, so no image can be shown to be unused. */
-export type KeptImages = readonly string[] | 'unknown'
-
 /** What was drawn after an interrupted Delete all started: the stored keys and files that stay, and what goes with them. */
-type DrawnSince = { names: ReadonlySet<string>; lessonIds: ReadonlySet<string>; images: KeptImages }
+type DrawnSince = { names: ReadonlySet<string>; lessonIds: ReadonlySet<string>; images: readonly string[] }
 const nothingDrawnSince: DrawnSince = { names: new Set(), lessonIds: new Set(), images: [] }
 
 /**
@@ -249,17 +246,23 @@ export function createPreviousWorkStorage(
     return copies
   }
 
-  /** What exists as Delete all starts. A drawing that can't be read never keeps it from starting. */
-  async function readClearScopeInQueue(): Promise<ClearScope> {
-    const scope = new Map<string, string[] | null>()
-    const add = (id: string, createdAt: string | null | undefined) => {
-      const times = scope.get(id)
-      if (createdAt === null || times === null) scope.set(id, null)
-      else scope.set(id, [...new Set([...(times ?? []), ...(createdAt === undefined ? [] : [createdAt])])])
-    }
+  /**
+   * What exists as Delete all starts. A copy whose bytes are unreadable is recorded without a time: nothing in it can be
+   * shown. One that can't be read for now stops Delete all before its marker, with nothing removed. Its creation time is
+   * unknown, so recording it would cover whatever an older app later saves at that ID, such as a lesson's next drawing.
+   * Only when an earlier marker already covers its ID does this one leave it to that marker, and go on.
+   */
+  async function readClearScopeInQueue(covered?: ClearScope): Promise<ClearScope> {
+    const scope = new Map<string, string[]>()
+    const add = (id: string, createdAt: string | undefined) =>
+      scope.set(id, [...new Set([...scope.get(id) ?? [], ...createdAt === undefined ? [] : [createdAt]])])
     for (const { id, read } of await listCopiesInQueue()) {
-      const createdAt = await read().then((session) => session ? savedTime(session.createdAt) : undefined, (error: unknown) =>
-        isUnreadableDrawingRecordError(error) ? undefined : null)
+      const createdAt = await read().then((session) => session ? savedTime(session.createdAt) : undefined, (error: unknown) => {
+        if (isUnreadableDrawingRecordError(error)) return undefined
+        if (covered?.has(id)) return null
+        throw new LibraryReplayRepairError('clear-not-started', `A drawing could not be read to start Delete all: ${(error as Error).message}`)
+      })
+      if (createdAt === null) continue
       add(id, createdAt)
       // An older app can still upgrade this row to a drawing, which then has the row's date.
       if (id.startsWith(legacyPracticeAutosavePrefix)) legacyUpgradeScope(id).ids.forEach((upgraded) => add(upgraded, createdAt))
@@ -270,12 +273,13 @@ export function createPreviousWorkStorage(
   /**
    * What an older app drew since the Delete all that recorded `scope`. A covered drawing stays covered when that app edited
    * it or moved it from its lesson to an archive. A covered ID with unreadable bytes goes too: nothing there can be shown.
+   * Any other copy that can't be read rejects, which holds the library and keeps the marker. It may be the covered drawing,
+   * or one drawn since whose photos are unknown, so no photo could be shown to be unused. Retry finishes once it reads.
    */
   async function readDrawnSinceInQueue(scope: ClearScope): Promise<DrawnSince> {
     const names = new Set<string>()
     const lessonIds = new Set<string>()
     const images: string[] = []
-    let imagesKnown = true
     for (const { name, id, read } of await listCopiesInQueue()) {
       if (scope.get(id) === null) continue
       const archive = lessonArchiveParts(id)
@@ -285,20 +289,15 @@ export function createPreviousWorkStorage(
       try { session = await read() } catch (error) {
         const known = scope.has(id) || (archive !== undefined && isCovered(archive.createdAt))
         if (known && isUnreadableDrawingRecordError(error)) continue
-        // It may be the covered drawing or a later one. Hold until it can be read, or until a new Delete all covers it.
-        if (known) throw error
-        names.add(name)
-        imagesKnown = false
-        // Not covered, so it was drawn since: its lesson keeps the step that goes with the kept drawing.
-        if (id.startsWith(lessonSlotId(''))) lessonIds.add(id.slice(lessonSlotId('').length))
-        continue
+        // Nothing is removed yet: hold until it can be read, or until a new Delete all covers it.
+        throw error
       }
       if (!session || isCovered(savedTime(session.createdAt))) continue
       names.add(name)
       images.push(...drawingImageUris(session))
       if (id.startsWith(lessonSlotId(''))) lessonIds.add(id.slice(lessonSlotId('').length))
     }
-    return { names, lessonIds, images: imagesKnown ? images : 'unknown' }
+    return { names, lessonIds, images }
   }
 
   /** Settings go as always, except the step of a lesson whose drawing stays. Returns the settings to leave in place. */
@@ -359,7 +358,7 @@ export function createPreviousWorkStorage(
 
   /**
    * The confirmed grown-up Delete all. Nothing is removed unless a verified marker covers it. If its marker can't be
-   * saved, nothing is removed and the error (`clear-not-started`) says so. When an earlier Delete all is unfinished, what
+   * saved, or a drawing can't be read for now to record it, nothing is removed and the error (`clear-not-started`) says so. When an earlier Delete all is unfinished, what
    * that one covers is removed first, which can free the space this marker needs. If it still can't be saved, whatever was
    * drawn since the earlier one stays, and the error is `clear-unverified` because some drawings are gone. Once confirmed, an interruption at any
    * later step finishes the clear before anything is read on the next launch. The marker records what exists now, so

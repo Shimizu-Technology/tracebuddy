@@ -4,7 +4,8 @@
 /**
  * The drawings and old autosave rows that existed, by drawing ID or storage key, each with the creation times its stored
  * copies had. The ID alone can't tell: a lesson's next drawing has the same one. Every app keeps the creation time through
- * edits. No time: no copy was readable. Null: they couldn't be read for now, so whatever is there counts.
+ * edits. No time: no copy was readable. Null: whatever is there counts. Nothing writes null now (a drawing that can't be read
+ * for now stops Delete all from starting), but a marker from an earlier build of #166 can still hold it.
  */
 export type ClearScope = ReadonlyMap<string, readonly string[] | null>
 
