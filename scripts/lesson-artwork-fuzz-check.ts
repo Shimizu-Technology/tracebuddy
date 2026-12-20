@@ -229,6 +229,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
   clock = RealDate.parse('2026-03-01T00:00:00.000Z')
   const clocks = [clock, clock]
   ids = 0
+  photoAt.clear() // IDs start over too, so another run's photo can have the same address.
   let mark = 100
   const devices = [0, 1].map((): Device => {
     const env = nativeEnv()
@@ -781,6 +782,19 @@ if (replay) {
     if (!await failureOf(steps)) continue
     failures += 1
     await report(steps, 'A fixed sequence loses a mark or gets stuck')
+  }
+  // Seed 951467 has a sticker whose photo's file is gone, at an address where an earlier seed had a photo.
+  const neverThere = new Set<string>()
+  const lookUp = photoAt.get.bind(photoAt)
+  photoAt.get = (uri) => { if (!photoAt.has(uri)) neverThere.add(uri); return lookUp(uri) }
+  await run(makeSteps(951467))
+  photoAt.get = lookUp
+  assert.ok(neverThere.size > 0)
+  for (const uri of neverThere) photoAt.set(uri, photoFiles[0])
+  const after = await failureOf(makeSteps(951467))
+  if (after) {
+    failures += 1
+    console.error(`A seed depends on the photos of the one before it\n${after.stack}`)
   }
   for (let seed = Number(first); seed < Number(first) + Number(count) && failures < 3; seed += 1) {
     const steps = makeSteps(seed)

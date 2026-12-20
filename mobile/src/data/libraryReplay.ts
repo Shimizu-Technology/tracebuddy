@@ -448,15 +448,26 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
    * the builds that know the folder parse everything in it.
    */
   async function listRecentlyDeleted() {
-    const items: { name: string; raw: string | null }[] = []
+    const items: { name: string; raw: string | null; readFailed?: true }[] = []
     for (const name of (await io.list('repair')).sort()) {
-      if (name.startsWith(recentlyDeletedPrefix) && !name.startsWith(recentlyDeletedPhotoPrefix)) items.push({ name, raw: await io.read(`repair/${name}`) })
+      if (name.startsWith(recentlyDeletedPrefix) && !name.startsWith(recentlyDeletedPhotoPrefix)) {
+        // The name remains available for grown-up removal even if its bytes can't be read.
+        const file = await io.read(`repair/${name}`).then(
+          (raw) => ({ name, raw }),
+          () => ({ name, raw: null, readFailed: true as const }),
+        )
+        items.push(file)
+      }
     }
     return items
   }
 
   const listRecentlyDeletedPhotos = async () => (await io.list('repair')).filter((name) => name.startsWith(recentlyDeletedPhotoPrefix))
-  const readRecentlyDeletedPhoto = (name: string) => io.read(`repair/${name}`)
+  const readRecoveryFile = (name: string) => io.read(`repair/${name}`)
+
+  const marksReturnPrefix = 'deleted-marks-return-'
+  const listMarksReturns = async () => (await io.list('repair')).filter((name) => name.startsWith(marksReturnPrefix))
+  const marksReturnName = (key: string) => `${marksReturnPrefix}${key}`
 
   /** Before anything is written: room for the drawing as for any other, and for its photos, which are written once. */
   async function requireRoomFor(drawing: string, photos: readonly string[], targetSessionIds: readonly string[] = []) {
@@ -485,10 +496,13 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     }
   }
 
-  async function removeRecentlyDeleted(name: string) {
-    if (!await io.exists(`repair/${name}`)) return
-    await io.remove(`repair/${name}`)
-    if (await io.exists(`repair/${name}`)) throw new Error('A recovered drawing could not leave Recently Deleted')
+  async function removeRecentlyDeleted(name: string, isCurrent = () => true) {
+    const path = `repair/${name}`
+    if (!await io.exists(path)) return true
+    if (!isCurrent()) return false
+    const failure = await io.remove(path).then(() => undefined, (error: unknown) => error)
+    if (await io.exists(path)) throw failure ?? new Error('A recovered drawing could not leave Recently Deleted')
+    return true
   }
 
   /** Whether a write that failed did so because the device is full. */
@@ -643,7 +657,9 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     retainForRepair,
     listRecentlyDeleted,
     listRecentlyDeletedPhotos,
-    readRecentlyDeletedPhoto,
+    readRecoveryFile,
+    listMarksReturns,
+    marksReturnName,
     requireRoomFor,
     publishRecentlyDeleted,
     removeRecentlyDeleted,

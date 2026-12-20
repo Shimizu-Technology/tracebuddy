@@ -8,12 +8,15 @@ import { hasKeepsakeContent } from '../mobile/finishFindModel'
 import { drawingLessonById } from '../shared/lessons/drawingLessons'
 import type { DrawingLesson } from '../shared/lessons/drawingLessons'
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
+import { undatedDrawingTime } from '../mobile/practiceStorageModel'
 import { blankPracticeSource } from '../mobile/src/data/blankPage'
 import * as drawingWork from '../mobile/src/data/drawingWork'
 import { drawingCopy, newDrawing } from '../mobile/src/data/drawingSession'
-import { DrawingBackupError } from '../mobile/src/data/drawingBackupModel'
-import { drawingRestoreText } from '../mobile/src/data/drawingRestoreText'
+import { drawingRecordFileName } from '../mobile/src/data/drawingRecords'
+import * as drawingBackupModel from '../mobile/src/data/drawingBackupModel'
+import * as restoreText from '../mobile/src/data/drawingRestoreText'
 import { parseLessonProgress } from '../mobile/src/data/lessonAttempts'
+import * as libraryRecoveryText from '../mobile/src/data/libraryRecoveryText'
 import { isLibraryReplayRepairError, recentlyDeletedPhotoPrefix, recentlyDeletedPrefix } from '../mobile/src/data/libraryReplay'
 import { makePaperCopyDrawing } from '../mobile/src/data/paperCopyModel'
 import { makePaperKeepsake } from '../mobile/src/data/paperKeepsakeModel'
@@ -37,6 +40,8 @@ import { olderApp } from './older-app'
 import { createHookRuntime, loadHookModule, stubbedModules } from './paper-hook-harness'
 
 const { recentlyDeletedLabel, recentlyDeletedView, restoreMessage } = recentlyDeletedModel
+const { DrawingBackupError } = drawingBackupModel
+const { drawingRestoreText } = restoreText
 const passed: string[] = []
 const failed: string[] = []
 async function test(name: string, run: () => Promise<void> | void) {
@@ -62,12 +67,13 @@ const lessonDrawing = (strokes: number[], day = 1, more: Partial<SavedPracticeSe
   createdAt: `2026-01-0${day}T00:00:00.000Z`, updatedAt: `2026-01-0${day}T01:00:00.000Z`, strokes: strokes.map(ink), ...more,
 })
 const relaunch = (env: Env) => nativeEnv(env)
-const copyOf = (env: Env) => nativeEnv({ kv: new Map(env.kv), files: copyFiles(env.files) })
+const copyOf = (env: Env) => nativeEnv({ kv: new Map(env.kv), files: copyFiles(env.files), imageCleanup: env.imageCleanup })
 const live = async (env: Env) => (await withinTurns(env.galleryDrawings(), 'My drawings')).map(marks)
 const items = async (env: Env) => (await withinTurns(env.library.readRecentlyDeleted(), 'Recently Deleted')).items
 const kept = async (env: Env) => (await items(env)).map(({ session }) => marks(session))
 const stepOf = (env: Env) => parseLessonProgress(env.kv.get(learningProgressKey) ?? null).stepByLessonId[fish.id] ?? 0
-const itemFiles = (env: Env) => [...env.files.keys()].filter((uri) => uri.includes(recentlyDeletedPrefix) && !uri.includes(recentlyDeletedPhotoPrefix))
+const itemFiles = (env: Env) => [...env.files.keys()].filter((uri) =>
+  uri.startsWith(`${replayRoot}repair/${recentlyDeletedPrefix}`) && !uri.startsWith(`${replayRoot}repair/${recentlyDeletedPhotoPrefix}`))
 const photoCopies = (env: Env) => [...env.files.keys()].filter((uri) => uri.includes(recentlyDeletedPhotoPrefix))
 async function saveDrawing(env: Env, drawing: SavedPracticeSession) {
   assert.equal(await env.library.saveDrawing(drawing, openDrawingLease(drawing.sessionId, await env.library.readDrawing(drawing.sessionId))), 'saved')
@@ -434,8 +440,7 @@ const paperFile = `${docs}tracebuddy-keepsakes/paper.png`
 const chosenFile = `${docs}tracebuddy-uploads/chosen.png`
 const chosenPhoto = { uri: chosenFile, name: 'My photo', width: 80, height: 80 }
 /** A paper keepsake, a decorated copy that shares its photo, and a chosen photo that is drawn on. */
-async function photoDrawings() {
-  const env = nativeEnv()
+async function photoDrawings(env = nativeEnv()) {
   const otherPng = Buffer.from(png, 'base64')
   otherPng[19] = 7
   env.files.set(paperFile, png)
@@ -729,6 +734,20 @@ for (const [name, { setUp, run, before, after, step }] of Object.entries(interru
 const share = async (env: Env) => { await withinTurns(env.backupModule('').shareDrawingBackup({ width: 370, height: 564 }), 'backup'); return env.shared.at(-1)! }
 const restore = async (env: Env, json: string) => (await withinTurns(env.backupModule(json).pickAndRestoreDrawingBackup(), 'restore'))!
 
+async function reviewBackup(env: Env, json: string) {
+  const api = env.backupModule(json)
+  const { restoreTransfer } = loadHookModule<typeof import('../mobile/src/features/transfers/backupTransfer')>(
+    'mobile/src/features/transfers/backupTransfer.ts', {
+      '../../data/drawingBackup': api, '../../data/drawingBackupModel': drawingBackupModel,
+      '../../data/drawingRestoreText': restoreText, '../../data/libraryReplay': { isLibraryReplayRepairError },
+      '../../data/libraryRecoveryText': libraryRecoveryText,
+    },
+  )
+  const selection = (await api.pickDrawingBackup(() => true))!
+  const request = restoreTransfer(selection)
+  return { api, selection, request, decision: await request.prepare() }
+}
+
 await test('a backup has nothing from Recently Deleted, and an older one can’t bring it back', async () => {
   const env = nativeEnv()
   const cat = picture([1])
@@ -748,6 +767,384 @@ await test('a backup has nothing from Recently Deleted, and an older one can’t
   await env.library.restoreDeletedDrawing((await items(env))[0].key)
   const again = await restore(env, older)
   assert.deepEqual([again.recentlyDeleted, again.added, again.unchanged], [undefined, 0, 2])
+})
+
+await test('#109: permanent removal needs a fresh, separate decision and changes what a confirmed backup can restore', async () => {
+  const env = nativeEnv()
+  await saveDrawing(env, picture([1], { sessionId: 'cat' }))
+  const older = await share(env)
+  await env.library.deleteDrawing('cat')
+  const [item] = await items(env)
+  const target = { kind: 'drawing' as const, item }
+  const check = flowHarness()
+  const read = async (): Promise<RemovalTarget> => ({
+    title: 'Cat', kept: false,
+    remove: async (isCurrent) => await env.library.permanentlyRemoveDeleted(target, isCurrent) === 'removed' ? 'done' : 'changed',
+  })
+  await check.flow.open(read)
+  check.answer()
+  check.flow.cancel()
+  assert.equal(await check.flow.decide(), false)
+  assert.deepEqual(await kept(env), [[1]])
+  assert.equal((await restore(env, older)).recentlyDeleted, 1)
+  await check.flow.open(read)
+  check.answer()
+  assert.equal(await check.flow.decide(), true)
+  assert.deepEqual(await kept(relaunch(env)), [])
+  const api = env.backupModule(older)
+  const selected = (await api.pickDrawingBackup(() => true))!
+  assert.equal(await api.restoreDrawingBackup(selected.backup, () => false), null)
+  assert.deepEqual(await live(env), [])
+  assert.equal((await api.restoreDrawingBackup(selected.backup, () => true))?.added, 1)
+  assert.equal((await restore(env, older)).unchanged, 1)
+  assert.deepEqual(await live(env), [[1]])
+})
+
+await test('#109: a backup confirmation queued before the unlink expires even if the file was already picked', async () => {
+  const env = nativeEnv()
+  await saveDrawing(env, picture([1], { sessionId: 'cat' }))
+  const older = await share(env)
+  await env.library.deleteDrawing('cat')
+  const [item] = await items(env)
+  const { api, selection, request, decision } = await reviewBackup(env, older)
+  let atUnlink!: () => void
+  let resume!: () => void
+  const unlink = new Promise<void>((resolve) => { atUnlink = resolve })
+  const paused = new Promise<void>((resolve) => { resume = resolve })
+  const remove = env.fileSystem.deleteAsync
+  env.fileSystem.deleteAsync = async (uri) => {
+    if (uri.endsWith(item.key)) { atUnlink(); await paused }
+    await remove(uri)
+  }
+  const removing = env.library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true)
+  await withinTurns(unlink, 'removal arrives at unlink')
+  let committed = false
+  const importing = Promise.resolve(decision.execute(() => { committed = true; return true }))
+  const rejected = assert.rejects(importing, (error) => {
+    assert.ok(error instanceof api.DrawingRestoreNeedsConfirmation)
+    assert.deepEqual(request.failure(error), {
+      title: 'Confirm the restore again',
+      detail: 'A drawing was removed from Recently Deleted. Choose the backup again to review what could come back.',
+    })
+    return true
+  })
+  resume()
+  assert.equal(await removing, 'removed')
+  await rejected
+  assert.equal(committed, false)
+  assert.deepEqual(await live(env), [])
+  assert.equal((await api.restoreDrawingBackup(selection.backup, () => true))?.added, 1)
+})
+
+await test('#109: a temporary photo-read stop asks to retry the same backup without removing a readable recovery record', async () => {
+  const env = nativeEnv()
+  env.files.set(chosenFile, png)
+  const drawing = picture([], {
+    sessionId: 'legacy-retry-photo', createdAt: undatedDrawingTime, updatedAt: undatedDrawingTime,
+    source: { ...source, kind: 'upload', drawingId: 'my-photo', uploadedImage: chosenPhoto },
+  })
+  await saveDrawing(env, drawing)
+  const older = await share(env)
+  await env.library.deleteDrawing(drawing.sessionId)
+  env.faults.readFails = (uri) => uri === chosenFile
+  await assert.rejects(env.fileSystem.readAsStringAsync(chosenFile))
+  const { items, unreadable } = await env.library.readRecentlyDeleted()
+  assert.deepEqual([items.map(({ photo }) => photo), unreadable], [['available'], 0])
+  const { request } = await reviewBackup(env, older)
+  // #192 throws this reason for an uncertain photo match without an unreadable recovery record.
+  const receipt = request.failure(new DrawingBackupError('unreadable-deleted'))
+  assert.deepEqual(receipt, {
+    title: 'Could not restore drawings',
+    detail: 'Nothing was restored. A photo couldn’t be read. Try the same backup again.',
+  })
+  assert.doesNotMatch(receipt.detail, /remove|Recently Deleted/i)
+  env.faults.readFails = undefined
+  assert.equal((await restore(env, older)).recentlyDeleted, 1)
+})
+
+await test('#109: a stop at any removal write leaves the reviewed copy intact or gone, with shared photos still usable', async () => {
+  const testDevice = nativeEnv({ kv: new Map(), files: new Map(), imageCleanup: true })
+  const { env, photos } = await photoDrawings(testDevice)
+  const shared = { stickerId: 'shared', label: 'Paper photo', kind: 'image' as const, x: 5, y: 5, width: 90, height: 90, rotation: 0, opacity: 1, uri: paperFile }
+  const chosen = (await env.library.readDrawing('chosen'))!
+  await saveDrawing(env, { ...chosen, stickers: [shared] })
+  await env.library.deleteDrawing('chosen')
+  await env.library.deleteDrawing('paper')
+  const [item] = (await items(env)).filter(({ session }) => session.sessionId === 'chosen')
+  const file = itemFiles(env).find((uri) => uri.endsWith(item.key))!
+  const other = file.replace(/\.json$/, '.again.json')
+  const payload = JSON.parse(env.files.get(file)!)
+  payload.deleted.at = '2026-01-01T00:00:00.000Z'
+  env.files.set(other, JSON.stringify(payload))
+  const target = { kind: 'drawing' as const, item }
+  const points = new Set<string>()
+  for (const kind of ['stops', 'one write fails', 'unlink loses its answer'] as const) {
+    for (let at = 1; at <= 20; at += 1) {
+      const device = copyOf(env)
+      let writes = 0
+      const failed = (uri: string) => {
+        writes += 1
+        if (writes === at) points.add(uri)
+        return kind === 'stops' ? writes >= at : writes === at
+      }
+      if (kind === 'unlink loses its answer') {
+        const remove = device.fileSystem.deleteAsync
+        device.fileSystem.deleteAsync = async (uri) => {
+          await remove(uri)
+          if (failed(uri)) throw new Error('Unlink landed before reporting a failure')
+        }
+      } else Object.assign(device.faults, { writeFails: failed, setFails: failed, removeFails: failed, copyFails: failed })
+      if (await device.library.permanentlyRemoveDeleted(target, () => true).catch(() => 'interrupted') === 'removed') {
+        assert.equal(device.files.has(file), false)
+      }
+      // #186 sees these exact repair names. Once the reviewed file has left, the earlier copy can't be revealed.
+      const committed = !device.files.has(file)
+      if (committed) assert.equal(device.files.has(other), false)
+      const next = relaunch(device)
+      assert.deepEqual(idsOf((await items(next)).map(({ session }) => session)), committed ? ['paper'] : ['chosen', 'paper'])
+      assert.equal(await olderApp(next).native.previousWorkStorage.readPreviousWorkSession('chosen'), null)
+      await sweepPhotos(next)
+      assert.equal(next.files.get(paperFile), photos.get(paperFile))
+      assert.equal(next.files.has(chosenFile), !committed)
+      assert.equal(photoCopies(next).length, committed ? 1 : 2)
+      if (writes < at) break
+      assert.ok(at < 20, 'all removal writes were visited')
+    }
+  }
+  assert.ok(points.has(file) && points.has(other) && points.has(chosenFile) && photoCopies(env).some((path) => points.has(path)))
+})
+
+await test('#109: removal follows either #108 recovery name, removes only an unfinished archive, and leaves a picture that is back, edited or not', async () => {
+  const { env, uri } = await lessonWithPhotos()
+  await env.library.deleteDrawing(slotId)
+  const [item] = await items(env)
+  const [base] = itemFiles(env)
+  const again = base.replace(/\.json$/, '.again.json')
+  const original = env.files.get(base)!
+  const newer = lessonDrawing([9], 2)
+  await saveLesson(env, newer, 3)
+  const revision = { ...item.session, updatedAt: new Date(Date.parse(item.session.updatedAt) + 1).toISOString() }
+  const planned = { ...revision, sessionId: lessonArchiveId(revision) }
+  const archiveFile = recordRoot + drawingRecordFileName(planned.sessionId)
+  const marked = JSON.parse(original)
+  marked.deleted.copy = planned.sessionId
+  for (const [oldFile, newFile] of [[base, again], [again, base]]) {
+    for (const phase of ['renamed', 'planned', 'staged', 'landed', 'edited', 'unreadable alias', 'new deletion'] as const) {
+      const testDevice = copyOf(env)
+      testDevice.files.delete(base)
+      testDevice.files.set(newFile, JSON.stringify(marked))
+      if (phase !== 'renamed') testDevice.files.set(oldFile, original)
+      const unlinks: string[] = []
+      if (phase === 'staged') {
+        testDevice.files.set(archiveFile + '.pending', JSON.stringify(planned))
+        const unlink = testDevice.fileSystem.deleteAsync
+        testDevice.fileSystem.deleteAsync = async (uri) => {
+          unlinks.push(uri)
+          await unlink(uri)
+        }
+      }
+      if (phase === 'landed') testDevice.files.set(archiveFile, JSON.stringify(planned))
+      if (phase === 'edited') testDevice.files.set(archiveFile, JSON.stringify({ ...planned, strokes: [ink(99)] }))
+      if (phase === 'unreadable alias') testDevice.faults.readFails = (uri) => uri === newFile
+      if (phase === 'new deletion') {
+        testDevice.files.delete(oldFile)
+        testDevice.files.set(newFile, JSON.stringify({ ...marked, deleted: { ...marked.deleted, at: new Date(Date.parse(item.deletedAt) + 5).toISOString() } }))
+      }
+      const target = { kind: 'drawing' as const, item: { ...item, key: oldFile.slice(oldFile.lastIndexOf('/') + 1) } }
+      if (phase === 'planned') {
+        const [current] = await items(relaunch(testDevice))
+        assert.ok(newFile.endsWith(current.key), 'a relaunch keeps the copy plan whichever name holds it')
+      }
+      const removal = await testDevice.library.permanentlyRemoveDeleted(target, () => true)
+      const changed = phase === 'unreadable alias' || phase === 'new deletion'
+      assert.equal(removal, changed ? 'changed' : 'removed', `${phase} from ${target.item.key}`)
+      if (phase === 'staged') {
+        const archiveUnlink = unlinks.indexOf(archiveFile + '.pending')
+        assert.ok(archiveUnlink >= 0 && archiveUnlink < unlinks.indexOf(oldFile),
+          'startup settlement leaves both recovery names intact until the approved removal clears the unfinished write')
+        assert.ok(unlinks.indexOf(oldFile) < unlinks.indexOf(newFile), 'the name that holds the plan goes last')
+      }
+      if (changed) {
+        assert.ok(testDevice.files.has(newFile))
+      } else {
+        assert.equal(testDevice.files.has(archiveFile + '.pending'), false)
+        assert.deepEqual(itemFiles(testDevice), [])
+        const reopened = relaunch(testDevice)
+        const there = phase === 'landed' ? [1, 2] : phase === 'edited' ? [99] : undefined
+        assert.deepEqual(marks(await reopened.library.readDrawing(planned.sessionId)), there, phase)
+        if (there) assert.ok(reopened.files.has(uri), 'with its photo')
+        assert.deepEqual(await kept(reopened), [])
+      }
+      assert.deepEqual([marks(await testDevice.library.readDrawing(slotId)), stepOf(testDevice)], [[9], 3])
+    }
+  }
+})
+
+await test('#109: every stop while removing a #108 archive leaves its plan intact or retires both names and the archive', async () => {
+  const { env } = await lessonWithPhotos()
+  await env.library.deleteDrawing(slotId)
+  const [item] = await items(env)
+  const [base] = itemFiles(env)
+  const again = base.replace(/\.json$/, '.again.json')
+  const archived = { ...item.session, sessionId: lessonArchiveId(item.session) }
+  const archiveFile = recordRoot + drawingRecordFileName(archived.sessionId)
+  const marked = JSON.parse(env.files.get(base)!)
+  marked.deleted.copy = archived.sessionId
+  env.files.set(again, JSON.stringify(marked))
+  env.files.set(archiveFile + '.pending', JSON.stringify(archived))
+  await saveLesson(env, lessonDrawing([9], 2), 3)
+  const target = { kind: 'drawing' as const, item }
+  const points = new Set<string>()
+  for (const kind of ['stops', 'one unlink fails'] as const) {
+    for (let at = 1; at <= 20; at += 1) {
+      const device = copyOf(env)
+      let writes = 0
+      device.faults.removeFails = (uri) => {
+        writes += 1
+        if (writes === at) points.add(uri)
+        return kind === 'stops' ? writes >= at : writes === at
+      }
+      await device.library.permanentlyRemoveDeleted(target, () => true).catch(() => undefined)
+      const committed = !device.files.has(again)
+      if (committed) {
+        assert.deepEqual(itemFiles(device), [])
+        assert.equal(device.files.has(archiveFile + '.pending'), false)
+      }
+      const reopened = relaunch(device)
+      assert.deepEqual(await kept(reopened), committed ? [] : [[1, 2]], `${kind} at ${at}`)
+      if (!committed) assert.equal(await reopened.library.permanentlyRemoveDeleted(target, () => true), 'removed')
+      assert.deepEqual([await reopened.library.readDrawing(archived.sessionId), marks(await reopened.library.readDrawing(slotId)), stepOf(reopened)], [null, [9], 3])
+      if (writes < at) break
+      assert.ok(at < 20, 'all archive removal writes were visited')
+    }
+  }
+  for (const name of [base, again, archiveFile + '.pending']) assert.ok(points.has(name), name)
+})
+
+await test('#108, #109: Remove for good stopped at any write never takes a lesson picture that is back, or its photo', async () => {
+  const { env, uri } = await lessonWithPhotos()
+  await env.library.deleteDrawing(slotId)
+  const [item] = await items(env)
+  const [base] = itemFiles(env)
+  const again = base.replace(/\.json$/, '.again.json')
+  const archived = { ...item.session, sessionId: lessonArchiveId(item.session), strokes: [ink(5)] }
+  const marked = JSON.parse(env.files.get(base)!)
+  marked.deleted.copy = archived.sessionId
+  await saveLesson(env, lessonDrawing([9], 2), 3)
+  for (const [planFile, oldFile] of [[base, again], [again, base]]) {
+    const start = copyOf(env)
+    start.files.set(oldFile, env.files.get(base)!)
+    start.files.set(planFile, JSON.stringify(marked))
+    start.files.set(recordRoot + drawingRecordFileName(archived.sessionId), JSON.stringify(archived))
+    start.files.delete(uri) // The released app took it, so the picture needs the copy that is kept here.
+    const stopped = new Set<boolean>()
+    for (const kind of ['stops', 'one write fails'] as const) {
+      for (let at = 1; at <= 30; at += 1) {
+        const device = copyOf(start)
+        const writes = inject(device, kind, at)
+        const removed = await device.library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true).catch(() => 'failed')
+        stopped.add(removed === 'removed')
+        const next = relaunch(device)
+        assert.deepEqual([(await live(next)).sort(), await kept(next), next.files.get(uri), stepOf(next)], [[[5], [9]], [], png, 3], `${kind} at ${at}, plan in ${planFile}`)
+        if (writes() < at) break
+        assert.ok(at < 30)
+      }
+    }
+    assert.deepEqual([...stopped].sort(), [false, true])
+  }
+})
+
+await test('#109: unreadable recovery files can be removed one at a time, allowing a confirmed import', async () => {
+  const env = nativeEnv()
+  await saveDrawing(env, picture([1], { sessionId: 'cat' }))
+  await saveDrawing(env, picture([2], { sessionId: 'dog' }))
+  const older = await share(env)
+  await env.library.deleteDrawing('cat')
+  await env.library.deleteDrawing('dog')
+  const cat = (await items(env)).find(({ session }) => session.sessionId === 'cat')!
+  const file = itemFiles(env).find((uri) => uri.endsWith(cat.key))!
+  for (const fault of ['invalid JSON', 'read error']) {
+    const device = copyOf(env)
+    if (fault === 'invalid JSON') device.files.set(file, '{torn')
+    else device.faults.readFails = (uri) => uri === file
+    const list = await device.library.readRecentlyDeleted()
+    assert.deepEqual([list.unreadableKeys, list.items.map(({ session }) => session.sessionId)], [[cat.key], ['dog']], fault)
+    await assert.rejects(restore(device, older), (error) => error instanceof DrawingBackupError && error.reason === 'unreadable-deleted')
+    const target = { kind: 'unreadable' as const, key: cat.key }
+    assert.equal(await device.library.permanentlyRemoveDeleted(target, () => false), 'revoked')
+    assert.ok(device.files.has(file))
+    assert.equal(await device.library.permanentlyRemoveDeleted(target, () => true), 'removed')
+    assert.equal(device.files.has(file), false)
+    assert.deepEqual(await kept(relaunch(device)), [[2]])
+    const result = await restore(device, older)
+    assert.deepEqual([result.added, result.recentlyDeleted, await live(device)], [1, 1, [[1]]])
+  }
+  assert.equal(await env.library.permanentlyRemoveDeleted({ kind: 'unreadable', key: cat.key }, () => true), 'changed', 'a readable item cannot be removed through the unreadable-file action')
+})
+
+await test('#109: only a lost mirrored photo and remaining drawing marks allow the fallback', async () => {
+  const { env } = await photoDrawings()
+  const interruptedDelete = copyOf(env)
+  await env.library.deleteDrawing('paper')
+  await env.library.deleteDrawing('chosen')
+  const [withPhoto, photoOnly] = ['chosen', 'paper'].map((id) => itemFiles(env).find((file) => env.files.get(file)?.includes(`"sessionId":"${id}"`))!)
+  const initial = (await items(env)).find(({ key }) => withPhoto.endsWith(key))!
+  assert.equal(initial.photo, 'available')
+  assert.equal(await env.library.restoreDeletedDrawing(initial.key, { item: initial, isCurrent: () => true }), 'changed')
+  for (const path of photoCopies(env)) env.files.delete(path)
+  env.files.delete(paperFile)
+  env.files.delete(chosenFile)
+  // A stop after publishing the recovery file can leave this exact drawing in My drawings too.
+  interruptedDelete.files.set(withPhoto, env.files.get(withPhoto)!)
+  interruptedDelete.files.delete(chosenFile)
+  const [duplicate] = await items(interruptedDelete)
+  assert.equal(duplicate.photo, 'marks-only')
+  assert.equal(await interruptedDelete.library.restoreDeletedDrawing(duplicate.key, { item: duplicate, isCurrent: () => true }), 'restored')
+  assert.deepEqual([drawingImageUris(await interruptedDelete.library.readDrawing('chosen')), await kept(interruptedDelete)], [[], []])
+  const device = relaunch(env)
+  const list = await items(device)
+  const chosen = list.find(({ key }) => withPhoto.endsWith(key))!
+  const paper = list.find(({ key }) => photoOnly.endsWith(key))!
+  assert.equal(chosen.photo, 'marks-only')
+  assert.equal(paper.photo, 'lost')
+  assert.equal(await device.library.restoreDeletedDrawing(chosen.key), 'photo-lost')
+  assert.equal(await device.library.restoreDeletedDrawing(paper.key, { item: paper, isCurrent: () => true }), 'photo-lost')
+  assert.equal(await device.library.restoreDeletedDrawing(chosen.key, { item: chosen, isCurrent: () => false }), 'changed')
+  assert.equal(await device.library.restoreDeletedDrawing(chosen.key, { item: chosen, isCurrent: () => true }), 'restored')
+  const next = relaunch(device)
+  const drawing = await next.library.readDrawing('chosen')
+  assert.deepEqual([marks(drawing), drawingImageUris(drawing), idsOf((await items(next)).map(({ session }) => session))], [[3], [], ['paper']])
+  assert.equal(await next.library.permanentlyRemoveDeleted({ kind: 'drawing', item: paper }, () => true), 'removed')
+  assert.deepEqual(await kept(next), [])
+})
+
+await test('#109: interrupted marks-only restore keeps the lesson in one place and never writes the discarded photo reference', async () => {
+  const { env, uri } = await lessonWithPhotos()
+  await env.library.deleteDrawing(slotId)
+  const [photo] = photoCopies(env)
+  env.files.delete(uri)
+  env.files.delete(photo)
+  const [item] = await items(env)
+  for (const kind of ['stops', 'one write fails', 'a move loses its answer'] as const) {
+    const states = new Set<string>()
+    for (let at = 1; at <= 30; at += 1) {
+      const device = copyOf(env)
+      const writes = inject(device, kind, at)
+      await device.library.restoreDeletedDrawing(item.key, { item, isCurrent: () => true }).catch(() => undefined)
+      const next = relaunch(device)
+      const restored = await next.library.readDrawing(slotId)
+      const recovery = await kept(next)
+      assert.deepEqual(recovery, restored ? [] : [[1, 2]], `${kind} at ${at}`)
+      assert.equal(stepOf(next), restored ? 2 : 0)
+      assert.equal(next.files.has(uri), false)
+      if (restored) assert.deepEqual([marks(restored), drawingImageUris(restored)], [[1, 2], []])
+      states.add(restored ? 'restored' : 'kept')
+      if (writes() < at) break
+      assert.ok(at < 30, 'all marks-only restore writes were visited')
+    }
+    assert.ok(states.has('restored'))
+    if (kind === 'stops') assert.ok(states.has('kept'))
+  }
 })
 
 await test('a lesson in Recently Deleted is matched in both of its forms, and its step stays out too', async () => {
@@ -836,13 +1233,52 @@ await test('while something in Recently Deleted can’t be read, a backup restor
     for (const file of damaged) device.files.set(file, '{torn')
     for (const json of [older, JSON.stringify({ ...stepOnly, images: [] })]) {
       const before = JSON.stringify([[...device.kv], [...device.files]].map((entries) => entries.filter(([key]) => !key.includes('picked-'))))
-      const error = await restore(device, json).then(() => null, (cause: unknown) => cause)
+      const { request, decision } = await reviewBackup(device, json)
+      const error = await Promise.resolve(decision.execute(() => true)).then(() => null, (cause: unknown) => cause)
       assert.ok(error instanceof DrawingBackupError && error.reason === 'unreadable-deleted', String(error))
+      assert.deepEqual(request.failure(error), {
+        title: 'Could not restore drawings',
+        detail: 'Nothing was restored. Open Recently Deleted in Grown-ups. Try again there, or remove the unreadable drawing before you restore this backup.',
+      })
       assert.equal(JSON.stringify([[...device.kv], [...device.files]].map((entries) => entries.filter(([key]) => !key.includes('picked-')))), before, 'nothing is written')
       assert.deepEqual([await live(device), stepOf(device)], [[], 0])
     }
   }
   assert.equal((await restore(env, older)).recentlyDeleted, 2, 'a complete list is left out as before')
+})
+
+await test('#109: a repeated delete cannot overwrite an unreadable recovery file', async () => {
+  const env = nativeEnv()
+  const drawing = picture([1], { sessionId: 'cat' })
+  await saveDrawing(env, drawing)
+  await env.library.deleteDrawing(drawing.sessionId)
+  const [file] = itemFiles(env)
+  const other = file.replace(/\.json$/, '.again.json')
+  env.files.set(other, env.files.get(file)!)
+  const before = [env.files.get(file), env.files.get(other)]
+  env.faults.readFails = (uri) => uri === file || uri === other
+  await saveDrawing(env, drawing)
+  await assert.rejects(env.library.deleteDrawing(drawing.sessionId), /An earlier recovery copy could not be read/)
+  assert.deepEqual([env.files.get(file), env.files.get(other)], before)
+  assert.deepEqual(marks(await env.library.readDrawing(drawing.sessionId)), [1])
+})
+
+await test('#109: reopening retires a leftover marks-only plan after its recovery file is gone', async () => {
+  const { env, uri } = await lessonWithPhotos()
+  await env.library.deleteDrawing(slotId)
+  const [mirror] = photoCopies(env)
+  env.files.delete(uri)
+  env.files.delete(mirror)
+  const [item] = await items(relaunch(env))
+  const plan = `${replayRoot}repair/deleted-marks-return-${item.key}`
+  env.faults.removeFails = (path) => path === plan
+  await assert.rejects(env.library.restoreDeletedDrawing(item.key, { item, isCurrent: () => true }))
+  assert.equal(env.files.has(plan), true, 'the interrupted unlink left the actual marks-only plan behind')
+  assert.deepEqual(itemFiles(env), [], 'the recovery item is already gone')
+  const next = relaunch(env)
+  assert.deepEqual(await kept(next), [])
+  assert.equal(next.files.has(plan), false)
+  assert.deepEqual([marks(await next.library.readDrawing(slotId)), stepOf(next), next.files.has(uri)], [[1, 2], 2, false])
 })
 
 await test('1.x Clear drawing: a save that starts while the page is taken away can’t bring it back, and runs again if Clear fails', async () => {
@@ -954,25 +1390,47 @@ await test('a drawing that is still in My drawings stays usable when its kept ph
   await saveDrawing(next, picture([6]))
 })
 
-/** The real screen over this device, once its list has loaded. `press` taps the first Restore as often as `taps` says. */
-async function openRecentlyDeleted(env: Env) {
+function mountRecentlyDeleted(env: Env, width = 390, height = 844, fontScale = 1) {
   const alerts: string[][] = []
   const runtime = createHookRuntime()
+  let onAppState: ((state: string) => void) | undefined
+  const { useRemovalCheck } = loadHookModule<typeof import('../mobile/src/features/drawings/useRemovalCheck')>('mobile/src/features/drawings/useRemovalCheck.ts', {
+    react: runtime.React, './removalFlow': removalFlow,
+    'react-native': { AppState: { addEventListener(_event: string, listener: (state: string) => void) {
+      onAppState = listener
+      return { remove() { onAppState = undefined } }
+    } } },
+  })
   const { default: Screen } = loadHookModule<typeof import('../mobile/src/features/drawings/RecentlyDeletedScreen')>('mobile/src/features/drawings/RecentlyDeletedScreen.tsx', stubbedModules({
     react: runtime.React, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
     'expo-router': { router: {}, useFocusEffect: (effect: () => void) => runtime.React.useEffect(effect, [effect]) }, 'expo-router/react-navigation': { usePreventRemove() {} },
     'react-native': {
       ActivityIndicator: 'ActivityIndicator', Alert: { alert: (...text: string[]) => { alerts.push(text) } }, FlatList: 'FlatList',
-      StyleSheet: { create: (styles: unknown) => styles }, View: 'View', useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }),
+      StyleSheet: { create: (styles: unknown) => styles }, View: 'View', useWindowDimensions: () => ({ width, height, fontScale }),
     },
     'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
     '../../data/drawingLibrary': { ...env.library, isLibraryReplayRepairError },
     '../../ui/Button': { Button: 'Button' }, '../../ui/PageHeader': { PageHeader: 'PageHeader' }, '../../ui/Text': { Text: 'Text' }, '../../ui/theme': { theme },
     './DrawingThumbnail': { DrawingThumbnail: 'DrawingThumbnail' }, './drawingsModel': { drawingsGridLayout }, './recentlyDeletedModel': recentlyDeletedModel,
+    './RemovalSheet': { RemovalSheet: 'RemovalSheet' }, './removalFlow': removalFlow, './useRemovalCheck': { useRemovalCheck },
   }))
-  const turns = async (until: () => boolean) => { for (let turn = 0; turn < 2000 && !until(); turn += 1) await new Promise<void>((resolve) => setImmediate(resolve)) }
-  const list = () => flatten(runtime.render(Screen as () => unknown)).find(({ type }) => type === 'FlatList')!.props as { data: unknown[]; renderItem: (row: { item: unknown }) => unknown }
-  list()
+  const turns = async (until: () => boolean) => {
+    for (let turn = 0; turn < 2000 && !until(); turn += 1) await new Promise<void>((resolve) => setImmediate(resolve))
+    assert.ok(until(), 'screen state settled')
+  }
+  const tree = () => flatten(runtime.render(Screen))
+  const list = () => tree().find(({ type }) => type === 'FlatList')!.props as {
+    data: RecentlyDeletedRow[]
+    renderItem: (row: { item: RecentlyDeletedRow }) => unknown
+    ListHeaderComponent: unknown
+    ListEmptyComponent: unknown
+  }
+  const sheet = () => tree().find(({ type }) => type === 'RemovalSheet')!.props as unknown as Parameters<typeof import('../mobile/src/features/drawings/RemovalSheet').RemovalSheet>[0]
+  return { alerts, list, sheet, turns, appState: (state: string) => onAppState?.(state) }
+}
+/** Its list has loaded. `press` taps the first Restore as often as `taps` says, and waits for what it says. */
+async function openRecentlyDeleted(env: Env) {
+  const { alerts, list, turns } = mountRecentlyDeleted(env)
   await turns(() => list().data.length === 1)
   const press = async (taps = 1) => {
     const { renderItem, data } = list()
@@ -982,6 +1440,60 @@ async function openRecentlyDeleted(env: Env) {
   }
   return { alerts, press }
 }
+type RecentlyDeletedRow = import('../mobile/src/data/recentlyDeleted').RecentlyDeletedItem
+
+await test('#109: the screen offers only eligible actions, and labels approval controls for the reviewed item', async () => {
+  const { env } = await photoDrawings()
+  for (const id of ['chosen', 'paper', 'copy']) await env.library.deleteDrawing(id)
+  env.files.delete(chosenFile)
+  env.files.delete(paperFile)
+  for (const file of photoCopies(env)) env.files.delete(file)
+  const copyFile = itemFiles(env).find((uri) => JSON.parse(env.files.get(uri)!).session.sessionId === 'copy')!
+  env.files.set(copyFile, '{torn')
+  const screen = mountRecentlyDeleted(relaunch(env), 390, 844, 2)
+  const { list, sheet, turns } = screen
+  await turns(() => list().data.length === 2)
+  const buttonOn = (id: string, label: string) => flatten(list().renderItem({ item: list().data.find(({ session }) => session.sessionId === id)! }))
+    .find(({ type, props }) => type === 'Button' && props.label === label)?.props
+  const press = (view: { onPress?: unknown } | undefined) => {
+    assert.equal(typeof view?.onPress, 'function')
+    ;(view!.onPress as () => void)()
+  }
+  const answer = async (expected: string) => {
+    const { check, action } = sheet()
+    assert.equal(action, expected)
+    await turns(() => check.flow.state.step === 'question')
+    const state = check.flow.state
+    if (state.step !== 'question') throw new Error('Expected a question')
+    check.flow.answer(state.question.id, state.question.answer)
+    assert.equal(sheet().check.state.step, 'decide')
+    return check.flow
+  }
+  assert.equal(buttonOn('paper', 'Restore marks without the photo'), undefined)
+  assert.equal(buttonOn('paper', 'Restore'), undefined)
+  const remove = buttonOn('paper', 'Remove for good')
+  assert.match(String(remove?.accessibilityLabel), /Remove .* for good, deleted:/)
+  press(remove)
+  const removing = await answer('remove-forever')
+  assert.equal(removing.state.step, 'decide')
+  screen.appState('background')
+  assert.equal(await removing.decide(), false)
+  assert.equal(list().data.length, 2)
+
+  const marks = buttonOn('chosen', 'Restore marks without the photo')
+  assert.match(String(marks?.accessibilityLabel), /Restore marks without the photo for My photo, deleted:/)
+  press(marks)
+  assert.equal(await (await answer('restore-marks')).decide(), true)
+  assert.equal(list().data.length, 1)
+  assert.deepEqual(drawingImageUris(await env.library.readDrawing('chosen')), [])
+
+  const unreadable = flatten(list().ListHeaderComponent).find(({ props }) => props.label === 'Remove unreadable drawing')
+  press(unreadable?.props)
+  const discarding = await answer('remove-unreadable')
+  assert.equal(await discarding.decide(), true)
+  assert.equal(env.files.has(copyFile), false)
+  assert.equal(list().data[0].session.sessionId, 'paper')
+})
 
 await test('after a Restore that failed at its last step, the message says where the drawing really is', async () => {
   for (const how of ['finishes', 'fails before the write', 'stays unknown'] as const) {
@@ -1093,7 +1605,7 @@ await test('Recently Deleted says what it is doing in every state, and what to d
   assert.deepEqual([after.items.length, after.unreadable, env.files.get(file)], [0, 1, '{torn'])
 })
 
-function sheetIn(os: 'ios' | 'android', state: RemovalState, cancel: () => void, action: 'delete' | 'start-over' | 'clear' = 'delete') {
+function sheetIn(os: 'ios' | 'android', state: RemovalState, cancel: () => void, action: removalFlow.RemovalAction = 'delete') {
   const runtime = createHookRuntime()
   const exports = loadHookModule<typeof import('../mobile/src/features/drawings/RemovalSheet')>('mobile/src/features/drawings/RemovalSheet.tsx', {
     react: runtime.React, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
@@ -1196,23 +1708,102 @@ await test('at 320 to 1280 px and up to the largest text, the check’s buttons 
         : jsx((node as Shown).type === 'Fragment' ? 'View' : (node as Shown).type, { ...(node as Shown).props, children: asButtons((node as Shown).props.children) }) : null
   for (const width of [320, 390, 844, 1280]) {
     for (const fontScale of [1, 2, 3.12]) {
-      for (const state of sheetStates) {
-        const content = flatten(sheetIn('ios', state, () => undefined)).find(({ type }) => type === 'ScrollView')!.props
+      const decisions = ['remove-forever', 'remove-unreadable', 'restore-marks'] as const
+      for (const [action, state] of [
+        ...sheetStates.map((state) => ['delete', state] as const),
+        ...decisions.map((action) => [action, { step: 'decide', title: 'A very long name for a drawing of a butterfly', kept: false }] as const),
+      ]) {
+        const content = flatten(sheetIn('ios', state, () => undefined, action)).find(({ type }) => type === 'ScrollView')!.props
         const sheetWidth = Math.min(width, 560) - theme.space.md * 2
         const body = jsx('View', { style: [content.contentContainerStyle], children: asButtons(content.children) })
         for (const target of targets(layout(body, sheetWidth, { fontScale, open: [] })).filter(({ label }) => label !== 'undefined')) {
-          const at = `${state.step}, ${target.label}, ${width} px at ${fontScale}x`
+          const at = `${action} ${state.step}, ${target.label}, ${width} px at ${fontScale}x`
           assert.ok(target.width >= theme.target.adult && target.height >= theme.target.adult, `${at}: ${target.width} x ${target.height}`)
           assert.ok(target.x >= 0 && target.x + target.width <= sheetWidth + 0.5, `${at}: inside the sheet`)
         }
       }
       const { columns, tileWidth, thumbnailSide } = drawingsGridLayout(width, fontScale)
       assert.ok(columns * tileWidth + theme.space.md * (columns - 1) + theme.space.lg * 2 <= width + 0.5 && thumbnailSide <= tileWidth)
-      const tile = jsx('View', { style: { width: tileWidth, padding: theme.space.sm }, children: Button({ label: 'Restore', reserveLabel: 'Restoring…', style: { alignSelf: 'stretch', paddingHorizontal: theme.space.sm } }) })
-      const [button] = targets(layout(tile, tileWidth, { fontScale, open: [] }))
-      assert.ok(button.height >= theme.target.adult && button.width <= tileWidth, `Restore, ${width} px at ${fontScale}x`)
+      const tile = jsx('View', { style: { width: tileWidth, padding: theme.space.sm }, children:
+        ['Restore', removalFlow.removalText['restore-marks'].action, removalFlow.removalText['remove-forever'].action].map((label) =>
+          Button({ label, style: { alignSelf: 'stretch', paddingHorizontal: theme.space.sm } })),
+      })
+      for (const button of targets(layout(tile, tileWidth, { fontScale, open: [] }))) {
+        assert.ok(button.height >= theme.target.adult && button.width <= tileWidth, `${button.label}, ${width} px at ${fontScale}x`)
+      }
     }
   }
+})
+
+await test('#109: removal warnings explain old backups and the marks decision explains photo loss', () => {
+  for (const action of ['remove-forever', 'remove-unreadable', 'restore-marks'] as const) {
+    const root = sheetIn('ios', { step: 'decide', title: 'Cat', kept: false }, () => undefined, action)
+    const text = textOf(root)
+    assert.match(text, action === 'restore-marks' ? /Missing photos will be left out/ : /older backup could bring/)
+    assert.doesNotMatch(text, /Nothing is drawn on it, so it won’t be in Recently Deleted/)
+    assert.ok(flatten(root).some(({ props }) => props.label === 'Cancel'))
+  }
+  const notice = recentlyDeletedView({ items: [], unreadable: 1 })
+  assert.ok(notice.kind === 'failed' && notice.unreadable && /remove an unreadable drawing/.test(notice.detail))
+})
+
+await test('#109: the recovery sheets give the right next step after a failure, full device or stale decision', () => {
+  for (const [action, title] of [
+    ['remove-forever', 'Couldn’t finish removing this drawing'],
+    ['remove-unreadable', 'Couldn’t finish removing the unreadable drawing'],
+    ['restore-marks', 'Couldn’t finish restoring the marks'],
+  ] as const) {
+    for (const [problem, heading, detail] of [
+      ['failed', title, 'Go back to Recently Deleted to see what’s still there.'],
+      ['full', 'This device is full', 'Free up some space, then try again.'],
+      ['changed', 'Recently Deleted changed', 'Go back and check the list before you try again.'],
+    ] as const) {
+      const tree = sheetIn('ios', { step: 'problem', problem }, () => undefined, action)
+      const visible = flatten(tree).filter(({ type }) => type === 'Text').map(({ props }) => props.children)
+      assert.deepEqual(visible, [heading, detail], `${action} ${problem}`)
+    }
+  }
+})
+
+await test('#108, #109: marks-only restore makes a picture of a lesson that moved on, and says what to do when another drawing has its place', async () => {
+  const decideMarks = async (env: Env) => {
+    const { alerts, list, sheet, turns } = mountRecentlyDeleted(relaunch(env))
+    await turns(() => list().data.length === 1)
+    const [item] = list().data
+    const restoreMarks = flatten(list().renderItem({ item })).find(({ props }) => props.label === 'Restore marks without the photo')
+    assert.ok(restoreMarks)
+    ;(restoreMarks.props.onPress as () => void)()
+    const { flow } = sheet().check
+    await turns(() => flow.state.step === 'question')
+    const state = flow.state
+    if (state.step !== 'question') throw new Error('Expected a question')
+    flow.answer(state.question.id, state.question.answer)
+    return { item, alerts, sheet, done: await flow.decide() }
+  }
+  const { env, uri } = await lessonWithPhotos()
+  await env.library.deleteDrawing(slotId)
+  env.kv.set(learningProgressKey, JSON.stringify({ ...parseLessonProgress(env.kv.get(learningProgressKey)!), stepByLessonId: { [fish.id]: 3 } }))
+  env.files.delete(uri)
+  for (const mirror of photoCopies(env)) env.files.delete(mirror)
+  const lesson = await decideMarks(env)
+  assert.equal(lesson.done, true)
+  lesson.sheet().onClosed!()
+  const copied = restoreMessage(lesson.item, 'copied')
+  assert.deepEqual(lesson.alerts, [[copied.title, copied.detail]])
+  assert.deepEqual([await env.library.readDrawing(slotId), stepOf(env), await live(env), await kept(env)], [null, 3, [[1, 2]], []])
+
+  const other = (await photoDrawings()).env
+  await other.library.deleteDrawing('chosen')
+  other.files.delete(chosenFile)
+  for (const mirror of photoCopies(other)) other.files.delete(mirror)
+  await saveDrawing(other, picture([8], { sessionId: 'chosen' }))
+  const taken = await decideMarks(other)
+  assert.equal(taken.done, false)
+  const tree = sheetIn('ios', taken.sheet().check.state, () => undefined, 'restore-marks')
+  const message = restoreMessage(taken.item, 'taken')
+  assert.deepEqual(flatten(tree).filter(({ type }) => type === 'Text').map(({ props }) => props.children), [message.title, message.detail])
+  assert.match(message.detail, /delete that drawing, then try restoring this one again/)
+  assert.deepEqual([marks(await other.library.readDrawing('chosen')), await kept(other)], [[8], [[3]]])
 })
 
 if (failed.length) {

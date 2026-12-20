@@ -389,6 +389,242 @@ await test('a picture that already has every mark is the copy, and one in Recent
   }
 })
 
+/** The two file names of the one drawing here, the second last. */
+const namesOf = (env: Env) => {
+  const [file] = [...env.files.keys()].filter(isItemFile)
+  const base = file.replace(/(\.again)?\.json$/, '')
+  return [`${base}.json`, `${base}.again.json`]
+}
+/** Both the photo and the copy of it that was kept are gone. */
+const losePhoto = (env: Env, uri = photo) => {
+  for (const [name, raw] of [...env.files]) if (name === uri || (name.includes(recentlyDeletedPhotoPrefix) && raw.includes(uri.slice(docs.length)))) env.files.delete(name)
+}
+const approve = (item: Awaited<ReturnType<typeof items>>[number]) => ({ item, isCurrent: () => true })
+
+await test('from either file name, stopped at any write, the drawing is never in both places', async () => {
+  for (const name of [0, 1]) {
+    const start = await restarted()
+    const names = namesOf(start)
+    const raw = start.files.get(names[0])!
+    start.files.delete(names[0])
+    start.files.set(names[name], raw)
+    const [{ key }] = await items(start)
+    for (let at = 1; at < 80; at += 1) {
+      const env = copyOf(start)
+      let writes = 0
+      const fails = () => (writes += 1) >= at
+      Object.assign(env.faults, { writeFails: fails, setFails: fails, removeFails: fails, copyFails: fails })
+      await env.library.restoreDeletedDrawing(key).catch(() => undefined)
+      const next = relaunch(copyOf(env))
+      assert.equal((await pictures(next)).length + (await kept(next)).length, 1, `name ${name}, stop at ${at}`)
+      if (writes < at) break
+    }
+  }
+})
+
+await test('Remove for good stopped between its files, when only one of them names the picture that is back, leaves it in one place', async () => {
+  const { env, key, file } = await stoppedAfterCopy()
+  env.files.set(file, '{torn')
+  env.files.delete(`${file}.previous`)
+  clearFaults(env)
+  const [item] = await items(env)
+  env.faults.removeFails = isItemFile
+  await assert.rejects(env.library.restoreDeletedDrawing(key))
+  clearFaults(env)
+  for (let at = 1; at <= 4; at += 1) {
+    const device = copyOf(env)
+    let removals = 0
+    device.faults.removeFails = (uri) => isItemFile(uri) && (removals += 1) >= at
+    await device.library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true).catch(() => undefined)
+    const next = relaunch(device)
+    const found = await next.native.previousWorkStorage.loadPreviousWorkSessions(() => true, () => undefined)
+    assert.deepEqual([found.map(marks).sort(), await kept(next), next.files.get(file)], [[[1, 2], [7]], [], '{torn'], `stop at ${at}`)
+  }
+})
+
+await test('when one photo of a picture that is back is lost, the others are put back before their copies go', async () => {
+  const star = `${docs}tracebuddy-uploads/star.png`
+  for (const finish of ['a relaunch', 'Restore', 'Remove for good'] as const) {
+    const env = nativeEnv()
+    env.files.set(photo, png)
+    env.files.set(star, png)
+    await saveLesson(env, { ...older, stickers: [...older.stickers, { ...older.stickers[0], x: 200, uri: star }] }, 2)
+    await env.library.deleteDrawing(slotId)
+    await saveLesson(env, newer, 1)
+    const [item] = await items(env)
+    env.faults.removeFails = isItemFile
+    await assert.rejects(env.library.restoreDeletedDrawing(item.key))
+    losePhoto(env)
+    env.files.delete(star)
+    const next = relaunch(env)
+    if (finish !== 'a relaunch') {
+      // The read before it can't finish it.
+      let failures = 0
+      next.faults.removeFails = (uri) => isItemFile(uri) && (failures += 1) <= 2
+      if (finish === 'Restore') assert.equal(await next.library.restoreDeletedDrawing(item.key), 'copied')
+      else assert.equal(await next.library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true).catch(() => next.library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true)), 'removed')
+    } else clearFaults(next)
+    clearFaults(next)
+    assert.deepEqual([(await pictures(next)).map(marks), await kept(next), next.files.get(star), next.files.has(photo)], [[[1, 2]], [], png, false], finish)
+    assert.deepEqual([...next.files.keys()].filter((uri) => uri.includes(recentlyDeletedPhotoPrefix)), [])
+  }
+})
+
+await test('while the copy can’t be read, the copy waits and the lesson goes on', async () => {
+  const { env, key, file, picture } = await stoppedAfterCopy()
+  clearFaults(env)
+  const next = relaunch(env)
+  const before = [...next.files.keys()].filter(isItemFile)
+  const shown = copyOf(env)
+  shown.files.delete(file)
+  shown.files.delete(`${file}.previous`)
+  const [item] = await items(shown)
+  next.faults.readFails = (uri) => uri.startsWith(file)
+  const { drawing } = await withinTurns(next.lessons.readLessonAttempt(fish), 'Learn')
+  assert.deepEqual(marks(drawing), [7])
+  assert.equal(await next.lessons.saveLessonProgress(fish, 1, false, openDrawingLease(slotId, drawing), () => true), 'current')
+  const storage = next.native.previousWorkStorage
+  const error = await storage.queuePreviousWorkWrite(() => storage.admitSessionInQueue(picture.sessionId)).then(() => null, (cause: unknown) => cause)
+  assert.ok(isLibraryReplayRepairError(error) && error.reason === 'pending-operation' && error.targetSessionIds?.includes(picture.sessionId), String(error))
+  await assert.rejects(next.library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true), 'nothing shows yet whether its photos are needed')
+  await next.library.deleteDrawing(slotId)
+  before.push(...[...next.files.keys()].filter((uri) => isItemFile(uri) && !before.includes(uri)))
+  await assert.rejects(next.library.restoreDeletedDrawing(key), 'it never makes a second one instead')
+  assert.deepEqual([...next.files.keys()].filter(isItemFile).sort(), before.sort(), 'both files stay until the copy can be read')
+  clearFaults(next)
+  assert.deepEqual([(await pictures(next)).map(marks), await kept(next)], [[[1, 2]], [[7]]])
+})
+
+await test('while the file that names the copy can’t be read, Restore makes no second one', async () => {
+  const { env, key } = await stoppedAfterCopy()
+  clearFaults(env)
+  const next = relaunch(env)
+  const [, plan] = namesOf(next)
+  next.faults.readFails = (uri) => uri === plan
+  await assert.rejects(next.library.restoreDeletedDrawing(key))
+  assert.equal((await pictures(next)).length, 1)
+  clearFaults(next)
+  assert.deepEqual([(await pictures(next)).map(marks), await kept(next)], [[[1, 2]], []], 'the next read finishes it')
+})
+
+await test('the same drawing deleted again after it came back as a picture is its own deletion', async () => {
+  const env = await restarted()
+  const [{ key }] = await items(env)
+  assert.equal(await env.library.restoreDeletedDrawing(key), 'copied')
+  await env.library.deleteDrawing(slotId)
+  await save(env, older)
+  await env.library.deleteDrawing(slotId)
+  const again = (await items(env)).find(({ session }) => marks(session)![0] === 1)!
+  let failures = 0
+  env.faults.removeFails = (uri) => isItemFile(uri) && (failures += 1) === 1
+  await assert.rejects(env.library.restoreDeletedDrawing(again.key))
+  assert.deepEqual((await env.library.readRecentlyDeleted()).copied, [], 'it went back into the lesson this time')
+  assert.deepEqual(marks(await env.library.readDrawing(slotId)), [1, 2])
+})
+
+await test('a copy next to another picture of the same attempt has a time of its own, in its ID and in the picture', async () => {
+  const env = await restarted()
+  const archive = { ...older, strokes: [ink(1)], stickers: [], sessionId: lessonArchiveId(older) }
+  await save(env, archive)
+  assert.equal(await env.library.restoreDeletedDrawing((await items(env))[0].key), 'copied')
+  const copy = (await pictures(env)).find(({ sessionId }) => sessionId !== archive.sessionId)!
+  const { endedAt } = lessonArchiveParts(copy.sessionId)!
+  assert.deepEqual([marks(copy), endedAt === older.updatedAt], [[1, 2], false], 'no two pictures of one attempt end at the same time')
+  assert.equal(copy.updatedAt, endedAt)
+})
+
+/** A drawing that isn't a lesson, with a photo of its own that is lost. */
+async function lostPicture(env: Env) {
+  const uri = `${docs}tracebuddy-uploads/hat.png`
+  env.files.set(uri, png)
+  await save(env, { ...lessonDrawing([4], 2024), sessionId: 'hat', stickers: [{ ...older.stickers[0], uri }] })
+  await env.library.deleteDrawing('hat')
+  losePhoto(env, uri)
+  return (await items(env)).find(({ session }) => session.sessionId === 'hat')!
+}
+
+await test('rule (a): one relaunch finishes a lesson’s copy, a marks-only restore and an interrupted delete together', async () => {
+  const env = await restarted()
+  const hat = await lostPicture(env)
+  const cat = { ...lessonDrawing([6], 2023), sessionId: 'cat' }
+  await save(env, cat)
+  const beforeDelete = new Map(env.files)
+  await env.library.deleteDrawing('cat')
+  for (const [uri, raw] of beforeDelete) if (!env.files.has(uri)) env.files.set(uri, raw) // Stopped before it left My drawings.
+  const lesson = (await items(copyOf(env))).find(({ session }) => session.sessionId === slotId)!
+  env.faults.removeFails = isItemFile
+  const marksOnly = await env.library.restoreDeletedDrawing(hat.key, approve(hat)).then(() => 'done', () => 'stopped')
+  const copied = await env.library.restoreDeletedDrawing(lesson.key).then(() => 'done', () => 'stopped')
+  assert.deepEqual([marksOnly, copied], ['stopped', 'stopped'])
+  clearFaults(env)
+  const next = relaunch(env)
+  const found = await gallery(next)
+  assert.deepEqual([found.map(marks).sort(), await kept(next), [...next.files.keys()].filter((uri) => uri.includes('/repair/'))], [[[1, 2], [4], [6], [7]], [], []])
+  assert.deepEqual([found.find(({ sessionId }) => sessionId === 'hat')!.stickers, stepOf(next)], [[], 1])
+})
+
+await test('rule (b): a marks-only decision counts for the same deletion under either file name', async () => {
+  // The list showed one name, and the file has the other by the time of the decision.
+  for (const from of [0, 1]) {
+    const env = nativeEnv()
+    const shown = await lostPicture(env)
+    const names = namesOf(env)
+    const raw = env.files.get(names[0])!
+    env.files.delete(names[0])
+    env.files.set(names[1 - from], raw)
+    const item = { ...shown, key: names[from].slice(names[from].lastIndexOf('/') + 1) }
+    const start = copyOf(env)
+    assert.equal(await env.library.restoreDeletedDrawing(item.key, approve(item)), 'restored')
+    assert.deepEqual([(await gallery(env)).map(marks), await kept(env)], [[[4]], []])
+    // Or the file moves after the decision was saved and the drawing written.
+    start.faults.removeFails = isItemFile
+    await assert.rejects(start.library.restoreDeletedDrawing(item.key, approve(item)))
+    clearFaults(start)
+    start.files.delete(names[1 - from])
+    start.files.set(names[from], raw)
+    const next = relaunch(start)
+    // The decision also stays while the file can't be read.
+    next.faults.readFails = (uri) => uri === names[from]
+    await gallery(next)
+    clearFaults(next)
+    const after = relaunch(next)
+    assert.deepEqual([(await gallery(after)).map(marks), await kept(after), [...after.files.keys()].filter((uri) => uri.includes('/repair/'))], [[[4]], [], []], `renamed to ${from}`)
+  }
+})
+
+await test('rule (c): marks without the photo come back as a picture beside a newer attempt, stopped at any write', async () => {
+  const start = await restarted()
+  losePhoto(start)
+  const before = await lessonNow(start)
+  const [item] = await items(start)
+  assert.equal(item.photo, 'marks-only')
+  assert.equal(await start.library.restoreDeletedDrawing(item.key), 'photo-lost')
+  let asked = 0
+  const late = copyOf(start)
+  assert.equal(await late.library.restoreDeletedDrawing(item.key, { item, isCurrent: () => (asked += 1) < 3 }), 'changed', 'leaving before the write stops it')
+  assert.deepEqual([await pictures(late), await kept(late)], [[], [[1, 2]]])
+  const seen = new Set<string>()
+  for (const kind of ['stops', 'one write fails', 'a move loses its answer'] as const) {
+    for (let at = 1; at < 80; at += 1) {
+      const env = copyOf(start)
+      let writes = 0
+      const fails = () => kind === 'stops' ? (writes += 1) >= at : (writes += 1) === at
+      if (kind === 'a move loses its answer') env.faults.moveLost = fails
+      else Object.assign(env.faults, { writeFails: fails, setFails: fails, removeFails: fails, copyFails: fails })
+      const outcome = await env.library.restoreDeletedDrawing(item.key, approve(item)).catch(() => 'failed')
+      seen.add(outcome)
+      const next = relaunch(env)
+      const label = `${kind} at ${at}`
+      const left = await items(next)
+      if (left.length > 0) assert.equal(await next.library.restoreDeletedDrawing(left[0].key, approve(left[0])), 'copied', label)
+      const found = await pictures(next)
+      assert.deepEqual([found.map(marks), found.map(({ stickers }) => stickers), await kept(next), await lessonNow(next)], [[[1, 2]], [[]], [], before], label)
+      if (writes < at) break
+    }
+  }
+  assert.deepEqual([...seen].sort(), ['copied', 'failed'])
+})
+
 /** The backup an app without attempt records makes. */
 function withoutRecords(json: string) {
   const backup = JSON.parse(json)
