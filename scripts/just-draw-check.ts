@@ -26,7 +26,9 @@ import {
 } from '../mobile/src/features/draw/drawingToolsModel.ts'
 import { supportsFill } from '../mobile/src/features/draw/fillGuide.ts'
 import { strokePath } from '../mobile/src/features/draw/strokeGeometry.ts'
+import * as homeModel from '../mobile/src/features/home/homeModel.ts'
 import { resolvePaperPicture } from '../mobile/src/features/paper/paperPicture.ts'
+import * as subjectModel from '../mobile/src/features/picture/subjectModel.ts'
 import { backupJson, nativeEnv } from './native-storage-fakes.ts'
 import { createDisk, deferred, loadLessonStorage, mountEditor, openLibrary, relaunchRead, settle } from './native-draw-save-fixtures.ts'
 import { loadHookModule } from './paper-hook-harness.ts'
@@ -921,6 +923,9 @@ await check('PictureSheet redirects blank page directly to /draw/blank in a moun
         if (name === '../../data/usePictureLine') return { readPictureLine: async () => undefined }
         if (name === '../learn/lessonPractice') return { lessonDestination: () => ({}) }
         if (name === '../paper/usePhotoLease') return { photoHandoff: { handOff: () => undefined } }
+        if (name === '../home/useFavorites') return { useFavorites: () => ({ ids: [], status: 'loading' }) }
+        if (name === './SubjectChoices') return { SubjectChoices: { name: 'SubjectChoices' } }
+        if (name === './subjectModel') return subjectModel
         if (name === './PictureArt') return { PictureArt: { name: 'PictureArt' } }
         if (name === './PictureModeIllustration') return { PictureModeIllustration: { name: 'PictureModeIllustration' } }
         if (name === './picturePastel') return { picturePastel: { fun: 'peach', animals: 'sky' } }
@@ -985,7 +990,7 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
       if (name === 'react-native') return {
         Alert: { alert: () => undefined }, FlatList: { name: 'FlatList' },
         TextInput: { name: 'TextInput' }, View: { name: 'View' },
-        StyleSheet: { create: (s: unknown) => s },
+        StyleSheet: { create: (s: unknown) => s }, useWindowDimensions: () => ({ width: 390, height: 844 }),
       }
       if (name === 'expo-router') return {
         router: { push: (target: unknown) => pushed.push(target), setParams: () => undefined },
@@ -994,23 +999,15 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
       }
       if (name === 'react-native-safe-area-context') return { SafeAreaView: { name: 'SafeAreaView' } }
       if (name === '../../../finishFindModel') return { continueDrawing }
-      if (name === '../../data/artistLevel') return {
-        readArtistLevel: async () => 'simple',
-        writeArtistLevel: async () => undefined,
-      }
       if (name === '../../data/blankPage') return { blankPictureId }
-      if (name === '../../data/catalog') return { catalogPictures }
-      if (name === '../../data/drawingLibrary') return { useDrawingLibrary: () => ({ drawings: [] }) }
+      if (name === '../../data/catalog') return { catalogPictures, resolvePicture }
+      if (name === '../../data/drawingLibrary') return {
+        useDrawingLibrary: () => ({ drawings: [], failed: false, refreshing: false, reload: () => undefined }),
+      }
       if (name === '../../data/drawingPhotos') return { pickDrawingPhoto: async () => null }
       if (name === '../../data/pictureGroups') return { groupsForPictures: () => [] }
-      if (name === '../../data/practiceSource') return { drawingTitle: () => 'Blank page' }
-      if (name === '../../ui/CanvasButton') return { CanvasButton: { name: 'CanvasButton' } }
       if (name === '../../ui/Icon') return { Icon: { name: 'Icon' } }
-      if (name === '../../ui/icons') return {
-        ImageIcon: 'Img', ImagesSquareIcon: 'Imgs', MagnifyingGlassIcon: 'Search',
-        PencilLineIcon: 'PencilLine', PencilSimpleIcon: 'Pencil', PlayIcon: 'Play',
-        TextAaIcon: 'Text', UserIcon: 'User',
-      }
+      if (name === '../../ui/icons') return { ImageIcon: 'Img', PencilLineIcon: 'PencilLine', TextAaIcon: 'Text' }
       if (name === '../../ui/PressTarget') return { PressTarget: { name: 'PressTarget' } }
       if (name === '../../ui/Text') return { Text: { name: 'Text' } }
       if (name === '../../ui/theme') return {
@@ -1022,12 +1019,11 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
           border: { emphasis: 2 }, floatingShadow: {},
           type: { body: { fontSize: 16 } },
           layout: {
-            threeColumns: 768, stackedHeaderFontScale: 2, wordmarkMinWidth: 140,
-            homeTitleWidth: 320, recentThumbnail: 64, favoriteTileWidth: 140,
+            threeColumns: 768, stackedHeaderFontScale: 2, compactLandscapeHeight: 500,
+            homeTitleWidth: 320, favoriteTileWidth: 140,
           },
         },
       }
-      if (name === '../drawings/DrawingThumbnail') return { DrawingThumbnail: { name: 'DrawingThumbnail' } }
       if (name === '../learn/LessonShelf') return { LessonShelf: { name: 'LessonShelf' } }
       if (name === '../picture/PictureArt') return { PictureArt: { name: 'PictureArt' } }
       if (name === '../picture/PictureTile') return { PictureTile: { name: 'PictureTile' } }
@@ -1036,7 +1032,14 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
         usePictureGrid: () => ({ contentWidth: 390, fontScale: 1, columns: 2, tileWidth: 160 }),
       }
       if (name === './ArtistChoice') return { ArtistChoice: { name: 'ArtistChoice' } }
-      if (name === './useFavorites') return { useFavorites: () => ({ favorites: [], toggle: () => undefined }) }
+      if (name === './HomeBar') return { HomeBar: { name: 'HomeBar' }, Wordmark: { name: 'Wordmark' } }
+      if (name === './homeModel') return homeModel
+      if (name === './PictureShelf') return { PictureShelf: { name: 'PictureShelf' }, PictureShelfPlaceholder: { name: 'PictureShelfPlaceholder' } }
+      if (name === './RecentWork') return { RecentWork: { name: 'RecentWork' } }
+      if (name === './RetryNotice') return { RetryNotice: { name: 'RetryNotice' } }
+      // The stored style is still loading: pictures wait for it, but a blank page doesn't need it.
+      if (name === './useArtistLevel') return { useArtistLevel: () => ({ reading: { status: 'loading' }, opening: 'pending', needsChoice: false }) }
+      if (name === './useFavorites') return { useFavorites: () => ({ ids: [], status: 'loading' }) }
       throw new Error(`Unexpected HomeScreen import ${name}`)
     },
   })
