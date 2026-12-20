@@ -359,9 +359,152 @@ await check('repeated Done deduplicates in-flight taps, ignores stale attempts, 
   const repeat = confirmGuard.confirm('draw-1:2', false)
   assert.equal(repeat.animate, false, 'same save never double-animates')
   assert.equal(repeat.announce, null, 'same save never double-announces')
-  const nextSave = confirmGuard.confirm('draw-1:4', false)
-  assert.equal(nextSave.animate, true, 'later confirmed save animates once')
-  assert.equal(nextSave.announce, savedToMyDrawingsAnnouncement, 'later confirmed save announces once')
+  // 4e. DrawScreen finish() stale and cancel guards: a canceled or superseded save never confirms, alerts, or pushes /done.
+  {
+    const { disk: cancelDisk, io: cancelIo } = createDisk()
+    const { library: cancelLib } = openLibrary(cancelIo)
+    const cancelInitial = blank()
+    const cancelEditor = mountEditor(cancelLib, cancelInitial, false)
+    cancelEditor.stroke('a')
+    cancelEditor.render()
+
+    const cancelGate = deferred()
+    cancelDisk.before = async (op) => {
+      if (op === 'write') await cancelGate.promise
+    }
+
+    const cancelFlow = createFinishSaveFlow()
+    const cancelEvents: string[] = []
+    const cancelMod = { exports: {} as { finish?: () => void } }
+    runInNewContext(loadDrawScreenFinish(), {
+      module: cancelMod,
+      exports: cancelMod.exports,
+      Date,
+      ...cancelEditor.view,
+      running: { current: false },
+      returningFromDone: cancelEditor.done,
+      finishFlow: cancelFlow,
+      setBusy: () => undefined,
+      alertSaveFailure: () => cancelEvents.push('alertSaveFailure'),
+      alertChangedElsewhere: () => cancelEvents.push('changed'),
+      copyHere: () => undefined,
+      goBack: () => cancelEvents.push('goBack'),
+      navigation: { goBack: () => cancelEvents.push('goBack') },
+      router: { push: (target: unknown) => cancelEvents.push(`push:${JSON.stringify(target)}`) },
+    })
+
+    cancelMod.exports.finish!()
+    await settle(4)
+    assert.equal(cancelFlow.snapshot().phase, 'saving')
+    // Unmount or Start over cancels the in-flight finish before disk write settles.
+    cancelFlow.cancel()
+    cancelGate.resolve()
+    cancelDisk.before = async () => undefined
+    await settle(24)
+
+    assert.equal(cancelEvents.filter((e) => e.startsWith('push:')).length, 0, 'canceled finish() never pushes /done')
+    assert.equal(cancelEditor.done.current, null, 'canceled finish() never sets returningFromDone')
+    assert.equal(cancelFlow.snapshot().phase, 'idle', 'canceled finish() stays idle')
+    assert.equal(cancelFlow.snapshot().confirmedAttemptId, null, 'canceled finish() never confirms')
+    cancelEditor.unmount()
+  }
+
+  {
+    const { disk: failCancelDisk, io: failCancelIo } = createDisk()
+    const { library: failCancelLib } = openLibrary(failCancelIo)
+    const failCancelInitial = blank()
+    const failCancelEditor = mountEditor(failCancelLib, failCancelInitial, false)
+    failCancelEditor.stroke('a')
+    failCancelEditor.render()
+
+    const failCancelGate = deferred()
+    failCancelDisk.before = async (op) => {
+      if (op === 'write') {
+        await failCancelGate.promise
+        throw new Error('Disk full')
+      }
+    }
+
+    const failCancelFlow = createFinishSaveFlow()
+    const failCancelEvents: string[] = []
+    const failCancelMod = { exports: {} as { finish?: () => void } }
+    runInNewContext(loadDrawScreenFinish(), {
+      module: failCancelMod,
+      exports: failCancelMod.exports,
+      Date,
+      ...failCancelEditor.view,
+      running: { current: false },
+      returningFromDone: failCancelEditor.done,
+      finishFlow: failCancelFlow,
+      setBusy: () => undefined,
+      alertSaveFailure: () => failCancelEvents.push('alertSaveFailure'),
+      alertChangedElsewhere: () => failCancelEvents.push('changed'),
+      copyHere: () => undefined,
+      goBack: () => failCancelEvents.push('goBack'),
+      navigation: { goBack: () => failCancelEvents.push('goBack') },
+      router: { push: (target: unknown) => failCancelEvents.push(`push:${JSON.stringify(target)}`) },
+    })
+
+    failCancelMod.exports.finish!()
+    await settle(4)
+    failCancelFlow.cancel()
+    failCancelGate.resolve()
+    failCancelDisk.before = async () => undefined
+    await settle(24)
+
+    assert.equal(failCancelEvents.length, 0, 'canceled failing finish() never alerts or pushes /done')
+    assert.equal(failCancelFlow.snapshot().phase, 'idle')
+    failCancelEditor.unmount()
+  }
+
+  {
+    const { disk: staleDisk, io: staleIo } = createDisk()
+    const { library: staleLib } = openLibrary(staleIo)
+    const staleInitial = blank()
+    const staleEditor = mountEditor(staleLib, staleInitial, false)
+    staleEditor.stroke('a')
+    staleEditor.render()
+
+    const staleGate = deferred()
+    staleDisk.before = async (op) => {
+      if (op === 'write') await staleGate.promise
+    }
+
+    const staleFlow = createFinishSaveFlow()
+    const staleEvents: string[] = []
+    const staleMod = { exports: {} as { finish?: () => void } }
+    runInNewContext(loadDrawScreenFinish(), {
+      module: staleMod,
+      exports: staleMod.exports,
+      Date,
+      ...staleEditor.view,
+      running: { current: false },
+      returningFromDone: staleEditor.done,
+      finishFlow: staleFlow,
+      setBusy: () => undefined,
+      alertSaveFailure: () => staleEvents.push('alertSaveFailure'),
+      alertChangedElsewhere: () => staleEvents.push('changed'),
+      copyHere: () => undefined,
+      goBack: () => staleEvents.push('goBack'),
+      navigation: { goBack: () => staleEvents.push('goBack') },
+      router: { push: (target: unknown) => staleEvents.push(`push:${JSON.stringify(target)}`) },
+    })
+
+    staleMod.exports.finish!()
+    await settle(4)
+    // Supersede attempt 1 with a newer attempt before attempt 1's write resolves.
+    const newer = staleFlow.begin(staleInitial.sessionId, { supersede: true })!
+    assert.equal(newer.attemptId, 2)
+    staleGate.resolve()
+    staleDisk.before = async () => undefined
+    await settle(24)
+
+    assert.equal(staleEvents.filter((e) => e.startsWith('push:')).length, 0, 'superseded finish() never pushes /done')
+    assert.equal(staleEditor.done.current, null, 'superseded finish() never sets returningFromDone')
+    assert.equal(staleFlow.snapshot().phase, 'saving', 'newer attempt remains in flight')
+    assert.equal(staleFlow.snapshot().confirmedAttemptId, null, 'stale attempt never confirms')
+    staleEditor.unmount()
+  }
 })
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -372,6 +515,8 @@ function mountDoneSheet(options: {
   sessionId?: string
   confirm?: string
   reduceMotion?: boolean
+  launchReduceMotion?: boolean
+  liveReduceMotion?: boolean
   width?: number
   height?: number
   fontScale?: number
@@ -386,6 +531,23 @@ function mountDoneSheet(options: {
   const timings: number[] = []
   const springs: number[] = []
   let photoFlowStarted = 0
+  let liveReduceMotion = options.liveReduceMotion ?? options.reduceMotion ?? false
+  const launchReduceMotion = options.launchReduceMotion ?? options.reduceMotion ?? false
+  const rmListeners = new Set<(enabled: boolean) => void>()
+
+  const AccessibilityInfo = {
+    announceForAccessibility: (text: string) => announced.push(text),
+    isReduceMotionEnabled: async () => liveReduceMotion,
+    addEventListener: (_event: string, listener: (enabled: boolean) => void) => {
+      rmListeners.add(listener)
+      return { remove: () => rmListeners.delete(listener) }
+    },
+  }
+
+  const useReduceMotionMod = loadHookModule<typeof import('../mobile/src/ui/useReduceMotion')>('mobile/src/ui/useReduceMotion.ts', {
+    react: React,
+    'react-native': { AccessibilityInfo },
+  })
 
   const AnimatedView = 'AnimatedView'
   const reanimated = {
@@ -394,7 +556,7 @@ function mountDoneSheet(options: {
     Easing: { out: (fn: unknown) => fn, cubic: 'cubic' },
     FadeInDown: { duration: () => ({ reduceMotion: () => ({ kind: 'FadeInDown' }) }) },
     ReduceMotion: { System: 'system' },
-    useReducedMotion: () => Boolean(options.reduceMotion),
+    useReducedMotion: () => launchReduceMotion,
     useSharedValue: (initial: number) => {
       let current = initial
       return { get: () => current, set: (v: number) => { current = v } }
@@ -421,11 +583,7 @@ function mountDoneSheet(options: {
     },
     'expo-router/react-navigation': { usePreventRemove: () => undefined },
     'react-native': {
-      AccessibilityInfo: {
-        announceForAccessibility: (text: string) => announced.push(text),
-        isReduceMotionEnabled: async () => Boolean(options.reduceMotion),
-        addEventListener: () => ({ remove() {} }),
-      },
+      AccessibilityInfo,
       ActivityIndicator: 'ActivityIndicator',
       ScrollView: 'ScrollView',
       StyleSheet: { create: <T,>(v: T) => v },
@@ -451,7 +609,7 @@ function mountDoneSheet(options: {
     '../../ui/PressTarget': { PressTarget: 'PressTarget' },
     '../../ui/Text': { Text: 'Text' },
     '../../ui/theme': { theme },
-    '../../ui/useReduceMotion': { useReduceMotion: (initial = false) => Boolean(options.reduceMotion ?? initial) },
+    '../../ui/useReduceMotion': useReduceMotionMod,
     '../draw/usePhotoExport': {
       usePhotoExport: () => ({
         hold: { onLongPress: () => { photoFlowStarted += 1 } },
@@ -466,7 +624,7 @@ function mountDoneSheet(options: {
     './finishDestinationModel': finishDestinationModel,
   })
 
-  const shellRuntime = active
+  let shellRuntime = active
   const renderShell = () => {
     active = shellRuntime
     return shellRuntime.render(DoneSheet) as ElementNode
@@ -496,6 +654,19 @@ function mountDoneSheet(options: {
     timings,
     springs,
     photoFlowStarted: () => photoFlowStarted,
+    setLiveReduceMotion: (enabled: boolean) => {
+      liveReduceMotion = enabled
+      for (const listener of rmListeners) listener(enabled)
+    },
+    remount: () => {
+      keepsakeRuntime?.unmount()
+      shellRuntime.unmount()
+      keepsakeRuntime = null
+      keepsakeComponent = null
+      keepsakeProps = {}
+      shellRuntime = createHookRuntime()
+      active = shellRuntime
+    },
     unmount: () => {
       keepsakeRuntime?.unmount()
       shellRuntime.unmount()
@@ -562,7 +733,35 @@ await check('DoneSheet shows Saved to My drawings, animates entry once, announce
   ;(nodes[keepIdx].props.onPress as () => void)()
   ;(nodes[anotherIdx].props.onPress as () => void)()
   assert.deepEqual(sheet.navigated, ['back', 'dismissTo:"/"'])
+
+  // Remounting DoneSheet for the same saved revision does not re-animate or re-announce.
+  sheet.remount()
+  sheet.renderShell()
+  await settle(10)
+  sheet.renderKeepsake()
+  assert.equal(sheet.timings.length, 1, 'remount for same saved revision does not animate again')
+  assert.equal(sheet.springs.length, 1, 'remount for same saved revision does not replay badge pop')
+  assert.deepEqual(sheet.announced, [savedToMyDrawingsAnnouncement], 'remount for same saved revision does not announce again')
   sheet.unmount()
+
+  // A later Done save (new updatedAt / finishedAt) for the same sessionId confirms once again.
+  const newerSaved: SavedPracticeSession = {
+    ...saved,
+    finishedAt: '2026-12-20T10:05:00.000Z',
+    updatedAt: '2026-12-20T10:05:00.000Z',
+  }
+  const sheetAfterNewDone = mountDoneSheet({
+    sessionId: newerSaved.sessionId,
+    confirm: 'done-1:1',
+    reduceMotion: false,
+    readDrawing: async () => newerSaved,
+  })
+  sheetAfterNewDone.renderShell()
+  await settle(10)
+  sheetAfterNewDone.renderKeepsake()
+  assert.equal(sheetAfterNewDone.timings.length, 1, 'new saved revision animates once even if route counter restarted')
+  assert.deepEqual(sheetAfterNewDone.announced, [savedToMyDrawingsAnnouncement], 'new saved revision announces once')
+  sheetAfterNewDone.unmount()
 })
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -600,13 +799,37 @@ await check('Reduce Motion shows still Saved to My drawings state with no fly-in
   assert.ok(nodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText), 'still state clearly shows Saved to My drawings')
   assert.deepEqual(sheet.announced, [savedToMyDrawingsAnnouncement], 'VoiceOver still announces save result once under Reduce Motion')
   sheet.unmount()
+
+  // Reduce Motion turned on after launch (Reanimated launch hook still says false, live AccessibilityInfo says true):
+  // zero frames of glide play at presentation time.
+  const lateSaved: SavedPracticeSession = {
+    ...blank(),
+    sessionId: 'done-rm-late',
+    finishedAt: '2026-12-20T10:00:00.000Z',
+  }
+  const lateSheet = mountDoneSheet({
+    sessionId: lateSaved.sessionId,
+    confirm: 'done-rm-late:1',
+    launchReduceMotion: false,
+    liveReduceMotion: true,
+    readDrawing: async () => lateSaved,
+  })
+  lateSheet.renderShell()
+  await settle(10)
+  const lateNodes = walkTree(lateSheet.renderKeepsake())
+  assert.equal(lateSheet.timings.length, 0, 'no glide animation when Reduce Motion was enabled after launch')
+  assert.equal(lateSheet.springs.length, 0, 'no badge spring when Reduce Motion was enabled after launch')
+  const lateCelebration = lateNodes.find((n) => n.type === 'AnimatedView' && 'entering' in n.props)
+  assert.equal(lateCelebration?.props.entering, undefined, 'celebration skips FadeInDown when Reduce Motion was enabled after launch')
+  assert.deepEqual(lateSheet.announced, [savedToMyDrawingsAnnouncement])
+  lateSheet.unmount()
 })
 
 // ---------------------------------------------------------------------------------------------------------------
 // 7. Stamp failure keeps the saved drawing intact and allows Retry; deleted/changed never offer Retry.
 await check('stamp failure keeps the saved drawing intact and offers inline Retry; Retry succeeds cleanly', async () => {
   const { disk, io } = createDisk()
-  const { library, storage } = openLibrary(io)
+  const { library } = openLibrary(io)
   const initial: SavedPracticeSession = { ...blank(), sessionId: 'done-stamp' }
   const editor = mountEditor(library, initial, false)
   editor.stroke('a')
@@ -643,6 +866,11 @@ await check('stamp failure keeps the saved drawing intact and offers inline Retr
   const retryBtn = nodes.find((n) => n.type === 'Button' && n.props.label === 'Try again')
   assert.ok(retryBtn, 'failed stamp shows inline Try again button')
   assert.ok(nodes.some((n) => n.type === 'Text' && String(n.props.children).includes('Your drawing is still saved in My drawings')))
+  const expectedAddFail = stampFailureFeedback('failed', 'star')
+  assert.ok(
+    sheet.announced.includes(`${expectedAddFail.title} ${expectedAddFail.detail}`),
+    'VoiceOver announces stamp add failure',
+  )
 
   // Saved drawing on disk is completely intact (same strokes, no half-written stamp).
   disk.before = async () => undefined
@@ -664,22 +892,73 @@ await check('stamp failure keeps the saved drawing intact and offers inline Retr
   assert.equal(sheet.announced.filter((msg) => msg === savedToMyDrawingsAnnouncement).length, 1)
   assert.ok(sheet.announced.includes('Star stamp added.'))
 
+  // Failed stamp removal uses removal wording and announces via VoiceOver.
+  failStampWrite = true
+  disk.before = async (op) => {
+    if (failStampWrite && op === 'write') throw new Error('Storage busy')
+  }
+  const starRemoveBtn = nodes.find((n) => n.type === 'PressTarget' && n.props.accessibilityLabel === 'Star stamp')!
+  ;(starRemoveBtn.props.onPress as () => void)()
+  await settle(16)
+  nodes = walkTree(sheet.renderKeepsake())
+  assert.ok(
+    nodes.some((n) => n.type === 'Text' && String(n.props.children).includes('Try removing the stamp again.')),
+    'failed stamp removal uses removal wording',
+  )
+  assert.equal(
+    nodes.some((n) => n.type === 'Text' && String(n.props.children).includes('Try adding the stamp again.')),
+    false,
+    'failed stamp removal does not say Try adding the stamp again',
+  )
+  assert.ok(
+    sheet.announced.some((msg) => msg.includes('Couldn’t remove the stamp.') && msg.includes('Try removing the stamp again.')),
+    'VoiceOver announces stamp removal failure',
+  )
+  disk.before = async () => undefined
+  failStampWrite = false
+
   // Returning via Keep drawing picks up the stamp without conflict.
   await editor.view.refreshStamp(initial.sessionId)
   assert.equal(editor.render().session.stamp, 'star')
   assert.equal(editor.render().changedElsewhere, false)
 
-  // Deleted or changed drawing never offers Retry on stamp failure.
+  // Deleted or changed drawing never offers Retry on stamp failure, and removal wording matches action.
   assert.equal(stampFailureFeedback('deleted', 'star').canRetry, false)
   assert.equal(stampFailureFeedback('changed', 'star').canRetry, false)
   assert.equal(stampFailureFeedback('failed', 'star').canRetry, true)
+  assert.equal(stampFailureFeedback('deleted', 'star', 'remove').detail, 'The stamp was not removed.')
+  assert.ok(stampFailureFeedback('changed', 'star', 'remove').detail.includes('The stamp was not removed.'))
 
-  // Confirm live delete cannot be revived by stamping.
+  // Remounting after a successful stamp does not re-animate or re-announce "Saved to My drawings."
+  const announcementsBeforeRemount = sheet.announced.length
+  sheet.remount()
+  sheet.renderShell()
+  await settle(10)
+  sheet.renderKeepsake()
+  assert.equal(sheet.announced.length, announcementsBeforeRemount, 'remount after stamping does not re-announce Saved to My drawings')
+
+  sheet.unmount()
+  editor.unmount()
+})
+
+await check('stamp refusal on deleted or changed drawing replaces Saved to My drawings, disables stamps, and announces via VoiceOver', async () => {
+  const { io } = createDisk()
+  const { library, storage } = openLibrary(io)
+  const initial: SavedPracticeSession = { ...blank(), sessionId: 'done-stamp-gone' }
+  const editor = mountEditor(library, initial, false)
+  editor.stroke('a')
+  assert.equal(await editor.view.saveLatest((v) => ({ ...v, finishedAt: '2026-12-20T10:00:00.000Z' })), 'saved')
+  editor.view.release()
+
+  const realSave = (next: SavedPracticeSession, lease: unknown) =>
+    library.saveDrawing(next, lease as ReturnType<typeof library.openDrawingLease>)
+
+  // Changed drawing: replaces Saved to My drawings card, disables stamps, offers no Retry, announces via VoiceOver.
   const base = (await library.readDrawing(initial.sessionId))!
   await storage.queuePreviousWorkWrite(() => storage.writeSessionInQueue(replacement(base)))
   const sheet2 = mountDoneSheet({
     sessionId: initial.sessionId,
-    confirm: 'done-stamp:2',
+    confirm: 'done-stamp-gone:1',
     reduceMotion: true,
     readDrawing: async () => base,
     saveDrawing: realSave,
@@ -692,9 +971,59 @@ await check('stamp failure keeps the saved drawing intact and offers inline Retr
   await settle(16)
   const changedNodes = walkTree(sheet2.renderKeepsake())
   assert.equal(changedNodes.find((n) => n.type === 'Button' && n.props.label === 'Try again'), undefined, 'changed drawing offers no stamp Retry')
+  assert.equal(
+    changedNodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText),
+    false,
+    'changed drawing no longer displays Saved to My drawings',
+  )
+  const changedStamps = changedNodes.filter((n) => n.type === 'PressTarget' && String(n.props.accessibilityLabel).endsWith('stamp'))
+  assert.ok(changedStamps.length > 0 && changedStamps.every((n) => n.props.disabled === true), 'changed drawing disables all stamp buttons')
+  const expectedChangedFail = stampFailureFeedback('changed', 'heart')
+  assert.ok(
+    sheet2.announced.includes(`${expectedChangedFail.title} ${expectedChangedFail.detail}`),
+    'VoiceOver announces changed-drawing stamp refusal',
+  )
 
-  sheet.unmount()
+  // Deleted drawing: replaces destination card with missing-drawing state, disables stamps, offers no Retry, announces via VoiceOver.
+  let deletedSaveCalls = 0
+  const deletedBase: SavedPracticeSession = { ...blank(), sessionId: 'done-stamp-deleted', finishedAt: '2026-12-20T10:00:00.000Z' }
+  const sheet3 = mountDoneSheet({
+    sessionId: deletedBase.sessionId,
+    confirm: 'done-stamp-deleted:1',
+    reduceMotion: true,
+    readDrawing: async () => deletedBase,
+    saveDrawing: async () => { deletedSaveCalls += 1; return 'deleted' },
+  })
+  sheet3.renderShell()
+  await settle(10)
+  const deletedStarBtn = walkTree(sheet3.renderKeepsake()).find((n) => n.type === 'PressTarget' && n.props.accessibilityLabel === 'Star stamp')!
+  ;(deletedStarBtn.props.onPress as () => void)()
+  await settle(16)
+  const deletedNodes = walkTree(sheet3.renderKeepsake())
+  assert.equal(deletedNodes.find((n) => n.type === 'Button' && n.props.label === 'Try again'), undefined, 'deleted drawing offers no stamp Retry')
+  assert.equal(
+    deletedNodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText),
+    false,
+    'deleted drawing no longer displays Saved to My drawings',
+  )
+  assert.ok(
+    deletedNodes.some((n) => n.type === 'Text' && n.props.children === 'This drawing isn’t here anymore.'),
+    'deleted drawing replaces destination card with missing-drawing state',
+  )
+  const deletedStamps = deletedNodes.filter((n) => n.type === 'PressTarget' && String(n.props.accessibilityLabel).endsWith('stamp'))
+  assert.ok(deletedStamps.length > 0 && deletedStamps.every((n) => n.props.disabled === true), 'deleted drawing disables all stamp buttons')
+  // Guard also blocks re-invoking saveDrawing once stamps are disabled.
+  ;(deletedStamps[0].props.onPress as () => void)()
+  await settle(8)
+  assert.equal(deletedSaveCalls, 1, 'disabled stamp does not re-trigger saveDrawing on a deleted drawing')
+  const expectedDeletedFail = stampFailureFeedback('deleted', 'star')
+  assert.ok(
+    sheet3.announced.includes(`${expectedDeletedFail.title} ${expectedDeletedFail.detail}`),
+    'VoiceOver announces deleted-drawing stamp refusal',
+  )
+
   sheet2.unmount()
+  sheet3.unmount()
   editor.unmount()
 })
 

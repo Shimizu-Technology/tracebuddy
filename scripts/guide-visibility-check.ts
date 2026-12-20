@@ -11,6 +11,7 @@ import * as catalog from '../mobile/src/data/catalog'
 import type { PictureLine } from '../mobile/src/data/pictureLineModel'
 import { drawingCopy, newDrawing } from '../mobile/src/data/drawingSession'
 import { normalizePreviousWorkSession } from '../mobile/src/data/previousWork'
+import * as finishDestinationModel from '../mobile/src/features/done/finishDestinationModel'
 import { guideName, toggleGuide, withGuideOpacity } from '../mobile/src/features/draw/guideVisibility'
 import * as guideVisibility from '../mobile/src/features/draw/guideVisibility'
 import * as drawingToolsModel from '../mobile/src/features/draw/drawingToolsModel'
@@ -397,7 +398,7 @@ async function openScreen(source: PracticeSource, { width = 390, height = 844, f
     '../../data/blankPage': blankPage,
     '../../data/catalog': justDraw ? catalog : { resolvePicture: () => ({}), sourceForPicture: () => source, paramsForSource: () => ({}), lineForSource: () => ({}) },
     '../../data/nativeStorage': { drawingToolPreference: { read: async () => ({ value: drawingToolsModel.emptyDrawingToolPreferences }), update: async () => undefined } },
-    '../../data/drawingLibrary': { newDrawing }, '../../ui/theme': { theme }, './DrawTools': { DrawTools: 'DrawTools', ColorRail: 'ColorRail' }, './DrawingCanvas': { DrawingCanvas: 'DrawingCanvas' }, './BrushSizes': { BrushSizes: 'BrushSizes' }, './DrawingPickers': { BrushTray: 'BrushTray', ShadeFan: 'ShadeFan' },
+    '../../data/drawingLibrary': { newDrawing }, '../../ui/theme': { theme }, '../done/finishDestinationModel': finishDestinationModel, './DrawTools': { DrawTools: 'DrawTools', ColorRail: 'ColorRail' }, './DrawingCanvas': { DrawingCanvas: 'DrawingCanvas' }, './BrushSizes': { BrushSizes: 'BrushSizes' }, './DrawingPickers': { BrushTray: 'BrushTray', ShadeFan: 'ShadeFan' },
     '../../ui/CanvasButton': { CanvasButton: 'CanvasButton' }, '../../ui/PageHeader': { PageHeader: 'PageHeader' }, './crayonShades': { selectedCrayon: () => 0 },
     './canvasFeedback': { editorSurface: () => ({ canvasDisabled: false }) }, './guideVisibility': guideVisibility,
     './drawingToolsModel': drawingToolsModel, './fillGuide': { supportsFill: (svg: string, uploaded: boolean) => Boolean(svg) && !uploaded },

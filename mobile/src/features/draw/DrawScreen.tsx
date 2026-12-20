@@ -204,7 +204,7 @@ function ActiveDrawing({
   const [busy, setBusy] = useState(false)
   const [finishState, setFinishState] = useState(initialFinishSaveState)
   const [finishFlow] = useState(() => createFinishSaveFlow(setFinishState))
-  const finishing = finishState?.phase === 'saving'
+  const finishing = finishState.phase === 'saving'
   const [moreOpen, setMoreOpen] = useState(false)
   const [picker, setPicker] = useState<Picker | null>(null)
   const [toolbarHeight, setToolbarHeight] = useState(0)
@@ -261,13 +261,13 @@ function ActiveDrawing({
     return () => { void releaseImages() }
   }, [source, stickers])
 
-  useEffect(() => () => { finishFlow?.cancel() }, [finishFlow])
+  useEffect(() => () => { finishFlow.cancel() }, [finishFlow])
 
   const offerCopy = useRef<() => void>(() => undefined)
   useFocusEffect(useCallback(() => {
     setMoreOpen(false)
     if (returningFromDone.current) {
-      finishFlow?.reset()
+      finishFlow.reset()
       void refreshStamp(returningFromDone.current)
       returningFromDone.current = null
       release()
@@ -358,7 +358,7 @@ function ActiveDrawing({
       } : {}),
       onFit: () => canvas.current?.fit(),
       onClear: () => {
-        finishFlow?.cancel()
+        finishFlow.cancel()
         return transact(async () => {
           await canvas.current?.hold()
           const resetBrush: DrawBrushId = lastBrush === 'fill' && !fillAvailable ? lastStrokeBrush : lastBrush
@@ -408,7 +408,7 @@ function ActiveDrawing({
     void transact(async () => {
       const outcome = await saveLatest((value) => ({ ...value, finishedAt: new Date().toISOString() }))
       const settled = finishFlow.settle(attempt.attemptId, outcome)
-      if (settled.kind === 'stale') return outcome
+      if (settled.kind === 'stale') return null
       if (settled.kind === 'failed') alertSaveFailure(finish)
       if (settled.kind === 'confirmed') {
         returningFromDone.current = session.sessionId
@@ -417,7 +417,7 @@ function ActiveDrawing({
       return outcome
     }).then((outcome) => {
       if (outcome === false) finishFlow.cancel()
-      afterDelete(outcome)
+      else if (outcome) afterDelete(outcome)
     })
   }
 

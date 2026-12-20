@@ -16,15 +16,16 @@ import { CheckIcon, ImagesSquareIcon, SparkleIcon } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
-import { useReduceMotion } from '../../ui/useReduceMotion'
+import { readReduceMotion, useReduceMotion } from '../../ui/useReduceMotion'
 import { usePhotoExport } from '../draw/usePhotoExport'
 import { DrawingThumbnail } from '../drawings/DrawingThumbnail'
 import { singleItemReadStatus, singleItemViewState } from '../drawings/drawingsModel'
 import type { SingleItemStatus } from '../drawings/drawingsModel'
 import { PhotoSaveButton } from '../photos/PhotoSaveButton'
 import {
-  createFinishConfirmation,
+  doneSheetConfirmation,
   doneSheetLayout,
+  finishConfirmationKey,
   finishDestinationPresentation,
   stampFailureFeedback,
 } from './finishDestinationModel'
@@ -56,7 +57,10 @@ export default function DoneSheet() {
 
   useEffect(() => {
     let active = true
-    void readDrawing(sessionId).then((saved) => {
+    void Promise.all([
+      readDrawing(sessionId),
+      readReduceMotion(),
+    ]).then(([saved]) => {
       if (!active) return
       const nextStatus = singleItemReadStatus({ ok: true, session: saved })
       setLoaded({ id: sessionId, attempt: reloadToken, session: saved, status: nextStatus })
@@ -98,7 +102,6 @@ export default function DoneSheet() {
 }
 
 function Keepsake({ initial }: { initial: SavedPracticeSession }) {
-  const { confirm } = useLocalSearchParams<{ sessionId: string; confirm?: string }>()
   const [session, setSession] = useState(initial)
   const [stamping, setStamping] = useState(false)
   const [stampFeedback, setStampFeedback] = useState<StampFeedback | null>(null)
@@ -112,9 +115,10 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
   const { width, height, fontScale } = useWindowDimensions()
   const layout = doneSheetLayout({ width, height, fontScale })
   const presentation = finishDestinationPresentation(reduceMotion)
-  const confirmationKey = `${initial.sessionId}:${confirm ?? initial.finishedAt ?? ''}`
-  const [confirmation] = useState(() => createFinishConfirmation())
-  const [decision] = useState(() => confirmation.confirm(confirmationKey, reduceMotion))
+  const confirmationKey = finishConfirmationKey(initial)
+  const [decision] = useState(() => doneSheetConfirmation.confirm(confirmationKey, reduceMotion))
+  const stampsDisabled = stampFeedback?.kind === 'deleted' || stampFeedback?.kind === 'changed'
+  const missingView = stampFeedback?.kind === 'deleted' ? singleItemViewState('missing', 'drawing') : null
   const flightDistance = layout.flightDistance
 
   const progress = useSharedValue(decision.animate ? 0 : 1)
@@ -167,8 +171,9 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
   })
 
   async function pickStamp(stamp: KeepsakeStamp) {
-    if (stampWrite.current || saving) return
+    if (stampWrite.current || saving || stampsDisabled) return
     const nextStamp = toggleStamp(session.stamp, stamp)
+    const stampAction = nextStamp === undefined ? 'remove' : 'add'
     const next = { ...session, stamp: nextStamp, updatedAt: nextEditTime(session.updatedAt) }
     setStamping(true)
     const write = saveDrawing(next, lease).catch(() => 'failed' as const)
@@ -176,16 +181,16 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
     try {
       const outcome = await write
       if (outcome === 'saved') {
+        doneSheetConfirmation.markPresented(finishConfirmationKey(next))
         setSession(next)
         setStampFeedback(null)
         const stampLabel = keepsakeStamps.find((item) => item.id === nextStamp)?.label
         AccessibilityInfo.announceForAccessibility(stampLabel ? `${stampLabel} stamp added.` : 'Stamp removed.')
-      } else if (outcome === 'deleted') {
-        setStampFeedback(stampFailureFeedback('deleted', stamp))
-      } else if (outcome === 'changed') {
-        setStampFeedback(stampFailureFeedback('changed', stamp))
       } else {
-        setStampFeedback(stampFailureFeedback('failed', stamp))
+        const kind = outcome === 'deleted' || outcome === 'changed' ? outcome : 'failed'
+        const feedback = stampFailureFeedback(kind, stamp, stampAction)
+        setStampFeedback(feedback)
+        AccessibilityInfo.announceForAccessibility(`${feedback.title} ${feedback.detail}`)
       }
     } finally {
       stampWrite.current = null
@@ -209,35 +214,59 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
               <DrawingThumbnail side={Math.max(1, layout.previewSide)} session={session} />
             </View>
 
-            <View
-              style={styles.destinationCard}
-              accessible
-              accessibilityLabel={`${presentation.statusLabel}. ${presentation.detailLabel}`}
-            >
-              <View style={[styles.destinationSlot, { width: layout.destinationThumbSide, height: layout.destinationThumbSide }]}>
-                <Animated.View
-                  style={[styles.enteringThumb, enteringThumbStyle]}
-                  accessibilityElementsHidden
-                  importantForAccessibility="no-hide-descendants"
-                >
-                  <DrawingThumbnail side={layout.destinationThumbSide} session={session} />
-                </Animated.View>
-                <Animated.View
-                  style={[styles.arrivedBadge, arrivedBadgeStyle]}
-                  accessibilityElementsHidden
-                  importantForAccessibility="no-hide-descendants"
-                >
-                  <Icon glyph={CheckIcon} size={14} />
-                </Animated.View>
-              </View>
-              <View style={styles.destinationCopy}>
-                <View style={styles.destinationHeading}>
-                  <Icon glyph={ImagesSquareIcon} size={20} />
-                  <Text variant="body" style={styles.destinationTitle}>{presentation.statusLabel}</Text>
+            {missingView?.kind === 'missing' ? (
+              <View
+                style={[styles.destinationCard, styles.destinationCardWarning]}
+                accessible
+                accessibilityLabel={`${missingView.title} ${missingView.detail}`}
+              >
+                <View style={styles.destinationCopy}>
+                  <Text variant="body" style={styles.destinationTitle}>{missingView.title}</Text>
+                  <Text variant="small" tone="muted">{missingView.detail}</Text>
                 </View>
-                <Text variant="small" tone="muted">{presentation.detailLabel}</Text>
               </View>
-            </View>
+            ) : stampFeedback?.kind === 'changed' ? (
+              <View
+                style={[styles.destinationCard, styles.destinationCardWarning]}
+                accessible
+                accessibilityLabel="This drawing changed somewhere else. Go back to My drawings to see the newer drawing."
+              >
+                <View style={styles.destinationCopy}>
+                  <Text variant="body" style={styles.destinationTitle}>This drawing changed somewhere else.</Text>
+                  <Text variant="small" tone="muted">Go back to My drawings to see the newer drawing.</Text>
+                </View>
+              </View>
+            ) : (
+              <View
+                style={styles.destinationCard}
+                accessible
+                accessibilityLabel={`${presentation.statusLabel}. ${presentation.detailLabel}`}
+              >
+                <View style={[styles.destinationSlot, { width: layout.destinationThumbSide, height: layout.destinationThumbSide }]}>
+                  <Animated.View
+                    style={[styles.enteringThumb, enteringThumbStyle]}
+                    accessibilityElementsHidden
+                    importantForAccessibility="no-hide-descendants"
+                  >
+                    <DrawingThumbnail side={layout.destinationThumbSide} session={session} />
+                  </Animated.View>
+                  <Animated.View
+                    style={[styles.arrivedBadge, arrivedBadgeStyle]}
+                    accessibilityElementsHidden
+                    importantForAccessibility="no-hide-descendants"
+                  >
+                    <Icon glyph={CheckIcon} size={14} />
+                  </Animated.View>
+                </View>
+                <View style={styles.destinationCopy}>
+                  <View style={styles.destinationHeading}>
+                    <Icon glyph={ImagesSquareIcon} size={20} />
+                    <Text variant="body" style={styles.destinationTitle}>{presentation.statusLabel}</Text>
+                  </View>
+                  <Text variant="small" tone="muted">{presentation.detailLabel}</Text>
+                </View>
+              </View>
+            )}
           </View>
 
           <View style={[styles.controlsColumn, layout.twoColumn && styles.columnHalf]}>
@@ -245,7 +274,7 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
               <Text variant="label" tone="muted" style={styles.stampsLabel}>Add a stamp (optional)</Text>
               <View style={styles.stamps}>
                 {keepsakeStamps.map(({ id, label }) => (
-                  <PressTarget key={id} accessibilityLabel={`${label} stamp`} selected={session.stamp === id} disabled={stamping || saving}
+                  <PressTarget key={id} accessibilityLabel={`${label} stamp`} selected={session.stamp === id} disabled={stamping || saving || stampsDisabled}
                     onPress={() => void pickStamp(id)} style={[styles.stamp, session.stamp === id && styles.selected]}>
                     <KeepsakeStampIcon stamp={id} size={theme.icon.size + theme.space.xs} />
                   </PressTarget>
@@ -298,6 +327,9 @@ const styles = StyleSheet.create({
     width: '100%', flexDirection: 'row', alignItems: 'center', gap: theme.space.md,
     padding: theme.space.md, borderRadius: theme.radius.tile,
     backgroundColor: theme.pastels.mint, borderColor: theme.colors.hairline, borderWidth: theme.border.emphasis,
+  },
+  destinationCardWarning: {
+    backgroundColor: theme.pastels.butter,
   },
   destinationSlot: {
     position: 'relative', alignItems: 'center', justifyContent: 'center',

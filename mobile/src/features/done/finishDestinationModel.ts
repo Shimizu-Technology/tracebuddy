@@ -1,4 +1,5 @@
 import type { KeepsakeStamp } from '../../../finishFindModel'
+import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { theme } from '../../ui/theme'
 
 export type FinishSavePhase = 'idle' | 'saving' | 'confirmed' | 'failed'
@@ -33,11 +34,15 @@ export const initialFinishSaveState: FinishSaveState = {
 }
 
 /**
- * Coordinates the Done save lifecycle on the drawing screen:
+ * Coordinates the Done save lifecycle on a single drawing screen mount:
  * - Synchronous re-entry guard: repeated Done taps while a save is in flight never start a duplicate confirmation.
  * - Supersession and cancellation guard: only the latest active attempt can confirm; stale or canceled attempts
  *   can never emit a late "saved" confirmation or double animation.
  * - Failed saves keep the canvas intact and return to a retryable `failed` state without confirming.
+ *
+ * Attempt numbers and tokens are per-mount identifiers for this editor instance, not globally unique across remounts;
+ * `DoneSheet` deduplicates confirmation animation and VoiceOver announcements via `finishConfirmationKey` and
+ * `doneSheetConfirmation`.
  */
 export function createFinishSaveFlow(onChange?: (state: FinishSaveState) => void) {
   let state: FinishSaveState = initialFinishSaveState
@@ -166,37 +171,74 @@ export type FinishConfirmationDecision = {
   presentation: FinishDestinationPresentation
 }
 
+export type FinishConfirmationSession = Pick<SavedPracticeSession, 'sessionId' | 'updatedAt' | 'finishedAt'>
+
+/**
+ * Confirmation key derived from the drawing's `sessionId` and saved revision (`finishedAt` + `updatedAt`),
+ * rather than a per-mount counter that restarts at `:1`.
+ */
+export function finishConfirmationKey(session: FinishConfirmationSession): string {
+  return `${session.sessionId}:${session.finishedAt ?? ''}:${session.updatedAt}`
+}
+
+const maxRememberedConfirmations = 200
+
+function rememberConfirmationKey(keys: Set<string>, key: string) {
+  keys.add(key)
+  if (keys.size > maxRememberedConfirmations) {
+    const oldest = keys.values().next().value
+    if (oldest !== undefined) keys.delete(oldest)
+  }
+}
+
 /**
  * Ensures each confirmed save key animates at most once (and never under Reduce Motion)
  * and announces the save result to VoiceOver once, even across re-renders, rotations,
- * or stamp changes.
+ * stamp changes, or sheet remounts within the running app.
  */
 export function createFinishConfirmation() {
-  let presentedKey: string | null = null
-  let animatedKey: string | null = null
-  let announcedKey: string | null = null
+  const presentedKeys = new Set<string>()
+  const animatedKeys = new Set<string>()
+  const announcedKeys = new Set<string>()
 
   return {
     confirm(key: string, reduceMotion: boolean): FinishConfirmationDecision {
       const presentation = finishDestinationPresentation(reduceMotion)
-      const firstPresentation = presentedKey !== key
-      if (firstPresentation) presentedKey = key
-      const animate = firstPresentation && presentation.animateEntry && animatedKey !== key
-      if (animate) animatedKey = key
-      const announce = announcedKey !== key ? presentation.announcement : null
-      if (announce) announcedKey = key
+      const firstPresentation = !presentedKeys.has(key)
+      if (firstPresentation) rememberConfirmationKey(presentedKeys, key)
+      const animate = firstPresentation && presentation.animateEntry && !animatedKeys.has(key)
+      if (animate) rememberConfirmationKey(animatedKeys, key)
+      const announce = !announcedKeys.has(key) ? presentation.announcement : null
+      if (announce) rememberConfirmationKey(announcedKeys, key)
       return { animate, announce, presentation }
     },
+    /** Records a later revision (for example after adding a stamp on the Done sheet) so remounts do not replay confirmation. */
+    markPresented(key: string) {
+      rememberConfirmationKey(presentedKeys, key)
+      rememberConfirmationKey(announcedKeys, key)
+    },
     hasAnimated(key: string) {
-      return animatedKey === key
+      return animatedKeys.has(key)
     },
     hasAnnounced(key: string) {
-      return announcedKey === key
+      return announcedKeys.has(key)
+    },
+    clear() {
+      presentedKeys.clear()
+      animatedKeys.clear()
+      announcedKeys.clear()
     },
   }
 }
 
+/**
+ * Module-scope confirmation guard shared across DoneSheet remounts (for example deep links
+ * opening `/done` again or view remounts for the same saved revision).
+ */
+export const doneSheetConfirmation = createFinishConfirmation()
+
 export type StampFailureKind = 'failed' | 'deleted' | 'changed'
+export type StampAction = 'add' | 'remove'
 
 export type StampFeedback = {
   kind: StampFailureKind
@@ -207,17 +249,22 @@ export type StampFeedback = {
 }
 
 /**
- * User-facing feedback when saving an optional stamp on the Done sheet fails.
+ * User-facing feedback when adding or removing an optional stamp on the Done sheet fails.
  * A storage failure keeps the saved drawing intact and lets the child or caregiver retry
  * that exact stamp; a deleted or replaced drawing never offers Retry to revive or overwrite it.
  */
-export function stampFailureFeedback(kind: StampFailureKind, stamp: KeepsakeStamp): StampFeedback {
+export function stampFailureFeedback(
+  kind: StampFailureKind,
+  stamp: KeepsakeStamp,
+  action: StampAction = 'add',
+): StampFeedback {
+  const verb = action === 'remove' ? 'removed' : 'added'
   if (kind === 'deleted') {
     return {
       kind,
       stamp,
       title: 'This drawing was deleted.',
-      detail: 'The stamp was not added.',
+      detail: `The stamp was not ${verb}.`,
       canRetry: false,
     }
   }
@@ -226,15 +273,17 @@ export function stampFailureFeedback(kind: StampFailureKind, stamp: KeepsakeStam
       kind,
       stamp,
       title: 'This drawing changed somewhere else.',
-      detail: 'The stamp was not added. Go back to see the newer drawing.',
+      detail: `The stamp was not ${verb}. Go back to see the newer drawing.`,
       canRetry: false,
     }
   }
   return {
     kind,
     stamp,
-    title: 'Couldn’t save the stamp.',
-    detail: 'Your drawing is still saved in My drawings. Try adding the stamp again.',
+    title: action === 'remove' ? 'Couldn’t remove the stamp.' : 'Couldn’t save the stamp.',
+    detail: action === 'remove'
+      ? 'Your drawing is still saved in My drawings. Try removing the stamp again.'
+      : 'Your drawing is still saved in My drawings. Try adding the stamp again.',
     canRetry: true,
   }
 }
