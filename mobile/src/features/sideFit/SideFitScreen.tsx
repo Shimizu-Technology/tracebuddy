@@ -7,7 +7,7 @@ import { StatusBar } from 'expo-status-bar'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { hasTraceBuddySideFit } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
-import type { TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
+import type { NativeCameraFrame, TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
 import { resolvePicture } from '../../data/catalog'
 import { usePictureLine } from '../../data/usePictureLine'
 import { Text } from '../../ui/Text'
@@ -85,8 +85,8 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const clearingNow = useRef(false)
   // Pause was tapped while tracing. Never kept: coming back starts with a look at the fit, not at an old picture.
   const [paused, setPaused] = useState(false)
-  // Angled or Upright was tapped on this screen, so say which one shows. The steps speak for themselves.
-  const [chose, setChose] = useState(false)
+  // Angled or Upright was tapped on this step, so say which one shows. Any other way here, the step speaks for itself.
+  const [toggled, setToggled] = useState<{ view: PageView; step: string } | null>(null)
   const focused = useIsFocused()
   // Navigation happens at most once, and never after the screen is gone: a clear that finishes after Back must not take
   // the family away from wherever they are now.
@@ -104,6 +104,8 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   }, [])
 
   const step = shownStep(draft.step, camera.granted)
+  // Leaving the step ends the toggle's announcement: coming back to it says nothing new.
+  if (toggled && toggled.step !== step) setToggled(null)
   const cameraStep = step !== 'camera' && needsCamera(step)
   const { report, onCameraFrame } = useFitReport(camera, cameraStep)
   const largeText = window.fontScale >= theme.layout.stackedHeaderFontScale
@@ -148,9 +150,21 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     return transform && turn ? { ...uprightRect, transform, turn } : null
   }, [fitted, turn, uprightOn, uprightRect])
   const frozen = paused && step === 'trace'
-  useSpoken(!chose || !fitted ? null : status === 'showing' ? 'Showing the upright page' : status === 'off' ? 'Showing the angled view' : null)
+  const announced = toggled?.step === step && fitted ? toggled.view : null
+  useSpoken(announced === 'upright' && status === 'showing' ? 'Showing the upright page' : announced === 'angled' && status === 'off' ? 'Showing the angled view' : null)
 
   const { change, checked, discard, away } = fit
+  /** Where the picture is and which way the device is turned, from the native camera. */
+  const cameraFrame = (frame: NativeCameraFrame) => {
+    // Turned while paused: the paused picture can't stay, and a live one never takes its place unasked. The fit is
+    // checked again, as when the camera is lost, and the turned notice says what to do.
+    if (frozen && draft.corners.length > 0 && frame.turn !== draft.turn) {
+      setDrag(null)
+      setPaused(false)
+      away()
+    }
+    onCameraFrame(frame)
+  }
   const update = useCallback((next: SideFitDraft) => {
     setRefused(null)
     change(next)
@@ -184,7 +198,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     setRefused(result.draft === draft || result.draft.corners.length < draft.corners.length ? result.problem : null)
   }
   const chooseView = (next: PageView) => {
-    setChose(true)
+    setToggled({ view: next, step })
     if (next === 'upright') retry()
     if (next !== draft.view) update({ ...draft, view: next })
   }
@@ -326,7 +340,8 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     <View style={[styles.split, beside ? styles.beside : null, { paddingTop: beside ? 0 : insets.top, paddingLeft: beside ? insets.left : 0 }]}>
       <StatusBar style="light" animated />
       <FitCamera view={view} origin={{ x: beside ? insets.left : 0, y: beside ? 0 : insets.top }} seen={seen} standIn={standIn} draft={draft}
-        outlines={outlines} flagged={flagged} drag={drag} upright={uprightOn ? { page: uprightRect, showing: status === 'showing' } : null} paused={frozen} onDrag={setDrag} onCorner={placeCorner}>
+        outlines={outlines} flagged={flagged} drag={drag} upright={uprightOn ? { page: uprightRect, showing: status === 'showing' } : null} paused={frozen} topInset={topInset}
+        onDrag={setDrag} onCorner={placeCorner}>
         {!standIn && camera.cameraOn ? (
           <PaperCamera
             native
@@ -346,7 +361,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             }}
             onCameraReady={ignore}
             onMountError={camera.onMountError}
-            sideFit={{ holdFocus: draft.corners.length > 0 || drag !== null, loupe: nativeLoupe, upright: nativeUpright, frozen, onCameraFrame, onUprightState }}
+            sideFit={{ holdFocus: draft.corners.length > 0 || drag !== null, loupe: nativeLoupe, upright: nativeUpright, frozen, onCameraFrame: cameraFrame, onUprightState }}
           />
         ) : null}
         {!seen && !cameraFailed ? <View style={styles.waiting}><Text style={styles.onCamera}>Starting the camera…</Text></View> : null}

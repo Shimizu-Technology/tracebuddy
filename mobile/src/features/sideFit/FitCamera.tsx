@@ -33,13 +33,15 @@ type Props = {
   upright: { page: Rect; showing: boolean } | null
   /** The picture stands still: say so on it, or a child keeps drawing and wonders where the line is. */
   paused: boolean
+  /** What the status bar covers at the top of the view, beside the panel. The page and the Paused label stay below it. */
+  topInset: number
   onDrag: (drag: Drag | null) => void
   onCorner: (index: number, point: Point) => void
   children: ReactNode
 }
 
 /** The live picture with the corners, the loupe and the Fish on it. All of them share one `frame`. */
-export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagged, drag, upright, paused, onDrag, onCorner, children }: Props) {
+export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagged, drag, upright, paused, topInset, onDrag, onCorner, children }: Props) {
   const marking = draft.step === 'mark' || draft.step === 'confirm'
   // Corners are marked in the camera's own picture, so they are moved only there.
   const editable = Boolean(seen) && !upright && marking && (draft.corners.length === 0 || draft.turn === seen?.optics.turn)
@@ -97,7 +99,7 @@ export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagge
       {seen && fitted && outlines && (!upright || upright.showing) ? (
         <PageGuide view={view} frame={seen.frame} upright={upright?.page ?? null} corners={fitted} size={draft.size} orientation={draft.orientation} outlines={outlines} fade={draft.fade} />
       ) : null}
-      {paused ? <View pointerEvents="none" style={styles.paused}><Text style={styles.pausedText}>Paused</Text></View> : null}
+      {paused ? <View pointerEvents="none" style={[styles.paused, { top: theme.space.md + topInset }]}><Text style={styles.pausedText}>Paused</Text></View> : null}
       {seen && editable ? (
         <CornerMarks view={view} frame={seen.frame} corners={draft.corners} flagged={flagged} dragging={drag && center ? { index: drag.index, loupe: center } : null} />
       ) : null}
@@ -133,7 +135,7 @@ export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagge
 
 const styles = StyleSheet.create({
   region: { overflow: 'hidden', backgroundColor: paperTheme.colors.backdrop },
-  paused: { position: 'absolute', top: theme.space.md, alignSelf: 'center', paddingHorizontal: theme.space.lg, paddingVertical: theme.space.sm, borderRadius: theme.radius.full, backgroundColor: theme.pastels.butter },
+  paused: { position: 'absolute', alignSelf: 'center', paddingHorizontal: theme.space.lg, paddingVertical: theme.space.sm, borderRadius: theme.radius.full, backgroundColor: theme.pastels.butter },
   pausedText: { fontFamily: theme.fontFamily[800] },
   loupe: { position: 'absolute', width: loupe.radius * 2, height: loupe.radius * 2, borderRadius: loupe.radius, overflow: 'hidden', backgroundColor: paperTheme.colors.backdrop },
 })

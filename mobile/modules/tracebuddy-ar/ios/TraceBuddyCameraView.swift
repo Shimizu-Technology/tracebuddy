@@ -42,6 +42,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   private var loupeSpot: TraceBuddyLoupeSpot?
   private let loupe = TraceBuddyLoupe()
   private let upright = TraceBuddyUprightView(frame: .zero)
+  private var uprightRecord: TraceBuddyUprightRecord?
   private var frozen = false
   private var lastFrame: [String: AnyHashable] = [:]
   private var watchesTurns = false
@@ -133,6 +134,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     previewLayer.videoGravity = fit ? .resizeAspect : .resizeAspectFill
     watchTurns()
     placeSideFit()
+    applyUpright()
   }
 
   func setHoldFocus(_ hold: Bool) {
@@ -149,8 +151,14 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
 
   /// The fitted page laid flat over the preview (#115), drawn from this session's own frames. Nil shows the preview.
   func setUpright(_ record: TraceBuddyUprightRecord?) {
-    guard let record else { return upright.setPage(nil, turn: .portrait) }
-    guard fitsPicture, let page = record.page, let turn = Self.orientation(named: record.turn) else { return upright.refuse() }
+    uprightRecord = record
+    applyUpright()
+  }
+
+  /// Framing is a prop of its own and may arrive after this one: the page waits for it rather than being refused.
+  private func applyUpright() {
+    guard let record = uprightRecord, fitsPicture else { return upright.setPage(nil, turn: .portrait) }
+    guard let page = record.page, let turn = Self.orientation(named: record.turn) else { return upright.refuse() }
     upright.setPage(page, turn: turn)
   }
 

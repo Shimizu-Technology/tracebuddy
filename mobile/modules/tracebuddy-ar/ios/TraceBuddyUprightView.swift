@@ -1,54 +1,7 @@
 @preconcurrency import AVFoundation
-import MetalKit
+import Metal
+import QuartzCore
 import UIKit
-
-/// The frames of the one camera session, on their way to the upright page. It holds at most one, and none while closed.
-final class TraceBuddyUprightFeed: @unchecked Sendable {
-  private let lock = NSLock()
-  private var turn: AVCaptureVideoOrientation?
-  private var latest: TraceBuddyHeld<CVPixelBuffer>?
-  private var scheduled = false
-  private let deliver: @Sendable () -> Void
-
-  /// `deliver` runs on the main queue when there is a `nextFrame`.
-  init(deliver: @escaping @Sendable () -> Void) {
-    self.deliver = deliver
-  }
-
-  /// Frames turned any other way are ignored: the corners were marked in a picture that was this way up.
-  func open(for turn: AVCaptureVideoOrientation) {
-    lock.lock()
-    defer { lock.unlock() }
-    if self.turn != turn { latest = nil }
-    self.turn = turn
-  }
-
-  func close() {
-    lock.lock()
-    defer { lock.unlock() }
-    turn = nil
-    latest = nil
-  }
-
-  func nextFrame() -> CVPixelBuffer? {
-    lock.lock()
-    defer { lock.unlock() }
-    scheduled = false
-    defer { latest = nil }
-    return latest?.value
-  }
-
-  /// On the engine's frame queue. A newer frame replaces one the main thread hasn't drawn yet, so none pile up.
-  func offer(_ sampleBuffer: CMSampleBuffer, turn: AVCaptureVideoOrientation) {
-    lock.lock()
-    defer { lock.unlock() }
-    guard self.turn == turn, let frame = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-    latest = TraceBuddyHeld(frame)
-    guard !scheduled else { return }
-    scheduled = true
-    DispatchQueue.main.async(execute: deliver)
-  }
-}
 
 /// The side fit's frames: the session has one frame output, and the loupe and the upright page both draw from it.
 final class TraceBuddySideFitFrames: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
@@ -66,45 +19,73 @@ final class TraceBuddySideFitFrames: NSObject, AVCaptureVideoDataOutputSampleBuf
   }
 }
 
+/// The layer's next drawable, asked for on the render queue. CAMetalLayer hands out drawables on any thread.
+final class TraceBuddyLayerTarget: TraceBuddyUprightTarget, @unchecked Sendable {
+  private let layer: CAMetalLayer
+
+  init(layer: CAMetalLayer) {
+    self.layer = layer
+  }
+
+  func nextTarget() -> TraceBuddyUprightTargetTexture? {
+    guard let drawable = layer.nextDrawable() else { return nil }
+    return TraceBuddyUprightTargetTexture(texture: drawable.texture, drawable: drawable)
+  }
+}
+
+/// A view whose layer the render queue draws into.
+private final class TraceBuddyMetalSurface: UIView {
+  override class var layerClass: AnyClass { CAMetalLayer.self }
+  // The layer is always this class's own (layerClass).
+  // swiftlint:disable:next force_cast
+  var metalLayer: CAMetalLayer { layer as! CAMetalLayer }
+}
+
 /// The page laid flat over a black ground that hides the preview (#115). It opens no camera: it draws frames the
-/// coordinator's session already delivers, one draw per frame.
+/// coordinator's session already delivers. Every frame is drawn on the pipeline's own queue; this view, on the main
+/// thread, only places the page and reports what happened (#115 review).
 @MainActor
-final class TraceBuddyUprightView: UIView, MTKViewDelegate {
+final class TraceBuddyUprightView: UIView {
   enum State: String { case waiting, showing, failed }
 
   /// The state for the page that is asked for now. Never called while none is.
   var onState: ((State) -> Void)?
-  private(set) lazy var feed = TraceBuddyUprightFeed { [weak self] in
-    MainActor.assumeIsolated { self?.drawLatest() }
-  }
+  var feed: TraceBuddyUprightFeed { pipeline.feed }
 
-  private static let failuresAllowed = 5
-  private let surface = MTKView(frame: .zero, device: nil)
+  private static let watchInterval: TimeInterval = 0.5
+  private let surface: TraceBuddyMetalSurface
+  private let pipeline: TraceBuddyUprightPipeline
   /// Over the page until its first frame is drawn, so nothing from an earlier one flashes by.
   private let cover = UIView()
   private var page: TraceBuddyUprightPage?
   private var turn = AVCaptureVideoOrientation.portrait
-  private var renderer: TraceBuddyUprightRenderer?
+  private var built = false
   private var building = false
   private var visible = false
   private var frozen = false
-  private var pending: CVPixelBuffer?
-  private var failures = 0
+  private var live = false
+  private var watching = false
   private var state: State?
   /// Bumped whenever the page leaves the screen: a pass that ends afterwards says nothing about the next one.
   private var showing = 0
 
   override init(frame: CGRect) {
+    let surface = TraceBuddyMetalSurface()
+    let layer = surface.metalLayer
+    layer.pixelFormat = TraceBuddyUprightRenderer.pixelFormat
+    layer.framebufferOnly = true
+    layer.isOpaque = true
+    let queue = DispatchQueue(label: "com.shimizutechnology.tracebuddy.upright.render", qos: .userInteractive)
+    // A box, because the pipeline exists before this view does.
+    let relay = TraceBuddyEventRelay()
+    self.surface = surface
+    pipeline = TraceBuddyUprightPipeline(target: TraceBuddyLayerTarget(layer: layer), queue: queue) { event in relay.send(event) }
     super.init(frame: frame)
+    relay.view = self
     isUserInteractionEnabled = false
     isHidden = true
     backgroundColor = .black
-    // Drawn once per camera frame, never by a timer of its own.
-    surface.isPaused = true
-    surface.enableSetNeedsDisplay = false
-    surface.colorPixelFormat = TraceBuddyUprightRenderer.pixelFormat
-    surface.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
-    surface.delegate = self
+    surface.backgroundColor = .black
     addSubview(surface)
     cover.backgroundColor = .black
     cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -114,20 +95,28 @@ final class TraceBuddyUprightView: UIView, MTKViewDelegate {
   @available(*, unavailable)
   required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
+  override func didMoveToWindow() {
+    super.didMoveToWindow()
+    place()
+  }
+
   /// The page to show, or nil for the preview. A failed page is tried again only after nil.
   func setPage(_ next: TraceBuddyUprightPage?, turn: AVCaptureVideoOrientation) {
     guard let next else {
       page = nil
-      leaveScreen()
+      // Not "waiting": nothing is asked for any more.
       state = nil
-      failures = 0
+      leaveScreen()
       return
     }
+    let moved = page != next
     page = next
     self.turn = turn
-    surface.frame = next.rect
+    place()
     if state == nil { report(.waiting) }
     update()
+    // A new place or shape clears the layer: draw the kept frame there now, above all while paused (#115 review).
+    if moved, !isHidden, built { pipeline.redraw() }
   }
 
   /// The asked-for page can't be one.
@@ -137,7 +126,8 @@ final class TraceBuddyUprightView: UIView, MTKViewDelegate {
     report(.failed)
   }
 
-  /// Whether the camera's frames may be on screen at all (TraceBuddyPreviewGate).
+  /// Whether the camera's frames may be on screen at all (TraceBuddyPreviewGate). False when the app is leaving, so
+  /// no pass is committed after it.
   func setVisible(_ value: Bool) {
     guard visible != value else { return }
     visible = value
@@ -150,81 +140,96 @@ final class TraceBuddyUprightView: UIView, MTKViewDelegate {
     update()
   }
 
+  private func place() {
+    guard let page else { return }
+    let scale = window?.screen.scale ?? max(traitCollection.displayScale, 1)
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    surface.frame = page.rect
+    surface.metalLayer.contentsScale = scale
+    surface.metalLayer.drawableSize = CGSize(width: (page.rect.width * scale).rounded(), height: (page.rect.height * scale).rounded())
+    CATransaction.commit()
+  }
+
   private func update() {
-    guard page != nil, visible, state != .failed else {
-      leaveScreen()
-      return
+    guard let page, visible, state != .failed else {
+      // The camera's frames went away under a page still asked for: it waits for them again.
+      if state == .showing { report(.waiting) }
+      return leaveScreen()
     }
     isHidden = false
-    guard renderer != nil else { return build() }
-    // Paused: the last page drawn stays. With none drawn yet, one more frame is let through first.
-    if frozen, state == .showing { feed.close() } else { feed.open(for: turn) }
+    guard built else { return build() }
+    pipeline.show(page, turn: turn, ticket: showing)
+    if frozen {
+      // Paused: never a new frame. The kept one is drawn if the page left and came back.
+      live = false
+      feed.close()
+      if state != .showing { pipeline.redraw() }
+    } else {
+      if !live { pipeline.markAlive() }
+      live = true
+      feed.open(for: turn)
+    }
+    watch()
   }
 
   private func leaveScreen() {
     showing += 1
-    feed.close()
+    live = false
+    // Kept while paused, for the page coming back; let go once the camera's frames are gone.
+    pipeline.close(keepLast: frozen && visible)
     isHidden = true
     cover.isHidden = false
-    pending = nil
-    renderer?.flush()
-    if state == .showing { report(.waiting) }
   }
 
   private func build() {
     guard !building else { return }
     building = true
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      let made = MTLCreateSystemDefaultDevice().flatMap { try? TraceBuddyUprightRenderer(device: $0) }
+    guard let device = MTLCreateSystemDefaultDevice() else { return finishedBuilding(false) }
+    surface.metalLayer.device = device
+    pipeline.build(device: device) { [weak self] ok in
       DispatchQueue.main.async {
-        MainActor.assumeIsolated { self?.built(made) }
+        MainActor.assumeIsolated { self?.finishedBuilding(ok) }
       }
     }
   }
 
-  private func built(_ made: TraceBuddyUprightRenderer?) {
+  private func finishedBuilding(_ ok: Bool) {
     building = false
-    guard let made else {
+    guard ok else {
       if page != nil { fail() }
       return
     }
-    renderer = made
-    surface.device = made.device
+    built = true
     update()
   }
 
-  private func drawLatest() {
-    guard let frame = feed.nextFrame(), page != nil, !isHidden else { return }
-    pending = frame
-    surface.draw()
-    pending = nil
+  fileprivate func handle(_ event: TraceBuddyUprightEvent) {
+    switch event {
+    case .shown(let ticket):
+      guard ticket == showing, page != nil, state != .failed, !isHidden else { return }
+      cover.isHidden = true
+      report(.showing)
+      watch()
+    case .failed(let ticket):
+      guard ticket == showing, page != nil, state != .failed else { return }
+      fail()
+    }
   }
 
-  func draw(in view: MTKView) {
-    guard let pending, let page, let renderer, let drawable = view.currentDrawable, let pass = view.currentRenderPassDescriptor else { return }
-    let shown = showing
-    let sent = renderer.draw(pending, page: page, pass: pass, drawable: drawable) { [weak self] drew in
-      DispatchQueue.main.async {
-        MainActor.assumeIsolated { self?.finished(drew, shown: shown) }
+  /// A live page that stops reaching the screen (no drawable, a stuck GPU) is given up, so Angled shows instead.
+  private func watch() {
+    guard !watching, state == .showing, live, !isHidden else { return }
+    watching = true
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.watchInterval) { [weak self] in
+      MainActor.assumeIsolated {
+        guard let self else { return }
+        self.watching = false
+        guard self.state == .showing, self.live, !self.isHidden else { return }
+        if self.pipeline.stalled() { return self.fail() }
+        self.watch()
       }
     }
-    if !sent { finished(false, shown: shown) }
-  }
-
-  func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
-
-  private func finished(_ drew: Bool, shown: Int) {
-    guard shown == showing, page != nil, state != .failed else { return }
-    guard drew else {
-      failures += 1
-      if failures >= Self.failuresAllowed { fail() }
-      return
-    }
-    failures = 0
-    guard state != .showing else { return }
-    cover.isHidden = true
-    report(.showing)
-    if frozen { update() }
   }
 
   private func fail() {
@@ -236,5 +241,23 @@ final class TraceBuddyUprightView: UIView, MTKViewDelegate {
     guard state != next else { return }
     state = next
     onState?(next)
+  }
+}
+
+/// Takes the pipeline's events to the view on the main thread.
+private final class TraceBuddyEventRelay: @unchecked Sendable {
+  private let lock = NSLock()
+  private weak var target: TraceBuddyUprightView?
+
+  @MainActor var view: TraceBuddyUprightView? {
+    get { lock.withLock { target } }
+    set { lock.withLock { target = newValue } }
+  }
+
+  func send(_ event: TraceBuddyUprightEvent) {
+    let view = lock.withLock { target }
+    DispatchQueue.main.async {
+      MainActor.assumeIsolated { view?.handle(event) }
+    }
   }
 }

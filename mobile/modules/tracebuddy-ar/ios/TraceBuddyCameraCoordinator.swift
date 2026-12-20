@@ -253,8 +253,15 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
       self.runs.next()
       if self.session.isRunning { self.session.stopRunning() }
       // No frame is drawn after the stop: end the delivery, then wait for one already on its way.
-      self.frameOutput?.setSampleBufferDelegate(nil, queue: nil)
-      self.frameQueue.sync {}
+      if let output = self.frameOutput {
+        output.setSampleBufferDelegate(nil, queue: nil)
+        self.frameQueue.sync {}
+        // Gone with the run, so the next run that asks for frames adds a fresh one and keeps it steady again.
+        self.session.beginConfiguration()
+        self.session.removeOutput(output)
+        self.session.commitConfiguration()
+        self.frameOutput = nil
+      }
       self.frames = nil
       self.drain.notify(queue: self.queue) { completion(!self.session.isRunning) }
     }

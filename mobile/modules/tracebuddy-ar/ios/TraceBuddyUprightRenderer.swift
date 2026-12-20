@@ -43,7 +43,7 @@ struct TraceBuddyUprightPage: Equatable, Sendable {
 enum TraceBuddyUprightError: Error { case unavailable }
 
 /// One textured pass: each pixel of the page samples the camera frame where the page's transform says it is. The frame
-/// stays on the GPU (CVMetalTextureCache), is never copied, and is let go as soon as the pass has run.
+/// stays on the GPU (CVMetalTextureCache) and is never copied. TraceBuddyUprightPipeline decides when passes run.
 final class TraceBuddyUprightRenderer: @unchecked Sendable {
   static let pixelFormat = MTLPixelFormat.bgra8Unorm
 
@@ -89,26 +89,40 @@ final class TraceBuddyUprightRenderer: @unchecked Sendable {
     self.cache = cache
   }
 
-  /// Draws one BGRA frame. False if it couldn't be sent to the GPU; `finished` then never runs. Otherwise it runs once,
-  /// on a Metal thread, with whether the GPU drew it.
-  func draw(_ frame: CVPixelBuffer, page: TraceBuddyUprightPage, pass: MTLRenderPassDescriptor, drawable: MTLDrawable?,
-            finished: @escaping @Sendable (Bool) -> Void) -> Bool {
+  /// A BGRA camera frame as a texture the GPU samples in place. Nil if Core Video can't make one.
+  func picture(of frame: CVPixelBuffer) -> TraceBuddyUprightPicture? {
     var wrapped: CVMetalTexture?
     let made = CVMetalTextureCacheCreateTextureFromImage(
       nil, cache, frame, nil, Self.pixelFormat, CVPixelBufferGetWidth(frame), CVPixelBufferGetHeight(frame), 0, &wrapped)
-    guard made == kCVReturnSuccess, let wrapped, let picture = CVMetalTextureGetTexture(wrapped),
-          let commands = queue.makeCommandBuffer(), let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return false }
+    guard made == kCVReturnSuccess, let wrapped, let texture = CVMetalTextureGetTexture(wrapped) else { return nil }
+    return TraceBuddyUprightPicture(texture: texture, wrapped: wrapped)
+  }
+
+  /// Encodes one pass and presents `drawable`, without committing: whoever commits decides whether it may still run.
+  /// `finished` runs once, on a Metal thread, with whether the GPU drew it, if the buffer is committed. Nil if the pass
+  /// couldn't be encoded.
+  func encode(_ picture: TraceBuddyUprightPicture, page: TraceBuddyUprightPage, pass: MTLRenderPassDescriptor, drawable: MTLDrawable?,
+              finished: @escaping @Sendable (Bool) -> Void) -> MTLCommandBuffer? {
+    guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return nil }
     var transform = page.transform
     encoder.setRenderPipelineState(pipeline)
-    encoder.setFragmentTexture(picture, index: 0)
+    encoder.setFragmentTexture(picture.texture, index: 0)
     encoder.setFragmentBytes(&transform, length: MemoryLayout<simd_float3x3>.stride, index: 0)
     encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
     encoder.endEncoding()
     if let drawable { commands.present(drawable) }
     // The frame's texture must outlive the pass.
-    let held = TraceBuddyHeld(wrapped)
     commands.addCompletedHandler { buffer in
-      withExtendedLifetime(held) { finished(buffer.status == .completed) }
+      withExtendedLifetime(picture) { finished(buffer.status == .completed) }
+    }
+    return commands
+  }
+
+  /// Draws one BGRA frame and commits it. False if it couldn't be sent to the GPU; `finished` then never runs.
+  func draw(_ frame: CVPixelBuffer, page: TraceBuddyUprightPage, pass: MTLRenderPassDescriptor, drawable: MTLDrawable?,
+            finished: @escaping @Sendable (Bool) -> Void) -> Bool {
+    guard let picture = picture(of: frame), let commands = encode(picture, page: page, pass: pass, drawable: drawable, finished: finished) else {
+      return false
     }
     commands.commit()
     return true
@@ -117,6 +131,17 @@ final class TraceBuddyUprightRenderer: @unchecked Sendable {
   /// Lets go of textures for frames that are gone.
   func flush() {
     CVMetalTextureCacheFlush(cache, 0)
+  }
+}
+
+/// A camera frame on the GPU. Holding it holds the frame: the last one drawn is kept for Pause.
+final class TraceBuddyUprightPicture: @unchecked Sendable {
+  let texture: MTLTexture
+  private let wrapped: CVMetalTexture
+
+  init(texture: MTLTexture, wrapped: CVMetalTexture) {
+    self.texture = texture
+    self.wrapped = wrapped
   }
 }
 

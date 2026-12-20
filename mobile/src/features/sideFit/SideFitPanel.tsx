@@ -26,7 +26,8 @@ type Props = {
 
 export function Panel({ title, onBack, children, footer, largeText, actionsFirst = false, padding }: Props) {
   useSpoken(title)
-  const actions = footer ? <View style={styles.footer}>{footer}</View> : null
+  // In the scrolling part the content's own padding is enough; under it, the footer has its own.
+  const actions = footer ? <View style={[styles.footer, largeText ? null : styles.footerUnder]}>{footer}</View> : null
   return (
     <View style={[styles.panel, { paddingRight: padding.right, paddingBottom: padding.bottom, paddingTop: padding.top, paddingLeft: padding.left }]}>
       <ScrollView contentContainerStyle={styles.content} alwaysBounceVertical={false}>
@@ -123,7 +124,8 @@ const styles = StyleSheet.create({
   heading: { flexDirection: 'row', alignItems: 'center', gap: theme.space.sm },
   back: { minWidth: theme.target.adult, minHeight: theme.target.adult },
   title: { flex: 1 },
-  footer: { flexDirection: 'row', flexWrap: 'wrap', gap: theme.space.sm, paddingHorizontal: theme.space.lg, paddingVertical: theme.space.sm },
+  footer: { flexDirection: 'row', flexWrap: 'wrap', gap: theme.space.sm, paddingVertical: theme.space.sm },
+  footerUnder: { paddingHorizontal: theme.space.lg },
   action: { flexGrow: 1 },
   row: { flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: theme.space.sm },
   rowLabel: { flexShrink: 1 },
