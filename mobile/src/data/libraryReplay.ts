@@ -455,26 +455,38 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
    * A retry can find a clear that already removed some drawings. Keep its marker until cleanup verifies.
    * Report clear-not-started only when we know there is no published marker. A damaged marker stays in place:
    * its replacement publishes under its own name, so the barrier never lapses, even if the move fails.
+   *
+   * Resolves only when verified markers cover everything `readScope` found. With an earlier clear still pending, a marker
+   * that can't be saved rejects as pending-operation: only what the earlier one covers may be removed.
    */
   async function beginClear(readScope?: () => Promise<ClearScope>, clearId = `clear-${Date.now().toString(36)}`) {
-    const fail = (message: string) => new LibraryReplayRepairError('clear-not-started', message)
-    const { clear: prior, scope: covered } = await readClear().catch(async (error: unknown) => {
+    let prior: ClearMarkerState = 'none'
+    const fail = (message: string) => new LibraryReplayRepairError(prior === 'confirmed' ? 'pending-operation' : 'clear-not-started', message)
+    const earlier = await readClear().catch(async (error: unknown) => {
       // No write has started. Only return a cached editor if a second lookup proves there is no earlier clear.
       if (!await isClearPending().catch(() => true)) throw fail('Could not check for an earlier clear')
       throw error
     })
-    if (prior === 'confirmed') {
-      // This confirmation also covers what was drawn since the earlier one. If that can't be recorded (a full device), the
-      // caller still removes it all now, and a further stop leaves at least the earlier one to finish.
-      if (covered && readScope) {
-        try {
-          const scope = await readScope()
-          if (!scopeIncludes(covered, scope)) await publishMarker(await confirmationPath(clearId), makeClearMarker(clearId, scope))
-        } catch { /* The earlier confirmation stands. */ }
-      }
-      return
-    }
+    prior = earlier.clear
     if (!safeOperationIdPattern.test(clearId)) throw fail('Invalid clear ID')
+    if (prior === 'confirmed') {
+      // This confirmation also covers what was drawn since the earlier one.
+      const covered = earlier.scope
+      if (!covered) return
+      try {
+        const scope = await readScope?.() ?? null
+        const isCovered = (by: ClearScope | null) => !by || (scope !== null && scopeIncludes(by, scope))
+        if (isCovered(covered)) return
+        // A move can land and report a failure, or the reverse. Only what reads back counts.
+        const failure = await publishMarker(await confirmationPath(clearId), makeClearMarker(clearId, scope)).then(() => undefined, (error: unknown) => error)
+        const published = await readClear()
+        if (published.clear === 'confirmed' && isCovered(published.scope)) return
+        throw failure ?? new Error('Clear marker missing after publication')
+      } catch (error) {
+        await io.remove(clearStagingPath).catch(() => undefined)
+        throw fail(`An earlier clear is pending and this one could not be saved: ${(error as Error).message}`)
+      }
+    }
     const target = prior === 'damaged' ? await confirmationPath(clearId) : clearMarkerPath
     try {
       await publishMarker(target, makeClearMarker(clearId, await readScope?.() ?? null))

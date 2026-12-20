@@ -18,7 +18,7 @@ import { openDrawingLease, previousWorkSessionKey } from '../mobile/src/data/pre
 import { learningProgressKey } from '../mobile/src/data/storageKeys'
 import { isEmptyLessonAttempt, lessonArchiveId, lessonResume, lessonSessionId } from '../mobile/src/features/learn/lessonPractice'
 import { png } from './image-fixtures'
-import { digestReplayPayload } from '../mobile/src/data/libraryReplay'
+import { createLibraryReplayStore, digestReplayPayload } from '../mobile/src/data/libraryReplay'
 import { backupJson, docs, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
 import { changedFixtures, olderApp } from './older-app'
 import { mountEditor } from './native-draw-save-fixtures'
@@ -2542,6 +2542,122 @@ await test('#166: a drawing that can\'t be read for now never keeps Delete all f
   env.faults.removeFails = undefined
   await all(env)
   assert.deepEqual([onDisk(env), env.markers()], [[], []], 'even while it still can\'t be read')
+})
+
+/** Delete all stopped after one drawing was recorded, and then an older app started the lesson again (step 3) and drew a doodle. */
+async function stoppedThenDrawn() {
+  const env = nativeEnv()
+  await env.native.previousWorkStorage.savePreviousWorkSession(doodle('old', day(1)), () => true)
+  await stopDeleteAll(env)
+  assert.deepEqual(env.markers(), [marker])
+  const app = older(env)
+  await put(app, fishDrawing('n1', day(20), day(21)), 3)
+  await app.native.previousWorkStorage.savePreviousWorkSession(doodle('new', day(20)), () => true)
+  return relaunch(env)
+}
+const deleteAll = (env: Env) => env.native.previousWorkStorage.queuePreviousWorkWrite(env.native.previousWorkStorage.clearAllSessionsInQueue)
+const reason = (expected: string) => (error: { reason?: string }) => error.reason === expected
+const oldFile = recordRoot + drawingRecordFileName('work-old')
+const isMarker = (uri: string) => uri.startsWith(`${replayRoot}clear`)
+
+await test('#166: a new Delete all that can\'t save its marker removes nothing drawn since the first one, stopped at any removal', async () => {
+  const unsaved: Record<string, (env: Env) => void> = {
+    'the write fails': (env) => { env.faults.writeFails = isMarker },
+    'the move does nothing': (env) => { env.faults.skipMove = isMarker },
+  }
+  /** A staged copy that never moved isn't a marker. */
+  const saved = (env: Env) => env.markers().filter((uri) => !uri.endsWith('.pending'))
+  for (const [how, fail] of Object.entries(unsaved)) {
+    let stops = 0
+    for (let stopAt = 1; ; stopAt += 1) {
+      const env = await stoppedThenDrawn()
+      let removals = 0
+      fail(env)
+      env.faults.removeFails = (uri) => !isMarker(uri) && (removals += 1) >= stopAt
+      const label = `${how}, stopped at removal ${stopAt}`
+      await assert.rejects(deleteAll(env), reason('clear-unverified'), label)
+      works(env)
+      env.faults.skipMove = undefined
+      const ended = removals < stopAt
+      if (!ended) stops += 1
+      assert.deepEqual(saved(env), ended ? [] : [marker], `${label}: only the first marker is there, until what it covers is gone`)
+      const retried = copyOf(env)
+      await assertFish(retried, { open: 'n1', step: 3, archives: ['new'] }, `${label}, then Retry`)
+      assert.deepEqual([retried.files.has(oldFile), saved(retried)], [false, []], `${label}: Retry finishes the first one`)
+      for (const [when, next] of Object.entries({ 'at once': env, 'after Retry': retried })) {
+        await deleteAll(next)
+        assert.deepEqual([await all(next), onDisk(next), next.kv.has(learningProgressKey)], [[], [], false], `${label}: a new Delete all ${when} removes everything`)
+      }
+      if (ended) break
+    }
+    assert.ok(stops > 3, `${how}: ${stops} stops were checked`)
+  }
+})
+
+await test('#166: a new Delete all on a full device first removes what the earlier one covers, and then has room for its marker', async () => {
+  const env = await stoppedThenDrawn()
+  env.faults.writeFails = () => env.files.has(oldFile)
+  env.faults.setFails = () => env.files.has(oldFile)
+  await deleteAll(env)
+  assert.deepEqual([await all(env), onDisk(env), env.kv.has(learningProgressKey)], [[], [], false])
+})
+
+await test('#166: a new Delete all whose marker was saved counts, also when the move reported a failure', async () => {
+  const env = await stoppedThenDrawn()
+  env.faults.moveLost = isMarker
+  env.faults.removeFails = (uri) => uri.startsWith(recordRoot)
+  await assert.rejects(deleteAll(env))
+  assert.equal(env.markers().length, 2)
+  const again = relaunch(env)
+  assert.deepEqual([await all(again), onDisk(again)], [[], []])
+})
+
+await test('#166: a marker with an ID it can\'t be read back with is never written, also beside an earlier one', async () => {
+  for (const earlier of [false, true]) {
+    const files = new Map<string, string>()
+    const store = createLibraryReplayStore({
+      list: async (folder) => [...files.keys()].filter((path) => path.startsWith(`${folder}/`)).map((path) => path.slice(folder.length + 1)),
+      exists: async (path) => files.has(path),
+      read: async (path) => files.get(path) ?? null,
+      write: async (path, value) => { files.set(path, value) },
+      moveNoOverwrite: async (from, to) => { files.set(to, files.get(from)!); files.delete(from) },
+      remove: async (path) => { files.delete(path) },
+    })
+    if (earlier) await store.beginClear(async () => new Map([['old', [day(1)]]]))
+    const before = [...files]
+    await assert.rejects(store.beginClear(async () => new Map([['new', [day(20)]]]), 'not/safe'), reason(earlier ? 'pending-operation' : 'clear-not-started'))
+    assert.deepEqual([...files], before)
+  }
+})
+
+await test('#166: finishing Delete all on a full device removes the covered drawings and photos before it writes the steps that stay', async () => {
+  const env = await stoppedThenDrawn()
+  const photo = `${docs}tracebuddy-uploads/old.png`
+  env.files.set(photo, png)
+  env.kv.set(learningProgressKey, JSON.stringify({ version: 1, completedLessonIds: [butterfly], stepByLessonId: { [butterfly]: 3, [fish.id]: 3 } }))
+  env.faults.setFails = () => env.files.has(oldFile) || env.files.has(photo)
+  assert.equal((await all(env)).length, 2, 'it finishes while the device is full')
+  await assertFish(env, { open: 'n1', step: 3, archives: ['new'] }, 'what was drawn since')
+  assert.deepEqual([env.files.has(oldFile), env.files.has(photo), env.markers()], [false, false, []])
+  assert.deepEqual([progressOf(env).completedLessonIds, progressOf(env).stepByLessonId], [[], { [fish.id]: 3 }])
+})
+
+await test('#166: a recorded drawing that can\'t be read when Delete all resumes holds the library and removes nothing', async () => {
+  const held = await stoppedThenDrawn()
+  const unreadable = (env: Env) => { env.faults.readFails = (uri) => uri === oldFile }
+  const before = [[...held.files], [...held.kv]]
+  unreadable(held)
+  await assert.rejects(all(held), reason('pending-operation'))
+  assert.deepEqual([[...held.files], [...held.kv]], before, 'nothing is removed or changed')
+
+  const confirmed = copyOf(held)
+  unreadable(confirmed)
+  await deleteAll(confirmed)
+  assert.deepEqual([await all(confirmed), onDisk(confirmed), confirmed.kv.has(learningProgressKey)], [[], [], false], 'a new Delete all removes everything, though it still can\'t be read')
+
+  held.faults.readFails = undefined
+  await assertFish(held, { open: 'n1', step: 3, archives: ['new'] }, 'Retry once it can be read')
+  assert.deepEqual([held.files.has(oldFile), held.markers()], [false, []])
 })
 
 // --- Other app versions -----------------------------------------------------------------------------------------------------------------

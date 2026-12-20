@@ -135,13 +135,15 @@ const weights: Record<Kind, number> = {
   'back up': 12, 'older back up': 3, 'damaged back up': 2, restore: 16, 'restore twice': 4,
   'older draw': 3, 'older finish': 1, 'older again': 2, 'older color': 2, 'older step': 2, relaunch: 3, clock: 5, tear: 1, mend: 2,
 }
-type Fault = { kind: 'stop' | 'one' | 'full' | 'lost' | 'read slot' | 'read archive' | 'read photo' | 'look'; at: number }
+type Fault = { kind: 'stop' | 'one' | 'full' | 'lost' | 'read slot' | 'read archive' | 'read photo' | 'look' | 'no marker'; at: number }
 /** Everything a step needs, decided up front, so a failing run can leave steps out and still mean the same. */
 type Step = { kind: Kind; device: 0 | 1; pick: number; fault?: Fault }
 type Device = {
   kv: Map<string, string>; files: Map<string, string>; env: Env
   /** What a family found here after the last step. */
   pictures: SavedPracticeSession[]
+  /** The lesson's saved step then. */
+  step?: number
   /** Files damaged here that nothing has replaced yet. */
   torn: Set<string>
   /** A Delete all stopped here: the creation times of every drawing there was when it started. Those go, and no others. */
@@ -154,10 +156,10 @@ type Outcome = {
   /** What a restore says it brought. */
   brought: SavedPracticeSession[]
   deleteAll?: 'asked' | 'done'
-  /** A new Delete all stopped before it could record what was drawn since the earlier one. Some of that may be gone. */
-  deletedSome?: boolean
+  /** The drawings in the file a restore read. If it finished an earlier Delete all first, it can bring deleted ones back. */
+  inBackup?: SavedPracticeSession[]
 }
-const totals = { steps: 0, restores: 0, conflicts: 0, faults: 0, learnBlocked: 0, deletedAll: 0, deleteAllStopped: 0, drawnBeforeDeleteAll: 0, keptThroughDeleteAll: 0 }
+const totals = { steps: 0, restores: 0, conflicts: 0, faults: 0, learnBlocked: 0, deletedAll: 0, deleteAllStopped: 0, deleteAllNotRecorded: 0, drawnBeforeDeleteAll: 0, keptThroughDeleteAll: 0 }
 
 const at = <T>(list: readonly T[], pick: number) => list[Math.floor(pick * list.length)] as T | undefined
 const copyOf = ({ kv, files }: { kv: Map<string, string>; files: Map<string, string> }) => nativeEnv({ kv: new Map(kv), files: new Map(files) })
@@ -179,6 +181,11 @@ function inject(env: Env, { kind, at: when }: Fault, pick: number) {
     const full = () => (writes += 1) >= when
     Object.assign(env.faults, { writeFails: full, copyFails: full, setFails: full })
     env.fileSystem.getFreeDiskStorageAsync = async () => 1000
+  }
+  if (kind === 'no marker') {
+    // No Delete all marker can be saved, and later nothing can be removed either.
+    env.faults.writeFails = (uri) => uri.startsWith(`${replayRoot}clear`)
+    env.faults.removeFails = (uri) => !uri.startsWith(`${replayRoot}clear`) && (writes += 1) >= when
   }
   if (kind === 'lost') env.faults.moveLost = fails
   if (kind === 'read slot') env.faults.readFails = (uri) => uri.startsWith(fileOf(slotId))
@@ -213,13 +220,13 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
     return { env: nativeEnv(env), gallery, learn, pictures: [...gallery.filter(({ sessionId }) => sessionId !== drawing?.sessionId), ...(drawing ? [drawing] : [])] }
   }
 
-  async function check(device: Device, { edits, brought, deleteAll, deletedSome }: Outcome, label: string) {
+  async function check(device: Device, { edits, brought, deleteAll, inBackup }: Outcome, label: string) {
     const { env, gallery, learn, pictures } = await look(device)
     const list = (drawings: readonly SavedPracticeSession[]) => drawings.map((drawing) => `\n  ${show(drawing)}`).join('')
-    // Delete all takes everything or, if it never got going, nothing.
-    const none = deleteAll !== undefined && pictures.length === 0
-    // Once it did, what existed then goes, whatever an older app did to it since. What was drawn since stays.
-    const goes = (drawing: SavedPracticeSession) => device.deleting?.has(drawing.createdAt) ?? false
+    // Once a Delete all has saved its marker, what existed then goes, whatever an older app did to it since. Everything
+    // else stays. If this step finished it, what the step then drew or restored is new, also with the same creation time.
+    const since = new Set(device.env.markers().length ? [] : [...edits.flatMap(({ to }) => to ?? []), ...brought, ...inBackup ?? []].map(({ createdAt }) => createdAt))
+    const goes = ({ createdAt }: SavedPracticeSession) => (device.deleting?.has(createdAt) ?? false) && !since.has(createdAt)
     if (device.deleting) {
       assert.deepEqual(pictures.filter(goes).map(show), [], `${label}: Delete all left something that existed when it started`)
       assert.deepEqual(env.markers(), [], `${label}: Delete all finishes`)
@@ -232,11 +239,16 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       if (edited) others.splice(others.indexOf(edited), 1)
       if (to && goes(to)) continue
       const either = [...(to ? [to] : []), ...(from && !saved ? [from] : [])]
-      assert.ok(none || !to || missingFrom(pictures, either).length < either.length, `${label}: no picture has the edited one:${list(either)}\nThere are:${list(pictures)}`)
+      assert.ok(!to || missingFrom(pictures, either).length < either.length, `${label}: no picture has the edited one:${list(either)}\nThere are:${list(pictures)}`)
     }
     const lost = missingFrom(pictures, [...others, ...brought])
     if (deleteAll === 'done') assert.deepEqual([pictures, progressOf(env).stepByLessonId[fish.id] ?? 0], [[], 0], `${label}: something is left`)
-    assert.ok(none || deletedSome || lost.length === 0, `${label}: no picture has all of:${list(lost)}\nThere are:${list(pictures)}`)
+    assert.ok(lost.length === 0, `${label}: no picture has all of:${list(lost)}\nThere are:${list(pictures)}`)
+    const lessonStep = progressOf(env).stepByLessonId[fish.id]
+    if (deleteAll && device.pictures.some((drawing) => drawing.sessionId === slotId && !goes(drawing))) {
+      assert.equal(lessonStep, device.step, `${label}: the lesson stays, so its step does too`)
+    }
+    device.step = lessonStep
     if ('error' in learn) {
       totals.learnBlocked += 1
       assert.ok(device.torn.has(slotId), `${label}: Learn doesn't open: ${learn.error.stack}`)
@@ -337,13 +349,21 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
     }
     if (kind === 'delete all') {
       outcome.deleteAll = 'asked'
-      const [markers, created] = [env.markers().length, createdOn(device)]
+      // Also what only an unfinished restore holds so far. Delete all replaces that restore.
+      const created = [...createdOn(device), ...device.pictures.map(({ createdAt }) => createdAt)]
+      const move = env.fileSystem.moveAsync
+      let recorded = false
+      // Only a marker that reached its place lets anything from before this Delete all go.
+      env.fileSystem.moveAsync = (paths) => move(paths).finally(() => {
+        if (!paths.to.startsWith(`${replayRoot}clear`) || !device.files.has(paths.to)) return
+        recorded = true
+        device.deleting = new Set([...device.deleting ?? [], ...created])
+      })
       const storage = env.native.previousWorkStorage
-      await withinTurns(storage.queuePreviousWorkWrite(storage.clearAllSessionsInQueue), 'Delete all').finally(() => {
-        if (env.markers().length === 0) return
-        totals.deleteAllStopped += 1
-        if (env.markers().length > markers) device.deleting = new Set([...device.deleting ?? [], ...created])
-        else outcome.deletedSome = true
+      await withinTurns(storage.queuePreviousWorkWrite(storage.clearAllSessionsInQueue), 'Delete all').catch((error: unknown) => {
+        if (env.markers().length > 0) totals.deleteAllStopped += 1
+        if (!recorded && device.deleting) totals.deleteAllNotRecorded += 1
+        throw error
       })
       outcome.deleteAll = 'done'
       totals.deletedAll += 1
@@ -387,6 +407,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       const index = backups.length - 1 - Math.floor(pick * pick * backups.length)
       const backup = backups[index]
       if (!backup) return 'no backup'
+      outcome.inBackup = drawingsIn(backup)
       const result = (await withinTurns(env.backupModule(backup).pickAndRestoreDrawingBackup(), 'restore'))!
       totals.restores += 1
       if (result.conflicts) totals.conflicts += 1
@@ -505,9 +526,8 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
     }
     trace?.(`${label}: ${detail ?? 'done'}`)
     for (const id of device.torn) if (device.files.get(fileOf(id)) !== '{torn') device.torn.delete(id)
-    // Finished, so whatever this step then brought or drew is new.
-    if (device.env.markers().length === 0) device.deleting = undefined
     const pictures = await check(device, outcome, label)
+    if (device.env.markers().length === 0) device.deleting = undefined
     trace?.(pictures.map((drawing) => `     ${show(drawing)}`).join('\n'))
   }
 }
@@ -543,7 +563,8 @@ function makeSteps(seed: number): Step[] {
   if (random() < 0.2) {
     const stopped = (): Step => step('delete all', 0, { kind: at(['stop', 'stop', 'one'] as const, random())!, at: 3 + Math.floor(random() * 10) })
     steps.push(...(random() < 0.3 ? [step('again', 0), step('draw', 0)] : []), ...(random() < 0.15 ? [step('tear', 0)] : []), stopped())
-    while (random() < 0.8) steps.push(random() < 0.15 ? stopped() : step(at(['older draw', 'older draw', 'older again', 'older finish', 'older color', 'older step'] as const, random())!, 0))
+    const again = (): Step => random() < 0.5 ? stopped() : step('delete all', 0, { kind: 'no marker', at: 1 + Math.floor(random() * 30) })
+    while (random() < 0.8) steps.push(random() < 0.2 ? again() : step(at(['older draw', 'older draw', 'older again', 'older finish', 'older color', 'older step'] as const, random())!, 0))
     if (random() < 0.5) steps.push(step(at(['draw', 'draw on', 'again', 'color', 'relaunch', 'back up'] as const, random())!, 0))
   }
   const length = steps.length + 4 + Math.floor(random() * 22)

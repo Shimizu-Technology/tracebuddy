@@ -329,14 +329,17 @@ export function createPreviousWorkStorage(
   }
 
   /**
-   * Settings, then library data, then an independent check that all of it is gone. The marker is retired last. `scope` is
-   * what an earlier turn's Delete all covers. Null, and a Delete all confirmed in this very turn, cover everything.
+   * Settings and library data, then an independent check that all of it is gone. The marker is retired last. `scope` is
+   * what the verified markers cover. Null is everything: an old marker without a set, or one that this very turn recorded.
    */
   async function finishClearInQueue(scope: ClearScope | null) {
     const { names, lessonIds, images } = scope ? await readDrawnSinceInQueue(scope) : nothingDrawnSince
-    await options.clearSettingsInQueue?.(await keepLessonStepsInQueue(lessonIds))
+    const clearSettings = async () => options.clearSettingsInQueue?.(await keepLessonStepsInQueue(lessonIds))
+    // Keeping a lesson's step is a write, which a full device refuses until the covered drawings and photos are gone.
+    if (lessonIds.size === 0) await clearSettings()
     await clearLibraryDataInQueue(names)
     await options.clearImagesInQueue?.(images)
+    if (lessonIds.size > 0) await clearSettings()
     if ((await storage.getAllKeys()).some((key) => isLibraryKey(key) && !names.has(key))
       || (await files?.listOwnedFiles() ?? []).some((name) => !names.has(name))) {
       throw new Error('Some library data could not be removed')
@@ -345,19 +348,29 @@ export function createPreviousWorkStorage(
   }
 
   /**
-   * The confirmed grown-up Delete all. Its marker is published and verified before anything is removed: if that
-   * fails, nothing is removed and the error (`clear-not-started`) says so. Once confirmed, an interruption at any
+   * The confirmed grown-up Delete all. Nothing is removed unless a verified marker covers it. If its marker can't be
+   * saved, nothing is removed and the error (`clear-not-started`) says so. When an earlier Delete all is unfinished, what
+   * that one covers is removed first, which can free the space this marker needs. If it still can't be saved, whatever was
+   * drawn since the earlier one stays, and the error is `clear-unverified` because some drawings are gone. Once confirmed, an interruption at any
    * later step finishes the clear before anything is read on the next launch. The marker records what exists now, so
    * finishing it later never removes what an older app, which doesn't know the marker, drew in between.
    */
   async function clearAllSessionsInQueue() {
     // Counted at the request, before the marker: work captured earlier is obsolete whether or not this one lands.
     clearsConfirmed += 1
+    let finishingEarlier = false
     try {
-      await replay?.beginClear(readClearScopeInQueue)
+      await replay?.beginClear(readClearScopeInQueue).catch(async (error: unknown) => {
+        if (repairReason(error) !== 'pending-operation') throw error
+        finishingEarlier = true
+        const { clear, scope } = await replay.listPending()
+        if (clear === 'confirmed') await finishClearInQueue(scope)
+        await replay.beginClear(readClearScopeInQueue)
+      })
     } catch (error) {
       // A lookup can fail before publication or after a successful move. Only a later read can distinguish them.
-      if (repairReason(error) === 'clear-not-started' || repairReason(error) === 'corrupt-clear-marker') throw error
+      const reason = repairReason(error)
+      if ((reason === 'clear-not-started' && !finishingEarlier) || reason === 'corrupt-clear-marker') throw error
       throw new LibraryReplayRepairError('clear-unverified', 'Could not verify the Clear all marker')
     }
     await finishClearInQueue(null)
