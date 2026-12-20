@@ -2,7 +2,9 @@ import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import type { LibraryReplayRepairReason } from '../../data/libraryReplay'
 import { checkSpace, libraryRecoveryText } from '../../data/libraryRecoveryText'
 import { isPaperKeepsake } from '../../data/paperKeepsakeModel'
+import type { PaperKeepsake } from '../../data/paperKeepsakeModel'
 import { drawingTitle } from '../../data/practiceSource'
+import { isUnreadableDrawingRecordError } from '../../data/previousWorkRecord'
 import { theme } from '../../ui/theme'
 import { lessonDestination, lessonForSession } from '../learn/lessonPractice'
 
@@ -129,6 +131,64 @@ export function recentWorkNotice(input: {
 }
 
 export type SingleItemStatus = 'loading' | 'ready' | 'missing' | 'unreadable' | 'failed'
+
+export type SingleItemReadOutcome =
+  | { ok: true; session: SavedPracticeSession | null }
+  | { ok: false; error: unknown }
+
+/** Maps a single-item read outcome to its non-loading status: corrupt -> unreadable, other error -> failed, null -> missing. */
+export function singleItemReadStatus(outcome: SingleItemReadOutcome): Exclude<SingleItemStatus, 'loading'> {
+  if (!outcome.ok) return isUnreadableDrawingRecordError(outcome.error) ? 'unreadable' : 'failed'
+  return outcome.session ? 'ready' : 'missing'
+}
+
+export type KeepsakeReadResolution =
+  | { kind: 'ready'; session: PaperKeepsake }
+  | { kind: 'redirect'; href: ReopenDestination['href'] }
+  | { kind: 'status'; status: 'missing' | 'unreadable' | 'failed' }
+
+/** Resolves a read on PaperKeepsakeScreen: keepsakes stay here, non-keepsake records redirect to their real destination. */
+export function resolveKeepsakeRead(outcome: SingleItemReadOutcome): KeepsakeReadResolution {
+  const status = singleItemReadStatus(outcome)
+  if (status !== 'ready' || !outcome.ok || !outcome.session) {
+    return { kind: 'status', status: status === 'ready' ? 'missing' : status }
+  }
+  if (isPaperKeepsake(outcome.session)) {
+    return { kind: 'ready', session: outcome.session }
+  }
+  return { kind: 'redirect', href: reopenDestination(outcome.session).href }
+}
+
+export type DrawFallbackView =
+  | { kind: 'loading' }
+  | { kind: 'missing'; title: string; detail: string; canRetry: false }
+  | { kind: 'error'; title: string; detail: string; canRetry: boolean }
+
+/**
+ * Fallback view for DrawScreen when a saved drawing or guide line is not ready.
+ * A deleted/missing drawing matches `singleItemViewState('missing', 'drawing')` with no Try again.
+ */
+export function drawFallbackViewState(input: {
+  sessionId?: string
+  loaded: SavedPracticeSession | null | undefined
+  readFailed: boolean
+  lineStatus: 'loading' | 'ready' | 'error'
+}): DrawFallbackView {
+  const { sessionId, loaded, readFailed, lineStatus } = input
+  if (lineStatus === 'loading' || Boolean(sessionId && loaded === undefined)) {
+    return { kind: 'loading' }
+  }
+  if (sessionId && loaded === null && !readFailed && lineStatus !== 'error') {
+    const missing = singleItemViewState('missing', 'drawing')
+    if (missing.kind === 'missing') return missing
+  }
+  return {
+    kind: 'error',
+    title: 'This drawing couldn’t open.',
+    detail: `${readFailed ? checkSpace : 'Try again'}, or go back to My drawings.`,
+    canRetry: Boolean(sessionId || lineStatus === 'error'),
+  }
+}
 
 export type SingleItemView =
   | { kind: 'loading'; label: string }

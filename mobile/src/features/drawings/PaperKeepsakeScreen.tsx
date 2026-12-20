@@ -7,11 +7,9 @@ import { paramsForSource } from '../../data/catalog'
 import { keepDrawingImages } from '../../data/drawingImageFiles'
 import { readDrawing } from '../../data/drawingLibrary'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
-import { isPaperKeepsake } from '../../data/paperKeepsakeModel'
 import type { PaperKeepsake } from '../../data/paperKeepsakeModel'
 import { drawingImageUris } from '../../data/practiceImageCleanup'
 import { drawingTitle } from '../../data/practiceSource'
-import { isUnreadableDrawingRecordError } from '../../data/previousWorkRecord'
 import { Button } from '../../ui/Button'
 import { CanvasButton } from '../../ui/CanvasButton'
 import { DownloadSimpleIcon, XIcon } from '../../ui/icons'
@@ -20,7 +18,7 @@ import { theme } from '../../ui/theme'
 import { usePhotoExport } from '../draw/usePhotoExport'
 import { paperTheme } from '../paper/paperTheme'
 import { photoHandoff } from '../paper/usePhotoLease'
-import { reopenDestination, singleItemViewState } from './drawingsModel'
+import { resolveKeepsakeRead, singleItemViewState } from './drawingsModel'
 import type { SingleItemStatus } from './drawingsModel'
 
 function leaveKeepsake() {
@@ -41,16 +39,14 @@ export default function PaperKeepsakeScreen() {
     let active = true
     void readDrawing(sessionId).then((saved) => {
       if (!active) return
-      if (saved && isPaperKeepsake(saved)) {
-        setLoaded({ requestKey, session: saved, status: 'ready' })
-      } else if (saved) {
-        router.replace(reopenDestination(saved).href)
-      } else {
-        setLoaded({ requestKey, session: null, status: 'missing' })
-      }
+      const resolved = resolveKeepsakeRead({ ok: true, session: saved })
+      if (resolved.kind === 'ready') setLoaded({ requestKey, session: resolved.session, status: 'ready' })
+      else if (resolved.kind === 'redirect') router.replace(resolved.href)
+      else setLoaded({ requestKey, session: null, status: resolved.status })
     }).catch((error: unknown) => {
       if (!active) return
-      setLoaded({ requestKey, session: null, status: isUnreadableDrawingRecordError(error) ? 'unreadable' : 'failed' })
+      const resolved = resolveKeepsakeRead({ ok: false, error })
+      if (resolved.kind === 'status') setLoaded({ requestKey, session: null, status: resolved.status })
     })
     return () => { active = false }
   }, [requestKey, sessionId])

@@ -10,7 +10,6 @@ import { copyDrawing, deleteDrawing, readDrawing } from '../../data/drawingLibra
 import { checkSpace } from '../../data/libraryRecoveryText'
 import { drawingImageUris } from '../../data/practiceImageCleanup'
 import { drawingTitle } from '../../data/practiceSource'
-import { isUnreadableDrawingRecordError } from '../../data/previousWorkRecord'
 import { Button } from '../../ui/Button'
 import { CanvasButton } from '../../ui/CanvasButton'
 import { HoldButton } from '../../ui/HoldButton'
@@ -19,7 +18,7 @@ import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { usePhotoExport } from '../draw/usePhotoExport'
 import { photoHandoff } from '../paper/usePhotoLease'
-import { singleItemViewState } from './drawingsModel'
+import { singleItemReadStatus, singleItemViewState } from './drawingsModel'
 import type { SingleItemStatus } from './drawingsModel'
 
 function leaveMenu() {
@@ -43,10 +42,10 @@ export default function DrawingMenu() {
     let active = true
     void readDrawing(sessionId).then((value) => {
       if (!active) return
-      setLoaded({ requestKey, session: value, status: value ? 'ready' : 'missing' })
+      setLoaded({ requestKey, session: value, status: singleItemReadStatus({ ok: true, session: value }) })
     }).catch((error: unknown) => {
       if (!active) return
-      setLoaded({ requestKey, session: null, status: isUnreadableDrawingRecordError(error) ? 'unreadable' : 'failed' })
+      setLoaded({ requestKey, session: null, status: singleItemReadStatus({ ok: false, error }) })
     })
     return () => { active = false }
   }, [requestKey, sessionId])

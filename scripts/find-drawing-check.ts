@@ -4,7 +4,6 @@
 // never erasing photos, next-day relaunch + favorites + sandbox rebase, never reviving a canceled action or
 // discarded photo, and 390px / 1280px layout & VoiceOver metadata. Synthetic data only.
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
 
 import { drawingLessonById } from '../shared/lessons/drawingLessons'
 import type { DrawingLesson } from '../shared/lessons/drawingLessons'
@@ -14,22 +13,27 @@ import { drawingRecordFileName } from '../mobile/src/data/drawingRecords'
 import { newDrawing } from '../mobile/src/data/drawingSession'
 import * as drawingSession from '../mobile/src/data/drawingSession'
 import { createArtFavoritePreference } from '../mobile/src/data/favoritePreference'
+import { checkSpace } from '../mobile/src/data/libraryRecoveryText'
 import { makePaperKeepsake } from '../mobile/src/data/paperKeepsakeModel'
 import { createPracticeImageCleanup, drawingImageUris } from '../mobile/src/data/practiceImageCleanup'
 import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup'
 import { keepsakeImageFolder, makePracticeSource, practiceImageFolder, rebasePracticeImageUri } from '../mobile/src/data/practiceSource'
 import * as previousWork from '../mobile/src/data/previousWork'
-import { isUnreadableDrawingRecordError, openDrawingLease } from '../mobile/src/data/previousWork'
-import { artFavoritesKey } from '../mobile/src/data/storageKeys'
 import {
-  drawingAccessibility, drawingDateLabel, drawingsGridLayout, drawingsViewState, recentWorkNotice, reopenDestination,
-  singleItemViewState,
+  createPreviousWorkStorage, isUnreadableDrawingRecordError, openDrawingLease, UnreadableDrawingRecordError,
+  unreadableRecordCause,
+} from '../mobile/src/data/previousWork'
+import type { UnreadableReportCause } from '../mobile/src/data/previousWork'
+import { artFavoritesKey, legacyPracticeAutosavePrefix, previousWorkIndexKey } from '../mobile/src/data/storageKeys'
+import {
+  drawFallbackViewState, drawingAccessibility, drawingDateLabel, drawingsGridLayout, drawingsViewState,
+  recentWorkNotice, reopenDestination, resolveKeepsakeRead, singleItemReadStatus, singleItemViewState,
 } from '../mobile/src/features/drawings/drawingsModel'
 import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
 import { lessonArchiveId, lessonResume, lessonSessionId } from '../mobile/src/features/learn/lessonPractice'
 import { createSnapShots, keepReviewedShot } from '../mobile/src/features/paper/snapShots'
 import { ink } from './native-draw-save-fixtures'
-import { nativeEnv, recordRoot } from './native-storage-fakes'
+import { nativeEnv, recordRoot, replayRoot } from './native-storage-fakes'
 import { createHookRuntime, loadHookModule } from './paper-hook-harness'
 
 const guideSvg = '<svg viewBox="0 0 1000 1000"><path d="M 10 10 L 90 90"/></svg>'
@@ -114,17 +118,55 @@ assert.deepEqual(reopenDestination(keepsake), {
   href: { pathname: '/keepsake/[sessionId]', params: { sessionId: keepsake.sessionId } },
 })
 
-// Verify Home (RecentWork), My drawings (DrawingsScreen), PaperKeepsakeScreen and DrawScreen are wired to the helpers.
-for (const relative of [
-  '../mobile/src/features/home/RecentWork.tsx',
-  '../mobile/src/features/drawings/DrawingsScreen.tsx',
-  '../mobile/src/features/drawings/PaperKeepsakeScreen.tsx',
-]) {
-  const source = readFileSync(new URL(relative, import.meta.url), 'utf8')
-  assert.ok(source.includes('reopenDestination'), `${relative} routes through reopenDestination`)
-}
-const drawScreenSource = readFileSync(new URL('../mobile/src/features/draw/DrawScreen.tsx', import.meta.url), 'utf8')
-assert.match(drawScreenSource, /usePictureLine\([^\n]*,\s*reloadToken\)/, 'DrawScreen retries guide loads on Try again')
+// Single-item read status mapping shared by DrawingMenu and PaperKeepsakeScreen.
+assert.equal(singleItemReadStatus({ ok: true, session: ordinary }), 'ready')
+assert.equal(singleItemReadStatus({ ok: true, session: null }), 'missing')
+assert.equal(singleItemReadStatus({ ok: false, error: new UnreadableDrawingRecordError('corrupt') }), 'unreadable')
+assert.equal(singleItemReadStatus({ ok: false, error: new Error('EIO: temporary failure') }), 'failed')
+assert.equal(singleItemReadStatus({ ok: false, error: 'non-error failure' }), 'failed')
+
+// PaperKeepsakeScreen resolution: keepsakes stay on the photo viewer; non-keepsake records redirect; errors map cleanly.
+assert.deepEqual(resolveKeepsakeRead({ ok: true, session: keepsake }), { kind: 'ready', session: keepsake })
+assert.deepEqual(resolveKeepsakeRead({ ok: true, session: ordinary }), {
+  kind: 'redirect',
+  href: reopenDestination(ordinary).href,
+})
+assert.deepEqual(resolveKeepsakeRead({ ok: true, session: unfinishedLesson }), {
+  kind: 'redirect',
+  href: reopenDestination(unfinishedLesson).href,
+})
+assert.deepEqual(resolveKeepsakeRead({ ok: true, session: finishedLesson }), {
+  kind: 'redirect',
+  href: reopenDestination(finishedLesson).href,
+})
+assert.deepEqual(resolveKeepsakeRead({ ok: true, session: null }), { kind: 'status', status: 'missing' })
+assert.deepEqual(resolveKeepsakeRead({ ok: false, error: new UnreadableDrawingRecordError('corrupt') }), {
+  kind: 'status',
+  status: 'unreadable',
+})
+assert.deepEqual(resolveKeepsakeRead({ ok: false, error: new Error('EIO') }), { kind: 'status', status: 'failed' })
+
+// DrawScreen fallback state: deleted/missing drawing matches singleItemViewState('missing', 'drawing') with no Try again.
+assert.deepEqual(drawFallbackViewState({ sessionId: ordinary.sessionId, loaded: undefined, readFailed: false, lineStatus: 'ready' }), { kind: 'loading' })
+assert.deepEqual(drawFallbackViewState({ loaded: undefined, readFailed: false, lineStatus: 'loading' }), { kind: 'loading' })
+const drawMissing = drawFallbackViewState({ sessionId: 'deleted-id', loaded: null, readFailed: false, lineStatus: 'ready' })
+assert.deepEqual(drawMissing, singleItemViewState('missing', 'drawing'))
+assert.equal(drawMissing.kind, 'missing')
+assert.equal(drawMissing.canRetry, false, 'deleted drawing on DrawScreen offers no Try again')
+assert.match(drawMissing.title, /isn’t here anymore/)
+const drawReadFailed = drawFallbackViewState({ sessionId: 'failed-id', loaded: null, readFailed: true, lineStatus: 'ready' })
+assert.equal(drawReadFailed.kind, 'error')
+assert.equal(drawReadFailed.canRetry, true)
+assert.ok(drawReadFailed.detail.includes(checkSpace))
+const drawGuideError = drawFallbackViewState({ sessionId: ordinary.sessionId, loaded: ordinary, readFailed: false, lineStatus: 'error' })
+assert.equal(drawGuideError.kind, 'error')
+assert.equal(drawGuideError.canRetry, true)
+const drawNewGuideError = drawFallbackViewState({ loaded: undefined, readFailed: false, lineStatus: 'error' })
+assert.equal(drawNewGuideError.kind, 'error')
+assert.equal(drawNewGuideError.canRetry, true)
+const drawMissingPicture = drawFallbackViewState({ loaded: undefined, readFailed: false, lineStatus: 'ready' })
+assert.equal(drawMissingPicture.kind, 'error')
+assert.equal(drawMissingPicture.canRetry, false)
 
 // --- 2. Distinct states: loading, empty, unreadable-item, failed-load, blocked ---
 assert.deepEqual(drawingsViewState({ drawings: undefined, failed: false }), { kind: 'loading' })
@@ -205,7 +247,7 @@ for (const item of ['photo', 'drawing'] as const) {
       loadPreviousWorkSessionsWithLegacyMigration: (_size: unknown, _current: unknown, onUnreadable: Report) => new Promise((resolve, reject) => {
         reads.push({
           resolve: (items, opts = {}) => {
-            for (let i = 0; i < (opts.unreadable ?? 0); i += 1) onUnreadable()
+            for (let i = 0; i < (opts.unreadable ?? 0); i += 1) onUnreadable(unreadableRecordCause)
             if (opts.reason) onUnreadable(opts.reason)
             resolve(items)
           },
@@ -286,6 +328,110 @@ for (const item of ['photo', 'drawing'] as const) {
   runtime.unmount()
 }
 
+// --- 3b. Real previousWork + useDrawingLibrary: transient I/O failure vs truly unreadable record ---
+{
+  const device = { kv: new Map<string, string>(), files: new Map<string, string>() }
+  const env = nativeEnv(device)
+  assert.equal(await env.library.saveNewDrawing(ordinary), true)
+  const ordinaryFile = recordRoot + drawingRecordFileName(ordinary.sessionId)
+
+  let sweeps = 0
+  const runtime = createHookRuntime()
+  let focusEffect: (() => void | (() => void)) | undefined
+  const hookModule = loadHookModule<typeof import('../mobile/src/data/drawingLibrary')>('mobile/src/data/drawingLibrary.ts', {
+    'expo-router': { useFocusEffect: (effect: () => void | (() => void)) => { focusEffect = effect } },
+    react: runtime.React,
+    'react-native': { useWindowDimensions: () => ({ width: 390, height: 844 }) },
+    './drawingImageFiles': { cleanupDrawingImagesInQueue: async () => undefined, cleanupOrphanedDrawingImages: async () => { sweeps += 1 } },
+    './nativeStorage': env.native,
+    './drawingSession': drawingSession,
+    './previousWork': previousWork,
+    './practiceImageCleanup': practiceImageCleanup,
+    '../features/learn/lessonPractice': lessonPractice,
+    '../features/learn/lessonStorage': env.lessons,
+  })
+  const hook = () => hookModule.useDrawingLibrary({ showsNotices: true })
+  let view = runtime.render(hook)
+  const rerender = () => { view = runtime.render(hook) }
+  const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise<void>((resolve) => setImmediate(resolve)); rerender() }
+
+  // Inject a transient I/O read failure on the one saved record.
+  env.faults.readFails = (uri) => uri === ordinaryFile
+  const blur = focusEffect!()
+  await settle()
+  assert.equal(view.loadFailed, true, 'transient I/O failure reading one record sets loadFailed')
+  assert.equal(view.unreadableCount, 0, 'transient I/O failure does not count as an unreadable record')
+  assert.equal(drawingsViewState(view).kind, 'failed', 'transient I/O failure gives the failed state, not unreadable')
+  assert.equal(sweeps, 0, 'transient I/O failure never runs orphan sweep')
+
+  // Retry after the transient I/O fault clears: reads cleanly without mutating drawing files, and runs orphan sweep once.
+  env.faults.readFails = undefined
+  const filesBeforeRetry = new Map(device.files)
+  const kvWritesBeforeRetry = env.log.length
+  view.reload()
+  await settle()
+  assert.deepEqual(device.files, filesBeforeRetry, 'Retry only reads and does not modify or delete drawing files')
+  assert.ok(
+    env.log.slice(kvWritesBeforeRetry).every((entry) => entry.startsWith(`set ${previousWorkIndexKey} `)),
+    'Retry only reads and never writes settings or removes records',
+  )
+  assert.equal(drawingsViewState(view).kind, 'ready')
+  assert.equal(view.loadFailed, false)
+  assert.equal(view.unreadableCount, 0)
+  assert.equal(sweeps, 1, 'clean Retry runs orphan sweep once')
+
+  // Replace the record with truly corrupt JSON: gives unreadable, not loadFailed.
+  device.files.set(ordinaryFile, '{corrupt-json')
+  view.reload()
+  await settle()
+  assert.equal(view.loadFailed, false, 'corrupt record does not set loadFailed')
+  assert.equal(view.unreadableCount, 1, 'corrupt record counts in unreadableCount')
+  assert.equal(drawingsViewState(view).kind, 'unreadable', 'corrupt record still gives unreadable state')
+  assert.equal(sweeps, 1, 'corrupt record never triggers another orphan sweep')
+
+  // A corrupt clear marker still wins blockedBy over unreadable/failed records and never offers restore.
+  device.files.set(`${replayRoot}clear.json`, '{torn-clear-marker')
+  view.reload()
+  await settle()
+  assert.equal(view.blockedBy, 'corrupt-clear-marker', 'corrupt clear marker still wins blockedBy')
+  const blockedView = drawingsViewState(view)
+  assert.equal(blockedView.kind, 'failed')
+  assert.equal(blockedView.offerRestore, false)
+
+  if (typeof blur === 'function') blur()
+  runtime.unmount()
+
+  // Legacy migration: transient I/O read failure on a legacy key reports undefined (failed), while corrupt legacy JSON reports unreadable.
+  const legacyKey = `${legacyPracticeAutosavePrefix}fish`
+  const legacyReports: (UnreadableReportCause | undefined)[] = []
+  const failingLegacyStore = createPreviousWorkStorage({
+    getAllKeys: async () => [legacyKey],
+    getItem: async (key) => {
+      if (key === legacyKey) throw new Error('EIO reading legacy autosave')
+      return null
+    },
+    setItem: async () => undefined,
+    removeItem: async () => undefined,
+  })
+  await failingLegacyStore.loadPreviousWorkSessionsWithLegacyMigration({ width: 390, height: 844 }, () => true, (cause) => {
+    legacyReports.push(cause)
+  })
+  assert.deepEqual(legacyReports, [undefined], 'transient I/O error in legacy migration reports failed read, not unreadable')
+
+  const corruptLegacyReports: (UnreadableReportCause | undefined)[] = []
+  const corruptLegacyStore = createPreviousWorkStorage({
+    getAllKeys: async () => [legacyKey],
+    getItem: async (key) => (key === legacyKey ? '{broken-legacy' : null),
+    setItem: async () => undefined,
+    removeItem: async () => undefined,
+  })
+  await corruptLegacyStore.loadPreviousWorkSessionsWithLegacyMigration({ width: 390, height: 844 }, () => true, (cause) => {
+    corruptLegacyReports.push(cause)
+  })
+  assert.deepEqual(corruptLegacyReports, [unreadableRecordCause], 'corrupt legacy row reports unreadableRecordCause')
+}
+
+// --- 4 & 5. Regression coverage for unchanged storage behaviour ---
 // --- 4. Next-day reopen (lesson, ordinary drawing, paper keepsake), favorites, and failed read never erases photos ---
 {
   const device = { kv: new Map<string, string>(), files: new Map<string, string>() }
@@ -360,7 +506,7 @@ for (const item of ['photo', 'drawing'] as const) {
   assert.equal(unreadableReports, 1)
   assert.equal(partialLoad.length, 3)
 
-  // --- 5. Never revive a canceled action or discarded photo ---
+  // --- 5. Regression coverage for unchanged storage behaviour: never revive a canceled action or discarded photo ---
   // 5a. Discarded / retaken paper photo and canceled Keep never publish or revive.
   const deletedTemps: string[] = []
   const shots = createSnapShots((uri) => { deletedTemps.push(uri) })

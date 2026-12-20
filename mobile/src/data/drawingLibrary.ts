@@ -10,7 +10,7 @@ import { cleanupDrawingImagesInQueue, cleanupOrphanedDrawingImages } from './dra
 import { previousWorkStorage } from './nativeStorage'
 import { drawingCopy, hasDrawingContent } from './drawingSession'
 import { drawingSignature, leaseAfterOwnRemoval, leaseRevoked, openDrawingLease } from './previousWork'
-import type { DrawingLease, LeaseStatus } from './previousWork'
+import type { DrawingLease, LeaseStatus, UnreadableReportCause } from './previousWork'
 import { drawingImageUris } from './practiceImageCleanup'
 import type { LibraryReplayRepairReason } from './libraryReplay'
 
@@ -155,12 +155,14 @@ export function useDrawingLibrary({ showsNotices = false } = {}) {
       if (!current || pending) return
       pending = true
       setRefreshing(true)
-      let unreadable = false
+      let incomplete = false
+      let readFailed = false
       let unreadableItems = 0
       let reason: LibraryReplayRepairReason | undefined
-      const onUnreadable = (cause?: LibraryReplayRepairReason) => {
-        unreadable = true
-        if (cause === undefined) unreadableItems += 1
+      const onUnreadable = (cause?: UnreadableReportCause) => {
+        incomplete = true
+        if (cause === 'unreadable-record') unreadableItems += 1
+        else if (cause === undefined) readFailed = true
         else if (cause === 'corrupt-clear-marker' || !reason) reason = cause
       }
       try {
@@ -169,12 +171,12 @@ export function useDrawingLibrary({ showsNotices = false } = {}) {
         const sessions = await settleInterruptedRestarts(loaded)
         if (!current) return
         setDrawings(sessions.filter((session) => !isEmptyLessonAttempt(session)))
-        setFailed(unreadable)
-        setLoadFailed(false)
+        setFailed(incomplete)
+        setLoadFailed(readFailed)
         setUnreadableCount(unreadableItems)
         setBlockedBy(reason)
         if (showsNotices && reason === 'lesson-conflict') previousWorkStorage.noteLessonConflictShown()
-        if (!unreadable && !orphanSweepStarted) {
+        if (!incomplete && !orphanSweepStarted) {
           orphanSweepStarted = true
           void cleanupOrphanedDrawingImages()
         }
