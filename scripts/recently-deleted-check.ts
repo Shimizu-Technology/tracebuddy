@@ -402,27 +402,23 @@ await test('a lesson comes back with its marks, its photo and its step', async (
   assert.ok(next.files.has(uri))
 })
 
-await test('when a newer drawing has the place, both stay, and the lesson keeps its own step', async () => {
+await test('when a lesson has a newer drawing, it keeps it and its own step, and the older one is a picture of its own', async () => {
   const { env } = await lessonWithPhotos()
   await env.library.deleteDrawing(slotId)
   await saveLesson(env, lessonDrawing([7], 5), 1)
   const [item] = await items(env)
-  assert.equal(await env.library.restoreDeletedDrawing(item.key), 'taken')
-  assert.deepEqual([await live(env), await kept(env), stepOf(env)], [[[7]], [[1, 2]], 1])
-  assert.match(restoreMessage(item, 'taken').detail, /choose Draw again, or delete it/)
-  // The newer one goes, and the place is free again.
-  await env.library.deleteDrawing(slotId)
-  assert.equal(await env.library.restoreDeletedDrawing(item.key), 'restored')
-  assert.deepEqual([await live(env), await kept(env), stepOf(env)], [[[1, 2]], [[7]], 2])
+  assert.equal(await env.library.restoreDeletedDrawing(item.key), 'copied')
+  assert.deepEqual([(await live(env)).sort(), await kept(env), stepOf(env)], [[[1, 2], [7]], [], 1])
+  assert.match(restoreMessage(item, 'copied').detail, /separate picture in My drawings\. The lesson hasn’t changed/)
 })
 
-await test('a lesson that moved on without any marks isn’t sent back either', async () => {
+await test('a lesson that moved on without any marks isn’t sent back', async () => {
   const { env } = await lessonWithPhotos()
   await env.library.deleteDrawing(slotId)
   env.kv.set(learningProgressKey, JSON.stringify({ ...parseLessonProgress(env.kv.get(learningProgressKey)!), stepByLessonId: { [fish.id]: 3 } }))
   const [item] = await items(env)
-  assert.equal(await env.library.restoreDeletedDrawing(item.key), 'taken')
-  assert.deepEqual([stepOf(env), (await kept(env)).length], [3, 1])
+  assert.equal(await env.library.restoreDeletedDrawing(item.key), 'copied')
+  assert.deepEqual([stepOf(env), await live(env), await env.library.readDrawing(slotId)], [3, [[1, 2]], null])
 })
 
 await test('a restore that fails or has no space keeps the item', async () => {
@@ -918,8 +914,8 @@ await test('#109: a stop at any removal write leaves the reviewed copy intact or
   assert.ok(points.has(file) && points.has(other) && points.has(chosenFile) && photoCopies(env).some((path) => points.has(path)))
 })
 
-await test('#109: removal follows either #108 recovery name and removes only the unfinished archive', async () => {
-  const { env } = await lessonWithPhotos()
+await test('#109: removal follows either #108 recovery name, removes only an unfinished archive, and leaves a picture that is back, edited or not', async () => {
+  const { env, uri } = await lessonWithPhotos()
   await env.library.deleteDrawing(slotId)
   const [item] = await items(env)
   const [base] = itemFiles(env)
@@ -960,21 +956,23 @@ await test('#109: removal follows either #108 recovery name and removes only the
         assert.ok(newFile.endsWith(current.key), 'a relaunch keeps the copy plan whichever name holds it')
       }
       const removal = await testDevice.library.permanentlyRemoveDeleted(target, () => true)
-      const changed = phase === 'edited' || phase === 'unreadable alias' || phase === 'new deletion'
+      const changed = phase === 'unreadable alias' || phase === 'new deletion'
       assert.equal(removal, changed ? 'changed' : 'removed', `${phase} from ${target.item.key}`)
       if (phase === 'staged') {
         const archiveUnlink = unlinks.indexOf(archiveFile + '.pending')
         assert.ok(archiveUnlink >= 0 && archiveUnlink < unlinks.indexOf(oldFile),
           'startup settlement leaves both recovery names intact until the approved removal clears the unfinished write')
+        assert.ok(unlinks.indexOf(oldFile) < unlinks.indexOf(newFile), 'the name that holds the plan goes last')
       }
       if (changed) {
         assert.ok(testDevice.files.has(newFile))
-        if (phase === 'edited') assert.deepEqual(marks(await testDevice.library.readDrawing(planned.sessionId)), [99])
       } else {
         assert.equal(testDevice.files.has(archiveFile + '.pending'), false)
         assert.deepEqual(itemFiles(testDevice), [])
         const reopened = relaunch(testDevice)
-        assert.equal(await reopened.library.readDrawing(planned.sessionId), null, phase)
+        const there = phase === 'landed' ? [1, 2] : phase === 'edited' ? [99] : undefined
+        assert.deepEqual(marks(await reopened.library.readDrawing(planned.sessionId)), there, phase)
+        if (there) assert.ok(reopened.files.has(uri), 'with its photo')
         assert.deepEqual(await kept(reopened), [])
       }
       assert.deepEqual([marks(await testDevice.library.readDrawing(slotId)), stepOf(testDevice)], [[9], 3])
@@ -993,9 +991,7 @@ await test('#109: every stop while removing a #108 archive leaves its plan intac
   const marked = JSON.parse(env.files.get(base)!)
   marked.deleted.copy = archived.sessionId
   env.files.set(again, JSON.stringify(marked))
-  env.files.set(archiveFile, JSON.stringify(archived))
   env.files.set(archiveFile + '.pending', JSON.stringify(archived))
-  env.files.set(archiveFile + '.previous', JSON.stringify(archived))
   await saveLesson(env, lessonDrawing([9], 2), 3)
   const target = { kind: 'drawing' as const, item }
   const points = new Set<string>()
@@ -1012,7 +1008,7 @@ await test('#109: every stop while removing a #108 archive leaves its plan intac
       const committed = !device.files.has(again)
       if (committed) {
         assert.deepEqual(itemFiles(device), [])
-        for (const name of [archiveFile, archiveFile + '.pending', archiveFile + '.previous']) assert.equal(device.files.has(name), false, name)
+        assert.equal(device.files.has(archiveFile + '.pending'), false)
       }
       const reopened = relaunch(device)
       assert.deepEqual(await kept(reopened), committed ? [] : [[1, 2]], `${kind} at ${at}`)
@@ -1022,7 +1018,40 @@ await test('#109: every stop while removing a #108 archive leaves its plan intac
       assert.ok(at < 20, 'all archive removal writes were visited')
     }
   }
-  for (const name of [base, again, archiveFile, archiveFile + '.pending', archiveFile + '.previous']) assert.ok(points.has(name), name)
+  for (const name of [base, again, archiveFile + '.pending']) assert.ok(points.has(name), name)
+})
+
+await test('#108, #109: Remove for good stopped at any write never takes a lesson picture that is back, or its photo', async () => {
+  const { env, uri } = await lessonWithPhotos()
+  await env.library.deleteDrawing(slotId)
+  const [item] = await items(env)
+  const [base] = itemFiles(env)
+  const again = base.replace(/\.json$/, '.again.json')
+  const archived = { ...item.session, sessionId: lessonArchiveId(item.session), strokes: [ink(5)] }
+  const marked = JSON.parse(env.files.get(base)!)
+  marked.deleted.copy = archived.sessionId
+  await saveLesson(env, lessonDrawing([9], 2), 3)
+  for (const [planFile, oldFile] of [[base, again], [again, base]]) {
+    const start = copyOf(env)
+    start.files.set(oldFile, env.files.get(base)!)
+    start.files.set(planFile, JSON.stringify(marked))
+    start.files.set(recordRoot + drawingRecordFileName(archived.sessionId), JSON.stringify(archived))
+    start.files.delete(uri) // The released app took it, so the picture needs the copy that is kept here.
+    const stopped = new Set<boolean>()
+    for (const kind of ['stops', 'one write fails'] as const) {
+      for (let at = 1; at <= 30; at += 1) {
+        const device = copyOf(start)
+        const writes = inject(device, kind, at)
+        const removed = await device.library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true).catch(() => 'failed')
+        stopped.add(removed === 'removed')
+        const next = relaunch(device)
+        assert.deepEqual([(await live(next)).sort(), await kept(next), next.files.get(uri), stepOf(next)], [[[5], [9]], [], png, 3], `${kind} at ${at}, plan in ${planFile}`)
+        if (writes() < at) break
+        assert.ok(at < 30)
+      }
+    }
+    assert.deepEqual([...stopped].sort(), [false, true])
+  }
 })
 
 await test('#109: unreadable recovery files can be removed one at a time, allowing a confirmed import', async () => {
@@ -1399,6 +1428,18 @@ function mountRecentlyDeleted(env: Env, width = 390, height = 844, fontScale = 1
   const sheet = () => tree().find(({ type }) => type === 'RemovalSheet')!.props as unknown as Parameters<typeof import('../mobile/src/features/drawings/RemovalSheet').RemovalSheet>[0]
   return { alerts, list, sheet, turns, appState: (state: string) => onAppState?.(state) }
 }
+/** Its list has loaded. `press` taps the first Restore as often as `taps` says, and waits for what it says. */
+async function openRecentlyDeleted(env: Env) {
+  const { alerts, list, turns } = mountRecentlyDeleted(env)
+  await turns(() => list().data.length === 1)
+  const press = async (taps = 1) => {
+    const { renderItem, data } = list()
+    const onPress = flatten(renderItem({ item: data[0] })).find(({ type }) => type === 'Button')!.props.onPress as () => void
+    for (let tap = 0; tap < taps; tap += 1) onPress()
+    await turns(() => alerts.length > 0)
+  }
+  return { alerts, press }
+}
 type RecentlyDeletedRow = import('../mobile/src/data/recentlyDeleted').RecentlyDeletedItem
 
 await test('#109: the screen offers only eligible actions, and labels approval controls for the reviewed item', async () => {
@@ -1459,21 +1500,47 @@ await test('after a Restore that failed at its last step, the message says where
     const env = nativeEnv()
     await saveDrawing(env, picture([1], { sessionId: 'cat' }))
     await env.library.deleteDrawing('cat')
-    const { alerts, list, turns } = mountRecentlyDeleted(env)
-    await turns(() => list().data.length === 1)
+    const { alerts, press } = await openRecentlyDeleted(env)
     let failures = 0
     if (how === 'fails before the write') env.faults.writeFails = (uri) => uri.startsWith(recordRoot)
     else env.faults.removeFails = (uri) => uri.includes(recentlyDeletedPrefix) && uri.includes('/repair/') && (failures += 1) === 1
     if (how === 'stays unknown') env.faults.infoFails = (uri) => failures > 0 && uri.startsWith(replayRoot)
-    const { renderItem, data } = list()
-    ;(flatten(renderItem({ item: data[0] })).find(({ type }) => type === 'Button')!.props.onPress as () => void)()
-    await turns(() => alerts.length > 0)
+    await press()
     env.faults.infoFails = undefined
     const [[title, detail]] = alerts
     if (how === 'finishes') assert.deepEqual([title, await live(env), await kept(env)], ['Cat is back', [[1]], []])
     else if (how === 'fails before the write') assert.ok(/^Couldn’t restore/.test(title) && /still in Recently Deleted/.test(detail), detail)
     else assert.ok(!/still in Recently Deleted/.test(detail) && /Look in My drawings/.test(detail), `${title}: ${detail}`)
   }
+})
+
+await test('two quick taps on Restore for a lesson that started again make one picture, and the message says where it is', async () => {
+  const { env } = await lessonWithPhotos()
+  await env.library.deleteDrawing(slotId)
+  await saveLesson(env, lessonDrawing([7], 5), 1)
+  const { alerts, press } = await openRecentlyDeleted(env)
+  await press(2)
+  assert.deepEqual(alerts, [['Fish is back', 'This lesson was started again, so the older drawing is now a separate picture in My drawings. The lesson hasn’t changed.']])
+  assert.deepEqual([(await live(env)).sort(), await kept(env), stepOf(env)], [[[1, 2], [7]], [], 1])
+})
+
+await test('a Restore as a picture of its own that only failed at its last step says the same, and so does a second try', async () => {
+  const { env } = await lessonWithPhotos()
+  await env.library.deleteDrawing(slotId)
+  await saveLesson(env, lessonDrawing([7], 5), 1)
+  const [{ key }] = await items(env)
+  const { alerts, press } = await openRecentlyDeleted(env)
+  let failures = 0
+  env.faults.removeFails = (uri) => uri.includes(recentlyDeletedPrefix) && uri.includes('/repair/') && (failures += 1) === 1
+  await press()
+  assert.equal(failures > 0, true)
+  assert.deepEqual([alerts.length, alerts[0][0]], [1, 'Fish is back'])
+  assert.match(alerts[0][1], /separate picture in My drawings\. The lesson hasn’t changed/)
+  assert.equal(await env.library.restoreDeletedDrawing(key), 'copied')
+  // Once that picture is gone too, nothing says that it is there.
+  const copy = (await env.galleryDrawings()).find(({ sessionId }) => sessionId !== slotId)!
+  await env.library.deleteDrawing(copy.sessionId)
+  assert.equal(await env.library.restoreDeletedDrawing(key), 'missing')
 })
 
 // --- Older apps and Delete all ---------------------------------------------------------------------------------------------------------
@@ -1530,7 +1597,7 @@ await test('Recently Deleted says what it is doing in every state, and what to d
   assert.ok(stale.kind === 'ready' && stale.notice, 'a failed refresh keeps what is shown and says so')
   assert.deepEqual(recentlyDeletedLabel(found[0]).title, 'Cat')
   assert.match(recentlyDeletedLabel(found[0]).restore, /^Restore Cat, deleted: /)
-  for (const outcome of ['restored', 'taken', 'missing', 'failed', 'full', 'photo-lost', 'unconfirmed'] as const) assert.ok(restoreMessage(found[0], outcome).detail.length > 10)
+  for (const outcome of ['restored', 'copied', 'taken', 'missing', 'failed', 'full', 'photo-lost', 'unconfirmed'] as const) assert.ok(restoreMessage(found[0], outcome).detail.length > 10)
   // A damaged file is reported and left where it is.
   const [file] = itemFiles(env)
   env.files.set(file, '{torn')
@@ -1698,32 +1765,45 @@ await test('#109: the recovery sheets give the right next step after a failure, 
   }
 })
 
-await test('#109: marks-only restore reuses lesson-aware guidance when the lesson advanced without a newer drawing', async () => {
+await test('#108, #109: marks-only restore makes a picture of a lesson that moved on, and says what to do when another drawing has its place', async () => {
+  const decideMarks = async (env: Env) => {
+    const { alerts, list, sheet, turns } = mountRecentlyDeleted(relaunch(env))
+    await turns(() => list().data.length === 1)
+    const [item] = list().data
+    const restoreMarks = flatten(list().renderItem({ item })).find(({ props }) => props.label === 'Restore marks without the photo')
+    assert.ok(restoreMarks)
+    ;(restoreMarks.props.onPress as () => void)()
+    const { flow } = sheet().check
+    await turns(() => flow.state.step === 'question')
+    const state = flow.state
+    if (state.step !== 'question') throw new Error('Expected a question')
+    flow.answer(state.question.id, state.question.answer)
+    return { item, alerts, sheet, done: await flow.decide() }
+  }
   const { env, uri } = await lessonWithPhotos()
   await env.library.deleteDrawing(slotId)
   env.kv.set(learningProgressKey, JSON.stringify({ ...parseLessonProgress(env.kv.get(learningProgressKey)!), stepByLessonId: { [fish.id]: 3 } }))
   env.files.delete(uri)
   for (const mirror of photoCopies(env)) env.files.delete(mirror)
-  const { list, sheet, turns } = mountRecentlyDeleted(relaunch(env))
-  await turns(() => list().data.length === 1)
-  const [item] = list().data
-  const restoreMarks = flatten(list().renderItem({ item })).find(({ props }) => props.label === 'Restore marks without the photo')
-  assert.ok(restoreMarks)
-  ;(restoreMarks.props.onPress as () => void)()
-  const { flow } = sheet().check
-  await turns(() => flow.state.step === 'question')
-  const state = flow.state
-  assert.equal(state.step, 'question')
-  flow.answer(state.question.id, state.question.answer)
-  assert.equal(await flow.decide(), false)
-  const tree = sheetIn('ios', sheet().check.state, () => undefined, 'restore-marks')
-  const visible = flatten(tree).filter(({ type }) => type === 'Text').map(({ props }) => props.children)
-  const message = restoreMessage(item, 'taken')
-  assert.deepEqual(visible, [message.title, message.detail])
-  assert.match(message.detail, /If there’s a newer drawing, finish it and choose Draw again, or delete it/)
-  assert.doesNotMatch(textOf(tree), /Both drawings are safe|Make room/)
-  assert.equal(await env.library.readDrawing(slotId), null)
-  assert.equal(stepOf(env), 3)
+  const lesson = await decideMarks(env)
+  assert.equal(lesson.done, true)
+  lesson.sheet().onClosed!()
+  const copied = restoreMessage(lesson.item, 'copied')
+  assert.deepEqual(lesson.alerts, [[copied.title, copied.detail]])
+  assert.deepEqual([await env.library.readDrawing(slotId), stepOf(env), await live(env), await kept(env)], [null, 3, [[1, 2]], []])
+
+  const other = (await photoDrawings()).env
+  await other.library.deleteDrawing('chosen')
+  other.files.delete(chosenFile)
+  for (const mirror of photoCopies(other)) other.files.delete(mirror)
+  await saveDrawing(other, picture([8], { sessionId: 'chosen' }))
+  const taken = await decideMarks(other)
+  assert.equal(taken.done, false)
+  const tree = sheetIn('ios', taken.sheet().check.state, () => undefined, 'restore-marks')
+  const message = restoreMessage(taken.item, 'taken')
+  assert.deepEqual(flatten(tree).filter(({ type }) => type === 'Text').map(({ props }) => props.children), [message.title, message.detail])
+  assert.match(message.detail, /delete that drawing, then try restoring this one again/)
+  assert.deepEqual([marks(await other.library.readDrawing('chosen')), await kept(other)], [[8], [[3]]])
 })
 
 if (failed.length) {

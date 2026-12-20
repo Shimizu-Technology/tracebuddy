@@ -237,6 +237,7 @@ Pass if on-screen practice works smoothly and remains separate from the camera p
 - Resume it, add strokes and image stickers, background through both iOS `inactive` and `background` transitions, and confirm there is still one session card.
 - Remove a sticker while autosave is active, leave Practice immediately, and confirm reopening never shows a missing-image placeholder.
 - Hold Clear in Practice with a stroke under another finger, answer and decide; relaunch, open Recently Deleted and restore it. Then use Clear local work in the picker; relaunch and confirm sessions, Recently Deleted and app-owned images are gone.
+- In 2.0, draw in a lesson, go to a later step and delete it from My drawings. Start the same lesson again and draw. In Grown-ups, open Recently Deleted and restore the older one with VoiceOver and the largest text, in both orientations. The lesson keeps its newer drawing and step, and one separate picture of the older work opens for coloring from My drawings. Close the app during Restore and try again: there is still only one.
 - Simulate low storage if practical and confirm the visible status changes to Not saved with a working Retry action.
 
 Pass if saves never duplicate, resurrect cleared work, silently fail, or lose the stroke under the finger.

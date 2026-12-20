@@ -113,7 +113,7 @@ export default function RecentlyDeletedScreen() {
       const found = focused.current ? await reload() : undefined
       if (outcome === 'changed') return outcome
       outcome = settledRestore(item, outcome, found)
-      if (outcome === 'restored') {
+      if (outcome === 'restored' || outcome === 'copied') {
         if (focused.current && isCurrent()) receipt.current = restoreMessage(item, outcome)
         return 'done'
       }

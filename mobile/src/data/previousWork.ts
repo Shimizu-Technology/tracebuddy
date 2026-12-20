@@ -21,7 +21,7 @@ import { digestReplayPayload, isLibraryReplayRepairError, LibraryReplayRepairErr
 import type { LibraryReplayIntent, LibraryReplayRepairReason, LibraryReplayStore } from './libraryReplay'
 import { parseLearningProgress } from './localSettings'
 import { isWorthKeeping } from './drawingWork'
-import { createRecentlyDeleted } from './recentlyDeleted'
+import { createRecentlyDeleted, isSameDeletedKey } from './recentlyDeleted'
 import type { DeletedPhotoFiles, DeletedReason, RecentlyDeletedItem, RecoverOutcome, RemoveDeletedTarget, RestoreMarksApproval } from './recentlyDeleted'
 import { drawingImageUris } from './practiceImageCleanup'
 import { normalizePreviousWorkSession, parseRecord, UnreadableDrawingRecordError, isUnreadableDrawingRecordError } from './previousWorkRecord'
@@ -233,6 +233,7 @@ export function createPreviousWorkStorage(
     signature: drawingSignature,
     readCopies: readEveryCopyInQueue,
     readRecord: (id) => readRecordRawInQueue(id, false),
+    listIds: listSessionIdsInQueue,
     writeVerified: writeVerifiedInQueue,
     photoFiles: options.photoFiles,
   })
@@ -548,14 +549,15 @@ export function createPreviousWorkStorage(
   async function listRecentlyDeletedInQueue() {
     const barrier = await settleInQueue()
     if (barrier.all) throw barrierError(barrier)
-    return await recentlyDeleted?.list() ?? { items: [], unreadable: 0, unreadableKeys: [] }
+    return await recentlyDeleted?.list() ?? { items: [], unreadable: 0, unreadableKeys: [], copied: [] }
   }
 
   /** The caller also holds the preferences queue: a lesson's step comes back with its drawing. */
   async function recoverDeletedInQueue(key: string, marksApproval?: RestoreMarksApproval): Promise<RecoverOutcome> {
-    const item = (await listRecentlyDeletedInQueue()).items.find((candidate) => candidate.key === key)
-    if (!item || !recentlyDeleted) return 'missing'
-    await admitInQueue(item.session.sessionId)
+    const { items } = await listRecentlyDeletedInQueue()
+    const item = items.find((candidate) => isSameDeletedKey(candidate.key, key))
+    if (!recentlyDeleted) return 'missing'
+    if (item) await admitInQueue(item.session.sessionId)
     return recentlyDeleted.recover(key, marksApproval)
   }
 
@@ -564,16 +566,12 @@ export function createPreviousWorkStorage(
     // Let a pending clear or library journal settle first, but keep the recovery files and their copy plan for removal.
     const barrier = await settleInQueue(undefined, target.kind === 'drawing' ? target.item : undefined)
     if (barrier.all) throw barrierError(barrier)
-    return await recentlyDeleted?.permanentlyRemove(target, isCurrent, async (copies) => {
-      for (const copy of copies) {
-        if (barrierBlocksId(barrier, copy.sessionId)) throw barrierError(barrier)
-        const stored = await readRecordRawInQueue(copy.sessionId, true)
-        // The child may have edited an already recovered copy, or this ID may now belong to another drawing.
-        if (stored && drawingSignature(stored) !== drawingSignature(copy)) return 'changed'
-      }
-      for (const copy of copies) {
+    return await recentlyDeleted?.permanentlyRemove(target, isCurrent, async (unfinished) => {
+      // No drawing is at these IDs, only what an interrupted write can have left.
+      for (const id of unfinished) if (barrierBlocksId(barrier, id)) throw barrierError(barrier)
+      for (const id of unfinished) {
         if (!isCurrent()) return 'revoked'
-        await removeRecordVerifiedInQueue(copy.sessionId)
+        await removeRecordVerifiedInQueue(id)
       }
       return 'removed'
     }) ?? 'changed'
