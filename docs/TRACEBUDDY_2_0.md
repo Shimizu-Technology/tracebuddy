@@ -108,7 +108,7 @@ Opens as a native sheet over Home or the current picture group. On iPad it opens
 - Fill caches up to six guide masks at 500 × 500 pixels. It extends one mask pixel under the outline, simplifies and rounds the contour, and saves it in the 1,000-unit document space. Guides over 500,000 characters are ineligible. The search and contour tracing stop at 150 ms or 24,000 corners. If they hit either limit, the drawing stays intact and the app suggests using a brush.
 - **Outline:** an eye button with the word Outline (Photo for an uploaded picture) hides both guide layers and shows them again at the same strength. Ink, fills, legacy stickers and Fill's boundaries stay as they are. It is a view setting like guide strength, not an edit: Undo and Redo never change it, and using it keeps Redo. Moving Guide strength in More shows a hidden guide again. A page with no line art or photo, such as a blank page, has no Outline button. The choice is saved with that drawing only (`guideHidden: true`; absent means visible) and carries through Done, thumbnails, copies, Save to Photos and backups. New drawings and Start over show the outline. A picture with no marks isn't saved, so neither is this choice.
 - Grown-up extras in More (•••): guide strength, stickers and shapes (dragged and pinched directly, not moved with arrow buttons), clear all (gated), save to Photos.
-- Lessons run inside this screen. The step strip shows the picture, step number, instruction, and Listen. The controls below the canvas switch between watching and drawing.
+- Lessons run inside this screen. The step strip shows the picture, step number, instruction, Listen, Trace and Copy. Each step shows one short demonstration stroke (or a still example under Reduce Motion or the header's still-example button) and speaks its cue once if read-aloud is on. The canvas takes ink from the first touch, even while the stroke or cue plays, and a stroke belongs to the step it started on. Below the canvas: Back, Replay, Skip (Next once the step has ink, Finish on the last step), Undo and Clear.
 
 ### Done (keepsake)
 
@@ -143,7 +143,7 @@ Opens as a native sheet over Home or the current picture group. On iPad it opens
 
 ### Learn and Play together
 
-- **Learn:** a row of picture cards on Home and a “Learn to draw this” choice in the picture sheet when the selected level has a lesson. Each opens On the screen. Watch the pencil draw, then Trace or Copy with the same drawing canvas. The app saves progress and one drawing per lesson. Color it opens that drawing with the full guide and crayons.
+- **Learn:** a row of picture cards on Home and a “Learn to draw this” choice in the picture sheet when the selected level has a lesson. Each opens On the screen. The pencil draws one short stroke and the child can start at once, tracing or copying on the same drawing canvas. The app saves progress and one drawing per lesson. Color it opens that drawing with the full guide and crayons.
 - Learn reads each step aloud by default when its pencil starts drawing. The player remembers the sound setting and always offers Listen. With Reduce Motion enabled, Watch shows the full step and its start dots.
 - **TODO:** Add lessons to On paper, including Stick to paper and camera trace. Decide which step controls remain available while the picture is locked.
 - **Play together:** the best 4–6 activities as picture cards. Each opens its canvas with the invitation in the step strip and a "next turn" button that switches between two colors. No timers, scores, or winners.

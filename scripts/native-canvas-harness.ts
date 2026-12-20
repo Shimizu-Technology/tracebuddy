@@ -25,6 +25,8 @@ export function mountCanvas(session: SavedPracticeSession, options: {
   ui?: 'sync' | 'queued'
   now?: () => number
   onStroke?: (stroke: PracticeStroke) => void
+  onStrokeStart?: () => void
+  onStrokeCancel?: () => void
   onFillUnavailable?: (reason: string | null) => void
 } = {}) {
   const runtime = createHookRuntime()
@@ -97,6 +99,7 @@ export function mountCanvas(session: SavedPracticeSession, options: {
     ref, area: { width: 300, height: 300 }, side: 300, session, guideSvg: options.fill ? '<svg/>' : undefined,
     disabled: false, readOnly: options.readOnly,
     onStroke: (stroke: PracticeStroke) => { strokes.push(stroke); options.onStroke?.(stroke) },
+    onStrokeStart: options.onStrokeStart, onStrokeCancel: options.onStrokeCancel,
     onFillUnavailable: options.onFillUnavailable,
   }
   const manager = {
@@ -127,6 +130,8 @@ export function mountCanvas(session: SavedPracticeSession, options: {
     get enabled() { return enabled },
     /** The screen changes `disabled` (Done, Back, Save again busy, a sheet or picker open). */
     setDisabled(disabled: boolean) { props.disabled = disabled; render() },
+    /** The screen passes a changed session (another brush, such as Fill). */
+    setSession(next: SavedPracticeSession) { props.session = next; render() },
     /** Re-render after the canvas's own state changed, as React would. */
     render,
     /** Runs the UI work queued by scheduleOnUI, in order. */

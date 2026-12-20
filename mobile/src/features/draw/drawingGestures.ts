@@ -98,6 +98,10 @@ export type GestureEffects = {
   livePath?: string
   liveWidth?: number
   commit?: { stroke: PracticeStroke; serial: number }
+  /** An ink stroke began with this serial. Its end is a `commit` with the same serial. */
+  strokeStart?: number
+  /** The stroke with this serial was withdrawn (pinch, palm, cancel): it will never be committed. */
+  strokeCancel?: number
   fillPoint?: Point
 }
 
@@ -233,7 +237,7 @@ export function transformPairView(pair: CanvasPair, firstSquare: Point, secondSq
 function finalizeStroke(
   active: ActiveStroke | null,
   reason: 'finish' | 'pinch' | 'cancel' | 'discard',
-): Pick<GestureEffects, 'commit' | 'livePath'> {
+): Pick<GestureEffects, 'commit' | 'livePath' | 'strokeCancel'> {
   'worklet'
   if (!active) return {}
   const points = withFinalPoint(active.points, active.pending)
@@ -250,7 +254,7 @@ function finalizeStroke(
       },
     }
   }
-  return { livePath: emptyLivePath }
+  return { livePath: emptyLivePath, strokeCancel: active.serial }
 }
 
 function addUniqueIds(existing: number[], incoming: number[]) {
@@ -337,7 +341,7 @@ function beginInkTouch(
         pending: null,
       },
     },
-    effects: { ...effects, liveWidth: width, livePath: path },
+    effects: { ...effects, liveWidth: width, livePath: path, strokeStart: serial },
   }
 }
 

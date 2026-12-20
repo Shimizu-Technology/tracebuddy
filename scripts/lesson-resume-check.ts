@@ -157,7 +157,7 @@ async function openLesson(env: Env) {
   assert.ok(opened, 'the lesson opens')
   const editor = mountEditor(env.library, opened.initial, opened.wasSaved)
   const state = {
-    step: opened.progress.step, phase: opened.progress.finished ? 'finish' : 'watch', alerts: [] as string[], closed: false,
+    step: opened.progress.step, phase: opened.progress.finished ? 'finish' : 'lesson', alerts: [] as string[], closed: false,
     dialogs: [] as Dialog[], left: 0, again: undefined as (() => void) | undefined, between: undefined as (() => unknown) | undefined,
   }
   const running = { current: false }

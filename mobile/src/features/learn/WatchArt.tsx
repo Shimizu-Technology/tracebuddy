@@ -1,9 +1,9 @@
 import type { DrawingLesson } from '../../../../shared/lessons/drawingLessons'
-import { StillWatchArt } from './LessonArt'
+import { StillExample } from './LessonArt'
 
-export type WatchArtProps = { lesson: DrawingLesson; step: number; side: number; still: boolean; onStart: () => void; onFinish: () => void }
+export type WatchArtProps = { lesson: DrawingLesson; step: number; side: number; onFinish: () => void }
 
-// The native renderer uses Skia. The Expo web renderer draws the full instruction.
-export function WatchArt({ lesson, step, onStart, onFinish }: WatchArtProps) {
-  return <StillWatchArt lesson={lesson} step={step} onStart={onStart} onFinish={onFinish} />
+// The native renderer uses Skia. The Expo web renderer shows the still example, and the lesson's clock yields it.
+export function WatchArt({ lesson, step }: WatchArtProps) {
+  return <StillExample lesson={lesson} step={step} />
 }
