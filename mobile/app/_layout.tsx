@@ -8,7 +8,7 @@ import { SplashScreen, Stack } from 'expo-router'
 import { GestureHandlerRootView } from 'react-native-gesture-handler'
 import { SafeAreaProvider } from 'react-native-safe-area-context'
 
-import { devKitEnabled, traceBuddy2Enabled } from '../src/devKit'
+import { devKitEnabled, reefEnabled, traceBuddy2Enabled } from '../src/devKit'
 import { DrawMoreProvider } from '../src/features/draw/DrawMoreProvider'
 import { smallSheetOptions } from '../src/ui/Sheet'
 import { theme } from '../src/ui/theme'
@@ -72,6 +72,9 @@ export default function RootLayout() {
               <Stack.Screen name="done" options={{ ...sheet, sheetAllowedDetents: [0.72, 1], sheetInitialDetentIndex: expandedKeepsake ? 1 : 0, sheetLargestUndimmedDetentIndex: 'none' }} />
               <Stack.Screen name="draw-more" options={{ ...sheet, sheetAllowedDetents: [theme.sheet.drawDetent] }} />
               <Stack.Screen name="drawing-menu" options={{ ...sheet, sheetAllowedDetents: [0.45, 1], sheetLargestUndimmedDetentIndex: 'none' }} />
+            </Stack.Protected>
+            <Stack.Protected guard={traceBuddy2Enabled && reefEnabled}>
+              <Stack.Screen name="reef" options={{ presentation: 'fullScreenModal' }} />
             </Stack.Protected>
             <Stack.Protected guard={devKitEnabled}>
               <Stack.Screen name="dev/kit" />

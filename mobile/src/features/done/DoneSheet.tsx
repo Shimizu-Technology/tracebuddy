@@ -22,6 +22,7 @@ import { DrawingThumbnail } from '../drawings/DrawingThumbnail'
 import { singleItemReadStatus, singleItemViewState } from '../drawings/drawingsModel'
 import type { SingleItemStatus } from '../drawings/drawingsModel'
 import { PhotoSaveButton } from '../photos/PhotoSaveButton'
+import { SendToReefButton } from '../reef/SendToReefButton'
 import {
   doneSheetConfirmation,
   doneSheetLayout,
@@ -302,6 +303,8 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
               <Button label="Keep drawing" variant="secondary" onPress={() => router.back()} style={styles.action} disabled={stamping} />
               <Button label="Draw another" variant="primary" haptic onPress={() => router.dismissTo('/')} style={styles.action} disabled={stamping} />
             </View>
+
+            {!stampsDisabled && <SendToReefButton saved={session} disabled={stamping || saving} />}
 
             <View style={styles.exportSection}>
               <PhotoSaveButton ref={returnFocus} hold={photoSaveHold} busy={saving} disabled={stamping} style={styles.secondaryExport} />
