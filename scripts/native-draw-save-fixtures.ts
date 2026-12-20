@@ -15,6 +15,7 @@ import * as storageKeys from '../mobile/src/data/storageKeys'
 import type { CanvasHandle } from '../mobile/src/features/draw/DrawingCanvas'
 import * as drawingHistory from '../mobile/src/features/draw/drawingHistory'
 import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
+import { moveFile, statOf } from './file-times'
 import { createFakeTimers, createHookRuntime, loadHookModule } from './paper-hook-harness'
 
 export type DrawingLibrary = typeof import('../mobile/src/data/drawingLibrary')
@@ -42,14 +43,14 @@ export function createDisk() {
   const io = {
     async list() { await step('list', ''); return [...files.keys()] },
     async exists(name: string) { await step('exists', name); return files.has(name) },
+    stat: async (name: string) => statOf(files, name),
     async read(name: string) { await step('read', name); return files.get(name) ?? null },
     async write(name: string, value: string) { await step('write', name); files.set(name, value) },
     async move(from: string, to: string) {
       await step('move', `${from}>${to}`)
       const value = files.get(from)
       if (value === undefined) throw new Error(`No file ${from}`)
-      files.set(to, value)
-      files.delete(from)
+      moveFile(files, from, to)
     },
     async remove(name: string) { await step('remove', name); files.delete(name) },
   }

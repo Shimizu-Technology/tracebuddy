@@ -20,6 +20,7 @@ import {
   artFavoritesKey, drawingPreferencesKey, learningProgressKey, legacyArtFavoritesKey,
   legacyPracticeAutosavePrefix, whoIsDrawingKey,
 } from '../mobile/src/data/storageKeys'
+import { moveFile, statOf } from './file-times'
 
 const passed: string[] = []
 const failed: string[] = []
@@ -127,6 +128,7 @@ function createHarness(initial?: {
   const drawingRecords = createDrawingRecords({
     list: async () => [...recordFiles.keys()],
     exists: async (name) => recordFiles.has(name),
+    stat: async (name) => statOf(recordFiles, name),
     async read(name) {
       if (faults.failRecordReadForFile === name) throw new Error(`Injected read failure for ${name}`)
       return recordFiles.get(name) ?? null
@@ -139,8 +141,7 @@ function createHarness(initial?: {
     },
     async move(from, to) {
       assert.ok(recordFiles.has(from), `Missing move source ${from}`)
-      recordFiles.set(to, recordFiles.get(from)!)
-      recordFiles.delete(from)
+      moveFile(recordFiles, from, to)
       if (faults.ambiguousRecordWriteForId && to === drawingRecordFileName(faults.ambiguousRecordWriteForId)) {
         throw new Error('Injected ambiguous record publish')
       }

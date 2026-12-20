@@ -20,6 +20,7 @@ import { openDrawingLease, previousWorkSessionKey } from '../mobile/src/data/pre
 import { learningProgressKey } from '../mobile/src/data/storageKeys'
 import { lessonArchiveId, lessonSessionId, undoLessonStroke } from '../mobile/src/features/learn/lessonPractice'
 import { png } from './image-fixtures'
+import { copyFiles } from './file-times'
 import { backupJson, docs, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
 import { olderApp } from './older-app'
 
@@ -135,7 +136,9 @@ const weights: Record<Kind, number> = {
   'back up': 12, 'older back up': 3, 'damaged back up': 2, restore: 16, 'restore twice': 4,
   'older draw': 3, 'older finish': 1, 'older again': 2, 'older color': 2, 'older step': 2, relaunch: 3, clock: 5, tear: 1, mend: 2,
 }
-type Fault = { kind: 'stop' | 'one' | 'full' | 'lost' | 'read slot' | 'read archive' | 'read photo' | 'look' | 'no marker'; at: number }
+type Unread = 'read slot' | 'read archive' | 'read photo' | 'look'
+/** `unread`: something can't be read either, all through the same step. */
+type Fault = { kind: 'stop' | 'one' | 'full' | 'lost' | 'no marker' | Unread; at: number; unread?: Unread }
 /** Everything a step needs, decided up front, so a failing run can leave steps out and still mean the same. */
 type Step = { kind: Kind; device: 0 | 1; pick: number; fault?: Fault }
 type Device = {
@@ -159,10 +162,10 @@ type Outcome = {
   /** The drawings in the file a restore read. If it finished an earlier Delete all first, it can bring deleted ones back. */
   inBackup?: SavedPracticeSession[]
 }
-const totals = { steps: 0, restores: 0, conflicts: 0, faults: 0, learnBlocked: 0, deletedAll: 0, deleteAllStopped: 0, deleteAllNotRecorded: 0, drawnBeforeDeleteAll: 0, keptThroughDeleteAll: 0 }
+const totals = { steps: 0, restores: 0, conflicts: 0, faults: 0, learnBlocked: 0, deletedAll: 0, deleteAllStopped: 0, deleteAllNotRecorded: 0, deleteAllUnread: 0, drawnBeforeDeleteAll: 0, keptThroughDeleteAll: 0 }
 
 const at = <T>(list: readonly T[], pick: number) => list[Math.floor(pick * list.length)] as T | undefined
-const copyOf = ({ kv, files }: { kv: Map<string, string>; files: Map<string, string> }) => nativeEnv({ kv: new Map(kv), files: new Map(files) })
+const copyOf = ({ kv, files }: { kv: Map<string, string>; files: Map<string, string> }) => nativeEnv({ kv: new Map(kv), files: copyFiles(files) })
 const fileOf = (id: string) => recordRoot + drawingRecordFileName(id)
 /** The creation time of every stored copy of a drawing, read without the app. */
 const createdOn = ({ kv, files }: Device) => [...kv, ...files].flatMap(([key, raw]) => {
@@ -172,7 +175,8 @@ const createdOn = ({ kv, files }: Device) => [...kv, ...files].flatMap(([key, ra
 const progressOf = (env: Env) => parseLessonProgress(env.kv.get(learningProgressKey) ?? null)
 const legacySize = { width: 370, height: 564 }
 
-function inject(env: Env, { kind, at: when }: Fault, pick: number) {
+function inject(env: Env, { kind, at: when, unread }: Fault, pick: number) {
+  if (unread) inject(env, { kind: unread, at: when }, pick)
   let writes = 0
   const fails = () => (kind === 'stop' ? (writes += 1) >= when : (writes += 1) === when)
   if (kind === 'stop' || kind === 'one') Object.assign(env.faults, { writeFails: fails, copyFails: fails, setFails: fails, removeFails: fails })
@@ -349,6 +353,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
     }
     if (kind === 'delete all') {
       outcome.deleteAll = 'asked'
+      if (device.deleting && (step.fault?.unread ?? step.fault?.kind ?? '').startsWith('read')) totals.deleteAllUnread += 1
       // Also what only an unfinished restore holds so far. Delete all replaces that restore.
       const created = [...createdOn(device), ...device.pictures.map(({ createdAt }) => createdAt)]
       const move = env.fileSystem.moveAsync
@@ -563,8 +568,20 @@ function makeSteps(seed: number): Step[] {
   if (random() < 0.2) {
     const stopped = (): Step => step('delete all', 0, { kind: at(['stop', 'stop', 'one'] as const, random())!, at: 3 + Math.floor(random() * 10) })
     steps.push(...(random() < 0.3 ? [step('again', 0), step('draw', 0)] : []), ...(random() < 0.15 ? [step('tear', 0)] : []), stopped())
-    const again = (): Step => random() < 0.5 ? stopped() : step('delete all', 0, { kind: 'no marker', at: 1 + Math.floor(random() * 30) })
-    while (random() < 0.8) steps.push(random() < 0.2 ? again() : step(at(['older draw', 'older draw', 'older again', 'older finish', 'older color', 'older step'] as const, random())!, 0))
+    // A later Delete all, or the next launch, can also find drawings it can't read: the recorded one, or one made since at the same ID.
+    const unread = () => at(['read slot', 'read slot', 'read archive', 'look'] as const, random())!
+    const again = (): Step[] => {
+      const how = random()
+      if (how < 0.25) return [stopped()]
+      if (how < 0.5) return [step('delete all', 0, { kind: 'no marker', at: 1 + Math.floor(random() * 30) })]
+      if (how < 0.65) return [step('delete all', 0, { kind: unread(), at: 1 + Math.floor(random() * 6) })]
+      if (how < 0.75) return [step('relaunch', 0, { kind: unread(), at: 1 + Math.floor(random() * 6) })]
+      // It stops as well. A drawing that nobody could read then is only known by its file, so nothing may edit it before the
+      // next launch or Delete all settles it: nothing on the device says that the edited one is the same drawing.
+      const both: Step = step('delete all', 0, { kind: at(['stop', 'one', 'no marker'] as const, random())!, at: 1 + Math.floor(random() * 12), unread: unread() })
+      return [both, random() < 0.5 ? step('relaunch', 0) : step('delete all', 0, random() < 0.5 ? { kind: unread(), at: 1 } : undefined)]
+    }
+    while (random() < 0.8) steps.push(...random() < 0.3 ? again() : [step(at(['older draw', 'older draw', 'older again', 'older finish', 'older color', 'older step'] as const, random())!, 0)])
     if (random() < 0.5) steps.push(step(at(['draw', 'draw on', 'again', 'color', 'relaunch', 'back up'] as const, random())!, 0))
   }
   const length = steps.length + 4 + Math.floor(random() * 22)
@@ -579,6 +596,15 @@ function makeSteps(seed: number): Step[] {
   }
   return steps
 }
+/** Sequences that lost a drawing once, and that the seeds missed then. */
+const fixed: Step[][] = [
+  // Delete all stops, an older app draws the lesson again at the same ID, and the next Delete all can't read that drawing (#172).
+  [{ kind: 'draw', device: 0, pick: 0.1 }, { kind: 'delete all', device: 0, pick: 0.1, fault: { kind: 'stop', at: 10 } },
+    { kind: 'older draw', device: 0, pick: 0.5 }, { kind: 'delete all', device: 0, pick: 0.5, fault: { kind: 'read slot', at: 1 } }],
+  // The same, stopped again at any point.
+  ...Array.from({ length: 24 }, (_, i): Step[] => [{ kind: 'draw', device: 0, pick: 0.1 }, { kind: 'delete all', device: 0, pick: 0.1, fault: { kind: 'stop', at: 10 } },
+    { kind: 'older draw', device: 0, pick: 0.5 }, { kind: 'delete all', device: 0, pick: 0.5, fault: { kind: 'stop', at: i + 1, unread: 'read slot' } }, { kind: 'relaunch', device: 0, pick: 0.5 }]),
+]
 const failureOf = (steps: readonly Step[]) => run(steps).then(() => undefined, (error: Error) => error)
 
 /** The fewest steps that still fail, without faults that don't matter. */
@@ -612,6 +638,11 @@ if (replay) {
   const steps = JSON.parse(replay) as Step[]
   await run(steps, console.log)
 } else {
+  for (const steps of fixed) {
+    if (!await failureOf(steps)) continue
+    failures += 1
+    await report(steps, 'A fixed sequence loses a mark or gets stuck')
+  }
   for (let seed = Number(first); seed < Number(first) + Number(count) && failures < 3; seed += 1) {
     const steps = makeSteps(seed)
     if (!await failureOf(steps)) continue

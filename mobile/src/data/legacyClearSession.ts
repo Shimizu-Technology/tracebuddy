@@ -3,9 +3,9 @@
 // clear runs, and a committed clear that failed part way (and finishes on the next settle) must not leave it editable.
 import { isLibraryReplayRepairError } from './libraryReplay'
 
-/** True only for the failure that proves nothing was removed: the clear marker never became durable. */
+/** True only for a failure that proves nothing was removed: the clear marker never became durable. */
 export function clearRemovedNothing(error: unknown) {
-  return isLibraryReplayRepairError(error) && error.reason === 'clear-not-started'
+  return isLibraryReplayRepairError(error) && (error.reason === 'clear-not-started' || error.reason === 'clear-unreadable-drawing')
 }
 
 /**

@@ -22,6 +22,10 @@ const files = directory ? createDrawingRecords({
     const uri = directory + name
     return (await FileSystem.getInfoAsync(uri)).exists ? FileSystem.readAsStringAsync(uri) : null
   },
+  async stat(name) {
+    const info = await FileSystem.getInfoAsync(directory + name)
+    return info.exists ? { size: info.size, modificationTime: info.modificationTime } : null
+  },
   async write(name, value) {
     await FileSystem.makeDirectoryAsync(directory, { intermediates: true })
     await FileSystem.writeAsStringAsync(directory + name, value)

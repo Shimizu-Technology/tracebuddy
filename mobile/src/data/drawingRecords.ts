@@ -1,3 +1,5 @@
+import { fileMark } from './clearScope'
+
 /** The directory version describes the file layout. Contents are still v2 session JSON. */
 export const drawingRecordFolder = 'tracebuddy-drawings-v1'
 
@@ -35,6 +37,8 @@ type DrawingFileIO = {
   list: () => Promise<string[]>
   exists: (name: string) => Promise<boolean>
   read: (name: string) => Promise<string | null>
+  /** Size and modification time, without opening the file. Null when there is none. */
+  stat: (name: string) => Promise<{ size: number; modificationTime: number } | null>
   write: (name: string, value: string) => Promise<void>
   move: (from: string, to: string) => Promise<void>
   remove: (name: string) => Promise<void>
@@ -68,6 +72,12 @@ export function createDrawingRecords(io: DrawingFileIO) {
     async read(id: string, copy: 'primary' | 'previous') {
       const file = drawingRecordFileName(id)
       return io.read(copy === 'primary' ? file : file + '.previous')
+    },
+    /** Which file this is, also when its bytes can't be read. Null when there is none or the device can't tell. */
+    async mark(id: string, copy: 'primary' | 'previous') {
+      const file = drawingRecordFileName(id)
+      const info = await io.stat(copy === 'primary' ? file : file + '.previous')
+      return info && fileMark(info)
     },
     /** With `verifyStaged`, the staged bytes must read back exactly before they can replace anything. */
     async write(id: string, value: string, isReadable: (raw: string | null) => boolean, verifyStaged = false) {

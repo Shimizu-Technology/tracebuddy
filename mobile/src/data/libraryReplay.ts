@@ -30,6 +30,8 @@ export type LibraryReplayRepairReason =
   | 'changed-input'
   | 'corrupt-clear-marker'
   | 'clear-not-started'
+  /** Like clear-not-started, because a drawing couldn't be read well enough to record it. */
+  | 'clear-unreadable-drawing'
   | 'clear-unverified'
 
 export class LibraryReplayRepairError extends Error {
@@ -454,14 +456,16 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
    * `readScope` reads what exists now, in the same queue turn. Without it the marker covers everything. Beside an earlier
    * marker it is told what that one covers.
    * A retry can find a clear that already removed some drawings. Keep its marker until cleanup verifies.
-   * Report clear-not-started only when we know there is no published marker. A damaged marker stays in place:
-   * its replacement publishes under its own name, so the barrier never lapses, even if the move fails.
+   * Report clear-not-started (or pass on why `readScope` failed) only when we know there is no published marker.
+   * A damaged marker stays in place: its replacement publishes under its own name, so the barrier never lapses, even if the move fails.
    *
    * Resolves only when verified markers cover everything `readScope` found. With an earlier clear still pending, a marker
    * that can't be saved rejects as pending-operation: only what the earlier one covers may be removed.
    */
   async function beginClear(readScope?: (covered?: ClearScope) => Promise<ClearScope>, clearId = `clear-${Date.now().toString(36)}`) {
     let prior: ClearMarkerState = 'none'
+    let scope: ClearScope | null = null
+    const isCovered = (by: ClearScope | null) => !by || (scope !== null && scopeIncludes(by, scope))
     const fail = (message: string) => new LibraryReplayRepairError(prior === 'confirmed' ? 'pending-operation' : 'clear-not-started', message)
     const earlier = await readClear().catch(async (error: unknown) => {
       // No write has started. Only return a cached editor if a second lookup proves there is no earlier clear.
@@ -475,8 +479,7 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
       const covered = earlier.scope
       if (!covered) return
       try {
-        const scope = await readScope?.(covered) ?? null
-        const isCovered = (by: ClearScope | null) => !by || (scope !== null && scopeIncludes(by, scope))
+        scope = await readScope?.(covered) ?? null
         if (isCovered(covered)) return
         // A move can land and report a failure, or the reverse. Only what reads back counts.
         const failure = await publishMarker(await confirmationPath(clearId), makeClearMarker(clearId, scope)).then(() => undefined, (error: unknown) => error)
@@ -490,21 +493,23 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     }
     const target = prior === 'damaged' ? await confirmationPath(clearId) : clearMarkerPath
     try {
-      await publishMarker(target, makeClearMarker(clearId, await readScope?.() ?? null))
+      scope = await readScope?.() ?? null
+      await publishMarker(target, makeClearMarker(clearId, scope))
     } catch (error) {
       // A move can succeed before reporting failure. A failed read must leave that decision intact.
-      const published = await readClearMarker()
-      if (published === 'confirmed') return
+      const published = await readClear()
+      if (published.clear === 'confirmed' && isCovered(published.scope)) return
       await io.remove(clearStagingPath).catch(() => undefined)
-      if (published === 'damaged') throw new LibraryReplayRepairError('corrupt-clear-marker', 'Unverified clear marker')
+      if (published.clear === 'confirmed') throw new LibraryReplayRepairError('clear-unverified', 'The clear marker there covers something else')
+      if (published.clear === 'damaged') throw new LibraryReplayRepairError('corrupt-clear-marker', 'Unverified clear marker')
       throw isLibraryReplayRepairError(error) ? error : fail(`Clear marker could not be saved: ${(error as Error).message}`)
     }
-    const published = await readClearMarker()
-    if (published === 'none') {
+    const published = await readClear()
+    if (published.clear === 'none' || (published.clear === 'confirmed' && !isCovered(published.scope))) {
       // A successful move without a visible destination doesn't prove that either copy is authoritative.
-      throw new LibraryReplayRepairError('clear-unverified', 'Clear marker missing after publication')
+      throw new LibraryReplayRepairError('clear-unverified', 'Clear marker missing or different after publication')
     }
-    if (published === 'damaged') {
+    if (published.clear === 'damaged') {
       throw new LibraryReplayRepairError('corrupt-clear-marker', 'Clear marker failed readback verification')
     }
   }
