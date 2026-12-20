@@ -3,6 +3,7 @@ import type { LearningProgress } from '../../../shared'
 import { drawingLessonById } from '../../../shared/lessons/drawingLessons'
 import { lessonForSession } from '../features/learn/lessonPractice'
 import { undatedDrawingTime, type SavedPracticeSession } from '../../practiceStorageModel'
+import { isUntouchedBlankDrawing } from './blankPage'
 import { canUseDrawingRecordFile } from './drawingRecords'
 import { legacyFavoriteSubjects, mergeLegacyFavoriteSubjects } from './legacyFavoriteSubjects'
 import { isHistoricalLegacyPracticeSessionId } from './legacyPractice'
@@ -228,11 +229,14 @@ export async function buildDrawingBackup(
   readImage: (uri: string, maxBytes: number) => Promise<BackupImage>,
 ) {
   const refs = new Map<string, number>()
-  const drawings = contents.drawings.map((drawing) => mapDrawingImageUris(drawing, (uri) => {
-    const resolved = resolveUri(uri)
-    if (!refs.has(resolved)) refs.set(resolved, refs.size)
-    return imageReference(refs.get(resolved)!)
-  }))
+  const drawings = contents.drawings
+    // A lesson's attempt record names its drawing, so the two go into the backup together.
+    .filter((drawing) => !isUntouchedBlankDrawing(drawing) || lessonDrawingRole(drawing) !== undefined)
+    .map((drawing) => mapDrawingImageUris(drawing, (uri) => {
+      const resolved = resolveUri(uri)
+      if (!refs.has(resolved)) refs.set(resolved, refs.size)
+      return imageReference(refs.get(resolved)!)
+    }))
   const backup: DrawingBackup = {
     ...contents, format: backupFormat, version: 1, envelopeVersion: backupEnvelopeVersion, lessonAttempts: contents.lessonAttempts ?? [],
     artFavoritesMigrated: true, drawings, images: [],

@@ -46,11 +46,12 @@ export default function DrawMoreSheet() {
   }
 
   if (!more) return null
-  const { onPaper } = more
+  const { onOpacity, onPaper } = more
 
   // A failed save keeps the sheet open with one Try again that repeats this action. A drawing deleted or changed
   // elsewhere closes the sheet so the drawing's own screen can leave or offer a copy.
   function tracePaper() {
+    if (!onPaper) return
     void act(async () => {
       const result = await onPaper()
       if (result.next === 'paper') return result.params
@@ -61,22 +62,26 @@ export default function DrawMoreSheet() {
 
   return (
     <ScrollView contentContainerStyle={styles.content}>
-      <View style={styles.guide}>
-        <Text variant="body" style={styles.label}>Guide strength</Text>
-        <Slider
-          accessibilityLabel="Guide strength"
-          accessibilityValue={{ min: 8, max: 66, now: Math.round(opacity * 100) }}
-          minimumValue={8} maximumValue={66} step={1} value={opacity * 100}
-          disabled={busy} onValueChange={(value) => { setOpacity(value / 100); more.onOpacity(value / 100) }}
-          minimumTrackTintColor={theme.colors.coral} maximumTrackTintColor={theme.colors.hairline}
-          style={styles.slider}
-        />
-      </View>
+      {more.onOpacity && more.guideOpacity !== undefined && (
+        <View style={styles.guide}>
+          <Text variant="body" style={styles.label}>Guide strength</Text>
+          <Slider
+            accessibilityLabel="Guide strength"
+            accessibilityValue={{ min: 8, max: 66, now: Math.round(opacity * 100) }}
+            minimumValue={8} maximumValue={66} step={1} value={opacity * 100}
+            disabled={busy} onValueChange={(value) => { setOpacity(value / 100); onOpacity?.(value / 100) }}
+            minimumTrackTintColor={theme.colors.coral} maximumTrackTintColor={theme.colors.hairline}
+            style={styles.slider}
+          />
+        </View>
+      )}
       <View style={[styles.actions, wide && styles.wideActions]}>
         <CanvasButton glyph={CornersOutIcon} label="Fit to screen" showLabel disabled={busy}
           onPress={() => { more.onFit(); router.back() }} style={[styles.option, wide && styles.wideOption]} />
-        <CanvasButton glyph={CameraIcon} label="Trace on paper instead" showLabel disabled={busy}
-          onPress={tracePaper} style={[styles.option, wide && styles.wideOption]} />
+        {more.onPaper && (
+          <CanvasButton glyph={CameraIcon} label="Trace on paper instead" showLabel disabled={busy}
+            onPress={tracePaper} style={[styles.option, wide && styles.wideOption]} />
+        )}
       </View>
       <HoldButton label="Start over" glyph={TrashIcon} disabled={busy} onConfirm={() => void act(async () => await more.onClear() ? 'back' : null)} />
     </ScrollView>

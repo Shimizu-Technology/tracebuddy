@@ -101,7 +101,7 @@ async function libraryRefresh() {
   const { useDrawingLibrary } = loadHookModule<typeof import('../mobile/src/data/drawingLibrary')>(
     'mobile/src/data/drawingLibrary.ts', {
       react: runtime.React, 'expo-router': router, 'react-native': { useWindowDimensions: () => ({ width: 390, height: 844 }) },
-      './drawingSession': {}, './previousWork': {}, './practiceImageCleanup': {},
+      './drawingSession': { isUntouchedBlankDrawing: () => false }, './previousWork': {}, './practiceImageCleanup': {},
       '../features/learn/lessonPractice': { isEmptyLessonAttempt: () => false },
       '../features/learn/lessonStorage': { settleInterruptedRestarts: async (sessions: unknown[]) => sessions },
       './drawingImageFiles': { cleanupOrphanedDrawingImages() { sweeps++ } },
