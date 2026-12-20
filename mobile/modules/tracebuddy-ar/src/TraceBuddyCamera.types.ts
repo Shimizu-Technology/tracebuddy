@@ -70,6 +70,11 @@ export type NativeCameraPhoto = { uri: string; width: number; height: number };
 export type TraceBuddyCameraHandle = {
   /** Resolves only while this view's camera is live; a cancelled photo is deleted natively and rejects. */
   takePhoto(quality: number): Promise<NativeCameraPhoto>;
+  /**
+   * The grown-up paper review (#128): one still kept in native memory under `requestId`. Resolves with the request ID
+   * and size only, never the picture (read it with paperReviewContract.ts readCapture). Builds before #128 lack it.
+   */
+  capturePaper?(requestId: string): Promise<unknown>;
 };
 
 export type TraceBuddyCameraViewProps = {

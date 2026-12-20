@@ -16,7 +16,8 @@
       "env": {
         "EXPO_PUBLIC_TB2": "1",
         "EXPO_PUBLIC_PAPER_LOCK": "0",
-        "EXPO_PUBLIC_REEF": "0"
+        "EXPO_PUBLIC_REEF": "0",
+        "EXPO_PUBLIC_REEF_PAPER": "0"
       }
     },
     "testflight-2": {
