@@ -96,10 +96,12 @@ const strokesOf = ({ strokes }: SavedPracticeSession) => strokes.map((item) => `
 const onTopOf = ({ stickers, stamp }: SavedPracticeSession) =>
   [...stickers.map((item) => `sticker ${item.label} at ${item.x},${item.y} ${item.width}x${item.height} turned ${item.rotation}${photoText(item)}`), ...(stamp ? [`stamp ${stamp}`] : [])]
 const hasMarks = (drawing: SavedPracticeSession) => strokesOf(drawing).length + onTopOf(drawing).length > 0
-/** An eraser alone leaves an empty page, and an empty page isn't kept in Recently Deleted. */
-const isWorthKeeping = (drawing: SavedPracticeSession) => drawing.strokes.some(({ mode }) => mode !== 'erase') || onTopOf(drawing).length > 0
 const sameMarks = (a: SavedPracticeSession, b: SavedPracticeSession) =>
   JSON.stringify([strokesOf(a), onTopOf(a).sort()]) === JSON.stringify([strokesOf(b), onTopOf(b).sort()])
+
+/** A later drawing can have the same ID and look the same, like a lesson with only a stamp. It began at another time. */
+const isItem = (item: SavedPracticeSession, drawing: SavedPracticeSession) =>
+  item.sessionId === drawing.sessionId && item.createdAt === drawing.createdAt && sameMarks(item, drawing)
 
 /**
  * Whether `goes` is whole in `stays`: every stroke in the same order, every sticker where it was, and the stamp. Nothing it
@@ -258,9 +260,9 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
     }
     const lost = missingFrom(pictures, [...others, ...brought])
     // Deleted work is in one place: never nowhere, and never in both.
-    const safe = missingFrom([...pictures, ...kept], [...device.kept, ...moved].filter((drawing) => !goes(drawing) && isWorthKeeping(drawing)))
+    const safe = missingFrom([...pictures, ...kept], [...device.kept, ...moved].filter((drawing) => !goes(drawing)))
     assert.ok(safe.length === 0, `${label}: neither My drawings nor Recently Deleted has all of:${list(safe)}\nMy drawings:${list(pictures)}\nRecently Deleted:${list(kept)}`)
-    const twice = kept.filter((item) => pictures.some((drawing) => drawing.sessionId === item.sessionId && sameMarks(drawing, item)))
+    const twice = kept.filter((item) => pictures.some((drawing) => isItem(item, drawing)))
     assert.deepEqual(twice.map(show), [], `${label}: in My drawings and in Recently Deleted`)
     device.kept = kept
     if (deleteAll === 'done') assert.deepEqual([pictures, kept, progressOf(env).stepByLessonId[fish.id] ?? 0], [[], [], 0], `${label}: something is left`)
@@ -426,7 +428,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       const older = JSON.parse(await backupJson({
         drawings: await app.native.previousWorkStorage.loadPreviousWorkSessions(), progress: { version: 1, completedLessonIds, stepByLessonId },
       }, async (uri) => ({ extension: 'png', base64: device.files.get(uri) ?? null })))
-      assert.deepEqual(drawingsIn(JSON.stringify(older)).filter((drawing) => device.kept.some((item) => item.sessionId === drawing.sessionId && sameMarks(item, drawing))).map(show), [], 'an older app lists nothing from Recently Deleted')
+      assert.deepEqual(drawingsIn(JSON.stringify(older)).filter((drawing) => device.kept.some((item) => isItem(item, drawing))).map(show), [], 'an older app lists nothing from Recently Deleted')
       delete older.envelopeVersion
       delete older.lessonAttempts
       backups.push(JSON.stringify(older))
@@ -439,7 +441,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       const inFile = drawingsIn(env.shared.at(-1)!)
       const missing = missingFrom(inFile, before)
       assert.deepEqual(missing.map(show), [], `these are not in the backup:\n  ${inFile.map(show).join('\n  ')}`)
-      assert.deepEqual(inFile.filter((drawing) => kept.some((item) => item.sessionId === drawing.sessionId && sameMarks(item, drawing))).map(show), [], 'a backup has nothing from Recently Deleted')
+      assert.deepEqual(inFile.filter((drawing) => kept.some((item) => isItem(item, drawing))).map(show), [], 'a backup has nothing from Recently Deleted')
       if (kind === 'damaged back up') {
         const entry = backup.lessonAttempts?.[0]
         const how = entry ? Math.floor(pick * 6) : 0
@@ -647,8 +649,13 @@ function makeSteps(seed: number): Step[] {
   }
   return steps
 }
-/** Sequences that lost a drawing once, and that the seeds missed then. */
+/** Sequences that failed once, and that the seeds missed then. */
 const fixed: Step[][] = [
+  // After Start over, the lesson's new page has only an eraser and a photo on it, and Restore went over it (#107).
+  [{ kind: 'photo', device: 0, pick: 0.18205421091988683 }, { kind: 'clear', device: 0, pick: 0.33705593668855727 }, { kind: 'start over', device: 0, pick: 0.151399168651551 },
+    { kind: 'erase', device: 0, pick: 0.43419800978153944 }, { kind: 'recover', device: 0, pick: 0.39552523801103234 }],
+  // Not a loss: a new drawing with the same stamp as the deleted one isn't that one.
+  [{ kind: 'stamp', device: 0, pick: 0.7240108351688832 }, { kind: 'delete', device: 0, pick: 0.716109310509637 }, { kind: 'stamp', device: 0, pick: 0.15201716357842088 }],
   // Delete all stops, an older app draws the lesson again at the same ID, and the next Delete all can't read that drawing (#172).
   [{ kind: 'draw', device: 0, pick: 0.1 }, { kind: 'delete all', device: 0, pick: 0.1, fault: { kind: 'stop', at: 10 } },
     { kind: 'older draw', device: 0, pick: 0.5 }, { kind: 'delete all', device: 0, pick: 0.5, fault: { kind: 'read slot', at: 1 } }],

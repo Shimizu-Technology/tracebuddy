@@ -20,9 +20,9 @@ import type { LessonChange } from './lessonRestoreReplay'
 import { digestReplayPayload, isLibraryReplayRepairError, LibraryReplayRepairError, safeReplayOperationId } from './libraryReplay'
 import type { LibraryReplayIntent, LibraryReplayRepairReason, LibraryReplayStore } from './libraryReplay'
 import { parseLearningProgress } from './localSettings'
-import { hasDrawingMarks } from './blankPage'
+import { isWorthKeeping } from './drawingWork'
 import { createRecentlyDeleted } from './recentlyDeleted'
-import type { DeletedReason, RecoverOutcome } from './recentlyDeleted'
+import type { DeletedPhotoFiles, DeletedReason, RecoverOutcome } from './recentlyDeleted'
 import { drawingImageUris } from './practiceImageCleanup'
 import { normalizePreviousWorkSession, parseRecord, UnreadableDrawingRecordError, isUnreadableDrawingRecordError } from './previousWorkRecord'
 import { learningProgressKey, legacyPracticeAutosavePrefix, previousWorkIndexKey, previousWorkSessionPrefix } from './storageKeys'
@@ -121,6 +121,8 @@ export type PreviousWorkOptions = {
   clearSettingsInQueue?: (kept: readonly string[]) => Promise<void>
   /** Stored drawing images Clear all also removes except `kept`, verified absent before the marker retires. */
   clearImagesInQueue?: (kept: readonly string[]) => Promise<void>
+  /** The stored photos, so Recently Deleted can keep a copy of each one it needs. */
+  photoFiles?: DeletedPhotoFiles
 }
 
 /** In-memory callback cause for a single record whose stored bytes are unreadable (distinct from I/O errors). */
@@ -232,6 +234,7 @@ export function createPreviousWorkStorage(
     readCopies: readEveryCopyInQueue,
     readRecord: (id) => readRecordRawInQueue(id, false),
     writeVerified: writeVerifiedInQueue,
+    photoFiles: options.photoFiles,
   })
 
   /** The stored versions of one drawing that can be read, the current one first. A failed read rejects. */
@@ -535,10 +538,8 @@ export function createPreviousWorkStorage(
    * stored drawing away: if not, nothing stays in Recently Deleted. An empty page is never kept.
    */
   async function keepDeletedInQueue<T>(session: SavedPracticeSession | null, reason: DeletedReason, replace: () => Promise<T>, done: (result: T) => boolean) {
-    // A photo the child hadn't drawn on yet is still there after Start over, but not after Delete.
-    const worthKeeping = session && (hasDrawingMarks(session) || session.paperPhoto || (reason === 'delete' && session.source.uploadedImage))
     // Only a device without a documents folder has no store, and it has no drawing files either.
-    if (!worthKeeping || !recentlyDeleted) return replace()
+    if (!session || !isWorthKeeping(session, reason) || !recentlyDeleted) return replace()
     await admitInQueue(session.sessionId)
     return recentlyDeleted.keepWhile(session, reason, replace, done)
   }

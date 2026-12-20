@@ -27,6 +27,15 @@ export function rebasePracticeImageUri(uri: string, documentDirectory: string | 
   return match ? `${documentDirectory}${match[1]}/${match[2]}` : uri
 }
 
+/** A stored drawing photo's place under Documents, the same after an app update. Null for anything else. */
+export function drawingImagePath(uri: string, documentDirectory: string | null) {
+  if (!documentDirectory) return null
+  const resolved = rebasePracticeImageUri(uri, documentDirectory)
+  if (!resolved.startsWith(documentDirectory)) return null
+  const path = resolved.slice(documentDirectory.length)
+  return new RegExp(`^(?:${drawingImageFolders.join('|')})/[a-zA-Z0-9][a-zA-Z0-9._-]*$`).test(path) ? path : null
+}
+
 export function createPracticeSessionId() {
   return `work-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`
 }

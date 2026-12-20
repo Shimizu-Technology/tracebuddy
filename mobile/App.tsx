@@ -42,7 +42,7 @@ import type { BrushToolId, PracticeSource, PracticeSticker, PracticeStroke, Save
 import { followLatestSave, operationGuard, shouldPersistResume } from './practiceOperations'
 import type { OperationGuard } from './practiceOperations'
 
-import { hasDrawingMarks } from './src/data/blankPage'
+import { isWorthKeeping } from './src/data/drawingWork'
 import { createPracticeSessionId, drawingFromPracticeSource, makePracticeSource } from './src/data/practiceSource'
 import { drawingSignature, makePracticeSaveSignature } from './src/data/previousWork'
 import type { UnreadableReportCause } from './src/data/previousWork'
@@ -343,30 +343,43 @@ async function cleanupOrphanedStoredImages(preserveUris: string[] = []) {
   })
 }
 
+/** What a grown-up approves, apart from when it was last saved. */
+function approvedWorkSignature(session: SavedPracticeSession | null) {
+  return session && drawingSignature({ ...session, updatedAt: session.createdAt })
+}
+
 /** The drawing isn't the one that was approved any more, so nothing was deleted. */
 class ApprovedWorkChangedError extends Error {}
 
 /**
  * `approved` is a grown-up's Delete or Clear drawing: exactly this drawing goes to Recently Deleted first, and if it can't,
- * nothing is deleted. `saved: false` is a page whose marks may not be saved yet. Without `approved`, only an emptied page goes.
+ * nothing is deleted. `isApproved` says from what is stored right before that whether it is still what was approved. Without
+ * `approved`, only an emptied page goes.
  */
 async function deletePreviousWorkSession(
   sessionId: string, preserveUris: string[], isCurrent: OperationGuard,
-  approved?: { session: SavedPracticeSession; reason: DeletedReason; saved: boolean },
+  approved?: { session: SavedPracticeSession; reason: DeletedReason; isApproved: (stored: SavedPracticeSession | null) => boolean },
 ) {
   return queuePreviousWorkWrite(async () => {
-    if (!isCurrent()) return { imageCleanupPending: false, pendingImageUris: [] }
+    // For an approved removal, returning means the drawing is gone, so stopping before that has to throw.
+    const stopped = () => {
+      if (approved) throw new Error('The approval is over')
+      return { imageCleanupPending: false, pendingImageUris: [] }
+    }
+    if (!isCurrent()) return stopped()
     let sessionInspectionFailed = false
     const deletedSession = await previousWorkStorage.readSessionInQueue(sessionId).catch(() => {
       sessionInspectionFailed = true
       return null
     })
-    if (!isCurrent()) return { imageCleanupPending: false, pendingImageUris: [] }
+    if (!isCurrent()) return stopped()
     if (approved) {
       if (sessionInspectionFailed) throw new Error('The saved drawing could not be read')
-      if (approved.saved && (!deletedSession || drawingSignature(deletedSession) !== drawingSignature(approved.session))) throw new ApprovedWorkChangedError()
+      if (!approved.isApproved(deletedSession)) throw new ApprovedWorkChangedError()
       const removed = await previousWorkStorage.keepDeletedInQueue(approved.session, approved.reason, async () => {
         if (!isCurrent()) return false
+        // Keeping it took time, and a page can be drawn on meanwhile.
+        if (!approved.isApproved(deletedSession)) throw new ApprovedWorkChangedError()
         await previousWorkStorage.deleteSessionInQueue(sessionId, deletedSession)
         return true
       }, Boolean)
@@ -1201,13 +1214,15 @@ function TraceBuddyMobile() {
     if (!isWorkOperationCurrent(operationGeneration)) return
     openRemoval(async () => ({
       title: session.title,
-      kept: hasDrawingMarks(session) || Boolean(session.source.uploadedImage),
+      kept: isWorthKeeping(session, 'delete'),
       async remove(isCurrent) {
         const stillCurrent = () => isCurrent() && isWorkOperationCurrent(operationGeneration)
         if (!stillCurrent()) return 'failed'
         const preservedGuideUris = [uploadedImage?.uri].filter((uri): uri is string => Boolean(uri))
         try {
-          const { imageCleanupPending } = await deletePreviousWorkSession(session.sessionId, preservedGuideUris, stillCurrent, { session, reason: 'delete', saved: true })
+          const { imageCleanupPending } = await deletePreviousWorkSession(session.sessionId, preservedGuideUris, stillCurrent, {
+            session, reason: 'delete', isApproved: (stored) => stored !== null && drawingSignature(stored) === drawingSignature(session),
+          })
           if (!isWorkOperationCurrent(operationGeneration)) return 'done'
           setPreviousWorkSessions((current) => current.filter((item) => item.sessionId !== session.sessionId))
           if (activePracticeSession?.sessionId === session.sessionId) setActivePracticeSession(null)
@@ -3226,18 +3241,27 @@ function PracticeScreen({
    * The approved Clear drawing. `page` goes to Recently Deleted, then its saved copy goes, and only then does the screen
    * change. Anything that fails leaves the page and its saved copy as they were.
    */
-  const clearPracticeStrokes = useCallback(async (page: SavedPracticeSession, approved: () => boolean): Promise<'done' | RemovalProblem> => {
+  const clearPracticeStrokes = useCallback(async (page: SavedPracticeSession, stored: SavedPracticeSession | null, approved: () => boolean): Promise<'done' | RemovalProblem> => {
+    if (!approved()) return 'failed'
     saveRequestRef.current += 1
     const generation = saveGenerationRef.current += 1
     const isCurrent = () => approved() && isWorkOperationCurrent(workOperationGeneration) && generation === saveGenerationRef.current
+    // What was on the page and what was stored when the grown-up was asked. Saving that same page meanwhile is no change.
+    const isSamePage = () => !drawingActiveRef.current
+      && approvedWorkSignature(snapshotPracticeSession(practiceStrokesRef.current, stickersRef.current)) === approvedWorkSignature(page)
+    const isApproved = (now: SavedPracticeSession | null) => isSamePage() && [null, stored, page].some((known) => approvedWorkSignature(now) === approvedWorkSignature(known))
     const removedStickerUris = storedUploadedImageUrisFromStickers(page.stickers)
     const preservedGuideUris = [practiceSource.uploadedImage?.uri].filter((uri): uri is string => Boolean(uri))
     let removed: { imageCleanupPending: boolean; pendingImageUris: string[] }
     try {
-      removed = await deletePreviousWorkSession(page.sessionId, preservedGuideUris, isCurrent, { session: page, reason: 'start-over', saved: false })
+      removed = await deletePreviousWorkSession(page.sessionId, preservedGuideUris, isCurrent, { session: page, reason: 'start-over', isApproved })
     } catch (error) {
-      // This clear stopped any save that was waiting, so the marks on the page are saved again.
-      if (generation === saveGenerationRef.current) void savePracticeSessionNow()
+      // This clear stopped any save that was waiting, so the marks on the page are saved again. Not over a stored drawing
+      // that someone else changed: that stays until the next edit here, and the page says it isn't saved.
+      if (generation === saveGenerationRef.current) {
+        if (error instanceof ApprovedWorkChangedError && isSamePage()) setSaveStatus('error')
+        else void savePracticeSessionNow()
+      }
       return removalProblem(error)
     }
     if (generation !== saveGenerationRef.current) return 'done'
@@ -3260,16 +3284,17 @@ function PracticeScreen({
     setSaveStatus('saved')
     onSessionDeleted(page.sessionId)
     return 'done'
-  }, [isWorkOperationCurrent, onSessionDeleted, practiceSource.uploadedImage?.uri, rememberPendingImageCleanup, savePracticeSessionNow, workOperationGeneration])
+  }, [isWorkOperationCurrent, onSessionDeleted, practiceSource.uploadedImage?.uri, rememberPendingImageCleanup, savePracticeSessionNow, snapshotPracticeSession, workOperationGeneration])
 
   /** Clear drawing's grown-up check. The stroke in progress is finished first, so it is part of what goes. */
   const readClear = useCallback(async () => {
     finishPracticeStroke()
     const page = snapshotPracticeSession(practiceStrokesRef.current, stickersRef.current)
     if (page.strokes.length === 0 && page.stickers.length === 0 && !page.stamp) return null
-    return { title: page.title, kept: hasDrawingMarks(page), remove: (isCurrent: () => boolean) => clearPracticeStrokes(page, isCurrent) }
+    const stored = await queuePreviousWorkWrite(() => previousWorkStorage.readSessionInQueue(page.sessionId))
+    return { title: page.title, kept: isWorthKeeping(page, 'start-over'), remove: (isCurrent: () => boolean) => clearPracticeStrokes(page, stored, isCurrent) }
   }, [clearPracticeStrokes, finishPracticeStroke, snapshotPracticeSession])
-  const clearCheck = useRemovalCheck('clear')
+  const clearCheck = useRemovalCheck(`clear-${photoSessionId}-${workOperationGeneration}`)
 
   const lightenGuide = useCallback(() => {
     setGuideOpacity((current) => clamp(current - 0.06, 0.08, 0.66))

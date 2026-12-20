@@ -70,11 +70,11 @@ export function householdBindings(shared: Record<string, unknown>, loaded: { pre
   }
 }
 
-/** Runs one function declared at the top level of mobile/App.tsx, and the classes it names, against `bindings`. */
-export function moduleFunction(name: string, bindings: Record<string, unknown>) {
-  const declarations = app.statements.filter((node) => (ts.isFunctionDeclaration(node) && node.name?.text === name) || ts.isClassDeclaration(node))
-  assert.ok(declarations.some(ts.isFunctionDeclaration), name)
+/** Functions declared at the top level of mobile/App.tsx, and classes, in one context over `bindings`. */
+export function moduleFunctions<Name extends string>(names: readonly Name[], bindings: Record<string, unknown>) {
+  const declarations = app.statements.filter((node) => (ts.isFunctionDeclaration(node) && names.includes(node.name?.text as Name)) || ts.isClassDeclaration(node))
+  assert.equal(names.filter((name) => declarations.some((node) => (node as ts.ClassDeclaration | ts.FunctionDeclaration).name?.text === name)).length, names.length, names.join(', '))
   const source = declarations.map((node) => node.getText(app)).join('\n')
-  const js = ts.transpileModule(`${source}\nconst action = ${name}; action`, { compilerOptions: { target: ts.ScriptTarget.ES2023 } })
-  return runInNewContext(js.outputText, { ...bindings })
+  const js = ts.transpileModule(`${source}\nconst actions = { ${names.join(', ')} }; actions`, { compilerOptions: { target: ts.ScriptTarget.ES2023 } })
+  return runInNewContext(js.outputText, { ...bindings }) as Record<Name, unknown>
 }

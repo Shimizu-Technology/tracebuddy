@@ -5,7 +5,7 @@ import { operationGuard } from '../../../practiceOperations'
 import type { OperationGuard } from '../../../practiceOperations'
 import type { BrushToolId, SavedPracticeSession } from '../../../practiceStorageModel'
 import {
-  checkDrawing, deleteLeasedDrawing, drawingCopy, hasDrawingMarks, isLibraryReplayRepairError, isUntouchedDraft, newDrawing, nextEditTime,
+  checkDrawing, deleteLeasedDrawing, drawingCopy, drawingSignature, hasDrawingMarks, isLibraryReplayRepairError, isUntouchedDraft, newDrawing, nextEditTime,
   openDrawingLease, readStampChange, registerOpenDrawing, saveDrawing, startOverDrawing,
 } from '../../data/drawingLibrary'
 import type { DrawingLease, DrawingWriteOutcome } from '../../data/drawingLibrary'
@@ -27,9 +27,11 @@ const autosaveMs = 120
 export type SaveOutcome = 'saved' | 'empty' | 'failed' | 'deleted' | 'changed'
 /**
  * Start over. `cleared`: a fresh drawing is open, and what was on the page is in Recently Deleted. Anything else leaves the
- * drawing as it was. `full`: there is no space to keep it there.
+ * drawing as it was. `full`: there is no space to keep it there. `edited`: the page isn't the approved one any more.
  */
-export type ClearOutcome = 'cleared' | 'failed' | 'full' | 'deleted' | 'changed'
+export type ClearOutcome = 'cleared' | 'failed' | 'full' | 'deleted' | 'changed' | 'edited'
+/** A grown-up's Start over: exactly this page, and only while their check is open. */
+export type ClearApproval = { page: SavedPracticeSession; isCurrent: OperationGuard }
 type LeasedWriteStatus = 'current' | 'changed' | 'deleted' | 'revoked'
 /** Draw again for a lesson: archives and empties the slot only while it still holds what `lease` knew. */
 export type RestartLesson = (lease: DrawingLease, isCurrent: OperationGuard) => Promise<LeasedWriteStatus>
@@ -489,16 +491,18 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
   }, [canvas, save, updateLessonHistory])
 
   /** Start over. A failure keeps the drawing and its save state as they were; it never asks for a save retry. */
-  const clear = useCallback(async (restartLesson?: RestartLesson, fallbackBrush?: DrawBrushId): Promise<ClearOutcome> => {
-    if (clearing.current) return 'failed'
+  const clear = useCallback(async (restartLesson?: RestartLesson, fallbackBrush?: DrawBrushId, approval?: ClearApproval): Promise<ClearOutcome> => {
+    const approved = () => !approval || approval.isCurrent()
+    if (clearing.current || !approved()) return 'failed'
     // A stamp the Done sheet saved may not be read yet. Until it is, this editor's lease names the record before the
     // stamp, and Start over would mistake its own stamped drawing for someone else's. Read it first (readStamp skips
     // while clearing), keep everything as it is if the read still fails, and let the lease decide the rest.
     // With no stamp pending this stays synchronous, so nothing can slip in before Clear's generation is taken.
     if (stampFrom.current) {
       if (!await syncStamp()) return 'failed'
-      if (clearing.current) return 'failed'
+      if (clearing.current || !approved()) return 'failed'
     }
+    if (approval && current.current !== approval.page && drawingSignature(current.current) !== drawingSignature(approval.page)) return 'edited'
     if (restartLesson || current.current.lessonFinished) {
       if (removed.current) return 'deleted'
       if (changed.current) return 'changed'
@@ -507,7 +511,8 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     const old = current.current
     const oldLease = lease.current!
     const token = ++generation.current
-    const isCurrent = operationGuard(token, () => generation.current)
+    const ours = operationGuard(token, () => generation.current)
+    const isCurrent = () => ours() && approved()
     pending.current = null
     let cleared = false
     try {
@@ -538,8 +543,9 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
         if (outcome === 'changed') return markChanged()
         if (outcome !== 'saved') return 'failed'
         nextLease = oldLease
-      } else if (!removed.current && (mayExist() || hasDrawingMarks(old)) && await startOverDrawing(old, oldLease, isCurrent) === 'revoked') {
-        // A drawing deleted or replaced elsewhere isn't this editor's to remove: Start over just begins a new one.
+      } else if ((mayExist() || hasDrawingMarks(old)) && await startOverDrawing(old, oldLease, isCurrent) === 'revoked') {
+        // A drawing deleted or replaced elsewhere isn't this editor's to remove. Its own marks are kept by now, or this
+        // would have thrown, so Start over just begins a new one.
         return 'failed'
       }
       current.current = next

@@ -62,9 +62,9 @@ export function HoldButton({ label, glyph, disabled, onConfirm, parentGate = fal
     <Pressable
       accessibilityRole="button" accessibilityLabel={label}
       accessibilityHint={opensCheck ? 'Opens a question for grown-ups.' : 'Opens a confirmation.'}
-      accessibilityActions={[{ name: 'activate', label: opensCheck ? label : `Confirm ${label}` }]}
-      onAccessibilityAction={({ nativeEvent }) => { if (nativeEvent.actionName === 'activate') askToConfirm() }}
-      accessibilityState={{ disabled }}
+      accessibilityActions={disabled ? [] : [{ name: 'activate', label: opensCheck ? label : `Confirm ${label}` }]}
+      onAccessibilityAction={({ nativeEvent }) => { if (!disabled && nativeEvent.actionName === 'activate') askToConfirm() }}
+      accessibilityState={{ disabled: Boolean(disabled) }}
       disabled={disabled} delayLongPress={holdMs}
       // A touch tap never confirms, so a child can't clear work with two taps. VoiceOver, Switch Control and
       // Full Keyboard Access use the activate action; on web, Enter and clicks use the browser confirm.
@@ -78,7 +78,7 @@ export function HoldButton({ label, glyph, disabled, onConfirm, parentGate = fal
         progress.set(0)
       }}
       onLongPress={() => {
-        if (held.current || dialogOpen.current) return
+        if (disabled || held.current || dialogOpen.current) return
         held.current = true
         onConfirm()
       }}

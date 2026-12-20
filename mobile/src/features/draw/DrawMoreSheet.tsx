@@ -27,19 +27,21 @@ export default function DrawMoreSheet() {
   const [busy, setBusy] = useState(false)
   const pending = useRef(false)
   const [destination, setDestination] = useState<Destination | null>(null)
-  const removal = useRemovalCheck('start-over', more?.endStartOver)
+  const removal = useRemovalCheck(`start-over-${more?.sessionId}`, more?.endStartOver)
+  // Until the grown-up check is over, nothing else here may act on the page it holds, and the sheet stays.
+  const locked = busy || removal.state.step !== 'idle'
 
   // Keep the sheet in place until a save or clear has settled. Navigate
   // after releasing the guard so a dismissal cannot accidentally pop Draw.
-  usePreventRemove(busy, () => undefined)
+  usePreventRemove(locked, () => undefined)
   useEffect(() => {
-    if (busy || !destination) return
+    if (locked || !destination) return
     if (destination === 'back') router.back()
     else router.replace({ pathname: '/paper/[id]', params: destination })
-  }, [busy, destination])
+  }, [destination, locked])
 
   async function act(action: () => Promise<Destination | null>) {
-    if (pending.current) return
+    if (pending.current || locked) return
     pending.current = true
     setBusy(true)
     try {
@@ -82,21 +84,21 @@ export default function DrawMoreSheet() {
             accessibilityLabel="Guide strength" accessibilityHint={guideHint}
             accessibilityValue={{ min: 8, max: 66, now: Math.round(opacity * 100) }}
             minimumValue={8} maximumValue={66} step={1} value={opacity * 100}
-            disabled={busy} onValueChange={(value) => changeOpacity(value / 100)}
+            disabled={locked} onValueChange={(value) => changeOpacity(value / 100)}
             minimumTrackTintColor={theme.colors.coral} maximumTrackTintColor={theme.colors.hairline}
             style={styles.slider}
           />
         </View>
       )}
       <View style={[styles.actions, wide && styles.wideActions]}>
-        <CanvasButton glyph={CornersOutIcon} label="Fit to screen" showLabel disabled={busy}
+        <CanvasButton glyph={CornersOutIcon} label="Fit to screen" showLabel disabled={locked}
           onPress={() => { more.onFit(); router.back() }} style={[styles.option, wide && styles.wideOption]} />
         {more.onPaper && (
-          <CanvasButton glyph={CameraIcon} label="Trace on paper instead" showLabel disabled={busy}
+          <CanvasButton glyph={CameraIcon} label="Trace on paper instead" showLabel disabled={locked}
             onPress={tracePaper} style={[styles.option, wide && styles.wideOption]} />
         )}
       </View>
-      <HoldButton label="Start over" glyph={TrashIcon} opensCheck disabled={busy || destination !== null} onConfirm={() => removal.open(more.startOver)} />
+      <HoldButton label="Start over" glyph={TrashIcon} opensCheck disabled={locked || destination !== null} onConfirm={() => removal.open(more.startOver)} />
     </ScrollView>
   )
 }

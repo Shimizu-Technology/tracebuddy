@@ -15,7 +15,7 @@ import type { ArtLevel, Picture, PictureParams } from '../../data/catalog'
 import { keepDrawingImages } from '../../data/drawingImageFiles'
 import { drawingImageUris } from '../../data/practiceImageCleanup'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
-import { hasDrawingMarks, newDrawing } from '../../data/drawingLibrary'
+import { isWorthKeeping, newDrawing } from '../../data/drawingLibrary'
 import { drawFallbackViewState } from '../drawings/drawingsModel'
 import type { RemovalProblem } from '../drawings/removalFlow'
 import { serializeModePreference } from '../../data/localSettings'
@@ -59,7 +59,7 @@ import { supportsFill } from './fillGuide'
 import { guideName, hasGuide, toggleGuide, withGuideOpacity } from './guideVisibility'
 import { alertChangedElsewhere, alertSaveFailure, reportSaveRetry } from './saveFeedback'
 import { useDrawSession } from './useDrawSession'
-import type { SaveOutcome } from './useDrawSession'
+import type { ClearApproval, SaveOutcome } from './useDrawSession'
 
 type Params = PictureParams & { fresh?: '1' }
 type Picker = { kind: 'brushes' } | { kind: 'sizes' } | { kind: 'shades'; index: number; x: number }
@@ -345,12 +345,14 @@ function ActiveDrawing({
   })
 
   /** The approved Start over. A drawing deleted or changed elsewhere closes the sheet, and this screen takes it from there. */
-  async function startOver(): Promise<'done' | RemovalProblem> {
+  async function startOver(approval: ClearApproval): Promise<'done' | RemovalProblem> {
+    if (!approval.isCurrent()) return 'failed'
     finishFlow.cancel()
     await canvas.current?.hold()
     const resetBrush: DrawBrushId = lastBrush === 'fill' && !fillAvailable ? lastStrokeBrush : lastBrush
-    const outcome = await clear(undefined, resetBrush)
+    const outcome = await clear(undefined, resetBrush, approval)
     if (outcome === 'failed' || outcome === 'full') return outcome
+    if (outcome === 'edited') return 'changed'
     if (outcome === 'deleted') afterMore.current = 'leave'
     if (outcome === 'changed') afterMore.current = 'changed'
     if (outcome !== 'cleared') return 'done'
@@ -364,6 +366,7 @@ function ActiveDrawing({
   function openMore() {
     if (running.current || moreOpen) return
     setMore({
+      sessionId: session.sessionId,
       ...(!isBlank && !isPaperCopyPage ? {
         guideOpacity: session.guideOpacity,
         guideHint: pageHasGuide && session.guideHidden ? `Move this to show the hidden ${guideName(session).toLowerCase()} again.` : undefined,
@@ -386,8 +389,8 @@ function ActiveDrawing({
         const page = await freeze()
         return {
           title: drawingTitle(page),
-          kept: hasDrawingMarks(page),
-          remove: async () => await transact(startOver) || 'failed',
+          kept: isWorthKeeping(page, 'start-over'),
+          remove: async (isCurrent) => await transact(() => startOver({ page, isCurrent })) || 'failed',
         }
       },
       endStartOver: release,

@@ -49,7 +49,9 @@ export function saveDrawing(
 /** Puts the empty page in a drawing's place, for Start over where the place is reused. */
 async function writeResetInQueue(blank: SavedPracticeSession, lease: DrawingLease, isCurrent: OperationGuard): Promise<DrawingWriteOutcome> {
   try {
-    return fromStatus(await previousWorkStorage.writeLeasedInQueue(lease, blank, isCurrent))
+    const status = await previousWorkStorage.writeLeasedInQueue(lease, blank, isCurrent)
+    // Once the empty page is in place it is done, also when the guard turned false during the write.
+    return status === 'revoked' && lease.base === drawingSignature(blank) ? 'saved' : fromStatus(status)
   } catch (error) {
     // Start over changes the visible drawing only on success. A lost rename acknowledgement
     // must never let a later clean Back silently adopt a blank the editor did not display.
@@ -59,7 +61,7 @@ async function writeResetInQueue(blank: SavedPracticeSession, lease: DrawingLeas
     const saved = await previousWorkStorage.readSessionInQueue(lease.id)
     if (!saved || drawingSignature(saved) !== reset) throw error
     lease.base = reset
-    return isCurrent() ? 'saved' : 'revoked'
+    return 'saved'
   }
 }
 
@@ -68,8 +70,8 @@ export async function saveNewDrawing(session: SavedPracticeSession) {
   return await saveDrawing(session, openDrawingLease(session.sessionId, null)) === 'saved'
 }
 
-export { drawingCopy, hasDrawingContent, hasDrawingMarks, isUntouchedBlankDrawing, isUntouchedDraft, isUntouchedPaperCopy, newDrawing, nextEditTime } from './drawingSession'
-export { isLibraryReplayRepairError, openDrawingLease, registerOpenDrawing } from './previousWork'
+export { drawingCopy, hasDrawingContent, hasDrawingMarks, isUntouchedBlankDrawing, isUntouchedDraft, isUntouchedPaperCopy, isWorthKeeping, newDrawing, nextEditTime } from './drawingSession'
+export { drawingSignature, isLibraryReplayRepairError, openDrawingLease, registerOpenDrawing } from './previousWork'
 export type { DrawingLease } from './previousWork'
 export type { RecentlyDeletedItem, RecoverOutcome } from './recentlyDeleted'
 
@@ -155,18 +157,20 @@ export async function deleteDrawing(id: string, isCurrent?: OperationGuard) {
 
 /**
  * An editor's Start over. `page` is what is on its screen, saved or not: its newest version goes to Recently Deleted, then
- * the stored drawing goes, or `blank` takes its place. If it can't be kept, nothing changes. `changed`: someone else's
- * drawing has the place, so that one stays, and the marks on this page are kept as a drawing of their own.
+ * the stored drawing goes, or `blank` takes its place. If it can't be kept, nothing changes. `changed` and `deleted`: this
+ * editor's drawing isn't there any more. What is there stays, and without `blank`, marks on this page that aren't stored
+ * exactly like that are kept as a drawing of their own, so the editor can always begin a new page after either. With
+ * `blank` nothing is kept then, and the editor has to keep its marks. `isCurrent` counts until the drawing is gone.
  */
 export function startOverDrawing(page: SavedPracticeSession, lease: DrawingLease, isCurrent: OperationGuard, blank?: SavedPracticeSession) {
   return previousWorkStorage.queuePreviousWorkWrite(async (): Promise<DrawingWriteOutcome> => {
     if (!isCurrent()) return 'revoked'
     const { status, committed } = await previousWorkStorage.checkLeaseInQueue(lease)
     if (!isCurrent()) return 'revoked'
-    if (status === 'changed' && !blank && !leaseRevoked(lease) && hasDrawingMarks(page)) {
-      await previousWorkStorage.keepDeletedInQueue(drawingCopy(page), 'start-over', async () => true, Boolean)
+    if (status !== 'current') {
+      if (blank || !hasDrawingMarks(page) || await isStoredInQueue(page, committed)) return status
+      return await previousWorkStorage.keepDeletedInQueue(drawingCopy(page), 'start-over', async () => isCurrent(), Boolean) ? status : 'revoked'
     }
-    if (status !== 'current') return status
     const outcome = await previousWorkStorage.keepDeletedInQueue(hasDrawingMarks(page) ? page : committed, 'start-over', async () => {
       if (!isCurrent()) return 'revoked'
       if (blank) return writeResetInQueue(blank, lease, isCurrent)
@@ -175,8 +179,15 @@ export function startOverDrawing(page: SavedPracticeSession, lease: DrawingLease
       return 'saved'
     }, (result) => result === 'saved')
     if (outcome === 'saved') await cleanupDrawingImagesInQueue(drawingImageUris(committed))
-    return outcome === 'saved' && !isCurrent() ? 'revoked' : outcome
+    return outcome
   })
+}
+
+/** Whether exactly this page is already safe: in My drawings, or in Recently Deleted because a Delete took it from here. */
+async function isStoredInQueue(page: SavedPracticeSession, committed: SavedPracticeSession | null) {
+  const same = (session: SavedPracticeSession) => drawingSignature(session) === drawingSignature(page)
+  if (committed && same(committed)) return true
+  return (await previousWorkStorage.listRecentlyDeletedInQueue()).items.some(({ session }) => same(session))
 }
 
 /** What grown-ups can bring back, newest first. `unreadable`: how many more there are whose files can't be read. */

@@ -4,6 +4,8 @@ import type { PictureParams } from '../../data/catalog'
 import type { RemovalTarget } from '../drawings/removalFlow'
 
 export type DrawMoreActions = {
+  /** The drawing these actions belong to. */
+  sessionId: string
   guideOpacity?: number
   /** Says what moving the strength will do while the guide is hidden. */
   guideHint?: string

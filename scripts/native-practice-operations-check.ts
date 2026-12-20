@@ -551,11 +551,11 @@ function findHoldHandlers(node: ts.Node) {
 findHoldHandlers(holdButtonAst)
 assert.ok(confirmBody)
 type AlertButton = { text: string; style: string; onPress: () => void }
-function holdButtonHarness(os: 'ios' | 'web', browserConfirm = true) {
+function holdButtonHarness(os: 'ios' | 'web', browserConfirm = true, disabled = false) {
   const alerts: AlertButton[][] = []
   const state = { destructiveCalls: 0, browserPrompts: 0 }
   const bindings: Record<string, unknown> = {
-    disabled: false, parentGate: false, opensCheck: false, label: 'Delete', held: { current: false }, dialogOpen: { current: false },
+    disabled, parentGate: false, opensCheck: false, label: 'Delete', held: { current: false }, dialogOpen: { current: false },
     Platform: { OS: os },
     confirm: () => { state.browserPrompts += 1; return browserConfirm },
     Alert: { alert: (_title: string, _message: string | undefined, buttons: AlertButton[]) => { alerts.push(buttons) } },
@@ -565,6 +565,7 @@ function holdButtonHarness(os: 'ios' | 'web', browserConfirm = true) {
   bindings.askToConfirm = evaluateDrawCallback(confirmBody!, bindings)
   return {
     alerts, state,
+    actions: evaluateDrawCallback(`() => (${holdHandlers.get('accessibilityActions')!})`, bindings)() as unknown[],
     activate: evaluateDrawCallback(holdHandlers.get('onAccessibilityAction')!, bindings),
     press: evaluateDrawCallback(holdHandlers.get('onPress')!, bindings),
     longPress: evaluateDrawCallback(holdHandlers.get('onLongPress')!, bindings),
@@ -591,6 +592,12 @@ ios.longPress()
 ios.press()
 assert.equal(ios.state.destructiveCalls, 2, 'A completed touch hold confirms without a dialog')
 assert.equal(ios.alerts.length, 2)
+
+assert.equal(ios.actions.length, 1)
+const disabledHold = holdButtonHarness('ios', true, true)
+disabledHold.activate({ nativeEvent: { actionName: 'activate' } })
+disabledHold.longPress()
+assert.deepEqual([disabledHold.actions.length, disabledHold.alerts.length, disabledHold.state.destructiveCalls], [0, 0, 0], 'A disabled HoldButton offers and takes no activate action')
 
 const web = holdButtonHarness('web')
 web.press()

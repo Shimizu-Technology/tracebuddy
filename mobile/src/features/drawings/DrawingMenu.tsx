@@ -6,7 +6,7 @@ import { ActivityIndicator, Alert, ScrollView, StyleSheet, View } from 'react-na
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { paramsForSource } from '../../data/catalog'
 import { keepDrawingImages } from '../../data/drawingImageFiles'
-import { copyDrawing, deleteDrawingVersion, hasDrawingMarks, isLibraryReplayRepairError, readDrawing, readDrawingToDelete } from '../../data/drawingLibrary'
+import { copyDrawing, deleteDrawingVersion, isLibraryReplayRepairError, isWorthKeeping, readDrawing, readDrawingToDelete } from '../../data/drawingLibrary'
 import { checkSpace } from '../../data/libraryRecoveryText'
 import { drawingImageUris } from '../../data/practiceImageCleanup'
 import { drawingTitle } from '../../data/practiceSource'
@@ -98,7 +98,7 @@ export default function DrawingMenu() {
     }
     return {
       title: drawingTitle(found.session),
-      kept: hasDrawingMarks(found.session) || Boolean(found.session.paperPhoto || found.session.source.uploadedImage),
+      kept: isWorthKeeping(found.session, 'delete'),
       async remove(isCurrent) {
         let problem: RemovalProblem = 'failed'
         const done = await menu.change(async () => {

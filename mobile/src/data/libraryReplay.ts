@@ -77,6 +77,8 @@ const validKinds = new Set<LibraryReplayKind>(['legacy-autosave-upgrade', 'lesso
 const safeOperationIdPattern = /^[a-zA-Z0-9._-]{1,160}$/
 const minFreeSpaceBytes = 64 * 1024
 export const recentlyDeletedPrefix = 'recently-deleted-'
+/** A copy of one stored photo that a drawing in Recently Deleted uses. */
+export const recentlyDeletedPhotoPrefix = `${recentlyDeletedPrefix}photo-`
 const recentlyDeletedStaging = 'staging/recently-deleted'
 
 function utf8ByteLength(value: string) {
@@ -441,23 +443,34 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
 
   /**
    * Recently Deleted. Each item is one file beside the repair copies, with the drawing under `session`. Builds that know
-   * this folder never list it as drawings, keep the photos it names and remove it with Delete all.
+   * this folder never list it as drawings, keep the photos it names and remove it with Delete all. The released app doesn't
+   * know this folder and deletes those photos, so a copy of each is beside the items. The copies are flat JSON files because
+   * the builds that know the folder parse everything in it.
    */
   async function listRecentlyDeleted() {
     const items: { name: string; raw: string | null }[] = []
     for (const name of (await io.list('repair')).sort()) {
-      if (name.startsWith(recentlyDeletedPrefix)) items.push({ name, raw: await io.read(`repair/${name}`) })
+      if (name.startsWith(recentlyDeletedPrefix) && !name.startsWith(recentlyDeletedPhotoPrefix)) items.push({ name, raw: await io.read(`repair/${name}`) })
     }
     return items
   }
 
-  /** The whole item appears at once or not at all: it is written and read back before the move that publishes it. */
+  const listRecentlyDeletedPhotos = async () => (await io.list('repair')).filter((name) => name.startsWith(recentlyDeletedPhotoPrefix))
+  const readRecentlyDeletedPhoto = (name: string) => io.read(`repair/${name}`)
+
+  /** Before anything is written: room for the drawing as for any other, and for its photos, which are written once. */
+  async function requireRoomFor(drawing: string, photos: readonly string[], targetSessionIds: readonly string[] = []) {
+    const free = await io.getFreeDiskSpace?.()
+    const photoBytes = photos.reduce((bytes, photo) => bytes + utf8ByteLength(photo), 0)
+    if (!hasRoomFor(drawing, free === undefined ? undefined : free - photoBytes)) {
+      throw new LibraryReplayRepairError('insufficient-space', 'Not enough free storage space for a deleted drawing', undefined, targetSessionIds)
+    }
+  }
+
+  /** The whole file appears at once or not at all: it is written and read back before the move that publishes it. */
   async function publishRecentlyDeleted(name: string, value: string) {
     const staged = `${recentlyDeletedStaging}/item.pending`
     const target = `repair/${name}`
-    if (!hasRoomFor(value, await io.getFreeDiskSpace?.())) {
-      throw new LibraryReplayRepairError('insufficient-space', 'Not enough free storage space to keep a deleted drawing')
-    }
     await io.remove(recentlyDeletedStaging)
     try {
       await io.write(staged, value)
@@ -473,6 +486,7 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
   }
 
   async function removeRecentlyDeleted(name: string) {
+    if (!await io.exists(`repair/${name}`)) return
     await io.remove(`repair/${name}`)
     if (await io.exists(`repair/${name}`)) throw new Error('A recovered drawing could not leave Recently Deleted')
   }
@@ -608,6 +622,7 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
       }
     }
     for (const fileName of await io.list('repair')) {
+      if (fileName.startsWith(recentlyDeletedPhotoPrefix)) continue // A photo's bytes. The drawing beside it names the photo.
       const raw = await io.read(`repair/${fileName}`)
       if (raw === null) continue
       try {
@@ -627,6 +642,9 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     completeIntent,
     retainForRepair,
     listRecentlyDeleted,
+    listRecentlyDeletedPhotos,
+    readRecentlyDeletedPhoto,
+    requireRoomFor,
     publishRecentlyDeleted,
     removeRecentlyDeleted,
     isOutOfSpace,
