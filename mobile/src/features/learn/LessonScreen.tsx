@@ -17,8 +17,8 @@ import { Button } from '../../ui/Button'
 import { CanvasButton } from '../../ui/CanvasButton'
 import { Icon } from '../../ui/Icon'
 import type { IconGlyph } from '../../ui/Icon'
-import { ArrowClockwiseIcon, ArrowCounterClockwiseIcon, ArrowUUpLeftIcon, CaretLeftIcon, CaretRightIcon, CheckIcon,
-  CopyIcon, CrosshairSimpleIcon, ImageIcon, SpeakerHighIcon, SpeakerSlashIcon, SparkleIcon, TrashIcon, XIcon,
+import { ArrowClockwiseIcon, ArrowCounterClockwiseIcon, ArrowUUpLeftIcon, ArrowUUpRightIcon, CaretLeftIcon, CaretRightIcon, CheckIcon,
+  CopyIcon, CrosshairSimpleIcon, EraserIcon, ImageIcon, SpeakerHighIcon, SpeakerSlashIcon, SparkleIcon, XIcon,
 } from '../../ui/icons'
 import { PageHeader } from '../../ui/PageHeader'
 import { PressTarget } from '../../ui/PressTarget'
@@ -29,13 +29,14 @@ import { DrawingCanvas } from '../draw/DrawingCanvas'
 import type { CanvasHandle } from '../draw/DrawingCanvas'
 import { PracticeInk } from '../draw/PracticeInk'
 import { editorSurface } from '../draw/canvasFeedback'
+import { hasLessonStepStrokes, lessonStepRedoKind, lessonStepUndoKind } from '../draw/drawingHistory'
 import { alertChangedElsewhere, alertSaveFailure, alertStartOverFailure, reportSaveRetry } from '../draw/saveFeedback'
 import { useDrawSession } from '../draw/useDrawSession'
 import type { SaveOutcome } from '../draw/useDrawSession'
 import { LessonArt, StillExample } from './LessonArt'
 import { WatchArt } from './WatchArt'
 import { createLessonCue, demoTimeline } from './lessonCue'
-import { lessonResume, lessonSessionId, undoLessonStroke } from './lessonPractice'
+import { lessonResume, lessonSessionId } from './lessonPractice'
 import { lessonProgressGuard, readLessonAttempt, readLessonMuted, restartSavedLesson, saveLessonMuted, saveLessonProgress } from './lessonStorage'
 import { useLessonSpeech } from './useLessonSpeech'
 
@@ -108,7 +109,10 @@ function leaveLesson() {
 
 function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesson }) {
   const canvas = useRef<CanvasHandle>(null)
-  const { session, change, saveLatest, saveInBackground, saveCopy, release, clear, withLease, verify, saveFailed, changedElsewhere, deleted } = useDrawSession(data.initial, data.wasSaved, canvas)
+  const {
+    session, change, lessonHistory, clearLessonStep, undoLessonStep, redoLessonStep,
+    saveLatest, saveInBackground, saveCopy, release, clear, withLease, verify, saveFailed, changedElsewhere, deleted,
+  } = useDrawSession(data.initial, data.wasSaved, canvas)
   const [step, setStep] = useState(data.progress.step)
   const [phase, setPhase] = useState<Phase>(data.progress.finished ? 'finish' : 'lesson')
   const [support, setSupport] = useState<Support>('trace')
@@ -128,7 +132,9 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   const { width, height, fontScale } = useWindowDimensions()
   const sideBySide = width > height
   // Four 64 pt buttons leave a 390 pt phone about 94 pt for the title; large text puts the title on its own row.
-  const stackedHeader = fontScale >= theme.layout.stackedHeaderFontScale
+  const stackedHeader = !sideBySide && fontScale >= theme.layout.stackedHeaderFontScale
+  // Six 64 pt child targets need two rows of three on narrow screens so every button stays reachable without clipping.
+  const compactControls = width < 520
   const systemReduceMotion = useReducedMotion()
   const reduceMotion = useReduceMotion(systemReduceMotion)
   const { say } = lesson.steps[step]
@@ -144,7 +150,9 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
   const last = step === lesson.steps.length - 1
   const side = Math.floor(Math.min(room.width, room.height))
   const copy = phase === 'lesson' && support === 'copy'
-  const canEdit = session.strokes.some((stroke) => stroke.lessonStep === step)
+  const hasStepStrokes = hasLessonStepStrokes(session.strokes, step)
+  const undoKind = lessonStepUndoKind(session.strokes, step, lessonHistory)
+  const redoKind = lessonStepRedoKind(step, lessonHistory)
   // The demonstration the cue is playing, only once the cue has caught up with this render: switching between the
   // still and the moving example renders once before the layout effect shows the new one.
   const demo = phase === 'lesson' && cueView.playing && cueView.demo === `${cueKey}/${demoStill ? 'still' : 'moving'}`
@@ -318,13 +326,26 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     setStillChosen((value) => !value)
   }
 
-  function editStroke(clear: boolean) {
+  function clearStep() {
     void transact(async () => {
-      await canvas.current?.flush()
-      change((value) => {
-        const strokes = clear ? value.strokes.filter((stroke) => stroke.lessonStep !== step) : undoLessonStroke(value.strokes, step)
-        return strokes === value.strokes ? value : { ...value, strokes }
-      })
+      await canvas.current?.hold()
+      clearLessonStep(step)
+      return 'saved'
+    })
+  }
+
+  function undoStep() {
+    void transact(async () => {
+      await canvas.current?.hold()
+      undoLessonStep(step)
+      return 'saved'
+    })
+  }
+
+  function redoStep() {
+    void transact(async () => {
+      await canvas.current?.hold()
+      redoLessonStep(step)
       return 'saved'
     })
   }
@@ -413,26 +434,102 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
           )}
         </View>
       </View>
-      <View style={styles.controls}>
-        <LessonControl glyph={CaretLeftIcon} label="Back" onPress={() => goTo(step - 1)} disabled={locked || step === 0} />
-        <LessonControl glyph={ArrowCounterClockwiseIcon} label="Replay" onPress={replayStep} disabled={locked} />
-        <LessonControl glyph={last ? CheckIcon : CaretRightIcon} label={last ? 'Finish' : canEdit ? 'Next' : 'Skip'}
-          onPress={last ? finish : () => goTo(step + 1)} disabled={locked} primary />
-        <LessonControl glyph={ArrowUUpLeftIcon} label="Undo" onPress={() => editStroke(false)} disabled={locked || !canEdit} />
-        <LessonControl glyph={TrashIcon} label="Clear" onPress={() => editStroke(true)} disabled={locked || !canEdit} />
-      </View>
+      <LessonControls
+        step={step}
+        last={last}
+        hasStepStrokes={hasStepStrokes}
+        undoKind={undoKind}
+        redoKind={redoKind}
+        locked={locked}
+        compact={compactControls}
+        onBack={() => goTo(step - 1)}
+        onReplay={replayStep}
+        onAdvance={last ? finish : () => goTo(step + 1)}
+        onUndo={undoStep}
+        onRedo={redoStep}
+        onClearStep={clearStep}
+      />
     </SafeAreaView>
   )
 }
 
-function LessonControl({ glyph, label, onPress, disabled, primary, selected, inline }: {
-  glyph: IconGlyph; label: string; onPress: () => void; disabled?: boolean; primary?: boolean; selected?: boolean; inline?: boolean
+export type LessonControlsProps = {
+  step: number
+  last: boolean
+  hasStepStrokes: boolean
+  undoKind: 'clear' | 'stroke' | null
+  redoKind: 'clear' | 'stroke' | null
+  locked: boolean
+  compact: boolean
+  onBack: () => void
+  onReplay: () => void
+  onAdvance: () => void
+  onUndo: () => void
+  onRedo: () => void
+  onClearStep: () => void
+}
+
+export function LessonControls({
+  step, last, hasStepStrokes, undoKind, redoKind, locked, compact,
+  onBack, onReplay, onAdvance, onUndo, onRedo, onClearStep,
+}: LessonControlsProps) {
+  const stepNumber = step + 1
+  const navigationControls = [
+    <LessonControl key="back" glyph={CaretLeftIcon} label="Back" onPress={onBack} disabled={locked || step === 0} />,
+    <LessonControl key="replay" glyph={ArrowCounterClockwiseIcon} label="Replay" accessibilityHint={`Show step ${stepNumber} again.`}
+      onPress={onReplay} disabled={locked} />,
+    <LessonControl key="advance" glyph={last ? CheckIcon : CaretRightIcon} label={last ? 'Finish' : hasStepStrokes ? 'Next' : 'Skip'}
+      onPress={onAdvance} disabled={locked} primary />,
+  ]
+  const editControls = [
+    <LessonControl
+      key="undo"
+      glyph={ArrowUUpLeftIcon}
+      label="Undo"
+      accessibilityLabel={`Undo step ${stepNumber}`}
+      accessibilityHint={undoKind === 'clear' ? `Bring back cleared marks for step ${stepNumber}.` : `Undo last mark on step ${stepNumber}.`}
+      onPress={onUndo}
+      disabled={locked || undoKind === null}
+    />,
+    <LessonControl
+      key="redo"
+      glyph={ArrowUUpRightIcon}
+      label="Redo"
+      accessibilityLabel={`Redo step ${stepNumber}`}
+      accessibilityHint={redoKind === 'clear' ? `Clear step ${stepNumber} again.` : `Bring back undone mark on step ${stepNumber}.`}
+      onPress={onRedo}
+      disabled={locked || redoKind === null}
+    />,
+    <LessonControl
+      key="clear"
+      glyph={EraserIcon}
+      label="Clear step"
+      accessibilityLabel={`Clear step ${stepNumber}`}
+      accessibilityHint={`Clears only step ${stepNumber}. You can undo it.`}
+      onPress={onClearStep}
+      disabled={locked || !hasStepStrokes}
+    />,
+  ]
+  if (compact) {
+    return (
+      <View style={styles.controlsStacked}>
+        <View style={styles.controlsRow}>{navigationControls}</View>
+        <View style={styles.controlsRow}>{editControls}</View>
+      </View>
+    )
+  }
+  return <View style={styles.controls}>{navigationControls}{editControls}</View>
+}
+
+export function LessonControl({ glyph, label, accessibilityLabel, accessibilityHint, onPress, disabled, primary, selected, inline }: {
+  glyph: IconGlyph; label: string; accessibilityLabel?: string; accessibilityHint?: string
+  onPress: () => void; disabled?: boolean; primary?: boolean; selected?: boolean; inline?: boolean
 }) {
   return (
-    <PressTarget accessibilityLabel={label} onPress={onPress} disabled={disabled} selected={selected} haptic
+    <PressTarget accessibilityLabel={accessibilityLabel ?? label} accessibilityHint={accessibilityHint} onPress={onPress} disabled={disabled} selected={selected} haptic
       style={[styles.control, inline && styles.inline, selected && styles.picked, primary && styles.primary]}>
       <Icon glyph={glyph} />
-      {/* Five controls share a 390 pt phone: at the largest text "Replay" needs to shrink below 15 pt to fit. */}
+      {/* Controls share a row down to 520 pt wide (or 3 per row on upright phones); long labels shrink gently if needed. */}
       <Text variant="small" maxFontSizeMultiplier={1.4} numberOfLines={1} adjustsFontSizeToFit
         minimumFontScale={0.65} style={styles.controlLabel}>{label}</Text>
     </PressTarget>
@@ -487,8 +584,11 @@ const styles = StyleSheet.create({
   listen: { backgroundColor: theme.pastels.sky },
   support: { flexDirection: 'row', gap: theme.space.xs, alignSelf: 'center' },
   controls: { flexDirection: 'row', gap: theme.space.xs, paddingVertical: theme.space.sm,
-    paddingHorizontal: theme.space.md, width: '100%', maxWidth: theme.sample.maxContentWidth, alignSelf: 'center' },
-  control: { flex: 1, minWidth: theme.target.child, minHeight: theme.target.child, alignItems: 'center',
+    paddingHorizontal: theme.space.md, width: '100%', maxWidth: 720, alignSelf: 'center' },
+  controlsStacked: { gap: theme.space.xs, paddingVertical: theme.space.sm,
+    paddingHorizontal: theme.space.md, width: '100%', alignSelf: 'center' },
+  controlsRow: { flexDirection: 'row', gap: theme.space.xs },
+  control: { flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: theme.target.child, minHeight: theme.target.child, alignItems: 'center',
     justifyContent: 'center', gap: theme.space.xs, paddingHorizontal: 2,
     borderRadius: theme.radius.tile, backgroundColor: theme.colors.surface },
   controlLabel: { textAlign: 'center', fontFamily: theme.fontFamily[800] },

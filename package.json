@@ -69,7 +69,8 @@
     "glyphs:check": "tsx scripts/generate-glyphs.ts --check",
     "check:text-guide": "tsx scripts/text-guide-check.ts",
     "check:lesson-cue": "tsx scripts/lesson-cue-check.ts",
-    "check:drawing-lessons": "tsx scripts/drawing-lessons-check.ts && npm run check:lesson-cue"
+    "check:lesson-clear-step": "tsx scripts/lesson-clear-step-check.ts",
+    "check:drawing-lessons": "tsx scripts/drawing-lessons-check.ts && npm run check:lesson-cue && npm run check:lesson-clear-step"
   },
   "dependencies": {
     "react": "^19.2.6",
