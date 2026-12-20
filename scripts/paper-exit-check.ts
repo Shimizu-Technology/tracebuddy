@@ -86,7 +86,7 @@ await (async () => {
         './MoreSheet': { MoreContent: 'MoreContent' },
         './PaperControls': { BottomBar, Pill: 'Pill', TopBar },
         './paperModel': paperModel,
-        './paperNavigation': { canDrawInstead: true, canStickToPaper: false, drawOnScreenInstead: () => {} },
+        './paperNavigation': { canStickToPaper: false, cameraFreeOptions: () => ({ onDraw() {} }) },
         './paperStore': {
           paperStore: { startPicture: () => () => {}, connect: () => () => {}, set: () => {}, get: () => ({ sheetOpen: false, sheetTop: null, lightLines: false, mirror: false, canUseLightLines: true, stickAvailable: false }) },
           usePaperOptions: () => ({ sheetOpen: false, sheetTop: null, lightLines: false, mirror: false, canUseLightLines: true, stickAvailable: false }),
@@ -148,7 +148,7 @@ await (async () => {
     const permission = rendered.find((el) => el.type === 'PermissionCard')
     assert.ok(permission, 'the permission choices show at once')
     assert.equal(typeof permission.props.onOpenSettings, 'function')
-    assert.equal(typeof permission.props.onDrawOnScreen, 'function', 'and Draw on the screen')
+    assert.equal(typeof (permission.props.cameraFree as { onDraw?: unknown } | undefined)?.onDraw, 'function', 'and Draw on the screen')
     assert.ok(rendered.find((el) => el.type === TopBar), 'Close is reachable')
     assert.equal(rendered.find((el) => el.type === Celebration), undefined, 'the celebration doesn\'t cover them')
     assert.equal(rendered.find((el) => el.type === 'CameraBusyCard'), undefined, 'nor does the busy card')
