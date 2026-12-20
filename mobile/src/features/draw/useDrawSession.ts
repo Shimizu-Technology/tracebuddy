@@ -4,7 +4,7 @@ import type { RefObject } from 'react'
 import { operationGuard } from '../../../practiceOperations'
 import type { OperationGuard } from '../../../practiceOperations'
 import type { BrushToolId, SavedPracticeSession } from '../../../practiceStorageModel'
-import { checkDrawing, deleteLeasedDrawing, drawingCopy, isUntouchedBlankDrawing, newDrawing, nextEditTime, openDrawingLease, readStampChange, saveDrawing } from '../../data/drawingLibrary'
+import { checkDrawing, deleteLeasedDrawing, drawingCopy, isUntouchedDraft, newDrawing, nextEditTime, openDrawingLease, readStampChange, saveDrawing } from '../../data/drawingLibrary'
 import type { DrawingLease, DrawingWriteOutcome } from '../../data/drawingLibrary'
 import type { CanvasHandle } from './DrawingCanvas'
 import {
@@ -315,7 +315,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
   }, [markChanged, markRemoved, syncStamp])
 
   /**
-   * An emptied or untouched blank page leaves no stored record on Done, Back, or backgrounding.
+   * An emptied or untouched blank page or paper copy leaves no stored record on Done, Back, or backgrounding.
    * While the editor stays open, autosave keeps any already-created record so Undo -> Redo stays safe;
    * here we remove it through the lease (`deleteLeasedDrawing`), leaving the lease reusable if the user
    * later returns from background and taps Redo.
@@ -323,7 +323,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
   const discardEmptyBlank = useCallback(async (allowCleanLeave = false): Promise<SaveOutcome> => {
     for (;;) {
       if (removed.current) return 'deleted'
-      if (changed.current) return isUntouchedBlankDrawing(current.current) ? 'empty' : 'changed'
+      if (changed.current) return isUntouchedDraft(current.current) ? 'empty' : 'changed'
       if (clearing.current) return 'failed'
       if (saveTimer.current !== null) {
         clearTimeout(saveTimer.current)
@@ -337,20 +337,20 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
         return 'failed'
       }
       if (removed.current) return 'deleted'
-      if (changed.current) return isUntouchedBlankDrawing(current.current) ? 'empty' : 'changed'
+      if (changed.current) return isUntouchedDraft(current.current) ? 'empty' : 'changed'
       if (!isCurrent() || clearing.current) return 'failed'
 
       // Wait for any in-flight autosave on this lease so the queue does not recreate the record behind us.
       while (pending.current) {
         await pending.current.save
         if (removed.current) return 'deleted'
-        if (changed.current) return isUntouchedBlankDrawing(current.current) ? 'empty' : 'changed'
+        if (changed.current) return isUntouchedDraft(current.current) ? 'empty' : 'changed'
         if (!isCurrent() || clearing.current) return 'failed'
       }
 
       const target = revision.current
       // While backgrounding, the user may have returned and drawn or tapped Redo before we reached deletion.
-      if (!isUntouchedBlankDrawing(current.current)) return save()
+      if (!isUntouchedDraft(current.current)) return save()
 
       if (!mayExist()) {
         savedRevision.current = Math.max(savedRevision.current, target)
@@ -374,11 +374,11 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
       if (!isCurrent()) return 'failed'
       if (outcome === 'deleted') return markRemoved()
       if (outcome === 'changed') {
-        if (isUntouchedBlankDrawing(current.current)) return 'empty'
+        if (isUntouchedDraft(current.current)) return 'empty'
         return markChanged()
       }
       if (outcome === 'revoked' && revision.current !== target) {
-        if (isUntouchedBlankDrawing(current.current)) continue
+        if (isUntouchedDraft(current.current)) continue
         return save()
       }
       // Back can close an emptied page that is already saved even if storage is down; gallery and backup filter it out.
@@ -405,7 +405,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
    */
   const saveLatest = useCallback(async (lastUpdate?: Update | 'leave'): Promise<SaveOutcome> => {
     await canvas.current?.hold()
-    if (isUntouchedBlankDrawing(current.current) && (lastUpdate === 'leave' || typeof lastUpdate === 'function')) {
+    if (isUntouchedDraft(current.current) && (lastUpdate === 'leave' || typeof lastUpdate === 'function')) {
       held.current = true
       return discardEmptyBlank(lastUpdate === 'leave')
     }
@@ -428,7 +428,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     await canvas.current?.flush()
     // Done owns the saved drawing until focus return reconciles its stamp.
     if (done?.current) return
-    if (isUntouchedBlankDrawing(current.current)) return discardEmptyBlank()
+    if (isUntouchedDraft(current.current)) return discardEmptyBlank()
     return save()
   }, [canvas, discardEmptyBlank, done, save])
 
@@ -441,7 +441,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     held.current = true
     if (!changed.current) return save()
     if (clearing.current || removed.current) return 'failed'
-    if (isUntouchedBlankDrawing(current.current)) return 'empty'
+    if (isUntouchedDraft(current.current)) return 'empty'
     const fresh = drawingCopy(current.current)
     const earlier = pendingCopy.current
     const copy = earlier ? { ...fresh, sessionId: earlier.copy.sessionId, title: earlier.copy.title, createdAt: earlier.copy.createdAt } : fresh

@@ -3,7 +3,7 @@ import type { LearningProgress } from '../../../shared'
 import { drawingLessonById } from '../../../shared/lessons/drawingLessons'
 import { lessonForSession } from '../features/learn/lessonPractice'
 import { undatedDrawingTime, type SavedPracticeSession } from '../../practiceStorageModel'
-import { isUntouchedBlankDrawing } from './blankPage'
+import { isUntouchedDraft } from './paperCopyIdentity'
 import { canUseDrawingRecordFile } from './drawingRecords'
 import { legacyFavoriteSubjects, mergeLegacyFavoriteSubjects } from './legacyFavoriteSubjects'
 import { isHistoricalLegacyPracticeSessionId } from './legacyPractice'
@@ -231,7 +231,7 @@ export async function buildDrawingBackup(
   const refs = new Map<string, number>()
   const drawings = contents.drawings
     // A lesson's attempt record names its drawing, so the two go into the backup together.
-    .filter((drawing) => !isUntouchedBlankDrawing(drawing) || lessonDrawingRole(drawing) !== undefined)
+    .filter((drawing) => !isUntouchedDraft(drawing) || lessonDrawingRole(drawing) !== undefined)
     .map((drawing) => mapDrawingImageUris(drawing, (uri) => {
       const resolved = resolveUri(uri)
       if (!refs.has(resolved)) refs.set(resolved, refs.size)
