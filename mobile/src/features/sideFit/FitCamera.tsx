@@ -3,11 +3,12 @@ import type { ReactNode } from 'react'
 import { StyleSheet, View } from 'react-native'
 import type { GestureResponderEvent } from 'react-native'
 
+import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import type { Point, Size } from '../paper/paperModel'
 import { paperTheme } from '../paper/paperTheme'
-import { CornerHandles, CornerMarks, LoupeRim, WarpedGuide } from './FitOverlay'
-import { SideStandIn } from './SideFitArt'
+import { CornerHandles, CornerMarks, LoupeRim, PageGuide } from './FitOverlay'
+import { SideStandIn, UprightStandIn } from './SideFitArt'
 import { frameToView, insideFrame, loupe, loupeCenter, loupePicture, viewToFrame } from './sideFitGeometry'
 import type { Rect } from './sideFitGeometry'
 import { fittedCorners } from './sideFitModel'
@@ -28,15 +29,20 @@ type Props = {
   outlines: Outline[][] | null
   flagged: number | null
   drag: Drag | null
+  /** The upright page instead of the angled picture: where it lies, and whether it is on screen yet. */
+  upright: { page: Rect; showing: boolean } | null
+  /** The picture stands still: say so on it, or a child keeps drawing and wonders where the line is. */
+  paused: boolean
   onDrag: (drag: Drag | null) => void
   onCorner: (index: number, point: Point) => void
   children: ReactNode
 }
 
 /** The live picture with the corners, the loupe and the Fish on it. All of them share one `frame`. */
-export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagged, drag, onDrag, onCorner, children }: Props) {
+export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagged, drag, upright, paused, onDrag, onCorner, children }: Props) {
   const marking = draft.step === 'mark' || draft.step === 'confirm'
-  const editable = Boolean(seen) && marking && (draft.corners.length === 0 || draft.turn === seen?.optics.turn)
+  // Corners are marked in the camera's own picture, so they are moved only there.
+  const editable = Boolean(seen) && !upright && marking && (draft.corners.length === 0 || draft.turn === seen?.optics.turn)
   // The touch that holds the corner. Set by the touch itself, so a second finger can't take over mid-drag.
   const held = useRef<{ id: string; index: number; grab: Point } | null>(null)
 
@@ -86,10 +92,12 @@ export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagge
   return (
     <View style={[styles.region, view]}>
       {children}
-      {standIn && seen ? <SideStandIn view={view} frame={seen.frame} hand={draft.hand} /> : null}
-      {seen && fitted && outlines ? (
-        <WarpedGuide view={view} frame={seen.frame} corners={fitted} size={draft.size} orientation={draft.orientation} outlines={outlines} fade={draft.fade} />
+      {standIn && seen && !upright ? <SideStandIn view={view} frame={seen.frame} hand={draft.hand} /> : null}
+      {standIn && seen && upright && fitted ? <UprightStandIn aspect={seen.optics.aspect} page={upright.page} corners={fitted} hand={draft.hand} /> : null}
+      {seen && fitted && outlines && (!upright || upright.showing) ? (
+        <PageGuide view={view} frame={seen.frame} upright={upright?.page ?? null} corners={fitted} size={draft.size} orientation={draft.orientation} outlines={outlines} fade={draft.fade} />
       ) : null}
+      {paused ? <View pointerEvents="none" style={styles.paused}><Text style={styles.pausedText}>Paused</Text></View> : null}
       {seen && editable ? (
         <CornerMarks view={view} frame={seen.frame} corners={draft.corners} flagged={flagged} dragging={drag && center ? { index: drag.index, loupe: center } : null} />
       ) : null}
@@ -125,5 +133,7 @@ export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagge
 
 const styles = StyleSheet.create({
   region: { overflow: 'hidden', backgroundColor: paperTheme.colors.backdrop },
+  paused: { position: 'absolute', top: theme.space.md, alignSelf: 'center', paddingHorizontal: theme.space.lg, paddingVertical: theme.space.sm, borderRadius: theme.radius.full, backgroundColor: theme.pastels.butter },
+  pausedText: { fontFamily: theme.fontFamily[800] },
   loupe: { position: 'absolute', width: loupe.radius * 2, height: loupe.radius * 2, borderRadius: loupe.radius, overflow: 'hidden', backgroundColor: paperTheme.colors.backdrop },
 })

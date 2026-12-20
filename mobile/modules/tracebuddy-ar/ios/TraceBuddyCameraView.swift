@@ -14,6 +14,8 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   let onCameraState = EventDispatcher()
   /// Side fitting only: where the whole camera picture lies in this view.
   let onCameraFrame = EventDispatcher()
+  /// Side fitting's upright page only: waiting, showing or failed.
+  let onUprightState = EventDispatcher()
 
   private static let connectionCheckInterval: TimeInterval = 0.1
   private static let turnSettleInterval: TimeInterval = 0.6
@@ -39,6 +41,8 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   private var holdsFocus = false
   private var loupeSpot: TraceBuddyLoupeSpot?
   private let loupe = TraceBuddyLoupe()
+  private let upright = TraceBuddyUprightView(frame: .zero)
+  private var frozen = false
   private var lastFrame: [String: AnyHashable] = [:]
   private var watchesTurns = false
   private var previewing: NSKeyValueObservation?
@@ -52,7 +56,9 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     previewLayer.videoGravity = .resizeAspectFill
     previewLayer.isHidden = true
     layer.addSublayer(previewLayer)
+    addSubview(upright)
     layer.addSublayer(loupe.container)
+    upright.onState = { [weak self] state in self?.onUprightState(["state": state.rawValue]) }
 
     let center = NotificationCenter.default
     center.addObserver(self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
@@ -81,6 +87,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     previewLayer.frame = bounds
+    upright.frame = bounds
     CATransaction.commit()
     applyOrientation()
     placeSideFit()
@@ -138,6 +145,22 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     guard loupeSpot != spot else { return }
     loupeSpot = spot
     placeSideFit()
+  }
+
+  /// The fitted page laid flat over the preview (#115), drawn from this session's own frames. Nil shows the preview.
+  func setUpright(_ record: TraceBuddyUprightRecord?) {
+    guard let record else { return upright.setPage(nil, turn: .portrait) }
+    guard fitsPicture, let page = record.page, let turn = Self.orientation(named: record.turn) else { return upright.refuse() }
+    upright.setPage(page, turn: turn)
+  }
+
+  /// Pause: the picture on screen stays, angled or upright, while the session goes on. Not carried over to a later
+  /// run, whose preview has shown nothing to keep; the screen ends Pause when it loses the camera.
+  func setFrozen(_ value: Bool) {
+    guard frozen != value else { return }
+    frozen = value
+    previewLayer.connection?.isEnabled = !value
+    upright.setFrozen(value)
   }
 
   /// The preview layer's own answer for where its picture lies, so corners, loupe and guide share one mapping.
@@ -201,6 +224,16 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     placeAfterNextFrame()
   }
 
+  private static func orientation(named turn: String) -> AVCaptureVideoOrientation? {
+    switch turn {
+    case "portrait": return .portrait
+    case "portraitUpsideDown": return .portraitUpsideDown
+    case "landscapeLeft": return .landscapeLeft
+    case "landscapeRight": return .landscapeRight
+    default: return nil
+    }
+  }
+
   private var turnName: String {
     switch videoOrientation {
     case .landscapeLeft: return "landscapeLeft"
@@ -261,8 +294,8 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     // The connection appears once the session is configured; reveal turns it before showing any frame.
     setNeedsLayout()
     emitState()
-    // Enlarged frames for side fitting only; any other preview runs without them.
-    coordinator.engine.prepareFrames(fitsPicture ? loupe : nil)
+    // Frames for side fitting only; any other preview runs without them.
+    coordinator.engine.prepareFrames(fitsPicture ? TraceBuddySideFitFrames(loupe: loupe, upright: upright.feed) : nil)
     // The engine claims this start right before startRunning, after configuration and a fresh permission
     // check; giving the grant back first (resign, leaving, another camera) cancels it.
     coordinator.engine.start(generation: generation) { [weak self] result in
@@ -364,6 +397,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
       applyOrientation()
       previewLayer.isHidden = false
       facts.revealed = true
+      upright.setVisible(true)
       placeSideFit()
       // Until a frame has arrived the layer may answer nothing, or the shape from before it was turned.
       if fitsPicture { placeAfterNextFrame() }
@@ -400,6 +434,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     previewLayer.isHidden = true
     facts.revealed = false
     loupe.hide()
+    upright.setVisible(false)
   }
 
   /// Hide the frames and make any still in flight stale.

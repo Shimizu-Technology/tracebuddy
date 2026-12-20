@@ -9,6 +9,7 @@ import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { fadePercent } from '../paper/paperModel'
+import type { PageView } from './sideFitModel'
 import { useSpoken } from './useSpoken'
 
 type Props = {
@@ -18,10 +19,12 @@ type Props = {
   /** Stays in reach under the scrolling part, except at the largest text sizes, where it scrolls along. */
   footer?: ReactNode
   largeText: boolean
+  /** At the largest text sizes, put the footer's actions right under the title: for Pause, which can't wait for a scroll. */
+  actionsFirst?: boolean
   padding: { right: number; bottom: number; top: number; left: number }
 }
 
-export function Panel({ title, onBack, children, footer, largeText, padding }: Props) {
+export function Panel({ title, onBack, children, footer, largeText, actionsFirst = false, padding }: Props) {
   useSpoken(title)
   const actions = footer ? <View style={styles.footer}>{footer}</View> : null
   return (
@@ -31,8 +34,9 @@ export function Panel({ title, onBack, children, footer, largeText, padding }: P
           <CanvasButton glyph={CaretLeftIcon} label="Back" onPress={onBack} style={styles.back} />
           <Text variant="heading" accessibilityRole="header" style={styles.title}>{title}</Text>
         </View>
+        {largeText && actionsFirst ? actions : null}
         {children}
-        {largeText ? actions : null}
+        {largeText && !actionsFirst ? actions : null}
       </ScrollView>
       {largeText ? null : actions}
     </View>
@@ -74,6 +78,17 @@ export function FadeRow({ fade, onStep }: { fade: number; onStep: (direction: 1 
   )
 }
 
+/** Angled or Upright. The chosen one is read out as selected. */
+export function ViewChoice({ view, onChange }: { view: PageView; onChange: (view: PageView) => void }) {
+  return (
+    <>
+      <Choice label="View" value={view} onChange={onChange}
+        options={[{ value: 'angled', label: 'Angled' }, { value: 'upright', label: 'Upright' }]} />
+      {view === 'upright' ? <Text>Watch the pencil’s tip. A raised hand looks stretched in this view.</Text> : null}
+    </>
+  )
+}
+
 /** Something to fix, with the next thing to do. */
 export function Notice({ title, line }: { title: string; line: string }) {
   useSpoken(`${title}. ${line}`)
@@ -93,7 +108,7 @@ export function HoldStill() {
   return (
     <View style={styles.still}>
       <Icon glyph={HandPalmIcon} />
-      <Text style={styles.stillText}>The Fish stays where you put it on the screen. If the paper or the phone moves, tap Refit.</Text>
+      <Text style={styles.stillText}>The Fish stays where you put it on the screen. If the paper or the phone moves, tap Refit. If you can’t see the pencil’s tip, tap Pause.</Text>
     </View>
   )
 }
