@@ -61,7 +61,7 @@ const viewParts: readonly PaperViewPart[] = ['frame', 'page', 'top', 'right', 'b
 
 /**
  * One review part's state for one crop revision. `preview` names the preview version it drew, present only (and
- * then required) while a page or edge is showing.
+ * then required) while a page or edge is drawn.
  */
 export type PaperViewReport = { requestId: string; part: PaperViewPart; revision: number; state: PaperViewState; preview?: string }
 
@@ -78,7 +78,7 @@ export function readViewState(value: unknown): PaperViewReport | null {
   return preview && state === 'showing' && part !== 'frame' ? { requestId, part, revision, state, preview } : null
 }
 
-/** The page and its four edges: all must show one preview version before the crop can be confirmed. */
+/** The page and its four edges: all must draw one preview version before the crop can be confirmed. */
 export const previewParts = ['page', 'top', 'right', 'bottom', 'left'] as const
 
 /** The preview version every part shows for this request and revision, or null while any is missing or differs. */

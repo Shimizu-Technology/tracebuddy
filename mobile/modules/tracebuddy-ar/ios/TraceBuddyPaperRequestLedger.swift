@@ -162,7 +162,8 @@ protocol TraceBuddyWipeable: AnyObject {
   func wipe()
 }
 
-/// The parts of the page-only preview a grown-up must have on screen before the crop can be confirmed.
+/// The parts of the page-only preview that must all be drawn, from one preview version, before the crop can be
+/// confirmed (TraceBuddyPaperVault.confirm says what drawn guarantees).
 enum TraceBuddyPaperPart: String, CaseIterable {
   case page, top, right, bottom, left
 }
@@ -305,7 +306,9 @@ struct TraceBuddyPaperPresentation<Frame: TraceBuddyWipeable> {
 /// (cancel, retake, source change, Finish, failure), a replacing request, a refused photo, a new crop, resigning
 /// active and the background, including a photo still in the camera's hands and a crop still being made. The page
 /// preview is made off the main thread (`present` hands out the job, `cropped` takes the result), so ending never
-/// waits for it. A confirmation counts only for the exact preview version whose page and four edges are on screen.
+/// waits for it. A confirmation counts only for the exact preview version whose page and four edges are all drawn:
+/// each by a view mounted in the window, at a non-zero size, while the app is active, for the current request and
+/// revision. Drawn is not the same as in view: the review scrolls, and a drawn part may be scrolled out of sight.
 struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
   private(set) var ledger: TraceBuddyPaperRequestLedger<Frame>
   /// The finished preview of one crop revision, and which view (by identity) shows each part of it.
@@ -377,7 +380,8 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
   }
 
   /// One view's part of the review: what it draws and reports. `viewer` is the view's identity, so a part counts as
-  /// on screen only while the view that drew it still shows it. A page or edge of a revision with no preview yet
+  /// drawn only while the view that drew it still draws it. `visible` means that view is in a window at a non-zero
+  /// size; it says nothing about scrolling or clipping by the views around it. A page or edge of a revision with no preview yet
   /// starts its crop (returned in `crop`) and waits.
   mutating func present(_ viewer: ObjectIdentifier, id: String, part name: String, revision: Int, visible: Bool) -> TraceBuddyPaperPresentation<Frame> {
     func shown(_ state: String, _ pixels: Frame? = nil, preview: String? = nil, crop: TraceBuddyPaperCropJob<Frame>? = nil) -> TraceBuddyPaperPresentation<Frame> {
@@ -427,7 +431,8 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
     return true
   }
 
-  /// The grown-up's hold, for the exact corners, revision and preview version that is on screen in full.
+  /// The grown-up's hold, for the exact corners, revision and preview version, while the page and all four edges are
+  /// drawn from that version (see the type's note: mounted and drawn, not necessarily scrolled into view).
   mutating func confirm(_ id: String, revision: Int, quad: TraceBuddyPaperQuad, version: String) -> Bool {
     guard let current = preview, current.id == id, current.revision == revision, current.version == version,
           Set(current.shown.keys) == Set(TraceBuddyPaperPart.allCases) else { return false }

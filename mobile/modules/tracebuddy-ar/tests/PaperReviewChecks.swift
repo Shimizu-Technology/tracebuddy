@@ -140,6 +140,7 @@ struct PaperReviewChecks {
     cropKeepsOutsidePixelsOut()
     cropStopsAtOnce()
     takeZeroesTheCameraBuffer()
+    edgesKeepThePageProportions()
     print("✓ paper review ledger, vault, core, crop isolation and cancelling, wiping and bridge payloads")
   }
 
@@ -234,7 +235,7 @@ struct PaperReviewChecks {
     expect(after.state == "failed" && after.crop == nil, "a failed crop reports failed and isn't retried")
   }
 
-  // 7. A confirmation names the preview version whose page and four edges are on screen for that exact crop.
+  // 7. A confirmation names the preview version that the page and four edges draw for that exact crop.
   static func vaultNeedsTheShownPreview() {
     let quad = TraceBuddyPaperQuad(corners)!
     let other = TraceBuddyPaperQuad(moved)!
@@ -244,12 +245,12 @@ struct PaperReviewChecks {
     _ = vault.setCrop("A", revision: 1, quad: quad)
     expect(!vault.confirm("A", revision: 1, quad: quad, version: "V1"), "no preview made yet")
     expect(showPreview(&vault, "A", revision: 1, version: "V1", make: { Frame() }, parts: [.page, .top, .right, .bottom]), "four parts")
-    expect(!vault.confirm("A", revision: 1, quad: quad, version: "V1"), "the left edge isn't on screen")
+    expect(!vault.confirm("A", revision: 1, quad: quad, version: "V1"), "the left edge isn't drawn")
     _ = vault.present(viewer(4), id: "A", part: "left", revision: 2, visible: true)
     expect(!vault.confirm("A", revision: 1, quad: quad, version: "V1"), "a view of another revision doesn't count")
     _ = vault.present(viewer(4), id: "A", part: "left", revision: 1, visible: true)
     expect(!vault.confirm("A", revision: 1, quad: quad, version: "OTHER"), "the confirmation names the version shown")
-    // The top edge's view goes off screen, then comes back.
+    // The top edge's view leaves the window, then comes back.
     _ = vault.present(viewer(1), id: "A", part: "top", revision: 1, visible: false)
     expect(!vault.confirm("A", revision: 1, quad: quad, version: "V1"), "a part that went away")
     _ = vault.present(viewer(1), id: "A", part: "top", revision: 1, visible: true)
@@ -370,7 +371,7 @@ struct PaperReviewChecks {
   }
 
   // 12. Each view reports exactly what the vault shows it: the request, part, revision and preview version, never a
-  //     failure before its revision is known, and a part counts as on screen only while its view shows it.
+  //     failure before its revision is known, and a part counts as drawn only while its view draws it.
   static func coreReportsWhatIsShown() {
     var jobs: [(TraceBuddyPaperCropJob<Frame>, @MainActor () -> Void)] = []
     let review = TraceBuddyPaperReviewCore<Frame>(appActive: true, newID: { UUID().uuidString }) { job, done in jobs.append((job, done)) }
@@ -612,6 +613,50 @@ struct PaperReviewChecks {
   }
 
   // 9. The camera's buffer is zeroed the moment its pixels are taken, also when they can't be.
+  static func close(_ a: CGRect, _ b: CGRect) -> Bool {
+    abs(a.minX - b.minX) < 0.01 && abs(a.minY - b.minY) < 0.01 && abs(a.width - b.width) < 0.01 && abs(a.height - b.height) < 0.01
+  }
+
+  /// An edge strip is drawn at the page's own proportions, even when it is held to half the page (#203).
+  static func edgesKeepThePageProportions() {
+    // A wide 1200×400 crop in a 358×96 top edge: filling the view would take 80% of the page, so the strip stops at
+    // half (1200×200) and is fitted, 358 wide and 59.7 high, centred, not stretched 1.61× to 96.
+    let wide = CGSize(width: 1200, height: 400), strip = CGRect(x: 0, y: 0, width: 358, height: 96)
+    let top = TraceBuddyPaperLayout.place(.top, page: wide, in: strip)
+    expect(close(top.contents, CGRect(x: 0, y: 0, width: 1, height: 0.5)), "the top strip stops at half the page")
+    expect(close(top.frame, CGRect(x: 0, y: 48 - 358.0 / 12, width: 358, height: 358.0 / 6)), "and is fitted at its own proportions, centred")
+    let bottom = TraceBuddyPaperLayout.place(.bottom, page: wide, in: strip)
+    expect(close(bottom.contents, CGRect(x: 0, y: 0.5, width: 1, height: 0.5)) && close(bottom.frame, top.frame), "the bottom strip too")
+    // A tall 400×1600 crop with the side edges in a landscape layout's 96×300 views: half the page (200×1600) is
+    // fitted 37.5 wide, not stretched 2.56× across 96.
+    let tall = CGSize(width: 400, height: 1600), side = CGRect(x: 0, y: 0, width: 96, height: 300)
+    for part in [TraceBuddyPaperPart.left, .right] {
+      let edge = TraceBuddyPaperLayout.place(part, page: tall, in: side)
+      expect(close(edge.contents, CGRect(x: part == .left ? 0 : 0.5, y: 0, width: 0.5, height: 1)), "the \(part) strip stops at half the page")
+      expect(close(edge.frame, CGRect(x: 48 - 18.75, y: 0, width: 37.5, height: 300)), "the \(part) strip is fitted at its own proportions")
+    }
+    // A strip that doesn't need the cap fills its view exactly.
+    expect(close(TraceBuddyPaperLayout.place(.top, page: tall, in: CGRect(x: 0, y: 0, width: 700, height: 96)).frame,
+                 CGRect(x: 0, y: 0, width: 700, height: 96)), "an uncapped strip fills its view")
+    expect(close(TraceBuddyPaperLayout.place(.page, page: wide, in: CGRect(x: 0, y: 0, width: 300, height: 300)).frame,
+                 CGRect(x: 0, y: 100, width: 300, height: 100)), "the page is fitted whole")
+    // Every part, page and view shape: the drawn rectangle has the drawn pixels' proportions and stays in the view.
+    let pages = [wide, tall, CGSize(width: 1000, height: 1000), CGSize(width: 3024, height: 4032), CGSize(width: 4000, height: 300)]
+    let views = [strip, side, CGRect(x: 0, y: 0, width: 844, height: 96), CGRect(x: 0, y: 0, width: 96, height: 844), CGRect(x: 0, y: 0, width: 200, height: 200)]
+    for page in pages {
+      for view in views {
+        for part in TraceBuddyPaperPart.allCases {
+          let place = TraceBuddyPaperLayout.place(part, page: page, in: view)
+          let drawn = (place.contents.width * page.width) / (place.contents.height * page.height)
+          expect(abs(place.frame.width / place.frame.height - drawn) < drawn * 1e-6, "\(part) of \(page) in \(view.size) keeps its proportions")
+          expect(view.insetBy(dx: -0.01, dy: -0.01).contains(place.frame), "\(part) of \(page) stays in \(view.size)")
+          expect(place.contents.width <= 1 && place.contents.height <= 1 && (part == .page || min(place.contents.width, place.contents.height) <= 0.5),
+                 "\(part) of \(page) shows at most half the page")
+        }
+      }
+    }
+  }
+
   static func takeZeroesTheCameraBuffer() {
     func buffer(_ format: OSType) -> CVPixelBuffer {
       var made: CVPixelBuffer?

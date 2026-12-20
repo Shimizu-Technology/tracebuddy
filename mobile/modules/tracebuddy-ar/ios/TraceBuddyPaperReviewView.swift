@@ -63,19 +63,20 @@ final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
   }
 
   /// Draw what the vault says is current now, or nothing, and report it (TraceBuddyPaperVault.present decides both:
-  /// what is on screen, the revision and preview version it names, and the crop to start off the main thread).
+  /// what this view draws, the revision and preview version it names, and the crop to start off the main thread).
   func refresh() {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     defer { CATransaction.commit() }
-    // The store hears willResignActive before applicationState changes.
+    // In a window at a non-zero size: mounted, not necessarily scrolled into view (the review scrolls). The store
+    // hears willResignActive before applicationState changes.
     let visible = window != nil && bounds.width > 0 && bounds.height > 0
     let shown = store.present(self, id: requestId, part: part.rawValue, revision: revision, visible: visible)
     if let pixels = shown.pixels {
       let size = CGSize(width: pixels.width, height: pixels.height)
       picture.contents = pixels.image
       if part == .frame {
-        let rect = Self.fit(size, in: bounds)
+        let rect = TraceBuddyPaperLayout.fit(size, in: bounds)
         picture.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
         picture.frame = rect
         placeLoupe(pixels, picture: rect)
@@ -83,13 +84,10 @@ final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
       } else {
         loupe.isHidden = true
         loupePicture.contents = nil
-        if part == .page {
-          picture.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-          picture.frame = Self.fit(size, in: bounds)
-        } else {
-          picture.contentsRect = Self.band(part, page: size, view: bounds.size)
-          picture.frame = bounds
-        }
+        // The page, or one edge at the page's own proportions (tests/PaperReviewChecks.swift checks the geometry).
+        let place = TraceBuddyPaperPart(rawValue: part.rawValue).map { TraceBuddyPaperLayout.place($0, page: size, in: bounds) }
+        picture.contentsRect = place?.contents ?? CGRect(x: 0, y: 0, width: 1, height: 1)
+        picture.frame = place?.frame ?? .zero
       }
     } else {
       picture.contents = nil
@@ -113,29 +111,6 @@ final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
     loupePicture.contents = pixels.image
     loupePicture.frame = spot.enlarged(rect)
     loupe.isHidden = false
-  }
-
-  /// The whole picture, as large as fits, centred.
-  static func fit(_ size: CGSize, in bounds: CGRect) -> CGRect {
-    guard size.width > 0, size.height > 0, bounds.width > 0, bounds.height > 0 else { return .zero }
-    let scale = min(bounds.width / size.width, bounds.height / size.height)
-    let width = size.width * scale, height = size.height * scale
-    return CGRect(x: bounds.midX - width / 2, y: bounds.midY - height / 2, width: width, height: height)
-  }
-
-  /// The strip along one edge of the page that fills a view of this shape without stretching, at most half the page.
-  static func band(_ part: Part, page: CGSize, view: CGSize) -> CGRect {
-    guard page.width > 0, page.height > 0, view.width > 0, view.height > 0 else { return .zero }
-    switch part {
-    case .top, .bottom:
-      let depth = min(0.5, (view.height / view.width) * (page.width / page.height))
-      return CGRect(x: 0, y: part == .top ? 0 : 1 - depth, width: 1, height: depth)
-    case .left, .right:
-      let depth = min(0.5, (view.width / view.height) * (page.height / page.width))
-      return CGRect(x: part == .left ? 0 : 1 - depth, y: 0, width: depth, height: 1)
-    default:
-      return CGRect(x: 0, y: 0, width: 1, height: 1)
-    }
   }
 
   private func emitFrame(_ rect: CGRect) {

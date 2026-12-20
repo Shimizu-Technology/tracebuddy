@@ -12,6 +12,6 @@ out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 ios=mobile/modules/tracebuddy-ar/ios
 xcrun swiftc -O -parse-as-library -o "$out/paper-review-check" \
-  "$ios/TraceBuddyPaperRequestLedger.swift" "$ios/TraceBuddyPaperPixels.swift" "$ios/TraceBuddyPaperReviewCore.swift" \
+  "$ios/TraceBuddyPaperRequestLedger.swift" "$ios/TraceBuddyPaperLayout.swift" "$ios/TraceBuddyPaperPixels.swift" "$ios/TraceBuddyPaperReviewCore.swift" \
   mobile/modules/tracebuddy-ar/tests/PaperReviewChecks.swift
 "$out/paper-review-check"

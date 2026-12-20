@@ -13,7 +13,7 @@ func traceBuddyZero(_ bytes: UnsafeMutableRawPointer, _ count: Int) {
 
 /// A bitmap the paper review owns in memory (#128): the photo, or a preview made from it. Nothing here touches the
 /// disk, a cache, a codec or the photo library. The bytes are this object's own, so `wipe` can zero them the moment a
-/// request ends, before the last reference (a layer still on screen) lets them go. Every bitmap made from the photo
+/// request ends, before the last reference (a layer still drawing them) lets them go. Every bitmap made from the photo
 /// is one of these: there are no other app-held copies.
 final class TraceBuddyPaperPixels: TraceBuddyWipeable, @unchecked Sendable {
   let width: Int
