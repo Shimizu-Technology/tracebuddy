@@ -514,8 +514,13 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       const { kept } = await look(device)
       const isDeleted = ({ createdAt }: SavedPracticeSession) => kept.some((item) => item.createdAt === createdAt)
       const pre = step.fault?.kind === 'read photo' || step.fault?.kind === 'decode photo' ? copyOf(device) : undefined
+      const tornSlot = device.torn.has(slotId)
+      const staleFallback = tornSlot ? device.pictures.find(({ sessionId }) => sessionId === slotId) : undefined
       outcome.inBackup = drawingsIn(backup)
       const result = (await withinTurns(env.backupModule(backup).pickAndRestoreDrawingBackup(), 'restore'))!
+      if (staleFallback && device.files.get(fileOf(slotId)) !== '{torn' && kept.some((item) => covers(item, staleFallback))) {
+        takes(staleFallback)
+      }
       totals.restores += 1
       assert.equal(result.recentlyDeleted ?? 0, outcome.inBackup.filter(isDeleted).length, 'the restore says what it left out')
       totals.leftOut += result.recentlyDeleted ?? 0
@@ -763,6 +768,14 @@ const fixed: Step[][] = [
     { kind: 'restore', device: 1, pick: 0.23864191584289074 }, { kind: 'photo', device: 1, pick: 0.10957770119421184 },
     { kind: 'photo', device: 0, pick: 0.9156630733050406 }, { kind: 'back up', device: 0, pick: 0.9543128891382366 },
     { kind: 'restore', device: 1, pick: 0.06146583310328424, fault: { kind: 'read photo', at: 14 } }],
+  // A damaged lesson file exposing a stale copy of an earlier attempt must not let Draw again re-archive a deleted picture (#195, seed 4527).
+  [{ kind: 'draw', device: 0, pick: 0.594428526237607 }, { kind: 'back up', device: 0, pick: 0.5521747765596956 },
+    { kind: 'restore', device: 1, pick: 0 }, { kind: 'draw', device: 0, pick: 0.1513897837139666 },
+    { kind: 'move', device: 1, pick: 0.4551027351990342 }, { kind: 'again', device: 0, pick: 0.8913227517623454 },
+    { kind: 'back up', device: 1, pick: 0.19797242735512555 }, { kind: 'restore', device: 0, pick: 0 },
+    { kind: 'older color', device: 0, pick: 0.11670204112306237 }, { kind: 'draw', device: 0, pick: 0.9674814727623016 },
+    { kind: 'tear', device: 0, pick: 0.9709243138786405 }, { kind: 'delete', device: 0, pick: 0.041332532884553075 },
+    { kind: 'again', device: 0, pick: 0.8460954143665731 }],
 ]
 const failureOf = (steps: readonly Step[]) => run(steps).then(() => undefined, (error: Error) => error)
 

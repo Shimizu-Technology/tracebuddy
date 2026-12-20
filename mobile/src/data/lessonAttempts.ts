@@ -361,7 +361,8 @@ export function lessonSide({ slot, archives, record, step, damaged = false }: {
     // colored the archive since, as in `readOlderRestartArchiveInQueue`.
     const exact = !record && slot.lessonFinished === true && archives.some((candidate) =>
       isArchiveIdOf(candidate.sessionId, slot) && archiveCovers(candidate, slot))
-    const recorded = !damaged && archives.some(({ createdAt }) => createdAt === slot.createdAt) && endedInRecord(record, slot)
+    const ended = !damaged && endedInRecord(record, slot)
+    const recorded = ended && archives.some(({ createdAt }) => createdAt === slot.createdAt)
     const covered = recorded && archives.some((candidate) => archiveCovers(candidate, slot))
     if (!damaged && (step ?? 0) === 0 && ((exact && step === 0) || covered)) {
       const active = recorded && record ? { ...record.active, drawing: null } : successor(slot.createdAt, slot.updatedAt)
@@ -370,7 +371,7 @@ export function lessonSide({ slot, archives, record, step, damaged = false }: {
     const others = (refs: EndedLessonAttempt[]) => refs.filter(({ drawing }) => drawing !== slot.createdAt)
     const first = { id: firstAttemptId(slot.createdAt), startedAt: slot.createdAt, drawing: slot.createdAt }
     // A later step with the ended drawing in the slot: the newer attempt's drawing is gone and an old copy shows through.
-    if (damaged || (recorded && step)) return { ...side, active: first, ended: others(archived), problem: true, ...(damaged || !record ? {} : { hidden: record }) }
+    if (damaged || (ended && step)) return { ...side, active: first, ended: others(archived), problem: true, ...(damaged || !record ? {} : { hidden: record }) }
     const current = record && continueLessonAttempt(record, slot)
     return {
       ...side,

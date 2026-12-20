@@ -181,6 +181,21 @@ export function createPreviousWorkStorage(
     return legacy
   }
 
+  /** True when the newer record file is damaged (with no valid `.previous`) and a read would only fall back to an older row. */
+  async function isRecordFileDamagedInQueue(id: string) {
+    if (!files || !canUseDrawingRecordFile(id)) return false
+    let corrupt = false
+    for (const copy of ['primary', 'previous'] as const) {
+      const raw = await files.read(id, copy)
+      if (raw === null) continue
+      try { if (parseRecord(raw, id, false)) return false } catch (error) {
+        if (!isUnreadableDrawingRecordError(error)) throw error
+        corrupt = true
+      }
+    }
+    return corrupt
+  }
+
   /** The write itself, for callers that already settled the barrier for this ID in the same queue turn. */
   function writeRecordInQueue(session: SavedPracticeSession, verifyStaged = false) {
     const value = JSON.stringify(session)
@@ -223,6 +238,7 @@ export function createPreviousWorkStorage(
     writeVerified: writeVerifiedInQueue,
     removeRecordVerified: removeRecordVerifiedInQueue,
     listIds: listSessionIdsInQueue,
+    listDeletedIds: async () => new Set((await recentlyDeleted?.list())?.items.map(({ session }) => session.sessionId) ?? []),
     retain: async (operationId, label, session) => { await replay?.retainForRepair(operationId, label, session) },
   })
 
@@ -923,6 +939,7 @@ export function createPreviousWorkStorage(
     /** Throws while unfinished library work may still change this drawing. In-queue only. */
     admitSessionInQueue: admitInQueue,
     readSessionInQueue,
+    isRecordFileDamagedInQueue,
     readSessionsInQueue,
     listSessionIdsInQueue,
     readSessionsForImageCleanupInQueue: () => readSessionsInQueue(undefined, true),

@@ -9,7 +9,7 @@ import { asOwnArchive, isNewerDrawing, placeForArchive } from './lessonArchivePl
 import type { LessonArchive } from './lessonArchivePlace'
 import { keepsEveryMark } from './lessonArtworkInvariant'
 import {
-  canJoinLesson, decideLessonRole, isSoundLessonRecord, lessonArchiveParts, lessonDrawingOrigin, lessonDrawingRole, lessonPlace, lessonSide,
+  canJoinLesson, decideLessonRole, isSameDrawingHere, isSoundLessonRecord, lessonArchiveParts, lessonDrawingOrigin, lessonDrawingRole, lessonPlace, lessonSide,
   mergeLessonRecord, sameLessonPlace, sharesAttempt, withArchiveOrigins,
 } from './lessonAttempts'
 import type { BackupLessonAttempt, LessonPlace, LessonProgress } from './lessonAttempts'
@@ -42,6 +42,8 @@ export type IdentifiedPhotos = {
 export type LessonRestoreIO = {
   readDrawing: (id: string) => Promise<SavedPracticeSession | null>
   listDrawingIds: () => Promise<string[]>
+  /** True when the newer record file is damaged (no valid `.previous`) and `readDrawing` fell back to an older row. */
+  isRecordFileDamaged?: (id: string) => Promise<boolean>
   /** With a lesson, what an interrupted Draw again or Delete left of that one is settled first. */
   readLessonProgress: (lessonId?: string) => Promise<LessonProgress>
   /** Commits every part of one lesson, or finishes it on a later read. False: it contradicts itself, so nothing changed. */
@@ -74,6 +76,7 @@ export async function restoreLesson(
   report: (drawing: SavedPracticeSession, result: ReconciledDrawing | 'conflict') => void,
   reportLesson: (restarted: boolean) => void,
   identifyPhotos: (here: readonly SavedPracticeSession[], incoming: readonly SavedPracticeSession[]) => Promise<IdentifiedPhotos>,
+  deleted: readonly SavedPracticeSession[] = [],
 ) {
   const slotId = lessonSlotId(lesson.id)
   const before = new Map<string, LessonRecordState>()
@@ -92,6 +95,7 @@ export async function restoreLesson(
   const progress = await io.readLessonProgress(lesson.id)
   const placeBefore = lessonPlace(progress, lesson.id)
   const here = await read(slotId)
+  const slotDamaged = here !== null && Boolean(await io.isRecordFileDamaged?.(slotId))
   // Every archive of the lesson, after the restore. An attempt can have more than one (`placeForArchive`).
   const kept: Kept[] = []
   const archives: SavedPracticeSession[] = []
@@ -104,7 +108,9 @@ export async function restoreLesson(
     archives.push(current)
     kept.push({ id, drawing: current })
   }
-  const { photos, unknown } = await identifyPhotos(here ? [here, ...archives] : archives, drawings)
+  const lessonDeleted = deleted.filter((item) => lessonArchiveParts(item.sessionId)?.lesson.id === lesson.id)
+  const deletedIds = new Set(deleted.map(({ sessionId }) => sessionId))
+  const { photos, unknown } = await identifyPhotos([...(here ? [here] : []), ...archives, ...lessonDeleted], drawings)
   const samePhoto = samePhotoIn(photos)
   // For a drawing that goes through `reconcile`, which gives the one that stays the photo it lacks or says it can't.
   const sameOrMissing: SamePhoto = (there, mine) => photos[there] === null || samePhoto(there, mine)
@@ -151,7 +157,8 @@ export async function restoreLesson(
   let step = placeBefore.step
 
   const theirIds = new Set(theirs.map(({ sessionId }) => sessionId))
-  const isTaken = (id: string) => before.has(id) || theirIds.has(id) || kept.some((archive) => archive.id === id)
+  const isTaken = (id: string) => before.has(id) || theirIds.has(id) || deletedIds.has(id) || kept.some((archive) => archive.id === id)
+  let staleSlot = false
 
   // This device's drawing leaves the slot: it goes to My drawings, unless what stays already has all of it.
   if (replacesSlot && local.slot && hasDrawingContent(local.slot) && !(sameSlot && keepsEveryMark(fromBackup!.session ?? local.slot, local.slot, true, samePhoto))) {
@@ -159,19 +166,29 @@ export async function restoreLesson(
       throw new DrawingPhotoReadError(`Photo identity is unknown for lesson ${lesson.id}`)
     }
     const leaving = local.slot
-    const place = placeForArchive(leaving, keptOf(leaving.createdAt), undefined, undefined, samePhoto)
-    if (place.kind === 'own' && unknown.size > 0
-      && placeForArchive(leaving, keptOf(leaving.createdAt), undefined, undefined, sameOrUnknown).kind !== 'own') {
+    const isCoveredByDeleted = (same: SamePhoto) => (local.hidden !== undefined || slotDamaged)
+      && lessonDeleted.some((item) => item.createdAt === leaving.createdAt && isSameDrawingHere(item, leaving) && keepsEveryMark(item, leaving, false, same))
+    const staleInDeleted = isCoveredByDeleted(samePhoto)
+    if (!staleInDeleted && unknown.size > 0 && isCoveredByDeleted(sameOrUnknown)) {
       throw new DrawingPhotoReadError(`Photo identity is unknown for lesson ${lesson.id}`)
     }
-    if (place.kind === 'replace') place.archive.drawing = leaving
-    if (place.kind !== 'own') place.archive.needed = true
-    if (place.kind === 'own') {
-      // At the ID of the backup's own earlier copy, if it has one, so both devices keep one archive up to date.
-      const copy = theirs.find((drawing) => !before.has(drawing.sessionId) && drawing.createdAt === leaving.createdAt && sharesAttempt(local, incoming, leaving.createdAt)
-        && keepsEveryMark(leaving, drawing, false, sameOrMissing) && (isNewerDrawing(leaving, drawing) || keepsEveryMark(drawing, leaving, false, sameOrMissing)))
-      const own = copy ? { ...leaving, sessionId: copy.sessionId } : await asOwnArchive(leaving, slotId, isTaken)
-      kept.push({ id: own.sessionId, drawing: own, needed: true })
+    if (staleInDeleted) {
+      staleSlot = true
+    } else {
+      const place = placeForArchive(leaving, keptOf(leaving.createdAt), undefined, undefined, samePhoto)
+      if (place.kind === 'own' && unknown.size > 0
+        && placeForArchive(leaving, keptOf(leaving.createdAt), undefined, undefined, sameOrUnknown).kind !== 'own') {
+        throw new DrawingPhotoReadError(`Photo identity is unknown for lesson ${lesson.id}`)
+      }
+      if (place.kind === 'replace') place.archive.drawing = leaving
+      if (place.kind !== 'own') place.archive.needed = true
+      if (place.kind === 'own') {
+        // At the ID of the backup's own earlier copy, if it has one, so both devices keep one archive up to date.
+        const copy = theirs.find((drawing) => !before.has(drawing.sessionId) && !deletedIds.has(drawing.sessionId) && drawing.createdAt === leaving.createdAt && sharesAttempt(local, incoming, leaving.createdAt)
+          && keepsEveryMark(leaving, drawing, false, sameOrMissing) && (isNewerDrawing(leaving, drawing) || keepsEveryMark(drawing, leaving, false, sameOrMissing)))
+        const own = copy ? { ...leaving, sessionId: copy.sessionId } : await asOwnArchive(leaving, slotId, isTaken)
+        kept.push({ id: own.sessionId, drawing: own, needed: true })
+      }
     }
   }
 
@@ -295,6 +312,7 @@ export async function restoreLesson(
       slot: {
         from: here?.createdAt ?? null, to: open,
         state: unreadable ? unreadableLessonRecord : slot && io.drawingDigest({ ...slot, sessionId: slotId }),
+        ...(staleSlot ? { stale: true as const } : {}),
       },
       progress: { before: placeBefore, after: placeAfter, completed }, ...(Object.keys(photos).length ? { photos } : {}),
     })

@@ -90,12 +90,15 @@ async function settleLessonAttemptInQueue(lesson: LessonId, drawing: SavedPracti
   const { step, record } = lessonPlace(saved, lesson.id)
   let archive: SavedPracticeSession | null = null
   if (drawing && endedInRecord(record, drawing)) {
-    const { whole, exists } = await readAttemptArchivesInQueue(lesson, drawing)
     // The newer attempt got past its first step, so its drawing was here. This older one only shows because that can't
     // be read: opening it as the lesson would put the new attempt's step on the old picture.
-    if (exists && step) throw new UnreadableDrawingRecordError('The lesson’s current drawing can’t be read')
-    archive = step ? null : whole
+    if (step) throw new UnreadableDrawingRecordError('The lesson’s current drawing can’t be read')
+    const { whole } = await readAttemptArchivesInQueue(lesson, drawing)
+    archive = whole
   } else if (drawing?.lessonFinished && !record && step === 0) archive = await readOlderRestartArchiveInQueue(drawing)
+  if (drawing && !archive && await previousWorkStorage.isRecordFileDamagedInQueue?.(drawing.sessionId)) {
+    throw new UnreadableDrawingRecordError('The lesson’s current drawing can’t be read')
+  }
   const progress = drawing?.lessonFinished ? recordLessonCompletion(saved, lesson) : saved
   if (progress !== saved) await writeLessonProgressInQueue(progress)
   // Settling alone can wait: it comes out the same at the next read, and a full device can still open the lesson.
@@ -124,7 +127,7 @@ export function readLessonAttempt(lesson: LessonId) {
 export async function settleInterruptedRestarts(sessions: SavedPracticeSession[]) {
   const over = new Set<string>()
   for (const slot of sessions) {
-    const lesson = slot.lessonFinished && lessonForSession(slot.sessionId)
+    const lesson = lessonForSession(slot.sessionId)
     if (!lesson || !sessions.some((archive) => isArchiveOf(archive, slot))) continue
     // A damaged drawing whose old copy shows through keeps its tile: deleting it there is what gets the lesson going again.
     const left = await readLessonAttempt(lesson).then(({ drawing }) => drawing !== null, isUnreadableDrawingRecordError)
@@ -158,7 +161,7 @@ export async function settleArchivedRestartFromLibraryQueue(archive: SavedPracti
     if (await queueDrawingPreferencesOperation(() => mayAwaitArchiveInQueue(lesson, archive))) throw error
     return
   }
-  if (!slot?.lessonFinished || !isArchiveOf(archive, slot)) return
+  if (!slot || !isArchiveOf(archive, slot)) return
   await queueDrawingPreferencesOperation(() => settleLessonAttemptInQueue(lesson, slot)).catch((error: unknown) => {
     // The drawing of a later attempt is damaged and this one's old copy shows through: no Draw again waits for the archive.
     if (!isUnreadableDrawingRecordError(error)) throw error
@@ -295,9 +298,30 @@ export function restartSavedLesson(lesson: DrawingLesson, lease: DrawingLease, a
     // Nothing readable to archive from a slot this player had saved: leave it for repair rather than lose it.
     if (!committed && lease.base !== null) return 'revoked'
     if (committed) {
-      if (!await preserveLessonDrawing(previousWorkStorage, committed, isCurrent, () => resetProgress(committed))) return 'revoked'
-      leaseAfterOwnRemoval(lease) // The drawing is gone, whether or not this player still owns the lesson.
-      await clearUnfinishedInQueue(lesson)
+      const stored = await readLessonProgressInQueue()
+      if (!isCurrent()) return 'revoked'
+      const progress = settleUnfinishedLesson(stored, lesson.id, committed)
+      const { step, record } = lessonPlace(progress, lesson.id)
+      const ended = endedInRecord(record, committed)
+      if ((ended && step) || await previousWorkStorage.isRecordFileDamagedInQueue?.(committed.sessionId)) {
+        throw new UnreadableDrawingRecordError('The lesson’s current drawing can’t be read')
+      }
+      const existingArchive = ended ? (await readAttemptArchivesInQueue(lesson, committed)).whole : null
+      if (!isCurrent()) return 'revoked'
+      if (existingArchive) {
+        if (progress !== stored) await writeLessonProgressInQueue(progress, isCurrent)
+        if (!isCurrent()) return 'revoked'
+        await previousWorkStorage.deleteSessionInQueue(committed.sessionId, committed)
+        leaseAfterOwnRemoval(lease)
+        await clearUnfinishedInQueue(lesson)
+      } else {
+        const deleted = await previousWorkStorage.listRecentlyDeletedInQueue?.()
+        if (!isCurrent()) return 'revoked'
+        const deletedIds = new Set(deleted?.items.map(({ session }) => session.sessionId) ?? [])
+        if (!await preserveLessonDrawing(previousWorkStorage, committed, isCurrent, () => resetProgress(committed), (id) => deletedIds.has(id))) return 'revoked'
+        leaseAfterOwnRemoval(lease) // The drawing is gone, whether or not this player still owns the lesson.
+        await clearUnfinishedInQueue(lesson)
+      }
     } else {
       await resetProgress(null)
       if (!isCurrent()) return 'revoked'
