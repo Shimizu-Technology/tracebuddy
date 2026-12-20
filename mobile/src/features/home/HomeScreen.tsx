@@ -58,7 +58,7 @@ export default function HomeScreen() {
   const style = artist.style
   const shown = artist.layoutStyle
   const favorites = useFavorites()
-  const { drawings, failed, refreshing, reload } = useDrawingLibrary()
+  const { drawings, failed, loadFailed, unreadableCount, blockedBy, refreshing, reload } = useDrawingLibrary()
   // A photo of a paper drawing is finished work, not something to keep going on.
   const recent = recentWork(drawings, failed, (saved) => continueDrawing(saved.filter((drawing) => !drawing.paperPhoto)))
 
@@ -171,7 +171,8 @@ export default function HomeScreen() {
                     favorites={favorites} opening={artist.opening} />}
                   {stylePending && <PictureShelfPlaceholder title="Try a picture" width={shelfWidth} available={sectionWidth} />}
                   {artist.needsChoice && <ArtistChoice level={shown ?? null} onPick={(value) => void artist.choose(value)} />}
-                  <RecentWork state={recent} retrying={refreshing} onRetry={reload} width={sectionWidth} />
+                  <RecentWork state={recent} loadFailed={loadFailed} unreadableCount={unreadableCount} blockedBy={blockedBy}
+                    retrying={refreshing} onRetry={reload} width={sectionWidth} />
                   <PictureShelf title="Favorites" pictures={favoritePictures} width={shelfWidth} favorites={favorites} opening={artist.opening} />
                   <LessonShelf width={shelfWidth} />
                   <View style={styles.row}>
