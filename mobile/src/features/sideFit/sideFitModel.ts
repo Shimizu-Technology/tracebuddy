@@ -29,7 +29,8 @@ export const newDraft: SideFitDraft = {
 /** What the camera is showing the corners through right now. */
 export type SideFitView = Optics & { turn: ViewTurn }
 
-export type DraftProblem = FitProblem | { reason: 'turned' }
+/** `dragged`: a corner that was already down was moved off the picture, and went back. The phone can stay. */
+export type DraftProblem = FitProblem | { reason: 'turned' } | { reason: 'dragged'; corner: number }
 
 export const needsCamera = (step: SideFitStep) => step === 'mark' || step === 'confirm' || step === 'trace'
 
@@ -61,15 +62,20 @@ function withOrientation(draft: SideFitDraft, view: SideFitView): SideFitDraft {
 }
 
 /**
- * Puts down the next corner, or moves one that is there (`index`), leaving the others alone. A corner off the
- * picture, or after the device turned, changes nothing. The fourth good corner goes on to confirming.
+ * Puts down the next corner, or moves one that is there (`index`), leaving the others alone. After the device turned,
+ * nothing changes. A new corner off the picture means the phone has to move, which puts every corner marked so far in
+ * the wrong place: they all go, to be marked again. One dragged off the picture goes back. The fourth good corner goes
+ * on to confirming.
  */
 export function setCorner(draft: SideFitDraft, index: number, point: Point, view: SideFitView): { draft: SideFitDraft; problem: DraftProblem | null } {
   const adding = index === draft.corners.length
   if (draft.step !== 'mark' && draft.step !== 'confirm') return { draft, problem: null }
   if (index < 0 || index > 3 || index > draft.corners.length) return { draft, problem: null }
   if (draft.corners.length > 0 && draft.turn !== view.turn) return { draft, problem: { reason: 'turned' } }
-  if (!insideFrame(point)) return { draft, problem: { reason: 'clipped', corner: index } }
+  if (!insideFrame(point)) {
+    if (!adding) return { draft, problem: { reason: 'dragged', corner: index } }
+    return { draft: draft.corners.length > 0 ? refit(draft) : draft, problem: { reason: 'clipped', corner: index } }
+  }
   const corners = adding ? [...draft.corners, point] : draft.corners.map((corner, at) => (at === index ? point : corner))
   const next = withOrientation({ ...draft, corners, turn: view.turn }, view)
   const problem = draftProblem(next, view)
