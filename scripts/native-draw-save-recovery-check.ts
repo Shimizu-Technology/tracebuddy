@@ -232,6 +232,30 @@ await check("the editor's own interrupted writes still count as its own on retry
   }
 })
 
+await check('finished lesson Start over advances the saved and open page times past the clock and fallback copy', async () => {
+  const { disk, io } = createDisk()
+  const { library } = openLibrary(io)
+  const future = '2090-01-01T00:00:00.000Z'
+  const base = await savedDrawing(library, { ...blank(), sessionId: 'lesson:simple/fish', lessonFinished: true, createdAt: future, updatedAt: future })
+  const editor = mountEditor(library, base, true)
+  for (const time of ['2090-01-01T00:00:00.002Z', '2090-01-01T00:00:00.003Z']) {
+    assert.equal(await editor.view.clear(), 'cleared')
+    const open = editor.render().session
+    const saved = await library.readDrawing(base.sessionId)
+    assert.deepEqual([open.createdAt, open.updatedAt, saved?.createdAt, saved?.updatedAt], [time, time, time, time])
+  }
+  const fallbackTime = '2090-01-01T00:00:00.004Z'
+  disk.files.set(`${drawingRecordFileName(base.sessionId)}.previous`, JSON.stringify({
+    ...editor.render().session, createdAt: fallbackTime, updatedAt: fallbackTime,
+  }))
+  assert.equal(await editor.view.clear(), 'cleared')
+  const open = editor.render().session
+  const saved = await library.readDrawing(base.sessionId)
+  assert.equal(open.createdAt, '2090-01-01T00:00:00.005Z')
+  assert.deepEqual([open.createdAt, open.updatedAt], [saved?.createdAt, saved?.updatedAt])
+  editor.unmount()
+})
+
 await check('a reset that publishes before throwing never leaves old marks marked saved over a blank lesson', async () => {
   for (const loseRead of [false, true]) {
     const { disk, io } = createDisk()
