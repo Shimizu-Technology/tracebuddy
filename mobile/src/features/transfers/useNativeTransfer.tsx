@@ -34,14 +34,18 @@ export function transferHold(label: string, start: (tag: number | null) => void,
 
 const idle: TransferView = { step: 'idle' }
 const isAppActive = () => Platform.OS === 'web' || AppState.currentState === 'active'
+// Back can unmount Grown-ups while its restore still owns the storage queues.
+export const drawingBackupApproval = new TransferApproval(isAppActive)
 
-export function useNativeTransfer(scope: string | null) {
+export function useNativeTransfer(scope: string | null, sharedApproval?: TransferApproval) {
   const focused = useRef(false)
   const [routeFocused, setRouteFocused] = useState(false)
   const [appActive, setAppActive] = useState(isAppActive)
   const opener = useRef<{ id: number; tag: number } | null>(null)
-  const [approval] = useState(() => new TransferApproval(isAppActive))
-  const state = useSyncExternalStore(approval.subscribe, approval.snapshot)
+  const [approval] = useState(() => sharedApproval ?? new TransferApproval(isAppActive))
+  const focusedScope = routeFocused ? scope : null
+  const state = useSyncExternalStore(approval.subscribe, () => approval.snapshotForScope(focusedScope))
+  const restoring = useSyncExternalStore(approval.subscribe, approval.isRestoring)
   const [dismissal] = useState(createSheetDismissal)
   const sheet = useRef<ComponentRef<typeof View>>(null)
   const watched = useRef<{ flowId: string; id: number } | null>(null)
@@ -60,35 +64,37 @@ export function useNativeTransfer(scope: string | null) {
       focused.current = false
       setRouteFocused(false)
       invalidate()
+      approval.setScope(null)
     }
-  }, [invalidate]))
+  }, [approval, invalidate]))
 
   useLayoutEffect(() => {
-    approval.setScope(scope)
+    approval.setScope(focusedScope)
     return () => {
       opener.current = null
       approval.setScope(null)
     }
-  }, [approval, scope])
+  }, [approval, focusedScope])
 
   useLayoutEffect(() => {
     const sub = AppState.addEventListener('change', (next) => {
       if (next !== 'active') invalidate()
+      else approval.resume()
       setAppActive(Platform.OS === 'web' || next === 'active')
     })
     return () => sub.remove()
-  }, [invalidate])
+  }, [approval, invalidate])
 
   useLayoutEffect(() => traceBuddyPhotoActions?.onInterrupted?.((flowId) => {
     const current = approval.snapshot()
     if (watched.current?.flowId === flowId && current.step !== 'idle' && current.id === watched.current.id) invalidate()
   }), [approval, invalidate])
 
-  // Only present the result on its own screen in the foreground. Preserve it in the approval until then.
   const presented = routeFocused && appActive ? state : idle
   const presentation = presented.step === 'idle' ? null : presented.id
-  const finishing = state.step === 'working' && state.committed === true
-  const decisionId = presented.step !== 'notice' && !finishing ? presentation : null
+  const committed = state.step === 'working' && state.committed === true
+  const finishing = committed && !state.exit
+  const decisionId = presented.step !== 'notice' && !committed ? presentation : null
 
   useLayoutEffect(() => {
     if (!watch || decisionId === null) return
@@ -149,6 +155,7 @@ export function useNativeTransfer(scope: string | null) {
   return {
     start,
     finishing,
+    restoring,
     sheet: <NativeTransferSheet state={presented} approval={approval} surfaceRef={sheet}
       ready={!watch || watchedId === presentation} onDismiss={() => dismissal.nativeDismissed(dismissed)} />,
   }

@@ -6,7 +6,7 @@ import './transfer.css'
 
 export function useWebTransfer(scope: string | null) {
   const [approval] = useState(() => new TransferApproval(() => document.visibilityState === 'visible' && document.hasFocus()))
-  const state = useSyncExternalStore(approval.subscribe, approval.snapshot)
+  const state = useSyncExternalStore(approval.subscribe, () => approval.snapshotForScope(scope))
   const dialog = useRef<HTMLDialogElement>(null)
   const heading = useRef<HTMLHeadingElement>(null)
   const headingId = useId()
@@ -70,7 +70,12 @@ export function useWebTransfer(scope: string | null) {
             onClick={() => { void approval.confirm(state.id, state.decision.item) }}>{state.decision.confirmLabel}</button>
         </>}
         {state.step === 'notice' && <p>{state.detail}</p>}
-        {!(state.step === 'working' && state.committed) &&
+        {state.step === 'working' && state.exit
+          ? <>
+            <p role="status">{state.exit.detail}</p>
+            <button className="secondary-button" type="button" onClick={close}>{state.exit.label}</button>
+          </>
+          : !(state.step === 'working' && state.committed) &&
           <button className="secondary-button" type="button" onClick={close}>{state.step === 'notice' ? 'Close' : 'Cancel'}</button>}
       </div>}
     </dialog>,

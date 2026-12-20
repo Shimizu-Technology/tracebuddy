@@ -9,7 +9,7 @@ import type { ArtLevel } from '../../data/catalog'
 import { pickDrawingBackup } from '../../data/drawingBackup'
 import { backupContents, backupProblem, backupTransfer, drawingCount, restoreTransfer } from '../transfers/backupTransfer'
 import type { PickedDrawingBackup } from '../transfers/backupTransfer'
-import { transferHold, useNativeTransfer } from '../transfers/useNativeTransfer'
+import { drawingBackupApproval, transferHold, useNativeTransfer } from '../transfers/useNativeTransfer'
 import { Button } from '../../ui/Button'
 import { HoldButton } from '../../ui/HoldButton'
 import { LockIcon } from '../../ui/icons'
@@ -27,9 +27,10 @@ export default function GrownUpsScreen() {
   const pickSequence = useRef(0)
   const pickerOpen = useRef(false)
   const mounted = useRef(false)
-  const transfer = useNativeTransfer(unlocked ? 'drawing backups' : null)
+  const transfer = useNativeTransfer(unlocked ? 'drawing backups' : null, drawingBackupApproval)
   usePreventRemove(transfer.finishing, () => undefined)
-  const transferDisabled = fileChoice !== null || transfer.finishing
+  const transferBusy = transfer.finishing || transfer.restoring
+  const transferDisabled = fileChoice !== null || transferBusy
   const { width, height } = useWindowDimensions()
 
   useLayoutEffect(() => {
@@ -60,7 +61,7 @@ export default function GrownUpsScreen() {
   }
 
   async function chooseFile() {
-    if (!unlocked || pickerOpen.current || transfer.finishing) return
+    if (!unlocked || pickerOpen.current || transferBusy) return
     pickerOpen.current = true
     const id = ++pickSequence.current
     const isCurrent = () => mounted.current && id === pickSequence.current
@@ -107,6 +108,7 @@ export default function GrownUpsScreen() {
                   if (transfer.start(tag, restoreTransfer(selection))) setSelection(null)
                 }, !transferDisabled) : { onPress: () => { void chooseFile() } })} />
               {selection && <Text tone="muted">Hold to review the restore</Text>}
+              {transfer.restoring && <Text accessibilityLiveRegion="polite">A restore is still running. You can back up or restore drawings when it finishes.</Text>}
               {fileChoice === 'choosing' && <Text accessibilityLiveRegion="polite">Getting the backup ready. Choose a file, or cancel to go back.</Text>}
               {fileChoice === 'settling' && <Text accessibilityLiveRegion="polite">Finishing the file choice…</Text>}
               {(fileChoice === 'choosing' || selection) && <Button label={fileChoice === 'choosing' ? 'Cancel file choice' : 'Clear selection'} target="adult"

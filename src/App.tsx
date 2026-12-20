@@ -3131,7 +3131,7 @@ function App() {
           onOpenLesson={openGuidedLesson}
           onTogether={openTogether}
           onPrintDrawing={(drawing) => worksheetApproval.start(worksheetTransfer('print', drawing))}
-          onDownloadDrawing={(drawing) => worksheetApproval.start(worksheetTransfer('share', drawing))}
+          onDownloadDrawing={(drawing) => worksheetApproval.start(worksheetTransfer('download', drawing))}
           learningProgress={learningProgress}
         />
       )}
@@ -3141,7 +3141,7 @@ function App() {
           onPractice={(activity) => openFamilyActivity(activity, 'screen')}
           onPaper={(activity) => openFamilyActivity(activity, 'camera')}
           onPrint={(activity) => worksheetApproval.start(worksheetTransfer('print', drawingForFamilyActivity(activity), familyWorksheetOptions(activity)))}
-          onDownload={(activity) => worksheetApproval.start(worksheetTransfer('share', drawingForFamilyActivity(activity), familyWorksheetOptions(activity)))}
+          onDownload={(activity) => worksheetApproval.start(worksheetTransfer('download', drawingForFamilyActivity(activity), familyWorksheetOptions(activity)))}
           onPictures={() => setMode('picker')}
         />
       )}

@@ -3,7 +3,7 @@ import type { Drawing, WorksheetOptions } from '../drawings'
 import { transferItem } from '../../shared/transferApproval'
 import type { TransferRequest } from '../../shared/transferApproval'
 
-export function worksheetTransfer(action: 'print' | 'share', drawing: Drawing, options: WorksheetOptions = {}): TransferRequest {
+export function worksheetTransfer(action: 'print' | 'download', drawing: Drawing, options: WorksheetOptions = {}): TransferRequest {
   const title = options.title ?? drawing.name
   const content = action === 'print' ? buildWorksheetHtml(drawing, options) : buildWorksheetSvg(drawing, options)
   return {
@@ -17,7 +17,7 @@ export function worksheetTransfer(action: 'print' | 'share', drawing: Drawing, o
       confirmLabel: action === 'print' ? 'Open printable worksheet' : 'Download SVG',
       execute(commit) {
         if (!commit()) return
-        if (action === 'share') {
+        if (action === 'download') {
           downloadTransferFile(new Blob([content], { type: 'image/svg+xml' }), worksheetFileName(title))
           return
         }

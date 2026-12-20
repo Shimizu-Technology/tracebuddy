@@ -55,7 +55,12 @@ export function NativeTransferSheet({ state, approval, surfaceRef, ready, onDism
           </>}
           {state.step === 'notice' && <Text>{state.detail}</Text>}
           {(state.step === 'preparing' || state.step === 'working') && <ActivityIndicator color={theme.colors.ink} />}
-          {!(state.step === 'working' && state.committed) &&
+          {state.step === 'working' && state.exit
+            ? <>
+              <Text accessibilityLiveRegion="polite">{state.exit.detail}</Text>
+              <Button label={state.exit.label} target="adult" variant="secondary" onPress={close} />
+            </>
+            : !(state.step === 'working' && state.committed) &&
             <Button label={state.step === 'notice' ? 'Close' : 'Cancel'} target="adult" variant="secondary" onPress={close} />}
         </View>}
       </ScrollView>
