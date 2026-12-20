@@ -23,13 +23,16 @@ type Props = {
 
 export const DrawingDocument = memo(function DrawingDocument({ side, session, guideSvg, guideLayer, live, inkUri, onImageLoad, onImageError }: Props) {
   const uploadedImage = session.source.kind === 'upload' ? session.source.uploadedImage : undefined
+  // Only the picture's own guide hides. Lesson art (`guideLayer`) belongs to the lesson, not the saved drawing.
+  // A blank page has no line art, so it never mounts an empty SvgXml.
+  const hasGuide = !session.guideHidden && (Boolean(uploadedImage) || Boolean(guideSvg))
   return (
     <View pointerEvents="none" style={[styles.page, { width: side, height: side }]}>
-      {guideLayer !== undefined ? <View style={styles.cover}>{guideLayer}</View> : (guideSvg !== undefined && <View style={[styles.cover, { opacity: session.guideOpacity }]}>
+      {guideLayer !== undefined ? <View style={styles.cover}>{guideLayer}</View> : (hasGuide && <View style={[styles.cover, { opacity: session.guideOpacity }]}>
         {uploadedImage ? (
           <Image source={{ uri: currentDrawingImageUri(uploadedImage.uri) }} resizeMode="contain" style={styles.cover}
             onLoad={() => onImageLoad?.('guide-base')} onError={() => onImageError?.('guide-base')} />
-        ) : <SvgXml xml={guideSvg} width="100%" height="100%" />}
+        ) : <SvgXml xml={guideSvg!} width="100%" height="100%" />}
       </View>)}
       {session.stickers.map((sticker) => (
         <View key={sticker.stickerId} style={{
@@ -47,9 +50,9 @@ export const DrawingDocument = memo(function DrawingDocument({ side, session, gu
         <Image source={{ uri: inkUri }} resizeMode="contain" style={styles.cover}
           onLoad={() => onImageLoad?.('ink')} onError={() => onImageError?.('ink')} />
       ) : <PracticeInk side={side} strokes={session.strokes} live={live} />}
-      {!uploadedImage && guideSvg && (
+      {!uploadedImage && hasGuide && (
         <View style={[styles.cover, { opacity: Math.min(0.78, session.guideOpacity * 2) }]}>
-          <SvgXml xml={guideSvg} width="100%" height="100%" />
+          <SvgXml xml={guideSvg!} width="100%" height="100%" />
         </View>
       )}
       <KeepsakeStampBadge stamp={session.stamp} size={side * 0.13} />

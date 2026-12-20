@@ -8,6 +8,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { scheduleOnRN } from 'react-native-worklets'
 
 import type { BrushToolId, PracticeStroke, SavedPracticeSession } from '../../../practiceStorageModel'
+import { isBlankSource } from '../../data/blankPage'
 import { lineForSource, paramsForSource, resolvePicture, sourceForPicture } from '../../data/catalog'
 import type { ArtLevel, Picture, PictureParams } from '../../data/catalog'
 import { keepDrawingImages } from '../../data/drawingImageFiles'
@@ -31,6 +32,7 @@ import { lessonDestination, lessonForSession } from '../learn/lessonPractice'
 import { readDrawingToOpen } from '../learn/lessonStorage'
 import { PictureLineFeedback } from '../picture/PictureLineFeedback'
 import { brushGlyphs } from './brushPresentation'
+import { BrushSizes } from './BrushSizes'
 import { editorSurface } from './canvasFeedback'
 import { DrawingCanvas } from './DrawingCanvas'
 import type { CanvasHandle } from './DrawingCanvas'
@@ -50,13 +52,15 @@ import {
 } from './drawingToolsModel'
 import type { DrawBrushId, DrawingToolPreferences, ResolvedDrawingTools, StrokeBrushId, ToolUnavailableReason } from './drawingToolsModel'
 import { supportsFill } from './fillGuide'
+import { guideName, hasGuide, toggleGuide, withGuideOpacity } from './guideVisibility'
 import { alertChangedElsewhere, alertSaveFailure, alertStartOverFailure, reportSaveRetry } from './saveFeedback'
 import { useDrawSession } from './useDrawSession'
 import type { SaveOutcome } from './useDrawSession'
 
 type Params = PictureParams & { fresh?: '1' }
-type Picker = { kind: 'brushes' } | { kind: 'shades'; index: number; x: number }
-const sideToolsWidth = theme.target.child * 4 + theme.space.lg
+type Picker = { kind: 'brushes' } | { kind: 'sizes' } | { kind: 'shades'; index: number; x: number }
+/** Four tools of at least 65 pt, then the toolbar's own gap before the screen edge. */
+const sideToolsWidth = theme.target.child * 4 + theme.space.lg + theme.space.sm
 
 export default function DrawScreen() {
   const params = useLocalSearchParams<Params>()
@@ -202,6 +206,7 @@ function ActiveDrawing({
   const [toolbarHeight, setToolbarHeight] = useState(0)
   const [fillHint, setFillHint] = useState<string | null>(null)
   const fillAvailable = supportsFill(guideSvg, session.source.kind === 'upload')
+  const pageHasGuide = hasGuide(session.source, guideSvg)
   const [unavailableReason, setUnavailableReason] = useState<ToolUnavailableReason | null>(() => (
     !fillAvailable && initial.brushToolId === 'fill' ? 'unsupported-picture' : null
   ))
@@ -220,11 +225,18 @@ function ActiveDrawing({
   const landscape = width > height
   const floatingSheet = Platform.OS === 'ios' && Platform.isPad
   const sideTools = landscape && !moreOpen
+  // Turning the phone puts all four sizes in the toolbar, so the ones opened over the picture would be a second set.
+  if (picker?.kind === 'sizes' && (sideTools || tablet)) setPicker(null)
   const portraitRail = tablet && !landscape && !moreOpen
   const side = Math.floor(Math.min(room.width, room.height))
   const stackedHeader = !tablet && !landscape && fontScale >= theme.layout.stackedHeaderFontScale
 
   const { source, stickers } = session
+  const isBlank = isBlankSource(source)
+  const goBack = useCallback(() => {
+    if (router.canGoBack?.() === false) router.replace?.('/')
+    else navigation.goBack()
+  }, [navigation])
   const showMissingPhoto = useCallback(() => setMissingPhoto(true), [])
   const dismissPicker = useCallback(() => setPicker(null), [])
   const swipePicker = Gesture.Pan().activeOffsetY(theme.space.lg).failOffsetX([-theme.space.xl, theme.space.xl])
@@ -283,9 +295,9 @@ function ActiveDrawing({
     }
   }
 
-  /** Delete removed this drawing while it was open: leave without saving, once the current action has ended. */
+  /** Delete removed this drawing while it was open, or Done was tapped on an untouched blank: leave without saving. */
   function afterDelete(outcome: SaveOutcome | false) {
-    if (outcome === 'deleted') navigation.goBack()
+    if (outcome === 'deleted' || outcome === 'empty') goBack()
     if (outcome === 'changed') alertChangedElsewhere(copyHere)
   }
 
@@ -320,21 +332,24 @@ function ActiveDrawing({
   function openMore() {
     if (running.current || moreOpen) return
     setMore({
-      guideOpacity: session.guideOpacity,
-      onOpacity: (guideOpacity) => change((value) => ({ ...value, guideOpacity })),
+      ...(!isBlank ? {
+        guideOpacity: session.guideOpacity,
+        guideHint: pageHasGuide && session.guideHidden ? `Move this to show the hidden ${guideName(session).toLowerCase()} again.` : undefined,
+        onOpacity: (guideOpacity) => change((value) => withGuideOpacity(value, guideOpacity)),
+        onPaper: async () => {
+          const result = await transact(async () => {
+            const outcome = await saveLatest()
+            if (outcome === 'deleted') afterMore.current = 'leave'
+            if (outcome === 'changed') afterMore.current = 'changed'
+            if (outcome !== 'saved') return { next: outcome === 'failed' ? 'retry' as const : 'close' as const }
+            await writeLocalSetting(modePreferenceKey, () => serializeModePreference('camera'), () => true).catch(() => undefined)
+            const picture = params.sessionId ? paramsForSource(session.source) : params
+            return { next: 'paper' as const, params: picture.photo ? { ...picture, photo: currentDrawingImageUri(picture.photo) } : picture }
+          })
+          return result || { next: 'stay' as const }
+        },
+      } : {}),
       onFit: () => canvas.current?.fit(),
-      onPaper: async () => {
-        const result = await transact(async () => {
-          const outcome = await saveLatest()
-          if (outcome === 'deleted') afterMore.current = 'leave'
-          if (outcome === 'changed') afterMore.current = 'changed'
-          if (outcome !== 'saved') return { next: outcome === 'failed' ? 'retry' as const : 'close' as const }
-          await writeLocalSetting(modePreferenceKey, () => serializeModePreference('camera'), () => true).catch(() => undefined)
-          const picture = params.sessionId ? paramsForSource(session.source) : params
-          return { next: 'paper' as const, params: picture.photo ? { ...picture, photo: currentDrawingImageUri(picture.photo) } : picture }
-        })
-        return result || { next: 'stay' as const }
-      },
       onClear: () => transact(async () => {
         await canvas.current?.hold()
         const resetBrush: DrawBrushId = lastBrush === 'fill' && !fillAvailable ? lastStrokeBrush : lastBrush
@@ -404,6 +419,7 @@ function ActiveDrawing({
   }
 
   function pickSize(markerWidth: number) {
+    setPicker(null)
     change((value) => ({ ...value, markerWidth }))
     void drawingToolPreference.update((current) => rememberSizeChoice(current, markerWidth)).catch(() => undefined)
   }
@@ -441,11 +457,13 @@ function ActiveDrawing({
       fillAvailable={fillAvailable}
       canRedo={canRedo}
       busy={busy || deleted}
-      compact={!tablet || fontScale >= theme.layout.stackedHeaderFontScale}
+      compact={!tablet}
       vertical={sideTools}
       onBrushTray={() => setPicker({ kind: 'brushes' })}
+      onSizeTray={() => setPicker({ kind: 'sizes' })}
       onSize={pickSize}
       onTool={pickTool}
+      onGuide={pageHasGuide ? () => change(toggleGuide) : undefined}
       onUndo={undo}
       onRedo={redo}
       onDone={finish}
@@ -472,7 +490,9 @@ function ActiveDrawing({
         <PageHeader title={session.source.kind === 'upload' ? photoDrawingName : session.source.drawingName} centered stacked={stackedHeader}
           trailing={<View style={styles.headerActions}>
             <CanvasButton glyph={ArrowClockwiseIcon} label="Turn picture" accessibilityHint="Turns the picture a quarter turn." haptic onPress={() => canvas.current?.turn()} disabled={busy || moreOpen || deleted} />
-            <CanvasButton glyph={DotsThreeIcon} label="More" accessibilityHint="Guide strength, fit to screen, trace on paper, and start over." onPress={openMore} disabled={busy || moreOpen || deleted} />
+            <CanvasButton glyph={DotsThreeIcon} label="More"
+              accessibilityHint={isBlank ? 'Fit to screen and start over.' : 'Guide strength, fit to screen, trace on paper, and start over.'}
+              onPress={openMore} disabled={busy || moreOpen || deleted} />
           </View>} />
         {missingPhoto && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>A photo could not open. You can still keep drawing.</Text>}
         {fillHint && !activeAlternative && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>{fillHint}</Text>}
@@ -515,6 +535,7 @@ function ActiveDrawing({
                 {picker.kind === 'brushes'
                   ? <BrushTray selected={session.brushToolId} fillAvailable={fillAvailable} alternative={trayAlternative}
                       alignRight={sideTools} maxHeight={pickerMaxHeight} onPick={pickTool} />
+                  : picker.kind === 'sizes' ? <BrushSizes session={session} floating onSize={pickSize} />
                   : <ShadeFan selected={session.markerColor} index={picker.index} anchorX={picker.x - insets.left}
                       width={pickerWidth} onPick={(color) => pickColor(color, picker.index)} />}
               </View>
