@@ -366,6 +366,7 @@ await (async () => {
       'react-native': {
         AccessibilityInfo: { announceForAccessibility: (text: string) => { announced.push(text) } },
         StyleSheet: { create: (styles: unknown) => styles },
+        useWindowDimensions: () => ({ width: 844, height: 390, fontScale: 1 }),
         View: 'View',
       },
       'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0, bottom: 21, left: 47, right: 47 }) },
@@ -388,12 +389,13 @@ await (async () => {
   const buttons = (tree: Node) => all(tree.props.children).filter((node) => node.type === 'Button').map((node) => node.props.label)
   const noop = () => {}
 
+  const cameraFree = { fromDrawing: false, steps: 'open', onDraw: noop, onSteps: noop }
   for (const access of ['ask', 'denied', 'unavailable'] as const) {
-    const card = runtime.render(cards.PermissionCard as never, { access, reduceMotion: true, onAllow: noop, onOpenSettings: noop, onDrawOnScreen: noop } as never) as Node
+    const card = runtime.render(cards.PermissionCard as never, { access, reduceMotion: true, onAllow: noop, onOpenSettings: noop, cameraFree } as never) as Node
     assert.equal(card.type, 'BottomCard')
     assert.equal(card.props.footer, undefined, `${access}: no pinned footer`)
-    assert.equal(buttons(card).length, 2, `${access}: both actions scroll with the text`)
-    assert.ok(buttons(card).includes('Draw on the screen instead'))
+    assert.equal(buttons(card).length, 3, `${access}: every action scrolls with the text`)
+    assert.ok(buttons(card).includes('Draw on the screen') && buttons(card).includes('Follow step cards'))
   }
   const busy = runtime.render(cards.CameraBusyCard as never, { reduceMotion: true, onRetry: noop, onBack: noop } as never) as Node
   assert.equal(busy.props.footer, undefined)
@@ -413,6 +415,7 @@ await (async () => {
       'react-native': {
         AccessibilityInfo: { announceForAccessibility: (text: string) => { announced.push(text) } },
         StyleSheet: { create: (styles: unknown) => styles },
+        useWindowDimensions: () => ({ width: 844, height: 390, fontScale: 1 }),
         View: 'View',
       },
       'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
@@ -443,6 +446,7 @@ await (async () => {
       'react-native': {
         AccessibilityInfo: { announceForAccessibility: () => {} },
         StyleSheet: { create: (styles: unknown) => styles },
+        useWindowDimensions: () => ({ width: 844, height: 390, fontScale: 1 }),
         View: 'View',
       },
       'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 47, bottom: 34, left: 0, right: 0 }) },
