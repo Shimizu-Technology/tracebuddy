@@ -7,8 +7,11 @@ import type { BrushToolId, SavedPracticeSession } from '../../../practiceStorage
 import { checkDrawing, deleteLeasedDrawing, drawingCopy, isUntouchedBlankDrawing, newDrawing, nextEditTime, openDrawingLease, readStampChange, saveDrawing } from '../../data/drawingLibrary'
 import type { DrawingLease, DrawingWriteOutcome } from '../../data/drawingLibrary'
 import type { CanvasHandle } from './DrawingCanvas'
-import { canRedoHistory, clearDrawingRedo, emptyDrawingHistory, redoLastStroke, undoLastStroke } from './drawingHistory'
-import type { DrawingHistory } from './drawingHistory'
+import {
+  canRedoHistory, clearDrawingRedo, clearLessonStepStrokes, emptyDrawingHistory, emptyLessonEditHistory,
+  redoLastStroke, redoLessonStepEdit, syncLessonHistoryAfterChange, undoLastStroke, undoLessonStepEdit,
+} from './drawingHistory'
+import type { DrawingHistory, LessonEditHistory } from './drawingHistory'
 import type { DrawBrushId } from './drawingToolsModel'
 
 const autosaveMs = 120
@@ -33,11 +36,13 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
   const [changedElsewhere, setChangedElsewhere] = useState(false)
   const [deleted, setDeleted] = useState(false)
   const [canRedo, setCanRedo] = useState(false)
+  const [lessonHistory, setLessonHistory] = useState<LessonEditHistory>(emptyLessonEditHistory)
   const current = useRef(initial)
   const lastDrawBrush = useRef<DrawBrushId | undefined>(
     initial.brushToolId && initial.brushToolId !== 'eraser' ? initial.brushToolId : undefined,
   )
   const history = useRef<DrawingHistory>(emptyDrawingHistory)
+  const lessonHistoryRef = useRef<LessonEditHistory>(emptyLessonEditHistory)
   const generation = useRef(0)
   const revision = useRef(0)
   const savedRevision = useRef(0)
@@ -57,24 +62,67 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
   // A copy that failed to save keeps its ID, so Try again saves that same copy instead of a second one.
   const pendingCopy = useRef<{ copy: SavedPracticeSession; lease: DrawingLease } | null>(null)
 
+  const updateLessonHistory = useCallback((next: LessonEditHistory) => {
+    if (next === lessonHistoryRef.current) return
+    lessonHistoryRef.current = next
+    setLessonHistory(next)
+  }, [])
+
   const change = useCallback((update: Update) => {
     // Once Delete removed the drawing, nothing more is taken: not a tool, not a stroke already queued by the canvas.
     if (clearing.current || held.current || removed.current) return
-    const next = update(current.current)
-    if (next === current.current) return
+    const prev = current.current
+    const next = update(prev)
+    if (next === prev) return
     // Any new mark edit clears Redo for this session; tool, color, or guide changes leave Redo alone.
-    if (next.strokes !== current.current.strokes && canRedoHistory(history.current)) {
-      history.current = clearDrawingRedo()
-      setCanRedo(false)
+    if (next.strokes !== prev.strokes) {
+      if (canRedoHistory(history.current)) {
+        history.current = clearDrawingRedo()
+        setCanRedo(false)
+      }
+      updateLessonHistory(syncLessonHistoryAfterChange(prev.strokes, next.strokes, lessonHistoryRef.current))
     }
     if (next.brushToolId && next.brushToolId !== 'eraser') {
       lastDrawBrush.current = next.brushToolId
     }
-    current.current = { ...next, updatedAt: nextEditTime(current.current.updatedAt), guideOnTop: true }
+    current.current = { ...next, updatedAt: nextEditTime(prev.updatedAt), guideOnTop: true }
     revision.current += 1
     setSession(current.current)
     setDirty(true)
-  }, [])
+  }, [updateLessonHistory])
+
+  const applyLessonEdit = useCallback((
+    run: (strokes: readonly SavedPracticeSession['strokes'][number][], history: LessonEditHistory) => {
+      strokes: SavedPracticeSession['strokes']
+      history: LessonEditHistory
+      changed: boolean
+    },
+  ) => {
+    if (clearing.current || held.current || removed.current) return
+    const result = run(current.current.strokes, lessonHistoryRef.current)
+    updateLessonHistory(result.history)
+    if (!result.changed) return
+    if (canRedoHistory(history.current)) {
+      history.current = clearDrawingRedo()
+      setCanRedo(false)
+    }
+    current.current = { ...current.current, strokes: result.strokes, updatedAt: nextEditTime(current.current.updatedAt), guideOnTop: true }
+    revision.current += 1
+    setSession(current.current)
+    setDirty(true)
+  }, [updateLessonHistory])
+
+  const clearLessonStep = useCallback((step: number) => {
+    applyLessonEdit((strokes, currentHistory) => clearLessonStepStrokes(strokes, step, currentHistory))
+  }, [applyLessonEdit])
+
+  const undoLessonStep = useCallback((step: number) => {
+    applyLessonEdit((strokes, currentHistory) => undoLessonStepEdit(strokes, step, currentHistory))
+  }, [applyLessonEdit])
+
+  const redoLessonStep = useCallback((step: number) => {
+    applyLessonEdit((strokes, currentHistory) => redoLessonStepEdit(strokes, step, currentHistory))
+  }, [applyLessonEdit])
 
   const undoStroke = useCallback(() => {
     if (clearing.current || held.current || removed.current) return
@@ -407,6 +455,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     pending.current = null
     current.current = copy
     lease.current = copyLease
+    updateLessonHistory(emptyLessonEditHistory)
     revision.current += 1
     savedRevision.current = revision.current
     changed.current = false
@@ -416,7 +465,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     setDirty(false)
     setSaveFailed(false)
     return 'saved'
-  }, [canvas, save])
+  }, [canvas, save, updateLessonHistory])
 
   /** Start over. A failure keeps the drawing and its save state as they were; it never asks for a save retry. */
   const clear = useCallback(async (restartLesson?: RestartLesson, fallbackBrush?: DrawBrushId): Promise<ClearOutcome> => {
@@ -479,6 +528,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
       lease.current = nextLease
       history.current = clearDrawingRedo()
       setCanRedo(false)
+      updateLessonHistory(emptyLessonEditHistory)
       revision.current += 1
       savedRevision.current = revision.current
       // A fresh drawing starts with nothing deleted or replaced under it.
@@ -500,7 +550,7 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
       // Clear revoked any save in flight. The marks are still on screen, so save them again.
       if (!cleared && revision.current > savedRevision.current) void save()
     }
-  }, [markChanged, markRemoved, save, syncStamp])
+  }, [markChanged, markRemoved, save, syncStamp, updateLessonHistory])
 
   /**
    * A write that belongs to this drawing but isn't its record (a lesson's step). If it finds the drawing deleted or
@@ -535,5 +585,8 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
     saveTimer.current = null
   }, [])
 
-  return { session, change, undoStroke, redoStroke, canRedo, save, saveLatest, saveInBackground, saveCopy, release, clear, withLease, refreshStamp, verify, saveFailed, changedElsewhere, deleted, dirty }
+  return {
+    session, change, undoStroke, redoStroke, canRedo, lessonHistory, clearLessonStep, undoLessonStep, redoLessonStep,
+    save, saveLatest, saveInBackground, saveCopy, release, clear, withLease, refreshStamp, verify, saveFailed, changedElsewhere, deleted, dirty,
+  }
 }
