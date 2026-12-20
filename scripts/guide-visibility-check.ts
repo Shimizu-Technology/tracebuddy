@@ -7,6 +7,7 @@ import { documentCapture } from '../mobile/nativeSafetyModel'
 import * as practiceStorageModel from '../mobile/practiceStorageModel'
 import type { PracticeSource, PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
 import * as blankPage from '../mobile/src/data/blankPage'
+import * as paperCopyIdentity from '../mobile/src/data/paperCopyIdentity'
 import * as catalog from '../mobile/src/data/catalog'
 import type { PictureLine } from '../mobile/src/data/pictureLineModel'
 import { drawingCopy, newDrawing } from '../mobile/src/data/drawingSession'
@@ -55,7 +56,7 @@ function elements(node: unknown, open: readonly unknown[] = []): Element[] {
 const { DrawingDocument } = loadHookModule<typeof import('../mobile/src/features/draw/DrawingDocument')>('mobile/src/features/draw/DrawingDocument.tsx', {
   react: { memo: <T,>(component: T) => component }, 'react/jsx-runtime': jsxRuntime, 'react-native': native,
   'react-native-svg': { SvgXml: 'SvgXml' }, '../../../KeepsakeStamp': { KeepsakeStampBadge: 'KeepsakeStampBadge' },
-  '../../data/drawingPhotos': { currentDrawingImageUri: (uri: string) => uri }, '../../ui/theme': { theme }, './PracticeInk': { PracticeInk: 'PracticeInk' },
+  '../../data/drawingPhotos': { currentDrawingImageUri: (uri: string) => uri }, '../../data/paperCopyIdentity': paperCopyIdentity, '../../ui/theme': { theme }, './PracticeInk': { PracticeInk: 'PracticeInk' },
 })
 type DocumentProps = Parameters<typeof DrawingDocument>[0]
 /** What a saved drawing shows: the opacity of each guide layer, and everything that isn't the guide. */
@@ -249,7 +250,7 @@ await check('Save to Photos previews and exports the hidden guide as hidden, wit
     })
     const shared = {
       'react/jsx-runtime': jsxRuntime, '../../data/catalog': { lineForSource: () => ({}) },
-      '../../data/drawingPhotos': { currentDrawingImageUri: (uri: string) => uri }, './DrawingDocument': { DrawingDocument },
+      '../../data/drawingPhotos': { currentDrawingImageUri: (uri: string) => uri }, '../../data/paperCopyIdentity': paperCopyIdentity, './DrawingDocument': { DrawingDocument },
     }
     const previewUtils = readiness((wanted) => { previewKeys = wanted })
     const ApprovalPreview = loadHookModule<typeof import('../mobile/src/features/draw/ApprovalPreview')>('mobile/src/features/draw/ApprovalPreview.tsx', {
@@ -396,6 +397,8 @@ async function openScreen(source: PracticeSource, { width = 390, height = 844, f
     'react-native-gesture-handler': { Gesture: { Pan: () => ({ activeOffsetY: () => ({ failOffsetX: () => ({ onEnd: () => ({}) }) }) }) } },
     '../../data/usePictureLine': { usePictureLine: (from?: { line?: PictureLine }) => ({ status: 'ready', xml: justDraw ? (from?.line as { xml: string }).xml : guide }) },
     '../../data/blankPage': blankPage,
+    '../../data/paperCopyIdentity': paperCopyIdentity,
+    '../paper/usePhotoLease': { photoHandoff: { hold: () => async () => undefined } },
     '../../data/catalog': justDraw ? catalog : { resolvePicture: () => ({}), sourceForPicture: () => source, paramsForSource: () => ({}), lineForSource: () => ({}) },
     '../../data/nativeStorage': { drawingToolPreference: { read: async () => ({ value: drawingToolsModel.emptyDrawingToolPreferences }), update: async () => undefined } },
     '../../data/drawingLibrary': { newDrawing }, '../../ui/theme': { theme }, '../done/finishDestinationModel': finishDestinationModel, './DrawTools': { DrawTools: 'DrawTools', ColorRail: 'ColorRail' }, './DrawingCanvas': { DrawingCanvas: 'DrawingCanvas' }, './BrushSizes': { BrushSizes: 'BrushSizes' }, './DrawingPickers': { BrushTray: 'BrushTray', ShadeFan: 'ShadeFan' },

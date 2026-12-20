@@ -809,6 +809,7 @@ await check('DrawingDocument renders blank background with zero guide SvgXml on 
       if (name === 'react-native-svg') return { SvgXml: { name: 'SvgXml' } }
       if (name === '../../../KeepsakeStamp') return { KeepsakeStampBadge: { name: 'KeepsakeStampBadge' } }
       if (name === '../../data/drawingPhotos') return { currentDrawingImageUri: (uri: string) => uri }
+      if (name === '../../data/paperCopyIdentity') return { isPaperCopy: () => false }
       if (name === '../../ui/theme') return { theme: { colors: { surface: '#FFFFFF' } } }
       if (name === './PracticeInk') return { PracticeInk: { name: 'PracticeInk' } }
       throw new Error(`Unexpected import ${name}`)

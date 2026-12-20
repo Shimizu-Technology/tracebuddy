@@ -9,6 +9,7 @@ import { scheduleOnRN } from 'react-native-worklets'
 
 import type { BrushToolId, PracticeStroke, SavedPracticeSession } from '../../../practiceStorageModel'
 import { isBlankSource } from '../../data/blankPage'
+import { isPaperCopy } from '../../data/paperCopyIdentity'
 import { lineForSource, paramsForSource, resolvePicture, sourceForPicture } from '../../data/catalog'
 import type { ArtLevel, Picture, PictureParams } from '../../data/catalog'
 import { keepDrawingImages } from '../../data/drawingImageFiles'
@@ -31,6 +32,7 @@ import { theme } from '../../ui/theme'
 import { createFinishSaveFlow, initialFinishSaveState } from '../done/finishDestinationModel'
 import { lessonDestination, lessonForSession } from '../learn/lessonPractice'
 import { readDrawingToOpen } from '../learn/lessonStorage'
+import { photoHandoff } from '../paper/usePhotoLease'
 import { PictureLineFeedback } from '../picture/PictureLineFeedback'
 import { brushGlyphs } from './brushPresentation'
 import { BrushSizes } from './BrushSizes'
@@ -237,6 +239,7 @@ function ActiveDrawing({
 
   const { source, stickers } = session
   const isBlank = isBlankSource(source)
+  const isPaperCopyPage = isPaperCopy(session)
   const goBack = useCallback(() => {
     if (router.canGoBack?.() === false) router.replace?.('/')
     else navigation.goBack()
@@ -258,7 +261,11 @@ function ActiveDrawing({
   }, [dismissPicker, picker])
   useEffect(() => {
     const releaseImages = keepDrawingImages(drawingImageUris({ source, stickers }))
-    return () => { void releaseImages() }
+    const releaseHandoff = source.uploadedImage?.uri ? photoHandoff.hold(source.uploadedImage.uri) : undefined
+    return () => {
+      void releaseHandoff?.()
+      void releaseImages()
+    }
   }, [source, stickers])
 
   useEffect(() => () => { finishFlow.cancel() }, [finishFlow])
@@ -339,7 +346,7 @@ function ActiveDrawing({
   function openMore() {
     if (running.current || moreOpen) return
     setMore({
-      ...(!isBlank ? {
+      ...(!isBlank && !isPaperCopyPage ? {
         guideOpacity: session.guideOpacity,
         guideHint: pageHasGuide && session.guideHidden ? `Move this to show the hidden ${guideName(session).toLowerCase()} again.` : undefined,
         onOpacity: (guideOpacity) => change((value) => withGuideOpacity(value, guideOpacity)),
@@ -505,11 +512,11 @@ function ActiveDrawing({
     <SafeAreaView style={styles.page}>
       <View style={styles.content} accessibilityElementsHidden={Boolean(picker)}
         importantForAccessibility={picker ? 'no-hide-descendants' : 'auto'}>
-        <PageHeader title={session.source.kind === 'upload' ? photoDrawingName : session.source.drawingName} centered stacked={stackedHeader}
+        <PageHeader title={session.source.kind === 'upload' && !isPaperCopyPage ? photoDrawingName : session.source.drawingName} centered stacked={stackedHeader}
           trailing={<View style={styles.headerActions}>
             <CanvasButton glyph={ArrowClockwiseIcon} label="Turn picture" accessibilityHint="Turns the picture a quarter turn." haptic onPress={() => canvas.current?.turn()} disabled={busy || moreOpen || deleted} />
             <CanvasButton glyph={DotsThreeIcon} label="More"
-              accessibilityHint={isBlank ? 'Fit to screen and start over.' : 'Guide strength, fit to screen, trace on paper, and start over.'}
+              accessibilityHint={isBlank || isPaperCopyPage ? 'Fit to screen and start over.' : 'Guide strength, fit to screen, trace on paper, and start over.'}
               onPress={openMore} disabled={busy || moreOpen || deleted} />
           </View>} />
         {finishing && (
@@ -518,7 +525,9 @@ function ActiveDrawing({
             <Text variant="label" style={styles.savingText}>Saving to My drawings…</Text>
           </View>
         )}
-        {missingPhoto && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>A photo could not open. You can still keep drawing.</Text>}
+        {missingPhoto && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>
+          {isPaperCopyPage ? 'This photo couldn’t open. You can still keep drawing, or go back.' : 'A photo could not open. You can still keep drawing.'}
+        </Text>}
         {fillHint && !activeAlternative && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>{fillHint}</Text>}
         {activeAlternative && (
           <View style={styles.alternativeBanner} accessibilityLiveRegion="polite">

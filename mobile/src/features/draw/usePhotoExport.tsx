@@ -7,6 +7,7 @@ import { documentCapture } from '../../../nativeSafetyModel'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { lineForSource } from '../../data/catalog'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
+import { isPaperCopy } from '../../data/paperCopyIdentity'
 import { drawingTitle } from '../../data/practiceSource'
 import { readPictureLine } from '../../data/usePictureLine'
 import { drawingPhotoItem } from '../photos/exportRevision'
@@ -68,7 +69,9 @@ export function usePhotoExport(session: SavedPracticeSession | null | undefined,
       ink = createInkExport(approved.strokes, capturePixelWidth(documentCapture.width, PixelRatio.get()))
       const inkUri = ink?.uri
       // A hidden photo is never drawn, so waiting for it to load would time the export out.
-      const keys = captureImageKeys(approved.guideHidden ? undefined : approved.source.uploadedImage?.uri, false, approved.stickers)
+      // A paper copy's base photo is always drawn.
+      const photoUri = isPaperCopy(approved) ? approved.source.uploadedImage?.uri : (approved.guideHidden ? undefined : approved.source.uploadedImage?.uri)
+      const keys = captureImageKeys(photoUri, false, approved.stickers)
       readiness = createCaptureReadiness(inkUri ? [...keys, 'ink'] : keys)
       pendingReadiness.current = readiness
       setCapture({ session: approved, guideSvg: guide.xml, inkUri, readiness })
