@@ -281,6 +281,8 @@ export function createPreviousWorkStorage(
         if (known) throw error
         names.add(name)
         imagesKnown = false
+        // Not covered, so it was drawn since: its lesson keeps the step that goes with the kept drawing.
+        if (id.startsWith(lessonSlotId(''))) lessonIds.add(id.slice(lessonSlotId('').length))
         continue
       }
       if (!session || isCovered(savedTime(session.createdAt))) continue

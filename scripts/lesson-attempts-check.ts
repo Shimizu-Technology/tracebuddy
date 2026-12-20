@@ -2660,6 +2660,17 @@ await test('#166: a recorded drawing that can\'t be read when Delete all resumes
   assert.deepEqual([held.files.has(oldFile), held.markers()], [false, []])
 })
 
+await test('#166: a lesson drawn since Delete all that can\'t be read when it resumes keeps its drawing and its step', async () => {
+  const env = await stoppedThenDrawn()
+  env.faults.readFails = (uri) => uri === recordRoot + drawingRecordFileName(slotId)
+  // Delete all finishes first; the library read after it still meets the same unreadable drawing.
+  await assert.rejects(all(env))
+  assert.deepEqual([env.files.has(oldFile), env.markers()], [false, []], 'the earlier Delete all finishes')
+  assert.equal(progressOf(env).stepByLessonId[fish.id], 3, 'the kept lesson drawing keeps its step')
+  env.faults.readFails = undefined
+  await assertFish(env, { open: 'n1', step: 3, archives: ['new'] }, 'once it can be read')
+})
+
 // --- Other app versions -----------------------------------------------------------------------------------------------------------------
 await test('a new backup keeps the format older apps check, and an older app\'s save loses nothing that can\'t be worked out', async () => {
   const [first, second] = await pair()
