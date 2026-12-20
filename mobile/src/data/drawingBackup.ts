@@ -201,11 +201,16 @@ export async function pickDrawingBackup(isCurrent: () => boolean) {
   }
 }
 
+/** A confirmation given while a removal was queued must be made again against the new recovery list. */
+export class DrawingRestoreNeedsConfirmation extends Error {}
+
 export async function restoreDrawingBackup(backup: DrawingBackup, commit: TransferCommit) {
+  const removalRevision = previousWorkStorage.deletedRemovalRevision()
   const root = FileSystem.documentDirectory
   if (!root) throw new Error('App storage is unavailable')
   const directories = { drawing: `${root}${practiceImageFolder}/`, keepsake: `${root}${keepsakeImageFolder}/` }
   return previousWorkStorage.queuePreviousWorkWrite(() => queueDrawingPreferencesOperation(async () => {
+    if (removalRevision !== previousWorkStorage.deletedRemovalRevision()) throw new DrawingRestoreNeedsConfirmation()
     // Admission comes first, inside both queues, before any drawing, image or setting is written or a favorite list
     // is migrated: even a backup with no drawings waits while a clear or any other library work is unfinished.
     await previousWorkStorage.admitLibraryInQueue()

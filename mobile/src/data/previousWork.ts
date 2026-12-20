@@ -22,7 +22,7 @@ import type { LibraryReplayIntent, LibraryReplayRepairReason, LibraryReplayStore
 import { parseLearningProgress } from './localSettings'
 import { isWorthKeeping } from './drawingWork'
 import { createRecentlyDeleted } from './recentlyDeleted'
-import type { DeletedPhotoFiles, DeletedReason, RecoverOutcome } from './recentlyDeleted'
+import type { DeletedPhotoFiles, DeletedReason, RecoverOutcome, RemoveDeletedTarget, RestoreMarksApproval } from './recentlyDeleted'
 import { drawingImageUris } from './practiceImageCleanup'
 import { normalizePreviousWorkSession, parseRecord, UnreadableDrawingRecordError, isUnreadableDrawingRecordError } from './previousWorkRecord'
 import { learningProgressKey, legacyPracticeAutosavePrefix, previousWorkIndexKey, previousWorkSessionPrefix } from './storageKeys'
@@ -548,15 +548,22 @@ export function createPreviousWorkStorage(
   async function listRecentlyDeletedInQueue() {
     const barrier = await settleInQueue()
     if (barrier.all) throw barrierError(barrier)
-    return await recentlyDeleted?.list() ?? { items: [], unreadable: 0 }
+    return await recentlyDeleted?.list() ?? { items: [], unreadable: 0, unreadableKeys: [] }
   }
 
   /** The caller also holds the preferences queue: a lesson's step comes back with its drawing. */
-  async function recoverDeletedInQueue(key: string): Promise<RecoverOutcome> {
+  async function recoverDeletedInQueue(key: string, marksApproval?: RestoreMarksApproval): Promise<RecoverOutcome> {
     const item = (await listRecentlyDeletedInQueue()).items.find((candidate) => candidate.key === key)
     if (!item || !recentlyDeleted) return 'missing'
     await admitInQueue(item.session.sessionId)
-    return recentlyDeleted.recover(key)
+    return recentlyDeleted.recover(key, marksApproval)
+  }
+
+  async function permanentlyRemoveDeletedInQueue(target: RemoveDeletedTarget, isCurrent: OperationGuard) {
+    if (!isCurrent()) return 'revoked'
+    const barrier = await settleInQueue()
+    if (barrier.all) throw barrierError(barrier)
+    return await recentlyDeleted?.permanentlyRemove(target, isCurrent) ?? 'changed'
   }
 
   /** A lesson restore always targets its slot, so a stop holds every record of that lesson. */
@@ -915,6 +922,8 @@ export function createPreviousWorkStorage(
     keepDeletedInQueue,
     listRecentlyDeletedInQueue,
     recoverDeletedInQueue,
+    permanentlyRemoveDeletedInQueue,
+    deletedRemovalRevision: () => recentlyDeleted?.removalRevision() ?? 0,
     /** The gallery now shows what its read reported. Until then every read reports it again. */
     noteLessonConflictShown: () => { reportedLessons.splice(0).forEach((lesson) => abandonedLessons.delete(lesson)) },
     checkLeaseInQueue,

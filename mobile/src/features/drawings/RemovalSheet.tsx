@@ -10,7 +10,7 @@ import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { useReduceMotion } from '../../ui/useReduceMotion'
 import { createSheetFocus } from '../photos/sheetFocus'
-import { recentlyDeletedNote, removalProblemText, removalText } from './removalFlow'
+import { isRecoveryDecision, recentlyDeletedNote, removalProblemText, removalText } from './removalFlow'
 import type { RemovalAction } from './removalFlow'
 import type { RemovalCheck } from './useRemovalCheck'
 
@@ -111,12 +111,13 @@ export function RemovalSheet({ check: { state, flow }, action, onClosed }: {
       </>
       case 'decide': return <>
         <Text ref={heading} variant="heading" accessibilityRole="header">{text.question}</Text>
-        <View style={styles.facts}>
+        {action !== 'remove-unreadable' && <View style={styles.facts}>
           <Text><Text style={styles.strong}>Drawing: </Text>{state.title}</Text>
           {state.kept ? <Text><Text style={styles.strong}>Goes to: </Text>Recently Deleted</Text> : null}
-        </View>
-        <Text tone="muted">{text.effect} {recentlyDeletedNote(state.kept)}</Text>
-        <Button label={text.action} target="adult" onPress={() => void flow.decide().then((result) => { done.current = result })} />
+        </View>}
+        <Text tone="muted">{isRecoveryDecision(action) ? text.effect : `${text.effect} ${recentlyDeletedNote(state.kept)}`}</Text>
+        <Button label={text.action} target="adult" variant={action === 'restore-marks' ? 'secondary' : undefined}
+          onPress={() => void flow.decide().then((result) => { done.current = result })} />
         {cancelButton}
       </>
       case 'working': return <>

@@ -9,6 +9,7 @@ import { drawingDateLabel } from './drawingsModel'
 export type RecentlyDeletedLoad = {
   items?: readonly RecentlyDeletedItem[]
   unreadable: number
+  unreadableKeys?: readonly string[]
   /** The last read failed. `reason`: unfinished library work holds everything back. */
   failed?: { reason?: LibraryReplayRepairReason }
 }
@@ -16,12 +17,15 @@ export type RecentlyDeletedLoad = {
 export type RecentlyDeletedView =
   | { kind: 'loading' }
   | { kind: 'empty' }
-  | { kind: 'failed'; title: string; detail: string }
-  | { kind: 'ready'; items: readonly RecentlyDeletedItem[]; notice: { title: string; detail: string } | null }
+  | ({ kind: 'failed' } & RecentlyDeletedNotice)
+  | { kind: 'ready'; items: readonly RecentlyDeletedItem[]; notice: RecentlyDeletedNotice | null }
 
-const unreadableNotice = (count: number) => ({
+type RecentlyDeletedNotice = { title: string; detail: string; unreadable?: true }
+
+const unreadableNotice = (count: number): RecentlyDeletedNotice => ({
   title: count === 1 ? 'A deleted drawing couldn’t open.' : 'Some deleted drawings couldn’t open.',
-  detail: 'Nothing was removed. Try again in a moment.',
+  detail: 'Try again, or ask a grown-up to remove an unreadable drawing.',
+  unreadable: true,
 })
 
 export function recentlyDeletedView({ items, unreadable, failed }: RecentlyDeletedLoad): RecentlyDeletedView {
@@ -39,7 +43,11 @@ export function recentlyDeletedLabel({ session, deletedAt, reason }: RecentlyDel
   const title = drawingTitle(session)
   const day = drawingDateLabel(deletedAt, now)
   const when = `${reason === 'start-over' ? 'Started over' : 'Deleted'}: ${day === 'Just now' ? 'just now' : day}`
-  return { title, when, restore: `Restore ${title}, ${when.toLowerCase()}` }
+  return {
+    title, when, restore: `Restore ${title}, ${when.toLowerCase()}`,
+    remove: `Remove ${title} for good, ${when.toLowerCase()}`,
+    restoreMarks: `Restore marks without the photo for ${title}, ${when.toLowerCase()}`,
+  }
 }
 
 /** `failed`: it threw, with `full` when the device has no space for it. `unconfirmed`: and nothing shows where the drawing is now. */
@@ -68,6 +76,7 @@ export function restoreMessage({ session }: RecentlyDeletedItem, outcome: Restor
       : { title: 'A newer drawing is in its place', detail: `Both drawings are safe. To bring ${title} back, delete the newer one from My drawings. Then restore this one.` }
   }
   if (outcome === 'photo-lost') return { title: `Couldn’t restore ${title}`, detail: 'One of its photos is missing or damaged and can’t be put back. The drawing is still in Recently Deleted.' }
+  if (outcome === 'changed') return { title: 'Recently Deleted changed', detail: 'Check the list before you try again.' }
   if (outcome === 'unconfirmed') return { title: `Couldn’t finish restoring ${title}`, detail: `Look in My drawings and in Recently Deleted. ${checkSpace}.` }
   if (outcome === 'full') return { title: 'This device is full', detail: `${title} is still in Recently Deleted. Free up some space, then try again.` }
   return { title: `Couldn’t restore ${title}`, detail: `It’s still in Recently Deleted. ${checkSpace}.` }

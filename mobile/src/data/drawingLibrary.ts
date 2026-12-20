@@ -13,6 +13,7 @@ import { drawingSignature, holdOpenDrawing, leaseAfterOwnRemoval, leaseRevoked, 
 import type { DrawingLease, HeldDrawing, LeaseStatus, UnreadableReportCause } from './previousWork'
 import { drawingImageUris } from './practiceImageCleanup'
 import type { LibraryReplayRepairReason } from './libraryReplay'
+import type { RemoveDeletedOutcome, RemoveDeletedTarget, RestoreMarksApproval } from './recentlyDeleted'
 
 export function readDrawing(sessionId: string) {
   return previousWorkStorage.readPreviousWorkSession(sessionId)
@@ -73,7 +74,7 @@ export async function saveNewDrawing(session: SavedPracticeSession) {
 export { drawingCopy, hasDrawingContent, hasDrawingMarks, isUntouchedBlankDrawing, isUntouchedDraft, isUntouchedPaperCopy, isWorthKeeping, newDrawing, nextEditTime } from './drawingSession'
 export { drawingSignature, isLibraryReplayRepairError, openDrawingLease, registerOpenDrawing } from './previousWork'
 export type { DrawingLease } from './previousWork'
-export type { RecentlyDeletedItem, RecoverOutcome } from './recentlyDeleted'
+export type { RecentlyDeletedItem, RecoverOutcome, RemoveDeletedTarget } from './recentlyDeleted'
 
 export function copyDrawing(original: SavedPracticeSession) {
   return saveNewDrawing(drawingCopy(original))
@@ -196,9 +197,23 @@ export function readRecentlyDeleted() {
 }
 
 /** Puts one drawing back where it was, with its lesson's step. Never over another drawing (`taken`). */
-export function restoreDeletedDrawing(key: string) {
+export function restoreDeletedDrawing(key: string, marksApproval?: RestoreMarksApproval) {
   return previousWorkStorage.queuePreviousWorkWrite(() =>
-    queueDrawingPreferencesOperation(() => previousWorkStorage.recoverDeletedInQueue(key)))
+    queueDrawingPreferencesOperation(async () => {
+      const result = await previousWorkStorage.recoverDeletedInQueue(key, marksApproval)
+      if (result === 'restored' && marksApproval) await cleanupDrawingImagesInQueue(drawingImageUris(marksApproval.item.session))
+      return result
+    }))
+}
+
+export function permanentlyRemoveDeleted(target: RemoveDeletedTarget, isCurrent: OperationGuard) {
+  return previousWorkStorage.queuePreviousWorkWrite(async (): Promise<RemoveDeletedOutcome> => {
+    const result = await previousWorkStorage.permanentlyRemoveDeletedInQueue(target, isCurrent)
+    if (result === 'removed') {
+      await cleanupDrawingImagesInQueue(target.kind === 'drawing' ? drawingImageUris(target.item.session) : undefined)
+    }
+    return result
+  })
 }
 
 /** Removes an emptied page's record, only while it is still the one the editor knew. Nothing is on it, so nothing is kept. */

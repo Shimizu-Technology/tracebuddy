@@ -1,4 +1,4 @@
-import { pickDrawingBackup, prepareDrawingBackup, restoreDrawingBackup, shareDrawingBackup } from '../../data/drawingBackup'
+import { DrawingRestoreNeedsConfirmation, pickDrawingBackup, prepareDrawingBackup, restoreDrawingBackup, shareDrawingBackup } from '../../data/drawingBackup'
 import { DrawingBackupError, DrawingRestoreWriteError, maxDrawingBackupMiB } from '../../data/drawingBackupModel'
 import { drawingRestoreDetails, drawingRestoreText } from '../../data/drawingRestoreText'
 import { isLibraryReplayRepairError } from '../../data/libraryReplay'
@@ -13,7 +13,7 @@ export function drawingCount(count: number) {
   return `${count} ${count === 1 ? 'drawing' : 'drawings'}`
 }
 
-const unreadableDeleted = 'A drawing in Recently Deleted can’t be read, so we can’t tell what to leave out. Nothing was restored or removed. Open Recently Deleted in Grown-ups to check it, then try again.'
+const unreadableDeleted = 'Nothing was restored. Open Recently Deleted in Grown-ups. Try again there, or remove the unreadable drawing before you restore this backup.'
 
 const messages = {
   backup: {
@@ -30,6 +30,9 @@ const messages = {
 
 export function backupProblem(action: 'backup' | 'restore', error: unknown) {
   const title = action === 'backup' ? 'Could not back up drawings' : 'Could not restore drawings'
+  if (error instanceof DrawingRestoreNeedsConfirmation) {
+    return { title: 'Confirm the restore again', detail: 'A drawing was removed from Recently Deleted. Choose the backup again to review what could come back.' }
+  }
   const blocked = isLibraryReplayRepairError(error) ? error
     : error instanceof DrawingRestoreWriteError && isLibraryReplayRepairError(error.cause) ? error.cause : undefined
   if (blocked) {
