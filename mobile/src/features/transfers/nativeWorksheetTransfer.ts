@@ -7,6 +7,7 @@ import { transferItem } from '../../../../shared/transferApproval'
 import type { TransferRequest } from '../../../../shared/transferApproval'
 import { nativeFileTransfers } from '../../../modules/tracebuddy-actions/src/TraceBuddyActions'
 import { currentLocalWork } from '../../data/localClearAdmission'
+import { previousWorkStorage } from '../../data/nativeStorage'
 
 export function nativeWorksheetTransfer(action: 'print' | 'share', id: string, name: string, html: string, marker = false): TransferRequest {
   return {
@@ -27,7 +28,10 @@ export function nativeWorksheetTransfer(action: 'print' | 'share', id: string, n
           return { title: 'Sharing is unavailable', detail: 'Try again later or use Print for this worksheet.' }
         }
         if (!isCurrent()) return
-        const file = await Print.printToFileAsync({ html })
+        // Clear drains the render before verifying Print/ is gone. Release the queue before presenting any OS sheet.
+        const file = await previousWorkStorage.queuePreviousWorkWrite(async () =>
+          isCurrent() ? Print.printToFileAsync({ html }) : null)
+        if (!file) return
         let sharedOnAndroid = false
         try {
           const epoch = nativeFileTransfers.transferEpoch()

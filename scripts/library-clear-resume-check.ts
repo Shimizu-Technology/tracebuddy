@@ -7,7 +7,7 @@ import type { SavedPracticeSession } from '../mobile/practiceStorageModel'
 import { goBack } from '../mobile/practiceModel'
 import { shouldPersistResume } from '../mobile/practiceOperations'
 import { newDrawing } from '../mobile/src/data/drawingSession'
-import { beginLegacyClear, cachedWorkReachable, clearRemovedNothing } from '../mobile/src/data/legacyClearSession'
+import { beginLegacyClear, cachedWorkReachable, clearRemovedNothing, repairFilesLeftMessage } from '../mobile/src/data/legacyClearSession'
 import { isLibraryReplayRepairError } from '../mobile/src/data/libraryReplay'
 import { drawingPreferencesKey, learningProgressKey } from '../mobile/src/data/storageKeys'
 import { parseDrawingPreferences, parseLearningProgress, serializeResumeContext } from '../mobile/src/data/localSettings'
@@ -29,7 +29,7 @@ const settle = async () => { for (let i = 0; i < 20; i += 1) await new Promise<v
 const isMarker = (path: string) => path === 'clear.json' || path.startsWith('clear-confirmations/')
 
 /** The 1.x screen in My drawings, opened from a nondefault lesson and drawing, with its resume effect. */
-function screen() {
+function screen(repairLeft = false) {
   const h = harness()
   const store = h.boot()
   const work = newDrawing({ kind: 'drawing', drawingId: 'butterfly', drawingName: 'Butterfly', drawingTheme: 'Animals' })
@@ -55,7 +55,7 @@ function screen() {
     legacyMigrationCanvasSizeRef: { current: { width: 1000, height: 1000 } },
     resumeContextRef: { current: null },
     activeSourceRef: { current: null },
-    beginLegacyClear, clearRemovedNothing, cachedWorkReachable, goBack, isLibraryReplayRepairError,
+    beginLegacyClear, clearRemovedNothing, repairFilesLeftMessage, cachedWorkReachable, goBack, isLibraryReplayRepairError,
     shouldPersistResume, serializeResumeContext, resumeContextKey: 'tracebuddy.resumeContext',
     makePracticeSource: () => ({ kind: 'drawing', drawingId: 'x', drawingName: 'X', drawingTheme: 'X' }),
     captureWorkOperation: () => () => true,
@@ -65,7 +65,7 @@ function screen() {
       return h.kv.get(key) ?? null
     }),
     writeLocalSetting: async (_key: string, serialize: () => string) => { state.resumeWrites.push(serialize()); return true },
-    deleteAllPreviousWorkSessions: () => h.appDeleteAll(store).then(() => ({ imageCleanupPending: false })),
+    deleteAllPreviousWorkSessions: () => h.appDeleteAll(store).then(() => ({ kind: 'complete', repairLeft })),
     loadPreviousWorkSessions: store.loadPreviousWorkSessions,
     loadPreviousWorkSessionsWithLegacyMigration: store.loadPreviousWorkSessionsWithLegacyMigration,
     cleanupOrphanedStoredImages: async () => undefined,
@@ -101,6 +101,13 @@ function screen() {
     },
   }
 }
+
+await test('the first 1.x clear reports a repair file that could not be erased', async () => {
+  const app = screen(true)
+  await app.confirmClear()
+  assert.deepEqual(app.state.alerts, [{ title: 'Local work cleared', detail: repairFilesLeftMessage }])
+  assert.equal(app.state.mode, 'picker')
+})
 
 await test('the automatic recovery gallery and its Back to the picker save no resume context', async () => {
   const app = screen()

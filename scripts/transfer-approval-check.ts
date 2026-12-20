@@ -19,7 +19,7 @@ const nativeAdapter = baseline ? '' : read('mobile/src/features/transfers/useNat
 const worksheetAdapter = baseline ? '' : read('mobile/src/features/transfers/nativeWorksheetTransfer.ts')
 
 const wiringChecks: [string, boolean][] = [
-  ['backup starts with a hold and a per-file decision', grownUps.includes("transferHold('Back up drawings'") && /if \(!isCurrent\(\) \|\| !commit\(\)\) return null\s+handedOff = await nativeFileTransfers\.shareFile/.test(backups)],
+  ['backup starts with a hold and a per-file decision', grownUps.includes("transferHold('Back up drawings'") && /if \(!isCurrent\(\)\) return null\s+const epoch = nativeFileTransfers.transferEpoch\(\)\s+if \(!commit\(\)\) return null\s+handedOff = await nativeFileTransfers\.shareFile/.test(backups)],
   ['restore picker reads the chosen file without writing the library', grownUps.includes('pickDrawingBackup(isCurrent)') && grownUps.includes('restoreTransfer(selection)') && !backups.includes('pickAndRestoreDrawingBackup')],
   ['restore checks approval when the write reaches the head of both queues', /admitLibraryInQueue\(\)\s+if \(!commit\(\)\) return null/.test(backups)],
   ['picker and Family Activities print through approval', native.includes("requestWorksheet(tag, 'print', item)") && native.includes("onWorksheet(tag, 'print', activity)") && !native.includes('Print.printAsync')],
@@ -159,6 +159,36 @@ for (const action of ['backup', 'restore', 'print', 'share', 'download'] as cons
 }
 
 const restoreReceipt = { title: 'Drawings restored', detail: '1 conflict, 2 skipped items, 3 missing photos.' }
+
+{
+  const write = deferred<void>()
+  const test = harness('restore', async (commit) => {
+    assert.ok(commit())
+    await write.promise
+    return restoreReceipt
+  })
+  const decision = await test.answer(test.start())
+  const restoring = test.approval.confirm(decision.id, decision.decision.item)
+  test.approval.clear()
+  assert.equal(test.approval.snapshot().step, 'idle', 'Clear dismisses the old transfer immediately')
+  write.resolve()
+  await restoring
+  test.approval.setScope(null)
+  test.approval.setScope('the original screen')
+  assert.equal(test.approval.snapshot().step, 'idle', 'a completed old restore never reopens a receipt after Clear')
+}
+
+{
+  let executed = false
+  const test = harness('print', async () => { executed = true })
+  const decision = await test.answer(test.start())
+  const stop = test.approval.subscribe(() => {
+    if (test.approval.snapshot().step === 'working') test.approval.clear()
+  })
+  await test.approval.confirm(decision.id, decision.decision.item)
+  stop()
+  assert.equal(executed, false, 'revocation in a synchronous subscriber prevents staging from starting')
+}
 const restoreError = { title: 'Could not finish restoring drawings', detail: 'Keep your backup and try again.' }
 const committedCases = [
   ['interrupted restore delivers its summary', 'restore', restoreReceipt, false],
@@ -603,6 +633,7 @@ await round2('native working sheet renders Close and allows hardware Back and Es
   const share = deferred<void>()
   const androidWorksheets = loadHookModule<typeof import('../mobile/src/features/transfers/nativeWorksheetTransfer')>('mobile/src/features/transfers/nativeWorksheetTransfer.ts', {
     'expo-file-system/legacy': { deleteAsync: async () => undefined },
+    '../../data/nativeStorage': { previousWorkStorage: { queuePreviousWorkWrite: async (run: () => Promise<unknown>) => run() } },
     'expo-print': { printToFileAsync: async () => ({ uri: 'file:///app/cache/worksheet.pdf' }) },
     'expo-sharing': { isAvailableAsync: async () => true },
     '../../../modules/tracebuddy-actions/src/TraceBuddyActions': { nativeFileTransfers: { transferEpoch: () => 0, shareFile: async () => {
@@ -721,8 +752,7 @@ await round2('the native backup hook keeps the write and receipt across a Grown-
   let clears = 0
   const { useClearConfirmation } = loadHookModule<typeof import('../mobile/src/features/home/useClearConfirmation')>('mobile/src/features/home/useClearConfirmation.ts', stubbedModules({
     react: runtime.React, 'react/jsx-runtime': jsxRuntime,
-    'react-native': { StyleSheet: { create: (styles: unknown) => styles } },
-    '../../ui/theme': { theme: { colors: {}, space: {}, sample: {} } },
+    'react-native': { AppState: { currentState: 'active', addEventListener: () => ({ remove() {} }) } },
   }))
   const { default: GrownUpsScreen } = loadHookModule<typeof import('../mobile/src/features/home/GrownUpsScreen')>('mobile/src/features/home/GrownUpsScreen.tsx', stubbedModules({
     react: { ...runtime.React, useSyncExternalStore: (_subscribe: unknown, snapshot: () => unknown) => snapshot() }, 'react/jsx-runtime': jsxRuntime,
@@ -842,7 +872,8 @@ const pdf = deferred<{ uri: string }>()
 const effects: string[] = []
 const worksheets = loadHookModule<typeof import('../mobile/src/features/transfers/nativeWorksheetTransfer')>('mobile/src/features/transfers/nativeWorksheetTransfer.ts', {
   'expo-file-system/legacy': { deleteAsync: async () => { effects.push('cleanup') } },
-  'expo-print': { printToFileAsync: () => pdf.promise },
+  '../../data/nativeStorage': { previousWorkStorage: { queuePreviousWorkWrite: async (run: () => Promise<unknown>) => run() } },
+    'expo-print': { printToFileAsync: () => pdf.promise },
   'expo-sharing': { isAvailableAsync: async () => true },
   '../../../modules/tracebuddy-actions/src/TraceBuddyActions': { nativeFileTransfers: {
     transferEpoch: () => 0,

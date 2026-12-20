@@ -46,7 +46,7 @@ function screen() {
     legacyMigrationCompleteRef: { current: true },
     legacyMigrationCanvasSizeRef: { current: { width: 1000, height: 1000 } },
     beginLegacyClear, clearRemovedNothing, cachedWorkReachable, goBack,
-    deleteAllPreviousWorkSessions: () => h.appDeleteAll(store).then(() => ({ imageCleanupPending: false })),
+    deleteAllPreviousWorkSessions: () => h.appDeleteAll(store).then(() => ({ kind: 'complete', repairLeft: false })),
     loadPreviousWorkSessions: store.loadPreviousWorkSessions,
     loadPreviousWorkSessionsWithLegacyMigration: store.loadPreviousWorkSessionsWithLegacyMigration,
     cleanupOrphanedStoredImages: async () => undefined,

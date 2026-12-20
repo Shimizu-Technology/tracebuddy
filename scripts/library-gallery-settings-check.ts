@@ -72,7 +72,7 @@ async function screen(autoRefresh = false, cold = false) {
     deleteAllPreviousWorkSessions: () => store.queuePreviousWorkWrite(async () => {
       await env.native.queueDrawingPreferencesOperation(async () => undefined)
       await store.clearAllSessionsInQueue()
-      return { imageCleanupPending: false }
+      return { kind: 'complete', repairLeft: false }
     }),
     Alert: { alert: (title: string, _detail?: string, buttons?: Array<{ onPress?: () => void }>) => {
       if (buttons?.[1]?.onPress) confirm = buttons[1].onPress

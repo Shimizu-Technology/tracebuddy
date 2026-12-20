@@ -1,6 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import * as FileSystem from 'expo-file-system/legacy'
 
+import { clearNativeTemporaryFiles } from '../../modules/tracebuddy-actions/src/TraceBuddyActions'
 import { createOperationQueue, writeIfCurrent } from '../../practiceOperations'
 import type { OperationGuard } from '../../practiceOperations'
 import { createDrawingRecords, drawingRecordFolder } from './drawingRecords'
@@ -71,6 +72,47 @@ const libraryReplay = replayDirectory ? createLibraryReplayStore({
 export const queueDrawingPreferencesOperation = createOperationQueue()
 export const backupStagingDirectory = FileSystem.cacheDirectory && `${FileSystem.cacheDirectory}drawing-backup-staging/`
 
+const recipientReadWindowSeconds = 60 * 60
+const backupHandoff = (name: string) => name.startsWith('drawing-backup-') && name !== 'drawing-backup-staging'
+const generatedCaches = new Set(['drawing-backup-staging', 'Print', 'ImagePicker', 'Camera', 'TraceBuddyCamera', 'DocumentPicker'])
+
+async function cacheEntries(directory: string) {
+  return (await FileSystem.getInfoAsync(directory)).exists ? FileSystem.readDirectoryAsync(directory) : []
+}
+
+async function removeVerified(uri: string) {
+  const failure = await FileSystem.deleteAsync(uri, { idempotent: true }).then(() => undefined, (error: unknown) => error)
+  if ((await FileSystem.getInfoAsync(uri)).exists) throw failure ?? new Error('Some private files could not be removed')
+}
+
+/** A chooser may return before the selected app reads its URI. Only sweep old handoffs during ordinary startup. */
+export async function sweepExpiredHandoffsInQueue(nowSeconds = Date.now() / 1000) {
+  const cache = FileSystem.cacheDirectory
+  if (!cache) return
+  const printDirectory = `${cache}Print/`
+  const handoffs = [
+    ...(await cacheEntries(cache)).filter(backupHandoff).map((name) => cache + name),
+    ...(await cacheEntries(printDirectory)).filter((name) => name.endsWith('.pdf')).map((name) => printDirectory + name),
+  ]
+  for (const uri of handoffs) {
+    const info = await FileSystem.getInfoAsync(uri).catch(() => null)
+    if (info?.exists && info.modificationTime > 0 && nowSeconds - info.modificationTime >= recipientReadWindowSeconds) {
+      await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined)
+    }
+  }
+}
+
+async function clearPrivateCachesInQueue() {
+  const cache = FileSystem.cacheDirectory
+  if (cache) {
+    // Print includes PDFs made by earlier builds. ImagePicker and Camera contain original app-cache copies.
+    const owned = (name: string) => generatedCaches.has(name) || backupHandoff(name) || name.startsWith('ReactNative-snapshot-image')
+    for (const name of (await cacheEntries(cache)).filter(owned)) await removeVerified(cache + name)
+    if ((await cacheEntries(cache)).some(owned)) throw new Error('Some private cache files could not be removed')
+  }
+  await clearNativeTemporaryFiles()
+}
+
 /**
  * Delete all removes settings only after its marker is durable, and checks they are gone. It runs inside the library
  * queue, sometimes already inside a preferences turn (a lesson restart or backup settles first), so it never
@@ -89,10 +131,7 @@ async function clearLocalSettingsInQueue(kept: readonly string[]) {
  * are left in it. While a drawing that stays can't be read, its images aren't known, so the clear holds before this.
  */
 async function clearStoredImagesInQueue(kept: readonly string[]) {
-  if (backupStagingDirectory) {
-    await FileSystem.deleteAsync(backupStagingDirectory, { idempotent: true })
-    if ((await FileSystem.getInfoAsync(backupStagingDirectory)).exists) throw new Error('Staged backups could not be removed')
-  }
+  await clearPrivateCachesInQueue()
   if (!FileSystem.documentDirectory) return
   const uris = new Set(kept.map((uri) => rebasePracticeImageUri(uri, FileSystem.documentDirectory)))
   for (const folder of drawingImageFolders) {

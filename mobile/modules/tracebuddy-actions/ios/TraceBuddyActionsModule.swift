@@ -2,6 +2,18 @@ import ExpoModulesCore
 import Photos
 import UIKit
 
+private final class PrintPresenter: NSObject, UIPrintInteractionControllerDelegate {
+  let top: () -> UIViewController?
+
+  init(top: @escaping () -> UIViewController?) {
+    self.top = top
+  }
+
+  func printInteractionControllerParentViewController(_ controller: UIPrintInteractionController) -> UIViewController? {
+    top()
+  }
+}
+
 // Grown-up approved actions that leave TraceBuddy. Today: one picture saved to Photos.
 //
 // The JavaScript flow (src/features/photos/photoSaveFlow.ts) asks for a one-use approval after a grown-up
@@ -74,6 +86,9 @@ public final class TraceBuddyActionsModule: Module {
 
   private var observers: [NSObjectProtocol] = []
   private let prepareQueue = DispatchQueue(label: "com.shimizutechnology.tracebuddy.actions.prepare", qos: .userInitiated)
+  private lazy var printPresenter = PrintPresenter { [weak self] in
+    self?.appContext?.utilities?.currentViewController()
+  }
 
   private static var stagingFolder: URL {
     FileManager.default.temporaryDirectory.appendingPathComponent("TraceBuddyActions", isDirectory: true)
@@ -106,6 +121,11 @@ public final class TraceBuddyActionsModule: Module {
     Function("cancelTransfers") {
       self.revokeAll(keepAwaitingAccess: false, cancelTransfers: true).forEach { $0.resolve("revoked") }
     }
+
+    // Expo's file-system API cannot see NSTemporaryDirectory on iOS. This runs after any queued Photos staging.
+    AsyncFunction("clearTemporaryFiles") {
+      try Self.clearTemporaryFiles(in: FileManager.default.temporaryDirectory)
+    }.runOnQueue(prepareQueue)
 
     AsyncFunction("shareFile") { (epoch: Int, source: URL, _: String, title: String, promise: Promise) in
       guard source.isFileURL, FileSystemUtilities.isReadableFile(self.appContext, source),
@@ -145,6 +165,7 @@ public final class TraceBuddyActionsModule: Module {
         let started = self.locked { () -> Bool? in
           guard self.appActive, epoch == self.transferGeneration else { return nil }
           let controller = UIPrintInteractionController.shared
+          controller.delegate = self.printPresenter
           let info = UIPrintInfo(dictionary: nil)
           info.jobName = source.lastPathComponent
           info.duplex = .longEdge
@@ -398,6 +419,22 @@ public final class TraceBuddyActionsModule: Module {
       self.locked { self.appActive = false }
       self.revokeAll(keepAwaitingAccess: false).forEach { $0.resolve("revoked") }
     })
+  }
+
+  private static func clearTemporaryFiles(in directory: URL) throws {
+    let manager = FileManager.default
+    for name in ["TraceBuddyActions", "ReactNative"] {
+      let url = directory.appendingPathComponent(name, isDirectory: true)
+      do {
+        try manager.removeItem(at: url)
+      } catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileNoSuchFileError {
+        // Already absent.
+      }
+    }
+    let remaining = try manager.contentsOfDirectory(atPath: directory.path)
+    if remaining.contains("TraceBuddyActions") || remaining.contains("ReactNative") {
+      throw CocoaError(.fileWriteUnknown)
+    }
   }
 
   private static func stageCopy(of source: URL) -> URL? {

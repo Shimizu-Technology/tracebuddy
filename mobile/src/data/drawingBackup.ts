@@ -130,6 +130,7 @@ export async function prepareDrawingBackup(legacyCanvasSize: { width: number; he
     return queueDrawingPreferencesOperation(async () => {
       requireCurrent()
       const saved = await previousWorkStorage.readSessionsInQueue()
+      requireCurrent()
       const { progress: stored, artFavorites, legacyFavorites } = await readBackupSettings()
       const progress = settleLessons(stored, new Map(Object.keys(stored.unfinishedLessons ?? {}).map((id) =>
         [id, saved.find(({ sessionId }) => sessionId === lessonSlotId(id)) ?? null])))
@@ -184,8 +185,9 @@ export async function shareDrawingBackup(backup: Awaited<ReturnType<typeof prepa
       await FileSystem.makeDirectoryAsync(directory, { intermediates: true })
       if (isCurrent()) await FileSystem.moveAsync({ from: stagedUri, to: uri })
     })
+    if (!isCurrent()) return null
     const epoch = nativeFileTransfers.transferEpoch()
-    if (!isCurrent() || !commit()) return null
+    if (!commit()) return null
     handedOff = await nativeFileTransfers.shareFile(epoch, uri, 'application/json', 'Back up drawings')
     if (!handedOff) return null
     return { missingPhotos: backup.missingPhotos }

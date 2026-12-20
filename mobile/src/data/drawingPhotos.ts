@@ -30,6 +30,11 @@ export function currentDrawingImageUri(uri: string) {
   return rebasePracticeImageUri(uri, FileSystem.documentDirectory)
 }
 
+export async function discardPickedPhoto(uri: string) {
+  const directory = FileSystem.cacheDirectory && `${FileSystem.cacheDirectory}ImagePicker/`
+  if (directory && uri.startsWith(directory)) await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined)
+}
+
 export async function pickDrawingPhoto(): Promise<{ photo: UploadedImage; release: () => Promise<void> } | null> {
   const isCurrent = currentLocalWork()
   if (!isCurrent()) return null
@@ -42,8 +47,12 @@ export async function pickDrawingPhoto(): Promise<{ photo: UploadedImage; releas
   const result = await ImagePicker.launchImageLibraryAsync({
     mediaTypes: ['images'], quality: 1, allowsMultipleSelection: false,
   })
-  if (!isCurrent() || result.canceled || !result.assets[0]) return null
+  if (result.canceled || !result.assets[0]) return null
   const photo = result.assets[0]
+  if (!isCurrent()) {
+    await discardPickedPhoto(photo.uri)
+    return null
+  }
   if (!FileSystem.documentDirectory) throw new Error('App storage is unavailable')
   const directory = `${FileSystem.documentDirectory}${practiceImageFolder}/`
   const uri = photo.uri.startsWith(directory) ? photo.uri
@@ -66,6 +75,8 @@ export async function pickDrawingPhoto(): Promise<{ photo: UploadedImage; releas
     await release()
     if (!isCurrent()) return null
     throw error
+  } finally {
+    await discardPickedPhoto(photo.uri)
   }
 }
 

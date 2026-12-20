@@ -10,6 +10,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context'
 
 import { devKitEnabled, reefEnabled, traceBuddy2Enabled } from '../src/devKit'
 import { localClearState, runLocalClear, subscribeLocalClear } from '../src/data/localClear'
+import { repairFilesLeftMessage } from '../src/data/legacyClearSession'
 import { DrawMoreProvider } from '../src/features/draw/DrawMoreProvider'
 import { LocalClearRecovery } from '../src/features/home/ClearLocalWork'
 import { smallSheetOptions } from '../src/ui/Sheet'
@@ -44,7 +45,7 @@ export default function RootLayout() {
     if (clear.phase !== 'ready' || clear.revision === 0) return
     if (clear.result === 'cleared') Alert.alert('Local work cleared', 'Pick a picture to start again.')
     if (clear.result === 'repair-left') {
-      Alert.alert('Local work cleared', 'This device couldn’t erase some repair files. TraceBuddy can’t open them. Pick a picture to start again.')
+      Alert.alert('Local work cleared', repairFilesLeftMessage)
     }
   }, [clear])
 

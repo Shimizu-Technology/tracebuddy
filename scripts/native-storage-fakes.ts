@@ -58,6 +58,9 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     makeDirectoryGate?: (uri: string) => Promise<void> | undefined
     beforeMutation?: (step: string) => void
     shareFile?: (uri: string) => Promise<boolean>
+    cacheModifiedAt?: (uri: string) => number | undefined
+    removeIgnored?: (uri: string) => boolean
+    getObserved?: (key: string) => void
   } = {}
   /** Every photo read, with how many bytes it returned. */
   const photoReads: { uri: string; bytes: number }[] = []
@@ -72,6 +75,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
   const asyncStorage = {
     getAllKeys: async () => [...kv.keys()],
     getItem: async (key: string) => {
+      faults.getObserved?.(key)
       if (faults.getFails?.(key)) throw new Error(`injected EIO getting ${key}`)
       return kv.get(key) ?? null
     },
@@ -104,8 +108,9 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
       await faults.readGate?.(uri)
       if (!uri.startsWith('file://')) throw new Error(`Unsupported scheme for location '${uri}'`)
       if (faults.infoFails?.(uri)) throw new Error(`injected EIO looking up ${uri}`)
-      if (files.has(uri)) return { exists: true, isDirectory: false, size: Buffer.byteLength(files.get(uri)!, isPhoto(uri) ? 'base64' : 'utf8'), modificationTime: modificationTime(files, uri), uri }
-      return isDir(uri) ? { exists: true, isDirectory: true, size: 0, modificationTime: 1, uri } : { exists: false, isDirectory: false, uri }
+      const cacheTime = uri.startsWith(fileSystem.cacheDirectory) ? faults.cacheModifiedAt?.(uri) ?? Date.now() / 1000 : undefined
+      if (files.has(uri)) return { exists: true, isDirectory: false, size: Buffer.byteLength(files.get(uri)!, isPhoto(uri) ? 'base64' : 'utf8'), modificationTime: cacheTime ?? modificationTime(files, uri), uri }
+      return isDir(uri) ? { exists: true, isDirectory: true, size: 0, modificationTime: cacheTime ?? 1, uri } : { exists: false, isDirectory: false, uri }
     },
     readDirectoryAsync: async (uri: string) => children(uri.endsWith('/') ? uri : `${uri}/`),
     async readAsStringAsync(uri: string, options: { position?: number; length?: number } = {}) {
@@ -151,6 +156,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     async deleteAsync(uri: string) {
       faults.beforeMutation?.(`delete ${uri}`)
       if (faults.removeFails?.(uri)) throw new Error(`injected EIO removing ${uri}`)
+      if (faults.removeIgnored?.(uri)) return
       const dir = uri.endsWith('/') ? uri : `${uri}/`
       for (const key of [...files.keys()]) if (key === uri || key.startsWith(dir)) deleteFile(files, key)
     },
@@ -159,6 +165,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
   const native = loadHookModule<NativeStorage>('mobile/src/data/nativeStorage.ts', {
     '@react-native-async-storage/async-storage': { __esModule: true, default: asyncStorage },
     'expo-file-system/legacy': fileSystem,
+    '../../modules/tracebuddy-actions/src/TraceBuddyActions': { clearNativeTemporaryFiles: async () => undefined },
     '../../practiceOperations': practiceOperations,
     './drawingRecords': drawingRecords,
     './drawingToolPreferences': drawingToolPreferences,

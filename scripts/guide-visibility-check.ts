@@ -266,6 +266,7 @@ await check('Save to Photos previews and exports the hidden guide as hidden, wit
       'react-native-view-shot': { captureRef: async () => 'file:///shot.png', releaseCapture: () => undefined },
       '../../../captureUtils': readiness((wanted) => { keys = wanted }),
       '../../../nativeSafetyModel': { documentCapture }, '../../data/practiceSource': { drawingTitle: () => '' },
+      '../../data/nativeStorage': { previousWorkStorage: { queuePreviousWorkWrite: async (run: () => Promise<unknown>) => run() } },
       '../../data/usePictureLine': { readPictureLine: async () => ({ status: 'ready', xml: outline }) },
       '../photos/exportRevision': exportRevision, './ApprovalPreview': ApprovalPreview, './createInkExport': { createInkExport: () => undefined },
       '../photos/usePhotoSave': { usePhotoSave: (given: typeof inputs) => { inputs = given; return { sheet: null } } },

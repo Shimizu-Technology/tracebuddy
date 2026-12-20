@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react'
 import type { ComponentRef } from 'react'
-import { AccessibilityInfo, ActivityIndicator, AppState, ScrollView, StyleSheet, View, findNodeHandle } from 'react-native'
+import { AccessibilityInfo, ActivityIndicator, ScrollView, StyleSheet, View, findNodeHandle } from 'react-native'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
 import { runLocalClear } from '../../data/localClear'
@@ -26,19 +26,14 @@ export function ClearLocalWork({ step, advance, cancel, clear }: {
     })
     return () => cancelAnimationFrame(frame)
   }, [step])
-  useLayoutEffect(() => {
-    const sub = AppState.addEventListener('change', (next) => { if (next !== 'active') cancel() })
-    return () => sub.remove()
-  }, [cancel])
-
   return <View style={styles.group}>
     <Text ref={heading} variant="heading" accessibilityRole="header">
       {step === 'scope' ? 'Clear all local work?' : 'Clear everything on this device?'}
     </Text>
     {step === 'scope' ? <>
       <Text>This removes drawings, photos, words, setup, preferences, Recently Deleted and repair items, previews, and the reef on this device.</Text>
-      <Text>Photos, backups, shares, and prints already handed to the device can’t be pulled back. Device permissions stay the same.</Text>
-      <Text>Device backups follow your system settings.</Text>
+      <Text>Copies already saved or sent stay where they are. An open share may lose access to TraceBuddy’s copy. Device permissions stay the same.</Text>
+      <Text>iCloud and Google device backups follow your device’s settings.</Text>
       <Button label="Continue to clear" target="adult" variant="secondary" onPress={advance} />
     </> : <>
       <Text>You can’t undo this. To keep your work, choose Cancel.</Text>

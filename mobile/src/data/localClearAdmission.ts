@@ -6,7 +6,7 @@ let open = true
 const revocations = new Set<() => void>()
 
 export const localWorkAllowed = () => open
-export const currentLocalWork = () => operationGuard(generation, () => generation, localWorkAllowed)
+export const currentLocalWork = () => open ? operationGuard(generation, () => generation, localWorkAllowed) : () => false
 
 export function onLocalClear(revoke: () => void) {
   revocations.add(revoke)

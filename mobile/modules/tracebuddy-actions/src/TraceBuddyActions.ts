@@ -19,6 +19,7 @@ declare class TraceBuddyActionsModule extends NativeModule<{ onSurfaceInterrupte
   cancelTransfers(): void
   shareFile(epoch: number, source: string, mime: string, title: string): Promise<boolean>
   printFile(epoch: number, source: string): Promise<boolean>
+  clearTemporaryFiles(): Promise<void>
   /** Android only: true once the window of view `view` has focus (a newer call answers an older one false). */
   whenFocused(view: number): Promise<boolean>
 }
@@ -32,6 +33,10 @@ const module = Platform.OS === 'ios' || Platform.OS === 'android'
 export const nativeFileTransfers = module && typeof module.cancelTransfers === 'function'
   && typeof module.transferEpoch === 'function' && typeof module.shareFile === 'function'
   && typeof module.printFile === 'function' ? module : null
+
+export async function clearNativeTemporaryFiles() {
+  if (typeof module?.clearTemporaryFiles === 'function') await module.clearTemporaryFiles()
+}
 
 /**
  * The native final gate for saving to Photos, or null where it isn't built in (web, or an older binary without the

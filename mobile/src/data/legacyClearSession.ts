@@ -3,6 +3,8 @@
 // clear runs, and a committed clear that failed part way (and finishes on the next settle) must not leave it editable.
 import { isLibraryReplayRepairError } from './libraryReplay'
 
+export const repairFilesLeftMessage = 'This device couldn’t erase some repair files. TraceBuddy can’t open them. Pick a picture to start again.'
+
 /** True only for a failure that proves nothing was removed: the clear marker never became durable. */
 export function clearRemovedNothing(error: unknown) {
   return isLibraryReplayRepairError(error) && (error.reason === 'clear-not-started' || error.reason === 'clear-unreadable-drawing')

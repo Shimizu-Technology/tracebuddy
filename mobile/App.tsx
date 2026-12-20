@@ -51,8 +51,10 @@ import {
   modePreferenceKey, parentSetupSeenKey,
   resumeContextKey, savedAlignmentKey,
 } from './src/data/storageKeys'
-import { beginLegacyClear, cachedWorkReachable, clearRemovedNothing } from './src/data/legacyClearSession'
+import { beginLegacyClear, cachedWorkReachable, clearRemovedNothing, repairFilesLeftMessage } from './src/data/legacyClearSession'
 import { runLocalClear } from './src/data/localClear'
+import { currentLocalWork } from './src/data/localClearAdmission'
+import { discardPickedPhoto } from './src/data/drawingPhotos'
 import type { LibraryReplayRepairReason } from './src/data/libraryReplay'
 import { isLibraryReplayRepairError } from './src/data/libraryReplay'
 import { legacyGalleryProblemText, type LegacyGalleryProblem } from './src/data/libraryRecoveryText'
@@ -372,8 +374,9 @@ function removalProblem(error: unknown): RemovalProblem {
 }
 
 async function deleteAllPreviousWorkSessions() {
+  let result
   try {
-    await runLocalClear('legacy')
+    result = await runLocalClear('legacy')
   } catch (error) {
     if (!clearRemovedNothing(error)) {
       practicePreviewCache.clear()
@@ -381,9 +384,10 @@ async function deleteAllPreviousWorkSessions() {
     }
     throw error
   }
+  if (result.kind !== 'complete') return result
   practicePreviewCache.clear()
   activeStoredImageUris.clear()
-  return { imageCleanupPending: false }
+  return result
 }
 
 function uploadedImageExtension(value?: string) {
@@ -410,25 +414,27 @@ function familyWorksheetOptions(activity: FamilyActivity): WorksheetOptions {
   return { title: activity.title, subtitle: activity.description, steps: activity.steps }
 }
 
-async function persistUploadedImage(sourceUri: string, fallbackName?: string) {
-  if (!FileSystem.documentDirectory) return null
-  if (sourceUri.startsWith(uploadedWorkDirectory)) {
-    activeStoredImageUris.add(sourceUri)
-    return sourceUri
-  }
-
-  const destinationUri = `${uploadedWorkDirectory}${uploadedImageFileName(sourceUri, fallbackName)}`
-  activeStoredImageUris.add(destinationUri)
-  return queuePreviousWorkWrite(async () => {
-    try {
+async function persistUploadedImage(sourceUri: string, fallbackName: string, isCurrent: OperationGuard) {
+  try {
+    if (!isCurrent() || !FileSystem.documentDirectory) return null
+    if (sourceUri.startsWith(uploadedWorkDirectory)) {
+      activeStoredImageUris.add(sourceUri)
+      return sourceUri
+    }
+    const destinationUri = `${uploadedWorkDirectory}${uploadedImageFileName(sourceUri, fallbackName)}`
+    activeStoredImageUris.add(destinationUri)
+    return await queuePreviousWorkWrite(async () => {
       await FileSystem.makeDirectoryAsync(uploadedWorkDirectory, { intermediates: true })
+      if (!isCurrent()) { activeStoredImageUris.delete(destinationUri); return null }
       await FileSystem.copyAsync({ from: sourceUri, to: destinationUri })
       return destinationUri
-    } catch {
+    }).catch(() => {
       activeStoredImageUris.delete(destinationUri)
       return null
-    }
-  })
+    })
+  } finally {
+    await discardPickedPhoto(sourceUri)
+  }
 }
 
 function useReduceMotion() {
@@ -902,9 +908,12 @@ function TraceBuddyMobile() {
   }, [customText, openTraceWithDrawing])
 
   const pickLocalImage = useCallback(async () => {
+    const isCurrent = currentLocalWork()
+    if (!isCurrent()) return
     try {
       setIsPickingImage(true)
       const permission = await ImagePicker.requestMediaLibraryPermissionsAsync()
+      if (!isCurrent()) return
       if (!photoAccessAllowed(permission)) {
         showPhotosPermissionRecovery(permission.canAskAgain, 'Allow photo access to choose a local image for tracing. Your current drawing is kept.')
         return
@@ -918,7 +927,11 @@ function TraceBuddyMobile() {
 
       if (!result.canceled && result.assets.length > 0) {
         const asset = result.assets[0]
-        const persistedUri = await persistUploadedImage(asset.uri, asset.fileName ?? 'local-image.jpg')
+        const persistedUri = await persistUploadedImage(asset.uri, asset.fileName ?? 'local-image.jpg', isCurrent)
+        if (!isCurrent()) {
+          if (persistedUri) cleanupStoredImageUrisIfUnusedBestEffort([persistedUri])
+          return
+        }
         if (!persistedUri) {
           Alert.alert('Could not save image', 'TraceBuddy could not copy this image into local app storage. Try choosing it again or use a built-in template.')
           return
@@ -1244,10 +1257,14 @@ function TraceBuddyMobile() {
             setMode('picker')
           }
           void deleteAllPreviousWorkSessions()
-            .then(({ imageCleanupPending }) => {
+            .then((result) => {
+              if (result.kind !== 'complete') {
+                clearFailed = true
+                return
+              }
               householdStatusRef.current = { preferences: 'ready', progress: 'ready' }
               resetHousehold()
-              if (imageCleanupPending) Alert.alert('Drawings cleared', 'Saved drawings were removed, but TraceBuddy could not finish deleting one or more private image files. Use Clear local work again to retry cleanup.')
+              if (result.repairLeft) Alert.alert('Local work cleared', repairFilesLeftMessage)
             })
             .catch((error: unknown) => {
               clearFailed = true
@@ -3293,8 +3310,11 @@ function PracticeScreen({
   }, [addSticker])
 
   const addImageSticker = useCallback(async () => {
+    const isCurrent = currentLocalWork()
+    if (!isCurrent()) return
     try {
       const permission = await ImagePicker.requestMediaLibraryPermissionsAsync()
+      if (!isCurrent()) return
       if (!photoAccessAllowed(permission)) {
         showPhotosPermissionRecovery(permission.canAskAgain, 'Allow photo access to add a local image. Your current drawing is kept.')
         return
@@ -3308,7 +3328,11 @@ function PracticeScreen({
 
       if (result.canceled || result.assets.length === 0) return
       const asset = result.assets[0]
-      const storedUri = await persistUploadedImage(asset.uri, asset.fileName ?? 'Added image')
+      const storedUri = await persistUploadedImage(asset.uri, asset.fileName ?? 'Added image', isCurrent)
+      if (!isCurrent()) {
+        if (storedUri) cleanupStoredImageUrisIfUnusedBestEffort([storedUri])
+        return
+      }
       if (!storedUri) {
         Alert.alert('Could not add image', 'TraceBuddy could not copy this image into local app storage. Try choosing it again.')
         return
@@ -3405,7 +3429,10 @@ function PracticeScreen({
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
       if (!isLive()) return
       await saveTemporaryCapture(
-        () => captureRef(exportDocumentRef, { width: documentCapture.width, height: documentCapture.height, useRenderInContext: true, format: 'png', quality: 1, result: photoCaptureResult(Platform.OS) }),
+        () => queuePreviousWorkWrite(() => {
+          if (!isLive()) throw new Error('Capture cancelled')
+          return captureRef(exportDocumentRef, { width: documentCapture.width, height: documentCapture.height, useRenderInContext: true, format: 'png', quality: 1, result: photoCaptureResult(Platform.OS) })
+        }),
         async (uri) => { if (isLive()) await handOff(uri) },
         releaseFileCapture(releaseCapture),
       )
