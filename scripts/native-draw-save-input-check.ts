@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import type { PracticeStroke } from '../mobile/practiceStorageModel'
+import { createFinishSaveFlow } from '../mobile/src/features/done/finishDestinationModel'
 import type { CanvasHandle } from '../mobile/src/features/draw/DrawingCanvas'
 import { mountCanvas } from './native-canvas-harness'
 import { settle, deferred, createDisk, openLibrary, mountEditor, strokesOf, blank, relaunchRead, check } from './native-draw-save-fixtures'
@@ -191,6 +192,7 @@ function drawingActions({ editor, pen }: Awaited<ReturnType<typeof queuedCanvas>
   }).outputText
   const actions = runInNewContext(code, {
     ...editor.view, canvas: { current: pen.handle }, running: { current: false }, returningFromDone: editor.done,
+    finishFlow: createFinishSaveFlow(),
     setBusy() {}, afterDelete() {}, setMoreOpen() {}, afterMore: { current: null },
     router: { push() { pushes++ } },
   })

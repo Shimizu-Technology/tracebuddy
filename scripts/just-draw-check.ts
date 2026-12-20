@@ -24,6 +24,7 @@ import { drawingFromPracticeSource } from '../mobile/src/data/practiceSource.ts'
 import * as previousWork from '../mobile/src/data/previousWork.ts'
 import { learningProgressKey } from '../mobile/src/data/storageKeys.ts'
 import * as lessonPractice from '../mobile/src/features/learn/lessonPractice.ts'
+import { createFinishSaveFlow } from '../mobile/src/features/done/finishDestinationModel.ts'
 import {
   emptyDrawingToolPreferences, pictureLevelFromSource, rememberSizeChoice, rememberToolChoice,
   resolveInitialDrawingTools, unavailableToolAlternative,
@@ -165,6 +166,7 @@ function runDrawScreenFinish(editor: ReturnType<typeof mountEditor>) {
     ...editor.view,
     running: { current: false },
     returningFromDone: editor.done,
+    finishFlow: createFinishSaveFlow(),
     setBusy: () => undefined,
     alertSaveFailure: () => events.push('alertSaveFailure'),
     alertChangedElsewhere: () => events.push('alertChangedElsewhere'),
