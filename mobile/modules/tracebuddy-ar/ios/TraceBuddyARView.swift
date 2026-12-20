@@ -398,8 +398,9 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
   }
 
   /// An interruption that began (even if it already ended) stops this run and voids it; once none is active the
-  /// run this view lost to it restarts. A restart forgets the old run's interruptions and settles the restart it
-  /// owed (TraceBuddyARRunState), so a stale task does nothing.
+  /// run this view lost to it restarts, unless a recorded failure ended this run first (#169). A restart forgets
+  /// the old run's interruptions and settles the restart it owed (TraceBuddyARRunState), so a stale task does
+  /// nothing.
   private func applyInterruption() {
     let interruption = evidence.takeInterruption()
     if interruption.began || interruption.active, sessionRunning {
@@ -407,6 +408,7 @@ final class TraceBuddyARView: ExpoView, ARSessionDelegate, @preconcurrency ARCoa
       invalidateTracking()
       emit(session: "interrupted", tracking: "unavailable", reason: "none", anchor: "none", placement: "none")
     }
+    applyFailure()
     guard !interruption.active, runState.takeResume() else { return }
     startSessionIfPossible(resetTracking: false)
   }
