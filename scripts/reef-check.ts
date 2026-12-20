@@ -319,6 +319,9 @@ function mountScreen(booted = app, options: {
     '../../data/reefScene': booted.scene,
     './inkCoverage': { hasVisibleInk }, './reefModel': model, './reefVisit': booted.visit, './ReefIllustration': illustration,
     './ReefArtwork': { ReefArtwork: 'ReefArtwork', SwimmingDrawing: 'SwimmingDrawing' },
+    // The private paper trial (#128) is off here; scripts/reef-paper-check.ts covers it.
+    '../../devKit': { reefPaperEnabled: false }, '../../ui/icons': { LockIcon: 'LockIcon' },
+    './paperEntry': { offerPaperEntry: () => undefined }, './PaperHold': { PaperHold: 'PaperHold' },
   }, { fetch: () => { throw new Error('The reef requested the network') } })
   const render = () => nodes(harness.render(Screen))
   const load = async () => { render(); await settle(); return render() }

@@ -8,7 +8,7 @@ import { SplashScreen, Stack } from 'expo-router'
 import { GestureHandlerRootView } from 'react-native-gesture-handler'
 import { SafeAreaProvider } from 'react-native-safe-area-context'
 
-import { devKitEnabled, reefEnabled, traceBuddy2Enabled } from '../src/devKit'
+import { devKitEnabled, reefEnabled, reefPaperEnabled, traceBuddy2Enabled } from '../src/devKit'
 import { localClearState, runLocalClear, subscribeLocalClear } from '../src/data/localClear'
 import { repairFilesLeftMessage } from '../src/data/legacyClearSession'
 import { DrawMoreProvider } from '../src/features/draw/DrawMoreProvider'
@@ -88,6 +88,9 @@ export default function RootLayout() {
             </Stack.Protected>
             <Stack.Protected guard={traceBuddy2Enabled && reefEnabled}>
               <Stack.Screen name="reef" options={{ presentation: 'fullScreenModal' }} />
+            </Stack.Protected>
+            <Stack.Protected guard={traceBuddy2Enabled && reefPaperEnabled}>
+              <Stack.Screen name="reef-paper" options={{ presentation: 'fullScreenModal', gestureEnabled: false }} />
             </Stack.Protected>
             <Stack.Protected guard={devKitEnabled}>
               <Stack.Screen name="dev/kit" />

@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 import Foundation
+import ImageIO
 
 /// Something that runs a camera session: the ordinary preview (TraceBuddyCameraView) or the private AR view.
 @MainActor
@@ -128,6 +129,7 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
   private var hasDevice = true
   private var liveGeneration: Int?
   private var captures: [Int64: TraceBuddyPhotoCapture] = [:]
+  private var paperCaptures: [Int64: TraceBuddyPaperPhotoCapture] = [:]
   // Side fitting's frames, for its loupe (#114) and upright page (#115): attached to this same session only for a run
   // that asked for them.
   private var frames: TraceBuddySideFitFrames?
@@ -267,9 +269,13 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
     }
   }
 
-  /// An interruption or loss of focus: a still in flight is no longer wanted.
+  /// An interruption or loss of focus: a still in flight is no longer wanted. A paper still waiting between the
+  /// camera's two callbacks is wiped as soon as the queue gets to it (the paper review's vault also wipes it at once).
   func revokeStills() {
     runs.revokeStills()
+    queue.async {
+      for capture in self.paperCaptures.values { capture.pending.revoke() }
+    }
   }
 
   func capture(generation: Int, revision: Int, quality: Double, orientation: AVCaptureVideoOrientation,
@@ -304,6 +310,49 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
         }
       }
       self.captures[id] = delegate
+      self.drain.enter()
+      self.photoOutput.capturePhoto(with: settings, delegate: delegate)
+    }
+  }
+
+  /// A still for the grown-up paper review (#128), never encoded and never written anywhere: unlike `capture` there is
+  /// no file and no codec. The photo arrives uncompressed and TraceBuddyPaperPhotoCapture copies it upright into a
+  /// bitmap of our own and zeroes the framework's buffer at once. Same run and revision checks as `capture`; a still
+  /// that loses them, or a capture that fails, is zeroed instead of returned. Between the camera's two callbacks the
+  /// copy waits in `pending`, which the paper review's vault revokes (and so wipes) the moment its request ends.
+  func captureFrame(generation: Int, revision: Int, orientation: AVCaptureVideoOrientation,
+                    pending: TraceBuddyPaperPendingStill<TraceBuddyPaperPixels>,
+                    completion: @escaping @Sendable (Result<TraceBuddyPaperPendingStill<TraceBuddyPaperPixels>, TraceBuddyCaptureError>) -> Void) {
+    queue.async {
+      guard self.liveGeneration == generation, self.session.isRunning, !self.session.isInterrupted else {
+        return completion(.failure(.notRunning))
+      }
+      guard revision == self.runs.stillRevision else { return completion(.failure(.stale)) }
+      // Without an uncompressed format there is no way to keep the still out of a codec: refuse.
+      guard self.photoOutput.availablePhotoPixelFormatTypes.contains(kCVPixelFormatType_32BGRA) else {
+        return completion(.failure(.failed))
+      }
+      if let connection = self.photoOutput.connection(with: .video), connection.isVideoOrientationSupported {
+        connection.videoOrientation = orientation
+      }
+      let settings = AVCapturePhotoSettings(format: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
+      let id = settings.uniqueID
+      let delegate = TraceBuddyPaperPhotoCapture(pending: pending) { delivered in
+        self.queue.async {
+          defer {
+            self.paperCaptures[id] = nil
+            self.drain.leave()
+          }
+          guard delivered else { return completion(.failure(pending.isRevoked ? .stale : .failed)) }
+          guard revision == self.runs.stillRevision, self.liveGeneration == generation else {
+            pending.revoke()
+            return completion(.failure(.stale))
+          }
+          // The photo stays in `pending`, revocable, until the vault takes it on the main thread.
+          completion(.success(pending))
+        }
+      }
+      self.paperCaptures[id] = delegate
       self.drain.enter()
       self.photoOutput.capturePhoto(with: settings, delegate: delegate)
     }
@@ -376,5 +425,33 @@ private final class TraceBuddyPhotoCapture: NSObject, AVCapturePhotoCaptureDeleg
 
   func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
     finished(error == nil ? data : nil)
+  }
+}
+
+/// The paper review's still (#128). The uncompressed buffer is copied into a TraceBuddyPaperPixels and zeroed the
+/// moment it arrives, on every path. The copy is never kept here: it waits in the vault's `pending` still until the
+/// vault takes it, and that wipes it if the request ends first, on an error, or if a second still arrives.
+private final class TraceBuddyPaperPhotoCapture: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
+  let pending: TraceBuddyPaperPendingStill<TraceBuddyPaperPixels>
+  private let finished: @Sendable (Bool) -> Void
+
+  init(pending: TraceBuddyPaperPendingStill<TraceBuddyPaperPixels>, finished: @escaping @Sendable (Bool) -> Void) {
+    self.pending = pending
+    self.finished = finished
+  }
+
+  func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+    guard let buffer = photo.pixelBuffer else { return }
+    let raw = photo.metadata[kCGImagePropertyOrientation as String] as? UInt32
+    guard let taken = TraceBuddyPaperPixels.take(buffer, orientation: raw.flatMap(CGImagePropertyOrientation.init(rawValue:)) ?? .up) else { return }
+    if error == nil {
+      pending.hold(taken)
+    } else {
+      taken.wipe()
+    }
+  }
+
+  func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+    finished(pending.finish(failed: error != nil))
   }
 }

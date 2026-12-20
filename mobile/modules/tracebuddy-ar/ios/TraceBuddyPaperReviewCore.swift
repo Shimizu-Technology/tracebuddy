@@ -1,0 +1,109 @@
+import Foundation
+
+/// What TraceBuddyPaperReviewStore does, without UIKit, so tests/PaperReviewChecks.swift can drive it (#128): the
+/// vault, the app lifecycle calls, the crop made off the main thread, the views told to redraw and JavaScript told
+/// which request ended by itself. The store only connects UIKit's notifications, the camera permission and the views.
+/// Main thread only; the crop runs wherever `crop` sends it and comes back through `cropped`.
+@MainActor
+final class TraceBuddyPaperReviewCore<Frame: TraceBuddyWipeable> {
+  private(set) var vault: TraceBuddyPaperVault<Frame>
+  /// Makes the page off the main thread and hands it to the job's ticket, then calls back on the main thread.
+  private let crop: (TraceBuddyPaperCropJob<Frame>, @escaping @MainActor () -> Void) -> Void
+  private let newID: () -> String
+  /// Every review view redraws from the vault.
+  var refresh: @MainActor () -> Void = {}
+  /// A request ended without JavaScript asking: replaced, interrupted or backgrounded.
+  var onEnded: (@MainActor (String, TraceBuddyPaperEnd) -> Void)?
+
+  init(appActive: Bool, newID: @escaping () -> String = { UUID().uuidString },
+       crop: @escaping (TraceBuddyPaperCropJob<Frame>, @escaping @MainActor () -> Void) -> Void) {
+    vault = TraceBuddyPaperVault(appActive: appActive)
+    self.newID = newID
+    self.crop = crop
+  }
+
+  var appActive: Bool { vault.appActive }
+  func isCurrent(_ id: String) -> Bool { vault.isCurrent(id) }
+  func mayCapture(_ id: String, from source: TraceBuddyPaperSource) -> Bool { vault.mayCapture(id, from: source) }
+  func frame(_ id: String) -> Frame? { vault.frame(id) }
+  func confirmed(_ id: String) -> Int? { vault.confirmed(id) }
+
+  /// A new request, or nil while the app isn't active.
+  func begin(_ source: TraceBuddyPaperSource) -> String? {
+    let (id, ended) = vault.begin(id: newID(), source: source)
+    if let ended { finishEnding(ended, reason: .replaced) }
+    return id
+  }
+
+  /// Cancel, retake, source change, Finish and failure all end here: the photo and preview are zeroed.
+  func end(_ id: String) {
+    if vault.end(id) { refresh() }
+  }
+
+  func expectStill(_ id: String, from source: TraceBuddyPaperSource) -> TraceBuddyPaperPendingStill<Frame>? {
+    vault.expectStill(id, from: source)
+  }
+
+  /// The camera's still, out of its pending holder now: the frame, or nil (revoked, too late; already zeroed).
+  func deposit(_ id: String, from source: TraceBuddyPaperSource, still: TraceBuddyPaperPendingStill<Frame>) -> Frame? {
+    guard let frame = vault.deposit(id, from: source, still: still) else { return nil }
+    refresh()
+    return frame
+  }
+
+  /// The still for this request. False: too late, and the pixels are already zeroed.
+  func deposit(_ id: String, from source: TraceBuddyPaperSource, frame: Frame) -> Bool {
+    guard vault.deposit(id, from: source, frame: frame) else { return false }
+    refresh()
+    return true
+  }
+
+  func setCrop(_ id: String, revision: Int, quad: TraceBuddyPaperQuad) -> Bool {
+    guard vault.setCrop(id, revision: revision, quad: quad) else { return false }
+    refresh()
+    return true
+  }
+
+  func confirm(_ id: String, revision: Int, quad: TraceBuddyPaperQuad, preview: String) -> Bool {
+    vault.confirm(id, revision: revision, quad: quad, version: preview)
+  }
+
+  func beginPrompt(_ id: String) -> Bool { vault.beginPrompt(id) }
+  func promptAnswered(_ id: String) -> Bool { vault.promptAnswered(id) }
+
+  /// What one view draws and reports now. A page that isn't made yet is started off the main thread.
+  func present(_ viewer: ObjectIdentifier, id: String, part: String, revision: Int, visible: Bool) -> TraceBuddyPaperPresentation<Frame> {
+    let shown = vault.present(viewer, id: id, part: part, revision: revision, visible: visible)
+    if let job = shown.crop {
+      crop(job) { [weak self] in
+        guard let self else { return job.ticket.cancel() }
+        if self.vault.cropped(job, version: self.newID()) { self.refresh() }
+      }
+    }
+    return shown
+  }
+
+  func resignedActive() {
+    // Hide every preview before the app switcher takes its snapshot, even during the camera prompt.
+    let ended = vault.resignedActive()
+    refresh()
+    if let ended { onEnded?(ended, .interrupted) }
+  }
+
+  func becameActive() {
+    vault.becameActive()
+    refresh()
+  }
+
+  func enteredBackground() {
+    let ended = vault.enteredBackground()
+    refresh()
+    if let ended { onEnded?(ended, .background) }
+  }
+
+  /// The vault has already zeroed the request's bitmaps. The views let go of them now.
+  private func finishEnding(_ id: String, reason: TraceBuddyPaperEnd) {
+    refresh()
+    onEnded?(id, reason)
+  }
+}
