@@ -4,10 +4,11 @@ import Svg, { Circle, Defs, G, Path, Polygon, RadialGradient, Rect, Stop, Text a
 import { theme } from '../../ui/theme'
 import type { Size } from '../paper/paperModel'
 import { paperTheme } from '../paper/paperTheme'
-import { frameToView } from './sideFitGeometry'
-import type { Rect as Box } from './sideFitGeometry'
+import { frameToView, invert, project } from './sideFitGeometry'
+import type { Corners, Rect as Box } from './sideFitGeometry'
 import { cornerMap, cornerMapPoints, recommendedPose, seeSheet } from './sideFitPose'
 import type { Hand } from './sideFitPose'
+import { unitToFrame } from './uprightGeometry'
 
 const line = { stroke: theme.colors.ink, strokeWidth: 3.2, strokeLinecap: 'round', strokeLinejoin: 'round', fill: 'none' } as const
 const hidden = { accessibilityElementsHidden: true, importantForAccessibility: 'no-hide-descendants' } as const
@@ -82,13 +83,32 @@ export function CornerMap({ width, hand, next }: { width: number; hand: Hand; ne
   )
 }
 
+function standInSheet(aspect: number, hand: Hand) {
+  // Held sideways, the picture is shorter: from the recommended height it would cut off the near corner.
+  return seeSheet('letter', 'portrait', { ...recommendedPose(hand, 'phone', aspect), ...(aspect > 1 && { heightMm: 360 }) })
+}
+
+/**
+ * The stand-in's sheet, taken through the marked corners as the native view takes the camera's: corners that miss the
+ * sheet show table beside it here too. A drawing, never a camera picture.
+ */
+export function UprightStandIn({ aspect, page, corners, hand }: { aspect: number; page: Box; corners: Corners; hand: Hand }) {
+  const toFrame = unitToFrame(corners)
+  const toUnit = toFrame && invert(toFrame)
+  if (!toUnit) return null
+  const sheet = standInSheet(aspect, hand).map((corner) => project(toUnit, corner))
+  return (
+    <Svg width={page.width} height={page.height} style={{ position: 'absolute', left: page.x, top: page.y }} {...hidden}>
+      <Rect width={page.width} height={page.height} fill={paperTheme.colors.table.center} />
+      <Polygon points={sheet.map(({ x, y }) => `${x * page.width},${y * page.height}`).join(' ')} fill={paperTheme.colors.paper} />
+    </Svg>
+  )
+}
+
 /** Where there is no camera (the Simulator): a table and a sheet of Letter paper from the recommended spot. */
 export function SideStandIn({ view, frame, hand }: { view: Size; frame: Box; hand: Hand }) {
   const { table } = paperTheme.colors
-  const aspect = frame.width / frame.height
-  // Held sideways, the picture is shorter: from the recommended height it would cut off the near corner.
-  const pose = { ...recommendedPose(hand, 'phone', aspect), ...(aspect > 1 && { heightMm: 360 }) }
-  const corners = seeSheet('letter', 'portrait', pose).map((corner) => frameToView(corner, frame))
+  const corners = standInSheet(frame.width / frame.height, hand).map((corner) => frameToView(corner, frame))
   return (
     <Svg width={view.width} height={view.height} style={StyleSheet.absoluteFill} {...hidden}>
       <Defs>

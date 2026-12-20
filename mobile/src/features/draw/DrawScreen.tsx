@@ -2,7 +2,7 @@ import { drawingTitle, photoDrawingName } from '../../data/practiceSource'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { Redirect, router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router'
 import { usePreventRemove } from 'expo-router/react-navigation'
-import { AppState, BackHandler, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
+import { ActivityIndicator, AppState, BackHandler, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { Gesture, GestureDetector } from 'react-native-gesture-handler'
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { scheduleOnRN } from 'react-native-worklets'
@@ -29,6 +29,7 @@ import { PageHeader } from '../../ui/PageHeader'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
+import { createFinishSaveFlow, initialFinishSaveState } from '../done/finishDestinationModel'
 import { lessonDestination, lessonForSession } from '../learn/lessonPractice'
 import { readDrawingToOpen } from '../learn/lessonStorage'
 import { PictureLineFeedback } from '../picture/PictureLineFeedback'
@@ -202,6 +203,9 @@ function ActiveDrawing({
   } = useDrawSession(initial, wasSaved, canvas, returningFromDone)
   const { setMore } = useDrawMore()
   const [busy, setBusy] = useState(false)
+  const [finishState, setFinishState] = useState(initialFinishSaveState)
+  const [finishFlow] = useState(() => createFinishSaveFlow(setFinishState))
+  const finishing = finishState.phase === 'saving'
   const [moreOpen, setMoreOpen] = useState(false)
   const [picker, setPicker] = useState<Picker | null>(null)
   const [toolbarHeight, setToolbarHeight] = useState(0)
@@ -258,10 +262,13 @@ function ActiveDrawing({
     return () => { void releaseImages() }
   }, [source, stickers])
 
+  useEffect(() => () => { finishFlow.cancel() }, [finishFlow])
+
   const offerCopy = useRef<() => void>(() => undefined)
   useFocusEffect(useCallback(() => {
     setMoreOpen(false)
     if (returningFromDone.current) {
+      finishFlow.reset()
       void refreshStamp(returningFromDone.current)
       returningFromDone.current = null
       release()
@@ -271,7 +278,7 @@ function ActiveDrawing({
     afterMore.current = null
     if (notice === 'leave') navigation.goBack()
     if (notice === 'changed') alertChangedElsewhere(() => offerCopy.current())
-  }, [navigation, refreshStamp, release, verify]))
+  }, [finishFlow, navigation, refreshStamp, release, verify]))
 
   useEffect(() => {
     const subscription = AppState.addEventListener('change', (state) => {
@@ -332,6 +339,7 @@ function ActiveDrawing({
 
   /** The approved Start over. A drawing deleted or changed elsewhere closes the sheet, and this screen takes it from there. */
   async function startOver(): Promise<'done' | RemovalProblem> {
+    finishFlow.cancel()
     await canvas.current?.hold()
     const resetBrush: DrawBrushId = lastBrush === 'fill' && !fillAvailable ? lastStrokeBrush : lastBrush
     const outcome = await clear(undefined, resetBrush)
@@ -404,16 +412,23 @@ function ActiveDrawing({
   }
 
   function finish() {
-    if (returningFromDone.current) return
+    if (returningFromDone.current || running.current) return
+    const attempt = finishFlow.begin(session.sessionId)
+    if (!attempt) return
     void transact(async () => {
       const outcome = await saveLatest((value) => ({ ...value, finishedAt: new Date().toISOString() }))
-      if (outcome === 'failed') alertSaveFailure(finish)
-      if (outcome === 'saved') {
+      const settled = finishFlow.settle(attempt.attemptId, outcome)
+      if (settled.kind === 'stale') return null
+      if (settled.kind === 'failed') alertSaveFailure(finish)
+      if (settled.kind === 'confirmed') {
         returningFromDone.current = session.sessionId
-        router.push({ pathname: '/done', params: { sessionId: session.sessionId } })
+        router.push({ pathname: '/done', params: { sessionId: session.sessionId, confirm: settled.token } })
       }
       return outcome
-    }).then(afterDelete)
+    }).then((outcome) => {
+      if (outcome === false) finishFlow.cancel()
+      else if (outcome) afterDelete(outcome)
+    })
   }
 
   function pickTool(brushToolId: BrushToolId) {
@@ -469,6 +484,7 @@ function ActiveDrawing({
       fillAvailable={fillAvailable}
       canRedo={canRedo}
       busy={busy || deleted}
+      finishing={finishing}
       compact={!tablet}
       vertical={sideTools}
       onBrushTray={() => setPicker({ kind: 'brushes' })}
@@ -506,6 +522,12 @@ function ActiveDrawing({
               accessibilityHint={isBlank ? 'Fit to screen and start over.' : 'Guide strength, fit to screen, trace on paper, and start over.'}
               onPress={openMore} disabled={busy || moreOpen || deleted} />
           </View>} />
+        {finishing && (
+          <View style={styles.savingBanner} accessibilityRole="progressbar" accessibilityLabel="Saving to My drawings">
+            <ActivityIndicator size="small" color={theme.colors.ink} />
+            <Text variant="label" style={styles.savingText}>Saving to My drawings…</Text>
+          </View>
+        )}
         {missingPhoto && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>A photo could not open. You can still keep drawing.</Text>}
         {fillHint && !activeAlternative && <Text variant="label" tone="muted" accessibilityLiveRegion="polite" style={styles.status}>{fillHint}</Text>}
         {activeAlternative && (
@@ -565,6 +587,13 @@ const styles = StyleSheet.create({
   workspace: { flex: 1, flexDirection: 'row', justifyContent: 'center' },
   canvasArea: { flex: 1, alignItems: 'center', justifyContent: 'center', minHeight: 1 },
   headerActions: { flexDirection: 'row', gap: theme.space.sm },
+  savingBanner: {
+    flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center', alignSelf: 'center',
+    gap: theme.space.sm, marginHorizontal: theme.space.md, marginBottom: theme.space.xs,
+    paddingHorizontal: theme.space.md, paddingVertical: theme.space.xs,
+    borderRadius: theme.radius.full, backgroundColor: theme.pastels.mint,
+  },
+  savingText: { fontFamily: theme.fontFamily[800], textAlign: 'center', flexShrink: 1 },
   status: { textAlign: 'center', paddingHorizontal: theme.space.lg },
   alternativeBanner: {
     flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center',

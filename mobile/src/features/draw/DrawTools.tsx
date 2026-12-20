@@ -1,5 +1,5 @@
 import { useRef } from 'react'
-import { ScrollView, StyleSheet, View } from 'react-native'
+import { ActivityIndicator, ScrollView, StyleSheet, View } from 'react-native'
 import { brushSizes } from '../../../practiceStorageModel'
 import type { BrushToolId, SavedPracticeSession } from '../../../practiceStorageModel'
 import { Icon } from '../../ui/Icon'
@@ -73,6 +73,8 @@ type ToolsProps = {
   fillAvailable: boolean
   canRedo: boolean
   busy: boolean
+  /** Done is currently saving the drawing to My drawings. */
+  finishing?: boolean
   /** A phone: each row fills the width. Held upright, the four sizes open from one Size tool. */
   compact: boolean
   /** A column beside the picture. */
@@ -94,7 +96,7 @@ type ToolsProps = {
  * Upright phones get two rows of at most five.
  */
 export function DrawTools({
-  session, lastBrush, lastStrokeBrush, fillAvailable, canRedo, busy, compact, vertical,
+  session, lastBrush, lastStrokeBrush, fillAvailable, canRedo, busy, finishing = false, compact, vertical,
   onBrushTray, onSizeTray, onSize, onTool, onGuide, onUndo, onRedo, onDone,
 }: ToolsProps) {
   const currentBrush = drawingBrushes.find(({ id }) => id === lastStrokeBrush) ?? drawingBrushes[0]
@@ -132,8 +134,19 @@ export function DrawTools({
           onPress={onUndo} disabled={busy || session.strokes.length === 0} haptic style={cell} />
         <ToolButton glyph={ArrowUUpRightIcon} label="Redo" accessibilityHint="Bring back undone mark." maxTextScale={actionTextScale}
           onPress={onRedo} disabled={busy || !canRedo} haptic style={cell} />
-        <ToolButton glyph={CheckIcon} label="Done" accessibilityHint="Save and finish drawing." maxTextScale={actionTextScale}
-          primary onPress={onDone} disabled={busy} style={[cell, styles.done]} />
+        <ToolButton
+          glyph={finishing ? undefined : CheckIcon}
+          label={finishing ? 'Saving…' : 'Done'}
+          accessibilityLabel={finishing ? 'Saving drawing' : 'Done'}
+          accessibilityHint={finishing ? 'Saving your drawing to My drawings.' : 'Save and finish drawing.'}
+          maxTextScale={actionTextScale}
+          primary
+          onPress={onDone}
+          disabled={busy || finishing}
+          style={[cell, styles.done]}
+        >
+          {finishing ? <ActivityIndicator size="small" color={theme.colors.ink} /> : undefined}
+        </ToolButton>
       </View>
     </View>
   )

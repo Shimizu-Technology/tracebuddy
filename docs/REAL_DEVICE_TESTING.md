@@ -374,6 +374,23 @@ Build with `EXPO_PUBLIC_TB2=1 EXPO_PUBLIC_SIDE_FIT=1`. The flag is off by defaul
 - [ ] Cancel, close the app, and reopen: no old fit returns. Put the app away with two corners marked: they are kept, with a Refit button.
 - [ ] Repeat with VoiceOver (place and nudge each corner) and with the largest text size.
 
+#### Angled and Upright (#115)
+
+Use the same fit for both views, on an iPhone 15 Pro Max, an iPad mini 6 and an iPad Air 4. Record each device, paper size and page direction separately. Swap which view goes first.
+
+- [ ] After the fourth corner the page opens in Upright: flat, whole, the right way up and live. Its left edge is the paper's left edge, and writing on the paper reads normally. Switch to Angled and back ten times; the Fish stays on the same spot of the paper.
+- [ ] Nine points: put the pencil's tip on each cross of the printed nine-point page, in Angled and then Upright. Write down the gap in millimetres between the tip and the drawn cross or line, for the near, middle and far rows. Goal: 2 mm or less near and middle, 3 mm or less far, in both views. Repeat for Letter and A4, tall and wide.
+- [ ] Repeat a near and a far point with the device upright, on each side, and upside down where the device allows it, refitting each time. Left stays left every time.
+- [ ] Raised hand: hold the pencil with the hand 3 to 6 cm above the page. In Upright the hand and the pencil's shaft look stretched away from the camera, which is expected. The tip on the paper must still sit on its cross. Note whether the stretched hand hides the line or distracts the child, and compare with Angled.
+- [ ] Far edge: draw a 1 mm pencil line and a crayon line along the far edge. Note whether each is still clear in Upright, and the phone's height and tilt.
+- [ ] Focus holds: with Upright on, wave a hand over the page for 30 seconds, then rest it near the lens. The picture doesn't refocus, zoom, or change lens, and the nine points haven't moved.
+- [ ] Smoothness: draw quickly for a minute in each view. Note any delay or dropped frames. Trace for ten minutes and note heat.
+- [ ] Pause in each view: the picture stops at once and says Paused. Move the pencil: nothing changes on screen. Continue shows the live page. Refit asks first. Paused, open Control Center or take a call: you come back to "Is the Fish still on the paper?", live and not paused.
+- [ ] Nothing notices a hidden tip or a moved page by itself. Slide the paper 1 cm: the Fish doesn't move and no message appears. Refit fixes it.
+- [ ] Choose "Trace from above instead", trace on On paper, take a Snap, and come back: one camera at a time, On paper's preview fills the screen and focuses as usual, and the side fit asks to be checked in the view you left.
+- [ ] Choose Angled, leave with Back, close the app and reopen: the same corners and Angled. Done or Cancel, then reopen: no fit.
+- [ ] VoiceOver reads "View, Angled" and "View, Upright" with which one is selected, and says which page shows after a switch. With the largest text, Pause and Refit are right under the title in both orientations.
+
 ## Browser-specific notes
 
 ### iOS Safari

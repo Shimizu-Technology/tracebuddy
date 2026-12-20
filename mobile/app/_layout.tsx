@@ -31,9 +31,9 @@ export default function RootLayout() {
   const [loaded, error] = useFonts(fonts)
   const [timedOut, setTimedOut] = useState(false)
   const reduceMotion = useReduceMotion()
-  const { fontScale } = useWindowDimensions()
+  const { height, fontScale } = useWindowDimensions()
   const iPad = Platform.OS === 'ios' && Platform.isPad
-  const expandedKeepsake = iPad || fontScale >= theme.layout.stackedHeaderFontScale
+  const expandedKeepsake = iPad || height < theme.layout.compactLandscapeHeight || fontScale >= theme.layout.stackedHeaderFontScale
   const ready = loaded || Boolean(error) || timedOut
   const sheet = { ...smallSheetOptions, sheetResizeAnimationEnabled: !reduceMotion }
 

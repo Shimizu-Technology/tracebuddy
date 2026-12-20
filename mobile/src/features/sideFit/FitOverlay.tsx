@@ -9,6 +9,7 @@ import { paperTheme } from '../paper/paperTheme'
 import { cornerNames } from './sideFitCopy'
 import { frameToView, loupe, pageSize, pageTransform, project } from './sideFitGeometry'
 import type { Corners, PaperSize, Rect } from './sideFitGeometry'
+import { pageToUpright } from './uprightGeometry'
 import { outlinePaths } from './warpSvg'
 import type { Outline } from './warpSvg'
 
@@ -16,10 +17,15 @@ const ring = 15
 const badge = 12
 const badgeGap = 30
 
-/** The Fish on the paper: the same centred square On paper uses, laid on the page through the fitted corners. */
-export function WarpedGuide({ view, frame, corners, size, orientation, outlines, fade }: {
+/**
+ * The Fish on the paper: the same centred square On paper uses, laid on the page through the fitted corners, or flat
+ * on the page itself when that is shown `upright`. Both start from the same millimetres on the paper.
+ */
+export function PageGuide({ view, frame, upright, corners, size, orientation, outlines, fade }: {
   view: Size
   frame: Rect
+  /** Where the upright page lies, or null for the angled picture. */
+  upright: Rect | null
   corners: Corners
   size: PaperSize
   orientation: PageOrientation
@@ -31,11 +37,11 @@ export function WarpedGuide({ view, frame, corners, size, orientation, outlines,
     const transform = pageTransform(corners, page)
     if (!transform) return []
     const art = fitArt(page)
-    return outlinePaths(outlines, ({ x, y }) => frameToView(project(transform, {
-      x: (page.width - art.width) / 2 + x * art.width,
-      y: (page.height - art.height) / 2 + y * art.height,
-    }), frame))
-  }, [corners, frame, orientation, outlines, size])
+    return outlinePaths(outlines, ({ x, y }) => {
+      const onPage = { x: (page.width - art.width) / 2 + x * art.width, y: (page.height - art.height) / 2 + y * art.height }
+      return upright ? pageToUpright(onPage, page, upright) : frameToView(project(transform, onPage), frame)
+    })
+  }, [corners, frame, orientation, outlines, size, upright])
   return (
     <View accessible accessibilityRole="image" accessibilityLabel="Fish lines on the paper" pointerEvents="none" style={StyleSheet.absoluteFill}>
       <Svg width={view.width} height={view.height} opacity={fade}>
