@@ -1,0 +1,129 @@
+import { useRef } from 'react'
+import type { ReactNode } from 'react'
+import { StyleSheet, View } from 'react-native'
+import type { GestureResponderEvent } from 'react-native'
+
+import { theme } from '../../ui/theme'
+import type { Point, Size } from '../paper/paperModel'
+import { paperTheme } from '../paper/paperTheme'
+import { CornerHandles, CornerMarks, LoupeRim, WarpedGuide } from './FitOverlay'
+import { SideStandIn } from './SideFitArt'
+import { frameToView, insideFrame, loupe, loupeCenter, loupePicture, viewToFrame } from './sideFitGeometry'
+import type { Rect } from './sideFitGeometry'
+import { fittedCorners } from './sideFitModel'
+import type { SideFitDraft, SideFitView } from './sideFitModel'
+import type { Outline } from './warpSvg'
+
+/** A corner under a finger. `grab` is from the finger to the corner, so picking one up doesn't move it. */
+export type Drag = { index: number; grab: Point; at: Point; finger: Point }
+
+type Props = {
+  view: Size
+  /** The view's top left corner in the window, to place touches. */
+  origin: Point
+  /** Where the camera picture is and how it looks, or null until it shows. */
+  seen: { frame: Rect; optics: SideFitView } | null
+  standIn: boolean
+  draft: SideFitDraft
+  outlines: Outline[][] | null
+  flagged: number | null
+  drag: Drag | null
+  onDrag: (drag: Drag | null) => void
+  onCorner: (index: number, point: Point) => void
+  children: ReactNode
+}
+
+/** The live picture with the corners, the loupe and the Fish on it. All of them share one `frame`. */
+export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagged, drag, onDrag, onCorner, children }: Props) {
+  const marking = draft.step === 'mark' || draft.step === 'confirm'
+  const editable = Boolean(seen) && marking && (draft.corners.length === 0 || draft.turn === seen?.optics.turn)
+  // The touch that holds the corner. Set by the touch itself, so a second finger can't take over mid-drag.
+  const held = useRef<{ id: string; index: number; grab: Point } | null>(null)
+
+  // No Fish while a corner moves: the native loupe lies under everything drawn here, and the Fish would cover it.
+  const fitted = seen && !drag && draft.step !== 'mark' ? fittedCorners(draft, seen.optics) : null
+  const center = drag && loupeCenter(drag.finger, view)
+
+  function finger({ nativeEvent }: GestureResponderEvent): Point | null {
+    const touches = [...(nativeEvent.touches ?? []), ...(nativeEvent.changedTouches ?? [])]
+    const touch = touches.find(({ identifier }) => String(identifier) === held.current?.id) ?? (touches.length === 0 ? nativeEvent : null)
+    return touch && { x: touch.pageX - origin.x, y: touch.pageY - origin.y }
+  }
+
+  function grant({ nativeEvent }: GestureResponderEvent) {
+    if (!seen) return
+    const at = { x: nativeEvent.pageX - origin.x, y: nativeEvent.pageY - origin.y }
+    const near = draft.corners
+      .map((corner, index) => ({ index, point: frameToView(corner, seen.frame) }))
+      .map((corner) => ({ ...corner, distance: Math.hypot(corner.point.x - at.x, corner.point.y - at.y) }))
+      .filter(({ distance }) => distance <= theme.target.child / 2)
+      .sort((a, b) => a.distance - b.distance)[0]
+    if (!near && (draft.corners.length === 4 || draft.step !== 'mark')) return
+    const index = near ? near.index : draft.corners.length
+    const grab = near ? { x: near.point.x - at.x, y: near.point.y - at.y } : { x: 0, y: 0 }
+    held.current = { id: String(nativeEvent.identifier), index, grab }
+    onDrag({ index, grab, finger: at, at: { x: at.x + grab.x, y: at.y + grab.y } })
+  }
+
+  function move(event: GestureResponderEvent) {
+    const at = held.current && drag && finger(event)
+    if (!held.current || !at) return
+    const { index, grab } = held.current
+    onDrag({ index, grab, finger: at, at: { x: at.x + grab.x, y: at.y + grab.y } })
+  }
+
+  function release(event: GestureResponderEvent) {
+    const hold = held.current
+    const at = finger(event)
+    held.current = null
+    // The camera stopped, or the fit was thrown away, while the finger was down: that corner never lands.
+    if (!hold || !drag || !seen) return onDrag(null)
+    const last = at ?? drag.finger
+    onDrag(null)
+    onCorner(hold.index, viewToFrame({ x: last.x + hold.grab.x, y: last.y + hold.grab.y }, seen.frame))
+  }
+
+  return (
+    <View style={[styles.region, view]}>
+      {children}
+      {standIn && seen ? <SideStandIn view={view} frame={seen.frame} hand={draft.hand} /> : null}
+      {seen && fitted && outlines ? (
+        <WarpedGuide view={view} frame={seen.frame} corners={fitted} size={draft.size} orientation={draft.orientation} outlines={outlines} fade={draft.fade} />
+      ) : null}
+      {seen && editable ? (
+        <CornerMarks view={view} frame={seen.frame} corners={draft.corners} flagged={flagged} dragging={drag && center ? { index: drag.index, loupe: center } : null} />
+      ) : null}
+      {standIn && seen && drag && center ? (
+        <View pointerEvents="none" style={[styles.loupe, { left: center.x - loupe.radius, top: center.y - loupe.radius }]}>
+          <SideStandIn view={{ width: loupe.radius * 2, height: loupe.radius * 2 }} frame={loupePicture(drag.at, seen.frame)} hand={draft.hand} />
+        </View>
+      ) : null}
+      {center ? <LoupeRim center={center} /> : null}
+      {editable ? (
+        <View
+          collapsable={false}
+          style={StyleSheet.absoluteFill}
+          onStartShouldSetResponder={() => held.current === null}
+          onResponderTerminationRequest={() => false}
+          onResponderGrant={grant}
+          onResponderMove={move}
+          onResponderRelease={release}
+          onResponderTerminate={() => {
+            held.current = null
+            onDrag(null)
+          }}
+        />
+      ) : null}
+      {seen && editable ? (
+        <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+          <CornerHandles frame={seen.frame} corners={draft.corners} onMove={(index, point) => { if (insideFrame(point)) onCorner(index, point) }} />
+        </View>
+      ) : null}
+    </View>
+  )
+}
+
+const styles = StyleSheet.create({
+  region: { overflow: 'hidden', backgroundColor: paperTheme.colors.backdrop },
+  loupe: { position: 'absolute', width: loupe.radius * 2, height: loupe.radius * 2, borderRadius: loupe.radius, overflow: 'hidden', backgroundColor: paperTheme.colors.backdrop },
+})

@@ -24,6 +24,7 @@ export function holdsARPlacement(view: number, session: number, attempt: number)
 
 const camera = requireOptionalNativeModule<{
   hasCameraCoordinator?: () => boolean;
+  hasSideFit?: () => boolean;
   beginCameraHandoff?: () => number;
   departCameraHandoff?: (intent: number) => boolean;
   endCameraHandoff?: (intent: number) => void;
@@ -32,6 +33,11 @@ const camera = requireOptionalNativeModule<{
 /** This build has the native camera coordinator (iOS only). Older builds keep expo-camera and no Stick to paper. */
 export function hasTraceBuddyCamera() {
   return camera?.hasCameraCoordinator?.() ?? false;
+}
+
+/** This build's camera can show its whole picture and say where it is, which side fitting needs (#114). */
+export function hasTraceBuddySideFit() {
+  return camera?.hasSideFit?.() ?? false;
 }
 
 /** This build can bind a switch to Stick to paper to the native active period. Older builds never open it. */

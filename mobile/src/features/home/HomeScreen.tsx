@@ -4,13 +4,14 @@ import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
 import { SafeAreaView } from 'react-native-safe-area-context'
 
 import { continueDrawing } from '../../../finishFindModel'
+import { sideFitEnabled } from '../../devKit'
 import { catalogPictures, resolvePicture } from '../../data/catalog'
 import type { ArtLevel, Picture } from '../../data/catalog'
 import { useDrawingLibrary } from '../../data/drawingLibrary'
 import { pickDrawingPhoto } from '../../data/drawingPhotos'
 import { groupsForPictures } from '../../data/pictureGroups'
 import { Icon } from '../../ui/Icon'
-import { ImageIcon, TextAaIcon } from '../../ui/icons'
+import { FishSimpleIcon, ImageIcon, TextAaIcon } from '../../ui/icons'
 import { PressTarget } from '../../ui/PressTarget'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
@@ -185,6 +186,13 @@ export default function HomeScreen() {
                         <Text style={[styles.bold, styles.center]}>{label}</Text>
                       </PressTarget>
                     ))}
+                    {/* The side-fit trial (#114) only exists in private dev-kit builds. */}
+                    {sideFitEnabled && (
+                      <PressTarget style={styles.special} accessibilityLabel="Fish from the side, private trial" onPress={() => router.push('/side-fit')}>
+                        <View style={[styles.specialBadge, { backgroundColor: theme.pastels.mint }]}><Icon glyph={FishSimpleIcon} /></View>
+                        <Text style={[styles.bold, styles.center]}>Fish from the side</Text>
+                      </PressTarget>
+                    )}
                   </View>
                 </>
               )}

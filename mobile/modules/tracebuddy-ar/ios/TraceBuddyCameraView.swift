@@ -12,8 +12,11 @@ import UIKit
 @MainActor
 final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked Sendable {
   let onCameraState = EventDispatcher()
+  /// Side fitting only: where the whole camera picture lies in this view.
+  let onCameraFrame = EventDispatcher()
 
   private static let connectionCheckInterval: TimeInterval = 0.1
+  private static let turnSettleInterval: TimeInterval = 0.6
 
   private let coordinator = TraceBuddyCameraCoordinator.shared
   private let authority = TraceBuddyHandoffAuthority.shared
@@ -31,6 +34,14 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   private var stopWitness = TraceBuddyStopWitness()
   private var probe = TraceBuddyConnectionProbe()
   private var lastPayload = ""
+  // The private side fit (#114). On paper never sets these, and its preview keeps filling the view.
+  private var fitsPicture = false
+  private var holdsFocus = false
+  private var loupeSpot: TraceBuddyLoupeSpot?
+  private let loupe = TraceBuddyLoupe()
+  private var lastFrame: [String: AnyHashable] = [:]
+  private var watchesTurns = false
+  private var previewing: NSKeyValueObservation?
   private let sessionObservers = TraceBuddyObservers()
 
   required init(appContext: AppContext? = nil) {
@@ -41,11 +52,17 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     previewLayer.videoGravity = .resizeAspectFill
     previewLayer.isHidden = true
     layer.addSublayer(previewLayer)
+    layer.addSublayer(loupe.container)
 
     let center = NotificationCenter.default
     center.addObserver(self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
     center.addObserver(self, selector: #selector(appDidEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
     center.addObserver(self, selector: #selector(appDidBecomeActive), name: UIApplication.didBecomeActiveNotification, object: nil)
+    center.addObserver(self, selector: #selector(deviceTurned), name: UIDevice.orientationDidChangeNotification, object: nil)
+    // Frames reached the preview layer, which may know its picture's shape only now. KVO names no thread.
+    previewing = previewLayer.observe(\.isPreviewing) { [weak self] _, _ in
+      Task { @MainActor [weak self] in self?.placeSideFit() }
+    }
     let engine = coordinator.engine
     // AVFoundation posts these on its own threads. The engine samples the session on its queue, after any start
     // in progress, and delivers the snapshot on the main queue after that start's result.
@@ -66,6 +83,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     previewLayer.frame = bounds
     CATransaction.commit()
     applyOrientation()
+    placeSideFit()
     // A turn, or the connection that the session's configuration created after the first layout.
     if facts.running, !facts.revealed { reveal() }
   }
@@ -73,6 +91,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   override func didMoveToWindow() {
     super.didMoveToWindow()
     if facts.latch == .preempted { facts.latch = nil }
+    watchTurns()
     reconcile()
   }
 
@@ -95,6 +114,100 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
       coordinator.retry()
     }
     reconcile()
+  }
+
+  // MARK: Side fit
+
+  /// The whole picture with bars instead of a cropped one that fills the view. Fixed for as long as the view is
+  /// mounted: the loupe's frames are attached when the camera is granted, not when this changes.
+  func setFraming(fit: Bool) {
+    guard fitsPicture != fit else { return }
+    fitsPicture = fit
+    previewLayer.videoGravity = fit ? .resizeAspect : .resizeAspectFill
+    watchTurns()
+    placeSideFit()
+  }
+
+  func setHoldFocus(_ hold: Bool) {
+    guard holdsFocus != hold else { return }
+    holdsFocus = hold
+    if let holding, facts.running { coordinator.engine.holdFocus(hold, scan: false, generation: holding) }
+  }
+
+  func setLoupe(_ spot: TraceBuddyLoupeSpot?) {
+    guard loupeSpot != spot else { return }
+    loupeSpot = spot
+    placeSideFit()
+  }
+
+  /// The preview layer's own answer for where its picture lies, so corners, loupe and guide share one mapping.
+  /// Only while frames show: before that the layer doesn't know the picture's shape. If it still doesn't, the next
+  /// frame asks again.
+  private func placeSideFit() {
+    guard fitsPicture, facts.revealed else {
+      loupe.hide()
+      return
+    }
+    let frame = previewLayer.layerRectConverted(fromMetadataOutputRect: CGRect(x: 0, y: 0, width: 1, height: 1))
+    guard frame.width.isFinite, frame.height.isFinite, frame.minX.isFinite, frame.minY.isFinite, frame.width > 1, frame.height > 1 else {
+      loupe.hide()
+      placeAfterNextFrame()
+      return
+    }
+    loupe.show(loupeSpot, picture: frame)
+    let format = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back)?.activeFormat
+    let payload: [String: AnyHashable] = [
+      "x": Double(frame.minX), "y": Double(frame.minY), "width": Double(frame.width), "height": Double(frame.height),
+      "viewWidth": Double(bounds.width), "viewHeight": Double(bounds.height),
+      "turn": turnName, "fieldOfView": Double(format?.videoFieldOfView ?? 0),
+    ]
+    guard payload != lastFrame else { return }
+    lastFrame = payload
+    onCameraFrame(payload)
+  }
+
+  private func placeAfterNextFrame() {
+    loupe.afterNextFrame { [weak self] in
+      MainActor.assumeIsolated { self?.placeSideFit() }
+    }
+  }
+
+  /// A half turn keeps the view's size, so no layout follows it. Only side fitting needs to hear of one.
+  private func watchTurns() {
+    let watch = fitsPicture && window != nil
+    guard watchesTurns != watch else { return }
+    watchesTurns = watch
+    if watch {
+      UIDevice.current.beginGeneratingDeviceOrientationNotifications()
+    } else {
+      UIDevice.current.endGeneratingDeviceOrientationNotifications()
+    }
+  }
+
+  /// The device reports its turn before the interface has finished following it, if it follows at all: look now and
+  /// once more after the rotation.
+  @objc private func deviceTurned() {
+    guard watchesTurns else { return }
+    followTurn()
+    DispatchQueue.main.asyncAfter(deadline: .now() + Self.turnSettleInterval) { [weak self] in
+      MainActor.assumeIsolated { self?.followTurn() }
+    }
+  }
+
+  private func followTurn() {
+    guard fitsPicture, facts.revealed, let connection = previewLayer.connection, connection.videoOrientation != videoOrientation else { return }
+    applyOrientation()
+    placeSideFit()
+    placeAfterNextFrame()
+  }
+
+  private var turnName: String {
+    switch videoOrientation {
+    case .landscapeLeft: return "landscapeLeft"
+    case .landscapeRight: return "landscapeRight"
+    case .portraitUpsideDown: return "portraitUpsideDown"
+    default: return "portrait"
+    }
   }
 
   // MARK: Wanting the camera
@@ -148,6 +261,8 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     // The connection appears once the session is configured; reveal turns it before showing any frame.
     setNeedsLayout()
     emitState()
+    // Enlarged frames for side fitting only; any other preview runs without them.
+    coordinator.engine.prepareFrames(fitsPicture ? loupe : nil)
     // The engine claims this start right before startRunning, after configuration and a fresh permission
     // check; giving the grant back first (resign, leaving, another camera) cancels it.
     coordinator.engine.start(generation: generation) { [weak self] result in
@@ -163,6 +278,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
       probe.begin(run: run)
       facts.running = true
       facts.interrupted = interrupted
+      if holdsFocus { coordinator.engine.holdFocus(true, scan: true, generation: generation) }
       reveal()
     case .noDevice:
       stopAsking(.noCamera)
@@ -248,6 +364,9 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
       applyOrientation()
       previewLayer.isHidden = false
       facts.revealed = true
+      placeSideFit()
+      // Until a frame has arrived the layer may answer nothing, or the shape from before it was turned.
+      if fitsPicture { placeAfterNextFrame() }
     }
     emitState()
   }
@@ -274,11 +393,13 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   private func applyOrientation() {
     guard let connection = previewLayer.connection, connection.isVideoOrientationSupported else { return }
     connection.videoOrientation = videoOrientation
+    if fitsPicture { coordinator.engine.orientFrames(videoOrientation) }
   }
 
   private func hideFrames() {
     previewLayer.isHidden = true
     facts.revealed = false
+    loupe.hide()
   }
 
   /// Hide the frames and make any still in flight stale.
