@@ -9,7 +9,8 @@ import type { GrownUpQuestion } from '../../../../shared/approvalItem'
 // photo, which stays in native memory. JavaScript holds only that ID, the crop corners, revisions and approvals.
 //
 // - The crop confirmation is a second, separate decision: a hold of at least `paperHoldMs` or the accessible activate
-//   action, on the page-only preview with its magnified edges. A tap never confirms anything.
+//   action, on the page-only preview with its magnified edges. A tap never confirms anything, and nothing can be
+//   confirmed until native code has drawn that exact crop's preview: the confirmation names its preview version.
 // - Moving a corner makes a new crop revision and clears both approvals (the crop's and, from #129, the result's).
 // - Retake, a source change, cancel, finishing, backgrounding or an interruption ends the request. Native code erases
 //   the photo and every preview of it, and starting again needs a fresh question.
@@ -46,7 +47,8 @@ export type PaperReviewState =
   /** `missed`: the last shot didn't work (nothing was kept), so say so beside Take photo. */
   | (Request & { step: 'camera'; live: boolean; capturing: boolean; missed: boolean; problem: CameraProblem | null })
   | (Photo & { step: 'crop' })
-  | (Photo & { step: 'review'; confirming: boolean })
+  /** `preview`: the preview version whose page and four edges native code has drawn for this crop, or null until then. */
+  | (Photo & { step: 'review'; confirming: boolean; preview: string | null })
   /** The crop is confirmed. #129 continues from here with the postcard or cutout and its own final confirmation. */
   | (Photo & { step: 'approved' })
   | { step: 'ended'; reason: PaperEnd }
@@ -65,8 +67,11 @@ export type PaperReviewPort = {
   /** One still into native memory for this request, or null when it couldn't be taken or was too late. */
   capture(requestId: string, source: PaperSource): Promise<PaperCapture | null>
   setCrop(requestId: string, revision: number, quad: Quad): Promise<boolean>
-  /** True once native code recorded the grown-up's confirmation of exactly this crop revision and its corners. */
-  confirmCrop(requestId: string, revision: number, quad: Quad): Promise<boolean>
+  /**
+   * True once native code recorded the grown-up's confirmation of exactly this crop revision, its corners and the
+   * preview version that is on screen in full.
+   */
+  confirmCrop(requestId: string, revision: number, quad: Quad, preview: string): Promise<boolean>
 }
 
 export const paperHoldMs = 1500
@@ -184,6 +189,8 @@ export class PaperReviewFlow {
         return
       }
       if (!requestId) return this.end('interrupted')
+      // The in-memory test page needs no camera, so no camera permission either.
+      if (source === 'synthetic') return this.set({ step: 'camera', requestId, source, live: false, capturing: false, missed: false, problem: null })
       this.askAccess({ requestId, source })
     }, () => { if (operation === this.operation) this.end('failed') })
   }
@@ -272,7 +279,15 @@ export class PaperReviewFlow {
   checkPage() {
     const state = this.current
     if (state.step !== 'crop' || !validQuad(state.crop.quad)) return
-    this.set({ ...state, step: 'review', confirming: false })
+    this.set({ ...state, step: 'review', confirming: false, preview: null })
+  }
+
+  /** Native code drew this preview version of this crop's page and four edges. Only then can it be confirmed. */
+  previewShown(requestId: string, revision: number, preview: string) {
+    const state = this.current
+    if (state.step !== 'review' || state.requestId !== requestId || state.crop.revision !== revision || !preview || state.preview === preview) return
+    if (state.confirming) return
+    this.set({ ...state, preview })
   }
 
   /** Back to the corners without changing them. */
@@ -285,11 +300,11 @@ export class PaperReviewFlow {
 
   confirmCrop(gesture: PaperGesture) {
     const state = this.current
-    if (state.step !== 'review' || state.confirming || !isDeliberate(gesture, this.deps.holdMs) || !this.deps.port) return false
+    if (state.step !== 'review' || state.confirming || !state.preview || !isDeliberate(gesture, this.deps.holdMs) || !this.deps.port) return false
     const operation = ++this.operation
-    const { requestId, crop } = state
+    const { requestId, crop, preview } = state
     this.set({ ...state, confirming: true })
-    void this.deps.port.confirmCrop(requestId, crop.revision, crop.quad).then((confirmed) => {
+    void this.deps.port.confirmCrop(requestId, crop.revision, crop.quad, preview).then((confirmed) => {
       const now = this.current
       if (operation !== this.operation || now.step !== 'review' || now.requestId !== requestId || now.crop.revision !== crop.revision) return
       if (!confirmed) return this.end('failed')
@@ -309,17 +324,28 @@ export class PaperReviewFlow {
     return true
   }
 
-  /** A new photo is a new request: this one ends and its photo is erased, and the grown-up answers again. */
+  /**
+   * A new photo is a new request: this one ends and its photo is erased, and the grown-up answers again. Also while a
+   * confirmation is on its way: ending the request drops its answer.
+   */
   retake() {
     const request = requestOf(this.current)
-    if (!request || (this.current.step === 'review' && this.current.confirming)) return
+    if (!request) return
     this.endRequest('canceled')
     this.set(this.question(request.source, 'retake'))
   }
 
-  /** Switching between the camera and the in-memory test page (development builds) ends the request too. */
+  /**
+   * Switching between the camera and the in-memory test page (development builds): during the question it asks a new
+   * one, and during a request it ends the request too. Either way the grown-up answers again for the new source.
+   */
   changeSource(source: PaperSource) {
-    const request = requestOf(this.current)
+    const state = this.current
+    if (state.step === 'check') {
+      if (state.source !== source) this.set(this.question(source, 'source'))
+      return
+    }
+    const request = requestOf(state)
     if (!request || request.source === source) return
     this.endRequest('source')
     this.set(this.question(source, 'source'))

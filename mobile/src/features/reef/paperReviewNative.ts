@@ -23,7 +23,7 @@ export function createPaperReviewPort(cameraShot: (requestId: string) => Promise
     requestAccess: (requestId) => settle(native.requestAccess(requestId), readAccess, 'revoked'),
     capture: (requestId, source) => settle(source === 'synthetic' ? native.loadSynthetic(requestId) : cameraShot(requestId), readCapture, null),
     setCrop: (requestId, revision, quad) => settle(native.setCrop(requestId, revision, flat(quad)), readAnswer, false),
-    confirmCrop: (requestId, revision, quad) => settle(native.confirmCrop(requestId, revision, flat(quad)), readAnswer, false),
+    confirmCrop: (requestId, revision, quad, preview) => settle(native.confirmCrop(requestId, revision, flat(quad), preview), readAnswer, false),
   }
 }
 

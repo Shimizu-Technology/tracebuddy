@@ -157,8 +157,129 @@ struct TraceBuddyPaperRequestLedger<Frame> {
   }
 }
 
-/// Everything the paper review sends to JavaScript is built here, from these types only: a request ID, numbers, a
-/// state name or a yes or no. tests/PaperReviewChecks.swift and scripts/reef-paper-check.ts hold the module to it.
+/// A bitmap that can zero its own bytes (TraceBuddyPaperPixels; a stand-in in tests/PaperReviewChecks.swift).
+protocol TraceBuddyWipeable: AnyObject {
+  func wipe()
+}
+
+/// The parts of the page-only preview a grown-up must have on screen before the crop can be confirmed.
+enum TraceBuddyPaperPart: String, CaseIterable {
+  case page, top, right, bottom, left
+}
+
+/// The ledger and every bitmap it holds. Whatever a request, crop or preview drops is wiped here, on every path: end
+/// (cancel, retake, source change, Finish, failure), a replacing request, a refused photo, a new crop, resigning
+/// active and the background. The store only adds UIKit around it. A confirmation counts only for the exact preview
+/// version whose page and four edges the views reported drawing for that crop.
+struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
+  private(set) var ledger: TraceBuddyPaperRequestLedger<Frame>
+  private(set) var preview: (id: String, revision: Int, version: String, pixels: Frame, shown: Set<TraceBuddyPaperPart>)?
+
+  init(appActive: Bool) {
+    ledger = TraceBuddyPaperRequestLedger(appActive: appActive)
+  }
+
+  var appActive: Bool { ledger.appActive }
+  func isCurrent(_ id: String) -> Bool { ledger.isCurrent(id) }
+  func mayCapture(_ id: String, from source: TraceBuddyPaperSource) -> Bool { ledger.mayCapture(id, from: source) }
+
+  /// A new request. Returns the ID of the one it replaced, whose bitmaps are already wiped.
+  mutating func begin(id: String, source: TraceBuddyPaperSource) -> (id: String?, ended: String?) {
+    let (opened, ended) = ledger.begin(id: id, source: source)
+    wipe(ended)
+    return (opened, ended?.id)
+  }
+
+  @discardableResult
+  mutating func end(_ id: String) -> Bool {
+    guard let ended = ledger.end(id) else { return false }
+    wipe(ended)
+    return true
+  }
+
+  /// False: too late or not wanted, and the frame is already wiped.
+  mutating func deposit(_ id: String, from source: TraceBuddyPaperSource, frame: Frame) -> Bool {
+    guard ledger.deposit(id, from: source, frame: frame) else {
+      frame.wipe()
+      return false
+    }
+    return true
+  }
+
+  func frame(_ id: String) -> Frame? { appActive ? ledger.frame(id) : nil }
+
+  mutating func setCrop(_ id: String, revision: Int, quad: TraceBuddyPaperQuad) -> Bool {
+    guard ledger.setCrop(id, revision: revision, quad: quad) else { return false }
+    dropPreview()
+    return true
+  }
+
+  /// The page-only preview of exactly this crop revision and its version, made once by `make`. Nil for any other.
+  mutating func preview(_ id: String, revision: Int, version: () -> String, make: (Frame, TraceBuddyPaperQuad) -> Frame?) -> (pixels: Frame, version: String)? {
+    guard appActive, let quad = ledger.quad(id, revision: revision), let frame = ledger.frame(id) else { return nil }
+    if let preview, preview.id == id, preview.revision == revision { return (preview.pixels, preview.version) }
+    dropPreview()
+    guard let pixels = make(frame, quad) else { return nil }
+    let made = version()
+    preview = (id, revision, made, pixels, [])
+    return (pixels, made)
+  }
+
+  /// A view drew `part` of this preview version.
+  mutating func displayed(_ id: String, revision: Int, version: String, part: TraceBuddyPaperPart) {
+    guard appActive, let current = preview, current.id == id, current.revision == revision, current.version == version else { return }
+    preview?.shown.insert(part)
+  }
+
+  /// A view stopped drawing `part`.
+  mutating func hidden(_ id: String, part: TraceBuddyPaperPart) {
+    guard preview?.id == id else { return }
+    preview?.shown.remove(part)
+  }
+
+  /// The grown-up's hold, for the exact corners, revision and preview version that is on screen in full.
+  mutating func confirm(_ id: String, revision: Int, quad: TraceBuddyPaperQuad, version: String) -> Bool {
+    guard let current = preview, current.id == id, current.revision == revision, current.version == version,
+          current.shown == Set(TraceBuddyPaperPart.allCases) else { return false }
+    return ledger.confirm(id, revision: revision, quad: quad)
+  }
+
+  func confirmed(_ id: String) -> Int? { ledger.confirmed(id) }
+
+  mutating func beginPrompt(_ id: String) -> Bool { ledger.beginPrompt(id) }
+  mutating func promptAnswered(_ id: String) -> Bool { ledger.promptAnswered(id) }
+
+  /// The request this ended, already wiped. The preview is wiped either way: nothing stays drawable while inactive.
+  mutating func resignedActive() -> String? {
+    let ended = ledger.resignedActive()
+    wipe(ended)
+    dropPreview()
+    return ended?.id
+  }
+
+  mutating func becameActive() { ledger.becameActive() }
+
+  mutating func enteredBackground() -> String? {
+    let ended = ledger.enteredBackground()
+    wipe(ended)
+    dropPreview()
+    return ended?.id
+  }
+
+  private mutating func wipe(_ request: TraceBuddyPaperRequest<Frame>?) {
+    guard let request else { return }
+    request.frame?.wipe()
+    if preview?.id == request.id { dropPreview() }
+  }
+
+  private mutating func dropPreview() {
+    preview?.pixels.wipe()
+    preview = nil
+  }
+}
+
+/// Everything the paper review sends to JavaScript is built here, from these types only: a request or preview ID,
+/// numbers, a state name or a yes or no. tests/PaperReviewChecks.swift and scripts/reef-paper-check.ts hold the module to it.
 enum TraceBuddyPaperBridge {
   static func capture(id: String, width: Int, height: Int) -> [String: Any] {
     ["requestId": id, "width": width, "height": height]
@@ -172,8 +293,11 @@ enum TraceBuddyPaperBridge {
     ["requestId": id, "x": Double(rect.minX), "y": Double(rect.minY), "width": Double(rect.width), "height": Double(rect.height)]
   }
 
-  static func viewState(id: String, state: String) -> [String: Any] {
-    ["requestId": id, "state": state]
+  /// A part's state for one crop revision. `preview` names the preview version it drew, only while showing.
+  static func viewState(id: String, part: String, revision: Int, state: String, preview: String?) -> [String: Any] {
+    var payload: [String: Any] = ["requestId": id, "part": part, "revision": revision, "state": state]
+    if let preview { payload["preview"] = preview }
+    return payload
   }
 
   /// True when every value is a request ID, a finite number, a bool or a short state word.
@@ -181,7 +305,8 @@ enum TraceBuddyPaperBridge {
     payload.allSatisfy { key, value in
       switch value {
       case let text as String:
-        return key == "requestId" ? UUID(uuidString: text)?.uuidString == text : text.range(of: "^[a-z]{1,16}$", options: .regularExpression) != nil
+        let isID = key == "requestId" || key == "preview"
+        return isID ? UUID(uuidString: text)?.uuidString == text : text.range(of: "^[a-z]{1,16}$", options: .regularExpression) != nil
       case let number as Double: return number.isFinite
       case is Int, is Bool: return true
       default: return false

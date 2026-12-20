@@ -20,7 +20,8 @@ import { CornerHandles, CornerMarks, LoupeRim } from '../sideFit/FitOverlay'
 import { frameToView, insideFrame, loupe, loupeCenter, viewToFrame } from '../sideFit/sideFitGeometry'
 import type { Rect } from '../sideFit/sideFitGeometry'
 import { takePaperEntry } from './paperEntry'
-import { readImageFrame, readViewState } from './paperReviewContract'
+import { previewFailed, readImageFrame, readViewState, shownPreview } from './paperReviewContract'
+import type { PaperViewReport } from './paperReviewContract'
 import { PaperReviewFlow, returnsToPlay } from './paperReviewModel'
 import type { CameraEvent, PaperEnd, PaperGesture, PaperReviewState, Point } from './paperReviewModel'
 import { createPaperReviewPort, onPaperReviewEnded, paperSyntheticAllowed } from './paperReviewNative'
@@ -61,7 +62,8 @@ export default function PaperReviewScreen() {
   const [overlay, setOverlay] = useState<Size | null>(null)
   const [drag, setDrag] = useState<Drag | null>(null)
   const [cornerProblem, setCornerProblem] = useState(false)
-  const [pageFailed, setPageFailed] = useState<string | null>(null)
+  // The latest report from each review part, per request.
+  const [reports, setReports] = useState<PaperViewReport[]>([])
   const held = useRef<{ index: number; grab: Point } | null>(null)
 
   const leave = useCallback(() => {
@@ -107,6 +109,19 @@ export default function PaperReviewScreen() {
   useEffect(() => {
     if (spoken) AccessibilityInfo.announceForAccessibility(spoken)
   }, [spoken])
+
+  // The hold wakes only once the page and all four edges show one preview version of this exact crop.
+  const review = state.step === 'review' ? state : null
+  const shown = review ? shownPreview(reports, review.requestId, review.crop.revision) : null
+  useEffect(() => {
+    if (review && shown && review.preview !== shown) flow?.previewShown(review.requestId, review.crop.revision, shown)
+  }, [flow, review, shown])
+
+  function report({ nativeEvent }: { nativeEvent: unknown }) {
+    const read = readViewState(nativeEvent)
+    if (!read) return
+    setReports((list) => [...list.filter((other) => other.requestId === read.requestId && other.part !== read.part), read])
+  }
 
   const contentWidth = Math.max(1, Math.min(760, window.width - insets.left - insets.right - 2 * theme.space.lg))
   const roomHeight = Math.max(220, (window.height - insets.top - insets.bottom) * 0.66)
@@ -209,6 +224,10 @@ export default function PaperReviewScreen() {
             </View>
           })}
         </View>
+        {paperSyntheticAllowed && (
+          <Button label={state.source === 'synthetic' ? 'Use the camera' : 'Use a test page'} target="adult" variant="secondary"
+            onPress={() => flow?.changeSource(state.source === 'synthetic' ? 'camera' : 'synthetic')} />
+        )}
         {cancelButton}
       </>
       case 'opening':
@@ -265,7 +284,7 @@ export default function PaperReviewScreen() {
         const center = drag && loupeCenter(drag.finger, view)
         return <>
           <Text variant="heading" accessibilityRole="header">Fit the corners to the page</Text>
-          <Text tone="muted">Drag each corner onto a corner of the paper. Only what is inside is kept.</Text>
+          <Text tone="muted">Drag each corner onto a corner of the paper. The preview shows what is inside the corners.</Text>
           <View style={[styles.frame, view]} onLayout={({ nativeEvent }: LayoutChangeEvent) => setOverlay(nativeEvent.layout)}>
             <TraceBuddyPaperReviewView requestId={state.requestId} part="frame" style={StyleSheet.absoluteFill}
               loupe={drag && center ? { x: drag.at.x, y: drag.at.y, centerX: center.x, centerY: center.y, radius: loupe.radius, zoom: loupe.zoom } : null}
@@ -313,14 +332,11 @@ export default function PaperReviewScreen() {
         const page = { width: pageWidth, height: pageWidth / aspect }
         const strip = { width: Math.min(contentWidth, pageWidth * 2.5), height: edgeDepth }
         const column = { width: edgeDepth, height: page.height * 2 }
-        const failed = pageFailed === `${state.requestId}|${crop.revision}`
+        const failed = previewFailed(reports, state.requestId, crop.revision)
         const part = (name: PaperReviewPart, label: string, style: ViewStyle) => (
           <View key={name} style={[styles.frame, style]} accessible accessibilityRole="image" accessibilityLabel={label}>
             <TraceBuddyPaperReviewView requestId={state.requestId} part={name} revision={crop.revision} style={StyleSheet.absoluteFill}
-              onReviewState={name === 'page' ? ({ nativeEvent }) => {
-                const read = readViewState(nativeEvent)
-                if (read?.state === 'failed') setPageFailed(`${read.requestId}|${crop.revision}`)
-              } : undefined} />
+              onReviewState={report} />
           </View>
         )
         if (state.step === 'approved') return <>
@@ -340,7 +356,8 @@ export default function PaperReviewScreen() {
             {part(edges[2].part, edges[2].label, column)}
             {part(edges[3].part, edges[3].label, column)}
           </View>
-          <PaperHold label="Use this page" glyph={CheckIcon} disabled={state.confirming || failed} onGesture={confirm} />
+          {!state.preview && !failed && <Text tone="muted" accessibilityLiveRegion="polite">Getting the page ready…</Text>}
+          <PaperHold label="Use this page" glyph={CheckIcon} disabled={state.confirming || failed || !state.preview} onGesture={confirm} />
           <Button label="Move the corners" target="adult" variant="secondary" disabled={state.confirming} onPress={() => flow?.adjust()} />
           {retakeButton}
           {cancelButton}

@@ -42,7 +42,14 @@ final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
   }
 
   func setRequestId(_ id: String) { guard requestId != id else { return }; requestId = id; refresh() }
-  func setPart(_ name: String) { part = Part(rawValue: name) ?? .frame; refresh() }
+  func setPart(_ name: String) {
+    let next = Part(rawValue: name) ?? .frame
+    guard next != part else { return }
+    // The part this view drew before is no longer on screen.
+    if !requestId.isEmpty, let shown = TraceBuddyPaperPart(rawValue: part.rawValue) { store.hidden(requestId, part: shown) }
+    part = next
+    refresh()
+  }
   func setRevision(_ value: Int) { guard revision != value else { return }; revision = value; refresh() }
   func setLoupe(_ value: TraceBuddyLoupeSpot?) { guard spot != value else { return }; spot = value; refresh() }
 
@@ -56,42 +63,49 @@ final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
     refresh()
   }
 
-  /// Draw what is current now, or nothing.
+  /// Draw what is current now, or nothing. A page or edge needs its crop revision (revision 0 is "not set yet": props
+  /// arrive one at a time) and reports the preview version it drew, so a confirmation can name what was seen.
   func refresh() {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     defer { CATransaction.commit() }
     // The store hears willResignActive before applicationState changes.
-    guard window != nil, store.appActive else { return clear("concealed") }
+    guard window != nil, store.appActive, bounds.width > 0, bounds.height > 0 else { return clear("concealed") }
     guard !requestId.isEmpty, store.isCurrent(requestId) else { return clear("missing") }
-    let pixels = part == .frame ? store.frame(requestId) : store.page(requestId, revision: revision)
-    guard let pixels else { return clear(part == .frame ? "missing" : "failed") }
-    let size = CGSize(width: pixels.width, height: pixels.height)
-    picture.contents = pixels.image
-    switch part {
-    case .frame:
-      let rect = Self.fit(size, in: bounds)
+    if part == .frame {
+      guard let pixels = store.frame(requestId) else { return clear("missing") }
+      let rect = Self.fit(CGSize(width: pixels.width, height: pixels.height), in: bounds)
+      picture.contents = pixels.image
       picture.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
       picture.frame = rect
       placeLoupe(pixels, picture: rect)
       emitFrame(rect)
-    case .page:
+      return emitState("showing", preview: nil)
+    }
+    guard revision > 0 else { return clear("waiting") }
+    guard let (pixels, version) = store.page(requestId, revision: revision), let shown = TraceBuddyPaperPart(rawValue: part.rawValue) else {
+      return clear("failed")
+    }
+    let size = CGSize(width: pixels.width, height: pixels.height)
+    picture.contents = pixels.image
+    loupe.isHidden = true
+    if part == .page {
       picture.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
       picture.frame = Self.fit(size, in: bounds)
-      loupe.isHidden = true
-    case .top, .bottom, .left, .right:
+    } else {
       picture.contentsRect = Self.band(part, page: size, view: bounds.size)
       picture.frame = bounds
-      loupe.isHidden = true
     }
-    emitState("showing")
+    store.displayed(requestId, revision: revision, version: version, part: shown)
+    emitState("showing", preview: version)
   }
 
   private func clear(_ state: String) {
     picture.contents = nil
     loupePicture.contents = nil
     loupe.isHidden = true
-    emitState(state)
+    if !requestId.isEmpty, let shown = TraceBuddyPaperPart(rawValue: part.rawValue) { store.hidden(requestId, part: shown) }
+    emitState(state, preview: nil)
   }
 
   private func placeLoupe(_ pixels: TraceBuddyPaperPixels, picture rect: CGRect) {
@@ -130,12 +144,12 @@ final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
     }
   }
 
-  private func emitState(_ state: String) {
+  private func emitState(_ state: String, preview: String?) {
     guard !requestId.isEmpty else { return }
-    let key = "\(requestId)|\(state)"
+    let key = "\(requestId)|\(part.rawValue)|\(revision)|\(state)|\(preview ?? "")"
     guard key != lastState else { return }
     lastState = key
-    onReviewState(TraceBuddyPaperBridge.viewState(id: requestId, state: state))
+    onReviewState(TraceBuddyPaperBridge.viewState(id: requestId, part: part.rawValue, revision: revision, state: state, preview: preview))
   }
 
   private func emitFrame(_ rect: CGRect) {

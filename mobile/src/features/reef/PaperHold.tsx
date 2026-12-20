@@ -10,9 +10,12 @@ import { useReduceMotion } from '../../ui/useReduceMotion'
 import { paperHoldMs } from './paperReviewModel'
 import type { PaperGesture } from './paperReviewModel'
 
+const paperHoldHint = 'Grown-ups: touch and hold. With VoiceOver, double-tap.'
+
 /**
  * A grown-up's deliberate hold for the paper review. It reports what happened, measured here (a tap, a hold and how
- * long, or the activate action that VoiceOver, Switch Control and keyboards use) and the flow decides: a tap never counts.
+ * long, or the accessible activation that VoiceOver's double-tap, its actions rotor, Switch Control and keyboards use) and
+ * the flow decides: a tap never counts.
  */
 export function PaperHold({ label, glyph, disabled, onGesture }: {
   label: string
@@ -27,10 +30,12 @@ export function PaperHold({ label, glyph, disabled, onGesture }: {
 
   return (
     <Pressable
-      accessibilityRole="button" accessibilityLabel={label} accessibilityHint="Grown-ups: touch and hold."
+      accessibilityRole="button" accessibilityLabel={label} accessibilityHint={paperHoldHint}
       accessibilityState={{ disabled: Boolean(disabled) }}
       accessibilityActions={disabled ? [] : [{ name: 'activate', label }]}
       onAccessibilityAction={({ nativeEvent }) => { if (!disabled && nativeEvent.actionName === 'activate') onGesture({ kind: 'accessibility' }) }}
+      // VoiceOver's double-tap (accessibilityActivate) comes here on iOS, not to onPress or the rotor action.
+      onAccessibilityTap={() => { if (!disabled) onGesture({ kind: 'accessibility' }) }}
       disabled={disabled} delayLongPress={paperHoldMs}
       onPressIn={() => {
         pressedAt.current = Date.now()

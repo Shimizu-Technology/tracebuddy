@@ -1,5 +1,6 @@
 @preconcurrency import AVFoundation
 import Foundation
+import ImageIO
 
 /// Something that runs a camera session: the ordinary preview (TraceBuddyCameraView) or the private AR view.
 @MainActor
@@ -128,6 +129,7 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
   private var hasDevice = true
   private var liveGeneration: Int?
   private var captures: [Int64: TraceBuddyPhotoCapture] = [:]
+  private var paperCaptures: [Int64: TraceBuddyPaperPhotoCapture] = [:]
   // Side fitting's frames, for its loupe (#114) and upright page (#115): attached to this same session only for a run
   // that asked for them.
   private var frames: TraceBuddySideFitFrames?
@@ -309,8 +311,10 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
     }
   }
 
-  /// A still for the grown-up paper review (#128), decoded into memory and never written anywhere: unlike `capture`
-  /// there is no file. Same run and revision checks; a still that loses them is zeroed instead of returned.
+  /// A still for the grown-up paper review (#128), never encoded and never written anywhere: unlike `capture` there is
+  /// no file and no codec. The photo arrives uncompressed and TraceBuddyPaperPhotoCapture copies it upright into a
+  /// bitmap of our own and zeroes the framework's buffer at once. Same run and revision checks as `capture`; a still
+  /// that loses them, or a capture that fails, is zeroed instead of returned.
   func captureFrame(generation: Int, revision: Int, orientation: AVCaptureVideoOrientation,
                     completion: @escaping @Sendable (Result<TraceBuddyPaperPixels, TraceBuddyCaptureError>) -> Void) {
     queue.async {
@@ -318,28 +322,30 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
         return completion(.failure(.notRunning))
       }
       guard revision == self.runs.stillRevision else { return completion(.failure(.stale)) }
+      // Without an uncompressed format there is no way to keep the still out of a codec: refuse.
+      guard self.photoOutput.availablePhotoPixelFormatTypes.contains(kCVPixelFormatType_32BGRA) else {
+        return completion(.failure(.failed))
+      }
       if let connection = self.photoOutput.connection(with: .video), connection.isVideoOrientationSupported {
         connection.videoOrientation = orientation
       }
-      // No embedded thumbnail and no preview image: the encoded still is the only copy, and only in memory.
-      let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg, AVVideoCompressionPropertiesKey: [AVVideoQualityKey: 0.92]])
+      let settings = AVCapturePhotoSettings(format: [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA])
       let id = settings.uniqueID
-      let delegate = TraceBuddyPhotoCapture { data in
+      let delegate = TraceBuddyPaperPhotoCapture { pixels in
         self.queue.async {
           defer {
-            self.captures[id] = nil
+            self.paperCaptures[id] = nil
             self.drain.leave()
           }
-          guard revision == self.runs.stillRevision, self.liveGeneration == generation else { return completion(.failure(.stale)) }
-          guard let data, let pixels = TraceBuddyPaperPixels.decode(data) else { return completion(.failure(.failed)) }
-          guard revision == self.runs.stillRevision else {
+          guard let pixels else { return completion(.failure(.failed)) }
+          guard revision == self.runs.stillRevision, self.liveGeneration == generation else {
             pixels.wipe()
             return completion(.failure(.stale))
           }
           completion(.success(pixels))
         }
       }
-      self.captures[id] = delegate
+      self.paperCaptures[id] = delegate
       self.drain.enter()
       self.photoOutput.capturePhoto(with: settings, delegate: delegate)
     }
@@ -412,5 +418,37 @@ private final class TraceBuddyPhotoCapture: NSObject, AVCapturePhotoCaptureDeleg
 
   func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
     finished(error == nil ? data : nil)
+  }
+}
+
+/// The paper review's still (#128). The uncompressed buffer is copied into a TraceBuddyPaperPixels and zeroed the
+/// moment it arrives, on every path; an error after that zeroes the copy too. Only the copy is ever handed on.
+private final class TraceBuddyPaperPhotoCapture: NSObject, AVCapturePhotoCaptureDelegate, @unchecked Sendable {
+  private var pixels: TraceBuddyPaperPixels?
+  private let finished: @Sendable (TraceBuddyPaperPixels?) -> Void
+
+  init(finished: @escaping @Sendable (TraceBuddyPaperPixels?) -> Void) {
+    self.finished = finished
+  }
+
+  func photoOutput(_ output: AVCapturePhotoOutput, didFinishProcessingPhoto photo: AVCapturePhoto, error: Error?) {
+    guard let buffer = photo.pixelBuffer else { return }
+    let raw = photo.metadata[kCGImagePropertyOrientation as String] as? UInt32
+    let taken = TraceBuddyPaperPixels.take(buffer, orientation: raw.flatMap(CGImagePropertyOrientation.init(rawValue:)) ?? .up)
+    if error == nil, pixels == nil {
+      pixels = taken
+    } else {
+      taken?.wipe()
+    }
+  }
+
+  func photoOutput(_ output: AVCapturePhotoOutput, didFinishCaptureFor resolvedSettings: AVCaptureResolvedPhotoSettings, error: Error?) {
+    let result = pixels
+    pixels = nil
+    if error != nil {
+      result?.wipe()
+      return finished(nil)
+    }
+    finished(result)
   }
 }

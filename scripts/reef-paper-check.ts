@@ -7,7 +7,7 @@ import { PaperReviewFlow, defaultQuad, isDeliberate, paperEntryAllowed, paperHol
 import type {
   PaperAccess, PaperCapture, PaperEnd, PaperGesture, PaperReviewPort, PaperReviewState, PaperSource, Quad,
 } from '../mobile/src/features/reef/paperReviewModel.ts'
-import { loadHookModule } from './paper-hook-harness.ts'
+import { createHookRuntime, loadHookModule } from './paper-hook-harness.ts'
 
 // The grown-up paper review (#128). The flow runs against an in-memory synthetic port in place of the camera and the
 // native store: it keeps a synthetic "photo" per request the way TraceBuddyPaperReviewStore does, zeroes it when the
@@ -31,7 +31,7 @@ const voiceOver: PaperGesture = { kind: 'accessibility' }
 /** The native store, in memory. Photos are synthetic pixel buffers that `end` zeroes. */
 class SyntheticPort implements PaperReviewPort {
   calls: string[] = []
-  current: { id: string; source: PaperSource; photo?: Uint8Array; revision: number; quad?: string; confirmed?: number } | null = null
+  current: { id: string; source: PaperSource; photo?: Uint8Array; revision: number; quad?: string; confirmed?: number; preview?: string } | null = null
   /** Every photo ever made, to prove each was zeroed. */
   photos: Uint8Array[] = []
   ended: { id: string; reason: PaperEnd }[] = []
@@ -101,10 +101,18 @@ class SyntheticPort implements PaperReviewPort {
     request.revision = revision
     request.quad = JSON.stringify(quad)
     request.confirmed = undefined
+    request.preview = undefined
     return true
   }
 
-  async confirmCrop(requestId: string, revision: number, quad: Quad) {
+  /** The native views drew the current crop's page and four edges: this version is on screen. */
+  showPreview() {
+    const request = this.current!
+    request.preview = `00000000-0000-4000-9000-${String(++this.next).padStart(12, '0')}`
+    return { requestId: request.id, revision: request.revision, preview: request.preview }
+  }
+
+  async confirmCrop(requestId: string, revision: number, quad: Quad, preview: string) {
     this.calls.push(`confirm:${revision}`)
     if (this.confirms) {
       const gate = deferred<void>()
@@ -112,7 +120,8 @@ class SyntheticPort implements PaperReviewPort {
       await gate.promise
     }
     const request = this.current
-    if (!request || request.id !== requestId || request.revision !== revision || request.quad !== JSON.stringify(quad)) return false
+    if (!request || request.id !== requestId || request.revision !== revision || request.quad !== JSON.stringify(quad)
+      || !request.preview || request.preview !== preview) return false
     request.confirmed = revision
     return true
   }
@@ -163,6 +172,14 @@ async function toReview(flow: PaperReviewFlow) {
   assert.equal(flow.state.step, 'crop')
   flow.checkPage()
   assert.equal(flow.state.step, 'review')
+  show(flow)
+}
+
+/** What the screen does once all five native parts report the same preview version. */
+function show(flow: PaperReviewFlow) {
+  const { requestId, revision, preview } = (flow as unknown as { deps: { port: SyntheticPort } }).deps.port.showPreview()
+  flow.previewShown(requestId, revision, preview)
+  assert.ok(flow.state.step === 'review' && flow.state.preview === preview)
 }
 
 async function toApproved(flow: PaperReviewFlow) {
@@ -237,6 +254,7 @@ async function toApproved(flow: PaperReviewFlow) {
   flow.capture()
   await settle()
   flow.checkPage()
+  show(flow)
   assert.equal(flow.confirmCrop(tap), false)
   assert.equal(flow.confirmCrop({ kind: 'hold', heldMs: paperHoldMs - 1 }), false)
   assert.equal(flow.state.step, 'review')
@@ -265,6 +283,7 @@ async function toApproved(flow: PaperReviewFlow) {
 
   // A corner move while a confirmation is on its way: the late answer is for the old crop and is dropped.
   flow.checkPage()
+  show(flow)
   port.confirms = []
   assert.ok(flow.confirmCrop(hold))
   assert.equal(flow.moveCorner(1, { x: 0.85, y: 0.1 }), false, 'corners hold still while confirming')
@@ -278,6 +297,7 @@ async function toApproved(flow: PaperReviewFlow) {
   // Adjusting from a fresh review and editing: a stale confirmation for revision 2 can't come back.
   assert.ok(flow.moveCorner(1, { x: 0.85, y: 0.1 }))
   flow.checkPage()
+  show(flow)
   assert.ok(flow.confirmCrop(hold))
   const late = port.confirms[1]!
   assert.ok(flow.state.step === 'review' && flow.state.confirming)
@@ -293,6 +313,160 @@ async function toApproved(flow: PaperReviewFlow) {
   assert.equal(validQuad([{ x: 0.1, y: 0.1 }, { x: 0.2, y: 0.1 }, { x: 0.2, y: 0.2 }, { x: 0.1, y: 0.2 }]), false, 'too small to check')
   assert.equal(validQuad([defaultQuad[0], { x: 1.2, y: 0.1 }, defaultQuad[2], defaultQuad[3]]), false, 'off the photo')
   title('editing the crop clears both approvals, and a confirmation for an earlier crop is dropped')
+}
+
+// 3b. Nothing is confirmed that hasn't been seen: the hold needs the preview version native code drew in full for
+//     this exact crop, and native code checks that same version.
+{
+  const { flow, port } = setup()
+  await toCamera(flow)
+  flow.capture()
+  await settle()
+  flow.checkPage()
+  assert.ok(flow.state.step === 'review' && flow.state.preview === null)
+  assert.equal(flow.confirmCrop(hold), false, 'no preview on screen yet')
+  assert.ok(!port.calls.some((call) => call.startsWith('confirm')), 'native code is never asked')
+  const shown = port.showPreview()
+  flow.previewShown('00000000-0000-4000-8000-000000000999', shown.revision, shown.preview)
+  flow.previewShown(shown.requestId, shown.revision + 1, shown.preview)
+  flow.previewShown(shown.requestId, shown.revision, '')
+  assert.ok(flow.state.step === 'review' && flow.state.preview === null, 'another request’s or revision’s preview doesn’t count')
+  flow.previewShown(shown.requestId, shown.revision, shown.preview)
+  assert.ok(flow.confirmCrop(hold))
+  await settle()
+  assert.equal(flow.state.step, 'approved')
+
+  // Back to the corners: the next review starts unseen again, even with no corner moved.
+  const again = setup()
+  await toReview(again.flow)
+  again.flow.adjust()
+  again.flow.checkPage()
+  assert.ok(again.flow.state.step === 'review' && again.flow.state.preview === null)
+  assert.equal(again.flow.confirmCrop(hold), false)
+
+  // Native code holds to the version: one the views didn't draw is refused.
+  const stale = setup()
+  await toReview(stale.flow)
+  stale.port.current!.preview = '00000000-0000-4000-9000-000000000999'
+  assert.ok(stale.flow.confirmCrop(hold))
+  await settle()
+  assert.deepEqual(stale.flow.state, { step: 'ended', reason: 'failed' }, 'a mismatched preview never approves')
+
+  // The screen: all five parts must report one version of this request and revision; a failure that recovers counts.
+  const id = '8F14E45F-CEEA-467A-9575-1A1B2C3D4E5F'
+  const v1 = '11111111-1111-4111-8111-111111111111'
+  const v2 = '22222222-2222-4222-8222-222222222222'
+  const reportOf = (part: contract.PaperViewPart, state: contract.PaperViewState, revision = 3, preview?: string): contract.PaperViewReport =>
+    ({ requestId: id, part, revision, state, ...(preview ? { preview } : {}) })
+  const allShowing = contract.previewParts.map((part) => reportOf(part, 'showing', 3, v1))
+  assert.equal(contract.shownPreview(allShowing, id, 3), v1)
+  assert.equal(contract.shownPreview(allShowing.slice(1), id, 3), null, 'the page isn’t reported')
+  assert.equal(contract.shownPreview(allShowing, id, 2), null, 'another revision')
+  assert.equal(contract.shownPreview([...allShowing, reportOf('left', 'showing', 3, v2)], id, 3), null, 'mixed versions')
+  assert.equal(contract.shownPreview([...allShowing, reportOf('top', 'concealed')], id, 3), null, 'a part that went away')
+  const recovered = [reportOf('page', 'waiting', 0), reportOf('page', 'failed'), ...allShowing]
+  assert.equal(contract.previewFailed(recovered, id, 3), false, 'failed, then showing: not failed any more')
+  assert.equal(contract.shownPreview(recovered, id, 3), v1, 'and the hold wakes')
+  assert.equal(contract.previewFailed([...allShowing, reportOf('page', 'failed')], id, 3), true)
+  // The screen keeps the hold asleep until then and feeds the model only what shownPreview found.
+  const screen = read('mobile/src/features/reef/PaperReviewScreen.tsx')
+  assert.match(screen, /disabled=\{state\.confirming \|\| failed \|\| !state\.preview\}/)
+  assert.match(screen, /const shown = review \? shownPreview\(reports, review\.requestId, review\.crop\.revision\) : null/)
+  assert.equal((screen.match(/onReviewState=\{report\}/g) ?? []).length, 1, 'every page and edge view reports')
+  title('a crop can be confirmed only for the preview version drawn in full for it')
+}
+
+// 3c. Retake while a confirmation is on its way ends the request at once; the late answer approves nothing.
+{
+  const { flow, port } = setup()
+  await toReview(flow)
+  const first = flow.requestId!
+  port.confirms = []
+  assert.ok(flow.confirmCrop(hold))
+  const pending = port.confirms[0]!
+  port.confirms = null
+  flow.retake()
+  assert.ok(flow.state.step === 'check' && flow.state.after === 'retake', 'Retake works while confirming')
+  assert.deepEqual(port.ended.at(-1), { id: first, reason: 'canceled' })
+  assert.ok(port.allErasedExcept(undefined))
+  pending.resolve()
+  await settle()
+  assert.equal(flow.state.step, 'check', 'the late confirmation changes nothing')
+  title('Retake while confirming ends the request, and the late confirmation is dropped')
+}
+
+// 3d. Finish ends the request and erases the photo, like every other way out.
+{
+  const { flow, port } = setup()
+  await toApproved(flow)
+  const id = flow.requestId!
+  flow.finish()
+  assert.deepEqual(flow.state, { step: 'ended', reason: 'done' })
+  assert.ok(returnsToPlay(flow.state))
+  assert.deepEqual(port.ended.at(-1), { id, reason: 'done' }, 'native code was told')
+  assert.equal(port.current, null, 'no request left')
+  assert.ok(port.allErasedExcept(undefined), 'the photo is zeroed')
+  title('Finish ends the request and erases the photo')
+}
+
+// 3e. Development builds: the test page is chosen during the question, before any camera permission, and still
+//     needs the grown-up's answer for that source.
+{
+  const { flow, port } = setup()
+  port.access = 'denied'
+  flow.open(hold)
+  const before = flow.state
+  flow.changeSource('synthetic')
+  assert.ok(flow.state.step === 'check' && flow.state.source === 'synthetic' && flow.state.after === 'source')
+  assert.notEqual(flow.state, before, 'a new question')
+  flow.changeSource('synthetic')
+  assert.ok(flow.state.step === 'check' && flow.state.source === 'synthetic')
+  assert.ok(!port.calls.includes('begin'), 'nothing opens before the answer')
+  wrongAnswer(flow)
+  assert.ok(!port.calls.includes('begin'))
+  rightAnswer(flow)
+  await settle()
+  assert.ok(flow.state.step === 'camera' && flow.state.source === 'synthetic', 'the test page is ready')
+  assert.ok(!port.calls.includes('access'), 'with camera access denied, no permission is asked')
+  flow.capture()
+  await settle()
+  assert.equal(flow.state.step, 'crop')
+  const screen = read('mobile/src/features/reef/PaperReviewScreen.tsx')
+  const check = screen.slice(screen.indexOf("case 'check': return"), screen.indexOf("case 'opening':"))
+  assert.match(check, /paperSyntheticAllowed && \(/, 'the question offers the test page in development builds')
+  title('the development test page is chosen before any camera permission and still needs the answer')
+}
+
+// 3f. VoiceOver: the ordinary double-tap reaches the hold as the accessible activation, as does the actions rotor.
+{
+  const runtime = createHookRuntime()
+  const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
+  const { PaperHold } = loadHookModule<typeof import('../mobile/src/features/reef/PaperHold')>('mobile/src/features/reef/PaperHold.tsx', {
+    react: runtime.React, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+    'react-native': { Pressable: 'Pressable', View: 'View', StyleSheet: { create: <T>(value: T) => value } },
+    'react-native-reanimated': {
+      __esModule: true, default: { View: 'AnimatedView' }, cancelAnimation: () => undefined, withTiming: (value: number) => value,
+      useSharedValue: () => ({ get: () => 0, set: () => undefined }), useAnimatedStyle: () => ({}),
+      Easing: { linear: 'linear' }, ReduceMotion: { Never: 'never' },
+    },
+    '../../ui/Icon': { Icon: 'Icon' }, '../../ui/Text': { Text: 'Text' },
+    '../../ui/theme': { theme: { target: {}, space: {}, radius: {}, colors: {}, pastels: {}, fontFamily: {}, opacity: {} } },
+    '../../ui/useReduceMotion': { useReduceMotion: () => false },
+    './paperReviewModel': { paperHoldMs },
+  })
+  const gestures: PaperGesture[] = []
+  const button = runtime.render(PaperHold, { label: 'Use this page', glyph: 'Check' as never, onGesture: (gesture: PaperGesture) => gestures.push(gesture) }) as unknown as
+    { props: Record<string, (event?: unknown) => void> & { accessibilityHint: string } }
+  button.props.onAccessibilityTap()
+  button.props.onAccessibilityAction({ nativeEvent: { actionName: 'activate' } })
+  button.props.onPress()
+  assert.deepEqual(gestures, [voiceOver, voiceOver, tap], 'double-tap and the rotor are accessible activations; a plain tap is a tap')
+  assert.match(button.props.accessibilityHint, /VoiceOver, double-tap/)
+  const disabled = runtime.render(PaperHold, { label: 'Use this page', glyph: 'Check' as never, disabled: true, onGesture: (gesture: PaperGesture) => gestures.push(gesture) }) as unknown as
+    { props: Record<string, () => void> }
+  disabled.props.onAccessibilityTap()
+  assert.equal(gestures.length, 3, 'nothing while disabled')
+  title('VoiceOver’s double-tap and actions rotor reach the hold as the accessible activation')
 }
 
 // 4. Retake, an interruption, backgrounding or a source change ends the request, erases the photo and needs a fresh check.
@@ -556,8 +730,15 @@ async function toApproved(flow: PaperReviewFlow) {
   assert.deepEqual(contract.readEnded({ requestId: id, reason: 'background' }), { requestId: id, reason: 'background' })
   assert.equal(contract.readEnded({ requestId: id, reason: 'replaced' }), null, 'a replaced request is JavaScript’s own doing')
   assert.equal(contract.readImageFrame({ requestId: id, x: 0, y: 1, width: 2, height: 3, image: 'data:,' }), null)
-  assert.deepEqual(contract.readViewState({ requestId: id, state: 'showing' }), { requestId: id, state: 'showing' })
-  assert.equal(contract.readViewState({ requestId: id, state: 'file:///a' }), null)
+  const preview = '11111111-1111-4111-8111-111111111111'
+  assert.deepEqual(contract.readViewState({ requestId: id, part: 'top', revision: 2, state: 'showing', preview }),
+    { requestId: id, part: 'top', revision: 2, state: 'showing', preview })
+  assert.deepEqual(contract.readViewState({ requestId: id, part: 'frame', revision: 0, state: 'showing' }), { requestId: id, part: 'frame', revision: 0, state: 'showing' })
+  assert.equal(contract.readViewState({ requestId: id, part: 'page', revision: 2, state: 'showing' }), null, 'a shown page names its preview')
+  assert.equal(contract.readViewState({ requestId: id, part: 'page', revision: 2, state: 'failed', preview }), null, 'only a shown part has one')
+  assert.equal(contract.readViewState({ requestId: id, part: 'page', revision: 2, state: 'showing', preview: 'file:///a.png' }), null)
+  assert.equal(contract.readViewState({ requestId: id, part: 'page', revision: 2, state: 'file:///a' }), null)
+  assert.equal(contract.readViewState({ requestId: id, part: 'page', revision: 1.5, state: 'waiting' }), null)
 
   // Every port answer passes a reader; the native types say `unknown` so nothing can skip one.
   const port = read('mobile/src/features/reef/paperReviewNative.ts')
@@ -589,11 +770,29 @@ async function toApproved(flow: PaperReviewFlow) {
   assert.match(view, /onReviewState\(TraceBuddyPaperBridge\.viewState\(/)
   assert.match(view, /onImageFrame\(TraceBuddyPaperBridge\.imageFrame\(/)
   assert.equal((view.match(/on(ReviewState|ImageFrame)\(/g) ?? []).length, 2)
-  // The still: decoded in memory, never handed to the ordinary Snap's file writer.
+  // The still: uncompressed, copied into an owned bitmap and zeroed, never encoded or handed to Snap's file writer.
   const coordinator = read(`${ios}TraceBuddyCameraCoordinator.swift`)
   const captureFrame = coordinator.slice(coordinator.indexOf('func captureFrame('), coordinator.indexOf('static func discard('))
-  assert.match(captureFrame, /TraceBuddyPaperPixels\.decode\(data\)/)
-  assert.doesNotMatch(captureFrame, /Self\.write|shotDirectory|\buri\b/)
+  assert.match(captureFrame, /AVCapturePhotoSettings\(format: \[kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA\]\)/)
+  assert.match(captureFrame, /availablePhotoPixelFormatTypes\.contains\(kCVPixelFormatType_32BGRA\) else \{\s*return completion\(\.failure\(\.failed\)\)/,
+    'no uncompressed format: refuse rather than use a codec')
+  assert.match(captureFrame, /TraceBuddyPaperPhotoCapture \{/)
+  assert.match(captureFrame, /guard revision == self\.runs\.stillRevision, self\.liveGeneration == generation else \{\s*pixels\.wipe\(\)/, 'a stale still is zeroed')
+  assert.doesNotMatch(captureFrame, /Self\.write|shotDirectory|\buri\b|fileDataRepresentation|AVVideoCodecKey|decode/)
+  const delegate = coordinator.slice(coordinator.indexOf('private final class TraceBuddyPaperPhotoCapture'))
+  assert.match(delegate, /TraceBuddyPaperPixels\.take\(buffer/, 'the camera buffer goes through take, which zeroes it')
+  assert.match(delegate, /if error == nil, pixels == nil \{\s*pixels = taken\s*\} else \{\s*taken\?\.wipe\(\)/, 'a failed or extra still is zeroed')
+  assert.match(delegate, /if error != nil \{\s*result\?\.wipe\(\)/, 'a failed capture zeroes what it took')
+  assert.doesNotMatch(delegate, /fileDataRepresentation|cgImageRepresentation|previewPixelBuffer/)
+  // The crop is our own interior-only resampler: Core Image would sample across the crop edge (Codex review 1).
+  const ownPixels = read(`${ios}TraceBuddyPaperPixels.swift`)
+  assert.doesNotMatch(ownPixels, /CoreImage|CIFilter|CIImage|CIContext|CGImageSource|kCGImageSource/)
+  assert.match(ownPixels, /CVPixelBufferGetBaseAddress\(buffer\) \{ memset\(base, 0, CVPixelBufferGetDataSize\(buffer\)\) \}/, 'take zeroes the camera buffer on every path')
+  // Every exit wipes through the vault (tests/PaperReviewChecks.swift exercises each one with real bitmaps).
+  const vaultStore = read(`${ios}TraceBuddyPaperReviewStore.swift`)
+  assert.match(vaultStore, /private var vault = TraceBuddyPaperVault<TraceBuddyPaperPixels>/)
+  assert.doesNotMatch(vaultStore, /ledger\./, 'the store never goes around the vault')
+  assert.match(read('package.json'), /npm run check:paper-native/)
   const cameraView = read(`${ios}TraceBuddyCameraView.swift`)
   const capturePaper = cameraView.slice(cameraView.indexOf('func capturePaper('), cameraView.indexOf('// MARK: State'))
   assert.match(capturePaper, /promise\.resolve\(TraceBuddyPaperBridge\.capture\(id: requestId/)

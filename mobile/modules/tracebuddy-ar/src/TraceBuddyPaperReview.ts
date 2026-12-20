@@ -16,7 +16,8 @@ declare class TraceBuddyPaperReviewModule extends NativeModule<{ onPaperReviewEn
   requestAccess(requestId: string): Promise<unknown>;
   loadSynthetic(requestId: string): Promise<unknown>;
   setCrop(requestId: string, revision: number, quad: number[]): Promise<unknown>;
-  confirmCrop(requestId: string, revision: number, quad: number[]): Promise<unknown>;
+  /** Only for the preview version whose page and four edges are on screen now. */
+  confirmCrop(requestId: string, revision: number, quad: number[], preview: string): Promise<unknown>;
 }
 
 const module = Platform.OS === 'ios' ? requireOptionalNativeModule<TraceBuddyPaperReviewModule>('TraceBuddyPaperReview') : null;
