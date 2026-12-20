@@ -22,11 +22,19 @@ import { outlinePaths, readOutlines } from '../mobile/src/features/sideFit/warpS
 import * as nativeCameraModule from '../mobile/src/features/paper/nativeCamera'
 import * as sideFitModel from '../mobile/src/features/sideFit/sideFitModel'
 import * as sideFitStoreModule from '../mobile/src/features/sideFit/sideFitStore'
-import { sideFitKey } from '../mobile/src/data/storageKeys'
+import { sideFitDiscardKey, sideFitKey } from '../mobile/src/data/storageKeys'
+import * as paperModelModule from '../mobile/src/features/paper/paperModel'
 import { fitArt } from '../mobile/src/features/paper/paperModel'
+import * as paperThemeModule from '../mobile/src/features/paper/paperTheme'
+import * as themeModule from '../mobile/src/ui/theme'
+import * as sideFitCopyModule from '../mobile/src/features/sideFit/sideFitCopy'
+import * as sideFitGeometryModule from '../mobile/src/features/sideFit/sideFitGeometry'
+import * as sideFitLayoutModule from '../mobile/src/features/sideFit/sideFitLayout'
+import * as sideFitPoseModule from '../mobile/src/features/sideFit/sideFitPose'
+import * as warpSvgModule from '../mobile/src/features/sideFit/warpSvg'
 import { frameReportMs } from '../mobile/src/features/sideFit/useFitReport'
 import { nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
-import { createFakeTimers, createHookRuntime, loadHookModule, ticks } from './paper-hook-harness'
+import { createFakeTimers, createHookRuntime, loadHookModule, stubbedModules, ticks } from './paper-hook-harness'
 
 // The private side fit (#114). Synthetic geometry only: real paper, lenses and hands need the devices.
 
@@ -186,6 +194,13 @@ const problemOf = (corners: Corners, optics = pose) => fitProblem(corners, optic
     assert.ok(Math.hypot(center.x - finger.x, center.y - finger.y) >= loupe.radius, `the finger at ${finger.x}, ${finger.y} doesn't cover the cross`)
   }
   assert.ok(viewToFrame({ x: 195, y: 100 }, fit).y < 0, 'a touch on the bar is off the picture, not clamped onto it')
+  // A drag carries the finger past the camera's bottom edge (#174): the loupe stays whole inside the view.
+  assert.deepEqual(loupeCenter({ x: 195, y: 520 }, { width: 390, height: 443 }), { x: 195, y: 443 - loupe.radius })
+  for (const finger of [{ x: 195, y: 520 }, { x: 10, y: 900 }, { x: 380, y: 444 }, { x: -40, y: -40 }, { x: 500, y: 30 }]) {
+    const center = loupeCenter(finger, { width: 390, height: 443 })
+    assert.ok(center.x >= loupe.radius && center.x <= 390 - loupe.radius, `the loupe for ${finger.x}, ${finger.y} is inside across`)
+    assert.ok(center.y >= loupe.radius && center.y <= 443 - loupe.radius, `the loupe for ${finger.x}, ${finger.y} is inside up and down`)
+  }
 
   // The native answer is used as it is for the size it was given for, and refitted for any other size.
   const native = { frame: { x: 0, y: 161.67, width: 390, height: 520.67 }, view: phone, fieldOfView: 71 }
@@ -214,10 +229,19 @@ const mark = (corners: readonly Point[], from = marking) => corners.reduce((draf
   assert.deepEqual(setCorner(undoCorner(four), 3, good[3], view).draft, four)
   assert.equal(undoCorner(mark([good[0]])).turn, null)
 
-  // A corner off the picture is refused by itself; the ones before it stay.
+  // A new corner off the picture means the phone has to move (#174). Every corner marked so far would then be in the
+  // wrong place, so they all go and the words say to mark all four again.
   const clipped = setCorner(three, 3, { x: 0.4, y: 1.1 }, view)
-  assert.equal(clipped.draft, three)
+  assert.deepEqual(clipped.draft, refit(three))
+  assert.deepEqual([clipped.draft.corners, clipped.draft.step, clipped.draft.turn], [[], 'mark', null])
   assert.deepEqual(clipped.problem, { reason: 'clipped', corner: 3 })
+  assert.match(problemCopy(clipped.problem!, three).line, /Raise the phone .*mark all four corners again/)
+  const first = setCorner(marking, 0, { x: -0.1, y: 0.5 }, view)
+  assert.deepEqual([first.draft, first.problem], [marking, { reason: 'clipped', corner: 0 }], 'with nothing marked, nothing to clear')
+  // Each problem that says to move the phone also says that all four corners are marked again, and how.
+  for (const problem of [{ reason: 'small' }, { reason: 'steep' }] as const) {
+    assert.match(problemCopy(problem, four).line, /tap Refit and mark all four corners again/, problem.reason)
+  }
 
   // A misplaced corner: refused with a reason, then moved. No restart, and the others don't change.
   const wrong = setCorner(three, 3, good[0], view)
@@ -232,6 +256,9 @@ const mark = (corners: readonly Point[], from = marking) => corners.reduce((draf
   assert.deepEqual([0, 2, 3].map((index) => moved.corners[index]), [0, 2, 3].map((index) => good[index]))
   const off = setCorner(four, 1, { x: 0.5, y: -0.1 }, view)
   assert.equal(off.draft, four, 'dragged off the picture: it goes back')
+  assert.deepEqual(off.problem, { reason: 'dragged', corner: 1 }, 'and the phone needn\'t move')
+  assert.doesNotMatch(problemCopy(off.problem!, four).line, /phone/)
+  assert.equal(setCorner(three, 1, { x: 0.5, y: -0.1 }, view).draft, three, 'also before the fourth: the others stay')
   const tracing: SideFitDraft = { ...four, step: 'trace' }
   assert.equal(setCorner(tracing, 1, { x: 0.5, y: 0.5 }, view).draft, tracing, 'a child\'s touch moves nothing while tracing')
 
@@ -296,7 +323,7 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
     serializeDraft({ ...four, corners: [...good.slice(0, 3), { x: 4, y: 0 }] }), serializeDraft({ ...four, size: 'a5' as PaperSize })]
   for (const raw of damaged) assert.equal(parseDraft(raw), null, `${raw}`)
 
-  const backing = { raw: null as string | null, failing: false, gate: null as Promise<void> | null }
+  const backing = { raw: null as string | null, mark: null as string | null, failing: false, draftFails: false, gate: null as Promise<void> | null }
   let chain: Promise<unknown> = Promise.resolve()
   const queue = <T>(operation: () => Promise<T>): Promise<T> => {
     const result = chain.then(operation)
@@ -307,9 +334,11 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
     read: async () => { if (backing.failing) throw new Error('disk'); return backing.raw },
     write: async (raw: string) => {
       await backing.gate
-      if (backing.failing) throw new Error('disk')
+      if (backing.failing || backing.draftFails) throw new Error('disk')
       backing.raw = raw
     },
+    readDiscarded: async () => { if (backing.failing) throw new Error('disk'); return backing.mark },
+    writeDiscarded: async (raw: string) => { if (backing.failing) throw new Error('disk'); backing.mark = raw },
   }
   const store = createSideFitStore(io, queue)
   assert.equal(await store.load(), null)
@@ -356,6 +385,61 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
   await store.save(two)
   backing.failing = true
   await assert.rejects(createSideFitStore(io, queue).load(), 'an unreadable fit is said, not passed off as none')
+  backing.failing = false
+
+  // A discard whose clearing failed (#174), then the app closes: the relaunched app doesn't bring the fit back.
+  await store.save(four)
+  backing.draftFails = true
+  assert.equal(await store.discard(), false)
+  assert.deepEqual(parseDraft(backing.raw), four, 'still on the disk')
+  assert.equal(await createSideFitStore(io, queue).load(), null, 'not after a relaunch')
+  assert.equal(await createSideFitStore(io, queue).load(), null, 'nor after another')
+  assert.equal(await store.clearAgain(), false, 'Try again while storage still fails')
+  backing.draftFails = false
+  assert.equal(await store.clearAgain(), true, 'Try again once it works')
+  assert.deepEqual([backing.raw, backing.mark], ['', ''])
+  assert.equal(await createSideFitStore(io, queue).load(), null)
+  // The record that asked for the clearing doesn't clear a fit made afterwards.
+  await store.save(two)
+  assert.deepEqual(await createSideFitStore(io, queue).load(), two)
+  // A relaunch that finds the clearing still to do does it itself, and a new fit after that is kept.
+  backing.draftFails = true
+  await store.discard()
+  backing.draftFails = false
+  const relaunched = createSideFitStore(io, queue)
+  assert.equal(await relaunched.load(), null)
+  assert.deepEqual([backing.raw, backing.mark], ['', ''])
+  assert.equal(await relaunched.save(four), true)
+  assert.deepEqual(await createSideFitStore(io, queue).load(), four)
+  // A new fit saved over a failed discard replaces it, and isn't cleared at the next launch.
+  backing.draftFails = true
+  await store.discard()
+  backing.draftFails = false
+  assert.equal(await store.save(two), true)
+  assert.equal(await store.clearAgain(), true, 'nothing left to clear')
+  assert.deepEqual(await createSideFitStore(io, queue).load(), two)
+
+  // Review round 1 (#175): a discard that arrives while a save is still taking the discarded record back. That save
+  // doesn't count as kept: the discard's clearing comes right after it.
+  {
+    const disk = { raw: null as string | null, mark: '1' as string | null, gate: null as Promise<void> | null }
+    const slow = createSideFitStore({
+      read: async () => disk.raw,
+      write: async (raw) => { disk.raw = raw },
+      readDiscarded: async () => disk.mark,
+      writeDiscarded: async (raw) => { await disk.gate; disk.mark = raw },
+    }, queue)
+    let release!: () => void
+    disk.gate = new Promise((resolve) => { release = resolve })
+    const saving = slow.save(four)
+    await ticks(2)
+    const discarding = slow.discard()
+    disk.gate = null
+    release()
+    assert.equal(await saving, false, 'a save overtaken by a discard is not reported as kept')
+    assert.equal(await discarding, true)
+    assert.deepEqual([disk.raw, disk.mark], ['', ''])
+  }
 }
 
 // 7b. The same store over the real settings storage. Delete all wins over anything this app still has in memory.
@@ -367,6 +451,8 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
     const store = createSideFitStore({
       read: () => native.readLocalSettingInQueue(sideFitKey),
       write: async (raw) => { if (!await native.writeLocalSettingInQueue(sideFitKey, raw)) throw new Error('not saved') },
+      readDiscarded: () => native.readLocalSettingInQueue(sideFitDiscardKey),
+      writeDiscarded: async (raw) => { if (!await native.writeLocalSettingInQueue(sideFitDiscardKey, raw)) throw new Error('not saved') },
     }, native.queueSettingsOperation)
     return { store, deleteAll: () => native.previousWorkStorage.queuePreviousWorkWrite(() => native.previousWorkStorage.clearAllSessionsInQueue()) }
   }
@@ -415,6 +501,22 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
   env.files.delete(`${replayRoot}clear.json`)
   assert.equal(await withinTurns(store.load(), 'load'), null)
   assert.equal(env.kv.get(sideFitKey), '', 'the discarded fit is cleared now')
+
+  // The fit's own record can't be written (#174): Cancel fails, and a relaunch over the same storage still doesn't
+  // bring it back. Delete all also removes the discarded record.
+  env = nativeEnv()
+  ;({ store, deleteAll } = opened(env))
+  await withinTurns(store.save(four), 'save')
+  env.faults.setFails = (key) => key === sideFitKey
+  assert.equal(await withinTurns(store.discard(), 'failing discard'), false)
+  assert.equal(env.kv.get(sideFitDiscardKey), '1')
+  const relaunched = opened(env).store
+  assert.equal(await withinTurns(relaunched.load(), 'load after relaunch'), null)
+  env.faults.setFails = undefined
+  assert.equal(await withinTurns(relaunched.load(), 'load once storage works'), null)
+  assert.deepEqual([env.kv.get(sideFitKey), env.kv.get(sideFitDiscardKey)], ['', ''])
+  await withinTurns(deleteAll(), 'Delete all')
+  assert.deepEqual([env.kv.has(sideFitKey), env.kv.has(sideFitDiscardKey)], [false, false])
 }
 
 // 8. Layout: the camera and the controls never overlap, at phone and tablet widths, both ways round.
@@ -494,7 +596,7 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
 // 10. The screen's own hook over fake storage: what is saved, what a background trip does, and that nothing after
 //     Cancel, Done or Refit brings the fit back.
 {
-  const stored = { raw: null as string | null, fail: false }
+  const stored = { raw: null as string | null, mark: null as string | null, fail: false, failDraft: false }
   let clears = 0
   const open = () => {
     const runtime = createHookRuntime()
@@ -512,15 +614,16 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
           chain = result.catch(() => undefined)
           return result
         },
-        readLocalSettingInQueue: async () => stored.raw,
-        writeLocalSettingInQueue: async (_: string, raw: string) => {
-          if (stored.fail) return false
-          stored.raw = raw
+        readLocalSettingInQueue: async (key: string) => (key === sideFitKey ? stored.raw : stored.mark),
+        writeLocalSettingInQueue: async (key: string, raw: string) => {
+          if (stored.fail || (stored.failDraft && key === sideFitKey)) return false
+          if (key === sideFitKey) stored.raw = raw
+          else stored.mark = raw
           return true
         },
       },
       '../../data/previousWork': { libraryClearCount: () => clears },
-      '../../data/storageKeys': { sideFitKey },
+      '../../data/storageKeys': { sideFitKey, sideFitDiscardKey },
       './sideFitModel': sideFitModel,
       './sideFitStore': sideFitStoreModule,
     })
@@ -581,6 +684,66 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
   fit.discard()
   await screen.settle()
 
+  // Refit, Cancel and Done that can't clear the old fit (#174): the screen hears it, the fit stays away after a
+  // relaunch (each open() is a new app), and Try again clears it.
+  stored.raw = serializeDraft(four)
+  stored.mark = null
+  screen = open()
+  fit = await screen.settle()
+  assert.equal(fit.clearFailed, false)
+  stored.failDraft = true
+  fit.refit(fit.draft!)
+  fit = await screen.settle()
+  assert.equal(fit.clearFailed, true, 'Refit says the old corners are still there')
+  assert.deepEqual((await open().settle()).draft, newDraft, 'and they stay away after a relaunch')
+  assert.equal(await fit.clearAgain(), false)
+  assert.equal((await screen.settle()).clearFailed, true, 'Try again that fails says so again')
+  stored.failDraft = false
+  assert.equal(await fit.clearAgain(), true)
+  assert.equal((await screen.settle()).clearFailed, false)
+  assert.equal(stored.raw, '')
+  // A new corner that is stored takes the old fit's place: nothing is left to warn about.
+  stored.raw = serializeDraft(four)
+  screen = open()
+  fit = await screen.settle()
+  stored.failDraft = true
+  fit.refit(fit.draft!)
+  fit = await screen.settle()
+  stored.failDraft = false
+  fit.change(mark([good[0]], fit.draft!))
+  assert.equal((await screen.settle()).clearFailed, false)
+  // Review round 1 (#175): a warning from an earlier Refit is gone while Cancel or Try again clears, and comes back
+  // only if that clear fails too.
+  stored.raw = serializeDraft(four)
+  screen = open()
+  fit = await screen.settle()
+  stored.failDraft = true
+  fit.refit(fit.draft!)
+  fit = await screen.settle()
+  assert.equal(fit.clearFailed, true)
+  const canceling = fit.discard()
+  assert.equal(screen.render().clearFailed, false, 'no stale warning while Cancel clears')
+  assert.equal(await canceling, false)
+  assert.equal((await screen.settle()).clearFailed, true, 'Cancel that fails says so itself')
+  stored.failDraft = false
+  const retrying = fit.clearAgain()
+  assert.equal(screen.render().clearFailed, false, 'no stale warning while Try again clears')
+  assert.equal(await retrying, true)
+  assert.equal((await screen.settle()).clearFailed, false)
+  for (const leaving of ['Cancel', 'Done']) {
+    stored.raw = serializeDraft(four)
+    screen = open()
+    fit = await screen.settle()
+    stored.failDraft = true
+    assert.equal(await fit.discard(), false, `${leaving} that can't clear says so`)
+    assert.equal((await screen.settle()).clearFailed, true)
+    assert.deepEqual((await open().settle()).draft, newDraft, `${leaving}: not after a relaunch either`)
+    stored.failDraft = false
+    assert.equal(await fit.clearAgain(), true)
+    assert.equal((await screen.settle()).clearFailed, false)
+    assert.deepEqual((await open().settle()).draft, newDraft)
+  }
+
   // Away on any step that has corners: asked to check, the same as after reopening. Without corners there is nothing to check.
   const two = mark(good.slice(0, 2))
   for (const [draft, returning] of [[four, true], [two, true], [{ ...two, step: 'stand' as const }, true], [marking, false]] as const) {
@@ -610,6 +773,17 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
   assert.deepEqual([fit.draft, stored.raw], [newDraft, null])
   fit.change(two)
   assert.deepEqual([(await screen.settle()).draft, parseDraft(stored.raw)], [two, two], 'and a new fit is kept')
+
+  // Review round 1 (#175): a Delete all also takes away a warning about an old fit that wasn't cleared.
+  stored.failDraft = true
+  fit = await screen.settle()
+  fit.refit(fit.draft!)
+  assert.equal((await screen.settle()).clearFailed, true)
+  stored.failDraft = false
+  clears += 1
+  screen.render().change(four)
+  fit = await screen.settle()
+  assert.deepEqual([fit.draft, fit.clearFailed], [newDraft, false], 'nothing of the old fit is left to warn about')
 }
 
 // 10b. Where the picture lies: a camera that never says gets Try again, and leaving the camera steps starts over.
@@ -742,6 +916,314 @@ for (const hand of ['right', 'left'] as const) {
   assert.equal(native.match(/AVCaptureSession\(\)/), null)
   const loupeCode = read('modules/tracebuddy-ar/ios/TraceBuddyLoupe.swift')
   assert.equal(loupeCode.match(/AVCaptureSession\(\)/), null, 'the loupe opens no session of its own')
+}
+
+// 13. The screen itself, rendered over fakes: the warnings it shows and what its buttons do (#174).
+{
+  type El = { type: unknown; props: Record<string, unknown> }
+  const isElement = (value: unknown): value is El => Boolean(value) && typeof value === 'object' && 'type' in (value as object) && 'props' in (value as object)
+  function* walk(node: unknown): Generator<El> {
+    if (Array.isArray(node)) {
+      for (const child of node) yield* walk(child)
+      return
+    }
+    if (!isElement(node)) return
+    yield node
+    for (const value of Object.values(node.props)) yield* walk(value)
+  }
+  const found = (tree: unknown, type: string, props: Record<string, unknown> = {}) =>
+    [...walk(tree)].filter((element) => element.type === type && Object.entries(props).every(([name, value]) => element.props[name] === value))
+  const press = (tree: unknown, label: string) => {
+    const [action] = found(tree, 'Action', { label })
+    assert.ok(action, `${label} is on the screen`)
+    ;(action.props.onPress as () => void)()
+  }
+
+  const open = (draft: SideFitDraft, os: 'web' | 'ios') => {
+    const runtime = createHookRuntime()
+    const calls = { refit: [] as SideFitDraft[], change: [] as SideFitDraft[], alerts: [] as { title: string; buttons: { text: string; onPress?: () => void }[] }[], left: 0, clearAgain: 0, discard: 0 }
+    const results = { discard: true, clearAgain: true }
+    // A clear that hasn't finished yet, until its gate opens.
+    const gates = { discard: null as Promise<void> | null, clearAgain: null as Promise<void> | null }
+    const hardwareBack: (() => boolean)[] = []
+    const fit = {
+      draft, returning: false, loadFailed: false, saveFailed: false, clearFailed: false,
+      change: (next: SideFitDraft) => { calls.change.push(next) },
+      checked: () => undefined,
+      refit: (from: SideFitDraft) => { calls.refit.push(from) },
+      discard: async () => { calls.discard += 1; await gates.discard; fit.clearFailed = !results.discard; return results.discard },
+      clearAgain: async () => { calls.clearAgain += 1; await gates.clearAgain; fit.clearFailed = !results.clearAgain; return results.clearAgain },
+    }
+    const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
+    const camera = { granted: true, camera: 'none', access: 'granted', cameraOn: false, retry: () => undefined, openSettings: () => undefined, onNativeCamera: () => undefined, onMountError: () => undefined }
+    const { SideFitScreen } = loadHookModule<typeof import('../mobile/src/features/sideFit/SideFitScreen')>('mobile/src/features/sideFit/SideFitScreen.tsx', stubbedModules({
+      react: runtime.React,
+      'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+      'react-native': {
+        Alert: { alert: (title: string, _: string, buttons: { text: string; onPress?: () => void }[]) => calls.alerts.push({ title, buttons }) },
+        BackHandler: { addEventListener: (_: string, listener: () => boolean) => {
+          hardwareBack.push(listener)
+          return { remove: () => { hardwareBack.splice(hardwareBack.indexOf(listener), 1) } }
+        } },
+        Platform: { OS: os, isPad: false },
+        StyleSheet: { create: <T>(styles: T) => styles, absoluteFill: {} },
+        useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }),
+        View: 'View',
+      },
+      'expo-keep-awake': { activateKeepAwakeAsync: async () => undefined, deactivateKeepAwake: async () => undefined },
+      'expo-router': { router: { canGoBack: () => true, back: () => { calls.left += 1 }, replace: () => { calls.left += 1 }, push: () => undefined } },
+      'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }) },
+      '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { hasTraceBuddySideFit: () => true },
+      '../../data/usePictureLine': { usePictureLine: () => ({ status: 'ready', xml: '' }) },
+      '../../ui/Text': { Text: 'Text' },
+      '../../ui/theme': themeModule,
+      '../paper/paperTheme': paperThemeModule,
+      '../paper/useCameraAccess': { useCameraAccess: () => camera },
+      './FitCamera': { FitCamera: 'FitCamera' },
+      './sideFitCopy': sideFitCopyModule,
+      './sideFitGeometry': sideFitGeometryModule,
+      './sideFitLayout': sideFitLayoutModule,
+      './sideFitModel': sideFitModel,
+      './SideFitPanel': { Panel: 'Panel', Action: 'Action', Notice: 'Notice', Choice: 'Choice', FadeRow: 'FadeRow', HoldStill: 'HoldStill' },
+      './sideFitPose': sideFitPoseModule,
+      './useFitReport': { useFitReport: () => ({ report: null, onCameraFrame: () => undefined }) },
+      './useSideFit': { useSideFit: () => fit },
+      './useSpoken': { useScreenReader: () => false, useSpoken: () => undefined },
+      './warpSvg': { readOutlines: () => [] },
+    }))
+    const render = () => runtime.render(() => {
+      const screen = SideFitScreen() as unknown as El
+      return (screen.type as (props: unknown) => unknown)(screen.props)
+    })
+    return { fit, calls, results, gates, render, runtime, back: () => hardwareBack.at(-1)!() }
+  }
+  const held = () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    return { gate, release }
+  }
+  // The stand-in camera's own optics, which the screen marks corners through.
+  const standIn: SideFitView = { aspect: 1 / sideFitGeometryModule.cameraLongOverShort, fieldOfView: 71.6, turn: 'portrait' }
+  const four = sideFitModel.setCorner(
+    sideFitModel.setCorner(sideFitModel.setCorner(sideFitModel.setCorner(marking, 0, good[0], standIn).draft, 1, good[1], standIn).draft, 2, good[2], standIn).draft,
+    3, good[3], standIn,
+  ).draft
+  const tracing: SideFitDraft = { ...four, step: 'trace' }
+  const unsaved = 'This fit isn’t saved'
+
+  // Item 2: a fit that isn't saved says so on every step that saves, tracing too.
+  for (const step of ['sheet', 'stand', 'mark', 'confirm', 'trace'] as const) {
+    const screen = open({ ...four, step }, 'ios')
+    assert.equal(found(screen.render(), 'Notice', { title: unsaved }).length, 0, `${step}: saved, nothing to say`)
+    screen.fit.saveFailed = true
+    assert.equal(found(screen.render(), 'Notice', { title: unsaved }).length, 1, `${step} says the fit isn't saved`)
+  }
+
+  // Item 5: Refit while tracing asks first, in the browser with its own confirm, on the phone with an alert.
+  const asked: string[] = []
+  let answer = false
+  const browser = globalThis as { confirm?: (message: string) => boolean }
+  const confirmBefore = browser.confirm
+  browser.confirm = (message) => { asked.push(message); return answer }
+  try {
+    let screen = open(tracing, 'web')
+    press(screen.render(), 'Refit')
+    assert.deepEqual([asked.length, screen.calls.refit.length, screen.calls.alerts.length], [1, 0, 0], 'the browser asks, and No keeps the fit')
+    assert.match(asked[0], /^Mark the corners again\?/)
+    answer = true
+    press(screen.render(), 'Refit')
+    assert.deepEqual(screen.calls.refit, [tracing], 'Yes refits')
+    screen = open(tracing, 'ios')
+    press(screen.render(), 'Refit')
+    assert.deepEqual([asked.length, screen.calls.refit.length], [2, 0], 'the phone doesn\'t use the browser confirm')
+    const [alert] = screen.calls.alerts
+    assert.equal(alert.title, 'Mark the corners again?')
+    alert.buttons.find(({ text }) => text === 'Refit')!.onPress!()
+    assert.deepEqual(screen.calls.refit, [tracing])
+  } finally {
+    browser.confirm = confirmBefore
+  }
+
+  // Item 1: Cancel and Done that can't clear the fit stay on the screen with Try again; leaving waits for the clear.
+  for (const [label, draft] of [['Cancel', four], ['Done', tracing]] as const) {
+    const screen = open(draft, 'ios')
+    screen.results.discard = false
+    press(screen.render(), label)
+    await ticks()
+    let tree = screen.render()
+    assert.equal(screen.calls.left, 0, `${label}: the screen stays`)
+    assert.equal(found(tree, 'Panel', { title: 'This fit wasn’t cleared' }).length, 1)
+    screen.results.clearAgain = false
+    press(tree, 'Try again')
+    await ticks()
+    tree = screen.render()
+    assert.deepEqual([screen.calls.clearAgain, screen.calls.left], [1, 0], 'Try again that fails: still here')
+    screen.results.clearAgain = true
+    press(tree, 'Try again')
+    await ticks()
+    assert.equal(screen.calls.left, 1, `${label}: gone once the fit is cleared`)
+    const cleared = open(draft, 'ios')
+    press(cleared.render(), label)
+    await ticks()
+    assert.equal(cleared.calls.left, 1, `${label} that clears leaves at once`)
+  }
+  // Item 1: a Refit that can't clear the old corners says so on the marking step, with Try again.
+  {
+    const screen = open(sideFitModel.refit(four), 'ios')
+    assert.equal(found(screen.render(), 'Notice', { title: 'The old corners weren’t cleared' }).length, 0)
+    screen.fit.clearFailed = true
+    const tree = screen.render()
+    assert.equal(found(tree, 'Notice', { title: 'The old corners weren’t cleared' }).length, 1)
+    press(tree, 'Try again')
+    assert.equal(screen.calls.clearAgain, 1)
+  }
+
+  // Review round 1 (#175), 1a: taps while a clear is running neither clear again nor leave twice.
+  for (const [label, draft] of [['Cancel', four], ['Done', tracing]] as const) {
+    const screen = open(draft, 'ios')
+    const { gate, release } = held()
+    screen.gates.discard = gate
+    const tree = screen.render()
+    press(tree, label)
+    press(tree, label)
+    const busy = screen.render()
+    assert.equal(found(busy, 'Action', { label })[0]?.props.disabled, true, `${label} waits while the fit clears`)
+    press(busy, label)
+    release()
+    await ticks()
+    assert.deepEqual([screen.calls.discard, screen.calls.left], [1, 1], `${label} tapped three times: one clear, one way out`)
+  }
+  {
+    const screen = open(four, 'ios')
+    screen.results.discard = false
+    press(screen.render(), 'Cancel')
+    await ticks()
+    const tree = screen.render()
+    screen.results.clearAgain = true
+    const { gate, release } = held()
+    screen.gates.clearAgain = gate
+    press(tree, 'Try again')
+    press(tree, 'Try again')
+    release()
+    await ticks()
+    assert.deepEqual([screen.calls.clearAgain, screen.calls.left], [1, 1], 'Try again tapped twice: one clear, one way out')
+  }
+  // 1b: Back while the clear is running leaves at once, and the clear finishing later doesn't leave again from
+  // wherever the family is by then.
+  for (const [label, draft, how] of [['Cancel', four, 'panel'], ['Done', tracing, 'hardware'], ['Try again', four, 'hardware']] as const) {
+    const screen = open(draft, 'ios')
+    const { gate, release } = held()
+    if (label === 'Try again') {
+      screen.results.discard = false
+      press(screen.render(), 'Cancel')
+      await ticks()
+      screen.gates.clearAgain = gate
+    } else {
+      screen.gates.discard = gate
+    }
+    press(screen.render(), label)
+    const tree = screen.render()
+    if (how === 'panel') (found(tree, 'Panel')[0].props.onBack as () => void)()
+    else screen.back()
+    assert.equal(screen.calls.left, 1, `${label}, then Back: gone at once`)
+    screen.back()
+    screen.runtime.unmount()
+    release()
+    await ticks()
+    assert.equal(screen.calls.left, 1, `${label}, then Back: the clear finishing later goes nowhere`)
+  }
+  // Review round 2: while Try again runs, "This fit wasn't cleared" stays with Try again waiting, and the step behind it
+  // never shows; a Try again that fails again keeps the same panel.
+  {
+    const screen = open(tracing, 'ios')
+    screen.results.discard = false
+    press(screen.render(), 'Done')
+    await ticks()
+    screen.results.clearAgain = false
+    const { gate, release } = held()
+    screen.gates.clearAgain = gate
+    press(screen.render(), 'Try again')
+    const busy = screen.render()
+    assert.deepEqual(found(busy, 'Panel').map(({ props }) => props.title), ['This fit wasn’t cleared'], 'only the failure panel while Try again runs')
+    assert.equal(found(busy, 'Action', { label: 'Try again' })[0]?.props.disabled, true, 'Try again waits')
+    assert.equal(found(busy, 'Action', { label: 'Refit' }).length, 0, 'the tracing step\'s Refit is not offered')
+    release()
+    await ticks()
+    const after = screen.render()
+    assert.deepEqual(found(after, 'Panel').map(({ props }) => props.title), ['This fit wasn’t cleared'])
+    assert.deepEqual([screen.calls.clearAgain, screen.calls.left], [1, 0])
+  }
+  // 2: a warning left over from a failed Refit doesn't show as "wasn't cleared" while Cancel is still clearing.
+  {
+    const screen = open(four, 'ios')
+    screen.fit.clearFailed = true
+    const { gate, release } = held()
+    screen.gates.discard = gate
+    press(screen.render(), 'Cancel')
+    const tree = screen.render()
+    assert.equal(found(tree, 'Panel', { title: 'This fit wasn’t cleared' }).length, 0, 'no Try again while Cancel is clearing')
+    release()
+    await ticks()
+    assert.equal(screen.calls.left, 1)
+  }
+
+  // Item 3: a new corner off the picture clears the others, and the screen says why and what to do.
+  {
+    const three = { ...four, step: 'mark' as const, corners: four.corners.slice(0, 3) }
+    const screen = open(three, 'ios')
+    const [camera] = found(screen.render(), 'FitCamera')
+    ;(camera.props.onCorner as (index: number, point: Point) => void)(3, { x: 0.4, y: 1.1 })
+    assert.deepEqual(screen.calls.change.map(({ corners }) => corners), [[]], 'all the corners go')
+    screen.fit.draft = screen.calls.change[0]
+    const tree = screen.render()
+    const [notice] = found(tree, 'Notice', { title: 'Corner 4 is outside the picture' })
+    assert.match(notice.props.line as string, /mark all four corners again/)
+    assert.equal(found(tree, 'Panel', { title: 'Mark corner 1, top left' }).length, 1)
+  }
+}
+
+// 14. The corners from a keyboard (#174): in the browser each corner is a tab stop that the arrow keys move. The
+//     native rotor actions stay.
+for (const os of ['web', 'ios'] as const) {
+  const { CornerHandles } = loadHookModule<typeof import('../mobile/src/features/sideFit/FitOverlay')>('mobile/src/features/sideFit/FitOverlay.tsx', stubbedModules({
+    react: createHookRuntime().React,
+    'react/jsx-runtime': { jsx: (type: unknown, props: Record<string, unknown>) => ({ type, props }), jsxs: (type: unknown, props: Record<string, unknown>) => ({ type, props }) },
+    'react-native': { Platform: { OS: os }, StyleSheet: { create: <T>(styles: T) => styles, absoluteFill: {} }, View: 'View' },
+    '../../ui/theme': themeModule,
+    '../paper/paperModel': paperModelModule,
+    '../paper/paperTheme': paperThemeModule,
+    './sideFitCopy': sideFitCopyModule,
+    './sideFitGeometry': sideFitGeometryModule,
+    './warpSvg': warpSvgModule,
+  }))
+  const frame = { x: 0, y: 0, width: 400, height: 500 }
+  const moves: [number, Point][] = []
+  const handles = CornerHandles({ frame, corners: good, onMove: (index, point) => moves.push([index, point]) }) as unknown as { props: Record<string, unknown> }[]
+  assert.equal(handles.length, 4)
+  const [, second] = handles
+  assert.equal(second.props.accessibilityLabel, 'Corner 2, top right')
+  assert.deepEqual((second.props.accessibilityActions as { name: string }[]).map(({ name }) => name), ['left', 'right', 'up', 'down'], `${os}: the rotor actions stay`)
+  ;(second.props.onAccessibilityAction as (event: unknown) => void)({ nativeEvent: { actionName: 'down' } })
+  nearPoint(moves[0][1], { x: good[1].x, y: good[1].y + 4 / frame.height }, 1e-12, `${os}: the rotor moves it`)
+  if (os === 'ios') {
+    assert.deepEqual(['focusable', 'onKeyDown'].filter((name) => name in second.props), [], 'the native view gets no browser props')
+    continue
+  }
+  assert.equal(second.props.focusable, true, 'a tab stop in the browser')
+  let prevented = 0
+  const key = (name: string, modifiers: Record<string, boolean> = {}) =>
+    (second.props.onKeyDown as (event: unknown) => void)({ nativeEvent: { key: name, ...modifiers }, preventDefault: () => { prevented += 1 } })
+  key('ArrowLeft')
+  key('ArrowUp')
+  key('Tab')
+  assert.equal(prevented, 2, 'arrows don\'t scroll the page, and Tab still moves on')
+  // Review round 1 (#175): Cmd, Ctrl or Alt with an arrow stays the browser's (Back, Forward).
+  for (const modifier of ['metaKey', 'altKey', 'ctrlKey']) key('ArrowLeft', { [modifier]: true })
+  assert.equal(prevented, 2, 'modified arrows are left to the browser')
+  assert.equal(moves.length, 3, 'and move nothing')
+  assert.deepEqual(moves.slice(1).map(([index]) => index), [1, 1])
+  nearPoint(moves[1][1], { x: good[1].x - 4 / frame.width, y: good[1].y }, 1e-12, 'left')
+  nearPoint(moves[2][1], { x: good[1].x, y: good[1].y - 4 / frame.height }, 1e-12, 'up')
 }
 
 console.log('Side fit checks passed')

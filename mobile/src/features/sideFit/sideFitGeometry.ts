@@ -265,7 +265,8 @@ export function loupeCenter(finger: Point, view: Size): Point {
   const { radius, gap } = loupe
   const keep = (value: number, extent: number) => Math.min(Math.max(value, radius), Math.max(radius, extent - radius))
   const above = finger.y - radius - gap
-  if (above >= radius) return { x: keep(finger.x, view.width), y: above }
+  // A drag can carry the finger past the view's bottom edge: the loupe stays inside it.
+  if (above >= radius) return { x: keep(finger.x, view.width), y: keep(above, view.height) }
   const side = finger.x < view.width / 2 ? 1 : -1
   return { x: keep(finger.x + side * (radius + gap), view.width), y: keep(finger.y, view.height) }
 }
