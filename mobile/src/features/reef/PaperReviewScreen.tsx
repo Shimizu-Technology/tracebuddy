@@ -1,0 +1,382 @@
+import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { AccessibilityInfo, ActivityIndicator, AppState, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
+import type { GestureResponderEvent, LayoutChangeEvent, ViewStyle } from 'react-native'
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
+
+import type { NativeCameraEvent, TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
+import TraceBuddyCameraView from '../../../modules/tracebuddy-ar/src/TraceBuddyCameraView'
+import { TraceBuddyPaperReviewView } from '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
+import type { PaperReviewPart } from '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
+import { reefPaperEnabled } from '../../devKit'
+import { Button } from '../../ui/Button'
+import { CheckIcon, LockIcon } from '../../ui/icons'
+import { PageHeader } from '../../ui/PageHeader'
+import { Text } from '../../ui/Text'
+import { theme } from '../../ui/theme'
+import type { Size } from '../paper/paperModel'
+import { paperTheme } from '../paper/paperTheme'
+import { CornerHandles, CornerMarks, LoupeRim } from '../sideFit/FitOverlay'
+import { frameToView, insideFrame, loupe, loupeCenter, viewToFrame } from '../sideFit/sideFitGeometry'
+import type { Rect } from '../sideFit/sideFitGeometry'
+import { takePaperEntry } from './paperEntry'
+import { readImageFrame, readViewState } from './paperReviewContract'
+import { PaperReviewFlow, returnsToPlay } from './paperReviewModel'
+import type { CameraEvent, PaperEnd, PaperGesture, PaperReviewState, Point } from './paperReviewModel'
+import { createPaperReviewPort, onPaperReviewEnded, paperSyntheticAllowed } from './paperReviewNative'
+import { PaperHold } from './PaperHold'
+
+type Drag = { index: number; grab: Point; at: Point; finger: Point }
+
+const endedText: Partial<Record<PaperEnd, string>> = {
+  interrupted: 'TraceBuddy was interrupted, so the photo was cleared.',
+  background: 'TraceBuddy went to the background, so the photo was cleared.',
+  source: 'The picture source changed, so the photo was cleared.',
+  failed: 'Something went wrong, so the photo was cleared.',
+}
+
+const edges = [
+  { part: 'top', label: 'Top edge, enlarged' },
+  { part: 'bottom', label: 'Bottom edge, enlarged' },
+  { part: 'left', label: 'Left edge, enlarged' },
+  { part: 'right', label: 'Right edge, enlarged' },
+] as const satisfies readonly { part: PaperReviewPart; label: string }[]
+
+const cameraEvents = new Set<CameraEvent>(['live', 'none', 'failed', 'blocked', 'interrupted', 'denied'])
+const edgeDepth = 96
+
+/**
+ * The grown-up paper review (#128): question, camera, corners, then the page-only crop with its edges enlarged. The
+ * photo and every preview of it are drawn natively from memory; this screen holds only the request, corners and state.
+ */
+export default function PaperReviewScreen() {
+  const { entry } = useLocalSearchParams<{ entry?: string }>()
+  const window = useWindowDimensions()
+  const insets = useSafeAreaInsets()
+  const camera = useRef<TraceBuddyCameraHandle>(null)
+  const [flow, setFlow] = useState<PaperReviewFlow | null>(null)
+  const [state, setState] = useState<PaperReviewState>({ step: 'closed' })
+  const [cameraKey, setCameraKey] = useState(0)
+  const [imageFrame, setImageFrame] = useState<{ requestId: string; rect: Rect } | null>(null)
+  const [overlay, setOverlay] = useState<Size | null>(null)
+  const [drag, setDrag] = useState<Drag | null>(null)
+  const [cornerProblem, setCornerProblem] = useState(false)
+  const [pageFailed, setPageFailed] = useState<string | null>(null)
+  const held = useRef<{ index: number; grab: Point } | null>(null)
+
+  const leave = useCallback(() => {
+    if (router.canGoBack()) router.back()
+    else router.replace('/reef')
+  }, [])
+
+  useFocusEffect(useCallback(() => {
+    const port = createPaperReviewPort((requestId) => {
+      const shoot = camera.current?.capturePaper
+      return shoot ? shoot.call(camera.current, requestId) : Promise.reject(new Error('No camera'))
+    })
+    const next = new PaperReviewFlow({
+      port,
+      enabled: reefPaperEnabled,
+      onChange: (changed) => {
+        setState(changed)
+        setDrag(null)
+        held.current = null
+        if (returnsToPlay(changed)) leave()
+      },
+    })
+    setFlow(next)
+    setState(next.state)
+    // The reef's hold, used once. Without it (reopened, or a link) the screen waits for its own hold.
+    const gesture = takePaperEntry(entry)
+    if (gesture) next.open(gesture)
+    const appState = AppState.addEventListener('change', (value) => {
+      next.appState(value === 'active' ? 'active' : value === 'background' ? 'background' : 'inactive')
+    })
+    const ended = onPaperReviewEnded((requestId, reason) => next.nativeEnded(requestId, reason))
+    return () => {
+      appState.remove()
+      ended()
+      next.dispose()
+    }
+  }, [entry, leave]))
+
+  // VoiceOver hears what changed without moving to it: a wrong answer, a checked page or a cleared photo.
+  const spoken = state.step === 'check' && state.wrong ? `That isn’t right. Try this one: ${state.question.text.replace('+', 'plus')}`
+    : state.step === 'approved' ? 'Page checked'
+      : state.step === 'ended' && !returnsToPlay(state) ? `The photo was cleared. ${endedText[state.reason] ?? ''}` : null
+  useEffect(() => {
+    if (spoken) AccessibilityInfo.announceForAccessibility(spoken)
+  }, [spoken])
+
+  const contentWidth = Math.max(1, Math.min(760, window.width - insets.left - insets.right - 2 * theme.space.lg))
+  const roomHeight = Math.max(220, (window.height - insets.top - insets.bottom) * 0.66)
+  const landscape = window.width > window.height
+
+  function start(gesture: PaperGesture) {
+    flow?.open(gesture)
+  }
+
+  function onCamera({ nativeEvent }: { nativeEvent: NativeCameraEvent }) {
+    if (state.step !== 'camera') return
+    flow?.cameraEvent(state.requestId, cameraEvents.has(nativeEvent.state as CameraEvent) ? nativeEvent.state as CameraEvent : 'starting')
+  }
+
+  // Corners, in the native view's own points.
+  const photo = state.step === 'crop' || state.step === 'review' || state.step === 'approved' ? state : null
+  const frameRect = photo && imageFrame?.requestId === photo.requestId ? imageFrame.rect : null
+
+  function grant({ nativeEvent }: GestureResponderEvent) {
+    if (state.step !== 'crop' || !frameRect) return
+    const at = { x: nativeEvent.locationX, y: nativeEvent.locationY }
+    const near = state.crop.quad
+      .map((corner, index) => ({ index, point: frameToView(corner, frameRect) }))
+      .map((corner) => ({ ...corner, distance: Math.hypot(corner.point.x - at.x, corner.point.y - at.y) }))
+      .filter(({ distance }) => distance <= theme.target.child / 2)
+      .sort((a, b) => a.distance - b.distance)[0]
+    if (!near) return
+    const grab = { x: near.point.x - at.x, y: near.point.y - at.y }
+    held.current = { index: near.index, grab }
+    setDrag({ index: near.index, grab, finger: at, at: { x: at.x + grab.x, y: at.y + grab.y } })
+  }
+
+  function move({ nativeEvent }: GestureResponderEvent) {
+    const hold = held.current
+    if (!hold) return
+    const finger = { x: nativeEvent.locationX, y: nativeEvent.locationY }
+    setDrag({ ...hold, finger, at: { x: finger.x + hold.grab.x, y: finger.y + hold.grab.y } })
+  }
+
+  function release() {
+    const hold = held.current
+    held.current = null
+    const last = drag
+    setDrag(null)
+    if (!hold || !last || !frameRect) return
+    placeCorner(hold.index, viewToFrame(last.at, frameRect))
+  }
+
+  function placeCorner(index: number, point: Point) {
+    if (!flow) return
+    const placed = insideFrame(point) && flow.moveCorner(index, point)
+    setCornerProblem(!placed)
+  }
+
+  function confirm(gesture: PaperGesture) {
+    flow?.confirmCrop(gesture)
+  }
+
+  const cancelButton = <Button label="Cancel" target="adult" variant="quiet" onPress={() => flow?.cancel()} />
+  const backButton = <Button label="Back to the reef" target="adult" variant="quiet" onPress={leave} />
+  const retakeButton = <Button label="Retake" target="adult" variant="secondary" onPress={() => flow?.retake()} />
+
+  function waiting(text: string) {
+    return (
+      <View style={styles.state} accessibilityRole="progressbar" accessibilityLabel={text}>
+        <ActivityIndicator color={theme.colors.ink} />
+        <Text tone="muted">{text}</Text>
+        {cancelButton}
+      </View>
+    )
+  }
+
+  function body() {
+    switch (state.step) {
+      case 'closed': return <>
+        <Text tone="muted">A grown-up takes one photo of a drawing on paper and checks it before anything is kept.</Text>
+        <PaperHold label="Add a paper drawing" glyph={LockIcon} onGesture={start} />
+        {backButton}
+      </>
+      case 'unavailable': return <>
+        <Text variant="heading" accessibilityRole="header" accessibilityLiveRegion="polite">Paper drawings aren’t available on this device</Text>
+        <Text tone="muted">You can still draw on the screen and send it to the reef.</Text>
+        {backButton}
+      </>
+      case 'check': return <>
+        <Text variant="heading" accessibilityRole="header">Grown-ups only</Text>
+        <Text tone="muted">{state.after === 'retake' ? 'Answer again to take a new photo.'
+          : state.after === 'source' ? 'Answer again to use the other picture.'
+            : 'A grown-up answers this first. Nothing has been taken yet.'}</Text>
+        <Text variant="title" style={styles.center} accessibilityLabel={state.question.text.replace('+', 'plus')}>{state.question.text}</Text>
+        <Text style={[styles.center, !state.wrong && styles.reserved]} accessibilityLiveRegion={state.wrong ? 'polite' : 'none'}
+          accessibilityElementsHidden={!state.wrong} importantForAccessibility={state.wrong ? 'auto' : 'no-hide-descendants'}>
+          That isn’t right. Try this one.
+        </Text>
+        <View style={styles.choices}>
+          {state.question.choices.map((choice, slot) => {
+            const questionId = state.question.id
+            return <View key={`answer-${slot}`} style={styles.choiceSlot}>
+              <Button label={String(choice)} target="adult" variant="secondary" onPress={() => flow?.answer(questionId, choice)} />
+            </View>
+          })}
+        </View>
+        {cancelButton}
+      </>
+      case 'opening':
+      case 'permission': return waiting('Getting the camera ready…')
+      case 'camera': {
+        const width = Math.min(contentWidth, roomHeight * (landscape ? 4 / 3 : 3 / 4))
+        const box = { width, height: width * (landscape ? 3 / 4 : 4 / 3) }
+        const synthetic = state.source === 'synthetic'
+        return <>
+          <Text variant="heading" accessibilityRole="header">Take a photo of the drawing</Text>
+          <Text tone="muted">Lay the paper flat in good light. Keep hands, faces and other things out of the picture.</Text>
+          {synthetic ? (
+            <View style={[styles.frame, box, styles.centered]}>
+              <Text style={styles.onDark}>Test page, made in memory</Text>
+            </View>
+          ) : state.problem === null ? (
+            <View style={[styles.frame, box]} accessible accessibilityLabel="Camera" accessibilityRole="image">
+              <TraceBuddyCameraView key={cameraKey} ref={camera} active releaseKey={0} onCameraState={onCamera} style={StyleSheet.absoluteFill} />
+              {!state.live && (
+                <View style={[StyleSheet.absoluteFill, styles.centered]} pointerEvents="none">
+                  <ActivityIndicator color={theme.colors.surface} />
+                  <Text style={styles.onDark}>Starting the camera…</Text>
+                </View>
+              )}
+            </View>
+          ) : null}
+          {state.problem === 'none' && <Text accessibilityLiveRegion="polite">This device has no camera.</Text>}
+          {state.problem === 'failed' && <>
+            <Text accessibilityLiveRegion="polite">The camera didn’t start.</Text>
+            <Button label="Try again" target="adult" onPress={() => {
+              setCameraKey((key) => key + 1)
+              flow?.retryCamera()
+            }} />
+          </>}
+          {state.missed && <Text accessibilityLiveRegion="polite">That photo didn’t work. Nothing was kept. Try again.</Text>}
+          {state.problem === null && (
+            <Button label={state.capturing ? 'Taking the photo…' : 'Take photo'} reserveLabel="Taking the photo…" target="adult"
+              disabled={state.capturing || !(state.live || synthetic)} onPress={() => flow?.capture()} />
+          )}
+          {paperSyntheticAllowed && (
+            <Button label={synthetic ? 'Use the camera' : 'Use a test page'} target="adult" variant="secondary"
+              onPress={() => flow?.changeSource(synthetic ? 'camera' : 'synthetic')} />
+          )}
+          {cancelButton}
+        </>
+      }
+      case 'crop': {
+        const aspect = state.frame.width / state.frame.height
+        const width = Math.min(contentWidth, roomHeight * aspect)
+        const view = { width, height: width / aspect }
+        const corners = drag && frameRect
+          ? state.crop.quad.map((corner, index) => (index === drag.index ? viewToFrame(drag.at, frameRect) : corner))
+          : state.crop.quad
+        const center = drag && loupeCenter(drag.finger, view)
+        return <>
+          <Text variant="heading" accessibilityRole="header">Fit the corners to the page</Text>
+          <Text tone="muted">Drag each corner onto a corner of the paper. Only what is inside is kept.</Text>
+          <View style={[styles.frame, view]} onLayout={({ nativeEvent }: LayoutChangeEvent) => setOverlay(nativeEvent.layout)}>
+            <TraceBuddyPaperReviewView requestId={state.requestId} part="frame" style={StyleSheet.absoluteFill}
+              loupe={drag && center ? { x: drag.at.x, y: drag.at.y, centerX: center.x, centerY: center.y, radius: loupe.radius, zoom: loupe.zoom } : null}
+              onImageFrame={({ nativeEvent }) => {
+                const read = readImageFrame(nativeEvent)
+                if (read) setImageFrame({ requestId: read.requestId, rect: read })
+              }} />
+            {frameRect && overlay ? <>
+              <CornerMarks view={overlay} frame={frameRect} corners={corners} flagged={null}
+                dragging={drag && center ? { index: drag.index, loupe: center } : null} />
+              {center ? <LoupeRim center={center} /> : null}
+              <View collapsable={false} style={StyleSheet.absoluteFill}
+                onStartShouldSetResponder={() => held.current === null}
+                onResponderTerminationRequest={() => false}
+                onResponderGrant={grant} onResponderMove={move} onResponderRelease={release}
+                onResponderTerminate={() => {
+                  held.current = null
+                  setDrag(null)
+                }} />
+              <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+                <CornerHandles frame={frameRect} corners={state.crop.quad} onMove={placeCorner} />
+              </View>
+            </> : (
+              <View style={[StyleSheet.absoluteFill, styles.centered]} pointerEvents="none">
+                <ActivityIndicator color={theme.colors.surface} />
+              </View>
+            )}
+          </View>
+          {cornerProblem && <Text accessibilityLiveRegion="polite">Keep the four corners in order around the page.</Text>}
+          <Button label="Check the page" target="adult" onPress={() => {
+            setCornerProblem(false)
+            flow?.checkPage()
+          }} />
+          {retakeButton}
+          {cancelButton}
+        </>
+      }
+      case 'review':
+      case 'approved': {
+        const { frame, crop } = state
+        const [tl, tr, br, bl] = crop.quad
+        const span = (a: Point, b: Point) => Math.hypot((a.x - b.x) * frame.width, (a.y - b.y) * frame.height)
+        const aspect = Math.max(0.2, Math.min(5, (span(tl, tr) + span(bl, br)) / Math.max(1, span(tl, bl) + span(tr, br))))
+        const pageWidth = Math.min(contentWidth / 2.2, roomHeight * 0.6 * aspect)
+        const page = { width: pageWidth, height: pageWidth / aspect }
+        const strip = { width: Math.min(contentWidth, pageWidth * 2.5), height: edgeDepth }
+        const column = { width: edgeDepth, height: page.height * 2 }
+        const failed = pageFailed === `${state.requestId}|${crop.revision}`
+        const part = (name: PaperReviewPart, label: string, style: ViewStyle) => (
+          <View key={name} style={[styles.frame, style]} accessible accessibilityRole="image" accessibilityLabel={label}>
+            <TraceBuddyPaperReviewView requestId={state.requestId} part={name} revision={crop.revision} style={StyleSheet.absoluteFill}
+              onReviewState={name === 'page' ? ({ nativeEvent }) => {
+                const read = readViewState(nativeEvent)
+                if (read?.state === 'failed') setPageFailed(`${read.requestId}|${crop.revision}`)
+              } : undefined} />
+          </View>
+        )
+        if (state.step === 'approved') return <>
+          <Text variant="heading" accessibilityRole="header" accessibilityLiveRegion="polite">Page checked</Text>
+          {part('page', 'The page you checked', page)}
+          <Text tone="muted">Nothing has been saved. Finish clears the photo.</Text>
+          <Button label="Finish" target="adult" onPress={() => flow?.finish()} />
+        </>
+        return <>
+          <Text variant="heading" accessibilityRole="header">Check the page</Text>
+          <Text tone="muted">Look along every edge. If a hand, a face or anything else is on the page, retake the photo.</Text>
+          {part('page', 'The page, cropped', page)}
+          {failed && <Text accessibilityLiveRegion="polite">The page couldn’t be shown. Move the corners or retake the photo.</Text>}
+          {part(edges[0].part, edges[0].label, strip)}
+          {part(edges[1].part, edges[1].label, strip)}
+          <View style={styles.columns}>
+            {part(edges[2].part, edges[2].label, column)}
+            {part(edges[3].part, edges[3].label, column)}
+          </View>
+          <PaperHold label="Use this page" glyph={CheckIcon} disabled={state.confirming || failed} onGesture={confirm} />
+          <Button label="Move the corners" target="adult" variant="secondary" disabled={state.confirming} onPress={() => flow?.adjust()} />
+          {retakeButton}
+          {cancelButton}
+        </>
+      }
+      case 'ended': return <>
+        <Text variant="heading" accessibilityRole="header" accessibilityLiveRegion="polite">The photo was cleared</Text>
+        <Text tone="muted">{endedText[state.reason] ?? 'Nothing was kept.'}</Text>
+        <PaperHold label="Start again" glyph={LockIcon} onGesture={start} />
+        {backButton}
+      </>
+    }
+  }
+
+  return (
+    <SafeAreaView style={styles.page}>
+      <ScrollView contentContainerStyle={styles.scroll} scrollEnabled={!drag}>
+        <PageHeader title="A paper drawing" stacked={window.fontScale >= theme.layout.stackedHeaderFontScale}
+          onBack={() => { if (state.step === 'closed' || state.step === 'ended') leave(); else flow?.cancel() }} />
+        <View style={[styles.content, { width: contentWidth }]}>{body()}</View>
+      </ScrollView>
+    </SafeAreaView>
+  )
+}
+
+const styles = StyleSheet.create({
+  page: { flex: 1, backgroundColor: theme.colors.background },
+  scroll: { flexGrow: 1, paddingBottom: theme.space.xl, gap: theme.space.sm },
+  content: { alignSelf: 'center', gap: theme.space.md },
+  frame: { alignSelf: 'center', overflow: 'hidden', borderRadius: theme.space.md, backgroundColor: paperTheme.colors.backdrop },
+  centered: { alignItems: 'center', justifyContent: 'center', gap: theme.space.sm },
+  onDark: { color: theme.colors.surface },
+  columns: { flexDirection: 'row', justifyContent: 'center', gap: theme.space.md },
+  state: { gap: theme.space.md, alignItems: 'center', padding: theme.space.lg },
+  center: { textAlign: 'center' },
+  reserved: { opacity: 0 },
+  choices: { flexDirection: 'row', flexWrap: 'wrap', gap: theme.space.md, justifyContent: 'center' },
+  choiceSlot: { minWidth: 96 },
+})

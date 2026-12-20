@@ -13,3 +13,7 @@ export const sideFitEnabled = process.env.EXPO_PUBLIC_SIDE_FIT === '1'
 
 // The first reef is available to opt-in internal native builds.
 export const reefEnabled = process.env.EXPO_PUBLIC_REEF === '1' && Platform.OS !== 'web'
+
+// The private paper import trial (#128): a grown-up photographs a paper drawing and checks a page-only crop. Off unless
+// EXPO_PUBLIC_REEF_PAPER=1, and only with the reef. Production builds set it to 0 (eas.json).
+export const reefPaperEnabled = reefEnabled && process.env.EXPO_PUBLIC_REEF_PAPER === '1'

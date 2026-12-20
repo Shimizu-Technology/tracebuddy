@@ -10,7 +10,7 @@ Pod::Spec.new do |s|
   s.static_framework = true
 
   s.dependency 'ExpoModulesCore'
-  s.frameworks = 'ARKit', 'RealityKit', 'AVFoundation'
+  s.frameworks = 'ARKit', 'RealityKit', 'AVFoundation', 'CoreImage', 'ImageIO'
   s.resource_bundles = {
     'TraceBuddyARResources' => ['Resources/**/*']
   }

@@ -532,6 +532,34 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     }
   }
 
+  /// The grown-up paper review's one still (#128): into TraceBuddyPaperReviewStore's memory for `requestId`, never a
+  /// file. JavaScript hears only the request and the size. A still that is late for its request is zeroed.
+  func capturePaper(requestId: String, promise: Promise) {
+    let store = TraceBuddyPaperReviewStore.shared
+    guard let generation = holding, showingLiveFrames, store.mayCapture(requestId, from: .camera) else {
+      promise.reject("ERR_CAMERA_NOT_READY", "The camera is not ready")
+      return
+    }
+    let runs = coordinator.engine.runs
+    let revision = runs.stillRevision
+    coordinator.engine.captureFrame(generation: generation, revision: revision, orientation: videoOrientation) { result in
+      Task { @MainActor [weak self] in
+        switch result {
+        case .success(let pixels):
+          guard let self, self.holding == generation, self.showingLiveFrames, revision == runs.stillRevision,
+                store.deposit(requestId, from: .camera, pixels: pixels) else {
+            pixels.wipe()
+            promise.reject("ERR_CAMERA_STALE", "The photo was cancelled")
+            return
+          }
+          promise.resolve(TraceBuddyPaperBridge.capture(id: requestId, width: pixels.width, height: pixels.height))
+        case .failure(let error):
+          promise.reject(error == .stale ? "ERR_CAMERA_STALE" : "ERR_CAMERA_CAPTURE", "The photo didn’t work")
+        }
+      }
+    }
+  }
+
   // MARK: State
 
   private func emitState() {

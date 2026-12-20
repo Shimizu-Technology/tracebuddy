@@ -309,6 +309,42 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
     }
   }
 
+  /// A still for the grown-up paper review (#128), decoded into memory and never written anywhere: unlike `capture`
+  /// there is no file. Same run and revision checks; a still that loses them is zeroed instead of returned.
+  func captureFrame(generation: Int, revision: Int, orientation: AVCaptureVideoOrientation,
+                    completion: @escaping @Sendable (Result<TraceBuddyPaperPixels, TraceBuddyCaptureError>) -> Void) {
+    queue.async {
+      guard self.liveGeneration == generation, self.session.isRunning, !self.session.isInterrupted else {
+        return completion(.failure(.notRunning))
+      }
+      guard revision == self.runs.stillRevision else { return completion(.failure(.stale)) }
+      if let connection = self.photoOutput.connection(with: .video), connection.isVideoOrientationSupported {
+        connection.videoOrientation = orientation
+      }
+      // No embedded thumbnail and no preview image: the encoded still is the only copy, and only in memory.
+      let settings = AVCapturePhotoSettings(format: [AVVideoCodecKey: AVVideoCodecType.jpeg, AVVideoCompressionPropertiesKey: [AVVideoQualityKey: 0.92]])
+      let id = settings.uniqueID
+      let delegate = TraceBuddyPhotoCapture { data in
+        self.queue.async {
+          defer {
+            self.captures[id] = nil
+            self.drain.leave()
+          }
+          guard revision == self.runs.stillRevision, self.liveGeneration == generation else { return completion(.failure(.stale)) }
+          guard let data, let pixels = TraceBuddyPaperPixels.decode(data) else { return completion(.failure(.failed)) }
+          guard revision == self.runs.stillRevision else {
+            pixels.wipe()
+            return completion(.failure(.stale))
+          }
+          completion(.success(pixels))
+        }
+      }
+      self.captures[id] = delegate
+      self.drain.enter()
+      self.photoOutput.capturePhoto(with: settings, delegate: delegate)
+    }
+  }
+
   static func discard(_ uri: String) {
     guard let url = URL(string: uri), url.isFileURL else { return }
     try? FileManager.default.removeItem(at: url)

@@ -48,6 +48,11 @@ public final class TraceBuddyCameraModule: Module {
       Prop("upright") { (view, upright: TraceBuddyUprightRecord?) in view.setUpright(upright) }
       Prop("frozen") { (view, frozen: Bool?) in view.setFrozen(frozen ?? false) }
 
+      // The grown-up paper review (#128): a still kept in native memory under its request, never a file.
+      AsyncFunction("capturePaper") { (view: TraceBuddyCameraView, requestId: String, promise: Promise) in
+        Task { @MainActor in view.capturePaper(requestId: requestId, promise: promise) }
+      }
+
       AsyncFunction("takePhoto") { (view: TraceBuddyCameraView, quality: Double, promise: Promise) in
         Task { @MainActor in view.takePhoto(quality: quality, promise: promise) }
       }
