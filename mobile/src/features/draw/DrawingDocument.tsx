@@ -23,10 +23,12 @@ type Props = {
 
 export const DrawingDocument = memo(function DrawingDocument({ side, session, guideSvg, guideLayer, live, inkUri, onImageLoad, onImageError }: Props) {
   const uploadedImage = session.source.kind === 'upload' ? session.source.uploadedImage : undefined
-  const hasGuide = Boolean(guideSvg)
+  // Only the picture's own guide hides. Lesson art (`guideLayer`) belongs to the lesson, not the saved drawing.
+  // A blank page has no line art, so it never mounts an empty SvgXml.
+  const hasGuide = !session.guideHidden && (Boolean(uploadedImage) || Boolean(guideSvg))
   return (
     <View pointerEvents="none" style={[styles.page, { width: side, height: side }]}>
-      {guideLayer !== undefined ? <View style={styles.cover}>{guideLayer}</View> : ((uploadedImage || hasGuide) && <View style={[styles.cover, { opacity: session.guideOpacity }]}>
+      {guideLayer !== undefined ? <View style={styles.cover}>{guideLayer}</View> : (hasGuide && <View style={[styles.cover, { opacity: session.guideOpacity }]}>
         {uploadedImage ? (
           <Image source={{ uri: currentDrawingImageUri(uploadedImage.uri) }} resizeMode="contain" style={styles.cover}
             onLoad={() => onImageLoad?.('guide-base')} onError={() => onImageError?.('guide-base')} />
