@@ -2,10 +2,11 @@ import { router } from 'expo-router'
 import { memo, useMemo } from 'react'
 
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
+import { reefSource } from '../../data/reefScene'
 import { reefEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
 import { hasVisibleInk } from './inkCoverage'
-import { hasReefMarks, reefSource } from './reefModel'
+import { hasReefMarks } from './reefModel'
 import { offerReefDrawing } from './reefVisit'
 
 export function SendToReefButton(props: { saved: SavedPracticeSession; disabled?: boolean }) {

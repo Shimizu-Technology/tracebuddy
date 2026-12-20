@@ -5,20 +5,6 @@ import type { PictureLine } from '../../data/pictureLineModel'
 import { practiceStickerShapes } from '../../data/practiceStickerShapes'
 import { theme } from '../../ui/theme'
 
-export type ReefSource = Pick<SavedPracticeSession, 'sessionId' | 'createdAt' | 'updatedAt'>
-
-export function reefSource({ sessionId, createdAt, updatedAt }: ReefSource): ReefSource {
-  return { sessionId, createdAt, updatedAt }
-}
-
-export function matchesReefSource(source: ReefSource, drawing: ReefSource) {
-  return matchesReefDrawing(source, drawing) && source.updatedAt === drawing.updatedAt
-}
-
-export function matchesReefDrawing(source: ReefSource, drawing: ReefSource) {
-  return source.sessionId === drawing.sessionId && source.createdAt === drawing.createdAt
-}
-
 export type InkCoverage = (strokes: readonly PracticeStroke[]) => boolean
 
 export function hasReefMarks(drawing: Pick<SavedPracticeSession, 'strokes'>, hasCoverage: InkCoverage) {
@@ -67,7 +53,8 @@ export function reefLayout(width: number, height: number, fontScale: number) {
     contentWidth,
     sceneHeight,
     artworkSide: Math.min(sceneHeight * 0.92, contentWidth * 0.68),
-    swimDistance: Math.min(contentWidth * 0.13, sceneHeight * 0.25),
+    friendSide: Math.min(sceneHeight * 0.71, contentWidth * 0.39),
+    greetDistance: Math.min(contentWidth * 0.10, sceneHeight * 0.26),
     stackedHeader: fontScale >= theme.layout.stackedHeaderFontScale,
   }
 }

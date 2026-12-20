@@ -1,10 +1,9 @@
 import { libraryClearCount } from '../../data/previousWork'
-import type { ReefSource } from './reefModel'
+import type { ReefSource } from '../../data/reefScene'
 
 export type ReefVisitSource = ReefSource & { clearCount: number }
 
-// One reference for this app run. The library remains the only owner of the drawing.
-let occupant: ReefVisitSource | undefined
+// Offers only live long enough to hand a saved revision to the next reef visit.
 let pending: { token: string; source: ReefVisitSource } | undefined
 let nextToken = 0
 
@@ -19,18 +18,4 @@ export function takeReefOffer(token: string | undefined) {
   const { source } = pending
   pending = undefined
   return source
-}
-
-export function reefOccupant() {
-  return occupant
-}
-
-export function selectReefDrawing(source: ReefVisitSource) {
-  if (source.clearCount !== libraryClearCount()) return false
-  occupant = source
-  return true
-}
-
-export function forgetReefDrawing(source: ReefVisitSource) {
-  if (occupant === source) occupant = undefined
 }

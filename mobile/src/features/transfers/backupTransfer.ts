@@ -1,4 +1,4 @@
-import { pickDrawingBackup, prepareDrawingBackup, restoreDrawingBackup, shareDrawingBackup } from '../../data/drawingBackup'
+import { DrawingRestoreNeedsConfirmation, pickDrawingBackup, prepareDrawingBackup, restoreDrawingBackup, shareDrawingBackup } from '../../data/drawingBackup'
 import { DrawingBackupError, DrawingPhotoReadError, DrawingRestoreWriteError, maxDrawingBackupMiB } from '../../data/drawingBackupModel'
 import { drawingRestoreDetails, drawingRestoreText } from '../../data/drawingRestoreText'
 import { isLibraryReplayRepairError } from '../../data/libraryReplay'
@@ -13,23 +13,30 @@ export function drawingCount(count: number) {
   return `${count} ${count === 1 ? 'drawing' : 'drawings'}`
 }
 
-const unreadableDeleted = 'A drawing in Recently Deleted can’t be read, so we can’t tell what to leave out. Nothing was restored or removed. Open Recently Deleted in Grown-ups to check it, then try again.'
+const unreadableRecoveryRecord = 'Nothing was restored. Open Recently Deleted in Grown-ups. Try again there, or remove the unreadable drawing before you restore this backup.'
+const unreadableDrawing = 'A saved drawing could not be read. Open My drawings and try again.'
 
 const messages = {
   backup: {
-    invalid: 'A saved drawing could not be read. Open My drawings and try again.',
+    invalid: unreadableDrawing,
     'too-large': `Your library is larger than TraceBuddy’s ${maxDrawingBackupMiB} MB backup limit. You can save individual drawings to Photos from My drawings.`,
-    'unreadable-deleted': unreadableDeleted,
+    'unreadable-deleted': unreadableDrawing,
   },
   restore: {
     invalid: 'Choose a drawings backup made by TraceBuddy.',
     'too-large': `This file is larger than TraceBuddy’s ${maxDrawingBackupMiB} MB restore limit. Choose a smaller backup.`,
-    'unreadable-deleted': unreadableDeleted,
+    'unreadable-deleted': 'Nothing was restored. A photo couldn’t be read. Try the same backup again.',
   },
 }
 
 export function backupProblem(action: 'backup' | 'restore', error: unknown) {
   const title = action === 'backup' ? 'Could not back up drawings' : 'Could not restore drawings'
+  if (action === 'restore' && error instanceof DrawingBackupError && error.reason === 'unreadable-deleted' && error.unreadableRecoveryRecords > 0) {
+    return { title, detail: unreadableRecoveryRecord }
+  }
+  if (error instanceof DrawingRestoreNeedsConfirmation) {
+    return { title: 'Confirm the restore again', detail: 'A drawing was removed from Recently Deleted. Choose the backup again to review what could come back.' }
+  }
   const blocked = isLibraryReplayRepairError(error) ? error
     : error instanceof DrawingRestoreWriteError && isLibraryReplayRepairError(error.cause) ? error.cause : undefined
   if (blocked) {

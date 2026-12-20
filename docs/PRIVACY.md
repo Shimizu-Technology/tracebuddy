@@ -47,8 +47,8 @@ In the web app, deleting work removes its saved session. In the iPhone, iPad and
 
 What takes a drawing out of Recently Deleted depends on the app's interface:
 
-- **2.0 interface:** a grown-up can restore it. There is no way yet to permanently remove one drawing or empty Recently Deleted. That is planned as a later change (#109). Until then, removing the app is the only way to erase what is in it.
-- **1.x interface:** a grown-up can restore it, or use Clear local work, which removes everything in Recently Deleted with all other local work.
+- **2.0 interface:** a grown-up can restore or permanently remove one drawing. They can also remove an unreadable recovery file. An older backup may contain a copy that can come back if a grown-up confirms restoring that backup after removal.
+- **1.x interface:** a grown-up has the same Recently Deleted choices. Clear local work also removes everything in Recently Deleted along with other local work.
 
 ## Permissions
 

@@ -9,6 +9,7 @@ import { drawingDateLabel } from './drawingsModel'
 export type RecentlyDeletedLoad = {
   items?: readonly RecentlyDeletedItem[]
   unreadable: number
+  unreadableKeys?: readonly string[]
   /** The last read failed. `reason`: unfinished library work holds everything back. */
   failed?: { reason?: LibraryReplayRepairReason }
 }
@@ -16,12 +17,15 @@ export type RecentlyDeletedLoad = {
 export type RecentlyDeletedView =
   | { kind: 'loading' }
   | { kind: 'empty' }
-  | { kind: 'failed'; title: string; detail: string }
-  | { kind: 'ready'; items: readonly RecentlyDeletedItem[]; notice: { title: string; detail: string } | null }
+  | ({ kind: 'failed' } & RecentlyDeletedNotice)
+  | { kind: 'ready'; items: readonly RecentlyDeletedItem[]; notice: RecentlyDeletedNotice | null }
 
-const unreadableNotice = (count: number) => ({
+type RecentlyDeletedNotice = { title: string; detail: string; unreadable?: true }
+
+const unreadableNotice = (count: number): RecentlyDeletedNotice => ({
   title: count === 1 ? 'A deleted drawing couldn’t open.' : 'Some deleted drawings couldn’t open.',
-  detail: 'Nothing was removed. Try again in a moment.',
+  detail: 'Try again, or ask a grown-up to remove an unreadable drawing.',
+  unreadable: true,
 })
 
 export function recentlyDeletedView({ items, unreadable, failed }: RecentlyDeletedLoad): RecentlyDeletedView {
@@ -39,11 +43,15 @@ export function recentlyDeletedLabel({ session, deletedAt, reason }: RecentlyDel
   const title = drawingTitle(session)
   const day = drawingDateLabel(deletedAt, now)
   const when = `${reason === 'start-over' ? 'Started over' : 'Deleted'}: ${day === 'Just now' ? 'just now' : day}`
-  return { title, when, restore: `Restore ${title}, ${when.toLowerCase()}` }
+  return {
+    title, when, restore: `Restore ${title}, ${when.toLowerCase()}`,
+    remove: `Remove ${title} for good, ${when.toLowerCase()}`,
+    restoreMarks: `Restore marks without the photo for ${title}, ${when.toLowerCase()}`,
+  }
 }
 
 /** `failed`: it threw, with `full` when the device has no space for it. `unconfirmed`: and nothing shows where the drawing is now. */
-export type RestoreOutcome = RecoverOutcome | 'failed' | 'full' | 'unconfirmed'
+export type RestoreOutcome = Exclude<RecoverOutcome, 'changed'> | 'failed' | 'full' | 'unconfirmed'
 
 /**
  * What came of a Restore, once the list was read again. That read finishes one that only failed at its last step, and then
@@ -63,9 +71,10 @@ export function restoreMessage({ session }: RecentlyDeletedItem, outcome: Restor
   if (outcome === 'restored') return { title: `${title} is back`, detail: 'You can find it in My drawings.' }
   if (outcome === 'missing') return { title: `${title} isn’t here anymore`, detail: 'Look in My drawings. It may already be back.' }
   if (outcome === 'taken') {
-    return lessonForSession(session.sessionId)
-      ? { title: 'This lesson has a newer drawing', detail: `Both drawings are safe. To bring ${title} back, finish the newer one and choose Draw again, or delete it. Then restore this one.` }
-      : { title: 'A newer drawing is in its place', detail: `Both drawings are safe. To bring ${title} back, delete the newer one from My drawings. Then restore this one.` }
+    const detail = lessonForSession(session.sessionId)
+      ? 'Open the lesson to check its progress. If there’s a newer drawing, finish it and choose Draw again, or delete it. Then try restoring this one again.'
+      : 'Look in My drawings. If there’s a newer drawing in its place, delete that drawing, then try restoring this one again.'
+    return { title: `Couldn’t restore ${title}`, detail }
   }
   if (outcome === 'photo-lost') return { title: `Couldn’t restore ${title}`, detail: 'One of its photos is missing or damaged and can’t be put back. The drawing is still in Recently Deleted.' }
   if (outcome === 'unconfirmed') return { title: `Couldn’t finish restoring ${title}`, detail: `Look in My drawings and in Recently Deleted. ${checkSpace}.` }

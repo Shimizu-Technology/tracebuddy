@@ -54,7 +54,11 @@ export type DrawingBackup = DrawingBackupContents & {
 }
 
 export class DrawingBackupError extends Error {
-  constructor(readonly reason: 'invalid' | 'too-large' | 'unreadable-deleted') {
+  constructor(
+    readonly reason: 'invalid' | 'too-large' | 'unreadable-deleted',
+    /** Recovery records the restore could not read. A temporary photo failure does not count as an unreadable record. */
+    readonly unreadableRecoveryRecords = 0,
+  ) {
     super({ invalid: 'Invalid drawing backup', 'too-large': 'Drawing backup is too large', 'unreadable-deleted': 'A deleted drawing could not be read' }[reason])
   }
 }
@@ -337,7 +341,7 @@ type DrawingRestoreIO = LessonRestoreIO & {
  */
 async function withoutRecentlyDeleted(backup: DrawingBackup, io: DrawingRestoreIO) {
   const { drawings: deleted, unreadable } = await io.readRecentlyDeleted?.() ?? { drawings: [], unreadable: 0 }
-  if (unreadable > 0) throw new DrawingBackupError('unreadable-deleted')
+  if (unreadable > 0) throw new DrawingBackupError('unreadable-deleted', unreadable)
   if (deleted.length === 0) return { backup, left: 0 }
   const isSamePhoto = (uri: string, ref: string) => io.hasImage(uri, backup.images[referenceIndex(ref, backup.images.length)].base64)
   const drawings: SavedPracticeSession[] = []

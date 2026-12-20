@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useRef, useState } from 'react'
 import { router, useFocusEffect } from 'expo-router'
 import { usePreventRemove } from 'expo-router/react-navigation'
 import { ActivityIndicator, Alert, FlatList, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
-import { isLibraryReplayRepairError, readRecentlyDeleted, restoreDeletedDrawing } from '../../data/drawingLibrary'
-import type { RecentlyDeletedItem } from '../../data/drawingLibrary'
+import { isLibraryReplayRepairError, permanentlyRemoveDeleted, readRecentlyDeleted, restoreDeletedDrawing } from '../../data/drawingLibrary'
+import type { RecentlyDeletedItem, RemoveDeletedTarget } from '../../data/drawingLibrary'
 import { Button } from '../../ui/Button'
 import { PageHeader } from '../../ui/PageHeader'
 import { Text } from '../../ui/Text'
@@ -14,6 +14,10 @@ import { DrawingThumbnail } from './DrawingThumbnail'
 import { drawingsGridLayout } from './drawingsModel'
 import { recentlyDeletedLabel, recentlyDeletedView, restoreMessage, settledRestore } from './recentlyDeletedModel'
 import type { RecentlyDeletedLoad, RestoreOutcome } from './recentlyDeletedModel'
+import { RemovalSheet } from './RemovalSheet'
+import { removalText } from './removalFlow'
+import type { RemovalAction, RemovalTarget } from './removalFlow'
+import { useRemovalCheck } from './useRemovalCheck'
 
 function leave() {
   if (router.canGoBack()) router.back()
@@ -24,22 +28,29 @@ export default function RecentlyDeletedScreen() {
   const [load, setLoad] = useState<RecentlyDeletedLoad>({ unreadable: 0 })
   const [refreshing, setRefreshing] = useState(false)
   const [restoring, setRestoring] = useState<string | null>(null)
+  const [action, setAction] = useState<RemovalAction>('remove-forever')
+  const check = useRemovalCheck('recently-deleted')
+  const { flow } = check
+  const receipt = useRef<ReturnType<typeof restoreMessage> | null>(null)
+  const focused = useRef(false)
   const busy = useRef(false)
   const request = useRef(0)
   const { width, fontScale } = useWindowDimensions()
   const insets = useSafeAreaInsets()
   const { columns, tileWidth, thumbnailSide, stackedHeader } = drawingsGridLayout(width - insets.left - insets.right, fontScale)
   const view = recentlyDeletedView(load)
-  usePreventRemove(restoring !== null, () => undefined)
+  const locked = restoring !== null || check.state.step !== 'idle'
+  usePreventRemove(restoring !== null || check.state.step === 'working', () => undefined)
 
   /** What is there now, or undefined when that can't be read. */
   const reload = useCallback(async () => {
     const current = request.current += 1
     setRefreshing(true)
     try {
-      const { items, unreadable } = await readRecentlyDeleted()
-      if (current === request.current) setLoad({ items, unreadable })
-      return { items, unreadable }
+      const found = await readRecentlyDeleted()
+      if (current !== request.current) return undefined
+      setLoad(found)
+      return found
     } catch (error) {
       if (current !== request.current) return undefined
       const reason = isLibraryReplayRepairError(error) ? error.reason : undefined
@@ -49,26 +60,74 @@ export default function RecentlyDeletedScreen() {
       if (current === request.current) setRefreshing(false)
     }
   }, [])
-  useFocusEffect(useCallback(() => { void reload() }, [reload]))
-  useEffect(() => () => { request.current += 1 }, [])
+  useFocusEffect(useCallback(() => {
+    focused.current = true
+    void reload()
+    return () => {
+      focused.current = false
+      request.current += 1
+      receipt.current = null
+      flow.cancel(true)
+    }
+  }, [flow, reload]))
 
   async function restore(item: RecentlyDeletedItem) {
-    if (busy.current) return
+    if (busy.current || flow.state.step !== 'idle') return
     busy.current = true
     setRestoring(item.key)
     let outcome: RestoreOutcome
     try { outcome = await restoreDeletedDrawing(item.key) } catch (error) {
       outcome = isLibraryReplayRepairError(error) && error.reason === 'insufficient-space' ? 'full' : 'failed'
     }
-    outcome = settledRestore(item, outcome, await reload())
+    outcome = settledRestore(item, outcome, focused.current ? await reload() : undefined)
     busy.current = false
     setRestoring(null)
     const { title, detail } = restoreMessage(item, outcome)
-    Alert.alert(title, detail)
+    if (focused.current) Alert.alert(title, detail)
+  }
+
+  function decide(action: RemovalAction, title: string, remove: RemovalTarget['remove']) {
+    if (busy.current || flow.state.step !== 'idle') return
+    receipt.current = null
+    setAction(action)
+    check.open(async () => ({ title, kept: false, remove }))
+  }
+
+  function remove(target: RemoveDeletedTarget, title: string) {
+    decide(target.kind === 'drawing' ? 'remove-forever' : 'remove-unreadable', title, async (isCurrent) => {
+      try {
+        const result = await permanentlyRemoveDeleted(target, isCurrent)
+        return result === 'removed' ? 'done' : 'changed'
+      } finally {
+        if (focused.current) await reload()
+      }
+    })
+  }
+
+  function restoreMarks(item: RecentlyDeletedItem, title: string) {
+    decide('restore-marks', title, async (isCurrent) => {
+      let outcome: RestoreOutcome | 'changed'
+      try { outcome = await restoreDeletedDrawing(item.key, { item, isCurrent }) } catch (error) {
+        outcome = isLibraryReplayRepairError(error) && error.reason === 'insufficient-space' ? 'full' : 'failed'
+      }
+      const found = focused.current ? await reload() : undefined
+      if (outcome === 'changed') return outcome
+      outcome = settledRestore(item, outcome, found)
+      if (outcome === 'restored') {
+        if (focused.current && isCurrent()) receipt.current = restoreMessage(item, outcome)
+        return 'done'
+      }
+      if (outcome === 'taken') return restoreMessage(item, outcome)
+      if (outcome === 'full') return outcome
+      return outcome === 'failed' || outcome === 'unconfirmed' ? 'failed' : 'changed'
+    })
   }
 
   const tryAgain = <Button label={refreshing ? 'Checking…' : 'Try again'} reserveLabel="Checking…" target="adult" variant="secondary"
-    disabled={refreshing} onPress={() => void reload()} />
+    disabled={refreshing || locked} onPress={() => void reload()} />
+  const unreadableKey = load.unreadableKeys?.[0]
+  const removeUnreadable = unreadableKey && <Button label={removalText['remove-unreadable'].action} target="adult" variant="quiet"
+    disabled={refreshing || locked} onPress={() => remove({ kind: 'unreadable', key: unreadableKey }, '')} />
 
   return (
     <SafeAreaView style={styles.page}>
@@ -82,11 +141,11 @@ export default function RecentlyDeletedScreen() {
         contentContainerStyle={styles.grid}
         ListHeaderComponent={view.kind === 'ready' ? (
           <View style={styles.header}>
-            <Text tone="muted">These drawings stay on this device until you bring them back. They aren’t in My drawings or in backups.</Text>
+            <Text tone="muted">Bring drawings back from here or ask a grown-up to remove them for good. New backups leave these drawings out.</Text>
             {view.notice && <View style={styles.notice}>
               <Text style={styles.label} accessibilityLiveRegion="polite">{view.notice.title}</Text>
               <Text tone="muted">{view.notice.detail}</Text>
-              <View style={styles.actions}>{tryAgain}</View>
+              <View style={styles.actions}>{tryAgain}{view.notice.unreadable && removeUnreadable}</View>
             </View>}
           </View>
         ) : null}
@@ -94,7 +153,9 @@ export default function RecentlyDeletedScreen() {
           <View style={styles.empty}>
             <Text variant="heading" style={styles.center} accessibilityLiveRegion="polite">{view.title}</Text>
             <Text tone="muted" style={styles.center}>{view.detail}</Text>
-            <View style={styles.actions}>{tryAgain}<Button label="Go back" target="adult" variant="quiet" onPress={leave} /></View>
+            <View style={styles.actions}>
+              {tryAgain}{view.unreadable && removeUnreadable}<Button label="Go back" target="adult" variant="quiet" onPress={leave} />
+            </View>
           </View>
         ) : view.kind === 'empty' ? (
           <View style={styles.empty}>
@@ -103,13 +164,17 @@ export default function RecentlyDeletedScreen() {
             <Button label="Go back" target="adult" variant="secondary" onPress={leave} />
           </View>
         ) : (
-          <View style={styles.empty} accessibilityRole="progressbar" accessibilityLabel="Loading Recently Deleted">
-            <ActivityIndicator color={theme.colors.ink} />
-            <Text tone="muted">Loading…</Text>
+          <View style={styles.empty}>
+            <View accessibilityRole="progressbar" accessibilityLabel="Loading Recently Deleted" style={styles.loading}>
+              <ActivityIndicator color={theme.colors.ink} />
+              <Text tone="muted">Loading…</Text>
+            </View>
+            <Button label="Go back" target="adult" variant="quiet" onPress={leave} />
           </View>
         )}
         renderItem={({ item }) => {
-          const { title, when, restore: restoreLabel } = recentlyDeletedLabel(item)
+          const labels = recentlyDeletedLabel(item)
+          const { title, when } = labels
           const working = restoring === item.key
           return (
             <View style={[styles.tile, { width: tileWidth }]}>
@@ -118,13 +183,28 @@ export default function RecentlyDeletedScreen() {
                 <Text variant="body" style={styles.label}>{title}</Text>
                 <Text variant="label" tone="muted">{when}</Text>
               </View>
-              <Button label={working ? 'Restoring…' : 'Restore'} reserveLabel="Restoring…" target="adult" variant="secondary"
-                accessibilityLabel={working ? `Restoring ${title}` : restoreLabel}
-                disabled={restoring !== null} onPress={() => void restore(item)} style={styles.restore} />
+              {item.photo === 'available' ? (
+                <Button label={working ? 'Restoring…' : 'Restore'} reserveLabel="Restoring…" target="adult" variant="secondary"
+                  accessibilityLabel={working ? `Restoring ${title}` : labels.restore}
+                  disabled={locked || refreshing} onPress={() => void restore(item)} style={styles.tileAction} />
+              ) : <Text tone="muted" style={styles.photoNote}>{item.photo === 'marks-only'
+                ? 'A photo is missing. A grown-up can bring back the marks.'
+                : 'A photo is missing, so this drawing can’t come back.'}</Text>}
+              {item.photo === 'marks-only' && (
+                <Button label={removalText['restore-marks'].action} accessibilityLabel={labels.restoreMarks} target="adult" variant="secondary"
+                  disabled={locked || refreshing} onPress={() => restoreMarks(item, title)} style={styles.tileAction} />
+              )}
+              <Button label={removalText['remove-forever'].action} accessibilityLabel={labels.remove} target="adult" variant="quiet"
+                disabled={locked || refreshing} onPress={() => remove({ kind: 'drawing', item }, title)} style={styles.tileAction} />
             </View>
           )
         }}
       />
+      <RemovalSheet check={check} action={action} onClosed={() => {
+        const message = receipt.current
+        receipt.current = null
+        if (message && focused.current) Alert.alert(message.title, message.detail)
+      }} />
     </SafeAreaView>
   )
 }
@@ -138,7 +218,9 @@ const styles = StyleSheet.create({
   thumbnail: { alignItems: 'center' },
   caption: { flexGrow: 1, paddingHorizontal: theme.space.sm, gap: theme.space.xs },
   label: { fontFamily: theme.fontFamily[800] },
-  restore: { alignSelf: 'stretch', paddingHorizontal: theme.space.sm },
+  tileAction: { alignSelf: 'stretch', paddingHorizontal: theme.space.sm },
+  photoNote: { paddingHorizontal: theme.space.sm },
+  loading: { alignItems: 'center', gap: theme.space.sm },
   empty: { flexGrow: 1, minHeight: theme.layout.emptyGalleryMinHeight, alignItems: 'center', justifyContent: 'center', gap: theme.space.lg, paddingHorizontal: theme.space.md },
   actions: { flexDirection: 'row', flexWrap: 'wrap', justifyContent: 'center', alignItems: 'center', gap: theme.space.sm },
   center: { textAlign: 'center' },

@@ -1107,7 +1107,7 @@ await test('PR #192 round 3 finding 3 & identity hunks: search past unknown in c
 
 await test('PR #192 round 3 finding 4: temporary photo-read recovery guidance tells the user to try the same backup again', async () => {
   const transfer = loadHookModule<typeof import('../mobile/src/features/transfers/backupTransfer')>('mobile/src/features/transfers/backupTransfer.ts', {
-    '../../data/drawingBackup': {},
+    '../../data/drawingBackup': { DrawingRestoreNeedsConfirmation: class DrawingRestoreNeedsConfirmation extends Error {} },
     '../../data/drawingBackupModel': drawingBackupModelModule,
     '../../data/drawingRestoreText': drawingRestoreTextModule,
     '../../data/libraryReplay': libraryReplayModule,
@@ -1157,7 +1157,7 @@ await test('PR #192 round 3 finding 4: temporary photo-read recovery guidance te
   assert.doesNotMatch(delProblem.detail, /Recently Deleted|make a new backup|space on this device/i)
 
   // 4. Unreadable recovery record still keeps its dedicated Recently Deleted message.
-  const recordProblem = transfer.backupProblem('restore', new DrawingBackupError('unreadable-deleted'))
+  const recordProblem = transfer.backupProblem('restore', new DrawingBackupError('unreadable-deleted', 1))
   assert.match(recordProblem.detail, /Recently Deleted/)
 })
 

@@ -5,7 +5,7 @@ import { createGrownUpQuestion } from '../photos/photoSaveFlow'
 import type { GrownUpQuestion } from '../../../../shared/approvalItem'
 
 /** `changed`: the drawing isn't the one that was approved any more. `full`: there is no space to keep it. */
-export type RemovalProblem = 'failed' | 'full' | 'changed'
+export type RemovalProblem = 'failed' | 'full' | 'changed' | { title: string; detail: string }
 
 /** The one drawing the check is about. `remove` acts on exactly the version that was read. */
 export type RemovalTarget = {
@@ -98,7 +98,7 @@ export function createRemovalFlow({ changed, random }: { changed: (state: Remova
 
 export type RemovalFlow = ReturnType<typeof createRemovalFlow>
 
-export type RemovalAction = 'delete' | 'start-over' | 'clear'
+export type RemovalAction = 'delete' | 'start-over' | 'clear' | 'remove-forever' | 'remove-unreadable' | 'restore-marks'
 
 /** What each action is called, and what it does to the drawing. */
 export const removalText: Record<RemovalAction, { question: string; action: string; working: string; effect: string; failed: string; untouched: string }> = {
@@ -114,6 +114,25 @@ export const removalText: Record<RemovalAction, { question: string; action: stri
     question: 'Clear this drawing?', action: 'Clear drawing', working: 'Clearing the page…', effect: 'The page becomes empty.',
     failed: 'Couldn’t clear this drawing', untouched: 'Your drawing is still here.',
   },
+  'remove-forever': {
+    question: 'Remove this drawing for good?', action: 'Remove for good', working: 'Removing drawing…',
+    effect: 'You can’t bring it back from Recently Deleted. Restoring an older backup could bring it back.',
+    failed: 'Couldn’t finish removing this drawing', untouched: '',
+  },
+  'remove-unreadable': {
+    question: 'Remove the unreadable drawing?', action: 'Remove unreadable drawing', working: 'Removing drawing…',
+    effect: 'This removes one unreadable drawing. Restoring an older backup could bring deleted work back.',
+    failed: 'Couldn’t finish removing the unreadable drawing', untouched: '',
+  },
+  'restore-marks': {
+    question: 'Restore marks without the photo?', action: 'Restore marks without the photo', working: 'Restoring marks…',
+    effect: 'Your marks will go back to My drawings. Missing photos will be left out.',
+    failed: 'Couldn’t finish restoring the marks', untouched: '',
+  },
+}
+
+export function isRecoveryDecision(action: RemovalAction) {
+  return action === 'remove-forever' || action === 'remove-unreadable' || action === 'restore-marks'
 }
 
 export const recentlyDeletedNote = (kept: boolean) => kept
@@ -121,7 +140,13 @@ export const recentlyDeletedNote = (kept: boolean) => kept
   : 'Nothing is drawn on it, so it won’t be in Recently Deleted.'
 
 export function removalProblemText(action: RemovalAction, problem: RemovalProblem) {
+  if (typeof problem !== 'string') return problem
   const { failed, untouched } = removalText[action]
+  if (isRecoveryDecision(action)) {
+    if (problem === 'changed') return { title: 'Recently Deleted changed', detail: 'Go back and check the list before you try again.' }
+    if (problem === 'full') return { title: 'This device is full', detail: 'Free up some space, then try again.' }
+    return { title: failed, detail: 'Go back to Recently Deleted to see what’s still there.' }
+  }
   if (problem === 'full') return { title: 'This device is full', detail: `${untouched} There isn’t enough space to keep it in Recently Deleted. Free up some space, then try again.` }
   if (problem === 'changed') return { title: 'This drawing just changed', detail: `${untouched} Look at it again before you decide.` }
   return { title: failed, detail: `${untouched} Check that there’s space on this device and try again.` }

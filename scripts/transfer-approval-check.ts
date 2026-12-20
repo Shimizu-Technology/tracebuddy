@@ -737,6 +737,8 @@ await round2('the native backup hook keeps the write and receipt across a Grown-
   }
   const activate = (label: string, handler: 'onConfirm' | 'onPress') => (control(label)[handler] as () => void)()
   activate('Open grown-up settings', 'onConfirm')
+  assert.ok(elements(runtime.render(GrownUpsScreen)).some(({ props }) =>
+    props.children === 'Bring back a drawing that was deleted or started over, or remove it for good.'))
   activate('Choose backup file', 'onPress')
   activate('Cancel file choice', 'onPress')
   assert.equal(control('Choose backup file').disabled, true)

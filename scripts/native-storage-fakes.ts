@@ -1,6 +1,7 @@
 // The real mobile/src/data/nativeStorage.ts and drawingBackup.ts over in-memory AsyncStorage and Expo file APIs.
 // Synthetic data only. Faults model a failed record removal (a committed Delete all that stops part way).
 import * as practiceOperations from '../mobile/practiceOperations'
+import * as practiceStorageModel from '../mobile/practiceStorageModel'
 import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
 import * as drawingBackupModel from '../mobile/src/data/drawingBackupModel'
 import * as drawingRecords from '../mobile/src/data/drawingRecords'
@@ -29,7 +30,7 @@ type DrawingBackup = typeof import('../mobile/src/data/drawingBackup')
 type LessonStorage = typeof import('../mobile/src/features/learn/lessonStorage')
 
 /** Pass an earlier env's `kv` and `files` to model a relaunch on the same device. */
-export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string, string> }) {
+export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string, string>; imageCleanup?: boolean }) {
   const kv = device?.kv ?? new Map<string, string>()
   const files = device?.files ?? new Map<string, string>()
   const faults: {
@@ -148,6 +149,16 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     './previousWork': previousWork,
     './storageKeys': storageKeys,
   })
+  const imageCleanup = device?.imageCleanup ?? false
+  const drawingImageFiles = imageCleanup ? loadHookModule('mobile/src/data/drawingImageFiles.ts', {
+    '@react-native-async-storage/async-storage': { __esModule: true, default: asyncStorage },
+    'expo-file-system/legacy': fileSystem,
+    '../../practiceStorageModel': practiceStorageModel,
+    './localSettings': localSettings,
+    './nativeStorage': native,
+    './practiceImageCleanup': practiceImageCleanup,
+    './storageKeys': storageKeys,
+  }) : { cleanupDrawingImagesInQueue: async () => undefined, cleanupOrphanedDrawingImages: async () => undefined }
   /** Every backup shared through backupModule, as the file's text. */
   const shared: string[] = []
   /** drawingBackup.ts whose picker returns `backupJson` once. */
@@ -217,7 +228,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     'expo-router': { useFocusEffect: (effect: () => unknown) => { effect() } },
     react: { useCallback: (callback: unknown) => callback, useRef: (current: unknown) => ({ current }), useState: () => [undefined, (value: unknown) => { gallery.push(value) }] },
     'react-native': { useWindowDimensions: () => ({ width: 390, height: 844 }) },
-    './drawingImageFiles': { cleanupDrawingImagesInQueue: async () => undefined, cleanupOrphanedDrawingImages: async () => undefined },
+    './drawingImageFiles': drawingImageFiles,
     './nativeStorage': native,
     './drawingSession': drawingSession,
     './previousWork': previousWork,
@@ -235,7 +246,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     return shown as SavedPracticeSession[]
   }
   const markers = () => [...files.keys()].filter((uri) => uri.startsWith(`${replayRoot}clear`))
-  return { kv, files, faults, log, photoReads, native, backupModule, shared, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem }
+  return { kv, files, faults, log, photoReads, native, backupModule, shared, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem, imageCleanup }
 }
 
 /** A valid v1 backup as the app writes it. */
