@@ -195,7 +195,10 @@ export function readRecentlyDeleted() {
   return previousWorkStorage.queuePreviousWorkWrite(() => previousWorkStorage.listRecentlyDeletedInQueue())
 }
 
-/** Puts one drawing back where it was, with its lesson's step. Never over another drawing (`taken`). */
+/**
+ * Puts one drawing back where it was, with its lesson's step. Never over another drawing (`taken`): if its lesson has started
+ * again, it comes back as a picture of its own instead (`copied`).
+ */
 export function restoreDeletedDrawing(key: string) {
   return previousWorkStorage.queuePreviousWorkWrite(() =>
     queueDrawingPreferencesOperation(() => previousWorkStorage.recoverDeletedInQueue(key)))

@@ -396,27 +396,23 @@ await test('a lesson comes back with its marks, its photo and its step', async (
   assert.ok(next.files.has(uri))
 })
 
-await test('when a newer drawing has the place, both stay, and the lesson keeps its own step', async () => {
+await test('when a lesson has a newer drawing, it keeps it and its own step, and the older one is a picture of its own', async () => {
   const { env } = await lessonWithPhotos()
   await env.library.deleteDrawing(slotId)
   await saveLesson(env, lessonDrawing([7], 5), 1)
   const [item] = await items(env)
-  assert.equal(await env.library.restoreDeletedDrawing(item.key), 'taken')
-  assert.deepEqual([await live(env), await kept(env), stepOf(env)], [[[7]], [[1, 2]], 1])
-  assert.match(restoreMessage(item, 'taken').detail, /Both drawings are safe/)
-  // The newer one goes, and the place is free again.
-  await env.library.deleteDrawing(slotId)
-  assert.equal(await env.library.restoreDeletedDrawing(item.key), 'restored')
-  assert.deepEqual([await live(env), await kept(env), stepOf(env)], [[[1, 2]], [[7]], 2])
+  assert.equal(await env.library.restoreDeletedDrawing(item.key), 'copied')
+  assert.deepEqual([(await live(env)).sort(), await kept(env), stepOf(env)], [[[1, 2], [7]], [], 1])
+  assert.match(restoreMessage(item, 'copied').detail, /separate picture in My drawings\. The lesson hasn’t changed/)
 })
 
-await test('a lesson that moved on without any marks isn’t sent back either', async () => {
+await test('a lesson that moved on without any marks isn’t sent back', async () => {
   const { env } = await lessonWithPhotos()
   await env.library.deleteDrawing(slotId)
   env.kv.set(learningProgressKey, JSON.stringify({ ...parseLessonProgress(env.kv.get(learningProgressKey)!), stepByLessonId: { [fish.id]: 3 } }))
   const [item] = await items(env)
-  assert.equal(await env.library.restoreDeletedDrawing(item.key), 'taken')
-  assert.deepEqual([stepOf(env), (await kept(env)).length], [3, 1])
+  assert.equal(await env.library.restoreDeletedDrawing(item.key), 'copied')
+  assert.deepEqual([stepOf(env), await live(env), await env.library.readDrawing(slotId)], [3, [[1, 2]], null])
 })
 
 await test('a restore that fails or has no space keeps the item', async () => {
@@ -958,42 +954,62 @@ await test('a drawing that is still in My drawings stays usable when its kept ph
   await saveDrawing(next, picture([6]))
 })
 
+/** The real screen over this device, once its list has loaded. `press` taps the first Restore as often as `taps` says. */
+async function openRecentlyDeleted(env: Env) {
+  const alerts: string[][] = []
+  const runtime = createHookRuntime()
+  const { default: Screen } = loadHookModule<typeof import('../mobile/src/features/drawings/RecentlyDeletedScreen')>('mobile/src/features/drawings/RecentlyDeletedScreen.tsx', stubbedModules({
+    react: runtime.React, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+    'expo-router': { router: {}, useFocusEffect: (effect: () => void) => runtime.React.useEffect(effect, [effect]) }, 'expo-router/react-navigation': { usePreventRemove() {} },
+    'react-native': {
+      ActivityIndicator: 'ActivityIndicator', Alert: { alert: (...text: string[]) => { alerts.push(text) } }, FlatList: 'FlatList',
+      StyleSheet: { create: (styles: unknown) => styles }, View: 'View', useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }),
+    },
+    'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
+    '../../data/drawingLibrary': { ...env.library, isLibraryReplayRepairError },
+    '../../ui/Button': { Button: 'Button' }, '../../ui/PageHeader': { PageHeader: 'PageHeader' }, '../../ui/Text': { Text: 'Text' }, '../../ui/theme': { theme },
+    './DrawingThumbnail': { DrawingThumbnail: 'DrawingThumbnail' }, './drawingsModel': { drawingsGridLayout }, './recentlyDeletedModel': recentlyDeletedModel,
+  }))
+  const turns = async (until: () => boolean) => { for (let turn = 0; turn < 2000 && !until(); turn += 1) await new Promise<void>((resolve) => setImmediate(resolve)) }
+  const list = () => flatten(runtime.render(Screen as () => unknown)).find(({ type }) => type === 'FlatList')!.props as { data: unknown[]; renderItem: (row: { item: unknown }) => unknown }
+  list()
+  await turns(() => list().data.length === 1)
+  const press = async (taps = 1) => {
+    const { renderItem, data } = list()
+    const onPress = flatten(renderItem({ item: data[0] })).find(({ type }) => type === 'Button')!.props.onPress as () => void
+    for (let tap = 0; tap < taps; tap += 1) onPress()
+    await turns(() => alerts.length > 0)
+  }
+  return { alerts, press }
+}
+
 await test('after a Restore that failed at its last step, the message says where the drawing really is', async () => {
   for (const how of ['finishes', 'fails before the write', 'stays unknown'] as const) {
     const env = nativeEnv()
     await saveDrawing(env, picture([1], { sessionId: 'cat' }))
     await env.library.deleteDrawing('cat')
-    const alerts: string[][] = []
-    const runtime = createHookRuntime()
-    const { default: Screen } = loadHookModule<typeof import('../mobile/src/features/drawings/RecentlyDeletedScreen')>('mobile/src/features/drawings/RecentlyDeletedScreen.tsx', stubbedModules({
-      react: runtime.React, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
-      'expo-router': { router: {}, useFocusEffect: (effect: () => void) => runtime.React.useEffect(effect, [effect]) }, 'expo-router/react-navigation': { usePreventRemove() {} },
-      'react-native': {
-        ActivityIndicator: 'ActivityIndicator', Alert: { alert: (...text: string[]) => { alerts.push(text) } }, FlatList: 'FlatList',
-        StyleSheet: { create: (styles: unknown) => styles }, View: 'View', useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }),
-      },
-      'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
-      '../../data/drawingLibrary': { ...env.library, isLibraryReplayRepairError },
-      '../../ui/Button': { Button: 'Button' }, '../../ui/PageHeader': { PageHeader: 'PageHeader' }, '../../ui/Text': { Text: 'Text' }, '../../ui/theme': { theme },
-      './DrawingThumbnail': { DrawingThumbnail: 'DrawingThumbnail' }, './drawingsModel': { drawingsGridLayout }, './recentlyDeletedModel': recentlyDeletedModel,
-    }))
-    const turns = async (until: () => boolean) => { for (let turn = 0; turn < 2000 && !until(); turn += 1) await new Promise<void>((resolve) => setImmediate(resolve)) }
-    const list = () => flatten(runtime.render(Screen as () => unknown)).find(({ type }) => type === 'FlatList')!.props as { data: unknown[]; renderItem: (row: { item: unknown }) => unknown }
-    list()
-    await turns(() => list().data.length === 1)
+    const { alerts, press } = await openRecentlyDeleted(env)
     let failures = 0
     if (how === 'fails before the write') env.faults.writeFails = (uri) => uri.startsWith(recordRoot)
     else env.faults.removeFails = (uri) => uri.includes(recentlyDeletedPrefix) && uri.includes('/repair/') && (failures += 1) === 1
     if (how === 'stays unknown') env.faults.infoFails = (uri) => failures > 0 && uri.startsWith(replayRoot)
-    const { renderItem, data } = list()
-    ;(flatten(renderItem({ item: data[0] })).find(({ type }) => type === 'Button')!.props.onPress as () => void)()
-    await turns(() => alerts.length > 0)
+    await press()
     env.faults.infoFails = undefined
     const [[title, detail]] = alerts
     if (how === 'finishes') assert.deepEqual([title, await live(env), await kept(env)], ['Cat is back', [[1]], []])
     else if (how === 'fails before the write') assert.ok(/^Couldn’t restore/.test(title) && /still in Recently Deleted/.test(detail), detail)
     else assert.ok(!/still in Recently Deleted/.test(detail) && /Look in My drawings/.test(detail), `${title}: ${detail}`)
   }
+})
+
+await test('two quick taps on Restore for a lesson that started again make one picture, and the message says where it is', async () => {
+  const { env } = await lessonWithPhotos()
+  await env.library.deleteDrawing(slotId)
+  await saveLesson(env, lessonDrawing([7], 5), 1)
+  const { alerts, press } = await openRecentlyDeleted(env)
+  await press(2)
+  assert.deepEqual(alerts, [['Fish is back', 'This lesson was started again, so the older drawing is now a separate picture in My drawings. The lesson hasn’t changed.']])
+  assert.deepEqual([(await live(env)).sort(), await kept(env), stepOf(env)], [[[1, 2], [7]], [], 1])
 })
 
 // --- Older apps and Delete all ---------------------------------------------------------------------------------------------------------
@@ -1050,7 +1066,7 @@ await test('Recently Deleted says what it is doing in every state, and what to d
   assert.ok(stale.kind === 'ready' && stale.notice, 'a failed refresh keeps what is shown and says so')
   assert.deepEqual(recentlyDeletedLabel(found[0]).title, 'Cat')
   assert.match(recentlyDeletedLabel(found[0]).restore, /^Restore Cat, deleted: /)
-  for (const outcome of ['restored', 'taken', 'missing', 'failed', 'full', 'photo-lost', 'unconfirmed'] as const) assert.ok(restoreMessage(found[0], outcome).detail.length > 10)
+  for (const outcome of ['restored', 'copied', 'taken', 'missing', 'failed', 'full', 'photo-lost', 'unconfirmed'] as const) assert.ok(restoreMessage(found[0], outcome).detail.length > 10)
   // A damaged file is reported and left where it is.
   const [file] = itemFiles(env)
   env.files.set(file, '{torn')

@@ -233,6 +233,7 @@ export function createPreviousWorkStorage(
     signature: drawingSignature,
     readCopies: readEveryCopyInQueue,
     readRecord: (id) => readRecordRawInQueue(id, false),
+    listIds: listSessionIdsInQueue,
     writeVerified: writeVerifiedInQueue,
     photoFiles: options.photoFiles,
   })
@@ -553,7 +554,8 @@ export function createPreviousWorkStorage(
 
   /** The caller also holds the preferences queue: a lesson's step comes back with its drawing. */
   async function recoverDeletedInQueue(key: string): Promise<RecoverOutcome> {
-    const item = (await listRecentlyDeletedInQueue()).items.find((candidate) => candidate.key === key)
+    const { items } = await listRecentlyDeletedInQueue()
+    const item = items.find((candidate) => recentlyDeleted?.isSameItem(candidate.key, key))
     if (!item || !recentlyDeleted) return 'missing'
     await admitInQueue(item.session.sessionId)
     return recentlyDeleted.recover(key)

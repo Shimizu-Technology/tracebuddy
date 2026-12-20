@@ -9,9 +9,16 @@
 // stays where it is, and the cleanup of this build keeps it, but the released app's cleanup doesn't know about these
 // drawings and deletes it. The copy puts it back. Each file names the photos that were copied for it, so a photo that was
 // already gone then is never mistaken for one that was lost here.
+//
+// A lesson that has started again keeps its newer drawing and step. The older one comes back as a picture of its own (#108).
+// Its file first names the ID that picture gets, so however often that is interrupted, there is only ever one.
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { holdsWork } from './drawingWork'
-import { lessonPlace, parseLessonPlace, parseLessonProgress, settleUnfinishedLesson, withRecoveredLesson } from './lessonAttempts'
+import { asOwnArchive, placeForArchive } from './lessonArchivePlace'
+import type { LessonArchive } from './lessonArchivePlace'
+import {
+  isSameDrawingHere, lessonArchiveParts, lessonPlace, parseLessonPlace, parseLessonProgress, settleUnfinishedLesson, withRecoveredLesson,
+} from './lessonAttempts'
 import type { LessonPlace } from './lessonAttempts'
 import { lessonSlotId } from './lessonRestoreReplay'
 import { digestReplayPayload, LibraryReplayRepairError, recentlyDeletedPhotoPrefix, recentlyDeletedPrefix } from './libraryReplay'
@@ -33,18 +40,22 @@ export type RecentlyDeletedItem = {
   place?: LessonPlace
 }
 
-/** `photos`: what was copied for it. A file from before that was recorded has none. */
-type StoredItem = RecentlyDeletedItem & { replaces: readonly string[]; photos?: readonly string[] }
+/**
+ * `photos`: what was copied for it. A file from before that was recorded has none. `copy`: the ID of the picture it is coming
+ * back as, saved before that picture is. Nothing had that ID then.
+ */
+type StoredItem = RecentlyDeletedItem & { replaces: readonly string[]; photos?: readonly string[]; copy?: string }
 
 /** A photo that was copied for a drawing is gone, and so is its copy. Trying again doesn't change that. */
 class LostPhotoError extends Error {}
 
 /**
- * `taken`: another drawing is where this one was, or its lesson has moved on. Both stay as they are.
+ * `copied`: its lesson has started again, so it is a picture of its own in My drawings, and the lesson is as it was.
+ * `taken`: another drawing is where this one was. Both stay as they are.
  * `missing`: it isn't in Recently Deleted any more. `photo-lost`: a photo that was kept for it can't be put back, so it
  * stays in Recently Deleted with whatever is left of that photo.
  */
-export type RecoverOutcome = 'restored' | 'taken' | 'missing' | 'photo-lost'
+export type RecoverOutcome = 'restored' | 'copied' | 'taken' | 'missing' | 'photo-lost'
 
 /** The stored photos. `path` is a photo's place under Documents, or null for anything that isn't one. */
 export type DeletedPhotoFiles = {
@@ -67,7 +78,7 @@ function photoBytes(raw: string | null, path: string) {
 
 const lessonOf = (sessionId: string) => sessionId.startsWith(lessonSlotId('')) ? sessionId.slice(lessonSlotId('').length) : undefined
 
-export function createRecentlyDeleted({ replay, storage, normalize, signature, readCopies, readRecord, writeVerified, photoFiles }: {
+export function createRecentlyDeleted({ replay, storage, normalize, signature, readCopies, readRecord, listIds, writeVerified, photoFiles }: {
   replay: LibraryReplayStore
   storage: { getItem: (key: string) => Promise<string | null>; setItem: (key: string, value: string) => Promise<void> }
   normalize: (value: unknown) => SavedPracticeSession | null
@@ -75,6 +86,8 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
   /** Every readable stored version of a drawing. */
   readCopies: (id: string) => Promise<SavedPracticeSession[]>
   readRecord: (id: string) => Promise<SavedPracticeSession | null>
+  /** Every ID with a stored drawing, readable or not. */
+  listIds: () => Promise<string[]>
   writeVerified: (session: SavedPracticeSession) => Promise<void>
   photoFiles?: DeletedPhotoFiles
 }) {
@@ -88,6 +101,14 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
 
   /** A drawing's file is named from the drawing. The second name lets a new file be complete before the earlier one goes. */
   const namesFor = (session: SavedPracticeSession) => ['', '.again'].map((again) => `${recentlyDeletedPrefix}${digest(session)}${again}.json`)
+
+  /** A drawing keeps its name when its file moves to the other one, so a key from an earlier list still finds it. */
+  const nameOf = (key: string) => key.replace(/(\.again)?\.json$/, '')
+
+  const contentsOf = ({ session, deletedAt, reason, replaces, photos, place, copy }: Omit<StoredItem, 'key'>) => JSON.stringify({
+    version: 1, operationId: 'recently-deleted', label: reason, session,
+    deleted: { at: deletedAt, reason, replaces, photos, ...(place ? { place } : {}), ...(copy ? { copy } : {}) },
+  })
 
   const photoPaths = (session: SavedPracticeSession) =>
     [...new Set(drawingImageUris(session).map((uri) => photoFiles?.path(uri)).filter((path): path is string => Boolean(path)))]
@@ -141,7 +162,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     try {
       const value = JSON.parse(raw ?? '') as { session?: unknown; deleted?: Partial<StoredItem> & { at?: unknown } }
       const session = normalize(value.session)
-      const { at, reason, replaces, place, photos } = value.deleted ?? {}
+      const { at, reason, replaces, place, photos, copy } = value.deleted ?? {}
       if (!session || typeof at !== 'string' || !Number.isFinite(Date.parse(at))) return undefined
       const lesson = place === undefined ? undefined : parseLessonPlace(place) ?? undefined
       return {
@@ -149,6 +170,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
         replaces: Array.isArray(replaces) ? replaces.filter((item) => typeof item === 'string') : [],
         ...(lesson ? { place: lesson } : {}),
         ...(Array.isArray(photos) ? { photos: photos.filter((path) => typeof path === 'string') } : {}),
+        ...(typeof copy === 'string' ? { copy } : {}),
       }
     } catch { return undefined }
   }
@@ -164,7 +186,8 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
   }
   const newestOf = (files: readonly StoredItem[]) => files.reduce((newest, file) => {
     if (cancelled.has(newest.key) !== cancelled.has(file.key)) return cancelled.has(newest.key) ? file : newest
-    return Date.parse(file.deletedAt) > Date.parse(newest.deletedAt) ? file : newest
+    const later = Date.parse(file.deletedAt) - Date.parse(newest.deletedAt)
+    return later > 0 || (later === 0 && file.copy && !newest.copy) ? file : newest
   })
 
   async function readItems() {
@@ -198,6 +221,23 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
       if (next !== progress) await storage.setItem(learningProgressKey, JSON.stringify(next))
     }
     await remove(keys)
+  }
+
+  /** It is in My drawings as a picture of its own. The child can have gone on with it there since. */
+  async function cameBackAsCopy({ session, copy }: StoredItem) {
+    if (copy === undefined) return false
+    try {
+      const picture = await readRecord(copy)
+      return picture !== null && isSameDrawingHere(picture, session)
+    } catch (error) {
+      if (isUnreadableDrawingRecordError(error)) return false // This one is whole, so it is still needed.
+      throw error
+    }
+  }
+
+  async function finishCopy(item: StoredItem) {
+    await restorePhotos(item)
+    await remove([...new Set([item.key, ...namesFor(item.session)])])
   }
 
   /** One drawing's files: one, or two when replacing an earlier one was interrupted. */
@@ -235,7 +275,14 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
       if (item.session.sessionId === leavingId) { left = true; continue }
       // So that Recently Deleted can show it. The drawing isn't held when that fails: the next read tries again.
       await restorePhotos(item).catch((error: unknown) => { if (!(error instanceof LostPhotoError)) left = true })
-      try { await settleItem(files) } catch (error) {
+      try {
+        if (await cameBackAsCopy(item)) {
+          // It can't be mixed up with the lesson any more, so the lesson never waits for this.
+          await finishCopy(item).catch((error: unknown) => { if (!(error instanceof LostPhotoError)) left = true })
+          continue
+        }
+        await settleItem(files)
+      } catch (error) {
         // Nothing here can bring the photo back, so the file stays, and it holds nothing up.
         if (error instanceof LostPhotoError) continue
         left = true
@@ -267,10 +314,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     const copied = await copyPhotos(session)
     // What an earlier file of this drawing answers for, this one does too.
     const photoList = [...new Set([...copied.photos, ...earlierItems.flatMap((item) => item.photos ?? [])])]
-    const value = JSON.stringify({
-      version: 1, operationId: 'recently-deleted', label: reason, session,
-      deleted: { at: new Date().toISOString(), reason, replaces, photos: photoList, ...(place ? { place } : {}) },
-    })
+    const value = contentsOf({ session, deletedAt: new Date().toISOString(), reason, replaces, photos: photoList, place })
     // While an older version is in My drawings, the file has to name that one, so an earlier file can't stand in for it.
     // Nor can one that doesn't answer for all the photos.
     const reused = copies.length === 0 && earlier.length > 0 && photoList.every((path) => earlierItems[0].photos?.includes(path))
@@ -328,37 +372,88 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     }
   }
 
+  /** A write can land and still report a failure. Only what reads back counts. */
+  async function writeBack(session: SavedPracticeSession) {
+    try { await writeVerified(session) } catch (error) {
+      const landed = await readRecord(session.sessionId).catch(() => null)
+      if (landed && signature(landed) === signature(session)) return
+      if (await replay.isOutOfSpace(JSON.stringify(session)).catch(() => false)) {
+        throw new LibraryReplayRepairError('insufficient-space', 'Not enough free storage space to restore a drawing', undefined, [session.sessionId])
+      }
+      throw error
+    }
+  }
+
+  /** The other file name of this drawing, with `copy` in it. The file it has now stays until the copy is there. */
+  async function nameCopy(item: StoredItem, copy: string) {
+    const names = namesFor(item.session)
+    const used = new Set((await replay.listRecentlyDeleted()).map(({ name }) => name))
+    const key = names.find((name) => !used.has(name)) ?? names.find((name) => name !== item.key)!
+    const value = contentsOf({ ...item, copy })
+    await replay.requireRoomFor(value, [], [item.session.sessionId])
+    if (used.has(key)) await replay.removeRecentlyDeleted(key) // A damaged file, or an earlier one of this same drawing.
+    await replay.publishRecentlyDeleted(key, value)
+  }
+
+  /** Puts a drawing next to its lesson, which has started again. Nothing about the lesson changes, also not its step. */
+  async function returnAsCopy(item: StoredItem, lesson: string): Promise<RecoverOutcome> {
+    const { session } = item
+    settled = false
+    const used = new Set(await listIds())
+    const archives: LessonArchive[] = []
+    for (const id of used) {
+      const parts = lessonArchiveParts(id)
+      if (parts?.lesson.id !== lesson || parts.createdAt !== session.createdAt) continue
+      const drawing = await readRecord(id).catch((error: unknown) => {
+        if (isUnreadableDrawingRecordError(error)) return null
+        throw error
+      })
+      if (drawing && isSameDrawingHere(drawing, session)) archives.push({ id, drawing })
+    }
+    await restorePhotos(item)
+    // Draw again can have left a picture with every one of these marks. Then that is the copy.
+    if (placeForArchive(session, archives).kind !== 'held') {
+      // A picture that is in Recently Deleted too still needs its own ID to come back to.
+      for (const other of (await readItems()).items) used.add(other.session.sessionId)
+      const own = await asOwnArchive(session, lessonSlotId(lesson), (id) => used.has(id))
+      if (item.copy !== own.sessionId) await nameCopy(item, own.sessionId)
+      await writeBack(own)
+    }
+    await finishCopy(item)
+    return 'copied'
+  }
+
+  const findItem = (items: readonly StoredItem[], key: string) => {
+    const files = items.filter((item) => nameOf(item.key) === nameOf(key))
+    return files.length > 0 ? newestOf(files) : undefined
+  }
+
   async function recoverItem(key: string): Promise<RecoverOutcome> {
-    const item = (await readItems()).items.find((candidate) => candidate.key === key)
+    const item = findItem((await readItems()).items, key)
     if (!item) return 'missing'
+    if (await cameBackAsCopy(item)) {
+      settled = false
+      await finishCopy(item)
+      return 'copied'
+    }
     const { session, place } = item
+    const lesson = lessonOf(session.sessionId)
+    const occupied = () => lesson === undefined ? 'taken' as const : returnAsCopy(item, lesson)
     let live: SavedPracticeSession | null
     try { live = await readRecord(session.sessionId) } catch (error) {
-      if (isUnreadableDrawingRecordError(error)) return 'taken'
+      if (isUnreadableDrawingRecordError(error)) return occupied()
       throw error
     }
     if (!live || signature(live) !== signature(session)) {
-      if (live && holdsWork(live)) return 'taken'
-      const lesson = lessonOf(session.sessionId)
+      if (live && holdsWork(live)) return occupied()
       if (lesson !== undefined) {
         // Nothing is drawn, but the lesson can still have moved on since.
         const { step } = lessonPlace(parseLessonProgress(await storage.getItem(learningProgressKey)), lesson)
-        if (step && step !== place?.step) return 'taken'
+        if (step && step !== place?.step) return occupied()
       }
       settled = false // If the rest fails, the next read of the library finishes it.
       await restorePhotos(item)
-      try { await writeVerified(session) } catch (error) {
-        // A write can land and still report a failure. Only what reads back counts.
-        const landed = await readRecord(session.sessionId).catch(() => null)
-        if (landed && signature(landed) === signature(session)) {
-          await finishReturn(item)
-          return 'restored'
-        }
-        if (await replay.isOutOfSpace(JSON.stringify(session)).catch(() => false)) {
-          throw new LibraryReplayRepairError('insufficient-space', 'Not enough free storage space to restore a drawing', undefined, [session.sessionId])
-        }
-        throw error
-      }
+      await writeBack(session)
     }
     settled = false
     await finishReturn(item)
@@ -367,6 +462,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
 
   return {
     settle, keepWhile, recover,
+    isSameItem: (a: string, b: string) => nameOf(a) === nameOf(b),
     async list(): Promise<{ items: RecentlyDeletedItem[]; unreadable: number }> {
       const { items, unreadable } = await readItems()
       return {

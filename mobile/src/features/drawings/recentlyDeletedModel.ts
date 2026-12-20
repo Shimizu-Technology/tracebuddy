@@ -3,7 +3,6 @@ import type { LibraryReplayRepairReason } from '../../data/libraryReplay'
 import { checkSpace, libraryRecoveryText } from '../../data/libraryRecoveryText'
 import { drawingTitle } from '../../data/practiceSource'
 import type { RecentlyDeletedItem, RecoverOutcome } from '../../data/recentlyDeleted'
-import { lessonForSession } from '../learn/lessonPractice'
 import { drawingDateLabel } from './drawingsModel'
 
 export type RecentlyDeletedLoad = {
@@ -62,11 +61,8 @@ export function restoreMessage({ session }: RecentlyDeletedItem, outcome: Restor
   const title = drawingTitle(session)
   if (outcome === 'restored') return { title: `${title} is back`, detail: 'You can find it in My drawings.' }
   if (outcome === 'missing') return { title: `${title} isn’t here anymore`, detail: 'Look in My drawings. It may already be back.' }
-  if (outcome === 'taken') {
-    return lessonForSession(session.sessionId)
-      ? { title: 'This lesson has a newer drawing', detail: `Both drawings are safe. To bring ${title} back, finish the newer one and choose Draw again, or delete it. Then restore this one.` }
-      : { title: 'A newer drawing is in its place', detail: `Both drawings are safe. To bring ${title} back, delete the newer one from My drawings. Then restore this one.` }
-  }
+  if (outcome === 'copied') return { title: `${title} is back`, detail: 'This lesson was started again, so the older drawing is now a separate picture in My drawings. The lesson hasn’t changed.' }
+  if (outcome === 'taken') return { title: 'A newer drawing is in its place', detail: `Both drawings are safe. To bring ${title} back, delete the newer one from My drawings. Then restore this one.` }
   if (outcome === 'photo-lost') return { title: `Couldn’t restore ${title}`, detail: 'One of its photos is missing or damaged and can’t be put back. The drawing is still in Recently Deleted.' }
   if (outcome === 'unconfirmed') return { title: `Couldn’t finish restoring ${title}`, detail: `Look in My drawings and in Recently Deleted. ${checkSpace}.` }
   if (outcome === 'full') return { title: 'This device is full', detail: `${title} is still in Recently Deleted. Free up some space, then try again.` }
