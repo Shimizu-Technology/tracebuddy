@@ -727,6 +727,11 @@ function makeSteps(seed: number): Step[] {
 }
 /** Sequences that failed once, and that the seeds missed then. */
 const fixed: Step[][] = [
+  // A recovered copy whose file couldn't leave Recently Deleted, and a backup restore that went ahead meanwhile (#108).
+  makeSteps(600771),
+  [{ kind: 'draw', device: 1, pick: 0.8482553428038955 }, { kind: 'older back up', device: 1, pick: 0.2907012680079788 }, { kind: 'delete', device: 1, pick: 0.5802898476831615 },
+    { kind: 'draw', device: 1, pick: 0.354408782441169 }, { kind: 'recover', device: 1, pick: 0.30438933172263205, fault: { kind: 'stop', at: 7 } },
+    { kind: 'restore twice', device: 1, pick: 0.0975422493647784, fault: { kind: 'stop', at: 3 } }],
   // After Start over, the lesson's new page has only an eraser and a photo on it, and Restore went over it (#107).
   [{ kind: 'photo', device: 0, pick: 0.18205421091988683 }, { kind: 'clear', device: 0, pick: 0.33705593668855727 }, { kind: 'start over', device: 0, pick: 0.151399168651551 },
     { kind: 'erase', device: 0, pick: 0.43419800978153944 }, { kind: 'recover', device: 0, pick: 0.39552523801103234 }],

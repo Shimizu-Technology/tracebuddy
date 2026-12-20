@@ -21,7 +21,7 @@ import { digestReplayPayload, isLibraryReplayRepairError, LibraryReplayRepairErr
 import type { LibraryReplayIntent, LibraryReplayRepairReason, LibraryReplayStore } from './libraryReplay'
 import { parseLearningProgress } from './localSettings'
 import { isWorthKeeping } from './drawingWork'
-import { createRecentlyDeleted } from './recentlyDeleted'
+import { createRecentlyDeleted, isSameDeletedKey } from './recentlyDeleted'
 import type { DeletedPhotoFiles, DeletedReason, RecoverOutcome } from './recentlyDeleted'
 import { drawingImageUris } from './practiceImageCleanup'
 import { normalizePreviousWorkSession, parseRecord, UnreadableDrawingRecordError, isUnreadableDrawingRecordError } from './previousWorkRecord'
@@ -549,15 +549,15 @@ export function createPreviousWorkStorage(
   async function listRecentlyDeletedInQueue() {
     const barrier = await settleInQueue()
     if (barrier.all) throw barrierError(barrier)
-    return await recentlyDeleted?.list() ?? { items: [], unreadable: 0 }
+    return await recentlyDeleted?.list() ?? { items: [], unreadable: 0, copied: [] }
   }
 
   /** The caller also holds the preferences queue: a lesson's step comes back with its drawing. */
   async function recoverDeletedInQueue(key: string): Promise<RecoverOutcome> {
     const { items } = await listRecentlyDeletedInQueue()
-    const item = items.find((candidate) => recentlyDeleted?.isSameItem(candidate.key, key))
-    if (!item || !recentlyDeleted) return 'missing'
-    await admitInQueue(item.session.sessionId)
+    const item = items.find((candidate) => isSameDeletedKey(candidate.key, key))
+    if (!recentlyDeleted) return 'missing'
+    if (item) await admitInQueue(item.session.sessionId)
     return recentlyDeleted.recover(key)
   }
 

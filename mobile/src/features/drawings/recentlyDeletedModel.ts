@@ -2,6 +2,7 @@
 import type { LibraryReplayRepairReason } from '../../data/libraryReplay'
 import { checkSpace, libraryRecoveryText } from '../../data/libraryRecoveryText'
 import { drawingTitle } from '../../data/practiceSource'
+import { isSameDeletedKey } from '../../data/recentlyDeleted'
 import type { RecentlyDeletedItem, RecoverOutcome } from '../../data/recentlyDeleted'
 import { drawingDateLabel } from './drawingsModel'
 
@@ -48,11 +49,12 @@ export type RestoreOutcome = RecoverOutcome | 'failed' | 'full' | 'unconfirmed'
  * What came of a Restore, once the list was read again. That read finishes one that only failed at its last step, and then
  * the drawing is back. `found` is undefined when the read failed too.
  */
-export function settledRestore({ session }: RecentlyDeletedItem, outcome: RestoreOutcome, found: { items: readonly RecentlyDeletedItem[]; unreadable: number } | undefined): RestoreOutcome {
+export function settledRestore({ key, session }: RecentlyDeletedItem, outcome: RestoreOutcome, found: { items: readonly RecentlyDeletedItem[]; unreadable: number; copied?: readonly string[] } | undefined): RestoreOutcome {
   if (outcome !== 'failed' && outcome !== 'full') return outcome
   const isSame = (other: RecentlyDeletedItem) => other.session.sessionId === session.sessionId
     && other.session.createdAt === session.createdAt && other.session.updatedAt === session.updatedAt
   if (found?.items.some(isSame)) return outcome
+  if (found?.copied?.some((copied) => isSameDeletedKey(copied, key))) return 'copied'
   return found && !found.unreadable ? 'restored' : 'unconfirmed'
 }
 

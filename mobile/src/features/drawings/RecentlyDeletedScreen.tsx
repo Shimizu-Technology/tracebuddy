@@ -37,9 +37,9 @@ export default function RecentlyDeletedScreen() {
     const current = request.current += 1
     setRefreshing(true)
     try {
-      const { items, unreadable } = await readRecentlyDeleted()
+      const { items, unreadable, copied } = await readRecentlyDeleted()
       if (current === request.current) setLoad({ items, unreadable })
-      return { items, unreadable }
+      return { items, unreadable, copied }
     } catch (error) {
       if (current !== request.current) return undefined
       const reason = isLibraryReplayRepairError(error) ? error.reason : undefined

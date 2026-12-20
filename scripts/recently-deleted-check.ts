@@ -1012,6 +1012,25 @@ await test('two quick taps on Restore for a lesson that started again make one p
   assert.deepEqual([(await live(env)).sort(), await kept(env), stepOf(env)], [[[1, 2], [7]], [], 1])
 })
 
+await test('a Restore as a picture of its own that only failed at its last step says the same, and so does a second try', async () => {
+  const { env } = await lessonWithPhotos()
+  await env.library.deleteDrawing(slotId)
+  await saveLesson(env, lessonDrawing([7], 5), 1)
+  const [{ key }] = await items(env)
+  const { alerts, press } = await openRecentlyDeleted(env)
+  let failures = 0
+  env.faults.removeFails = (uri) => uri.includes(recentlyDeletedPrefix) && uri.includes('/repair/') && (failures += 1) === 1
+  await press()
+  assert.equal(failures > 0, true)
+  assert.deepEqual([alerts.length, alerts[0][0]], [1, 'Fish is back'])
+  assert.match(alerts[0][1], /separate picture in My drawings\. The lesson hasn’t changed/)
+  assert.equal(await env.library.restoreDeletedDrawing(key), 'copied')
+  // Once that picture is gone too, nothing says that it is there.
+  const copy = (await env.galleryDrawings()).find(({ sessionId }) => sessionId !== slotId)!
+  await env.library.deleteDrawing(copy.sessionId)
+  assert.equal(await env.library.restoreDeletedDrawing(key), 'missing')
+})
+
 // --- Older apps and Delete all ---------------------------------------------------------------------------------------------------------
 await test('the released app doesn’t list deleted work, leaves it alone, and the next version still recovers it', async () => {
   const { env } = await lessonWithPhotos()
