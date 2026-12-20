@@ -20,7 +20,7 @@ export function isPaperCopySource(
 }
 
 export function isPaperCopy(
-  session: Pick<SavedPracticeSession, 'source' | 'paperPhoto'> | null | undefined,
+  session: Partial<Pick<SavedPracticeSession, 'source' | 'paperPhoto'>> | null | undefined,
 ) {
   return Boolean(session && !session.paperPhoto && isPaperCopySource(session.source))
 }

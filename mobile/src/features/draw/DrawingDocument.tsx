@@ -13,7 +13,9 @@ import { PracticeInk } from './PracticeInk'
 
 type Props = {
   side: number
-  session: SavedPracticeSession
+  session: Pick<SavedPracticeSession, 'strokes' | 'stickers' | 'guideHidden' | 'guideOpacity' | 'stamp'>
+    & Partial<Pick<SavedPracticeSession, 'source' | 'paperPhoto'>>
+  transparent?: boolean
   guideSvg?: string
   guideLayer?: ReactNode
   live?: LiveInk
@@ -22,14 +24,14 @@ type Props = {
   onImageError?: (key: string) => void
 }
 
-export const DrawingDocument = memo(function DrawingDocument({ side, session, guideSvg, guideLayer, live, inkUri, onImageLoad, onImageError }: Props) {
-  const uploadedImage = session.source.kind === 'upload' ? session.source.uploadedImage : undefined
+export const DrawingDocument = memo(function DrawingDocument({ side, session, transparent, guideSvg, guideLayer, live, inkUri, onImageLoad, onImageError }: Props) {
+  const uploadedImage = session.source?.kind === 'upload' ? session.source.uploadedImage : undefined
   const basePhoto = isPaperCopy(session) ? uploadedImage : undefined
   // Only the picture's own guide hides. Lesson art (`guideLayer`) belongs to the lesson, not the saved drawing.
   // A paper copy's photo is its base image, always shown at full strength; a blank page has no line art.
   const hasGuide = !basePhoto && !session.guideHidden && (Boolean(uploadedImage) || Boolean(guideSvg))
   return (
-    <View pointerEvents="none" style={[styles.page, { width: side, height: side }]}>
+    <View pointerEvents="none" style={[styles.page, !transparent && styles.background, { width: side, height: side }]}>
       {basePhoto ? (
         <View style={styles.cover}>
           <Image source={{ uri: currentDrawingImageUri(basePhoto.uri) }} resizeMode="contain" style={styles.cover}
@@ -68,6 +70,7 @@ export const DrawingDocument = memo(function DrawingDocument({ side, session, gu
 })
 
 const styles = StyleSheet.create({
-  page: { overflow: 'hidden', backgroundColor: theme.colors.surface },
+  page: { overflow: 'hidden' },
+  background: { backgroundColor: theme.colors.surface },
   cover: StyleSheet.absoluteFill,
 })
