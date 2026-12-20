@@ -418,7 +418,7 @@ current = null
 error.render()
 await settle(8)
 assert.ok(has(error.render(), 'Draw a fish'), 'a missing source does not show an earlier drawing')
-const hasReturnedMessage = (tree: Node[]) => tree.some((node) => node.props.children === 'Your fish swam back to My drawings.')
+const hasReturnedMessage = (tree: Node[]) => tree.some((node) => node.props.children === 'Your fish swam away.')
 assert.ok(hasReturnedMessage(error.render()), 'the empty reef explains a deleted drawing')
 assert.equal(visit.reefOccupant(), undefined)
 tap(error.render(), 'Draw a fish')

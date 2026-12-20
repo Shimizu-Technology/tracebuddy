@@ -142,7 +142,7 @@ export default function ReefScreen() {
               {view.kind === 'empty' && (
                 <>
                   {view.returned && (
-                    <Text accessibilityLiveRegion="polite" style={styles.center}>Your fish swam back to My drawings.</Text>
+                    <Text accessibilityLiveRegion="polite" style={styles.center}>Your fish swam away.</Text>
                   )}
                   <Tile label="Draw a fish" image={<ReefFishPrompt />} pastel="butter" onPress={drawFish} />
                 </>
