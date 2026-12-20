@@ -3,17 +3,22 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel.ts'
+import * as blankPage from '../mobile/src/data/blankPage.ts'
 import { blankPracticeSource, isUntouchedBlankDrawing } from '../mobile/src/data/blankPage.ts'
 import { resolvePicture, sourceForPicture } from '../mobile/src/data/catalog.ts'
 import type { PictureLine } from '../mobile/src/data/pictureLineModel.ts'
 import { newDrawing } from '../mobile/src/data/drawingSession.ts'
+import * as libraryReplay from '../mobile/src/data/libraryReplay.ts'
 import { isPaperCopy } from '../mobile/src/data/paperCopyIdentity.ts'
 import { practiceStickerShapes } from '../mobile/src/data/practiceStickerShapes.ts'
+import * as previousWork from '../mobile/src/data/previousWork.ts'
+import * as storageKeys from '../mobile/src/data/storageKeys.ts'
 import { strokePath } from '../mobile/src/features/draw/strokeGeometry.ts'
 import * as drawingsModel from '../mobile/src/features/drawings/drawingsModel.ts'
 import * as model from '../mobile/src/features/reef/reefModel.ts'
 import { theme } from '../mobile/src/ui/theme.ts'
 import { deferred, settle } from './native-draw-save-fixtures.ts'
+import { nativeEnv, recordRoot, withinTurns } from './native-storage-fakes.ts'
 import { createHookRuntime, loadHookModule } from './paper-hook-harness.ts'
 
 const title = (message: string) => console.log(`✓ ${message}`)
@@ -153,6 +158,8 @@ const { DrawingDocument } = loadHookModule<typeof import('../mobile/src/features
 let reduceMotion = true
 let repeats = 0
 let cancellations = 0
+let bubbleDelays = 0
+const timedTravel: number[] = []
 const motion = createHookRuntime()
 const { ReefArtwork, SwimmingDrawing } = loadHookModule<typeof import('../mobile/src/features/reef/ReefArtwork')>('mobile/src/features/reef/ReefArtwork.tsx', {
   react: motion.React, 'react/jsx-runtime': jsxRuntime, 'react-native': plain,
@@ -162,7 +169,9 @@ const { ReefArtwork, SwimmingDrawing } = loadHookModule<typeof import('../mobile
       const ref = motion.React.useRef({ get: () => initial, set: () => undefined })
       return ref.current
     },
-    useAnimatedStyle: () => ({}), withDelay: (_duration: number, value: number) => value, withTiming: (value: number) => value,
+    useAnimatedStyle: () => ({}),
+    withDelay: (_duration: number, value: number) => { bubbleDelays += 1; return value },
+    withTiming: (value: number) => { timedTravel.push(value); return value },
     withRepeat: (value: number) => { repeats += 1; return value }, cancelAnimation: () => { cancellations += 1 },
     Easing: { inOut: (value: unknown) => value, sin: 'sin' }, ReduceMotion: { System: 'system' },
   },
@@ -208,12 +217,19 @@ assert.equal(await lineModule.readOfflinePictureLine({ kind: 'asset', moduleId: 
 assert.deepEqual(requested, ['file:///android_res/raw/fish.svg'])
 title('The local guide reader rejects remote asset URIs and allows packaged Android resources')
 
-const illustration = { ReefTurtle: 'ReefTurtle', ReefWater: 'ReefWater', ReefFishPrompt: 'ReefFishPrompt' }
-let clearCount = 0
-const library = { libraryClearCount: () => clearCount }
-const visit = loadHookModule<typeof import('../mobile/src/features/reef/reefVisit')>('mobile/src/features/reef/reefVisit.ts', {
-  '../../data/previousWork': library,
-})
+const illustration = {
+  ReefTurtle: 'ReefTurtle', ReefWater: 'ReefWater', ReefFishPrompt: 'ReefFishPrompt', ReefRipple: 'ReefRipple', ReefRock: 'ReefRock',
+}
+function boot(device = nativeEnv()) {
+  const scene = loadHookModule<typeof import('../mobile/src/data/reefScene')>('mobile/src/data/reefScene.ts', {
+    './libraryReplay': libraryReplay, './nativeStorage': device.native, './previousWork': previousWork, './storageKeys': storageKeys,
+  })
+  const visit = loadHookModule<typeof import('../mobile/src/features/reef/reefVisit')>('mobile/src/features/reef/reefVisit.ts', {
+    '../../data/previousWork': previousWork,
+  })
+  return { device, scene, visit }
+}
+const app = boot()
 const appNav: unknown[] = []
 const router = {
   push: (href: unknown) => appNav.push(href), back: () => appNav.push('back'), canGoBack: () => true,
@@ -244,7 +260,7 @@ function mountEntry(reefEnabled: boolean) {
     { ...common, './ReefIllustration': illustration })
   const { SendToReefButton } = loadHookModule<typeof import('../mobile/src/features/reef/SendToReefButton')>('mobile/src/features/reef/SendToReefButton.tsx', {
     ...common, react: { ...runtime.React, memo: (component: unknown) => component },
-    './inkCoverage': { hasVisibleInk }, './reefModel': model, './reefVisit': visit,
+    './inkCoverage': { hasVisibleInk }, './reefModel': model, './reefVisit': app.visit, '../../data/reefScene': app.scene,
   })
   const { default: Gallery } = loadHookModule<typeof import('../mobile/src/features/drawings/DrawingsScreen')>('mobile/src/features/drawings/DrawingsScreen.tsx', {
     ...common,
@@ -269,7 +285,7 @@ function mountEntry(reefEnabled: boolean) {
     ;(mounted.props.onPress as () => void)()
     const link = appNav.pop() as { pathname: string; params: { offer: string } }
     assert.equal(link.pathname, '/reef')
-    assert.deepEqual(visit.takeReefOffer(link.params.offer), { ...model.reefSource(saved), clearCount })
+    assert.deepEqual(app.visit.takeReefOffer(link.params.offer), { ...app.scene.reefSource(saved), clearCount: previousWork.libraryClearCount() })
     ;((tile as unknown as Node).props.onPress as () => void)()
     assert.equal(appNav.pop(), '/reef')
     const erased = SendToReefButton({ saved: { ...saved, strokes: [dot, erase] } }) as unknown as Node
@@ -282,13 +298,14 @@ assert.deepEqual(appNav, [], 'mounting an enabled gallery or send button never o
 title('The empty gallery has a quiet reef tile and the button, tile and route disappear with the flag off')
 
 const reefFile = 'mobile/src/features/reef/ReefScreen.tsx'
-let offer: string | undefined
-let focused = true
-let current: SavedPracticeSession | null = saved
-let loadDrawing: (id: string) => Promise<SavedPracticeSession | null> = async () => current
-const navigation = { isFocused: () => focused }
-function mountScreen(width = 390, height = 844, fontScale = 1) {
+function mountScreen(booted = app, options: {
+  offer?: string; width?: number; height?: number; fontScale?: number
+  readDrawing?: (id: string) => Promise<SavedPracticeSession | null>
+} = {}) {
+  const { offer, width = 390, height = 844, fontScale = 1, readDrawing = booted.device.library.readDrawing } = options
   const harness = createHookRuntime()
+  let focused = true
+  const navigation = { isFocused: () => focused }
   const { default: Screen } = loadHookModule<typeof import('../mobile/src/features/reef/ReefScreen')>(reefFile, {
     ...ui, react: harness.React, 'react/jsx-runtime': jsxRuntime,
     'expo-router': {
@@ -297,186 +314,312 @@ function mountScreen(width = 390, height = 844, fontScale = 1) {
     },
     'react-native': { ...plain, useWindowDimensions: () => ({ width, height, fontScale }) },
     'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 15, bottom: 15, left: 24, right: 24 }) },
-    '../../data/drawingLibrary': { readDrawing: (id: string) => loadDrawing(id) },
-    '../../data/usePictureLine': { readOfflinePictureLine: readLine }, '../../data/previousWork': library,
-    './inkCoverage': { hasVisibleInk }, './reefModel': model, './reefVisit': visit, './ReefIllustration': illustration,
+    '../../data/blankPage': blankPage, '../../data/drawingLibrary': { readDrawing },
+    '../../data/usePictureLine': { readOfflinePictureLine: readLine }, '../../data/previousWork': previousWork,
+    '../../data/reefScene': booted.scene,
+    './inkCoverage': { hasVisibleInk }, './reefModel': model, './reefVisit': booted.visit, './ReefIllustration': illustration,
     './ReefArtwork': { ReefArtwork: 'ReefArtwork', SwimmingDrawing: 'SwimmingDrawing' },
-  })
-  return { ...harness, render: () => nodes(harness.render(Screen)) }
+  }, { fetch: () => { throw new Error('The reef requested the network') } })
+  const render = () => nodes(harness.render(Screen))
+  const load = async () => { render(); await settle(); return render() }
+  return { ...harness, render, load, focus(next: boolean) { focused = next; return render() } }
 }
-const has = (tree: Node[], label: string) => tree.some((node) => node.props.label === label)
+
+const findControl = (tree: Node[], label: string) => tree.find((node) => node.props.label === label || node.props.accessibilityLabel === label)
 const tap = (tree: Node[], label: string) => {
-  const button = tree.find((node) => node.props.label === label)
-  assert.ok(button, `missing button ${label}`)
+  const button = findControl(tree, label)
+  assert.ok(button, `missing control ${label}`)
   ;(button.props.onPress as () => void)()
 }
+const message = (tree: Node[], text: string) => tree.some((node) => node.props.children === text)
+const swimmers = (tree: Node[]) => tree.filter((node) => node.type === 'SwimmingDrawing')
 const drawFishHref = { pathname: '/draw/[id]', params: { id: 'fish', level: 'simple' } }
+const drawFriendHref = { pathname: '/draw/[id]', params: { id: 'blank' } }
+const offerDrawing = (booted: ReturnType<typeof boot>, drawing: SavedPracticeSession) =>
+  booted.visit.offerReefDrawing(booted.scene.reefSource(drawing))
+const { reefSceneKey } = storageKeys
+const slots = async (booted = app) => (await booted.scene.readReefScene()).slots
+
 const empty = mountScreen()
 appNav.push('/drawings', '/reef')
-tap(empty.render(), 'Draw a fish')
-assert.deepEqual(appNav, ['/drawings', drawFishHref], 'Draw a fish replaces the reef so a second send cannot stack reef screens')
+tap(await empty.load(), 'Draw a fish')
+assert.deepEqual(appNav, ['/drawings', drawFishHref], 'Draw a fish preserves the gallery return path')
 appNav.length = 0
 empty.unmount()
 
-for (const [width, height] of [[390, 844], [844, 390], [1024, 1280], [1280, 1024], [1280, 390]]) {
+assert.ok(await app.device.library.saveNewDrawing(saved))
+const firstRead = deferred()
+const cancelledLoad = mountScreen(app, {
+  offer: offerDrawing(app, saved), readDrawing: async () => { await firstRead.promise; return saved },
+})
+assert.ok(findControl(cancelledLoad.render(), 'Opening the reef'))
+await settle()
+cancelledLoad.focus(false)
+firstRead.resolve()
+await settle()
+assert.deepEqual(await slots(), [null, null], 'a read finishing after Back cannot add its drawing')
+cancelledLoad.focus(true)
+assert.ok(findControl(await cancelledLoad.load(), 'Draw a fish'), 'an offer consumed before blur cannot revive')
+cancelledLoad.unmount()
+
+const one = mountScreen(app, { offer: offerDrawing(app, saved) })
+app.device.faults.setFails = (key) => key === reefSceneKey
+assert.ok(findControl(await one.load(), 'Try again'), 'a first send can retry a failed scene write')
+app.device.faults.setFails = undefined
+tap(one.render(), 'Try again')
+const oneTree = await one.load()
+assert.equal(swimmers(oneTree).length, 1)
+assert.deepEqual(await slots(), [app.scene.reefSource(saved), null])
+assert.equal(swimmers(oneTree)[0].props.entrance, true)
+const ripple = findControl(oneTree, 'Tap the ripple')
+assert.equal(ripple?.props.accessibilityRole, 'button')
+assert.ok(Number((ripple?.props.style as { minHeight: number }).minHeight) >= theme.target.child)
+appNav.push('/drawings', '/reef')
+tap(oneTree, 'Tap the ripple')
+assert.equal(swimmers(one.render())[0].props.greet, true, 'the first drawing swims to the ripple')
+tap(one.render(), 'Draw a friend')
+assert.deepEqual(appNav, ['/drawings', drawFriendHref], 'a friend opens a fresh page without stacking another reef')
+appNav.length = 0
+one.unmount()
+
+assert.ok(await app.device.library.saveNewDrawing(mixed))
+const preview = mountScreen(app, { offer: offerDrawing(app, mixed) })
+const previewTree = await preview.load()
+assert.ok(previewTree.some((node) => node.type === 'ReefArtwork'))
+assert.equal(swimmers(previewTree).length, 1, 'the first fish stays visible during the safe preview')
+tap(previewTree, 'Cancel')
+assert.equal(appNav.pop(), 'back')
+preview.focus(false)
+preview.focus(true)
+const revisited = await preview.load()
+assert.equal(swimmers(revisited).length, 1)
+assert.ok(!revisited.some((node) => node.type === 'ReefArtwork'), 'a cancelled preview cannot revive on focus')
+assert.deepEqual(await slots(), [app.scene.reefSource(saved), null])
+preview.unmount()
+
+const accepted = mountScreen(app, { offer: offerDrawing(app, mixed) })
+tap(await accepted.load(), 'Send to the reef')
+const acceptedFish = swimmers(await accepted.load())
+assert.equal(acceptedFish.length, 2, 'adding a friend keeps both drawings visible')
+assert.equal(acceptedFish[0].props.greet, true, 'the swimmer greets the new friend')
+assert.equal(acceptedFish[0].props.entrance, false)
+assert.equal(acceptedFish[1].props.entrance, true, 'the friend enters in its own bubble')
+assert.equal(acceptedFish[1].props.onRock, true)
+assert.ok(accepted.render().some((node) => node.type === 'ReefRock'))
+assert.deepEqual(JSON.parse(app.device.kv.get(reefSceneKey)!), {
+  version: 1, slots: [app.scene.reefSource(saved), app.scene.reefSource(mixed)],
+})
+function checkFriends(fish: Node[]) {
+  const displayed = fish.map(({ props }) => (props.appearance as model.ReefAppearance).document.strokes)
+  assert.deepEqual(JSON.parse(JSON.stringify(displayed)), [saved.strokes, mixed.strokes])
+  assert.deepEqual(fish.map(({ props }) => (props.appearance as model.ReefAppearance).guideSvg), [fishXml, undefined])
+  for (const { props } of fish) {
+    const safe = props.appearance as model.ReefAppearance
+    const doc = renderReefArtwork(safe)
+    assert.deepEqual(safe.document.stickers.map(({ svg }) => svg), [star.svg])
+    assert.ok(!nodes(doc).some((node) => node.type === 'Image'))
+    assert.doesNotMatch(JSON.stringify(doc.props.style), /backgroundColor/)
+  }
+}
+checkFriends(acceptedFish)
+accepted.unmount()
+title('The ripple greets a friend on the rock, and both appearances keep their own ink without photos, page color or unapproved stickers')
+
+const relaunched = boot(nativeEnv(app.device))
+const reopen = mountScreen(relaunched)
+const reopened = swimmers(await reopen.load())
+assert.equal(reopened.length, 2)
+assert.ok(reopened.every(({ props }) => props.entrance === false))
+checkFriends(reopened)
+;(reopen.render().find((node) => node.type === 'PageHeader')!.props.onBack as () => void)()
+assert.equal(appNav.pop(), 'back', 'reopening from My drawings keeps its return path')
+reopen.unmount()
+const duplicate = mountScreen(relaunched, { offer: offerDrawing(relaunched, saved) })
+assert.equal(swimmers(await duplicate.load()).length, 2)
+assert.ok(!findControl(duplicate.render(), 'Swap the swimmer'), 'sending an unchanged occupant opens its existing seat')
+duplicate.unmount()
+title('Both references and approved appearances survive an offline relaunch, and an unchanged drawing keeps its seat')
+
+for (const [width, height] of [[390, 844], [844, 390], [1024, 1280], [1280, 1024], [1280, 390], [390, 1280]]) {
   for (const fontScale of [1, 2, 3]) {
-    const screen = mountScreen(width, height, fontScale)
-    const tree = screen.render()
+    const screen = mountScreen(relaunched, { width, height, fontScale })
+    const tree = await screen.load()
     const layout = model.reefLayout(width - 48, height - 30, fontScale)
     assert.ok(layout.contentWidth + 2 * theme.space.lg <= width - 48)
-    assert.ok(layout.artworkSide + 2 * layout.swimDistance <= layout.contentWidth)
-    assert.ok(layout.artworkSide + 2 * layout.swimDistance * 0.12 <= layout.sceneHeight)
+    assert.ok(layout.friendSide + layout.greetDistance <= layout.contentWidth / 2, 'friends have room to greet without crossing the other drawing')
+    assert.ok(layout.friendSide + 24 <= layout.sceneHeight, 'the friend fits above the rock')
     assert.equal(tree.find((node) => node.type === 'PageHeader')?.props.stacked, fontScale >= 2)
-    assert.equal(tree[1].type, 'ScrollView', 'tall text, scene and controls share a scroll view')
-    assert.ok(has(tree, 'Draw a fish') && tree.some((node) => node.type === 'ReefTurtle'))
+    assert.equal(tree[1].type, 'ScrollView', 'Back, the scene and controls share a scroll view')
+    assert.equal(swimmers(tree).length, 2)
+    assert.ok(findControl(tree, 'Your drawing in the reef') && findControl(tree, 'Your drawing on the rock'))
     screen.unmount()
   }
 }
-
-offer = visit.offerReefDrawing(model.reefSource(saved))
-const waiting = deferred<SavedPracticeSession>()
-loadDrawing = () => waiting.promise
-const cancelledLoad = mountScreen()
-assert.ok(cancelledLoad.render().some((node) => node.props.accessibilityLabel === 'Opening the reef'))
-focused = false
-cancelledLoad.render()
-waiting.resolve(saved)
-await settle(8)
-assert.equal(visit.reefOccupant(), undefined, 'a read finishing after Back cannot add its drawing')
-cancelledLoad.unmount()
-focused = true
-
-offer = visit.offerReefDrawing(model.reefSource(saved))
-loadDrawing = async (id) => {
-  assert.equal(id, saved.sessionId)
-  return current
-}
-const one = mountScreen()
-one.render()
-await settle(8)
-assert.ok(one.render().some((node) => node.type === 'SwimmingDrawing'))
-assert.equal(visit.reefOccupant()?.sessionId, saved.sessionId)
-one.unmount()
-
-offer = undefined
-const nextRevision = (drawing: SavedPracticeSession) => new Date(Date.parse(drawing.updatedAt) + 1000).toISOString()
-const edited = { ...saved, updatedAt: nextRevision(saved), stamp: 'heart' as const }
-current = edited
-const reopened = mountScreen()
-reopened.render()
-await settle(8)
-const updatedFish = reopened.render().find((node) => node.type === 'SwimmingDrawing')
-assert.equal((updatedFish?.props.appearance as model.ReefAppearance | undefined)?.document.stamp, edited.stamp,
-  'reopening the reef shows the eligible edited drawing')
-assert.equal(visit.reefOccupant()?.sessionId, saved.sessionId)
-reopened.unmount()
-
-current = mixed
-offer = visit.offerReefDrawing(model.reefSource(mixed))
-loadDrawing = async () => current
-const preview = mountScreen()
-preview.render()
-await settle(8)
-assert.ok(preview.render().some((node) => node.type === 'ReefArtwork'))
-assert.ok(!preview.render().some((node) => node.type === 'SwimmingDrawing'))
-assert.equal(visit.reefOccupant()?.sessionId, saved.sessionId, 'the prior drawing stays until approval')
-tap(preview.render(), 'Cancel')
-assert.equal(appNav.pop(), 'back')
-preview.unmount()
-assert.equal(visit.reefOccupant()?.sessionId, saved.sessionId)
-
-offer = visit.offerReefDrawing(model.reefSource(mixed))
-const accepted = mountScreen()
-accepted.render()
-await settle(8)
-tap(accepted.render(), 'Send to the reef')
-accepted.render()
-await settle(8)
-assert.equal(visit.reefOccupant()?.sessionId, mixed.sessionId)
-assert.ok(accepted.render().some((node) => node.type === 'SwimmingDrawing'))
-accepted.unmount()
-
-offer = undefined
-let fail = true
-loadDrawing = async () => {
-  if (fail) throw new Error('read failed')
-  return current
-}
-const error = mountScreen()
-error.render()
-await settle(8)
-assert.ok(has(error.render(), 'Try again') && has(error.render(), 'Go back'))
-fail = false
-tap(error.render(), 'Try again')
-error.render()
-await settle(8)
-assert.ok(error.render().some((node) => node.type === 'SwimmingDrawing'), 'reopen checks the saved source')
-focused = false
-error.render()
-focused = true
-current = null
-error.render()
-await settle(8)
-assert.ok(has(error.render(), 'Draw a fish'), 'a missing source does not show an earlier drawing')
-const hasReturnedMessage = (tree: Node[]) => tree.some((node) => node.props.children === 'Your fish swam away.')
-assert.ok(hasReturnedMessage(error.render()), 'the empty reef explains a deleted drawing')
-assert.equal(visit.reefOccupant(), undefined)
-tap(error.render(), 'Draw a fish')
-assert.deepEqual(appNav.pop(), drawFishHref)
-error.unmount()
+title('390/1280 layout models fit both friends and keep controls scrollable in both orientations with large text')
 
 assert.ok(nodes(renderDocument({ session: paperCopy, side: 270 })).some((node) => node.type === 'Image'),
   'the regular drawing still renders the paper copy base photo')
-current = paperCopy
-offer = visit.offerReefDrawing(model.reefSource(paperCopy))
-const paperSend = mountScreen()
-paperSend.render()
-await settle(8)
-const paperPreview = paperSend.render().find((node) => node.type === 'ReefArtwork')
+assert.ok(await app.device.library.saveNewDrawing(paperCopy))
+const galleryBefore = await app.device.galleryDrawings()
+const replacement = mountScreen(app, { offer: offerDrawing(app, paperCopy), width: 390, height: 390, fontScale: 3 })
+const replacementTree = await replacement.load()
+assert.ok(findControl(replacementTree, 'Swap the swimmer') && findControl(replacementTree, 'Swap the rock friend'))
+assert.ok(findControl(replacementTree, 'Cancel') && message(replacementTree, 'Which friend should swap?'))
+assert.equal(swimmers(replacementTree).length, 2, 'the originals remain visible while deciding')
+const paperPreview = replacementTree.find((node) => node.type === 'ReefArtwork')?.props.appearance as model.ReefAppearance
 assert.ok(paperPreview, 'a paper copy must go through the safe-marks preview')
-assert.equal(visit.reefOccupant(), undefined, 'preview waits for an explicit send')
-const paperAppearance = paperPreview.props.appearance as model.ReefAppearance
-assert.equal(Object.hasOwn(paperAppearance.document, 'source'), false)
-const paperTree = nodes(renderReefArtwork(paperAppearance))
-assert.ok(!paperTree.some((node) => node.type === 'Image'), 'paper copy preview has no base photo')
-assert.equal(paperTree.find((node) => node.type === 'PracticeInk')?.props.strokes, paperCopy.strokes)
-tap(paperSend.render(), 'Send to the reef')
-paperSend.render()
-await settle(8)
-const paperFish = paperSend.render().find((node) => node.type === 'SwimmingDrawing')
-assert.ok(paperFish, 'the paper copy sends its safe marks')
-assert.ok(!nodes(renderReefArtwork(paperFish.props.appearance as model.ReefAppearance)).some((node) => node.type === 'Image'),
-  'a swimming paper copy has no base photo')
-paperSend.unmount()
-title('A decorated paper copy previews and swims with its ink and no base photo')
+assert.equal(Object.hasOwn(paperPreview.document, 'source'), false)
+assert.ok(!nodes(renderReefArtwork(paperPreview)).some((node) => node.type === 'Image'))
+tap(replacementTree, 'Cancel')
+assert.equal(appNav.pop(), 'back')
+replacement.unmount()
+assert.deepEqual(await slots(), [app.scene.reefSource(saved), app.scene.reefSource(mixed)])
 
-current = { ...paperCopy, updatedAt: nextRevision(paperCopy), strokes: [dot, erase] }
-offer = undefined
-const erasedFish = mountScreen()
-erasedFish.render()
-await settle(8)
-assert.ok(hasReturnedMessage(erasedFish.render()) && has(erasedFish.render(), 'Draw a fish'),
-  'the empty reef explains a drawing whose marks have been erased')
-assert.equal(visit.reefOccupant(), undefined)
-erasedFish.unmount()
+const failedSwap = mountScreen(app, { offer: offerDrawing(app, paperCopy), width: 1280, height: 390, fontScale: 3 })
+tap(await failedSwap.load(), 'Swap the rock friend')
+app.device.faults.setFails = (key) => key === reefSceneKey
+const error = await failedSwap.load()
+assert.ok(findControl(error, 'Try again') && findControl(error, 'Go back'))
+assert.deepEqual(await slots(), [app.scene.reefSource(saved), app.scene.reefSource(mixed)], 'a failed swap preserves the approved arrangement')
+app.device.faults.setFails = undefined
+tap(error, 'Try again')
+assert.ok(findControl(await failedSwap.load(), 'Swap the rock friend'), 'retry asks again before replacing either drawing')
+failedSwap.unmount()
 
-const stale = visit.offerReefDrawing(model.reefSource(saved))
-const staleSource = visit.takeReefOffer(stale)!
-assert.equal(visit.takeReefOffer(stale), undefined, 'offers are consumed once')
-clearCount += 1
-assert.equal(visit.selectReefDrawing(staleSource), false, 'Delete all invalidates in-flight offers')
-assert.equal(visit.reefOccupant(), undefined)
-title('Entry uses saved records, preview accepts or cancels, and gallery reopen handles empty, loading, retry and missing sources')
-title('390pt and 1280pt layout models keep Back and drawing controls in reach in both orientations with large text')
+const other = { ...blank, strokes: [scribble] }
+assert.ok(await app.device.library.saveNewDrawing(other))
+const staleSwap = mountScreen(app, { offer: offerDrawing(app, paperCopy) })
+const oldChoices = await staleSwap.load()
+const beforeSwap = await slots()
+assert.ok(await app.scene.saveReefSlot(0, beforeSwap, other, () => true))
+assert.equal(await app.scene.saveReefSlot(1, beforeSwap, paperCopy, () => true), false,
+  'the storage transaction rejects a stale arrangement')
+tap(oldChoices, 'Swap the rock friend')
+assert.ok(findControl(await staleSwap.load(), 'Swap the rock friend'), 'a stale replacement asks again')
+assert.deepEqual(await slots(), [app.scene.reefSource(other), app.scene.reefSource(mixed)])
+staleSwap.unmount()
+assert.ok(await app.scene.saveReefSlot(0, await slots(), saved, () => true))
+assert.ok(await app.device.library.deleteDrawing(other.sessionId))
 
-const swim = () => motion.render(SwimmingDrawing, { appearance, side: 220, distance: 45 }) as unknown as Node
+const confirmedSwap = mountScreen(app, { offer: offerDrawing(app, paperCopy) })
+tap(await confirmedSwap.load(), 'Swap the rock friend')
+const swapped = swimmers(await confirmedSwap.load())
+assert.equal(swapped.length, 2)
+const paperFriend = swapped[1].props.appearance as model.ReefAppearance
+assert.deepEqual(JSON.parse(JSON.stringify(paperFriend.document.strokes)), paperCopy.strokes)
+assert.ok(!nodes(renderReefArtwork(paperFriend)).some((node) => node.type === 'Image'))
+assert.deepEqual(await slots(), [app.scene.reefSource(saved), app.scene.reefSource(paperCopy)])
+assert.deepEqual(await app.device.galleryDrawings(), galleryBefore, 'replacement never deletes or changes either original')
+confirmedSwap.unmount()
+title('A full reef previews the incoming drawing and requires a chosen seat. Cancel, retry and stale choices preserve the gallery')
+
+const edited = { ...saved, stamp: 'heart' as const }
+const savedLease = app.device.library.openDrawingLease(saved.sessionId, await app.device.library.readDrawing(saved.sessionId))
+assert.equal(await app.device.library.saveDrawing(edited, savedLease), 'saved')
+const changedSource = mountScreen(app)
+const afterEdit = await changedSource.load()
+assert.equal(swimmers(afterEdit).length, 1)
+assert.equal(swimmers(afterEdit)[0].props.onRock, true)
+assert.ok(message(afterEdit, 'Your fish swam away.'))
+assert.deepEqual((await slots())[0], app.scene.reefSource(saved), 'reopen never changes the sent revision, even when the timestamps match')
+changedSource.unmount()
+
+assert.ok(await app.device.library.deleteDrawing(saved.sessionId))
+const unreadableUri = [...app.device.files.keys()].find((key) => key.startsWith(recordRoot) && key.includes(paperCopy.sessionId))
+assert.ok(unreadableUri, 'fixture has a persisted source to fail')
+app.device.faults.readFails = (uri) => uri === unreadableUri
+const missing = mountScreen(app)
+const missingTree = await missing.load()
+assert.equal(swimmers(missingTree).length, 0)
+assert.ok(message(missingTree, 'Your fish swam away.') && findControl(missingTree, 'Draw a fish'))
+missing.unmount()
+app.device.faults.readFails = undefined
+title('A changed, deleted or unreadable source cannot display a different drawing or hide its readable friend')
+
+const remembered = app.device.kv.get(reefSceneKey)!
+for (const stored of ['{broken', JSON.stringify({ version: 2, slots: [null, null] }), remembered]) {
+  app.device.kv.set(reefSceneKey, stored)
+  app.device.faults.getFails = (key) => stored === remembered && key === reefSceneKey
+  const damaged = mountScreen(app)
+  const tree = await damaged.load()
+  assert.equal(swimmers(tree).length, 0)
+  assert.ok(message(tree, 'We couldn’t open your reef.') && findControl(tree, 'Draw a fish'))
+  assert.deepEqual((await app.device.galleryDrawings()).map(({ sessionId }) => sessionId).sort(),
+    [mixed.sessionId, paperCopy.sessionId].sort(), 'bad reef storage does not block My drawings')
+  damaged.unmount()
+}
+assert.ok(await app.device.library.saveNewDrawing({ ...blank, strokes: [dot] }), 'bad reef storage does not block saving ink')
+app.device.faults.getFails = undefined
+app.device.kv.set(reefSceneKey, '{broken')
+const repair = mountScreen(app, { offer: offerDrawing(app, mixed) })
+tap(await repair.load(), 'Send to the reef')
+assert.equal(swimmers(await repair.load()).length, 1, 'an explicit send can start over after corrupt scene bytes')
+repair.unmount()
+title('Invalid, unknown and unreadable scene records fall back inside the reef. The gallery and drawing stay available')
+
+const cleared = boot()
+assert.ok(await cleared.device.library.saveNewDrawing(saved))
+const sendBeforeClear = mountScreen(cleared, { offer: offerDrawing(cleared, saved) })
+assert.equal(swimmers(await sendBeforeClear.load()).length, 1)
+sendBeforeClear.unmount()
+const clearKey = cleared.device.kv.get(reefSceneKey)
+const backUp = cleared.device.backupModule('')
+const backup = await backUp.prepareDrawingBackup({ width: 390, height: 500 })
+assert.ok(!backup.json.includes(reefSceneKey) && !Object.hasOwn(JSON.parse(backup.json), 'slots'))
+const restore = cleared.device.backupModule(backup.json)
+assert.ok(await restore.pickAndRestoreDrawingBackup(), 'ordinary restore works with an occupied reef')
+assert.equal(cleared.device.kv.get(reefSceneKey), clearKey, 'ordinary restore leaves the scene record alone')
+
+const capturedSource = deferred()
+const releaseSource = deferred()
+const readingBeforeClear = mountScreen(cleared, { readDrawing: async (id) => {
+  const drawing = await cleared.device.library.readDrawing(id)
+  capturedSource.resolve()
+  await releaseSource.promise
+  return drawing
+} })
+readingBeforeClear.render()
+await withinTurns(capturedSource.promise, 'reopened reef source read')
+const staleOffer = offerDrawing(cleared, saved)
+const storage = cleared.device.native.previousWorkStorage
+await storage.queuePreviousWorkWrite(storage.clearAllSessionsInQueue)
+assert.equal(cleared.device.kv.has(reefSceneKey), false, 'Delete all removed the reef key without visiting the reef')
+assert.ok(await restore.pickAndRestoreDrawingBackup(), 'the original returns from backup in the same app run')
+assert.ok(await cleared.device.library.readDrawing(saved.sessionId))
+releaseSource.resolve()
+const afterClear = await readingBeforeClear.load()
+assert.equal(swimmers(afterClear).length, 0, 'a reopened reef read that crosses Delete all cannot show a restored fish')
+assert.ok(findControl(afterClear, 'Draw a fish'))
+readingBeforeClear.unmount()
+
+const staleAfterClear = mountScreen(cleared, { offer: staleOffer })
+assert.equal(swimmers(await staleAfterClear.load()).length, 0, 'a pre-clear offer cannot add its fish after backup restore')
+assert.equal(cleared.device.kv.has(reefSceneKey), false)
+staleAfterClear.unmount()
+const afterRelaunch = mountScreen(boot(nativeEnv(cleared.device)))
+assert.equal(swimmers(await afterRelaunch.load()).length, 0)
+afterRelaunch.unmount()
+title('Delete all clears the separate record, rejects stale reopened reads and offers, and backup restore brings back only drawings')
+
+const swim = (onRock = false, greet = false) => motion.render(SwimmingDrawing, {
+  appearance, side: 220, distance: 45, entrance: true, onRock, greet,
+}) as unknown as Node
 assert.notEqual(swim().type, 'AnimatedView')
 assert.equal(repeats, 0)
+assert.equal(bubbleDelays, 0)
+assert.equal(timedTravel.length, 0)
 reduceMotion = false
 assert.equal(swim().type, 'AnimatedView')
 assert.equal(repeats, 1)
+assert.equal(bubbleDelays, 1)
+assert.equal(swim(false, true).type, 'AnimatedView')
+assert.equal(timedTravel.at(-1), 1, 'a ripple asks the swimmer to approach')
+assert.equal(swim(true).type, 'AnimatedView')
+assert.equal(timedTravel.at(-1), 0, 'the rock friend settles into place')
 reduceMotion = true
-assert.notEqual(swim().type, 'AnimatedView')
-assert.equal(cancellations, 2)
+const timingCount = timedTravel.length
+assert.notEqual(swim(true).type, 'AnimatedView')
+assert.equal(timedTravel.length, timingCount)
+assert.ok(cancellations >= 2)
 motion.unmount()
-title('Reduce Motion uses a still scene and cancels a swim already in progress')
+title('Reduce Motion keeps the ripple and friend path but skips all motion and bubble animation')

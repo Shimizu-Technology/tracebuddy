@@ -1,10 +1,13 @@
 import { router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router'
 import { useCallback, useRef, useState } from 'react'
-import { ActivityIndicator, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
+import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
+import { blankPictureId } from '../../data/blankPage'
 import { readDrawing } from '../../data/drawingLibrary'
-import { libraryClearCount } from '../../data/previousWork'
+import { isRecordReadError, libraryClearCount } from '../../data/previousWork'
+import { matchesReefSource, readReefScene, reefSlotIndexes, reefSource, sameReefSlots, saveReefSlot } from '../../data/reefScene'
+import type { ReefSlot, ReefSlots, ReefSource } from '../../data/reefScene'
 import { readOfflinePictureLine } from '../../data/usePictureLine'
 import { Button } from '../../ui/Button'
 import { PageHeader } from '../../ui/PageHeader'
@@ -13,24 +16,36 @@ import { theme } from '../../ui/theme'
 import { Tile } from '../../ui/Tile'
 import { hasVisibleInk } from './inkCoverage'
 import { ReefArtwork, SwimmingDrawing } from './ReefArtwork'
-import { ReefFishPrompt, ReefTurtle, ReefWater } from './ReefIllustration'
-import { matchesReefDrawing, matchesReefSource, reefAppearance, reefLayout } from './reefModel'
+import { ReefFishPrompt, ReefRipple, ReefRock, ReefTurtle, ReefWater } from './ReefIllustration'
+import { reefAppearance, reefLayout } from './reefModel'
 import type { ReefAppearance } from './reefModel'
-import { forgetReefDrawing, reefOccupant, selectReefDrawing, takeReefOffer } from './reefVisit'
+import { takeReefOffer } from './reefVisit'
 import type { ReefVisitSource } from './reefVisit'
 
+type Proposal = { source: ReefVisitSource; appearance: ReefAppearance; swap?: ReefSlots }
 type ReefView =
   | { kind: 'loading' | 'error' }
-  | { kind: 'empty'; returned?: true }
-  | { kind: 'preview' | 'swimming'; appearance: ReefAppearance }
+  | {
+    kind: 'scene'; drawings: ReefSlots<ReefAppearance>; returned?: boolean; unreadable?: boolean
+    entrance?: ReefSlot; proposal?: Proposal
+  }
+type Approval = { source: ReefVisitSource; appearance: ReefAppearance; swap?: { slot: ReefSlot; expected: ReefSlots } }
 
-function leaveReef() {
-  if (router.canGoBack()) router.back()
-  else router.replace('/drawings')
-}
+const swapLabels = ['Swap the swimmer', 'Swap the rock friend'] as const
+const artworkLabels = ['Your drawing in the reef', 'Your drawing on the rock'] as const
+const emptyScene = { kind: 'scene', drawings: [null, null] } as const
 
-function drawFish() {
-  router.replace({ pathname: '/draw/[id]', params: { id: 'fish', level: 'simple' } })
+async function readAppearance(source: ReefSource | null, isCurrent: () => boolean) {
+  if (!source || !isCurrent()) return null
+  try {
+    const drawing = await readDrawing(source.sessionId)
+    if (!drawing || !isCurrent() || !matchesReefSource(source, reefSource(drawing))) return null
+    const appearance = await reefAppearance(drawing, hasVisibleInk, readOfflinePictureLine)
+    return appearance && isCurrent() ? { drawing, appearance } : null
+  } catch (error) {
+    if (!isRecordReadError(error)) throw error
+    return null
+  }
 }
 
 export default function ReefScreen() {
@@ -40,79 +55,110 @@ export default function ReefScreen() {
   const insets = useSafeAreaInsets()
   const layout = reefLayout(window.width - insets.left - insets.right, window.height - insets.top - insets.bottom, window.fontScale)
   const [view, setView] = useState<ReefView>({ kind: 'loading' })
-  const [attempt, setAttempt] = useState<{ approved?: ReefAppearance }>({})
-  const request = useRef<{ token: string | undefined; source: ReefVisitSource | undefined } | undefined>(undefined)
+  const [attempt, setAttempt] = useState<{ approval?: Approval }>({})
+  const [greet, setGreet] = useState(false)
+  const request = useRef<{ offer: string; source: ReefVisitSource } | undefined>(undefined)
+
+  const leave = () => {
+    request.current = undefined
+    if (router.canGoBack()) router.back()
+    else router.replace('/drawings')
+  }
 
   useFocusEffect(useCallback(() => {
-    if (!request.current || request.current.token !== offer) {
-      request.current = { token: offer, source: takeReefOffer(offer) }
-    }
-    let active = true
-    const isCurrent = () => active && navigation.isFocused()
-    const incoming = request.current.source
-    const source = incoming ?? reefOccupant()
-    const { approved } = attempt
-    setView({ kind: source ? 'loading' : 'empty' })
+    const source = takeReefOffer(offer)
+    request.current = offer && source ? { offer, source } : undefined
+    return () => { request.current = undefined }
+  }, [offer]))
 
-    function unavailable() {
-      if (!source) return
-      forgetReefDrawing(source)
-      if (request.current) request.current.source = undefined
-      setView({ kind: 'empty', returned: true })
+  useFocusEffect(useCallback(() => {
+    let active = true
+    const incoming = request.current?.offer === offer ? request.current : undefined
+    const clearCount = libraryClearCount()
+    const isFocused = () => active && navigation.isFocused()
+    const isCurrent = () => isFocused() && clearCount === libraryClearCount()
+    setView({ kind: 'loading' })
+    setGreet(false)
+
+    function mayShowScene() {
+      if (!isFocused()) return false
+      if (isCurrent()) return true
+      request.current = undefined
+      setView({ ...emptyScene, returned: true })
+      return false
     }
 
     async function load() {
-      if (!source) return
-      if (source.clearCount !== libraryClearCount()) return unavailable()
-      const saved = await readDrawing(source.sessionId)
-      if (!isCurrent()) return
-      const matches = incoming ? matchesReefSource : matchesReefDrawing
-      if (!saved || !matches(source, saved) || source.clearCount !== libraryClearCount()) {
-        unavailable()
-        return
-      }
-      // p5.03 (#125) can compare an occupant's sent revision here before applying Update or Keep.
-      const appearance = await reefAppearance(saved, hasVisibleInk, readOfflinePictureLine)
-      if (!isCurrent()) return
-      if (!appearance || source.clearCount !== libraryClearCount()) {
-        unavailable()
+      const { slots, unreadable } = await readReefScene()
+      if (!mayShowScene()) return
+      // Each position resolves its sent revision. p5.03 can supply an older appearance or explicitly update it here.
+      const [first, second] = await Promise.all(slots.map((source) => readAppearance(source, isCurrent)))
+      if (!mayShowScene()) return
+      const scene = {
+        kind: 'scene',
+        drawings: [first?.appearance ?? null, second?.appearance ?? null],
+        unreadable,
+        returned: Boolean((slots[0] && !first) || (slots[1] && !second)),
+      } as const
+
+      if (!incoming || request.current !== incoming) return setView(scene)
+      const { source } = incoming
+      const offerIsCurrent = () => isCurrent() && request.current === incoming && source.clearCount === clearCount
+      const offered = await readAppearance(source, offerIsCurrent)
+      if (!mayShowScene() || request.current !== incoming) return
+      if (!offered) {
+        request.current = undefined
+        setView({ ...scene, returned: true })
         return
       }
 
-      if (incoming) {
-        if ((appearance.needsPreview || approved) && JSON.stringify(approved) !== JSON.stringify(appearance)) {
-          // A second read before adding keeps an older preview from approving a changed appearance.
-          setView({ kind: 'preview', appearance })
-          return
-        }
-        if (!selectReefDrawing(incoming)) {
-          unavailable()
-          return
-        }
-        if (request.current) request.current.source = undefined
+      const existing = reefSlotIndexes.find((slot) => slots[slot]?.sessionId === source.sessionId)
+      if (existing !== undefined && scene.drawings[existing]) {
+        request.current = undefined
+        setView(scene)
+        return
       }
-      setView({ kind: 'swimming', appearance })
+      // A missing source leaves its seat usable; p5.04 can use the position when reconciling a recovery.
+      const destination = existing ?? reefSlotIndexes.find((slot) => !scene.drawings[slot])
+      const proposal = { source, appearance: offered.appearance, swap: destination === undefined ? slots : undefined }
+      const approval = attempt.approval?.source === source ? attempt.approval : undefined
+      const samePreview = JSON.stringify(approval?.appearance) === JSON.stringify(offered.appearance)
+      const swap = approval?.swap
+      // Consent is tied to both the offered appearance and the slots that were displayed.
+      const target = swap
+        ? proposal.swap && sameReefSlots(swap.expected, slots) ? swap.slot : undefined
+        : destination
+      if (target === undefined || ((offered.appearance.needsPreview || approval) && !samePreview)) {
+        setView({ ...scene, proposal })
+        return
+      }
+      if (!await saveReefSlot(target, slots, offered.drawing, offerIsCurrent)) {
+        if (mayShowScene() && request.current === incoming) setView({ kind: 'error' })
+        return
+      }
+      if (!mayShowScene() || request.current !== incoming) return
+      request.current = undefined
+      setView({
+        ...scene,
+        drawings: target === 0 ? [offered.appearance, scene.drawings[1]] : [scene.drawings[0], offered.appearance],
+        entrance: target,
+        unreadable: false,
+      })
     }
 
-    void load().catch(() => { if (isCurrent()) setView({ kind: 'error' }) })
+    void load().catch(() => { if (mayShowScene()) setView({ kind: 'error' }) })
     return () => { active = false }
   }, [attempt, navigation, offer]))
+
+  const hasDrawing = view.kind === 'scene' && view.drawings.some(Boolean)
+  const proposal = view.kind === 'scene' ? view.proposal : undefined
 
   return (
     <SafeAreaView style={styles.page}>
       <ScrollView contentContainerStyle={styles.scroll}>
-        <PageHeader title="The reef" stacked={layout.stackedHeader} onBack={leaveReef} />
+        <PageHeader title="The reef" stacked={layout.stackedHeader} onBack={leave} />
         <View style={[styles.content, { width: layout.contentWidth }]}>
-          {view.kind === 'preview' ? (
-            <>
-              <Text variant="heading" accessibilityRole="header" style={styles.center}>See what will swim</Text>
-              <View style={[styles.scene, { height: layout.sceneHeight }]} accessible accessibilityLabel="Preview of your drawing">
-                <ReefArtwork appearance={view.appearance} side={layout.artworkSide} />
-              </View>
-              <Button label="Send to the reef" onPress={() => setAttempt({ approved: view.appearance })} />
-              <Button label="Cancel" variant="quiet" onPress={leaveReef} />
-            </>
-          ) : view.kind === 'loading' ? (
+          {view.kind === 'loading' ? (
             <View style={styles.state} accessibilityRole="progressbar" accessibilityLabel="Opening the reef">
               <ActivityIndicator color={theme.colors.ink} />
               <Text tone="muted">Opening the reef…</Text>
@@ -121,31 +167,71 @@ export default function ReefScreen() {
             <View style={styles.state}>
               <Text variant="heading" accessibilityLiveRegion="polite" style={styles.center}>The reef couldn’t open</Text>
               <Button label="Try again" onPress={() => setAttempt({})} />
-              <Button label="Go back" variant="quiet" onPress={leaveReef} />
+              <Button label="Go back" variant="quiet" onPress={leave} />
             </View>
-          ) : (
+          ) : view.kind === 'scene' && (
             <>
-              <View style={[styles.scene, { height: layout.sceneHeight }]} accessible
-                accessibilityLabel={view.kind === 'swimming' ? 'Your drawing in the reef' : 'A turtle in the reef'}>
+              <View style={[styles.scene, { height: layout.sceneHeight }]}
+                accessible={!hasDrawing} accessibilityLabel={hasDrawing ? undefined : 'A turtle in the reef'}>
                 <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={StyleSheet.absoluteFill}>
                   <ReefWater />
-                  <View style={view.kind === 'empty' ? styles.turtleEmpty : styles.turtleCorner}>
-                    {view.kind === 'empty' ? <ReefTurtle width={154} height={108} /> : <ReefTurtle width={78} height={55} />}
+                  <View style={hasDrawing ? styles.turtleCorner : styles.turtleEmpty}>
+                    {hasDrawing ? <ReefTurtle width={78} height={55} /> : <ReefTurtle width={154} height={108} />}
                   </View>
                 </View>
-                {view.kind === 'swimming' && (
-                  <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-                    <SwimmingDrawing appearance={view.appearance} side={layout.artworkSide} distance={layout.swimDistance} />
-                  </View>
-                )}
+                {hasDrawing && reefSlotIndexes.map((slot) => {
+                  const appearance = view.drawings[slot]
+                  const onRock = slot === 1
+                  return (
+                    <View key={slot} style={[styles.slot, onRock && styles.rockSlot]}>
+                      {onRock && (
+                        <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={styles.rock}>
+                          <ReefRock />
+                        </View>
+                      )}
+                      {appearance ? (
+                        <View accessible accessibilityLabel={artworkLabels[slot]}>
+                          <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+                            <SwimmingDrawing appearance={appearance} side={layout.friendSide} distance={layout.greetDistance}
+                              entrance={view.entrance === slot} onRock={onRock}
+                              greet={!view.proposal && ((greet && !view.drawings[1 - slot]) || (!onRock && view.entrance === 1))} />
+                          </View>
+                        </View>
+                      ) : !view.proposal && (
+                        <Pressable accessibilityRole="button" accessibilityLabel="Tap the ripple"
+                          accessibilityHint="Shows the Draw a friend button" accessibilityState={{ expanded: greet }}
+                          style={styles.ripple} onPress={() => setGreet(true)}>
+                          <ReefRipple />
+                        </Pressable>
+                      )}
+                    </View>
+                  )
+                })}
               </View>
-              {view.kind === 'empty' && (
+              {view.returned && <Text accessibilityLiveRegion="polite" style={styles.center}>Your fish swam away.</Text>}
+              {view.unreadable && <Text accessibilityLiveRegion="polite" style={styles.center}>We couldn’t open your reef.</Text>}
+              {proposal ? (
                 <>
-                  {view.returned && (
-                    <Text accessibilityLiveRegion="polite" style={styles.center}>Your fish swam away.</Text>
-                  )}
-                  <Tile label="Draw a fish" image={<ReefFishPrompt />} pastel="butter" onPress={drawFish} />
+                  <Text variant="heading" accessibilityRole="header" style={styles.center}>
+                    {proposal.swap ? 'Which friend should swap?' : 'See what will swim'}
+                  </Text>
+                  <View style={[styles.scene, { height: layout.sceneHeight }]} accessible accessibilityLabel="Preview of your drawing">
+                    <ReefArtwork appearance={proposal.appearance} side={layout.artworkSide} />
+                  </View>
+                  {reefSlotIndexes.map((slot) => {
+                    const { swap, source, appearance } = proposal
+                    return swap && <Button key={slot} label={swapLabels[slot]} variant="secondary"
+                      onPress={() => setAttempt({ approval: { source, appearance, swap: { slot, expected: swap } } })} />
+                  })}
+                  {!proposal.swap && <Button label="Send to the reef"
+                    onPress={() => setAttempt({ approval: { source: proposal.source, appearance: proposal.appearance } })} />}
+                  <Button label="Cancel" variant="quiet" onPress={leave} />
                 </>
+              ) : !hasDrawing ? (
+                <Tile label="Draw a fish" image={<ReefFishPrompt />} pastel="butter"
+                  onPress={() => router.replace({ pathname: '/draw/[id]', params: { id: 'fish', level: 'simple' } })} />
+              ) : greet && (
+                <Button label="Draw a friend" onPress={() => router.replace({ pathname: '/draw/[id]', params: { id: blankPictureId } })} />
               )}
             </>
           )}
@@ -159,7 +245,11 @@ const styles = StyleSheet.create({
   page: { flex: 1, backgroundColor: theme.colors.background },
   scroll: { flexGrow: 1, paddingBottom: theme.space.lg, gap: theme.space.sm },
   content: { alignSelf: 'center', gap: theme.space.md },
-  scene: { alignItems: 'center', justifyContent: 'center', overflow: 'hidden', borderRadius: theme.radius.tile, backgroundColor: theme.pastels.sky },
+  scene: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', borderRadius: theme.radius.tile, backgroundColor: theme.pastels.sky },
+  slot: { flex: 1, height: '100%', alignItems: 'center', justifyContent: 'center' },
+  rockSlot: { justifyContent: 'flex-end', paddingBottom: 24 },
+  rock: { position: 'absolute', width: '82%', bottom: 4 },
+  ripple: { minHeight: theme.target.child, minWidth: theme.target.child, alignItems: 'center', justifyContent: 'center' },
   turtleEmpty: { position: 'absolute', left: '50%', top: '50%', transform: [{ translateX: -77 }, { translateY: -54 }] },
   turtleCorner: { position: 'absolute', left: theme.space.md, bottom: theme.space.md },
   state: { gap: theme.space.md, alignItems: 'center', padding: theme.space.lg },
