@@ -7,7 +7,8 @@ import { createDrawingRecords, drawingRecordFolder } from './drawingRecords'
 import { createDrawingToolPreference } from './drawingToolPreferences'
 import { createArtFavoritePreference } from './favoritePreference'
 import { createLibraryReplayStore, LibraryReplayRepairError, libraryReplayFolder } from './libraryReplay'
-import { drawingImagePath, practiceImageFolder, rebasePracticeImageUri } from './practiceSource'
+import { localWorkAllowed } from './localClearAdmission'
+import { drawingImageFolders, drawingImagePath, rebasePracticeImageUri } from './practiceSource'
 import { createPreviousWorkStorage } from './previousWork'
 import type { DeletedPhotoFiles } from './recentlyDeleted'
 import { localSettingKeys } from './storageKeys'
@@ -68,6 +69,7 @@ const libraryReplay = replayDirectory ? createLibraryReplayStore({
 }) : undefined
 
 export const queueDrawingPreferencesOperation = createOperationQueue()
+export const backupStagingDirectory = FileSystem.cacheDirectory && `${FileSystem.cacheDirectory}drawing-backup-staging/`
 
 /**
  * Delete all removes settings only after its marker is durable, and checks they are gone. It runs inside the library
@@ -81,25 +83,31 @@ async function clearLocalSettingsInQueue(kept: readonly string[]) {
   if (left.length > 0) throw new Error('Some settings could not be removed')
 }
 
-const storedImageDirectory = FileSystem.documentDirectory && `${FileSystem.documentDirectory}${practiceImageFolder}/`
-
 /**
  * The stored TraceBuddy images Clear all has always removed. Part of the durable clear: the marker retires only after
  * the folder is verifiably gone, so an interruption or failure retries on the next launch. Images of drawings that stay
  * are left in it. While a drawing that stays can't be read, its images aren't known, so the clear holds before this.
  */
 async function clearStoredImagesInQueue(kept: readonly string[]) {
-  if (!storedImageDirectory) return
-  const uris = new Set(kept.map((uri) => rebasePracticeImageUri(uri, FileSystem.documentDirectory)))
-  const listUnused = async () => (await FileSystem.getInfoAsync(storedImageDirectory)).exists
-    ? (await FileSystem.readDirectoryAsync(storedImageDirectory)).map((name) => storedImageDirectory + name).filter((uri) => !uris.has(uri)) : []
-  if ([...uris].some((uri) => uri.startsWith(storedImageDirectory))) {
-    for (const uri of await listUnused()) await FileSystem.deleteAsync(uri, { idempotent: true })
-    if ((await listUnused()).length > 0) throw new Error('Stored images could not be removed')
-    return
+  if (backupStagingDirectory) {
+    await FileSystem.deleteAsync(backupStagingDirectory, { idempotent: true })
+    if ((await FileSystem.getInfoAsync(backupStagingDirectory)).exists) throw new Error('Staged backups could not be removed')
   }
-  await FileSystem.deleteAsync(storedImageDirectory, { idempotent: true })
-  if ((await FileSystem.getInfoAsync(storedImageDirectory)).exists) throw new Error('Stored images could not be removed')
+  if (!FileSystem.documentDirectory) return
+  const uris = new Set(kept.map((uri) => rebasePracticeImageUri(uri, FileSystem.documentDirectory)))
+  for (const folder of drawingImageFolders) {
+    const directory = `${FileSystem.documentDirectory}${folder}/`
+    const info = () => FileSystem.getInfoAsync(directory)
+    const listUnused = async () => (await info()).exists
+      ? (await FileSystem.readDirectoryAsync(directory)).map((name) => directory + name).filter((uri) => !uris.has(uri)) : []
+    if ([...uris].some((uri) => uri.startsWith(directory))) {
+      for (const uri of await listUnused()) await FileSystem.deleteAsync(uri, { idempotent: true })
+      if ((await listUnused()).length > 0) throw new Error('Stored images could not be removed')
+    } else {
+      await FileSystem.deleteAsync(directory, { idempotent: true })
+      if ((await info()).exists) throw new Error('Stored images could not be removed')
+    }
+  }
 }
 
 const stagedPhoto = replayDirectory && `${replayDirectory}staging/recently-deleted-photo/photo.pending`
@@ -127,6 +135,7 @@ const photoFiles: DeletedPhotoFiles | undefined = FileSystem.documentDirectory &
 } : undefined
 
 export const previousWorkStorage = createPreviousWorkStorage(AsyncStorage, files, libraryReplay, {
+  allowNewWork: localWorkAllowed,
   clearSettingsInQueue: clearLocalSettingsInQueue,
   clearImagesInQueue: clearStoredImagesInQueue,
   photoFiles,

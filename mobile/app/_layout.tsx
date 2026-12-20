@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { Platform, StyleSheet, useWindowDimensions } from 'react-native'
+import { useEffect, useState, useSyncExternalStore } from 'react'
+import { Alert, Platform, StyleSheet, useWindowDimensions } from 'react-native'
 import { Nunito_600SemiBold } from '@expo-google-fonts/nunito/600SemiBold'
 import { Nunito_700Bold } from '@expo-google-fonts/nunito/700Bold'
 import { Nunito_800ExtraBold } from '@expo-google-fonts/nunito/800ExtraBold'
@@ -9,7 +9,9 @@ import { GestureHandlerRootView } from 'react-native-gesture-handler'
 import { SafeAreaProvider } from 'react-native-safe-area-context'
 
 import { devKitEnabled, reefEnabled, traceBuddy2Enabled } from '../src/devKit'
+import { localClearState, runLocalClear, subscribeLocalClear } from '../src/data/localClear'
 import { DrawMoreProvider } from '../src/features/draw/DrawMoreProvider'
+import { LocalClearRecovery } from '../src/features/home/ClearLocalWork'
 import { smallSheetOptions } from '../src/ui/Sheet'
 import { theme } from '../src/ui/theme'
 import { useReduceMotion } from '../src/ui/useReduceMotion'
@@ -36,6 +38,15 @@ export default function RootLayout() {
   const expandedKeepsake = iPad || height < theme.layout.compactLandscapeHeight || fontScale >= theme.layout.stackedHeaderFontScale
   const ready = loaded || Boolean(error) || timedOut
   const sheet = { ...smallSheetOptions, sheetResizeAnimationEnabled: !reduceMotion }
+  const clear = useSyncExternalStore(subscribeLocalClear, localClearState)
+  useEffect(() => { void runLocalClear('retry') }, [])
+  useEffect(() => {
+    if (clear.phase !== 'ready' || clear.revision === 0) return
+    if (clear.result === 'cleared') Alert.alert('Local work cleared', 'Pick a picture to start again.')
+    if (clear.result === 'repair-left') {
+      Alert.alert('Local work cleared', 'This device couldn’t erase some repair files. TraceBuddy can’t open them. Pick a picture to start again.')
+    }
+  }, [clear])
 
   useEffect(() => {
     if (ready) return
@@ -52,7 +63,8 @@ export default function RootLayout() {
   return (
     <GestureHandlerRootView style={styles.root}>
       <SafeAreaProvider>
-        <DrawMoreProvider>
+        {clear.phase === 'checking' || clear.phase === 'held' ? <LocalClearRecovery checking={clear.phase === 'checking'} /> :
+        <DrawMoreProvider key={clear.revision}>
           <Stack screenOptions={{ headerShown: false, animation: reduceMotion ? 'none' : 'default' }}>
             <Stack.Screen name="index" />
             {/* The 1.x screen opens this too, so what was deleted there can come back. */}
@@ -84,7 +96,7 @@ export default function RootLayout() {
               />
             </Stack.Protected>
           </Stack>
-        </DrawMoreProvider>
+        </DrawMoreProvider>}
       </SafeAreaProvider>
     </GestureHandlerRootView>
   )

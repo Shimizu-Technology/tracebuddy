@@ -5,7 +5,8 @@ import { Platform } from 'react-native'
 
 import { transferItem } from '../../../../shared/transferApproval'
 import type { TransferRequest } from '../../../../shared/transferApproval'
-import { isDismissedPrintSheet } from '../../../printUtils'
+import { nativeFileTransfers } from '../../../modules/tracebuddy-actions/src/TraceBuddyActions'
+import { currentLocalWork } from '../../data/localClearAdmission'
 
 export function nativeWorksheetTransfer(action: 'print' | 'share', id: string, name: string, html: string, marker = false): TransferRequest {
   return {
@@ -17,28 +18,25 @@ export function nativeWorksheetTransfer(action: 'print' | 'share', id: string, n
         ? `${name}. The page goes to the printer you choose. Your device may also offer Save as PDF.`
         : `${name}. A worksheet PDF can leave this device through the app or person you choose in the share sheet.`,
       confirmLabel: action === 'print' ? 'Open print options' : 'Open share sheet',
-      async execute(commit) {
+      async execute(commit, isApproved = () => true) {
+        const localCurrent = currentLocalWork()
+        const isCurrent = () => localCurrent() && isApproved()
+        if (!isCurrent()) return
+        if (!nativeFileTransfers) throw new Error('File transfers are unavailable')
         if (action === 'share' && !await Sharing.isAvailableAsync()) {
           return { title: 'Sharing is unavailable', detail: 'Try again later or use Print for this worksheet.' }
         }
+        if (!isCurrent()) return
         const file = await Print.printToFileAsync({ html })
         let sharedOnAndroid = false
         try {
-          if (action === 'print') {
-            // Android's HTML print path presents the OS sheet after an async render. Finish rendering first.
-            // Its URI print path resolves before the print adapter reads the bytes, so pass those bytes directly.
-            const uri = Platform.OS === 'android'
-              ? `data:application/pdf;base64,${await FileSystem.readAsStringAsync(file.uri, { encoding: FileSystem.EncodingType.Base64 })}`
-              : file.uri
-            if (!commit()) return
-            await Print.printAsync({ uri })
-          } else {
-            if (!commit()) return
-            await Sharing.shareAsync(file.uri, { mimeType: 'application/pdf', UTI: 'com.adobe.pdf', dialogTitle: `Share ${name}` })
-            sharedOnAndroid = Platform.OS === 'android'
+          const epoch = nativeFileTransfers.transferEpoch()
+          if (!isCurrent() || !commit()) return
+          if (action === 'print') await nativeFileTransfers.printFile(epoch, file.uri)
+          else {
+            const shared = await nativeFileTransfers.shareFile(epoch, file.uri, 'application/pdf', `Share ${name}`)
+            sharedOnAndroid = shared && Platform.OS === 'android'
           }
-        } catch (error) {
-          if (action !== 'print' || !isDismissedPrintSheet(error, Platform.OS)) throw error
         } finally {
           // Android can return from the chooser before the selected app reads its PDF, as in the previous flow.
           if (!sharedOnAndroid) await FileSystem.deleteAsync(file.uri, { idempotent: true }).catch(() => undefined)

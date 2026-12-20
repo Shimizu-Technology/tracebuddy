@@ -1,4 +1,4 @@
-import { useCallback, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import { Alert, Platform, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { router, useFocusEffect } from 'expo-router'
 import { usePreventRemove } from 'expo-router/react-navigation'
@@ -7,6 +7,7 @@ import { SafeAreaView } from 'react-native-safe-area-context'
 import { readArtistLevel, writeArtistLevel } from '../../data/artistLevel'
 import type { ArtLevel } from '../../data/catalog'
 import { pickDrawingBackup } from '../../data/drawingBackup'
+import { localClearState, runLocalClear, subscribeLocalClear } from '../../data/localClear'
 import { backupContents, backupProblem, backupTransfer, drawingCount, restoreTransfer } from '../transfers/backupTransfer'
 import type { PickedDrawingBackup } from '../transfers/backupTransfer'
 import { drawingBackupApproval, transferHold, useNativeTransfer } from '../transfers/useNativeTransfer'
@@ -17,6 +18,8 @@ import { PageHeader } from '../../ui/PageHeader'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { ArtistChoice } from './ArtistChoice'
+import { ClearLocalWork, LocalClearProgress } from './ClearLocalWork'
+import { useClearConfirmation } from './useClearConfirmation'
 
 export default function GrownUpsScreen() {
   const [level, setLevel] = useState<ArtLevel | null>(null)
@@ -27,9 +30,15 @@ export default function GrownUpsScreen() {
   const pickSequence = useRef(0)
   const pickerOpen = useRef(false)
   const mounted = useRef(false)
+  const clearState = useSyncExternalStore(subscribeLocalClear, localClearState)
+  const clearing = clearState.phase === 'clearing'
+  const { dialog, opener: clearOpener, open: openClear, cancel: cancelClear } = useClearConfirmation(() => {
+    discardSelection()
+    void runLocalClear('clear')
+  })
   const transfer = useNativeTransfer(unlocked ? 'drawing backups' : null, drawingBackupApproval)
-  usePreventRemove(transfer.finishing, () => undefined)
-  const transferBusy = transfer.finishing || transfer.restoring
+  usePreventRemove(transfer.finishing || clearing || dialog !== null, cancelClear)
+  const transferBusy = transfer.finishing || transfer.restoring || clearing
   const transferDisabled = fileChoice !== null || transferBusy
   const { width, height } = useWindowDimensions()
 
@@ -48,8 +57,9 @@ export default function GrownUpsScreen() {
       setSelection(null)
       setFileProblem('')
       setUnlocked(false)
+      cancelClear()
     }
-  }, []))
+  }, [cancelClear]))
 
   async function pick(value: ArtLevel) {
     try {
@@ -89,9 +99,12 @@ export default function GrownUpsScreen() {
 
   return (
     <SafeAreaView style={styles.page}>
-      <PageHeader title="Grown-ups" />
+      <PageHeader title="Grown-ups" onBack={dialog ? cancelClear : undefined} />
       <ScrollView contentContainerStyle={styles.content}>
-        {unlocked ? <>
+        {clearing ? <LocalClearProgress /> : dialog ? <ClearLocalWork {...dialog} /> : unlocked ? <>
+          {clearState.result === 'not-started' && <Text accessibilityLiveRegion="polite">
+            Clear all couldn’t start. Your work is still here. Check that there’s space on this device, then try again.
+          </Text>}
           <ArtistChoice level={level} onPick={(value) => void pick(value)} />
           <View style={styles.section}>
             <Text variant="heading" accessibilityRole="header">Recently Deleted</Text>
@@ -122,6 +135,9 @@ export default function GrownUpsScreen() {
               {fileProblem ? <Text accessibilityLiveRegion="polite">{fileProblem}</Text> : null}
             </View>
           )}
+          <View style={styles.section}>
+            <Button ref={clearOpener} label="Clear all local work" target="adult" variant="secondary" onPress={openClear} />
+          </View>
         </> : <HoldButton label="Open grown-up settings" glyph={LockIcon} parentGate onConfirm={() => setUnlocked(true)} />}
       </ScrollView>
       {transfer.sheet}

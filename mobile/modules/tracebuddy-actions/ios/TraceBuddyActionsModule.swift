@@ -66,10 +66,11 @@ public final class TraceBuddyActionsModule: Module {
   }
 
   // Guarded by lock.
-  private let lock = NSLock()
+  private let lock = NSRecursiveLock()
   private var approvals: [String: Approval] = [:]
   private var dispatched: Set<String> = []
   private var appActive = false
+  private var transferGeneration = 0
 
   private var observers: [NSObjectProtocol] = []
   private let prepareQueue = DispatchQueue(label: "com.shimizutechnology.tracebuddy.actions.prepare", qos: .userInitiated)
@@ -88,7 +89,7 @@ public final class TraceBuddyActionsModule: Module {
     }
 
     OnDestroy {
-      let pending = self.revokeAll(keepAwaitingAccess: false)
+      let pending = self.revokeAll(keepAwaitingAccess: false, cancelTransfers: true)
       pending.forEach { $0.resolve("revoked") }
       DispatchQueue.main.async { [weak self] in
         guard let self else { return }
@@ -98,6 +99,67 @@ public final class TraceBuddyActionsModule: Module {
     }
 
     Function("isAvailable") { true }
+
+    Function("transferEpoch") { self.locked { self.transferGeneration } }
+
+    // On the JS thread, before any await at final Clear all confirmation. Shares the Photos publication lock.
+    Function("cancelTransfers") {
+      self.revokeAll(keepAwaitingAccess: false, cancelTransfers: true).forEach { $0.resolve("revoked") }
+    }
+
+    AsyncFunction("shareFile") { (epoch: Int, source: URL, _: String, title: String, promise: Promise) in
+      guard source.isFileURL, FileSystemUtilities.isReadableFile(self.appContext, source),
+            let presenter = self.appContext?.utilities?.currentViewController() else {
+        promise.reject("ERR_SHARE_FILE", "Could not open the share sheet")
+        return
+      }
+      let activity = UIActivityViewController(activityItems: [source], applicationActivities: nil)
+      activity.title = title
+      activity.completionWithItemsHandler = { _, _, _, _ in promise.resolve(true) }
+      activity.popoverPresentationController?.sourceView = presenter.view
+      activity.popoverPresentationController?.sourceRect = CGRect(
+        x: presenter.view.bounds.midX, y: presenter.view.bounds.midY, width: 1, height: 1)
+      let started = self.locked {
+        guard self.appActive, epoch == self.transferGeneration else { return false }
+        presenter.present(activity, animated: true)
+        return true
+      }
+      if !started { promise.resolve(false) }
+    }.runOnQueue(.main)
+
+    AsyncFunction("printFile") { (epoch: Int, source: URL, promise: Promise) in
+      guard source.isFileURL, FileSystemUtilities.isReadableFile(self.appContext, source),
+            let data = try? Data(contentsOf: source) else {
+        promise.reject("ERR_PRINT_FILE", "Could not read the worksheet PDF")
+        return
+      }
+      DispatchQueue.main.async {
+        guard let view = self.appContext?.utilities?.currentViewController()?.view else {
+          promise.reject("ERR_PRINT_FILE", "Could not open print options")
+          return
+        }
+        let complete: UIPrintInteractionController.CompletionHandler = { _, _, error in
+          if let error { promise.reject("ERR_PRINT_FILE", error.localizedDescription) }
+          else { promise.resolve(true) }
+        }
+        let started = self.locked { () -> Bool? in
+          guard self.appActive, epoch == self.transferGeneration else { return nil }
+          let controller = UIPrintInteractionController.shared
+          let info = UIPrintInfo(dictionary: nil)
+          info.jobName = source.lastPathComponent
+          info.duplex = .longEdge
+          controller.printInfo = info
+          controller.printingItem = data
+          if UIDevice.current.userInterfaceIdiom == .pad {
+            let anchor = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+            return controller.present(from: anchor, in: view, animated: true, completionHandler: complete)
+          }
+          return controller.present(animated: true, completionHandler: complete)
+        }
+        if started == nil { promise.resolve(false) }
+        else if started == false { promise.reject("ERR_PRINT_FILE", "Could not open print options") }
+      }
+    }.runOnQueue(prepareQueue)
 
     // Issued after the right answer. Only one flow can hold an approval at a time. The surface tag is for Android,
     // which watches the decision window's focus; on iOS, resigning active covers the same interruptions.
@@ -263,8 +325,9 @@ public final class TraceBuddyActionsModule: Module {
   }
 
   /** Removes approvals and returns their pending access promises, to resolve as revoked outside the lock. */
-  private func revokeAll(keepAwaitingAccess: Bool) -> [Promise] {
+  private func revokeAll(keepAwaitingAccess: Bool, cancelTransfers: Bool = false) -> [Promise] {
     locked {
+      if cancelTransfers { transferGeneration += 1 }
       var pending: [Promise] = []
       for (id, approval) in approvals {
         // The prompt's one interruption is exempt. Once the app is back from it, any later one revokes for good,
@@ -309,7 +372,7 @@ public final class TraceBuddyActionsModule: Module {
     observers.append(center.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
       guard let self else { return }
       self.locked { self.appActive = false }
-      self.revokeAll(keepAwaitingAccess: true).forEach { $0.resolve("revoked") }
+      self.revokeAll(keepAwaitingAccess: true, cancelTransfers: true).forEach { $0.resolve("revoked") }
     })
     observers.append(center.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
       guard let self else { return }

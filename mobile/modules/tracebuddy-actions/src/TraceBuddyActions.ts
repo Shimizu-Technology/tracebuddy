@@ -15,6 +15,10 @@ declare class TraceBuddyActionsModule extends NativeModule<{ onSurfaceInterrupte
   save(id: string, binding: PhotoBinding, source: string): Promise<'saved' | 'denied' | 'revoked' | 'failed' | 'uncertain'>
   /** Synchronous: recorded natively before it returns. */
   revoke(id: string): PhotoRevokeResult
+  transferEpoch(): number
+  cancelTransfers(): void
+  shareFile(epoch: number, source: string, mime: string, title: string): Promise<boolean>
+  printFile(epoch: number, source: string): Promise<boolean>
   /** Android only: true once the window of view `view` has focus (a newer call answers an older one false). */
   whenFocused(view: number): Promise<boolean>
 }
@@ -23,6 +27,11 @@ declare class TraceBuddyActionsModule extends NativeModule<{ onSurfaceInterrupte
 const module = Platform.OS === 'ios' || Platform.OS === 'android'
   ? requireOptionalNativeModule<TraceBuddyActionsModule>('TraceBuddyActions')
   : null
+
+/** No Expo share/print fallback: an older native binary cannot cancel a queued OS handoff. */
+export const nativeFileTransfers = module && typeof module.cancelTransfers === 'function'
+  && typeof module.transferEpoch === 'function' && typeof module.shareFile === 'function'
+  && typeof module.printFile === 'function' ? module : null
 
 /**
  * The native final gate for saving to Photos, or null where it isn't built in (web, or an older binary without the

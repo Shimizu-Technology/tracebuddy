@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { mock } from 'node:test'
+import * as localClearAdmission from '../mobile/src/data/localClearAdmission'
 
 const baseline = process.argv[2]
 const read = (path: string) => baseline
@@ -18,13 +19,13 @@ const nativeAdapter = baseline ? '' : read('mobile/src/features/transfers/useNat
 const worksheetAdapter = baseline ? '' : read('mobile/src/features/transfers/nativeWorksheetTransfer.ts')
 
 const wiringChecks: [string, boolean][] = [
-  ['backup starts with a hold and a per-file decision', grownUps.includes("transferHold('Back up drawings'") && /if \(!commit\(\)\) return null\s+await Sharing\.shareAsync/.test(backups)],
+  ['backup starts with a hold and a per-file decision', grownUps.includes("transferHold('Back up drawings'") && /if \(!isCurrent\(\) \|\| !commit\(\)\) return null\s+handedOff = await nativeFileTransfers\.shareFile/.test(backups)],
   ['restore picker reads the chosen file without writing the library', grownUps.includes('pickDrawingBackup(isCurrent)') && grownUps.includes('restoreTransfer(selection)') && !backups.includes('pickAndRestoreDrawingBackup')],
   ['restore checks approval when the write reaches the head of both queues', /admitLibraryInQueue\(\)\s+if \(!commit\(\)\) return null/.test(backups)],
   ['picker and Family Activities print through approval', native.includes("requestWorksheet(tag, 'print', item)") && native.includes("onWorksheet(tag, 'print', activity)") && !native.includes('Print.printAsync')],
   ['Paper Lock marker prints through approval', marker.includes('markerTransfer.start(tag, nativeWorksheetTransfer') && !marker.includes('Print.printAsync')],
   ['picker and Family Activities share through approval', native.includes("requestWorksheet(tag, 'share', item)") && native.includes("onWorksheet(tag, 'share', activity)") && !native.includes('Sharing.shareAsync')],
-  ['native print and share validate before their only OS handoff', /if \(!commit\(\)\) return\s+await Print\.printAsync/.test(worksheetAdapter) && /if \(!commit\(\)\) return\s+await Sharing\.shareAsync/.test(worksheetAdapter)],
+  ['native print and share submit only after approval and carry the epoch to the native gate', /if \(!isCurrent\(\) \|\| !commit\(\)\) return\s+if \(action === 'print'\) await nativeFileTransfers\.printFile\(epoch/.test(worksheetAdapter) && worksheetAdapter.includes('await nativeFileTransfers.shareFile(epoch')],
   ['web worksheet printing and downloads route through approval', web.match(/worksheetApproval\.start\(worksheetTransfer\(/g)?.length === 4 && !web.includes('window.open(\'\', \'_blank\', \'popup')],
   ['web studio and keepsake PNG downloads go through download approval', /imageApproval\.start\(\{\s*action: 'download'/.test(web) && web.includes('onSave={savePracticeImage}') && /if \(!commit\(\)\) return\s+const safeTitle/.test(web)],
   ['native app background and web page hiding invalidate approvals', nativeAdapter.includes("if (next !== 'active') invalidate()") && webAdapter.includes("document.addEventListener('visibilitychange', visibility)")],
@@ -538,6 +539,7 @@ await round2('native working sheet renders Close and allows hardware Back and Es
     'react-native': { Platform: { OS: 'android' }, AppState: appState, findNodeHandle: (tag: number) => tag,
       AccessibilityInfo: { setAccessibilityFocus: (tag: number) => accessibilityFocus.push(tag) } },
     '../../../../shared/transferApproval': { TransferApproval },
+    '../../data/localClearAdmission': localClearAdmission,
     '../../../modules/tracebuddy-actions/src/TraceBuddyActions': { traceBuddyPhotoActions: {
       watch: async (id: string, tag: number) => { assert.equal(tag, 42); watchId = id; return true },
       onInterrupted: (listener: typeof interrupt) => { interrupt = listener; return () => undefined },
@@ -602,15 +604,16 @@ await round2('native working sheet renders Close and allows hardware Back and Es
   const androidWorksheets = loadHookModule<typeof import('../mobile/src/features/transfers/nativeWorksheetTransfer')>('mobile/src/features/transfers/nativeWorksheetTransfer.ts', {
     'expo-file-system/legacy': { deleteAsync: async () => undefined },
     'expo-print': { printToFileAsync: async () => ({ uri: 'file:///app/cache/worksheet.pdf' }) },
-    'expo-sharing': { isAvailableAsync: async () => true, shareAsync: async () => {
+    'expo-sharing': { isAvailableAsync: async () => true },
+    '../../../modules/tracebuddy-actions/src/TraceBuddyActions': { nativeFileTransfers: { transferEpoch: () => 0, shareFile: async () => {
       appState.currentState = 'background'
       appStateListener('background')
       await share.promise
       throw new Error('Android share rejected')
-    } },
+    } } },
     'react-native': { Platform: { OS: 'android' } },
     '../../../../shared/transferApproval': { transferItem },
-    '../../../printUtils': { isDismissedPrintSheet: () => false },
+    '../../data/localClearAdmission': localClearAdmission,
   })
   assert.equal(render().start(13, androidWorksheets.nativeWorksheetTransfer('share', 'fish', 'Fish worksheet', '<svg/>')), true)
   sheet()
@@ -651,6 +654,7 @@ await round2('the native backup hook keeps the write and receipt across a Grown-
         currentState: 'active', addEventListener: () => ({ remove() {} }),
       } },
       '../../../../shared/transferApproval': { TransferApproval },
+      '../../data/localClearAdmission': localClearAdmission,
       '../../../modules/tracebuddy-actions/src/TraceBuddyActions': {},
       '../photos/photoSession': {}, '../photos/sheetDismissal': { createSheetDismissal },
       '../photos/usePhotoSave': { photoSaveHoldMs: 1500 }, './NativeTransferSheet': { NativeTransferSheet: 'NativeTransferSheet' },
@@ -714,13 +718,22 @@ await round2('the native backup hook keeps the write and receipt across a Grown-
   let finishing = false
   let restoring = false
   let preventsBack = false
-  const { default: GrownUpsScreen } = loadHookModule<typeof import('../mobile/src/features/home/GrownUpsScreen')>('mobile/src/features/home/GrownUpsScreen.tsx', stubbedModules({
+  let clears = 0
+  const { useClearConfirmation } = loadHookModule<typeof import('../mobile/src/features/home/useClearConfirmation')>('mobile/src/features/home/useClearConfirmation.ts', stubbedModules({
     react: runtime.React, 'react/jsx-runtime': jsxRuntime,
+    'react-native': { StyleSheet: { create: (styles: unknown) => styles } },
+    '../../ui/theme': { theme: { colors: {}, space: {}, sample: {} } },
+  }))
+  const { default: GrownUpsScreen } = loadHookModule<typeof import('../mobile/src/features/home/GrownUpsScreen')>('mobile/src/features/home/GrownUpsScreen.tsx', stubbedModules({
+    react: { ...runtime.React, useSyncExternalStore: (_subscribe: unknown, snapshot: () => unknown) => snapshot() }, 'react/jsx-runtime': jsxRuntime,
     'expo-router': { useFocusEffect: (effect: () => () => void) => runtime.React.useEffect(effect, [effect]) },
     'expo-router/react-navigation': { usePreventRemove: (busy: boolean) => { preventsBack = busy } },
     'react-native': { StyleSheet: { create: (styles: unknown) => styles }, Platform: { OS: 'android' },
       useWindowDimensions: () => ({ width: 390, height: 844 }) },
     '../../data/artistLevel': { readArtistLevel: async () => null },
+    '../../data/localClear': { localClearState: () => ({ phase: 'ready' }), runLocalClear: async () => { clears += 1 } },
+    './ClearLocalWork': { ClearLocalWork: 'ClearLocalWork' },
+    './useClearConfirmation': { useClearConfirmation },
     '../../data/drawingBackup': { pickDrawingBackup: async (isCurrent: () => boolean) => {
       opened += 1
       await picker.promise
@@ -736,6 +749,7 @@ await round2('the native backup hook keeps the write and receipt across a Grown-
     return match.props
   }
   const activate = (label: string, handler: 'onConfirm' | 'onPress') => (control(label)[handler] as () => void)()
+  assert.equal(elements(runtime.render(GrownUpsScreen)).some(({ props }) => props.label === 'Clear all local work'), false)
   activate('Open grown-up settings', 'onConfirm')
   assert.ok(elements(runtime.render(GrownUpsScreen)).some(({ props }) =>
     props.children === 'Bring back a drawing that was deleted or started over, or remove it for good.'))
@@ -758,6 +772,31 @@ await round2('the native backup hook keeps the write and receipt across a Grown-
     assert.equal(control('Back up drawings').disabled, true)
     assert.equal(preventsBack, false)
     assert.ok(elements(runtime.render(GrownUpsScreen)).some(({ props }) => String(props.children).startsWith('A restore is still running.')))
+  })
+  await round2('Clear all is gated, needs both confirmations, and stale taps after Cancel cannot clear', () => {
+    const prompt = () => {
+      const view = elements(runtime.render(GrownUpsScreen)).find(({ props }) => typeof props.advance === 'function')
+      assert.ok(view)
+      return view.props as unknown as Parameters<typeof import('../mobile/src/features/home/ClearLocalWork').ClearLocalWork>[0]
+    }
+    activate('Clear all local work', 'onPress')
+    assert.equal(prompt().step, 'scope')
+    prompt().clear()
+    assert.equal(clears, 0, 'the scope cannot clear')
+    prompt().cancel()
+    activate('Clear all local work', 'onPress')
+    prompt().advance()
+    const stale = prompt()
+    assert.equal(stale.step, 'confirm')
+    stale.cancel()
+    activate('Clear all local work', 'onPress')
+    prompt().advance()
+    stale.clear()
+    assert.equal(clears, 0, 'a canceled confirmation never returns')
+    const approved = prompt()
+    approved.clear()
+    approved.clear()
+    assert.equal(clears, 1)
   })
   runtime.unmount()
   console.log('PASS Grown-ups shows a cancelled picker settling and prevents Back while finishing')
@@ -803,11 +842,16 @@ const pdf = deferred<{ uri: string }>()
 const effects: string[] = []
 const worksheets = loadHookModule<typeof import('../mobile/src/features/transfers/nativeWorksheetTransfer')>('mobile/src/features/transfers/nativeWorksheetTransfer.ts', {
   'expo-file-system/legacy': { deleteAsync: async () => { effects.push('cleanup') } },
-  'expo-print': { printAsync: async () => { effects.push('print') }, printToFileAsync: () => pdf.promise },
-  'expo-sharing': { isAvailableAsync: async () => true, shareAsync: async () => { effects.push('share') } },
+  'expo-print': { printToFileAsync: () => pdf.promise },
+  'expo-sharing': { isAvailableAsync: async () => true },
+  '../../../modules/tracebuddy-actions/src/TraceBuddyActions': { nativeFileTransfers: {
+    transferEpoch: () => 0,
+    printFile: async () => { effects.push('print'); return true },
+    shareFile: async () => { effects.push('share'); return true },
+  } },
   'react-native': { Platform: { OS: 'ios' } },
   '../../../../shared/transferApproval': { transferItem },
-  '../../../printUtils': { isDismissedPrintSheet: () => false },
+  '../../data/localClearAdmission': localClearAdmission,
 })
 const share = await worksheets.nativeWorksheetTransfer('share', 'fish', 'Fish worksheet', '<svg/>').prepare()
 const latePDF = share.execute(() => false)

@@ -65,7 +65,7 @@ export function backupTransfer(size: { width: number; height: number }): Transfe
         title: 'Back up your drawings?',
         detail: `${count} ${backupContents}${missing} The backup can leave this device if you send it to someone or save it in a folder that syncs, such as iCloud Drive or Google Drive.`,
         confirmLabel: 'Open share sheet',
-        async execute(commit) { await shareDrawingBackup(backup, commit) },
+        async execute(commit, isCurrent) { await shareDrawingBackup(backup, commit, isCurrent) },
       }
     },
     failure: (error) => backupProblem('backup', error),

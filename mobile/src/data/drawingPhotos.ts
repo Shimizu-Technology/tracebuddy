@@ -5,6 +5,7 @@ import { Alert, Linking } from 'react-native'
 import { photoAccessAllowed } from '../../practiceModel'
 import type { UploadedImage } from '../../practiceStorageModel'
 import { keepDrawingImages } from './drawingImageFiles'
+import { currentLocalWork } from './localClearAdmission'
 import { previousWorkStorage } from './nativeStorage'
 import { createPracticeSessionId, photoDrawingName, practiceImageFolder, rebasePracticeImageUri } from './practiceSource'
 
@@ -30,7 +31,10 @@ export function currentDrawingImageUri(uri: string) {
 }
 
 export async function pickDrawingPhoto(): Promise<{ photo: UploadedImage; release: () => Promise<void> } | null> {
+  const isCurrent = currentLocalWork()
+  if (!isCurrent()) return null
   const permission = await ImagePicker.requestMediaLibraryPermissionsAsync()
+  if (!isCurrent()) return null
   if (!photoAccessAllowed(permission)) {
     showPermissionRecovery(permission.canAskAgain, 'Allow photo access to pick a picture to draw.')
     return null
@@ -38,7 +42,7 @@ export async function pickDrawingPhoto(): Promise<{ photo: UploadedImage; releas
   const result = await ImagePicker.launchImageLibraryAsync({
     mediaTypes: ['images'], quality: 1, allowsMultipleSelection: false,
   })
-  if (result.canceled || !result.assets[0]) return null
+  if (!isCurrent() || result.canceled || !result.assets[0]) return null
   const photo = result.assets[0]
   if (!FileSystem.documentDirectory) throw new Error('App storage is unavailable')
   const directory = `${FileSystem.documentDirectory}${practiceImageFolder}/`
@@ -49,12 +53,18 @@ export async function pickDrawingPhoto(): Promise<{ photo: UploadedImage; releas
     if (uri !== photo.uri) {
       await previousWorkStorage.queuePreviousWorkWrite(async () => {
         await FileSystem.makeDirectoryAsync(directory, { intermediates: true })
+        if (!isCurrent()) return
         await FileSystem.copyAsync({ from: photo.uri, to: uri })
       })
+    }
+    if (!isCurrent()) {
+      await release()
+      return null
     }
     return { photo: { uri, name: photoDrawingName, width: photo.width, height: photo.height }, release }
   } catch (error) {
     await release()
+    if (!isCurrent()) return null
     throw error
   }
 }

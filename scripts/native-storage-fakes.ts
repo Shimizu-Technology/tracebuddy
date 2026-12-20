@@ -12,6 +12,7 @@ import * as imageCompleteness from '../mobile/src/data/imageCompleteness'
 import * as lessonAttempts from '../mobile/src/data/lessonAttempts'
 import * as lessonRestoreReplay from '../mobile/src/data/lessonRestoreReplay'
 import * as libraryReplay from '../mobile/src/data/libraryReplay'
+import * as localClearAdmission from '../mobile/src/data/localClearAdmission'
 import * as localSettings from '../mobile/src/data/localSettings'
 import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup'
 import * as practiceSource from '../mobile/src/data/practiceSource'
@@ -54,6 +55,9 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     infoFails?: (uri: string) => boolean
     pickerGate?: Promise<void>
     shareAccessGate?: Promise<boolean>
+    makeDirectoryGate?: (uri: string) => Promise<void> | undefined
+    beforeMutation?: (step: string) => void
+    shareFile?: (uri: string) => Promise<boolean>
   } = {}
   /** Every photo read, with how many bytes it returned. */
   const photoReads: { uri: string; bytes: number }[] = []
@@ -72,12 +76,23 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
       return kv.get(key) ?? null
     },
     setItem: async (key: string, value: string) => {
+      faults.beforeMutation?.(`set ${key}`)
       if (faults.setFails?.(key)) throw new Error(`injected ENOSPC setting ${key}`)
       log.push(`set ${key} ${value}`)
       kv.set(key, value)
     },
-    removeItem: async (key: string) => { log.push(`remove ${key}`); kv.delete(key) },
-    multiRemove: async (keys: readonly string[]) => { keys.forEach((key) => { if (kv.has(key)) log.push(`remove ${key}`); kv.delete(key) }) },
+    removeItem: async (key: string) => {
+      faults.beforeMutation?.(`remove ${key}`)
+      log.push(`remove ${key}`)
+      kv.delete(key)
+    },
+    multiRemove: async (keys: readonly string[]) => {
+      keys.forEach((key) => {
+        faults.beforeMutation?.(`remove ${key}`)
+        if (kv.has(key)) log.push(`remove ${key}`)
+        kv.delete(key)
+      })
+    },
     multiGet: async (keys: readonly string[]) => keys.map((key) => [key, kv.get(key) ?? null]),
   }
   const fileSystem = {
@@ -107,11 +122,15 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     },
     async writeAsStringAsync(uri: string, value: string) {
       await faults.writeGate?.(uri)
+      faults.beforeMutation?.(`write ${uri}`)
       if (faults.writeFails?.(uri)) throw new Error(`injected ENOSPC writing ${uri}`)
       files.set(uri, value)
       noteWrite(files, uri)
     },
-    makeDirectoryAsync: async () => undefined,
+    async makeDirectoryAsync(uri: string) {
+      await faults.makeDirectoryGate?.(uri)
+      faults.beforeMutation?.(`mkdir ${uri}`)
+    },
     async copyAsync({ from, to }: { from: string; to: string }) {
       await faults.writeGate?.(to)
       if (faults.copyFails?.(to)) throw new Error(`injected ENOSPC copying to ${to}`)
@@ -120,6 +139,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
       noteWrite(files, to)
     },
     async moveAsync({ from, to }: { from: string; to: string }) {
+      faults.beforeMutation?.(`move ${from} to ${to}`)
       if (faults.skipMove?.(to)) return
       for (const key of [...files.keys()]) {
         if (key === from || key.startsWith(`${from}/`)) {
@@ -129,6 +149,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
       if (faults.moveLost?.(to)) throw new Error(`injected lost acknowledgement moving to ${to}`)
     },
     async deleteAsync(uri: string) {
+      faults.beforeMutation?.(`delete ${uri}`)
       if (faults.removeFails?.(uri)) throw new Error(`injected EIO removing ${uri}`)
       const dir = uri.endsWith('/') ? uri : `${uri}/`
       for (const key of [...files.keys()]) if (key === uri || key.startsWith(dir)) deleteFile(files, key)
@@ -143,12 +164,13 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     './drawingToolPreferences': drawingToolPreferences,
     './favoritePreference': favoritePreference,
     './libraryReplay': libraryReplay,
+    './localClearAdmission': localClearAdmission,
     './practiceSource': practiceSource,
     './previousWork': previousWork,
     './storageKeys': storageKeys,
   })
   const imageCleanup = device?.imageCleanup ?? false
-  const drawingImageFiles = imageCleanup ? loadHookModule('mobile/src/data/drawingImageFiles.ts', {
+  const drawingImageFiles = imageCleanup ? loadHookModule<typeof import('../mobile/src/data/drawingImageFiles')>('mobile/src/data/drawingImageFiles.ts', {
     '@react-native-async-storage/async-storage': { __esModule: true, default: asyncStorage },
     'expo-file-system/legacy': fileSystem,
     '../../practiceStorageModel': practiceStorageModel,
@@ -156,9 +178,24 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     './nativeStorage': native,
     './practiceImageCleanup': practiceImageCleanup,
     './storageKeys': storageKeys,
-  }) : { cleanupDrawingImagesInQueue: async () => undefined, cleanupOrphanedDrawingImages: async () => undefined }
+  }) : {
+    cleanupDrawingImagesInQueue: async () => undefined,
+    cleanupOrphanedDrawingImages: async () => undefined,
+    keepDrawingImages: () => async () => undefined,
+  }
   /** Every backup shared through backupModule, as the file's text. */
   const shared: string[] = []
+  let transferEpoch = 0
+  const nativeFileTransfers = {
+    transferEpoch: () => transferEpoch,
+    cancelTransfers: () => { transferEpoch += 1 },
+    async shareFile(epoch: number, uri: string) {
+      if (faults.shareFile && !await faults.shareFile(uri)) return false
+      if (epoch !== transferEpoch) return false
+      shared.push(files.get(uri)!)
+      return true
+    },
+  }
   /** drawingBackup.ts whose picker returns `backupJson` once. */
   function backupModule(backupJson: string) {
     const picked = `file:///sandbox/Caches/picked-${files.size}.json`
@@ -172,7 +209,8 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
         },
       },
       'expo-file-system/legacy': fileSystem,
-      'expo-sharing': { __esModule: true, isAvailableAsync: async () => faults.shareAccessGate ?? true, shareAsync: async (uri: string) => { shared.push(files.get(uri)!) } },
+      'expo-sharing': { __esModule: true, isAvailableAsync: async () => faults.shareAccessGate ?? true },
+      '../../modules/tracebuddy-actions/src/TraceBuddyActions': { nativeFileTransfers },
       'react-native': {
         Platform: { OS: 'ios' },
         // Like iOS and Android, reads the size from a PNG or JPEG header and never notices that the rest is missing.
@@ -191,6 +229,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
       './imageCompleteness': imageCompleteness,
       './lessonAttempts': lessonAttempts,
       './lessonRestoreReplay': lessonRestoreReplay,
+      './localClearAdmission': localClearAdmission,
       './localSettings': localSettings,
       './nativeStorage': native,
       './practiceImageCleanup': practiceImageCleanup,
@@ -243,7 +282,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     return shown as SavedPracticeSession[]
   }
   const markers = () => [...files.keys()].filter((uri) => uri.startsWith(`${replayRoot}clear`))
-  return { kv, files, faults, log, photoReads, native, backupModule, shared, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem, imageCleanup }
+  return { kv, files, faults, log, photoReads, native, nativeFileTransfers, backupModule, shared, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem, imageCleanup, drawingImageFiles }
 }
 
 /** A valid v1 backup as the app writes it. */

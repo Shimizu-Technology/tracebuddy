@@ -7,6 +7,7 @@ import type { AccessibilityActionEvent, GestureResponderEvent, View } from 'reac
 import { TransferApproval } from '../../../../shared/transferApproval'
 import type { TransferRequest, TransferView } from '../../../../shared/transferApproval'
 import { traceBuddyPhotoActions } from '../../../modules/tracebuddy-actions/src/TraceBuddyActions'
+import { localWorkAllowed, onLocalClear } from '../../data/localClearAdmission'
 import { nextSurfaceWatchOrder } from '../photos/photoSession'
 import { createSheetDismissal } from '../photos/sheetDismissal'
 import { photoSaveHoldMs } from '../photos/usePhotoSave'
@@ -34,15 +35,17 @@ export function transferHold(label: string, start: (tag: number | null) => void,
 
 const idle: TransferView = { step: 'idle' }
 const isAppActive = () => Platform.OS === 'web' || AppState.currentState === 'active'
+const canTransfer = () => isAppActive() && localWorkAllowed()
 // Back can unmount Grown-ups while its restore still owns the storage queues.
-export const drawingBackupApproval = new TransferApproval(isAppActive)
+export const drawingBackupApproval = new TransferApproval(canTransfer)
+onLocalClear(drawingBackupApproval.clear)
 
 export function useNativeTransfer(scope: string | null, sharedApproval?: TransferApproval) {
   const focused = useRef(false)
   const [routeFocused, setRouteFocused] = useState(false)
   const [appActive, setAppActive] = useState(isAppActive)
   const opener = useRef<{ id: number; tag: number } | null>(null)
-  const [approval] = useState(() => sharedApproval ?? new TransferApproval(isAppActive))
+  const [approval] = useState(() => sharedApproval ?? new TransferApproval(canTransfer))
   const focusedScope = routeFocused ? scope : null
   const state = useSyncExternalStore(approval.subscribe, () => approval.snapshotForScope(focusedScope))
   const restoring = useSyncExternalStore(approval.subscribe, approval.isRestoring)
@@ -56,6 +59,10 @@ export function useNativeTransfer(scope: string | null, sharedApproval?: Transfe
     opener.current = null
     approval.invalidate()
   }, [approval])
+  useLayoutEffect(() => onLocalClear(() => {
+    opener.current = null
+    if (!sharedApproval) approval.clear()
+  }), [approval, sharedApproval])
 
   useFocusEffect(useCallback(() => {
     focused.current = true
@@ -146,7 +153,7 @@ export function useNativeTransfer(scope: string | null, sharedApproval?: Transfe
   }, [presentation, dismissal, dismissed])
 
   function start(tag: number | null, request: TransferRequest) {
-    if (!focused.current || !approval.start(request, scope)) return false
+    if (!focused.current || !canTransfer() || !approval.start(request, scope)) return false
     const opened = approval.snapshot()
     opener.current = opened.step !== 'idle' && tag !== null ? { id: opened.id, tag } : null
     return true

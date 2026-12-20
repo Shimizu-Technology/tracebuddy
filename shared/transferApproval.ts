@@ -9,7 +9,7 @@ type TransferAction = 'backup' | 'restore' | 'print' | 'share' | 'download'
 export type TransferDecision = TransferReceipt & {
   item: TransferItem
   confirmLabel: string
-  execute: (commit: TransferCommit) => Promise<TransferReceipt | void> | TransferReceipt | void
+  execute: (commit: TransferCommit, isCurrent?: () => boolean) => Promise<TransferReceipt | void> | TransferReceipt | void
 }
 
 export type TransferRequest = {
@@ -60,6 +60,7 @@ export class TransferApproval {
   private sequence = 0
   private scope: string | null = null
   private scopeVisit = 0
+  private clearVersion = 0
   private request: TransferRequest | null = null
   // A committed transfer, or a restore result on screen: neither is dropped by a brief trip out of the app.
   private committed: { id: number; scope: string; timer?: ReturnType<typeof setTimeout> } | null = null
@@ -117,6 +118,13 @@ export class TransferApproval {
     if (this.committed === null) this.reset()
   }
 
+  /** A clear revokes unfinished work and drops every receipt from the old library. */
+  clear = () => {
+    this.clearVersion += 1
+    this.pendingRestore = null
+    this.reset()
+  }
+
   private reset() {
     this.clearCommit()
     this.request = null
@@ -158,6 +166,7 @@ export class TransferApproval {
     }
     this.show({ step: 'preparing', id, title: labels[request.action][0] })
     try {
+      if (!this.current(id)) return
       const decision = await request.prepare()
       if (!this.current(id)) return
       if (request.currentItem && !sameItem(decision.item, request.currentItem())) {
@@ -175,6 +184,7 @@ export class TransferApproval {
     const view = this.view
     const scope = this.scope
     const visit = this.scopeVisit
+    const clearVersion = this.clearVersion
     if (!scope || !request || view.step !== 'decide' || !this.current(id) || !sameItem(view.decision.item, item)) return
     const { decision } = view
     const currentItem = () => request.currentItem ? request.currentItem() : decision.item
@@ -208,7 +218,7 @@ export class TransferApproval {
         this.restoring = false
         if (receipt) {
           // A dismissed restore waits for another unlock, even if it finishes before the user leaves.
-          this.pendingRestore = { id, scope, receipt, dismissedVisit: presented ? null : visit }
+          if (clearVersion === this.clearVersion) this.pendingRestore = { id, scope, receipt, dismissedVisit: presented ? null : visit }
         }
         if (presented) this.clearCommit()
         if (this.showRestoreReceipt()) return
@@ -223,7 +233,8 @@ export class TransferApproval {
     }
     let receipt: TransferReceipt | void
     try {
-      receipt = await decision.execute(commit)
+      if (!this.current(id)) return
+      receipt = await decision.execute(commit, () => this.current(id) && this.view.step === 'working' && sameItem(item, currentItem()))
     } catch (error) {
       if (didCommit ? request.action === 'restore' || ownsPresentation() : this.current(id)) finish(request.failure(error))
       return

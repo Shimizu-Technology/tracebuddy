@@ -117,6 +117,8 @@ export type LeaseStatus = 'current' | 'changed' | 'deleted'
 type PreviousWorkIO = Pick<typeof AsyncStorage, 'getAllKeys' | 'getItem' | 'setItem' | 'removeItem'>
 
 export type PreviousWorkOptions = {
+  /** The native app closes new admissions while a grown-up clear owns the queue. */
+  allowNewWork?: () => boolean
   /** Local settings Clear all also removes except `kept`, verified. Runs only once the clear is durably confirmed. */
   clearSettingsInQueue?: (kept: readonly string[]) => Promise<void>
   /** Stored drawing images Clear all also removes except `kept`, verified absent before the marker retires. */
@@ -157,7 +159,13 @@ export function createPreviousWorkStorage(
   replay?: LibraryReplayStore,
   options: PreviousWorkOptions = {},
 ) {
-  const queuePreviousWorkWrite = createOperationQueue()
+  const queueLocalClear = createOperationQueue()
+  function queuePreviousWorkWrite<T>(operation: () => Promise<T>) {
+    if (options.allowNewWork?.() === false) {
+      return Promise.reject(new LibraryReplayRepairError('pending-operation', 'Clear all is still finishing'))
+    }
+    return queueLocalClear(operation)
+  }
 
   async function readRecordRawInQueue(id: string, forImageCleanup: boolean) {
     let corrupt: UnreadableDrawingRecordError | undefined
@@ -383,7 +391,7 @@ export function createPreviousWorkStorage(
   /** Removes everything Clear all covers in this store. Idempotent, so an unfinished clear can run again. */
   async function clearLibraryDataInQueue(kept: ReadonlySet<string>) {
     // Pending operations go first: nothing staged can publish over the clear.
-    await replay?.clearOperations()
+    const repairLeft = await replay?.clearOperations() ?? false
     abandonedLessons.clear()
     for (const key of await storage.getAllKeys()) {
       if (isLibraryKey(key) && !kept.has(key)) {
@@ -400,6 +408,7 @@ export function createPreviousWorkStorage(
     }
     // Abandoned staging has no committed name, so listIds skips it (and only tries to tidy it). Clear removes it too.
     for (const name of await files?.listOwnedFiles() ?? []) if (!kept.has(name)) await files?.removeOwnedFile(name)
+    return repairLeft
   }
 
   function isLibraryKey(key: string) {
@@ -419,7 +428,7 @@ export function createPreviousWorkStorage(
     const clearSettings = async () => options.clearSettingsInQueue?.(await keepLessonStepsInQueue(lessonIds))
     // Keeping a lesson's step is a write, which a full device refuses until the covered drawings and photos are gone.
     if (lessonIds.size === 0) await clearSettings()
-    await clearLibraryDataInQueue(names)
+    const repairLeft = await clearLibraryDataInQueue(names)
     await options.clearImagesInQueue?.(images)
     if (lessonIds.size > 0) await clearSettings()
     if ((await storage.getAllKeys()).some((key) => isLibraryKey(key) && !names.has(key))
@@ -427,6 +436,7 @@ export function createPreviousWorkStorage(
       throw new Error('Some library data could not be removed')
     }
     await replay?.endClear()
+    return repairLeft
   }
 
   /**
@@ -437,17 +447,20 @@ export function createPreviousWorkStorage(
    * `clear-unverified` because some drawings are gone. Once confirmed, an interruption at any later step finishes the clear before anything is read on the next launch. The marker records what exists now, so
    * finishing it later never removes what an older app, which doesn't know the marker, drew in between.
    */
-  async function clearAllSessionsInQueue() {
+  async function clearAllSessionsInQueue(coverage: 'recorded' | 'all' = 'recorded') {
     // Counted at the request, before the marker: work captured earlier is obsolete whether or not this one lands.
     clearsConfirmed += 1
     let finishingEarlier = false
+    // The 2.0 clear has a compatible fallback that honors the barrier. Its existing v1 marker covers even unreadable
+    // aliases; preserve #172's recorded scope for the legacy entry that can coexist with older unguarded builds.
+    const readScope = coverage === 'all' ? undefined : readClearScopeInQueue
     try {
-      await replay?.beginClear(readClearScopeInQueue).catch(async (error: unknown) => {
+      await replay?.beginClear(readScope).catch(async (error: unknown) => {
         if (repairReason(error) !== 'pending-operation') throw error
         finishingEarlier = true
         const { clear, scope } = await replay.listPending()
         if (clear === 'confirmed') await finishClearInQueue(scope)
-        await replay.beginClear(readClearScopeInQueue)
+        await replay.beginClear(readScope)
       })
     } catch (error) {
       // A lookup can fail before publication or after a successful move. Only a later read can distinguish them.
@@ -455,7 +468,16 @@ export function createPreviousWorkStorage(
       if ((clearRemovedNothing(error) && !finishingEarlier) || reason === 'corrupt-clear-marker') throw error
       throw new LibraryReplayRepairError('clear-unverified', 'Could not verify the Clear all marker')
     }
-    await finishClearInQueue(null)
+    return finishClearInQueue(null)
+  }
+
+  /** Startup/Retry must resolve the clear before routes that can show work or start transfers are mounted. */
+  async function finishPendingClearInQueue() {
+    const state = await replay?.readClearMarker() ?? 'none'
+    if (state === 'none') return await replay?.sweepClearLeftovers() ?? false
+    const { clear, scope } = await replay!.listPending()
+    if (clear !== 'confirmed') throw new LibraryReplayRepairError('corrupt-clear-marker', 'An unfinished Clear all could not be read')
+    return finishClearInQueue(scope)
   }
 
   /**
@@ -917,6 +939,8 @@ export function createPreviousWorkStorage(
 
   return {
     queuePreviousWorkWrite,
+    queueLocalClear,
+    finishPendingClearInQueue,
     /** Finishes a confirmed Delete all and replays what it can. Blocked work stays held for its own admission. */
     settleLibraryInQueue: async () => { await settleInQueue() },
     admitLibraryInQueue,

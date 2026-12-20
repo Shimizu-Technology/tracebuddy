@@ -52,10 +52,11 @@ import {
   resumeContextKey, savedAlignmentKey,
 } from './src/data/storageKeys'
 import { beginLegacyClear, cachedWorkReachable, clearRemovedNothing } from './src/data/legacyClearSession'
+import { runLocalClear } from './src/data/localClear'
 import type { LibraryReplayRepairReason } from './src/data/libraryReplay'
 import { isLibraryReplayRepairError } from './src/data/libraryReplay'
 import { legacyGalleryProblemText, type LegacyGalleryProblem } from './src/data/libraryRecoveryText'
-import { previousWorkStorage, queueDrawingPreferencesOperation, readLocalSetting, readLocalSettingInQueue, writeLocalSetting } from './src/data/nativeStorage'
+import { previousWorkStorage, readLocalSetting, readLocalSettingInQueue, writeLocalSetting } from './src/data/nativeStorage'
 import { withoutPaperKeepsakes } from './src/data/paperKeepsakeModel'
 import {
   parentSetupSeenValue, parseDrawingPreferences, parseFamilyActivity, parseLearningProgress, parseModePreference,
@@ -371,27 +372,18 @@ function removalProblem(error: unknown): RemovalProblem {
 }
 
 async function deleteAllPreviousWorkSessions() {
-  return queuePreviousWorkWrite(async () => {
-    // Let settings writes already accepted finish first; later ones see the advanced generation.
-    await queueDrawingPreferencesOperation(async () => undefined)
-    // The library clear verifies a durable marker before removing settings, drawings, legacy rows or pending
-    // upgrades. If the marker can't be saved nothing is removed; once it is, the next launch finishes an
-    // interrupted clear before reading anything, so an interrupted Delete all can't bring work back.
-    // Stored images are part of the same durable clear: the marker retires only once they are verifiably gone.
-    try {
-      await previousWorkStorage.clearAllSessionsInQueue()
-    } catch (error) {
-      // Confirmed and stopped part way: cached previews and image references are already stale.
-      if (!clearRemovedNothing(error)) {
-        practicePreviewCache.clear()
-        activeStoredImageUris.clear()
-      }
-      throw error
+  try {
+    await runLocalClear('legacy')
+  } catch (error) {
+    if (!clearRemovedNothing(error)) {
+      practicePreviewCache.clear()
+      activeStoredImageUris.clear()
     }
-    practicePreviewCache.clear()
-    activeStoredImageUris.clear()
-    return { imageCleanupPending: false }
-  })
+    throw error
+  }
+  practicePreviewCache.clear()
+  activeStoredImageUris.clear()
+  return { imageCleanupPending: false }
 }
 
 function uploadedImageExtension(value?: string) {
@@ -663,7 +655,7 @@ function TraceBuddyMobile() {
       setPreviousWorkProblem(problem)
       if ((problem as LegacyGalleryProblem | null)?.reason === 'lesson-conflict') previousWorkStorage.noteLessonConflictShown()
       // Unfinished or unreadable work may still reference images: sweep only a complete library.
-      if (!problem) void cleanupOrphanedStoredImages()
+      if (!problem) void cleanupOrphanedStoredImages().catch(() => undefined)
     })
   }, [])
 

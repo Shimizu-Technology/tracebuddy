@@ -27,13 +27,14 @@ export async function cleanupDrawingImagesInQueue(candidates?: readonly string[]
 }
 
 export function cleanupOrphanedDrawingImages() {
-  return previousWorkStorage.queuePreviousWorkWrite(() => cleanupDrawingImagesInQueue())
+  return previousWorkStorage.queuePreviousWorkWrite(() => cleanupDrawingImagesInQueue()).catch(() => undefined)
 }
 
 export function keepDrawingImages(uris: readonly string[]) {
   const release = cleanup.acquire(uris)
   return () => {
     release()
-    return previousWorkStorage.queuePreviousWorkWrite(() => cleanupDrawingImagesInQueue(uris))
+    // The release still happens when Clear all has closed new work. Its verified cleanup owns those files then.
+    return previousWorkStorage.queuePreviousWorkWrite(() => cleanupDrawingImagesInQueue(uris)).catch(() => undefined)
   }
 }
