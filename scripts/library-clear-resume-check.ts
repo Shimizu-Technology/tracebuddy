@@ -68,7 +68,7 @@ function screen() {
     deleteAllPreviousWorkSessions: () => h.appDeleteAll(store).then(() => ({ imageCleanupPending: false })),
     loadPreviousWorkSessions: store.loadPreviousWorkSessions,
     loadPreviousWorkSessionsWithLegacyMigration: store.loadPreviousWorkSessionsWithLegacyMigration,
-    cleanupOrphanedStoredImages: ignore,
+    cleanupOrphanedStoredImages: async () => undefined,
     setPreviousWorkSessions: (next: SavedPracticeSession[]) => { state.sessions = next },
     setPreviousWorkProblem: (next: { reason?: string } | null) => { state.problem = next },
     setActivePracticeSession: ignore,

@@ -68,7 +68,7 @@ async function screen(autoRefresh = false, cold = false) {
     writeLocalSetting: env.native.writeLocalSetting,
     readLocalSetting: env.native.readLocalSetting, parseDrawingPreferences, parseLearningProgress,
     legacyMigrationCompleteRef: { current: true }, loadPreviousWorkSessions: store.loadPreviousWorkSessions,
-    cleanupOrphanedStoredImages: () => undefined,
+    cleanupOrphanedStoredImages: async () => undefined,
     deleteAllPreviousWorkSessions: () => store.queuePreviousWorkWrite(async () => {
       await env.native.queueDrawingPreferencesOperation(async () => undefined)
       await store.clearAllSessionsInQueue()
