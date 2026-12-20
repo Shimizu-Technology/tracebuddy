@@ -9,12 +9,17 @@ import { isRecordReadError, libraryClearCount } from '../../data/previousWork'
 import { matchesReefSource, readReefScene, reefSlotIndexes, reefSource, sameReefSlots, saveReefSlot } from '../../data/reefScene'
 import type { ReefSlot, ReefSlots, ReefSource } from '../../data/reefScene'
 import { readOfflinePictureLine } from '../../data/usePictureLine'
+import { reefPaperEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
+import { LockIcon } from '../../ui/icons'
 import { PageHeader } from '../../ui/PageHeader'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { Tile } from '../../ui/Tile'
 import { hasVisibleInk } from './inkCoverage'
+import { offerPaperEntry } from './paperEntry'
+import type { PaperGesture } from './paperReviewModel'
+import { PaperHold } from './PaperHold'
 import { ReefArtwork, SwimmingDrawing } from './ReefArtwork'
 import { ReefFishPrompt, ReefRipple, ReefRock, ReefTurtle, ReefWater } from './ReefIllustration'
 import { reefAppearance, reefLayout } from './reefModel'
@@ -151,6 +156,12 @@ export default function ReefScreen() {
     return () => { active = false }
   }, [attempt, navigation, offer]))
 
+  // The private paper trial (#128): only a grown-up's hold opens it, once.
+  function openPaper(gesture: PaperGesture) {
+    const entry = offerPaperEntry(gesture)
+    if (entry) router.push({ pathname: '/reef-paper', params: { entry } })
+  }
+
   const hasDrawing = view.kind === 'scene' && view.drawings.some(Boolean)
   const proposal = view.kind === 'scene' ? view.proposal : undefined
 
@@ -234,6 +245,7 @@ export default function ReefScreen() {
               ) : greet && (
                 <Button label="Draw a friend" onPress={() => router.replace({ pathname: '/draw/[id]', params: { id: blankPictureId } })} />
               )}
+              {reefPaperEnabled && !proposal && <PaperHold label="Add a paper drawing" glyph={LockIcon} onGesture={openPaper} />}
             </>
           )}
         </View>
