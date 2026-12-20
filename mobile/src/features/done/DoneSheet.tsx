@@ -112,8 +112,10 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
   const { hold: photoSaveHold, saving, returnFocus, captureView } = usePhotoExport(session, { enabled: !stamping })
   const systemReduceMotion = useReducedMotion()
   const reduceMotion = useReduceMotion(systemReduceMotion)
-  const { width, height, fontScale } = useWindowDimensions()
-  const layout = doneSheetLayout({ width, height, fontScale })
+  const window = useWindowDimensions()
+  // On iPad the sheet is narrower than the window: lay out from the sheet's own size once it is known.
+  const [frame, setFrame] = useState<{ width: number; height: number } | null>(null)
+  const layout = doneSheetLayout({ width: frame?.width ?? window.width, height: frame?.height ?? window.height, fontScale: window.fontScale })
   const presentation = finishDestinationPresentation(reduceMotion)
   const confirmationKey = finishConfirmationKey(initial)
   const [decision] = useState(() => doneSheetConfirmation.confirm(confirmationKey, reduceMotion))
@@ -201,7 +203,11 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
   return (
     <View style={styles.page}>
       {captureView}
-      <ScrollView contentContainerStyle={[styles.content, layout.twoColumn && styles.contentWide]}>
+      <ScrollView contentContainerStyle={[styles.content, layout.twoColumn && styles.contentWide]}
+        onLayout={(event) => {
+          const { width, height } = event.nativeEvent.layout
+          if (width > 0 && height > 0 && (width !== frame?.width || height !== frame?.height)) setFrame({ width, height })
+        }}>
         <Animated.View entering={reduceMotion ? undefined : celebration} style={styles.celebration}>
           <Icon glyph={SparkleIcon} />
           <Text accessibilityRole="header" variant="title" style={styles.heading}>You did it!</Text>
@@ -281,7 +287,7 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
                 ))}
               </View>
               {stampFeedback && (
-                <View style={styles.stampError} accessibilityLiveRegion="polite">
+                <View style={styles.stampError}>
                   <Text variant="label" style={styles.stampErrorTitle}>{stampFeedback.title}</Text>
                   <Text variant="small" tone="muted" style={styles.stampErrorDetail}>{stampFeedback.detail}</Text>
                   {stampFeedback.canRetry && (

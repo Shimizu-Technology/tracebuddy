@@ -674,6 +674,23 @@ function mountDoneSheet(options: {
   }
 }
 
+await check('DoneSheet on iPad lays out from the sheet width, not the window width', async () => {
+  const saved: SavedPracticeSession = { ...blank(), sessionId: 'ipad-sheet-1', finishedAt: '2026-12-20T10:00:00.000Z' }
+  const sheet = mountDoneSheet({ sessionId: saved.sessionId, confirm: 'ipad-sheet-1:1', reduceMotion: true, width: 1280, height: 800, readDrawing: async () => saved })
+  sheet.renderShell()
+  await settle(10)
+  const previewSide = (tree: unknown) => walkTree(tree).find((n) => n.type === 'DrawingThumbnail')?.props.side
+  const before = sheet.renderKeepsake()
+  assert.equal(previewSide(before), doneSheetLayout({ width: 1280, height: 800, fontScale: 1 }).previewSide, 'before measuring, the window size is used')
+  const scroll = walkTree(before).find((n) => n.type === 'ScrollView' && typeof n.props.onLayout === 'function')
+  assert.ok(scroll, 'the sheet content measures itself')
+  ;(scroll!.props.onLayout as (e: unknown) => void)({ nativeEvent: { layout: { width: 560, height: 700 } } })
+  const sheetLayout = doneSheetLayout({ width: 560, height: 700, fontScale: 1 })
+  assert.equal(sheetLayout.twoColumn, false, 'a 560 pt form sheet is one column')
+  assert.equal(previewSide(sheet.renderKeepsake()), sheetLayout.previewSide, 'the preview fits the 560 pt sheet')
+  sheet.unmount()
+})
+
 await check('DoneSheet shows Saved to My drawings, animates entry once, announces VoiceOver once, and keeps focus order sensible', async () => {
   const saved: SavedPracticeSession = {
     ...blank(),
