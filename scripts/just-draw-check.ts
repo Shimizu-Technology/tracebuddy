@@ -4,6 +4,8 @@ import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 
 import { drawings } from '../shared/index.ts'
+import { drawingLessonById } from '../shared/lessons/drawingLessons.ts'
+import type { DrawingLesson } from '../shared/lessons/drawingLessons.ts'
 import { captureImageKeys } from '../mobile/captureUtils.ts'
 import { continueDrawing } from '../mobile/finishFindModel.ts'
 import { documentStrokeWidth } from '../mobile/practiceStorageModel.ts'
@@ -15,10 +17,12 @@ import {
 import { buildDrawingBackup, parseDrawingBackup } from '../mobile/src/data/drawingBackupModel.ts'
 import * as drawingSession from '../mobile/src/data/drawingSession.ts'
 import { drawingCopy, hasDrawingContent, isUntouchedBlankDrawing, newDrawing } from '../mobile/src/data/drawingSession.ts'
+import { parseLessonProgress } from '../mobile/src/data/lessonAttempts.ts'
 import { createPictureLineCache } from '../mobile/src/data/pictureLineModel.ts'
 import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup.ts'
 import { drawingFromPracticeSource } from '../mobile/src/data/practiceSource.ts'
 import * as previousWork from '../mobile/src/data/previousWork.ts'
+import { learningProgressKey } from '../mobile/src/data/storageKeys.ts'
 import * as lessonPractice from '../mobile/src/features/learn/lessonPractice.ts'
 import {
   emptyDrawingToolPreferences, pictureLevelFromSource, rememberSizeChoice, rememberToolChoice,
@@ -26,7 +30,9 @@ import {
 } from '../mobile/src/features/draw/drawingToolsModel.ts'
 import { supportsFill } from '../mobile/src/features/draw/fillGuide.ts'
 import { strokePath } from '../mobile/src/features/draw/strokeGeometry.ts'
+import * as homeModel from '../mobile/src/features/home/homeModel.ts'
 import { resolvePaperPicture } from '../mobile/src/features/paper/paperPicture.ts'
+import * as subjectModel from '../mobile/src/features/picture/subjectModel.ts'
 import { backupJson, nativeEnv } from './native-storage-fakes.ts'
 import { createDisk, deferred, loadLessonStorage, mountEditor, openLibrary, relaunchRead, settle } from './native-draw-save-fixtures.ts'
 import { loadHookModule } from './paper-hook-harness.ts'
@@ -588,6 +594,51 @@ await check('undo after 120 ms autosave deletes emptied blank on Done, Back, and
   )
 })
 
+// 5f. A lesson's drawing is named by its attempt record, so a backup can't leave it out, whatever page it is on.
+await check('a lesson drawing with a blank source and no marks stays in the backup, and its attempt restores undamaged', async () => {
+  const metadata = drawingLessonById('simple/fish')!
+  const lesson = { ...metadata, strokeWidth: 9, steps: Array.from({ length: metadata.stepCount }, () => ({ say: 'Draw', strokes: [], dots: [] })) } as DrawingLesson
+  const id = lessonPractice.lessonSessionId(lesson)
+  const env = nativeEnv()
+  // Draw again on a finished picture is what starts the lesson's attempt record.
+  const first: SavedPracticeSession = {
+    ...newDrawing(blankSourceFixture), sessionId: id, strokes: [sampleDot], lessonFinished: true,
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-02T00:00:00.000Z', finishedAt: '2026-01-02T00:00:00.000Z',
+  }
+  const firstLease = env.library.openDrawingLease(id, null)
+  assert.equal(await env.library.saveDrawing(first, firstLease), 'saved')
+  assert.equal(await env.lessons.saveLessonProgress(lesson, lesson.steps.length - 1, true, firstLease, () => true), 'current')
+  assert.equal(await env.lessons.restartSavedLesson(lesson, firstLease, () => true), 'current')
+
+  // The new attempt's only mark is undone, so its drawing looks like an untouched blank page.
+  const lease = env.library.openDrawingLease(id, null)
+  const drawn: SavedPracticeSession = { ...newDrawing(blankSourceFixture), sessionId: id, strokes: [{ ...sampleDot, lessonStep: 0 }] }
+  assert.equal(await env.library.saveDrawing(drawn, lease), 'saved')
+  const undone: SavedPracticeSession = { ...drawn, strokes: [], updatedAt: drawingSession.nextEditTime(drawn.updatedAt) }
+  assert.equal(isUntouchedBlankDrawing(undone), true, 'the fixture looks like an untouched blank page')
+  assert.equal(await env.library.saveDrawing(undone, lease, () => true, 'edit'), 'saved')
+  assert.equal(await env.lessons.saveLessonProgress(lesson, 2, false, lease, () => true), 'current')
+
+  await env.backupModule('').shareDrawingBackup({ width: 370, height: 564 })
+  const file = env.shared.at(-1)!
+  const backup = parseDrawingBackup(file)
+  assert.ok(backup.drawings.some(({ sessionId }) => sessionId === id), 'the lesson drawing stays in the backup')
+  assert.equal(backup.drawings.length, 2, 'beside the finished picture')
+  assert.equal(backup.damagedLessons, undefined, 'its attempt is not damaged')
+  assert.equal(backup.lessonAttempts?.length, 1)
+  const attempt = backup.lessonAttempts[0]
+  assert.equal(attempt.drawing?.createdAt, drawn.createdAt, 'its attempt names it')
+
+  const other = nativeEnv()
+  const result = await other.backupModule(file).pickAndRestoreDrawingBackup()
+  assert.deepEqual([result?.added, result?.conflicts, result?.recordConflicts], [2, 0, undefined])
+  const restored = await other.lessons.readLessonAttempt(lesson)
+  assert.equal(restored.drawing?.createdAt, drawn.createdAt)
+  const progress = parseLessonProgress(other.kv.get(learningProgressKey) ?? null)
+  assert.equal(progress.stepByLessonId[lesson.id], 2, 'the lesson resumes at its step')
+  assert.equal(progress.lessonAttempts?.byLessonId[lesson.id]?.active.id, attempt.active.id, 'as the same attempt')
+})
+
 // 6. Actual useDrawSession + DrawScreen finish() exits cleanly on untouched blank without saving or pushing /done,
 // and saves + opens /done once a single dot is present.
 await check('useDrawSession + DrawScreen finish() skips save and /done on untouched blank, saves on 1 dot', async () => {
@@ -921,6 +972,9 @@ await check('PictureSheet redirects blank page directly to /draw/blank in a moun
         if (name === '../../data/usePictureLine') return { readPictureLine: async () => undefined }
         if (name === '../learn/lessonPractice') return { lessonDestination: () => ({}) }
         if (name === '../paper/usePhotoLease') return { photoHandoff: { handOff: () => undefined } }
+        if (name === '../home/useFavorites') return { useFavorites: () => ({ ids: [], status: 'loading' }) }
+        if (name === './SubjectChoices') return { SubjectChoices: { name: 'SubjectChoices' } }
+        if (name === './subjectModel') return subjectModel
         if (name === './PictureArt') return { PictureArt: { name: 'PictureArt' } }
         if (name === './PictureModeIllustration') return { PictureModeIllustration: { name: 'PictureModeIllustration' } }
         if (name === './picturePastel') return { picturePastel: { fun: 'peach', animals: 'sky' } }
@@ -985,7 +1039,7 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
       if (name === 'react-native') return {
         Alert: { alert: () => undefined }, FlatList: { name: 'FlatList' },
         TextInput: { name: 'TextInput' }, View: { name: 'View' },
-        StyleSheet: { create: (s: unknown) => s },
+        StyleSheet: { create: (s: unknown) => s }, useWindowDimensions: () => ({ width: 390, height: 844 }),
       }
       if (name === 'expo-router') return {
         router: { push: (target: unknown) => pushed.push(target), setParams: () => undefined },
@@ -994,23 +1048,15 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
       }
       if (name === 'react-native-safe-area-context') return { SafeAreaView: { name: 'SafeAreaView' } }
       if (name === '../../../finishFindModel') return { continueDrawing }
-      if (name === '../../data/artistLevel') return {
-        readArtistLevel: async () => 'simple',
-        writeArtistLevel: async () => undefined,
-      }
       if (name === '../../data/blankPage') return { blankPictureId }
-      if (name === '../../data/catalog') return { catalogPictures }
-      if (name === '../../data/drawingLibrary') return { useDrawingLibrary: () => ({ drawings: [] }) }
+      if (name === '../../data/catalog') return { catalogPictures, resolvePicture }
+      if (name === '../../data/drawingLibrary') return {
+        useDrawingLibrary: () => ({ drawings: [], failed: false, refreshing: false, reload: () => undefined }),
+      }
       if (name === '../../data/drawingPhotos') return { pickDrawingPhoto: async () => null }
       if (name === '../../data/pictureGroups') return { groupsForPictures: () => [] }
-      if (name === '../../data/practiceSource') return { drawingTitle: () => 'Blank page' }
-      if (name === '../../ui/CanvasButton') return { CanvasButton: { name: 'CanvasButton' } }
       if (name === '../../ui/Icon') return { Icon: { name: 'Icon' } }
-      if (name === '../../ui/icons') return {
-        ImageIcon: 'Img', ImagesSquareIcon: 'Imgs', MagnifyingGlassIcon: 'Search',
-        PencilLineIcon: 'PencilLine', PencilSimpleIcon: 'Pencil', PlayIcon: 'Play',
-        TextAaIcon: 'Text', UserIcon: 'User',
-      }
+      if (name === '../../ui/icons') return { ImageIcon: 'Img', PencilLineIcon: 'PencilLine', TextAaIcon: 'Text' }
       if (name === '../../ui/PressTarget') return { PressTarget: { name: 'PressTarget' } }
       if (name === '../../ui/Text') return { Text: { name: 'Text' } }
       if (name === '../../ui/theme') return {
@@ -1022,12 +1068,11 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
           border: { emphasis: 2 }, floatingShadow: {},
           type: { body: { fontSize: 16 } },
           layout: {
-            threeColumns: 768, stackedHeaderFontScale: 2, wordmarkMinWidth: 140,
-            homeTitleWidth: 320, recentThumbnail: 64, favoriteTileWidth: 140,
+            threeColumns: 768, stackedHeaderFontScale: 2, compactLandscapeHeight: 500,
+            homeTitleWidth: 320, favoriteTileWidth: 140,
           },
         },
       }
-      if (name === '../drawings/DrawingThumbnail') return { DrawingThumbnail: { name: 'DrawingThumbnail' } }
       if (name === '../learn/LessonShelf') return { LessonShelf: { name: 'LessonShelf' } }
       if (name === '../picture/PictureArt') return { PictureArt: { name: 'PictureArt' } }
       if (name === '../picture/PictureTile') return { PictureTile: { name: 'PictureTile' } }
@@ -1036,7 +1081,14 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
         usePictureGrid: () => ({ contentWidth: 390, fontScale: 1, columns: 2, tileWidth: 160 }),
       }
       if (name === './ArtistChoice') return { ArtistChoice: { name: 'ArtistChoice' } }
-      if (name === './useFavorites') return { useFavorites: () => ({ favorites: [], toggle: () => undefined }) }
+      if (name === './HomeBar') return { HomeBar: { name: 'HomeBar' }, Wordmark: { name: 'Wordmark' } }
+      if (name === './homeModel') return homeModel
+      if (name === './PictureShelf') return { PictureShelf: { name: 'PictureShelf' }, PictureShelfPlaceholder: { name: 'PictureShelfPlaceholder' } }
+      if (name === './RecentWork') return { RecentWork: { name: 'RecentWork' } }
+      if (name === './RetryNotice') return { RetryNotice: { name: 'RetryNotice' } }
+      // The stored style is still loading: pictures wait for it, but a blank page doesn't need it.
+      if (name === './useArtistLevel') return { useArtistLevel: () => ({ reading: { status: 'loading' }, opening: 'pending', needsChoice: false }) }
+      if (name === './useFavorites') return { useFavorites: () => ({ ids: [], status: 'loading' }) }
       throw new Error(`Unexpected HomeScreen import ${name}`)
     },
   })

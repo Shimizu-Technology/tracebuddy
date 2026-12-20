@@ -147,6 +147,7 @@ export const artFavoritePreference = {
   readInQueue: artFavorites.readInQueue,
   read: artFavorites.read,
   toggle: artFavorites.toggle,
+  set: artFavorites.set,
 }
 
 const drawingTools = createDrawingToolPreference(readLocalSettingInQueue, writeLocalSettingInQueue, queueSettingsOperation)

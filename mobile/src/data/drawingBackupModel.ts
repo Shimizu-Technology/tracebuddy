@@ -230,7 +230,8 @@ export async function buildDrawingBackup(
 ) {
   const refs = new Map<string, number>()
   const drawings = contents.drawings
-    .filter((drawing) => !isUntouchedBlankDrawing(drawing))
+    // A lesson's attempt record names its drawing, so the two go into the backup together.
+    .filter((drawing) => !isUntouchedBlankDrawing(drawing) || lessonDrawingRole(drawing) !== undefined)
     .map((drawing) => mapDrawingImageUris(drawing, (uri) => {
       const resolved = resolveUri(uri)
       if (!refs.has(resolved)) refs.set(resolved, refs.size)
