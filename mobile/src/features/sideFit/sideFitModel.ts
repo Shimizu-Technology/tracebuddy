@@ -11,6 +11,9 @@ export type SideFitStep = 'sheet' | 'stand' | 'mark' | 'confirm' | 'trace'
 /** How the device was turned when the corners were marked. A turn moves the camera, so the fit no longer holds. */
 export type ViewTurn = 'portrait' | 'portraitUpsideDown' | 'landscapeLeft' | 'landscapeRight'
 
+/** Two ways to see the same fit (#115): the live picture as the camera has it, or the page laid flat and upright. */
+export type PageView = 'angled' | 'upright'
+
 /** One fit in progress. Corners are in frame coordinates, clockwise from the page's top left as the child sees it. */
 export type SideFitDraft = {
   step: SideFitStep
@@ -20,10 +23,12 @@ export type SideFitDraft = {
   corners: readonly Point[]
   turn: ViewTurn | null
   fade: number
+  view: PageView
 }
 
+/** Upright first: from beside the page, Angled turns the child's strokes on the screen (research-p3-side-view.md, section 5). */
 export const newDraft: SideFitDraft = {
-  step: 'sheet', hand: 'right', size: 'letter', orientation: 'portrait', corners: [], turn: null, fade: paperTheme.fade.initial,
+  step: 'sheet', hand: 'right', size: 'letter', orientation: 'portrait', corners: [], turn: null, fade: paperTheme.fade.initial, view: 'upright',
 }
 
 /** What the camera is showing the corners through right now. */
@@ -117,7 +122,7 @@ export function stepDraftFade(draft: SideFitDraft, direction: 1 | -1): SideFitDr
   return { ...draft, fade: clamp(Math.round((draft.fade + direction * fadeStep) * 100) / 100, min, max) }
 }
 
-/** Refit: the corners and their turn go. The paper, hand and fade are still true. */
+/** Refit: the corners and their turn go. The paper, hand, fade and chosen view are still true. */
 export function refit(draft: SideFitDraft): SideFitDraft {
   return { ...draft, step: 'mark', corners: [], turn: null, orientation: newDraft.orientation }
 }
@@ -161,16 +166,18 @@ export function parseDraft(raw: string | null): SideFitDraft | null {
     return null
   }
   if (!stored || typeof stored !== 'object' || stored.version !== version) return null
-  const { step, hand, size, orientation, corners, turn, fade } = stored
+  const { step, hand, size, orientation, corners, turn, fade, view = newDraft.view } = stored
   if (!steps.includes(step) || (hand !== 'right' && hand !== 'left') || (size !== 'letter' && size !== 'a4')) return null
   if ((orientation !== 'portrait' && orientation !== 'landscape') || typeof fade !== 'number' || !Number.isFinite(fade)) return null
+  // Fits from before #115 have no view; any other answer is damage.
+  if (view !== 'angled' && view !== 'upright') return null
   if (!Array.isArray(corners) || corners.length > 4) return null
   if (!corners.every((corner) => Number.isFinite(corner?.x) && Number.isFinite(corner?.y) && insideFrame(corner))) return null
   if (corners.length > 0 ? !turns.includes(turn) : turn !== null) return null
   // Only four corners can be confirmed or traced, and corners belong to a step that shows them.
   if ((step === 'confirm' || step === 'trace') && corners.length !== 4) return null
   return checkAgain({
-    step: step as SideFitStep, hand, size, orientation, turn: turn as ViewTurn | null,
+    step: step as SideFitStep, hand, size, orientation, view, turn: turn as ViewTurn | null,
     corners: corners.map(({ x, y }: Point) => ({ x, y })),
     fade: clamp(fade, paperTheme.fade.min, paperTheme.fade.max),
   })

@@ -2,12 +2,12 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, BackHandler, Platform, StyleSheet, useWindowDimensions, View } from 'react-native'
 import type { CameraView } from 'expo-camera'
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake'
-import { router } from 'expo-router'
+import { router, useIsFocused } from 'expo-router'
 import { StatusBar } from 'expo-status-bar'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { hasTraceBuddySideFit } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
-import type { TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
+import type { NativeCameraFrame, TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
 import { resolvePicture } from '../../data/catalog'
 import { usePictureLine } from '../../data/usePictureLine'
 import { Text } from '../../ui/Text'
@@ -20,15 +20,17 @@ import { FitCamera } from './FitCamera'
 import type { Drag } from './FitCamera'
 import { CameraArt, CornerMap, SheetArt, StandArt } from './SideFitArt'
 import { cornerNames, problemCopy } from './sideFitCopy'
-import { cameraLongOverShort, frameRect, loupe, loupeCenter, shownFrame, spareCorner, typicalFieldOfView } from './sideFitGeometry'
+import { cameraLongOverShort, frameRect, loupe, loupeCenter, pageSize, shownFrame, spareCorner, typicalFieldOfView } from './sideFitGeometry'
 import { sideFitLayout } from './sideFitLayout'
-import { draftProblem, flipPicture, needsCamera, previousStep, setCorner, setSize, shownStep, stepDraftFade, turnPage, undoCorner } from './sideFitModel'
-import type { DraftProblem, SideFitDraft, SideFitView } from './sideFitModel'
-import { Action, Choice, FadeRow, HoldStill, Notice, Panel } from './SideFitPanel'
+import { draftProblem, fittedCorners, flipPicture, needsCamera, previousStep, setCorner, setSize, shownStep, stepDraftFade, turnPage, undoCorner } from './sideFitModel'
+import type { DraftProblem, PageView, SideFitDraft, SideFitView } from './sideFitModel'
+import { Action, Choice, FadeRow, HoldStill, Notice, Panel, ViewChoice } from './SideFitPanel'
 import { standHeight } from './sideFitPose'
+import { unitToFrame, uprightPage } from './uprightGeometry'
 import { useFitReport } from './useFitReport'
 import { useSideFit } from './useSideFit'
 import { useScreenReader, useSpoken } from './useSpoken'
+import { useUpright } from './useUpright'
 import { readOutlines } from './warpSvg'
 
 const keepAwakeTag = 'tracebuddy-side-fit'
@@ -39,7 +41,7 @@ function leave() {
   else router.replace('/')
 }
 
-/** The private Fish trial with the phone beside the paper (#114). The sheet and the phone must both stay still. */
+/** The private Fish trial with the phone beside the paper (#114), angled or laid upright (#115). The sheet and the phone must both stay still. */
 export function SideFitScreen() {
   const fit = useSideFit()
   // The web has no native camera at all and shows the stand-in; a phone needs the camera that can show its whole picture.
@@ -81,6 +83,11 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   // Try again on "This fit wasn't cleared": that panel stays while it runs, so the step behind it never flashes.
   const [retryingLeave, setRetryingLeave] = useState(false)
   const clearingNow = useRef(false)
+  // Pause was tapped while tracing. Never kept: coming back starts with a look at the fit, not at an old picture.
+  const [paused, setPaused] = useState(false)
+  // Angled or Upright was tapped on this step, so say which one shows. Any other way here, the step speaks for itself.
+  const [toggled, setToggled] = useState<{ view: PageView; step: string } | null>(null)
+  const focused = useIsFocused()
   // Navigation happens at most once, and never after the screen is gone: a clear that finishes after Back must not take
   // the family away from wherever they are now.
   const mounted = useRef(false)
@@ -97,6 +104,8 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   }, [])
 
   const step = shownStep(draft.step, camera.granted)
+  // Leaving the step ends the toggle's announcement: coming back to it says nothing new.
+  if (toggled && toggled.step !== step) setToggled(null)
   const cameraStep = step !== 'camera' && needsCamera(step)
   const { report, onCameraFrame } = useFitReport(camera, cameraStep)
   const largeText = window.fontScale >= theme.layout.stackedHeaderFontScale
@@ -123,7 +132,39 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     return () => { void deactivateKeepAwake(keepAwakeTag).catch(() => undefined) }
   }, [cameraStep])
 
-  const { change, checked, discard } = fit
+  const fitting = step === 'confirm' || step === 'trace'
+  const fitted = useMemo(() => (fitting && seen ? fittedCorners(draft, seen.optics) : null), [draft, fitting, seen])
+  // Under another screen the native camera shows nothing: the page starts again on the way back.
+  const { status, onUprightState, retry } = useUpright(draft.view === 'upright' && Boolean(fitted) && focused, standIn)
+  const uprightOn = status === 'waiting' || status === 'showing'
+  const shownView: PageView = uprightOn ? 'upright' : 'angled'
+  const topInset = beside ? insets.top : 0
+  const bottomInset = beside ? insets.bottom : 0
+  const uprightRect = useMemo(
+    () => uprightPage(pageSize(draft.size, draft.orientation), view, { top: topInset, bottom: bottomInset }),
+    [bottomInset, draft.orientation, draft.size, topInset, view],
+  )
+  const turn = seen?.optics.turn
+  const nativeUpright = useMemo(() => {
+    const transform = uprightOn && fitted ? unitToFrame(fitted) : null
+    return transform && turn ? { ...uprightRect, transform, turn } : null
+  }, [fitted, turn, uprightOn, uprightRect])
+  const frozen = paused && step === 'trace'
+  const announced = toggled?.step === step && fitted ? toggled.view : null
+  useSpoken(announced === 'upright' && status === 'showing' ? 'Showing the upright page' : announced === 'angled' && status === 'off' ? 'Showing the angled view' : null)
+
+  const { change, checked, discard, away } = fit
+  /** Where the picture is and which way the device is turned, from the native camera. */
+  const cameraFrame = (frame: NativeCameraFrame) => {
+    // Turned while paused: the paused picture can't stay, and a live one never takes its place unasked. The fit is
+    // checked again, as when the camera is lost, and the turned notice says what to do.
+    if (frozen && draft.corners.length > 0 && frame.turn !== draft.turn) {
+      setDrag(null)
+      setPaused(false)
+      away()
+    }
+    onCameraFrame(frame)
+  }
   const update = useCallback((next: SideFitDraft) => {
     setRefused(null)
     change(next)
@@ -132,6 +173,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const back = useCallback(() => {
     if (leaving) return leaveOnce()
     setDrag(null)
+    setPaused(false)
     setRefused(null)
     // The camera question stands in for the corner step, so Back from it goes to the stand too.
     const before = previousStep(step === 'camera' ? 'mark' : draft.step)
@@ -155,8 +197,21 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     // Refused: nothing changed, or the corners went so they can all be marked again.
     setRefused(result.draft === draft || result.draft.corners.length < draft.corners.length ? result.problem : null)
   }
+  const chooseView = (next: PageView) => {
+    setToggled({ view: next, step })
+    if (next === 'upright') retry()
+    if (next !== draft.view) update({ ...draft, view: next })
+  }
+  const traceFromAbove = () => {
+    if (leaving) return
+    setDrag(null)
+    setPaused(false)
+    away()
+    router.navigate({ pathname: '/paper/[id]', params: fish })
+  }
   const startRefit = () => {
     setDrag(null)
+    setPaused(false)
     setRefused(null)
     fit.refit(draft)
   }
@@ -213,6 +268,17 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     </>
   ) : null
 
+  const fromAbove = <Action label="Trace from above instead" quiet disabled={clearing} onPress={traceFromAbove} />
+  // Without a good fit there is nothing to lay flat: the angled picture shows, with the corners to fix.
+  const viewChoice = good ? (
+    <>
+      {status === 'failed' ? <Notice title="The upright page didn’t open" line="Here is the angled view. Tap Upright to try again." /> : null}
+      <ViewChoice view={shownView} onChange={chooseView} />
+      {uprightOn && standIn ? <Text>This page is a drawing. The live upright page needs the camera on an iPhone or iPad.</Text> : null}
+    </>
+  ) : null
+  const pictureReady = Boolean(seen) && (!uprightOn || status === 'showing')
+
   const nativeLoupe = drag && seen ? (() => {
     const center = loupeCenter(drag.finger, view)
     return { x: drag.at.x, y: drag.at.y, centerX: center.x, centerY: center.y, radius: loupe.radius, zoom: loupe.zoom }
@@ -241,6 +307,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
               Stand it upright by the paper’s bottom {draft.hand === 'right' ? 'left' : 'right'} corner, about {standHeight[Platform.OS === 'ios' && Platform.isPad ? 'tablet' : 'phone'].words} up.
               Tip it down at the page, on a stand that can’t wobble.
             </Text>
+            {fromAbove}
           </Panel>
         ) : null}
         {step === 'camera' ? (
@@ -273,7 +340,8 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     <View style={[styles.split, beside ? styles.beside : null, { paddingTop: beside ? 0 : insets.top, paddingLeft: beside ? insets.left : 0 }]}>
       <StatusBar style="light" animated />
       <FitCamera view={view} origin={{ x: beside ? insets.left : 0, y: beside ? 0 : insets.top }} seen={seen} standIn={standIn} draft={draft}
-        outlines={outlines} flagged={flagged} drag={drag} onDrag={setDrag} onCorner={placeCorner}>
+        outlines={outlines} flagged={flagged} drag={drag} upright={uprightOn ? { page: uprightRect, showing: status === 'showing' } : null} paused={frozen} topInset={topInset}
+        onDrag={setDrag} onCorner={placeCorner}>
         {!standIn && camera.cameraOn ? (
           <PaperCamera
             native
@@ -284,13 +352,20 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             onCamera={camera.onNativeCamera}
             onReleased={ignore}
             onBlocked={ignore}
-            onCameraLost={() => setDrag(null)}
+            onCameraLost={() => {
+              setDrag(null)
+              // The paused picture is gone, and a live one can't take its place unasked: check the fit first.
+              if (!frozen) return
+              setPaused(false)
+              away()
+            }}
             onCameraReady={ignore}
             onMountError={camera.onMountError}
-            sideFit={{ holdFocus: draft.corners.length > 0 || drag !== null, loupe: nativeLoupe, onCameraFrame }}
+            sideFit={{ holdFocus: draft.corners.length > 0 || drag !== null, loupe: nativeLoupe, upright: nativeUpright, frozen, onCameraFrame: cameraFrame, onUprightState }}
           />
         ) : null}
         {!seen && !cameraFailed ? <View style={styles.waiting}><Text style={styles.onCamera}>Starting the camera…</Text></View> : null}
+        {status === 'waiting' ? <View style={styles.waiting}><Text style={styles.onCamera}>Getting the upright page ready…</Text></View> : null}
       </FitCamera>
       <View style={{ width: panel.width, height: panel.height }}>
         {leaving && ((fit.clearFailed && !clearing) || retryingLeave) ? (
@@ -339,7 +414,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
           <Panel title={fit.returning ? 'Is the Fish still on the paper?' : 'Is the Fish on the paper?'} onBack={back} largeText={largeText} padding={padding}
             footer={(
               <>
-                <Action label="Looks right" disabled={!good || !outlines} onPress={() => { checked(); update({ ...draft, step: 'trace' }) }} />
+                <Action label="Looks right" disabled={!good || !outlines || !pictureReady} onPress={() => { checked(); setPaused(false); update({ ...draft, step: 'trace' }) }} />
                 <Action label="Refit" quiet onPress={startRefit} />
                 <Action label="Cancel" quiet disabled={clearing} onPress={cancel} />
               </>
@@ -347,25 +422,47 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             {unsaved}
             {notice ? <Notice {...notice} /> : null}
             <ArtStatus status={art.status} onRetry={() => setAttempt(attempt + 1)} />
-            <Text>{fit.returning ? 'If the paper or phone moved, tap Refit. You can also drag any corner to fix it.' : 'Drag any corner to fix it.'}</Text>
+            {viewChoice}
+            <Text>
+              {fit.returning ? 'If the paper or phone moved, tap Refit. ' : ''}
+              {uprightOn ? 'The paper should fill the picture. To move a corner, choose Angled.' : 'Drag any corner to fix it.'}
+            </Text>
             {paperChoice}
             <Choice label="Page" value={draft.orientation} onChange={(orientation) => update(turnPage(draft, orientation))}
               options={[{ value: 'portrait', label: 'Tall' }, { value: 'landscape', label: 'Wide' }]} />
             <FadeRow fade={draft.fade} onStep={(direction) => update(stepDraftFade(draft, direction))} />
             <Action label="Turn the Fish upside down" quiet onPress={() => update(flipPicture(draft))} />
+            {fromAbove}
           </Panel>
-        ) : (
-          <Panel title="Keep the paper and phone still" onBack={back} largeText={largeText} padding={padding}
+        ) : frozen ? (
+          <Panel title="Paused" onBack={back} largeText={largeText} actionsFirst padding={padding}
             footer={(
               <>
-                <Action label="Done" disabled={clearing} onPress={cancel} />
+                <Action label="Continue" onPress={() => setPaused(false)} />
                 <Action label="Refit" quiet onPress={askRefit} />
+                <Action label="Done" quiet disabled={clearing} onPress={cancel} />
               </>
             )}>
             {unsaved}
             {notice ? <Notice {...notice} /> : null}
+            <Text>The picture is standing still. Tap Continue to see the live page again. If the paper or phone moved, tap Refit.</Text>
+            {fromAbove}
+          </Panel>
+        ) : (
+          <Panel title="Keep the paper and phone still" onBack={back} largeText={largeText} actionsFirst padding={padding}
+            footer={(
+              <>
+                <Action label="Pause" disabled={!pictureReady || clearing} onPress={() => setPaused(true)} />
+                <Action label="Refit" quiet onPress={askRefit} />
+                <Action label="Done" quiet disabled={clearing} onPress={cancel} />
+              </>
+            )}>
+            {unsaved}
+            {notice ? <Notice {...notice} /> : null}
+            {viewChoice}
             <HoldStill />
             <FadeRow fade={draft.fade} onStep={(direction) => update(stepDraftFade(draft, direction))} />
+            {fromAbove}
           </Panel>
         )}
       </View>

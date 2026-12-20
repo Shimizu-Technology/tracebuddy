@@ -75,16 +75,18 @@ export function useSideFit() {
     })
   }, [])
 
-  // While the app is away the page or phone can move: the same check as when the trial is opened again.
-  useEffect(() => {
-    const subscription = AppState.addEventListener('change', (state) => {
-      if (state !== 'background' || !draft?.corners.length || over.current) return
-      setReturning(true)
-      const next = checkAgain(draft)
-      if (next !== draft) change(next)
-    })
-    return () => subscription.remove()
+  // While nobody sees the live picture the page or phone can move: the same check as when the trial is opened again.
+  const away = useCallback(() => {
+    if (!draft?.corners.length || over.current) return
+    setReturning(true)
+    const next = checkAgain(draft)
+    if (next !== draft) change(next)
   }, [change, draft])
+
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (state) => { if (state === 'background') away() })
+    return () => subscription.remove()
+  }, [away])
 
   return {
     draft,
@@ -92,6 +94,8 @@ export function useSideFit() {
     loadFailed,
     saveFailed,
     change,
+    /** The family goes to another screen, or lost the picture they had paused. */
+    away,
     /** The family looked and it is right, or is working on it: no longer brought back from before. */
     checked: useCallback(() => setReturning(false), []),
     clearFailed,

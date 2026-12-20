@@ -48,6 +48,23 @@ export type NativeCameraFrame = {
 /** A round, enlarged piece of the live picture: what is at `x`, `y` shows at `centerX`, `centerY`. In view points. */
 export type NativeLoupe = { x: number; y: number; centerX: number; centerY: number; radius: number; zoom: number };
 
+/**
+ * The sheet taken out of the live picture and drawn flat (#115). `transform` is row-major and takes the page, 0 to 1
+ * across and down, to the whole camera picture, 0 to 1 as it is shown. It holds only for frames turned like `turn`.
+ */
+export type NativeUpright = {
+  /** Where the page goes, in view points. */
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  transform: readonly number[];
+  turn: NativeCameraFrame['turn'];
+};
+
+/** waiting: no page on screen yet, or not while the camera is hidden. failed: it can't be drawn; ask for none, then again. */
+export type NativeUprightState = 'waiting' | 'showing' | 'failed';
+
 export type NativeCameraPhoto = { uri: string; width: number; height: number };
 
 export type TraceBuddyCameraHandle = {
@@ -73,6 +90,12 @@ export type TraceBuddyCameraViewProps = {
   holdFocus?: boolean;
   /** With framing 'fit': the magnifier, while a corner is being placed. */
   loupe?: NativeLoupe | null;
+  /** With framing 'fit': the upright page instead of the preview, or null for the preview. */
+  upright?: NativeUpright | null;
+  /** With framing 'fit': keep the last picture on screen. The camera goes on underneath. */
+  frozen?: boolean;
+  /** Only while `upright` is set. */
+  onUprightState?: (event: { nativeEvent: { state: NativeUprightState } }) => void;
   onCameraFrame?: (event: { nativeEvent: NativeCameraFrame }) => void;
   style?: StyleProp<ViewStyle>;
   ref?: Ref<TraceBuddyCameraHandle>;

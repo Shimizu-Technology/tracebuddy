@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync, writeFileSync } from 'node:fs'
 
 import type { PageOrientation, Point, Size } from '../mobile/src/features/paper/paperModel'
 import { resolvePicture } from '../mobile/src/data/catalog'
@@ -32,7 +32,10 @@ import * as sideFitGeometryModule from '../mobile/src/features/sideFit/sideFitGe
 import * as sideFitLayoutModule from '../mobile/src/features/sideFit/sideFitLayout'
 import * as sideFitPoseModule from '../mobile/src/features/sideFit/sideFitPose'
 import * as warpSvgModule from '../mobile/src/features/sideFit/warpSvg'
+import * as uprightGeometryModule from '../mobile/src/features/sideFit/uprightGeometry'
+import { angledToUpright, pageToUpright, unitToFrame, uprightMargin, uprightPage, uprightToAngled } from '../mobile/src/features/sideFit/uprightGeometry'
 import { frameReportMs } from '../mobile/src/features/sideFit/useFitReport'
+import { uprightStartMs } from '../mobile/src/features/sideFit/useUpright'
 import { nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
 import { createFakeTimers, createHookRuntime, loadHookModule, stubbedModules, ticks } from './paper-hook-harness'
 
@@ -593,6 +596,109 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
   assert.throws(() => readOutlines('<svg viewBox="0 0 10 10"></svg>'))
 }
 
+// 9b. Angled and Upright (#115): the same nine points of the page in both, near and far, for both sizes, tall and wide,
+//     both hands, and the device held any of its four ways. Stated tolerance: 0.1 mm on the paper for the mapping
+//     itself. What a lens and a finger add is for the devices.
+{
+  const tolerance = 0.1
+  const nine = [0.1, 0.5, 0.9].flatMap((v) => [0.1, 0.5, 0.9].map((u) => ({ u, v })))
+  // The frame is always the picture as it is shown, so the same spot gives the same corners upside down; sideways has its own shape.
+  const turns = [['portrait', 3 / 4], ['portraitUpsideDown', 3 / 4], ['landscapeLeft', 4 / 3], ['landscapeRight', 4 / 3]] as const
+  const regions: Record<'tall' | 'wide', Size[]> = {
+    tall: [{ width: 390, height: 443 }, { width: 744, height: 780 }, { width: 800, height: 1067 }],
+    wide: [{ width: 460, height: 390 }, { width: 819, height: 800 }],
+  }
+  const pages: unknown[] = []
+  const round = (value: number) => Number(value.toFixed(9))
+  for (const size of sizes) for (const orientation of orientations) for (const hand of ['right', 'left'] as const) for (const [turn, aspect] of turns) {
+    const name = `${size} ${orientation}, ${hand} hand, ${turn}`
+    const page = pageSize(size, orientation)
+    const spot = { ...recommendedPose(hand, 'phone', aspect), heightMm: aspect > 1 ? 420 : 300 }
+    const corners = seeSheet(size, orientation, spot)
+    assert.equal(fitProblem(corners, spot, size, orientation), null, name)
+    for (const region of regions[aspect > 1 ? 'wide' : 'tall']) {
+      const frame = frameRect(region, aspect, 'fit')
+      const rect = uprightPage(page, region)
+      const toAngled = (point: Point) => frameToView(seePagePoint(point, page, spot), frame)
+      const millimetres = page.width / rect.width
+      for (const { u, v } of nine) {
+        const onPaper = { x: u * page.width, y: v * page.height }
+        const angled = toAngled(onPaper)
+        const upright = pageToUpright(onPaper, page, rect)
+        // A pencil tip on the paper, seen by the camera model alone, lands on the same millimetre of the upright page.
+        const across = angledToUpright(angled, corners, frame, rect)!
+        near(Math.hypot(across.x - upright.x, across.y - upright.y) * millimetres, 0, tolerance, `${name}: ${u}, ${v} to Upright, in mm`)
+        nearPoint(uprightToAngled(upright, corners, frame, rect)!, angled, 1e-6, `${name}: ${u}, ${v} to Angled`)
+        // What the native view samples for that pixel is where the camera saw the point.
+        nearPoint(project(unitToFrame(corners)!, { x: u, y: v }), seePagePoint(onPaper, page, spot), 1e-9, `${name}: ${u}, ${v} sampled`)
+      }
+      // Left on the paper is left on screen and up is up, by the same distance everywhere: 1 cm near is 1 cm far.
+      const [origin, right, down] = [{ x: 0, y: 0 }, { x: 10, y: 0 }, { x: 0, y: 10 }].map((point) => pageToUpright(point, page, rect))
+      near(right.x - origin.x, 10 / millimetres, 1e-9, `${name}: right is right`)
+      near(right.y, origin.y, 1e-9, `${name}: and level`)
+      near(down.y - origin.y, 10 / millimetres, 1e-9, `${name}: down is down, at the same scale`)
+      near(down.x, origin.x, 1e-9, `${name}: and straight`)
+      // Never mirrored: going around the page clockwise goes around the camera picture clockwise.
+      const [topLeft, topRight, , bottomLeft] = corners
+      assert.ok((topRight.x - topLeft.x) * (bottomLeft.y - topLeft.y) - (topRight.y - topLeft.y) * (bottomLeft.x - topLeft.x) > 0, `${name}: not a mirror image`)
+      // The page is whole, in shape, and as big as the region allows.
+      near(rect.width / rect.height, page.width / page.height, 1e-9, `${name}: true shape`)
+      assert.ok(rect.x >= uprightMargin - 1e-9 && rect.y >= uprightMargin - 1e-9, name)
+      near(Math.min(region.width - rect.width, region.height - rect.height), uprightMargin * 2, 1e-9, `${name}: fills the region`)
+      if (region === regions.tall[0] || region === regions.wide[0]) {
+        if (turn === (hand === 'right' ? 'portrait' : 'landscapeLeft')) {
+          pages.push({
+            name, aspect, millimetres: page.width, rect: [rect.x, rect.y, rect.width, rect.height].map(round), transform: unitToFrame(corners)!.map(round),
+            points: nine.map(({ u, v }) => {
+              const onPaper = { x: u * page.width, y: v * page.height }
+              const seen = seePagePoint(onPaper, page, spot)
+              const shown = pageToUpright(onPaper, page, rect)
+              return { picture: [seen.x, seen.y].map(round), view: [shown.x, shown.y].map(round) }
+            }),
+          })
+        }
+      }
+    }
+    // Upside down is a turn even though nothing changes shape: corners marked one way up never lay out the other.
+    const other = turn === 'portrait' ? 'portraitUpsideDown' : turn === 'landscapeLeft' ? 'landscapeRight' : null
+    if (other) {
+      const marked = mark(corners, { ...marking, size })
+      const seen: SideFitView = { aspect, fieldOfView: spot.fieldOfView, turn }
+      const held = { ...marked, corners, orientation, step: 'confirm' as const, turn }
+      assert.ok(fittedCorners(held, seen), name)
+      assert.equal(fittedCorners(held, { ...seen, turn: other }), null, `${name}: not for ${other}`)
+    }
+  }
+  // Turning the Fish turns the upright page with it, and still shows the whole sheet.
+  const corners = seeSheet('letter', 'portrait', pose)
+  const draft: SideFitDraft = { ...newDraft, step: 'confirm', corners, turn: 'portrait' }
+  nearPoint(project(unitToFrame(flipPicture(draft).corners as unknown as Corners)!, { x: 0, y: 0 }), corners[2], 1e-9, 'upside down: the far corner comes first')
+  nearPoint(project(unitToFrame(turnPage(draft, 'landscape').corners as unknown as Corners)!, { x: 0, y: 0 }), corners[1], 1e-9, 'wide: a quarter turn')
+  // What the system covers at the top and bottom stays clear.
+  const inset = uprightPage(pageSize('letter', 'portrait'), { width: 700, height: 390 }, { top: 24, bottom: 21 })
+  near(inset.y, 24 + uprightMargin, 1e-9, 'below the status bar')
+  near(inset.y + inset.height, 390 - 21 - uprightMargin, 1e-9, 'above the home indicator')
+  // The numbers the Swift check draws with on a real GPU (mobile/modules/tracebuddy-ar/tests/UprightPageCheck.swift).
+  const file = new URL('../mobile/modules/tracebuddy-ar/tests/upright-pages.json', import.meta.url)
+  const text = `[\n${pages.map((page) => JSON.stringify(page)).join(',\n')}\n]\n`
+  if (process.argv.includes('--write')) writeFileSync(file, text)
+  assert.equal(readFileSync(file, 'utf8'), text, 'upright-pages.json is out of date: run npm run check:side-fit -- --write, then the Swift check')
+}
+
+// 9c. The chosen view is kept with the fit, and Refit keeps it too. A fit from before there was a choice still opens.
+{
+  const four = mark(good)
+  assert.equal(newDraft.view, 'upright', 'the spike leads with the upright page')
+  for (const view of ['angled', 'upright'] as const) {
+    assert.deepEqual(parseDraft(serializeDraft({ ...four, view })), { ...four, view })
+    assert.equal(refit({ ...four, view }).view, view)
+  }
+  const { view: _, ...before } = four
+  void _
+  assert.deepEqual(parseDraft(JSON.stringify({ version: 1, ...before })), four)
+  assert.equal(parseDraft(serializeDraft({ ...four, view: 'sideways' as never })), null)
+}
+
 // 10. The screen's own hook over fake storage: what is saved, what a background trip does, and that nothing after
 //     Cancel, Done or Refit brings the fit back.
 {
@@ -657,6 +763,7 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
   // The screen is still sliding away: a late touch and a background trip.
   fit.change(four)
   fit.refit(four)
+  fit.away()
   screen.background()
   await screen.settle()
   assert.equal(stored.raw, '')
@@ -842,6 +949,43 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
   assert.equal(timers.pending(), 0)
 }
 
+// 10b2. The upright page's renderer: it shows, or fails, or never says anything; every way but the first leads to Angled,
+//       and only the family asking again tries once more.
+{
+  const runtime = createHookRuntime()
+  const timers = createFakeTimers()
+  const { useUpright } = loadHookModule<typeof import('../mobile/src/features/sideFit/useUpright')>('mobile/src/features/sideFit/useUpright.ts', { react: runtime.React }, timers)
+  let wanted = false
+  let standIn = false
+  const render = () => runtime.render(() => useUpright(wanted, standIn))
+  assert.equal(render().status, 'off')
+  timers.advance(uprightStartMs * 2)
+  assert.equal(render().status, 'off', 'Angled waits for nothing')
+  wanted = true
+  assert.equal(render().status, 'waiting')
+  render().onUprightState('showing')
+  assert.equal(render().status, 'showing')
+  timers.advance(uprightStartMs * 2)
+  assert.equal(render().status, 'showing')
+  render().onUprightState('failed')
+  assert.equal(render().status, 'failed')
+  render().onUprightState('showing')
+  assert.equal(render().status, 'failed', 'a late event from the attempt that failed changes nothing')
+  render().retry()
+  assert.equal(render().status, 'waiting')
+  timers.advance(uprightStartMs - 1)
+  assert.equal(render().status, 'waiting')
+  timers.advance(1)
+  assert.equal(render().status, 'failed', 'silence is a failure too')
+  wanted = false
+  assert.equal(render().status, 'off')
+  wanted = true
+  assert.equal(render().status, 'waiting', 'chosen afresh: a new attempt')
+  standIn = true
+  assert.equal(render().status, 'showing', 'the stand-in has nothing to wait for')
+  assert.equal(timers.pending(), 0)
+}
+
 // 10c. The spare corners for VoiceOver always make a fit, whatever the paper, the picture's shape or an earlier turn.
 for (const size of sizes) for (const orientation of orientations) for (const aspect of [3 / 4, 4 / 3]) for (const fieldOfView of [61.7, 71.6]) {
   const optics: SideFitView = { aspect, fieldOfView, turn: aspect < 1 ? 'portrait' : 'landscapeRight' }
@@ -888,19 +1032,22 @@ for (const hand of ['right', 'left'] as const) {
   const props = { native: true, wanted: true, releaseKey: 0, expoRef: { current: null }, nativeRef: { current: null }, onCamera: none,
     onReleased: none, onBlocked: none, onCameraLost: none, onCameraReady: none, onMountError: none }
   const ordinary = runtime.render(PaperCamera as never, props as never) as Element
-  assert.deepEqual(['framing', 'holdFocus', 'loupe', 'onCameraFrame'].filter((name) => name in ordinary.props), [])
+  assert.deepEqual(['framing', 'holdFocus', 'loupe', 'upright', 'frozen', 'onUprightState', 'onCameraFrame'].filter((name) => name in ordinary.props), [])
   const frames: unknown[] = []
-  const side = runtime.render(PaperCamera as never, { ...props, sideFit: { holdFocus: true, loupe: null, onCameraFrame: (frame: unknown) => frames.push(frame) } } as never) as Element
+  const side = runtime.render(PaperCamera as never, { ...props, sideFit: {
+    holdFocus: true, loupe: null, upright: null, frozen: true, onCameraFrame: (frame: unknown) => frames.push(frame), onUprightState: (state: unknown) => frames.push(state),
+  } } as never) as Element
   assert.deepEqual([side.props.framing, side.props.holdFocus, side.props.active], ['fit', true, true])
   ;(side.props.onCameraFrame as (event: unknown) => void)({ nativeEvent: 'frame' })
-  assert.deepEqual(frames, ['frame'])
+  ;(side.props.onUprightState as (event: unknown) => void)({ nativeEvent: { state: 'showing' } })
+  assert.deepEqual([frames, side.props.frozen], [['frame', 'showing'], true])
 }
 
 // 12. Words. A hand-placed Fish is never said to follow, track or stick, and never called locked: that word and the
 //     padlock belong to the protected controls, and the pin to Stick to paper. On paper's preview stays as it was.
 {
   const read = (name: string) => readFileSync(new URL(`../mobile/${name}`, import.meta.url), 'utf8')
-  const code = ['SideFitScreen.tsx', 'SideFitPanel.tsx', 'sideFitCopy.ts', 'FitOverlay.tsx'].map((name) => read(`src/features/sideFit/${name}`)
+  const code = ['SideFitScreen.tsx', 'SideFitPanel.tsx', 'sideFitCopy.ts', 'FitOverlay.tsx', 'FitCamera.tsx'].map((name) => read(`src/features/sideFit/${name}`)
     .replace(/\/\*[\s\S]*?\*\/|^\s*\/\/.*$/gm, '')).join('\n')
   for (const word of [/\block(ed|s)?\b/i, /\bfollow(s|ing)\b/i, /\btrack(s|ing|ed)?\b/i, /\bstick/i, /LockIcon|PushPinIcon/]) {
     assert.equal(word.exec(code)?.[0], undefined, `${word}`)
@@ -914,8 +1061,12 @@ for (const hand of ['right', 'left'] as const) {
   const native = read('modules/tracebuddy-ar/ios/TraceBuddyCameraView.swift')
   assert.match(native, /previewLayer\.videoGravity = \.resizeAspectFill\n/, 'a preview fills its view unless asked')
   assert.equal(native.match(/AVCaptureSession\(\)/), null)
-  const loupeCode = read('modules/tracebuddy-ar/ios/TraceBuddyLoupe.swift')
-  assert.equal(loupeCode.match(/AVCaptureSession\(\)/), null, 'the loupe opens no session of its own')
+  // One session, in the coordinator, on the one Wide lens: nothing else opens a camera, and no virtual device that
+  // changes lenses by itself is ever asked for.
+  const ios = readdirSync(new URL('../mobile/modules/tracebuddy-ar/ios/', import.meta.url)).filter((name) => name.endsWith('.swift'))
+    .map((name) => ({ name, text: read(`modules/tracebuddy-ar/ios/${name}`) }))
+  assert.deepEqual(ios.filter(({ text }) => /AVCapture(Session|DeviceInput|VideoDataOutput)\(/.test(text)).map(({ name }) => name), ['TraceBuddyCameraCoordinator.swift'])
+  assert.deepEqual([...new Set(ios.flatMap(({ text }) => text.match(/\.builtIn\w+/g) ?? []))], ['.builtInWideAngleCamera'])
 }
 
 // 13. The screen itself, rendered over fakes: the warnings it shows and what its buttons do (#174).
@@ -939,9 +1090,11 @@ for (const hand of ['right', 'left'] as const) {
     ;(action.props.onPress as () => void)()
   }
 
-  const open = (draft: SideFitDraft, os: 'web' | 'ios') => {
+  type Insets = { top: number; right: number; bottom: number; left: number }
+  const noInsets: Insets = { top: 0, right: 0, bottom: 0, left: 0 }
+  const open = (draft: SideFitDraft, os: 'web' | 'ios', { live = false, fontScale = 1, insets = noInsets, window = phone } = {}) => {
     const runtime = createHookRuntime()
-    const calls = { refit: [] as SideFitDraft[], change: [] as SideFitDraft[], alerts: [] as { title: string; buttons: { text: string; onPress?: () => void }[] }[], left: 0, clearAgain: 0, discard: 0 }
+    const calls = { refit: [] as SideFitDraft[], change: [] as SideFitDraft[], alerts: [] as { title: string; buttons: { text: string; onPress?: () => void }[] }[], left: 0, clearAgain: 0, discard: 0, away: 0, opened: [] as unknown[], spoken: [] as (string | null)[] }
     const results = { discard: true, clearAgain: true }
     // A clear that hasn't finished yet, until its gate opens.
     const gates = { discard: null as Promise<void> | null, clearAgain: null as Promise<void> | null }
@@ -950,12 +1103,18 @@ for (const hand of ['right', 'left'] as const) {
       draft, returning: false, loadFailed: false, saveFailed: false, clearFailed: false,
       change: (next: SideFitDraft) => { calls.change.push(next) },
       checked: () => undefined,
+      away: () => { calls.away += 1 },
       refit: (from: SideFitDraft) => { calls.refit.push(from) },
       discard: async () => { calls.discard += 1; await gates.discard; fit.clearFailed = !results.discard; return results.discard },
       clearAgain: async () => { calls.clearAgain += 1; await gates.clearAgain; fit.clearFailed = !results.clearAgain; return results.clearAgain },
     }
     const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
-    const camera = { granted: true, camera: 'none', access: 'granted', cameraOn: false, retry: () => undefined, openSettings: () => undefined, onNativeCamera: () => undefined, onMountError: () => undefined }
+    const navigation = { focused: true }
+    const timers = createFakeTimers()
+    const { useUpright } = loadHookModule<typeof import('../mobile/src/features/sideFit/useUpright')>('mobile/src/features/sideFit/useUpright.ts', { react: runtime.React }, timers)
+    // Where the camera says its picture is. A check can replace it, as a turn does.
+    const feed = { report: { x: 0, y: 0, width: 390, height: 520, viewWidth: 390, viewHeight: 520, turn: 'portrait' as SideFitView['turn'], fieldOfView: 71.6 } }
+    const camera = { granted: true, camera: live ? 'live' : 'none', access: 'granted', cameraOn: live, retry: () => undefined, openSettings: () => undefined, onNativeCamera: () => undefined, onMountError: () => undefined }
     const { SideFitScreen } = loadHookModule<typeof import('../mobile/src/features/sideFit/SideFitScreen')>('mobile/src/features/sideFit/SideFitScreen.tsx', stubbedModules({
       react: runtime.React,
       'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
@@ -967,12 +1126,12 @@ for (const hand of ['right', 'left'] as const) {
         } },
         Platform: { OS: os, isPad: false },
         StyleSheet: { create: <T>(styles: T) => styles, absoluteFill: {} },
-        useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }),
+        useWindowDimensions: () => ({ ...window, fontScale }),
         View: 'View',
       },
       'expo-keep-awake': { activateKeepAwakeAsync: async () => undefined, deactivateKeepAwake: async () => undefined },
-      'expo-router': { router: { canGoBack: () => true, back: () => { calls.left += 1 }, replace: () => { calls.left += 1 }, push: () => undefined } },
-      'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }) },
+      'expo-router': { router: { canGoBack: () => true, back: () => { calls.left += 1 }, replace: () => { calls.left += 1 }, push: () => undefined, navigate: (to: unknown) => { calls.opened.push(to) } }, useIsFocused: () => navigation.focused },
+      'react-native-safe-area-context': { useSafeAreaInsets: () => insets },
       '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { hasTraceBuddySideFit: () => true },
       '../../data/usePictureLine': { usePictureLine: () => ({ status: 'ready', xml: '' }) },
       '../../ui/Text': { Text: 'Text' },
@@ -984,18 +1143,21 @@ for (const hand of ['right', 'left'] as const) {
       './sideFitGeometry': sideFitGeometryModule,
       './sideFitLayout': sideFitLayoutModule,
       './sideFitModel': sideFitModel,
-      './SideFitPanel': { Panel: 'Panel', Action: 'Action', Notice: 'Notice', Choice: 'Choice', FadeRow: 'FadeRow', HoldStill: 'HoldStill' },
+      './SideFitPanel': { Panel: 'Panel', Action: 'Action', Notice: 'Notice', Choice: 'Choice', FadeRow: 'FadeRow', HoldStill: 'HoldStill', ViewChoice: 'ViewChoice' },
+      '../paper/PaperCamera': { PaperCamera: 'PaperCamera' },
+      './uprightGeometry': uprightGeometryModule,
+      './useUpright': { useUpright },
       './sideFitPose': sideFitPoseModule,
-      './useFitReport': { useFitReport: () => ({ report: null, onCameraFrame: () => undefined }) },
+      './useFitReport': { useFitReport: () => ({ report: live ? feed.report : null, onCameraFrame: (frame: typeof feed.report) => { feed.report = frame } }) },
       './useSideFit': { useSideFit: () => fit },
-      './useSpoken': { useScreenReader: () => false, useSpoken: () => undefined },
+      './useSpoken': { useScreenReader: () => false, useSpoken: (text: string | null) => { if (text !== calls.spoken.at(-1)) calls.spoken.push(text) } },
       './warpSvg': { readOutlines: () => [] },
     }))
     const render = () => runtime.render(() => {
       const screen = SideFitScreen() as unknown as El
       return (screen.type as (props: unknown) => unknown)(screen.props)
     })
-    return { fit, calls, results, gates, render, runtime, back: () => hardwareBack.at(-1)!() }
+    return { fit, calls, results, gates, camera, navigation, timers, render, runtime, feed, back: () => hardwareBack.at(-1)!() }
   }
   const held = () => {
     let release!: () => void
@@ -1180,6 +1342,311 @@ for (const hand of ['right', 'left'] as const) {
     assert.match(notice.props.line as string, /mark all four corners again/)
     assert.equal(found(tree, 'Panel', { title: 'Mark corner 1, top left' }).length, 1)
   }
+
+  // Angled and Upright (#115) over a live camera. `side` is what reaches the native view.
+  type Side = {
+    upright: { x: number; y: number; width: number; transform: number[]; turn: string } | null
+    frozen: boolean
+    onUprightState: (state: 'waiting' | 'showing' | 'failed') => void
+    onCameraFrame: (frame: unknown) => void
+  }
+  const side = (tree: unknown) => found(tree, 'PaperCamera')[0].props.sideFit as Side
+  const shown = (tree: unknown) => found(tree, 'ViewChoice')[0]?.props.view
+  const choose = (tree: unknown, view: 'angled' | 'upright') => (found(tree, 'ViewChoice')[0].props.onChange as (view: string) => void)(view)
+  const fitCamera = (tree: unknown) => found(tree, 'FitCamera')[0].props as { upright: { showing: boolean } | null; paused: boolean; topInset: number }
+  const disabled = (tree: unknown, label: string) => Boolean(found(tree, 'Action', { label })[0].props.disabled)
+  const follow = (screen: ReturnType<typeof open>) => {
+    // The store's own answer to a change, as useSideFit gives it.
+    const [next] = screen.calls.change.splice(0).slice(-1)
+    if (next) screen.fit.draft = next
+    return screen.render()
+  }
+
+  // Both steps offer the choice, and both views come from the same four corners.
+  for (const step of ['confirm', 'trace'] as const) {
+    const screen = open({ ...four, step }, 'ios', { live: true })
+    let tree = screen.render()
+    assert.equal(shown(tree), 'upright', step)
+    const sent = side(tree).upright!
+    assert.equal(sent.turn, 'portrait')
+    assert.deepEqual(sent.transform, [...unitToFrame(good)!], 'the native view samples through the marked corners')
+    assert.deepEqual([fitCamera(tree).upright?.showing, disabled(tree, step === 'trace' ? 'Pause' : 'Looks right')], [false, true], 'nothing to pause or approve before the page shows')
+    assert.equal(found(tree, 'Text', { children: 'Getting the upright page ready…' }).length, 1)
+    side(tree).onUprightState('showing')
+    tree = screen.render()
+    assert.equal(side(tree).upright, sent, 'a new render asks for nothing new')
+    assert.deepEqual([fitCamera(tree).upright?.showing, disabled(tree, step === 'trace' ? 'Pause' : 'Looks right')], [true, false])
+    assert.equal(found(tree, 'Text', { children: 'Getting the upright page ready…' }).length, 0)
+    assert.deepEqual(screen.calls.spoken, [null], 'the step speaks for itself')
+    choose(tree, 'angled')
+    assert.equal(screen.calls.change.at(-1)?.view, 'angled', 'kept with the fit')
+    assert.deepEqual(screen.calls.change.at(-1)?.corners, four.corners)
+    tree = follow(screen)
+    assert.deepEqual([shown(tree), side(tree).upright, fitCamera(tree).upright], ['angled', null, null])
+    assert.equal(screen.calls.spoken.at(-1), 'Showing the angled view')
+    choose(tree, 'upright')
+    tree = follow(screen)
+    side(tree).onUprightState('showing')
+    screen.render()
+    assert.equal(screen.calls.spoken.at(-1), 'Showing the upright page')
+  }
+  // Review round 1, item 9: only a toggle is announced. Back to marking and on to the same step again says nothing new.
+  {
+    const screen = open({ ...four, step: 'confirm' }, 'ios', { live: true })
+    let tree = screen.render()
+    side(tree).onUprightState('showing')
+    choose(screen.render(), 'angled')
+    tree = follow(screen)
+    choose(tree, 'upright')
+    tree = follow(screen)
+    side(tree).onUprightState('showing')
+    screen.render()
+    assert.equal(screen.calls.spoken.at(-1), 'Showing the upright page')
+    const said = screen.calls.spoken.filter((text) => text === 'Showing the upright page').length
+    screen.back()
+    tree = follow(screen)
+    assert.equal(screen.fit.draft.step, 'mark')
+    press(tree, 'Next')
+    tree = follow(screen)
+    assert.equal(screen.fit.draft.step, 'confirm')
+    side(tree).onUprightState('showing')
+    screen.render()
+    assert.equal(screen.calls.spoken.filter((text) => text === 'Showing the upright page').length, said, 'not said again after Back and Next')
+    press(screen.render(), 'Looks right')
+    tree = follow(screen)
+    side(tree).onUprightState('showing')
+    screen.render()
+    assert.equal(screen.calls.spoken.filter((text) => text === 'Showing the upright page').length, said, 'nor on the next step')
+  }
+
+  // While marking, and without a good fit, there is no choice and the camera's own picture shows.
+  for (const draft of [{ ...four, step: 'mark' as const }, { ...four, orientation: 'landscape' as const }, { ...four, turn: 'portraitUpsideDown' as const }]) {
+    const tree = open(draft, 'ios', { live: true }).render()
+    assert.deepEqual([shown(tree), side(tree).upright], [undefined, null])
+  }
+
+  // The renderer can't start, or never answers: say so, show Angled, keep the family's choice, and try again only when asked.
+  for (const how of ['failed', 'silent'] as const) {
+    const screen = open(tracing, 'ios', { live: true })
+    let tree = screen.render()
+    if (how === 'failed') side(tree).onUprightState('failed')
+    else screen.timers.advance(uprightStartMs)
+    tree = screen.render()
+    const [notice] = found(tree, 'Notice', { title: 'The upright page didn’t open' })
+    assert.match(notice.props.line as string, /angled view.*Tap Upright to try again/, how)
+    assert.deepEqual([shown(tree), side(tree).upright, fitCamera(tree).upright, disabled(tree, 'Pause')], ['angled', null, null, false], `${how}: Angled works`)
+    assert.deepEqual([screen.calls.change.length, screen.fit.draft.corners.length], [0, 4], `${how}: the fit is untouched`)
+    choose(tree, 'upright')
+    tree = screen.render()
+    assert.ok(side(tree).upright, `${how}: one more try`)
+    side(tree).onUprightState('showing')
+    tree = screen.render()
+    assert.deepEqual([shown(tree), found(tree, 'Notice').length], ['upright', 0])
+  }
+
+  // Review round 1, item 5: a page that was showing and then stops (the native watch reports it failed) falls back to
+  // Angled the same way, while tracing and while paused, and the fit is kept.
+  for (const pausedFirst of [false, true]) {
+    const screen = open(tracing, 'ios', { live: true })
+    side(screen.render()).onUprightState('showing')
+    screen.render()
+    if (pausedFirst) press(screen.render(), 'Pause')
+    screen.timers.advance(uprightStartMs * 3)
+    assert.equal(fitCamera(screen.render()).upright?.showing, true, 'a page that shows is never timed out here: the native view watches it')
+    side(screen.render()).onUprightState('failed')
+    const tree = screen.render()
+    assert.deepEqual([side(tree).upright, fitCamera(tree).upright, screen.calls.change.length], [null, null, 0], `paused ${pausedFirst}: Angled shows, the fit is untouched`)
+    if (!pausedFirst) {
+      assert.equal(found(tree, 'Notice', { title: 'The upright page didn’t open' }).length, 1)
+      assert.deepEqual([shown(tree), disabled(tree, 'Pause')], ['angled', false])
+    }
+  }
+
+  // Pause holds the picture and says how to go on; Continue and Refit let it go. Both views, and nothing is stored.
+  for (const view of ['angled', 'upright'] as const) {
+    const start = () => {
+      const screen = open({ ...tracing, view }, 'ios', { live: true })
+      if (view === 'upright') side(screen.render()).onUprightState('showing')
+      assert.deepEqual([side(screen.render()).frozen, found(screen.render(), 'Panel')[0].props.title], [false, 'Keep the paper and phone still'])
+      press(screen.render(), 'Pause')
+      return screen
+    }
+    let screen = start()
+    let tree = screen.render()
+    assert.deepEqual([side(tree).frozen, fitCamera(tree).paused, found(tree, 'Panel')[0].props.title], [true, true, 'Paused'])
+    assert.equal(Boolean(side(tree).upright), view === 'upright', 'the same view stays')
+    assert.ok([...walk(tree)].some(({ type, props }) => type === 'Text' && /Tap Continue .* tap Refit/.test(String(props.children))), 'what to do next')
+    assert.equal(screen.calls.change.length, 0)
+    press(tree, 'Continue')
+    tree = screen.render()
+    assert.deepEqual([side(tree).frozen, found(tree, 'Panel')[0].props.title], [false, 'Keep the paper and phone still'])
+
+    screen = start()
+    press(screen.render(), 'Refit')
+    assert.deepEqual([screen.calls.refit.length, side(screen.render()).frozen], [0, true], 'Refit asks first')
+    screen.calls.alerts[0].buttons.find(({ text }) => text === 'Refit')!.onPress!()
+    assert.deepEqual([screen.calls.refit.length, side(screen.render()).frozen], [1, false])
+
+    // Back is a look at the fit, and tracing again after that is live.
+    screen = start()
+    screen.back()
+    tree = follow(screen)
+    assert.deepEqual([screen.fit.draft.step, side(tree).frozen], ['confirm', false])
+    press(tree, 'Looks right')
+    tree = follow(screen)
+    assert.deepEqual([screen.fit.draft.step, side(tree).frozen], ['trace', false], 'not still paused')
+
+    // The camera stops while paused (a call, Control Center): the fit is checked, never a live picture by itself.
+    screen = start()
+    ;(found(screen.render(), 'PaperCamera')[0].props.onCameraLost as () => void)()
+    assert.deepEqual([screen.calls.away, side(screen.render()).frozen], [1, false])
+    screen = open({ ...tracing, view }, 'ios', { live: true })
+    ;(found(screen.render(), 'PaperCamera')[0].props.onCameraLost as () => void)()
+    assert.equal(screen.calls.away, 0, 'not paused: as before')
+  }
+
+  // Review round 1, item 4b: the device turns while paused. The paused picture is never replaced by a live one while it
+  // says Paused: the pause ends, the fit is checked again, and the turned notice says what to do. Turning back is live.
+  for (const view of ['angled', 'upright'] as const) {
+    const screen = open({ ...tracing, view }, 'ios', { live: true })
+    if (view === 'upright') side(screen.render()).onUprightState('showing')
+    press(screen.render(), 'Pause')
+    const sent = side(screen.render()).upright
+    assert.equal(side(screen.render()).frozen, true)
+    side(screen.render()).onCameraFrame({ ...screen.feed.report, turn: 'landscapeLeft' })
+    let tree = screen.render()
+    assert.deepEqual([side(tree).frozen, fitCamera(tree).paused, screen.calls.away], [false, false, 1], `${view}: the pause ends and the fit is checked`)
+    assert.notEqual(found(tree, 'Panel')[0].props.title, 'Paused')
+    assert.equal(found(tree, 'Notice', { title: 'The phone turned' }).length, 1)
+    assert.equal(side(tree).upright, null, 'no page for the other turn')
+    side(tree).onCameraFrame({ ...screen.feed.report, turn: 'portrait' })
+    tree = screen.render()
+    assert.deepEqual([side(tree).frozen, fitCamera(tree).paused, screen.calls.away], [false, false, 1], `${view}: still not paused after turning back`)
+    assert.notEqual(found(tree, 'Panel')[0].props.title, 'Paused')
+    if (view === 'upright') assert.deepEqual(side(tree).upright, sent, 'the same page, live')
+  }
+
+  // Review round 1, item 6: beside the panel, the page and the Paused label both start below the status bar.
+  {
+    const insets = { top: 24, right: 0, bottom: 20, left: 0 }
+    const screen = open({ ...tracing, view: 'upright' }, 'ios', { live: true, insets, window: { width: 1180, height: 820 } })
+    side(screen.render()).onUprightState('showing')
+    press(screen.render(), 'Pause')
+    const tree = screen.render()
+    assert.equal(fitCamera(tree).topInset, insets.top)
+    assert.ok(side(tree).upright!.y >= insets.top, 'the page is below the status bar')
+    const upright = open({ ...tracing, view: 'upright' }, 'ios', { live: true }).render()
+    assert.equal(fitCamera(upright).topInset, 0, 'under the panel, the camera starts below it already')
+  }
+
+  // From above: On paper opens with the same Fish, the fit is checked on return, and the page isn't called failed
+  // because another screen had the camera meanwhile.
+  for (const step of ['stand', 'confirm', 'trace'] as const) {
+    const screen = open({ ...four, step }, 'ios', { live: true })
+    press(screen.render(), 'Trace from above instead')
+    assert.deepEqual([screen.calls.opened, screen.calls.away], [[{ pathname: '/paper/[id]', params: { id: 'fish', level: 'simple' } }], 1], step)
+    if (step === 'stand') continue
+    screen.navigation.focused = false
+    assert.equal(side(screen.render()).upright, null)
+    screen.timers.advance(uprightStartMs * 3)
+    screen.navigation.focused = true
+    const tree = screen.render()
+    assert.deepEqual([Boolean(side(tree).upright), found(tree, 'Notice').length], [true, 0])
+  }
+  // Not while Done is clearing: leaving would then close On paper instead.
+  {
+    const screen = open(tracing, 'ios', { live: true })
+    screen.gates.discard = new Promise(() => undefined)
+    press(screen.render(), 'Done')
+    const tree = screen.render()
+    assert.ok(disabled(tree, 'Trace from above instead') && disabled(tree, 'Pause'))
+    press(tree, 'Trace from above instead')
+    assert.deepEqual([screen.calls.opened.length, screen.calls.away], [0, 0])
+  }
+
+  // Where there is no camera, Upright is a drawing and says so.
+  {
+    const tree = open(tracing, 'web').render()
+    assert.equal(fitCamera(tree).upright?.showing, true)
+    assert.ok([...walk(tree)].some(({ props }) => /This page is a drawing/.test(String(props.children))))
+  }
+  // At the largest text, Pause and Refit come before anything that scrolls.
+  {
+    const [panel] = found(open(tracing, 'ios', { live: true, fontScale: 3 }).render(), 'Panel')
+    assert.deepEqual([panel.props.largeText, panel.props.actionsFirst], [true, true])
+  }
+}
+
+// 13b. The controls themselves: the toggle is named and says which view is on, and large text puts Pause at the top.
+{
+  type El = { type: unknown; props: Record<string, unknown> }
+  const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
+  const panels = loadHookModule<typeof import('../mobile/src/features/sideFit/SideFitPanel')>('mobile/src/features/sideFit/SideFitPanel.tsx', stubbedModules({
+    'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+    'react-native': { ScrollView: 'ScrollView', StyleSheet: { create: <T>(styles: T) => styles }, View: 'View' },
+    '../../ui/PressTarget': { PressTarget: 'PressTarget' },
+    '../../ui/Text': { Text: 'Text' },
+    '../../ui/theme': themeModule,
+    '../paper/paperModel': paperModelModule,
+  }))
+  const picked: string[] = []
+  for (const view of ['angled', 'upright'] as const) {
+    const { children } = (panels.ViewChoice({ view, onChange: (next) => picked.push(next) }) as unknown as El).props
+    const [choice] = children as El[]
+    const row = panels.Choice(choice.props as never) as unknown as El
+    const options = ((row.props.children as El[])[1].props.children as El[]).map(({ props }) => props)
+    assert.deepEqual(options.map(({ accessibilityLabel, selected }) => [accessibilityLabel, selected]), [['View, Angled', view === 'angled'], ['View, Upright', view === 'upright']])
+    options.forEach(({ onPress }) => (onPress as () => void)())
+  }
+  assert.deepEqual(picked, ['upright', 'angled'], 'the one that is on does nothing')
+  const order = (largeText: boolean, actionsFirst: boolean) => {
+    const panel = panels.Panel({ title: 'T', onBack: () => undefined, children: 'body', footer: 'actions', largeText, actionsFirst, padding: { top: 0, right: 0, bottom: 0, left: 0 } }) as unknown as El
+    const [scroll, under] = panel.props.children as [El, El | null]
+    const name = (node: unknown) => (node === 'body' ? 'body' : node ? 'actions' : null)
+    return [(scroll.props.children as unknown[]).slice(1).map(name).filter(Boolean), name(under)]
+  }
+  assert.deepEqual(order(false, true), [['body'], 'actions'], 'in reach under the scrolling part')
+  assert.deepEqual(order(true, true), [['actions', 'body'], null])
+  assert.deepEqual(order(true, false), [['body', 'actions'], null], 'the other steps as before')
+  // Review round 1, item 8: in the scrolling part the footer adds no side padding of its own to the content's.
+  const sides = (largeText: boolean, actionsFirst: boolean) => {
+    const panel = panels.Panel({ title: 'T', onBack: () => undefined, children: 'body', footer: 'actions', largeText, actionsFirst, padding: { top: 0, right: 0, bottom: 0, left: 0 } }) as unknown as El
+    const [scroll, under] = panel.props.children as [El, El | null]
+    const actions = under ?? (scroll.props.children as unknown[]).find((node): node is El => typeof node === 'object' && node !== null && (node as El).props?.children === 'actions')!
+    const style = Object.assign({}, ...([actions.props.style].flat(Infinity) as object[]).filter(Boolean)) as { paddingHorizontal?: number }
+    return [style.paddingHorizontal ?? 0, (scroll.props.contentContainerStyle as { padding: number }).padding]
+  }
+  assert.deepEqual(sides(false, true), [themeModule.theme.space.lg, themeModule.theme.space.lg], 'under the scrolling part: its own padding')
+  for (const actionsFirst of [true, false]) {
+    assert.deepEqual(sides(true, actionsFirst), [0, themeModule.theme.space.lg], `large text, actionsFirst ${actionsFirst}: the content's padding only`)
+  }
+}
+
+// Review round 1, item 6: the Paused label sits below whatever covers the top of the camera view.
+{
+  type El = { type: unknown; props: Record<string, unknown> }
+  const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
+  const runtime = createHookRuntime()
+  const { FitCamera } = loadHookModule<typeof import('../mobile/src/features/sideFit/FitCamera')>('mobile/src/features/sideFit/FitCamera.tsx', stubbedModules({
+    react: runtime.React,
+    'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+    'react-native': { StyleSheet: { create: <T>(styles: T) => styles, absoluteFill: {} }, View: 'View' },
+    '../../ui/Text': { Text: 'Text' },
+    '../../ui/theme': themeModule,
+    '../paper/paperTheme': paperThemeModule,
+    './sideFitGeometry': sideFitGeometryModule,
+    './sideFitModel': sideFitModel,
+  }))
+  const label = (topInset: number) => {
+    const tree = runtime.render(() => FitCamera({
+      view: { width: 760, height: 820 }, origin: { x: 0, y: 0 }, seen: null, standIn: false, draft: { ...newDraft, step: 'trace' }, outlines: null,
+      flagged: null, drag: null, upright: null, paused: true, topInset, onDrag: () => undefined, onCorner: () => undefined, children: null,
+    })) as unknown as El
+    const pill = (tree.props.children as unknown[]).flat().find((node) => typeof node === 'object' && node !== null && (node as El).props?.pointerEvents === 'none') as El
+    return (Object.assign({}, ...([pill.props.style].flat(Infinity) as object[]).filter(Boolean)) as { top: number }).top
+  }
+  assert.equal(label(0), themeModule.theme.space.md)
+  assert.equal(label(24), themeModule.theme.space.md + 24, 'below the status bar')
 }
 
 // 14. The corners from a keyboard (#174): in the browser each corner is a tab stop that the arrow keys move. The

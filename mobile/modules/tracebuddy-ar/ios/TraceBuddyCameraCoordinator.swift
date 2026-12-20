@@ -128,8 +128,9 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
   private var hasDevice = true
   private var liveGeneration: Int?
   private var captures: [Int64: TraceBuddyPhotoCapture] = [:]
-  // Side fitting's enlarged frames (#114): attached to this same session only for a run that asked for them.
-  private var loupe: TraceBuddyLoupe?
+  // Side fitting's frames, for its loupe (#114) and upright page (#115): attached to this same session only for a run
+  // that asked for them.
+  private var frames: TraceBuddySideFitFrames?
   private var frameOutput: AVCaptureVideoDataOutput?
   private let frameQueue = DispatchQueue(label: "com.shimizutechnology.tracebuddy.camera.frames")
   private var focusHeld = false
@@ -155,8 +156,8 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
   }
 
   /// On the main thread, right before `start`: what that run feeds frames to, or nil for none.
-  func prepareFrames(_ loupe: TraceBuddyLoupe?) {
-    queue.async { self.loupe = loupe }
+  func prepareFrames(_ frames: TraceBuddySideFitFrames?) {
+    queue.async { self.frames = frames }
   }
 
   /// The frames turn with the preview.
@@ -192,25 +193,38 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
   }
 
   /// On the queue before a run starts: the frame output is there exactly when this run asked for frames. If it
-  /// can't be added, the run goes on without the loupe.
+  /// can't be added, the run goes on without the loupe and the upright page.
   private func matchFrames() {
-    if let loupe {
+    if let frames {
       if frameOutput == nil {
         let output = AVCaptureVideoDataOutput()
         output.alwaysDiscardsLateVideoFrames = true
+        // The GPU samples one BGRA texture; every device offers it.
+        output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         session.beginConfiguration()
         if session.canAddOutput(output) {
           session.addOutput(output)
           frameOutput = output
+          if let connection = output.connection(with: .video) { Self.keepSteady(connection) }
         }
         session.commitConfiguration()
       }
-      frameOutput?.setSampleBufferDelegate(loupe, queue: frameQueue)
+      frameOutput?.setSampleBufferDelegate(frames, queue: frameQueue)
     } else if let output = frameOutput {
       session.beginConfiguration()
       session.removeOutput(output)
       session.commitConfiguration()
       frameOutput = nil
+    }
+  }
+
+  /// Frames that cover exactly what the lens sees, the way the child sees it: stabilizing would shift the picture under
+  /// a fit, and a mirrored one would swap left and right.
+  private static func keepSteady(_ connection: AVCaptureConnection) {
+    if connection.isVideoStabilizationSupported { connection.preferredVideoStabilizationMode = .off }
+    if connection.isVideoMirroringSupported {
+      connection.automaticallyAdjustsVideoMirroring = false
+      connection.isVideoMirrored = false
     }
   }
 
@@ -238,10 +252,17 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
       self.liveGeneration = nil
       self.runs.next()
       if self.session.isRunning { self.session.stopRunning() }
-      // No frame reaches the loupe after the stop: end the delivery, then wait for one already on its way.
-      self.frameOutput?.setSampleBufferDelegate(nil, queue: nil)
-      self.frameQueue.sync {}
-      self.loupe = nil
+      // No frame is drawn after the stop: end the delivery, then wait for one already on its way.
+      if let output = self.frameOutput {
+        output.setSampleBufferDelegate(nil, queue: nil)
+        self.frameQueue.sync {}
+        // Gone with the run, so the next run that asks for frames adds a fresh one and keeps it steady again.
+        self.session.beginConfiguration()
+        self.session.removeOutput(output)
+        self.session.commitConfiguration()
+        self.frameOutput = nil
+      }
+      self.frames = nil
       self.drain.notify(queue: self.queue) { completion(!self.session.isRunning) }
     }
   }
