@@ -61,6 +61,7 @@ export function useSideFit() {
       latest.current = null
       setReturning(false)
       setSaveFailed(false)
+      setClearFailed(false)
       setDraft(newDraft)
       return
     }
@@ -100,21 +101,27 @@ export function useSideFit() {
       setReturning(false)
       setSaveFailed(false)
       setDraft(refit(from))
+      // A warning from an earlier clear is about to be out of date.
+      setClearFailed(false)
       void store.discard().then((cleared) => setClearFailed(!cleared))
     }, []),
     /** Cancel and Done: nothing is left to come back to. Resolves true once storage is clear. */
     discard: useCallback(() => {
       over.current = true
       latest.current = null
+      setClearFailed(false)
       return store.discard().then((cleared) => {
         setClearFailed(!cleared)
         return cleared
       })
     }, []),
     /** Try again after Refit, Cancel or Done couldn't clear the old fit. Resolves true once it is gone. */
-    clearAgain: useCallback(() => store.clearAgain().then((cleared) => {
-      setClearFailed(!cleared)
-      return cleared
-    }), []),
+    clearAgain: useCallback(() => {
+      setClearFailed(false)
+      return store.clearAgain().then((cleared) => {
+        setClearFailed(!cleared)
+        return cleared
+      })
+    }, []),
   }
 }

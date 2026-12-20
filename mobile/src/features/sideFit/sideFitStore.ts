@@ -58,6 +58,8 @@ export function createSideFitStore(io: DraftIO, queue: OperationQueue) {
         clearing = false
         if (marked) {
           await io.writeDiscarded('')
+          // A discard while this was writing: its clearing comes next, so this draft isn't kept.
+          if (admitted !== generation) return false
           marked = false
         }
         return true

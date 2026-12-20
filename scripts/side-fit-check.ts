@@ -418,6 +418,28 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
   assert.equal(await store.save(two), true)
   assert.equal(await store.clearAgain(), true, 'nothing left to clear')
   assert.deepEqual(await createSideFitStore(io, queue).load(), two)
+
+  // Review round 1 (#175): a discard that arrives while a save is still taking the discarded record back. That save
+  // doesn't count as kept: the discard's clearing comes right after it.
+  {
+    const disk = { raw: null as string | null, mark: '1' as string | null, gate: null as Promise<void> | null }
+    const slow = createSideFitStore({
+      read: async () => disk.raw,
+      write: async (raw) => { disk.raw = raw },
+      readDiscarded: async () => disk.mark,
+      writeDiscarded: async (raw) => { await disk.gate; disk.mark = raw },
+    }, queue)
+    let release!: () => void
+    disk.gate = new Promise((resolve) => { release = resolve })
+    const saving = slow.save(four)
+    await ticks(2)
+    const discarding = slow.discard()
+    disk.gate = null
+    release()
+    assert.equal(await saving, false, 'a save overtaken by a discard is not reported as kept')
+    assert.equal(await discarding, true)
+    assert.deepEqual([disk.raw, disk.mark], ['', ''])
+  }
 }
 
 // 7b. The same store over the real settings storage. Delete all wins over anything this app still has in memory.
@@ -690,6 +712,24 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
   stored.failDraft = false
   fit.change(mark([good[0]], fit.draft!))
   assert.equal((await screen.settle()).clearFailed, false)
+  // Review round 1 (#175): a warning from an earlier Refit is gone while Cancel or Try again clears, and comes back
+  // only if that clear fails too.
+  stored.raw = serializeDraft(four)
+  screen = open()
+  fit = await screen.settle()
+  stored.failDraft = true
+  fit.refit(fit.draft!)
+  fit = await screen.settle()
+  assert.equal(fit.clearFailed, true)
+  const canceling = fit.discard()
+  assert.equal(screen.render().clearFailed, false, 'no stale warning while Cancel clears')
+  assert.equal(await canceling, false)
+  assert.equal((await screen.settle()).clearFailed, true, 'Cancel that fails says so itself')
+  stored.failDraft = false
+  const retrying = fit.clearAgain()
+  assert.equal(screen.render().clearFailed, false, 'no stale warning while Try again clears')
+  assert.equal(await retrying, true)
+  assert.equal((await screen.settle()).clearFailed, false)
   for (const leaving of ['Cancel', 'Done']) {
     stored.raw = serializeDraft(four)
     screen = open()
@@ -733,6 +773,17 @@ assert.deepEqual((['trace', 'confirm', 'mark', 'stand', 'sheet'] as const).map(p
   assert.deepEqual([fit.draft, stored.raw], [newDraft, null])
   fit.change(two)
   assert.deepEqual([(await screen.settle()).draft, parseDraft(stored.raw)], [two, two], 'and a new fit is kept')
+
+  // Review round 1 (#175): a Delete all also takes away a warning about an old fit that wasn't cleared.
+  stored.failDraft = true
+  fit = await screen.settle()
+  fit.refit(fit.draft!)
+  assert.equal((await screen.settle()).clearFailed, true)
+  stored.failDraft = false
+  clears += 1
+  screen.render().change(four)
+  fit = await screen.settle()
+  assert.deepEqual([fit.draft, fit.clearFailed], [newDraft, false], 'nothing of the old fit is left to warn about')
 }
 
 // 10b. Where the picture lies: a camera that never says gets Try again, and leaving the camera steps starts over.
@@ -890,15 +941,18 @@ for (const hand of ['right', 'left'] as const) {
 
   const open = (draft: SideFitDraft, os: 'web' | 'ios') => {
     const runtime = createHookRuntime()
-    const calls = { refit: [] as SideFitDraft[], change: [] as SideFitDraft[], alerts: [] as { title: string; buttons: { text: string; onPress?: () => void }[] }[], left: 0, clearAgain: 0 }
+    const calls = { refit: [] as SideFitDraft[], change: [] as SideFitDraft[], alerts: [] as { title: string; buttons: { text: string; onPress?: () => void }[] }[], left: 0, clearAgain: 0, discard: 0 }
     const results = { discard: true, clearAgain: true }
+    // A clear that hasn't finished yet, until its gate opens.
+    const gates = { discard: null as Promise<void> | null, clearAgain: null as Promise<void> | null }
+    const hardwareBack: (() => boolean)[] = []
     const fit = {
       draft, returning: false, loadFailed: false, saveFailed: false, clearFailed: false,
       change: (next: SideFitDraft) => { calls.change.push(next) },
       checked: () => undefined,
       refit: (from: SideFitDraft) => { calls.refit.push(from) },
-      discard: async () => { fit.clearFailed = !results.discard; return results.discard },
-      clearAgain: async () => { calls.clearAgain += 1; fit.clearFailed = !results.clearAgain; return results.clearAgain },
+      discard: async () => { calls.discard += 1; await gates.discard; fit.clearFailed = !results.discard; return results.discard },
+      clearAgain: async () => { calls.clearAgain += 1; await gates.clearAgain; fit.clearFailed = !results.clearAgain; return results.clearAgain },
     }
     const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
     const camera = { granted: true, camera: 'none', access: 'granted', cameraOn: false, retry: () => undefined, openSettings: () => undefined, onNativeCamera: () => undefined, onMountError: () => undefined }
@@ -907,7 +961,10 @@ for (const hand of ['right', 'left'] as const) {
       'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
       'react-native': {
         Alert: { alert: (title: string, _: string, buttons: { text: string; onPress?: () => void }[]) => calls.alerts.push({ title, buttons }) },
-        BackHandler: { addEventListener: () => ({ remove: () => undefined }) },
+        BackHandler: { addEventListener: (_: string, listener: () => boolean) => {
+          hardwareBack.push(listener)
+          return { remove: () => { hardwareBack.splice(hardwareBack.indexOf(listener), 1) } }
+        } },
         Platform: { OS: os, isPad: false },
         StyleSheet: { create: <T>(styles: T) => styles, absoluteFill: {} },
         useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }),
@@ -938,7 +995,12 @@ for (const hand of ['right', 'left'] as const) {
       const screen = SideFitScreen() as unknown as El
       return (screen.type as (props: unknown) => unknown)(screen.props)
     })
-    return { fit, calls, results, render }
+    return { fit, calls, results, gates, render, runtime, back: () => hardwareBack.at(-1)!() }
+  }
+  const held = () => {
+    let release!: () => void
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    return { gate, release }
   }
   // The stand-in camera's own optics, which the screen marks corners through.
   const standIn: SideFitView = { aspect: 1 / sideFitGeometryModule.cameraLongOverShort, fieldOfView: 71.6, turn: 'portrait' }
@@ -1016,6 +1078,74 @@ for (const hand of ['right', 'left'] as const) {
     assert.equal(screen.calls.clearAgain, 1)
   }
 
+  // Review round 1 (#175), 1a: taps while a clear is running neither clear again nor leave twice.
+  for (const [label, draft] of [['Cancel', four], ['Done', tracing]] as const) {
+    const screen = open(draft, 'ios')
+    const { gate, release } = held()
+    screen.gates.discard = gate
+    const tree = screen.render()
+    press(tree, label)
+    press(tree, label)
+    const busy = screen.render()
+    assert.equal(found(busy, 'Action', { label })[0]?.props.disabled, true, `${label} waits while the fit clears`)
+    press(busy, label)
+    release()
+    await ticks()
+    assert.deepEqual([screen.calls.discard, screen.calls.left], [1, 1], `${label} tapped three times: one clear, one way out`)
+  }
+  {
+    const screen = open(four, 'ios')
+    screen.results.discard = false
+    press(screen.render(), 'Cancel')
+    await ticks()
+    const tree = screen.render()
+    screen.results.clearAgain = true
+    const { gate, release } = held()
+    screen.gates.clearAgain = gate
+    press(tree, 'Try again')
+    press(tree, 'Try again')
+    release()
+    await ticks()
+    assert.deepEqual([screen.calls.clearAgain, screen.calls.left], [1, 1], 'Try again tapped twice: one clear, one way out')
+  }
+  // 1b: Back while the clear is running leaves at once, and the clear finishing later doesn't leave again from
+  // wherever the family is by then.
+  for (const [label, draft, how] of [['Cancel', four, 'panel'], ['Done', tracing, 'hardware'], ['Try again', four, 'hardware']] as const) {
+    const screen = open(draft, 'ios')
+    const { gate, release } = held()
+    if (label === 'Try again') {
+      screen.results.discard = false
+      press(screen.render(), 'Cancel')
+      await ticks()
+      screen.gates.clearAgain = gate
+    } else {
+      screen.gates.discard = gate
+    }
+    press(screen.render(), label)
+    const tree = screen.render()
+    if (how === 'panel') (found(tree, 'Panel')[0].props.onBack as () => void)()
+    else screen.back()
+    assert.equal(screen.calls.left, 1, `${label}, then Back: gone at once`)
+    screen.back()
+    screen.runtime.unmount()
+    release()
+    await ticks()
+    assert.equal(screen.calls.left, 1, `${label}, then Back: the clear finishing later goes nowhere`)
+  }
+  // 2: a warning left over from a failed Refit doesn't show as "wasn't cleared" while Cancel is still clearing.
+  {
+    const screen = open(four, 'ios')
+    screen.fit.clearFailed = true
+    const { gate, release } = held()
+    screen.gates.discard = gate
+    press(screen.render(), 'Cancel')
+    const tree = screen.render()
+    assert.equal(found(tree, 'Panel', { title: 'This fit wasn’t cleared' }).length, 0, 'no Try again while Cancel is clearing')
+    release()
+    await ticks()
+    assert.equal(screen.calls.left, 1)
+  }
+
   // Item 3: a new corner off the picture clears the others, and the screen says why and what to do.
   {
     const three = { ...four, step: 'mark' as const, corners: four.corners.slice(0, 3) }
@@ -1060,11 +1190,16 @@ for (const os of ['web', 'ios'] as const) {
   }
   assert.equal(second.props.focusable, true, 'a tab stop in the browser')
   let prevented = 0
-  const key = (name: string) => (second.props.onKeyDown as (event: unknown) => void)({ nativeEvent: { key: name }, preventDefault: () => { prevented += 1 } })
+  const key = (name: string, modifiers: Record<string, boolean> = {}) =>
+    (second.props.onKeyDown as (event: unknown) => void)({ nativeEvent: { key: name, ...modifiers }, preventDefault: () => { prevented += 1 } })
   key('ArrowLeft')
   key('ArrowUp')
   key('Tab')
   assert.equal(prevented, 2, 'arrows don\'t scroll the page, and Tab still moves on')
+  // Review round 1 (#175): Cmd, Ctrl or Alt with an arrow stays the browser's (Back, Forward).
+  for (const modifier of ['metaKey', 'altKey', 'ctrlKey']) key('ArrowLeft', { [modifier]: true })
+  assert.equal(prevented, 2, 'modified arrows are left to the browser')
+  assert.equal(moves.length, 3, 'and move nothing')
   assert.deepEqual(moves.slice(1).map(([index]) => index), [1, 1])
   nearPoint(moves[1][1], { x: good[1].x - 4 / frame.width, y: good[1].y }, 1e-12, 'left')
   nearPoint(moves[2][1], { x: good[1].x, y: good[1].y - 4 / frame.height }, 1e-12, 'up')

@@ -119,7 +119,7 @@ const nudges = [
 ] as const
 const nudgePoints = 4
 
-type KeyEvent = { nativeEvent: { key?: string }; preventDefault: () => void }
+type KeyEvent = { nativeEvent: { key?: string; altKey?: boolean; ctrlKey?: boolean; metaKey?: boolean }; preventDefault: () => void }
 
 /**
  * Each corner by name, for VoiceOver and the keyboard: small moves in the actions rotor, and in the browser a tab
@@ -135,7 +135,10 @@ export function CornerHandles({ frame, corners, onMove }: { frame: Rect; corners
     const keyboard = web ? {
       focusable: true,
       onKeyDown: (event: KeyEvent) => {
-        const nudge = nudges.find(({ key }) => key === event.nativeEvent.key)
+        const { key: pressed, altKey, ctrlKey, metaKey } = event.nativeEvent
+        // Cmd, Ctrl or Alt with an arrow is the browser's own (Back, Forward, a word or line at a time).
+        if (altKey || ctrlKey || metaKey) return
+        const nudge = nudges.find(({ key }) => key === pressed)
         if (!nudge) return
         event.preventDefault()
         move(nudge)
