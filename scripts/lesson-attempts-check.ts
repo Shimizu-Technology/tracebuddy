@@ -1037,6 +1037,36 @@ await test('a staged restore that contradicts itself is abandoned with the lesso
     await relaunch(env).native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => afterRestart.push(reason))
     assert.deepEqual(afterRestart, [], 'nor after a restart')
   }
+  // #235 A: if the first read of lesson-conflicts.json throws so conflictsLoaded stays false, a gallery read
+  // queued before noteLessonConflictShown() must still skip the acknowledged lesson (even if deleting the file fails too).
+  for (const deleteFailsDuringQueued of [false, true]) {
+    const env = await stagedChange(second, json, selfCycle, untouched)
+    await env.native.previousWorkStorage.settleLibraryInQueue()
+    let failFirstRead = true
+    env.faults.readFails = (uri) => {
+      if (failFirstRead && uri.endsWith('lesson-conflicts.json')) {
+        failFirstRead = false
+        return true
+      }
+      return false
+    }
+    const reasons: string[] = []
+    const load = (target: Env, tag: string) => target.native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => reasons.push(`${tag}:${reason}`))
+    await load(env, 'first')
+    if (deleteFailsDuringQueued) env.faults.removeFails = (uri) => uri.endsWith('lesson-conflicts.json')
+    const queued = load(env, 'queued')
+    const ack = env.native.previousWorkStorage.noteLessonConflictShown()
+    await Promise.all([queued, ack])
+    await load(env, 'after')
+    assert.deepEqual(reasons, ['first:lesson-conflict'], `#235 A (deleteFails=${deleteFailsDuringQueued}): seen notice never returns after failed first read`)
+    if (deleteFailsDuringQueued) {
+      env.faults.removeFails = undefined
+      await load(env, 'retry')
+    }
+    const afterRestart: string[] = []
+    await relaunch(env).native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => afterRestart.push(String(reason)))
+    assert.deepEqual(afterRestart, [], `#235 A (deleteFails=${deleteFailsDuringQueued}): nor after a restart`)
+  }
   // PR #234 review finding 2a: a conflict never shown, then Delete all, then a restart reports no notice.
   {
     const env = await stagedChange(second, json, selfCycle, untouched)
@@ -1058,6 +1088,76 @@ await test('a staged restore that contradicts itself is abandoned with the lesso
     const afterGoodRestore: unknown[] = []
     await relaunch(env).native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => afterGoodRestore.push(reason))
     assert.deepEqual(afterGoodRestore, [], 'a good restore of the same lesson clears the persisted conflict notice across a restart')
+  }
+  // #235 B: if removing a cleanly restored lesson from lesson-conflicts.json fails, in-run loads skip it and the next
+  // queue turn retries the removal so a restart does not show the stale notice either.
+  {
+    const env = await stagedChange(second, json, selfCycle, untouched)
+    await env.native.previousWorkStorage.settleLibraryInQueue()
+    const fresh = relaunch(env)
+    assert.ok(fresh.files.has(`${replayRoot}lesson-conflicts.json`), 'setup: conflict file persisted before good restore')
+    fresh.faults.removeFails = (uri) => uri.endsWith('lesson-conflicts.json')
+    fresh.faults.writeFails = (uri) => uri.endsWith('lesson-conflicts.json')
+    assert.equal((await restore(fresh, json))?.conflicts, 0)
+    assert.ok(fresh.files.has(`${replayRoot}lesson-conflicts.json`), 'fault kept lesson-conflicts.json on disk during restore')
+    const whileFailing: unknown[] = []
+    await fresh.native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => whileFailing.push(reason))
+    assert.deepEqual(whileFailing, [], '#235 B: cleanly restored lesson is skipped in memory while file delete still fails')
+    fresh.faults.removeFails = undefined
+    fresh.faults.writeFails = undefined
+    await fresh.native.previousWorkStorage.settleLibraryInQueue()
+    assert.equal(fresh.files.has(`${replayRoot}lesson-conflicts.json`), false, '#235 B: next queue turn retries and removes lesson-conflicts.json')
+    const afterRestart: unknown[] = []
+    await relaunch(fresh).native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => afterRestart.push(reason))
+    assert.deepEqual(afterRestart, [], '#235 B: no stale conflict notice after restart once retry lands')
+  }
+  // A brand-new conflict for a previously dismissed lesson (whose delete is still pending) is still shown and persisted.
+  {
+    const env = await stagedChange(second, json, selfCycle, untouched)
+    await env.native.previousWorkStorage.settleLibraryInQueue()
+    env.faults.removeFails = (uri) => uri.endsWith('lesson-conflicts.json')
+    env.faults.writeFails = (uri) => uri.endsWith('lesson-conflicts.json')
+    assert.equal((await restore(env, json))?.conflicts, 0)
+    env.faults.removeFails = undefined
+    env.faults.writeFails = undefined
+    // Stage a second contradictory intent against env's current state (without restarting or flushing dismissedLessons).
+    const third = copyOf(first)
+    await drawAgain(third)
+    await save(third, fishDrawing('c1', day(12), day(13)), 1)
+    const stagedAgain = await stagedChange(env, await share(third), selfCycle, untouched)
+    for (const [uri, content] of stagedAgain.files) {
+      if (uri.startsWith(replayRoot) && !uri.endsWith('lesson-conflicts.json')) env.files.set(uri, content)
+    }
+    const freshReasons: unknown[] = []
+    await env.native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => freshReasons.push(reason))
+    assert.deepEqual(freshReasons, ['lesson-conflict'], 'a new abandoned restore for the same lesson is not suppressed by an earlier dismissal')
+    const afterRestart: unknown[] = []
+    await relaunch(env).native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => afterRestart.push(reason))
+    assert.deepEqual(afterRestart, ['lesson-conflict'], 'and the new unseen conflict survives a restart until acknowledged')
+  }
+  // #237 review (CodeRabbit): a lesson abandoned again after a load reported it, but before the gallery acknowledged
+  // that load, is a new conflict. The acknowledgement of the older load must not dismiss it.
+  {
+    const env = await stagedChange(second, json, selfCycle, untouched)
+    const shown: unknown[] = []
+    await env.native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => shown.push(reason))
+    assert.deepEqual(shown, ['lesson-conflict'], 'setup: the first conflict is reported')
+    const third = copyOf(first)
+    await drawAgain(third)
+    await save(third, fishDrawing('c1', day(12), day(13)), 1)
+    const stagedAgain = await stagedChange(env, await share(third), selfCycle, untouched)
+    for (const [uri, content] of stagedAgain.files) {
+      if (uri.startsWith(replayRoot) && !uri.endsWith('lesson-conflicts.json')) env.files.set(uri, content)
+    }
+    await env.native.previousWorkStorage.settleLibraryInQueue()
+    assert.ok(pendingIntents(env).length === 0, 'setup: the second restore was abandoned')
+    await env.native.previousWorkStorage.noteLessonConflictShown()
+    const afterAck: unknown[] = []
+    await env.native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => afterAck.push(reason))
+    assert.deepEqual(afterAck, ['lesson-conflict'], 'acknowledging an older load does not dismiss a newer conflict for the same lesson')
+    const afterRestart: unknown[] = []
+    await relaunch(env).native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => afterRestart.push(reason))
+    assert.deepEqual(afterRestart, ['lesson-conflict'], 'and the newer conflict survives a restart until it is acknowledged')
   }
   // If persisting the conflict notice fails, the intent stays pending rather than retiring and losing the notice.
   {

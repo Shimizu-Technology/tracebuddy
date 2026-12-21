@@ -41,7 +41,7 @@ const mobileRequire = createRequire(new URL('../mobile/package.json', import.met
 const canvasKit = await mobileRequire('canvaskit-wasm/full')()
 const { JsiSkApi } = mobileRequire('@shopify/react-native-skia/lib/commonjs/skia/web')
 const skia = { ...mobileRequire('@shopify/react-native-skia/lib/commonjs/skia/types'), Skia: JsiSkApi(canvasKit) }
-const { hasVisibleInk, inkPngDataUri } = loadHookModule<typeof import('../mobile/src/features/draw/recordInk')>(
+const { checkVisibleInk, hasVisibleInk, inkPngDataUri } = loadHookModule<typeof import('../mobile/src/features/draw/recordInk')>(
   'mobile/src/features/draw/recordInk.ts', { '@shopify/react-native-skia': skia },
 )
 const eligible = (drawing: SavedPracticeSession) => model.hasReefMarks(drawing, hasVisibleInk)
@@ -108,24 +108,36 @@ title('Skia counts dots, strokes, shapes and fills after erasure across all save
     const manyStrokes = Array.from({ length: 300 }, (_, index) => ({
       ...scribble, path: `M ${index + 45} 40 L 240 780 L 440 260 L 620 720`,
     }))
-    assert.equal(hasVisibleInk(manyStrokes), true)
+    assert.deepEqual(checkVisibleInk(manyStrokes), { visible: true, path: 'sample' })
     assert.deepEqual(surfaceSizes.splice(0), [[8, 8]], 'a busy drawing without erasure needs only a small pixel read')
 
     const corner = { ...dot, path: strokePath([{ x: 999, y: 999 }], dot.width), blend: 'multiply' as const }
-    assert.equal(hasVisibleInk([corner]), true, 'the sample includes an in-page dot at the edge')
-    assert.deepEqual(surfaceSizes.splice(0), [[8, 8]])
+    assert.deepEqual(checkVisibleInk([corner]), { visible: true, path: 'sample' }, 'the 8x8 sample answers for an in-page dot at the edge')
+    assert.deepEqual(surfaceSizes.splice(0), [[8, 8]], 'an in-page dot at the edge never falls back to full replay')
 
-    assert.equal(hasVisibleInk([dot, erase]), false, 'a later eraser can remove the sampled ink')
+    // A first point near an edge with fill ink only off the page proves both sample-window limits keep the 8x8 crop on-page.
+    for (const [label, path] of [
+      ['past right edge', 'M 999 500 L 999 500 M 1001 499 L 1003 499 L 1003 501 Z'],
+      ['past left edge', 'M 1 500 L 1 500 M -3 499 L -1 499 L -1 501 Z'],
+      ['past bottom edge', 'M 500 999 L 500 999 M 499 1001 L 501 1001 L 501 1003 Z'],
+      ['past top edge', 'M 500 1 L 500 1 M 499 -3 L 501 -3 L 501 -1 Z'],
+    ] as const) {
+      const offPage: PracticeStroke = { ...dot, kind: 'fill', width: 1, path }
+      assert.deepEqual(checkVisibleInk([offPage]), { visible: false, path: 'full' }, `sample window stays inside the page (${label})`)
+      assert.deepEqual(surfaceSizes.splice(0), [[8, 8], [1000, 1000]], `off-page ink near the edge falls back cleanly (${label})`)
+    }
+
+    assert.deepEqual(checkVisibleInk([dot, erase]), { visible: false, path: 'full' }, 'a later eraser can remove the sampled ink')
     assert.deepEqual(surfaceSizes.splice(0), [[1000, 1000]], 'erasure requires the complete replay')
 
     const invisible = { ...dot, opacity: 0 }
-    assert.equal(hasVisibleInk([invisible]), false, 'a sampled path alone does not prove visible ink')
+    assert.deepEqual(checkVisibleInk([invisible]), { visible: false, path: 'full' }, 'a sampled path alone does not prove visible ink')
     assert.deepEqual(surfaceSizes.splice(0), [[8, 8], [1000, 1000]])
-    assert.equal(hasVisibleInk([invisible, scribble]), true, 'an empty sample does not rule out other visible ink')
+    assert.deepEqual(checkVisibleInk([invisible, scribble]), { visible: true, path: 'full' }, 'an empty sample does not rule out other visible ink')
     assert.deepEqual(surfaceSizes.splice(0), [[8, 8], [1000, 1000]])
 
     const startsOffPage = { ...dot, path: 'M -40 500 L 300 500' }
-    assert.equal(hasVisibleInk([startsOffPage]), true, 'a mark starting outside the page can cross into it')
+    assert.deepEqual(checkVisibleInk([startsOffPage]), { visible: true, path: 'full' }, 'a mark starting outside the page can cross into it')
     assert.deepEqual(surfaceSizes.splice(0), [[1000, 1000]])
   } finally {
     surfaces.Make = makeSurface
