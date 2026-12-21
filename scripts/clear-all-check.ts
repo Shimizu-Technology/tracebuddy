@@ -12,6 +12,7 @@ import * as admission from '../mobile/src/data/localClearAdmission'
 import { newDrawing } from '../mobile/src/data/drawingSession'
 import { drawingRecordFileName } from '../mobile/src/data/drawingRecords'
 import * as drawingRestoreText from '../mobile/src/data/drawingRestoreText'
+import { recentlyDeletedPhotoPrefix } from '../mobile/src/data/libraryReplay'
 import { drawingImageFolders } from '../mobile/src/data/practiceSource'
 import * as practiceSource from '../mobile/src/data/practiceSource'
 import { drawingPreferencesKey, learningProgressKey, legacyPracticeAutosavePrefix, localSettingKeys, reefSceneKey } from '../mobile/src/data/storageKeys'
@@ -20,9 +21,12 @@ import * as paperCopyIdentity from '../mobile/src/data/paperCopyIdentity'
 import * as exportRevision from '../mobile/src/features/photos/exportRevision'
 import * as photoSaveFlow from '../mobile/src/features/photos/photoSaveFlow'
 import type { PhotoStage } from '../mobile/src/features/photos/photoSaveFlow'
+import { lessonArchiveId } from '../mobile/src/features/learn/lessonPractice'
 import { theme } from '../mobile/src/ui/theme'
+import { png } from './image-fixtures'
 import { NativeDouble } from './photo-approval-native-double'
 import { backupJson, docs, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
+import { olderApp } from './older-app'
 import { createHookRuntime, loadHookModule, stubbedModules, tick } from './paper-hook-harness'
 import { callback, moduleFunctions } from './app-callback-harness'
 
@@ -160,6 +164,44 @@ await test('a fallback holds routes, preferences, writes and backup export until
   assert.equal(reinstallApp.localClearState().phase, 'ready')
   assert.deepEqual(await reinstall.native.previousWorkStorage.loadPreviousWorkSessions(), [])
   assert.deepEqual([...reinstall.files], [])
+})
+
+await test('an interrupted Clear all supersedes #202 settlement of an archive in both libraries', async () => {
+  const env = nativeEnv()
+  const app = await open(env)
+  const photo = `${docs}${practiceSource.practiceImageFolder}/archive.png`
+  const archive = {
+    ...drawing, sessionId: lessonArchiveId(drawing),
+    stickers: [{ stickerId: 'shell', kind: 'image' as const, label: 'Shell', x: 5, y: 5, width: 90, height: 90, rotation: 0, opacity: 1, uri: photo }],
+  }
+  env.files.set(photo, png)
+  assert.equal(await env.native.previousWorkStorage.savePreviousWorkSession(archive, () => true), true)
+  assert.equal(await env.library.deleteDrawing(archive.sessionId), true)
+  const [kept] = (await env.library.readRecentlyDeleted()).items
+  assert.equal(kept.session.sessionId, archive.sessionId)
+  const extraMark = { ...drawing.strokes[0], path: 'M 100 100 L 150 120' }
+  const fuller = { ...archive, strokes: [...archive.strokes, extraMark] }
+  assert.equal(await olderApp(env).native.previousWorkStorage.savePreviousWorkSession(fuller, () => true), true)
+  env.files.delete(photo)
+  assert.ok([...env.files.keys()].some((uri) => uri.includes(recentlyDeletedPhotoPrefix)))
+  assert.ok(env.files.has(recordRoot + drawingRecordFileName(archive.sessionId)))
+
+  const ordinary = nativeEnv({ kv: new Map(env.kv), files: new Map(env.files) })
+  await open(ordinary)
+  assert.equal((await ordinary.native.previousWorkStorage.loadPreviousWorkSessions()).length, 1)
+  assert.equal(ordinary.files.get(photo), png, '#202 settle restores the photo in an ordinary launch')
+
+  env.faults.removeFails = (uri) => uri === replayRoot + 'intents'
+  assert.equal((await app.runLocalClear('clear')).kind, 'failed')
+  assert.ok(env.files.has(marker))
+  const reopened = nativeEnv(env)
+  assert.equal((await open(reopened)).localClearState().phase, 'ready')
+  const store = reopened.native.previousWorkStorage
+  assert.deepEqual(await store.loadPreviousWorkSessions(), [])
+  assert.deepEqual((await reopened.library.readRecentlyDeleted()).items, [])
+  assert.equal((await store.queuePreviousWorkWrite(store.listRecentlyDeletedIdsInQueue)).size, 0)
+  assert.equal(await reopened.library.restoreDeletedDrawing(kept.key), 'missing')
+  assert.deepEqual([...reopened.files], [], 'the marker, live archive and all recovery files are gone')
 })
 
 await test('closing a cached preview releases its image without starting storage work during Clear all', async () => {
