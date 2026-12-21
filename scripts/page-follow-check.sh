@@ -13,5 +13,5 @@ trap 'rm -rf "$out"' EXIT
 ios=mobile/modules/tracebuddy-ar/ios
 xcrun swiftc -D TRACEBUDDY_PAGE_FOLLOW_CHECK -parse-as-library -suppress-warnings -o "$out/page-follow-check" \
   "$ios/TraceBuddyUprightRenderer.swift" "$ios/TraceBuddyUprightPipeline.swift" "$ios/TraceBuddyPageFollow.swift" \
-  "$ios/TraceBuddyPageTracker.swift" mobile/modules/tracebuddy-ar/tests/PageFollowCheck.swift
+  "$ios/TraceBuddyPageTracker.swift" mobile/modules/tracebuddy-ar/tests/PageFollow{Check,SequenceCheck}.swift
 "$out/page-follow-check"

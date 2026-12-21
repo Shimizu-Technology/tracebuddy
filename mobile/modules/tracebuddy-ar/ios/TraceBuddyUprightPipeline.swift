@@ -479,6 +479,35 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
   }
 
   #if TRACEBUDDY_PAGE_FOLLOW_CHECK
+  /// The sequence check drives the same commit and report paths with a tiny Metal target and a fake screen.
+  struct CheckPresentation: Sendable {
+    let ticket: Int
+    let turn: AVCaptureVideoOrientation
+    let captured: UInt64?
+    let expected: UInt64
+  }
+
+  private var checkDisplay: (@Sendable (CheckPresentation, @escaping @Sendable (UInt64?) -> Void) -> Void)?
+
+  func configureSequenceCheck(renderer: TraceBuddyUprightRenderer,
+                              display: @escaping @Sendable (CheckPresentation, @escaping @Sendable (UInt64?) -> Void) -> Void) {
+    queue.sync {
+      self.renderer = renderer
+      self.checkDisplay = display
+    }
+  }
+
+  func settleFollowForSequenceCheck() {
+    followQueue.sync {}
+  }
+
+  func hasReadablePageForSequenceCheck() -> Bool {
+    queue.sync {
+      last?.picture.isReadable == true || followLock.withLock { still != nil }
+        || renderer?.plainPages.returnedTexturesForPageFollowCheck().contains { $0.storageMode == .shared } == true
+    }
+  }
+
   /// Inspect only after the fake screen and both queues have finished, with no more frames coming.
   func pageTexturesForPageFollowCheck() -> (retained: [MTLTexture], pooled: [MTLTexture]) {
     queue.sync {
@@ -676,7 +705,7 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     if sent {
       let owner = owner
       // Before the commit, so the screen's answer can't be missed.
-      listen(into.drawable, fish: followed != nil) { [weak self] shown in
+      let heard: @Sendable (UInt64?) -> Void = { [weak self] shown in
         guard let self else { return }
         if let followed, let owner {
           self.followQueue.async { self.followShown(followed, owner: owner, at: shown) }
@@ -684,6 +713,16 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
           self.followQueue.async { self.plainShown(at: shown, pass: plainPass ?? 0) }
         }
       }
+      #if TRACEBUDDY_PAGE_FOLLOW_CHECK
+      if let checkDisplay {
+        checkDisplay(CheckPresentation(ticket: ticket, turn: turn, captured: followed?.captured,
+                                       expected: followed?.expected ?? clock() &+ refresh), heard)
+      } else {
+        listen(into.drawable, fish: followed != nil, heard)
+      }
+      #else
+      listen(into.drawable, fish: followed != nil, heard)
+      #endif
       slot.committed()
       commands.commit()
     }

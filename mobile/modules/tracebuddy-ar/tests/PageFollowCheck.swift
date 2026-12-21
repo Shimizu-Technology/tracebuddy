@@ -1881,7 +1881,9 @@ struct PageFollowCheck {
       ageAtCommit(device: device, results: &coverResults)
       releaseReadablePages(device: device, results: &coverResults)
       print("Page follow cover and lifetime regressions: \(coverResults.count - coverResults.failures) passed, \(coverResults.failures) failed (\(coverResults.count) total)")
-      if results.failures > 0 || coverResults.failures > 0 { exit(1) }
+      let deferred = deferredCoverRegressions(device: device)
+      let failingSeeds = followSequences(device: device)
+      if results.failures > 0 || coverResults.failures > 0 || deferred.failures > 0 || failingSeeds > 0 { exit(1) }
     }
     print("Page follow checks passed")
   }
