@@ -162,7 +162,8 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
       if (faults.moveLost?.(to)) throw new Error(`injected lost acknowledgement moving to ${to}`)
     },
     async deleteAsync(uri: string) {
-      await faults.removeGate?.(uri)
+      const wait = faults.removeGate?.(uri)
+      if (wait) await wait
       faults.beforeMutation?.(`delete ${uri}`)
       if (faults.removeFails?.(uri)) throw new Error(`injected EIO removing ${uri}`)
       if (faults.removeIgnored?.(uri)) return
