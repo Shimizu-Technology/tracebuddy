@@ -145,12 +145,14 @@ export async function deleteDrawingVersion(id: string, version?: string, isCurre
       const newest = await newestInQueue(open, committed)
       if (!isCurrent()) return 'revoked'
       if (version !== undefined && (!newest || drawingSignature(newest) !== version)) return 'changed'
+      // If Draw again was interrupted, the reef needs to see this archive as the owner before it hides the fish.
+      if (committed) await settleArchivedRestartFromLibraryQueue(committed)
+      if (!isCurrent()) return 'revoked'
       const deleted = await previousWorkStorage.keepDeletedInQueue(newest, 'delete', async () => {
         const lesson = lessonForSession(id)
         // A lesson drawing that is already gone has no step to take along (a Delete all may just have finished).
         const drawing = committed ?? newest
         if (lesson && drawing) return deleteLessonDrawingFromLibraryQueue(lesson, drawing, isCurrent)
-        if (committed) await settleArchivedRestartFromLibraryQueue(committed)
         if (!isCurrent()) return false
         await previousWorkStorage.deleteSessionInQueue(id, committed)
         return true

@@ -23,6 +23,7 @@ import { parseLearningProgress } from './localSettings'
 import { isWorthKeeping } from './drawingWork'
 import { createRecentlyDeleted, isSameDeletedKey } from './recentlyDeleted'
 import type { DeletedPhotoFiles, DeletedReason, RecentlyDeletedItem, RecoverOutcome, RemoveDeletedTarget, RestoreMarksApproval } from './recentlyDeleted'
+import { createReefRecovery } from './reefRecovery'
 import { drawingImageUris } from './practiceImageCleanup'
 import { normalizePreviousWorkSession, parseRecord, UnreadableDrawingRecordError, isUnreadableDrawingRecordError } from './previousWorkRecord'
 import { learningProgressKey, legacyPracticeAutosavePrefix, previousWorkIndexKey, previousWorkSessionPrefix } from './storageKeys'
@@ -265,6 +266,7 @@ export function createPreviousWorkStorage(
     writeVerified: writeVerifiedInQueue,
     removeRecordVerified: removeRecordVerifiedInQueue,
     photoFiles: options.photoFiles,
+    reef: createReefRecovery(storage, drawingSignature, (id) => readRecordRawInQueue(id, false), listSessionIdsInQueue),
   })
 
   /** The stored versions of one drawing that can be read, the current one first. A failed read rejects. */

@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 
 import * as practiceStorageModel from '../mobile/practiceStorageModel.ts'
 import * as lessonAttempts from '../mobile/src/data/lessonAttempts.ts'
+import * as reefSceneRecord from '../mobile/src/data/reefSceneRecord.ts'
 import * as reefSnapshot from '../mobile/src/data/reefSnapshot.ts'
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel.ts'
 import * as blankPage from '../mobile/src/data/blankPage.ts'
@@ -16,6 +17,8 @@ import { drawingRecordFileName } from '../mobile/src/data/drawingRecords.ts'
 import { lessonArchiveId, lessonSessionId } from '../mobile/src/features/learn/lessonPractice.ts'
 import { newDrawing } from '../mobile/src/data/drawingSession.ts'
 import * as libraryReplay from '../mobile/src/data/libraryReplay.ts'
+import * as legacyClearSession from '../mobile/src/data/legacyClearSession.ts'
+import * as localClearAdmission from '../mobile/src/data/localClearAdmission.ts'
 import { isPaperCopy } from '../mobile/src/data/paperCopyIdentity.ts'
 import { practiceStickerShapes } from '../mobile/src/data/practiceStickerShapes.ts'
 import * as previousWork from '../mobile/src/data/previousWork.ts'
@@ -26,7 +29,7 @@ import * as model from '../mobile/src/features/reef/reefModel.ts'
 import { theme } from '../mobile/src/ui/theme.ts'
 import { deferred, settle } from './native-draw-save-fixtures.ts'
 import { nativeEnv, recordRoot, withinTurns } from './native-storage-fakes.ts'
-import { createHookRuntime, loadHookModule } from './paper-hook-harness.ts'
+import { createFakeTimers, createHookRuntime, loadHookModule } from './paper-hook-harness.ts'
 
 const title = (message: string) => console.log(`✓ ${message}`)
 const read = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
@@ -234,7 +237,7 @@ const illustration = {
 function boot(device = nativeEnv()) {
   const scene = loadHookModule<typeof import('../mobile/src/data/reefScene')>('mobile/src/data/reefScene.ts', {
     '../../practiceStorageModel': practiceStorageModel, './lessonAttempts': lessonAttempts, './reefSnapshot': reefSnapshot,
-    './libraryReplay': libraryReplay, './nativeStorage': device.native, './previousWork': previousWork, './storageKeys': storageKeys,
+    './libraryReplay': libraryReplay, './nativeStorage': device.native, './reefSceneRecord': reefSceneRecord, './previousWork': previousWork, './storageKeys': storageKeys,
   })
   const visit = loadHookModule<typeof import('../mobile/src/features/reef/reefVisit')>('mobile/src/features/reef/reefVisit.ts', {
     '../../data/previousWork': previousWork,
@@ -279,10 +282,13 @@ function mountEntry(reefEnabled: boolean) {
   const common = { ...ui, 'react/jsx-runtime': jsxRuntime, 'react-native': plain, 'expo-router': navModule, '../../devKit': { reefEnabled } }
   const { ReefTile } = loadHookModule<typeof import('../mobile/src/features/reef/ReefTile')>('mobile/src/features/reef/ReefTile.tsx',
     { ...common, './ReefIllustration': illustration })
+  const timers = createFakeTimers()
+  let scans = 0
   const { SendToReefButton } = loadHookModule<typeof import('../mobile/src/features/reef/SendToReefButton')>('mobile/src/features/reef/SendToReefButton.tsx', {
     ...common, react: { ...runtime.React, memo: (component: unknown) => component },
-    './inkCoverage': { hasVisibleInk }, './reefModel': model, './reefVisit': app.visit, '../../data/reefScene': app.scene,
-  })
+    './inkCoverage': { hasVisibleInk: (strokes: PracticeStroke[]) => { scans += 1; return hasVisibleInk(strokes) } },
+    './reefModel': model, './reefVisit': app.visit, '../../data/reefScene': app.scene,
+  }, { setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout })
   const { default: Gallery } = loadHookModule<typeof import('../mobile/src/features/drawings/DrawingsScreen')>('mobile/src/features/drawings/DrawingsScreen.tsx', {
     ...common,
     'react-native': { ...plain, FlatList: 'FlatList', useWindowDimensions: () => ({ width: 390, fontScale: 2 }) },
@@ -300,7 +306,14 @@ function mountEntry(reefEnabled: boolean) {
   assert.equal(Boolean(action), reefEnabled)
   assert.deepEqual(appNav, [], 'mounting a gallery or send button never opens the reef')
   if (action && tile) {
-    const mounted = runtime.render((action as unknown as Node).type as (props: unknown) => Node, (action as unknown as Node).props)
+    const render = (entry: Node) => runtime.render(entry.type as (props: unknown) => Node | null, entry.props)
+    const eligible = action as unknown as Node
+    assert.equal(render(eligible), null, 'eligibility does not block the finish sheet on mount')
+    timers.advance(520)
+    assert.equal(scans, 0, 'no raster scan during the entry animation')
+    timers.advance(80)
+    const mounted = render(eligible)!
+    assert.equal(scans, 1)
     assert.equal(mounted.props.variant, 'secondary')
     assert.equal(mounted.props.label, 'Send to the reef')
     ;(mounted.props.onPress as () => void)()
@@ -310,7 +323,14 @@ function mountEntry(reefEnabled: boolean) {
     ;((tile as unknown as Node).props.onPress as () => void)()
     assert.equal(appNav.pop(), '/reef')
     const erased = SendToReefButton({ saved: { ...saved, strokes: [dot, erase] } }) as unknown as Node
-    assert.equal(runtime.render(erased.type as (props: unknown) => Node, erased.props), null)
+    assert.equal(render(erased), null, 'an old eligibility result cannot show for a changed drawing')
+    timers.advance(600)
+    assert.equal(render(erased), null)
+    assert.equal(scans, 2)
+    assert.equal(render(eligible), null)
+    runtime.unmount()
+    timers.advance(600)
+    assert.equal(scans, 2, 'leaving the sheet cancels the queued scan')
   }
 }
 mountEntry(false)
@@ -328,13 +348,15 @@ function mountScreen(booted = app, options: {
   const harness = createHookRuntime()
   let focused = true
   const navigation = { isFocused: () => focused }
+  const announcements: string[] = []
   const { default: Screen } = loadHookModule<typeof import('../mobile/src/features/reef/ReefScreen')>(reefFile, {
     ...ui, react: harness.React, 'react/jsx-runtime': jsxRuntime,
     'expo-router': {
       ...navModule, useNavigation: () => navigation, useLocalSearchParams: () => ({ offer }),
       useFocusEffect: (effect: () => void | (() => void)) => harness.React.useEffect(() => focused ? effect() : undefined, [focused, effect]),
     },
-    'react-native': { ...plain, useWindowDimensions: () => ({ width, height, fontScale }) },
+    'react-native': { ...plain, useWindowDimensions: () => ({ width, height, fontScale }),
+      AccessibilityInfo: { announceForAccessibility: (text: string) => announcements.push(text) } },
     'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 15, bottom: 15, left: 24, right: 24 }) },
     '../../data/blankPage': blankPage, '../../data/drawingLibrary': { readDrawing },
     '../../data/usePictureLine': { readOfflinePictureLine: readGuide }, '../../data/previousWork': previousWork,
@@ -347,7 +369,7 @@ function mountScreen(booted = app, options: {
   }, { fetch: () => { throw new Error('The reef requested the network') } })
   const render = () => nodes(harness.render(Screen))
   const load = async () => { render(); await settle(); return render() }
-  return { ...harness, render, load, focus(next: boolean) { focused = next; return render() } }
+  return { ...harness, announcements, render, load, focus(next: boolean) { focused = next; return render() } }
 }
 
 const findControl = (tree: Node[], label: string) => tree.find((node) => node.props.label === label || node.props.accessibilityLabel === label)
@@ -582,14 +604,25 @@ editedSeat.unmount()
 
 const cancelledEdit = { ...edited, stamp: 'heart' as const }
 await editDrawing(app, cancelledEdit)
-const cancelUpdate = mountScreen(app, { offer: offerDrawing(app, cancelledEdit) })
-tap(await cancelUpdate.load(), 'Cancel')
-assert.equal(appNav.pop(), 'back')
-cancelUpdate.focus(false)
-cancelUpdate.focus(true)
-assert.ok(!findControl(await cancelUpdate.load(), 'Update'), 'a cancelled update cannot revive on focus')
-originalMark(cancelUpdate.render())
-cancelUpdate.unmount()
+for (const [width, height] of [[390, 844], [844, 390], [1024, 1280], [1280, 1024]]) {
+  const cancelUpdate = mountScreen(app, { offer: offerDrawing(app, cancelledEdit), width, height, fontScale: 3 })
+  assert.ok(message(cancelUpdate.render(), 'Opening the reef…'))
+  assert.deepEqual(cancelUpdate.announcements, [])
+  const cancelTree = await cancelUpdate.load()
+  const choices = cancelTree.filter(({ props }) => ['Update', 'Keep the old one', 'Cancel'].includes(String(props.label)))
+  assert.deepEqual(choices.map(({ props }) => props.label), ['Update', 'Keep the old one', 'Cancel'])
+  assert.deepEqual(cancelUpdate.announcements, ['Your drawing changed. Update your fish?'])
+  cancelUpdate.render()
+  assert.equal(cancelUpdate.announcements.length, 1, 'rerendering does not announce the question again')
+  tap(cancelTree, 'Cancel')
+  assert.equal(appNav.pop(), 'back')
+  cancelUpdate.focus(false)
+  cancelUpdate.focus(true)
+  assert.ok(!findControl(await cancelUpdate.load(), 'Update'), 'a cancelled update cannot revive on focus')
+  assert.equal(cancelUpdate.announcements.length, 1, 'reopening after Cancel is quiet')
+  originalMark(cancelUpdate.render())
+  cancelUpdate.unmount()
+}
 await editDrawing(app, edited)
 
 const failUpdate = mountScreen(app, { offer: offerDrawing(app, edited), width: 1280, height: 390, fontScale: 3 })
@@ -657,7 +690,7 @@ guard.unmount()
 title('A guide that becomes available after a preview forces fresh approval')
 
 const remembered = app.device.kv.get(reefSceneKey)!
-for (const stored of ['{broken', JSON.stringify({ version: 3, slots: [null, null] }), remembered]) {
+for (const stored of ['{broken', JSON.stringify({ version: 4, slots: [null, null] }), remembered]) {
   app.device.kv.set(reefSceneKey, stored)
   app.device.faults.getFails = (key) => stored === remembered && key === reefSceneKey
   const damaged = mountScreen(app)
@@ -670,7 +703,7 @@ for (const stored of ['{broken', JSON.stringify({ version: 3, slots: [null, null
 }
 assert.ok(await app.device.library.saveNewDrawing({ ...blank, strokes: [dot] }), 'bad reef storage does not block saving ink')
 app.device.faults.getFails = undefined
-const newerRecord = JSON.stringify({ version: 3, slots: [null, null], later: true })
+const newerRecord = JSON.stringify({ version: 4, slots: [null, null], later: true })
 app.device.kv.set(reefSceneKey, newerRecord)
 assert.equal(await saveSlot(0, [null, null], mixed), false,
   'an older app never writes over a reef record from a newer app')
@@ -795,6 +828,200 @@ for (const interrupted of [false, true]) {
 }
 title('Draw again and interrupted Draw again keep the archive linked and give the new attempt its own friend')
 
+{
+  const legacyArchive = boot()
+  const { library, kv } = legacyArchive.device
+  assert.ok(await library.saveNewDrawing(firstAttempt))
+  const sent = mountScreen(legacyArchive, { offer: offerDrawing(legacyArchive, firstAttempt) })
+  originalMark(await sent.load())
+  sent.unmount()
+  const oldScene = kv.get(reefSceneKey)!
+  const lease = library.openDrawingLease(attemptId, await library.readDrawing(attemptId))
+  assert.equal(await legacyArchive.device.lessons.restartSavedLesson(fishLesson, lease, () => true), 'current')
+  const distinct = { ...firstAttempt, updatedAt: '2026-01-01T02:00:00.000Z', strokes: [scribble] }
+  const otherArchive = { ...distinct, sessionId: lessonArchiveId(distinct) }
+  assert.ok(await library.saveNewDrawing(otherArchive))
+  assert.ok(await library.deleteDrawing(lessonArchiveId(firstAttempt)))
+  kv.set(reefSceneKey, oldScene)
+  const [item] = (await library.readRecentlyDeleted()).items
+  assert.equal(await library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true), 'removed')
+  assert.deepEqual(await slots(legacyArchive), [null, null], 'purge removes the exact sent archive even with another legacy archive present')
+  assert.ok(await library.readDrawing(otherArchive.sessionId))
+}
+
+{
+  const restarting = boot()
+  const { library, faults, kv } = restarting.device
+  assert.ok(await library.saveNewDrawing(firstAttempt))
+  const sent = mountScreen(restarting, { offer: offerDrawing(restarting, firstAttempt) })
+  originalMark(await sent.load())
+  sent.unmount()
+  const lease = library.openDrawingLease(attemptId, await library.readDrawing(attemptId))
+  faults.removeFails = (uri) => uri === recordRoot + drawingRecordFileName(attemptId)
+  await assert.rejects(restarting.device.lessons.restartSavedLesson(fishLesson, lease, () => true))
+  faults.removeFails = undefined
+  assert.ok(await library.deleteDrawing(lessonArchiveId(firstAttempt)))
+  assert.ok(JSON.parse(kv.get(reefSceneKey)!).slots[0].recoveryKey, 'an archive removed before opening the lesson still owns its reef place')
+  const [item] = (await library.readRecentlyDeleted()).items
+  assert.equal(await library.restoreDeletedDrawing(item.key), 'restored')
+  const reopened = mountScreen(restarting)
+  originalMark(await reopened.load())
+  reopened.unmount()
+}
+
+{
+  const collision = boot()
+  const { library } = collision.device
+  assert.ok(await library.saveNewDrawing(firstAttempt))
+  const firstSend = mountScreen(collision, { offer: offerDrawing(collision, firstAttempt) })
+  originalMark(await firstSend.load())
+  firstSend.unmount()
+  const lease = library.openDrawingLease(attemptId, await library.readDrawing(attemptId))
+  assert.equal(await collision.device.lessons.restartSavedLesson(fishLesson, lease, () => true), 'current')
+  const archive = (await library.readDrawing(lessonArchiveId(firstAttempt)))!
+  await editDrawing(collision, { ...archive, strokes: [shape] })
+  const distinct = { ...firstAttempt, updatedAt: '2026-01-01T02:00:00.000Z', strokes: [scribble] }
+  assert.ok(await library.saveNewDrawing({ ...distinct, sessionId: lessonArchiveId(distinct) }))
+  assert.ok(await library.saveNewDrawing(other))
+  const secondSend = mountScreen(collision, { offer: offerDrawing(collision, other) })
+  originalMark(await secondSend.load())
+  assert.deepEqual(swimmerStrokes(secondSend.render(), 1), other.strokes)
+  assert.ok(!message(secondSend.render(), 'Your fish swam away.'))
+  secondSend.unmount()
+  assert.ok(await library.saveNewDrawing(nextAttempt))
+  const thirdSend = mountScreen(collision, { offer: offerDrawing(collision, nextAttempt) })
+  const full = await thirdSend.load()
+  originalMark(full)
+  assert.ok(findControl(full, 'Swap the swimmer'), 'a different drawing needs consent to take the ambiguous place')
+  tap(full, 'Cancel')
+  assert.equal(appNav.pop(), 'back')
+  thirdSend.unmount()
+}
+
+{
+  const recovery = boot()
+  const { library, kv } = recovery.device
+  assert.ok(await library.saveNewDrawing(saved))
+  assert.ok(await library.saveNewDrawing(other))
+  const sent = mountScreen(recovery, { offer: offerDrawing(recovery, saved) })
+  originalMark(await sent.load())
+  sent.unmount()
+  const companion = mountScreen(recovery, { offer: offerDrawing(recovery, other) })
+  assert.equal(swimmers(await companion.load()).length, 2)
+  companion.unmount()
+  const before = (await slots(recovery))[1]
+  const oldBackup = await recovery.device.backupModule('').prepareDrawingBackup({ width: 390, height: 844 })
+  assert.ok(await library.deleteDrawing(saved.sessionId))
+  const hidden = kv.get(reefSceneKey)!
+  assert.equal(parse190Version(hidden).newer, true, 'the old build cannot rewrite the reef after a hide')
+  assert.equal(JSON.parse(hidden).slots[0].sessionId, undefined, 'a deleted snapshot is no longer an active slot on disk')
+  const [item] = (await library.readRecentlyDeleted()).items
+  const reopened = boot(nativeEnv(recovery.device))
+  const whileDeleted = mountScreen(reopened)
+  assert.deepEqual(swimmerStrokes(await whileDeleted.load()), other.strokes)
+  whileDeleted.unmount()
+  assert.equal(await reopened.device.library.restoreDeletedDrawing(item.key), 'restored')
+  const afterRestore = mountScreen(reopened)
+  originalMark(await afterRestore.load())
+  assert.deepEqual((await slots(reopened))[1], before, 'restoring leaves the other fish unchanged')
+  afterRestore.unmount()
+
+  assert.ok(await reopened.device.library.deleteDrawing(saved.sessionId))
+  const [remove] = (await reopened.device.library.readRecentlyDeleted()).items
+  const beforeFailedPurge = kv.get(reefSceneKey)
+  reopened.device.faults.removeFails = (uri) => uri.endsWith('/' + remove.key)
+  await assert.rejects(reopened.device.library.permanentlyRemoveDeleted({ kind: 'drawing', item: remove }, () => true))
+  reopened.device.faults.removeFails = undefined
+  assert.equal(kv.get(reefSceneKey), beforeFailedPurge, 'a failed recovery-file removal leaves the fish restorable')
+  assert.equal(await reopened.device.library.permanentlyRemoveDeleted({ kind: 'drawing', item: remove }, () => true), 'removed')
+  assert.equal((await slots(reopened))[0], null, 'Remove for good purges the dependent slot')
+  assert.ok(!kv.get(reefSceneKey)!.includes(saved.strokes[2].path), 'Remove for good purges the artwork bytes')
+  assert.deepEqual((await slots(reopened))[1], before, 'Remove for good preserves the other fish')
+
+  assert.ok(await reopened.device.backupModule(oldBackup.json).pickAndRestoreDrawingBackup())
+  assert.ok(await reopened.device.library.readDrawing(saved.sessionId))
+  const afterPurge = mountScreen(reopened)
+  assert.deepEqual(swimmerStrokes(await afterPurge.load()), other.strokes, 'bringing back ordinary work cannot revive a purged fish')
+  afterPurge.unmount()
+}
+
+{
+  const occupied = boot()
+  const { library, kv, faults } = occupied.device
+  assert.ok(await library.saveNewDrawing(saved))
+  assert.ok(await library.saveNewDrawing(other))
+  const send = mountScreen(occupied, { offer: offerDrawing(occupied, saved) })
+  originalMark(await send.load())
+  send.unmount()
+  const before = kv.get(reefSceneKey)
+  faults.setFails = (key) => key === reefSceneKey
+  await assert.rejects(library.deleteDrawing(saved.sessionId))
+  faults.setFails = undefined
+  assert.ok(await library.readDrawing(saved.sessionId), 'a failed hide write leaves the drawing in My drawings')
+  assert.equal(kv.get(reefSceneKey), before)
+
+  assert.ok(await library.deleteDrawing(saved.sessionId))
+  const [item] = (await library.readRecentlyDeleted()).items
+  const replacement = mountScreen(occupied, { offer: offerDrawing(occupied, other) })
+  assert.deepEqual(swimmerStrokes(await replacement.load()), other.strokes)
+  const withReplacement = kv.get(reefSceneKey)
+  replacement.unmount()
+  assert.equal(await library.restoreDeletedDrawing(item.key), 'restored')
+  assert.ok(await library.readDrawing(saved.sessionId))
+  assert.equal(kv.get(reefSceneKey), withReplacement, 'restoring a drawing cannot touch its replacement fish')
+  const reopened = mountScreen(boot(nativeEnv(occupied.device)), { width: 1280, height: 800, fontScale: 3 })
+  assert.equal(swimmers(await reopened.load()).length, 1)
+  assert.deepEqual(swimmerStrokes(reopened.render()), other.strokes, 'the restored drawing stays out of every other place')
+  reopened.unmount()
+}
+title('Delete, Restore and Remove for good reconcile the exact place and preserve its companion, including after a relaunch')
+
+for (const legacyRecord of [false, true]) {
+  const recovery = boot()
+  const { library, kv, faults } = recovery.device
+  assert.ok(await library.saveNewDrawing(saved))
+  const sent = mountScreen(recovery, { offer: offerDrawing(recovery, saved) })
+  originalMark(await sent.load())
+  sent.unmount()
+  const original = kv.get(reefSceneKey)!
+  assert.ok(await library.deleteDrawing(saved.sessionId))
+  const [item] = (await library.readRecentlyDeleted()).items
+  if (legacyRecord) {
+    kv.set(reefSceneKey, original)
+    assert.equal(await library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true), 'removed')
+    assert.deepEqual(await slots(recovery), [null, null], 'purge removes a snapshot left by a pre-recovery build')
+  } else {
+    faults.setFails = (key) => key === reefSceneKey
+    await assert.rejects(library.restoreDeletedDrawing(item.key), /injected ENOSPC/)
+    const relaunched = mountScreen(boot(nativeEnv(recovery.device)))
+    originalMark(await relaunched.load())
+    relaunched.unmount()
+  }
+}
+
+for (const version of [1, 2]) {
+  const recovery = boot()
+  const { library } = recovery.device
+  assert.ok(await library.saveNewDrawing(firstAttempt))
+  const sent = mountScreen(recovery, { offer: offerDrawing(recovery, firstAttempt) })
+  originalMark(await sent.load())
+  sent.unmount()
+  if (version === 1) {
+    recovery.device.kv.set(reefSceneKey, JSON.stringify({ version, slots: [recovery.scene.reefSource(firstAttempt), null] }))
+  }
+  assert.ok(await library.deleteDrawing(attemptId))
+  const [item] = (await library.readRecentlyDeleted()).items
+  assert.ok(await library.saveNewDrawing(nextAttempt))
+  assert.equal(await library.restoreDeletedDrawing(item.key), 'copied')
+  const [friend] = await slots(recovery)
+  assert.ok(lessonAttempts.lessonArchiveParts(friend!.sessionId), 'the fish follows the recovered copy out of the lesson slot')
+  assert.equal((await library.readDrawing(attemptId))?.strokes[0]?.path, nextAttempt.strokes[0].path)
+  const reopened = mountScreen(boot(nativeEnv(recovery.device)))
+  originalMark(await reopened.load())
+  assert.ok(!findControl(reopened.render(), 'Update'))
+  reopened.unmount()
+}
+
 const busyReef = boot()
 const treasure = fixture({ id: 'treasure-chest', level: 'detailed' }, treasureXml)
 const fortyFills = Array.from({ length: 40 }, (_, index) => {
@@ -885,6 +1112,17 @@ const restore = cleared.device.backupModule(backup.json)
 assert.ok(await restore.pickAndRestoreDrawingBackup(), 'ordinary restore works with an occupied reef')
 assert.equal(cleared.device.kv.get(reefSceneKey), clearKey, 'ordinary restore leaves the scene record alone')
 
+const envelope = JSON.parse(backup.json)
+const forgedScene = { version: 2, slots: [{ ...cleared.scene.reefSource(saved), snapshot: { document: mixed } }, null] }
+const forgedReef = cleared.device.backupModule(JSON.stringify({ ...envelope, [reefSceneKey]: forgedScene, ...forgedScene, version: 1 }))
+assert.ok(await forgedReef.pickAndRestoreDrawingBackup(), 'an extra reef field is ignored while ordinary drawings restore')
+assert.equal(cleared.device.kv.get(reefSceneKey), clearKey, 'a backup cannot introduce a reef snapshot containing photos')
+const forgedPhoto = cleared.device.backupModule(JSON.stringify({
+  ...envelope, drawings: [{ ...envelope.drawings[0], paperPhoto: { uri: 'https://example.invalid/unapproved.png' } }],
+}))
+await assert.rejects(forgedPhoto.pickAndRestoreDrawingBackup(), { reason: 'invalid' })
+assert.equal((await cleared.device.library.readDrawing(saved.sessionId))?.paperPhoto, undefined)
+
 const capturedSource = deferred()
 const releaseSource = deferred()
 const readingBeforeClear = mountScreen(cleared, { readDrawing: async (id) => {
@@ -915,6 +1153,24 @@ const afterRelaunch = mountScreen(boot(nativeEnv(cleared.device)))
 assert.equal(swimmers(await afterRelaunch.load()).length, 0)
 afterRelaunch.unmount()
 title('Delete all clears the separate record, rejects stale reopened reads and offers, and backup restore brings back only drawings')
+
+{
+  const disabled = boot()
+  assert.equal(readFlag(undefined), false)
+  assert.ok(await disabled.device.library.saveNewDrawing(saved))
+  const sent = mountScreen(disabled, { offer: offerDrawing(disabled, saved) })
+  originalMark(await sent.load())
+  sent.unmount()
+  assert.ok(await disabled.device.library.deleteDrawing(saved.sessionId))
+  assert.equal(JSON.parse(disabled.device.kv.get(reefSceneKey)!).version, 3)
+  const { runLocalClear } = loadHookModule<typeof import('../mobile/src/data/localClear')>('mobile/src/data/localClear.ts', {
+    '../../modules/tracebuddy-actions/src/TraceBuddyActions': { nativeFileTransfers: disabled.device.nativeFileTransfers },
+    './legacyClearSession': legacyClearSession, './localClearAdmission': localClearAdmission, './nativeStorage': disabled.device.native,
+  })
+  assert.equal((await runLocalClear('clear')).kind, 'complete')
+  assert.equal(disabled.device.kv.has(reefSceneKey), false, 'Clear all removes even a hidden reef when the feature defaults off')
+  assert.deepEqual((await disabled.device.library.readRecentlyDeleted()).items, [])
+}
 
 const swim = (onRock = false, greet = false) => motion.render(SwimmingDrawing, {
   appearance, side: 220, distance: 45, entrance: true, onRock, greet,
