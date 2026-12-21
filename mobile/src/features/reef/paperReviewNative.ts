@@ -10,12 +10,20 @@ const settle = <T>(promise: Promise<unknown>, read: (value: unknown) => T, fallb
 export const paperSyntheticAllowed = Boolean(paperReviewModule?.syntheticAllowed())
 
 /**
+ * Whether paper review can open here: the iOS review module and the native camera coordinator are both in this build.
+ * It doesn't check camera hardware or permission; the review handles those after it opens. Grown-ups' notes use it too.
+ */
+export function paperReviewAvailable() {
+  return Boolean(paperReviewModule && hasTraceBuddyCamera())
+}
+
+/**
  * The native review as the flow's port, or null where it doesn't exist. `cameraShot` takes the still through the
  * ordinary camera view on screen. Everything native code answers passes the contract readers first.
  */
 export function createPaperReviewPort(cameraShot: (requestId: string) => Promise<unknown>): PaperReviewPort | null {
   const native = paperReviewModule
-  if (!native || !hasTraceBuddyCamera()) return null
+  if (!native || !paperReviewAvailable()) return null
   return {
     begin: (source) => settle(native.begin(source), readRequestId, null),
     // The reason is for JavaScript's own state; native code erases the same way whatever it is.

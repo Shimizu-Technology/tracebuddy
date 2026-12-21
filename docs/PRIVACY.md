@@ -43,12 +43,71 @@ The service worker does not cache camera video or uploaded image files.
 
 When a parent or child taps Save image, the web app creates a PNG download in the browser. In the mobile app, Save to Photos needs a deliberate hold, a grown-up question, and a final decision that shows the picture and says where it goes; only then does the app ask the operating system to add one copy to Photos. Earlier Photos permission never skips these steps. This works the same on iPhone, iPad and Android. If the photo library syncs (for example with iCloud Photos or Google Photos), that copy can leave the device, and TraceBuddy can't take back a copy once it is in Photos. Worksheet actions use the browser's print/download controls or the operating system's print/share sheet. These actions happen only after the user chooses them; TraceBuddy does not upload the drawing or worksheet. The user controls any destination selected in the system share sheet.
 
-In the web app, deleting work removes its saved session. In the iPhone, iPad and Android app, Delete, Start over and Clear drawing move the drawing, its private photos and its lesson step to Recently Deleted on the same device. It stays there with no time limit. New drawing backups leave it out. A backup file made before it was deleted can still contain it, and deleting it here doesn't change that file. Restoring that file skips the matching drawing only while it is in Recently Deleted on that device. When saved work is removed, TraceBuddy attempts to remove any private uploaded-image file that no other saved work uses. If the browser or operating system interrupts image cleanup, the app reports the incomplete cleanup and Clear local work can be used again to retry. Clearing TraceBuddy's browser data or deleting the mobile app removes remaining private app data. Images already saved to the Photos library must be deleted from Photos separately.
+Which steps apply depends on the app:
 
-What takes a drawing out of Recently Deleted depends on the app's interface:
+- **Web app:** Delete removes the drawing's saved record in the browser straight away. There is no Recently Deleted.
+- **Native 2.0 interface (iPhone, iPad and Android):** Delete and Start over move the drawing, its private photos and its lesson step to Recently Deleted on the same device. A grown-up opens it from Grown-ups.
+- **Native 1.x interface:** Delete and Clear drawing move the drawing to Recently Deleted. It opens from My drawings. Clear local work also empties Recently Deleted along with other local work.
 
-- **2.0 interface:** a grown-up can restore or permanently remove one drawing. They can also remove an unreadable recovery file. An older backup may contain a copy that can come back if a grown-up confirms restoring that backup after removal.
-- **1.x interface:** a grown-up has the same Recently Deleted choices. Clear local work also removes everything in Recently Deleted along with other local work.
+In both native interfaces:
+
+- A drawing stays in Recently Deleted with no time limit, until a grown-up restores it or removes it for good, or until Clear all (2.0) or Clear local work (1.x) empties it.
+- In the 2.0 interface, Start over on a page that only has a chosen photo, with nothing drawn on it, keeps the photo on the page and adds nothing to Recently Deleted. In 1.x, Clear drawing is turned off on such a page.
+- If a drawing's photo is missing, Recently Deleted can offer to bring back only its marks. A drawing that was only a photo can't come back once that photo is gone.
+- Remove for good takes the drawing out of Recently Deleted. It doesn't reach a copy that was already restored to My drawings, and it keeps any photo another saved drawing still uses. Removal can report success before every unused photo file is gone; TraceBuddy retries that cleanup later. A grown-up can also remove an unreadable recovery file.
+- New drawing backups leave out what is in Recently Deleted. A backup file made earlier can still contain it, and nothing here changes that file. Restoring it skips the matching drawing only while that drawing is in Recently Deleted on this device. After Remove for good, restoring an older backup can bring the drawing back.
+
+Clearing TraceBuddy's browser data or deleting the mobile app removes remaining private app data. Images already saved to the Photos library must be deleted from Photos separately.
+
+### Lessons, Draw it again and recovery
+
+Lesson progress stays on the device with the lesson's drawing. Draw it again keeps the finished picture in My drawings and starts the lesson again at the first step.
+
+When a lesson drawing is restored from Recently Deleted, where it goes depends on the lesson now:
+
+- If nothing new is drawn in the lesson and the lesson is still at that drawing's step or at the first step, the drawing goes back into the lesson at its own step.
+- If the lesson has a newer drawing or is at some other step, the drawing comes back as one separate picture in My drawings. If a picture with all the same marks is already there, for example from Draw it again, that picture is the copy. The lesson keeps its newer drawing and step.
+
+Trying the restore again after an interruption never makes a second copy.
+
+### Drawing backups (native 2.0 interface)
+
+Backups are in Grown-ups, which only the 2.0 interface has, on iPhone, iPad and Android. A grown-up holds Back up drawings and confirms. The app makes one backup file with saved drawings, the photos used in them that are still available, lesson progress and favorites, and opens the system share sheet. The file can hold a child's drawings and photos. Drawings in Recently Deleted are left out. The file is plain JSON and is not encrypted. Once it is handed to the share sheet, the grown-up decides where it goes; it can leave the device if it is sent to someone or saved to a synced folder such as iCloud Drive or Google Drive. TraceBuddy can't change or delete that file later, and Clear all doesn't reach it.
+
+Restoring starts with a file the grown-up chooses, a review of what it holds, a hold and a final decision. The original file stays where it was. A restore can:
+
+- add drawings that aren't on this device, including one removed for good if the backup still has it;
+- replace a drawing here with the backup's newer version. The newer version can change which photos the drawing uses: a photo sticker that isn't in it goes, and TraceBuddy then tries to remove that photo's private file if no other drawing uses it. If that removal fails, the file can stay on the device until a later cleanup removes it. That drawing is skipped when the newer version would drop its paper photo, or when one of its photos can't be checked in the backup and the photo here isn't known to be lost. Other drawings in the backup can still restore;
+- repair a drawing here whose photo is missing, when the backup has a readable copy of that photo.
+
+A drawing that is in Recently Deleted on this device is skipped, and the app says so. Restoring the same file twice does not add a second copy.
+
+### Clear all local work (native 2.0 interface)
+
+In Grown-ups, after the grown-up check and two confirmations, Clear all removes TraceBuddy's drawings, photos, words, setup, preferences, Recently Deleted and repair items, previews and the reef on this device. It can't be undone. It also cancels any backup, share, print or Save to Photos that is still waiting for approval.
+
+Clear all can finish with two things left on the device. The app says so each time:
+
+- **Repair files the device won't erase.** TraceBuddy moves them out of its live folders, where it can't open them, and tries to remove them again each time it opens.
+- **Cached photo previews.** If the app can't clear every one, deleting the app removes that cache.
+
+Clear all also leaves these alone:
+
+- Copies already saved to Photos, backup files, shared files and prints stay where they went. A share sheet that is still open may lose access to TraceBuddy's copy.
+- Device backups such as iCloud or Google backups follow the device's settings.
+- Camera and Photos permissions stay the same.
+
+When a clear doesn't finish:
+
+- **"Clear all couldn't start":** nothing was removed. The work is still there. Free some space and run Clear all again.
+- **The app closes right after the final confirmation, before the clear is recorded:** nothing is removed, and nothing resumes. The drawings are still there when the app opens again. A grown-up has to run Clear all again.
+- **The app closes after the clear is recorded:** the app holds local work on "Local work is on hold" and tries to finish the clear when it opens again, or when a grown-up chooses Try again. If the device keeps failing, the app stays on hold and the work stays hidden until a try succeeds.
+
+### Reef and paper review (internal builds only)
+
+The reef and paper review are trials. Production builds turn both off, and only internal builds that opt in show them. The reef keeps a reference to up to two saved drawings on the device; it holds no extra copy of the picture. Clear all empties it.
+
+Paper review opens only where the iOS review module and the native camera coordinator are both in the build. It isn't available on Android, even in a build that turns it on, and Grown-ups only mentions it where it can open. Camera permission and missing camera hardware are handled inside the review once it opens. It lets a grown-up photograph a paper drawing and check a crop of the page. Starting needs a deliberate hold or the accessible action, then the grown-up question; the crop needs a second grown-up decision. The photo and its previews stay in memory in native code. They are not saved to the device, Photos or TraceBuddy's storage. Retake, cancel, finishing, leaving the app or an interruption erases them. This is separate from Snap your drawing in the ordinary paper flow, which saves a still photo in My drawings only when Keep it is chosen.
 
 ## Permissions
 
