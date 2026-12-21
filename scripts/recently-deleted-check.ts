@@ -1856,6 +1856,39 @@ await test('#108, #109: marks-only restore makes a picture of a lesson that move
   assert.equal(divergedMsg.detail, 'Each one has marks the other doesn’t, so both are kept. To bring this one back, delete Fish in My drawings, then restore this one. The one you delete will wait here in Recently Deleted.')
 })
 
+await test('#167 (from #186 round 2): 1.x clearPracticeStrokes resets clearingGenerationRef in finally even if a post-delete callback throws', async () => {
+  const ref = <T,>(current: T) => ({ current })
+  const env = nativeEnv()
+  const page = picture([1])
+  await saveDrawing(env, page)
+  const strokesRef = ref([ink(1)])
+  const clearingGenerationRef = ref<number | null>(null)
+  const bindings: Record<string, unknown> = {
+    previousWorkStorage: env.native.previousWorkStorage, queuePreviousWorkWrite: env.native.previousWorkStorage.queuePreviousWorkWrite,
+    drawingSignature, isLibraryReplayRepairError, isWorthKeeping: drawingWork.isWorthKeeping,
+    isStoredUploadedImageUri: () => false, storedUploadedImageUrisFromSession: () => [], storedUploadedImageUrisFromStickers: () => [],
+    cleanupUploadedImageIfUnused: async () => undefined, cleanupStoredImageUrisIfUnusedBestEffort: () => undefined, activeStoredImageUris: new Set(),
+    sessionIdRef: ref(page.sessionId), sessionCreatedAtRef: ref(page.createdAt),
+    stampRef: ref(undefined), finishedAtRef: ref(undefined), canvasSizeRef: ref({ width: 1000, height: 1000 }),
+    sessionTitle: page.title, practiceSource: page.source, guideOpacity: 0.24, guideOnTop: true, markerColor: '#18243A', markerWidth: 9, brushToolId: 'marker',
+    practiceStrokesRef: strokesRef, stickersRef: ref([]), touchOwnerRef: ref(null), drawingActiveRef: ref(false),
+    materializeActivePracticeStroke: () => null, activePathRef: ref(''), activePointsRef: ref([]), activePointCountRef: ref(0), lastPointRef: ref(null),
+    cancelActivePathUpdate: () => undefined, setActivePath: () => undefined, setActiveStrokeRender: () => undefined, setPracticeStrokes: () => undefined,
+    setStickers: () => undefined, setStamp: () => undefined, setSelectedStickerId: () => undefined, setPhotoSessionId: () => undefined,
+    setSaveStatus: () => undefined, setKeepsakeDate: () => undefined,
+    saveRequestRef: ref(0), saveGenerationRef: ref(0), clearingGenerationRef, workOperationGeneration: 0, isWorkOperationCurrent: () => true,
+    persistedSessionRef: ref(true), savedStickerUrisRef: ref([]), lastSavedSignatureRef: ref(''), rememberPendingImageCleanup: () => undefined,
+    createPracticeSessionId: () => { throw new Error('unexpected post-delete failure') },
+    onSessionDeleted: () => undefined,
+    savePracticeSessionNow: async () => false,
+  }
+  Object.assign(bindings, moduleFunctions(['deletePreviousWorkSession', 'removalProblem', 'approvedWorkSignature', 'ApprovedWorkChangedError'], bindings))
+  bindings.snapshotPracticeSession = callback('snapshotPracticeSession', bindings)
+  const clearPracticeStrokes = callback('clearPracticeStrokes', bindings) as (p: SavedPracticeSession, s: SavedPracticeSession | null, approved: () => boolean) => Promise<string>
+  await assert.rejects(clearPracticeStrokes(page, page, () => true), /unexpected post-delete failure/)
+  assert.equal(clearingGenerationRef.current, null, 'clearingGenerationRef is cleared by finally on unexpected throw')
+})
+
 if (failed.length) {
   console.error(`Recently Deleted: ${failed.length} failed, ${passed.length} passed\n${failed.map((line) => `- ${line}`).join('\n')}`)
   process.exit(1)

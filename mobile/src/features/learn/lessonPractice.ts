@@ -12,8 +12,11 @@ import { theme } from '../../ui/theme'
 
 const lessonSessionPrefix = 'lesson:'
 
-export function lessonDestination(lesson: DrawingLessonMetadata) {
-  return { pathname: '/learn/[level]/[id]' as const, params: { level: lesson.level, id: lesson.pictureId } }
+export function lessonDestination(lesson: DrawingLessonMetadata, options?: { cards?: boolean }) {
+  return {
+    pathname: '/learn/[level]/[id]' as const,
+    params: { level: lesson.level, id: lesson.pictureId, ...(options?.cards ? { cards: '1' as const } : {}) },
+  }
 }
 
 export function lessonSessionId(lesson: Pick<DrawingLessonMetadata, 'id'>) {

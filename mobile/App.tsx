@@ -3206,44 +3206,45 @@ function PracticeScreen({
     const isApproved = (now: SavedPracticeSession | null) => isSamePage() && [null, stored, page].some((known) => approvedWorkSignature(now) === approvedWorkSignature(known))
     const removedStickerUris = storedUploadedImageUrisFromStickers(page.stickers)
     const preservedGuideUris = [practiceSource.uploadedImage?.uri].filter((uri): uri is string => Boolean(uri))
-    let removed: { imageCleanupPending: boolean; pendingImageUris: string[] }
     try {
-      removed = await deletePreviousWorkSession(page.sessionId, preservedGuideUris, isCurrent, { session: page, reason: 'start-over', isApproved })
-    } catch (error) {
-      endClearing()
-      // This clear stopped any save that was waiting, and any that began since, so the marks on the page are saved again.
-      // Not over a stored drawing that someone else changed: that stays until the next edit here, and the page says it
-      // isn't saved.
-      if (generation === saveGenerationRef.current) {
-        if (error instanceof ApprovedWorkChangedError && isSamePage()) setSaveStatus('error')
-        else void savePracticeSessionNow()
+      let removed: { imageCleanupPending: boolean; pendingImageUris: string[] }
+      try {
+        removed = await deletePreviousWorkSession(page.sessionId, preservedGuideUris, isCurrent, { session: page, reason: 'start-over', isApproved })
+      } catch (error) {
+        endClearing()
+        // This clear stopped any save that was waiting, and any that began since, so the marks on the page are saved again.
+        // Not over a stored drawing that someone else changed: that stays until the next edit here, and the page says it
+        // isn't saved.
+        if (generation === saveGenerationRef.current) {
+          if (error instanceof ApprovedWorkChangedError && isSamePage()) setSaveStatus('error')
+          else void savePracticeSessionNow()
+        }
+        return removalProblem(error)
       }
-      return removalProblem(error)
-    }
-    if (generation !== saveGenerationRef.current) {
+      if (generation !== saveGenerationRef.current) return 'done'
+      if (removed.imageCleanupPending) rememberPendingImageCleanup(removed.pendingImageUris)
+      if (removedStickerUris.length > 0) cleanupStoredImageUrisIfUnusedBestEffort(removedStickerUris)
+      practiceStrokesRef.current = []
+      stickersRef.current = []
+      setPracticeStrokes([])
+      setStickers([])
+      stampRef.current = undefined
+      setStamp(undefined)
+      finishedAtRef.current = undefined
+      setSelectedStickerId(null)
+      persistedSessionRef.current = false
+      sessionIdRef.current = createPracticeSessionId()
+      setPhotoSessionId(sessionIdRef.current)
+      sessionCreatedAtRef.current = new Date().toISOString()
+      savedStickerUrisRef.current = []
+      lastSavedSignatureRef.current = ''
       endClearing()
+      setSaveStatus('saved')
+      onSessionDeleted(page.sessionId)
       return 'done'
+    } finally {
+      endClearing()
     }
-    if (removed.imageCleanupPending) rememberPendingImageCleanup(removed.pendingImageUris)
-    if (removedStickerUris.length > 0) cleanupStoredImageUrisIfUnusedBestEffort(removedStickerUris)
-    practiceStrokesRef.current = []
-    stickersRef.current = []
-    setPracticeStrokes([])
-    setStickers([])
-    stampRef.current = undefined
-    setStamp(undefined)
-    finishedAtRef.current = undefined
-    setSelectedStickerId(null)
-    persistedSessionRef.current = false
-    sessionIdRef.current = createPracticeSessionId()
-    setPhotoSessionId(sessionIdRef.current)
-    sessionCreatedAtRef.current = new Date().toISOString()
-    savedStickerUrisRef.current = []
-    lastSavedSignatureRef.current = ''
-    endClearing()
-    setSaveStatus('saved')
-    onSessionDeleted(page.sessionId)
-    return 'done'
   }, [isWorkOperationCurrent, onSessionDeleted, practiceSource.uploadedImage?.uri, rememberPendingImageCleanup, savePracticeSessionNow, snapshotPracticeSession, workOperationGeneration])
 
   /** Clear drawing's grown-up check. The stroke in progress is finished first, so it is part of what goes. */

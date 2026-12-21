@@ -2,6 +2,7 @@ import { StackActions } from 'expo-router/build/react-navigation/routers'
 
 import { drawingLessonForPicture } from '../../../../shared/lessons/drawingLessons'
 import type { Picture } from '../../data/catalog'
+import { liveDrawingSession } from '../draw/liveDrawingSession'
 import { lessonDestination, lessonSessionId } from '../learn/lessonPractice'
 import { drawInsteadAction } from './drawInstead'
 import type { AppStack } from './drawInstead'
@@ -24,9 +25,15 @@ export function cameraFreePlan(appStack: AppStack | undefined, params: PaperPara
   const draw = drawInsteadAction(appStack, params)
   const lesson = drawingLessonForPicture(picture.id, picture.level)
   if (!lesson) return { draw, steps: { kind: 'none' as const } }
-  const below = appStack?.routes[appStack.index - 1]?.params as { sessionId?: unknown; fresh?: unknown } | undefined
-  // Start fresh opens a new drawing under the lesson's ID, so the lesson can't start it over.
-  if (draw.kind === 'back' && below?.sessionId === lessonSessionId(lesson) && below.fresh !== '1') return { draw, steps: { kind: 'used' as const } }
-  const { pathname, params: lessonParams } = lessonDestination(lesson)
+  const belowRoute = appStack?.routes[appStack.index - 1]
+  const below = belowRoute?.params as { sessionId?: unknown; fresh?: unknown } | undefined
+  const liveSessionId = liveDrawingSession(belowRoute?.key)
+  const activeSessionId = liveSessionId ?? below?.sessionId
+  // Start fresh opens a new drawing under the lesson's ID, and Save a copy switches the live drawing to a new
+  // sessionId without remounting the draw route, so in either case the lesson can't start it over.
+  if (draw.kind === 'back' && activeSessionId === lessonSessionId(lesson) && (liveSessionId !== undefined || below?.fresh !== '1')) {
+    return { draw, steps: { kind: 'used' as const } }
+  }
+  const { pathname, params: lessonParams } = lessonDestination(lesson, { cards: true })
   return { draw, steps: { kind: 'open' as const, action: StackActions.replace(pathname.slice(1), lessonParams) } }
 }

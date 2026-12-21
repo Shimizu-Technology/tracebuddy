@@ -1000,7 +1000,7 @@ await check('DrawScreen on a paper copy shows copy title, omits guide/paper opti
     stubbedModules({
       react: React, 'react/jsx-runtime': jsxRuntime,
       'react-native': { ...native, useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }), Platform: { OS: 'ios' }, AppState: { addEventListener: () => ({ remove() {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) } },
-      'expo-router': { useLocalSearchParams: () => params, useNavigation: () => ({}), useFocusEffect: () => undefined, router: { push() {} } },
+      'expo-router': { useLocalSearchParams: () => params, useNavigation: () => ({}), useRoute: () => ({ key: 'draw-stub' }), useFocusEffect: () => undefined, router: { push() {} } },
       'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
       'react-native-gesture-handler': { Gesture: { Pan: () => ({ activeOffsetY: () => ({ failOffsetX: () => ({ onEnd: () => ({}) }) }) }) } },
       '../../data/usePictureLine': { usePictureLine: () => ({ status: 'ready', xml: '' }) },

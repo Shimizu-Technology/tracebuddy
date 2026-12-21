@@ -6,12 +6,24 @@
  */
 const written = new WeakMap<Map<string, string>, Map<string, { value: string; time: number }>>()
 let writes = 1_767_225_600
+let timeSource: (() => number) | undefined
+
+/** Lets tests supply whole-second or rolled-back file modification times instead of always incrementing. */
+export function setFileTimeSource(source?: () => number) {
+  timeSource = source
+}
+
+function nextWriteTime() {
+  if (timeSource) return timeSource()
+  return writes += 1
+}
+
 function timesOf(files: Map<string, string>) {
   if (!written.has(files)) written.set(files, new Map())
   return written.get(files)!
 }
 export function noteWrite(files: Map<string, string>, uri: string) {
-  timesOf(files).set(uri, { value: files.get(uri)!, time: writes += 1 })
+  timesOf(files).set(uri, { value: files.get(uri)!, time: nextWriteTime() })
 }
 export function modificationTime(files: Map<string, string>, uri: string) {
   if (timesOf(files).get(uri)?.value !== files.get(uri)) noteWrite(files, uri)

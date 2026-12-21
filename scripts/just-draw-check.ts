@@ -18,6 +18,7 @@ import { buildDrawingBackup, parseDrawingBackup } from '../mobile/src/data/drawi
 import * as drawingSession from '../mobile/src/data/drawingSession.ts'
 import { drawingCopy, hasDrawingContent, isUntouchedBlankDrawing, newDrawing } from '../mobile/src/data/drawingSession.ts'
 import { parseLessonProgress } from '../mobile/src/data/lessonAttempts.ts'
+import { LibraryReplayRepairError } from '../mobile/src/data/libraryReplay.ts'
 import { createPictureLineCache } from '../mobile/src/data/pictureLineModel.ts'
 import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup.ts'
 import { drawingFromPracticeSource } from '../mobile/src/data/practiceSource.ts'
@@ -1472,6 +1473,135 @@ await check('emptying a copied blank page deletes only the copy and leaves the o
     assert.equal(disk.files.size, 1, 'only the copy is deleted')
     assert.equal(await relaunchRead(io, copyId), null, 'the copy is gone from disk')
     assert.deepEqual(plainStrokes((await relaunchRead(io, initial.sessionId))?.strokes), [sampleDot, secondStroke], 'the original slot stays intact')
+    editor.unmount()
+  }
+})
+
+// 17. #167 (CodeRabbit on #153): double failure in deleteSessionInQueue (remove rejects AND read-back fails transiently).
+await check('failed discard with transient read-back error keeps lease when file survived, and reports deleted when file was actually removed', async () => {
+  // Case A: remove fails BEFORE deleting the file, and the read-back check also fails transiently.
+  // The lease must NOT be revoked, so a subsequent Redo save succeeds instead of showing a false changed-elsewhere alert.
+  {
+    const { disk, io } = createDisk()
+    const { library } = openLibrary(io)
+    const initial = newDrawing(blankSourceFixture)
+    const editor = mountEditor(library, initial, false)
+    editor.view.change((s) => ({ ...s, strokes: [sampleDot] }))
+    editor.render()
+    assert.equal(await editor.view.save(), 'saved')
+
+    editor.view.undoStroke()
+    editor.render()
+    assert.equal(editor.view.session.strokes.length, 0)
+
+    let failedRemove = false
+    disk.before = async (op) => {
+      if (op === 'remove') {
+        failedRemove = true
+        throw new Error('transient remove error')
+      }
+      if (op === 'read' && failedRemove) throw new Error('transient read-back error')
+    }
+    assert.equal(await editor.view.saveLatest('leave'), 'failed', 'double failure fails discard without losing editor state')
+    editor.view.release()
+    disk.before = async () => undefined
+    assert.equal(disk.files.size, 1, 'the drawing file survived on disk')
+
+    editor.view.redoStroke()
+    editor.render()
+    assert.equal(await editor.view.saveLatest('leave'), 'saved', 'Redo save succeeds cleanly (no false changed-elsewhere notice)')
+    assert.equal(editor.render().changedElsewhere, false)
+    editor.unmount()
+  }
+
+  // Case B: remove ACTUALLY deletes the file before rejecting, and read-back also fails transiently.
+  // Once reads recover, the next save/check still detects the missing file as deleted (never silently revives it).
+  {
+    const { disk, io } = createDisk()
+    const { library } = openLibrary(io)
+    const initial = newDrawing(blankSourceFixture)
+    const editor = mountEditor(library, initial, false)
+    editor.view.change((s) => ({ ...s, strokes: [sampleDot] }))
+    editor.render()
+    assert.equal(await editor.view.save(), 'saved')
+
+    editor.view.undoStroke()
+    editor.render()
+
+    let removedAndFailed = false
+    disk.before = async (op, name) => {
+      if (op === 'remove' && disk.files.has(name)) {
+        disk.files.delete(name) // The file really left disk before the error was reported.
+        removedAndFailed = true
+        throw new Error('post-unlink error')
+      }
+      if (op === 'read' && removedAndFailed) throw new Error('transient read-back error')
+    }
+    assert.equal(await editor.view.saveLatest('leave'), 'failed')
+    editor.view.release()
+    disk.before = async () => undefined
+    assert.equal(disk.files.size, 0, 'the drawing file was actually removed')
+
+    editor.view.redoStroke()
+    editor.render()
+    assert.equal(await editor.view.saveLatest('leave'), 'deleted', 'a genuine removal is still detected as deleted once reads recover')
+    editor.unmount()
+  }
+
+  // Case C: remove fails leaving corrupt bytes on disk -> read-back throws UnreadableDrawingRecordError -> lease IS revoked.
+  {
+    const { disk, io } = createDisk()
+    const { library } = openLibrary(io)
+    const initial = newDrawing(blankSourceFixture)
+    const editor = mountEditor(library, initial, false)
+    editor.view.change((s) => ({ ...s, strokes: [sampleDot] }))
+    editor.render()
+    assert.equal(await editor.view.save(), 'saved')
+    const before = (await library.readDrawing(initial.sessionId))!
+    const lease = library.openDrawingLease(initial.sessionId, before)
+
+    disk.before = async (op, name) => {
+      if (op === 'remove' && disk.files.has(name)) {
+        disk.files.set(name, '{corrupt')
+        throw new Error('corrupt partial remove')
+      }
+    }
+    await assert.rejects(library.deleteLeasedDrawing(lease, () => true))
+    disk.before = async () => undefined
+    // Even if identical bytes were later restored, the lease was revoked by the corrupt read-back.
+    for (const key of disk.files.keys()) disk.files.set(key, JSON.stringify(before))
+    assert.equal(await library.checkDrawing(lease), 'changed', 'corrupt read-back revokes the lease')
+    editor.unmount()
+  }
+
+  // Case D (PR #234 review finding 3): when delete fails with insufficient-space AND read-back fails transiently,
+  // deleteSessionInQueue throws the delete's original insufficient-space error (not the read-back error) and keeps the lease.
+  {
+    const { disk, io } = createDisk()
+    const { library } = openLibrary(io)
+    const initial = newDrawing(blankSourceFixture)
+    const editor = mountEditor(library, initial, false)
+    editor.view.change((s) => ({ ...s, strokes: [sampleDot] }))
+    editor.render()
+    assert.equal(await editor.view.save(), 'saved')
+    const before = (await library.readDrawing(initial.sessionId))!
+    const lease = library.openDrawingLease(initial.sessionId, before)
+
+    let failedRemove = false
+    disk.before = async (op) => {
+      if (op === 'remove') {
+        failedRemove = true
+        throw new LibraryReplayRepairError('insufficient-space', 'Device full during delete')
+      }
+      if (op === 'read' && failedRemove) throw new Error('transient read-back error')
+    }
+    await assert.rejects(
+      library.deleteLeasedDrawing(lease, () => true),
+      (error: unknown) => error instanceof LibraryReplayRepairError && error.reason === 'insufficient-space',
+      'original insufficient-space error is preserved even when read-back also fails',
+    )
+    disk.before = async () => undefined
+    assert.equal(await library.checkDrawing(lease), 'saved', 'lease stays current while intact file survived')
     editor.unmount()
   }
 })

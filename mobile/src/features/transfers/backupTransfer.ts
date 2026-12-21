@@ -37,15 +37,19 @@ export function backupProblem(action: 'backup' | 'restore', error: unknown) {
   if (error instanceof DrawingRestoreNeedsConfirmation) {
     return { title: 'Confirm the restore again', detail: 'A drawing was removed from Recently Deleted. Choose the backup again to review what could come back.' }
   }
-  const blocked = isLibraryReplayRepairError(error) ? error
-    : error instanceof DrawingRestoreWriteError && isLibraryReplayRepairError(error.cause) ? error.cause : undefined
-  if (blocked) {
-    const done = error instanceof DrawingRestoreWriteError ? drawingRestoreDetails(error.result) : ''
-    return { title, detail: [done, libraryRecoveryText(blocked.reason, false).detail].filter(Boolean).join(' ') }
+  if (isLibraryReplayRepairError(error)) {
+    return { title, detail: libraryRecoveryText(error.reason, false).detail }
   }
   if (error instanceof DrawingBackupError) return { title, detail: messages[action][error.reason] }
   if (error instanceof DrawingRestoreWriteError) {
-    return { title: 'Restore stopped', detail: [drawingRestoreDetails(error.result), 'Try the same file again when there’s space on this device.'].filter(Boolean).join(' ') }
+    const done = drawingRestoreDetails(error.result)
+    const blocked = isLibraryReplayRepairError(error.cause) ? error.cause : undefined
+    const next = blocked?.reason === 'insufficient-space'
+      ? 'This device is full. Free up some space, then restore the same file again to finish.'
+      : blocked
+        ? 'We couldn’t finish checking your drawings. Wait a moment, then restore the same file again to finish.'
+        : 'Try the same file again when there’s space on this device.'
+    return { title: 'Restore stopped', detail: [done, next].filter(Boolean).join(' ') }
   }
   return { title, detail: action === 'backup'
     ? 'Check that file sharing is available and there’s space on this device, then try again.'
