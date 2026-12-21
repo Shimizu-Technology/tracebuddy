@@ -6,7 +6,7 @@ import { router, useIsFocused } from 'expo-router'
 import { StatusBar } from 'expo-status-bar'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
-import { hasTraceBuddySideFit } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
+import { hasTraceBuddyPageFinder, hasTraceBuddySideFit } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
 import type { NativeCameraFrame, TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
 import { resolvePicture } from '../../data/catalog'
 import { usePictureLine } from '../../data/usePictureLine'
@@ -18,16 +18,21 @@ import { paperTheme } from '../paper/paperTheme'
 import { useCameraAccess } from '../paper/useCameraAccess'
 import { FitCamera } from './FitCamera'
 import type { Drag } from './FitCamera'
+import { allTicked, deferral, nearFarPoints, noTicks, pageFinding } from './pageCheck'
+import type { PageTicks, Placement } from './pageCheck'
+import { deferralCopy, pageCheckTitle, pageFoundLine, pageLooking, pageProblemCopy, tickLabels } from './pageCheckCopy'
 import { CameraArt, CornerMap, SheetArt, StandArt } from './SideFitArt'
 import { cornerNames, problemCopy } from './sideFitCopy'
 import { cameraLongOverShort, frameRect, loupe, loupeCenter, pageSize, shownFrame, spareCorner, typicalFieldOfView } from './sideFitGeometry'
 import { sideFitLayout } from './sideFitLayout'
-import { draftProblem, fittedCorners, flipPicture, needsCamera, previousStep, setCorner, setSize, shownStep, stepDraftFade, turnPage, undoCorner } from './sideFitModel'
+import { draftProblem, fittedCorners, flipPicture, lookAgain, markByHand, needsCamera, previousStep, setCorner, setSize, setView, shownStep, stepDraftFade, takeFoundPage, turnPage, undoCorner } from './sideFitModel'
 import type { DraftProblem, PageView, SideFitDraft, SideFitView } from './sideFitModel'
-import { Action, Choice, FadeRow, HoldStill, Notice, Panel, ViewChoice } from './SideFitPanel'
+import { Action, Choice, FadeRow, HoldStill, Notice, Panel, Tick, ViewChoice } from './SideFitPanel'
 import { standHeight } from './sideFitPose'
+import { sideFitMode, sideFitModeTitle } from './traceMode'
 import { unitToFrame, uprightPage } from './uprightGeometry'
 import { useFitReport } from './useFitReport'
+import { usePageCheck } from './usePageCheck'
 import { useSideFit } from './useSideFit'
 import { useScreenReader, useSpoken } from './useSpoken'
 import { useUpright } from './useUpright'
@@ -35,6 +40,14 @@ import { readOutlines } from './warpSvg'
 
 const keepAwakeTag = 'tracebuddy-side-fit'
 const fish = { id: 'fish', level: 'simple' }
+
+/** The same sheet with near and far the other way round. */
+const swapNearFar = (placement: Placement): Placement => ({ ...placement, corners: [placement.corners[2], placement.corners[3], placement.corners[0], placement.corners[1]] })
+
+/** What the grown-up confirmed so far, and for which sheet: `key` names one placement of one look (confirmingKey). */
+type Confirming = { key: string | null; swapped: boolean; ticks: PageTicks }
+const notConfirming: Confirming = { key: null, swapped: false, ticks: noTicks }
+const confirmingKey = (request: number, placement: Placement) => `${request}:${placement.id}`
 
 function leave() {
   if (router.canGoBack()) router.back()
@@ -87,6 +100,11 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const [paused, setPaused] = useState(false)
   // Angled or Upright was tapped on this step, so say which one shows. Any other way here, the step speaks for itself.
   const [toggled, setToggled] = useState<{ view: PageView; step: string } | null>(null)
+  // The page check (#117): what the grown-up ticked, and whether they turned near and far round, for which sheet. The
+  // sheet is named by its look and its placement in that look: looks are numbered afresh for as long as this screen
+  // lives, so nothing ticked for one look can count for another.
+  const [confirming, setConfirming] = useState<Confirming>(notConfirming)
+  const [pageFinder] = useState(() => Platform.OS === 'ios' && hasTraceBuddyPageFinder())
   const focused = useIsFocused()
   // Navigation happens at most once, and never after the screen is gone: a clear that finishes after Back must not take
   // the family away from wherever they are now.
@@ -125,6 +143,25 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     const optics: SideFitView = { aspect: frame.width / frame.height, fieldOfView: report.fieldOfView || typicalFieldOfView, turn: report.turn }
     return { frame, optics }
   }, [camera.camera, report, sideways, standIn, view])
+
+  // Only the research position looks for the page; anything else is deferred to marking the corners (#117).
+  const deferred = deferral({
+    device: Platform.OS === 'ios' && Platform.isPad ? 'tablet' : 'phone', size: draft.size, orientation: draft.orientation, view: draft.view,
+    aspect: seen ? seen.optics.aspect : null, finder: standIn || pageFinder,
+  })
+  const finds = deferred === null
+  const finding = step === 'find'
+  const page = usePageCheck({ looking: finding && finds && focused && !leaving && (standIn || camera.camera === 'live'), standIn, view: seen?.optics ?? null, hand: draft.hand })
+  // The look stopped (Back, Cancel, leaving the step, resigning, the background): what was ticked for it goes too.
+  if (page.findPage === null && confirming !== notConfirming) setConfirming(notConfirming)
+  const sighted = pageFinding(page.check, { now: page.now(), turn: seen?.optics.turn })
+  const sheetKey = sighted.kind === 'found' && page.check ? confirmingKey(page.check.request, sighted.placement) : null
+  // A different sheet, or the same one moved, is checked afresh: ticks and the swap count only for the sheet they were given for.
+  const mine = sheetKey !== null && confirming.key === sheetKey
+  const swapped = mine && confirming.swapped
+  const placement = sighted.kind === 'found' ? (swapped ? swapNearFar(sighted.placement) : sighted.placement) : null
+  const ticked = mine ? confirming.ticks : noTicks
+  const nearFar = placement && nearFarPoints(placement.corners)
 
   useEffect(() => {
     if (!cameraStep) return undefined
@@ -175,11 +212,13 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     setDrag(null)
     setPaused(false)
     setRefused(null)
-    // The camera question stands in for the corner step, so Back from it goes to the stand too.
-    const before = previousStep(step === 'camera' ? 'mark' : draft.step)
+    // A found sheet is only as good as the last look: Back from it looks again.
+    if (draft.step === 'confirm' && draft.source === 'found') return update(lookAgain(draft))
+    // The camera question stands in for the camera steps, so Back from it goes to the stand too.
+    const before = previousStep(step === 'camera' ? 'find' : draft.step, finds)
     if (before) update({ ...draft, step: before })
     else leaveOnce()
-  }, [draft, leaveOnce, leaving, step, update])
+  }, [draft, finds, leaveOnce, leaving, step, update])
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -200,7 +239,21 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const chooseView = (next: PageView) => {
     setToggled({ view: next, step })
     if (next === 'upright') retry()
-    if (next !== draft.view) update({ ...draft, view: next })
+    if (next !== draft.view) update(setView(draft, next))
+  }
+  /** Use this page: only the sheet found now, all four ticked for it. */
+  const acceptPage = () => {
+    const now = pageFinding(page.check, { now: page.now(), turn: seen?.optics.turn })
+    if (now.kind !== 'found' || !page.check || confirming.key !== confirmingKey(page.check.request, now.placement) || !allTicked(confirming.ticks)) return
+    checked()
+    setConfirming(notConfirming)
+    update(takeFoundPage(draft, confirming.swapped ? swapNearFar(now.placement) : now.placement))
+  }
+  const tick = (name: keyof PageTicks, value: boolean) => {
+    if (sheetKey) setConfirming({ key: sheetKey, swapped, ticks: { ...ticked, [name]: value } })
+  }
+  const swapPage = () => {
+    if (sheetKey) setConfirming({ key: sheetKey, swapped: !swapped, ticks: { ...ticked, near: false, far: false } })
   }
   const traceFromAbove = () => {
     if (leaving) return
@@ -298,7 +351,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
         ) : null}
         {step === 'stand' ? (
           <Panel title="Stand the phone by the paper" onBack={back} largeText={largeText} padding={insets}
-            footer={<Action label="Next" onPress={() => update({ ...draft, step: 'mark' })} />}>
+            footer={<Action label="Next" onPress={() => update({ ...draft, step: finds ? 'find' : 'mark' })} />}>
             {unsaved}
             <View style={styles.art}><StandArt width={artWidth} hand={draft.hand} /></View>
             <Choice label="My child draws with" value={draft.hand} onChange={(hand) => update({ ...draft, hand })}
@@ -340,7 +393,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     <View style={[styles.split, beside ? styles.beside : null, { paddingTop: beside ? 0 : insets.top, paddingLeft: beside ? insets.left : 0 }]}>
       <StatusBar style="light" animated />
       <FitCamera view={view} origin={{ x: beside ? insets.left : 0, y: beside ? 0 : insets.top }} seen={seen} standIn={standIn} draft={draft}
-        outlines={outlines} flagged={flagged} drag={drag} upright={uprightOn ? { page: uprightRect, showing: status === 'showing' } : null} paused={frozen} topInset={topInset}
+        outlines={outlines} flagged={flagged} drag={drag} found={placement && nearFar ? { corners: placement.corners, ...nearFar } : null} upright={uprightOn ? { page: uprightRect, showing: status === 'showing' } : null} paused={frozen} topInset={topInset}
         onDrag={setDrag} onCorner={placeCorner}>
         {!standIn && camera.cameraOn ? (
           <PaperCamera
@@ -361,7 +414,10 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             }}
             onCameraReady={ignore}
             onMountError={camera.onMountError}
-            sideFit={{ holdFocus: draft.corners.length > 0 || drag !== null, loupe: nativeLoupe, upright: nativeUpright, frozen, onCameraFrame: cameraFrame, onUprightState }}
+            sideFit={{
+              holdFocus: !finding && (draft.corners.length > 0 || drag !== null), loupe: nativeLoupe, upright: nativeUpright, frozen, findPage: page.findPage,
+              onCameraFrame: cameraFrame, onUprightState, onPageSighting: page.onPageSighting,
+            }}
           />
         ) : null}
         {!seen && !cameraFailed ? <View style={styles.waiting}><Text style={styles.onCamera}>Starting the camera…</Text></View> : null}
@@ -381,6 +437,33 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
           <Panel title="The camera didn’t start" onBack={back} largeText={largeText} padding={padding}
             footer={<Action label="Try again" onPress={camera.retry} />}>
             <Text>Close other camera apps and try again.{next > 0 ? ' Your corners are still here.' : ''}</Text>
+          </Panel>
+        ) : step === 'find' ? (
+          <Panel title={pageCheckTitle} onBack={back} largeText={largeText} padding={padding}
+            footer={(
+              <>
+                {finds ? <Action label="Use this page" disabled={!placement || !allTicked(ticked) || clearing} onPress={acceptPage} /> : null}
+                <Action label="Mark the corners myself" quiet={finds} onPress={() => update(markByHand(draft, placement))} />
+                <Action label="Cancel" quiet disabled={clearing} onPress={cancel} />
+              </>
+            )}>
+            {unsaved}
+            {uncleared}
+            {deferred ? <Notice title="Finding the page isn’t ready here" line={deferralCopy[deferred]} />
+              : sighted.kind === 'problem' ? <Notice {...pageProblemCopy[sighted.problem]} />
+              : sighted.kind === 'looking' ? <Text>{pageLooking}</Text> : null}
+            {placement ? (
+              <>
+                <Text>{pageFoundLine}</Text>
+                <Tick label={tickLabels.size} checked={ticked.size} onChange={(value) => tick('size', value)} />
+                <Tick label={tickLabels.tall} checked={ticked.tall} onChange={(value) => tick('tall', value)} />
+                <Tick label={tickLabels.near} checked={ticked.near} onChange={(value) => tick('near', value)} />
+                <Tick label={tickLabels.far} checked={ticked.far} onChange={(value) => tick('far', value)} />
+                <Action label="Swap near and far" quiet onPress={swapPage} />
+              </>
+            ) : null}
+            {finds ? <Text>If the paper isn’t Letter, or doesn’t stand tall, tap Mark the corners myself.</Text> : null}
+            {finds && standIn ? <Text>This page is a drawing. The live page check needs the camera on an iPhone.</Text> : null}
           </Panel>
         ) : step === 'mark' ? (
           <Panel title={next < 4 ? `Mark corner ${next + 1}, ${cornerNames[next]}` : 'All four corners'} onBack={back} largeText={largeText} padding={padding}
@@ -425,6 +508,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             {viewChoice}
             <Text>
               {fit.returning ? 'If the paper or phone moved, tap Refit. ' : ''}
+              {draft.source === 'found' ? 'You checked the page the app found. ' : ''}
               {uprightOn ? 'The paper should fill the picture. To move a corner, choose Angled.' : 'Drag any corner to fix it.'}
             </Text>
             {paperChoice}
@@ -449,7 +533,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             {fromAbove}
           </Panel>
         ) : (
-          <Panel title="Keep the paper and phone still" onBack={back} largeText={largeText} actionsFirst padding={padding}
+          <Panel title={sideFitModeTitle[sideFitMode(draft, { current: false })]} onBack={back} largeText={largeText} actionsFirst padding={padding}
             footer={(
               <>
                 <Action label="Pause" disabled={!pictureReady || clearing} onPress={() => setPaused(true)} />

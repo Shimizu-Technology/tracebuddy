@@ -65,6 +65,18 @@ export type NativeUpright = {
 /** waiting: no page on screen yet, or not while the camera is hidden. failed: it can't be drawn; ask for none, then again. */
 export type NativeUprightState = 'waiting' | 'showing' | 'failed';
 
+/**
+ * One look for the sheet (#117): every rectangle the camera saw in one frame, as numbers only. Each quad is
+ * x0, y0, … x3, y3, clockwise from the top left of the whole picture as it is shown, 0 to 1.
+ */
+export type NativePageSighting = {
+  request: number;
+  quads: readonly (readonly number[])[];
+  turn: NativeCameraFrame['turn'];
+  /** From the frame's capture to the sighting being ready. */
+  ageMs: number;
+};
+
 export type NativeCameraPhoto = { uri: string; width: number; height: number };
 
 export type TraceBuddyCameraHandle = {
@@ -99,6 +111,9 @@ export type TraceBuddyCameraViewProps = {
   upright?: NativeUpright | null;
   /** With framing 'fit': keep the last picture on screen. The camera goes on underneath. */
   frozen?: boolean;
+  /** With framing 'fit': look for the sheet under this request, or nil to stop (#117). */
+  findPage?: number | null;
+  onPageSighting?: (event: { nativeEvent: NativePageSighting }) => void;
   /** Only while `upright` is set. */
   onUprightState?: (event: { nativeEvent: { state: NativeUprightState } }) => void;
   onCameraFrame?: (event: { nativeEvent: NativeCameraFrame }) => void;

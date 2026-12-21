@@ -3,19 +3,25 @@ import Metal
 import QuartzCore
 import UIKit
 
-/// The side fit's frames: the session has one frame output, and the loupe and the upright page both draw from it.
+/// The side fit's frames: the session has one frame output, and the loupe, the upright page and the page finder (#117)
+/// all draw from it.
 final class TraceBuddySideFitFrames: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
   let loupe: TraceBuddyLoupe
   let upright: TraceBuddyUprightFeed
+  let finder: TraceBuddyPageFinder
 
-  init(loupe: TraceBuddyLoupe, upright: TraceBuddyUprightFeed) {
+  init(loupe: TraceBuddyLoupe, upright: TraceBuddyUprightFeed, finder: TraceBuddyPageFinder) {
     self.loupe = loupe
     self.upright = upright
+    self.finder = finder
   }
 
   func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-    loupe.frame(sampleBuffer)
+    // The loupe takes the frame last: the turn is read from the connection first, so a reconfiguration during the
+    // loupe's work can't tag this frame with a later turn (#182).
+    defer { loupe.frame(sampleBuffer) }
     upright.offer(sampleBuffer, turn: connection.videoOrientation)
+    finder.offer(sampleBuffer, turn: connection.videoOrientation)
   }
 }
 
@@ -173,11 +179,12 @@ final class TraceBuddyUprightView: UIView {
     watch()
   }
 
-  private func leaveScreen() {
+  private func leaveScreen(failing: Bool = false) {
     showing += 1
     live = false
-    // Kept while paused, for the page coming back; let go once the camera's frames are gone.
-    pipeline.close(keepLast: frozen && visible)
+    // Kept while paused, for the page coming back; let go once the camera's frames are gone, and when no page is asked
+    // for or it failed (#182).
+    pipeline.close(keepLast: traceBuddyUprightKeepsLast(frozen: frozen, visible: visible, page: page != nil, failed: failing || state == .failed))
     isHidden = true
     cover.isHidden = false
   }
@@ -233,7 +240,7 @@ final class TraceBuddyUprightView: UIView {
   }
 
   private func fail() {
-    leaveScreen()
+    leaveScreen(failing: true)
     report(.failed)
   }
 

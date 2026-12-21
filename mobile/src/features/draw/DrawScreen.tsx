@@ -432,7 +432,7 @@ function ActiveDrawing({
       if (settled.kind === 'failed') alertSaveFailure(finish)
       if (settled.kind === 'confirmed') {
         returningFromDone.current = session.sessionId
-        router.push({ pathname: '/done', params: { sessionId: session.sessionId, confirm: settled.token } })
+        router.push({ pathname: '/done', params: { sessionId: session.sessionId } })
       }
       return outcome
     }).then((outcome) => {

@@ -21,6 +21,9 @@ import {
   createFinishSaveFlow,
   doneSheetLayout,
   finishDestinationPresentation,
+  savedDrawingOnlyAnnouncement,
+  savedDrawingOnlyDetail,
+  savedDrawingOnlyText,
   savedToMyDrawingsAnnouncement,
   savedToMyDrawingsText,
   stampFailureFeedback,
@@ -32,6 +35,7 @@ import { drawingPhotoItem } from '../mobile/src/features/photos/exportRevision.t
 import { createPhotoSession } from '../mobile/src/features/photos/photoSession.ts'
 import { theme } from '../mobile/src/ui/theme.ts'
 import {
+  asyncStorage,
   blank,
   createDisk,
   deferred,
@@ -39,10 +43,15 @@ import {
   openLibrary,
   relaunchRead,
   replacement,
+  savedDrawing,
   settle,
   strokesOf,
 } from './native-draw-save-fixtures.ts'
+import { legacyPracticeAutosavePrefix } from '../mobile/src/data/storageKeys.ts'
+import { lessonRestoreOperationPrefix } from '../mobile/src/data/lessonRestoreReplay.ts'
+import { safeReplayOperationId } from '../mobile/src/data/libraryReplay.ts'
 import { createHookRuntime, loadHookModule } from './paper-hook-harness.ts'
+import { nativeEnv, replayRoot } from './native-storage-fakes.ts'
 
 const passed: string[] = []
 const failed: string[] = []
@@ -143,7 +152,10 @@ await check('save then confirm shows saving state, persists finishedAt, and open
   assert.deepEqual(states, ['saving:Saving…', 'confirmed:Done'])
   const pushes = events.filter((e) => e.startsWith('push:'))
   assert.equal(pushes.length, 1, 'opens /done exactly once')
-  assert.ok(pushes[0].includes('"/done"') && pushes[0].includes('"confirm":'), 'passes confirmation token to /done')
+  assert.ok(pushes[0].includes('"/done"') && pushes[0].includes(`"sessionId":"${initial.sessionId}"`), 'passes sessionId to /done')
+  assert.equal(pushes[0].includes('"confirm"'), false, 'does not pass leftover confirm route parameter')
+  const doneSheetSource = readFileSync(new URL('../mobile/src/features/done/DoneSheet.tsx', import.meta.url), 'utf8')
+  assert.doesNotMatch(doneSheetSource, /confirm\?:\s*string/, 'DoneSheet does not declare leftover confirm route parameter')
   const saved = await relaunchRead(io, initial.sessionId)
   assert.ok(saved?.finishedAt, 'finishedAt is persisted on disk')
   assert.deepEqual(strokesOf(saved), [1], 'strokes are persisted on disk')
@@ -505,6 +517,59 @@ await check('repeated Done deduplicates in-flight taps, ignores stale attempts, 
     assert.equal(staleFlow.snapshot().confirmedAttemptId, null, 'stale attempt never confirms')
     staleEditor.unmount()
   }
+
+  // 4f. Stale finish attempt coming back 'deleted' after unmount skips afterDelete and never calls goBack.
+  {
+    const { disk: delDisk, io: delIo } = createDisk()
+    const { library: delLib } = openLibrary(delIo)
+    const seeded = await savedDrawing(delLib)
+    const delEditor = mountEditor(delLib, seeded, true)
+    delEditor.stroke('bb')
+    delEditor.render()
+
+    const delGate = deferred()
+    let pausedOnce = false
+    delDisk.before = async (op) => {
+      if (!pausedOnce && op === 'read') {
+        pausedOnce = true
+        await delGate.promise
+      }
+    }
+
+    const delFlow = createFinishSaveFlow()
+    const delEvents: string[] = []
+    const delMod = { exports: {} as { finish?: () => void } }
+    runInNewContext(loadDrawScreenFinish(), {
+      module: delMod,
+      exports: delMod.exports,
+      Date,
+      ...delEditor.view,
+      running: { current: false },
+      returningFromDone: delEditor.done,
+      finishFlow: delFlow,
+      setBusy: () => undefined,
+      alertSaveFailure: () => delEvents.push('alertSaveFailure'),
+      alertChangedElsewhere: () => delEvents.push('changed'),
+      copyHere: () => undefined,
+      goBack: () => delEvents.push('goBack'),
+      navigation: { goBack: () => delEvents.push('goBack') },
+      router: { push: (target: unknown) => delEvents.push(`push:${JSON.stringify(target)}`) },
+    })
+
+    delMod.exports.finish!()
+    await settle(4)
+    assert.equal(delFlow.snapshot().phase, 'saving')
+    // Editor unmounts while the finish save is in flight, and the drawing is deleted on disk.
+    delFlow.cancel()
+    delDisk.files.clear()
+    delGate.resolve()
+    delDisk.before = async () => undefined
+    await settle(24)
+
+    assert.deepEqual(delEvents, [], 'stale finish returning deleted after unmount must not call goBack or alert')
+    assert.equal(delFlow.snapshot().phase, 'idle')
+    delEditor.unmount()
+  }
 })
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -514,7 +579,6 @@ await check('repeated Done deduplicates in-flight taps, ignores stale attempts, 
 function mountDoneSheet(options: {
   reefEnabled?: boolean
   sessionId?: string
-  confirm?: string
   reduceMotion?: boolean
   launchReduceMotion?: boolean
   liveReduceMotion?: boolean
@@ -522,12 +586,14 @@ function mountDoneSheet(options: {
   height?: number
   fontScale?: number
   readDrawing: (id: string) => Promise<SavedPracticeSession | null>
+  isDrawingListedInGallery?: (id: string) => Promise<boolean>
   saveDrawing?: (session: SavedPracticeSession, lease: unknown) => Promise<'saved' | 'deleted' | 'changed'>
   openDrawingLease?: (id: string, base: SavedPracticeSession | null) => unknown
 }) {
   let active = createHookRuntime()
   const React = new Proxy({}, { get: (_target, name) => (active.React as unknown as Record<string | symbol, unknown>)[name] })
   const announced: string[] = []
+  const announcedWithOptions: Array<{ text: string; options: unknown }> = []
   const navigated: string[] = []
   const timings: number[] = []
   const springs: number[] = []
@@ -538,6 +604,10 @@ function mountDoneSheet(options: {
 
   const AccessibilityInfo = {
     announceForAccessibility: (text: string) => announced.push(text),
+    announceForAccessibilityWithOptions: (text: string, opts: unknown) => {
+      announcedWithOptions.push({ text, options: opts })
+      announced.push(text)
+    },
     isReduceMotionEnabled: async () => liveReduceMotion,
     addEventListener: (_event: string, listener: (enabled: boolean) => void) => {
       rmListeners.add(listener)
@@ -580,7 +650,7 @@ function mountDoneSheet(options: {
         dismissTo: (to: unknown) => navigated.push(`dismissTo:${JSON.stringify(to)}`),
         push: (to: unknown) => navigated.push(`push:${JSON.stringify(to)}`),
       },
-      useLocalSearchParams: () => ({ sessionId: options.sessionId ?? 's1', confirm: options.confirm ?? 's1:1' }),
+      useLocalSearchParams: () => ({ sessionId: options.sessionId ?? 's1' }),
       useNavigation: () => ({ dispatch: (a: unknown) => navigated.push(`dispatch:${JSON.stringify(a)}`) }),
     },
     'expo-router/react-navigation': { usePreventRemove: () => undefined },
@@ -600,6 +670,7 @@ function mountDoneSheet(options: {
     '../../../../shared/finishFind': finishFind,
     '../../../KeepsakeStamp': { KeepsakeStampIcon: 'KeepsakeStampIcon' },
     '../../data/drawingLibrary': {
+      isDrawingListedInGallery: options.isDrawingListedInGallery ?? (async () => true),
       nextEditTime: (prev: string) => new Date(Date.parse(prev) + 1000).toISOString(),
       openDrawingLease: options.openDrawingLease ?? ((_id: string, base: SavedPracticeSession | null) => ({ base })),
       readDrawing: options.readDrawing,
@@ -653,6 +724,7 @@ function mountDoneSheet(options: {
     renderShell,
     renderKeepsake,
     announced,
+    announcedWithOptions,
     navigated,
     timings,
     springs,
@@ -681,7 +753,7 @@ await check('DoneSheet places the optional reef action below the confirmed save 
   const saved = { ...blank(), sessionId: 'reef-done' }
   const read = deferred<SavedPracticeSession>()
   const sheet = mountDoneSheet({ sessionId: saved.sessionId, reefEnabled: true, reduceMotion: true, readDrawing: () => read.promise })
-  assert.ok(!walkTree(sheet.renderShell()).some((node) => node.type === 'SendToReefButton'))
+  assert.ok(!walkTree(sheet.renderShell()).some((node) => node.type === 'SendToReefButton'), 'loading shell hides SendToReefButton')
   read.resolve(saved)
   await settle(10)
   const nodes = walkTree(sheet.renderKeepsake())
@@ -697,7 +769,7 @@ await check('DoneSheet places the optional reef action below the confirmed save 
 
 await check('DoneSheet on iPad lays out from the sheet width, not the window width', async () => {
   const saved: SavedPracticeSession = { ...blank(), sessionId: 'ipad-sheet-1', finishedAt: '2026-12-20T10:00:00.000Z' }
-  const sheet = mountDoneSheet({ sessionId: saved.sessionId, confirm: 'ipad-sheet-1:1', reduceMotion: true, width: 1280, height: 800, readDrawing: async () => saved })
+  const sheet = mountDoneSheet({ sessionId: saved.sessionId, reduceMotion: true, width: 1280, height: 800, readDrawing: async () => saved })
   sheet.renderShell()
   await settle(10)
   const previewSide = (tree: unknown) => walkTree(tree).find((n) => n.type === 'DrawingThumbnail')?.props.side
@@ -720,7 +792,6 @@ await check('DoneSheet shows Saved to My drawings, animates entry once, announce
   }
   const sheet = mountDoneSheet({
     sessionId: saved.sessionId,
-    confirm: 'done-1:1',
     reduceMotion: false,
     readDrawing: async () => saved,
   })
@@ -735,8 +806,13 @@ await check('DoneSheet shows Saved to My drawings, animates entry once, announce
   assert.ok(nodes.some((n) => n.type === 'Icon' && n.props.glyph === 'ImagesSquareIcon'), 'shows My drawings icon')
   assert.ok(nodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText), 'shows Saved to My drawings text')
 
-  // VoiceOver announces once; re-render does not repeat announcement or animation.
+  // VoiceOver announces once via queued announcement on iOS so screen change does not cut it off; re-render does not repeat.
   assert.deepEqual(sheet.announced, [savedToMyDrawingsAnnouncement], 'announces save result once')
+  assert.deepEqual(
+    sheet.announcedWithOptions,
+    [{ text: savedToMyDrawingsAnnouncement, options: { queue: true } }],
+    'queues the confirmation announcement so screen change does not cut it off on iOS',
+  )
   sheet.renderKeepsake()
   assert.deepEqual(sheet.announced, [savedToMyDrawingsAnnouncement], 're-render does not announce a second time')
   assert.equal(sheet.timings.length, 1, 're-render does not double-animate')
@@ -772,14 +848,18 @@ await check('DoneSheet shows Saved to My drawings, animates entry once, announce
   ;(nodes[anotherIdx].props.onPress as () => void)()
   assert.deepEqual(sheet.navigated, ['back', 'dismissTo:"/"'])
 
-  // Remounting DoneSheet for the same saved revision does not re-animate or re-announce.
+  // Remounting DoneSheet for the same saved revision does not re-animate or re-announce,
+  // even after >200 subsequent confirmations or stamp updates (e.g. a deep-link remount of an old revision).
+  for (let i = 0; i < 250; i += 1) {
+    finishDestinationModel.doneSheetConfirmation.markPresented(`other-${i}:2026-12-20T10:00:00.000Z:2026-12-20T10:00:00.000Z`)
+  }
   sheet.remount()
   sheet.renderShell()
   await settle(10)
   sheet.renderKeepsake()
-  assert.equal(sheet.timings.length, 1, 'remount for same saved revision does not animate again')
+  assert.equal(sheet.timings.length, 1, 'remount for same saved revision does not animate again even after 250 other confirmations')
   assert.equal(sheet.springs.length, 1, 'remount for same saved revision does not replay badge pop')
-  assert.deepEqual(sheet.announced, [savedToMyDrawingsAnnouncement], 'remount for same saved revision does not announce again')
+  assert.deepEqual(sheet.announced, [savedToMyDrawingsAnnouncement], 'remount for same saved revision does not announce again even after 250 other confirmations')
   sheet.unmount()
 
   // A later Done save (new updatedAt / finishedAt) for the same sessionId confirms once again.
@@ -790,7 +870,6 @@ await check('DoneSheet shows Saved to My drawings, animates entry once, announce
   }
   const sheetAfterNewDone = mountDoneSheet({
     sessionId: newerSaved.sessionId,
-    confirm: 'done-1:1',
     reduceMotion: false,
     readDrawing: async () => newerSaved,
   })
@@ -806,12 +885,22 @@ await check('DoneSheet shows Saved to My drawings, animates entry once, announce
 // 6. Reduce Motion still equivalent: zero entry animation, clear Saved to My drawings, VoiceOver still announces once.
 await check('Reduce Motion shows still Saved to My drawings state with no fly-in animation and single VoiceOver announcement', async () => {
   assert.deepEqual(finishDestinationPresentation(true), {
+    availability: 'in-my-drawings',
     mode: 'still',
     animateEntry: false,
     statusLabel: savedToMyDrawingsText,
     detailLabel: 'Find it anytime in My drawings.',
     destinationLabel: 'My drawings',
     announcement: savedToMyDrawingsAnnouncement,
+  })
+  assert.deepEqual(finishDestinationPresentation(false, 'saved-only'), {
+    availability: 'saved-only',
+    mode: 'still',
+    animateEntry: false,
+    statusLabel: savedDrawingOnlyText,
+    detailLabel: savedDrawingOnlyDetail,
+    destinationLabel: null,
+    announcement: savedDrawingOnlyAnnouncement,
   })
   assert.equal(finishDestinationPresentation(false).mode, 'animated')
 
@@ -822,7 +911,6 @@ await check('Reduce Motion shows still Saved to My drawings state with no fly-in
   }
   const sheet = mountDoneSheet({
     sessionId: saved.sessionId,
-    confirm: 'done-rm:1',
     reduceMotion: true,
     readDrawing: async () => saved,
   })
@@ -847,7 +935,6 @@ await check('Reduce Motion shows still Saved to My drawings state with no fly-in
   }
   const lateSheet = mountDoneSheet({
     sessionId: lateSaved.sessionId,
-    confirm: 'done-rm-late:1',
     launchReduceMotion: false,
     liveReduceMotion: true,
     readDrawing: async () => lateSaved,
@@ -886,7 +973,6 @@ await check('stamp failure keeps the saved drawing intact and offers inline Retr
 
   const sheet = mountDoneSheet({
     sessionId: initial.sessionId,
-    confirm: 'done-stamp:1',
     reduceMotion: true,
     readDrawing: realRead,
     saveDrawing: realSave,
@@ -903,7 +989,10 @@ await check('stamp failure keeps the saved drawing intact and offers inline Retr
   nodes = walkTree(sheet.renderKeepsake())
   const retryBtn = nodes.find((n) => n.type === 'Button' && n.props.label === 'Try again')
   assert.ok(retryBtn, 'failed stamp shows inline Try again button')
-  assert.ok(nodes.some((n) => n.type === 'Text' && String(n.props.children).includes('Your drawing is still saved in My drawings')))
+  assert.ok(
+    nodes.some((n) => n.type === 'Text' && String(n.props.children).includes('Your drawing is still saved in My drawings')),
+    'failed stamp detail confirms drawing is still saved in My drawings',
+  )
   const expectedAddFail = stampFailureFeedback('failed', 'star')
   assert.ok(
     sheet.announced.includes(`${expectedAddFail.title} ${expectedAddFail.detail}`),
@@ -928,7 +1017,7 @@ await check('stamp failure keeps the saved drawing intact and offers inline Retr
 
   // Save result announcement happened once; stamp retry did not re-announce "Saved to My drawings."
   assert.equal(sheet.announced.filter((msg) => msg === savedToMyDrawingsAnnouncement).length, 1)
-  assert.ok(sheet.announced.includes('Star stamp added.'))
+  assert.ok(sheet.announced.includes('Star stamp added.'), 'announces added stamp')
 
   // Failed stamp removal uses removal wording and announces via VoiceOver.
   failStampWrite = true
@@ -960,12 +1049,16 @@ await check('stamp failure keeps the saved drawing intact and offers inline Retr
   assert.equal(editor.render().session.stamp, 'star')
   assert.equal(editor.render().changedElsewhere, false)
 
-  // Deleted or changed drawing never offers Retry on stamp failure, and removal wording matches action.
+  // Deleted or changed drawing never offers Retry on stamp failure, and wording matches missing-drawing state.
+  const missingDrawingView = drawingsModel.singleItemViewState('missing', 'drawing')
+  assert.equal(missingDrawingView.kind, 'missing')
+  assert.equal(stampFailureFeedback('deleted', 'star').title, missingDrawingView.title, 'deleted stamp title matches missing-drawing title')
   assert.equal(stampFailureFeedback('deleted', 'star').canRetry, false)
   assert.equal(stampFailureFeedback('changed', 'star').canRetry, false)
   assert.equal(stampFailureFeedback('failed', 'star').canRetry, true)
-  assert.equal(stampFailureFeedback('deleted', 'star', 'remove').detail, 'The stamp was not removed.')
-  assert.ok(stampFailureFeedback('changed', 'star', 'remove').detail.includes('The stamp was not removed.'))
+  assert.ok(stampFailureFeedback('deleted', 'star', 'remove').detail.includes('The stamp was not removed.'), 'deleted stamp removal names remove')
+  assert.ok(stampFailureFeedback('deleted', 'star', 'remove').detail.includes('Go back to My drawings to pick another picture.'), 'deleted stamp removal names My drawings')
+  assert.ok(stampFailureFeedback('changed', 'star', 'remove').detail.includes('The stamp was not removed.'), 'changed stamp removal names remove')
 
   // Remounting after a successful stamp does not re-animate or re-announce "Saved to My drawings."
   const announcementsBeforeRemount = sheet.announced.length
@@ -996,7 +1089,6 @@ await check('stamp refusal on deleted or changed drawing replaces Saved to My dr
   await storage.queuePreviousWorkWrite(() => storage.writeSessionInQueue(replacement(base)))
   const sheet2 = mountDoneSheet({
     sessionId: initial.sessionId,
-    confirm: 'done-stamp-gone:1',
     reduceMotion: true,
     readDrawing: async () => base,
     saveDrawing: realSave,
@@ -1014,6 +1106,8 @@ await check('stamp refusal on deleted or changed drawing replaces Saved to My dr
     false,
     'changed drawing no longer displays Saved to My drawings',
   )
+  const changedTitleMatches = changedNodes.filter((n) => n.type === 'Text' && n.props.children === 'This drawing changed somewhere else.')
+  assert.equal(changedTitleMatches.length, 1, 'changed drawing message is shown in one place only')
   const changedStamps = changedNodes.filter((n) => n.type === 'PressTarget' && String(n.props.accessibilityLabel).endsWith('stamp'))
   assert.ok(changedStamps.length > 0 && changedStamps.every((n) => n.props.disabled === true), 'changed drawing disables all stamp buttons')
   const expectedChangedFail = stampFailureFeedback('changed', 'heart')
@@ -1022,12 +1116,11 @@ await check('stamp refusal on deleted or changed drawing replaces Saved to My dr
     'VoiceOver announces changed-drawing stamp refusal',
   )
 
-  // Deleted drawing: replaces destination card with missing-drawing state, disables stamps, offers no Retry, announces via VoiceOver.
+  // Deleted drawing: replaces destination card with missing-drawing state in one place, disables stamps, offers no Retry, announces via VoiceOver.
   let deletedSaveCalls = 0
   const deletedBase: SavedPracticeSession = { ...blank(), sessionId: 'done-stamp-deleted', finishedAt: '2026-12-20T10:00:00.000Z' }
   const sheet3 = mountDoneSheet({
     sessionId: deletedBase.sessionId,
-    confirm: 'done-stamp-deleted:1',
     reduceMotion: true,
     readDrawing: async () => deletedBase,
     saveDrawing: async () => { deletedSaveCalls += 1; return 'deleted' },
@@ -1044,9 +1137,12 @@ await check('stamp refusal on deleted or changed drawing replaces Saved to My dr
     false,
     'deleted drawing no longer displays Saved to My drawings',
   )
-  assert.ok(
-    deletedNodes.some((n) => n.type === 'Text' && n.props.children === 'This drawing isn’t here anymore.'),
-    'deleted drawing replaces destination card with missing-drawing state',
+  const deletedTitleMatches = deletedNodes.filter((n) => n.type === 'Text' && n.props.children === 'This drawing isn’t here anymore.')
+  assert.equal(deletedTitleMatches.length, 1, 'deleted drawing message is shown in one place only with matching wording')
+  assert.equal(
+    deletedNodes.some((n) => n.type === 'Text' && String(n.props.children).includes('was deleted')),
+    false,
+    'deleted drawing never uses mismatched "was deleted" copy',
   )
   const deletedStamps = deletedNodes.filter((n) => n.type === 'PressTarget' && String(n.props.accessibilityLabel).endsWith('stamp'))
   assert.ok(deletedStamps.length > 0 && deletedStamps.every((n) => n.props.disabled === true), 'deleted drawing disables all stamp buttons')
@@ -1063,6 +1159,205 @@ await check('stamp refusal on deleted or changed drawing replaces Saved to My dr
   sheet2.unmount()
   sheet3.unmount()
   editor.unmount()
+})
+
+// ---------------------------------------------------------------------------------------------------------------
+// 7b. Separate "saved" vs "you can find it in My drawings" states for the legacy-migration hold case.
+await check('DoneSheet distinguishes saved from listed in My drawings when an unreadable legacy autosave row holds the drawing', async () => {
+  const { io } = createDisk()
+  const baseRows = asyncStorage()
+  const legacyKey = `${legacyPracticeAutosavePrefix}cat`
+  const legacyId = 'legacy-cat'
+  let legacyReadFails = true
+  const rows = {
+    getAllKeys: () => baseRows.getAllKeys(),
+    getItem: async (key: string) => {
+      if (legacyReadFails && key === legacyKey) throw new Error('EIO legacy row unreadable')
+      return baseRows.getItem(key)
+    },
+    setItem: (key: string, value: string) => baseRows.setItem(key, value),
+    removeItem: (key: string) => baseRows.removeItem(key),
+  }
+  await baseRows.setItem(legacyKey, JSON.stringify({ drawingId: 'cat', drawingName: 'Cat', strokes: [{ path: 'M 1 1 L 2 2', width: 9, color: '#18243A', opacity: 1, mode: 'draw' }] }))
+
+  const { library, storage } = openLibrary(io, rows)
+  const published: SavedPracticeSession = {
+    ...blank(),
+    sessionId: legacyId,
+    finishedAt: '2026-12-20T12:00:00.000Z',
+    updatedAt: '2026-12-20T12:00:00.000Z',
+  }
+  assert.equal(await library.saveNewDrawing(published), true)
+
+  // Gallery legacy migration holds legacy-cat because the older autosave row cannot be read.
+  const listedBefore = await storage.loadPreviousWorkSessionsWithLegacyMigration({ width: 390, height: 844 })
+  assert.deepEqual(listedBefore, [], 'gallery holds legacy-cat while its legacy autosave row is unreadable')
+  assert.ok(await library.readDrawing(legacyId), 'per-ID read still succeeds for legacy-cat')
+  assert.equal(await library.isDrawingListedInGallery(legacyId), false, 'isDrawingListedInGallery reports false while legacy row remains')
+
+  // DoneSheet shows the calm "Drawing saved" state (not "Saved to My drawings"), skips the fly-in, and announces "Drawing saved."
+  const heldSheet = mountDoneSheet({
+    sessionId: legacyId,
+    reduceMotion: false,
+    readDrawing: (id) => library.readDrawing(id),
+    isDrawingListedInGallery: (id) => library.isDrawingListedInGallery(id),
+    saveDrawing: async () => { throw new Error('Storage busy') },
+  })
+  try {
+    heldSheet.renderShell()
+    await settle(10)
+    const heldNodes = walkTree(heldSheet.renderKeepsake())
+    assert.ok(heldNodes.some((n) => n.type === 'Text' && n.props.children === savedDrawingOnlyText), 'shows Drawing saved state')
+    assert.ok(heldNodes.some((n) => n.type === 'Text' && n.props.children === savedDrawingOnlyDetail), 'points to Try again in My drawings')
+    assert.match(savedDrawingOnlyDetail, /Try again/, 'saved-only detail names the real Try again control in My drawings')
+    assert.equal(heldNodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText), false, 'does not promise Saved to My drawings while held')
+    assert.equal(heldSheet.timings.length, 0, 'does not run My drawings fly-in animation while held')
+    assert.deepEqual(heldSheet.announcedWithOptions, [{ text: savedDrawingOnlyAnnouncement, options: { queue: true } }])
+
+    // Stamp failure in saved-only state also avoids claiming the drawing is in My drawings.
+    const starBtn = heldNodes.find((n) => n.type === 'PressTarget' && n.props.accessibilityLabel === 'Star stamp')!
+    ;(starBtn.props.onPress as () => void)()
+    await settle(16)
+    const heldAfterFail = walkTree(heldSheet.renderKeepsake())
+    assert.ok(
+      heldAfterFail.some((n) => n.type === 'Text' && String(n.props.children).includes('Your drawing is still saved. Try adding the stamp again.')),
+      'saved-only stamp retry copy omits in My drawings',
+    )
+    assert.equal(
+      heldAfterFail.some((n) => n.type === 'Text' && String(n.props.children).includes('still saved in My drawings')),
+      false,
+      'saved-only stamp retry copy never claims in My drawings',
+    )
+  } finally {
+    heldSheet.unmount()
+  }
+
+  // Case B (Low A): a readable legacy row that the next gallery load will migrate cleanly is NOT held.
+  legacyReadFails = false
+  assert.equal(await library.isDrawingListedInGallery(legacyId), true, 'readable legacy row ready for migration is reported as listed')
+  const migratableLegacy: SavedPracticeSession = {
+    ...published,
+    finishedAt: '2026-12-20T12:03:00.000Z',
+    updatedAt: '2026-12-20T12:03:00.000Z',
+  }
+  const migratableSheet = mountDoneSheet({
+    sessionId: legacyId,
+    reduceMotion: false,
+    readDrawing: async () => migratableLegacy,
+    isDrawingListedInGallery: (id) => library.isDrawingListedInGallery(id),
+  })
+  try {
+    migratableSheet.renderShell()
+    await settle(10)
+    const migratableNodes = walkTree(migratableSheet.renderKeepsake())
+    assert.ok(migratableNodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText), 'readable migratable legacy row shows Saved to My drawings')
+    assert.equal(migratableSheet.timings.length, 1, 'readable migratable legacy row runs fly-in animation')
+  } finally {
+    migratableSheet.unmount()
+  }
+
+  // Verify the next gallery load indeed migrates and lists legacy-cat.
+  const listedAfter = await storage.loadPreviousWorkSessionsWithLegacyMigration({ width: 390, height: 844 })
+  assert.deepEqual(listedAfter.map((s) => s.sessionId), [legacyId], 'gallery lists legacy-cat once legacy row is migrated')
+  assert.equal(await library.isDrawingListedInGallery(legacyId), true)
+
+  // Case C (Low A): a legacy row that reads cleanly but fails to parse is kept without holding healthy drawings,
+  // so My drawings lists legacy-cat and DoneSheet shows "Saved to My drawings".
+  await baseRows.setItem(legacyKey, '{not-valid-json')
+  const listedWithCorruptRow = await storage.loadPreviousWorkSessionsWithLegacyMigration({ width: 390, height: 844 })
+  assert.deepEqual(listedWithCorruptRow.map((s) => s.sessionId), [legacyId], 'gallery lists legacy-cat alongside an unparseable legacy row')
+  assert.equal(await library.isDrawingListedInGallery(legacyId), true, 'unparseable legacy row does not mark legacy-cat saved-only')
+  const newerLegacy: SavedPracticeSession = {
+    ...published,
+    finishedAt: '2026-12-20T12:05:00.000Z',
+    updatedAt: '2026-12-20T12:05:00.000Z',
+  }
+  const listedSheet = mountDoneSheet({
+    sessionId: legacyId,
+    reduceMotion: false,
+    readDrawing: async () => newerLegacy,
+    isDrawingListedInGallery: (id) => library.isDrawingListedInGallery(id),
+  })
+  try {
+    listedSheet.renderShell()
+    await settle(10)
+    const listedNodes = walkTree(listedSheet.renderKeepsake())
+    assert.ok(listedNodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText), 'shows Saved to My drawings alongside unparseable legacy row')
+    assert.equal(listedSheet.timings.length, 1, 'runs My drawings fly-in animation when listed')
+    assert.deepEqual(listedSheet.announcedWithOptions, [{ text: savedToMyDrawingsAnnouncement, options: { queue: true } }])
+  } finally {
+    listedSheet.unmount()
+  }
+
+  // Case D (Low A): a pending replay barrier holds legacy-cat even when its own legacy row is readable (or unparseable),
+  // and a global replay barrier (barrier.all) holds it even with no legacy row at all.
+  {
+    const env = nativeEnv()
+    const envLegacy: SavedPracticeSession = {
+      ...blank(),
+      sessionId: legacyId,
+      finishedAt: '2026-12-20T12:10:00.000Z',
+      updatedAt: '2026-12-20T12:10:00.000Z',
+    }
+    assert.equal(await env.library.saveNewDrawing(envLegacy), true)
+    // Add a readable legacy row for legacy-cat AND an unrelated damaged lesson-restore intent (sets barrier.pending without blocking legacy-cat reads).
+    env.kv.set(legacyKey, JSON.stringify({ drawingId: 'cat', drawingName: 'Cat', strokes: [{ path: 'M 1 1 L 2 2', width: 9, color: '#18243A', opacity: 1, mode: 'draw' }] }))
+    const otherOpId = safeReplayOperationId(lessonRestoreOperationPrefix, 'bird')
+    env.files.set(`${replayRoot}intents/${otherOpId}.json`, '{damaged-intent')
+    env.files.set(`${replayRoot}staging/${otherOpId}/input.json`, JSON.stringify({ kind: 'lesson-restore', lessonId: 'bird' }))
+
+    assert.ok(await env.library.readDrawing(legacyId), 'per-ID read still succeeds while unrelated lesson-restore barrier is pending')
+    assert.deepEqual(await env.galleryDrawings(), [], 'gallery holds legacy-cat because barrier.pending blocks legacy migration')
+    assert.equal(await env.library.isDrawingListedInGallery(legacyId), false, 'isDrawingListedInGallery reports false under pending replay barrier')
+
+    const barrierSheet = mountDoneSheet({
+      sessionId: legacyId,
+      reduceMotion: false,
+      readDrawing: (id) => env.library.readDrawing(id),
+      isDrawingListedInGallery: (id) => env.library.isDrawingListedInGallery(id),
+    })
+    try {
+      barrierSheet.renderShell()
+      await settle(10)
+      const barrierNodes = walkTree(barrierSheet.renderKeepsake())
+      assert.ok(barrierNodes.some((n) => n.type === 'Text' && n.props.children === savedDrawingOnlyText), 'shows Drawing saved when pending replay barrier holds legacy-cat')
+      assert.equal(barrierNodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText), false, 'does not show Saved to My drawings under pending replay barrier')
+    } finally {
+      barrierSheet.unmount()
+    }
+
+    // Remove legacy row so only a global barrier.all (damaged unknown intent) remains: still held.
+    env.kv.delete(legacyKey)
+    env.files.delete(`${replayRoot}intents/${otherOpId}.json`)
+    env.files.delete(`${replayRoot}staging/${otherOpId}/input.json`)
+    env.files.set(`${replayRoot}intents/unknown-damaged-op.json`, '{damaged-global-barrier')
+    assert.equal(await env.library.isDrawingListedInGallery(legacyId), false, 'isDrawingListedInGallery reports false under global barrier.all')
+  }
+
+  // Case E (Nit D): non-legacy IDs short-circuit before queueing, so DoneSheet never waits behind an unrelated long write.
+  {
+    const { io: fastIo } = createDisk()
+    const { library: fastLib, storage: fastStorage } = openLibrary(fastIo)
+    const blockWrite = deferred()
+    const startedWrite = deferred()
+    const longWrite = fastStorage.queuePreviousWorkWrite(async () => {
+      startedWrite.resolve()
+      await blockWrite.promise
+    })
+    await startedWrite.promise
+
+    let settled = false
+    const listedPromise = fastLib.isDrawingListedInGallery('work-non-legacy-1').then((value) => {
+      settled = true
+      return value
+    })
+    await settle(4)
+    assert.equal(settled, true, 'non-legacy isDrawingListedInGallery resolves immediately without waiting for an unrelated queued write')
+    assert.equal(await listedPromise, true)
+
+    blockWrite.resolve()
+    await longWrite
+  }
 })
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1112,8 +1407,8 @@ await check('DoneSheet loading, missing (deleted), unreadable and failed read st
     readDrawing: async () => { await pendingRead.promise; return null },
   })
   const loadingNodes = walkTree(loadingSheet.renderShell())
-  assert.ok(loadingNodes.some((n) => n.type === 'View' && n.props.accessibilityRole === 'progressbar'))
-  assert.ok(loadingNodes.some((n) => n.type === 'Text' && n.props.children === 'Loading drawing…'))
+  assert.ok(loadingNodes.some((n) => n.type === 'View' && n.props.accessibilityRole === 'progressbar'), 'loading renders progressbar')
+  assert.ok(loadingNodes.some((n) => n.type === 'Text' && n.props.children === 'Loading drawing…'), 'loading renders Loading drawing…')
   assert.deepEqual(loadingSheet.announced, [], 'loading does not announce Saved to My drawings')
   pendingRead.resolve()
   loadingSheet.unmount()
@@ -1126,9 +1421,9 @@ await check('DoneSheet loading, missing (deleted), unreadable and failed read st
   missingSheet.renderShell()
   await settle(10)
   const missingNodes = walkTree(missingSheet.renderShell())
-  assert.ok(missingNodes.some((n) => n.type === 'Text' && String(n.props.children).includes('isn’t here anymore')))
+  assert.ok(missingNodes.some((n) => n.type === 'Text' && String(n.props.children).includes('isn’t here anymore')), 'missing renders missing title')
   assert.equal(missingNodes.find((n) => n.type === 'Button' && n.props.label === 'Try again'), undefined, 'deleted drawing offers no Try again')
-  assert.ok(missingNodes.find((n) => n.type === 'Button' && n.props.label === 'Go back'))
+  assert.ok(missingNodes.find((n) => n.type === 'Button' && n.props.label === 'Go back'), 'missing offers Go back')
   assert.deepEqual(missingSheet.announced, [], 'missing drawing never announces Saved to My drawings')
   missingSheet.unmount()
 
@@ -1148,7 +1443,7 @@ await check('DoneSheet loading, missing (deleted), unreadable and failed read st
   let failedNodes = walkTree(failedSheet.renderShell())
   const retryReadBtn = failedNodes.find((n) => n.type === 'Button' && n.props.label === 'Try again')
   assert.ok(retryReadBtn, 'failed read offers Try again')
-  assert.ok(failedNodes.find((n) => n.type === 'Button' && n.props.label === 'Keep drawing'))
+  assert.ok(failedNodes.find((n) => n.type === 'Button' && n.props.label === 'Keep drawing'), 'failed read offers Keep drawing')
   assert.deepEqual(failedSheet.announced, [], 'failed read never announces Saved to My drawings')
 
   shouldFail = false
@@ -1156,7 +1451,7 @@ await check('DoneSheet loading, missing (deleted), unreadable and failed read st
   failedSheet.renderShell()
   await settle(10)
   failedNodes = walkTree(failedSheet.renderKeepsake())
-  assert.ok(failedNodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText))
+  assert.ok(failedNodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText), 'retrying failed read loads Saved to My drawings')
   assert.deepEqual(failedSheet.announced, [savedToMyDrawingsAnnouncement])
   failedSheet.unmount()
 
@@ -1168,8 +1463,8 @@ await check('DoneSheet loading, missing (deleted), unreadable and failed read st
   unreadableSheet.renderShell()
   await settle(10)
   const unreadableNodes = walkTree(unreadableSheet.renderShell())
-  assert.ok(unreadableNodes.some((n) => n.type === 'Text' && n.props.children === 'This drawing couldn’t open.'))
-  assert.ok(unreadableNodes.find((n) => n.type === 'Button' && n.props.label === 'Try again'))
+  assert.ok(unreadableNodes.some((n) => n.type === 'Text' && n.props.children === 'This drawing couldn’t open.'), 'unreadable renders distinct title')
+  assert.ok(unreadableNodes.find((n) => n.type === 'Button' && n.props.label === 'Try again'), 'unreadable offers Try again')
   unreadableSheet.unmount()
 })
 

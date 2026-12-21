@@ -83,7 +83,7 @@ for (const screen of ['src/features/drawings/DrawingMenu.tsx', 'src/features/dra
   assert.match(read(screen), /const current = loaded\?\.requestKey === requestKey \? loaded : undefined/, `${screen} never shows the previous drawing for a new id`)
   assert.match(read(screen), /const session = current\?\.session \?\? null/, `${screen}: the only session it uses is the current read's`)
 }
-assert.match(read('src/features/done/DoneSheet.tsx'), /<Keepsake key=\{session\.sessionId\} initial=\{session\} \/>/, 'the mounted keepsake remounts for a new drawing')
+assert.match(read('src/features/done/DoneSheet.tsx'), /<Keepsake key=\{session\.sessionId\} initial=\{session\}(?: [^>]+)? \/>/, 'the mounted keepsake remounts for a new drawing')
 const app = read('App.tsx')
 assert.match(app, /const leavePractice = useCallback\(\(action: \(\) => void\) => \{\n\s+\/\/[^\n]*\n\s+endPracticePhotosRef\.current\(\)/, 'leaving the 1.x drawing ends the flow first')
 assert.match(app, /const closeKeepsake = useCallback\(\(\) => \{\n\s+endPracticePhotosRef\.current\(\)/, 'Keep drawing ends the flow')

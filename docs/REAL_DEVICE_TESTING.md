@@ -386,11 +386,29 @@ Use the same fit for both views, on an iPhone 15 Pro Max, an iPad mini 6 and an 
 - [ ] Far edge: draw a 1 mm pencil line and a crayon line along the far edge. Note whether each is still clear in Upright, and the phone's height and tilt.
 - [ ] Focus holds: with Upright on, wave a hand over the page for 30 seconds, then rest it near the lens. The picture doesn't refocus, zoom, or change lens, and the nine points haven't moved.
 - [ ] Smoothness: draw quickly for a minute in each view. Note any delay or dropped frames. Trace for ten minutes and note heat.
+- [ ] Turning the device (#182): with Upright live, turn the device to each side and back ten times, quickly, and a few times while drawing. Not even for a moment is a frame drawn turned the wrong way, mirrored or stretched. The page leaves Upright or waits, then comes back the right way up.
 - [ ] Pause in each view: the picture stops at once and says Paused. Move the pencil: nothing changes on screen. Continue shows the live page. Refit asks first. Paused, open Control Center or take a call: you come back to "Is the Fish still on the paper?", live and not paused.
 - [ ] Nothing notices a hidden tip or a moved page by itself. Slide the paper 1 cm: the Fish doesn't move and no message appears. Refit fixes it.
 - [ ] Choose "Trace from above instead", trace on On paper, take a Snap, and come back: one camera at a time, On paper's preview fills the screen and focuses as usual, and the side fit asks to be checked in the view you left.
 - [ ] Choose Angled, leave with Back, close the app and reopen: the same corners and Angled. Done or Cancel, then reopen: no fit.
 - [ ] VoiceOver reads "View, Angled" and "View, Upright" with which one is selected, and says which page shows after a switch. With the largest text, Pause and Refit are right under the title in both orientations.
+
+#### Check the page before tracing (#117)
+
+Only one position finds the page by itself: an iPhone by the near corner opposite the drawing hand, standing upright (the whole 4:3 Wide picture), Letter paper standing tall, Upright view. Every other position goes straight to marking corners. These checks wait for the family study (#116) and the pre-release device pass. Record lighting, desk colour and paper for each run.
+
+- [ ] From the stand step, Next opens "Check the page". On an iPad, with A4, a wide page or Angled chosen, it opens corner marking instead.
+- [ ] Plain desk, one sheet: the outline lands on the paper's edges within 2 mm all round, and Near and Far sit just inside the near and far edges. Time it from Next to the four ticks; the goal is under 60 seconds including Use this page.
+- [ ] Empty desk: "No paper in the picture", and Use this page never becomes available. A wood-grain desk, a patterned cloth and a white desk each get a run.
+- [ ] A book, a tablet or a second sheet beside the paper: "More than one rectangle". A sticky note on the page does the same.
+- [ ] Phone too low, so a corner is cut off: "Part of the page is cut off". Raise it and the page is found.
+- [ ] A square sheet, or a page turned wide: "Not sure this is the page".
+- [ ] Slide the paper 1 cm after ticking: the ticks clear and the page is checked again. Hold a hand still over the page for 3 seconds: the check says "Looking again" and Use this page waits.
+- [ ] Lighting: daylight, a desk lamp from the drawing side, a dim room, and a strong shadow across the page. Note any wrong outline.
+- [ ] Pencil occlusion: with a hand and pencil resting on the page, note whether the page is still found, and whether the outline moves.
+- [ ] Swap near and far puts Near by the child's edge again when it was wrong. Mark the corners myself starts from the found corners, and dragging one keeps the Fish where it was put. The tracing step says "Keep the paper and phone still", never "Following paper".
+- [ ] Open Control Center, take a call and put the app away while on "Check the page": coming back looks again from nothing. Go Back from "Is the Fish on the paper?": the page is looked for again. Close and reopen after Use this page: the page is looked for again, with the hand, fade and view kept.
+- [ ] VoiceOver reads each tick as a switch, on or off, and "The page the app found, with a Near dot and a Far dot". With the largest text, Use this page and Mark the corners myself stay reachable in both orientations.
 
 ### 11. Clear all local work and rehearse rollback (#110)
 

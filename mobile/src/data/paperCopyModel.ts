@@ -1,5 +1,6 @@
 import type { OperationGuard } from '../../practiceOperations'
 import type { PracticeSource, SavedPracticeSession } from '../../practiceStorageModel'
+import { paperCopyPicture, paramsForSource, sourceForPicture } from './catalog'
 import type { PictureParams } from './catalog'
 import { newDrawing } from './drawingSession'
 import { checkSpace } from './libraryRecoveryText'
@@ -34,53 +35,49 @@ export function paperCopyTitle(keepsake: Pick<PaperKeepsake, 'source' | 'title' 
   return `${drawingTitle(keepsake)} copy`
 }
 
+/**
+ * Shared with `catalog.ts` (`paperCopyPicture` / `sourceForPicture` / `paramsForSource`) so paper copies built
+ * directly and paper copies resolved from navigation params cannot drift apart.
+ *
+ * Older 2.0 builds compatibility:
+ * - `guideOpacity` is set to `0.66` by `newDrawing()`, which is the maximum pre-#183 `normalizeSavedPracticeSession`
+ *   allows (`clamp(..., 0.08, 0.66)`). Storing the base photo in `stickers` instead of `source.uploadedImage` would
+ *   be a data-format change and unsafe on older builds, where Start over clears `stickers` and drops the photo.
+ * - Pre-#183 `normalizePracticeSource` drops `uploadedImage` unless `source.kind === 'upload'`, and pre-#183
+ *   `drawingTitle` / `DrawScreen` always format non-keepsake uploads as `"My photo copy"` with the guide-strength
+ *   slider (omitting the slider only for `isBlankSource`, which drops `uploadedImage`). Keeping `source.kind = 'upload'`,
+ *   `drawingSvg = ''` (preventing catalog art fallback), and `guideOpacity = 0.66` is already as close as an older
+ *   2.0 build can safely render without a breaking data change.
+ */
 export function makePaperCopySource(
   keepsake: Pick<PaperKeepsake, 'source' | 'title' | 'paperPhoto'>,
   resolvedPhotoUri = keepsake.paperPhoto.uri,
 ): PracticeSource {
   const title = paperCopyTitle(keepsake)
   const { width, height } = keepsake.paperPhoto
-  return {
-    kind: 'upload',
-    drawingId: paperCopyDrawingId,
-    drawingName: title,
-    drawingTheme: paperCopyDrawingTheme,
-    // Empty string (not undefined) keeps older readers from falling back to catalog art.
-    drawingSvg: '',
-    uploadedImage: {
+  return sourceForPicture(
+    paperCopyPicture(title, {
       uri: resolvedPhotoUri,
       name: title,
       ...(width ? { width } : {}),
       ...(height ? { height } : {}),
-    },
-  }
+    }),
+    '',
+  )
 }
 
 export function makePaperCopyDrawing(
   keepsake: PaperKeepsake,
   resolvedPhotoUri = keepsake.paperPhoto.uri,
 ): SavedPracticeSession {
-  const copy = newDrawing(makePaperCopySource(keepsake, resolvedPhotoUri))
-  return {
-    ...copy,
-    title: copy.source.drawingName,
-    guideOpacity: 0.66,
-  }
+  return newDrawing(makePaperCopySource(keepsake, resolvedPhotoUri))
 }
 
 export function paramsForPaperCopy(
   keepsake: Pick<PaperKeepsake, 'source' | 'title' | 'paperPhoto'>,
   resolvedPhotoUri = keepsake.paperPhoto.uri,
 ): PictureParams {
-  const title = paperCopyTitle(keepsake)
-  const { width, height } = keepsake.paperPhoto
-  return {
-    id: paperCopyDrawingId,
-    photo: resolvedPhotoUri,
-    photoName: title,
-    ...(width ? { photoWidth: String(width) } : {}),
-    ...(height ? { photoHeight: String(height) } : {}),
-  }
+  return paramsForSource(makePaperCopySource(keepsake, resolvedPhotoUri))
 }
 
 export type PaperCopyErrorReason = 'missing' | 'unreadable-photo' | 'storage-full' | 'failed'
