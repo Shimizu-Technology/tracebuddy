@@ -19,6 +19,7 @@ import { createPreviousWorkStorage } from './previousWork'
 import type { DeletedPhotoFiles } from './recentlyDeleted'
 import { PostcardSpaceError } from './reefPostcardRecord'
 import { createReefScenePersistence } from './reefScenePersistence'
+import { isDamagedLegacyReef } from './reefSceneRecord'
 import { localSettingKeys, pendingRestoreReceiptKey, reefSceneKey } from './storageKeys'
 import type { LocalSettingKey } from './storageKeys'
 
@@ -335,6 +336,29 @@ export async function removeLocalSettingInQueue(key: LocalSettingKey, isCurrent:
   const held = await settingsHold()
   if (held) throw held
   return writeIfCurrent(isCurrent, () => AsyncStorage.removeItem(key))
+}
+
+async function readDamagedLegacyReefInQueue() {
+  const held = await settingsHold()
+  if (held) throw held
+  const raw = await AsyncStorage.getItem(reefSceneKey)
+  const docs = FileSystem.documentDirectory
+  if (raw === null || !docs || !isDamagedLegacyReef(raw)) return null
+  // A damaged setting may be all that remains of a postcard pointer. Do not
+  // reset it if the file store could still own approved art.
+  const folder = await FileSystem.getInfoAsync(docs + 'tracebuddy-keepsakes/.reef/')
+  return folder.exists ? null : raw
+}
+
+export function readDamagedLegacyReef() {
+  return queueSettingsOperation(readDamagedLegacyReefInQueue)
+}
+
+export function resetDamagedLegacyReef(expected: string, isCurrent: OperationGuard) {
+  return queueSettingsOperation(async () => {
+    if (!isCurrent() || await readDamagedLegacyReefInQueue() !== expected) return false
+    return removeLocalSettingInQueue(reefSceneKey, isCurrent)
+  })
 }
 
 // Bound to a token under tracebuddy-replay/staging/ so an older build's Clear all (which removes staging/

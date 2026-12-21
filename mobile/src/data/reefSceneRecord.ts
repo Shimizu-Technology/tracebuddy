@@ -99,6 +99,22 @@ export function parseScene(raw: string | null): Scene {
   }
 }
 
+/** Only damaged values from the old vector-only setting can be reset. */
+export function isDamagedLegacyReef(raw: string) {
+  // A partial version or paper marker can belong to a newer reef.
+  if (/"(?:paperFile|paper)"/.test(raw)) return false
+  let version: unknown
+  try {
+    version = JSON.parse(raw)?.version
+  } catch {
+    for (const [, declared] of raw.matchAll(/"version"\s*:\s*([^,}\s]*)/g)) {
+      if (!/^[123]$/.test(declared)) return false
+    }
+    return true
+  }
+  return (version === 1 || version === snapshotVersion || version === recoveryVersion) && parseScene(raw).unreadable === true
+}
+
 export function serializeReefScene(slots: ReefSlots, paper?: ReefPaper) {
   // A v2 build must leave a hidden fish alone. Once the last hidden slot is gone, the ordinary v2 record is safe again.
   const version = paper ? postcardSceneVersion : slots.some((friend) => friend?.recoveryKey) ? recoveryVersion : snapshotVersion

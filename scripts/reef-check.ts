@@ -702,6 +702,60 @@ assert.equal(swimmers(await guard.load()).length, 1)
 guard.unmount()
 title('A guide that becomes available after a preview forces fresh approval')
 
+{
+  const device = nativeEnv()
+  const { native, kv, files, faults } = device
+  const broken = '{"version":2,"slots":'
+  kv.set(reefSceneKey, broken)
+  const drawn = await native.readDamagedLegacyReef()
+  assert.equal(drawn, broken, 'offer repair for a truncated pre-postcard record')
+  const changed = JSON.stringify({ version: 2, slots: [] })
+  kv.set(reefSceneKey, changed)
+  assert.equal(await native.readDamagedLegacyReef(), changed, 'offer repair for unreadable legacy JSON')
+  assert.equal(await native.resetDamagedLegacyReef(drawn!, () => true), false, 'a changed reef cancels the old reset')
+  assert.equal(kv.get(reefSceneKey), changed)
+
+  for (const protectedValue of [
+    JSON.stringify({ version: 4, paperFile: true }), postcardScenePointer,
+    '{"version":5', '{"version":', '{"version":6,"slots":', '{"paperFile":',
+    JSON.stringify({ version: 3, slots: [null, null] }),
+  ]) {
+    kv.set(reefSceneKey, protectedValue)
+    assert.equal(await native.readDamagedLegacyReef(), null, 'a protected version or paper marker must not offer reset')
+    assert.equal(await native.resetDamagedLegacyReef(protectedValue, () => true), false)
+    assert.equal(kv.get(reefSceneKey), protectedValue)
+  }
+  kv.set(reefSceneKey, broken)
+  files.set(postcardFile, 'possible postcard ownership')
+  assert.equal(await native.readDamagedLegacyReef(), null, 'an existing postcard directory prevents a legacy reset')
+  assert.equal(await native.resetDamagedLegacyReef(broken, () => true), false)
+  assert.equal(kv.get(reefSceneKey), broken)
+  assert.equal(files.get(postcardFile), 'possible postcard ownership')
+  files.delete(postcardFile)
+  const clearMarker = replayRoot + 'clear.json'
+  files.set(clearMarker, 'damaged clear marker')
+  await assert.rejects(native.readDamagedLegacyReef(), 'repair stays hidden while Clear all is held')
+  await assert.rejects(native.resetDamagedLegacyReef(broken, () => true))
+  assert.equal(kv.get(reefSceneKey), broken)
+  files.delete(clearMarker)
+  const current = localClearAdmission.currentLocalWork()
+  localClearAdmission.closeLocalWork(() => undefined)
+  localClearAdmission.reopenLocalWork()
+  let checkedReef = false
+  faults.getObserved = (key) => { if (key === reefSceneKey) checkedReef = true }
+  assert.equal(await native.resetDamagedLegacyReef(broken, current), false, 'a pre-clear approval cannot reset the reef after reopening')
+  assert.equal(checkedReef, false, 'an already revoked approval stops before reading the setting')
+  faults.getObserved = undefined
+  let approved = true
+  faults.readGate = (uri) => {
+    if (uri === postcardFolder) approved = false
+    return undefined
+  }
+  assert.equal(await native.resetDamagedLegacyReef(broken, () => approved), false, 'approval revoked during the file lookup stops the reset')
+  assert.equal(kv.get(reefSceneKey), broken)
+  title('Legacy repair refuses stale approval, a pending clear and possible postcard data')
+}
+
 const remembered = app.device.kv.get(reefSceneKey)!
 for (const stored of ['{broken', JSON.stringify({ version: 4, paperFile: true }), JSON.stringify({ version: 6, slots: [null, null] }), remembered]) {
   app.device.kv.set(reefSceneKey, stored)
@@ -734,7 +788,41 @@ const repair = mountScreen(app, { offer: offerDrawing(app, mixed) })
 const stopped = await repair.load()
 assert.ok(message(stopped, 'The reef couldn’t open') && !findControl(stopped, 'Send to the reef'))
 assert.equal(app.device.kv.get(reefSceneKey), '{broken', 'a send leaves unreadable bytes alone')
-app.device.kv.delete(reefSceneKey)
+assert.equal(findControl(stopped, 'Start a new reef'), undefined, 'a child cannot reset an unreadable reef')
+{
+  const adult = createHookRuntime()
+  const { LegacyReefRepair } = loadHookModule<typeof import('../mobile/src/features/reef/LegacyReefRepair')>(
+    'mobile/src/features/reef/LegacyReefRepair.tsx', {
+      ...ui, react: adult.React, 'react/jsx-runtime': jsxRuntime, 'react-native': plain,
+      'expo-router': { useFocusEffect: (effect: () => void | (() => void)) => adult.React.useEffect(effect, [effect]) },
+      '../../data/nativeStorage': app.device.native, './ReefAdultAction': { ReefAdultAction: 'ReefAdultAction' },
+    },
+  )
+  const renderRepair = () => nodes(adult.render(LegacyReefRepair, { disabled: false }))
+  renderRepair()
+  await settle()
+  const action = findControl(renderRepair(), 'Start a new reef')
+  assert.ok(action, 'a grown-up can opt to reset a corrupt legacy reef')
+  assert.equal(app.device.kv.get(reefSceneKey), '{broken', 'showing the action changes nothing')
+  const existingDrawings = await app.device.galleryDrawings()
+  const existingFiles = new Map(app.device.files)
+  const confirm = action.props.onConfirm as (current: () => boolean) => void
+  app.device.faults.beforeMutation = (step) => {
+    if (step === 'remove ' + reefSceneKey) throw new Error('storage is unavailable')
+  }
+  confirm(() => true)
+  await settle()
+  assert.ok(message(renderRepair(), 'The reef couldn’t be reset. Try again.'), 'a failed reset explains how to retry')
+  assert.equal(app.device.kv.get(reefSceneKey), '{broken')
+  app.device.faults.beforeMutation = undefined
+  confirm(() => true)
+  await settle()
+  assert.ok(message(renderRepair(), 'The reef is ready to start again.'))
+  assert.equal(app.device.kv.has(reefSceneKey), false)
+  assert.deepEqual(await app.device.galleryDrawings(), existingDrawings, 'starting a new reef keeps every gallery drawing')
+  assert.deepEqual(app.device.files, existingFiles, 'reset only removes the old reef setting')
+  adult.unmount()
+}
 tap(stopped, 'Try again')
 tap(await repair.load(), 'Send to the reef')
 assert.equal(swimmers(await repair.load()).length, 1, 'retry can send after storage becomes readable')
@@ -1859,9 +1947,36 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
   blocked.unmount()
   device.files.set(postcardFile, valid)
   device.files.delete(postcardPath(live.id))
-  assert.equal((await scene.readReefScene()).unreadable, true, 'a missing approved PNG means the scene is unreadable')
-  assert.equal(device.files.get(postcardFile), valid)
+  assert.equal(await device.library.deleteDrawing(edited.sessionId), true, 'deleting a drawing with no link to the missing postcard still works')
+  const withoutPNG = await scene.readReefScene()
+  assert.deepEqual(withoutPNG.paper, paperBefore, 'the delete preserves active and recovered references even with a missing PNG')
   assert.equal(device.files.get(postcardPath(recovered.id)), pngsBefore[1])
+  const open = mountScreen(app, { paper: true })
+  const missingCard = (await open.load()).find(({ type }) => type === 'PostcardArtwork')
+  assert.deepEqual(missingCard?.props.card, live, 'the Reef still mounts the card with the missing file')
+  open.unmount()
+  const display = createHookRuntime()
+  const { PostcardArtwork } = loadHookModule<typeof import('../mobile/src/features/reef/PostcardArtwork')>(
+    'mobile/src/features/reef/PostcardArtwork.tsx', {
+      ...ui, react: display.React, 'react/jsx-runtime': jsxRuntime, 'react-native': plain,
+      'expo-image': { Image: 'Image' },
+      '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { paperReviewModule: {
+        async readPostcardURL(id: string) {
+          const path = postcardPath(id)
+          if (!device.files.has(path)) throw new Error('The PNG is missing')
+          return path
+        },
+      } },
+    },
+  )
+  const painted = () => nodes(display.render(PostcardArtwork, { card: live, side: 112 }))
+  painted()
+  await settle()
+  assert.ok(message(painted(), 'This postcard couldn’t open.'), 'a missing file reports an error on its own card')
+  assert.ok(!painted().some(({ type }) => type === 'Image'))
+  display.unmount()
+  const [deletedEdited] = (await device.library.readRecentlyDeleted()).items
+  assert.equal(await device.library.restoreDeletedDrawing(deletedEdited.key), 'restored')
   device.files.set(postcardPath(live.id), pngsBefore[0]!)
 
   assert.ok(await device.library.saveNewDrawing(firstAttempt))

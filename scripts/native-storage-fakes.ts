@@ -18,6 +18,7 @@ import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup'
 import * as practiceSource from '../mobile/src/data/practiceSource'
 import * as previousWork from '../mobile/src/data/previousWork'
 import * as reefPostcardRecord from '../mobile/src/data/reefPostcardRecord'
+import * as reefSceneRecord from '../mobile/src/data/reefSceneRecord'
 import * as reefScenePersistence from '../mobile/src/data/reefScenePersistence'
 import * as storageKeys from '../mobile/src/data/storageKeys'
 import type { SavedPracticeSession } from '../mobile/practiceStorageModel'
@@ -231,15 +232,17 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     '../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { paperReviewModule: {
       async readPostcardScene() {
         const found = files.get(postcardFile)
-        if (!found || postcardIds(found).some((id) => !files.has(postcardPath(id)))) throw new Error('The postcard file is missing')
+        if (!found) throw new Error('The postcard scene is missing')
         return found
       },
       async writePostcardScene(record: string, request: string | null) {
         if (request && faults.postcardFull) return 'full'
         if (faults.writeFails?.(postcardFile)) throw new Error('Injected postcard write failure')
         const ids = postcardIds(record)
-        if (ids.some((id) => id !== request && !files.has(postcardPath(id)))) throw new Error('The postcard file is missing')
         if (request) {
+          const prior = files.get(postcardFile)
+          const kept = prior ? postcardIds(prior) : []
+          if (ids.some((id) => id !== request && !kept.includes(id) && !files.has(postcardPath(id)))) throw new Error('The postcard file is missing')
           if (!ids.includes(request)) throw new Error('The new file needs a reference')
           files.set(postcardPath(request), postcardBytes(request))
         }
@@ -253,7 +256,6 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
         const found = files.get(postcardFile)
         if (!found) return
         const expected = postcardIds(found).map(postcardPath)
-        if (expected.some((uri) => !files.has(uri))) return
         for (const uri of files.keys()) {
           if (uri.startsWith(postcardFolder) && uri.endsWith('.png') && !expected.includes(uri)) {
             await fileSystem.deleteAsync(uri, { idempotent: true })
@@ -262,6 +264,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
       },
     } },
     './reefScenePersistence': reefScenePersistence,
+    './reefSceneRecord': reefSceneRecord,
     './reefPostcardRecord': reefPostcardRecord,
     './drawingRecords': drawingRecords,
     './drawingToolPreferences': drawingToolPreferences,

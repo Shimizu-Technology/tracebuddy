@@ -83,11 +83,9 @@ enum TraceBuddyPostcardFile {
     let url = directory.appendingPathComponent("scene.json")
     guard try size(url) <= maxSceneBytes else { throw missing }
     let record = try Data(contentsOf: url)
-    let refs = try references(record)
-    for ref in refs {
-      guard try size(file(ref.id, in: directory)) <= maxPostcardBytes else { throw missing }
-    }
-    return (record, refs)
+    // The scene owns references even when a PNG is missing. The image reader
+    // handles unavailable bytes without blocking other drawing operations.
+    return (record, try references(record))
   }
 
   static func read(in directory: URL) throws -> String {
@@ -112,11 +110,20 @@ enum TraceBuddyPostcardFile {
     let bytes = Data(record.utf8)
     guard bytes.count <= maxSceneBytes else { return .full }
     let refs = try references(bytes)
-    if let incoming, !refs.contains(incoming.reference) { throw missing }
-    var total = 0
-    for ref in refs {
-      if let incoming, ref == incoming.reference { total += incoming.png.count }
-      else { total += try size(file(ref.id, in: directory)) }
+    // Moving or undoing existing references does not read the PNGs. A fresh
+    // import may carry a missing reference forward, but cannot introduce one.
+    if let incoming {
+      guard refs.contains(incoming.reference) else { throw missing }
+      var total = incoming.png.count
+      var previous: [Reference]?
+      for ref in refs where ref != incoming.reference {
+        do {
+          total += try size(file(ref.id, in: directory))
+        } catch {
+          if previous == nil { previous = try load(in: directory).1 }
+          guard previous?.contains(ref) == true else { throw error }
+        }
+      }
       if total > maxPostcardBytes { return .full }
     }
 
@@ -142,12 +149,15 @@ enum TraceBuddyPostcardFile {
         try publish(imageStage, to: target)
         unpublishedImage = target
       }
+      // A backup may run between the two renames. Its scene must never
+      // reference a PNG still excluded from backup, including reused files.
+      try includeInBackup(target)
     }
     guard isCurrent() else { return .revoked }
     try publish(sceneStage, to: scene)
-    if let unpublishedImage { includeInBackup(unpublishedImage) }
     unpublishedImage = nil
-    includeInBackup(scene)
+    // Publication already landed. A failed scene attribute update is not a retry.
+    try? includeInBackup(scene)
     return .saved
   }
 
@@ -180,11 +190,11 @@ enum TraceBuddyPostcardFile {
     }
   }
 
-  private static func includeInBackup(_ url: URL) {
+  private static func includeInBackup(_ url: URL) throws {
     var target = url
     var protection = URLResourceValues()
     protection.isExcludedFromBackup = false
-    try? target.setResourceValues(protection)
+    try target.setResourceValues(protection)
   }
 
   private static func removeIfPresent(_ url: URL) throws {

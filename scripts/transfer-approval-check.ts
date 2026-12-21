@@ -502,6 +502,7 @@ await round2('Grown-ups shows exactly the privacy notes this build can back, onl
       './ClearLocalWork': { ClearLocalWork: 'ClearLocalWork' },
       './privacyNotes': privacyNotes,
       '../../devKit': { reefEnabled: reef, reefPaperEnabled: reef && paper },
+      '../reef/LegacyReefRepair': { LegacyReefRepair: 'LegacyReefRepair' },
       '../reef/paperReviewNative': loadPaperReviewNative(native),
       './useClearConfirmation': { useClearConfirmation },
       '../transfers/useNativeTransfer': { useNativeTransfer: () => ({ finishing: false, restoring: false, sheet: null }), transferHold: () => ({}) },
@@ -509,10 +510,13 @@ await round2('Grown-ups shows exactly the privacy notes this build can back, onl
     }))
     try {
       assert.equal(renderedPrivacyNotes(runtime.render(GrownUpsScreen)), null, `${label}: hidden before the grown-up check`)
+      assert.ok(!elements(runtime.render(GrownUpsScreen)).some(({ type }) => type === 'LegacyReefRepair'), 'legacy reef repair stays behind the grown-up check')
       const unlock = elements(runtime.render(GrownUpsScreen)).find(({ props }) => props.label === 'Open grown-up settings')
       assert.ok(unlock, label)
       ;(unlock.props.onConfirm as () => void)()
       assert.deepEqual(renderedPrivacyNotes(runtime.render(GrownUpsScreen)), [...expectedPrivacyNotes, ...extra], label)
+      assert.equal(elements(runtime.render(GrownUpsScreen)).some(({ type }) => type === 'LegacyReefRepair'), reef,
+        'only an unlocked, reef-enabled grown-up can access the repair')
     } finally {
       runtime.unmount()
     }
@@ -1535,6 +1539,7 @@ await round2('pending restore receipt guards: hydration races, entry guards, cle
     './ClearLocalWork': { ClearLocalWork: 'ClearLocalWork' },
     './privacyNotes': privacyNotes,
     '../../devKit': { reefEnabled: false, reefPaperEnabled: false },
+    '../reef/LegacyReefRepair': { LegacyReefRepair: 'LegacyReefRepair' },
     '../reef/paperReviewNative': { paperReviewAvailable: () => false },
     './useClearConfirmation': { useClearConfirmation },
     '../../data/drawingBackup': { pickDrawingBackup: async (isCurrent: () => boolean) => {

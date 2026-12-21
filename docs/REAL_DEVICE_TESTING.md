@@ -477,6 +477,8 @@ When logging real-device issues, capture:
 
 **Status: device acceptance pending.** The private iOS path needs both reef flags. Keep both flags off for release.
 
+The pre-release #219 head `d5d5ff32` wrote an inline v4 reef record. Current builds refuse that record on dev devices and leave its bytes in place. Use a clean synthetic install for the tests below.
+
 - On iPhone and iPad, cover 390 px and 1280 px class layouts in portrait and landscape with large text and VoiceOver. Verify UX-02 and UX-05 through the photo, corner and edge review, final preview, reef, and Recently Deleted. Check focus and announcements for loading, empty, changed and failed states. Capture the same final review at both widths using a synthetic page.
 - Take a photo with a colored marker outside the paper and faint lines inside it. Verify that the final postcard, reopened reef, and recovery all show the same crop without that marker. Repeat from an existing keepsake and a decorated copy. Verify both originals still open unchanged.
 - Try an ordinary tap, a wrong VoiceOver answer, a held confirmation across a changed crop or destination, and a background interruption. Return through Back and reopen. Only a fresh grown-up confirmation should keep a postcard.
