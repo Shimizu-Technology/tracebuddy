@@ -47,7 +47,8 @@ export function sameReefSlots(left: ReefSlots, right: ReefSlots) {
   return reefSlotIndexes.every((slot) => {
     const a = left[slot]
     const b = right[slot]
-    return a && b ? matchesReefSource(a, b) && a.noticed === b.noticed && a.recoveryKey === b.recoveryKey && a.removing === b.removing
+    return a && b ? matchesReefSource(a, b) && a.noticed === b.noticed && a.recoveryKey === b.recoveryKey
+      && a.recoveryDate === b.recoveryDate && a.removing === b.removing
       && a.postcard?.id === b.postcard?.id && a.postcard?.checksum === b.postcard?.checksum
       && JSON.stringify(a.snapshot) === JSON.stringify(b.snapshot) : a === b
   })

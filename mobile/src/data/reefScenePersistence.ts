@@ -1,4 +1,4 @@
-import { postcardSceneVersion } from './reefPostcardRecord'
+import { isPostcardSceneVersion, postcardSceneVersion } from './reefPostcardRecord'
 import type { OperationGuard } from '../../practiceOperations'
 
 type Setting = {
@@ -48,7 +48,7 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
         return saved
       }
       if (raw === postcardScenePointer) return publish()
-      if (JSON.parse(record).version === postcardSceneVersion) {
+      if (isPostcardSceneVersion(JSON.parse(record).version)) {
         // No postcard bytes are handed to the file until the version refusal is on disk.
         const legacy = raw ?? '{"version":2,"slots":[null,null]}'
         if (!await file.write(legacy, null) || !isCurrent()) return false

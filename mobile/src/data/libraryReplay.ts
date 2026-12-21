@@ -497,12 +497,15 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     }
   }
 
-  async function removeRecentlyDeleted(name: string, isCurrent = () => true) {
+  async function removeRecentlyDeleted(name: string, isCurrent = () => true, onRetained?: () => Promise<void> | undefined) {
     const path = `repair/${name}`
     if (!await io.exists(path)) return true
     if (!isCurrent()) return false
     const failure = await io.remove(path).then(() => undefined, (error: unknown) => error)
-    if (await io.exists(path)) throw failure ?? new Error('A recovered drawing could not leave Recently Deleted')
+    if (await io.exists(path)) {
+      await onRetained?.()
+      throw failure ?? new Error('A recovered drawing could not leave Recently Deleted')
+    }
     return true
   }
 

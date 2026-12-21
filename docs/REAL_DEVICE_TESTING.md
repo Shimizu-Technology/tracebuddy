@@ -477,6 +477,12 @@ When logging real-device issues, capture:
 
 - With VoiceOver and large text in portrait and landscape, send a drawing to the reef, edit it in My drawings, then open the reef. Verify that VoiceOver announces the Update question once after loading and reaches Update, Keep the old one, and Cancel in that order. Choose Cancel and reopen the reef. Check that the approved fish is still there and the question stays closed.
 
+## Reef removal during rollback (#216, #227)
+
+- Make a drawing backup, delete the drawing, then pause Remove for good after its recovery file is unlinked and before the reef is updated. Roll back in place to #190, #209 or #214 and import the backup. The drawing should open in My drawings. The older build should refuse the pending reef. Upgrade in place and check that the removed fish stays gone and its companion stays. Repeat with a linked postcard and a postcard-capable build from before #227.
+- An interrupted removal written by #226 can still be revived if a build that ignores its marker opens the reef after a drawing backup import. Retrying the removal on the current build writes the version guard before unlinking. Opening the reef on the current build after unlinking finishes the removal.
+- Make a recovery item temporarily unreadable and fail its unlink. When read access returns, Restore should bring back the drawing and its fish if storage verified the file stayed or the reef kept its deletion time. For a legacy item with neither, Restore brings back the drawing and the family can send it to the reef again.
+
 ## Reef paper postcards (#129)
 
 **Status: device acceptance pending.** The private iOS path needs both reef flags. Keep both flags off for release.

@@ -3,6 +3,11 @@ export type PostcardSlots = readonly [ReefPostcard | null, ReefPostcard | null]
 export type ReefPaper = { postcards: PostcardSlots; recovery: readonly ReefPostcard[] }
 export const emptyReefPaper: ReefPaper = { postcards: [null, null], recovery: [] }
 export const postcardSceneVersion = 5
+export const postcardRemovalVersion = 7
+
+export function isPostcardSceneVersion(version: unknown) {
+  return version === postcardSceneVersion || version === postcardRemovalVersion
+}
 
 export class PostcardSpaceError extends Error {
   constructor() { super('Reef postcard storage is full') }

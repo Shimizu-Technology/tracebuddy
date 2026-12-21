@@ -40,13 +40,15 @@ enum TraceBuddyPostcardFile {
       let recovery: [Reference]
     }
     let slots: [Slot?]
-    let paper: Paper
+    let paper: Paper?
   }
 
   // Clear all (including on rollback) owns this directory. Normal gallery
   // cleanup and backup skip it. Files are addressed by validated local IDs.
   static let folder = "tracebuddy-keepsakes/.reef"
   static let sceneVersion = 5
+  private static let vectorRemovalVersion = 6
+  private static let postcardRemovalVersion = 7
   static let maxPostcardBytes = 10 * 1024 * 1024
   private static let maxSceneBytes = 2 * 1024 * 1024
   private static let missing = CocoaError(.fileReadCorruptFile)
@@ -60,12 +62,17 @@ enum TraceBuddyPostcardFile {
     let decoder = JSONDecoder()
     let version = try decoder.decode(Version.self, from: record).version
     if (1...3).contains(version) { return [] }
-    guard version == sceneVersion else { throw missing }
+    guard version == sceneVersion || version == vectorRemovalVersion || version == postcardRemovalVersion else { throw missing }
     let scene = try decoder.decode(Scene.self, from: record)
-    var kept = scene.paper.postcards.compactMap { $0 } + scene.paper.recovery
-    kept += scene.slots.compactMap { $0?.friend?.postcard ?? $0?.postcard }
-    guard scene.slots.count == 2, scene.paper.postcards.count == 2,
-          kept.allSatisfy(\.valid), Set(kept.map(\.id)).count == kept.count else { throw missing }
+    let slotRefs = scene.slots.compactMap { $0?.friend?.postcard ?? $0?.postcard }
+    guard scene.slots.count == 2 else { throw missing }
+    if version == vectorRemovalVersion {
+      guard scene.paper == nil, slotRefs.isEmpty else { throw missing }
+      return []
+    }
+    guard let paper = scene.paper, paper.postcards.count == 2 else { throw missing }
+    let kept = paper.postcards.compactMap { $0 } + paper.recovery + slotRefs
+    guard kept.allSatisfy(\.valid), Set(kept.map(\.id)).count == kept.count else { throw missing }
     return kept
   }
 
