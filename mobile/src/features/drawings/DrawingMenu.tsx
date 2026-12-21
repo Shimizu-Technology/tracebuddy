@@ -19,6 +19,7 @@ import { theme } from '../../ui/theme'
 import { usePhotoExport } from '../draw/usePhotoExport'
 import { photoHandoff } from '../paper/usePhotoLease'
 import { PhotoSaveButton } from '../photos/PhotoSaveButton'
+import { AddPhotoPostcard } from '../reef/PostcardSource'
 import { createDrawingMenuChange } from './drawingMenuChange'
 import { singleItemReadStatus, singleItemViewState } from './drawingsModel'
 import type { SingleItemStatus } from './drawingsModel'
@@ -161,6 +162,7 @@ export default function DrawingMenu() {
             }} />
         </>}
         <PhotoSaveButton ref={returnFocus} hold={photoSaveHold} busy={saving} disabled={busy || closing || copyingPaper} style={styles.option} />
+        <AddPhotoPostcard session={session} onOpen={end} disabled={busy || saving || closing || copyingPaper} />
         <HoldButton glyph={TrashIcon} label="Delete" opensCheck disabled={busy || saving || closing || copyingPaper}
           onConfirm={() => { setRemovalShown(true); removal.open(readRemoval) }} />
       </ScrollView>

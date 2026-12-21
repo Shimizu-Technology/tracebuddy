@@ -2,19 +2,22 @@ import { savedTime } from '../../practiceStorageModel'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { lessonArchiveParts } from './lessonAttempts'
 import { digestReplayPayload } from './libraryReplay'
+import { postcardSceneVersion, PostcardSpaceError, readPostcard, readReefPaper } from './reefPostcardRecord'
+import type { ReefPaper, ReefPostcard } from './reefPostcardRecord'
 import { maxReefRecordLength, readReefSnapshot } from './reefSnapshot'
 import type { ReefSnapshot } from './reefSnapshot'
 
 export type ReefSource = Pick<SavedPracticeSession, 'sessionId' | 'createdAt' | 'updatedAt'> & { revision: string }
-export type ReefFriend = ReefSource & { snapshot?: ReefSnapshot; noticed?: string; recoveryKey?: string }
+export type ReefFriend = ReefSource & { snapshot?: ReefSnapshot; noticed?: string; recoveryKey?: string; postcard?: ReefPostcard }
 export type ReefSlots<T = ReefFriend> = readonly [T | null, T | null]
 export const reefSlotIndexes = [0, 1] as const
 export type ReefSlot = typeof reefSlotIndexes[number]
 
-export type Scene = { slots: ReefSlots; unreadable?: true; newer?: true; edited?: boolean }
+export type Scene = { slots: ReefSlots; unreadable?: true; newer?: true; edited?: boolean; paper?: ReefPaper }
 export const emptySlots = [null, null] as const
 const snapshotVersion = 2
 const recoveryVersion = 3
+const maxPostcardSceneLength = maxReefRecordLength + 128 * 1024
 const revisionPattern = /^[a-f0-9]{16}-\d+$/
 
 export function sourceForReefDrawing(drawing: SavedPracticeSession, sessionId: string, signature: (drawing: SavedPracticeSession) => string): ReefSource {
@@ -39,7 +42,7 @@ export function sameReefDrawing(a: ReefSource, b: Pick<ReefSource, 'sessionId' |
 function readSlot(value: unknown, version: number): ReefFriend | null {
   if (value === null) return null
   if (typeof value !== 'object' || !value) throw new Error('Invalid reef slot')
-  const { sessionId, createdAt, updatedAt, revision, snapshot, noticed } = value as Partial<ReefFriend>
+  const { sessionId, createdAt, updatedAt, revision, snapshot, noticed, postcard } = value as Partial<ReefFriend>
   if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 512
     || typeof createdAt !== 'string' || !createdAt || createdAt.length > 64
     || typeof updatedAt !== 'string' || !updatedAt || updatedAt.length > 64
@@ -50,6 +53,7 @@ function readSlot(value: unknown, version: number): ReefFriend | null {
   if (version === 1) return source
   return {
     ...source,
+    ...(version === postcardSceneVersion && postcard !== undefined && { postcard: readPostcard(postcard) }),
     ...(snapshot !== undefined && { snapshot: readReefSnapshot(snapshot) }),
     ...(typeof noticed === 'string' && (noticed === 'deleted' || noticed.length <= 32 && revisionPattern.test(noticed)) && { noticed }),
   }
@@ -57,7 +61,7 @@ function readSlot(value: unknown, version: number): ReefFriend | null {
 
 function readAvailableSlot(value: unknown, version: number) {
   try {
-    if (version === recoveryVersion && value && typeof value === 'object' && 'recoveryKey' in value && 'friend' in value) {
+    if (version >= recoveryVersion && value && typeof value === 'object' && 'recoveryKey' in value && 'friend' in value) {
       const { recoveryKey, friend } = value
       if (typeof recoveryKey !== 'string' || recoveryKey.length > 256 || !recoveryKey.endsWith('.json')) return null
       const source = readSlot(friend, version)
@@ -69,30 +73,42 @@ function readAvailableSlot(value: unknown, version: number) {
 
 export function parseScene(raw: string | null): Scene {
   if (raw === null) return { slots: emptySlots }
+  let version: unknown
   try {
-    const { version, slots } = JSON.parse(raw)
+    const { version: storedVersion, slots, paper: paperValue } = JSON.parse(raw)
+    version = storedVersion
     // Newer app data survives rolling back. Explicit Clear all still removes local work.
-    if (typeof version === 'number' && version > recoveryVersion) return { slots: emptySlots, unreadable: true, newer: true }
-    if (raw.length > maxReefRecordLength || (version !== 1 && version !== snapshotVersion && version !== recoveryVersion) || !Array.isArray(slots) || slots.length !== 2) {
+    if (typeof version === 'number' && (version > postcardSceneVersion || version === 4)) return { slots: emptySlots, unreadable: true, newer: true }
+    if (raw.length > (version === postcardSceneVersion ? maxPostcardSceneLength : maxReefRecordLength) || !(version === 1 || version === snapshotVersion || version === recoveryVersion || version === postcardSceneVersion) || !Array.isArray(slots) || slots.length !== 2) {
       throw new Error('Invalid reef scene')
     }
     const first = readAvailableSlot(slots[0], version)
     const second = readAvailableSlot(slots[1], version)
-    return { slots: [first, first && second && !first.recoveryKey && !second.recoveryKey && sameReefDrawing(first, second) ? null : second] }
+    const paper = version === postcardSceneVersion ? readReefPaper(paperValue) : undefined
+    if (paper) {
+      if (slots.some((slot, index) => slot !== null && !(index === 0 ? first : second))
+        || (paper.postcards[0] && first) || (paper.postcards[1] && second)) throw new Error('Invalid postcard slot')
+      const ids = [first?.postcard, second?.postcard, ...paper.postcards, ...paper.recovery].flatMap((card) => card ? [card.id] : [])
+      if (new Set(ids).size !== ids.length || (first && second && !first.recoveryKey && !second.recoveryKey
+        && sameReefDrawing(first, second))) throw new Error('Duplicate reef art')
+    }
+    return { ...(paper && { paper }), slots: [first, first && second && !first.recoveryKey && !second.recoveryKey && sameReefDrawing(first, second) ? null : second] }
   } catch {
-    return { slots: emptySlots, unreadable: true }
+    // A damaged postcard record must never be replaced by an empty v2 scene.
+    return { slots: emptySlots, unreadable: true, ...(version === postcardSceneVersion && { newer: true }) }
   }
 }
 
-export function serializeReefScene(slots: ReefSlots) {
+export function serializeReefScene(slots: ReefSlots, paper?: ReefPaper) {
   // A v2 build must leave a hidden fish alone. Once the last hidden slot is gone, the ordinary v2 record is safe again.
-  const version = slots.some((friend) => friend?.recoveryKey) ? recoveryVersion : snapshotVersion
+  const version = paper ? postcardSceneVersion : slots.some((friend) => friend?.recoveryKey) ? recoveryVersion : snapshotVersion
   const record = JSON.stringify({ version, slots: slots.map((slot) => {
     if (!slot?.recoveryKey) return slot
     const { recoveryKey, ...friend } = slot
     return { recoveryKey, friend }
-  }) })
-  if (record.length > maxReefRecordLength) throw new Error('Reef scene is too large')
+  }), ...(paper && { paper }) })
+  if (paper && record.length > maxPostcardSceneLength) throw new PostcardSpaceError()
+  if (!paper && record.length > maxReefRecordLength) throw new Error('Reef scene is too large')
   return record
 }
 

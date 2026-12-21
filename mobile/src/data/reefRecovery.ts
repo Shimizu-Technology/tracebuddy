@@ -9,6 +9,7 @@ type RecoveryItem = { key: string; session: SavedPracticeSession }
 type ReefRecoveryStorage = {
   getItem: (key: string) => Promise<string | null>
   setItem: (key: string, value: string) => Promise<void>
+  sweep?: () => Promise<void>
 }
 
 /** Manages hidden reef slots and their recovery keys inside the library queue. */
@@ -72,29 +73,32 @@ export function createReefRecovery(
   async function changeSlot(update: (friend: ReefFriend, other: ReefFriend | null) => Promise<ReefFriend | null>) {
     const raw = await storage.getItem(reefSceneKey)
     if (raw === null) return
-    const { slots } = parseScene(raw)
+    const { slots, paper } = parseScene(raw)
     const next: [ReefFriend | null, ReefFriend | null] = [...slots]
     for (const slot of reefSlotIndexes) {
       const friend = slots[slot]
       if (friend) next[slot] = await update(friend, next[1 - slot])
     }
     if (next[0] === slots[0] && next[1] === slots[1]) return
-    await storage.setItem(reefSceneKey, serializeReefScene(next))
+    await storage.setItem(reefSceneKey, serializeReefScene(next, paper))
     return () => storage.setItem(reefSceneKey, raw)
   }
 
   function restoredFriend(friend: ReefFriend, other: ReefFriend | null, drawing: SavedPracticeSession) {
-    const { sessionId, createdAt, updatedAt, revision, snapshot } = friend
-    const active = { sessionId, createdAt, updatedAt, revision, snapshot }
+    const { sessionId, createdAt, updatedAt, revision, snapshot, postcard } = friend
+    const active = { sessionId, createdAt, updatedAt, revision, snapshot, postcard }
     if (other && !other.recoveryKey && sameReefDrawing(other, drawing)) return null
     const source = identify(drawing)
     if (sessionId === source.sessionId) return { ...active, noticed: source.revision }
     // A recovered copy has a new ID and edit time. A v1 reference can follow only if its sent drawing still matches.
-    if (snapshot || matchesReefSource(active, identify({ ...drawing, updatedAt }, sessionId))) return { ...source, snapshot }
+    if (snapshot || postcard || matchesReefSource(active, identify({ ...drawing, updatedAt }, sessionId))) return { ...source, snapshot, postcard }
     return { ...active, noticed: identify(drawing, sessionId).revision }
   }
 
+  async function sweep() { await storage.sweep?.() }
+
   return {
+    sweep,
     async hide(item: RecoveryItem) {
       await changeSlot(async (friend) => friend.recoveryKey || !await belongsToLiveDrawing(friend, item.session)
         ? friend : { ...friend, noticed: undefined, recoveryKey: item.key })
@@ -104,6 +108,7 @@ export function createReefRecovery(
         if (!friend.recoveryKey || !sameKey(friend.recoveryKey, key)) return friend
         return restoredFriend(friend, other, drawing)
       })
+      await sweep()
     },
     /** An older build may return or remove the drawing without touching its hidden reef slot. */
     async reconcile(readRecoveryItems: () => Promise<RecoveryItem[]>, readDrawings: () => Promise<SavedPracticeSession[]>) {
@@ -140,6 +145,7 @@ export function createReefRecovery(
         }
         return active
       })
+      await sweep()
       return edited
     },
     async purge(item: RecoveryItem | { key: string; session?: never }, kept: RecoveryItem[], ownershipUncertain: boolean) {

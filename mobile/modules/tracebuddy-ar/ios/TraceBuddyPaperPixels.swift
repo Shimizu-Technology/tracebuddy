@@ -157,7 +157,7 @@ final class TraceBuddyPaperPixels: TraceBuddyWipeable, @unchecked Sendable {
   /// row. A cancelled `ticket` or a wiped photo stops it between rows; the half-made page is zeroed and nil returned.
   /// `row`, for the checks, hears each output row as it starts, before the ticket is looked at.
   func page(_ quad: TraceBuddyPaperQuad, maxSide: Int = 1600, ticket: TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>? = nil,
-            row: ((Int) -> Void)? = nil) -> TraceBuddyPaperPixels? {
+            opaque: Bool = false, row: ((Int) -> Void)? = nil) -> TraceBuddyPaperPixels? {
     let w = Double(width), h = Double(height)
     let p = quad.points.map { (x: Double($0.x) * w, y: Double($0.y) * h) }
     let span = { (a: Int, b: Int) in hypot(p[a].x - p[b].x, p[a].y - p[b].y) }
@@ -213,10 +213,11 @@ final class TraceBuddyPaperPixels: TraceBuddyWipeable, @unchecked Sendable {
             }
             let to = out + oy * outRow + ox * 4
             let byte = { (value: Double) in UInt8(min(255, max(0, (value / samples).rounded()))) }
-            to[0] = byte(sum.0)
-            to[1] = byte(sum.1)
-            to[2] = byte(sum.2)
-            to[3] = byte(sum.3)
+            let white = opaque ? 255 * samples - sum.3 : 0
+            to[0] = byte(sum.0 + white)
+            to[1] = byte(sum.1 + white)
+            to[2] = byte(sum.2 + white)
+            to[3] = opaque ? 255 : byte(sum.3)
           }
           return true
         }

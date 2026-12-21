@@ -27,6 +27,9 @@ final class TraceBuddyPaperReviewCore<Frame: TraceBuddyWipeable> {
   func mayCapture(_ id: String, from source: TraceBuddyPaperSource) -> Bool { vault.mayCapture(id, from: source) }
   func frame(_ id: String) -> Frame? { vault.frame(id) }
   func confirmed(_ id: String) -> Int? { vault.confirmed(id) }
+  func postcard(_ id: String, revision: Int, version: String) -> Frame? {
+    vault.postcard(id, revision: revision, version: version)
+  }
 
   /// A new request, or nil while the app isn't active.
   func begin(_ source: TraceBuddyPaperSource) -> String? {

@@ -472,3 +472,13 @@ When logging real-device issues, capture:
 - Steps to reproduce.
 - Expected result.
 - Actual result.
+
+## Reef paper postcards (#129)
+
+**Status: device acceptance pending.** The private iOS path needs both reef flags. Keep both flags off for release.
+
+- On iPhone and iPad, cover 390 px and 1280 px class layouts in portrait and landscape with large text and VoiceOver. Verify UX-02 and UX-05 through the photo, corner and edge review, final preview, reef, and Recently Deleted. Check focus and announcements for loading, empty, changed and failed states. Capture the same final review at both widths using a synthetic page.
+- Take a photo with a colored marker outside the paper and faint lines inside it. Verify that the final postcard, reopened reef, and recovery all show the same crop without that marker. Repeat from an existing keepsake and a decorated copy. Verify both originals still open unchanged.
+- Try an ordinary tap, a wrong VoiceOver answer, a held confirmation across a changed crop or destination, and a background interruption. Return through Back and reopen. Only a fresh grown-up confirmation should keep a postcard.
+- Replace and remove a standalone postcard. Restore to an empty place and then swap into each occupied place in a full reef. Reopen offline and verify that displaced standalone postcards are in Recently Deleted and a displaced gallery drawing is still in My drawings.
+- Start a synthetic device backup during review and inspect it before first app launch after restoring it. The unapproved frame and its derivatives should be absent. Compare an approved control and a TraceBuddy drawing backup. With both flags off, run Clear all and Delete all on synthetic installs with live and recovered postcards. Roll back to the version before postcards and verify it cannot open or change the scene, then upgrade in place to check the same saved crop. Repeat rollback with an explicit clear and verify the postcards stay erased.
