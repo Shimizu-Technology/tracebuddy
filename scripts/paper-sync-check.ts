@@ -366,13 +366,112 @@ function recordGenerations(generations: number[]) {
   }, 'the VoiceOver box follows the guide\'s position, size and turn')
 }
 
+// 8g2. #156: the dashed frame and the VoiceOver box cover the same guide, 10 points apart on every side, through
+//      a drag, a pinch, a turn, More lifting the scene part way and all the way, More closing, and a new layout.
+{
+  const ui = createUIThread()
+  const runtime = createHookRuntime()
+  const harness = fakes(runtime, ui)
+  type Live = { animated: () => Record<string, unknown> }
+  const { GuideLayer, GuideTouchLayer } = loadHookModule<typeof import('../mobile/src/features/paper/GuideLayer')>('mobile/src/features/paper/GuideLayer.tsx', stubbedModules({
+    ...harness.modules,
+    'react-native-reanimated': { ...harness.modules['react-native-reanimated'], useAnimatedStyle: (style: () => unknown) => ({ animated: style }) },
+    './useGuideGesture': { useGuideGesture: () => undefined },
+  }))
+  const { outset } = paperThemeModule.paperTheme.size.frame
+  assert.equal(outset, 10)
+  const values = { x: ui.synced(0), y: ui.synced(0), scale: ui.synced(1), rotation: ui.synced(0), opacity: ui.synced(0.5) }
+  let lift = { dx: 0, dy: 0, scale: 1 }
+  // On paper lifts the frame's layer and the box's layer with this one style (8h checks it reaches the box).
+  const sceneStyle: Live = { animated: () => ({ transform: [{ translateX: lift.dx }, { translateY: lift.dy }, { scale: lift.scale }] }) }
+  let layout = { stage: { width: 390, height: 844 }, page: { width: 300, height: 400 }, center: { x: 195, y: 400 } }
+  const render = () => {
+    harness.rendered.length = 0
+    runtime.render(GuideLayer as never, {
+      picture: { kind: 'drawing', name: 'Fish', aspect: 0.75 }, guideSvg: '<svg/>', values, renderScale: ui.sharedValue(1),
+      page: layout.page, center: layout.center, locked: false, lightLines: false, mirror: false, reduceMotion: true,
+    } as never)
+    runtime.render(GuideTouchLayer as never, {
+      pictureName: 'Fish', values, guide: values, renderScale: ui.sharedValue(1), page: layout.page, center: layout.center, stage: layout.stage,
+      locked: false, gestureActive: ui.sharedValue(0), lift: {}, sceneStyle, onGestureStart: () => null, onGestureEnd: () => {}, onAdjust: () => {},
+    } as never)
+  }
+  const live = (element: Element) => (element.props.style as unknown[]).flat().filter((style): style is Live => typeof (style as Live)?.animated === 'function').map((style) => style.animated())
+  const liftOf = (styles: Record<string, unknown>[]) => {
+    const transform = styles.flatMap((style) => (style.transform as Record<string, number>[] | undefined) ?? [])
+    const get = (key: string, fallback: number) => transform.find((entry) => key in entry)?.[key] ?? fallback
+    return { dx: get('translateX', 0), dy: get('translateY', 0), scale: get('scale', 1) }
+  }
+  /** Where a layer's box lands on screen: its own pose, then the scene's lift. */
+  const onScreen = (box: Record<string, unknown>, sceneLift: { dx: number; dy: number; scale: number }) => {
+    const [moveX, moveY, turn] = box.transform as [{ translateX: number }, { translateY: number }, { rotate: string }]
+    const center = guideMotion.liftedPoint({
+      x: (box.left as number) + (box.width as number) / 2 + moveX.translateX,
+      y: (box.top as number) + (box.height as number) / 2 + moveY.translateY,
+    }, layout.stage, sceneLift)
+    return { center, width: (box.width as number) * sceneLift.scale, height: (box.height as number) * sceneLift.scale, rotate: turn.rotate }
+  }
+  const compare = (label: string) => {
+    ui.runUI()
+    render()
+    const boxElement = harness.find((element) => element.props.accessibilityRole === 'adjustable')!
+    const boxScene = harness.find((element) => element.props.children === boxElement)!
+    const frameElement = harness.find((element) => element.type === 'Animated.View' && !element.props.accessible
+      && live(element).some((style) => 'left' in style && !('opacity' in style)))!
+    assert.ok(frameElement, `${label}: the dashed frame is drawn`)
+    const frameStyle = live(frameElement).find((style) => 'left' in style)!
+    const boxStyle = live(boxElement).find((style) => 'left' in style)!
+    const frame = onScreen(frameStyle, lift)
+    const box = onScreen(boxStyle, liftOf(live(boxScene)))
+    near(box.center.x, frame.center.x, `${label}: the box and the frame share a centre (x)`)
+    near(box.center.y, frame.center.y, `${label}: the box and the frame share a centre (y)`)
+    near(frame.width, box.width + outset * 2 * lift.scale, `${label}: the frame is 10 points wider on each side`)
+    near(frame.height, box.height + outset * 2 * lift.scale, `${label}: the frame is 10 points taller on each side`)
+    near(box.width, layout.page.width * values.scale.get() * lift.scale, `${label}: the box is the page at this size`)
+    assert.equal(box.rotate, frame.rotate, `${label}: the box and the frame turn together`)
+    assert.equal(box.rotate, `${values.rotation.get()}deg`, `${label}: at the guide's turn`)
+  }
+  const moreOpen = (cover: number) => {
+    const bounds = guideMotion.frameBounds(layout.page, values.scale.get(), values.rotation.get())
+    const center = { x: layout.center.x + values.x.get(), y: layout.center.y + values.y.get() }
+    lift = guideMotion.sheetLift({ screen: layout.stage, sheetHeight: cover, topLimit: 88, center, bounds, margin: themeModule.theme.space.md })
+  }
+
+  compare('at rest')
+  values.x.write(-40)
+  values.y.write(25)
+  compare('after a drag')
+  values.scale.write(0.6)
+  compare('after a pinch')
+  values.rotation.write(30)
+  compare('after a turn')
+  moreOpen(330)
+  assert.ok(lift.scale === 1 && lift.dy !== 0, `More part way lifts without shrinking (${JSON.stringify(lift)})`)
+  compare('More lifts the scene part way')
+  moreOpen(640)
+  assert.ok(lift.scale < 1, `More all the way shrinks the scene (${JSON.stringify(lift)})`)
+  compare('More lifts the scene all the way')
+  lift = { dx: 0, dy: 0, scale: 1 }
+  compare('More closed')
+  layout = { stage: { width: 844, height: 390 }, page: { width: 220, height: 170 }, center: { x: 422, y: 200 } }
+  compare('after the device turns')
+  moreOpen(200)
+  assert.ok(lift.scale < 1, `More shrinks the scene in landscape (${JSON.stringify(lift)})`)
+  compare('More open in landscape')
+}
+
 // 8h. PaperScreen: nudges, Recenter then a nudge, and the size the picture is laid out at after a restore.
 {
   const open = async () => {
     const ui = createUIThread()
     let runtime = createHookRuntime()
     const react = new Proxy({}, { get: (_target, name) => (runtime.React as Record<string | symbol, unknown>)[name] })
-    const { modules, find } = fakes({ ...runtime, React: react as Runtime['React'] }, ui)
+    const { modules: baseModules, find } = fakes({ ...runtime, React: react as Runtime['React'] }, ui)
+    const appState: ((state: string) => void)[] = []
+    const modules = {
+      ...baseModules,
+      'react-native': { ...baseModules['react-native'], AppState: { addEventListener: (_: string, listener: (state: string) => void) => { appState.push(listener); return { remove() {} } } } },
+    }
     const backing = storage(bothSaved())
     const withStorage = stubbedModules({ ...modules, '../../data/nativeStorage': backing.module, '../../data/storageKeys': { savedAlignmentKey: 'alignment', parentSetupSeenKey: 'seen' } })
     type Handlers = { nudge: (dx: number, dy: number) => void; request: (request: string) => void }
@@ -384,6 +483,7 @@ function recordGenerations(generations: number[]) {
       '../../data/nativeStorage': backing.module,
       '../../data/localSettings': { parseParentSetupSeen: () => true },
       '../../data/usePictureLine': { usePictureLine: () => ({ status: 'ready', xml: '<svg/>' }) },
+      './FadeSlider': { FadeSlider: 'FadeSlider' },
       './GuideLayer': { GuideLayer: 'GuideLayer', GuideTouchLayer: 'GuideTouchLayer' },
       './paperStore': {
         paperStore: { startPicture: () => () => {}, connect: (next: Handlers) => { handlers = next; return () => {} }, set: () => {}, get: () => ({}) },
@@ -404,7 +504,9 @@ function recordGenerations(generations: number[]) {
     render()
     const guide = find((element) => element.type === 'GuideLayer')!.props
     const touch = find((element) => element.type === 'GuideTouchLayer')!.props
-    return { ui, values: guide.values as Record<string, Synced>, renderScale: guide.renderScale as Synced, touch, act: () => handlers! }
+    const slider = find((element) => element.type === 'FadeSlider')!.props
+    const background = () => appState.forEach((listener) => listener('background'))
+    return { ui, values: guide.values as Record<string, Synced>, renderScale: guide.renderScale as Synced, touch, slider, background, backing, act: () => handlers! }
   }
 
   const restored = await open()
@@ -423,6 +525,32 @@ function recordGenerations(generations: number[]) {
   nudged.act().nudge(8, 0)
   nudged.ui.runUI()
   assert.deepEqual([nudged.values.x.get(), nudged.values.y.get()], [8, 0], 'a nudge after Recenter starts from the middle')
+
+  // #52: the fade slider, wired as On paper wires it, starts an edit when a drag begins. Backgrounding mid-drag
+  // saves the fade as it is then, and the end of the drag saves where it stopped.
+  const faded = await open()
+  const sliderRuntime = createHookRuntime()
+  const sliderHarness = fakes(sliderRuntime, faded.ui)
+  const { FadeSlider } = loadHookModule<typeof import('../mobile/src/features/paper/FadeSlider')>('mobile/src/features/paper/FadeSlider.tsx', stubbedModules(sliderHarness.modules))
+  sliderRuntime.render(FadeSlider as never, faded.slider as never)
+  faded.ui.runUI()
+  const fadePan = sliderHarness.builders.findLast((handlers) => handlers.onBegin)! as Record<string, (event?: { y: number }) => void>
+  faded.ui.onUI(() => fadePan.onBegin({ y: 0.2 }))
+  const midDrag = (faded.slider.opacity as Synced).read()
+  assert.notEqual(midDrag, saved.portrait.opacity, 'the drag changed the fade')
+  faded.background()
+  await ticks(12)
+  // The stored fade is rounded to hundredths.
+  const savedFade = (expected: number, message: string) => assert.ok(Math.abs(faded.backing.setup('portrait')!.opacity - expected) <= 0.005 + 1e-9, `${message}: ${faded.backing.setup('portrait')!.opacity}, expected ${expected}`)
+  savedFade(midDrag, 'backgrounding mid-drag saves the fade as it is')
+  faded.ui.onUI(() => fadePan.onChange({ y: 0.7 }))
+  faded.ui.onUI(() => fadePan.onFinalize())
+  faded.ui.runUI()
+  const final = (faded.slider.opacity as Synced).read()
+  assert.notEqual(final, midDrag, 'the drag went on after the flush')
+  await new Promise((resolve) => setTimeout(resolve, paperThemeModule.paperTheme.timing.saveDelayMs + 50))
+  await ticks(12)
+  savedFade(final, 'the end of the drag saves where it stopped')
 }
 
 // 8i. Stick to paper: VoiceOver steps, a Lock right after one, and the fade and size restored after placing.

@@ -161,6 +161,9 @@ await (async () => {
     const startB = { id: 2, x: startCenter.x + r, y: startCenter.y }
     gesture.onTouchesDown({ allTouches: [startA, startB] } as never, manager as never)
     assert.equal(gestureActive.get(), 1)
+    // On an iPad the fingers can rest for a few frames before the other hand opens More, so the lift's previous
+    // frame already saw the gesture as active.
+    step()
 
     // Open More mid-gesture (40% detent estimate).
     const estimate = paperModel.sheetCover(stage.height, null)

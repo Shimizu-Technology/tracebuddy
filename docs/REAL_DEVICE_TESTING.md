@@ -301,7 +301,7 @@ Pass if only one camera runs at a time, no stale frame or photo appears, every f
 
 ### 8b. On paper setup (#52, #156)
 
-`npm run check` covers these with fakes: the fade drag counts as an edit from its first touch (`scripts/paper-lift-check.ts`), More opening during a two-finger gesture keeps the guide above the card (`scripts/paper-lift-check.ts`), a failed save then a turn there and back shows the newest edit (`scripts/paper-session-check.ts`), and the VoiceOver box follows More's lift and the guide's position, size and turn (`scripts/paper-sync-check.ts`). Check these in a TestFlight build on an iPhone and an iPad, in both orientations.
+`npm run check` covers these with fakes: the fade drag counts as an edit from its first touch, as On paper wires it (`scripts/paper-lift-check.ts`, `scripts/paper-sync-check.ts`), More opening during a two-finger gesture keeps the guide above the card (`scripts/paper-lift-check.ts`), a failed save then a turn there and back shows the newest edit (`scripts/paper-session-check.ts`), and the VoiceOver box stays on the dashed frame through drags, pinches, turns, More's lift and a new layout (`scripts/paper-sync-check.ts`). Check these on an iPhone and an iPad, in both orientations, in a TestFlight build from the `production` EAS profile, where Stick to paper is off. Don't use `testflight-2` for these steps: it turns on Stick to paper (`EXPO_PUBLIC_PAPER_LOCK=1`), so On paper shows it on supported hardware. The Paper Lock line at the end is the exception: it runs in a private build with Paper Lock turned on.
 
 - [ ] Over real paper, line the guide up with the page edges and trace for a minute. It stays where you put it.
 - [ ] Deny the camera, allow it in Settings and come back. The preview starts without a second system question (see 8a for an app that iOS reopened at Home).
@@ -309,7 +309,7 @@ Pass if only one camera runs at a time, no stale frame or photo appears, every f
 - [ ] Child mode with VoiceOver: after Lock, nothing on Home or behind On paper can be reached. The guide's adjustable actions and the fade work, and each change is announced. Hold to unlock works. An edge swipe as Lock starts doesn't leave the screen.
 - [ ] In landscape, the Lock and nudge haptics play, the screen stays awake while tracing, and two-finger pinch and twist work. On an iPad, start a two-finger gesture and open More with the other hand: the guide stays above the card.
 - [ ] Start a fade drag and send the app to the background before lifting your finger. Reopen On paper: the fade is the one you left.
-- [ ] Paper Lock stays off (`EXPO_PUBLIC_PAPER_LOCK`). Before it is turned on, run the whole [Paper Lock release gate](#paper-lock-release-gate) and the cancelled placement cases below, including a cancelled placement that must not be reused by the next Lock.
+- [ ] Paper Lock stays off (`EXPO_PUBLIC_PAPER_LOCK`). Before it is turned on, in a private build with it on, run the whole [Paper Lock release gate](#paper-lock-release-gate) and the cancelled placement cases below, including a cancelled placement that must not be reused by the next Lock.
 
 #### Cancelled placements in Stick to paper
 
