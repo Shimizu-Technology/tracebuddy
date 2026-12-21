@@ -343,7 +343,7 @@ type DrawingRestoreIO = LessonRestoreIO & {
 async function withoutRecentlyDeleted(backup: DrawingBackup, io: DrawingRestoreIO) {
   const { drawings: deleted, unreadable } = await io.readRecentlyDeleted?.() ?? { drawings: [], unreadable: 0 }
   if (unreadable > 0) throw new DrawingBackupError('unreadable-deleted', unreadable)
-  if (deleted.length === 0) return { backup, left: 0 }
+  if (deleted.length === 0) return { backup, left: 0, deleted }
   const isSamePhoto = (uri: string, ref: string) => io.hasImage(uri, backup.images[referenceIndex(ref, backup.images.length)].base64)
   const drawings: SavedPracticeSession[] = []
   const lessons = new Set<string>()
@@ -367,6 +367,7 @@ async function withoutRecentlyDeleted(backup: DrawingBackup, io: DrawingRestoreI
       ...(backup.damagedLessons ? { damagedLessons: backup.damagedLessons.filter((id) => !lessons.has(id)) } : {}),
     },
     left: backup.drawings.length - drawings.length,
+    deleted,
   }
 }
 
@@ -408,7 +409,7 @@ function isNewer(incoming: SavedPracticeSession, local: SavedPracticeSession) {
  * only when the backup has a newer version that loses no photo, or has a photo that is missing here.
  */
 export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestoreIO): Promise<DrawingRestoreResult> {
-  const { backup, left } = await withoutRecentlyDeleted(whole, io)
+  const { backup, left, deleted } = await withoutRecentlyDeleted(whole, io)
   const result: DrawingRestoreResult = {
     ...(left ? { recentlyDeleted: left } : {}),
     added: 0, updated: 0, unchanged: 0, skipped: 0, conflicts: 0, restartConflicts: 0, incomplete: 0, missingPhotos: 0, unfinished: backup.drawings.length, settingsFailed: false,
@@ -615,7 +616,7 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
         result.conflicts += 1
         if (restarted) result.restartConflicts += 1
         else result.recordConflicts = (result.recordConflicts ?? 0) + 1
-      }, identifyPhotos)
+      }, identifyPhotos, deleted)
       restored.add(incoming.lesson.id)
     } catch (error) {
       if (!(error instanceof DrawingPhotoReadError)) throw error

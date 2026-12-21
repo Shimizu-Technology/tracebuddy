@@ -259,6 +259,7 @@ export async function restoreDrawingBackup(backup: DrawingBackup, commit: Transf
           return drawing
         },
         listDrawingIds: previousWorkStorage.listSessionIdsInQueue,
+        isRecordFileDamaged: previousWorkStorage.isRecordFileDamagedInQueue,
         writeDrawing: previousWorkStorage.writeSessionInQueue,
         readLessonProgress: readSettledLessonProgress,
         commitLesson: previousWorkStorage.commitLessonInQueue,

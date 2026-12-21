@@ -84,6 +84,7 @@ export async function preserveLessonDrawing(
   drawing: SavedPracticeSession,
   isCurrent: () => boolean,
   resetProgress: () => Promise<void>,
+  isArchiveIdTaken: (id: string) => boolean = () => false,
 ) {
   if (!isCurrent()) return false
   const latest = await records.readSessionInQueue(drawing.sessionId)
@@ -97,7 +98,7 @@ export async function preserveLessonDrawing(
   })
   let kept = original
   let archive = await at(lessonArchiveId(kept))
-  while (archive && (archive === 'unreadable' || !keepsEveryMark(archive, original))) {
+  while (archive === 'unreadable' || (archive ? !keepsEveryMark(archive, original) : isArchiveIdTaken(lessonArchiveId(kept)))) {
     kept = laterRevision(kept)
     archive = await at(lessonArchiveId(kept))
   }

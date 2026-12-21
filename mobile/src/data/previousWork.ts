@@ -193,6 +193,21 @@ export function createPreviousWorkStorage(
     return legacy
   }
 
+  /** True when the newer record file is damaged (with no valid `.previous`) and a read would only fall back to an older row. */
+  async function isRecordFileDamagedInQueue(id: string) {
+    if (!files || !canUseDrawingRecordFile(id)) return false
+    let corrupt = false
+    for (const copy of ['primary', 'previous'] as const) {
+      const raw = await files.read(id, copy)
+      if (raw === null) continue
+      try { if (parseRecord(raw, id, false)) return false } catch (error) {
+        if (!isUnreadableDrawingRecordError(error)) throw error
+        corrupt = true
+      }
+    }
+    return corrupt
+  }
+
   /** The write itself, for callers that already settled the barrier for this ID in the same queue turn. */
   function writeRecordInQueue(session: SavedPracticeSession, verifyStaged = false) {
     const value = JSON.stringify(session)
@@ -235,6 +250,7 @@ export function createPreviousWorkStorage(
     writeVerified: writeVerifiedInQueue,
     removeRecordVerified: removeRecordVerifiedInQueue,
     listIds: listSessionIdsInQueue,
+    listDeletedIds: () => recentlyDeleted?.reservedIds() ?? Promise.resolve(new Set<string>()),
     retain: async (operationId, label, session) => { await replay?.retainForRepair(operationId, label, session) },
   })
 
@@ -247,6 +263,7 @@ export function createPreviousWorkStorage(
     readRecord: (id) => readRecordRawInQueue(id, false),
     listIds: listSessionIdsInQueue,
     writeVerified: writeVerifiedInQueue,
+    removeRecordVerified: removeRecordVerifiedInQueue,
     photoFiles: options.photoFiles,
   })
 
@@ -580,6 +597,13 @@ export function createPreviousWorkStorage(
     const barrier = await settleInQueue()
     if (barrier.all) throw barrierError(barrier)
     return await recentlyDeleted?.list() ?? { items: [], unreadable: 0, unreadableKeys: [], copied: [] }
+  }
+
+  /** Drawing IDs reserved by Recently Deleted, without photo I/O. Rejects while any kept file can't be read. */
+  async function listRecentlyDeletedIdsInQueue() {
+    const barrier = await settleInQueue()
+    if (barrier.all) throw barrierError(barrier)
+    return await recentlyDeleted?.reservedIds() ?? new Set<string>()
   }
 
   /** The caller also holds the preferences queue: a lesson's step comes back with its drawing. */
@@ -956,6 +980,7 @@ export function createPreviousWorkStorage(
     admitSessionInQueue: admitInQueue,
     readEveryCopyInQueue,
     readSessionInQueue,
+    isRecordFileDamagedInQueue,
     readSessionsInQueue,
     listSessionIdsInQueue,
     readSessionsForImageCleanupInQueue: () => readSessionsInQueue(undefined, true),
@@ -965,6 +990,7 @@ export function createPreviousWorkStorage(
     deleteSessionInQueue,
     keepDeletedInQueue,
     listRecentlyDeletedInQueue,
+    listRecentlyDeletedIdsInQueue,
     recoverDeletedInQueue,
     permanentlyRemoveDeletedInQueue,
     deletedRemovalRevision: () => recentlyDeleted?.removalRevision() ?? 0,

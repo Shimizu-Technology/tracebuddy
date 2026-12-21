@@ -28,7 +28,7 @@ export type LessonChange = {
   /** Archives first, then the slot, so the drawing leaving the slot is always somewhere. A null session empties it. */
   records: { sessionId: string; before: LessonRecordState; session: SavedPracticeSession | null }[]
   /** The creation time of the slot's drawing as the plan read it and as it leaves it, and its final state. */
-  slot: { from: string | null; to: string | null; state: LessonRecordState }
+  slot: { from: string | null; to: string | null; state: LessonRecordState; stale?: true }
   /** What chose the active attempt: the record of what replaced what, or only which one is newer. */
   by: 'record' | 'time'
   /** The lesson's archives as the plan found them. Any other one that isn't in `records` was made since. */
@@ -59,6 +59,7 @@ export function createLessonRestoreReplay(deps: {
   writeVerified: (session: SavedPracticeSession) => Promise<void>
   removeRecordVerified: (id: string) => Promise<void>
   listIds: () => Promise<string[]>
+  listDeletedIds?: () => Promise<ReadonlySet<string>>
   /** Keeps an older version of a drawing that stays visible, or one from a change that was abandoned. */
   retain: (operationId: string, label: string, session: SavedPracticeSession) => Promise<void>
 }) {
@@ -84,7 +85,7 @@ export function createLessonRestoreReplay(deps: {
       || ![slot.from, slot.to, slot.state].every(isState) || !isStep(progress.before.step) || !isStep(progress.after.step)
       || (photos !== undefined && (!photos || typeof photos !== 'object' || !Object.values(photos).every(isState)))) invalid()
     return {
-      kind, lessonId, slot, by, archives, ...(photos ? { photos } : {}), progress: { ...progress, completed: progress.completed === true },
+      kind, lessonId, slot: { from: slot.from, to: slot.to, state: slot.state, ...(slot.stale === true ? { stale: true as const } : {}) }, by, archives, ...(photos ? { photos } : {}), progress: { ...progress, completed: progress.completed === true },
       records: records.map(({ sessionId, before, session: value }) => {
         const session = value === null ? null : deps.normalize(value)
         if (!isLessonRecordId(sessionId, lessonId) || !isState(before) || (session ? session.sessionId !== sessionId : sessionId !== lessonSlotId(lessonId))) invalid()
@@ -129,7 +130,10 @@ export function createLessonRestoreReplay(deps: {
     }
     const place = placeForArchive(drawing, archives, id, undefined, samePhoto)
     if (place.kind === 'held') return
-    if (place.kind === 'own') return deps.writeVerified(await asOwnArchive(drawing, lessonSlotId(lessonId), async (other) => (await look(other)).state !== null))
+    if (place.kind === 'own') {
+      const deletedIds = await deps.listDeletedIds?.() ?? new Set<string>()
+      return deps.writeVerified(await asOwnArchive(drawing, lessonSlotId(lessonId), async (other) => deletedIds.has(other) || (await look(other)).state !== null))
+    }
     await deps.retain(operationId, 'displaced', place.archive.drawing)
     await deps.writeVerified({ ...drawing, sessionId: place.archive.id })
   }
@@ -243,7 +247,8 @@ export function createLessonRestoreReplay(deps: {
     } else if (planned && now.state !== digest(incoming)) {
       // What leaves the lesson goes to its archive first, even when the plan found one that had it all: an older app can have
       // changed or removed that archive since. Only a newer version of the same drawing can have all of it already.
-      const covered = now.drawing && incoming && slot.from === slot.to && isRestored(now.drawing) && keepsEveryMark(incoming, now.drawing, true, samePhoto)
+      const staleLeaving = slot.stale === true && now.state === planned.before
+      const covered = staleLeaving || Boolean(now.drawing && incoming && slot.from === slot.to && isRestored(now.drawing) && keepsEveryMark(incoming, now.drawing, true, samePhoto))
       if (now.drawing && covered && now.state !== planned.before) await deps.retain(operationId, 'displaced', now.drawing)
       else if (now.drawing && !covered) await archive(operationId, lessonId, now.drawing, samePhoto)
       // An older copy of another attempt must never show through under the new drawing.

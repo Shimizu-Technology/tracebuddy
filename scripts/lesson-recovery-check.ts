@@ -12,13 +12,14 @@ import { drawingRestoreText } from '../mobile/src/data/drawingRestoreText'
 import { drawingRecordFileName } from '../mobile/src/data/drawingRecords'
 import { lessonArchiveParts, parseLessonProgress } from '../mobile/src/data/lessonAttempts'
 import { isLibraryReplayRepairError, recentlyDeletedPhotoPrefix, recentlyDeletedPrefix } from '../mobile/src/data/libraryReplay'
-import { drawingSignature, openDrawingLease } from '../mobile/src/data/previousWork'
+import { drawingSignature, isUnreadableDrawingRecordError, openDrawingLease, previousWorkSessionKey } from '../mobile/src/data/previousWork'
 import { learningProgressKey } from '../mobile/src/data/storageKeys'
 import { reopenDestination } from '../mobile/src/features/drawings/drawingsModel'
 import { lessonArchiveId, lessonSessionId } from '../mobile/src/features/learn/lessonPractice'
 import { copyFiles } from './file-times'
 import { png } from './image-fixtures'
 import { docs, nativeEnv, recordRoot, withinTurns } from './native-storage-fakes'
+import { olderApp } from './older-app'
 
 const passed: string[] = []
 const failed: string[] = []
@@ -695,6 +696,318 @@ await test('a backup read while a recovery is unfinished, or after it, leaves on
       }
     }
   }
+})
+
+await test('#195: a damaged lesson file exposing a stale earlier attempt never lets Draw again or Restore duplicate a deleted archive', async () => {
+  for (const variant of ['step > 0', 'step 0', 'older progress'] as const) {
+    const env = nativeEnv()
+    env.files.set(photo, png)
+    await saveLesson(env, older, 2)
+    await drawAgain(env)
+    const [archive] = await pictures(env)
+    const colored: SavedPracticeSession = {
+      ...archive, strokes: [...archive.strokes, ink(3)], updatedAt: '2026-01-09T00:00:00.000Z',
+    }
+    await save(env, colored)
+    if (variant === 'step 0') await save(env, newer)
+    else await saveLesson(env, newer, 2)
+    const backup = await share(env)
+    if (variant === 'older progress') {
+      // An older app drops lessonAttempts when writing plain step progress.
+      env.kv.set(learningProgressKey, JSON.stringify({ version: 1, completedLessonIds: [], stepByLessonId: { [fish.id]: 2 } }))
+    }
+    const slotFile = recordRoot + drawingRecordFileName(slotId)
+    if (variant === 'step 0') assert.equal(await env.library.deleteDrawing(archive.sessionId), true, variant)
+    env.files.set(slotFile, '{torn')
+    env.files.delete(`${slotFile}.previous`)
+    env.kv.set(previousWorkSessionKey(slotId), JSON.stringify({ ...colored, sessionId: slotId, updatedAt: older.updatedAt }))
+    if (variant !== 'step 0') assert.equal(await env.library.deleteDrawing(archive.sessionId), true, variant)
+    // Learn must not open the stale fallback copy, and Draw again must not re-archive it or destroy the damaged file.
+    await assert.rejects(relaunch(env).lessons.readLessonAttempt(fish), isUnreadableDrawingRecordError, `${variant}: Learn stays blocked`)
+    const lease = openDrawingLease(slotId, await env.library.readDrawing(slotId))
+    await assert.rejects(env.lessons.restartSavedLesson(fish, lease, () => true), isUnreadableDrawingRecordError, `${variant}: Draw again refuses damaged slot`)
+    assert.deepEqual([await pictures(env), await kept(env), env.files.get(slotFile)], [[], [[1, 2, 3]], '{torn'], `${variant}: deleted archive stays only in Recently Deleted`)
+    // Restoring from Recently Deleted brings the archive back cleanly without colliding or duplicating.
+    const restored = copyOf(env)
+    assert.equal(await restored.library.restoreDeletedDrawing((await items(restored))[0].key), 'restored', variant)
+    assert.deepEqual([(await pictures(restored)).map(marks), await kept(restored)], [[[1, 2, 3]], []], `${variant}: recovered cleanly`)
+    // Restoring a backup over the damaged slot brings back the newer attempt without reviving the deleted archive.
+    const repaired = copyOf(env)
+    const result = await restore(repaired, backup)
+    assert.equal(result.recentlyDeleted, 1, `${variant}: backup leaves deleted archive out`)
+    assert.deepEqual([(await pictures(repaired)).map(marks), await kept(repaired)], [[], [[1, 2, 3]]], `${variant}: backup does not revive deleted archive`)
+    const reopened = await relaunch(repaired).lessons.readLessonAttempt(fish)
+    assert.deepEqual(marks(reopened.drawing), [7], `${variant}: newer attempt is restored`)
+  }
+})
+
+await test('#195: an interrupted Draw again on an unfinished lesson settles before the archive is edited or deleted', async () => {
+  const env = nativeEnv()
+  env.files.set(photo, png)
+  await saveLesson(env, older, 2)
+  let writes = 0
+  env.faults.removeFails = () => (writes += 1) >= 1
+  await assert.rejects(env.lessons.restartSavedLesson(fish, openDrawingLease(slotId, await env.library.readDrawing(slotId)), () => true))
+  clearFaults(env)
+  // Both slot and archive exist on disk after the interrupted restart of an unfinished lesson.
+  const archiveId = lessonArchiveId(older)
+  assert.ok(env.files.has(recordRoot + drawingRecordFileName(archiveId)))
+  assert.ok(env.files.has(recordRoot + drawingRecordFileName(slotId)))
+  // Loading My drawings settles the interrupted unfinished restart to a single tile (settleInterruptedRestarts).
+  const loaded = copyOf(env)
+  assert.deepEqual((await gallery(loaded)).map(({ sessionId }) => sessionId), [archiveId], 'gallery settles unfinished interrupted restart')
+  assert.equal(await loaded.library.readDrawing(slotId), null, 'slot settled on gallery load')
+  // Opening or deleting the archive settles the slot so a later Draw again cannot duplicate the deleted archive.
+  const edited = copyOf(env)
+  const opened = (await edited.lessons.readDrawingToOpen(archiveId))!
+  await save(edited, { ...opened, strokes: [...opened.strokes, ink(3)], updatedAt: '2026-01-09T00:00:00.000Z' })
+  await save(edited, { ...opened, updatedAt: '2026-01-09T00:01:00.000Z' })
+  assert.equal(await edited.library.deleteDrawing(archiveId), true)
+  assert.equal(await edited.library.readDrawing(slotId), null, 'slot settled before archive edit/delete')
+  assert.deepEqual([(await gallery(edited)).map(marks), await kept(edited)], [[], [[1, 2]]])
+  // Direct delete without opening also settles the unfinished restart slot.
+  assert.equal(await env.library.deleteDrawing(archiveId), true)
+  assert.equal(await env.library.readDrawing(slotId), null, 'slot settled on direct delete')
+  assert.deepEqual([(await gallery(env)).map(marks), await kept(env)], [[], [[1, 2]]])
+})
+
+await test('#202 finding 1: deleting a damaged lesson tile and restoring it leaves a healthy lesson that opens and supports Draw again', async () => {
+  const env = nativeEnv()
+  env.files.set(photo, png)
+  await saveLesson(env, older, 2)
+  await drawAgain(env)
+  const [archive] = await pictures(env)
+  await saveLesson(env, newer, 2)
+  const slotFile = recordRoot + drawingRecordFileName(slotId)
+  env.files.set(slotFile, '{torn')
+  env.files.delete(`${slotFile}.previous`)
+  env.kv.set(previousWorkSessionKey(slotId), JSON.stringify(older))
+  assert.equal(await env.library.deleteDrawing(archive.sessionId), true)
+  assert.equal(await env.library.deleteDrawing(slotId), true)
+  const slotItem = (await items(env)).find(({ session }) => session.sessionId === slotId)!
+  assert.equal(await env.library.restoreDeletedDrawing(slotItem.key), 'restored')
+  const reopened = await relaunch(env).lessons.readLessonAttempt(fish)
+  assert.deepEqual(marks(reopened.drawing), [1, 2], 'healthy restored lesson opens in Learn')
+  // Even restoring the deleted archive alongside the restored healthy lesson keeps Learn open (withRecoveredLesson).
+  const bothRestored = copyOf(env)
+  const bothArchiveItem = (await items(bothRestored)).find(({ session }) => session.sessionId === archive.sessionId)!
+  assert.equal(await bothRestored.library.restoreDeletedDrawing(bothArchiveItem.key), 'restored')
+  assert.deepEqual(marks((await relaunch(bothRestored).lessons.readLessonAttempt(fish)).drawing), [1, 2], 'Learn stays open after archive also returns')
+  await drawAgain(env)
+  const archived = await pictures(relaunch(env))
+  assert.deepEqual(archived.map(marks), [[1, 2]], 'Draw again succeeds on the healthy restored lesson')
+  assert.notEqual(archived[0].sessionId, archive.sessionId, 'Draw again skips the Recently Deleted archive ID')
+  const archiveItem = (await items(env)).find(({ session }) => session.sessionId === archive.sessionId)!
+  assert.equal(await env.library.restoreDeletedDrawing(archiveItem.key), 'restored', 'deleted archive still restores cleanly')
+})
+
+await test('#202 finding 2: an older app’s Draw again onto a Recently Deleted archive ID keeps the deletion unless the live copy has new marks, crash-safely', async () => {
+  // Side A: Recently Deleted covers live (equal marks with newer edit date, or colored [1,2,3] vs uncolored stale [1,2]) -> keep the deletion and remove the stale live archive.
+  for (const staleHasExtraMark of [true, false] as const) {
+    const env = nativeEnv()
+    env.files.set(photo, png)
+    await saveLesson(env, older, 2)
+    await drawAgain(env)
+    const [archive] = await pictures(env)
+    const colored: SavedPracticeSession = {
+      ...archive, strokes: [...archive.strokes, ink(3)], updatedAt: '2026-01-09T00:00:00.000Z',
+    }
+    await save(env, colored)
+    await saveLesson(env, newer, 2)
+    const slotFile = recordRoot + drawingRecordFileName(slotId)
+    env.files.set(slotFile, '{torn')
+    env.files.delete(`${slotFile}.previous`)
+    const stale = staleHasExtraMark ? { ...colored, sessionId: slotId, updatedAt: older.updatedAt } : older
+    env.kv.set(previousWorkSessionKey(slotId), JSON.stringify(stale))
+    assert.equal(await env.library.deleteDrawing(archive.sessionId), true)
+    // An older build runs Draw again on the stale slot, writing directly onto the deleted archive's ID.
+    const old = olderApp(env)
+    const slot = (await old.native.previousWorkStorage.readPreviousWorkSession(slotId))!
+    assert.equal(await old.lessons.restartSavedLesson(fish, slot, () => true), true)
+    // Also verify crash safety: stopping at each removal write still settles cleanly on relaunch.
+    const archiveFile = recordRoot + drawingRecordFileName(archive.sessionId)
+    for (let stopAt = 1; stopAt <= 3; stopAt += 1) {
+      const interrupted = copyOf(env)
+      let removals = 0
+      interrupted.faults.removeFails = (uri) => uri.startsWith(archiveFile) && (removals += 1) >= stopAt
+      await gallery(interrupted)
+      clearFaults(interrupted)
+      const after = relaunch(interrupted)
+      assert.deepEqual([(await pictures(after)).map(marks), await kept(after)], [[], [[1, 2, 3]]], `staleHasExtraMark=${staleHasExtraMark} stopAt=${stopAt}`)
+      assert.ok(after.files.has(photo), 'photo stays intact')
+    }
+    // Clean settle keeps the colored drawing in Recently Deleted and removes the stale live copy; Restore still brings it back.
+    const next = relaunch(env)
+    assert.deepEqual([(await pictures(next)).map(marks), await kept(next)], [[], [[1, 2, 3]]], `staleHasExtraMark=${staleHasExtraMark}`)
+    assert.equal(await next.library.restoreDeletedDrawing((await items(next))[0].key), 'restored')
+    assert.deepEqual([(await pictures(relaunch(next))).map(marks), await kept(relaunch(next))], [[[1, 2, 3]], []])
+  }
+
+  // Side B: Live copy at the deleted archive ID has real new marks that Recently Deleted lacks -> keep the fuller live copy in My drawings and remove the redundant Recently Deleted entry, crash-safely.
+  const newerLive = nativeEnv()
+  newerLive.files.set(photo, png)
+  await saveLesson(newerLive, older, 2)
+  await drawAgain(newerLive)
+  const [deletedArchive] = await pictures(newerLive)
+  assert.equal(await newerLive.library.deleteDrawing(deletedArchive.sessionId), true)
+  // Older app writes a fuller version [1, 2, 3] at the deleted archive's ID (and loses the live photo file so settle must restore it from Recently Deleted first).
+  const fuller: SavedPracticeSession = { ...deletedArchive, strokes: [...deletedArchive.strokes, ink(3)], updatedAt: '2026-01-09T00:00:00.000Z' }
+  assert.equal(await olderApp(newerLive).native.previousWorkStorage.savePreviousWorkSession(fuller, () => true), true)
+  newerLive.files.delete(photo)
+  for (let stopAt = 1; stopAt <= 3; stopAt += 1) {
+    const interrupted = copyOf(newerLive)
+    let ops = 0
+    const fail = () => (ops += 1) >= stopAt
+    interrupted.faults.writeFails = (uri) => uri === photo && fail()
+    interrupted.faults.removeFails = (uri) => isItemFile(uri) && fail()
+    await gallery(interrupted)
+    clearFaults(interrupted)
+    const after = relaunch(interrupted)
+    assert.deepEqual([(await pictures(after)).map(marks), await kept(after)], [[[1, 2, 3]], []], `liveHasNewMarks stopAt=${stopAt}`)
+    assert.equal(after.files.get(photo), png, 'photo restored before Recently Deleted copy went')
+  }
+})
+
+await test('#202 finding 3a: lessonSide treats an ended slot at step > 0 as hidden even after its archive is deleted', async () => {
+  const env = nativeEnv()
+  env.files.set(photo, png)
+  await saveLesson(env, older, 2)
+  await drawAgain(env)
+  const [archive] = await pictures(env)
+  // Save newer attempt with an earlier wall-clock timestamp than the stale copy (clock moved back).
+  const earlierClockNewer = { ...newer, createdAt: '2025-01-01T00:30:00.000Z', updatedAt: '2025-01-01T00:31:00.000Z' }
+  await saveLesson(env, earlierClockNewer, 2)
+  const sameAttemptBackup = await share(env)
+  // Unrelated newer attempt from another device that never knew about the local attempt.
+  const other = nativeEnv()
+  await saveLesson(other, lessonDrawing([9], 2095), 2)
+  const unrelatedBackup = await share(other)
+  // Tear the slot exposing stale `older` and delete `archive` so local archives are empty.
+  const slotFile = recordRoot + drawingRecordFileName(slotId)
+  env.files.set(slotFile, '{torn')
+  env.files.delete(`${slotFile}.previous`)
+  env.kv.set(previousWorkSessionKey(slotId), JSON.stringify(older))
+  assert.equal(await env.library.deleteDrawing(archive.sessionId), true)
+  // Unrelated newer backup must report a conflict instead of overwriting the damaged newer attempt.
+  const conflicted = copyOf(env)
+  const conflictResult = await restore(conflicted, unrelatedBackup)
+  assert.equal(conflictResult.conflicts, 1, 'unrelated backup conflicts with hidden damaged attempt')
+  assert.equal(conflicted.files.get(slotFile), '{torn', 'damaged slot stays intact on conflict')
+  // Backup of the same newer attempt repairs the damaged slot even though its timestamp is earlier than stale `older`.
+  const repaired = copyOf(env)
+  const repairResult = await restore(repaired, sameAttemptBackup)
+  assert.equal(repairResult.conflicts, 0, 'matching attempt repairs hidden damaged slot despite earlier clock')
+  assert.deepEqual(marks((await relaunch(repaired).lessons.readLessonAttempt(fish)).drawing), [7])
+})
+
+await test('#202 finding 3b: lessonRestoreReplay avoids Recently Deleted IDs when archiving a displaced slot on replay', async () => {
+  const env = nativeEnv()
+  env.files.set(photo, png)
+  await saveLesson(env, older, 2)
+  const editedAt = '2025-01-01T02:00:00.000Z'
+  // Diverges from `older` ([1, 2]) so replay's `archive()` must allocate `place.kind === 'own'` via `asOwnArchive`.
+  const editedSlot: SavedPracticeSession = { ...older, strokes: [ink(1), ink(3)], updatedAt: editedAt }
+  // Put a distinct version at `lessonArchiveId(editedSlot)` into Recently Deleted so its ID is reserved.
+  const deletedArchive: SavedPracticeSession = { ...older, sessionId: lessonArchiveId(editedSlot), strokes: [ink(1), ink(4)], updatedAt: editedAt }
+  await save(env, deletedArchive)
+  assert.equal(await env.library.deleteDrawing(deletedArchive.sessionId), true)
+  const other = nativeEnv()
+  await saveLesson(other, newer, 2)
+  const backup = await share(other)
+  // Stop restore right after the intent is published and the planned archive is written, before the slot is replaced.
+  let writes = 0
+  env.faults.removeFails = (uri) => uri.includes(drawingRecordFileName(slotId)) && (writes += 1) >= 1
+  await assert.rejects(restore(env, backup))
+  clearFaults(env)
+  // Simulate an older app replacing stroke 2 with stroke 3 in the slot before replay finishes.
+  assert.equal(await olderApp(env).native.previousWorkStorage.savePreviousWorkSession(editedSlot, () => true), true)
+  // Relaunch finishes replay; `editedSlot` must not overwrite `deletedArchive`'s reserved ID.
+  const next = relaunch(env)
+  const found = await pictures(next)
+  assert.ok(found.some((item) => JSON.stringify(marks(item)) === JSON.stringify([1, 3])), 'replay archived the edited slot')
+  assert.equal(found.some((item) => item.sessionId === deletedArchive.sessionId), false, 'replay skipped Recently Deleted archive ID')
+  assert.equal(await next.library.restoreDeletedDrawing((await items(next))[0].key), 'restored', 'deleted archive still restores cleanly')
+})
+
+await test('#202 finding 3c & 4: Draw again skips Recently Deleted IDs without photo I/O, rejects on temporary read failures, and ignores corrupt Recently Deleted files', async () => {
+  const env = nativeEnv()
+  env.files.set(photo, png)
+  await saveLesson(env, older, 2)
+  // Interrupted Draw again leaves both slot and archive; older app removes a stroke from the archive, then new app deletes it.
+  let removals = 0
+  env.faults.removeFails = () => (removals += 1) >= 1
+  await assert.rejects(env.lessons.restartSavedLesson(fish, openDrawingLease(slotId, await env.library.readDrawing(slotId)), () => true))
+  clearFaults(env)
+  const archiveId = lessonArchiveId(older)
+  const archive = (await env.library.readDrawing(archiveId))!
+  const trimmed: SavedPracticeSession = { ...archive, strokes: [ink(1)], updatedAt: '2026-01-09T00:00:00.000Z' }
+  assert.equal(await olderApp(env).native.previousWorkStorage.savePreviousWorkSession(trimmed, () => true), true)
+  assert.equal(await env.library.deleteDrawing(archiveId), true)
+  const [keptFile] = [...env.files.keys()].filter(isItemFile)
+  // Part 1 (Finding 4 - temporary read failure): rejects rather than silently reusing a readable entry's ID.
+  const transient = copyOf(env)
+  transient.faults.readFails = (uri) => uri === keptFile
+  const transientLease = openDrawingLease(slotId, await transient.library.readDrawing(slotId))
+  await assert.rejects(transient.lessons.restartSavedLesson(fish, transientLease, () => true), /recovery copy could not be read/, 'transient read failure blocks Draw again')
+  assert.equal(transient.files.has(recordRoot + drawingRecordFileName(archiveId)), false, 'did not write over unreadable entry ID')
+  // Part 2 (Round 2 Finding 2 - corrupt file): a corrupt Recently Deleted file cannot name or restore an ID, so Draw again still succeeds and skips readable reserved IDs.
+  const withCorrupt = copyOf(env)
+  withCorrupt.files.set(`${keptFile.slice(0, keptFile.lastIndexOf('/') + 1)}${recentlyDeletedPrefix}corrupt.json`, '{torn')
+  await drawAgain(withCorrupt)
+  const afterCorrupt = await pictures(relaunch(withCorrupt))
+  assert.deepEqual(afterCorrupt.map(marks), [[1, 2]], 'corrupt Recently Deleted file does not block Draw again')
+  assert.notEqual(afterCorrupt[0].sessionId, archiveId, 'still skipped the readable Recently Deleted archive ID')
+  // Part 3 (Finding 4 - no photo I/O & Finding 3c - preserveLessonDrawing skips reserved ID): fail all photo reads/infos and verify Draw again still succeeds and picks a free ID.
+  env.faults.readFails = (uri) => uri.includes('tracebuddy-uploads/') || uri.includes(recentlyDeletedPhotoPrefix)
+  env.faults.infoFails = (uri) => uri.includes('tracebuddy-uploads/') || uri.includes(recentlyDeletedPhotoPrefix)
+  await drawAgain(env)
+  clearFaults(env)
+  const found = await pictures(relaunch(env))
+  assert.deepEqual(found.map(marks), [[1, 2]])
+  assert.notEqual(found[0].sessionId, archiveId, 'preserveLessonDrawing skipped Recently Deleted ID')
+  assert.equal(await env.library.restoreDeletedDrawing((await items(env))[0].key), 'restored', 'deleted archive still restores cleanly')
+})
+
+await test('#202 round 2 finding 3: an ended slot at step > 0 with a healthy file and no archive opens in Learn and allows Draw again (exists && step)', async () => {
+  const env = nativeEnv()
+  await saveLesson(env, { ...older, stickers: [] }, 2)
+  await drawAgain(env)
+  const [archive] = await pictures(env)
+  await saveLesson(env, newer, 2)
+  // Delete the archive so no archive of `older` is in My drawings, and replace the slot with a healthy (non-torn) copy of `older` while progress still has `older` in `ended` at step 2.
+  assert.equal(await env.library.deleteDrawing(archive.sessionId), true)
+  const slotFile = recordRoot + drawingRecordFileName(slotId)
+  env.files.set(slotFile, JSON.stringify({ ...older, stickers: [] }))
+  env.files.delete(`${slotFile}.previous`)
+  // Without a visible archive or a damaged file, Learn opens and Draw again succeeds (fails if `exists && step` is changed to `if (step)`).
+  const opened = await relaunch(env).lessons.readLessonAttempt(fish)
+  assert.deepEqual([marks(opened.drawing), opened.progress.stepByLessonId[fish.id]], [[1, 2], 2], 'healthy ended slot without archive opens in Learn')
+  await drawAgain(env)
+  const archived = await pictures(relaunch(env))
+  assert.deepEqual(archived.map(marks), [[1, 2]], 'Draw again succeeds on healthy ended slot without archive')
+  assert.notEqual(archived[0].sessionId, archive.sessionId, 'Draw again still skips the deleted archive ID')
+})
+
+await test('#202 finding 5: a damaged lesson file over an older row of the same attempt blocks Learn, while a legacy-only row still opens', async () => {
+  // Torn primary file over an older AsyncStorage row of the same attempt blocks Learn and Draw again and keeps `{torn`.
+  const torn = nativeEnv()
+  await saveLesson(torn, older, 2)
+  const slotFile = recordRoot + drawingRecordFileName(slotId)
+  torn.files.set(slotFile, '{torn')
+  torn.files.delete(`${slotFile}.previous`)
+  torn.kv.set(previousWorkSessionKey(slotId), JSON.stringify({ ...older, strokes: [ink(1)], updatedAt: '2025-01-01T00:30:00.000Z' }))
+  await assert.rejects(relaunch(torn).lessons.readLessonAttempt(fish), isUnreadableDrawingRecordError, 'damaged file over stale same-attempt row blocks Learn')
+  const lease = openDrawingLease(slotId, await torn.library.readDrawing(slotId))
+  await assert.rejects(torn.lessons.restartSavedLesson(fish, lease, () => true), isUnreadableDrawingRecordError, 'damaged file over stale same-attempt row blocks Draw again')
+  assert.equal(torn.files.get(slotFile), '{torn', 'damaged file stays intact for repair')
+  // A 1.x legacy-only AsyncStorage row with no record file still opens cleanly and supports Draw again.
+  const legacy = nativeEnv()
+  legacy.kv.set(previousWorkSessionKey(slotId), JSON.stringify({ ...older, stickers: [] }))
+  legacy.kv.set(learningProgressKey, JSON.stringify({ version: 1, completedLessonIds: [], stepByLessonId: { [fish.id]: 2 } }))
+  const opened = await relaunch(legacy).lessons.readLessonAttempt(fish)
+  assert.deepEqual([marks(opened.drawing), opened.progress.stepByLessonId[fish.id]], [[1, 2], 2], 'legacy-only row still opens')
+  await drawAgain(legacy)
+  assert.deepEqual((await pictures(relaunch(legacy))).map(marks), [[1, 2]], 'legacy-only row supports Draw again')
 })
 
 if (failed.length) {
