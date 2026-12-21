@@ -48,7 +48,6 @@ enum TraceBuddyPostcardFile {
   static let folder = "tracebuddy-keepsakes/.reef"
   static let sceneVersion = 5
   private static let vectorRemovalVersion = 6
-  private static let postcardRemovalVersion = 7
   static let maxPostcardBytes = 10 * 1024 * 1024
   private static let maxSceneBytes = 2 * 1024 * 1024
   private static let missing = CocoaError(.fileReadCorruptFile)
@@ -62,7 +61,7 @@ enum TraceBuddyPostcardFile {
     let decoder = JSONDecoder()
     let version = try decoder.decode(Version.self, from: record).version
     if (1...3).contains(version) { return [] }
-    guard version == sceneVersion || version == vectorRemovalVersion || version == postcardRemovalVersion else { throw missing }
+    guard version == sceneVersion || version == vectorRemovalVersion else { throw missing }
     let scene = try decoder.decode(Scene.self, from: record)
     let slotRefs = scene.slots.compactMap { $0?.friend?.postcard ?? $0?.postcard }
     guard scene.slots.count == 2 else { throw missing }

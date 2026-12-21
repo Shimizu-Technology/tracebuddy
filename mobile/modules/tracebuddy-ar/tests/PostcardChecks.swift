@@ -147,15 +147,19 @@ enum PostcardChecks {
     try TraceBuddyPostcardFile.sweep(in: folder)
     check(try TraceBuddyPostcardFile.postcardURL(ref, in: folder) == path, "recovery retains the same file")
     let pendingRemoval = """
-    {"version":7,"slots":[{"recoveryKey":"kept.json","removing":true,"friend":{"postcard":{"id":"\(ref.id)","checksum":"\(ref.checksum)"}}},null],"paper":{"postcards":[null,null],"recovery":[]}}
+    {"version":5,"slots":[{"recoveryKey":"kept.json","removing":true,"friend":{"postcard":{"id":"\(ref.id)","checksum":"\(ref.checksum)"}}},null],"paper":{"postcards":[null,null],"recovery":[]}}
     """
     check((try? TraceBuddyPostcardFile.write(pendingRemoval, in: folder)) == .saved, "the native store accepts a pending postcard removal")
     try TraceBuddyPostcardFile.sweep(in: folder)
     check(try TraceBuddyPostcardFile.read(in: folder) == pendingRemoval && FileManager.default.fileExists(atPath: path.path),
           "the pending removal record owns its approved PNG")
-    let mislabeled = pendingRemoval.replacingOccurrences(of: "\"version\":7", with: "\"version\":6")
+    let mislabeled = pendingRemoval.replacingOccurrences(of: "\"version\":5", with: "\"version\":6")
     expectFailure("a pending vector scene with postcard references cannot replace the current record") {
       try TraceBuddyPostcardFile.write(mislabeled, in: folder)
+    }
+    let newerFile = pendingRemoval.replacingOccurrences(of: "\"version\":5", with: "\"version\":7")
+    expectFailure("the v7 setting marker is never a native scene format") {
+      try TraceBuddyPostcardFile.write(newerFile, in: folder)
     }
     check(try TraceBuddyPostcardFile.write(json, in: folder) == .saved, "restore uses the same file")
     try Data("different bytes".utf8).write(to: path)

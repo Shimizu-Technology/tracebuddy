@@ -38,7 +38,10 @@ type DrawingBackup = typeof import('../mobile/src/data/drawingBackup')
 type LessonStorage = typeof import('../mobile/src/features/learn/lessonStorage')
 
 /** Pass an earlier env's `kv` and `files` to model a relaunch on the same device. */
-export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string, string>; imageCleanup?: boolean; platform?: 'ios' | 'android' }) {
+export function nativeEnv(
+  device?: { kv: Map<string, string>; files: Map<string, string>; imageCleanup?: boolean; platform?: 'ios' | 'android' },
+  createReefScenePersistence = reefScenePersistence.createReefScenePersistence,
+) {
   const kv = device?.kv ?? new Map<string, string>()
   const files = device?.files ?? new Map<string, string>()
   const platform = device?.platform ?? 'ios'
@@ -238,11 +241,12 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     '../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { paperReviewModule: {
       async readPostcardScene() {
         const found = files.get(postcardFile)
-        if (!found) throw new Error('The postcard scene is missing')
+        if (!found || ![1, 2, 3, 5, 6].includes(JSON.parse(found).version)) throw new Error('The postcard scene is missing')
         return found
       },
       async writePostcardScene(record: string, request: string | null) {
         if (request && faults.postcardFull) return 'full'
+        if (![1, 2, 3, 5, 6].includes(JSON.parse(record).version)) throw new Error('Unsupported postcard scene version')
         if (faults.writeFails?.(postcardFile)) throw new Error('Injected postcard write failure')
         const ids = postcardIds(record)
         if (request) {
@@ -269,7 +273,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
         }
       },
     } },
-    './reefScenePersistence': reefScenePersistence,
+    './reefScenePersistence': { createReefScenePersistence },
     './reefSceneRecord': reefSceneRecord,
     './reefPostcardRecord': reefPostcardRecord,
     './drawingRecords': drawingRecords,

@@ -344,9 +344,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
       isCurrent,
     )
     try {
-      // For a key-only removal, undo the marker when storage confirms the file stayed.
-      const onRetained = target.kind === 'unreadable' ? removal?.cancel : undefined
-      if (!await replay.removeRecentlyDeleted(key, isCurrent, onRetained)) {
+      if (!await replay.removeRecentlyDeleted(key, isCurrent, removal?.retained)) {
         await removal?.cancel()
         return 'revoked'
       }
