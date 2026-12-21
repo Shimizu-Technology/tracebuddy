@@ -95,12 +95,19 @@ await test('the lesson finish shows where the drawing is saved with the reef on 
       Icon: 'Icon', SparkleIcon: 'SparkleIcon', PracticeInk: 'PracticeInk', LessonArt: 'LessonArt', SendToReefButton: 'SendToReefButton',
     })
     const tree = Finish(props).props.children as Element[]
-    assert.ok(tree.some(({ type, props }) =>
-      type === 'Text' && (props.children as unknown[]).includes('Saved to My drawings')))
-    const actions = tree.at(-1)!.props.children as (Element | false)[]
-    const send = actions.find((action) => action && action.type === 'SendToReefButton')
-    assert.equal(Boolean(send), reefEnabled)
-    if (send) assert.equal(send.props.reduceMotion, true, 'the reef action uses the lesson finish’s motion setting')
+    const savedIndex = tree.findIndex(({ type, props }) =>
+      type === 'Text' && (props.children as unknown[]).includes('Saved to My drawings'))
+    assert.ok(savedIndex >= 0, 'the finish names the save destination')
+    const sendButtons = tree.map(({ props: { children } }) => Array.isArray(children)
+      ? children.find((action: Element | false) => action && action.type === 'SendToReefButton')
+      : undefined)
+    const sendIndex = sendButtons.findIndex(Boolean)
+    const send = sendButtons[sendIndex]
+    assert.equal(sendIndex >= 0, reefEnabled)
+    if (send) {
+      assert.ok(savedIndex < sendIndex, 'the save confirmation comes before the reef offer')
+      assert.equal(send.props.reduceMotion, true, 'the reef action uses the lesson finish’s motion setting')
+    }
   }
 })
 

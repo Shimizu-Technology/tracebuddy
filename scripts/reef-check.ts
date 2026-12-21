@@ -96,6 +96,43 @@ assert.equal(eligible({ ...blank, strokes: [{ ...dot, path: 'M invalid' }] }), f
 assert.equal(isUntouchedBlankDrawing({ ...blank, strokes: [dot, erase] }), false, 'history still belongs in the gallery')
 title('Skia counts dots, strokes, shapes and fills after erasure across all saved drawing types')
 
+{
+  const surfaceSizes: number[][] = []
+  const surfaces = skia.Skia.Surface
+  const makeSurface = surfaces.Make
+  surfaces.Make = (width: number, height: number) => {
+    surfaceSizes.push([width, height])
+    return makeSurface.call(surfaces, width, height)
+  }
+  try {
+    const manyStrokes = Array.from({ length: 300 }, (_, index) => ({
+      ...scribble, path: `M ${index + 45} 40 L 240 780 L 440 260 L 620 720`,
+    }))
+    assert.equal(hasVisibleInk(manyStrokes), true)
+    assert.deepEqual(surfaceSizes.splice(0), [[8, 8]], 'a busy drawing without erasure needs only a small pixel read')
+
+    const corner = { ...dot, path: strokePath([{ x: 999, y: 999 }], dot.width), blend: 'multiply' as const }
+    assert.equal(hasVisibleInk([corner]), true, 'the sample includes an in-page dot at the edge')
+    assert.deepEqual(surfaceSizes.splice(0), [[8, 8]])
+
+    assert.equal(hasVisibleInk([dot, erase]), false, 'a later eraser can remove the sampled ink')
+    assert.deepEqual(surfaceSizes.splice(0), [[1000, 1000]], 'erasure requires the complete replay')
+
+    const invisible = { ...dot, opacity: 0 }
+    assert.equal(hasVisibleInk([invisible]), false, 'a sampled path alone does not prove visible ink')
+    assert.deepEqual(surfaceSizes.splice(0), [[8, 8], [1000, 1000]])
+    assert.equal(hasVisibleInk([invisible, scribble]), true, 'an empty sample does not rule out other visible ink')
+    assert.deepEqual(surfaceSizes.splice(0), [[8, 8], [1000, 1000]])
+
+    const startsOffPage = { ...dot, path: 'M -40 500 L 300 500' }
+    assert.equal(hasVisibleInk([startsOffPage]), true, 'a mark starting outside the page can cross into it')
+    assert.deepEqual(surfaceSizes.splice(0), [[1000, 1000]])
+  } finally {
+    surfaces.Make = makeSurface
+  }
+}
+title('Reef eligibility samples the first visible mark and falls back for erasure or an inconclusive sample')
+
 const pictureLines = new Map([
   [resolvePicture({ id: 'fish' })!.line, fishXml],
   [resolvePicture({ id: 'fish', level: 'detailed' })!.line, detailedXml],
@@ -893,6 +930,7 @@ for (const offer of [undefined, offerDrawing(legacy, sameMarks)]) {
   const sameLook = mountScreen(legacy, { offer })
   originalMark(await sameLook.load())
   assert.ok(!findControl(sameLook.render(), 'Update'), 'saving the same visible marks again opens the existing fish')
+  assert.equal(legacy.device.kv.get(reefSceneKey), v2, 'a matching appearance leaves the approved record untouched')
   sameLook.unmount()
 }
 

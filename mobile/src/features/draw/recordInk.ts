@@ -60,26 +60,47 @@ const inkAlphaMask = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1 ? 0xff
 
 export function hasVisibleInk(strokes: readonly PracticeStroke[]) {
   const size = 1000
-  return readInkSurface(strokes, size, (image) => {
-    // The surface already stores premultiplied colors, and eligibility only needs alpha.
-    const pixels = image.readPixels(0, 0, {
-      width: size, height: size, alphaType: AlphaType.Premul, colorType: ColorType.RGBA_8888,
-    })
-    if (!(pixels instanceof Uint8Array)) throw new Error('Could not read ink surface')
-    const words = new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength / Uint32Array.BYTES_PER_ELEMENT)
-    for (let index = 0; index < words.length; index += 1) {
-      if ((words[index] & inkAlphaMask) !== 0) return true
+  const first = strokes[0]
+  // Without an eraser, later marks cannot remove alpha. Check a few pixels from
+  // the first mark at full resolution before replaying the whole drawing.
+  if (first && !strokes.some((stroke) => stroke.mode === 'erase')) {
+    const parsed = parseStroke(first)
+    if (parsed && parsed.path.countPoints() > 0) {
+      const { x, y } = parsed.path.getPoint(0)
+      if (x >= 0 && x < size && y >= 0 && y < size) {
+        const side = 8
+        const start = (point: number) => Math.min(Math.max(0, Math.floor(point) - side / 2), size - side)
+        const crop = { x: start(x), y: start(y), side }
+        if (readInkSurface([first], size, (image) => readInkAlpha(image, side), crop)) return true
+      }
     }
-    return false
-  })
+  }
+  return readInkSurface(strokes, size, (image) => readInkAlpha(image, size))
 }
 
-function readInkSurface<T>(strokes: readonly PracticeStroke[], size: number, read: (image: SkImage) => T): T {
-  const surface = Skia.Surface.Make(size, size)
+function readInkAlpha(image: SkImage, size: number) {
+  // The surface already stores premultiplied colors, and eligibility only needs alpha.
+  const pixels = image.readPixels(0, 0, {
+    width: size, height: size, alphaType: AlphaType.Premul, colorType: ColorType.RGBA_8888,
+  })
+  if (!(pixels instanceof Uint8Array)) throw new Error('Could not read ink surface')
+  const words = new Uint32Array(pixels.buffer, pixels.byteOffset, pixels.byteLength / Uint32Array.BYTES_PER_ELEMENT)
+  for (let index = 0; index < words.length; index += 1) {
+    if ((words[index] & inkAlphaMask) !== 0) return true
+  }
+  return false
+}
+
+function readInkSurface<T>(
+  strokes: readonly PracticeStroke[], size: number, read: (image: SkImage) => T,
+  crop = { x: 0, y: 0, side: size },
+): T {
+  const surface = Skia.Surface.Make(crop.side, crop.side)
   if (!surface) throw new Error('Could not create ink surface')
   try {
     const canvas = surface.getCanvas()
     canvas.clear(Skia.Color('transparent'))
+    canvas.translate(-crop.x, -crop.y)
     canvas.scale(size / 1000, size / 1000)
     const picture = recordInk(strokes)
     try {
