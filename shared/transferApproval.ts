@@ -79,6 +79,9 @@ export class TransferApproval {
   private pendingRestore: { id: number; scope: string; receipt: TransferReceipt; dismissedVisit: number | null } | null = null
   private receiptVersion = 0
   private persistAttempt = 0
+  // The write still running, so resume() never queues a second copy of the same receipt behind it.
+  private persistInFlight: number | null = null
+  private endReceiptWait: (() => void) | null = null
   private hydrated = false
   private hydrating: Promise<void> | null = null
   private needsPersist: { version: number; attempt: number; entry: PersistedRestoreReceipt } | null = null
@@ -121,7 +124,7 @@ export class TransferApproval {
   }
 
   resume() {
-    if (this.needsPersist && this.needsPersist.version === this.receiptVersion && this.active()) {
+    if (this.needsPersist && this.needsPersist.version === this.receiptVersion && this.persistInFlight === null && this.active()) {
       void this.persistReceipt(this.needsPersist.version, this.needsPersist.entry)
     } else if (this.needsClear && this.active()) {
       this.dropPersistedReceipt()
@@ -134,22 +137,30 @@ export class TransferApproval {
     const attempt = ++this.persistAttempt
     this.needsClear = false
     this.needsPersist = { version, attempt, entry }
+    this.persistInFlight = attempt
+    const settled = () => {
+      if (this.persistInFlight === attempt) this.persistInFlight = null
+    }
     return Promise.resolve(this.receiptStore.write(entry)).then(
       () => {
+        settled()
         if (this.needsPersist?.attempt === attempt) this.needsPersist = null
       },
-      () => undefined,
+      settled,
     )
   }
 
   /** A stalled storage write must not hold the restore screen. A late result only settles its own attempt. */
   private persistWithinWait(version: number, entry: PersistedRestoreReceipt): Promise<void> {
     return new Promise((done) => {
-      const timer = setTimeout(done, receiptWriteWaitMs)
-      void this.persistReceipt(version, entry).then(() => {
+      const end = () => {
         clearTimeout(timer)
+        if (this.endReceiptWait === end) this.endReceiptWait = null
         done()
-      })
+      }
+      const timer = setTimeout(end, receiptWriteWaitMs)
+      this.endReceiptWait = end
+      void this.persistReceipt(version, entry).then(end)
     })
   }
 
@@ -215,6 +226,8 @@ export class TransferApproval {
   /** A clear revokes unfinished work and drops every receipt from the old library. */
   clear = () => {
     this.clearVersion += 1
+    // Nothing from before the clear can show, so stop waiting for its write now.
+    this.endReceiptWait?.()
     this.pendingRestore = null
     this.showingRestoreReceipt = false
     this.dropPersistedReceipt()

@@ -41,6 +41,10 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     writeFails?: (uri: string) => boolean
     /** A failed AsyncStorage write, for example of one setting. */
     setFails?: (key: string) => boolean
+    /** Holds an AsyncStorage write until the returned promise settles. */
+    setGate?: (key: string) => Promise<void> | undefined
+    /** Runs right after an AsyncStorage write lands, for example to copy the device as a kill then would leave it. */
+    afterSet?: (key: string) => void
     skipMove?: (destination: string) => boolean
     /** Holds a file lookup (for example the clear marker read) until the returned promise settles. */
     readGate?: (uri: string) => Promise<void> | undefined
@@ -101,10 +105,12 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
       return kv.get(key) ?? null
     },
     setItem: async (key: string, value: string) => {
+      await faults.setGate?.(key)
       faults.beforeMutation?.(`set ${key}`)
       if (faults.setFails?.(key)) throw new Error(`injected ENOSPC setting ${key}`)
       log.push(`set ${key} ${value}`)
       kv.set(key, value)
+      faults.afterSet?.(key)
     },
     removeItem: async (key: string) => {
       faults.beforeMutation?.(`remove ${key}`)

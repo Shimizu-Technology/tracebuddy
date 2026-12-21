@@ -669,7 +669,7 @@ await round2('native working sheet renders Close and allows hardware Back and Es
       AccessibilityInfo: { setAccessibilityFocus: (tag: number) => accessibilityFocus.push(tag) } },
     '../../../../shared/transferApproval': { TransferApproval },
     '../../data/localClearAdmission': localClearAdmission,
-    '../../data/nativeStorage': { readPendingRestoreReceipt: async () => null, writePendingRestoreReceipt: async () => true, clearPendingRestoreReceipt: async () => true },
+    '../../data/nativeStorage': { readPendingRestoreReceipt: async () => null, writePendingRestoreReceipt: async () => true, clearPendingRestoreReceipt: async () => true, revokePendingRestoreReceipt: async () => true },
     '../../../modules/tracebuddy-actions/src/TraceBuddyActions': { traceBuddyPhotoActions: {
       watch: async (id: string, tag: number) => { assert.equal(tag, 42); watchId = id; return true },
       onInterrupted: (listener: typeof interrupt) => { interrupt = listener; return () => undefined },
@@ -797,7 +797,7 @@ await round2('the native backup hook keeps the write and receipt across a Grown-
       } },
       '../../../../shared/transferApproval': { TransferApproval },
       '../../data/localClearAdmission': localClearAdmission,
-      '../../data/nativeStorage': { readPendingRestoreReceipt: async () => null, writePendingRestoreReceipt: async () => true, clearPendingRestoreReceipt: async () => true },
+      '../../data/nativeStorage': { readPendingRestoreReceipt: async () => null, writePendingRestoreReceipt: async () => true, clearPendingRestoreReceipt: async () => true, revokePendingRestoreReceipt: async () => true },
       '../../../modules/tracebuddy-actions/src/TraceBuddyActions': {},
       '../photos/photoSession': {}, '../photos/sheetDismissal': { createSheetDismissal },
       '../photos/usePhotoSave': { photoSaveHoldMs: 1500 }, './NativeTransferSheet': { NativeTransferSheet: 'NativeTransferSheet' },
@@ -1229,8 +1229,8 @@ await round2('pending restore receipt guards: hydration races, entry guards, cle
     assert.deepEqual(stored, { scope, receipt: receiptB })
   }
 
-  // 4b. CodeRabbit #217 finding 3 & 6: overlapping writes of the same version cannot clear a newer attempt's needsPersist,
-  // and finish() awaits persistReceipt before publishing the notice / settling restoring.
+  // 4b. CodeRabbit #217 finding 6: finish() awaits persistReceipt before publishing the notice / settling restoring.
+  // #221 review Low 1: resume() never queues a second write of the same receipt while one is still running.
   {
     let stored: Persisted | null = null
     let attempt = 0
@@ -1242,8 +1242,8 @@ await round2('pending restore receipt guards: hydration races, entry guards, cle
       write: async (entry) => {
         attempt += 1
         if (attempt === 1) { await write1.promise; throw new Error('initial write failed') }
-        if (attempt === 2) { await write2.promise; return } // Resolves superseded without storing.
-        if (attempt === 3) { await write3.promise; throw new Error('second retry failed') }
+        if (attempt === 2) { await write2.promise; throw new Error('first retry failed') }
+        if (attempt === 3) { await write3.promise }
         stored = entry
       },
       clear: async () => { stored = null },
@@ -1252,7 +1252,6 @@ await round2('pending restore receipt guards: hydration races, entry guards, cle
     approval.setScope(scope)
     await flush()
 
-    // Finding 6: confirm() awaits write1 before finishing restoring or showing the notice.
     const req = harness('restore', async (commit) => { assert.equal(commit(), true); return receiptA }).request
     assert.equal(approval.start(req, scope), true)
     const q = approval.snapshot()
@@ -1270,20 +1269,23 @@ await round2('pending restore receipt guards: hydration races, entry guards, cle
     assert.equal(approval.isRestoring(), false)
     assert.equal(approval.snapshot().step, 'notice', 'notice still shows if write fails, with needsPersist armed')
 
-    // Finding 3: resume() starts write2 (in flight), second resume() starts write3 (fails), then write2 resolves superseded.
-    approval.resume()
-    approval.resume()
+    approval.resume() // Retries the failed write.
+    approval.resume() // Coming back to the app while the retry is still running.
     await flush()
-    assert.equal(attempt, 3)
-    write2.resolve() // Superseded earlier attempt resolves.
-    write3.resolve() // Current attempt rejects.
+    assert.equal(attempt, 2, 'resume() starts no second write of the same receipt while one is running')
+    write2.resolve() // The retry fails.
     await flush()
     assert.equal(stored, null)
-    // Because attempt identity prevented write2 from clearing write3's needsPersist, a third resume() retries and saves!
+    approval.resume() // Once it settles, the next resume() retries.
     approval.resume()
     await flush()
-    assert.equal(attempt, 4, 'superseded earlier write must not clear a newer failed attempt’s needsPersist')
+    assert.equal(attempt, 3, 'a failed write is retried once it settles, still one at a time')
+    write3.resolve()
+    await flush()
     assert.deepEqual(stored, { scope, receipt: receiptA })
+    approval.resume()
+    await flush()
+    assert.equal(attempt, 3, 'a saved receipt is not written again')
   }
 
   // 5. Real useNativeTransfer store guards: paused write retry (Low 1), write/clear returns false retry (Finding 2), and token guards.
@@ -1314,6 +1316,7 @@ await round2('pending restore receipt guards: hydration races, entry guards, cle
           stored = entry
           return true
         },
+        revokePendingRestoreReceipt: async () => true,
         clearPendingRestoreReceipt: async (isCurrent: () => boolean) => {
           if (removeHook) return removeHook(isCurrent)
           if (!isCurrent()) return false
@@ -1503,6 +1506,7 @@ await round2('pending restore receipt guards: hydration races, entry guards, cle
             stored = entry
             return true
           },
+          revokePendingRestoreReceipt: async () => true,
           clearPendingRestoreReceipt: async (isCurrent: () => boolean) => {
             if (!isCurrent()) return false
             stored = null
@@ -1731,6 +1735,63 @@ await round2('a stalled restore receipt write shows the result after the wait, a
     }
   } finally {
     mock.timers.reset()
+  }
+})
+
+await round2('Clear all ends the receipt write wait at once and clears its timer, and a landed write clears it too (#221 review)', async () => {
+  const { receiptWriteWaitMs } = await import('../shared/transferApproval')
+  const scope = 'drawing backups'
+  const receipt = { title: 'Drawings restored', detail: 'Added 1 drawing.' }
+  const flush = async () => { for (let i = 0; i < 10; i += 1) await tick() }
+  const realSet = globalThis.setTimeout
+  const realClear = globalThis.clearTimeout
+  const waits: unknown[] = []
+  const cleared = new Set<unknown>()
+  globalThis.setTimeout = ((run: () => void, ms?: number) => {
+    const handle = realSet(run, ms)
+    if (ms === receiptWriteWaitMs) waits.push(handle)
+    return handle
+  }) as typeof setTimeout
+  globalThis.clearTimeout = ((handle: Parameters<typeof clearTimeout>[0]) => {
+    cleared.add(handle)
+    realClear(handle)
+  }) as typeof clearTimeout
+  try {
+    for (const ending of ['the write lands', 'Clear all'] as const) {
+      const write = deferred<void>()
+      const approval = new TransferApproval(() => true, {
+        read: async () => null,
+        write: () => write.promise,
+        clear: async () => undefined,
+      })
+      approval.setScope(scope)
+      await flush()
+      const request = harness('restore', async (commit) => { assert.equal(commit(), true); return receipt }).request
+      assert.equal(approval.start(request, scope), true)
+      const question = approval.snapshot()
+      assert.equal(question.step, 'challenge')
+      await approval.answer(question.id, question.question.answer)
+      const decision = approval.snapshot()
+      assert.equal(decision.step, 'decide')
+      const before = waits.length
+      const confirming = approval.confirm(decision.id, decision.decision.item)
+      await flush()
+      assert.equal(waits.length, before + 1, `${ending}: the wait has a timer`)
+      const timer = waits[waits.length - 1]
+      assert.equal(approval.isRestoring(), true)
+      if (ending === 'Clear all') approval.clear()
+      else write.resolve()
+      await flush()
+      assert.equal(cleared.has(timer), true, `${ending}: the wait timer is cleared`)
+      assert.equal(approval.isRestoring(), false, `${ending}: the controls come back without waiting out the timer`)
+      assert.equal(approval.snapshot().step, ending === 'Clear all' ? 'idle' : 'notice')
+      write.resolve()
+      await confirming
+    }
+  } finally {
+    globalThis.setTimeout = realSet
+    globalThis.clearTimeout = realClear
+    waits.forEach((handle) => realClear(handle as ReturnType<typeof setTimeout>))
   }
 })
 
