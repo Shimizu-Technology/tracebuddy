@@ -452,6 +452,7 @@ export function createPreviousWorkStorage(
     // Pending operations go first: nothing staged can publish over the clear.
     const repairLeft = await replay?.clearOperations() ?? false
     abandonedLessons.clear()
+    dismissedLessons.clear()
     conflictsLoaded = true
     for (const key of await storage.getAllKeys()) {
       if (isLibraryKey(key) && !kept.has(key)) {
