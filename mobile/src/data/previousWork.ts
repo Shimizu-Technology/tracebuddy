@@ -838,6 +838,49 @@ export function createPreviousWorkStorage(
     return isCurrent() ? 'current' : 'revoked'
   }
 
+  type LegacyRowInspection =
+    | { kind: 'missing' }
+    | { kind: 'unparseable' }
+    | { kind: 'held'; error: unknown }
+    | {
+        kind: 'ready'
+        raw: string
+        session: SavedPracticeSession
+        target: SavedPracticeSession | null
+        historical: SavedPracticeSession | null
+        historicalId?: string
+      }
+
+  /**
+   * Shared legacy-row inspection used by both `migrateLegacyPracticeAutosaves` and `isDrawingListedInGalleryInQueue`:
+   * a row that reads but fails to parse is left alone without holding healthy drawings; an unreadable row or an
+   * unreadable target/historical record holds the row's possible drawing IDs until a later retry succeeds.
+   */
+  async function inspectLegacyRowInQueue(
+    key: string,
+    legacyCanvasSize: { width: number; height: number },
+    isCurrent: OperationGuard = () => true,
+  ): Promise<LegacyRowInspection> {
+    let raw: string | null
+    try { raw = await storage.getItem(key) } catch (error) {
+      return { kind: 'held', error }
+    }
+    if (raw === null) return { kind: 'missing' }
+    const session = parseLegacyRow(raw, key, legacyCanvasSize)
+    if (!session) return { kind: 'unparseable' }
+    if (!isCurrent()) return { kind: 'missing' }
+    const historicalId = historicalLegacyPracticeSessionId(key)
+    let target: SavedPracticeSession | null
+    let historical: SavedPracticeSession | null
+    try {
+      target = await readRecordRawInQueue(session.sessionId, false)
+      historical = historicalId && historicalId !== session.sessionId ? await readRecordRawInQueue(historicalId, false) : null
+    } catch (error) {
+      return { kind: 'held', error }
+    }
+    return { kind: 'ready', raw, session, target, historical, historicalId }
+  }
+
   async function migrateLegacyPracticeAutosaves(
     legacyCanvasSize: { width: number; height: number },
     isCurrent: OperationGuard,
@@ -866,33 +909,19 @@ export function createPreviousWorkStorage(
         holdRow(key)
         continue
       }
-      let raw: string | null
-      try { raw = await storage.getItem(key) } catch (error) {
-        reportOrThrow(error)
-        holdRow(key)
-        continue
-      }
-      if (raw === null) continue
-      const session = parseLegacyRow(raw, key, legacyCanvasSize)
-      if (!session) {
+      const inspected = await inspectLegacyRowInQueue(key, legacyCanvasSize, isCurrent)
+      if (inspected.kind === 'missing') continue
+      if (inspected.kind === 'unparseable') {
         // Keep unreadable legacy bytes without blocking healthy drawings, and say that something couldn't open.
         onUnreadable?.(unreadableRecordCause)
         continue
       }
-      if (!isCurrent()) continue
-      const historicalId = historicalLegacyPracticeSessionId(key)
-      // A torn or unreadable target, or a failed read, leaves this row in place for Retry. Others continue.
-      // Both IDs are read: either can hold an earlier upgrade, and neither one's own edits are dropped.
-      let target: SavedPracticeSession | null
-      let historical: SavedPracticeSession | null
-      try {
-        target = await readRecordRawInQueue(session.sessionId, false)
-        historical = historicalId && historicalId !== session.sessionId ? await readRecordRawInQueue(historicalId, false) : null
-      } catch (error) {
-        reportOrThrow(error)
+      if (inspected.kind === 'held') {
+        reportOrThrow(inspected.error)
         holdRow(key)
         continue
       }
+      const { raw, session, target, historical, historicalId } = inspected
       const proven = (record: SavedPracticeSession) => isLegacyRowUpgrade(record, session, raw, drawingSignature, key)
       // Other legacy rows can share the historical ID, so a record there counts only when its content proves it is
       // this row. Two records for this row (its canonical and historical IDs), or an unproven one, go through
@@ -969,6 +998,26 @@ export function createPreviousWorkStorage(
     if (barrier.pending) throw barrierError(barrier)
   }
 
+  /**
+   * Reuses the gallery's replay barrier and legacy-row inspection rules so DoneSheet promises
+   * "Saved to My drawings" only when My drawings will actually list this drawing.
+   */
+  async function isDrawingListedInGalleryInQueue(id: string) {
+    const barrier = await settleInQueue()
+    if (barrier.all || barrierBlocksId(barrier, id)) return false
+    if (!id.startsWith('legacy-')) return true
+    const keys = (await storage.getAllKeys()).filter(
+      (key) => key.startsWith(legacyPracticeAutosavePrefix) && legacyUpgradeScope(key).ids.includes(id),
+    )
+    if (keys.length === 0) return true
+    if (barrier.pending) return false
+    for (const key of keys) {
+      const inspected = await inspectLegacyRowInQueue(key, { width: 1000, height: 1000 })
+      if (inspected.kind === 'held') return false
+    }
+    return true
+  }
+
   return {
     queuePreviousWorkWrite,
     queueLocalClear,
@@ -1002,6 +1051,12 @@ export function createPreviousWorkStorage(
     /** Kept for callers of the earlier name: the same durable Delete all. */
     clearSessionFilesInQueue: clearAllSessionsInQueue,
     readPreviousWorkSession: (id: string) => queuePreviousWorkWrite(() => readSessionInQueue(id)),
+    // Non-legacy IDs are never held by legacy migration, and their readDrawing() already enforces the replay barrier;
+    // short-circuit before queueing so DoneSheet never waits behind an unrelated long write.
+    isDrawingListedInGallery: (id: string) =>
+      id.startsWith('legacy-')
+        ? queuePreviousWorkWrite(() => isDrawingListedInGalleryInQueue(id))
+        : Promise.resolve(true),
     loadPreviousWorkSessions: (isCurrent: OperationGuard = () => true, onUnreadable?: UnreadableReport) =>
       queuePreviousWorkWrite(() => loadSessionsInQueue(isCurrent, onUnreadable)),
     loadPreviousWorkSessionsWithLegacyMigration: (size: { width: number; height: number }, isCurrent: OperationGuard = () => true, onUnreadable?: UnreadableReport) =>
