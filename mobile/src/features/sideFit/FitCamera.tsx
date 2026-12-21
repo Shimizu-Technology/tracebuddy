@@ -40,10 +40,15 @@ type Props = {
   onDrag: (drag: Drag | null) => void
   onCorner: (index: number, point: Point) => void
   children: ReactNode
+  /**
+   * Shown over the whole picture instead of anything the fit placed on it (#118): no Fish, corners, found page or loupe,
+   * and nothing to touch. The camera underneath stays mounted.
+   */
+  cover?: ReactNode
 }
 
 /** The live picture with the corners, the loupe and the Fish on it. All of them share one `frame`. */
-export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagged, drag, upright, paused, topInset, found = null, onDrag, onCorner, children }: Props) {
+export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagged, drag, upright, paused, topInset, found = null, onDrag, onCorner, children, cover }: Props) {
   const marking = draft.step === 'mark' || draft.step === 'confirm'
   // Corners are marked in the camera's own picture, so they are moved only there.
   const editable = Boolean(seen) && !upright && marking && (draft.corners.length === 0 || draft.turn === seen?.optics.turn)
@@ -93,6 +98,15 @@ export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagge
     const last = at ?? drag.finger
     onDrag(null)
     onCorner(hold.index, viewToFrame({ x: last.x + hold.grab.x, y: last.y + hold.grab.y }, seen.frame))
+  }
+
+  if (cover) {
+    return (
+      <View style={[styles.region, view]}>
+        {children}
+        {cover}
+      </View>
+    )
   }
 
   return (

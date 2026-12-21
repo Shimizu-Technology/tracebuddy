@@ -36,11 +36,13 @@ import * as uprightGeometryModule from '../mobile/src/features/sideFit/uprightGe
 import * as pageCheckModule from '../mobile/src/features/sideFit/pageCheck'
 import * as pageCheckCopyModule from '../mobile/src/features/sideFit/pageCheckCopy'
 import * as traceModeModule from '../mobile/src/features/sideFit/traceMode'
+import * as traceGuardModule from '../mobile/src/features/sideFit/traceGuard'
+import * as traceGuardCopyModule from '../mobile/src/features/sideFit/traceGuardCopy'
 import { angledToUpright, pageToUpright, unitToFrame, uprightMargin, uprightPage, uprightToAngled } from '../mobile/src/features/sideFit/uprightGeometry'
 import { frameReportMs } from '../mobile/src/features/sideFit/useFitReport'
 import { uprightStartMs } from '../mobile/src/features/sideFit/useUpright'
 import { nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
-import { createFakeTimers, createHookRuntime, loadHookModule, stubbedModules, ticks } from './paper-hook-harness'
+import { createFakeTimers, createHookRuntime, loadHookModule, shared, stubbedModules, ticks } from './paper-hook-harness'
 
 // The private side fit (#114). Synthetic geometry only: real paper, lenses and hands need the devices.
 
@@ -1136,18 +1138,26 @@ for (const hand of ['right', 'left'] as const) {
     // Where the camera says its picture is. A check can replace it, as a turn does.
     const feed = { report: { x: 0, y: 0, width: 390, height: 520, viewWidth: 390, viewHeight: 520, turn: 'portrait' as SideFitView['turn'], fieldOfView: 71.6 } }
     const camera = { granted: true, camera: live ? 'live' : 'none', access: 'granted', cameraOn: live, retry: () => undefined, openSettings: () => undefined, onNativeCamera: () => undefined, onMountError: () => undefined }
+    // The window, which a check can turn or resize.
+    const size = { ...window, fontScale }
+    // Stick to paper's child mode (useChildModeGuard), as the screen arms it: what it was last told, and every arming.
+    const childMode = { locked: false, armed: [] as boolean[], swipes: undefined as unknown, onBlocked: null as null | (() => void) }
     const { SideFitScreen } = loadHookModule<typeof import('../mobile/src/features/sideFit/SideFitScreen')>('mobile/src/features/sideFit/SideFitScreen.tsx', stubbedModules({
       react: runtime.React,
       'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
       'react-native': {
         Alert: { alert: (title: string, _: string, buttons: { text: string; onPress?: () => void }[]) => calls.alerts.push({ title, buttons }) },
+        AppState: { addEventListener: (_: string, listener: (state: string) => void) => {
+          appState.listeners.add(listener)
+          return { remove: () => appState.listeners.delete(listener) }
+        } },
         BackHandler: { addEventListener: (_: string, listener: () => boolean) => {
           hardwareBack.push(listener)
           return { remove: () => { hardwareBack.splice(hardwareBack.indexOf(listener), 1) } }
         } },
         Platform: { OS: os, isPad },
         StyleSheet: { create: <T>(styles: T) => styles, absoluteFill: {} },
-        useWindowDimensions: () => ({ ...window, fontScale }),
+        useWindowDimensions: () => size,
         View: 'View',
       },
       'expo-keep-awake': { activateKeepAwakeAsync: async () => undefined, deactivateKeepAwake: async () => undefined },
@@ -1168,6 +1178,14 @@ for (const hand of ['right', 'left'] as const) {
       './pageCheck': pageCheckModule,
       './pageCheckCopy': pageCheckCopyModule,
       './traceMode': traceModeModule,
+      './traceGuard': traceGuardModule,
+      './traceGuardCopy': traceGuardCopyModule,
+      './PauseCue': { PauseCue: 'PauseCue' },
+      '../paper/LockBadge': { LockBadge: 'LockBadge' },
+      '../paper/useChildModeGuard': { useChildModeGuard: (_: object, locked: boolean, onBlocked: () => void, swipes: unknown) => {
+        Object.assign(childMode, { locked, onBlocked, swipes })
+        return (active: boolean) => { childMode.armed.push(active) }
+      } },
       './usePageCheck': { usePageCheck },
       '../paper/PaperCamera': { PaperCamera: 'PaperCamera' },
       './uprightGeometry': uprightGeometryModule,
@@ -1182,7 +1200,7 @@ for (const hand of ['right', 'left'] as const) {
       const screen = SideFitScreen() as unknown as El
       return (screen.type as (props: unknown) => unknown)(screen.props)
     })
-    return { fit, calls, results, gates, camera, navigation, timers, render, runtime, feed, appState, pageClock, back: () => hardwareBack.at(-1)!() }
+    return { fit, calls, results, gates, camera, navigation, timers, render, runtime, feed, appState, pageClock, childMode, size, back: () => hardwareBack.at(-1)!() }
   }
   const held = () => {
     let release!: () => void
@@ -1889,6 +1907,225 @@ for (const hand of ['right', 'left'] as const) {
       assert.ok([...walk(tree)].some(({ props }) => /This page is a drawing/.test(String(props.children))))
     }
   }
+
+  // 13d. Tracing locks at the qualified position (#118). Pause hides the Fish behind a protected pause; nothing but a
+  //      grown-up's Unlock goes on from it, through any interruption and return; and the review after Unlock can trace
+  //      again, reset, fall back or go back to the pause. Stick to paper's child mode and lock are the ones used.
+  {
+    const copy = traceGuardCopyModule
+    const panelOf = (tree: unknown) => found(tree, 'Panel')[0].props
+    const labels = (tree: unknown) => found(tree, 'Action').map(({ props }) => props.label)
+    const badge = (tree: unknown) => found(tree, 'LockBadge')[0]?.props as { onUnlock: () => void } | undefined
+    const cover = (tree: unknown) => (found(tree, 'FitCamera')[0].props.cover as El | undefined)?.type
+    const saying = (tree: unknown, text: string) => found(tree, 'Text', { children: text }).length
+    /** Looks right over a live camera, from a fit the grown-up checked. */
+    const lock = (draft: SideFitDraft = four, options: { finder?: boolean; isPad?: boolean } = {}) => {
+      const screen = open({ ...draft, step: 'confirm' }, 'ios', { live: true, ...options })
+      side(screen.render()).onUprightState('showing')
+      press(screen.render(), 'Looks right')
+      follow(screen)
+      side(screen.render()).onUprightState('showing')
+      return screen
+    }
+    /** What useSideFit's `away` does with the fit: it is checked again, and a found page looked for again. */
+    const lookedAgain = (screen: ReturnType<typeof open>) => {
+      screen.fit.draft = sideFitModel.checkAgain(screen.fit.draft)
+      screen.fit.returning = true
+      return screen.render()
+    }
+
+    // From Looks right, tracing is locked: Pause and the lock, and nothing that moves, refits or leaves.
+    {
+      const screen = lock()
+      const tree = screen.render()
+      assert.deepEqual([screen.childMode.armed, screen.childMode.locked, screen.childMode.swipes], [[true], true, false], 'locked, with the swipes off after Unlock too')
+      assert.deepEqual([panelOf(tree).title, panelOf(tree).onBack, panelOf(tree).actionsFirst], ['Keep the paper and phone still', undefined, true])
+      assert.deepEqual(labels(tree), ['Pause'])
+      assert.ok(badge(tree), 'the lock')
+      for (const control of ['FadeRow', 'ViewChoice', 'Choice', 'HoldStill', 'Notice']) assert.equal(found(tree, control).length, 0, `no ${control}`)
+      assert.equal(saying(tree, copy.guardTracingLine), 1)
+      assert.deepEqual([cover(tree), side(tree).frozen], [undefined, false], 'the Fish shows while tracing')
+      // Back on the phone, Close and the swipes are refused, and the panel says how to unlock.
+      assert.equal(screen.back(), true)
+      const refused = screen.render()
+      assert.deepEqual([screen.calls.left, screen.calls.change.length, saying(refused, copy.guardBlocked), panelOf(refused).title], [0, 0, 1, 'Keep the paper and phone still'], 'Back')
+      const swiped = lock()
+      assert.equal(saying(swiped.render(), copy.guardBlocked), 0)
+      swiped.childMode.onBlocked!()
+      assert.deepEqual([saying(swiped.render(), copy.guardBlocked), swiped.calls.left], [1, 0], 'Close or a swipe')
+    }
+    // Anywhere else tracing is as before: the research hasn't qualified it (pageCheck.ts).
+    for (const [name, draft, options] of [['Angled', { ...four, view: 'angled' as const }, {}], ['iPad', four, { isPad: true }]] as const) {
+      const screen = lock(draft, options)
+      const tree = screen.render()
+      assert.deepEqual([screen.childMode.armed, screen.childMode.locked], [[], false], `${name}: not locked`)
+      assert.ok(['Pause', 'Refit', 'Done'].every((label) => labels(tree).includes(label)), `${name}: the usual controls`)
+    }
+
+    // Pause: the Fish goes at once, behind one picture cue that says the same words aloud, and child mode stays on.
+    {
+      const screen = lock()
+      press(screen.render(), 'Pause')
+      const tree = screen.render()
+      assert.deepEqual([panelOf(tree).title, panelOf(tree).spoken, panelOf(tree).onBack], [copy.guardPausedTitle, copy.pauseCue, undefined])
+      assert.equal(cover(tree), 'PauseCue', 'the cue covers the picture: no Fish, corners or page')
+      assert.deepEqual(labels(tree), [], 'no Continue, and nothing to adjust')
+      assert.ok(badge(tree))
+      assert.equal(saying(tree, copy.guardPausedLine), 1)
+      assert.deepEqual([screen.childMode.armed, side(tree).frozen, screen.calls.change.length], [[true], true, 0], 'still locked, the picture stopped, the fit untouched')
+    }
+
+    // Neither a new camera frame, time, a return to the app, nor Back can end a protected pause.
+    {
+      const screen = lock()
+      press(screen.render(), 'Pause')
+      for (let frame = 0; frame < 5; frame += 1) side(screen.render()).onCameraFrame({ ...screen.feed.report })
+      screen.timers.advance(60_000)
+      screen.appState.set('active')
+      assert.equal(screen.back(), true)
+      const tree = screen.render()
+      assert.deepEqual([panelOf(tree).title, cover(tree), labels(tree), screen.calls.left, screen.calls.change.length], [copy.guardPausedTitle, 'PauseCue', [], 0, 0])
+      assert.equal(saying(tree, copy.guardBlocked), 1)
+      // A turn behind the pause leaves the fit alone until a grown-up unlocks.
+      side(tree).onCameraFrame({ ...screen.feed.report, turn: 'landscapeLeft' })
+      assert.deepEqual([panelOf(screen.render()).title, screen.calls.away, screen.calls.change.length], [copy.guardPausedTitle, 0, 0])
+    }
+
+    // Anything that interrupts the picture while tracing pauses it the same way, and coming back leaves it paused.
+    type Screen = ReturnType<typeof open>
+    const lost = (screen: Screen) => (found(screen.render(), 'PaperCamera')[0].props.onCameraLost as () => void)()
+    const interruptions: [string, (screen: Screen) => void, (screen: Screen) => void][] = [
+      ['a call', (screen) => screen.appState.set('inactive'), (screen) => screen.appState.set('active')],
+      ['the background', (screen) => screen.appState.set('background'), (screen) => screen.appState.set('active')],
+      ['the camera stopping', lost, () => undefined],
+      ['camera permission going', (screen) => { screen.camera.granted = false; screen.camera.cameraOn = false }, (screen) => { screen.camera.granted = true; screen.camera.cameraOn = true }],
+      ['the camera failing', (screen) => { screen.camera.access = 'unavailable' }, (screen) => { screen.camera.access = 'granted' }],
+      ['a turn', (screen) => side(screen.render()).onCameraFrame({ ...screen.feed.report, turn: 'landscapeLeft' }), (screen) => side(screen.render()).onCameraFrame({ ...screen.feed.report, turn: 'portrait' })],
+      ['another screen', (screen) => { screen.navigation.focused = false }, (screen) => { screen.navigation.focused = true }],
+      ['the fit checked again', (screen) => { lookedAgain(screen) }, () => undefined],
+    ]
+    for (const [name, cut, restore] of interruptions) {
+      const screen = lock()
+      cut(screen)
+      let tree = screen.render()
+      assert.deepEqual([panelOf(tree).title, cover(tree), labels(tree)], [copy.guardPausedTitle, 'PauseCue', []], `${name}: paused, the Fish hidden, nothing to tap`)
+      restore(screen)
+      tree = screen.render()
+      assert.deepEqual([panelOf(tree).title, cover(tree), labels(tree)], [copy.guardPausedTitle, 'PauseCue', []], `${name}: still paused on return`)
+      assert.deepEqual([screen.childMode.armed, screen.calls.left], [[true], 0], `${name}: still locked`)
+    }
+
+    // Unlock: a fresh look at the fit for a grown-up, who can trace again, reset, fall back or go back to the pause.
+    {
+      const screen = lock({ ...four, fade: 0.35 })
+      press(screen.render(), 'Pause')
+      const unlock = () => {
+        badge(screen.render())!.onUnlock()
+        return lookedAgain(screen)
+      }
+      let tree = unlock()
+      assert.deepEqual([screen.childMode.armed, screen.calls.away], [[true, false], 1], 'Unlock lets go of child mode and checks the fit again')
+      assert.deepEqual([panelOf(tree).title, cover(tree), side(tree).frozen, typeof panelOf(tree).onBack], ['Is the Fish still on the paper?', undefined, false, 'function'], 'the fresh picture, with the Fish, to check')
+      for (const label of ['Looks right', 'Refit', copy.backToPause, 'Cancel', 'Trace from above instead']) assert.equal(found(tree, 'Action', { label }).length, 1, label)
+      assert.deepEqual([screen.fit.draft.fade, screen.fit.draft.view, screen.fit.draft.hand], [0.35, 'upright', 'right'], 'the adjustments stay')
+
+      // Back to the pause three ways: the button, the panel's Back and the phone's Back. Each locks again.
+      press(tree, copy.backToPause)
+      assert.deepEqual([panelOf(screen.render()).title, screen.childMode.armed], [copy.guardPausedTitle, [true, false, true]])
+      ;(panelOf(unlock()).onBack as () => void)()
+      assert.deepEqual([panelOf(screen.render()).title, screen.childMode.armed.at(-1)], [copy.guardPausedTitle, true])
+      unlock()
+      assert.equal(screen.back(), true)
+      assert.deepEqual([panelOf(screen.render()).title, screen.childMode.armed.at(-1), screen.calls.left], [copy.guardPausedTitle, true, 0])
+
+      // Looks right traces again, locked.
+      press(unlock(), 'Looks right')
+      tree = follow(screen)
+      assert.deepEqual([panelOf(tree).title, cover(tree), screen.childMode.armed.at(-1), screen.fit.draft.step], ['Keep the paper and phone still', undefined, true, 'trace'])
+
+      // Refit starts the corners again, and keeps the paper, hand, fade and view.
+      press(screen.render(), 'Pause')
+      press(unlock(), 'Refit')
+      const [from] = screen.calls.refit
+      const reset = sideFitModel.refit(from)
+      assert.deepEqual([reset.step, reset.corners.length, reset.fade, reset.view, reset.hand, reset.size], ['mark', 0, 0.35, 'upright', 'right', 'letter'])
+
+      // Trace from above is the fallback.
+      press(screen.render(), copy.backToPause)
+      press(unlock(), 'Trace from above instead')
+      assert.deepEqual(screen.calls.opened, [{ pathname: '/paper/[id]', params: { id: 'fish', level: 'simple' } }])
+    }
+
+    // A found page is looked for again after Unlock (#117), and the look stops behind the pause.
+    {
+      type PageSide = { findPage: number | null }
+      const sheet = seeSheet('letter', 'portrait', recommendedPose('right', 'phone', 0.75))
+      const placed = sideFitModel.takeFoundPage({ ...sideFitModel.newDraft, step: 'find' }, { id: 1, corners: sheet, anchor: sheet, turn: 'portrait', agreeing: 2, seenAt: 0 })
+      const screen = lock(placed, { finder: true })
+      assert.equal(screen.childMode.locked, true, 'a found page locks too')
+      press(screen.render(), 'Pause')
+      badge(screen.render())!.onUnlock()
+      let tree = lookedAgain(screen)
+      assert.deepEqual([panelOf(tree).title, screen.fit.draft.corners.length, found(tree, 'Action', { label: copy.backToPause }).length], ['Check the page', 0, 1])
+      assert.notEqual((found(tree, 'PaperCamera')[0].props.sideFit as PageSide).findPage, null, 'a fresh look')
+      press(tree, copy.backToPause)
+      tree = screen.render()
+      assert.deepEqual([panelOf(tree).title, cover(tree), (found(tree, 'PaperCamera')[0].props.sideFit as PageSide).findPage], [copy.guardPausedTitle, 'PauseCue', null])
+    }
+
+    // Never revived: a Looks right, Back to pause or Unlock left over from before does nothing.
+    {
+      const screen = lock()
+      press(screen.render(), 'Pause')
+      badge(screen.render())!.onUnlock()
+      const review = lookedAgain(screen)
+      assert.equal(badge(review), undefined, 'no lock while reviewing')
+      press(review, copy.backToPause)
+      const changes = screen.calls.change.length
+      press(review, 'Looks right')
+      assert.deepEqual([panelOf(screen.render()).title, screen.childMode.armed, screen.calls.change.length], [copy.guardPausedTitle, [true, false, true], changes], 'an old Looks right')
+      const pausedTree = screen.render()
+      badge(pausedTree)!.onUnlock()
+      badge(pausedTree)!.onUnlock()
+      assert.deepEqual([screen.childMode.armed, screen.calls.away], [[true, false, true, false], 2], 'a second Unlock, from VoiceOver\'s question answered late')
+      // Cancel while reviewing: an old Back to pause can't lock a screen that is leaving.
+      const again = lookedAgain(screen)
+      const { gate, release } = held()
+      screen.gates.discard = gate
+      press(again, 'Cancel')
+      assert.equal(found(screen.render(), 'Action', { label: copy.backToPause })[0].props.disabled, true)
+      press(again, copy.backToPause)
+      release()
+      await ticks()
+      assert.deepEqual([screen.childMode.armed.at(-1), screen.calls.left], [false, 1], 'gone, not locked')
+    }
+    {
+      const screen = lock()
+      const tracingTree = screen.render()
+      badge(tracingTree)!.onUnlock()
+      lookedAgain(screen)
+      press(tracingTree, 'Pause')
+      assert.equal(panelOf(screen.render()).title, 'Is the Fish still on the paper?', 'an old Pause doesn\'t lock the review')
+    }
+
+    // UX-02: at 390 and 1280 points, both ways round, and at the largest text, Pause and the lock come first.
+    for (const window of [{ width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 800 }, { width: 800, height: 1280 }]) {
+      for (const fontScale of [1, 3]) {
+        const screen = lock()
+        Object.assign(screen.size, window, { fontScale })
+        let panel = panelOf(screen.render())
+        const large = fontScale >= themeModule.theme.layout.stackedHeaderFontScale
+        const where = `${window.width}×${window.height} at ${fontScale}×`
+        assert.deepEqual([panel.largeText, panel.actionsFirst], [large, true], where)
+        assert.deepEqual([found(panel.footer, 'Action', { label: 'Pause' }).length, found(panel.footer, 'LockBadge').length], [1, 1], `${where}: Pause and the lock`)
+        press(screen.render(), 'Pause')
+        panel = panelOf(screen.render())
+        assert.deepEqual([panel.largeText, panel.actionsFirst, found(panel.footer, 'LockBadge').length], [large, true, 1], `${where}: paused`)
+        const { panel: room } = sideFitLayout(window, noInsets, true)
+        assert.ok(Math.min(room.width, room.height) >= paperThemeModule.paperTheme.size.badge + themeModule.theme.space.lg * 2, `${where}: room for the lock`)
+      }
+    }
+  }
 }
 
 // 13b. The controls themselves: the toggle is named and says which view is on, and large text puts Pause at the top.
@@ -1925,6 +2162,27 @@ for (const hand of ['right', 'left'] as const) {
       ;(tick.props.onPress as () => void)()
     }
     assert.deepEqual(changed, [true, false])
+  }
+  // #118: a protected panel has no Back, and can say something other than its title when it appears.
+  {
+    const spoken: string[] = []
+    const protectedPanels = loadHookModule<typeof import('../mobile/src/features/sideFit/SideFitPanel')>('mobile/src/features/sideFit/SideFitPanel.tsx', stubbedModules({
+      'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+      'react-native': { ScrollView: 'ScrollView', StyleSheet: { create: <T>(styles: T) => styles }, View: 'View' },
+      '../../ui/CanvasButton': { CanvasButton: 'CanvasButton' },
+      '../../ui/Text': { Text: 'Text' },
+      '../../ui/theme': themeModule,
+      '../paper/paperModel': paperModelModule,
+      './useSpoken': { useSpoken: (text: string) => spoken.push(text) },
+    }))
+    const backs = (onBack?: () => void) => {
+      const panel = protectedPanels.Panel({ title: 'Paused', onBack, spoken: onBack ? undefined : 'Paused. Ask a grown-up.', children: 'body', largeText: false, padding: { top: 0, right: 0, bottom: 0, left: 0 } }) as unknown as El
+      const [scroll] = panel.props.children as [El]
+      const [heading] = scroll.props.children as [El]
+      return (heading.props.children as unknown[]).filter((node) => (node as El | null)?.type === 'CanvasButton').length
+    }
+    assert.deepEqual([backs(() => undefined), backs()], [1, 0])
+    assert.deepEqual(spoken, ['Paused', 'Paused. Ask a grown-up.'])
   }
   const order = (largeText: boolean, actionsFirst: boolean) => {
     const panel = panels.Panel({ title: 'T', onBack: () => undefined, children: 'body', footer: 'actions', largeText, actionsFirst, padding: { top: 0, right: 0, bottom: 0, left: 0 } }) as unknown as El
@@ -1994,13 +2252,14 @@ for (const hand of ['right', 'left'] as const) {
     './sideFitGeometry': sideFitGeometryModule,
     './sideFitModel': sideFitModel,
   }))
-  const shown = (step: SideFitDraft['step']) => {
+  const shown = (step: SideFitDraft['step'], cover?: unknown) => {
     const view = { width: 390, height: 520 }
     const seen = { frame: sideFitGeometryModule.frameRect(view, 0.75, 'fit'), optics: { aspect: 0.75, fieldOfView: 71.6, turn: 'portrait' as const } }
     const corners = seeSheet('letter', 'portrait', recommendedPose('right', 'phone', 0.75))
     const tree = runtime.render(() => FitCamera({
       view, origin: { x: 0, y: 0 }, seen, standIn: false, draft: { ...mark(good), step }, outlines: [], flagged: null, drag: null, upright: null,
-      paused: false, topInset: 0, found: { corners, near: corners[3], far: corners[0] }, onDrag: () => undefined, onCorner: () => undefined, children: null,
+      paused: false, topInset: 0, found: { corners, near: corners[3], far: corners[0] }, onDrag: () => undefined, onCorner: () => undefined,
+      children: { type: 'PaperCamera', props: {} }, cover: cover as never,
     })) as unknown as El
     const types: unknown[] = []
     const walk = (node: unknown) => {
@@ -2016,6 +2275,10 @@ for (const hand of ['right', 'left'] as const) {
   assert.ok(find.includes('FoundPage') && !find.includes('PageGuide'), 'the page check: the found sheet, and no Fish')
   for (const step of ['confirm', 'trace'] as const) assert.ok(shown(step).includes('PageGuide'), `${step}: the Fish`)
   assert.ok(!shown('mark').includes('PageGuide'), 'marking: no Fish')
+  // #118: behind the protected pause's cover, only the camera itself and the cover, on every step.
+  for (const step of ['find', 'mark', 'confirm', 'trace'] as const) {
+    assert.deepEqual(shown(step, { type: 'PauseCue', props: {} }), ['View', 'PaperCamera', 'PauseCue'], `${step} behind the pause`)
+  }
 }
 
 // Fix round 1 (#212), item 6: the Near and Far pills stay inside the camera view, wherever the dots are.
@@ -2293,6 +2556,164 @@ for (const os of ['web', 'ios'] as const) {
   }
   assert.match(read('src/features/home/HomeScreen.tsx'), /\{sideFitEnabled && \(/, 'Home shows the trial only with the flag')
   assert.ok(!read('src/features/paper/PaperScreen.tsx').includes('findPage'), 'On paper never looks for the page')
+}
+
+// 16. Pausing safely (#118): who may change the trace, where tracing locks, what interrupts it, and the reused Stick to
+//     paper parts (#94, #140, #164) the protected pause stands on: the lock that only a deliberate hold or VoiceOver's
+//     confirmed Unlock opens, and child mode that keeps this screen's swipe off after Unlock.
+{
+  const { childMode, guardAfter, hidesGuide, interrupted, protects } = traceGuardModule
+  type Guard = traceGuardModule.TraceGuard
+  type Event = traceGuardModule.GuardEvent
+  const guards: Guard[] = ['open', 'tracing', 'paused', 'review']
+  const events: Event[] = [{ type: 'trace', protects: true }, { type: 'trace', protects: false }, { type: 'pause' }, { type: 'interrupt' }, { type: 'unlock' }, { type: 'backToPause' }]
+  const table = Object.fromEntries(guards.map((guard) => [guard, events.map((event) => guardAfter(guard, event))]))
+  assert.deepEqual(table, {
+    //        trace+     trace-    pause      interrupt  unlock     backToPause
+    open: ['tracing', 'open', 'open', 'open', 'open', 'open'],
+    tracing: ['tracing', 'tracing', 'paused', 'paused', 'review', 'tracing'],
+    paused: ['paused', 'paused', 'paused', 'paused', 'review', 'paused'],
+    review: ['tracing', 'open', 'review', 'review', 'review', 'paused'],
+  })
+  assert.deepEqual(guards.map(childMode), [false, true, true, false])
+  assert.deepEqual(guards.map(hidesGuide), [false, false, true, false])
+  // A random walk: from a protected pause, tracing comes back only through Unlock and then Looks right.
+  let seed = 118
+  const random = () => ((seed = (seed * 1103515245 + 12345) % 2 ** 31) / 2 ** 31)
+  for (let walk = 0; walk < 500; walk += 1) {
+    let guard: Guard = 'paused'
+    let unlocked = false
+    for (let step = 0; step < 20; step += 1) {
+      const event = events[Math.floor(random() * events.length)]
+      const next = guardAfter(guard, event)
+      if (guard === 'paused' && next !== 'paused') assert.deepEqual([event.type, next], ['unlock', 'review'], 'only Unlock leaves a protected pause')
+      if (event.type === 'unlock' && childMode(guard)) unlocked = true
+      if (next === 'tracing' && guard !== 'tracing') assert.ok(unlocked && event.type === 'trace', 'tracing again only after Unlock and Looks right')
+      if (next === 'paused') unlocked = false
+      guard = next
+    }
+  }
+
+  // Only the qualified position locks, whether or not this build can find the page.
+  const qualified = { device: 'phone', size: 'letter', orientation: 'portrait', view: 'upright', aspect: 0.75 } as const
+  assert.equal(protects(qualified), true)
+  assert.equal(protects({ ...qualified, aspect: null }), true, 'before the camera says')
+  for (const [name, change] of [['iPad', { device: 'tablet' }], ['A4', { size: 'a4' }], ['wide', { orientation: 'landscape' }], ['Angled', { view: 'angled' }], ['on its side', { aspect: 4 / 3 }]] as const) {
+    assert.equal(protects({ ...qualified, ...change }), false, name)
+  }
+
+  // What interrupts tracing.
+  const live = { step: 'trace', focused: true, cameraOn: true, turn: 'portrait', fitTurn: 'portrait' } as const
+  assert.equal(interrupted(live), false)
+  for (const [name, change] of [
+    ['checked again', { step: 'confirm' }], ['looked for again', { step: 'find' }], ['covered', { focused: false }], ['no camera', { cameraOn: false }],
+    ['no picture', { turn: null }], ['turned', { turn: 'landscapeLeft' }],
+  ] as const) assert.equal(interrupted({ ...live, ...change }), true, name)
+
+  // The words: the lock is only ever the controls'. The Fish is never locked, followed or stuck.
+  const words = Object.values(traceGuardCopyModule).join('\n')
+  assert.equal(/\b(follow|track|stick)/i.exec(words)?.[0], undefined)
+  for (const sentence of words.split(/[.\n]/)) {
+    if (/lock/i.test(sentence)) assert.match(sentence, /\b(the lock|unlock)\b/i, `"${sentence}" is about the controls`)
+  }
+  assert.equal(traceGuardCopyModule.guardBlocked, 'Hold the lock to unlock first', 'Stick to paper\'s own words')
+  assert.match(readFileSync(new URL('../mobile/src/features/paper/PaperLockScreen.tsx', import.meta.url), 'utf8'), /'Hold the lock to unlock first'/)
+
+  const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
+  type El = { type: unknown; props: Record<string, unknown> }
+
+  // The picture cue reads as one image, in the words said aloud.
+  {
+    const runtime = createHookRuntime()
+    const { PauseCue } = loadHookModule<typeof import('../mobile/src/features/sideFit/PauseCue')>('mobile/src/features/sideFit/PauseCue.tsx', stubbedModules({
+      react: runtime.React,
+      'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+      'react-native': { StyleSheet: { create: <T>(styles: T) => styles, absoluteFill: {} }, View: 'View' },
+      '../../ui/theme': themeModule,
+      '../paper/paperTheme': paperThemeModule,
+      './traceGuardCopy': traceGuardCopyModule,
+    }))
+    const cue = runtime.render(() => PauseCue({ view: { width: 390, height: 520 } })) as unknown as El
+    assert.deepEqual([cue.props.accessible, cue.props.accessibilityRole, cue.props.accessibilityLabel], [true, 'image', traceGuardCopyModule.pauseCue])
+  }
+
+  // The lock itself (LockBadge, Stick to paper's): a tap only says how, a hold opens it, and with VoiceOver the hold does
+  // nothing and Unlock is a question answered on purpose.
+  for (const reader of [false, true]) {
+    const runtime = createHookRuntime()
+    const timers = createFakeTimers()
+    const alerts: { title: string; buttons: { text: string; onPress?: () => void }[] }[] = []
+    const { childExitHoldMs } = await import('../mobile/nativeSafetyModel')
+    const { LockBadge } = loadHookModule<typeof import('../mobile/src/features/paper/LockBadge')>('mobile/src/features/paper/LockBadge.tsx', stubbedModules({
+      react: runtime.React,
+      'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+      'react-native': {
+        AccessibilityInfo: { isScreenReaderEnabled: async () => reader, addEventListener: () => ({ remove: () => undefined }), announceForAccessibility: () => undefined },
+        Alert: { alert: (title: string, _: string, buttons: { text: string; onPress?: () => void }[]) => alerts.push({ title, buttons }) },
+        Pressable: 'Pressable', StyleSheet: { create: <T>(styles: T) => styles }, View: 'View',
+      },
+      'react-native-reanimated': {
+        __esModule: true, default: { createAnimatedComponent: (component: unknown) => component },
+        Easing: { linear: 'linear', out: () => 'out', cubic: 'cubic' }, useAnimatedProps: () => ({}), useSharedValue: (value: number) => shared(value), withTiming: (value: number) => value,
+      },
+      'expo-haptics': { impactAsync: async () => undefined, notificationAsync: async () => undefined, ImpactFeedbackStyle: {}, NotificationFeedbackType: {} },
+      '../../../nativeSafetyModel': { childExitHoldMs },
+      '../../ui/theme': themeModule,
+      './paperTheme': paperThemeModule,
+    }), timers)
+    let unlocked = 0
+    const render = () => runtime.render(() => LockBadge({ onUnlock: () => { unlocked += 1 } })) as unknown as El
+    render()
+    await ticks()
+    const button = () => [...(function* all(node: unknown): Generator<El> {
+      if (Array.isArray(node)) { for (const child of node) yield* all(child); return }
+      if (!node || typeof node !== 'object' || !('props' in node)) return
+      yield node as El
+      for (const value of Object.values((node as El).props)) yield* all(value)
+    })(render())].find(({ type }) => type === 'Pressable')!.props as Record<string, (event?: unknown) => void>
+    button().onPress()
+    assert.deepEqual([unlocked, alerts.length], [0, reader ? 1 : 0], `reader ${reader}: a tap never unlocks`)
+    button().onPressIn()
+    timers.advance(childExitHoldMs - 1)
+    button().onPressOut()
+    timers.advance(childExitHoldMs)
+    assert.equal(unlocked, 0, `reader ${reader}: letting go early`)
+    button().onPressIn()
+    timers.advance(childExitHoldMs)
+    button().onPressOut()
+    assert.equal(unlocked, reader ? 0 : 1, `reader ${reader}: a whole hold ${reader ? 'does nothing with VoiceOver' : 'unlocks'}`)
+    if (!reader) continue
+    button().onAccessibilityAction({ nativeEvent: { actionName: 'unlock' } })
+    assert.deepEqual(alerts.map(({ title }) => title), ['Unlock the controls?', 'Unlock the controls?'])
+    alerts[1].buttons.find(({ text }) => text === 'Stay locked')!.onPress?.()
+    assert.equal(unlocked, 0, 'Stay locked')
+    alerts[1].buttons.find(({ text }) => text === 'Unlock')!.onPress!()
+    assert.equal(unlocked, 1, 'Unlock, answered on purpose')
+  }
+
+  // Child mode (useChildModeGuard) arms and disarms; the side fit's own swipe stays off after Unlock, as its route has it.
+  for (const swipes of [undefined, false]) {
+    const runtime = createHookRuntime()
+    const options: { gestureEnabled?: boolean }[] = []
+    const navigation = { setOptions: (next: { gestureEnabled?: boolean }) => options.push(next), getParent: () => undefined, addListener: () => () => undefined }
+    const { childModeState } = await import('../mobile/src/features/paper/childModeState')
+    const { useChildModeGuard } = loadHookModule<typeof import('../mobile/src/features/paper/useChildModeGuard')>('mobile/src/features/paper/useChildModeGuard.ts', {
+      react: runtime.React,
+      'react-native': { BackHandler: { addEventListener: () => ({ remove: () => undefined }) } },
+      'expo-router': { useNavigation: () => navigation },
+      'expo-router/build/global-state/routing': { routingQueue: {} },
+      'expo-router/build/react-navigation/core': { usePreventRemove: () => undefined },
+      './childModeNavigation': { guardRoutingQueue: () => undefined },
+      './childModeState': { childModeState },
+    })
+    const owner = {}
+    const setChildMode = runtime.render(() => useChildModeGuard(owner, false, () => undefined, swipes))
+    setChildMode(true)
+    assert.deepEqual([options.at(-1)?.gestureEnabled, childModeState.has(owner)], [false, true])
+    setChildMode(false)
+    assert.deepEqual([options.at(-1)?.gestureEnabled, childModeState.has(owner)], [swipes ?? true, false], `swipes after Unlock: ${swipes ?? 'default'}`)
+  }
+  assert.match(readFileSync(new URL('../mobile/app/_layout.tsx', import.meta.url), 'utf8'), /name="side-fit" options=\{\{ gestureEnabled: false \}\}/)
 }
 
 console.log('Side fit checks passed')

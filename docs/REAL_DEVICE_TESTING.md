@@ -409,6 +409,21 @@ Only one position finds the page by itself: an iPhone by the near corner opposit
 - [ ] Open Control Center, take a call and put the app away while on "Check the page": coming back looks again from nothing. Go Back from "Is the Fish on the paper?": the page is looked for again. Close and reopen after Use this page: the page is looked for again, with the hand, fade and view kept.
 - [ ] VoiceOver reads each tick as a switch, on or off, and "The page the app found, with a Near dot and a Far dot". With the largest text, Use this page and Mark the corners myself stay reachable in both orientations.
 
+#### Pause safely and let a grown-up check again (#118)
+
+Tracing locks only at the same qualified position as the page check (iPhone, Letter standing tall, Upright, the phone standing upright), whether the corners were found or marked by hand. Anywhere else tracing works as before. The lock is Stick to paper's: hold it for 1.5 seconds, or with VoiceOver double-tap it and answer Unlock. These checks wait for the pre-release device pass and the family study (#116).
+
+- [ ] Tap Looks right: the panel shows only Pause and the lock. There is no Back, Done, Refit, fade, view or "Trace from above". Swipe from the left edge and open a TraceBuddy link from Notes: nothing leaves the screen. A swipe makes the panel say "Hold the lock to unlock first".
+- [ ] A child taps Pause: the Fish disappears at once and the picture shows the pause sign and the grown-up, with "Paused. Ask a grown-up to check the picture." Tap the picture, tap the lock, wait a minute, and move the paper: nothing brings the Fish back.
+- [ ] While tracing (not paused), open Control Center, take a call, lock the phone, go to the Home screen and come back, each on its own run. Each time the Fish is gone and the screen is paused and locked on return. Repeat while already paused.
+- [ ] In Settings, turn Camera off for TraceBuddy while tracing, then turn it back on. The screen stays paused and locked, never the "Use the camera" page with its way out. Start another camera app to make the camera fail: the same.
+- [ ] Turn the phone on its side while tracing: paused and locked. Turn it back: still paused.
+- [ ] Hold the lock: a fresh live picture with the Fish, titled "Is the Fish still on the paper?". Check that Looks right locks tracing again; Refit marks the corners again with the paper, hand, fade and view kept; "Trace from above instead" opens On paper; "Back to pause", Back and the phone's Back each return to the locked pause.
+- [ ] A found page: after Unlock the page is looked for again ("Check the page") rather than kept, and "Back to pause" stops the look.
+- [ ] VoiceOver: the paused picture reads as one image with the words above. A double-tap on the lock asks "Unlock the controls?". "Stay locked" keeps the pause, and Unlock opens the check. A hold does nothing while VoiceOver is on. Only Pause and the lock can be reached while locked.
+- [ ] At the largest text, on iPhone upright and on its side, Pause and the lock sit at the top of the panel, above anything that scrolls. On an iPad, tracing doesn't lock: check the usual controls.
+- [ ] Cancel from the check after Unlock: the screen leaves and does not lock again. Force-quit while locked and reopen the trial: it starts unlocked at "Is the Fish still on the paper?" (or "Check the page" for a found page), for a grown-up to check, as before #118.
+
 ### 11. Clear all local work and rehearse rollback (#110)
 
 Use test data and two signed builds with the same app ID and data container. Record both build numbers, source revisions, feature flags and the install method. The release candidate uses `EXPO_PUBLIC_TB2=1`. Build the fallback from a revision with the same startup clear barrier, cleanup routines and native action gate, with `EXPO_PUBLIC_TB2=0` for the earlier experience. The Phase 1 fallback at `cb41c2a` ignored the marker and rebuilt the old index. It and any shipped binary without the full barrier are ineligible. A build from `b3eee40` recognizes the marker but still lacks the startup route guard and full image cleanup.
