@@ -45,6 +45,7 @@ async function seeded() {
   env.files.set(primary + '.previous', env.files.get(primary)!)
   env.files.set(primary + '.pending', 'abandoned drawing write')
   for (const key of localSettingKeys) env.kv.set(key, 'old local state')
+  env.kv.set(reefSceneKey, JSON.stringify({ version: 2, slots: [{ snapshot: { document: { strokes: drawing.strokes } } }, null] }))
   env.kv.set(oldRow, 'unreadable legacy word')
   for (const folder of drawingImageFolders) env.files.set(`${docs}${folder}/photo.jpg`, 'old photo')
   env.files.set(repair, 'old repair copy')
@@ -309,6 +310,188 @@ await test('Clear all retries Expo Image once and reopens with a warning if a ca
       assert.deepEqual(await env.native.previousWorkStorage.loadPreviousWorkSessions(), [], label)
     }
   }
+})
+
+await test('Android back-out during Clear all waits for an active Activity so disk cache and warning are never lost', async () => {
+  const cacheFile = 'image_manager_disk_cache/photo.0'
+  // 1. Back-out before Expo Image clear, then warm resume (same JS process returns to foreground).
+  for (const persistentFault of [false, true]) {
+    const label = `warm resume (persistentFault=${persistentFault})`
+    const env = nativeEnv({ kv: new Map(), files: new Map(), platform: 'android' })
+    const photo = env.fileSystem.cacheDirectory + cacheFile
+    const drawingPhoto = `${docs}${practiceSource.practiceImageFolder}/saved.jpg`
+    const { app, alerts, render, startup } = mountClearLayout(env)
+    await startup
+    await env.native.previousWorkStorage.savePreviousWorkSession(drawing, () => true)
+    env.files.set(drawingPhoto, 'saved photo')
+    env.files.set(photo, 'cached child photo')
+    if (persistentFault) env.faults.imageDiskClear = 'fails'
+    // Grown-up backs out on Android while Clear all is removing stored images.
+    env.faults.beforeMutation = (step) => {
+      if (step === `delete ${docs}${practiceSource.practiceImageFolder}/`) env.setAppState('background')
+    }
+
+    let settled = false
+    const clearing = app.runLocalClear('clear').then((result) => { settled = true; return result })
+    for (let i = 0; i < 30; i += 1) await tick()
+    assert.equal(settled, false, `${label}: clear waits while Android has no active Activity`)
+    assert.equal(app.localClearState().phase, 'clearing', `${label}: remains clearing while backgrounded`)
+    assert.equal(env.files.has(marker), true, `${label}: durable marker stays on disk while waiting`)
+    assert.equal(env.files.has(drawingPhoto), false, `${label}: user Documents photo is already deleted`)
+    assert.equal(env.files.has(recordRoot + drawingRecordFileName(drawing.sessionId)), false, `${label}: drawing is already deleted`)
+    assert.deepEqual(alerts, [], `${label}: no alert is dropped while backgrounded`)
+
+    // User reopens the app: Activity is active again.
+    env.setAppState('active')
+    const result = await clearing
+    render()
+    assert.deepEqual(result, { kind: 'complete', repairLeft: false, cachesLeft: persistentFault }, label)
+    assert.equal(env.files.has(marker), false, label)
+    assert.equal(env.files.has(photo), persistentFault, `${label}: disk cache clears once active unless genuinely failing`)
+    assert.deepEqual(alerts, [{
+      title: 'Local work cleared',
+      detail: persistentFault ? legacyClear.photoCacheLeftMessage : 'Pick a picture to start again.',
+    }], label)
+  }
+
+  // 2. Back-out mid-attempt 1 on Android waits for active before retrying, then shows the warning while active if failing.
+  {
+    const env = nativeEnv({ kv: new Map(), files: new Map(), platform: 'android' })
+    const photo = env.fileSystem.cacheDirectory + cacheFile
+    const { app, alerts, render, startup } = mountClearLayout(env)
+    await startup
+    env.files.set(photo, 'cached child photo')
+    let calls = 0
+    env.faults.onImageDiskClear = () => {
+      calls += 1
+      if (calls === 1) env.setAppState('background')
+    }
+    let settled = false
+    const clearing = app.runLocalClear('clear').then((result) => { settled = true; return result })
+    for (let i = 0; i < 30; i += 1) await tick()
+    assert.equal(settled, false, 'back-out during attempt 1 pauses before retiring clear')
+    assert.equal(calls, 1, 'does not burn active retries while backgrounded')
+    assert.equal(env.files.has(marker), true)
+    assert.deepEqual(alerts, [])
+    env.setAppState('active')
+    const result = await clearing
+    render()
+    assert.deepEqual(result, { kind: 'complete', repairLeft: false, cachesLeft: false })
+    assert.equal(env.files.has(photo), false, 'retry after Activity returns actually clears the disk cache')
+    assert.deepEqual(alerts, [{ title: 'Local work cleared', detail: 'Pick a picture to start again.' }])
+  }
+
+  // 2b. Backing out during BOTH clearImageCache attempts does not burn the 2-active-failure limit.
+  {
+    const env = nativeEnv({ kv: new Map(), files: new Map(), platform: 'android' })
+    const photo = env.fileSystem.cacheDirectory + cacheFile
+    const { app, alerts, render, startup } = mountClearLayout(env)
+    await startup
+    env.files.set(photo, 'cached child photo')
+    let calls = 0
+    env.faults.onImageDiskClear = () => {
+      calls += 1
+      if (calls <= 2) env.setAppState('background')
+    }
+    let settled = false
+    const clearing = app.runLocalClear('clear').then((result) => { settled = true; return result })
+    for (let i = 0; i < 30; i += 1) await tick()
+    assert.equal(settled, false, 'pauses after first backgrounded attempt')
+    assert.equal(calls, 1)
+    env.setAppState('active')
+    for (let i = 0; i < 30; i += 1) await tick()
+    assert.equal(settled, false, 'pauses again after second backgrounded attempt without hitting active failure cap')
+    assert.equal(calls, 2)
+    assert.equal(env.files.has(marker), true)
+    assert.deepEqual(alerts, [])
+    env.setAppState('active')
+    const result = await clearing
+    render()
+    assert.equal(calls, 3, 'third attempt runs once active')
+    assert.deepEqual(result, { kind: 'complete', repairLeft: false, cachesLeft: false })
+    assert.equal(env.files.has(photo), false, 'cache clears cleanly with no leftover warning')
+    assert.deepEqual(alerts, [{ title: 'Local work cleared', detail: 'Pick a picture to start again.' }])
+  }
+
+  // 3. Process killed while paused in background: next cold launch finishes the durable marker while active.
+  for (const persistentFault of [false, true]) {
+    const label = `cold restart after Android back-out (persistentFault=${persistentFault})`
+    const env = nativeEnv({ kv: new Map(), files: new Map(), platform: 'android' })
+    const photo = env.fileSystem.cacheDirectory + cacheFile
+    const app = await open(env)
+    await env.native.previousWorkStorage.savePreviousWorkSession(drawing, () => true)
+    env.files.set(photo, 'cached child photo')
+    env.setAppState('background')
+    void app.runLocalClear('clear')
+    for (let i = 0; i < 30; i += 1) await tick()
+    assert.equal(env.files.has(marker), true, `${label}: marker still durable when OS kills background process`)
+
+    // Snapshot disk state to a fresh cold-launched Android process (AppState active).
+    const cold = nativeEnv({ kv: new Map(env.kv), files: new Map(env.files), platform: 'android' })
+    if (persistentFault) cold.faults.imageDiskClear = 'fails'
+    const { app: coldApp, alerts, render, startup } = mountClearLayout(cold)
+    await startup
+    render()
+    assert.equal(coldApp.localClearState().phase, 'ready', label)
+    assert.equal(cold.files.has(marker), false, label)
+    assert.equal(cold.files.has(photo), persistentFault, label)
+    assert.deepEqual(alerts, persistentFault
+      ? [{ title: 'Local work cleared', detail: legacyClear.photoCacheLeftMessage }]
+      : [], label)
+
+    // Subsequent launch stays silent.
+    const next = nativeEnv({ kv: new Map(cold.kv), files: new Map(cold.files), platform: 'android' })
+    const { alerts: nextAlerts, render: renderNext, startup: nextStartup } = mountClearLayout(next)
+    await nextStartup
+    renderNext()
+    assert.deepEqual(nextAlerts, [], `${label}: subsequent launch stays silent`)
+  }
+})
+
+await test('a Documents image delete fault still scrubs the Expo Image cache and holds Clear all for retry', async () => {
+  const env = nativeEnv({ kv: new Map(), files: new Map(), platform: 'ios' })
+  const drawingPhoto = `${docs}${practiceSource.practiceImageFolder}/saved.jpg`
+  const cachedPreview = env.fileSystem.cacheDirectory + 'com.hackemist.SDImageCache/default/photo.jpg'
+  const app = await open(env)
+  await env.native.previousWorkStorage.savePreviousWorkSession(drawing, () => true)
+  env.files.set(drawingPhoto, 'saved photo')
+  env.files.set(cachedPreview, 'cached preview')
+  env.faults.removeFails = (uri) => uri.startsWith(`${docs}${practiceSource.practiceImageFolder}`)
+
+  assert.deepEqual(await app.runLocalClear('clear'), { kind: 'failed' })
+  assert.equal(app.localClearState().phase, 'held', 'Clear all stays held when Documents photo delete throws')
+  assert.equal(env.files.has(marker), true, 'durable marker remains for retry')
+  assert.equal(env.files.has(drawingPhoto), true, 'Documents photo is still present due to fault')
+  assert.ok(env.cacheCalls.includes('image-disk'), 'Image.clearDiskCache still ran despite Documents delete failure')
+  assert.equal(env.files.has(cachedPreview), false, 'Expo Image preview cache was still scrubbed')
+
+  env.faults.removeFails = undefined
+  assert.deepEqual(await app.runLocalClear('retry'), { kind: 'complete', repairLeft: false, cachesLeft: false })
+  assert.equal(app.localClearState().phase, 'ready')
+  assert.equal(env.files.has(marker), false)
+  assert.equal(env.files.has(drawingPhoto), false)
+})
+
+await test('combined repair and cache warnings end on Pick a picture to start again.', async () => {
+  const combined = legacyClear.clearLeftoverMessage({ repairLeft: true, cachesLeft: true })
+  assert.ok(combined, 'combined warning is non-empty')
+  assert.ok(combined.includes('erase some repair files'), 'includes repair file warning')
+  assert.ok(combined.includes(legacyClear.photoCacheLeftMessage), 'includes photo cache warning')
+  assert.ok(combined.endsWith('Pick a picture to start again.'), 'ends with Pick a picture to start again.')
+  assert.equal(combined.split('Pick a picture to start again.').length - 1, 1, 'next step appears once at the end')
+  assert.ok(
+    combined.indexOf(legacyClear.photoCacheLeftMessage) < combined.indexOf('Pick a picture to start again.'),
+    'photo cache warning comes before Pick a picture to start again.',
+  )
+
+  const env = await seeded()
+  const { app, alerts, render, startup } = mountClearLayout(env)
+  await startup
+  env.faults.removeFails = stuckRepair
+  env.faults.imageDiskClear = 'fails'
+  assert.deepEqual(await app.runLocalClear('clear'), { kind: 'complete', repairLeft: true, cachesLeft: true })
+  render()
+  assert.deepEqual(alerts, [{ title: 'Local work cleared', detail: combined }])
 })
 
 await test('Clear all calls native temporary cleanup once per attempt and holds on rejection', async () => {

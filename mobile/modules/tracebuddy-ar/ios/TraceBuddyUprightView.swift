@@ -3,14 +3,17 @@ import Metal
 import QuartzCore
 import UIKit
 
-/// The side fit's frames: the session has one frame output, and the loupe and the upright page both draw from it.
+/// The side fit's frames: the session has one frame output, and the loupe, the upright page and the page finder (#117)
+/// all draw from it.
 final class TraceBuddySideFitFrames: NSObject, AVCaptureVideoDataOutputSampleBufferDelegate, @unchecked Sendable {
   let loupe: TraceBuddyLoupe
   let upright: TraceBuddyUprightFeed
+  let finder: TraceBuddyPageFinder
 
-  init(loupe: TraceBuddyLoupe, upright: TraceBuddyUprightFeed) {
+  init(loupe: TraceBuddyLoupe, upright: TraceBuddyUprightFeed, finder: TraceBuddyPageFinder) {
     self.loupe = loupe
     self.upright = upright
+    self.finder = finder
   }
 
   func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
@@ -18,6 +21,7 @@ final class TraceBuddySideFitFrames: NSObject, AVCaptureVideoDataOutputSampleBuf
     // loupe's work can't tag this frame with a later turn (#182).
     defer { loupe.frame(sampleBuffer) }
     upright.offer(sampleBuffer, turn: connection.videoOrientation)
+    finder.offer(sampleBuffer, turn: connection.videoOrientation)
   }
 }
 

@@ -29,3 +29,7 @@ export function endCameraHandoff() {}
 export function hasTraceBuddySideFit() {
   return false;
 }
+
+export function hasTraceBuddyPageFinder() {
+  return false;
+}

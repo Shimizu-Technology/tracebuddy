@@ -7,10 +7,10 @@ import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import type { Point, Size } from '../paper/paperModel'
 import { paperTheme } from '../paper/paperTheme'
-import { CornerHandles, CornerMarks, LoupeRim, PageGuide } from './FitOverlay'
+import { CornerHandles, CornerMarks, FoundPage, LoupeRim, PageGuide } from './FitOverlay'
 import { SideStandIn, UprightStandIn } from './SideFitArt'
 import { frameToView, insideFrame, loupe, loupeCenter, loupePicture, viewToFrame } from './sideFitGeometry'
-import type { Rect } from './sideFitGeometry'
+import type { Corners, Rect } from './sideFitGeometry'
 import { fittedCorners } from './sideFitModel'
 import type { SideFitDraft, SideFitView } from './sideFitModel'
 import type { Outline } from './warpSvg'
@@ -35,21 +35,25 @@ type Props = {
   paused: boolean
   /** What the status bar covers at the top of the view, beside the panel. The page and the Paused label stay below it. */
   topInset: number
+  /** The sheet the page check found, for the grown-up to check (#117), or null. */
+  found?: { corners: Corners; near: Point; far: Point } | null
   onDrag: (drag: Drag | null) => void
   onCorner: (index: number, point: Point) => void
   children: ReactNode
 }
 
 /** The live picture with the corners, the loupe and the Fish on it. All of them share one `frame`. */
-export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagged, drag, upright, paused, topInset, onDrag, onCorner, children }: Props) {
+export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagged, drag, upright, paused, topInset, found = null, onDrag, onCorner, children }: Props) {
   const marking = draft.step === 'mark' || draft.step === 'confirm'
   // Corners are marked in the camera's own picture, so they are moved only there.
   const editable = Boolean(seen) && !upright && marking && (draft.corners.length === 0 || draft.turn === seen?.optics.turn)
   // The touch that holds the corner. Set by the touch itself, so a second finger can't take over mid-drag.
   const held = useRef<{ id: string; index: number; grab: Point } | null>(null)
 
-  // No Fish while a corner moves: the native loupe lies under everything drawn here, and the Fish would cover it.
-  const fitted = seen && !drag && draft.step !== 'mark' ? fittedCorners(draft, seen.optics) : null
+  // No Fish while a corner moves: the native loupe lies under everything drawn here, and the Fish would cover it. Only a
+  // fit being checked or traced shows it: on the page check, corners kept from an earlier fit must not draw over the
+  // sheet being found.
+  const fitted = seen && !drag && (draft.step === 'confirm' || draft.step === 'trace') ? fittedCorners(draft, seen.optics) : null
   const center = drag && loupeCenter(drag.finger, view)
 
   function finger({ nativeEvent }: GestureResponderEvent): Point | null {
@@ -99,6 +103,7 @@ export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagge
       {seen && fitted && outlines && (!upright || upright.showing) ? (
         <PageGuide view={view} frame={seen.frame} upright={upright?.page ?? null} corners={fitted} size={draft.size} orientation={draft.orientation} outlines={outlines} fade={draft.fade} />
       ) : null}
+      {seen && found && draft.step === 'find' ? <FoundPage view={view} frame={seen.frame} {...found} /> : null}
       {paused ? <View pointerEvents="none" style={[styles.paused, { top: theme.space.md + topInset }]}><Text style={styles.pausedText}>Paused</Text></View> : null}
       {seen && editable ? (
         <CornerMarks view={view} frame={seen.frame} corners={draft.corners} flagged={flagged} dragging={drag && center ? { index: drag.index, loupe: center } : null} />

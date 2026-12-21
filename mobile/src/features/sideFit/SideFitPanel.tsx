@@ -114,6 +114,16 @@ export function HoldStill() {
   )
 }
 
+/** One thing the grown-up checks (#117): a switch that says whether it is ticked, at an adult's size. */
+export function Tick({ label, checked, onChange }: { label: string; checked: boolean; onChange: (checked: boolean) => void }) {
+  return (
+    <PressTarget accessibilityLabel={label} checked={checked} onPress={() => onChange(!checked)} style={[styles.tick, checked && styles.chosen]}>
+      <View style={[styles.box, checked && styles.boxTicked]}>{checked ? <Text style={styles.bold}>✓</Text> : null}</View>
+      <Text style={styles.tickText}>{label}</Text>
+    </PressTarget>
+  )
+}
+
 export function Action({ label, onPress, quiet, disabled }: { label: string; onPress: () => void; quiet?: boolean; disabled?: boolean }) {
   return <Button label={label} target="adult" variant={quiet ? 'quiet' : 'primary'} disabled={disabled} onPress={onPress} style={styles.action} />
 }
@@ -141,4 +151,15 @@ const styles = StyleSheet.create({
   notice: { gap: theme.space.xs, padding: theme.space.md, borderRadius: theme.space.lg, backgroundColor: theme.pastels.butter },
   still: { flexDirection: 'row', alignItems: 'center', gap: theme.space.md, padding: theme.space.md, borderRadius: theme.space.lg, backgroundColor: theme.pastels.mint },
   stillText: { flex: 1 },
+  tick: {
+    flexDirection: 'row', alignItems: 'center', gap: theme.space.md, minHeight: theme.target.adult, paddingHorizontal: theme.space.md,
+    paddingVertical: theme.space.sm, borderRadius: theme.space.lg, borderWidth: theme.border.emphasis, borderColor: theme.colors.hairline,
+    backgroundColor: theme.colors.surface,
+  },
+  box: {
+    width: 28, height: 28, alignItems: 'center', justifyContent: 'center', borderRadius: theme.space.sm,
+    borderWidth: theme.border.emphasis, borderColor: theme.colors.ink, backgroundColor: theme.colors.surface,
+  },
+  boxTicked: { backgroundColor: theme.pastels.mint },
+  tickText: { flex: 1 },
 })

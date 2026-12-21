@@ -16,6 +16,8 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   let onCameraFrame = EventDispatcher()
   /// Side fitting's upright page only: waiting, showing or failed.
   let onUprightState = EventDispatcher()
+  /// Side fitting's page check only (#117): the rectangles one look saw, as numbers. Never a frame.
+  let onPageSighting = EventDispatcher()
 
   private static let connectionCheckInterval: TimeInterval = 0.1
   private static let turnSettleInterval: TimeInterval = 0.6
@@ -44,6 +46,26 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   private let upright = TraceBuddyUprightView(frame: .zero)
   private var uprightRecord: TraceBuddyUprightRecord?
   private var frozen = false
+  /// The look the screen asks for, or nil. The finder looks only while frames show, so resigning or going to the
+  /// background stops it and lets go of its frame.
+  private var findPage: Int?
+  private var madeFinder: TraceBuddyPageFinder?
+  /// Made the first time the side fit needs it. On paper's preview never asks for a look, so it never makes one.
+  private var finder: TraceBuddyPageFinder {
+    if let madeFinder { return madeFinder }
+    let made = TraceBuddyPageFinder(queue: DispatchQueue(label: "com.shimizutechnology.tracebuddy.page.finder", qos: .userInitiated)) { [weak self] sighting in
+      let payload: [String: Any] = ["request": sighting.request, "quads": sighting.quads, "turn": Self.name(of: sighting.turn), "ageMs": sighting.ageMs]
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          // A look stopped or replaced since says nothing.
+          guard let self, self.lookingFor == sighting.request else { return }
+          self.onPageSighting(payload)
+        }
+      }
+    }
+    madeFinder = made
+    return made
+  }
   private var lastFrame: [String: AnyHashable] = [:]
   private var watchesTurns = false
   private var previewing: NSKeyValueObservation?
@@ -162,6 +184,23 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     upright.setPage(page, turn: turn)
   }
 
+  /// Look for the sheet (#117) under this request, or stop with nil.
+  func setFindPage(_ request: Int?) {
+    guard findPage != request else { return }
+    findPage = request
+    applyFindPage()
+  }
+
+  /// The look under way: only while this view's frames show.
+  private var lookingFor: Int? { fitsPicture && facts.revealed ? findPage : nil }
+
+  private func applyFindPage() {
+    // Without a look there is nothing to start, and nothing to stop in a finder that was never made.
+    let request = lookingFor
+    guard request != nil || madeFinder != nil else { return }
+    finder.look(request: request)
+  }
+
   /// Pause: the picture on screen stays, angled or upright, while the session goes on. Not carried over to a later
   /// run, whose preview has shown nothing to keep; the screen ends Pause when it loses the camera.
   func setFrozen(_ value: Bool) {
@@ -242,8 +281,10 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     }
   }
 
-  private var turnName: String {
-    switch videoOrientation {
+  private var turnName: String { Self.name(of: videoOrientation) }
+
+  nonisolated private static func name(of turn: AVCaptureVideoOrientation) -> String {
+    switch turn {
     case .landscapeLeft: return "landscapeLeft"
     case .landscapeRight: return "landscapeRight"
     case .portraitUpsideDown: return "portraitUpsideDown"
@@ -303,7 +344,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     setNeedsLayout()
     emitState()
     // Frames for side fitting only; any other preview runs without them.
-    coordinator.engine.prepareFrames(fitsPicture ? TraceBuddySideFitFrames(loupe: loupe, upright: upright.feed) : nil)
+    coordinator.engine.prepareFrames(fitsPicture ? TraceBuddySideFitFrames(loupe: loupe, upright: upright.feed, finder: finder) : nil)
     // The engine claims this start right before startRunning, after configuration and a fresh permission
     // check; giving the grant back first (resign, leaving, another camera) cancels it.
     coordinator.engine.start(generation: generation) { [weak self] result in
@@ -406,6 +447,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
       previewLayer.isHidden = false
       facts.revealed = true
       upright.setVisible(true)
+      applyFindPage()
       placeSideFit()
       // Until a frame has arrived the layer may answer nothing, or the shape from before it was turned.
       if fitsPicture { placeAfterNextFrame() }
@@ -443,6 +485,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     facts.revealed = false
     loupe.hide()
     upright.setVisible(false)
+    applyFindPage()
   }
 
   /// Hide the frames and make any still in flight stale.

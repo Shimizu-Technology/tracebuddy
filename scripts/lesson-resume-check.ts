@@ -366,6 +366,26 @@ await test('a fresh attempt reopens at the first step before and after its first
   assert.equal((await nativeEnv(home).galleryDrawings()).length, 1, 'undoing the only stroke leaves no empty tile')
 })
 
+for (const interrupted of [false, true]) {
+  await test(`a clock setback cannot reuse the finished picture’s creation time after ${interrupted ? 'an interrupted Draw again' : 'Draw again'}`, async () => {
+    const home = device()
+    const env = nativeEnv(home)
+    const future = new Date(Date.now() + 86_400_000).toISOString()
+    const finished = { ...newDrawing(source), sessionId: fishId, createdAt: future, updatedAt: future, strokes: [ink('a')], lessonFinished: true as const }
+    assert.ok(await env.library.saveNewDrawing(finished))
+    const player = await openLesson(env)
+    if (interrupted) env.faults.removeFails = (uri) => uri === recordRoot + drawingRecordFileName(fishId)
+    await player.drawAgain()
+    if (interrupted) assert.deepEqual(player.state.alerts, ['start over'])
+    else assert.ok(Date.parse(player.editor.view.session.createdAt) > Date.parse(future), 'Draw again gives the open attempt a distinct creation time')
+    player.editor.unmount()
+
+    const reopened = await loadLesson(nativeEnv(home))
+    assert.ok(reopened && !reopened.wasSaved)
+    assert.ok(Date.parse(reopened.initial.createdAt) > Date.parse(future), 'relaunch gives the new attempt a distinct creation time')
+  })
+}
+
 await test('Draw again stopped at any write: every way back keeps one archive, its history and one attempt', async () => {
   for (const way of ['lesson', 'color the picture', 'color it, then Draw again'] as const) {
     let stops = 0

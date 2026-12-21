@@ -534,7 +534,8 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
         if (restartLesson) {
           const status = await restartLesson(oldLease, isCurrent)
           outcome = status === 'current' ? 'saved' : status
-          next = { ...reset, sessionId: old.sessionId, title: old.title }
+          const resetAt = nextEditTime(old.updatedAt)
+          next = { ...reset, sessionId: old.sessionId, title: old.title, createdAt: resetAt, updatedAt: resetAt }
         } else {
           const resetAt = nextEditTime(old.updatedAt)
           next = { ...reset, sessionId: old.sessionId, lessonFinished: true, createdAt: resetAt, updatedAt: resetAt }
