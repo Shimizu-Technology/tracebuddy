@@ -182,6 +182,17 @@ func traceBuddyCoverLayers(uncovered: Bool, veiled: Bool, picture: Bool) -> (pag
   return (page, !uncovered || (veiled && !picture))
 }
 
+/// What the view's cover holds after a cover update (#218 re-check 4): the pipeline's state read now, never the event's
+/// value. A new picture replaces the one held. With none, the one held stays only for the same showing and turn, so an
+/// update after a turn or a new showing never shows an old page: black until the new owner's page is ready. Nothing is
+/// held once the cover lifts.
+func traceBuddyCoverUpdate<Picture>(held: (owner: TraceBuddyDisplayOwner?, picture: Picture?),
+                                    now: (covered: Bool, picture: Picture?, owner: TraceBuddyDisplayOwner?))
+  -> (veiled: Bool, owner: TraceBuddyDisplayOwner?, picture: Picture?) {
+  guard now.covered else { return (false, now.owner, nil) }
+  return (true, now.owner, now.picture ?? (held.owner == now.owner ? held.picture : nil))
+}
+
 /// The showing on screen and the way it is turned: what the cover, and the page it shows, belong to (#218 review). A
 /// close, a new showing or a turn makes a new one, and everything asked for the old one (a page to keep, a redraw, a
 /// screen's answer, the view's picture) is let go.
@@ -780,13 +791,17 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     var owner: TraceBuddyFollowOwner?
     if sent {
       let display = TraceBuddyDisplayOwner(ticket: ticket, closes: closes, turn: turn, turns: turns), expected = clock() &+ refresh
+      // The run asked for now, read under this lock: Pause, Unlock and a new run change it here at once, while the run
+      // object only follows once the follow queue gets to it. A Fish for a run no longer asked for is never committed
+      // (#218 re-check 4).
+      let wanted = follow?.session
       followLock.withLock {
         guard let followed else {
           covers += 1
           owner = TraceBuddyFollowOwner(display: display, session: nil, covers: covers)
           return
         }
-        guard let run, run === followed.run, !run.judge.lost else { return }
+        guard let run, run === followed.run, run.session == wanted, !run.judge.lost else { return }
         followed.expected = max(followed.expected, expected)
         guard run.judge.commits(captured: followed.captured, expectedAt: followed.expected) else { return }
         fishInFlight += 1
@@ -1114,6 +1129,11 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     }
     // About a presentation older than one already heard of, from a handler that ran out of order: the screen has
     // moved past it, so it says nothing now.
+    // A report for another showing or turn says nothing either, even for a Fish over age: an obsolete report never
+    // raises the new turn's cover. That leaves such a Fish on this layer until a current pass replaces it. This relies on
+    // the screen around it: on a turn the app's fit no longer matches, so it clears the native upright page
+    // (`sideFitPageFits` in sideFitModel.ts, SideFitScreen's native page), and Pause puts its own panel over the picture
+    // (#218 re-check 4).
     guard showing, shown > screen?.at ?? 0 else { return }
     screen = (shown, true)
     let newest = owner.covers == covers

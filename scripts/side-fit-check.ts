@@ -2347,7 +2347,10 @@ for (const hand of ['right', 'left'] as const) {
         const screen = following()
         report(screen, 'following')
         away(screen)
-        screen.render()
+        const gone = screen.render()
+        // The native pipeline leaves a Fish reported for an earlier turn on its layer (an old turn's report never
+        // raises the new turn's cover). It relies on this: a turn clears the native upright page (#218 re-check 4).
+        if (name === 'a turn') assert.equal(side(gone).upright, null, 'a turn while following clears the native upright page')
         back(screen)
         let tree = screen.render()
         assert.deepEqual([panelOf(tree).title, cover(tree), moving(tree).follow, camera(tree).nativeGuide], [copy.guardPausedTitle, 'PauseCue', null, false], name)

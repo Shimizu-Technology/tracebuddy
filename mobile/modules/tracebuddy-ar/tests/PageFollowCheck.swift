@@ -1163,6 +1163,31 @@ struct PageFollowCheck {
       let layers = traceBuddyCoverLayers(uncovered: row.uncovered, veiled: row.veiled, picture: row.picture)
       expect(layers.page == row.page && layers.black == row.black, "the view's cover layers for \(row): \(layers)")
     }
+    // The view's cover update (#218 re-check 4): what it holds after reading the pipeline's state.
+    do {
+      let portrait = TraceBuddyDisplayOwner(ticket: 1, closes: 0, turn: .portrait, turns: 0)
+      let landscape = TraceBuddyDisplayOwner(ticket: 1, closes: 0, turn: .landscapeRight, turns: 1)
+      let back = TraceBuddyDisplayOwner(ticket: 1, closes: 0, turn: .portrait, turns: 2)
+      let reopened = TraceBuddyDisplayOwner(ticket: 2, closes: 1, turn: .portrait, turns: 2)
+      typealias Row = (name: String, held: (TraceBuddyDisplayOwner?, String?), now: (Bool, String?, TraceBuddyDisplayOwner?),
+                       veiled: Bool, picture: String?)
+      let table: [Row] = [
+        ("a page becomes available under the cover", (portrait, nil), (true, "page", portrait), true, "page"),
+        ("a newer page replaces the one held", (portrait, "old"), (true, "new", portrait), true, "new"),
+        ("the same owner, nothing new: the page held stays", (portrait, "page"), (true, nil, portrait), true, "page"),
+        ("after a turn, nothing new: black, never the old turn's page", (portrait, "page"), (true, nil, landscape), true, nil),
+        ("turned away and back: black, never the page from before", (portrait, "page"), (true, nil, back), true, nil),
+        ("a new showing: black, never the last showing's page", (portrait, "page"), (true, nil, reopened), true, nil),
+        ("closed: black, nothing held", (portrait, "page"), (true, nil, nil), true, nil),
+        ("the cover lifts: nothing held", (portrait, "page"), (false, "page", portrait), false, nil),
+      ]
+      for row in table {
+        let next = traceBuddyCoverUpdate(held: (owner: row.held.0, picture: row.held.1),
+                                         now: (covered: row.now.0, picture: row.now.1, owner: row.now.2))
+        expect(next.veiled == row.veiled && next.picture == row.picture && next.owner == row.now.2,
+               "the view's cover update, \(row.name): \(next)")
+      }
+    }
     // A fresh pair lifts the cover where it is counted: here, the cover raised at the miss with that pair on its way.
     do {
       let rig = Rig(device: device)
@@ -1284,7 +1309,7 @@ struct PageFollowCheck {
         expect(rig.recorder.veils.isEmpty && rig.pipeline.coverPicture() == nil, "on time, no cover: its page is kept, but not readable")
       }
     }
-    print("Cover checks passed: the view's layers, a fresh pair lifting it, close, a dropped redraw drawn again, the age judged at commit, and readable pages only while a run or a cover needs them")
+    print("Cover checks passed: the view's layers and its cover update, a fresh pair lifting it, close, a dropped redraw drawn again, the age judged at commit, and readable pages only while a run or a cover needs them")
   }
 
   /// The cover's owner (#218, fix round 4): every step that can change the cover is for the showing and turn on screen,

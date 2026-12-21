@@ -270,12 +270,12 @@ final class TraceBuddyUprightView: UIView {
       // event that arrives after a turn or a new showing can't put up an old cover or an old page. Sent again while
       // the cover is up when a page to show becomes available: black gives way to it (#218 review).
       let now = pipeline.coverState()
-      veiled = now.covered
-      if stillOwner != now.owner { still.image = nil }
-      stillOwner = now.owner
-      if let picture = now.picture {
-        still.image = UIImage(cgImage: picture, scale: surface.metalLayer.contentsScale, orientation: .up)
-      }
+      let fresh = now.picture.map { UIImage(cgImage: $0, scale: surface.metalLayer.contentsScale, orientation: .up) }
+      let next = traceBuddyCoverUpdate(held: (owner: stillOwner, picture: still.image),
+                                       now: (covered: now.covered, picture: fresh, owner: now.owner))
+      veiled = next.veiled
+      stillOwner = next.owner
+      still.image = next.picture
       applyCover()
     }
   }
