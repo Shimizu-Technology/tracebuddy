@@ -1135,6 +1135,30 @@ await test('a staged restore that contradicts itself is abandoned with the lesso
     await relaunch(env).native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => afterRestart.push(reason))
     assert.deepEqual(afterRestart, ['lesson-conflict'], 'and the new unseen conflict survives a restart until acknowledged')
   }
+  // #237 review (CodeRabbit): a lesson abandoned again after a load reported it, but before the gallery acknowledged
+  // that load, is a new conflict. The acknowledgement of the older load must not dismiss it.
+  {
+    const env = await stagedChange(second, json, selfCycle, untouched)
+    const shown: unknown[] = []
+    await env.native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => shown.push(reason))
+    assert.deepEqual(shown, ['lesson-conflict'], 'setup: the first conflict is reported')
+    const third = copyOf(first)
+    await drawAgain(third)
+    await save(third, fishDrawing('c1', day(12), day(13)), 1)
+    const stagedAgain = await stagedChange(env, await share(third), selfCycle, untouched)
+    for (const [uri, content] of stagedAgain.files) {
+      if (uri.startsWith(replayRoot) && !uri.endsWith('lesson-conflicts.json')) env.files.set(uri, content)
+    }
+    await env.native.previousWorkStorage.settleLibraryInQueue()
+    assert.ok(pendingIntents(env).length === 0, 'setup: the second restore was abandoned')
+    await env.native.previousWorkStorage.noteLessonConflictShown()
+    const afterAck: unknown[] = []
+    await env.native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => afterAck.push(reason))
+    assert.deepEqual(afterAck, ['lesson-conflict'], 'acknowledging an older load does not dismiss a newer conflict for the same lesson')
+    const afterRestart: unknown[] = []
+    await relaunch(env).native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => afterRestart.push(reason))
+    assert.deepEqual(afterRestart, ['lesson-conflict'], 'and the newer conflict survives a restart until it is acknowledged')
+  }
   // If persisting the conflict notice fails, the intent stays pending rather than retiring and losing the notice.
   {
     const env = await stagedChange(second, json, selfCycle, untouched)

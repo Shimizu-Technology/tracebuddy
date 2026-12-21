@@ -599,6 +599,8 @@ export function createPreviousWorkStorage(
         if (abandoned) {
           await replay.recordLessonConflict(lesson)
           dismissedLessons.delete(lesson)
+          // A load may already have reported this lesson's older conflict. Its acknowledgement must not dismiss this one.
+          reportedLessons = reportedLessons.filter((id) => id !== lesson)
           abandonedLessons.add(lesson)
         }
         await replay.completeIntent(intent)
