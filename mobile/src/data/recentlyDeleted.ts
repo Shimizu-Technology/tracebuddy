@@ -358,7 +358,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
       isCurrent,
     )
     try {
-      if (!await replay.removeRecentlyDeleted(key, isCurrent)) {
+      if (!await replay.removeRecentlyDeleted(key, isCurrent, removal?.retained)) {
         await removal?.cancel()
         return 'revoked'
       }

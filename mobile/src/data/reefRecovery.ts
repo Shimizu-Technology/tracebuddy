@@ -1,5 +1,6 @@
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { lessonArchiveParts } from './lessonAttempts'
+import { postcardRemovalPointer } from './reefScenePersistence'
 import type { ReefSceneSnapshot } from './reefScenePersistence'
 import { matchesReefSource, parseScene, reefSlotIndexes, resolveReefArchive, sameReefDrawing, serializeReefScene, sourceForReefDrawing } from './reefSceneRecord'
 import type { ReefFriend, ReefSource } from './reefSceneRecord'
@@ -77,7 +78,7 @@ export function createReefRecovery(
       const friend = slots[slot]
       if (friend) next[slot] = await update(friend, next[1 - slot])
     }
-    return { slots: next, changed: next[0] !== slots[0] || next[1] !== slots[1], paper }
+    return { slots: next, previous: slots, changed: next[0] !== slots[0] || next[1] !== slots[1], paper }
   }
 
   async function changeSlot(snapshot: ReefSceneSnapshot, update: (friend: ReefFriend, other: ReefFriend | null) => Promise<ReefFriend | null>) {
@@ -103,7 +104,7 @@ export function createReefRecovery(
     read,
     async hide(item: RecoveryItem, snapshot: ReefSceneSnapshot) {
       return changeSlot(snapshot, async (friend) => friend.recoveryKey || !await belongsToLiveDrawing(friend, item.session)
-        ? friend : { ...friend, noticed: undefined, recoveryKey: item.key })
+        ? friend : { ...friend, noticed: undefined, recoveryKey: item.key, recoveryDate: item.deletedAt })
     },
     async restore({ key, deletedAt }: Pick<RecoveryItem, 'key' | 'deletedAt'>, drawing: SavedPracticeSession, snapshot?: ReefSceneSnapshot) {
       await changeSlot(snapshot ?? await read(), async (friend, other) => {
@@ -138,9 +139,11 @@ export function createReefRecovery(
       ownershipUncertain: boolean, isCurrent: () => boolean,
     ) {
       const otherItems = kept.filter(({ key }) => !sameKey(key, item.key))
-      const removing = (friend: ReefFriend): ReefFriend => ({ ...friend, recoveryKey: item.key, removing: item.deletedAt ?? true })
+      const removing = (friend: ReefFriend): ReefFriend => ({
+        ...friend, recoveryKey: item.key, removing: item.deletedAt ?? friend.recoveryDate ?? true,
+      })
       const raw = snapshot.record
-      const { slots, changed, paper } = await editSlots(raw, async (friend) => {
+      const { slots, previous, paper } = await editSlots(raw, async (friend) => {
         const key = friend.recoveryKey
         if (key && sameKey(key, item.key)) return friend.removing ? friend : removing(friend)
         if (!item.session || !sameAttempt(friend, item.session)) return friend
@@ -153,16 +156,28 @@ export function createReefRecovery(
         return await belongsToRemovedDrawing(friend, item.session, otherCouldOwn).catch(() => false) ? removing(friend) : friend
       })
       if (!isCurrent()) return
-      if (changed) await storage.write(serializeReefScene(slots, paper), snapshot)
-      const erase = (friend: ReefFriend | null) =>
-        friend?.removing && friend.recoveryKey && sameKey(friend.recoveryKey, item.key) ? null : friend
+      const erase = (friend: ReefFriend | null) => friend?.removing && friend.recoveryKey && sameKey(friend.recoveryKey, item.key) ? null : friend
+      const remaining = [erase(slots[0]), erase(slots[1])] as const
+      const hasIntent = remaining[0] !== slots[0] || remaining[1] !== slots[1]
+      // Upgrade an intent saved by #226 before retrying its unlink.
+      const intent = hasIntent ? serializeReefScene(slots, paper) : raw
+      const written = intent !== null && (intent !== raw || (hasIntent && paper !== undefined && snapshot.setting !== postcardRemovalPointer))
+      if (written) await storage.write(intent, snapshot)
+      const cancel = () => written && raw !== null ? storage.write(raw, snapshot) : undefined
       return {
-        cancel: () => changed && raw !== null ? storage.write(raw, snapshot) : undefined,
-        async finish() {
-          const remaining = [erase(slots[0]), erase(slots[1])] as const
-          if (remaining[0] !== slots[0] || remaining[1] !== slots[1]) {
-            await storage.write(serializeReefScene(remaining, paper), snapshot)
+        cancel,
+        retained() {
+          // A retry can resolve an earlier uncertainty, but only for the dated item that stayed.
+          const clear = (friend: ReefFriend | null) => friend?.removing && friend.removing === item.deletedAt
+            && erase(friend) === null ? { ...friend, removing: undefined } : friend
+          const narrowed = [clear(previous[0]), clear(previous[1])] as const
+          if (narrowed[0] !== previous[0] || narrowed[1] !== previous[1]) {
+            return storage.write(serializeReefScene(narrowed, paper), snapshot)
           }
+          return cancel()
+        },
+        async finish() {
+          if (hasIntent) await storage.write(serializeReefScene(remaining, paper), snapshot)
           await sweep()
         },
       }

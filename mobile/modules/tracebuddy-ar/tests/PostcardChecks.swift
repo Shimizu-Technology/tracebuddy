@@ -86,6 +86,19 @@ enum PostcardChecks {
     }
     check(try TraceBuddyPostcardFile.read(in: folder) == json && !FileManager.default.fileExists(atPath: revokedPath.path),
           "failed record marking leaves the previous scene and reclaims the staged PNG")
+
+    let ready = folder.appendingPathComponent("scene.ready")
+    expectFailure("a failed PNG backup check aborts publication") {
+      try TraceBuddyPostcardFile.write(scene(revoked.reference), in: folder, incoming: revoked, verifyBackup: { url in
+        if url == ready { return }
+        check(url == revokedPath && FileManager.default.fileExists(atPath: url.path), "the backup check sees the installed PNG")
+        throw CocoaError(.fileWriteNoPermission)
+      })
+    }
+    check(try TraceBuddyPostcardFile.read(in: folder) == json && !FileManager.default.fileExists(atPath: revokedPath.path),
+          "a failed PNG backup check keeps the previous record and reclaims the new file")
+    check(!FileManager.default.fileExists(atPath: ready.path), "a failed publication removes the eligible temporary record immediately")
+
     check(try TraceBuddyPostcardFile.write(scene(revoked.reference), in: folder, incoming: revoked, isCurrent: { false }) == .revoked,
           "revocation before scene publication")
     check(try TraceBuddyPostcardFile.read(in: folder) == json && !FileManager.default.fileExists(atPath: revokedPath.path),
@@ -117,7 +130,6 @@ enum PostcardChecks {
     let pending = folder.appendingPathComponent("scene.pending")
     let imagePending = folder.appendingPathComponent("postcard.pending")
     let staging = folder.appendingPathComponent(".staging", isDirectory: true)
-    let ready = folder.appendingPathComponent("scene.ready")
     try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
     try encoded.write(to: ready)
     try Data("interrupted write".utf8).write(to: pending)
@@ -134,6 +146,21 @@ enum PostcardChecks {
     check(try TraceBuddyPostcardFile.write(recovery, in: folder) == .saved, "moving to recovery needs only a reference")
     try TraceBuddyPostcardFile.sweep(in: folder)
     check(try TraceBuddyPostcardFile.postcardURL(ref, in: folder) == path, "recovery retains the same file")
+    let pendingRemoval = """
+    {"version":5,"slots":[{"recoveryKey":"kept.json","removing":true,"friend":{"postcard":{"id":"\(ref.id)","checksum":"\(ref.checksum)"}}},null],"paper":{"postcards":[null,null],"recovery":[]}}
+    """
+    check((try? TraceBuddyPostcardFile.write(pendingRemoval, in: folder)) == .saved, "the native store accepts a pending postcard removal")
+    try TraceBuddyPostcardFile.sweep(in: folder)
+    check(try TraceBuddyPostcardFile.read(in: folder) == pendingRemoval && FileManager.default.fileExists(atPath: path.path),
+          "the pending removal record owns its approved PNG")
+    let mislabeled = pendingRemoval.replacingOccurrences(of: "\"version\":5", with: "\"version\":6")
+    expectFailure("a pending vector scene with postcard references cannot replace the current record") {
+      try TraceBuddyPostcardFile.write(mislabeled, in: folder)
+    }
+    let newerFile = pendingRemoval.replacingOccurrences(of: "\"version\":5", with: "\"version\":7")
+    expectFailure("the v7 setting marker is never a native scene format") {
+      try TraceBuddyPostcardFile.write(newerFile, in: folder)
+    }
     check(try TraceBuddyPostcardFile.write(json, in: folder) == .saved, "restore uses the same file")
     try Data("different bytes".utf8).write(to: path)
     expectFailure("wrong checksum cannot draw") { try TraceBuddyPostcardFile.postcardURL(ref, in: folder) }
@@ -151,6 +178,13 @@ enum PostcardChecks {
     check(try TraceBuddyPostcardFile.write(scene(nil), in: folder) == .saved, "erase removes the reference first")
     try TraceBuddyPostcardFile.sweep(in: folder)
     check(!FileManager.default.fileExists(atPath: path.path), "permanent removal reclaims the PNG")
+
+    let vectorRemoval = """
+    {"version":6,"slots":[{"recoveryKey":"kept.json","removing":true,"friend":{}},null]}
+    """
+    check((try? TraceBuddyPostcardFile.write(vectorRemoval, in: folder)) == .saved,
+          "the native store can seed a migration from a pending vector removal")
+    check(try TraceBuddyPostcardFile.read(in: folder) == vectorRemoval, "the pending vector record is preserved across migration")
 
     var types: [String] = []
     var offset = 8
