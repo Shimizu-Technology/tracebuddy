@@ -45,6 +45,7 @@ async function seeded() {
   env.files.set(primary + '.previous', env.files.get(primary)!)
   env.files.set(primary + '.pending', 'abandoned drawing write')
   for (const key of localSettingKeys) env.kv.set(key, 'old local state')
+  env.kv.set(reefSceneKey, JSON.stringify({ version: 2, slots: [{ snapshot: { document: { strokes: drawing.strokes } } }, null] }))
   env.kv.set(oldRow, 'unreadable legacy word')
   for (const folder of drawingImageFolders) env.files.set(`${docs}${folder}/photo.jpg`, 'old photo')
   env.files.set(repair, 'old repair copy')

@@ -105,7 +105,7 @@ When a clear doesn't finish:
 
 ### Reef and paper review (internal builds only)
 
-The reef and paper review are trials. Production builds turn both off, and only internal builds that opt in show them. The reef keeps a reference to up to two saved drawings on the device; it holds no extra copy of the picture. Clear all empties it.
+The reef and paper review are trials. Production builds turn both off, and only internal builds that opt in show them. The reef keeps the child’s marks for up to two drawings on the device, along with a guide reference or a small inline guide. The reef record contains no photos. Clear all empties it.
 
 Paper review opens only where the iOS review module and the native camera coordinator are both in the build. It isn't available on Android, even in a build that turns it on, and Grown-ups only mentions it where it can open. Camera permission and missing camera hardware are handled inside the review once it opens. It lets a grown-up photograph a paper drawing and check a crop of the page. Starting needs a deliberate hold or the accessible action, then the grown-up question; the crop needs a second grown-up decision. The photo and its previews stay in memory in native code. They are not saved to the device, Photos or TraceBuddy's storage. Retake, cancel, finishing, leaving the app or an interruption erases them. This is separate from Snap your drawing in the ordinary paper flow, which saves a still photo in My drawings only when Keep it is chosen.
 

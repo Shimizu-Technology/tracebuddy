@@ -3,6 +3,7 @@ import type { LearningProgress } from '../../../../shared/lessons'
 import { drawingLessonById } from '../../../../shared/lessons/drawingLessons'
 import type { DrawingLesson, DrawingLessonMetadata } from '../../../../shared/lessons/drawingLessons'
 import { hasDrawingContent } from '../../data/drawingSession'
+import type { LessonProgress } from '../../data/lessonAttempts'
 import { keepsEveryMark } from '../../data/lessonArtworkInvariant'
 import { isUnreadableDrawingRecordError } from '../../data/previousWorkRecord'
 import { momentAfter, savedTime } from '../../../practiceStorageModel'
@@ -21,6 +22,16 @@ export function lessonSessionId(lesson: Pick<DrawingLessonMetadata, 'id'>) {
 
 export function lessonForSession(sessionId: string) {
   if (sessionId.startsWith(lessonSessionPrefix)) return drawingLessonById(sessionId.slice(lessonSessionPrefix.length))
+}
+
+/** Reopening a blank lesson uses the restart's time floor, even if the device clock went back. */
+export function freshLessonDrawing(
+  lesson: DrawingLesson, draft: SavedPracticeSession, progress: LessonProgress, archived: SavedPracticeSession | null,
+) {
+  const startedAt = progress.lessonAttempts?.byLessonId[lesson.id]?.active.startedAt ?? draft.createdAt
+  const afterArchive = archived ? momentAfter(archived.updatedAt) : Date.parse(draft.createdAt)
+  const createdAt = new Date(Math.max(Date.parse(draft.createdAt), Date.parse(startedAt), afterArchive)).toISOString()
+  return { ...draft, sessionId: lessonSessionId(lesson), title: lesson.title, createdAt, updatedAt: createdAt }
 }
 
 export function lessonResume(progress: LearningProgress, lesson: DrawingLesson, drawing: SavedPracticeSession | null) {

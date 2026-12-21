@@ -229,15 +229,22 @@ export function lineForSource(source: PracticeSource): PictureLine {
   return { kind: 'inline', xml: drawingFromPracticeSource(source).drawing.svg }
 }
 
+function exactCatalogLine(params: PictureParams) {
+  const picture = resolvePicture(params)
+  if (picture && picture.id === params.id && picture.level === params.level) return picture.line
+}
+
+export function bundledAssetLine(drawingId: string) {
+  const params = catalogDrawingParams(drawingId)
+  const line = params && exactCatalogLine(params)
+  return line?.kind === 'asset' ? line : undefined
+}
+
 /** Resolve only the exact locally known guide. A saved snapshot is checked against this line before reef use. */
 export function bundledLineForSource(source: PracticeSource): PictureLine | undefined {
   if (source.kind === 'upload' || isBlankSource(source)) return undefined
   const params = catalogDrawingParams(source.drawingId)
-  if (params) {
-    const picture = resolvePicture(params)
-    if (picture?.id === params.id && picture.level === params.level) return picture.line
-    return undefined
-  }
+  if (params) return exactCatalogLine(params)
   if (source.kind === 'custom' && source.drawingId.startsWith('custom-text-')) {
     const { text } = paramsForSource(source)
     if (text) return { kind: 'inline', xml: createTextDrawing(text).svg }

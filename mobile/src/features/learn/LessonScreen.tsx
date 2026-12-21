@@ -38,7 +38,7 @@ import type { SaveOutcome } from '../draw/useDrawSession'
 import { LessonArt, StillExample } from './LessonArt'
 import { WatchArt } from './WatchArt'
 import { createLessonCue, demoTimeline } from './lessonCue'
-import { lessonPlayerLayout, lessonResume, lessonSessionId } from './lessonPractice'
+import { freshLessonDrawing, lessonPlayerLayout, lessonResume } from './lessonPractice'
 import { lessonProgressGuard, readLessonAttempt, readLessonMuted, restartSavedLesson, saveLessonMuted, saveLessonProgress } from './lessonStorage'
 import { useLessonSpeech } from './useLessonSpeech'
 
@@ -71,11 +71,10 @@ function LoadLesson({ lesson }: { lesson: DrawingLesson }) {
   useEffect(() => {
     if (!picture || guideSvg === undefined) return
     let active = true
-    const id = lessonSessionId(lesson)
     void Promise.all([readLessonAttempt(lesson), readLessonMuted().catch(() => false)])
-      .then(([{ drawing, progress }, muted]) => {
+      .then(([{ drawing, progress, archive }, muted]) => {
         if (!active) return
-        const initial = drawing ?? { ...newDrawing(sourceForPicture(picture, guideSvg)), sessionId: id, title: lesson.title }
+        const initial = drawing ?? freshLessonDrawing(lesson, newDrawing(sourceForPicture(picture, guideSvg)), progress, archive)
         setLoaded({ attempt, value: { initial, wasSaved: Boolean(drawing), progress: lessonResume(progress, lesson, drawing), muted } })
       }).catch(() => { if (active) setLoaded({ attempt, value: null }) })
     return () => { active = false }
