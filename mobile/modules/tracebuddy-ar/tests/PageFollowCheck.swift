@@ -407,15 +407,20 @@ struct PageFollowCheck {
   final class Screen: @unchecked Sendable {
     private let lock = NSLock()
     private var waiting: [(fish: Bool, report: @Sendable (UInt64?) -> Void)] = []
+    private var displayed: (time: UInt64, fish: Bool)?
+    /// What the fake screen showed, independently of the pipeline's interpretation of the callback.
+    var displayedFish: Bool { lock.withLock { displayed?.fish == true } }
     func add(fish: Bool, _ report: @escaping @Sendable (UInt64?) -> Void) { lock.withLock { waiting.append((fish, report)) } }
     /// Passes with the Fish waiting.
     var count: Int { lock.withLock { waiting.filter(\.fish).count } }
     /// Passes without it waiting.
     var plainCount: Int { lock.withLock { waiting.filter { !$0.fish }.count } }
-    /// The oldest waiting pass with the Fish (or without it) is shown at `time`, or never with nil.
-    func show(at time: UInt64?, fish: Bool = true) {
+    /// Reports the oldest matching pass by default. Reporting a newer pass first lets callbacks arrive out of order.
+    func show(at time: UInt64?, fish: Bool = true, newest: Bool = false) {
       let report = lock.withLock { () -> (@Sendable (UInt64?) -> Void)? in
-        guard let index = waiting.firstIndex(where: { $0.fish == fish }) else { return nil }
+        let index = newest ? waiting.lastIndex(where: { $0.fish == fish }) : waiting.firstIndex(where: { $0.fish == fish })
+        guard let index else { return nil }
+        if let time, time > (displayed?.time ?? 0) { displayed = (time, fish) }
         return waiting.remove(at: index).report
       }
       guard let report else { return expect(false, "a pass \(fish ? "with" : "without") the Fish waits for the screen") }
@@ -466,6 +471,32 @@ struct PageFollowCheck {
     func count(_ point: TraceBuddyUprightProbe) -> Int { lock.withLock { counts["\(point)", default: 0] } }
     func wait(_ point: TraceBuddyUprightProbe, _ message: String) {
       expect(semaphore(point).wait(timeout: .now() + 5) == .success, "\(message): reached \(point)")
+    }
+  }
+
+  /// A one-shot barrier after an in-flight callback reads the showing, with both pipeline locks free.
+  final class ShowingReadBarrier: @unchecked Sendable {
+    private let lock = NSLock()
+    private var armed = false
+    private let read = DispatchSemaphore(value: 0)
+    private let resume = DispatchSemaphore(value: 0)
+
+    func arm() { lock.withLock { armed = true } }
+
+    func holdIfArmed() {
+      let hold = lock.withLock {
+        defer { armed = false }
+        return armed
+      }
+      guard hold else { return }
+      read.signal()
+      expect(resume.wait(timeout: .now() + 5) == .success, "the test released the held presentation callback")
+    }
+
+    func whileHeld(_ change: () -> Void) {
+      expect(read.wait(timeout: .now() + 5) == .success, "the presentation callback read its showing before the change")
+      change()
+      resume.signal()
     }
   }
 
@@ -740,7 +771,7 @@ struct PageFollowCheck {
     let clock = Clock(), tracker = Tracker(), screen = Screen(), recorder = Recorder(), probe = Probe()
     let queue = DispatchQueue(label: "page-follow-rig")
     let pipeline: TraceBuddyUprightPipeline
-    let refresh = ms(1000.0 / 60)
+    let refresh: UInt64
     let rect = CGRect(x: 0, y: 0, width: 216, height: 279.4)
     let turn = AVCaptureVideoOrientation.portrait
     /// When the screen showed the last pair counted.
@@ -749,14 +780,18 @@ struct PageFollowCheck {
     var surface: IOSurfaceRef?
     var next: UInt64 = t0 + ms(10)
 
-    init(device: MTLDevice) {
+    init(device: MTLDevice, refreshRate: Double = 60, showingRead: ShowingReadBarrier? = nil) {
       let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: TraceBuddyUprightRenderer.pixelFormat, width: 432, height: 559, mipmapped: false)
       descriptor.usage = [.renderTarget, .shaderRead]
       descriptor.storageMode = .shared
       let target = Target(device.makeTexture(descriptor: descriptor)!)
       let (clock, tracker, screen, recorder, probe) = (self.clock, self.tracker, self.screen, self.recorder, self.probe)
       self.target = target
-      pipeline = TraceBuddyUprightPipeline(target: target, queue: queue, probe: { point, _ in probe.see(point) }, tracker: { tracker },
+      refresh = ms(1000 / refreshRate)
+      pipeline = TraceBuddyUprightPipeline(target: target, queue: queue, probe: { point, _ in
+        if point == .followShowingRead { showingRead?.holdIfArmed() }
+        probe.see(point)
+      }, tracker: { tracker },
                                            clock: { clock.now }, display: { _, fish, report in screen.add(fish: fish, report) },
                                            timer: { recorder.schedule($0) }) { recorder.add($0) }
       let built = DispatchSemaphore(value: 0)
@@ -834,11 +869,20 @@ struct PageFollowCheck {
       probe.wait(.followTimed, message)
     }
 
+    func showPlainIfQueued(at time: UInt64) {
+      guard screen.plainCount > 0 else { return }
+      screen.show(at: time, fish: false)
+      probe.wait(.screened, "a guide-free pass shown")
+    }
+
     /// Whether a Fish shows on the screen as the pipeline knows it: on the newest pass shown, and not covered.
     var visibleFish: Bool {
       let screen = pipeline.followScreen
       return screen.fish && !screen.veiled
     }
+
+    /// What the fake compositor displays, including the cover delivered to the view.
+    var displayedFish: Bool { screen.displayedFish && recorder.veils.last != true }
 
     /// The sheet's grey on the page as last drawn, from a point clear of the Fish and the spots: a sheet of 0.6 reads
     /// above a half, one of 0.35 below.
@@ -1044,6 +1088,206 @@ struct PageFollowCheck {
     print("Follow faults passed: a stalled drawable, a late screen, a pair on its way at the miss, an old showing's answer, a pair covered by a loss, a redraw, Pause, an untimed frame, and no camera buffer kept")
   }
 
+  // MARK: PR #218 presentation regressions
+
+  /// Assertion failures are collected so a single run reports every independent regression.
+  struct RegressionResults {
+    private(set) var count = 0
+    private(set) var failures = 0
+
+    mutating func check(_ name: String, _ condition: Bool, _ detail: String) {
+      count += 1
+      guard !condition else { return }
+      failures += 1
+      FileHandle.standardError.write(Data("FAILED [\(name)]: \(detail)\n".utf8))
+    }
+  }
+
+  static func latePresentations(device: MTLDevice, results: inout RegressionResults) {
+    for alreadyFollowing in [false, true] {
+      let rig = Rig(device: device)
+      rig.start()
+      if alreadyFollowing {
+        // A valid preceding pair with a long capture-to-screen delay lets the candidate be 99 ms old and still
+        // inside the 75 ms recovery window. Its capture must be newer than that of the preceding pair.
+        let capture = t0 + ms(1), onScreen = t0 + ms(91)
+        rig.offer(captured: capture, at: onScreen - rig.refresh)
+        rig.screen.show(at: onScreen)
+        rig.probe.wait(.followTimed, "the on-time seed pair")
+        expect(rig.pipeline.followJudge()?.lastShown == onScreen, "the seed pair started following")
+      }
+      let phase = alreadyFollowing ? "following" : "starting"
+      let lastShown = rig.pipeline.followJudge()?.lastShown
+      let capture = t0 + ms(10)
+      rig.offer(captured: capture, at: capture + ms(99) - rig.refresh)
+
+      // A renderer can reject a borderline pair before committing the Fish. If it commits it, the screen slips
+      // until the capture is 101 ms old. Withhold any guide-free redraw past the next refresh to exercise suppression.
+      let committedFish = rig.screen.count > 0
+      let fishPixels = committedFish ? readBack(rig.target.texture).fish : 0
+      let shown = capture + ms(101)
+      if committedFish {
+        rig.clock.set(shown)
+        rig.screen.show(at: shown)
+        rig.probe.wait(.followTimed, "the 101 ms presentation report")
+        rig.drain("after the late report")
+        rig.tick(at: shown + rig.refresh, "the first refresh after the late report")
+      }
+      let unchangedClock = rig.pipeline.followJudge()?.lastShown == lastShown
+      let lateFishVisible = fishPixels > 0 && rig.displayedFish
+      results.check("post-commit slippage while \(phase)", unchangedClock && !lateFishVisible,
+        "a pair estimated at 99 ms and presented at 101 ms must earn no clock credit and be guide-free by the next refresh after its report. Fish pixels in the late drawable: \(fishPixels), late Fish still visible: \(lateFishVisible), guide-free passes queued: \(rig.screen.plainCount), clock unchanged: \(unchangedClock)")
+    }
+  }
+
+  static func missDeadlines(device: MTLDevice, results: inout RegressionResults) {
+    do {
+      let rig = Rig(device: device)
+      rig.following()
+      let last = rig.lastShown
+      rig.offer(captured: last + ms(30), at: last + ms(55) - rig.refresh)
+      expect(rig.screen.count == 1, "a candidate expected at +55 ms is in flight at the miss")
+      rig.tick(at: last + ms(50), "the miss with that candidate pending")
+      rig.drain("the +50 ms redraw")
+      rig.showPlainIfQueued(at: last + ms(50))
+      let hiddenAtMiss = !rig.displayedFish
+      let heldAtMiss = rig.pipeline.followJudge()?.phase == .held
+      rig.clock.set(last + ms(55))
+      rig.screen.show(at: nil)
+      rig.probe.wait(.followTimed, "the pending candidate was dropped")
+      results.check("50 ms hide with a pending candidate", heldAtMiss && hiddenAtMiss && rig.pipeline.followJudge()?.lastShown == last,
+        "at +50 ms the Fish must be hidden while the +55 ms candidate is pending. The later nil report must give no credit. Held at +50 ms: \(heldAtMiss), hidden at +50 ms: \(hiddenAtMiss)")
+    }
+    do {
+      let rig = Rig(device: device)
+      rig.following()
+      let last = rig.lastShown
+      rig.tick(at: last + ms(50), "the miss before the recovery boundary")
+      rig.drain("the hide before the recovery boundary")
+      rig.offer(captured: last + ms(51), at: last + ms(60))
+      let phaseAt60 = rig.pipeline.followJudge()?.phase
+      let stateAt60 = rig.recorder.follows.last ?? "none"
+      rig.tick(at: last + ms(75), "the actual pause deadline without a presentation")
+      let phaseAt75 = rig.pipeline.followJudge()?.phase
+      let stateAt75 = rig.recorder.follows.last ?? "none"
+      results.check("75 ms pause uses the actual clock", phaseAt60 == .held && phaseAt75 == .lost(.gap),
+        "a candidate judged at +60 ms and estimated to show after +75 ms may be skipped, but the run must stay Held until the actual +75 ms deadline. Observed +60 ms: \(stateAt60), +75 ms: \(stateAt75)")
+    }
+  }
+
+  static func presentationOwnership(device: MTLDevice, results: inout RegressionResults) {
+    for changeShowing in [true, false] {
+      let barrier = ShowingReadBarrier()
+      let rig = Rig(device: device, showingRead: barrier)
+      rig.following()
+      let last = rig.lastShown
+      rig.offer(captured: last + ms(10), at: last + ms(12))
+      let shown = last + ms(12) + rig.refresh
+      rig.clock.set(shown)
+      barrier.arm()
+      rig.screen.show(at: shown)
+      barrier.whileHeld {
+        if changeShowing {
+          rig.pipeline.close(keepLast: true)
+          rig.pipeline.show(rig.page, turn: rig.turn, ticket: 2)
+        } else {
+          rig.pipeline.show(rig.page, turn: .landscapeRight, ticket: 1)
+        }
+      }
+      rig.probe.wait(.followTimed, "the old presentation report completed")
+      rig.pipeline.settle()
+      let after = rig.pipeline.followJudge()?.lastShown
+      let change = changeShowing ? "close and reopen" : "a turn change"
+      results.check("stale callback across \(change)", after == last,
+        "a callback held after reading the showing must leave lastShown unchanged across \(change). Before: \(last) ns, after: \(after.map(String.init) ?? "nil") ns")
+    }
+    do {
+      let barrier = ShowingReadBarrier()
+      let rig = Rig(device: device, showingRead: barrier)
+      rig.start()
+      rig.offer(captured: t0 + ms(10), at: t0 + ms(12))
+      let shown = t0 + ms(12) + rig.refresh
+      rig.clock.set(shown)
+      barrier.arm()
+      rig.screen.show(at: shown)
+      // The request changes immediately. Its queue work is behind the held callback.
+      barrier.whileHeld { rig.pipeline.follow(rig.request(2)) }
+      rig.probe.wait(.followTimed, "the superseded run's report completed")
+      rig.pipeline.settle()
+      let oldRunFollowed = rig.recorder.events.contains(.follow(session: 1, phase: .following))
+      let newRunStarted = rig.recorder.events.last == .follow(session: 2, phase: .starting)
+      results.check("stale callback across a run change", !oldRunFollowed && newRunStarted && rig.pipeline.followJudge()?.lastShown == nil,
+        "once run 2 is requested, run 1's held callback must not publish Following or advance the replacement run's clock. Follow phases: \(rig.recorder.follows)")
+    }
+    do {
+      let rig = Rig(device: device)
+      rig.following()
+      let last = rig.lastShown
+      rig.offer(captured: last + ms(1), at: last + ms(2))
+      rig.offer(captured: last + ms(15), at: last + ms(23))
+      let newestShown = last + ms(40)
+      rig.clock.set(newestShown)
+      rig.screen.show(at: newestShown, newest: true)
+      rig.probe.wait(.followTimed, "the newer presentation reported first")
+      rig.screen.show(at: last + ms(36))
+      rig.probe.wait(.followTimed, "the older presentation reported second")
+      rig.drain("after both presentation callbacks")
+      results.check("older presentation reported after a newer one",
+        rig.pipeline.followJudge()?.lastShown == newestShown && rig.pipeline.followJudge()?.phase == .following && rig.screen.plainCount == 0,
+        "a late report about +36 ms must not hide the valid pair already reported at +40 ms. Follow phases: \(rig.recorder.follows), guide-free passes queued: \(rig.screen.plainCount)")
+    }
+  }
+
+  static func stoppedOrCovered(device: MTLDevice, results: inout RegressionResults) {
+    for pause in [true, false] {
+      let rig = Rig(device: device)
+      let action = pause ? "Pause" : "Unlock"
+      // Enter following from an upright page the screen already displayed, as the protected tracing controls do.
+      rig.pipeline.show(rig.page, turn: rig.turn, ticket: 1)
+      rig.pipeline.feed.open(for: rig.turn)
+      rig.pipeline.feed.offer(frame(sheet), turn: rig.turn, captured: t0)
+      rig.probe.wait(.committed, "the fixed page committed before tracing")
+      rig.drain("the fixed page before tracing")
+      rig.screen.show(at: t0 + ms(1), fish: false)
+      rig.probe.wait(.screened, "the fixed page presented before tracing")
+      rig.start()
+      rig.offer(captured: t0 + ms(10), at: t0 + ms(12))
+      expect(rig.screen.count == 1 && rig.pipeline.followJudge()?.lastShown == nil, "the first Fish pass is in flight")
+
+      // Pause freezes the camera feed. Unlock can leave it live, but a new camera frame may still be delayed.
+      if pause { rig.pipeline.feed.close() }
+      rig.pipeline.follow(nil)
+      rig.pipeline.settle()
+      let shown = t0 + ms(12) + rig.refresh
+      rig.clock.set(shown)
+      rig.screen.show(at: shown)
+      rig.probe.wait(.followTimed, "the first committed pass presented after \(action)")
+      rig.drain("redraw after the in-flight report")
+      rig.showPlainIfQueued(at: shown + rig.refresh)
+      rig.tick(at: shown + 2 * rig.refresh, "the cover deadline after \(action)")
+      rig.drain("after the cover deadline")
+      rig.showPlainIfQueued(at: shown + 3 * rig.refresh)
+      let covered = rig.recorder.veils.last == true
+      results.check("\(action) with the first Fish pass in flight", !rig.displayedFish && !covered,
+        "\(action) must leave the page guide-free without a stuck black cover when that pass presents after stopping. Fish visible: \(rig.displayedFish), cover events: \(rig.recorder.veils)")
+    }
+    do {
+      let rig = Rig(device: device, refreshRate: 120)
+      rig.following()
+      let last = rig.lastShown
+      rig.tick(at: last + ms(50), "the miss on a 120 Hz screen")
+      rig.drain("the guide-free redraw, delayed by the screen")
+      // The fake screen withholds the guide-free pass. A new pair is already on its way to show at +70 ms.
+      rig.offer(captured: last + ms(48), at: last + ms(60))
+      rig.tick(at: last + ms(50) + 2 * rig.refresh, "two 120 Hz refreshes after the miss")
+      rig.clock.set(last + ms(70))
+      rig.screen.show(at: last + ms(70))
+      rig.probe.wait(.followTimed, "a valid recovery before the pause deadline")
+      results.check("120 Hz delayed guide-free pass", !rig.recorder.veils.contains(true) && rig.pipeline.followJudge()?.phase == .following,
+        "a recoverable miss at +50 ms with a fresh pair at +70 ms must not flash a black cover at +66.7 ms. Cover events: \(rig.recorder.veils), follow phases: \(rig.recorder.follows)")
+    }
+  }
+
   // MARK: Vision and the per-frame budget
 
   /// The budget per followed frame on a device: tracking, judging and the pass within one 60 Hz refresh, so a pair
@@ -1226,6 +1470,16 @@ struct PageFollowCheck {
       print("SKIP: follow checks on the GPU: no Metal device on this machine")
     }
     vision(device: device)
+    if let device {
+      print("Existing page follow checks passed")
+      var results = RegressionResults()
+      latePresentations(device: device, results: &results)
+      missDeadlines(device: device, results: &results)
+      presentationOwnership(device: device, results: &results)
+      stoppedOrCovered(device: device, results: &results)
+      print("Page follow presentation regressions: \(results.count - results.failures) passed, \(results.failures) failed (\(results.count) total)")
+      if results.failures > 0 { exit(1) }
+    }
     print("Page follow checks passed")
   }
 }

@@ -198,6 +198,8 @@ enum TraceBuddyUprightProbe: Sendable {
   case finished
   /// On the queue, once a followed frame (#119) has been judged, whatever the verdict.
   case followed
+  /// On the follow queue, after reading the showing for a presentation report, before applying the report.
+  case followShowingRead
   /// On the follow queue, once the screen's answer for a followed pair, or a deadline, has been judged.
   case followTimed
   /// On the follow queue, once the screen's answer for a pass without the Fish has been heard.
@@ -737,6 +739,7 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
   private func followShown(_ pass: TraceBuddyFollowPass, owner: TraceBuddyFollowOwner, at shown: UInt64?) {
     defer { probe?(.followTimed, owner.session) }
     let showing = lock.withLock { open && ticket == owner.ticket && closes == owner.closes && turn == owner.turn }
+    probe?(.followShowingRead, owner.ticket)
     followLock.withLock {
       pass.run.fishInFlight -= 1
       if let shown { saw(at: shown, fish: true) }
