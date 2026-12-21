@@ -27,11 +27,40 @@ enum PostcardChecks {
     let card = TraceBuddyPostcardFile.Prepared(id: UUID().uuidString, png: encoded)
     let ref = card.reference
     let json = scene(card.reference)
-    check(try TraceBuddyPostcardFile.write(json, in: folder, incoming: card) == .saved, "publish a postcard")
+    let pathBeforePublish = folder.appendingPathComponent(ref.id + ".png")
+    check(try TraceBuddyPostcardFile.write(json, in: folder, incoming: card, isCurrent: {
+      let excluded = try? pathBeforePublish.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+      check(excluded == false, "a new PNG is included in backups before scene publication")
+      let sceneStage = folder.appendingPathComponent("scene.pending")
+      let stageExcluded = try? sceneStage.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+      check(stageExcluded == true, "the metadata stage is excluded from backups")
+      check(!FileManager.default.fileExists(atPath: folder.appendingPathComponent("scene.json").path),
+            "the first scene is still unpublished")
+      return true
+    }) == .saved, "publish a postcard")
     check(try TraceBuddyPostcardFile.read(in: folder) == json && !json.contains(encoded.base64EncodedString()), "scene contains references only")
     let path = try TraceBuddyPostcardFile.postcardURL(ref, in: folder)
     let stored = try Data(contentsOf: path)
     check(stored == encoded, "the file contains the exact approved PNG")
+    let scenePath = folder.appendingPathComponent("scene.json")
+    check(try scenePath.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup == false,
+          "the published scene is included in backups")
+
+    let retried = TraceBuddyPostcardFile.Prepared(id: UUID().uuidString, png: encoded)
+    var retryPath = folder.appendingPathComponent(retried.reference.id + ".png")
+    try encoded.write(to: retryPath)
+    var excluded = URLResourceValues()
+    excluded.isExcludedFromBackup = true
+    try retryPath.setResourceValues(excluded)
+    let withRetried = scene(ref, other: retried.reference)
+    check(try TraceBuddyPostcardFile.write(withRetried, in: folder, incoming: retried, isCurrent: {
+      let backup = try? retryPath.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+      check(backup == false, "a reused PNG is included in backups before the new scene")
+      check((try? TraceBuddyPostcardFile.read(in: folder)) == json, "the previous scene is still published")
+      return true
+    }) == .saved, "publish a verified file left after an interrupted save")
+    check(try TraceBuddyPostcardFile.write(json, in: folder) == .saved, "restore the first scene for the recovery checks")
+    try TraceBuddyPostcardFile.sweep(in: folder)
 
     let revoked = TraceBuddyPostcardFile.Prepared(id: UUID().uuidString, png: encoded)
     let revokedPath = folder.appendingPathComponent(revoked.reference.id + ".png")
@@ -39,9 +68,21 @@ enum PostcardChecks {
           "revocation before scene publication")
     check(try TraceBuddyPostcardFile.read(in: folder) == json && !FileManager.default.fileExists(atPath: revokedPath.path),
           "revocation keeps the old scene and removes its unpublished PNG")
-    expectFailure("a missing second file cannot publish") {
-      try TraceBuddyPostcardFile.write(scene(revoked.reference), in: folder)
+    expectFailure("a fresh import cannot add another missing file") {
+      try TraceBuddyPostcardFile.write(scene(card.reference, other: revoked.reference), in: folder, incoming: card)
     }
+    expectFailure("a fresh import must be named in the record") {
+      try TraceBuddyPostcardFile.write(json, in: folder, incoming: revoked)
+    }
+    expectFailure("duplicate IDs cannot publish") {
+      try TraceBuddyPostcardFile.write(scene(ref, other: ref), in: folder)
+    }
+    let invalidID = TraceBuddyPostcardFile.Prepared(id: "not-a-uuid", png: encoded)
+    expectFailure("a postcard ID must be a UUID before using it as a path") {
+      try TraceBuddyPostcardFile.write(scene(invalidID.reference), in: folder, incoming: invalidID)
+    }
+    let oversizedScene = scene(nil) + String(repeating: " ", count: 2 * 1024 * 1024)
+    check(try TraceBuddyPostcardFile.write(oversizedScene, in: folder) == .full, "bound the metadata record separately")
     let tooBig = TraceBuddyPostcardFile.Prepared(id: UUID().uuidString, png: Data(count: TraceBuddyPostcardFile.maxPostcardBytes + 1))
     check(try TraceBuddyPostcardFile.write(scene(tooBig.reference), in: folder, incoming: tooBig) == .full, "report a full postcard store")
     check(try TraceBuddyPostcardFile.read(in: folder) == json, "rejected publications leave the committed scene intact")
@@ -53,7 +94,10 @@ enum PostcardChecks {
     try Data("interrupted write".utf8).write(to: pending)
     try encoded.write(to: imagePending)
     try encoded.write(to: revokedPath)
+    let unrelated = folder.appendingPathComponent("unrelated.png")
+    try Data("other data".utf8).write(to: unrelated)
     try TraceBuddyPostcardFile.sweep(in: folder)
+    check(FileManager.default.fileExists(atPath: unrelated.path), "sweep owns only UUID-named PNGs")
     check(![pending, imagePending, revokedPath].contains { FileManager.default.fileExists(atPath: $0.path) }, "sweep interrupted writes")
     check(try TraceBuddyPostcardFile.read(in: folder) == json, "startup sweep leaves committed scene intact")
 
@@ -66,8 +110,14 @@ enum PostcardChecks {
     expectFailure("wrong checksum cannot draw") { try TraceBuddyPostcardFile.postcardURL(ref, in: folder) }
     try encoded.write(to: path)
     try FileManager.default.removeItem(at: path)
-    expectFailure("missing photo keeps the scene unreadable") { try TraceBuddyPostcardFile.read(in: folder) }
-    check(try String(contentsOf: folder.appendingPathComponent("scene.json"), encoding: .utf8) == json, "read failure never changes the record")
+    expectFailure("only the missing postcard is unreadable") { try TraceBuddyPostcardFile.postcardURL(ref, in: folder) }
+    check((try? TraceBuddyPostcardFile.read(in: folder)) == json, "the missing postcard leaves the metadata readable and unchanged")
+    check((try? TraceBuddyPostcardFile.write(recovery, in: folder)) == .saved, "metadata changes never need a missing PNG")
+    check(try TraceBuddyPostcardFile.read(in: folder) == recovery, "a missing postcard can keep its recovery reference")
+    let besideMissing = scene(ref, other: retried.reference)
+    check((try? TraceBuddyPostcardFile.write(besideMissing, in: folder, incoming: retried)) == .saved,
+          "a new import can carry a previously missing reference forward")
+    check(try TraceBuddyPostcardFile.read(in: folder) == besideMissing, "publishing new art does not remove the missing card")
     try encoded.write(to: path)
     check(try TraceBuddyPostcardFile.write(scene(nil), in: folder) == .saved, "erase removes the reference first")
     try TraceBuddyPostcardFile.sweep(in: folder)
@@ -110,9 +160,13 @@ enum PostcardChecks {
     print("Postcard bytes preserve the reviewed page, exclude the surrounding target and carry no metadata chunks")
   }
 
-  static func scene(_ ref: TraceBuddyPostcardFile.Reference?, recovered: Bool = false) -> String {
-    let card = ref.map { "{\"id\":\"\($0.id)\",\"checksum\":\"\($0.checksum)\"}" } ?? "null"
-    return "{\"version\":5,\"slots\":[null,null],\"paper\":{\"postcards\":[\(recovered ? "null" : card),null],\"recovery\":[\(recovered ? card : "")]}}"
+  static func scene(_ ref: TraceBuddyPostcardFile.Reference?, other: TraceBuddyPostcardFile.Reference? = nil,
+                    recovered: Bool = false) -> String {
+    func json(_ ref: TraceBuddyPostcardFile.Reference?) -> String {
+      ref.map { "{\"id\":\"\($0.id)\",\"checksum\":\"\($0.checksum)\"}" } ?? "null"
+    }
+    let card = json(ref)
+    return "{\"version\":5,\"slots\":[null,null],\"paper\":{\"postcards\":[\(recovered ? "null" : card),\(json(other))],\"recovery\":[\(recovered ? card : "")]}}"
   }
 
   static func check(_ condition: Bool, _ message: String) {

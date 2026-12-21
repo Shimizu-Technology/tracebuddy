@@ -18,6 +18,7 @@ import { PageHeader } from '../../ui/PageHeader'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { reefEnabled, reefPaperEnabled } from '../../devKit'
+import { LegacyReefRepair } from '../reef/LegacyReefRepair'
 import { paperReviewAvailable } from '../reef/paperReviewNative'
 import { ArtistChoice } from './ArtistChoice'
 import { ClearLocalWork, LocalClearProgress } from './ClearLocalWork'
@@ -109,6 +110,7 @@ export default function GrownUpsScreen() {
             Clear all couldn’t start. Your work is still here. Check that there’s space on this device, then try again.
           </Text>}
           <ArtistChoice level={level} onPick={(value) => void pick(value)} />
+          {reefEnabled && <LegacyReefRepair disabled={transferDisabled} />}
           <View style={styles.section}>
             <Text variant="heading" accessibilityRole="header">Recently Deleted</Text>
             <Text tone="muted">Bring back a drawing that was deleted or started over, or remove it for good.</Text>
