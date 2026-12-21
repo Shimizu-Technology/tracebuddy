@@ -293,6 +293,16 @@ export async function writeLocalSettingInQueue(key: LocalSettingKey, value: stri
   return writeIfCurrent(isCurrent, () => AsyncStorage.setItem(key, value))
 }
 
+export function removeLocalSetting(key: LocalSettingKey, isCurrent: OperationGuard = () => true) {
+  return queueSettingsOperation(async () => isCurrent() && removeLocalSettingInQueue(key, isCurrent))
+}
+
+export async function removeLocalSettingInQueue(key: LocalSettingKey, isCurrent: OperationGuard = () => true) {
+  const held = await settingsHold()
+  if (held) throw held
+  return writeIfCurrent(isCurrent, () => AsyncStorage.removeItem(key))
+}
+
 /** Reading favorites can migrate them (a write), so they take the same admission as every other setting. */
 const artFavorites = createArtFavoritePreference(readLocalSettingInQueue, writeLocalSettingInQueue, queueSettingsOperation)
 

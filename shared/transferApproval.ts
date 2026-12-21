@@ -4,6 +4,12 @@ import type { ApprovalItem, GrownUpQuestion } from './approvalItem'
 export type TransferItem = ApprovalItem
 export type TransferCommit = () => boolean
 export type TransferReceipt = { title: string; detail: string }
+export type PersistedRestoreReceipt = { scope: string; receipt: TransferReceipt }
+export type RestoreReceiptStore = {
+  read: () => Promise<PersistedRestoreReceipt | null>
+  write: (entry: PersistedRestoreReceipt) => Promise<unknown>
+  clear: () => Promise<unknown>
+}
 type TransferAction = 'backup' | 'restore' | 'print' | 'share' | 'download'
 
 export type TransferDecision = TransferReceipt & {
@@ -67,11 +73,22 @@ export class TransferApproval {
   // The restore owns the write until it settles, even after the sheet or route closes.
   private restoring = false
   private pendingRestore: { id: number; scope: string; receipt: TransferReceipt; dismissedVisit: number | null } | null = null
+  private receiptVersion = 0
+  private hydrated = false
+  private hydrating: Promise<void> | null = null
+  private needsPersist: { version: number; entry: PersistedRestoreReceipt } | null = null
+  private needsClear = false
+  private showingRestoreReceipt = false
   private listeners = new Set<() => void>()
 
   private readonly active: () => boolean
+  private readonly receiptStore?: RestoreReceiptStore
 
-  constructor(active: () => boolean) { this.active = active }
+  constructor(active: () => boolean, receiptStore?: RestoreReceiptStore) {
+    this.active = active
+    this.receiptStore = receiptStore
+    if (!receiptStore) this.hydrated = true
+  }
 
   snapshot = () => this.view
   snapshotForScope = (scope: string | null) => scope !== null && scope === this.scope ? this.view : idle
@@ -99,14 +116,66 @@ export class TransferApproval {
   }
 
   resume() {
+    if (this.needsPersist && this.needsPersist.version === this.receiptVersion && this.active()) {
+      this.persistReceipt(this.needsPersist.version, this.needsPersist.entry)
+    } else if (this.needsClear && this.active()) {
+      this.dropPersistedReceipt()
+    }
     this.showRestoreReceipt()
   }
 
+  private persistReceipt(version: number, entry: PersistedRestoreReceipt) {
+    if (!this.receiptStore) return
+    this.needsClear = false
+    this.needsPersist = { version, entry }
+    void Promise.resolve(this.receiptStore.write(entry)).then(
+      () => {
+        if (this.needsPersist?.version === version) this.needsPersist = null
+      },
+      () => undefined,
+    )
+  }
+
+  private dropPersistedReceipt() {
+    const version = ++this.receiptVersion
+    this.needsPersist = null
+    this.needsClear = false
+    this.hydrated = true
+    if (this.receiptStore) {
+      void Promise.resolve(this.receiptStore.clear()).catch(() => {
+        if (version === this.receiptVersion) this.needsClear = true
+      })
+    }
+  }
+
+  private hydratePendingRestore() {
+    if (!this.receiptStore || this.hydrated || this.hydrating || this.restoring || this.pendingRestore) return
+    const version = this.receiptVersion
+    this.hydrating = Promise.resolve(this.receiptStore.read()).then(
+      (persisted) => {
+        this.hydrating = null
+        if (version !== this.receiptVersion || this.restoring || this.pendingRestore) return
+        this.hydrated = true
+        if (!persisted) return
+        this.pendingRestore = { id: ++this.sequence, scope: persisted.scope, receipt: persisted.receipt, dismissedVisit: null }
+        this.showRestoreReceipt()
+      },
+      () => {
+        this.hydrating = null
+      },
+    )
+  }
+
   private showRestoreReceipt() {
+    if (!this.pendingRestore) {
+      if (this.scope !== null && this.view.step === 'idle' && this.active()) this.hydratePendingRestore()
+      return false
+    }
     const pending = this.pendingRestore
-    if (!pending || pending.scope !== this.scope || pending.dismissedVisit === this.scopeVisit || !this.active()) return false
+    if (pending.scope !== this.scope || pending.dismissedVisit === this.scopeVisit || !this.active()) return false
     if (this.view.step !== 'idle' && this.view.id !== pending.id) return false
     this.pendingRestore = null
+    this.showingRestoreReceipt = true
     this.notice(pending.id, pending.receipt)
     // Shown once: it stays until the grown-up closes it or leaves, not just until the app loses focus.
     this.committed = { id: pending.id, scope: pending.scope }
@@ -122,10 +191,16 @@ export class TransferApproval {
   clear = () => {
     this.clearVersion += 1
     this.pendingRestore = null
+    this.showingRestoreReceipt = false
+    this.dropPersistedReceipt()
     this.reset()
   }
 
   private reset() {
+    if (this.showingRestoreReceipt) {
+      this.showingRestoreReceipt = false
+      this.dropPersistedReceipt()
+    }
     this.clearCommit()
     this.request = null
     if (this.view.step !== 'idle') this.show(idle)
@@ -140,7 +215,9 @@ export class TransferApproval {
   start(request: TransferRequest, scope: string | null): boolean {
     if (this.restoring || this.view.step !== 'idle' || !scope || scope !== this.scope || !this.active()) return false
     const id = ++this.sequence
+    const hadPending = this.pendingRestore !== null || !this.hydrated || this.needsClear
     this.pendingRestore = null
+    if (hadPending) this.dropPersistedReceipt()
     this.request = request
     this.show({ step: 'challenge', id, question: createGrownUpQuestion(id) })
     return true
@@ -218,7 +295,12 @@ export class TransferApproval {
         this.restoring = false
         if (receipt) {
           // A dismissed restore waits for another unlock, even if it finishes before the user leaves.
-          if (clearVersion === this.clearVersion) this.pendingRestore = { id, scope, receipt, dismissedVisit: presented ? null : visit }
+          if (clearVersion === this.clearVersion) {
+            const version = ++this.receiptVersion
+            this.hydrated = true
+            this.pendingRestore = { id, scope, receipt, dismissedVisit: presented ? null : visit }
+            this.persistReceipt(version, { scope, receipt })
+          }
         }
         if (presented) this.clearCommit()
         if (this.showRestoreReceipt()) return

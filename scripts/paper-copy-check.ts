@@ -531,8 +531,10 @@ await check('base photo and marks survive backup and restore round trip with pho
   assert.equal(backedOrig.paperPhoto?.uri, 'tracebuddy-image:0')
   assert.equal(backedCopy.source.uploadedImage?.uri, 'tracebuddy-image:0')
 
-  // Restore into fresh device B.
-  const deviceB = nativeEnv()
+  // Restore into fresh device B (with real image cleanup enabled) — both share one file in keepsakes/.
+  const photoFilesOf = (env: ReturnType<typeof nativeEnv>) => [...env.files.keys()].filter((uri) =>
+    uri.startsWith(`${docs}${keepsakeImageFolder}/`) || uri.startsWith(`${docs}${practiceImageFolder}/`))
+  const deviceB = nativeEnv({ kv: new Map(), files: new Map(), imageCleanup: true })
   const restored = await withinTurns(deviceB.backupModule(rawBackup).pickAndRestoreDrawingBackup(), 'restore both')
   assert.ok(restored)
   assert.equal(restored.added, 2)
@@ -544,16 +546,61 @@ await check('base photo and marks survive backup and restore round trip with pho
   assert.deepEqual(JSON.parse(JSON.stringify(restoredCopy.strokes)), [sampleStroke], 'copy marks survive restore')
   assert.equal(restoredCopy.stamp, 'star', 'copy stamp survives restore')
   assert.equal(restoredCopy.title, drawnCopy.title, 'copy title survives restore')
-  assert.ok(restoredOrig.paperPhoto.uri.includes(`/${keepsakeImageFolder}/`))
-  assert.ok(restoredCopy.source.uploadedImage!.uri.includes(`/${practiceImageFolder}/`))
-  assert.equal(deviceB.files.get(restoredOrig.paperPhoto.uri), sampleJpegBase64)
-  assert.equal(deviceB.files.get(restoredCopy.source.uploadedImage!.uri), sampleJpegBase64)
+  const sharedUri = restoredOrig.paperPhoto.uri
+  assert.ok(sharedUri.includes(`/${keepsakeImageFolder}/`), 'shared restored photo lives in keepsakes/')
+  assert.equal(restoredCopy.source.uploadedImage!.uri, sharedUri, 'restored copy references the keepsake file')
+  assert.deepEqual(photoFilesOf(deviceB), [sharedUri], 'restore writes one photo file on disk, not two')
+  assert.equal(deviceB.files.get(sharedUri), sampleJpegBase64)
+
+  // A later backup made from device B still stores the photo once.
+  await deviceB.backupModule('').shareDrawingBackup({ width: 390, height: 844 })
+  const secondBackup = parseDrawingBackup(deviceB.shared.at(-1)!)
+  assert.equal(secondBackup.images.length, 1, 'later backup from restored device stores the shared photo once')
+
+  // Order independence: restoring when the copy appears BEFORE the keepsake still writes one keepsake file.
+  const copyFirstRaw = JSON.stringify({ ...parsed, drawings: [backedCopy, backedOrig] })
+  const deviceBRev = nativeEnv({ kv: new Map(), files: new Map(), imageCleanup: true })
+  const restoredRev = await withinTurns(deviceBRev.backupModule(copyFirstRaw).pickAndRestoreDrawingBackup(), 'restore copy before keepsake')
+  assert.equal(restoredRev?.added, 2)
+  const revOrig = await deviceBRev.library.readDrawing(keepsake.sessionId)
+  const revCopy = await deviceBRev.library.readDrawing(drawnCopy.sessionId)
+  assert.ok(revOrig && isPaperKeepsake(revOrig) && revCopy && isPaperCopy(revCopy))
+  assert.ok(revOrig.paperPhoto.uri.includes(`/${keepsakeImageFolder}/`))
+  assert.equal(revCopy.source.uploadedImage!.uri, revOrig.paperPhoto.uri, 'copy-first restore still shares one keepsake file')
+  assert.deepEqual(photoFilesOf(deviceBRev), [revOrig.paperPhoto.uri])
+
+  // Real cleanupOrphanedDrawingImages sweep after restore: keeps the photo while either drawing needs it,
+  // and deletes it once both are permanently removed (tested in both deletion orders).
+  const removeForGood = async (env: ReturnType<typeof nativeEnv>, sessionId: string) => {
+    const item = (await env.library.readRecentlyDeleted()).items.find(({ session }) => session.sessionId === sessionId)!
+    assert.equal(await env.library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true), 'removed')
+  }
+  await deviceB.drawingImageFiles.cleanupOrphanedDrawingImages()
+  assert.deepEqual(photoFilesOf(deviceB), [sharedUri], 'cleanup keeps shared photo while both restored drawings exist')
+  assert.equal(await deviceB.library.deleteDrawing(keepsake.sessionId), true)
+  await removeForGood(deviceB, keepsake.sessionId)
+  await deviceB.drawingImageFiles.cleanupOrphanedDrawingImages()
+  assert.deepEqual(photoFilesOf(deviceB), [sharedUri], 'cleanup keeps shared photo after original is permanently removed while copy stays')
+  assert.equal(await deviceB.library.deleteDrawing(drawnCopy.sessionId), true)
+  await removeForGood(deviceB, drawnCopy.sessionId)
+  await deviceB.drawingImageFiles.cleanupOrphanedDrawingImages()
+  assert.deepEqual(photoFilesOf(deviceB), [], 'cleanup removes shared photo once both drawings are permanently removed')
+
+  // Reverse deletion order on deviceBRev: remove copy first -> photo stays for keepsake -> remove keepsake -> photo deleted.
+  assert.equal(await deviceBRev.library.deleteDrawing(drawnCopy.sessionId), true)
+  await removeForGood(deviceBRev, drawnCopy.sessionId)
+  await deviceBRev.drawingImageFiles.cleanupOrphanedDrawingImages()
+  assert.deepEqual(photoFilesOf(deviceBRev), [revOrig.paperPhoto.uri], 'cleanup keeps shared photo after copy is permanently removed while keepsake stays')
+  assert.equal(await deviceBRev.library.deleteDrawing(keepsake.sessionId), true)
+  await removeForGood(deviceBRev, keepsake.sessionId)
+  await deviceBRev.drawingImageFiles.cleanupOrphanedDrawingImages()
+  assert.deepEqual(photoFilesOf(deviceBRev), [], 'cleanup removes shared photo after keepsake is also permanently removed')
 
   // Deleting original on device A before backing up -> copy alone still backs up and restores its photo + marks.
   assert.equal(await deviceA.library.deleteDrawing(keepsake.sessionId), true)
   await deviceA.backupModule('').shareDrawingBackup({ width: 390, height: 844 })
   const copyOnlyBackup = deviceA.shared.at(-1)!
-  const deviceC = nativeEnv()
+  const deviceC = nativeEnv({ kv: new Map(), files: new Map(), imageCleanup: true })
   const restoredCopyOnly = await withinTurns(deviceC.backupModule(copyOnlyBackup).pickAndRestoreDrawingBackup(), 'restore copy only')
   assert.equal(restoredCopyOnly?.added, 1)
   assert.equal(restoredCopyOnly?.missingPhotos, 0)
@@ -561,6 +608,8 @@ await check('base photo and marks survive backup and restore round trip with pho
   assert.ok(restoredAlone && isPaperCopy(restoredAlone))
   assert.deepEqual(JSON.parse(JSON.stringify(restoredAlone.strokes)), [sampleStroke])
   assert.equal(deviceC.files.get(restoredAlone.source.uploadedImage!.uri), sampleJpegBase64)
+  await deviceC.drawingImageFiles.cleanupOrphanedDrawingImages()
+  assert.equal(deviceC.files.get(restoredAlone.source.uploadedImage!.uri), sampleJpegBase64, 'cleanup keeps copy-only restored photo')
 })
 
 // 8. Export of the copy (and the original) goes through the #141 grown-up PhotoSave approval flow.

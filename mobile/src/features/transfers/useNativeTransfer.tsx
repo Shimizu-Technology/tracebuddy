@@ -5,9 +5,12 @@ import { AccessibilityInfo, AppState, Platform, findNodeHandle } from 'react-nat
 import type { AccessibilityActionEvent, GestureResponderEvent, View } from 'react-native'
 
 import { TransferApproval } from '../../../../shared/transferApproval'
-import type { TransferRequest, TransferView } from '../../../../shared/transferApproval'
+import type { RestoreReceiptStore, TransferRequest, TransferView } from '../../../../shared/transferApproval'
 import { traceBuddyPhotoActions } from '../../../modules/tracebuddy-actions/src/TraceBuddyActions'
 import { localWorkAllowed, onLocalClear } from '../../data/localClearAdmission'
+import { parsePendingRestoreReceipt, serializePendingRestoreReceipt } from '../../data/localSettings'
+import { readLocalSetting, removeLocalSetting, writeLocalSetting } from '../../data/nativeStorage'
+import { pendingRestoreReceiptKey } from '../../data/storageKeys'
 import { nextSurfaceWatchOrder } from '../photos/photoSession'
 import { createSheetDismissal } from '../photos/sheetDismissal'
 import { photoSaveHoldMs } from '../photos/usePhotoSave'
@@ -36,8 +39,28 @@ export function transferHold(label: string, start: (tag: number | null) => void,
 const idle: TransferView = { step: 'idle' }
 const isAppActive = () => Platform.OS === 'web' || AppState.currentState === 'active'
 const canTransfer = () => isAppActive() && localWorkAllowed()
+let receiptToken = 0
+const restoreReceiptStore: RestoreReceiptStore = {
+  async read() {
+    if (!localWorkAllowed()) return null
+    return parsePendingRestoreReceipt(await readLocalSetting(pendingRestoreReceiptKey)) ?? null
+  },
+  async write(entry) {
+    if (!localWorkAllowed()) throw new Error('Local work is paused')
+    const token = ++receiptToken
+    const serialized = serializePendingRestoreReceipt(entry)
+    if (!await writeLocalSetting(pendingRestoreReceiptKey, () => serialized, () => localWorkAllowed() && token === receiptToken)) {
+      if (token === receiptToken) throw new Error('Restore receipt was not saved')
+    }
+  },
+  async clear() {
+    const token = ++receiptToken
+    if (!localWorkAllowed()) return
+    await removeLocalSetting(pendingRestoreReceiptKey, () => localWorkAllowed() && token === receiptToken)
+  },
+}
 // Back can unmount Grown-ups while its restore still owns the storage queues.
-export const drawingBackupApproval = new TransferApproval(canTransfer)
+export const drawingBackupApproval = new TransferApproval(canTransfer, restoreReceiptStore)
 onLocalClear(drawingBackupApproval.invalidate, {
   deleting: drawingBackupApproval.clear,
   reopened: () => drawingBackupApproval.resume(),

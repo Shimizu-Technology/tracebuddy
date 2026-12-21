@@ -42,6 +42,8 @@ for (const [name, passed] of wiringChecks) {
 assert.equal(failures, 0, 'transfer entry point and hand-off checks')
 
 const { TransferApproval, transferItem } = await import('../shared/transferApproval')
+const localSettings = await import('../mobile/src/data/localSettings')
+const storageKeys = await import('../mobile/src/data/storageKeys')
 const { nativeEnv } = await import('./native-storage-fakes')
 const { createHookRuntime, loadHookModule, stubbedModules, tick } = await import('./paper-hook-harness')
 const { createSheetDismissal } = await import('../mobile/src/features/photos/sheetDismissal')
@@ -667,6 +669,9 @@ await round2('native working sheet renders Close and allows hardware Back and Es
       AccessibilityInfo: { setAccessibilityFocus: (tag: number) => accessibilityFocus.push(tag) } },
     '../../../../shared/transferApproval': { TransferApproval },
     '../../data/localClearAdmission': localClearAdmission,
+    '../../data/localSettings': localSettings,
+    '../../data/nativeStorage': { readLocalSetting: async () => null, writeLocalSetting: async () => true, removeLocalSetting: async () => true },
+    '../../data/storageKeys': storageKeys,
     '../../../modules/tracebuddy-actions/src/TraceBuddyActions': { traceBuddyPhotoActions: {
       watch: async (id: string, tag: number) => { assert.equal(tag, 42); watchId = id; return true },
       onInterrupted: (listener: typeof interrupt) => { interrupt = listener; return () => undefined },
@@ -794,6 +799,9 @@ await round2('the native backup hook keeps the write and receipt across a Grown-
       } },
       '../../../../shared/transferApproval': { TransferApproval },
       '../../data/localClearAdmission': localClearAdmission,
+      '../../data/localSettings': localSettings,
+      '../../data/nativeStorage': { readLocalSetting: async () => null, writeLocalSetting: async () => true, removeLocalSetting: async () => true },
+      '../../data/storageKeys': storageKeys,
       '../../../modules/tracebuddy-actions/src/TraceBuddyActions': {},
       '../photos/photoSession': {}, '../photos/sheetDismissal': { createSheetDismissal },
       '../photos/usePhotoSave': { photoSaveHoldMs: 1500 }, './NativeTransferSheet': { NativeTransferSheet: 'NativeTransferSheet' },
@@ -856,6 +864,151 @@ await round2('the native backup hook keeps the write and receipt across a Grown-
     await restoring
     mock.timers.reset()
     next.unmount()
+  }
+})
+
+await round2('pending restore receipt survives an app restart until seen and closed, and is dropped by a newer transfer (#185)', async () => {
+  const partialReceipt = {
+    title: 'Some things weren’t restored',
+    detail: 'Added 2 drawings. Favorites and lesson progress couldn’t be saved. Restore the same file again to finish.',
+  }
+  const scope = 'drawing backups'
+  const launch = (env: ReturnType<typeof nativeEnv>) => {
+    const runtime = createHookRuntime()
+    let unsubscribe = () => {}
+    const hook = loadHookModule<typeof import('../mobile/src/features/transfers/useNativeTransfer')>('mobile/src/features/transfers/useNativeTransfer.tsx', {
+      react: { ...runtime.React, useSyncExternalStore }, 'react/jsx-runtime': jsxRuntime,
+      'expo-router': { useFocusEffect: (effect: () => () => void) => runtime.React.useEffect(effect, [effect]) },
+      'react-native': { Platform: { OS: 'ios' }, AppState: env.appState },
+      '../../../../shared/transferApproval': { TransferApproval },
+      '../../data/localClearAdmission': {
+        ...localClearAdmission,
+        onLocalClear: (...args: Parameters<typeof localClearAdmission.onLocalClear>) => {
+          unsubscribe = localClearAdmission.onLocalClear(...args)
+          return unsubscribe
+        },
+      },
+      '../../data/localSettings': localSettings,
+      '../../data/nativeStorage': env.native,
+      '../../data/storageKeys': storageKeys,
+      '../../../modules/tracebuddy-actions/src/TraceBuddyActions': {},
+      '../photos/photoSession': {}, '../photos/sheetDismissal': { createSheetDismissal },
+      '../photos/usePhotoSave': { photoSaveHoldMs: 1500 }, './NativeTransferSheet': { NativeTransferSheet: 'NativeTransferSheet' },
+    }, { requestAnimationFrame: () => 1, cancelAnimationFrame() {} })
+    const render = (currentScope: string | null) => {
+      const result = runtime.render(hook.useNativeTransfer, currentScope, hook.drawingBackupApproval)
+      const { state } = (result.sheet as Element).props as { state: ReturnType<InstanceType<typeof TransferApproval>['snapshot']> }
+      return { ...result, state }
+    }
+    return {
+      approval: hook.drawingBackupApproval, render,
+      kill() { unsubscribe() },
+      close() { runtime.unmount(); unsubscribe() },
+    }
+  }
+  const flush = async () => { for (let i = 0; i < 10; i += 1) await tick() }
+
+  // 1. Restart between finishing a partial restore (while backgrounded/locked) and unlocking Grown-ups.
+  const device = nativeEnv()
+  const first = launch(device)
+  try {
+    const write = deferred<void>()
+    const request = harness('restore', async (commit) => {
+      assert.equal(commit(), true)
+      await write.promise
+      return partialReceipt
+    }).request
+    assert.equal(first.render(scope).start(null, request), true)
+    const q = first.approval.snapshot()
+    assert.equal(q.step, 'challenge')
+    await first.approval.answer(q.id, q.question.answer)
+    const d = first.approval.snapshot()
+    assert.equal(d.step, 'decide')
+    const running = first.approval.confirm(d.id, d.decision.item)
+    await Promise.resolve()
+    // Leave Grown-ups before the partial restore finishes.
+    first.render(null)
+    write.resolve()
+    await running
+    await flush()
+    assert.ok(device.kv.has(storageKeys.pendingRestoreReceiptKey), 'pending partial restore receipt is persisted')
+  } finally {
+    first.close()
+  }
+
+  // Fresh app process (simulated restart over the same kv/files).
+  const restarted = launch(nativeEnv({ kv: device.kv, files: device.files }))
+  try {
+    assert.equal(restarted.render(null).state.step, 'idle', 'locked Grown-ups shows no restore receipt after restart')
+    restarted.render(scope)
+    await flush()
+    const shown = restarted.render(scope).state
+    assert.equal(shown.step, 'notice', 'unlocking Grown-ups after restart shows the partial restore receipt')
+    assert.deepEqual({ title: shown.title, detail: shown.detail }, partialReceipt)
+    assert.ok(device.kv.has(storageKeys.pendingRestoreReceiptKey), 'persisted key stays until a grown-up closes the notice')
+  } finally {
+    // Process death before the grown-up closes or leaves (no React unmount runs).
+    restarted.kill()
+  }
+  // Because the process died before it was closed, a second restart still shows it, and tapping Close erases the key.
+  const reopen = launch(nativeEnv({ kv: device.kv, files: device.files }))
+  try {
+    reopen.render(scope)
+    await flush()
+    const shownAgain = reopen.render(scope).state
+    assert.equal(shownAgain.step, 'notice', 'unclosed receipt survives process death')
+    assert.deepEqual({ title: shownAgain.title, detail: shownAgain.detail }, partialReceipt)
+    reopen.approval.cancel(shownAgain.id)
+    await flush()
+    assert.equal(reopen.render(scope).state.step, 'idle')
+    assert.equal(device.kv.has(storageKeys.pendingRestoreReceiptKey), false, 'closing the notice erases the persisted key')
+  } finally {
+    reopen.close()
+  }
+  const afterClose = launch(nativeEnv({ kv: device.kv, files: device.files }))
+  try {
+    afterClose.render(scope)
+    await flush()
+    assert.equal(afterClose.render(scope).state.step, 'idle', 'once seen and closed, restarting never shows it again')
+  } finally {
+    afterClose.close()
+  }
+
+  // 2. A newer transfer drops a persisted restore receipt (both in memory and on disk, even if racing hydration).
+  const device2 = nativeEnv()
+  device2.kv.set(storageKeys.pendingRestoreReceiptKey, localSettings.serializePendingRestoreReceipt({ scope, receipt: partialReceipt }))
+  const freshLaunch = launch(device2)
+  try {
+    const backupReq = harness('backup').request
+    // Starting a newer transfer immediately upon unlock (before hydration settles) must drop the old receipt.
+    assert.equal(freshLaunch.render(scope).start(null, backupReq), true)
+    await flush()
+    const snap = freshLaunch.render(scope).state
+    assert.equal(snap.step, 'challenge', 'newer transfer stays active and is not overwritten by stale hydrated receipt')
+    assert.equal(device2.kv.has(storageKeys.pendingRestoreReceiptKey), false, 'newer transfer erases the persisted restore receipt')
+    freshLaunch.approval.cancel(snap.id)
+  } finally {
+    freshLaunch.close()
+  }
+  const afterNewer = launch(nativeEnv({ kv: device2.kv, files: device2.files }))
+  try {
+    afterNewer.render(scope)
+    await flush()
+    assert.equal(afterNewer.render(scope).state.step, 'idle', 'dropped receipt stays gone after another restart')
+  } finally {
+    afterNewer.close()
+  }
+
+  // 3. Corrupt persisted value is ignored safely without blocking Grown-ups.
+  const device3 = nativeEnv()
+  device3.kv.set(storageKeys.pendingRestoreReceiptKey, '{broken')
+  const corruptLaunch = launch(device3)
+  try {
+    corruptLaunch.render(scope)
+    await flush()
+    assert.equal(corruptLaunch.render(scope).state.step, 'idle')
+  } finally {
+    corruptLaunch.close()
   }
 })
 

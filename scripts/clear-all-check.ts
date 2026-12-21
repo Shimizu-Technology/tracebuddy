@@ -15,7 +15,9 @@ import * as drawingRestoreText from '../mobile/src/data/drawingRestoreText'
 import { recentlyDeletedPhotoPrefix } from '../mobile/src/data/libraryReplay'
 import { drawingImageFolders } from '../mobile/src/data/practiceSource'
 import * as practiceSource from '../mobile/src/data/practiceSource'
-import { drawingPreferencesKey, learningProgressKey, legacyPracticeAutosavePrefix, localSettingKeys, reefSceneKey } from '../mobile/src/data/storageKeys'
+import { drawingPreferencesKey, learningProgressKey, legacyPracticeAutosavePrefix, localSettingKeys, pendingRestoreReceiptKey, reefSceneKey } from '../mobile/src/data/storageKeys'
+import * as localSettings from '../mobile/src/data/localSettings'
+import * as storageKeys from '../mobile/src/data/storageKeys'
 import * as focusReturn from '../mobile/src/features/photos/focusReturn'
 import * as paperCopyIdentity from '../mobile/src/data/paperCopyIdentity'
 import * as exportRevision from '../mobile/src/features/photos/exportRevision'
@@ -534,6 +536,9 @@ await test('a slow committed restore keeps its receipt when Clear all cannot pub
             return unsubscribe
           },
         },
+        '../../data/localSettings': localSettings,
+        '../../data/nativeStorage': env.native,
+        '../../data/storageKeys': storageKeys,
       }))
     const copying = deferred()
     const resume = deferred()
@@ -562,6 +567,9 @@ await test('a slow committed restore keeps its receipt when Clear all cannot pub
       const shown = approval.snapshot()
       assert.equal(shown.step, failToStart ? 'notice' : 'idle')
       if (shown.step === 'notice') assert.deepEqual({ title: shown.title, detail: shown.detail }, { title: 'Restore complete', detail: 'Added 1 drawing.' })
+      for (let i = 0; i < 10; i += 1) await tick()
+      assert.equal(env.kv.has(pendingRestoreReceiptKey), failToStart,
+        failToStart ? 'failed Clear all preserves the persisted restore receipt' : 'Clear all erases the persisted restore receipt')
       assert.equal((await env.native.previousWorkStorage.loadPreviousWorkSessions()).length, failToStart ? 1 : 0)
     } finally {
       resume.resolve()
@@ -1272,4 +1280,41 @@ await test('the device rehearsal gives retention and explicit cache removal sepa
     assert.ok(clearing?.includes(fixture), fixture)
   }
   assert.match(clearing ?? '', /Before clearing.*every fixture is present.*Run Clear all.*empty or absent/)
+})
+
+await test('Clear all erases a persisted pending restore receipt so a restart stays idle (#185)', async () => {
+  const env = nativeEnv()
+  const app = await open(env)
+  env.kv.set(pendingRestoreReceiptKey, localSettings.serializePendingRestoreReceipt({
+    scope: 'drawing backups',
+    receipt: { title: 'Some things weren’t restored', detail: 'Restore the same file again to finish.' },
+  }))
+  assert.equal((await app.runLocalClear('clear')).kind, 'complete')
+  assert.equal(env.kv.has(pendingRestoreReceiptKey), false, 'Clear all removes pendingRestoreReceiptKey')
+
+  // Restarted app unlocking Grown-ups sees no stale receipt.
+  const rebooted = nativeEnv({ kv: env.kv, files: env.files })
+  let unsubscribe = () => {}
+  const { drawingBackupApproval: approval } = loadHookModule<typeof import('../mobile/src/features/transfers/useNativeTransfer')>(
+    'mobile/src/features/transfers/useNativeTransfer.tsx', stubbedModules({
+      'react-native': { AppState: { currentState: 'active' }, Platform: { OS: 'ios' } },
+      '../../../../shared/transferApproval': { TransferApproval },
+      '../../data/localClearAdmission': {
+        ...admission,
+        onLocalClear: (...args: Parameters<typeof admission.onLocalClear>) => {
+          unsubscribe = admission.onLocalClear(...args)
+          return unsubscribe
+        },
+      },
+      '../../data/localSettings': localSettings,
+      '../../data/nativeStorage': rebooted.native,
+      '../../data/storageKeys': storageKeys,
+    }))
+  try {
+    approval.setScope('drawing backups')
+    for (let i = 0; i < 10; i += 1) await tick()
+    assert.equal(approval.snapshot().step, 'idle', 'restarted Grown-ups stays idle after Clear all')
+  } finally {
+    unsubscribe()
+  }
 })
