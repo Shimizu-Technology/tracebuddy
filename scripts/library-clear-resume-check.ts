@@ -7,13 +7,17 @@ import type { SavedPracticeSession } from '../mobile/practiceStorageModel'
 import { goBack } from '../mobile/practiceModel'
 import { shouldPersistResume } from '../mobile/practiceOperations'
 import { newDrawing } from '../mobile/src/data/drawingSession'
-import { beginLegacyClear, cachedWorkReachable, clearRemovedNothing, repairFilesLeftMessage } from '../mobile/src/data/legacyClearSession'
+import { beginLegacyClear, cachedWorkReachable, clearLeftoverMessage, clearRemovedNothing, photoCacheLeftMessage, repairFilesLeftMessage } from '../mobile/src/data/legacyClearSession'
 import { isLibraryReplayRepairError } from '../mobile/src/data/libraryReplay'
+import * as admission from '../mobile/src/data/localClearAdmission'
 import { drawingPreferencesKey, learningProgressKey } from '../mobile/src/data/storageKeys'
 import { parseDrawingPreferences, parseLearningProgress, serializeResumeContext } from '../mobile/src/data/localSettings'
+import { theme } from '../mobile/src/ui/theme'
 import * as shared from '../shared'
-import { callback, effect, householdBindings } from './app-callback-harness'
+import { callback, effect, householdBindings, moduleFunctions } from './app-callback-harness'
 import { harness } from './library-storage-harness'
+import { nativeEnv, replayRoot } from './native-storage-fakes'
+import { createHookRuntime, loadHookModule, stubbedModules } from './paper-hook-harness'
 
 const passed: string[] = []
 const failed: string[] = []
@@ -196,6 +200,108 @@ await test('a damaged marker whose replacement fails gets truthful guidance and 
   }
   assert.equal(app.h.replayFiles.get('clear.json'), '{', 'The damaged marker is untouched')
   assert.equal(app.h.records.size, 1, 'No drawing removed on an unconfirmed clear')
+})
+
+/** Full 1.x clear path wired to the real localClear.ts, nativeStorage.ts, mobile/app/_layout.tsx and mobile/App.tsx. */
+async function legacyScreenWithLayout(options: { imageDiskClear?: 'fails'; stuckRepair?: boolean } = {}) {
+  const env = nativeEnv({ kv: new Map(), files: new Map(), platform: 'ios' })
+  const legacyClear = { beginLegacyClear, cachedWorkReachable, clearLeftoverMessage, clearRemovedNothing, photoCacheLeftMessage, repairFilesLeftMessage }
+  const localClear = loadHookModule<typeof import('../mobile/src/data/localClear')>('mobile/src/data/localClear.ts', {
+    '../../modules/tracebuddy-actions/src/TraceBuddyActions': { nativeFileTransfers: env.nativeFileTransfers },
+    './legacyClearSession': legacyClear,
+    './localClearAdmission': admission,
+    './nativeStorage': env.native,
+  })
+  const runtime = createHookRuntime()
+  const layoutAlerts: Array<{ title: string; detail?: string }> = []
+  let startup: ReturnType<typeof localClear.runLocalClear> | undefined
+  const { default: RootLayout } = loadHookModule<typeof import('../mobile/app/_layout')>('mobile/app/_layout.tsx', stubbedModules({
+    react: { ...runtime.React, useSyncExternalStore: (_subscribe: unknown, snapshot: typeof localClear.localClearState) => snapshot() },
+    'react/jsx-runtime': { jsx: () => null, jsxs: () => null },
+    'react-native': {
+      Alert: { alert: (title: string, detail?: string) => layoutAlerts.push({ title, detail }) },
+      Platform: { OS: 'ios' }, StyleSheet: { create: (object: unknown) => object },
+      useWindowDimensions: () => ({ height: 844, fontScale: 1 }),
+    },
+    'expo-font': { useFonts: () => [true, null] },
+    'expo-router': { Stack: {}, SplashScreen: { preventAutoHideAsync: async () => undefined, hideAsync: async () => undefined } },
+    '../src/data/localClear': { ...localClear, runLocalClear: () => { startup = localClear.runLocalClear('retry'); return startup } },
+    '../src/data/legacyClearSession': legacyClear,
+    '../src/ui/theme': { theme },
+  }))
+  const renderLayout = () => runtime.render(RootLayout)
+  renderLayout()
+  assert.ok(startup, 'RootLayout starts startup recovery')
+  await startup
+  renderLayout()
+
+  const work = newDrawing({ kind: 'drawing', drawingId: 'butterfly', drawingName: 'Butterfly', drawingTheme: 'Animals' })
+  work.strokes = [{ path: 'M 10 10 L 50 20', color: '#18243A', width: 4, opacity: 1, mode: 'draw' }]
+  await env.native.previousWorkStorage.savePreviousWorkSession(work, () => true)
+  const repairFile = `${replayRoot}repair/stuck.json`
+  if (options.stuckRepair) {
+    env.files.set(repairFile, 'old repair copy')
+    env.faults.removeFails = (uri) => uri === `${replayRoot}repair` || uri === repairFile || uri.startsWith(`${replayRoot}discarded-repair`)
+  }
+  if (options.imageDiskClear) env.faults.imageDiskClear = options.imageDiskClear
+
+  const { deleteAllPreviousWorkSessions } = moduleFunctions(['deleteAllPreviousWorkSessions'], {
+    runLocalClear: (action: 'legacy') => localClear.runLocalClear(action),
+    practicePreviewCache: { clear: () => undefined },
+    activeStoredImageUris: { clear: () => undefined },
+    clearRemovedNothing,
+  }) as { deleteAllPreviousWorkSessions: () => Promise<unknown> }
+
+  const household = householdBindings(shared)
+  const appAlerts: Array<{ title: string; detail?: string }> = []
+  let confirm!: () => void
+  const bindings: Record<string, unknown> = {
+    ...household.bindings,
+    navigationRef: { current: { current: 'gallery', history: ['picker'] } },
+    latestPracticeSessionRef: { current: work },
+    beginLegacyClear, clearRemovedNothing, clearLeftoverMessage, repairFilesLeftMessage,
+    deleteAllPreviousWorkSessions,
+    refreshPreviousWork: () => undefined,
+    setPreviousWorkSessions: () => undefined,
+    setMode: () => undefined,
+    Alert: {
+      alert: (title: string, detail?: string, buttons?: Array<{ onPress?: () => void }>) => {
+        if (buttons) confirm = buttons[1].onPress!
+        else appAlerts.push({ title, detail })
+      },
+    },
+  }
+  const deleteAllPreviousWork = callback('deleteAllPreviousWork', bindings) as () => void
+  return {
+    appAlerts,
+    layoutAlerts,
+    localClear,
+    async confirmClear() {
+      deleteAllPreviousWork()
+      confirm()
+      await settle()
+      renderLayout()
+    },
+  }
+}
+
+await test('1.x clear warns once from App.tsx when photo cache clear fails, and _layout stays silent', async () => {
+  const run = await legacyScreenWithLayout({ imageDiskClear: 'fails' })
+  await run.confirmClear()
+  assert.deepEqual(run.appAlerts, [{ title: 'Local work cleared', detail: photoCacheLeftMessage }],
+    'App.tsx shows photoCacheLeftMessage for cache-only failure')
+  assert.deepEqual(run.layoutAlerts, [], '_layout stays silent for legacy clear so warning never shows twice')
+  assert.equal(run.localClear.localClearState().leftovers, undefined)
+})
+
+await test('1.x clear with both repair and photo cache leftovers ends on Pick a picture to start again.', async () => {
+  const run = await legacyScreenWithLayout({ imageDiskClear: 'fails', stuckRepair: true })
+  await run.confirmClear()
+  const expected = clearLeftoverMessage({ repairLeft: true, cachesLeft: true })
+  assert.ok(expected?.includes(photoCacheLeftMessage), 'includes photoCacheLeftMessage')
+  assert.ok(expected?.endsWith('Pick a picture to start again.'), 'ends with Pick a picture to start again.')
+  assert.deepEqual(run.appAlerts, [{ title: 'Local work cleared', detail: expected }])
+  assert.deepEqual(run.layoutAlerts, [], '_layout stays silent for legacy clear')
 })
 
 if (failed.length) {

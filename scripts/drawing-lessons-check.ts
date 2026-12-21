@@ -7,8 +7,9 @@ import { lessonGeometryLoaders } from '../shared/lessons/lesson-geometry.generat
 import strokeLock from '../shared/lessons/strokes.lock.json'
 import { drawingLessonById, drawingLessonIndex } from '../shared/lessons/drawingLessons'
 import { normalizeSavedPracticeSession } from '../mobile/practiceStorageModel'
+import { emptyLessonEditHistory, undoLessonStepEdit } from '../mobile/src/features/draw/drawingHistory'
 import {
-  lessonForSession, lessonResume, lessonSessionId, recordLessonProgress, undoLessonStroke,
+  lessonForSession, lessonResume, lessonSessionId, recordLessonProgress,
 } from '../mobile/src/features/learn/lessonPractice'
 
 const manifests = Object.fromEntries(['simple', 'detailed'].map((level) => {
@@ -143,7 +144,7 @@ const session = {
 }
 const reopened = normalizeSavedPracticeSession(JSON.parse(JSON.stringify(session)))!
 assert.deepEqual(reopened.strokes.map(({ lessonStep }) => lessonStep), [0, 2, 1, 2, undefined])
-assert.deepEqual(undoLessonStroke(reopened.strokes, 2).map(({ lessonStep }) => lessonStep), [0, 2, 1, undefined])
+assert.deepEqual(undoLessonStepEdit(reopened.strokes, 2, emptyLessonEditHistory).strokes.map(({ lessonStep }) => lessonStep), [0, 2, 1, undefined])
 assert.deepEqual(lessonResume(inProgress, cat, reopened), { step: 2, finished: false })
 
 const completed = recordLessonProgress(inProgress, cat, 2, true)
