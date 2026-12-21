@@ -1073,6 +1073,130 @@ for (const competingCopy of [false, true]) {
 }
 title('Remove for good verifies archive and legacy ownership and erases a stale-key fish without opening the reef')
 
+async function staleFishForRemoval(drawing = saved) {
+  const recovery = await sentFish(boot(), drawing)
+  const { library, kv } = recovery.device
+  assert.ok(await library.deleteDrawing(drawing.sessionId))
+  const [original] = (await library.readRecentlyDeleted()).items
+  const hidden = kv.get(reefSceneKey)!
+  // An older build edits the restored drawing and puts it back without updating the reef.
+  kv.delete(reefSceneKey)
+  assert.equal(await library.restoreDeletedDrawing(original.key), 'restored')
+  await editDrawing(recovery, { ...drawing, strokes: [...drawing.strokes, shape] })
+  assert.ok(await library.deleteDrawing(drawing.sessionId))
+  const [item] = (await library.readRecentlyDeleted()).items
+  assert.notEqual(item.key, original.key)
+  return { recovery, item, hidden }
+}
+
+function corruptLiveRecord(device: ReturnType<typeof nativeEnv>, drawing: SavedPracticeSession) {
+  // A permissive read falls back to the earlier row even though the corrupt primary may still hold the fish's drawing.
+  const primary = recordRoot + drawingRecordFileName(drawing.sessionId)
+  device.files.set(primary, '{corrupt')
+  device.files.delete(primary + '.previous')
+  device.kv.set(previousWork.previousWorkSessionKey(drawing.sessionId), JSON.stringify({ ...drawing, createdAt: '2000-01-01T00:00:00.000Z' }))
+}
+
+for (const claimant of ['unreadable recovery', 'kept copy', 'pending library', 'live drawing', 'live lesson archive'] as const) {
+  const drawing = claimant === 'live lesson archive' ? firstAttempt : saved
+  const { recovery, item, hidden } = await staleFishForRemoval(drawing)
+  const { library, kv, files } = recovery.device
+  const divergent = { ...drawing, strokes: [shape], updatedAt: new Date(Date.parse(drawing.updatedAt) + 2000).toISOString() }
+  if (claimant === 'pending library') {
+    // This journal holds a scoped upgrade, so targeted removal can continue without inferring absence.
+    files.set(replayRoot + 'intents/legacy-upgrade-unknown.json', '!')
+  } else if (claimant === 'live lesson archive') {
+    assert.ok(await library.saveNewDrawing({ ...divergent, sessionId: lessonArchiveId(divergent) }))
+  } else {
+    assert.ok(await library.saveNewDrawing(divergent))
+    if (claimant !== 'live drawing') {
+      assert.ok(await library.deleteDrawing(drawing.sessionId))
+      if (claimant === 'unreadable recovery') {
+        const unreadable = (await library.readRecentlyDeleted()).items.find(({ key }) => key !== item.key)!
+        files.set(replayRoot + 'repair/' + unreadable.key, '{unreadable')
+      }
+    }
+  }
+  kv.set(reefSceneKey, hidden)
+  const upgraded = boot(nativeEnv(recovery.device))
+  assert.equal(await upgraded.device.library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true), 'removed')
+  // Check the bytes before opening the reef so load-time reconciliation can't mask a wrong purge.
+  assert.equal(kv.get(reefSceneKey), hidden, `a stale-key removal preserves the fish (${claimant})`)
+}
+
+{
+  const recovery = await sentFish()
+  const { library, kv } = recovery.device
+  const reusedAt = new Date(Date.parse(saved.createdAt) + 1000).toISOString()
+  await editDrawing(recovery, { ...saved, createdAt: reusedAt, updatedAt: reusedAt, strokes: [scribble] })
+  assert.ok(await library.deleteDrawing(saved.sessionId))
+  const [held] = (await library.readRecentlyDeleted()).items
+  const hidden = kv.get(reefSceneKey)!
+  assert.equal(reefSceneRecord.parseScene(hidden).slots[0]?.recoveryKey, held.key)
+  kv.delete(reefSceneKey)
+  assert.ok(await library.saveNewDrawing({ ...saved, strokes: [shape] }))
+  assert.ok(await library.deleteDrawing(saved.sessionId))
+  const target = (await library.readRecentlyDeleted()).items.find(({ key }) => key !== held.key)!
+  kv.set(reefSceneKey, hidden)
+  assert.equal(await library.permanentlyRemoveDeleted({ kind: 'drawing', item: target }, () => true), 'removed')
+  assert.equal(kv.get(reefSceneKey), hidden, 'a key still held by another creation protects the hidden fish')
+}
+
+for (const exactSent of [false, true]) {
+  const recovery = await sentFish()
+  const { library, kv, files } = recovery.device
+  const scene = kv.get(reefSceneKey)!
+  kv.delete(reefSceneKey)
+  if (!exactSent) await editDrawing(recovery, { ...saved, strokes: [...saved.strokes, shape] })
+  assert.ok(await library.deleteDrawing(saved.sessionId))
+  const [item] = (await library.readRecentlyDeleted()).items
+  if (exactSent) {
+    assert.ok(await library.saveNewDrawing(other))
+    assert.ok(await library.deleteDrawing(other.sessionId))
+    const unreadable = (await library.readRecentlyDeleted()).items.find(({ key }) => key !== item.key)!
+    files.set(replayRoot + 'repair/' + unreadable.key, '{unreadable')
+  } else {
+    corruptLiveRecord(recovery.device, saved)
+  }
+  kv.set(reefSceneKey, scene)
+  const upgraded = boot(nativeEnv(recovery.device))
+  assert.equal(await upgraded.device.library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true), 'removed')
+  if (exactSent) {
+    assert.deepEqual(JSON.parse(kv.get(reefSceneKey)!).slots, [null, null], 'the exact sent revision can be purged despite an unreadable recovery file')
+  } else {
+    assert.equal(kv.get(reefSceneKey), scene, 'a corrupt live record leaves ownership of an unkeyed fish uncertain')
+  }
+}
+
+{
+  const { recovery, item, hidden } = await staleFishForRemoval()
+  corruptLiveRecord(recovery.device, saved)
+  recovery.device.kv.set(reefSceneKey, hidden)
+  const upgraded = boot(nativeEnv(recovery.device))
+  await assert.doesNotReject(
+    async () => assert.equal(await upgraded.device.library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true), 'removed'),
+    'a corrupt live record does not prevent removal of the recovery file',
+  )
+  assert.equal(recovery.device.kv.get(reefSceneKey), hidden, 'a corrupt live record keeps the stale-key fish')
+}
+
+{
+  const archive = { ...firstAttempt, sessionId: lessonArchiveId(firstAttempt) }
+  const recovery = await sentFish(boot(), archive)
+  const { library, kv } = recovery.device
+  const scene = kv.get(reefSceneKey)!
+  kv.delete(reefSceneKey)
+  await editDrawing(recovery, { ...archive, strokes: [...archive.strokes, shape] })
+  assert.ok(await library.deleteDrawing(archive.sessionId))
+  const [item] = (await library.readRecentlyDeleted()).items
+  assert.ok(await library.saveNewDrawing({ ...firstAttempt, strokes: [scribble] }))
+  kv.set(reefSceneKey, scene)
+  assert.equal(await library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true), 'removed')
+  assert.ok(await library.readDrawing(attemptId))
+  assert.equal(kv.get(reefSceneKey), scene, 'the active lesson slot can still own an unkeyed archive fish')
+}
+title('Remove for good keeps fish when the owner is live, unreadable, or held by pending work')
+
 {
   const recovery = await sentFish()
   const { library, kv } = recovery.device
@@ -1154,7 +1278,7 @@ for (const where of ['My drawings', 'Recently Deleted'] as const) {
 
 for (const action of ['restore', 'edited restore', 'purge', 'unreadable recovery', 'unreadable drawing', 'corrupt drawing'] as const) {
   const recovery = await sentFish()
-  const { library, kv, files } = recovery.device
+  const { library, kv } = recovery.device
   assert.ok(await library.saveNewDrawing(other))
   assert.ok(await recovery.scene.saveReefSlot(1, await slots(recovery), other, model.snapshotForAppearance((await sanitized(other))!), () => true))
   const before = (await slots(recovery))[1]
@@ -1180,11 +1304,7 @@ for (const action of ['restore', 'edited restore', 'purge', 'unreadable recovery
   } else if (action === 'unreadable drawing') {
     reopened.device.faults.readFails = (uri) => uri === recordRoot + drawingRecordFileName(saved.sessionId)
   } else if (action === 'corrupt drawing') {
-    const primary = recordRoot + drawingRecordFileName(saved.sessionId)
-    files.set(primary, '{invalid')
-    files.delete(primary + '.previous')
-    // A permissive read can fall back to a stale row and miss the hidden fish's drawing.
-    kv.set(previousWork.previousWorkSessionKey(saved.sessionId), JSON.stringify({ ...saved, createdAt: '2000-01-01T00:00:00.000Z' }))
+    corruptLiveRecord(recovery.device, saved)
   }
   const screen = mountScreen(reopened)
   const tree = await screen.load()

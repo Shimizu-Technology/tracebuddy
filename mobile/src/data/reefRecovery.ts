@@ -23,6 +23,17 @@ export function createReefRecovery(
   const keyFor = (source: ReefSource) => `${recentlyDeletedPrefix}${source.revision}.json`
   const sameAttempt = (source: ReefSource, drawing: SavedPracticeSession) =>
     drawing.createdAt === source.createdAt && sameReefDrawing(source, drawing)
+  const readStrict = (id: string) => readDrawing(id, true)
+
+  async function liveDrawingMatches(source: ReefSource, id = source.sessionId) {
+    const live = await readStrict(id)
+    return live !== null && sameAttempt(source, live)
+  }
+
+  async function activeLessonMatches(source: ReefSource) {
+    const parts = lessonArchiveParts(source.sessionId)
+    return parts !== undefined && await liveDrawingMatches(source, `lesson:${parts.lesson.id}`)
+  }
 
   async function belongsToLiveDrawing(source: ReefSource, drawing: SavedPracticeSession) {
     if (source.sessionId === drawing.sessionId) {
@@ -38,15 +49,11 @@ export function createReefRecovery(
     const sentRevision = matchesReefSource(source, identify(drawing, source.sessionId))
     if (source.sessionId === drawing.sessionId && sentRevision) return true
 
-    const readStrict = (id: string) => readDrawing(id, true)
-    const live = await readStrict(source.sessionId)
-    if (live && sameAttempt(source, live)) return false
+    if (await liveDrawingMatches(source)) return false
 
     if (!source.sessionId.startsWith('lesson:')) {
       if (otherCouldOwn) return false
-      const parts = lessonArchiveParts(source.sessionId)
-      const active = parts && await readStrict(`lesson:${parts.lesson.id}`)
-      return !active || !sameAttempt(source, active)
+      return !await activeLessonMatches(source)
     }
 
     // The reef may still point at the lesson slot even though the original drawing moved to an archive.
@@ -54,6 +61,12 @@ export function createReefRecovery(
     if (!archive) return sentRevision || !otherCouldOwn
     const otherWasSent = archive !== 'ambiguous' && matchesReefSource(source, identify(archive, source.sessionId))
     return sentRevision && !otherWasSent
+  }
+
+  async function hasLiveOwner(source: ReefSource) {
+    if (await liveDrawingMatches(source)) return true
+    if (!source.sessionId.startsWith('lesson:')) return activeLessonMatches(source)
+    return await resolveReefArchive(source, await listIds(), readStrict, identify) !== null
   }
 
   async function changeSlot(update: (friend: ReefFriend, other: ReefFriend | null) => Promise<ReefFriend | null>) {
@@ -137,7 +150,10 @@ export function createReefRecovery(
         if (!item.session || !sameAttempt(friend, item.session)) return friend
         const otherCouldOwn = ownershipUncertain || otherItems.some(({ session }) => sameAttempt(friend, session))
         // Resolve a stale key for this removal only. The same write and undo path handles both key forms.
-        if (key) return otherCouldOwn || otherItems.some((kept) => sameKey(kept.key, key)) ? friend : null
+        if (key) {
+          if (otherCouldOwn || otherItems.some((kept) => sameKey(kept.key, key))) return friend
+          return await hasLiveOwner(friend).catch(() => true) ? friend : null
+        }
         return await belongsToRemovedDrawing(friend, item.session, otherCouldOwn).catch(() => false) ? null : friend
       })
     },
