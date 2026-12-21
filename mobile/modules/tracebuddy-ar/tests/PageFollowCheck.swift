@@ -1412,6 +1412,77 @@ struct PageFollowCheck {
     print("Cover owner checks passed: a new showing covered for the old one's Fish, old answers lifting nothing, pages confirmed after newer ones and after following starts, nothing readable after a late hide or start, and a pair from before a turn away and back")
   }
 
+  /// Holds the next pass with the Fish just before its commit decision, until the check lets it go.
+  final class CommitPark: @unchecked Sendable {
+    private let lock = NSLock()
+    private var armed = false
+    let parked = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+    func arm() { lock.withLock { armed = true } }
+    func holdIfArmed() {
+      let hold = lock.withLock {
+        defer { armed = false }
+        return armed
+      }
+      guard hold else { return }
+      parked.signal()
+      expect(resume.wait(timeout: .now() + 5) == .success, "the check releases the parked commit")
+    }
+  }
+
+  /// A Fish encoded before Pause, Unlock, a new run or going to the background, and committed after it, while the
+  /// follow queue is still busy with an earlier report: the run it was drawn for is no longer the one asked for, so it
+  /// never reaches the screen (Codex's re-check 4 on #218).
+  static func stopRaces(device: MTLDevice) {
+    for action in ["Pause", "Unlock", "a new run", "background"] {
+      let park = CommitPark(), barrier = ShowingReadBarrier()
+      let rig = Rig(device: device, showingRead: barrier, beforeFollowCommit: { _ in park.holdIfArmed() })
+      rig.following()
+      let last = rig.lastShown
+      // The first Fish waits for the screen.
+      rig.offer(captured: last + ms(10), at: last + ms(12))
+      expect(rig.screen.count == 1, "\(action): the first Fish waits for the screen")
+      // The second is encoded and parked just before its commit.
+      park.arm()
+      let followed = rig.probe.count(.followed)
+      rig.clock.set(last + ms(14))
+      rig.tracker.next = sheet
+      rig.pipeline.feed.offer(frame(sheet), turn: rig.turn, captured: last + ms(13))
+      expect(park.parked.wait(timeout: .now() + 5) == .success, "\(action): the second Fish is parked before its commit")
+      // The screen drops the first; the follow queue is held on that report while the page stops.
+      barrier.arm()
+      rig.screen.show(at: nil)
+      barrier.whileHeld {
+        switch action {
+        case "Pause":
+          rig.pipeline.feed.close()
+          rig.pipeline.follow(nil)
+        case "Unlock":
+          rig.pipeline.follow(nil)
+        case "a new run":
+          rig.pipeline.follow(rig.request(2))
+        default:
+          rig.pipeline.close(keepLast: traceBuddyUprightKeepsLast(frozen: true, visible: false, page: true, failed: false))
+          rig.pipeline.follow(nil)
+        }
+        park.resume.signal()
+        let deadline = Date().addingTimeInterval(5)
+        while rig.probe.count(.followed) == followed, Date() < deadline { Thread.sleep(forTimeInterval: 0.002) }
+        expect(rig.probe.count(.followed) > followed, "\(action): the parked pass reached its commit decision")
+      }
+      rig.probe.wait(.followTimed, "\(action): the dropped report completed")
+      rig.drain("\(action): every committed pass")
+      rig.pipeline.settle()
+      expect(rig.screen.count == 0, "\(action): no Fish is committed after the page stopped following")
+      // A page that stays open takes its Fish away with a page drawn without it. A closed one draws nothing more: the
+      // view is gone with it.
+      guard action != "background" else { continue }
+      rig.showPlainIfQueued(at: last + ms(14) + rig.refresh)
+      rig.pipeline.settle()
+      expect(!rig.displayedFish, "\(action): no Fish shows once it settles")
+    }
+    print("Stop races passed: a Fish parked before its commit is never committed after Pause, Unlock, a new run or the background")
+  }
+
   // MARK: PR #218 presentation regressions
 
   /// Assertion failures are collected so a single run reports every independent regression.
@@ -1987,6 +2058,7 @@ struct PageFollowCheck {
       faults(device: device)
       coverChecks(device: device)
       ownershipChecks(device: device)
+      stopRaces(device: device)
     } else {
       expect(ProcessInfo.processInfo.environment["TRACEBUDDY_NATIVE_STRICT"] != "1", "no Metal device: the GPU follow checks can't run (TRACEBUDDY_NATIVE_STRICT=1)")
       print("SKIP: follow checks on the GPU: no Metal device on this machine")
