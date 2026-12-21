@@ -1337,6 +1337,17 @@ await test('Clear all that fails partway holds the persisted restore receipt and
   // Restart while the fault still holds: startup retry stays held and refuses settings reads.
   const stillFailing = nativeEnv({ kv: env.kv, files: env.files })
   stillFailing.faults.removeFails = (uri) => uri.startsWith(recordRoot)
+  // #220: a relaunched process starts with local work open, so until startup recovery runs only the marker on
+  // disk holds settings. A receipt write is refused before it makes an epoch, not just before the key write.
+  const epochFile = `${replayRoot}staging/restore-receipt/epoch.txt`
+  stillFailing.files.delete(epochFile)
+  admission.reopenLocalWork()
+  await assert.rejects(stillFailing.native.writePendingRestoreReceipt({
+    scope: 'drawing backups',
+    receipt: { title: 'Drawings restored', detail: 'Added 1 drawing.' },
+  }))
+  assert.equal(stillFailing.files.has(epochFile), false, 'a held Clear all keeps the receipt write from creating an epoch')
+  assert.equal(stillFailing.kv.has(pendingRestoreReceiptKey), false, 'and writes no key')
   const stillFailingApp = await open(stillFailing)
   assert.equal(stillFailingApp.localClearState().phase, 'held')
   await assert.rejects(stillFailing.native.readLocalSetting(pendingRestoreReceiptKey))

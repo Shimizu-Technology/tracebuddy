@@ -1363,8 +1363,24 @@ await round2('pending restore receipt guards: hydration races, entry guards, cle
       assert.deepEqual(stored, { scope, receipt: receiptA })
       const pausedNotice = approval.snapshot()
       assert.equal(pausedNotice.step, 'notice')
+      // 5a2 (#220): closing the result while local work is paused touches no storage, and the clear runs on reopen.
+      let pausedClearCalls = 0
+      removeHook = async (isCurrent) => {
+        pausedClearCalls += 1
+        if (!isCurrent()) return false
+        stored = null
+        return true
+      }
+      localClearAdmission.closeLocalWork(() => undefined)
       approval.cancel(pausedNotice.id)
       await flush()
+      assert.equal(pausedClearCalls, 0, 'a paused clear() never calls clearPendingRestoreReceipt')
+      assert.deepEqual(stored, { scope, receipt: receiptA }, 'the receipt waits for the clear')
+      localClearAdmission.reopenLocalWork()
+      await flush()
+      assert.equal(pausedClearCalls, 1, 'reopenLocalWork -> resume() retries the clear')
+      assert.equal(stored, null)
+      removeHook = undefined
 
       // 5b: writePendingRestoreReceipt returns false while token === receiptToken -> throws so needsPersist retries on resume().
       let returnFalseOnce = true
@@ -1509,6 +1525,212 @@ await round2('pending restore receipt guards: hydration races, entry guards, cle
     } finally {
       unsubscribe()
     }
+  }
+})
+
+await round2('a stalled restore receipt write shows the result after the wait, and a late result never brings back a closed or pre-clear receipt (#220)', async () => {
+  type Persisted = import('../shared/transferApproval').PersistedRestoreReceipt
+  const { receiptWriteWaitMs } = await import('../shared/transferApproval')
+  const scope = 'drawing backups'
+  const receipt = { title: 'Drawings restored', detail: 'Added 1 drawing.' }
+  // tick() uses setTimeout, which is mocked here, so settle microtasks only.
+  const settle = async () => { for (let i = 0; i < 50; i += 1) await Promise.resolve() }
+  assert.ok(receiptWriteWaitMs >= 2_000 && receiptWriteWaitMs < 12_000, 'the wait is a few seconds, shorter than the 12-second handoff wait')
+
+  /** Like the settings queue, every receipt operation runs after the one before it settles. */
+  function device(stored: Persisted | null = null) {
+    let chain: Promise<unknown> = Promise.resolve()
+    const gates: { promise: Promise<void>; resolve: (value: void) => void; fail: boolean }[] = []
+    let writes = 0
+    let clears = 0
+    const run = <T,>(operation: () => Promise<T>) => {
+      const result = chain.then(operation)
+      chain = result.then(() => undefined, () => undefined)
+      return result
+    }
+    return {
+      get stored() { return stored },
+      get writes() { return writes },
+      get clears() { return clears },
+      /** The next write waits until released, then lands or fails. */
+      stall(fail = false) {
+        const gate = { ...deferred<void>(), fail }
+        gates.push(gate)
+        return gate
+      },
+      store: {
+        read: () => run(async () => stored),
+        write: (entry: Persisted) => {
+          writes += 1
+          const gate = gates.shift()
+          return run(async () => {
+            if (gate) {
+              await gate.promise
+              if (gate.fail) throw new Error('storage failed')
+            }
+            stored = entry
+          })
+        },
+        clear: () => {
+          clears += 1
+          return run(async () => { stored = null })
+        },
+      },
+    }
+  }
+
+  async function startRestore(approval: InstanceType<typeof TransferApproval>) {
+    const request = harness('restore', async (commit) => { assert.equal(commit(), true); return receipt }).request
+    assert.equal(approval.start(request, scope), true)
+    const question = approval.snapshot()
+    assert.equal(question.step, 'challenge')
+    await approval.answer(question.id, question.question.answer)
+    const decision = approval.snapshot()
+    assert.equal(decision.step, 'decide')
+    const confirming = approval.confirm(decision.id, decision.decision.item)
+    await settle()
+    return { id: decision.id, confirming }
+  }
+
+  async function restarted(stored: Persisted | null) {
+    const approval = new TransferApproval(() => true, device(stored).store)
+    approval.setScope(scope)
+    await settle()
+    return approval.snapshot().step
+  }
+
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    for (const late of ['lands', 'fails'] as const) {
+      // A stalled write holds the screen only for the wait. Then the result shows and the controls come back.
+      const disk = device()
+      const approval = new TransferApproval(() => true, disk.store)
+      approval.setScope(scope)
+      await settle()
+      const gate = disk.stall(late === 'fails')
+      const { id, confirming } = await startRestore(approval)
+      assert.equal(approval.snapshot().step, 'working', `${late}: the screen waits for the write at first`)
+      assert.equal(approval.isRestoring(), true)
+      mock.timers.tick(receiptWriteWaitMs - 1)
+      await settle()
+      assert.equal(approval.snapshot().step, 'working', `${late}: still waiting just before the limit`)
+      mock.timers.tick(1)
+      await settle()
+      assert.deepEqual(approval.snapshot(), { step: 'notice', id, ...receipt }, `${late}: the result shows once the wait ends`)
+      assert.equal(approval.isRestoring(), false, `${late}: Clear all, backup and restore come back with the result`)
+      assert.equal(disk.stored, null, `${late}: the write is still going`)
+
+      // The write settles while the result is on screen.
+      gate.resolve()
+      await settle()
+      assert.deepEqual(approval.snapshot(), { step: 'notice', id, ...receipt })
+      approval.resume()
+      await settle()
+      if (late === 'lands') {
+        assert.equal(disk.writes, 1, 'a late success settles the write, so nothing writes it again')
+      } else {
+        assert.equal(disk.writes, 2, 'a late failure keeps the write armed for the next resume()')
+      }
+      assert.deepEqual(disk.stored, { scope, receipt }, `${late}: the result is saved for a restart`)
+      assert.equal(await restarted(disk.stored), 'notice', `${late}: a restart before closing shows it`)
+      approval.cancel(id)
+      await settle()
+      assert.equal(disk.stored, null, `${late}: closing erases it`)
+      await confirming
+    }
+
+    for (const late of ['lands', 'fails'] as const) {
+      // The grown-up closes the result while the write is still stalled.
+      const disk = device()
+      const approval = new TransferApproval(() => true, disk.store)
+      approval.setScope(scope)
+      await settle()
+      const gate = disk.stall(late === 'fails')
+      const { id, confirming } = await startRestore(approval)
+      mock.timers.tick(receiptWriteWaitMs)
+      await settle()
+      assert.equal(approval.snapshot().step, 'notice', `${late}: the result shows once the wait ends`)
+      approval.cancel(id)
+      gate.resolve()
+      await confirming
+      await settle()
+      assert.equal(approval.snapshot().step, 'idle', `${late}: a late write does not reopen a closed result`)
+      approval.resume()
+      approval.setScope(null)
+      approval.setScope(scope)
+      await settle()
+      assert.equal(approval.snapshot().step, 'idle', `${late}: nor on the next visit`)
+      assert.equal(disk.writes, 1, `${late}: a closed result is never written again`)
+      assert.equal(disk.stored, null, `${late}: the close erases whatever the late write left`)
+      assert.equal(await restarted(disk.stored), 'idle', `${late}: a restart after closing stays idle`)
+    }
+
+    for (const when of ['during the wait', 'after the result shows'] as const) {
+      // Clear all lands while the write is stalled.
+      const disk = device()
+      const approval = new TransferApproval(() => true, disk.store)
+      approval.setScope(scope)
+      await settle()
+      const gate = disk.stall()
+      const { confirming } = await startRestore(approval)
+      if (when === 'after the result shows') {
+        mock.timers.tick(receiptWriteWaitMs)
+        await settle()
+        assert.equal(approval.snapshot().step, 'notice', 'the result shows once the wait ends')
+      }
+      approval.clear()
+      assert.equal(approval.snapshot().step, 'idle')
+      gate.resolve()
+      await settle()
+      mock.timers.tick(receiptWriteWaitMs)
+      await confirming
+      await settle()
+      assert.equal(approval.snapshot().step, 'idle', `${when}: a result from before Clear all never shows`)
+      assert.equal(approval.isRestoring(), false, `${when}: the controls come back`)
+      approval.resume()
+      approval.setScope(null)
+      approval.setScope(scope)
+      await settle()
+      assert.equal(approval.snapshot().step, 'idle', `${when}: nor on the next visit`)
+      assert.equal(disk.writes, 1, `${when}: nothing writes the old result again`)
+      assert.equal(disk.stored, null, `${when}: Clear all erases what the late write left`)
+      assert.equal(await restarted(disk.stored), 'idle', `${when}: a restart after Clear all stays idle`)
+    }
+
+    {
+      // #220 nit: an older clear that succeeds after a newer one failed leaves the newer retry armed.
+      let failNext = false
+      const first = deferred<void>()
+      let calls = 0
+      let stored: Persisted | null = { scope, receipt }
+      const approval = new TransferApproval(() => true, {
+        read: async () => stored,
+        write: async (entry) => { stored = entry },
+        clear: async () => {
+          calls += 1
+          if (calls === 1) { await first.promise; stored = null; return }
+          if (failNext) { failNext = false; throw new Error('storage failed') }
+          stored = null
+        },
+      })
+      approval.setScope(scope)
+      await settle()
+      const shown = approval.snapshot()
+      assert.equal(shown.step, 'notice')
+      approval.cancel(shown.id) // First clear, held open.
+      failNext = true
+      approval.clear() // Second clear fails.
+      await settle()
+      first.resolve()
+      await settle()
+      stored = { scope, receipt } // Model a key the failed clear left behind.
+      approval.resume()
+      await settle()
+      assert.equal(calls, 3, 'the failed newer clear is retried even though the older one succeeded')
+      assert.equal(stored, null)
+    }
+  } finally {
+    mock.timers.reset()
   }
 })
 

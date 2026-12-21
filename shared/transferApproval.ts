@@ -43,6 +43,10 @@ const labels = {
   download: ['Getting the file ready…', 'Getting the file ready to download…'],
 }
 const transferWaitMs = 12_000
+// The receipt write is one small setting and one tiny file, so it normally lands in well under a second.
+// Past this, the restore has finished: show the result and let the write keep going. 5 seconds is long
+// enough for a slow device, and short of the 12-second wait above that a hanging handoff gets.
+export const receiptWriteWaitMs = 5_000
 const workingExits = {
   backup: { label: 'Close', detail: 'Sharing didn’t finish. You can close this.' },
   restore: { label: 'Leave', detail: 'The restore is taking longer than usual. You can leave while it keeps going. Reopen and unlock Grown-ups to see the result.' },
@@ -75,7 +79,6 @@ export class TransferApproval {
   private pendingRestore: { id: number; scope: string; receipt: TransferReceipt; dismissedVisit: number | null } | null = null
   private receiptVersion = 0
   private persistAttempt = 0
-  private clearAttempt = 0
   private hydrated = false
   private hydrating: Promise<void> | null = null
   private needsPersist: { version: number; attempt: number; entry: PersistedRestoreReceipt } | null = null
@@ -139,9 +142,20 @@ export class TransferApproval {
     )
   }
 
+  /** A stalled storage write must not hold the restore screen. A late result only settles its own attempt. */
+  private persistWithinWait(version: number, entry: PersistedRestoreReceipt): Promise<void> {
+    return new Promise((done) => {
+      const timer = setTimeout(done, receiptWriteWaitMs)
+      void this.persistReceipt(version, entry).then(() => {
+        clearTimeout(timer)
+        done()
+      })
+    })
+  }
+
   private dropPersistedReceipt() {
+    // finish() also moves receiptVersion, so a clear can only settle the version it was started for.
     const version = ++this.receiptVersion
-    const attempt = ++this.clearAttempt
     this.needsPersist = null
     this.hydrated = true
     if (!this.receiptStore) {
@@ -151,7 +165,7 @@ export class TransferApproval {
     this.needsClear = true
     void Promise.resolve(this.receiptStore.clear()).then(
       () => {
-        if (this.clearAttempt === attempt && this.receiptVersion === version) this.needsClear = false
+        if (this.receiptVersion === version) this.needsClear = false
       },
       () => {
         if (this.receiptVersion === version) this.needsClear = true
@@ -305,7 +319,7 @@ export class TransferApproval {
         if (receipt && clearVersion === this.clearVersion) {
           const version = ++this.receiptVersion
           this.hydrated = true
-          if (this.receiptStore) await this.persistReceipt(version, { scope, receipt })
+          if (this.receiptStore) await this.persistWithinWait(version, { scope, receipt })
           if (clearVersion !== this.clearVersion) {
             this.restoring = false
             this.notify()
