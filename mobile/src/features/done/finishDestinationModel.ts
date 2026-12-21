@@ -142,7 +142,7 @@ export const savedToMyDrawingsDetail = 'Find it anytime in My drawings.'
 export const savedToMyDrawingsAnnouncement = 'Saved to My drawings.'
 
 export const savedDrawingOnlyText = 'Drawing saved'
-export const savedDrawingOnlyDetail = 'Your drawing is safe here. Refresh My drawings if you don’t see it yet.'
+export const savedDrawingOnlyDetail = 'If it isn’t in My drawings yet, tap Try again there.'
 export const savedDrawingOnlyAnnouncement = 'Drawing saved.'
 
 /**

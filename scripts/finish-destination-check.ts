@@ -48,7 +48,10 @@ import {
   strokesOf,
 } from './native-draw-save-fixtures.ts'
 import { legacyPracticeAutosavePrefix } from '../mobile/src/data/storageKeys.ts'
+import { lessonRestoreOperationPrefix } from '../mobile/src/data/lessonRestoreReplay.ts'
+import { safeReplayOperationId } from '../mobile/src/data/libraryReplay.ts'
 import { createHookRuntime, loadHookModule } from './paper-hook-harness.ts'
+import { nativeEnv, replayRoot } from './native-storage-fakes.ts'
 
 const passed: string[] = []
 const failed: string[] = []
@@ -750,7 +753,7 @@ await check('DoneSheet places the optional reef action below the confirmed save 
   const saved = { ...blank(), sessionId: 'reef-done' }
   const read = deferred<SavedPracticeSession>()
   const sheet = mountDoneSheet({ sessionId: saved.sessionId, reefEnabled: true, readDrawing: () => read.promise })
-  assert.ok(!walkTree(sheet.renderShell()).some((node) => node.type === 'SendToReefButton'))
+  assert.ok(!walkTree(sheet.renderShell()).some((node) => node.type === 'SendToReefButton'), 'loading shell hides SendToReefButton')
   read.resolve(saved)
   await settle(10)
   const nodes = walkTree(sheet.renderKeepsake())
@@ -985,7 +988,10 @@ await check('stamp failure keeps the saved drawing intact and offers inline Retr
   nodes = walkTree(sheet.renderKeepsake())
   const retryBtn = nodes.find((n) => n.type === 'Button' && n.props.label === 'Try again')
   assert.ok(retryBtn, 'failed stamp shows inline Try again button')
-  assert.ok(nodes.some((n) => n.type === 'Text' && String(n.props.children).includes('Your drawing is still saved in My drawings')))
+  assert.ok(
+    nodes.some((n) => n.type === 'Text' && String(n.props.children).includes('Your drawing is still saved in My drawings')),
+    'failed stamp detail confirms drawing is still saved in My drawings',
+  )
   const expectedAddFail = stampFailureFeedback('failed', 'star')
   assert.ok(
     sheet.announced.includes(`${expectedAddFail.title} ${expectedAddFail.detail}`),
@@ -1010,7 +1016,7 @@ await check('stamp failure keeps the saved drawing intact and offers inline Retr
 
   // Save result announcement happened once; stamp retry did not re-announce "Saved to My drawings."
   assert.equal(sheet.announced.filter((msg) => msg === savedToMyDrawingsAnnouncement).length, 1)
-  assert.ok(sheet.announced.includes('Star stamp added.'))
+  assert.ok(sheet.announced.includes('Star stamp added.'), 'announces added stamp')
 
   // Failed stamp removal uses removal wording and announces via VoiceOver.
   failStampWrite = true
@@ -1049,9 +1055,9 @@ await check('stamp failure keeps the saved drawing intact and offers inline Retr
   assert.equal(stampFailureFeedback('deleted', 'star').canRetry, false)
   assert.equal(stampFailureFeedback('changed', 'star').canRetry, false)
   assert.equal(stampFailureFeedback('failed', 'star').canRetry, true)
-  assert.ok(stampFailureFeedback('deleted', 'star', 'remove').detail.includes('The stamp was not removed.'))
-  assert.ok(stampFailureFeedback('deleted', 'star', 'remove').detail.includes('Go back to My drawings to pick another picture.'))
-  assert.ok(stampFailureFeedback('changed', 'star', 'remove').detail.includes('The stamp was not removed.'))
+  assert.ok(stampFailureFeedback('deleted', 'star', 'remove').detail.includes('The stamp was not removed.'), 'deleted stamp removal names remove')
+  assert.ok(stampFailureFeedback('deleted', 'star', 'remove').detail.includes('Go back to My drawings to pick another picture.'), 'deleted stamp removal names My drawings')
+  assert.ok(stampFailureFeedback('changed', 'star', 'remove').detail.includes('The stamp was not removed.'), 'changed stamp removal names remove')
 
   // Remounting after a successful stamp does not re-animate or re-announce "Saved to My drawings."
   const announcementsBeforeRemount = sheet.announced.length
@@ -1196,30 +1202,70 @@ await check('DoneSheet distinguishes saved from listed in My drawings when an un
     isDrawingListedInGallery: (id) => library.isDrawingListedInGallery(id),
     saveDrawing: async () => { throw new Error('Storage busy') },
   })
-  heldSheet.renderShell()
-  await settle(10)
-  const heldNodes = walkTree(heldSheet.renderKeepsake())
-  assert.ok(heldNodes.some((n) => n.type === 'Text' && n.props.children === savedDrawingOnlyText), 'shows Drawing saved state')
-  assert.ok(heldNodes.some((n) => n.type === 'Text' && n.props.children === savedDrawingOnlyDetail), 'explains refresh My drawings')
-  assert.equal(heldNodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText), false, 'does not promise Saved to My drawings while held')
-  assert.equal(heldSheet.timings.length, 0, 'does not run My drawings fly-in animation while held')
-  assert.deepEqual(heldSheet.announcedWithOptions, [{ text: savedDrawingOnlyAnnouncement, options: { queue: true } }])
+  try {
+    heldSheet.renderShell()
+    await settle(10)
+    const heldNodes = walkTree(heldSheet.renderKeepsake())
+    assert.ok(heldNodes.some((n) => n.type === 'Text' && n.props.children === savedDrawingOnlyText), 'shows Drawing saved state')
+    assert.ok(heldNodes.some((n) => n.type === 'Text' && n.props.children === savedDrawingOnlyDetail), 'points to Try again in My drawings')
+    assert.match(savedDrawingOnlyDetail, /Try again/, 'saved-only detail names the real Try again control in My drawings')
+    assert.equal(heldNodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText), false, 'does not promise Saved to My drawings while held')
+    assert.equal(heldSheet.timings.length, 0, 'does not run My drawings fly-in animation while held')
+    assert.deepEqual(heldSheet.announcedWithOptions, [{ text: savedDrawingOnlyAnnouncement, options: { queue: true } }])
 
-  // Stamp failure in saved-only state also avoids claiming the drawing is in My drawings.
-  const starBtn = heldNodes.find((n) => n.type === 'PressTarget' && n.props.accessibilityLabel === 'Star stamp')!
-  ;(starBtn.props.onPress as () => void)()
-  await settle(16)
-  const heldAfterFail = walkTree(heldSheet.renderKeepsake())
-  assert.ok(heldAfterFail.some((n) => n.type === 'Text' && String(n.props.children).includes('Your drawing is still saved. Try adding the stamp again.')))
-  assert.equal(heldAfterFail.some((n) => n.type === 'Text' && String(n.props.children).includes('still saved in My drawings')), false)
-  heldSheet.unmount()
+    // Stamp failure in saved-only state also avoids claiming the drawing is in My drawings.
+    const starBtn = heldNodes.find((n) => n.type === 'PressTarget' && n.props.accessibilityLabel === 'Star stamp')!
+    ;(starBtn.props.onPress as () => void)()
+    await settle(16)
+    const heldAfterFail = walkTree(heldSheet.renderKeepsake())
+    assert.ok(
+      heldAfterFail.some((n) => n.type === 'Text' && String(n.props.children).includes('Your drawing is still saved. Try adding the stamp again.')),
+      'saved-only stamp retry copy omits in My drawings',
+    )
+    assert.equal(
+      heldAfterFail.some((n) => n.type === 'Text' && String(n.props.children).includes('still saved in My drawings')),
+      false,
+      'saved-only stamp retry copy never claims in My drawings',
+    )
+  } finally {
+    heldSheet.unmount()
+  }
 
-  // Once the legacy row is readable and retired by migration, My drawings lists it and DoneSheet shows "Saved to My drawings".
+  // Case B (Low A): a readable legacy row that the next gallery load will migrate cleanly is NOT held.
   legacyReadFails = false
+  assert.equal(await library.isDrawingListedInGallery(legacyId), true, 'readable legacy row ready for migration is reported as listed')
+  const migratableLegacy: SavedPracticeSession = {
+    ...published,
+    finishedAt: '2026-12-20T12:03:00.000Z',
+    updatedAt: '2026-12-20T12:03:00.000Z',
+  }
+  const migratableSheet = mountDoneSheet({
+    sessionId: legacyId,
+    reduceMotion: false,
+    readDrawing: async () => migratableLegacy,
+    isDrawingListedInGallery: (id) => library.isDrawingListedInGallery(id),
+  })
+  try {
+    migratableSheet.renderShell()
+    await settle(10)
+    const migratableNodes = walkTree(migratableSheet.renderKeepsake())
+    assert.ok(migratableNodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText), 'readable migratable legacy row shows Saved to My drawings')
+    assert.equal(migratableSheet.timings.length, 1, 'readable migratable legacy row runs fly-in animation')
+  } finally {
+    migratableSheet.unmount()
+  }
+
+  // Verify the next gallery load indeed migrates and lists legacy-cat.
   const listedAfter = await storage.loadPreviousWorkSessionsWithLegacyMigration({ width: 390, height: 844 })
-  assert.deepEqual(listedAfter.map((s) => s.sessionId), [legacyId], 'gallery lists legacy-cat once legacy row is retired')
+  assert.deepEqual(listedAfter.map((s) => s.sessionId), [legacyId], 'gallery lists legacy-cat once legacy row is migrated')
   assert.equal(await library.isDrawingListedInGallery(legacyId), true)
 
+  // Case C (Low A): a legacy row that reads cleanly but fails to parse is kept without holding healthy drawings,
+  // so My drawings lists legacy-cat and DoneSheet shows "Saved to My drawings".
+  await baseRows.setItem(legacyKey, '{not-valid-json')
+  const listedWithCorruptRow = await storage.loadPreviousWorkSessionsWithLegacyMigration({ width: 390, height: 844 })
+  assert.deepEqual(listedWithCorruptRow.map((s) => s.sessionId), [legacyId], 'gallery lists legacy-cat alongside an unparseable legacy row')
+  assert.equal(await library.isDrawingListedInGallery(legacyId), true, 'unparseable legacy row does not mark legacy-cat saved-only')
   const newerLegacy: SavedPracticeSession = {
     ...published,
     finishedAt: '2026-12-20T12:05:00.000Z',
@@ -1231,13 +1277,86 @@ await check('DoneSheet distinguishes saved from listed in My drawings when an un
     readDrawing: async () => newerLegacy,
     isDrawingListedInGallery: (id) => library.isDrawingListedInGallery(id),
   })
-  listedSheet.renderShell()
-  await settle(10)
-  const listedNodes = walkTree(listedSheet.renderKeepsake())
-  assert.ok(listedNodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText), 'shows Saved to My drawings once listed')
-  assert.equal(listedSheet.timings.length, 1, 'runs My drawings fly-in animation once listed')
-  assert.deepEqual(listedSheet.announcedWithOptions, [{ text: savedToMyDrawingsAnnouncement, options: { queue: true } }])
-  listedSheet.unmount()
+  try {
+    listedSheet.renderShell()
+    await settle(10)
+    const listedNodes = walkTree(listedSheet.renderKeepsake())
+    assert.ok(listedNodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText), 'shows Saved to My drawings alongside unparseable legacy row')
+    assert.equal(listedSheet.timings.length, 1, 'runs My drawings fly-in animation when listed')
+    assert.deepEqual(listedSheet.announcedWithOptions, [{ text: savedToMyDrawingsAnnouncement, options: { queue: true } }])
+  } finally {
+    listedSheet.unmount()
+  }
+
+  // Case D (Low A): a pending replay barrier holds legacy-cat even when its own legacy row is readable (or unparseable),
+  // and a global replay barrier (barrier.all) holds it even with no legacy row at all.
+  {
+    const env = nativeEnv()
+    const envLegacy: SavedPracticeSession = {
+      ...blank(),
+      sessionId: legacyId,
+      finishedAt: '2026-12-20T12:10:00.000Z',
+      updatedAt: '2026-12-20T12:10:00.000Z',
+    }
+    assert.equal(await env.library.saveNewDrawing(envLegacy), true)
+    // Add a readable legacy row for legacy-cat AND an unrelated damaged lesson-restore intent (sets barrier.pending without blocking legacy-cat reads).
+    env.kv.set(legacyKey, JSON.stringify({ drawingId: 'cat', drawingName: 'Cat', strokes: [{ path: 'M 1 1 L 2 2', width: 9, color: '#18243A', opacity: 1, mode: 'draw' }] }))
+    const otherOpId = safeReplayOperationId(lessonRestoreOperationPrefix, 'bird')
+    env.files.set(`${replayRoot}intents/${otherOpId}.json`, '{damaged-intent')
+    env.files.set(`${replayRoot}staging/${otherOpId}/input.json`, JSON.stringify({ kind: 'lesson-restore', lessonId: 'bird' }))
+
+    assert.ok(await env.library.readDrawing(legacyId), 'per-ID read still succeeds while unrelated lesson-restore barrier is pending')
+    assert.deepEqual(await env.galleryDrawings(), [], 'gallery holds legacy-cat because barrier.pending blocks legacy migration')
+    assert.equal(await env.library.isDrawingListedInGallery(legacyId), false, 'isDrawingListedInGallery reports false under pending replay barrier')
+
+    const barrierSheet = mountDoneSheet({
+      sessionId: legacyId,
+      reduceMotion: false,
+      readDrawing: (id) => env.library.readDrawing(id),
+      isDrawingListedInGallery: (id) => env.library.isDrawingListedInGallery(id),
+    })
+    try {
+      barrierSheet.renderShell()
+      await settle(10)
+      const barrierNodes = walkTree(barrierSheet.renderKeepsake())
+      assert.ok(barrierNodes.some((n) => n.type === 'Text' && n.props.children === savedDrawingOnlyText), 'shows Drawing saved when pending replay barrier holds legacy-cat')
+      assert.equal(barrierNodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText), false, 'does not show Saved to My drawings under pending replay barrier')
+    } finally {
+      barrierSheet.unmount()
+    }
+
+    // Remove legacy row so only a global barrier.all (damaged unknown intent) remains: still held.
+    env.kv.delete(legacyKey)
+    env.files.delete(`${replayRoot}intents/${otherOpId}.json`)
+    env.files.delete(`${replayRoot}staging/${otherOpId}/input.json`)
+    env.files.set(`${replayRoot}intents/unknown-damaged-op.json`, '{damaged-global-barrier')
+    assert.equal(await env.library.isDrawingListedInGallery(legacyId), false, 'isDrawingListedInGallery reports false under global barrier.all')
+  }
+
+  // Case E (Nit D): non-legacy IDs short-circuit before queueing, so DoneSheet never waits behind an unrelated long write.
+  {
+    const { io: fastIo } = createDisk()
+    const { library: fastLib, storage: fastStorage } = openLibrary(fastIo)
+    const blockWrite = deferred()
+    const startedWrite = deferred()
+    const longWrite = fastStorage.queuePreviousWorkWrite(async () => {
+      startedWrite.resolve()
+      await blockWrite.promise
+    })
+    await startedWrite.promise
+
+    let settled = false
+    const listedPromise = fastLib.isDrawingListedInGallery('work-non-legacy-1').then((value) => {
+      settled = true
+      return value
+    })
+    await settle(4)
+    assert.equal(settled, true, 'non-legacy isDrawingListedInGallery resolves immediately without waiting for an unrelated queued write')
+    assert.equal(await listedPromise, true)
+
+    blockWrite.resolve()
+    await longWrite
+  }
 })
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -1287,8 +1406,8 @@ await check('DoneSheet loading, missing (deleted), unreadable and failed read st
     readDrawing: async () => { await pendingRead.promise; return null },
   })
   const loadingNodes = walkTree(loadingSheet.renderShell())
-  assert.ok(loadingNodes.some((n) => n.type === 'View' && n.props.accessibilityRole === 'progressbar'))
-  assert.ok(loadingNodes.some((n) => n.type === 'Text' && n.props.children === 'Loading drawing…'))
+  assert.ok(loadingNodes.some((n) => n.type === 'View' && n.props.accessibilityRole === 'progressbar'), 'loading renders progressbar')
+  assert.ok(loadingNodes.some((n) => n.type === 'Text' && n.props.children === 'Loading drawing…'), 'loading renders Loading drawing…')
   assert.deepEqual(loadingSheet.announced, [], 'loading does not announce Saved to My drawings')
   pendingRead.resolve()
   loadingSheet.unmount()
@@ -1301,9 +1420,9 @@ await check('DoneSheet loading, missing (deleted), unreadable and failed read st
   missingSheet.renderShell()
   await settle(10)
   const missingNodes = walkTree(missingSheet.renderShell())
-  assert.ok(missingNodes.some((n) => n.type === 'Text' && String(n.props.children).includes('isn’t here anymore')))
+  assert.ok(missingNodes.some((n) => n.type === 'Text' && String(n.props.children).includes('isn’t here anymore')), 'missing renders missing title')
   assert.equal(missingNodes.find((n) => n.type === 'Button' && n.props.label === 'Try again'), undefined, 'deleted drawing offers no Try again')
-  assert.ok(missingNodes.find((n) => n.type === 'Button' && n.props.label === 'Go back'))
+  assert.ok(missingNodes.find((n) => n.type === 'Button' && n.props.label === 'Go back'), 'missing offers Go back')
   assert.deepEqual(missingSheet.announced, [], 'missing drawing never announces Saved to My drawings')
   missingSheet.unmount()
 
@@ -1323,7 +1442,7 @@ await check('DoneSheet loading, missing (deleted), unreadable and failed read st
   let failedNodes = walkTree(failedSheet.renderShell())
   const retryReadBtn = failedNodes.find((n) => n.type === 'Button' && n.props.label === 'Try again')
   assert.ok(retryReadBtn, 'failed read offers Try again')
-  assert.ok(failedNodes.find((n) => n.type === 'Button' && n.props.label === 'Keep drawing'))
+  assert.ok(failedNodes.find((n) => n.type === 'Button' && n.props.label === 'Keep drawing'), 'failed read offers Keep drawing')
   assert.deepEqual(failedSheet.announced, [], 'failed read never announces Saved to My drawings')
 
   shouldFail = false
@@ -1331,7 +1450,7 @@ await check('DoneSheet loading, missing (deleted), unreadable and failed read st
   failedSheet.renderShell()
   await settle(10)
   failedNodes = walkTree(failedSheet.renderKeepsake())
-  assert.ok(failedNodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText))
+  assert.ok(failedNodes.some((n) => n.type === 'Text' && n.props.children === savedToMyDrawingsText), 'retrying failed read loads Saved to My drawings')
   assert.deepEqual(failedSheet.announced, [savedToMyDrawingsAnnouncement])
   failedSheet.unmount()
 
@@ -1343,8 +1462,8 @@ await check('DoneSheet loading, missing (deleted), unreadable and failed read st
   unreadableSheet.renderShell()
   await settle(10)
   const unreadableNodes = walkTree(unreadableSheet.renderShell())
-  assert.ok(unreadableNodes.some((n) => n.type === 'Text' && n.props.children === 'This drawing couldn’t open.'))
-  assert.ok(unreadableNodes.find((n) => n.type === 'Button' && n.props.label === 'Try again'))
+  assert.ok(unreadableNodes.some((n) => n.type === 'Text' && n.props.children === 'This drawing couldn’t open.'), 'unreadable renders distinct title')
+  assert.ok(unreadableNodes.find((n) => n.type === 'Button' && n.props.label === 'Try again'), 'unreadable offers Try again')
   unreadableSheet.unmount()
 })
 
