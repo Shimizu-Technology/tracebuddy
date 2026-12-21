@@ -4,13 +4,13 @@ import { matchesReefSource, parseScene, reefSlotIndexes, resolveReefArchive, sam
 import type { ReefFriend, ReefSource } from './reefSceneRecord'
 import { reefSceneKey } from './storageKeys'
 
-type RecoveryItem = { key: string; session?: SavedPracticeSession }
+type RecoveryItem = { key: string; session: SavedPracticeSession }
 type ReefRecoveryStorage = {
   getItem: (key: string) => Promise<string | null>
   setItem: (key: string, value: string) => Promise<void>
 }
 
-/** Called inside the library queue, at the durable Recently Deleted boundaries. */
+/** Manages hidden reef slots and their recovery keys inside the library queue. */
 export function createReefRecovery(
   storage: ReefRecoveryStorage,
   signature: (session: SavedPracticeSession) => string,
@@ -64,7 +64,7 @@ export function createReefRecovery(
   }
 
   return {
-    async hide(item: { key: string; session: SavedPracticeSession }) {
+    async hide(item: RecoveryItem) {
       await changeSlot(async (friend) => friend.recoveryKey || !await belongsTo(friend, item.session, false)
         ? friend : { ...friend, noticed: undefined, recoveryKey: item.key })
     },
@@ -75,27 +75,43 @@ export function createReefRecovery(
       })
     },
     /** An older build may return or remove the drawing without touching its hidden reef slot. */
-    async reconcile(readRecoveryKeys: () => Promise<string[]>, readDrawings: () => Promise<SavedPracticeSession[]>) {
-      let keys: string[] | undefined
+    async reconcile(readRecoveryItems: () => Promise<RecoveryItem[]>, readDrawings: () => Promise<SavedPracticeSession[]>) {
+      let kept: RecoveryItem[] | undefined
       let gallery: SavedPracticeSession[] | undefined
+      let edited = false
       await changeSlot(async (friend, other) => {
         const key = friend.recoveryKey
         if (!key) return friend
-        keys ??= await readRecoveryKeys()
-        if (keys.some((kept) => sameKey(kept, key))) return friend
+        kept ??= await readRecoveryItems()
+        if (kept.some((item) => sameKey(item.key, key))) return friend
+
+        // A drawing edited and deleted again on an older build gets a different recovery key.
+        const matchesDrawing = (drawing: SavedPracticeSession) => drawing.createdAt === friend.createdAt && sameReefDrawing(friend, drawing)
+        const deletedAgain = kept.filter(({ session }) => matchesDrawing(session))
+        if (deletedAgain.length === 1) return { ...friend, recoveryKey: deletedAgain[0].key }
+        if (deletedAgain.length > 1) return friend
 
         gallery ??= await readDrawings()
-        const candidates = gallery.filter((drawing) => drawing.createdAt === friend.createdAt && sameReefDrawing(friend, drawing))
+        const candidates = gallery.filter(matchesDrawing)
         if (!candidates.length) return null
         const restored = candidates.filter((drawing) =>
           sameKey(keyFor(identify(drawing)), key)
           || (drawing.sessionId !== friend.sessionId
             && (sameKey(keyFor(identify(drawing, friend.sessionId)), key)
               || sameKey(keyFor(identify({ ...drawing, updatedAt: friend.updatedAt }, friend.sessionId)), key))))
-        return restored.length === 1 ? restoredFriend(friend, other, restored[0]) : friend
+        const matches = restored.length ? restored : candidates
+        if (matches.length !== 1) return friend
+        const drawing = matches[0]
+        const active = restoredFriend(friend, other, drawing)
+        if (active?.snapshot && !restored.length) {
+          edited = true
+          return { ...active, noticed: identify(drawing, active.sessionId).revision }
+        }
+        return active
       })
+      return edited
     },
-    async purge(item: RecoveryItem) {
+    async purge(item: RecoveryItem | { key: string; session?: never }) {
       return changeSlot(async (friend) => {
         if (friend.recoveryKey) return sameKey(friend.recoveryKey, item.key) ? null : friend
         return item.session && await belongsTo(friend, item.session, true) ? null : friend

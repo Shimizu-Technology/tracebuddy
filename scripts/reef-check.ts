@@ -992,9 +992,88 @@ async function sentFish(booted = boot(), drawing = saved) {
   return booted
 }
 
-for (const action of ['restore', 'purge', 'unreadable recovery', 'unreadable drawing'] as const) {
+{
   const recovery = await sentFish()
   const { library, kv } = recovery.device
+  assert.ok(await library.deleteDrawing(saved.sessionId))
+  const [removed] = (await library.readRecentlyDeleted()).items
+  const hidden = kv.get(reefSceneKey)!
+  kv.delete(reefSceneKey)
+  assert.equal(await library.restoreDeletedDrawing(removed.key), 'restored')
+  await editDrawing(recovery, { ...saved, strokes: [...saved.strokes, shape] })
+  assert.ok(await library.deleteDrawing(saved.sessionId))
+  const [deletedAgain] = (await library.readRecentlyDeleted()).items
+  assert.notEqual(deletedAgain.key, removed.key)
+  kv.set(reefSceneKey, hidden)
+
+  const upgraded = boot(nativeEnv(recovery.device))
+  const whileDeleted = mountScreen(upgraded)
+  assert.equal(swimmers(await whileDeleted.load()).length, 0)
+  const [rebound] = await slots(upgraded)
+  assert.equal(rebound?.recoveryKey, deletedAgain.key, 'an older build’s edit and re-delete rebind the hidden fish')
+  assert.deepEqual(rebound?.snapshot, reefSceneRecord.parseScene(hidden).slots[0]?.snapshot, 'rebind keeps the approved marks')
+  whileDeleted.unmount()
+  assert.equal(await upgraded.device.library.restoreDeletedDrawing(deletedAgain.key), 'restored')
+  const afterRestore = mountScreen(upgraded)
+  originalMark(await afterRestore.load())
+  afterRestore.unmount()
+}
+
+{
+  const recovery = await sentFish()
+  const { library, kv, files } = recovery.device
+  assert.ok(await library.deleteDrawing(saved.sessionId))
+  const [item] = (await library.readRecentlyDeleted()).items
+  const hidden = kv.get(reefSceneKey)!
+  const path = replayRoot + 'repair/' + item.key
+  files.set(path.replace(/\.json$/, '.again.json'), files.get(path)!)
+  files.delete(path)
+  const upgraded = boot(nativeEnv(recovery.device))
+  assert.equal((await upgraded.device.library.readRecentlyDeleted()).items[0].key, item.key.replace(/\.json$/, '.again.json'))
+  assert.equal((await slots(upgraded))[0]?.recoveryKey, item.key, 'the alternate recovery file name still holds the same hidden fish')
+  assert.equal(kv.get(reefSceneKey), hidden)
+}
+
+{
+  const recovery = await sentFish()
+  const { library, kv } = recovery.device
+  assert.ok(await library.deleteDrawing(saved.sessionId))
+  const [item] = (await library.readRecentlyDeleted()).items
+  const hidden = JSON.parse(kv.get(reefSceneKey)!)
+  hidden.slots[1] = hidden.slots[0]
+  kv.delete(reefSceneKey)
+  assert.equal(await library.restoreDeletedDrawing(item.key), 'restored')
+  kv.set(reefSceneKey, JSON.stringify(hidden))
+  const upgraded = boot(nativeEnv(recovery.device))
+  await slots(upgraded)
+  const after = JSON.parse(kv.get(reefSceneKey)!).slots
+  assert.equal(after[0].sessionId, saved.sessionId)
+  assert.equal(after[1], null, 'the second hidden slot sees the fish already brought back in the first slot')
+}
+
+for (const where of ['My drawings', 'Recently Deleted'] as const) {
+  const recovery = await sentFish(boot(), firstAttempt)
+  const { library, kv } = recovery.device
+  assert.ok(await library.deleteDrawing(attemptId))
+  const [item] = (await library.readRecentlyDeleted()).items
+  const hidden = kv.get(reefSceneKey)!
+  kv.delete(reefSceneKey)
+  assert.equal(await library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true), 'removed')
+  for (const [index, stroke] of [shape, scribble].entries()) {
+    const drawing = { ...firstAttempt, strokes: [stroke], updatedAt: new Date(Date.parse(firstAttempt.updatedAt) + index).toISOString() }
+    const archive = { ...drawing, sessionId: lessonArchiveId(drawing) }
+    assert.ok(await library.saveNewDrawing(archive))
+    if (where === 'Recently Deleted') assert.ok(await library.deleteDrawing(archive.sessionId))
+  }
+  kv.set(reefSceneKey, hidden)
+  const upgraded = boot(nativeEnv(recovery.device))
+  assert.equal((await slots(upgraded))[0]?.recoveryKey, item.key)
+  assert.equal(kv.get(reefSceneKey), hidden, `two plausible lesson archives in ${where} leave the slot unchanged`)
+}
+
+for (const action of ['restore', 'edited restore', 'purge', 'unreadable recovery', 'unreadable drawing', 'corrupt drawing'] as const) {
+  const recovery = await sentFish()
+  const { library, kv, files } = recovery.device
   assert.ok(await library.saveNewDrawing(other))
   assert.ok(await recovery.scene.saveReefSlot(1, await slots(recovery), other, model.snapshotForAppearance((await sanitized(other))!), () => true))
   const before = (await slots(recovery))[1]
@@ -1005,8 +1084,11 @@ for (const action of ['restore', 'purge', 'unreadable recovery', 'unreadable dra
 
   // The older build performs drawing recovery while its reef reader leaves v3 alone.
   kv.delete(reefSceneKey)
-  if (action === 'restore' || action === 'unreadable drawing') {
+  if (action === 'restore' || action === 'edited restore' || action === 'unreadable drawing' || action === 'corrupt drawing') {
     assert.equal(await library.restoreDeletedDrawing(item.key), 'restored')
+    if (action === 'edited restore') {
+      await editDrawing(recovery, { ...saved, strokes: [shape], updatedAt: new Date(Date.parse(saved.updatedAt) + 1000).toISOString() })
+    }
   } else if (action === 'purge') {
     assert.equal(await library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true), 'removed')
   }
@@ -1016,13 +1098,26 @@ for (const action of ['restore', 'purge', 'unreadable recovery', 'unreadable dra
     reopened.device.faults.readFails = (uri) => uri === replayRoot + 'repair/' + item.key
   } else if (action === 'unreadable drawing') {
     reopened.device.faults.readFails = (uri) => uri === recordRoot + drawingRecordFileName(saved.sessionId)
+  } else if (action === 'corrupt drawing') {
+    const primary = recordRoot + drawingRecordFileName(saved.sessionId)
+    files.set(primary, '{invalid')
+    files.delete(primary + '.previous')
+    // A permissive read can fall back to a stale row and miss the hidden fish's drawing.
+    kv.set(previousWork.previousWorkSessionKey(saved.sessionId), JSON.stringify({ ...saved, createdAt: '2000-01-01T00:00:00.000Z' }))
   }
   const screen = mountScreen(reopened)
   const tree = await screen.load()
-  if (action === 'restore') {
+  if (action === 'restore' || action === 'edited restore') {
     originalMark(tree)
     assert.equal(swimmers(tree).length, 2)
     assert.equal(JSON.parse(kv.get(reefSceneKey)!).version, 2)
+    if (action === 'edited restore') {
+      assert.ok(message(tree, 'Your drawing changed. Your fish kept its old look.'), 'an edited rollback restore announces the kept look')
+      assert.ok(!findControl(tree, 'Update'))
+      const again = mountScreen(reopened)
+      assert.ok(!message(await again.load(), 'Your drawing changed. Your fish kept its old look.'))
+      again.unmount()
+    }
   } else if (action === 'purge') {
     assert.equal(swimmers(tree).length, 1)
     assert.equal(JSON.parse(kv.get(reefSceneKey)!).slots[0], null, 'a rollback purge erases the orphaned reef snapshot on reopen')
@@ -1032,6 +1127,7 @@ for (const action of ['restore', 'purge', 'unreadable recovery', 'unreadable dra
   assert.deepEqual(reefSceneRecord.parseScene(kv.get(reefSceneKey)!).slots[1], before, 'rollback reconciliation leaves the companion alone')
   screen.unmount()
 }
+title('Rollback keeps re-deleted marks, restores verified fish, and leaves unreadable or ambiguous records alone')
 
 {
   const recovery = await sentFish()
@@ -1111,14 +1207,14 @@ for (const legacyRecord of [false, true]) {
   }
 }
 
-for (const style of ['v1', 'v2', 'rollback', 'replay', 'held'] as const) {
+for (const style of ['v1', 'v2', 'rollback', 'rollback v1 collision', 'replay', 'held'] as const) {
   const recovery = boot()
   const { library } = recovery.device
   assert.ok(await library.saveNewDrawing(firstAttempt))
   const sent = mountScreen(recovery, { offer: offerDrawing(recovery, firstAttempt) })
   originalMark(await sent.load())
   sent.unmount()
-  if (style === 'v1') {
+  if (style === 'v1' || style === 'rollback v1 collision') {
     recovery.device.kv.set(reefSceneKey, JSON.stringify({ version: 1, slots: [recovery.scene.reefSource(firstAttempt), null] }))
   }
   assert.ok(await library.deleteDrawing(attemptId))
@@ -1127,18 +1223,25 @@ for (const style of ['v1', 'v2', 'rollback', 'replay', 'held'] as const) {
   if (style === 'held') {
     assert.ok(await library.saveNewDrawing({ ...firstAttempt, sessionId: lessonArchiveId(firstAttempt) }))
   }
+  if (style === 'rollback v1 collision') {
+    assert.ok(await library.saveNewDrawing({ ...firstAttempt, sessionId: lessonArchiveId(firstAttempt), strokes: [shape] }))
+  }
   const hidden = recovery.device.kv.get(reefSceneKey)!
-  if (style === 'rollback') recovery.device.kv.delete(reefSceneKey)
+  if (style.startsWith('rollback')) recovery.device.kv.delete(reefSceneKey)
   if (style === 'replay') {
     recovery.device.faults.setFails = (key) => key === reefSceneKey
     await assert.rejects(library.restoreDeletedDrawing(item.key), /injected ENOSPC/)
   } else {
     assert.equal(await library.restoreDeletedDrawing(item.key), 'copied')
   }
-  if (style === 'rollback') recovery.device.kv.set(reefSceneKey, hidden)
+  if (style.startsWith('rollback')) recovery.device.kv.set(reefSceneKey, hidden)
   const restarted = boot(nativeEnv(recovery.device))
   const [friend] = await slots(restarted)
   assert.ok(lessonAttempts.lessonArchiveParts(friend!.sessionId), 'the fish follows the recovered copy out of the lesson slot')
+  if (style === 'rollback v1 collision') {
+    assert.notEqual(friend!.updatedAt, firstAttempt.updatedAt, 'the original edit time identifies a shifted copy beside another archive')
+    assert.notEqual(friend!.sessionId, lessonArchiveId(firstAttempt))
+  }
   assert.equal((await library.readDrawing(attemptId))?.strokes[0]?.path, nextAttempt.strokes[0].path)
   const reopened = mountScreen(restarted)
   originalMark(await reopened.load())

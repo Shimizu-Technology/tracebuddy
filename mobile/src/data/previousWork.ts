@@ -981,7 +981,7 @@ export function createPreviousWorkStorage(
     async reconcileReefInQueue() {
       await admitLibraryInQueue()
       if (!recentlyDeleted) throw new Error('Recently Deleted is unavailable')
-      await reefRecovery.reconcile(recentlyDeleted.recoveryKeys, async () => {
+      return reefRecovery.reconcile(recentlyDeleted.recoveryItems, async () => {
         const drawings: SavedPracticeSession[] = []
         for (const id of await listSessionIdsInQueue()) {
           const drawing = await readRecordRawInQueue(id, true)

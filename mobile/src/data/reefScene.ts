@@ -30,11 +30,11 @@ export async function readReefScene(): Promise<Scene> {
     if (!scene.slots.some((friend) => friend?.recoveryKey)) return scene
     return await previousWorkStorage.queuePreviousWorkWrite(async () => {
       try {
-        await previousWorkStorage.reconcileReefInQueue()
+        const edited = await previousWorkStorage.reconcileReefInQueue()
+        return { ...parseScene(await readLocalSettingInQueue(reefSceneKey)), edited }
       } catch {
         return { ...parseScene(await readLocalSettingInQueue(reefSceneKey)), unreadable: true }
       }
-      return parseScene(await readLocalSettingInQueue(reefSceneKey))
     })
   } catch {
     return { slots: emptySlots, unreadable: true }

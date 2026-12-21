@@ -112,7 +112,7 @@ export default function ReefScreen() {
     }
 
     async function load() {
-      const { slots: stored, unreadable } = await readReefScene()
+      const { slots: stored, unreadable, edited: editedOnRecovery = false } = await readReefScene()
       if (!mayShowScene()) return
       const [first, second] = await Promise.all([readFriend(stored[0], isCurrent), readFriend(stored[1], isCurrent)])
       if (!mayShowScene()) return
@@ -121,7 +121,7 @@ export default function ReefScreen() {
       const drawings: [ReefAppearance | null, ReefAppearance | null] = [null, null]
       const occupied: [boolean, boolean] = [false, false]
       let deleted = false
-      let edited = false
+      let edited = editedOnRecovery
       let noticesChanged = false
       let edit: { source: ReefVisitSource; prepared: PreparedReefAppearance } | undefined
 
@@ -169,7 +169,7 @@ export default function ReefScreen() {
         const noticed = await saveReefNotices(stored, hydrated, isCurrent).catch(() => false)
         if (!mayShowScene()) return
         if (noticed) expected = hydrated
-        else { deleted = false; edited = false; edit = undefined }
+        else { deleted = false; edited = editedOnRecovery; edit = undefined }
       }
       const scene = { kind: 'scene', drawings, occupied, unreadable, deleted, edited } as const
       const source = incoming?.source ?? approval?.proposal.source ?? edit?.source

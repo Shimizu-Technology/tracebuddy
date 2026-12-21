@@ -11,7 +11,7 @@ export type ReefSlots<T = ReefFriend> = readonly [T | null, T | null]
 export const reefSlotIndexes = [0, 1] as const
 export type ReefSlot = typeof reefSlotIndexes[number]
 
-export type Scene = { slots: ReefSlots; unreadable?: true; newer?: true }
+export type Scene = { slots: ReefSlots; unreadable?: true; newer?: true; edited?: boolean }
 export const emptySlots = [null, null] as const
 const snapshotVersion = 2
 const recoveryVersion = 3
