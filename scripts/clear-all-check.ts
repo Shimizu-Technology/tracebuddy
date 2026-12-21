@@ -15,7 +15,9 @@ import * as drawingRestoreText from '../mobile/src/data/drawingRestoreText'
 import { recentlyDeletedPhotoPrefix } from '../mobile/src/data/libraryReplay'
 import { drawingImageFolders } from '../mobile/src/data/practiceSource'
 import * as practiceSource from '../mobile/src/data/practiceSource'
-import { drawingPreferencesKey, learningProgressKey, legacyPracticeAutosavePrefix, localSettingKeys, reefSceneKey } from '../mobile/src/data/storageKeys'
+import { drawingPreferencesKey, learningProgressKey, legacyPracticeAutosavePrefix, localSettingKeys, pendingRestoreReceiptKey, reefSceneKey } from '../mobile/src/data/storageKeys'
+import * as localSettings from '../mobile/src/data/localSettings'
+import * as storageKeys from '../mobile/src/data/storageKeys'
 import * as focusReturn from '../mobile/src/features/photos/focusReturn'
 import * as paperCopyIdentity from '../mobile/src/data/paperCopyIdentity'
 import * as exportRevision from '../mobile/src/features/photos/exportRevision'
@@ -534,6 +536,9 @@ await test('a slow committed restore keeps its receipt when Clear all cannot pub
             return unsubscribe
           },
         },
+        '../../data/localSettings': localSettings,
+        '../../data/nativeStorage': env.native,
+        '../../data/storageKeys': storageKeys,
       }))
     const copying = deferred()
     const resume = deferred()
@@ -562,6 +567,9 @@ await test('a slow committed restore keeps its receipt when Clear all cannot pub
       const shown = approval.snapshot()
       assert.equal(shown.step, failToStart ? 'notice' : 'idle')
       if (shown.step === 'notice') assert.deepEqual({ title: shown.title, detail: shown.detail }, { title: 'Restore complete', detail: 'Added 1 drawing.' })
+      for (let i = 0; i < 10; i += 1) await tick()
+      assert.equal(env.kv.has(pendingRestoreReceiptKey), failToStart,
+        failToStart ? 'failed Clear all preserves the persisted restore receipt' : 'Clear all erases the persisted restore receipt')
       assert.equal((await env.native.previousWorkStorage.loadPreviousWorkSessions()).length, failToStart ? 1 : 0)
     } finally {
       resume.resolve()
@@ -1272,4 +1280,141 @@ await test('the device rehearsal gives retention and explicit cache removal sepa
     assert.ok(clearing?.includes(fixture), fixture)
   }
   assert.match(clearing ?? '', /Before clearing.*every fixture is present.*Run Clear all.*empty or absent/)
+})
+
+await test('Clear all erases a persisted pending restore receipt so a restart stays idle (#185)', async () => {
+  const env = nativeEnv()
+  const app = await open(env)
+  assert.equal(await env.native.writePendingRestoreReceipt({
+    scope: 'drawing backups',
+    receipt: { title: 'Some things weren’t restored', detail: 'Restore the same file again to finish.' },
+  }), true)
+  assert.equal((await app.runLocalClear('clear')).kind, 'complete')
+  assert.equal(env.kv.has(pendingRestoreReceiptKey), false, 'Clear all removes pendingRestoreReceiptKey')
+  assert.equal(env.files.has(`${replayRoot}staging/restore-receipt/epoch.txt`), false, 'Clear all removes restore receipt epoch token')
+
+  // Restarted app unlocking Grown-ups sees no stale receipt.
+  const rebooted = nativeEnv({ kv: env.kv, files: env.files })
+  let unsubscribe = () => {}
+  const { drawingBackupApproval: approval } = loadHookModule<typeof import('../mobile/src/features/transfers/useNativeTransfer')>(
+    'mobile/src/features/transfers/useNativeTransfer.tsx', stubbedModules({
+      'react-native': { AppState: { currentState: 'active' }, Platform: { OS: 'ios' } },
+      '../../../../shared/transferApproval': { TransferApproval },
+      '../../data/localClearAdmission': {
+        ...admission,
+        onLocalClear: (...args: Parameters<typeof admission.onLocalClear>) => {
+          unsubscribe = admission.onLocalClear(...args)
+          return unsubscribe
+        },
+      },
+      '../../data/localSettings': localSettings,
+      '../../data/nativeStorage': rebooted.native,
+      '../../data/storageKeys': storageKeys,
+    }))
+  try {
+    approval.setScope('drawing backups')
+    for (let i = 0; i < 10; i += 1) await tick()
+    assert.equal(approval.snapshot().step, 'idle', 'restarted Grown-ups stays idle after Clear all')
+  } finally {
+    unsubscribe()
+  }
+})
+
+await test('Clear all that fails partway holds the persisted restore receipt and erases it on retry (#185)', async () => {
+  const env = nativeEnv()
+  const app = await open(env)
+  await env.native.previousWorkStorage.savePreviousWorkSession(drawing, () => true)
+  assert.equal(await env.native.writePendingRestoreReceipt({
+    scope: 'drawing backups',
+    receipt: { title: 'Some things weren’t restored', detail: 'Restore the same file again to finish.' },
+  }), true)
+  // Fail partway after the durable clear marker is published.
+  env.faults.removeFails = (uri) => uri.startsWith(recordRoot)
+  assert.equal((await app.runLocalClear('clear')).kind, 'failed')
+  assert.equal(app.localClearState().phase, 'held')
+  assert.ok(env.files.has(marker), 'durable clear marker stays on disk after partway failure')
+
+  // Restart while the fault still holds: startup retry stays held and refuses settings reads.
+  const stillFailing = nativeEnv({ kv: env.kv, files: env.files })
+  stillFailing.faults.removeFails = (uri) => uri.startsWith(recordRoot)
+  const stillFailingApp = await open(stillFailing)
+  assert.equal(stillFailingApp.localClearState().phase, 'held')
+  await assert.rejects(stillFailing.native.readLocalSetting(pendingRestoreReceiptKey))
+
+  // Once the fault lifts, retry completes Clear all, erases the receipt key, and Grown-ups stays idle.
+  stillFailing.faults.removeFails = undefined
+  assert.equal((await stillFailingApp.runLocalClear('retry')).kind, 'complete')
+  assert.equal(stillFailingApp.localClearState().phase, 'ready')
+  assert.equal(env.kv.has(pendingRestoreReceiptKey), false, 'retry erases pendingRestoreReceiptKey')
+
+  const rebooted = nativeEnv({ kv: env.kv, files: env.files })
+  let unsubscribe = () => {}
+  const { drawingBackupApproval: approval } = loadHookModule<typeof import('../mobile/src/features/transfers/useNativeTransfer')>(
+    'mobile/src/features/transfers/useNativeTransfer.tsx', stubbedModules({
+      'react-native': { AppState: { currentState: 'active' }, Platform: { OS: 'ios' } },
+      '../../../../shared/transferApproval': { TransferApproval },
+      '../../data/localClearAdmission': {
+        ...admission,
+        onLocalClear: (...args: Parameters<typeof admission.onLocalClear>) => {
+          unsubscribe = admission.onLocalClear(...args)
+          return unsubscribe
+        },
+      },
+      '../../data/localSettings': localSettings,
+      '../../data/nativeStorage': rebooted.native,
+      '../../data/storageKeys': storageKeys,
+    }))
+  try {
+    approval.setScope('drawing backups')
+    for (let i = 0; i < 10; i += 1) await tick()
+    assert.equal(approval.snapshot().step, 'idle', 'restarted Grown-ups stays idle after retried Clear all')
+  } finally {
+    unsubscribe()
+  }
+})
+
+await test('an older build’s Clear all invalidates a pre-clear pending restore receipt on return to the new build (#185 rollback)', async () => {
+  const env = nativeEnv()
+  await open(env)
+  assert.equal(await env.native.writePendingRestoreReceipt({
+    scope: 'drawing backups',
+    receipt: { title: 'Some things weren’t restored', detail: 'Restore the same file again to finish.' },
+  }), true)
+  assert.ok(env.kv.has(pendingRestoreReceiptKey))
+  assert.ok(env.files.has(`${replayRoot}staging/restore-receipt/epoch.txt`))
+
+  // Simulate rollback to a pre-#185 build running Clear all: it clears every pre-#185 setting key and
+  // tracebuddy-replay/{intents,staging,repair}, leaving the unknown pendingRestoreReceiptKey in AsyncStorage,
+  // and then saves a new drawing on the older build.
+  const prePrSettings = localSettingKeys.filter((key) => key !== pendingRestoreReceiptKey)
+  await env.asyncStorage.multiRemove(prePrSettings)
+  await env.fileSystem.deleteAsync(`${replayRoot}staging`, { idempotent: true })
+  await env.native.previousWorkStorage.savePreviousWorkSession(drawing, () => true)
+  assert.ok(env.kv.has(pendingRestoreReceiptKey), 'older build left unknown pendingRestoreReceiptKey behind')
+  assert.equal(env.files.has(`${replayRoot}staging/restore-receipt/epoch.txt`), false, 'older build Clear all erased tracebuddy-replay/staging')
+
+  // Returning to the new build must reject the pre-clear receipt and clean up the stale key.
+  const upgraded = nativeEnv({ kv: env.kv, files: env.files })
+  let unsubscribe = () => {}
+  const { drawingBackupApproval: approval } = loadHookModule<typeof import('../mobile/src/features/transfers/useNativeTransfer')>(
+    'mobile/src/features/transfers/useNativeTransfer.tsx', stubbedModules({
+      'react-native': { AppState: { currentState: 'active' }, Platform: { OS: 'ios' } },
+      '../../../../shared/transferApproval': { TransferApproval },
+      '../../data/localClearAdmission': {
+        ...admission,
+        onLocalClear: (...args: Parameters<typeof admission.onLocalClear>) => {
+          unsubscribe = admission.onLocalClear(...args)
+          return unsubscribe
+        },
+      },
+      '../../data/nativeStorage': upgraded.native,
+    }))
+  try {
+    approval.setScope('drawing backups')
+    for (let i = 0; i < 10; i += 1) await tick()
+    assert.equal(approval.snapshot().step, 'idle', 'pre-clear restore receipt must not appear after older build Clear all')
+    assert.equal(env.kv.has(pendingRestoreReceiptKey), false, 'stale pre-clear key is cleaned up on read')
+  } finally {
+    unsubscribe()
+  }
 })

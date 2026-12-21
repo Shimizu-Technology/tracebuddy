@@ -5,7 +5,7 @@ import type { DrawingLesson } from '../shared/lessons/drawingLessons'
 import { newDrawing } from '../mobile/src/data/drawingSession'
 import { isLibraryReplayRepairError } from '../mobile/src/data/libraryReplay'
 import { openDrawingLease } from '../mobile/src/data/previousWork'
-import { artFavoritesKey, drawingPreferencesKey, learningProgressKey, modePreferenceKey } from '../mobile/src/data/storageKeys'
+import { artFavoritesKey, drawingPreferencesKey, learningProgressKey, modePreferenceKey, pendingRestoreReceiptKey } from '../mobile/src/data/storageKeys'
 import { backupJson, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
 
 const passed: string[] = []
@@ -49,6 +49,7 @@ await test('during an unfinished confirmed clear no setting is written; the firs
   const held = await rejection(native.writeLocalSetting(drawingPreferencesKey, () => oldPreferences, () => true), 'preferences write')
   assert.ok(isLibraryReplayRepairError(held))
   await rejection(native.writeLocalSetting(learningProgressKey, () => oldProgress, () => true), 'progress write')
+  await rejection(native.removeLocalSettingInQueue(pendingRestoreReceiptKey), 'receipt remove in queue')
   assert.equal(env.kv.has(drawingPreferencesKey), false)
   assert.equal(env.kv.has(learningProgressKey), false)
   // A cold launch reads settings first: the clear finishes before the read, so nothing old comes back.
@@ -73,11 +74,14 @@ await test('favorites never migrate or toggle back while a clear is unfinished; 
 await test('a damaged clear marker holds settings reads and writes and removes nothing', async () => {
   const env = nativeEnv()
   env.kv.set(drawingPreferencesKey, oldPreferences)
+  env.kv.set(pendingRestoreReceiptKey, '{"version":1,"scope":"drawing backups","title":"t","detail":"d"}')
   env.files.set(`${replayRoot}clear.json`, '{')
   await rejection(env.native.readLocalSetting(drawingPreferencesKey), 'read')
   await rejection(env.native.writeLocalSetting(learningProgressKey, () => oldProgress, () => true), 'write')
+  await rejection(env.native.removeLocalSetting(pendingRestoreReceiptKey), 'remove')
   await rejection(env.native.artFavoritePreference.read(), 'favorites read')
   assert.equal(env.kv.get(drawingPreferencesKey), oldPreferences, 'Nothing is removed on a damaged marker alone')
+  assert.ok(env.kv.has(pendingRestoreReceiptKey), 'Damaged clear marker refuses to remove pendingRestoreReceiptKey')
   assert.equal(env.kv.has(artFavoritesKey), false, 'No favorites migration')
   assert.equal(env.kv.has(learningProgressKey), false)
   assert.deepEqual(env.markers(), [`${replayRoot}clear.json`])

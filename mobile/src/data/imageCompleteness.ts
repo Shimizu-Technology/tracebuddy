@@ -32,9 +32,10 @@ function bytesFrom(base64: string, start: number) {
 type Bytes = ReturnType<typeof bytesFrom>
 
 /** A check that asks for the bytes it needs by position and count, so a file doesn't have to be read whole. */
-type Check = Generator<[position: number, count: number], boolean, Bytes>
+type Check = Generator<[position: number, count: number, window?: number], boolean, Bytes>
 
 const windowBytes = 48 * 1024
+const pngWindowBytes = 16 * windowBytes
 const jpegEnd = [0xff, 0xd9]
 /**
  * How far from the end of the file to look for the end of the picture, because phones add their own data after it.
@@ -136,7 +137,7 @@ function* pngIsComplete(length: number): Check {
   if (header.number(16, 4) === 0 || header.number(20, 4) === 0) return false
   let i = 33
   while (i + 12 <= length) {
-    const chunk = yield [i, 8]
+    const chunk = yield [i, 8, pngWindowBytes]
     const size = chunk.number(i, 4)
     if (size > 0x7fffffff || !isPngChunkType(chunk, i + 4) || i + 12 + size > length) return false
     if (chunk.text(i + 4, 4) === 'IEND') return size === 0
@@ -175,9 +176,9 @@ export async function isCompleteImageFile(length: number, read: ReadBase64Range)
   let bytes = bytesFrom('', 0)
   let step = check.next()
   while (!step.done) {
-    const [position, count] = step.value
+    const [position, count, readWindow = windowBytes] = step.value
     if (position < bytes.start || position + count > bytes.end) {
-      bytes = bytesFrom(await read(position, Math.min(length - position, Math.max(count, windowBytes))), position)
+      bytes = bytesFrom(await read(position, Math.min(length - position, Math.max(count, readWindow))), position)
     }
     step = check.next(bytes)
   }
