@@ -473,7 +473,14 @@ function recordGenerations(generations: number[]) {
       'react-native': { ...baseModules['react-native'], AppState: { addEventListener: (_: string, listener: (state: string) => void) => { appState.push(listener); return { remove() {} } } } },
     }
     const backing = storage(bothSaved())
-    const withStorage = stubbedModules({ ...modules, '../../data/nativeStorage': backing.module, '../../data/storageKeys': { savedAlignmentKey: 'alignment', parentSetupSeenKey: 'seen' } })
+    let tracker: ReturnType<typeof setupTracker.createSetupTracker> | null = null
+    const withStorage = stubbedModules({
+      ...modules, '../../data/nativeStorage': backing.module, '../../data/storageKeys': { savedAlignmentKey: 'alignment', parentSetupSeenKey: 'seen' },
+      './setupTracker': { ...setupTracker, createSetupTracker: (deps: Parameters<typeof setupTracker.createSetupTracker>[0]) => (tracker = setupTracker.createSetupTracker(deps)) },
+    })
+    // More's lift, as a live style: each read gives the lift as it is now.
+    let lift = { dx: 0, dy: 0, scale: 1 }
+    const sceneStyle = { animated: () => ({ transform: [{ translateX: lift.dx }, { translateY: lift.dy }, { scale: lift.scale }] }) }
     type Handlers = { nudge: (dx: number, dy: number) => void; request: (request: string) => void }
     let handlers: Handlers | null = null
     const { PaperScreen } = loadHookModule<typeof import('../mobile/src/features/paper/PaperScreen')>('mobile/src/features/paper/PaperScreen.tsx', stubbedModules({
@@ -493,7 +500,7 @@ function recordGenerations(generations: number[]) {
       './snapShots': { createSnapShots: () => ({ drop() {}, close() {}, invalidate() {} }) },
       './useCameraAccess': { useCameraAccess: () => ({ cameraOn: true, cameraReady: true, camera: 'real', access: null, granted: true }) },
       './useRememberedSetup': loadHookModule('mobile/src/features/paper/useRememberedSetup.ts', withStorage),
-      './useSceneLift': { useSceneLift: () => ({ style: { lifted: true }, lift: {} }) },
+      './useSceneLift': { useSceneLift: () => ({ style: sceneStyle, lift: {} }) },
       './useStickHandoff': { useStickHandoff: () => ({ handedOff: false, stuck: false, releaseKey: 0 }) },
     }))
     const session = runtime.render(PaperScreen as never, { params: { id: 'fish' } } as never) as unknown as { type: (props: unknown) => unknown; props: unknown }
@@ -502,18 +509,40 @@ function recordGenerations(generations: number[]) {
     render()
     await ticks(12)
     render()
-    const guide = find((element) => element.type === 'GuideLayer')!.props
+    const guideElement = find((element) => element.type === 'GuideLayer')!
+    const guide = guideElement.props
     const touch = find((element) => element.type === 'GuideTouchLayer')!.props
     const slider = find((element) => element.type === 'FadeSlider')!.props
+    /** The layer the dashed frame is drawn in: the parent of GuideLayer. */
+    const frameParent = find((element) => [element.props.children].flat(Infinity).includes(guideElement))!
     const background = () => appState.forEach((listener) => listener('background'))
-    return { ui, values: guide.values as Record<string, Synced>, renderScale: guide.renderScale as Synced, touch, slider, background, backing, act: () => handlers! }
+    return {
+      ui, values: guide.values as Record<string, Synced>, renderScale: guide.renderScale as Synced, touch, slider, background, backing, frameParent,
+      tracker: () => tracker!, setLift: (next: typeof lift) => { lift = next }, act: () => handlers!,
+    }
   }
 
   const restored = await open()
   restored.ui.runUI()
   near(restored.values.scale.get(), saved.portrait.scale, 'the restored size landed')
   near(restored.renderScale.get(), saved.portrait.scale, 'and the picture is laid out at it')
-  assert.deepEqual(restored.touch.sceneStyle, { lifted: true }, 'the VoiceOver box gets the scene\'s transform')
+  // #156: the dashed frame's layer and the VoiceOver box's layer get the same lift, as More opens part way, all
+  // the way, lowers and closes. (8g checks that GuideTouchLayer puts its sceneStyle on the box's parent.)
+  type LiveStyle = { animated: () => { transform: unknown } }
+  const liftOn = (style: unknown) => [style].flat(Infinity)
+    .filter((entry): entry is LiveStyle => typeof (entry as LiveStyle | null)?.animated === 'function')
+    .map((entry) => entry.animated().transform)
+  for (const [label, lift] of [
+    ['More part way', { dx: 0, dy: -120, scale: 1 }],
+    ['More all the way', { dx: 6, dy: -210, scale: 0.6 }],
+    ['More lowering', { dx: 2, dy: -70, scale: 0.85 }],
+    ['More closed', { dx: 0, dy: 0, scale: 1 }],
+  ] as const) {
+    restored.setLift(lift)
+    const expected = [{ translateX: lift.dx }, { translateY: lift.dy }, { scale: lift.scale }]
+    assert.deepEqual(liftOn(restored.touch.sceneStyle), [expected], `${label}: the VoiceOver box's layer gets the lift`)
+    assert.deepEqual(liftOn(restored.frameParent.props.style), [expected], `${label}: the dashed frame's layer gets the same lift`)
+  }
 
   const nudged = await open()
   nudged.act().nudge(8, 0)
@@ -535,7 +564,10 @@ function recordGenerations(generations: number[]) {
   sliderRuntime.render(FadeSlider as never, faded.slider as never)
   faded.ui.runUI()
   const fadePan = sliderHarness.builders.findLast((handlers) => handlers.onBegin)! as Record<string, (event?: { y: number }) => void>
+  assert.equal(faded.tracker().isDirty(), false, 'no edit before the drag')
   faded.ui.onUI(() => fadePan.onBegin({ y: 0.2 }))
+  // #52's timing: the edit opens at touch-down, before any move or release.
+  assert.equal(faded.tracker().isDirty(), true, 'touch-down opens an edit')
   const midDrag = (faded.slider.opacity as Synced).read()
   assert.notEqual(midDrag, saved.portrait.opacity, 'the drag changed the fade')
   faded.background()
@@ -543,6 +575,7 @@ function recordGenerations(generations: number[]) {
   // The stored fade is rounded to hundredths.
   const savedFade = (expected: number, message: string) => assert.ok(Math.abs(faded.backing.setup('portrait')!.opacity - expected) <= 0.005 + 1e-9, `${message}: ${faded.backing.setup('portrait')!.opacity}, expected ${expected}`)
   savedFade(midDrag, 'backgrounding mid-drag saves the fade as it is')
+  assert.equal(faded.tracker().isDirty(), true, 'the edit stays open through a flush until the finger lifts')
   faded.ui.onUI(() => fadePan.onChange({ y: 0.7 }))
   faded.ui.onUI(() => fadePan.onFinalize())
   faded.ui.runUI()
