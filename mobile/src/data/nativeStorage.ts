@@ -8,6 +8,7 @@ import { paperReviewModule } from '../../modules/tracebuddy-ar/src/TraceBuddyPap
 import { clearNativeTemporaryFiles } from '../../modules/tracebuddy-actions/src/TraceBuddyActions'
 import { createOperationQueue, writeIfCurrent } from '../../practiceOperations'
 import type { OperationGuard } from '../../practiceOperations'
+import { sideFitEnabled } from '../devKit'
 import { createDrawingRecords, drawingRecordFolder } from './drawingRecords'
 import { createDrawingToolPreference } from './drawingToolPreferences'
 import { createArtFavoritePreference } from './favoritePreference'
@@ -95,6 +96,11 @@ async function removeVerified(uri: string) {
 
 /** Startup cleanup in the library queue, before review or drawing writes can resume. */
 export async function sweepExpiredHandoffsInQueue(nowSeconds = Date.now() / 1000) {
+  // Only the native camera uses this folder. Kept photos have their own file in Documents.
+  const cache = FileSystem.cacheDirectory
+  if (sideFitEnabled && Platform.OS === 'ios' && cache) {
+    await removeVerified(cache + 'TraceBuddyCamera/').catch(() => undefined)
+  }
   const docs = FileSystem.documentDirectory
   if (Platform.OS === 'ios' && docs) {
     const postcards = docs + 'tracebuddy-keepsakes/.reef/'
@@ -104,7 +110,6 @@ export async function sweepExpiredHandoffsInQueue(nowSeconds = Date.now() / 1000
     else await reefSceneStorage.sweep().catch(() => undefined)
   }
   // A chooser may return before the selected app reads its URI. Sweep only old handoffs.
-  const cache = FileSystem.cacheDirectory
   if (!cache) return
   const printDirectory = `${cache}Print/`
   const handoffs = [

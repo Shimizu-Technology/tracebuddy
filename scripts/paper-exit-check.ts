@@ -54,6 +54,7 @@ await (async () => {
         'expo-haptics': { impactAsync: async () => {}, ImpactFeedbackStyle: { Medium: 'medium' } },
         'expo-keep-awake': { activateKeepAwakeAsync: async () => {}, deactivateKeepAwake: async () => {} },
         'expo-router': { router: { back: () => { closedCount += 1 }, push: () => {}, dismissTo: () => {}, canGoBack: () => true }, useNavigation: () => ({ isFocused: () => true }) },
+        'expo-router/build/react-navigation/core': { usePreventRemove: () => {} },
         'expo-status-bar': { StatusBar: 'StatusBar' },
         'react-native-reanimated': {
           default: { View: 'Animated.View' },

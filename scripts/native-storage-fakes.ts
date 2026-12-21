@@ -39,7 +39,7 @@ type LessonStorage = typeof import('../mobile/src/features/learn/lessonStorage')
 
 /** Pass an earlier env's `kv` and `files` to model a relaunch on the same device. */
 export function nativeEnv(
-  device?: { kv: Map<string, string>; files: Map<string, string>; imageCleanup?: boolean; platform?: 'ios' | 'android' },
+  device?: { kv: Map<string, string>; files: Map<string, string>; imageCleanup?: boolean; platform?: 'ios' | 'android'; sideFitEnabled?: boolean },
   createReefScenePersistence = reefScenePersistence.createReefScenePersistence,
 ) {
   const kv = device?.kv ?? new Map<string, string>()
@@ -210,6 +210,7 @@ export function nativeEnv(
   }
 
   const native = loadHookModule<NativeStorage>('mobile/src/data/nativeStorage.ts', {
+    '../devKit': { sideFitEnabled: device?.sideFitEnabled ?? false },
     '@react-native-async-storage/async-storage': { __esModule: true, default: asyncStorage },
     'expo-file-system/legacy': fileSystem,
     'expo-image': { Image: {

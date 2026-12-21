@@ -460,6 +460,19 @@ Following happens only for a page the app found and a grown-up confirmed, traced
 - [ ] VoiceOver while following: "Fish lines on the paper" can be found only while the Fish shows; the title changes between "Following paper" and "Checking the paper…" without moving focus, and VoiceOver says "Checking the paper…" once as following starts, not at every change. At the largest text, upright and on its side, Pause and the lock stay at the top.
 - [ ] Privacy: with a proxy on the network, follow for five minutes. Nothing leaves the phone. Nothing new appears in Files or Photos.
 
+#### Finish with an optional photo (#120)
+
+Use a private build with `EXPO_PUBLIC_TB2=1 EXPO_PUBLIC_SIDE_FIT=1` on an iPhone and an iPad. Use a synthetic target for recording and timing. Record the build, device, iOS version and orientation, and test at widths near 390 and 1280 where the device or window supports them.
+
+- [ ] Finish an Angled and an Upright trace. On the qualified iPhone position, unlock first and tap Done from the grown-up's check. Record the time from the side view's last frame to the first ordinary Snap frame. Use the native camera session timeline to confirm the side session stops before the next preview starts. Check that the upright view and page following end and the AR session stays stopped.
+- [ ] Take a photo, tap Retake, and take a different photo. Tap Keep it and confirm ordinary live preview returns on the Fish. Open My drawings and verify that exactly one photo is there, with the pencil marks and no guide. Confirm nothing was added to Photos. Skip a photo on a second run and verify the same live preview returns and the library still has one photo.
+- [ ] Tap Skip photo and Retake while Keeping… is visible. Confirm both are disabled and the photo appears once in My drawings after the Keep settles. If a save outcome cannot be confirmed, check that Try again is the only review action. If the flow is interrupted at that point, look for “Your photo may already be in My drawings.”
+- [ ] Open Control Center during Getting the camera ready… and close it. Confirm the camera stays off while the stop is checked and Snap can open on return without another tap. Interrupt the automatic attempt again and confirm Try again and Back are available.
+- [ ] Revoke Camera in Settings during the flow. Return and check that the permission choices and Draw on the screen are available. Restore permission during another run and confirm the preview returns with no old capture or review.
+- [ ] Open Control Center during capture. Back or Skip while a shot is being taken, and force-quit while reviewing an unkept photo on another run. Check after relaunch that the discarded photos are missing from My drawings and the camera's temporary folder. Confirm Back before Done still preserves a safe fit for review.
+- [ ] In portrait and landscape, repeat with the largest text and VoiceOver. Reach Done, Skip photo, the shutter, Retake and Keep it. Induce a storage failure to hear the error and reach Try again. Confirm a busy camera has a way back and permission recovery controls remain reachable.
+- [ ] Repeat an ordinary On paper capture in a build with `EXPO_PUBLIC_SIDE_FIT` off. The usual Done and Snap flow is unchanged.
+
 ### 11. Clear all local work and rehearse rollback (#110)
 
 Use test data and two signed builds with the same app ID and data container. Record both build numbers, source revisions, feature flags and the install method. The release candidate uses `EXPO_PUBLIC_TB2=1`. Build the fallback from a revision with the same startup clear barrier, cleanup routines and native action gate, with `EXPO_PUBLIC_TB2=0` for the earlier experience. The Phase 1 fallback at `cb41c2a` ignored the marker and rebuilt the old index. It and any shipped binary without the full barrier are ineligible. A build from `b3eee40` recognizes the marker but still lacks the startup route guard and full image cleanup.
