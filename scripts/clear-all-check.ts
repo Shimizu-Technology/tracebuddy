@@ -1318,3 +1318,56 @@ await test('Clear all erases a persisted pending restore receipt so a restart st
     unsubscribe()
   }
 })
+
+await test('Clear all that fails partway holds the persisted restore receipt and erases it on retry (#185)', async () => {
+  const env = nativeEnv()
+  const app = await open(env)
+  await env.native.previousWorkStorage.savePreviousWorkSession(drawing, () => true)
+  env.kv.set(pendingRestoreReceiptKey, localSettings.serializePendingRestoreReceipt({
+    scope: 'drawing backups',
+    receipt: { title: 'Some things weren’t restored', detail: 'Restore the same file again to finish.' },
+  }))
+  // Fail partway after the durable clear marker is published.
+  env.faults.removeFails = (uri) => uri.startsWith(recordRoot)
+  assert.equal((await app.runLocalClear('clear')).kind, 'failed')
+  assert.equal(app.localClearState().phase, 'held')
+  assert.ok(env.files.has(marker), 'durable clear marker stays on disk after partway failure')
+
+  // Restart while the fault still holds: startup retry stays held and refuses settings reads.
+  const stillFailing = nativeEnv({ kv: env.kv, files: env.files })
+  stillFailing.faults.removeFails = (uri) => uri.startsWith(recordRoot)
+  const stillFailingApp = await open(stillFailing)
+  assert.equal(stillFailingApp.localClearState().phase, 'held')
+  await assert.rejects(stillFailing.native.readLocalSetting(pendingRestoreReceiptKey))
+
+  // Once the fault lifts, retry completes Clear all, erases the receipt key, and Grown-ups stays idle.
+  stillFailing.faults.removeFails = undefined
+  assert.equal((await stillFailingApp.runLocalClear('retry')).kind, 'complete')
+  assert.equal(stillFailingApp.localClearState().phase, 'ready')
+  assert.equal(env.kv.has(pendingRestoreReceiptKey), false, 'retry erases pendingRestoreReceiptKey')
+
+  const rebooted = nativeEnv({ kv: env.kv, files: env.files })
+  let unsubscribe = () => {}
+  const { drawingBackupApproval: approval } = loadHookModule<typeof import('../mobile/src/features/transfers/useNativeTransfer')>(
+    'mobile/src/features/transfers/useNativeTransfer.tsx', stubbedModules({
+      'react-native': { AppState: { currentState: 'active' }, Platform: { OS: 'ios' } },
+      '../../../../shared/transferApproval': { TransferApproval },
+      '../../data/localClearAdmission': {
+        ...admission,
+        onLocalClear: (...args: Parameters<typeof admission.onLocalClear>) => {
+          unsubscribe = admission.onLocalClear(...args)
+          return unsubscribe
+        },
+      },
+      '../../data/localSettings': localSettings,
+      '../../data/nativeStorage': rebooted.native,
+      '../../data/storageKeys': storageKeys,
+    }))
+  try {
+    approval.setScope('drawing backups')
+    for (let i = 0; i < 10; i += 1) await tick()
+    assert.equal(approval.snapshot().step, 'idle', 'restarted Grown-ups stays idle after retried Clear all')
+  } finally {
+    unsubscribe()
+  }
+})

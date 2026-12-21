@@ -43,7 +43,13 @@ let receiptToken = 0
 const restoreReceiptStore: RestoreReceiptStore = {
   async read() {
     if (!localWorkAllowed()) return null
-    return parsePendingRestoreReceipt(await readLocalSetting(pendingRestoreReceiptKey)) ?? null
+    const token = receiptToken
+    const raw = await readLocalSetting(pendingRestoreReceiptKey)
+    const parsed = parsePendingRestoreReceipt(raw)
+    if (raw !== null && !parsed && token === receiptToken) {
+      void removeLocalSetting(pendingRestoreReceiptKey, () => localWorkAllowed() && token === receiptToken).catch(() => undefined)
+    }
+    return parsed ?? null
   },
   async write(entry) {
     if (!localWorkAllowed()) throw new Error('Local work is paused')

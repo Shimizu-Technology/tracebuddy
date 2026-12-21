@@ -999,7 +999,7 @@ await round2('pending restore receipt survives an app restart until seen and clo
     afterNewer.close()
   }
 
-  // 3. Corrupt persisted value is ignored safely without blocking Grown-ups.
+  // 3. Corrupt persisted value is ignored safely and removed on read so it doesn't linger.
   const device3 = nativeEnv()
   device3.kv.set(storageKeys.pendingRestoreReceiptKey, '{broken')
   const corruptLaunch = launch(device3)
@@ -1007,8 +1007,404 @@ await round2('pending restore receipt survives an app restart until seen and clo
     corruptLaunch.render(scope)
     await flush()
     assert.equal(corruptLaunch.render(scope).state.step, 'idle')
+    assert.equal(device3.kv.has(storageKeys.pendingRestoreReceiptKey), false, 'corrupt stored receipt is removed when read')
   } finally {
     corruptLaunch.close()
+  }
+})
+
+await round2('pending restore receipt guards: hydration races, entry guards, clear/write retries and token checks (#185 review)', async () => {
+  type Persisted = import('../shared/transferApproval').PersistedRestoreReceipt
+  type Store = import('../shared/transferApproval').RestoreReceiptStore
+  const scope = 'drawing backups'
+  const receiptA = { title: 'Restore A', detail: 'Restore the same file again to finish.' }
+  const receiptB = { title: 'Restore B', detail: 'Added 1 drawing.' }
+  const flush = async () => { for (let i = 0; i < 10; i += 1) await tick() }
+
+  async function runRestore(approval: InstanceType<typeof TransferApproval>, receipt: Receipt) {
+    const req = harness('restore', async (commit) => {
+      assert.equal(commit(), true)
+      return receipt
+    }).request
+    assert.equal(approval.start(req, scope), true)
+    const q = approval.snapshot()
+    assert.equal(q.step, 'challenge')
+    await approval.answer(q.id, q.question.answer)
+    const d = approval.snapshot()
+    assert.equal(d.step, 'decide')
+    await approval.confirm(d.id, d.decision.item)
+  }
+
+  // 1. Hydration race (Medium 2): a newer transfer starting OR Clear all while read() is open drops the stale result.
+  for (const racer of ['start', 'clear'] as const) {
+    const readGate = deferred<Persisted | null>()
+    let cleared = 0
+    const store: Store = {
+      read: () => readGate.promise,
+      write: async () => undefined,
+      clear: async () => { cleared += 1 },
+    }
+    const approval = new TransferApproval(() => true, store)
+    approval.setScope(scope)
+    if (racer === 'start') {
+      assert.equal(approval.start(harness('backup').request, scope), true)
+      const q = approval.snapshot()
+      assert.equal(q.step, 'challenge')
+      readGate.resolve({ scope, receipt: receiptA })
+      await flush()
+      approval.cancel(q.id)
+    } else {
+      approval.clear()
+      readGate.resolve({ scope, receipt: receiptA })
+      await flush()
+    }
+    assert.equal(cleared, 1, `${racer}: clear() ran`)
+    assert.equal(approval.snapshot().step, 'idle', `${racer}: stale hydrated receipt must not show after ${racer}`)
+    approval.setScope(null)
+    approval.setScope(scope)
+    await flush()
+    assert.equal(approval.snapshot().step, 'idle', `${racer}: stale hydrated receipt stays gone on re-entry`)
+  }
+
+  // 2. Entry guards (scope, active, in-flight hydrating, hydrated=true after read, retry after failed read).
+  {
+    let active = false
+    let readCount = 0
+    const readGate = deferred<Persisted | null>()
+    const store: Store = {
+      read: () => { readCount += 1; return readGate.promise },
+      write: async () => undefined,
+      clear: async () => undefined,
+    }
+    const approval = new TransferApproval(() => active, store)
+    approval.resume()
+    assert.equal(readCount, 0, 'resume with null scope does not hydrate')
+    approval.setScope(scope)
+    assert.equal(readCount, 0, 'inactive app does not hydrate')
+    active = true
+    approval.resume()
+    approval.resume()
+    assert.equal(readCount, 1, 'in-flight hydration blocks duplicate read() calls')
+    readGate.resolve(null)
+    await flush()
+    approval.setScope(null)
+    approval.setScope(scope)
+    await flush()
+    assert.equal(readCount, 1, 'hydrated=true prevents redundant reads after empty read')
+
+    // Failed read leaves hydrated=false so the next resume() retries.
+    let failRead = true
+    let retryReads = 0
+    const retryApproval = new TransferApproval(() => true, {
+      read: async () => {
+        retryReads += 1
+        if (failRead) { failRead = false; throw new Error('transient read error') }
+        return { scope, receipt: receiptA }
+      },
+      write: async () => undefined,
+      clear: async () => undefined,
+    })
+    retryApproval.setScope(scope)
+    await flush()
+    assert.equal(retryReads, 1)
+    assert.equal(retryApproval.snapshot().step, 'idle')
+    retryApproval.resume()
+    await flush()
+    assert.equal(retryReads, 2, 'failed read retries on next resume()')
+    assert.equal(retryApproval.snapshot().step, 'notice')
+  }
+
+  // 3. Failed clear retry via resume() AND via start() (Medium 2 + needsClear in start).
+  for (const trigger of ['resume', 'start'] as const) {
+    let stored: Persisted | null = { scope, receipt: receiptA }
+    let clearAttempts = 0
+    const store: Store = {
+      read: async () => stored,
+      write: async (entry) => { stored = entry },
+      clear: async () => {
+        clearAttempts += 1
+        if (clearAttempts === 1) throw new Error('transient clear error')
+        stored = null
+      },
+    }
+    const approval = new TransferApproval(() => true, store)
+    approval.setScope(scope)
+    await flush()
+    const shown = approval.snapshot()
+    assert.equal(shown.step, 'notice')
+    approval.cancel(shown.id)
+    await flush()
+    assert.equal(clearAttempts, 1)
+    assert.notEqual(stored, null, 'first clear failed, leaving receipt stored')
+    if (trigger === 'resume') {
+      approval.resume()
+    } else {
+      assert.equal(approval.start(harness('backup').request, scope), true)
+    }
+    await flush()
+    assert.equal(clearAttempts, 2, `${trigger} retries failed clear()`)
+    assert.equal(stored, null, `${trigger} erases stored receipt on retry`)
+
+    // Restarted approval sees nothing.
+    const restarted = new TransferApproval(() => true, store)
+    restarted.setScope(scope)
+    await flush()
+    assert.equal(restarted.snapshot().step, 'idle', `${trigger}: closed receipt never reappears after restart`)
+  }
+
+  // 4. persistReceipt clears needsPersist on success, and finish() bumps receiptVersion so a stale failed clear cannot drop a newer receipt.
+  {
+    let stored: Persisted | null = null
+    let writeCount = 0
+    let clearCount = 0
+    let rejectFirstClear!: (error: Error) => void
+    const firstClear = new Promise<void>((_resolve, reject) => { rejectFirstClear = reject })
+    const store: Store = {
+      read: async () => stored,
+      write: async (entry) => { writeCount += 1; stored = entry },
+      clear: () => {
+        clearCount += 1
+        if (clearCount === 1) return firstClear
+        stored = null
+        return Promise.resolve()
+      },
+    }
+    const approval = new TransferApproval(() => true, store)
+    approval.setScope(scope)
+    await flush()
+    await runRestore(approval, receiptA)
+    await flush()
+    assert.equal(writeCount, 1)
+    approval.resume()
+    await flush()
+    assert.equal(writeCount, 1, 'successful write clears needsPersist so resume() does not rewrite')
+
+    const shownA = approval.snapshot()
+    assert.equal(shownA.step, 'notice')
+    approval.cancel(shownA.id)
+    // Start and finish Restore B while Restore A's clear() is still pending.
+    await runRestore(approval, receiptB)
+    await flush()
+    assert.deepEqual(stored, { scope, receipt: receiptB })
+    // Now Restore A's old clear() rejects: finish() bumped receiptVersion, so needsClear must stay false.
+    rejectFirstClear(new Error('stale clear error'))
+    await flush()
+    approval.resume()
+    await flush()
+    assert.equal(clearCount, 1, 'late rejection from an earlier clear() never schedules a clear of the newer receipt')
+    assert.deepEqual(stored, { scope, receipt: receiptB })
+  }
+
+  // 5. Real useNativeTransfer store guards: paused write retry (Low 1), write returns false retry, and token guards in write/clear/corrupt-read.
+  {
+    let writeHook: ((key: string, serialize: () => string, isCurrent: () => boolean) => Promise<boolean>) | undefined
+    let removeHook: ((key: string, isCurrent: () => boolean) => Promise<boolean>) | undefined
+    let readHook: ((key: string) => Promise<string | null>) | undefined
+    const kv = new Map<string, string>()
+    let unsubscribe = () => {}
+    const { drawingBackupApproval: approval } = loadHookModule<typeof import('../mobile/src/features/transfers/useNativeTransfer')>('mobile/src/features/transfers/useNativeTransfer.tsx', {
+      react: { useCallback: (fn: unknown) => fn, useLayoutEffect: () => undefined, useRef: (v: unknown) => ({ current: v }), useState: (v: unknown) => [typeof v === 'function' ? (v as () => unknown)() : v, () => undefined], useSyncExternalStore },
+      'react/jsx-runtime': jsxRuntime,
+      'expo-router': { useFocusEffect: () => undefined },
+      'react-native': { Platform: { OS: 'ios' }, AppState: { currentState: 'active', addEventListener: () => ({ remove() {} }) } },
+      '../../../../shared/transferApproval': { TransferApproval },
+      '../../data/localClearAdmission': {
+        ...localClearAdmission,
+        onLocalClear: (...args: Parameters<typeof localClearAdmission.onLocalClear>) => {
+          unsubscribe = localClearAdmission.onLocalClear(...args)
+          return unsubscribe
+        },
+      },
+      '../../data/localSettings': localSettings,
+      '../../data/nativeStorage': {
+        readLocalSetting: async (key: string) => readHook ? readHook(key) : kv.get(key) ?? null,
+        writeLocalSetting: async (key: string, serialize: () => string, isCurrent: () => boolean) => {
+          if (writeHook) return writeHook(key, serialize, isCurrent)
+          if (!isCurrent()) return false
+          kv.set(key, serialize())
+          return true
+        },
+        removeLocalSetting: async (key: string, isCurrent: () => boolean) => {
+          if (removeHook) return removeHook(key, isCurrent)
+          if (!isCurrent()) return false
+          kv.delete(key)
+          return true
+        },
+      },
+      '../../data/storageKeys': storageKeys,
+      '../../../modules/tracebuddy-actions/src/TraceBuddyActions': {},
+      '../photos/photoSession': {}, '../photos/sheetDismissal': { createSheetDismissal },
+      '../photos/usePhotoSave': { photoSaveHoldMs: 1500 }, './NativeTransferSheet': { NativeTransferSheet: 'NativeTransferSheet' },
+    })
+    try {
+      approval.setScope(scope)
+      await flush()
+
+      // 5a (Low 1): Restore finishes while localWorkAllowed() is false -> write throws without touching storage, resume() on reopen persists it.
+      let pausedWriteCalls = 0
+      writeHook = async (key, serialize, isCurrent) => {
+        pausedWriteCalls += 1
+        if (!isCurrent()) return false
+        kv.set(key, serialize())
+        return true
+      }
+      const pauseGate = deferred<void>()
+      const pausedReq = harness('restore', async (commit) => {
+        assert.equal(commit(), true)
+        await pauseGate.promise
+        return receiptA
+      }).request
+      assert.equal(approval.start(pausedReq, scope), true)
+      const pq = approval.snapshot()
+      assert.equal(pq.step, 'challenge')
+      await approval.answer(pq.id, pq.question.answer)
+      const pd = approval.snapshot()
+      assert.equal(pd.step, 'decide')
+      const running = approval.confirm(pd.id, pd.decision.item)
+      await Promise.resolve()
+      localClearAdmission.closeLocalWork(() => undefined)
+      pauseGate.resolve()
+      await running
+      await flush()
+      assert.equal(pausedWriteCalls, 0, 'localWorkAllowed() false skips writeLocalSetting and leaves needsPersist set')
+      assert.equal(kv.has(storageKeys.pendingRestoreReceiptKey), false)
+      localClearAdmission.reopenLocalWork()
+      await flush()
+      assert.equal(pausedWriteCalls, 1, 'reopenLocalWork -> resume() retries the write')
+      assert.deepEqual(localSettings.parsePendingRestoreReceipt(kv.get(storageKeys.pendingRestoreReceiptKey) ?? null), { scope, receipt: receiptA })
+      const pausedNotice = approval.snapshot()
+      assert.equal(pausedNotice.step, 'notice')
+      approval.cancel(pausedNotice.id)
+      await flush()
+
+      // 5b: writeLocalSetting returns false while token === receiptToken -> throws so needsPersist retries on resume().
+      let returnFalseOnce = true
+      let writeAttempts = 0
+      writeHook = async (key, serialize, isCurrent) => {
+        writeAttempts += 1
+        if (returnFalseOnce) { returnFalseOnce = false; return false }
+        if (!isCurrent()) return false
+        kv.set(key, serialize())
+        return true
+      }
+      await runRestore(approval, receiptA)
+      await flush()
+      assert.equal(writeAttempts, 1)
+      assert.equal(kv.has(storageKeys.pendingRestoreReceiptKey), false)
+      approval.resume()
+      await flush()
+      assert.equal(writeAttempts, 2, 'returning false while token matches triggers write retry on resume()')
+      assert.ok(kv.has(storageKeys.pendingRestoreReceiptKey))
+      const retryNotice = approval.snapshot()
+      assert.equal(retryNotice.step, 'notice')
+      approval.cancel(retryNotice.id)
+      await flush()
+
+      // 5c: token === receiptToken guard in write prevents a paused write from resurrecting a cleared receipt or re-arming needsPersist.
+      const writeGate = deferred<void>()
+      let staleWriteGuardResult: boolean | undefined
+      let writesDuringTokenTest = 0
+      writeHook = async (key, serialize, isCurrent) => {
+        writesDuringTokenTest += 1
+        await writeGate.promise
+        staleWriteGuardResult = isCurrent()
+        if (!staleWriteGuardResult) return false
+        kv.set(key, serialize())
+        return true
+      }
+      removeHook = undefined
+      await runRestore(approval, receiptA)
+      const shownForWriteRace = approval.snapshot()
+      assert.equal(shownForWriteRace.step, 'notice')
+      approval.cancel(shownForWriteRace.id) // Advances receiptToken via clear().
+      writeGate.resolve()
+      await flush()
+      assert.equal(staleWriteGuardResult, false, 'stale write isCurrent() returns false after clear() bumped receiptToken')
+      assert.equal(kv.has(storageKeys.pendingRestoreReceiptKey), false, 'stale write does not resurrect cleared key')
+      writeHook = undefined
+      approval.resume()
+      await flush()
+      assert.equal(writesDuringTokenTest, 1)
+      assert.equal(kv.has(storageKeys.pendingRestoreReceiptKey), false, 'superseded write does not re-arm needsPersist')
+
+      // 5d: token === receiptToken guard in clear prevents a paused clear from erasing a newer restore's receipt.
+      await runRestore(approval, receiptA)
+      await flush()
+      const removeGate = deferred<void>()
+      let staleRemoveGuardResult: boolean | undefined
+      removeHook = async (key, isCurrent) => {
+        await removeGate.promise
+        staleRemoveGuardResult = isCurrent()
+        if (!staleRemoveGuardResult) return false
+        kv.delete(key)
+        return true
+      }
+      const shownForClearRace = approval.snapshot()
+      assert.equal(shownForClearRace.step, 'notice')
+      approval.cancel(shownForClearRace.id) // Starts paused clear().
+      await runRestore(approval, receiptB) // Bumps receiptToken and writes receiptB.
+      await flush()
+      removeGate.resolve()
+      await flush()
+      assert.equal(staleRemoveGuardResult, false, 'stale clear isCurrent() returns false after newer write bumped receiptToken')
+      assert.deepEqual(localSettings.parsePendingRestoreReceipt(kv.get(storageKeys.pendingRestoreReceiptKey) ?? null), { scope, receipt: receiptB },
+        'stale clear does not erase newer restore receipt')
+      removeHook = undefined
+      const shownB = approval.snapshot()
+      assert.equal(shownB.step, 'notice')
+      approval.cancel(shownB.id)
+      await flush()
+
+      // 5e: corrupt-key cleanup in read() does not delete a newer valid receipt written while read() was pending.
+      const corruptReadGate = deferred<string | null>()
+      let corruptCleanupCalls = 0
+      readHook = () => corruptReadGate.promise
+      const { drawingBackupApproval: approval2 } = loadHookModule<typeof import('../mobile/src/features/transfers/useNativeTransfer')>('mobile/src/features/transfers/useNativeTransfer.tsx', {
+        react: { useCallback: (fn: unknown) => fn, useLayoutEffect: () => undefined, useRef: (v: unknown) => ({ current: v }), useState: (v: unknown) => [typeof v === 'function' ? (v as () => unknown)() : v, () => undefined], useSyncExternalStore },
+        'react/jsx-runtime': jsxRuntime,
+        'expo-router': { useFocusEffect: () => undefined },
+        'react-native': { Platform: { OS: 'ios' }, AppState: { currentState: 'active', addEventListener: () => ({ remove() {} }) } },
+        '../../../../shared/transferApproval': { TransferApproval },
+        '../../data/localClearAdmission': { ...localClearAdmission, onLocalClear: () => () => undefined },
+        '../../data/localSettings': localSettings,
+        '../../data/nativeStorage': {
+          readLocalSetting: async (key: string) => readHook ? readHook(key) : kv.get(key) ?? null,
+          writeLocalSetting: async (key: string, serialize: () => string, isCurrent: () => boolean) => {
+            if (!isCurrent()) return false
+            kv.set(key, serialize())
+            return true
+          },
+          removeLocalSetting: async (key: string, isCurrent: () => boolean) => {
+            if (removeHook) return removeHook(key, isCurrent)
+            if (!isCurrent()) return false
+            kv.delete(key)
+            return true
+          },
+        },
+        '../../data/storageKeys': storageKeys,
+        '../../../modules/tracebuddy-actions/src/TraceBuddyActions': {},
+        '../photos/photoSession': {}, '../photos/sheetDismissal': { createSheetDismissal },
+        '../photos/usePhotoSave': { photoSaveHoldMs: 1500 }, './NativeTransferSheet': { NativeTransferSheet: 'NativeTransferSheet' },
+      })
+      approval2.setScope(scope) // Starts paused read() which will return '{broken'.
+      await runRestore(approval2, receiptB) // Clears pending slot, bumps receiptToken, and writes valid receiptB.
+      await flush()
+      removeHook = async (key, isCurrent) => {
+        corruptCleanupCalls += 1
+        if (!isCurrent()) return false
+        kv.delete(key)
+        return true
+      }
+      corruptReadGate.resolve('{broken')
+      await flush()
+      assert.equal(corruptCleanupCalls, 0, 'corrupt read cleanup skips removeLocalSetting when receiptToken advanced')
+      assert.deepEqual(localSettings.parsePendingRestoreReceipt(kv.get(storageKeys.pendingRestoreReceiptKey) ?? null), { scope, receipt: receiptB },
+        'stale corrupt read never erases a newer valid receipt')
+      readHook = undefined
+      removeHook = undefined
+    } finally {
+      unsubscribe()
+    }
   }
 })
 

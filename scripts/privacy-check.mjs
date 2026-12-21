@@ -144,6 +144,8 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
       && privacyDoc.includes('Reusing the fish’s place also removes those marks.'), 'misstates when hidden reef marks are kept and removed'],
     // Photo-only Start over is a 2.0 case; 1.x disables Clear drawing there (App.tsx).
     [privacyDoc.includes('In the 2.0 interface, Start over on a page that only has a chosen photo'), 'puts photo-only Start over under both native interfaces'],
+    // Pending restore receipt persistence (#185): counts and fixed status messages only, cleared on close, replacement or Clear all.
+    [privacyDoc.includes('After a restore, the native app keeps a short summary of the result (counts and fixed status messages, no drawing names or photos) until a grown-up closes it, starts another backup or restore, or uses Clear all.'), 'omits or misstates the persisted restore summary'],
   ]
   for (const [ok, message] of doc) if (!ok) failures.push(`docs/PRIVACY.md ${message}`)
   const kitClaims = [

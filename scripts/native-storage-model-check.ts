@@ -2,8 +2,8 @@ import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import {
   parentSetupSeenValue, parseDrawingPreferences, parseFamilyActivity, parseLearningProgress,
-  parseModePreference, parseParentSetupSeen, parseResumeContext, parseSavedAlignment,
-  serializeModePreference, serializeResumeContext,
+  parseModePreference, parseParentSetupSeen, parsePendingRestoreReceipt, parseResumeContext, parseSavedAlignment,
+  serializeModePreference, serializePendingRestoreReceipt, serializeResumeContext,
 } from '../mobile/src/data/localSettings.ts'
 import { createArtFavoritePreference } from '../mobile/src/data/favoritePreference.ts'
 import { legacyFavoriteSubjects } from '../mobile/src/data/legacyFavoriteSubjects.ts'
@@ -317,6 +317,29 @@ for (const level of ['simple', 'detailed']) {
   for (const [legacy, subject] of legacyFavoriteSubjects) {
     assert(subjects.has(subject), `${legacy} maps to missing ${level} subject ${subject}`)
   }
+}
+
+// Pending restore receipt serialization and strict validation (#185).
+const validReceipt = { scope: 'drawing backups', receipt: { title: 'Restore complete', detail: 'Added 1 drawing.' } }
+assert.deepEqual(parsePendingRestoreReceipt(serializePendingRestoreReceipt(validReceipt)), validReceipt)
+const maxReceipt = { scope: 's'.repeat(128), receipt: { title: 't'.repeat(256), detail: 'd'.repeat(4096) } }
+assert.deepEqual(parsePendingRestoreReceipt(serializePendingRestoreReceipt(maxReceipt)), maxReceipt)
+for (const malformed of [
+  null,
+  '',
+  '{',
+  'null',
+  '[]',
+  '123',
+  JSON.stringify({ version: 2, scope: 'drawing backups', title: 'ok', detail: 'ok' }),
+  JSON.stringify({ version: 1, scope: '', title: 'ok', detail: 'ok' }),
+  JSON.stringify({ version: 1, scope: 's'.repeat(129), title: 'ok', detail: 'ok' }),
+  JSON.stringify({ version: 1, scope: 'drawing backups', title: '', detail: 'ok' }),
+  JSON.stringify({ version: 1, scope: 'drawing backups', title: 't'.repeat(257), detail: 'ok' }),
+  JSON.stringify({ version: 1, scope: 'drawing backups', title: 'ok', detail: '' }),
+  JSON.stringify({ version: 1, scope: 'drawing backups', title: 'ok', detail: 'd'.repeat(4097) }),
+]) {
+  assert.equal(parsePendingRestoreReceipt(malformed), null, `rejects malformed receipt ${String(malformed).slice(0, 60)}`)
 }
 
 console.log('Native storage: legacy/current formats, serialized index repair, photo references and one-time favorites import')

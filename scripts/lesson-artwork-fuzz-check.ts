@@ -736,7 +736,7 @@ function makeSteps(seed: number): Step[] {
     const kind = at(bag, random())!
     const faulty = random() < 0.22 && kind !== 'tear' && kind !== 'mend' && kind !== 'clock' && !kind.startsWith('older')
     const faultKinds = kind.startsWith('restore')
-      ? ['stop', 'one', 'full', 'lost', 'read slot', 'read archive', 'read photo', 'read photo', 'read photo', 'decode photo', 'decode photo', 'decode photo', 'look'] as const
+      ? ['stop', 'stop', 'stop', 'one', 'full', 'lost', 'read slot', 'read archive', 'read photo', 'read photo', 'read photo', 'decode photo', 'decode photo', 'decode photo', 'look'] as const
       : ['stop', 'stop', 'one', 'full', 'lost', 'read slot', 'read archive', 'read photo', 'decode photo', 'look'] as const
     const fault = faulty ? { kind: at(faultKinds, random())!, at: 1 + Math.floor(random() * random() * 24) } : undefined
     const device = random() < 0.5 ? 0 : 1
