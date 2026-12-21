@@ -27,7 +27,7 @@ export function libraryRecoveryText(reason: LibraryReplayRepairReason | undefine
   if (reason === 'lesson-conflict') {
     return {
       title: 'A lesson wasn’t restored.',
-      detail: 'We couldn’t tell how the lesson in the backup matches the lesson here. Your lesson here hasn’t changed.',
+      detail: 'We couldn’t tell how the lesson in the backup matches the lesson here. The lesson drawing on this device and its step stayed as they were.',
       offerRestore: false,
     }
   }

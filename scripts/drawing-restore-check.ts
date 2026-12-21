@@ -1177,15 +1177,14 @@ await test('PR #192 round 3 finding 4: temporary photo-read recovery guidance te
     { cause: new libraryReplayModule.LibraryReplayRepairError('insufficient-space', 'Not enough space') },
   ))
   assert.equal(fullStop.title, 'Restore stopped')
-  assert.match(fullStop.detail, /Added 1 drawing\. 2 drawings not restored yet\./)
-  assert.match(fullStop.detail, /restore the same file again to finish/i)
+  assert.equal(fullStop.detail, 'Added 1 drawing. 2 drawings not restored yet. This device is full. Free up some space, then restore the same file again to finish.')
 
   const pendingStop = transfer.backupProblem('restore', new drawingBackupModelModule.DrawingRestoreWriteError(
     partialResult,
     { cause: new libraryReplayModule.LibraryReplayRepairError('pending-operation', 'Still finishing') },
   ))
   assert.equal(pendingStop.title, 'Restore stopped')
-  assert.match(pendingStop.detail, /restore the same file again to finish/i)
+  assert.equal(pendingStop.detail, 'Added 1 drawing. 2 drawings not restored yet. We couldn’t finish checking your drawings. Wait a moment, then restore the same file again to finish.')
 })
 
 await test('PR #192 round 4 finding 1: persistent undecodable lesson photo defers only that lesson and restores the rest', async () => {

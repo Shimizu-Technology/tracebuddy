@@ -47,7 +47,7 @@ export function backupProblem(action: 'backup' | 'restore', error: unknown) {
     const next = blocked?.reason === 'insufficient-space'
       ? 'This device is full. Free up some space, then restore the same file again to finish.'
       : blocked
-        ? `${libraryRecoveryText(blocked.reason, false).detail} Then restore the same file again to finish.`
+        ? 'We couldn’t finish checking your drawings. Wait a moment, then restore the same file again to finish.'
         : 'Try the same file again when there’s space on this device.'
     return { title: 'Restore stopped', detail: [done, next].filter(Boolean).join(' ') }
   }

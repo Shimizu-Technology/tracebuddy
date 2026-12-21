@@ -245,6 +245,7 @@ export function createPreviousWorkStorage(
 
   /** Lessons whose unfinished restore was abandoned, until My drawings has said so, and those the last read reported. */
   const abandonedLessons = new Set<string>()
+  let conflictsLoaded = false
   let reportedLessons: string[] = []
 
   const lessonRestore = createLessonRestoreReplay({
@@ -438,6 +439,7 @@ export function createPreviousWorkStorage(
     // Pending operations go first: nothing staged can publish over the clear.
     const repairLeft = await replay?.clearOperations() ?? false
     abandonedLessons.clear()
+    conflictsLoaded = true
     for (const key of await storage.getAllKeys()) {
       if (isLibraryKey(key) && !kept.has(key)) {
         if (key.startsWith(previousWorkSessionPrefix)) noteRemoval(key.slice(previousWorkSessionPrefix.length))
@@ -726,7 +728,14 @@ export function createPreviousWorkStorage(
       onUnreadable?.(barrierError(barrier).reason)
       if (barrier.all) return []
     } else if (onUnreadable) {
-      for (const id of await replay?.readLessonConflicts().catch(() => []) ?? []) abandonedLessons.add(id)
+      // Load persisted conflict notices into memory once per run so a queued read ahead of clearLessonConflicts
+      // cannot re-add a notice that noteLessonConflictShown() has already acknowledged.
+      if (!conflictsLoaded && replay) {
+        try {
+          for (const id of await replay.readLessonConflicts()) abandonedLessons.add(id)
+          conflictsLoaded = true
+        } catch { /* Retry hydrating persisted conflicts on the next gallery read. */ }
+      }
       if (abandonedLessons.size > 0) {
         onUnreadable('lesson-conflict')
         reportedLessons = [...abandonedLessons]
@@ -786,21 +795,23 @@ export function createPreviousWorkStorage(
   async function deleteSessionInQueue(id: string, before?: SavedPracticeSession | null) {
     await admitInQueue(id)
     // The queue excludes restore and other writers until this check finishes. A failed delete keeps an editor's lease
-    // only when the same committed drawing survived; a transient read-back error propagates without revoking the lease
-    // (a genuine removal is still caught on the next read when the record is absent or changed).
+    // only when the same committed drawing survived; a transient read-back error leaves the lease unrevoked while still
+    // throwing the delete's own error (so e.g. insufficient-space is preserved).
     try {
       await removeSessionData(id)
     } catch (error) {
-      let remaining: SavedPracticeSession | null = null
-      if (before) {
-        try {
-          remaining = await readRecordRawInQueue(id, false)
-        } catch (readError) {
-          if (isUnreadableDrawingRecordError(readError)) noteRemoval(id)
-          throw readError
-        }
+      if (!before) {
+        noteRemoval(id)
+        throw error
       }
-      if (!before || !remaining || drawingSignature(remaining) !== drawingSignature(before)) noteRemoval(id)
+      let remaining: SavedPracticeSession | null
+      try {
+        remaining = await readRecordRawInQueue(id, false)
+      } catch (readError) {
+        if (isUnreadableDrawingRecordError(readError)) noteRemoval(id)
+        throw error
+      }
+      if (!remaining || drawingSignature(remaining) !== drawingSignature(before)) noteRemoval(id)
       throw error
     }
     noteRemoval(id)

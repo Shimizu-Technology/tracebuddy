@@ -18,6 +18,7 @@ import { buildDrawingBackup, parseDrawingBackup } from '../mobile/src/data/drawi
 import * as drawingSession from '../mobile/src/data/drawingSession.ts'
 import { drawingCopy, hasDrawingContent, isUntouchedBlankDrawing, newDrawing } from '../mobile/src/data/drawingSession.ts'
 import { parseLessonProgress } from '../mobile/src/data/lessonAttempts.ts'
+import { LibraryReplayRepairError } from '../mobile/src/data/libraryReplay.ts'
 import { createPictureLineCache } from '../mobile/src/data/pictureLineModel.ts'
 import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup.ts'
 import { drawingFromPracticeSource } from '../mobile/src/data/practiceSource.ts'
@@ -1570,6 +1571,37 @@ await check('failed discard with transient read-back error keeps lease when file
     // Even if identical bytes were later restored, the lease was revoked by the corrupt read-back.
     for (const key of disk.files.keys()) disk.files.set(key, JSON.stringify(before))
     assert.equal(await library.checkDrawing(lease), 'changed', 'corrupt read-back revokes the lease')
+    editor.unmount()
+  }
+
+  // Case D (PR #234 review finding 3): when delete fails with insufficient-space AND read-back fails transiently,
+  // deleteSessionInQueue throws the delete's original insufficient-space error (not the read-back error) and keeps the lease.
+  {
+    const { disk, io } = createDisk()
+    const { library } = openLibrary(io)
+    const initial = newDrawing(blankSourceFixture)
+    const editor = mountEditor(library, initial, false)
+    editor.view.change((s) => ({ ...s, strokes: [sampleDot] }))
+    editor.render()
+    assert.equal(await editor.view.save(), 'saved')
+    const before = (await library.readDrawing(initial.sessionId))!
+    const lease = library.openDrawingLease(initial.sessionId, before)
+
+    let failedRemove = false
+    disk.before = async (op) => {
+      if (op === 'remove') {
+        failedRemove = true
+        throw new LibraryReplayRepairError('insufficient-space', 'Device full during delete')
+      }
+      if (op === 'read' && failedRemove) throw new Error('transient read-back error')
+    }
+    await assert.rejects(
+      library.deleteLeasedDrawing(lease, () => true),
+      (error: unknown) => error instanceof LibraryReplayRepairError && error.reason === 'insufficient-space',
+      'original insufficient-space error is preserved even when read-back also fails',
+    )
+    disk.before = async () => undefined
+    assert.equal(await library.checkDrawing(lease), 'saved', 'lease stays current while intact file survived')
     editor.unmount()
   }
 })

@@ -162,8 +162,8 @@ const fromDrawing = (drawParams: object = fish, app = createApp()) => {
       'react-native': native,
       'expo-router': {
         useLocalSearchParams: () => ({ id: 'fish', sessionId: lessonSessionId(fishLesson) }),
+        useRoute: () => ({ key: routeKey, name: 'draw/[id]', params: { id: 'fish', sessionId: lessonSessionId(fishLesson) } }),
         useNavigation: () => ({
-          getState: () => ({ index: 1, routes: [{ key: 'home', name: 'index' }, { key: routeKey, name: 'draw/[id]', params: { id: 'fish', sessionId: lessonSessionId(fishLesson) } }] }),
           setParams: () => { setParamsCalls += 1 },
         }),
         useFocusEffect: () => undefined,

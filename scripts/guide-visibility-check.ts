@@ -434,7 +434,7 @@ async function openScreen(source: PracticeSource, { width = 390, height = 844, f
   const { default: DrawScreen } = loadHookModule<typeof import('../mobile/src/features/draw/DrawScreen')>('mobile/src/features/draw/DrawScreen.tsx', stubbedModules({
     react: React, 'react/jsx-runtime': jsxRuntime,
     'react-native': { ...native, useWindowDimensions: () => ({ width, height, fontScale }), Platform: { OS: 'ios' }, AppState: { addEventListener: () => ({ remove() {} }) }, BackHandler: { addEventListener: () => ({ remove() {} }) } },
-    'expo-router': { useLocalSearchParams: () => ({ id: justDraw ? blankPage.blankPictureId : 'fish' }), useNavigation: () => ({}), useFocusEffect: () => undefined, router: { push() {} } },
+    'expo-router': { useLocalSearchParams: () => ({ id: justDraw ? blankPage.blankPictureId : 'fish' }), useNavigation: () => ({}), useRoute: () => ({ key: 'draw-stub' }), useFocusEffect: () => undefined, router: { push() {} } },
     'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
     'react-native-gesture-handler': { Gesture: { Pan: () => ({ activeOffsetY: () => ({ failOffsetX: () => ({ onEnd: () => ({}) }) }) }) } },
     '../../data/usePictureLine': { usePictureLine: (from?: { line?: PictureLine }) => ({ status: 'ready', xml: justDraw ? (from?.line as { xml: string }).xml : guide }) },

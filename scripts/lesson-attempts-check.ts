@@ -311,7 +311,7 @@ async function assertLeftAlone(env: Env, json: string, label: string, conflicts 
     assert.equal(result?.conflicts, conflicts, `${label}: reported`)
     const { title, message } = drawingRestoreText(result!)
     assert.equal(title, 'Some things weren’t restored')
-    assert.match(message, /Left out \d lesson drawings? because we couldn’t tell how (it matches|they match) the lesson here\. Your current lesson drawing and step didn’t change\./)
+    assert.match(message, /Left out \d lesson drawings? because we couldn’t tell how (it matches|they match) the lesson here\. The lesson drawings? on this device and (its step|their steps) stayed as they were\./)
     assert.equal(await state(env), before, `${label}: this device is untouched`)
   }
 }
@@ -671,7 +671,7 @@ await test('an unreadable drawing here gives way to a whole one, and never to an
   const result = await restore(second, await share(first))
   assert.equal(second.files.get(file), '{torn')
   assert.deepEqual([result?.conflicts, result?.restartConflicts], [1, 1], 'the restart that was left out is reported')
-  assert.match(drawingRestoreText(result!).message, /A lesson was started again in the backup, but we couldn’t tell how that matches the lesson here\. Your current lesson drawing and step didn’t change\./)
+  assert.match(drawingRestoreText(result!).message, /A lesson was started again in the backup, but we couldn’t tell how that matches the lesson here\. The lesson drawing on this device and its step stayed as they were\./)
   await restore(second, backup)
   assert.deepEqual((await opened(second)).marks, 'a1 a2')
 })
@@ -845,7 +845,7 @@ await test('two devices that each say their own attempt replaced the other\'s ar
     const before = await state(env)
     const result = await restore(env, json)
     assert.ok(result!.conflicts >= 1)
-    assert.match(drawingRestoreText(result!).message, /Your current lesson drawing and step didn’t change/)
+    assert.match(drawingRestoreText(result!).message, /The lesson drawings? on this device and (its step|their steps) stayed as they were\./)
     assert.equal(await state(env), before)
   }
 })
@@ -898,7 +898,7 @@ await test('a restart whose earlier pictures were all deleted still arrives, and
     assert.deepEqual([result?.conflicts, result?.restartConflicts, result?.unfinished], [1, restarts, 0], label)
     const { title, message } = drawingRestoreText(result!)
     assert.equal(title, 'Some things weren’t restored')
-    assert.match(message, /Your current lesson drawing and step didn’t change\./)
+    assert.match(message, /The lesson drawing on this device and its step stayed as they were\./)
     assert.equal(await state(env), before, label)
   }
   // This device says the opposite: the picture it has replaced that restart.
@@ -953,7 +953,7 @@ await test('a damaged record leaves out every drawing of that lesson when the le
   const before = await state(second)
   const result = await restore(second, JSON.stringify(backup))
   assert.deepEqual([result?.added, result?.updated, result?.unchanged, result?.conflicts], [0, 0, 1, 2], 'A is here already, B and C stay out')
-  assert.match(drawingRestoreText(result!).message, /Left out 2 lesson drawings because we couldn’t tell how they match the lesson here\. Your current lesson drawing and step didn’t change\./)
+  assert.match(drawingRestoreText(result!).message, /Left out 2 lesson drawings because we couldn’t tell how they match the lesson here\. The lesson drawings on this device and their steps stayed as they were\./)
   assert.equal(await state(second), before)
 })
 
@@ -1013,12 +1013,51 @@ await test('a staged restore that contradicts itself is abandoned with the lesso
     const afterAck = relaunch(reopened)
     await load(afterAck)
     assert.equal(reasons.length, 3, `${label}: and then no more, even after another restart`)
-    assert.match(libraryRecoveryText('lesson-conflict', true).detail, /Your lesson here hasn’t changed/)
+    assert.match(libraryRecoveryText('lesson-conflict', true).detail, /The lesson drawing on this device and its step stayed as they were\./)
     assert.equal(await state(afterAck), before, label)
     assert.deepEqual(pendingIntents(afterAck), [], label)
     await share(afterAck)
     assert.equal((await restore(afterAck, json))?.conflicts, 0)
     await assertFish(afterAck, { open: 'b1', step: 1, archives: ['a1 a2'], butterfly: 3 }, `${label}, restored again`)
+  }
+  // PR #234 review finding 1: a gallery load already queued ahead of noteLessonConflictShown() must never re-add
+  // the acknowledged conflict back into memory from lesson-conflicts.json.
+  {
+    const env = await stagedChange(second, json, selfCycle, untouched)
+    const reasons: unknown[] = []
+    const load = (target: Env, tag?: string) => target.native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => reasons.push(tag ? `${tag}:${reason}` : reason))
+    await load(env)
+    const queued = load(env, 'queued')
+    const ack = env.native.previousWorkStorage.noteLessonConflictShown()
+    await Promise.all([queued, ack])
+    const afterAck: unknown[] = []
+    await env.native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => afterAck.push(reason))
+    assert.deepEqual(afterAck, [], 'a seen conflict notice never comes back after a queued read')
+    const afterRestart: unknown[] = []
+    await relaunch(env).native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => afterRestart.push(reason))
+    assert.deepEqual(afterRestart, [], 'nor after a restart')
+  }
+  // PR #234 review finding 2a: a conflict never shown, then Delete all, then a restart reports no notice.
+  {
+    const env = await stagedChange(second, json, selfCycle, untouched)
+    const seen: unknown[] = []
+    await env.native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => seen.push(reason))
+    assert.deepEqual(seen, ['lesson-conflict'], 'conflict persisted before Delete all')
+    await env.native.previousWorkStorage.queueLocalClear(() => env.native.previousWorkStorage.clearAllSessionsInQueue())
+    const afterDeleteAll: unknown[] = []
+    await relaunch(env).native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => afterDeleteAll.push(reason))
+    assert.deepEqual(afterDeleteAll, [], 'Delete all clears the persisted conflict notice across a restart')
+  }
+  // PR #234 review finding 2b: a conflict never shown, then a good restore of the same lesson, then a restart reports no notice.
+  {
+    const env = await stagedChange(second, json, selfCycle, untouched)
+    const seen: unknown[] = []
+    await env.native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => seen.push(reason))
+    assert.deepEqual(seen, ['lesson-conflict'], 'conflict persisted before good restore')
+    assert.equal((await restore(env, json))?.conflicts, 0)
+    const afterGoodRestore: unknown[] = []
+    await relaunch(env).native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => afterGoodRestore.push(reason))
+    assert.deepEqual(afterGoodRestore, [], 'a good restore of the same lesson clears the persisted conflict notice across a restart')
   }
   // If persisting the conflict notice fails, the intent stays pending rather than retiring and losing the notice.
   {
@@ -3246,7 +3285,7 @@ await test('CodeRabbit: a damaged record alone is never called a lesson that was
   assert.deepEqual([result.conflicts, result.restartConflicts], [1, 0])
   const { message } = drawingRestoreText(result)
   assert.doesNotMatch(message, /started again|Left out/)
-  assert.match(message, /Part of the backup is damaged, so we couldn’t tell how a lesson in it matches the lesson here\. Your current lesson drawing and step didn’t change\./)
+  assert.match(message, /Part of the backup is damaged, so we couldn’t tell how a lesson in it matches the lesson here\. The lesson drawing on this device and its step stayed as they were\./)
 })
 
 await test('CodeRabbit: Draw again never says it is done once another action took over, and its player still can\'t save over the empty lesson', async () => {
@@ -3460,7 +3499,7 @@ await test('#167-7: conflict alert does not claim the whole lesson was unchanged
   assert.equal(result.conflicts, 1)
   const { message } = drawingRestoreText(result)
   assert.match(message, /Added 1 drawing\./)
-  assert.match(message, /Your current lesson drawing and step didn’t change\./)
+  assert.match(message, /The lesson drawing on this device and its step stayed as they were\./)
   assert.doesNotMatch(message, /Your lesson here hasn’t changed/)
 })
 
@@ -3506,24 +3545,92 @@ await test('#167-8: restoring identical twin photos reuses the first file instea
   }
   await restore(fresh, await share(distinct))
   assert.equal(distinctWrites, 2, 'different photos still write separately')
+
+  // 4. PR #234 review finding 4a: a twin whose first write failed readability transiently is NOT reused; the second ref retries its own write.
+  {
+    const flaky = nativeEnv()
+    const writtenUris: string[] = []
+    const origWrite = flaky.fileSystem.writeAsStringAsync
+    flaky.fileSystem.writeAsStringAsync = async (uri, content, opts) => {
+      if (uri.startsWith(`${docs}tracebuddy-uploads/`)) writtenUris.push(uri)
+      return origWrite(uri, content, opts)
+    }
+    // Fail decode on only the first written photo file so twinRestored is { readable: false, lost: false }.
+    flaky.faults.decodeFails = (uri) => writtenUris.length > 0 && uri === writtenUris[0]
+    await restore(flaky, json)
+    assert.equal(writtenUris.length, 2, 'an unreadable twin write is not reused; the second ref retries its own write')
+    const saved = (await flaky.library.readDrawing(slotId))!
+    assert.equal(saved.stickers[1]?.uri, writtenUris[1], 'second sticker uses the readable retry file')
+  }
+
+  // 5. PR #234 review finding 4b: two drawings sharing a twin photo survive deleting one drawing.
+  {
+    const sharedSource = nativeEnv()
+    sharedSource.files.set(shellFile('a'), png)
+    sharedSource.files.set(shellFile('b'), png)
+    await save(sharedSource, { ...A, updatedAt: day(5), stickers: [shell(shellFile('a'))] }, last)
+    await drawAgain(sharedSource)
+    const B = fishDrawing('b1', day(10), day(11))
+    await save(sharedSource, { ...B, stickers: [shell(shellFile('b'))] }, 1)
+    const sharedJson = await share(sharedSource)
+
+    const target = nativeEnv()
+    let targetWrites = 0
+    const origTargetWrite = target.fileSystem.writeAsStringAsync
+    target.fileSystem.writeAsStringAsync = async (uri, content, opts) => {
+      if (uri.startsWith(`${docs}tracebuddy-uploads/`)) targetWrites += 1
+      return origTargetWrite(uri, content, opts)
+    }
+    await restore(target, sharedJson)
+    assert.equal(targetWrites, 1, 'slot and archive share one restored twin photo file')
+    const drawings = await all(target)
+    const archiveDrawing = drawings.find(({ sessionId }) => sessionId !== slotId)!
+    const slotDrawing = drawings.find(({ sessionId }) => sessionId === slotId)!
+    const sharedUri = slotDrawing.stickers[0].uri!
+    assert.equal(archiveDrawing.stickers[0].uri, sharedUri, 'both drawings reference the shared photo')
+
+    // Delete the archive (and permanently remove it from Recently Deleted so cleanup runs) and verify the slot's photo still reads.
+    assert.equal(await target.library.deleteDrawing(archiveDrawing.sessionId), true)
+    const [deletedItem] = (await target.library.readRecentlyDeleted()).items
+    assert.equal(await target.library.permanentlyRemoveDeleted({ kind: 'drawing', item: deletedItem }, () => true), 'removed')
+    assert.equal(target.files.get(sharedUri), png, 'shared photo stays intact for the surviving drawing after deleting the other')
+    const reloaded = relaunch(target)
+    assert.equal((await reloaded.library.readDrawing(slotId))?.stickers[0]?.uri, sharedUri)
+    assert.equal(reloaded.files.get(sharedUri), png)
+  }
 })
 
-await test('#167-11: beginClear removes clear.pending when move succeeds without leaving a visible marker (clear-unverified)', async () => {
-  const storeFiles = new Map<string, string>()
-  const store = createLibraryReplayStore({
-    list: async (subdir) => [...storeFiles.keys()].filter((k) => k.startsWith(`${subdir}/`)).map((k) => k.slice(subdir.length + 1)),
-    exists: async (path) => storeFiles.has(path),
-    read: async (path) => storeFiles.get(path) ?? null,
-    write: async (path, value) => { storeFiles.set(path, value) },
-    // Simulate a silent move failure: returns normally, leaves clear.pending behind, and never creates clear.json.
-    moveNoOverwrite: async () => undefined,
-    remove: async (path) => { storeFiles.delete(path) },
-  })
-  await assert.rejects(
-    store.beginClear(async () => new Map()),
-    (error: unknown) => error instanceof LibraryReplayRepairError && error.reason === 'clear-unverified',
-  )
-  assert.equal(storeFiles.has('clear.pending'), false, 'clear.pending is cleaned up before throwing clear-unverified')
+await test('#167-11: beginClear removes clear.pending on clear-unverified and corrupt-clear-marker', async () => {
+  const makeStore = (moveNoOverwrite: () => Promise<void>) => {
+    const storeFiles = new Map<string, string>()
+    const store = createLibraryReplayStore({
+      list: async (subdir) => [...storeFiles.keys()].filter((k) => k.startsWith(`${subdir}/`)).map((k) => k.slice(subdir.length + 1)),
+      exists: async (path) => storeFiles.has(path),
+      read: async (path) => storeFiles.get(path) ?? null,
+      write: async (path, value) => { storeFiles.set(path, value) },
+      moveNoOverwrite,
+      remove: async (path) => { storeFiles.delete(path) },
+    })
+    return { store, storeFiles }
+  }
+  // 1. Silent move failure leaves no visible marker -> clear-unverified, clear.pending cleaned up.
+  {
+    const { store, storeFiles } = makeStore(async () => undefined)
+    await assert.rejects(
+      store.beginClear(async () => new Map()),
+      (error: unknown) => error instanceof LibraryReplayRepairError && error.reason === 'clear-unverified',
+    )
+    assert.equal(storeFiles.has('clear.pending'), false, 'clear.pending is cleaned up before throwing clear-unverified')
+  }
+  // 2. Move publishes damaged bytes while leaving clear.pending behind -> corrupt-clear-marker, clear.pending cleaned up.
+  {
+    const { store, storeFiles } = makeStore(async () => { storeFiles.set('clear.json', '{corrupt') })
+    await assert.rejects(
+      store.beginClear(async () => new Map()),
+      (error: unknown) => error instanceof LibraryReplayRepairError && error.reason === 'corrupt-clear-marker',
+    )
+    assert.equal(storeFiles.has('clear.pending'), false, 'clear.pending is cleaned up before throwing corrupt-clear-marker')
+  }
 })
 
 await test('#167-14/15/16: Delete all checks createdAt before file mark on same-second same-size replacement, and avoids clock-rollback unread-row collisions', async () => {

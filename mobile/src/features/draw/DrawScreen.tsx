@@ -1,6 +1,6 @@
 import { drawingTitle, photoDrawingName } from '../../data/practiceSource'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { Redirect, router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router'
+import { Redirect, router, useFocusEffect, useLocalSearchParams, useNavigation, useRoute } from 'expo-router'
 import { usePreventRemove } from 'expo-router/react-navigation'
 import { ActivityIndicator, AppState, BackHandler, Platform, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { Gesture, GestureDetector } from 'react-native-gesture-handler'
@@ -226,16 +226,11 @@ function ActiveDrawing({
   const [lastStrokeBrush, setLastStrokeBrush] = useState<StrokeBrushId>(resolvedTools.lastStrokeBrush)
   const navigation = useNavigation()
   // Track this route's live sessionId in memory so On paper sees a Save-a-copy switch without remounting the editor.
-  const routeKey = useRef<string | undefined>(undefined)
-  if (routeKey.current === undefined) {
-    const state = navigation.getState?.()
-    const current = state?.routes[state.index]
-    if (current?.name === 'draw/[id]' && typeof current.key === 'string') routeKey.current = current.key
-  }
+  const routeKey = useRoute()?.key
   useEffect(() => {
-    if (!routeKey.current) return
-    return setLiveDrawingSession(routeKey.current, session.sessionId)
-  }, [session.sessionId])
+    if (!routeKey) return
+    return setLiveDrawingSession(routeKey, session.sessionId)
+  }, [routeKey, session.sessionId])
   // What the More sheet left for this screen once it closes: leave a deleted drawing, or explain a changed one.
   const afterMore = useRef<'leave' | 'changed' | null>(null)
   const { width, height, fontScale } = useWindowDimensions()
