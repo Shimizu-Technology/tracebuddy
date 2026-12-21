@@ -296,6 +296,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
   async function permanentlyRemove(
     target: RemoveDeletedTarget, isCurrent: () => boolean,
     removeUnfinished: (ids: readonly string[]) => Promise<RemoveDeletedOutcome>,
+    libraryPending: boolean,
   ): Promise<RemoveDeletedOutcome> {
     if (!isCurrent()) return 'revoked'
     const { items, unreadableKeys } = await readItems()
@@ -332,7 +333,11 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     }
     if (!isCurrent()) return 'revoked'
     // Purge before the final unlink, while the recovery file can still name the dependent snapshot on retry.
-    const undoPurge = await reef.purge(target.kind === 'drawing' ? target.item : { key })
+    const undoPurge = await reef.purge(
+      target.kind === 'drawing' ? { key, session: target.item.session } : { key },
+      items,
+      libraryPending || unreadableKeys.length > 0,
+    )
     try {
       if (!await replay.removeRecentlyDeleted(key, isCurrent)) {
         if (undoPurge) await undoPurge()

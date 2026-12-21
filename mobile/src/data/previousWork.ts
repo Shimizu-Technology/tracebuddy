@@ -255,7 +255,7 @@ export function createPreviousWorkStorage(
     retain: async (operationId, label, session) => { await replay?.retainForRepair(operationId, label, session) },
   })
 
-  const reefRecovery = createReefRecovery(storage, drawingSignature, (id) => readRecordRawInQueue(id, false), listSessionIdsInQueue)
+  const reefRecovery = createReefRecovery(storage, drawingSignature, (id, strict = false) => readRecordRawInQueue(id, strict), listSessionIdsInQueue)
   const recentlyDeleted = replay && createRecentlyDeleted({
     replay,
     storage,
@@ -631,7 +631,7 @@ export function createPreviousWorkStorage(
         await removeRecordVerifiedInQueue(id)
       }
       return 'removed'
-    }) ?? 'changed'
+    }, barrier.pending) ?? 'changed'
   }
 
   /** A lesson restore always targets its slot, so a stop holds every record of that lesson. */

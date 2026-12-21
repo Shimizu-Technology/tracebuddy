@@ -1,4 +1,5 @@
 import type { SavedPracticeSession } from '../../practiceStorageModel'
+import { lessonArchiveParts } from './lessonAttempts'
 import { recentlyDeletedPrefix } from './libraryReplay'
 import { matchesReefSource, parseScene, reefSlotIndexes, resolveReefArchive, sameReefDrawing, serializeReefScene, sourceForReefDrawing } from './reefSceneRecord'
 import type { ReefFriend, ReefSource } from './reefSceneRecord'
@@ -14,28 +15,45 @@ type ReefRecoveryStorage = {
 export function createReefRecovery(
   storage: ReefRecoveryStorage,
   signature: (session: SavedPracticeSession) => string,
-  readDrawing: (id: string) => Promise<SavedPracticeSession | null>,
+  readDrawing: (id: string, strict?: boolean) => Promise<SavedPracticeSession | null>,
   listIds: () => Promise<string[]>,
 ) {
   const identify = (drawing: SavedPracticeSession, id = drawing.sessionId) => sourceForReefDrawing(drawing, id, signature)
   const sameKey = (a: string, b: string) => a.replace(/\.again\.json$/, '.json') === b.replace(/\.again\.json$/, '.json')
   const keyFor = (source: ReefSource) => `${recentlyDeletedPrefix}${source.revision}.json`
+  const sameAttempt = (source: ReefSource, drawing: SavedPracticeSession) =>
+    drawing.createdAt === source.createdAt && sameReefDrawing(source, drawing)
 
-  async function belongsTo(source: ReefSource, drawing: SavedPracticeSession, purging: boolean) {
+  async function belongsToLiveDrawing(source: ReefSource, drawing: SavedPracticeSession) {
     if (source.sessionId === drawing.sessionId) {
-      if (source.sessionId.startsWith('lesson:')) return source.createdAt === drawing.createdAt
-      return !purging || matchesReefSource(source, identify(drawing))
+      return !source.sessionId.startsWith('lesson:') || source.createdAt === drawing.createdAt
     }
     if (!source.sessionId.startsWith('lesson:') || !sameReefDrawing(source, drawing)) return false
     if ((await readDrawing(source.sessionId))?.createdAt === source.createdAt) return false
     const archive = await resolveReefArchive(source, await listIds(), readDrawing, identify)
-    if (archive && archive !== 'ambiguous' && archive.sessionId === drawing.sessionId) return true
-    // Before this version, a deleted archive could leave its snapshot under the old lesson slot's ID.
-    if (!purging) return false
-    if (!archive) return true
-    const deletedWasSent = matchesReefSource(source, identify(drawing, source.sessionId))
+    return archive !== null && archive !== 'ambiguous' && archive.sessionId === drawing.sessionId
+  }
+
+  async function belongsToRemovedDrawing(source: ReefSource, drawing: SavedPracticeSession, otherCouldOwn: boolean) {
+    const sentRevision = matchesReefSource(source, identify(drawing, source.sessionId))
+    if (source.sessionId === drawing.sessionId && sentRevision) return true
+
+    const readStrict = (id: string) => readDrawing(id, true)
+    const live = await readStrict(source.sessionId)
+    if (live && sameAttempt(source, live)) return false
+
+    if (!source.sessionId.startsWith('lesson:')) {
+      if (otherCouldOwn) return false
+      const parts = lessonArchiveParts(source.sessionId)
+      const active = parts && await readStrict(`lesson:${parts.lesson.id}`)
+      return !active || !sameAttempt(source, active)
+    }
+
+    // The reef may still point at the lesson slot even though the original drawing moved to an archive.
+    const archive = await resolveReefArchive(source, await listIds(), readStrict, identify)
+    if (!archive) return sentRevision || !otherCouldOwn
     const otherWasSent = archive !== 'ambiguous' && matchesReefSource(source, identify(archive, source.sessionId))
-    return deletedWasSent && !otherWasSent
+    return sentRevision && !otherWasSent
   }
 
   async function changeSlot(update: (friend: ReefFriend, other: ReefFriend | null) => Promise<ReefFriend | null>) {
@@ -65,7 +83,7 @@ export function createReefRecovery(
 
   return {
     async hide(item: RecoveryItem) {
-      await changeSlot(async (friend) => friend.recoveryKey || !await belongsTo(friend, item.session, false)
+      await changeSlot(async (friend) => friend.recoveryKey || !await belongsToLiveDrawing(friend, item.session)
         ? friend : { ...friend, noticed: undefined, recoveryKey: item.key })
     },
     async restore(key: string, drawing: SavedPracticeSession) {
@@ -86,7 +104,7 @@ export function createReefRecovery(
         if (kept.some((item) => sameKey(item.key, key))) return friend
 
         // A drawing edited and deleted again on an older build gets a different recovery key.
-        const matchesDrawing = (drawing: SavedPracticeSession) => drawing.createdAt === friend.createdAt && sameReefDrawing(friend, drawing)
+        const matchesDrawing = (drawing: SavedPracticeSession) => sameAttempt(friend, drawing)
         const deletedAgain = kept.filter(({ session }) => matchesDrawing(session))
         if (deletedAgain.length === 1) return { ...friend, recoveryKey: deletedAgain[0].key }
         if (deletedAgain.length > 1) return friend
@@ -111,10 +129,16 @@ export function createReefRecovery(
       })
       return edited
     },
-    async purge(item: RecoveryItem | { key: string; session?: never }) {
+    async purge(item: RecoveryItem | { key: string; session?: never }, kept: RecoveryItem[], ownershipUncertain: boolean) {
+      const otherItems = kept.filter(({ key }) => !sameKey(key, item.key))
       return changeSlot(async (friend) => {
-        if (friend.recoveryKey) return sameKey(friend.recoveryKey, item.key) ? null : friend
-        return item.session && await belongsTo(friend, item.session, true) ? null : friend
+        const key = friend.recoveryKey
+        if (key && sameKey(key, item.key)) return null
+        if (!item.session || !sameAttempt(friend, item.session)) return friend
+        const otherCouldOwn = ownershipUncertain || otherItems.some(({ session }) => sameAttempt(friend, session))
+        // Resolve a stale key for this removal only. The same write and undo path handles both key forms.
+        if (key) return otherCouldOwn || otherItems.some((kept) => sameKey(kept.key, key)) ? friend : null
+        return await belongsToRemovedDrawing(friend, item.session, otherCouldOwn).catch(() => false) ? null : friend
       })
     },
   }

@@ -992,6 +992,87 @@ async function sentFish(booted = boot(), drawing = saved) {
   return booted
 }
 
+for (const eraseSentFirst of [false, true]) {
+  const recovery = await sentFish(boot(), firstAttempt)
+  const { library, kv } = recovery.device
+  const previousScene = kv.get(reefSceneKey)!
+  const lease = library.openDrawingLease(attemptId, await library.readDrawing(attemptId))
+  assert.equal(await recovery.device.lessons.restartSavedLesson(fishLesson, lease, () => true), 'current')
+  const sentId = lessonArchiveId(firstAttempt)
+  const divergent = { ...firstAttempt, strokes: [shape], updatedAt: '2026-01-01T02:00:00.000Z' }
+  const otherId = lessonArchiveId(divergent)
+  assert.ok(await library.saveNewDrawing({ ...divergent, sessionId: otherId }))
+  // Simulate an older build that deletes both archives without hiding the v2 slot.
+  kv.delete(reefSceneKey)
+  assert.ok(await library.deleteDrawing(sentId))
+  assert.ok(await library.deleteDrawing(otherId))
+  kv.set(reefSceneKey, previousScene)
+  const items = (await library.readRecentlyDeleted()).items
+  const first = items.find(({ session }) => session.sessionId === (eraseSentFirst ? sentId : otherId))!
+  assert.equal(await library.permanentlyRemoveDeleted({ kind: 'drawing', item: first }, () => true), 'removed')
+  if (eraseSentFirst) {
+    assert.deepEqual(JSON.parse(kv.get(reefSceneKey)!).slots, [null, null], 'removing the exact sent archive erases its fish even with a divergent recovery copy')
+  } else {
+    assert.equal(kv.get(reefSceneKey), previousScene, 'absence of a live archive does not take the fish from its real recovery copy')
+    const sent = (await library.readRecentlyDeleted()).items.find(({ session }) => session.sessionId === sentId)!
+    assert.equal(await library.permanentlyRemoveDeleted({ kind: 'drawing', item: sent }, () => true), 'removed')
+    assert.deepEqual(JSON.parse(kv.get(reefSceneKey)!).slots, [null, null])
+  }
+}
+
+{
+  const recovery = await sentFish()
+  const { library, kv } = recovery.device
+  assert.ok(await library.saveNewDrawing(other))
+  const companion = mountScreen(recovery, { offer: offerDrawing(recovery, other) })
+  assert.equal(swimmers(await companion.load()).length, 2)
+  companion.unmount()
+  assert.ok(await library.deleteDrawing(saved.sessionId))
+  assert.ok(await library.deleteDrawing(other.sessionId))
+  const hidden = kv.get(reefSceneKey)!
+  const items = (await library.readRecentlyDeleted()).items
+  kv.delete(reefSceneKey)
+  // Both fish now have stale keys, but only one belongs to this removal.
+  for (const drawing of [saved, other]) {
+    const original = items.find(({ session }) => session.sessionId === drawing.sessionId)!
+    assert.equal(await library.restoreDeletedDrawing(original.key), 'restored')
+    await editDrawing(recovery, { ...drawing, strokes: [...drawing.strokes, shape] })
+    assert.ok(await library.deleteDrawing(drawing.sessionId))
+  }
+  const editedItem = (await library.readRecentlyDeleted()).items.find(({ session }) => session.sessionId === saved.sessionId)!
+  assert.notEqual(editedItem.key, JSON.parse(hidden).slots[0].recoveryKey)
+  kv.set(reefSceneKey, hidden)
+  const upgraded = boot(nativeEnv(recovery.device))
+  assert.equal(await upgraded.device.library.permanentlyRemoveDeleted({ kind: 'drawing', item: editedItem }, () => true), 'removed')
+  const after = JSON.parse(kv.get(reefSceneKey)!).slots
+  assert.equal(after[0], null, 'Remove for good drops the stale-key snapshot before any reef visit')
+  assert.deepEqual(after[1], JSON.parse(hidden).slots[1], 'direct erasure leaves unrelated hidden fish unchanged')
+}
+
+for (const competingCopy of [false, true]) {
+  const recovery = await sentFish()
+  const { library, kv } = recovery.device
+  const previousScene = kv.get(reefSceneKey)!
+  kv.delete(reefSceneKey)
+  const edited = { ...saved, strokes: [...saved.strokes, shape], updatedAt: new Date(Date.parse(saved.updatedAt) + 1000).toISOString() }
+  await editDrawing(recovery, edited)
+  assert.ok(await library.deleteDrawing(saved.sessionId))
+  const [item] = (await library.readRecentlyDeleted()).items
+  if (competingCopy) {
+    const divergent = { ...saved, strokes: [scribble], updatedAt: new Date(Date.parse(saved.updatedAt) + 2000).toISOString() }
+    assert.ok(await library.saveNewDrawing(divergent))
+    assert.ok(await library.deleteDrawing(saved.sessionId))
+  }
+  kv.set(reefSceneKey, previousScene)
+  assert.equal(await library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true), 'removed')
+  if (competingCopy) {
+    assert.equal(kv.get(reefSceneKey), previousScene, 'a second recovery copy makes ownership of an unkeyed snapshot uncertain')
+  } else {
+    assert.deepEqual(JSON.parse(kv.get(reefSceneKey)!).slots, [null, null], 'erase legacy marks when the edited recovery copy is the sole owner')
+  }
+}
+title('Remove for good verifies archive and legacy ownership and erases a stale-key fish without opening the reef')
+
 {
   const recovery = await sentFish()
   const { library, kv } = recovery.device
