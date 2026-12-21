@@ -15,6 +15,18 @@ private final class ResultBox: @unchecked Sendable {
   var page: TraceBuddyPaperPixels?
 }
 
+/// The last row a crop started.
+private final class RowBox: @unchecked Sendable {
+  private let lock = NSLock()
+  private var seen = -1
+
+  var last: Int { lock.withLock { seen } }
+
+  func reached(_ row: Int) {
+    lock.withLock { seen = row }
+  }
+}
+
 @main
 @MainActor
 struct PaperReviewChecks {
@@ -508,15 +520,21 @@ struct PaperReviewChecks {
       return true
     }) else { return expect(false, "big photo") }
     let quad = TraceBuddyPaperQuad([0.02, 0.02, 0.98, 0.02, 0.98, 0.98, 0.02, 0.98])!
-    func run(_ ticket: TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>) -> (started: DispatchSemaphore, finished: DispatchSemaphore, result: () -> TraceBuddyPaperPixels?) {
+    // The crop signals `started` as it begins row `at`. It waits there for `resume` when one is given.
+    func run(_ ticket: TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>, at: Int, resume: DispatchSemaphore? = nil)
+      -> (started: DispatchSemaphore, finished: DispatchSemaphore, rows: RowBox, result: () -> TraceBuddyPaperPixels?) {
       let started = DispatchSemaphore(value: 0), finished = DispatchSemaphore(value: 0)
-      let box = ResultBox()
+      let box = ResultBox(), rows = RowBox()
       Thread.detachNewThread {
-        started.signal()
-        box.page = photo.page(quad, ticket: ticket)
+        box.page = photo.page(quad, ticket: ticket) { row in
+          rows.reached(row)
+          guard row == at else { return }
+          started.signal()
+          resume?.wait()
+        }
         finished.signal()
       }
-      return (started, finished, { box.page })
+      return (started, finished, rows, { box.page })
     }
     // How long a whole crop takes here, so the check below means something.
     let whole = Date()
@@ -525,20 +543,21 @@ struct PaperReviewChecks {
     expect(full != nil, "a whole crop")
     full?.wipe()
     expect(wholeTime > 0.3, "the crop is long enough to interrupt (\(wholeTime) s)")
-    // A cancelled ticket stops it, and the photo stays for the next crop.
+    // A cancelled ticket stops it, and the photo stays for the next crop. The crop is held a quarter of the way down,
+    // cancelled there, then let go: it must not start another row.
+    let quarter = (full?.height ?? 4) / 4
     let ticket = TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>()
-    let cancelled = run(ticket)
+    let resume = DispatchSemaphore(value: 0)
+    let cancelled = run(ticket, at: quarter, resume: resume)
     cancelled.started.wait()
-    Thread.sleep(forTimeInterval: wholeTime / 4)
-    let cancelAt = Date()
     ticket.cancel()
+    resume.signal()
     cancelled.finished.wait()
-    expect(Date().timeIntervalSince(cancelAt) < 0.2 && cancelled.result() == nil, "a cancelled crop stops within a row")
+    expect(cancelled.rows.last == quarter && cancelled.result() == nil, "a cancelled crop stops within a row (row \(cancelled.rows.last) of \(quarter))")
     expect(photo.withPixels { _ in true } == true, "cancelling leaves the photo")
     // Wiping the photo mid-crop waits for one row at most, and the crop stops.
-    let wiping = run(TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>())
+    let wiping = run(TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>(), at: quarter)
     wiping.started.wait()
-    Thread.sleep(forTimeInterval: wholeTime / 4)
     let wipeAt = Date()
     photo.wipe()
     let wipeTime = Date().timeIntervalSince(wipeAt)
