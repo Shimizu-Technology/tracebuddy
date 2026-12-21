@@ -9,18 +9,22 @@ final class TraceBuddySideFitFrames: NSObject, AVCaptureVideoDataOutputSampleBuf
   let loupe: TraceBuddyLoupe
   let upright: TraceBuddyUprightFeed
   let finder: TraceBuddyPageFinder
+  /// The session whose synchronization clock stamps these frames: following converts the stamps to the host clock the
+  /// screen uses (#119 review). Only its clock is read.
+  private let session: TraceBuddyHeld<AVCaptureSession>
 
-  init(loupe: TraceBuddyLoupe, upright: TraceBuddyUprightFeed, finder: TraceBuddyPageFinder) {
+  init(loupe: TraceBuddyLoupe, upright: TraceBuddyUprightFeed, finder: TraceBuddyPageFinder, session: AVCaptureSession) {
     self.loupe = loupe
     self.upright = upright
     self.finder = finder
+    self.session = TraceBuddyHeld(session)
   }
 
   func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
     // The loupe takes the frame last: the turn is read from the connection first, so a reconfiguration during the
     // loupe's work can't tag this frame with a later turn (#182).
     defer { loupe.frame(sampleBuffer) }
-    upright.offer(sampleBuffer, turn: connection.videoOrientation)
+    upright.offer(sampleBuffer, turn: connection.videoOrientation, clock: session.value.synchronizationClock)
     finder.offer(sampleBuffer, turn: connection.videoOrientation)
   }
 }
@@ -56,13 +60,26 @@ final class TraceBuddyUprightView: UIView {
 
   /// The state for the page that is asked for now. Never called while none is.
   var onState: ((State) -> Void)?
+  /// Following the page (#119): each change for the run it names.
+  var onFollow: ((Int, TraceBuddyFollowPhase) -> Void)?
   var feed: TraceBuddyUprightFeed { pipeline.feed }
 
   private static let watchInterval: TimeInterval = 0.5
   private let surface: TraceBuddyMetalSurface
   private let pipeline: TraceBuddyUprightPipeline
-  /// Over the page until its first frame is drawn, so nothing from an earlier one flashes by.
+  /// Over the page until its first frame is drawn, so nothing from an earlier one flashes by, and while a followed Fish
+  /// that had to go hasn't been replaced on the screen (#119 review).
   private let cover = UIView()
+  /// Over the page while the pipeline asks for it to be covered: the last page the screen showed without the Fish, so
+  /// the Fish goes on the next refresh without waiting for a drawable, and the page never flashes black when there is
+  /// one (#218 review). The black cover is used only when there isn't.
+  private let still = UIImageView()
+  /// The first frame of this showing is on the screen.
+  private var uncovered = false
+  /// The pipeline asks for the page to be covered.
+  private var veiled = false
+  /// The showing and turn the page on `still` belongs to: a page for any other is never shown (#218 review).
+  private var stillOwner: TraceBuddyDisplayOwner?
   private var page: TraceBuddyUprightPage?
   private var turn = AVCaptureVideoOrientation.portrait
   private var built = false
@@ -93,6 +110,9 @@ final class TraceBuddyUprightView: UIView {
     backgroundColor = .black
     surface.backgroundColor = .black
     addSubview(surface)
+    still.contentMode = .scaleToFill
+    still.isHidden = true
+    addSubview(still)
     cover.backgroundColor = .black
     cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     addSubview(cover)
@@ -103,7 +123,15 @@ final class TraceBuddyUprightView: UIView {
 
   override func didMoveToWindow() {
     super.didMoveToWindow()
+    // A followed pass is expected on the screen's next refresh (#119).
+    let rate = Double(max(1, window?.screen.maximumFramesPerSecond ?? 60))
+    pipeline.setRefresh(nanoseconds: UInt64(1e9 / rate))
     place()
+  }
+
+  /// Follow the sheet as it moves (#119), or stop with nil. The Fish is then drawn here, in each frame's own pass.
+  func setFollow(_ request: TraceBuddyFollowRequest?) {
+    pipeline.follow(request)
   }
 
   /// The page to show, or nil for the preview. A failed page is tried again only after nil.
@@ -152,6 +180,7 @@ final class TraceBuddyUprightView: UIView {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     surface.frame = page.rect
+    still.frame = page.rect
     surface.metalLayer.contentsScale = scale
     surface.metalLayer.drawableSize = CGSize(width: (page.rect.width * scale).rounded(), height: (page.rect.height * scale).rounded())
     CATransaction.commit()
@@ -186,7 +215,19 @@ final class TraceBuddyUprightView: UIView {
     // for or it failed (#182).
     pipeline.close(keepLast: traceBuddyUprightKeepsLast(frozen: frozen, visible: visible, page: page != nil, failed: failing || state == .failed))
     isHidden = true
-    cover.isHidden = false
+    uncovered = false
+    applyCover()
+  }
+
+  private func applyCover() {
+    // The cover's picture is let go with the cover: nothing the processor can read outlives it here (#218 review).
+    if !veiled { still.image = nil }
+    let layers = traceBuddyCoverLayers(uncovered: uncovered, veiled: veiled, picture: still.image != nil)
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    still.isHidden = !layers.page
+    cover.isHidden = !layers.black
+    CATransaction.commit()
   }
 
   private func build() {
@@ -215,12 +256,27 @@ final class TraceBuddyUprightView: UIView {
     switch event {
     case .shown(let ticket):
       guard ticket == showing, page != nil, state != .failed, !isHidden else { return }
-      cover.isHidden = true
+      uncovered = true
+      applyCover()
       report(.showing)
       watch()
     case .failed(let ticket):
       guard ticket == showing, page != nil, state != .failed else { return }
       fail()
+    case .follow(let session, let phase):
+      onFollow?(session, phase)
+    case .veil:
+      // The event only says the cover changed: what to show is read now, with the showing and turn it belongs to, so an
+      // event that arrives after a turn or a new showing can't put up an old cover or an old page. Sent again while
+      // the cover is up when a page to show becomes available: black gives way to it (#218 review).
+      let now = pipeline.coverState()
+      let fresh = now.picture.map { UIImage(cgImage: $0, scale: surface.metalLayer.contentsScale, orientation: .up) }
+      let next = traceBuddyCoverUpdate(held: (owner: stillOwner, picture: still.image),
+                                       now: (covered: now.covered, picture: fresh, owner: now.owner))
+      veiled = next.veiled
+      stillOwner = next.owner
+      still.image = next.picture
+      applyCover()
     }
   }
 

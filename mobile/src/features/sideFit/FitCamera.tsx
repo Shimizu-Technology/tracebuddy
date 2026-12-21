@@ -37,6 +37,12 @@ type Props = {
   topInset: number
   /** The sheet the page check found, for the grown-up to check (#117), or null. */
   found?: { corners: Corners; near: Point; far: Point } | null
+  /**
+   * The native view draws the Fish itself (#119), in each frame's own pass: nothing here may draw one over the moving
+   * picture. `guideShown` says whether it is on the page now, for VoiceOver.
+   */
+  nativeGuide?: boolean
+  guideShown?: boolean
   onDrag: (drag: Drag | null) => void
   onCorner: (index: number, point: Point) => void
   children: ReactNode
@@ -48,7 +54,9 @@ type Props = {
 }
 
 /** The live picture with the corners, the loupe and the Fish on it. All of them share one `frame`. */
-export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagged, drag, upright, paused, topInset, found = null, onDrag, onCorner, children, cover }: Props) {
+export function FitCamera({
+  view, origin, seen, standIn, draft, outlines, flagged, drag, upright, paused, topInset, found = null, nativeGuide = false, guideShown = false, onDrag, onCorner, children, cover,
+}: Props) {
   const marking = draft.step === 'mark' || draft.step === 'confirm'
   // Corners are marked in the camera's own picture, so they are moved only there.
   const editable = Boolean(seen) && !upright && marking && (draft.corners.length === 0 || draft.turn === seen?.optics.turn)
@@ -114,9 +122,10 @@ export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagge
       {children}
       {standIn && seen && !upright ? <SideStandIn view={view} frame={seen.frame} hand={draft.hand} /> : null}
       {standIn && seen && upright && fitted ? <UprightStandIn aspect={seen.optics.aspect} page={upright.page} corners={fitted} hand={draft.hand} /> : null}
-      {seen && fitted && outlines && (!upright || upright.showing) ? (
+      {seen && fitted && outlines && !nativeGuide && (!upright || upright.showing) ? (
         <PageGuide view={view} frame={seen.frame} upright={upright?.page ?? null} corners={fitted} size={draft.size} orientation={draft.orientation} outlines={outlines} fade={draft.fade} />
       ) : null}
+      {nativeGuide && guideShown ? <View accessible accessibilityRole="image" accessibilityLabel="Fish lines on the paper" pointerEvents="none" style={StyleSheet.absoluteFill} /> : null}
       {seen && found && draft.step === 'find' ? <FoundPage view={view} frame={seen.frame} {...found} /> : null}
       {paused ? <View pointerEvents="none" style={[styles.paused, { top: theme.space.md + topInset }]}><Text style={styles.pausedText}>Paused</Text></View> : null}
       {seen && editable ? (

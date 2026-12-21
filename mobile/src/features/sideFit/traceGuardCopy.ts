@@ -1,5 +1,6 @@
 // What the protected side fit (#118) says. "Lock" here is only ever the controls' padlock (LockBadge), as in Stick to
-// paper: the Fish is never said to be locked, and never said to follow the page.
+// paper: the Fish is never said to be locked. Following the page (#119) has its own words in traceMode.ts, said only
+// while the page really is followed.
 
 /** While tracing is locked: the one thing the child can do. */
 export const guardTracingLine = 'If the paper moves or you can’t see the pencil’s tip, tap Pause.'

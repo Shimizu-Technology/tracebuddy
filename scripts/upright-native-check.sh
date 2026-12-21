@@ -11,6 +11,6 @@ out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 ios=mobile/modules/tracebuddy-ar/ios
 xcrun swiftc -parse-as-library -suppress-warnings -o "$out/upright-page-check" \
-  "$ios/TraceBuddyUprightRenderer.swift" "$ios/TraceBuddyUprightPipeline.swift" \
-  mobile/modules/tracebuddy-ar/tests/UprightPageCheck.swift
+  "$ios/TraceBuddyUprightRenderer.swift" "$ios/TraceBuddyUprightPipeline.swift" "$ios/TraceBuddyPageFollow.swift" \
+  "$ios/TraceBuddyPageTracker.swift" mobile/modules/tracebuddy-ar/tests/UprightPageCheck.swift
 "$out/upright-page-check" mobile/modules/tracebuddy-ar/tests/upright-pages.json

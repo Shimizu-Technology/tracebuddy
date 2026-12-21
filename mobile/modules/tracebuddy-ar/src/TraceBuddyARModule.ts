@@ -27,6 +27,7 @@ const camera = requireOptionalNativeModule<{
   hasSideFit?: () => boolean;
   hasUprightPage?: () => boolean;
   hasPageFinder?: () => boolean;
+  hasPageFollower?: () => boolean;
   beginCameraHandoff?: () => number;
   departCameraHandoff?: (intent: number) => boolean;
   endCameraHandoff?: (intent: number) => void;
@@ -48,6 +49,11 @@ export function hasTraceBuddySideFit() {
 /** This build's camera can also look for the sheet and say where its corners are (#117). */
 export function hasTraceBuddyPageFinder() {
   return camera?.hasPageFinder?.() ?? false;
+}
+
+/** This build's camera can also follow the sheet as it moves, drawing the Fish in each frame's own pass (#119). */
+export function hasTraceBuddyPageFollower() {
+  return camera?.hasPageFollower?.() ?? false;
 }
 
 /** This build can bind a switch to Stick to paper to the native active period. Older builds never open it. */

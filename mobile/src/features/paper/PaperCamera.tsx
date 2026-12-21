@@ -5,7 +5,9 @@ import { CameraView } from 'expo-camera'
 import { useNavigation } from 'expo-router'
 
 import TraceBuddyCameraView from '../../../modules/tracebuddy-ar/src/TraceBuddyCameraView'
-import type { NativeCameraFrame, NativeCameraState, NativeLoupe, NativePageSighting, NativeUpright, NativeUprightState, TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
+import type {
+  NativeCameraFrame, NativeCameraState, NativeFollow, NativeFollowState, NativeLoupe, NativePageSighting, NativeUpright, NativeUprightState, TraceBuddyCameraHandle,
+} from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
 import { nativeCameraReady, nativeCameraStartMs, nativeCameraWaiting, readNativeCamera } from './nativeCamera'
 import type { CameraState } from './useCameraAccess'
 
@@ -29,7 +31,7 @@ type Props = {
   onMountError: () => void
   /**
    * The private side fit (#114, #115, #117) only: the whole picture with bars, its place on screen, held focus, the
-   * loupe, the upright page, Pause and the look for the sheet.
+   * loupe, the upright page, Pause, the look for the sheet, and following it as it moves (#119).
    */
   sideFit?: {
     holdFocus: boolean
@@ -40,6 +42,8 @@ type Props = {
     onCameraFrame: (frame: NativeCameraFrame) => void
     onUprightState: (state: NativeUprightState) => void
     onPageSighting: (sighting: NativePageSighting) => void
+    follow?: NativeFollow | null
+    onFollowState?: (state: NativeFollowState) => void
   }
 }
 
@@ -86,6 +90,8 @@ export function PaperCamera({ native, wanted, releaseKey, expoRef, nativeRef, on
         frozen: sideFit.frozen,
         findPage: sideFit.findPage,
         onPageSighting: ({ nativeEvent }: { nativeEvent: NativePageSighting }) => sideFit.onPageSighting(nativeEvent),
+        follow: sideFit.follow ?? null,
+        onFollowState: ({ nativeEvent }: { nativeEvent: NativeFollowState }) => sideFit.onFollowState?.(nativeEvent),
         onUprightState: ({ nativeEvent }: { nativeEvent: { state: NativeUprightState } }) => sideFit.onUprightState(nativeEvent.state),
         onCameraFrame: ({ nativeEvent }: { nativeEvent: NativeCameraFrame }) => sideFit.onCameraFrame(nativeEvent),
       })}
