@@ -1853,7 +1853,7 @@ await test('#108, #109: marks-only restore makes a picture of a lesson that move
   const divergedTree = sheetIn('ios', divergedRes.sheet().check.state, () => undefined, 'restore-marks')
   const divergedMsg = restoreMessage(divergedRes.item, 'diverged')
   assert.deepEqual(flatten(divergedTree).filter(({ type }) => type === 'Text').map(({ props }) => props.children), [divergedMsg.title, divergedMsg.detail])
-  assert.match(divergedMsg.detail, /delete the version in My drawings first, then restore this one/)
+  assert.equal(divergedMsg.detail, 'Each one has marks the other doesn’t, so both are kept. To bring this one back, delete Fish in My drawings, then restore this one. The one you delete will wait here in Recently Deleted.')
 })
 
 if (failed.length) {

@@ -1,10 +1,21 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { defaultJobs, parseJobs, planCheckTasks, runChecks } from './run-checks.mjs'
+import {
+  DEFAULT_HEARTBEAT_MS,
+  DEFAULT_TIMEOUT_MS,
+  EXCLUSIVE_SCRIPTS,
+  FIRST_PHASE_SCRIPTS,
+  SPLITTABLE_SCRIPTS,
+  defaultJobs,
+  parseJobs,
+  parseNonNegativeInt,
+  planCheckTasks,
+  runChecks,
+} from './run-checks.mjs'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 const passed: string[] = []
@@ -19,7 +30,7 @@ async function test(name: string, run: () => Promise<void> | void) {
   }
 }
 
-await test('parseJobs and defaultJobs validate concurrency bounds', () => {
+await test('parseJobs, defaultJobs and parseNonNegativeInt validate bounds', () => {
   assert.equal(defaultJobs(10), 6)
   assert.equal(defaultJobs(4), 4)
   assert.equal(defaultJobs(1), 1)
@@ -28,42 +39,58 @@ await test('parseJobs and defaultJobs validate concurrency bounds', () => {
   assert.throws(() => parseJobs('0'), /positive integer/)
   assert.throws(() => parseJobs('-2'), /positive integer/)
   assert.throws(() => parseJobs('abc'), /positive integer/)
+  assert.equal(DEFAULT_HEARTBEAT_MS, 60_000)
+  assert.ok(DEFAULT_TIMEOUT_MS >= 600_000)
+  assert.equal(parseNonNegativeInt('0', 60_000, 'test'), 0)
+  assert.equal(parseNonNegativeInt('1500', 60_000, 'test'), 1500)
+  assert.throws(() => parseNonNegativeInt('-1', 60_000, 'test'), /non-negative integer/)
 })
 
-await test('planCheckTasks expands independent && chains, keeps build atomic, marks --jitless exclusive, and rejects unknown scripts', () => {
+await test('planCheckTasks keeps && chains atomic by default, splits only opt-in scripts, and marks firstPhase and explicit exclusive scripts', () => {
   const scripts = {
     build: 'tsc -b && vite build',
     'check:privacy-static': 'node scripts/privacy-check.mjs --static',
-    'check:group': 'tsx scripts/a.ts && tsx scripts/b.ts',
-    'check:nested': 'tsx scripts/c.ts && npm run check:leaf',
-    'check:leaf': 'tsx scripts/leaf.ts',
+    'check:gen-verify': 'node gen.mjs && tsx scripts/verify.ts',
+    'check:home-model': 'tsx scripts/home-model-check.ts && tsx scripts/home-hook-check.ts',
+    'check:drawing-lessons': 'tsx scripts/drawing-lessons-check.ts && npm run check:lesson-cue',
+    'check:lesson-cue': 'tsx scripts/lesson-cue-check.ts',
+    'check:page-follow': 'bash scripts/page-follow-check.sh',
     'check:native-practice-model': 'tsx scripts/native-practice-model-check.ts && node --jitless --import tsx scripts/coloring-tools-check.ts',
+    'check:jitless-other': 'node --jitless --import tsx scripts/other.ts',
   }
   const tasks = planCheckTasks(
-    ['build', 'check:privacy-static', 'check:group', 'check:nested', 'check:native-practice-model'],
+    [
+      'build', 'check:privacy-static', 'check:gen-verify', 'check:home-model',
+      'check:drawing-lessons', 'check:page-follow', 'check:native-practice-model', 'check:jitless-other',
+    ],
     scripts,
   )
   assert.deepEqual(
-    tasks.map(({ name, command, afterScripts, exclusive }) => ({ name, command, afterScripts, exclusive })),
+    tasks.map(({ name, command, afterScripts, firstPhase, exclusive }) => ({ name, command, afterScripts, firstPhase, exclusive })),
     [
-      { name: 'build', command: 'tsc -b && vite build', afterScripts: [], exclusive: false },
-      { name: 'check:privacy-static', command: 'node scripts/privacy-check.mjs --static', afterScripts: ['build'], exclusive: false },
-      { name: 'check:group (a.ts)', command: 'tsx scripts/a.ts', afterScripts: [], exclusive: false },
-      { name: 'check:group (b.ts)', command: 'tsx scripts/b.ts', afterScripts: [], exclusive: false },
-      { name: 'check:nested (c.ts)', command: 'tsx scripts/c.ts', afterScripts: [], exclusive: false },
-      { name: 'check:leaf', command: 'tsx scripts/leaf.ts', afterScripts: [], exclusive: false },
-      { name: 'check:native-practice-model (native-practice-model-check.ts)', command: 'tsx scripts/native-practice-model-check.ts', afterScripts: [], exclusive: false },
-      { name: 'check:native-practice-model (coloring-tools-check.ts)', command: 'node --jitless --import tsx scripts/coloring-tools-check.ts', afterScripts: [], exclusive: true },
+      { name: 'build', command: 'tsc -b && vite build', afterScripts: [], firstPhase: true, exclusive: false },
+      { name: 'check:privacy-static', command: 'node scripts/privacy-check.mjs --static', afterScripts: ['build'], firstPhase: false, exclusive: false },
+      { name: 'check:gen-verify', command: 'node gen.mjs && tsx scripts/verify.ts', afterScripts: [], firstPhase: false, exclusive: false },
+      { name: 'check:home-model (home-model-check.ts)', command: 'tsx scripts/home-model-check.ts', afterScripts: [], firstPhase: false, exclusive: false },
+      { name: 'check:home-model (home-hook-check.ts)', command: 'tsx scripts/home-hook-check.ts', afterScripts: [], firstPhase: false, exclusive: false },
+      { name: 'check:drawing-lessons (drawing-lessons-check.ts)', command: 'tsx scripts/drawing-lessons-check.ts', afterScripts: [], firstPhase: false, exclusive: false },
+      { name: 'check:lesson-cue', command: 'tsx scripts/lesson-cue-check.ts', afterScripts: [], firstPhase: false, exclusive: false },
+      { name: 'check:page-follow', command: 'bash scripts/page-follow-check.sh', afterScripts: [], firstPhase: false, exclusive: true },
+      { name: 'check:native-practice-model', command: 'tsx scripts/native-practice-model-check.ts && node --jitless --import tsx scripts/coloring-tools-check.ts', afterScripts: [], firstPhase: false, exclusive: true },
+      { name: 'check:jitless-other', command: 'node --jitless --import tsx scripts/other.ts', afterScripts: [], firstPhase: false, exclusive: true },
     ],
   )
   assert.throws(() => planCheckTasks(['does-not-exist'], scripts), /Unknown check script/)
 })
 
-await test('runChecks runs independent checks in parallel within the bounded pool, respects dependencies, and runs --jitless solo', async () => {
+await test('runChecks runs build in a first serial phase, keeps unlisted && chains in order, runs parallel pool bounded, and runs explicit exclusive scripts alone', async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'tracebuddy-run-checks-'))
   try {
     const traceFile = path.join(dir, 'trace.log')
+    const generatedFile = path.join(dir, 'generated.txt')
     const helper = path.join(dir, 'step.mjs')
+    const gen = path.join(dir, 'gen.mjs')
+    const verify = path.join(dir, 'verify.mjs')
     writeFileSync(helper, `
       import { appendFileSync } from 'node:fs'
       const [name, delayMs] = process.argv.slice(2)
@@ -72,56 +99,109 @@ await test('runChecks runs independent checks in parallel within the bounded poo
       appendFileSync(${JSON.stringify(traceFile)}, 'END ' + name + '\\n')
       console.log('ran ' + name)
     `)
+    writeFileSync(gen, `
+      import { appendFileSync, writeFileSync } from 'node:fs'
+      appendFileSync(${JSON.stringify(traceFile)}, 'START gen\\n')
+      await new Promise((r) => setTimeout(r, 40))
+      writeFileSync(${JSON.stringify(generatedFile)}, 'fresh')
+      appendFileSync(${JSON.stringify(traceFile)}, 'END gen\\n')
+    `)
+    writeFileSync(verify, `
+      import { appendFileSync, readFileSync, unlinkSync } from 'node:fs'
+      appendFileSync(${JSON.stringify(traceFile)}, 'START verify\\n')
+      if (readFileSync(${JSON.stringify(generatedFile)}, 'utf8') !== 'fresh') process.exit(1)
+      unlinkSync(${JSON.stringify(generatedFile)})
+      appendFileSync(${JSON.stringify(traceFile)}, 'END verify\\n')
+    `)
     const scripts = {
       build: `node ${JSON.stringify(helper)} build 40`,
-      'check:privacy-static': `node ${JSON.stringify(helper)} privacy 20`,
+      // Unlisted in SCRIPT_DEPENDENCIES: must still wait for build's first serial phase.
+      'check:reads-dist': `node ${JSON.stringify(helper)} reads-dist 20`,
+      'check:gen-verify': `node ${JSON.stringify(gen)} && node ${JSON.stringify(verify)}`,
       'check:a': `node ${JSON.stringify(helper)} a 80`,
       'check:b': `node ${JSON.stringify(helper)} b 80`,
       'check:c': `node ${JSON.stringify(helper)} c 80`,
-      'check:solo': `node --jitless ${JSON.stringify(helper)} solo 40`,
+      // Explicitly listed in EXCLUSIVE_SCRIPTS (no --jitless flag in command).
+      'check:page-follow': `node ${JSON.stringify(helper)} page-follow 40`,
+      'check:jitless-solo': `node --jitless ${JSON.stringify(helper)} jitless-solo 40`,
     }
     const logs: string[] = []
     const errors: string[] = []
     const result = await runChecks({
-      scriptNames: ['build', 'check:privacy-static', 'check:a', 'check:b', 'check:c', 'check:solo'],
+      scriptNames: ['check:reads-dist', 'check:gen-verify', 'check:a', 'check:b', 'check:c', 'check:page-follow', 'check:jitless-solo', 'build'],
       scripts,
       cwd: dir,
       jobs: 2,
+      heartbeatMs: 0,
       log: (line) => logs.push(line),
       logError: (line) => errors.push(line),
     })
-    assert.equal(result.ok, true)
-    assert.equal(result.passed.length, 6)
+    assert.equal(result.ok, true, errors.join('\n'))
+    assert.equal(result.passed.length, 8)
     assert.equal(errors.length, 0)
+    assert.equal(existsSync(generatedFile), false, 'gen && verify ran in order and cleaned up')
 
     const events = readFileSync(traceFile, 'utf8').trim().split('\n')
+    const endBuild = events.indexOf('END build')
+    assert.ok(endBuild > 0, 'build ran')
+    for (const other of ['reads-dist', 'gen', 'verify', 'a', 'b', 'c', 'page-follow', 'jitless-solo']) {
+      assert.ok(endBuild < events.indexOf(`START ${other}`), `${other} started only after first-phase build finished`)
+    }
+    assert.ok(events.indexOf('END gen') < events.indexOf('START verify'), 'unlisted && chain stayed strictly ordered')
+
     let current = 0
     let maxConcurrent = 0
-    let soloOverlap = false
-    let soloRunning = false
+    const serialNames = new Set(['build', 'page-follow', 'jitless-solo'])
+    let activeSerial: string | null = null
+    let serialOverlap = false
     for (const line of events) {
       const [kind, name] = line.split(' ')
       if (kind === 'START') {
-        if (name === 'solo') {
-          if (current > 0) soloOverlap = true
-          soloRunning = true
-        } else if (soloRunning) {
-          soloOverlap = true
+        if (serialNames.has(name)) {
+          if (current > 0) serialOverlap = true
+          activeSerial = name
+        } else if (activeSerial !== null) {
+          serialOverlap = true
         }
         current += 1
         maxConcurrent = Math.max(maxConcurrent, current)
       } else {
         current -= 1
-        if (name === 'solo') soloRunning = false
+        if (activeSerial === name) activeSerial = null
       }
     }
-    assert.equal(soloOverlap, false, '--jitless check ran without concurrent checks')
+    assert.equal(serialOverlap, false, 'build, explicit EXCLUSIVE_SCRIPTS entries, and --jitless checks never overlap with other checks')
     assert.equal(maxConcurrent, 2, 'bounded pool reached jobs=2 without exceeding it')
-    assert.ok(events.indexOf('END build') < events.indexOf('START privacy'), 'check:privacy-static ran only after build finished')
     assert.ok(logs.some((line) => line.startsWith('PASS check:a (')))
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+await test('runChecks prints a heartbeat naming still-running checks and fails a timed-out check by name', async () => {
+  const logs: string[] = []
+  const errors: string[] = []
+  const result = await runChecks({
+    scriptNames: ['check:slow-pass', 'check:hung'],
+    scripts: {
+      'check:slow-pass': 'node -e "setTimeout(() => console.log(\'done\'), 110)"',
+      'check:hung': 'node -e "setTimeout(() => console.log(\'never\'), 5000)"',
+    },
+    cwd: repoRoot,
+    jobs: 2,
+    heartbeatMs: 40,
+    timeoutMs: 180,
+    log: (line) => logs.push(line),
+    logError: (line) => errors.push(line),
+  })
+  assert.equal(result.ok, false)
+  assert.ok(logs.some((line) => /^Still running \(\d+\) after .+check:hung/.test(line)), `expected heartbeat log, got: ${logs.join('\n')}`)
+  assert.deepEqual(result.passed.map((item) => item.task.name), ['check:slow-pass'])
+  assert.deepEqual(result.failed.map((item) => item.task.name), ['check:hung'])
+  assert.equal(result.failed[0].timedOut, true)
+  const errorText = errors.join('\n')
+  assert.match(errorText, /FAIL check:hung \(timed out/)
+  assert.match(errorText, /- check:hung \(timed out\)/)
 })
 
 await test('runChecks fails with the failing check name and output, and skips dependent checks when build fails', async () => {
@@ -137,6 +217,7 @@ await test('runChecks fails with the failing check name and output, and skips de
     },
     cwd: repoRoot,
     jobs: 2,
+    heartbeatMs: 0,
     log: (line) => logs.push(line),
     logError: (line) => errors.push(line),
   })
@@ -154,7 +235,7 @@ await test('runChecks fails with the failing check name and output, and skips de
   assert.match(errorText, /- check:privacy-static \(Blocked by failed build\)/)
 })
 
-await test('root package.json check script includes every expected check without dropping any', () => {
+await test('root package.json check script includes every expected check and configures serial/first-phase lists properly', () => {
   const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8')) as { scripts: Record<string, string> }
   const checkCmd = pkg.scripts.check
   assert.match(checkCmd, /^node scripts\/run-checks\.mjs /)
@@ -177,11 +258,23 @@ await test('root package.json check script includes every expected check without
     assert.ok(names.includes(name), `package.json check includes ${name}`)
     assert.equal(typeof pkg.scripts[name], 'string', `package.json defines ${name}`)
   }
-  // Ensure planCheckTasks resolves every script listed in package.json without error.
+  assert.ok(FIRST_PHASE_SCRIPTS.has('build'))
+  for (const serial of [
+    'check:page-finder', 'check:upright-native', 'check:postcard-native',
+    'check:paper-native', 'check:native-practice-model', 'check:page-follow',
+  ]) {
+    assert.ok(EXCLUSIVE_SCRIPTS.has(serial), `EXCLUSIVE_SCRIPTS includes ${serial}`)
+  }
+  for (const split of SPLITTABLE_SCRIPTS) {
+    assert.equal(typeof pkg.scripts[split], 'string', `SPLITTABLE_SCRIPTS entry ${split} exists in package.json`)
+  }
   const planned = planCheckTasks(names, pkg.scripts)
   assert.ok(planned.length >= required.length)
+  assert.ok(planned.some((task) => task.name === 'build' && task.firstPhase))
   assert.ok(planned.some((task) => task.name === 'check:privacy-static' && task.afterScripts.includes('build')))
-  assert.ok(planned.some((task) => task.command.includes('--jitless') && task.exclusive))
+  for (const serial of ['check:page-finder', 'check:upright-native', 'check:postcard-native', 'check:paper-native', 'check:native-practice-model']) {
+    assert.ok(planned.some((task) => task.name === serial && task.exclusive), `${serial} is planned as exclusive`)
+  }
 })
 
 if (failed.length) {

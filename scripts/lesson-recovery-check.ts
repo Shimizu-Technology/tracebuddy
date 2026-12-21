@@ -1123,9 +1123,8 @@ await test('#205: diverged archive copies stay untouched and Restore returns div
   const [deletedItem] = await items(next)
   assert.equal(await next.library.restoreDeletedDrawing(deletedItem.key), 'diverged', 'Restore reports diverged instead of taken')
   const message = restoreMessage(deletedItem, 'diverged')
-  assert.match(message.title, /Another version of Fish is in My drawings/)
-  assert.match(message.detail, /delete the version in My drawings first, then restore this one/)
-  assert.match(message.detail, /Recently Deleted/)
+  assert.equal(message.title, 'Another version of Fish is in My drawings')
+  assert.equal(message.detail, 'Each one has marks the other doesn’t, so both are kept. To bring this one back, delete Fish in My drawings, then restore this one. The one you delete will wait here in Recently Deleted.')
   // Way out: deleting My drawings' [1, 2] keeps both in Recently Deleted, then restoring [1, 3] succeeds with [1, 2] still safe.
   assert.equal(await next.library.deleteDrawing(archive.sessionId), true)
   assert.deepEqual((await kept(next)).sort(), [[1, 2], [1, 3]])

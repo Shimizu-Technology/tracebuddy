@@ -6,18 +6,51 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
-/** Scripts whose `&&` steps are ordered and must run as one unit. */
-const ATOMIC_SCRIPTS = new Set(['build'])
+/**
+ * Scripts that produce workspace build outputs (such as `dist/`) and run in an initial serial phase
+ * before any other check starts, so no check can race `build` or quietly read stale output.
+ */
+export const FIRST_PHASE_SCRIPTS = new Set(['build'])
 
-/** Explicit task dependencies by script name (only enforced when the dependency is part of this run). */
-const SCRIPT_DEPENDENCIES = {
+/**
+ * Explicit task dependencies by script name (only enforced when the dependency is part of this run).
+ * When a dependency fails, dependents are marked skipped instead of running against broken output.
+ */
+export const SCRIPT_DEPENDENCIES = {
   'check:privacy-static': ['build'],
 }
 
-/** Heavy tasks prioritized first so long jobs do not form a sequential tail at the end of the pool. */
+/**
+ * Explicit serial list for Swift/Metal native checks and CPU/timing-budget checks.
+ * Every script listed here (plus any command containing `--jitless`) runs alone with no other check running.
+ * Add new native or timing-sensitive check names here (for example `check:page-follow` from #218).
+ */
+export const EXCLUSIVE_SCRIPTS = new Set([
+  'check:page-finder',
+  'check:upright-native',
+  'check:postcard-native',
+  'check:paper-native',
+  'check:native-practice-model',
+  'check:page-follow',
+])
+
+/**
+ * Composite `&&` scripts whose sub-commands are known to be independent checks.
+ * Any `&&` chain NOT listed here stays atomic so ordered chains (such as "generate && verify") keep their order.
+ */
+export const SPLITTABLE_SCRIPTS = new Set([
+  'check:finish-find-model',
+  'check:drawing-lessons',
+  'check:paper-model',
+  'check:native-practice-operations',
+  'check:native-storage-model',
+  'check:home-model',
+  'check:drawing-backup',
+])
+
+/** Heavy parallel tasks prioritized first so long jobs do not form a sequential tail at the end of the pool. */
 const PRIORITY_PATTERNS = [
   /^lint$/,
-  /^build$/,
   /lesson-artwork-fuzz-check\.ts$/,
   /recently-deleted-check\.ts$/,
   /drawing-restore-check\.ts$/,
@@ -26,12 +59,11 @@ const PRIORITY_PATTERNS = [
   /^mobile:typecheck$/,
   /^mobile:doctor$/,
   /lesson-recovery-check\.ts$/,
-  /paper-native-check\.sh$/,
-  /upright-native-check\.sh$/,
-  /page-finder-check\.sh$/,
-  /postcard-native-check\.sh$/,
   /clear-all-check\.ts$/,
 ]
+
+export const DEFAULT_HEARTBEAT_MS = 60_000
+export const DEFAULT_TIMEOUT_MS = 600_000
 
 /** True when a command is a simple `&&` chain with no shell grouping, pipes, redirections or subshells. */
 function splitIndependentAndChain(command) {
@@ -55,10 +87,21 @@ function priorityOf(name, command) {
 }
 
 /**
- * Expands requested package.json script names into runnable tasks, preserving ordering dependencies
- * and marking CPU-timing-sensitive `--jitless` checks as exclusive so they run without contention.
+ * Expands requested package.json script names into runnable tasks:
+ * - Only scripts explicitly listed in `splittable` have `&&` chains split into parallel sub-tasks; all others stay ordered.
+ * - Scripts in `firstPhase` run serially before all other checks.
+ * - Scripts in `exclusive` (or commands containing `--jitless`) run serially with nothing else running.
  */
-export function planCheckTasks(scriptNames, scripts, { dependencies = SCRIPT_DEPENDENCIES, atomic = ATOMIC_SCRIPTS } = {}) {
+export function planCheckTasks(
+  scriptNames,
+  scripts,
+  {
+    dependencies = SCRIPT_DEPENDENCIES,
+    firstPhase = FIRST_PHASE_SCRIPTS,
+    exclusive = EXCLUSIVE_SCRIPTS,
+    splittable = SPLITTABLE_SCRIPTS,
+  } = {},
+) {
   const unknown = scriptNames.filter((name) => typeof scripts[name] !== 'string')
   if (unknown.length > 0) {
     throw new Error(`Unknown check script(s): ${unknown.join(', ')}`)
@@ -76,8 +119,10 @@ export function planCheckTasks(scriptNames, scripts, { dependencies = SCRIPT_DEP
     }
     const nextVisiting = new Set(visiting)
     nextVisiting.add(scriptName)
-    const segments = atomic.has(scriptName) ? [command] : splitIndependentAndChain(command)
+    const segments = splittable.has(scriptName) ? splitIndependentAndChain(command) : [command]
     const deps = (dependencies[scriptName] ?? []).filter((dep) => requested.has(dep))
+    const isFirstPhase = firstPhase.has(scriptName) || firstPhase.has(rootName)
+    const isExclusiveScript = exclusive.has(scriptName) || exclusive.has(rootName)
 
     segments.forEach((segment, index) => {
       const nested = segment.match(/^npm run ([A-Za-z0-9:_-]+)$/)
@@ -92,7 +137,8 @@ export function planCheckTasks(scriptNames, scripts, { dependencies = SCRIPT_DEP
         scriptName,
         command: segment,
         afterScripts: deps,
-        exclusive: /(?:^|\s)--jitless(?:\s|$)/.test(segment),
+        firstPhase: isFirstPhase,
+        exclusive: !isFirstPhase && (isExclusiveScript || /(?:^|\s)--jitless(?:\s|$)/.test(segment)),
         priority: priorityOf(name, segment),
       })
     })
@@ -115,7 +161,20 @@ export function parseJobs(raw, fallback = defaultJobs()) {
   return value
 }
 
-function runCommand(command, { cwd, env, onSpawn }) {
+export function parseNonNegativeInt(raw, fallback, label) {
+  if (raw === undefined || raw === '') return fallback
+  const value = Number(raw)
+  if (!Number.isInteger(value) || value < 0) {
+    throw new Error(`Invalid ${label} "${raw}": expected a non-negative integer`)
+  }
+  return value
+}
+
+function formatSeconds(ms) {
+  return `${(ms / 1000).toFixed(1)}s`
+}
+
+function runCommand(command, { cwd, env, timeoutMs, onSpawn }) {
   return new Promise((resolve) => {
     const startedAt = Date.now()
     const child = spawn(command, {
@@ -126,29 +185,49 @@ function runCommand(command, { cwd, env, onSpawn }) {
     })
     onSpawn?.(child)
     const chunks = []
+    let timedOut = false
+    let killTimer
+    const timeoutTimer = timeoutMs > 0
+      ? setTimeout(() => {
+        timedOut = true
+        chunks.push(Buffer.from(`\nTimed out after ${formatSeconds(timeoutMs)}\n`))
+        try { child.kill('SIGTERM') } catch { /* Already exited. */ }
+        killTimer = setTimeout(() => {
+          try { child.kill('SIGKILL') } catch { /* Already exited. */ }
+        }, 2_000)
+        killTimer.unref?.()
+      }, timeoutMs)
+      : undefined
+    timeoutTimer?.unref?.()
+
+    const clearTimers = () => {
+      if (timeoutTimer) clearTimeout(timeoutTimer)
+      if (killTimer) clearTimeout(killTimer)
+    }
+
     child.stdout.on('data', (chunk) => chunks.push(chunk))
     child.stderr.on('data', (chunk) => chunks.push(chunk))
     child.on('error', (error) => {
+      clearTimers()
       chunks.push(Buffer.from(`${error.message}\n`))
       resolve({
         code: 1,
+        timedOut,
         durationMs: Date.now() - startedAt,
         output: Buffer.concat(chunks).toString('utf8'),
       })
     })
     child.on('close', (code, signal) => {
+      clearTimers()
       resolve({
-        code: code ?? (signal ? 1 : 0),
+        code: timedOut ? 124 : (code ?? (signal ? 1 : 0)),
         signal,
+        timedOut,
         durationMs: Date.now() - startedAt,
         output: Buffer.concat(chunks).toString('utf8'),
       })
     })
   })
-}
-
-function formatSeconds(ms) {
-  return `${(ms / 1000).toFixed(1)}s`
 }
 
 function skipLines(output) {
@@ -162,11 +241,15 @@ export async function runChecks({
   jobs = defaultJobs(),
   env = process.env,
   dependencies = SCRIPT_DEPENDENCIES,
-  atomic = ATOMIC_SCRIPTS,
+  firstPhase = FIRST_PHASE_SCRIPTS,
+  exclusive = EXCLUSIVE_SCRIPTS,
+  splittable = SPLITTABLE_SCRIPTS,
+  heartbeatMs = DEFAULT_HEARTBEAT_MS,
+  timeoutMs = DEFAULT_TIMEOUT_MS,
   log = (line) => console.log(line),
   logError = (line) => console.error(line),
 }) {
-  const tasks = planCheckTasks(scriptNames, scripts, { dependencies, atomic })
+  const tasks = planCheckTasks(scriptNames, scripts, { dependencies, firstPhase, exclusive, splittable })
   const startedAt = Date.now()
   const binDir = path.join(cwd, 'node_modules', '.bin')
   const taskEnv = {
@@ -183,9 +266,9 @@ export async function runChecks({
   }
 
   const state = new Map(tasks.map((task) => [task.id, 'pending']))
+  const runningTasks = new Map()
   const results = []
   const activeChildren = new Set()
-  let runningCount = 0
   let runningExclusive = false
 
   const forwardSignal = (signal) => {
@@ -198,12 +281,27 @@ export async function runChecks({
   process.on('SIGINT', onSigInt)
   process.on('SIGTERM', onSigTerm)
 
+  const heartbeat = heartbeatMs > 0
+    ? setInterval(() => {
+      if (runningTasks.size === 0) return
+      const now = Date.now()
+      const active = [...runningTasks.values()]
+        .sort((a, b) => a.startedAt - b.startedAt)
+        .map(({ task, startedAt: taskStart }) => `${task.name} (${formatSeconds(now - taskStart)})`)
+        .join(', ')
+      log(`Still running (${runningTasks.size}) after ${formatSeconds(now - startedAt)}: ${active}`)
+    }, heartbeatMs)
+    : undefined
+  heartbeat?.unref?.()
+
   const scriptStatus = (name) => {
     const ids = tasksByScript.get(name) ?? []
     if (ids.some((id) => state.get(id) === 'failed' || state.get(id) === 'skipped')) return 'failed'
     if (ids.every((id) => state.get(id) === 'passed')) return 'passed'
     return 'pending'
   }
+
+  const firstPhasePending = () => tasks.some((task) => task.firstPhase && (state.get(task.id) === 'pending' || state.get(task.id) === 'running'))
 
   log(`Running ${tasks.length} checks (jobs=${jobs})...`)
 
@@ -226,46 +324,59 @@ export async function runChecks({
           }
         }
 
-        const ready = tasks
-          .filter((task) => state.get(task.id) === 'pending' && task.afterScripts.every((dep) => scriptStatus(dep) === 'passed'))
-          .sort((a, b) => Number(b.exclusive) - Number(a.exclusive) || b.priority - a.priority)
+        const isReady = (task) => state.get(task.id) === 'pending' && task.afterScripts.every((dep) => scriptStatus(dep) === 'passed')
 
-        if (ready.length === 0 && runningCount === 0) {
-          resolveAll()
-          return
+        // Phase 1: run first-phase build tasks serially before anything else starts.
+        if (firstPhasePending()) {
+          if (runningTasks.size > 0) return
+          const nextFirst = tasks.find((task) => task.firstPhase && isReady(task))
+          if (nextFirst) {
+            launch(nextFirst, true)
+            return
+          }
         }
 
-        // If an exclusive task is ready, wait for the pool to drain, then run it solo.
-        const readyExclusive = ready.find((task) => task.exclusive)
-        if (readyExclusive) {
-          if (runningCount === 0) launch(readyExclusive)
+        const ready = tasks.filter((task) => !task.firstPhase && isReady(task))
+        if (ready.length === 0 && runningTasks.size === 0) {
+          resolveAll()
           return
         }
 
         if (runningExclusive) return
 
-        for (const task of ready) {
-          if (runningCount >= jobs) break
-          if (task.exclusive) continue
-          launch(task)
+        // Phase 2: run normal checks in parallel up to the bounded pool size.
+        const readyParallel = ready.filter((task) => !task.exclusive).sort((a, b) => b.priority - a.priority)
+        if (readyParallel.length > 0) {
+          for (const task of readyParallel) {
+            if (runningTasks.size >= jobs) break
+            launch(task, false)
+          }
+          return
+        }
+
+        // Phase 3: once parallel checks have drained, run exclusive checks one at a time.
+        const readyExclusive = ready.find((task) => task.exclusive)
+        if (readyExclusive && runningTasks.size === 0) {
+          launch(readyExclusive, true)
         }
       }
 
-      const launch = (task) => {
+      const launch = (task, isSerial) => {
         state.set(task.id, 'running')
-        runningCount += 1
-        if (task.exclusive) runningExclusive = true
+        runningTasks.set(task.id, { task, startedAt: Date.now() })
+        if (isSerial) runningExclusive = true
 
         void runCommand(task.command, {
           cwd,
           env: taskEnv,
+          timeoutMs,
           onSpawn: (child) => activeChildren.add(child),
         }).then((outcome) => {
           for (const child of activeChildren) {
             if (child.exitCode !== null || child.signalCode !== null) activeChildren.delete(child)
           }
-          runningCount -= 1
-          if (task.exclusive) runningExclusive = false
+          runningTasks.delete(task.id)
+          if (isSerial) runningExclusive = false
           const passed = outcome.code === 0
           state.set(task.id, passed ? 'passed' : 'failed')
           results.push({ task, status: passed ? 'passed' : 'failed', ...outcome })
@@ -273,7 +384,8 @@ export async function runChecks({
             log(`PASS ${task.name} (${formatSeconds(outcome.durationMs)})`)
             for (const line of skipLines(outcome.output)) log(`  ${line.trim()}`)
           } else {
-            logError(`FAIL ${task.name} (exit ${outcome.code}, ${formatSeconds(outcome.durationMs)})`)
+            const detail = outcome.timedOut ? `timed out, ${formatSeconds(outcome.durationMs)}` : `exit ${outcome.code}, ${formatSeconds(outcome.durationMs)}`
+            logError(`FAIL ${task.name} (${detail})`)
             const trimmed = outcome.output.trimEnd()
             if (trimmed) {
               logError(`--- ${task.name} output ---`)
@@ -288,6 +400,7 @@ export async function runChecks({
       schedule()
     })
   } finally {
+    if (heartbeat) clearInterval(heartbeat)
     process.off('SIGINT', onSigInt)
     process.off('SIGTERM', onSigTerm)
   }
@@ -301,7 +414,9 @@ export async function runChecks({
   if (failed.length > 0 || skipped.length > 0) {
     logError(summary)
     logError('Failed checks:')
-    for (const item of failed) logError(`- ${item.task.name} (exit ${item.code})`)
+    for (const item of failed) {
+      logError(`- ${item.task.name} (${item.timedOut ? 'timed out' : `exit ${item.code}`})`)
+    }
     for (const item of skipped) logError(`- ${item.task.name} (${item.output})`)
   } else {
     log(summary)
@@ -324,18 +439,23 @@ function parseArgs(argv) {
       scriptNames.push(arg)
     }
   }
-  return { jobs: parseJobs(jobsArg), scriptNames }
+  return {
+    jobs: parseJobs(jobsArg),
+    heartbeatMs: parseNonNegativeInt(process.env.CHECK_HEARTBEAT_MS, DEFAULT_HEARTBEAT_MS, 'CHECK_HEARTBEAT_MS'),
+    timeoutMs: parseNonNegativeInt(process.env.CHECK_TIMEOUT_MS, DEFAULT_TIMEOUT_MS, 'CHECK_TIMEOUT_MS'),
+    scriptNames,
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   try {
-    const { jobs, scriptNames } = parseArgs(process.argv.slice(2))
+    const { jobs, heartbeatMs, timeoutMs, scriptNames } = parseArgs(process.argv.slice(2))
     if (scriptNames.length === 0) {
       console.error('Usage: node scripts/run-checks.mjs [--jobs N] <script-name> [...]')
       process.exit(1)
     }
     const pkg = JSON.parse(readFileSync(path.join(repoRoot, 'package.json'), 'utf8'))
-    const result = await runChecks({ scriptNames, scripts: pkg.scripts ?? {}, jobs })
+    const result = await runChecks({ scriptNames, scripts: pkg.scripts ?? {}, jobs, heartbeatMs, timeoutMs })
     process.exit(result.ok ? 0 : 1)
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error))
