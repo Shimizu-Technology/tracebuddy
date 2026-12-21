@@ -1,8 +1,10 @@
 import type { PracticeStroke, SavedPracticeSession } from '../../../practiceStorageModel'
 import { hasChildInk } from '../../data/blankPage'
-import { bundledLineForSource } from '../../data/catalog'
+import { bundledAssetLine, bundledLineForSource } from '../../data/catalog'
+import { digestReplayPayload } from '../../data/libraryReplay'
 import type { PictureLine } from '../../data/pictureLineModel'
 import { practiceStickerShapes } from '../../data/practiceStickerShapes'
+import { readReefSnapshot, ReefSnapshotTooLargeError } from '../../data/reefSnapshot'
 import type { ReefSnapshot } from '../../data/reefSnapshot'
 import { theme } from '../../ui/theme'
 
@@ -27,18 +29,52 @@ export async function reefAppearance(drawing: SavedPracticeSession, hasCoverage:
 
   const showsGuide = !guideHidden && guideOpacity > 0 && !paperPhoto
   let guideSvg: string | undefined
+  let guideRef: ReefSnapshot['guideRef']
   if (showsGuide) {
     const line = bundledLineForSource(source)
     const local = line && await readLine(line)
-    if (source.drawingSvg === undefined || local === source.drawingSvg) guideSvg = local
+    if (source.drawingSvg === undefined || local === source.drawingSvg) {
+      guideSvg = local
+      if (line?.kind === 'asset' && local) guideRef = { drawingId: source.drawingId, revision: digestReplayPayload(local) }
+    }
   }
 
   return {
     document: { strokes, stickers, guideOpacity, guideHidden, stamp },
-    guideSvg,
+    guideSvg, guideRef,
     needsPreview: source.kind === 'upload' || Boolean(paperPhoto) || stickers.length !== drawing.stickers.length
       || (showsGuide && Boolean(source.drawingSvg) && guideSvg === undefined),
   }
+}
+
+export function snapshotForAppearance({ document, guideSvg, guideRef }: ReefAppearance) {
+  return readReefSnapshot({ document, guideSvg: guideRef ? undefined : guideSvg, guideRef })
+}
+
+export type PreparedReefAppearance = { kind: 'ready'; appearance: ReefAppearance; snapshot: ReefSnapshot }
+
+export async function prepareReefAppearance(
+  drawing: SavedPracticeSession, hasCoverage: InkCoverage, readLine: ReadLine,
+): Promise<PreparedReefAppearance | { kind: 'too-large' | 'unavailable' }> {
+  const appearance = await reefAppearance(drawing, hasCoverage, readLine)
+  if (!appearance) return { kind: 'unavailable' }
+  try {
+    const snapshot = snapshotForAppearance(appearance)
+    return { kind: 'ready', appearance: { ...appearance, document: snapshot.document }, snapshot }
+  } catch (error) {
+    return { kind: error instanceof ReefSnapshotTooLargeError ? 'too-large' : 'unavailable' }
+  }
+}
+
+export async function appearanceForSnapshot(snapshot: ReefSnapshot, readLine: ReadLine): Promise<ReefAppearance> {
+  const { guideRef } = snapshot
+  let { guideSvg } = snapshot
+  if (guideRef) {
+    const line = bundledAssetLine(guideRef.drawingId)
+    const local = line && await readLine(line).catch(() => undefined)
+    if (local && digestReplayPayload(local) === guideRef.revision) guideSvg = local
+  }
+  return { ...snapshot, guideSvg, needsPreview: false }
 }
 
 export function reefLayout(width: number, height: number, fontScale: number) {

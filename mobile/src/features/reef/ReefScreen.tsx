@@ -8,7 +8,7 @@ import { readDrawing } from '../../data/drawingLibrary'
 import { isRecordReadError, libraryClearCount } from '../../data/previousWork'
 import { matchesReefSource, readReefFriend, readReefScene, reefSlotIndexes, reefSource, sameReefFriend, sameReefSlots, saveReefNotices, saveReefSlot } from '../../data/reefScene'
 import type { ReefFriend, ReefSlot, ReefSlots, ReefSource } from '../../data/reefScene'
-import { readReefSnapshot, sameSnapshot } from '../../data/reefSnapshot'
+import { sameSnapshot } from '../../data/reefSnapshot'
 import { readOfflinePictureLine } from '../../data/usePictureLine'
 import { reefPaperEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
@@ -23,8 +23,8 @@ import type { PaperGesture } from './paperReviewModel'
 import { PaperHold } from './PaperHold'
 import { ReefArtwork, SwimmingDrawing } from './ReefArtwork'
 import { ReefFishPrompt, ReefRipple, ReefRock, ReefTurtle, ReefWater } from './ReefIllustration'
-import { reefAppearance, reefLayout } from './reefModel'
-import type { ReefAppearance } from './reefModel'
+import { appearanceForSnapshot, prepareReefAppearance, reefLayout } from './reefModel'
+import type { PreparedReefAppearance, ReefAppearance } from './reefModel'
 import { takeReefOffer } from './reefVisit'
 import type { ReefVisitSource } from './reefVisit'
 
@@ -36,7 +36,7 @@ type ReefView =
   | { kind: 'loading' | 'error' }
   | {
     kind: 'scene'; drawings: ReefSlots<ReefAppearance>; occupied: readonly [boolean, boolean]
-    deleted?: boolean; edited?: boolean; unreadable?: boolean; updateFailed?: boolean; offerChanged?: boolean
+    deleted?: boolean; edited?: boolean; unreadable?: boolean; updateFailed?: boolean; offerChanged?: boolean; tooLarge?: boolean
     entrance?: ReefSlot; proposal?: Proposal
   }
 type Approval = { proposal: Proposal; slot: ReefSlot }
@@ -46,11 +46,8 @@ const swapLabels = ['Swap the swimmer', 'Swap the rock friend'] as const
 const artworkLabels = ['The swimmer, your drawing', 'The rock friend, your drawing'] as const
 const emptyScene = { kind: 'scene', drawings: [null, null], occupied: [false, false] } as const
 
-async function appearanceOf(drawing: Parameters<typeof reefAppearance>[0]) {
-  const appearance = await reefAppearance(drawing, hasVisibleInk, readOfflinePictureLine)
-  if (!appearance) return null
-  // An oversized or unsupported appearance stays in My drawings. Never trim marks or replace an approved snapshot.
-  try { return { ...readReefSnapshot(appearance), needsPreview: appearance.needsPreview } } catch { return null }
+function appearanceOf(drawing: Parameters<typeof prepareReefAppearance>[0]) {
+  return prepareReefAppearance(drawing, hasVisibleInk, readOfflinePictureLine)
 }
 
 async function readFriend(source: ReefSource | null, isCurrent: () => boolean) {
@@ -123,7 +120,7 @@ export default function ReefScreen() {
       let deleted = false
       let edited = false
       let noticesChanged = false
-      let edit: { slot: ReefSlot; source: ReefVisitSource; appearance: ReefAppearance } | undefined
+      let edit: { source: ReefVisitSource; prepared: PreparedReefAppearance } | undefined
 
       for (const slot of reefSlotIndexes) {
         const friend = stored[slot]
@@ -140,15 +137,20 @@ export default function ReefScreen() {
 
         const revision = drawing && reefSource(drawing, friend.sessionId)
         const unchanged = revision && matchesReefSource(friend, revision)
-        const snapshot = friend.snapshot ?? (drawing && unchanged ? await appearanceOf(drawing) : null)
-        if (snapshot) {
-          drawings[slot] = { ...snapshot, needsPreview: false }
-          hydrated[slot] = friend.snapshot ? friend : { ...friend, snapshot: readReefSnapshot(snapshot) }
+        if (friend.snapshot) {
+          drawings[slot] = await appearanceForSnapshot(friend.snapshot, readOfflinePictureLine)
+        } else if (drawing && unchanged) {
+          const prepared = await appearanceOf(drawing)
+          if (prepared.kind === 'ready') {
+            drawings[slot] = { ...prepared.appearance, needsPreview: false }
+            hydrated[slot] = { ...friend, snapshot: prepared.snapshot }
+          }
         }
         if (!drawing || unchanged || !revision || friend.noticed === revision.revision || incoming || approval || edit) continue
-        const appearance = await appearanceOf(drawing)
-        if (appearance && snapshot && sameSnapshot(snapshot, appearance)) continue
-        if (appearance) edit = { slot, source: { ...reefSource(drawing), clearCount }, appearance }
+        const prepared = await appearanceOf(drawing)
+        const displayed = drawings[slot]
+        if (prepared.kind === 'ready' && displayed && sameSnapshot(displayed, prepared.appearance)) continue
+        if (prepared.kind === 'ready') edit = { source: { ...reefSource(drawing), clearCount }, prepared }
         else edited = true
         hydrated[slot] = { ...hydrated[slot]!, noticed: revision.revision }
         noticesChanged = true
@@ -184,14 +186,17 @@ export default function ReefScreen() {
         request.current = undefined
         return setView(scene)
       }
-      const appearance = edit?.appearance ?? await appearanceOf(drawing)
+      const prepared = edit?.prepared ?? await appearanceOf(drawing)
       if (!mayShowScene() || !offerIsCurrent()) return
-      if (!appearance) {
+      if (prepared.kind !== 'ready') {
         request.current = undefined
+        if (prepared.kind === 'too-large') return setView({ ...scene, tooLarge: true })
         return setView({ ...scene, edited: existing !== undefined, offerChanged: existing === undefined })
       }
 
-      if (friend?.snapshot && sameSnapshot(friend.snapshot, appearance)) {
+      const { appearance, snapshot } = prepared
+      const displayed = existing === undefined ? null : drawings[existing]
+      if (displayed && sameSnapshot(displayed, appearance)) {
         request.current = undefined
         return setView(scene)
       }
@@ -216,7 +221,7 @@ export default function ReefScreen() {
       const target = consent ? approval.slot : action.kind === 'send' && !appearance.needsPreview && !approval ? action.slot : undefined
       if (target === undefined) return setView({ ...scene, proposal })
 
-      const saved = await saveReefSlot(target, expected, drawing, appearance, offerIsCurrent, hydrated).catch(() => false)
+      const saved = await saveReefSlot(target, expected, drawing, snapshot, offerIsCurrent, hydrated).catch(() => false)
       if (!mayShowScene() || !offerIsCurrent()) return
       if (!saved) {
         setView(action.kind === 'update' ? { ...scene, updateFailed: true, proposal } : { kind: 'error' })
@@ -305,7 +310,8 @@ export default function ReefScreen() {
               </View>
               {view.deleted && <Text accessibilityLiveRegion="polite" style={styles.center}>Your fish swam away.</Text>}
               {view.edited && <Text accessibilityLiveRegion="polite" style={styles.center}>Your drawing changed. Your fish kept its old look.</Text>}
-              {view.offerChanged && <Text accessibilityLiveRegion="polite" style={styles.center}>Open your drawing to try sending it again.</Text>}
+              {view.tooLarge && <Text accessibilityLiveRegion="polite" style={styles.center}>This drawing is too big to join the reef.</Text>}
+              {view.offerChanged && <Text accessibilityLiveRegion="polite" style={styles.center}>This drawing couldn’t join the reef.</Text>}
               {view.updateFailed && <Text accessibilityLiveRegion="polite" style={styles.center}>Your fish couldn’t change. Its old look is safe.</Text>}
               {view.unreadable && <Text accessibilityLiveRegion="polite" style={styles.center}>We couldn’t open your reef.</Text>}
               {proposal ? (

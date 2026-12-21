@@ -7,6 +7,7 @@ This is the session kit for [#112](https://github.com/Shimizu-Technology/tracebu
 ### Get ready
 
 - Use a release-candidate build of the 2.0 interface with production settings (reef and paper review off).
+  In internal builds with the reef on, the reef record stays on the device and holds the child’s marks with a guide reference or a small inline guide. It contains no photos. Clear all removes the reef record.
   **Leon decides:** the build number, and whether iPhone, iPad and Android each need a session.
 - **One device per family, from day 1 through day 2.** Each test device stays reserved for one family until that family's last session (N1), or until they say they won't come back. Clearing it for another family would erase the first child's drawings before day 2.
   **Leon decides:** how many test devices to use, and the schedule if there are more families than devices.

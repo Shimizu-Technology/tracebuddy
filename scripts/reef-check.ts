@@ -44,6 +44,7 @@ const eligible = (drawing: SavedPracticeSession) => model.hasReefMarks(drawing, 
 const fixture = (params: Record<string, string>, xml: string) => newDrawing(sourceForPicture(resolvePicture(params)!, xml))
 const fishXml = read('shared/art/simple/fish/line.svg')
 const detailedXml = read('shared/art/detailed/fish/line.svg')
+const treasureXml = read('shared/art/detailed/treasure-chest/line.svg')
 const fish = fixture({ id: 'fish' }, fishXml)
 const detailedFish = fixture({ id: 'fish', level: 'detailed' }, detailedXml)
 const letter = resolvePicture({ id: 'letter-a' })!
@@ -91,6 +92,7 @@ title('Skia counts dots, strokes, shapes and fills after erasure across all save
 const pictureLines = new Map([
   [resolvePicture({ id: 'fish' })!.line, fishXml],
   [resolvePicture({ id: 'fish', level: 'detailed' })!.line, detailedXml],
+  [resolvePicture({ id: 'treasure-chest', level: 'detailed' })!.line, treasureXml],
 ])
 const readLine = async (line: PictureLine) => line.kind === 'inline' ? line.xml : pictureLines.get(line)
 const sanitized = (drawing: SavedPracticeSession) => model.reefAppearance(drawing, hasVisibleInk, readLine)
@@ -114,7 +116,9 @@ assert.equal(appearance.document.strokes[0], dot, 'the original outlying mark su
 assert.equal((await sanitized({ ...detailedFish, strokes: [dot] }))?.guideSvg, detailedXml)
 assert.equal((await sanitized({ ...newDrawing(sourceForPicture(letter, letterXml)), strokes: [dot] }))?.guideSvg, letterXml)
 const tb2Words = fixture({ text: 'Håfa Adai' }, word.line.xml)
-assert.equal((await sanitized({ ...tb2Words, strokes: [dot] }))?.guideSvg, word.line.xml)
+const typedAppearance = await sanitized({ ...tb2Words, strokes: [dot] })
+assert.equal(typedAppearance?.guideSvg, word.line.xml)
+assert.equal(model.snapshotForAppearance(typedAppearance!).guideSvg, word.line.xml, 'a text guide stays inline in storage')
 const oldWords = fixture({ text: 'Hello!', legacy: '1' }, legacyWord.line.xml)
 assert.equal((await sanitized({ ...oldWords, strokes: [dot] }))?.guideSvg, legacyWord.line.xml)
 assert.equal((await sanitized({ ...lesson, strokes: [dot] }))?.guideSvg, fishXml, 'lesson uses its saved gallery outline')
@@ -366,7 +370,7 @@ const sources = async (booted = app) => (await slots(booted)).map((friend) => {
   return { sessionId, createdAt, updatedAt, revision }
 })
 const saveSlot = async (slot: 0 | 1, expected: Awaited<ReturnType<typeof slots>>, drawing: SavedPracticeSession) =>
-  app.scene.saveReefSlot(slot, expected, drawing, (await sanitized(drawing))!, () => true)
+  app.scene.saveReefSlot(slot, expected, drawing, model.snapshotForAppearance((await sanitized(drawing))!), () => true)
 
 const empty = mountScreen()
 appNav.push('/drawings', '/reef')
@@ -742,7 +746,7 @@ for (const offer of [undefined, offerDrawing(legacy, sameMarks)]) {
 
 const huge = { ...saved, sessionId: 'huge-fish', strokes: [{ ...dot, path: 'M 1 1' + ' L 1 1'.repeat(70_000) }] }
 assert.throws(() => reefSnapshot.readReefSnapshot({ ...appearance, document: { ...appearance.document, strokes: huge.strokes } }), /too large/)
-assert.throws(() => reefSnapshot.readReefSnapshot({ ...appearance, guideSvg: '<svg xmlns="http://www.w3.org/2000/svg"><image href="file:///photo.png"/></svg>' }), /Invalid/)
+assert.throws(() => reefSnapshot.readReefSnapshot({ document: appearance.document, guideSvg: '<svg xmlns="http://www.w3.org/2000/svg"><image href="file:///photo.png"/></svg>' }), /Invalid/)
 title('v1 upgrades on write, #190 leaves v2 alone, and serialized vector art is bounded')
 
 const metadata = drawingLessonById('simple/fish')!
@@ -790,6 +794,83 @@ for (const interrupted of [false, true]) {
   editedArchive.unmount()
 }
 title('Draw again and interrupted Draw again keep the archive linked and give the new attempt its own friend')
+
+const busyReef = boot()
+const treasure = fixture({ id: 'treasure-chest', level: 'detailed' }, treasureXml)
+const fortyFills = Array.from({ length: 40 }, (_, index) => {
+  const x = 45 + (index % 8) * 115
+  const y = 45 + Math.floor(index / 8) * 170
+  // Keep enough points to exercise the cap, with a closed, visible region for each fill.
+  const edge = Array.from({ length: 240 }, (_, i) => `L ${(x + i / 4).toFixed(3)} ${(y + (i % 4) / 4).toFixed(3)}`).join(' ')
+  return { ...fill, path: `M ${x} ${y} ${edge} L ${x + 60} ${y + 35} L ${x} ${y + 35} Z` }
+})
+const coloredTreasure = { ...treasure, strokes: fortyFills }
+assert.ok(await busyReef.device.library.saveNewDrawing(coloredTreasure))
+const treasureSend = mountScreen(busyReef, { offer: offerDrawing(busyReef, coloredTreasure) })
+const sentTreasure = await treasureSend.load()
+assert.equal(swimmerStrokes(sentTreasure)?.length, 40, 'a large bundled guide and forty fills fit in one fish')
+assert.equal((swimmers(sentTreasure)[0].props.appearance as model.ReefAppearance).guideSvg, treasureXml)
+const treasureRecord = busyReef.device.kv.get(reefSceneKey)!
+assert.ok(!treasureRecord.includes('viewBox'), 'the bundled guide SVG stays out of storage')
+const treasureSlot = (await slots(busyReef))[0]!
+assert.equal(treasureSlot.snapshot?.guideRef?.drawingId, treasure.source.drawingId)
+treasureSend.unmount()
+
+for (const missingId of [true, false]) {
+  const record = JSON.parse(treasureRecord)
+  if (missingId) record.slots[0].snapshot.guideRef.drawingId = 'tb2-detailed-guide-removed'
+  const raw = JSON.stringify(record)
+  busyReef.device.kv.set(reefSceneKey, raw)
+  const reopen = mountScreen(boot(nativeEnv(busyReef.device)), {
+    readGuide: async (line) => missingId ? readLine(line) : fishXml,
+  })
+  const marksOnly = await reopen.load()
+  assert.equal(swimmerStrokes(marksOnly)?.length, fortyFills.length, 'an unknown or changed guide leaves its fish’s marks')
+  assert.deepEqual(swimmerStrokes(marksOnly), fortyFills)
+  assert.equal(Boolean((swimmers(marksOnly)[0].props.appearance as model.ReefAppearance).guideSvg), false,
+    missingId ? 'the unknown guide is hidden' : 'the changed packaged guide is hidden')
+  assert.equal(busyReef.device.kv.get(reefSceneKey), raw)
+  reopen.unmount()
+}
+busyReef.device.kv.set(reefSceneKey, treasureRecord)
+const tooBig = { ...newDrawing(treasure.source), strokes: [...fortyFills, ...fortyFills] }
+assert.ok(await busyReef.device.library.saveNewDrawing(tooBig))
+const storedTooBig = (await busyReef.device.library.readDrawing(tooBig.sessionId))!
+assert.equal(busyReef.scene.reefSource(storedTooBig).revision, busyReef.scene.reefSource(tooBig).revision, 'the over-cap fixture was saved whole')
+const candidateTooBig = await sanitized(storedTooBig)
+assert.ok(candidateTooBig, 'the over-cap picture still has visible ink')
+assert.throws(() => model.snapshotForAppearance(candidateTooBig), /Reef snapshot is too large/)
+const oversized = mountScreen(busyReef, { offer: offerDrawing(busyReef, tooBig) })
+const oversizedTree = await oversized.load()
+assert.ok(message(oversizedTree, 'This drawing is too big to join the reef.'), 'over-cap art gets an honest explanation: '
+  + oversizedTree.map((node) => node.props.children).filter((value): value is string => typeof value === 'string').join(' | '))
+assert.equal(busyReef.device.kv.get(reefSceneKey), treasureRecord)
+oversized.unmount()
+
+const oversizedRecord = treasureRecord.padEnd(reefSnapshot.maxReefRecordLength + 1, ' ')
+busyReef.device.kv.set(reefSceneKey, oversizedRecord)
+assert.deepEqual((await busyReef.scene.readReefScene()).slots, [null, null], 'a record bigger than the row cap is rejected')
+assert.equal(busyReef.device.kv.get(reefSceneKey), oversizedRecord)
+
+const badSticker = { ...appearance.document.stickers[0], svg: unreviewed.svg }
+assert.throws(() => reefSnapshot.readReefSnapshot({
+  document: { ...appearance.document, stickers: [badSticker] },
+}), /Invalid reef sticker/, 'the reader rejects a stored SVG outside the shape catalog')
+
+for (const badSlot of [0, 1] as const) {
+  const brokenSlot = { ...app.scene.reefSource(saved), snapshot: { document: { strokes: 'broken' } } }
+  const record = JSON.stringify({ version: 2, slots: badSlot === 0 ? [brokenSlot, treasureSlot] : [treasureSlot, brokenSlot] })
+  busyReef.device.kv.set(reefSceneKey, record)
+  const partial = mountScreen(busyReef)
+  const tree = await partial.load()
+  assert.equal(swimmerStrokes(tree)?.length, fortyFills.length, 'one damaged slot does not hide its valid neighbor')
+  assert.deepEqual(swimmerStrokes(tree), fortyFills)
+  assert.equal(swimmers(tree)[0].props.onRock, badSlot === 0, 'the good fish keeps its seat')
+  assert.equal((await slots(busyReef))[badSlot], null)
+  assert.equal(busyReef.device.kv.get(reefSceneKey), record, 'a read never repairs the record on disk')
+  partial.unmount()
+}
+title('Bundled guides stay out of the cap, missing guides show marks, and a damaged slot leaves its neighbor untouched')
 
 const cleared = boot()
 assert.ok(await cleared.device.library.saveNewDrawing(saved))

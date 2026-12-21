@@ -8,11 +8,14 @@ export type ReefSnapshot = {
     & { source?: never; paperPhoto?: never; stickers: (Pick<PracticeSticker, 'stickerId' | 'label' | 'x' | 'y' | 'width' | 'height' | 'opacity' | 'rotation'>
       & { kind: 'shape'; svg: string })[] }
   guideSvg?: string
+  guideRef?: { drawingId: string; revision: string }
 }
 
 // At most two snapshots in one AsyncStorage row. Leave room for UTF-8 and the source metadata.
 const maxSnapshotLength = 256 * 1024
 export const maxReefRecordLength = 2 * maxSnapshotLength + 8 * 1024
+
+export class ReefSnapshotTooLargeError extends Error {}
 
 const vectorPath = /^[MmLlHhVvCcSsQqTtAaZzEe0-9+.,\s-]+$/
 const color = /^(?:#[0-9a-f]{3,8}|[a-z]{1,24}|rgba?\([\d.,%\s]+\))$/i
@@ -52,18 +55,22 @@ function safeSticker(value: unknown, index: number): ReefSnapshot['document']['s
 
 /** Strip extra fields at both boundaries. A snapshot contains only renderable ink and trusted vector decorations. */
 export function readReefSnapshot(value: unknown): ReefSnapshot {
-  if (JSON.stringify(value).length > maxSnapshotLength) throw new Error('Reef snapshot is too large')
-  const { document, guideSvg } = value as ReefSnapshot
+  if (JSON.stringify(value).length > maxSnapshotLength) throw new ReefSnapshotTooLargeError('Reef snapshot is too large')
+  const { document, guideSvg, guideRef } = value as ReefSnapshot
   const { strokes, stickers, guideOpacity, guideHidden, stamp } = document
   if (!Array.isArray(strokes) || !strokes.length || !Array.isArray(stickers)
     || !Number.isFinite(guideOpacity) || guideOpacity < 0 || guideOpacity > 1
     || (guideSvg !== undefined && (typeof guideSvg !== 'string' || !isVectorGuide(guideSvg)))) throw new Error('Invalid reef snapshot')
+  if (guideRef !== undefined && (!guideRef || guideSvg !== undefined
+    || typeof guideRef.drawingId !== 'string' || !/^tb2-(simple|detailed)-[a-z0-9-]{1,128}$/.test(guideRef.drawingId)
+    || typeof guideRef.revision !== 'string' || !/^[a-f0-9]{16}-\d{1,7}$/.test(guideRef.revision))) throw new Error('Invalid reef guide reference')
   return {
     document: {
       strokes: strokes.map(safeStroke), stickers: stickers.map(safeSticker),
       guideOpacity, guideHidden: guideHidden === true ? true : undefined, stamp: normalizeStamp(stamp),
     },
     guideSvg,
+    guideRef: guideRef && { drawingId: guideRef.drawingId, revision: guideRef.revision },
   }
 }
 

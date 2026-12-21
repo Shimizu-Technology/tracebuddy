@@ -137,11 +137,15 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
     [privacyDoc.includes("tries to remove that photo's private file") && privacyDoc.includes('the file can stay on the device'), 'promises a restore always removes an unused photo file'],
     // A skipped restore skips only that drawing (drawingBackupModel.ts).
     [privacyDoc.includes('Other drawings in the backup can still restore'), 'implies one skipped drawing stops the whole restore'],
+    [privacyDoc.includes('The reef keeps the child’s marks for up to two drawings on the device, along with a guide reference or a small inline guide.')
+      && privacyDoc.includes('The reef record contains no photos.'), 'misstates what the reef stores on the device'],
     // Photo-only Start over is a 2.0 case; 1.x disables Clear drawing there (App.tsx).
     [privacyDoc.includes('In the 2.0 interface, Start over on a page that only has a chosen photo'), 'puts photo-only Start over under both native interfaces'],
   ]
   for (const [ok, message] of doc) if (!ok) failures.push(`docs/PRIVACY.md ${message}`)
   const kitClaims = [
+    [kit.includes('the reef record stays on the device and holds the child’s marks with a guide reference or a small inline guide. It contains no photos. Clear all removes the reef record.'),
+      'misstates what the reef stores or what Clear all removes'],
     [kit.includes('Ask for each recorded drawing in turn') && kit.includes('R2 passes only if every recorded drawing was found'), 'R2 checks only one play-time drawing'],
     [kit.includes('If any checked drawing was not found, R2 fails, even if others were not checked'), 'an observed R2 failure can be recorded as not run'],
     [/\*\*unverified\*\*:[^\n]*"blocked"/.test(kit), 'a blocked observation no longer leaves an item unverified'],

@@ -78,6 +78,10 @@ function readSlot(value: unknown, version: number): ReefFriend | null {
   }
 }
 
+function readAvailableSlot(value: unknown, version: number) {
+  try { return readSlot(value, version) } catch { return null }
+}
+
 function parseScene(raw: string | null): Scene {
   if (raw === null) return { slots: emptySlots }
   try {
@@ -87,10 +91,9 @@ function parseScene(raw: string | null): Scene {
     if (raw.length > maxReefRecordLength || (version !== 1 && version !== reefVersion) || !Array.isArray(slots) || slots.length !== 2) {
       throw new Error('Invalid reef scene')
     }
-    const first = readSlot(slots[0], version)
-    const second = readSlot(slots[1], version)
-    if (first && second && sameReefDrawing(first, second)) throw new Error('Duplicate reef source')
-    return { slots: [first, second] }
+    const first = readAvailableSlot(slots[0], version)
+    const second = readAvailableSlot(slots[1], version)
+    return { slots: [first, first && second && sameReefDrawing(first, second) ? null : second] }
   } catch {
     return { slots: emptySlots, unreadable: true }
   }
