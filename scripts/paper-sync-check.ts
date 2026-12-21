@@ -319,7 +319,9 @@ function recordGenerations(generations: number[]) {
   const harness = fakes(runtime, ui)
   let gesture: { onEnd: (edit?: unknown) => void } | null = null
   const { GuideTouchLayer } = loadHookModule<typeof import('../mobile/src/features/paper/GuideLayer')>('mobile/src/features/paper/GuideLayer.tsx', stubbedModules({
-    ...harness.modules, './useGuideGesture': { useGuideGesture: (options: typeof gesture) => { gesture = options } },
+    ...harness.modules,
+    'react-native-reanimated': { ...harness.modules['react-native-reanimated'], useAnimatedStyle: (style: () => unknown) => ({ animated: style }) },
+    './useGuideGesture': { useGuideGesture: (options: typeof gesture) => { gesture = options } },
   }))
   const values = { x: ui.synced(0), y: ui.synced(0), scale: ui.synced(1), rotation: ui.synced(0), opacity: ui.synced(0.5) }
   const renderScale = ui.sharedValue(1)
@@ -349,6 +351,19 @@ function recordGenerations(generations: number[]) {
   assert.equal(scene.type, 'Animated.View')
   assert.ok((scene.props.style as unknown[]).includes(sceneStyle), 'the VoiceOver box follows More\'s lift')
   assert.equal(scene.props.children, box)
+
+  // #156: the box covers the guide as it is now, not the resting page: moved, resized and turned with it.
+  values.x.write(-40)
+  values.y.write(25)
+  values.scale.write(0.5)
+  values.rotation.write(30)
+  ui.runUI()
+  const boxStyle = (box.props.style as unknown[]).find((style) => typeof (style as { animated?: unknown })?.animated === 'function') as { animated: () => Record<string, unknown> } | undefined
+  assert.ok(boxStyle, 'the VoiceOver box has a live style')
+  assert.deepEqual(boxStyle.animated(), {
+    left: 195 - 150 / 2, top: 400 - 200 / 2, width: 150, height: 200,
+    transform: [{ translateX: -40 }, { translateY: 25 }, { rotate: '30deg' }],
+  }, 'the VoiceOver box follows the guide\'s position, size and turn')
 }
 
 // 8h. PaperScreen: nudges, Recenter then a nudge, and the size the picture is laid out at after a restore.

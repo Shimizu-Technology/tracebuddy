@@ -8,7 +8,7 @@ import type { AnimatedStyle, SharedValue } from 'react-native-reanimated'
 import { SvgXml } from 'react-native-svg'
 
 import { theme } from '../../ui/theme'
-import { accessibilityPose, guideAccessibilityActions } from './guideMotion'
+import { accessibilityPose, guideAccessibilityActions, pageBox } from './guideMotion'
 import { fitArt, lightLinesSvg } from './paperModel'
 import type { Point, Size } from './paperModel'
 import type { PaperPicture } from './paperPicture'
@@ -72,18 +72,12 @@ export function GuideLayer({ picture, guideSvg, values, renderScale, page, cente
   }, [art.height, art.width, center.x, center.y, mirror])
 
   // The frame resizes instead of scaling, so its line and handles keep the same weight at any size.
-  const frameStyle = useAnimatedStyle(() => {
-    const { outset } = paperTheme.size.frame
-    const width = page.width * scale.get() + outset * 2
-    const height = page.height * scale.get() + outset * 2
-    return {
-      left: center.x - width / 2,
-      top: center.y - height / 2,
-      width,
-      height,
-      transform: [{ translateX: x.get() }, { translateY: y.get() }, { rotate: `${rotation.get()}deg` }],
-    }
-  }, [center.x, center.y, page.height, page.width])
+  const frameStyle = useAnimatedStyle(() => pageBox(
+    page,
+    center,
+    { x: x.get(), y: y.get(), scale: scale.get(), rotation: rotation.get() },
+    paperTheme.size.frame.outset,
+  ), [center.x, center.y, page.height, page.width])
 
   const frameVisibility = useAnimatedStyle(() => ({
     opacity: reduceMotion ? (locked ? 0 : 1) : withTiming(locked ? 0 : 1, { duration: theme.motion.press.duration }),
@@ -129,10 +123,10 @@ type TouchProps = {
  * Full-screen touch and VoiceOver surface sitting above the lifted camera+guide scene and below chrome.
  * Keeping the GestureDetector in unlifted screen space keeps corner handles and two-finger gestures
  * reachable even when More temporarily scales the scene down, and avoids transform feedback loops. Only the
- * VoiceOver box moves with the scene, so its focus ring stays on the guide.
+ * VoiceOver box moves with the scene and the guide's pose, so its focus ring stays on the guide.
  */
 export function GuideTouchLayer({ pictureName, values, guide, renderScale, page, center, stage, locked, gestureActive, lift, sceneStyle, onGestureStart, onGestureEnd, onAdjust }: TouchProps) {
-  const { scale } = values
+  const { x, y, scale, rotation } = values
   const onEnd = useCallback((edit?: SetupEdit | null) => {
     syncRenderScale(renderScale, scale)
     onGestureEnd(edit)
@@ -150,6 +144,14 @@ export function GuideTouchLayer({ pictureName, values, guide, renderScale, page,
     onEnd,
   })
 
+  // The box covers the guide where it is now (moved, resized, turned); `sceneStyle` adds More's lift on top.
+  const boxStyle = useAnimatedStyle(() => pageBox(
+    page,
+    center,
+    { x: x.get(), y: y.get(), scale: scale.get(), rotation: rotation.get() },
+    0,
+  ), [center.x, center.y, page.height, page.width])
+
   function onAccessibilityAction(event: AccessibilityActionEvent) {
     if (locked) return
     const next = accessibilityPose(readPose(guide), event.nativeEvent.actionName, cameraLimits)
@@ -163,14 +165,14 @@ export function GuideTouchLayer({ pictureName, values, guide, renderScale, page,
     <GestureDetector gesture={gesture}>
       <View style={StyleSheet.absoluteFill} collapsable={false}>
         <Animated.View pointerEvents="none" style={[StyleSheet.absoluteFill, sceneStyle]}>
-          <View
+          <Animated.View
             accessible
             accessibilityRole="adjustable"
             accessibilityLabel={`${pictureName} picture`}
             accessibilityHint={locked ? 'Locked.' : 'Drag to move, pinch to resize, twist to turn. Swipe up or down to change the size; more actions are in the actions rotor.'}
             accessibilityActions={locked ? [] : guideAccessibilityActions}
             onAccessibilityAction={onAccessibilityAction}
-            style={[styles.accessibilityBox, { left: center.x - page.width / 2, top: center.y - page.height / 2, width: page.width, height: page.height }]}
+            style={[styles.accessibilityBox, boxStyle]}
           />
         </Animated.View>
       </View>

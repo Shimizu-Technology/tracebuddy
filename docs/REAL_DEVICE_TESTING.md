@@ -299,6 +299,18 @@ On paper's ordinary preview and guide-free Snap now run on the native camera coo
 
 Pass if only one camera runs at a time, no stale frame or photo appears, every failure has Try again or a way back, and no cancelled photo or switch comes back.
 
+### 8b. On paper setup (#52, #156)
+
+`npm run check` covers these with fakes: the fade drag counts as an edit from its first touch (`scripts/paper-lift-check.ts`), More opening during a two-finger gesture keeps the guide above the card (`scripts/paper-lift-check.ts`), a failed save then a turn there and back shows the newest edit (`scripts/paper-session-check.ts`), and the VoiceOver box follows More's lift and the guide's position, size and turn (`scripts/paper-sync-check.ts`). Check these in a TestFlight build on an iPhone and an iPad, in both orientations.
+
+- [ ] Over real paper, line the guide up with the page edges and trace for a minute. It stays where you put it.
+- [ ] Deny the camera, allow it in Settings and come back. The preview starts without a second system question (see 8a for an app that iOS reopened at Home).
+- [ ] With VoiceOver on an iPad, drag the guide off to one side, make it smaller and turn it. Explore by touch: the focus box sits on the guide, not where the page started. Open More so the scene lifts or shrinks, and explore again: the box is still on the guide.
+- [ ] Child mode with VoiceOver: after Lock, nothing on Home or behind On paper can be reached. The guide's adjustable actions and the fade work, and each change is announced. Hold to unlock works. An edge swipe as Lock starts doesn't leave the screen.
+- [ ] In landscape, the Lock and nudge haptics play, the screen stays awake while tracing, and two-finger pinch and twist work. On an iPad, start a two-finger gesture and open More with the other hand: the guide stays above the card.
+- [ ] Start a fade drag and send the app to the background before lifting your finger. Reopen On paper: the fade is the one you left.
+- [ ] Paper Lock stays off (`EXPO_PUBLIC_PAPER_LOCK`). Before it is turned on, run the whole [Paper Lock release gate](#paper-lock-release-gate) and the cancelled placement cases below, including a cancelled placement that must not be reused by the next Lock.
+
 #### Cancelled placements in Stick to paper
 
 A cancelled placement must lose all authority on the phone and on the screen. The synthetic checks (`npm run check:paper-model`, `scripts/paper-placement-check.ts`, `scripts/paper-placement-race-check.ts`, `scripts/paper-placement-order-check.ts`) cover the orderings, including events recorded on ARKit's delegate queue before the main thread sees them, with the real JavaScript and the Swift placement ledger. These cases need a private development build with `EXPO_PUBLIC_PAPER_LOCK=1` on an AR-capable iPhone or iPad over real paper. For each case, start with the guide previewing on the paper, then:

@@ -68,6 +68,23 @@ export function frameBounds(page: Size, scale: number, rotation: number): Size {
 }
 
 /**
+ * Where the page sits on the stage at this pose, before More's lift: `outset` larger on every side, moved and
+ * turned with the guide. The frame and the VoiceOver box both use it, so the focus ring covers the guide.
+ */
+export function pageBox(page: Size, center: Point, pose: Pose, outset: number) {
+  'worklet'
+  const width = page.width * pose.scale + outset * 2
+  const height = page.height * pose.scale + outset * 2
+  return {
+    left: center.x - width / 2,
+    top: center.y - height / 2,
+    width,
+    height,
+    transform: [{ translateX: pose.x }, { translateY: pose.y }, { rotate: `${pose.rotation}deg` }],
+  }
+}
+
+/**
  * While More is open the whole scene (camera and guide together, so their alignment stays true) moves so the
  * full frame sits between the top buttons and the sheet, and inside the screen sideways. It shrinks only when
  * the frame can't fit. Recomputed every frame from the live guide, so nudges and gestures stay in view.
