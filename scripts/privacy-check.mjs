@@ -132,11 +132,18 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
     [privacyDoc.includes('tries to finish the clear') && privacyDoc.includes('the app stays on hold'), 'describes a recorded clear as always finishing'],
     // The paper gate checks the native pieces, not camera hardware (paperReviewNative.ts).
     [!privacyDoc.includes('supported camera') && privacyDoc.includes('native camera coordinator'), 'misdescribes what the paper review gate checks'],
-    [privacyDoc.includes('the lesson is still at that step') || privacyDoc.includes("hasn't moved to another step"), 'drops the step condition for a lesson drawing coming back'],
+    [privacyDoc.includes("the lesson is still at that drawing's step or at the first step"), 'drops the step condition for a lesson drawing coming back'],
+    // Orphan photo cleanup after a restore is best effort (drawingBackup.ts, drawingImageFiles.ts).
+    [privacyDoc.includes("tries to remove that photo's private file") && privacyDoc.includes('the file can stay on the device'), 'promises a restore always removes an unused photo file'],
+    // A skipped restore skips only that drawing (drawingBackupModel.ts).
+    [privacyDoc.includes('Other drawings in the backup can still restore'), 'implies one skipped drawing stops the whole restore'],
+    // Photo-only Start over is a 2.0 case; 1.x disables Clear drawing there (App.tsx).
+    [privacyDoc.includes('In the 2.0 interface, Start over on a page that only has a chosen photo'), 'puts photo-only Start over under both native interfaces'],
   ]
   for (const [ok, message] of doc) if (!ok) failures.push(`docs/PRIVACY.md ${message}`)
   const kitClaims = [
     [kit.includes('Ask for each recorded drawing in turn') && kit.includes('R2 passes only if every recorded drawing was found'), 'R2 checks only one play-time drawing'],
+    [kit.includes('If any checked drawing was not found, R2 fails, even if others were not checked'), 'an observed R2 failure can be recorded as not run'],
     [/\*\*unverified\*\*:[^\n]*"blocked"/.test(kit), 'a blocked observation no longer leaves an item unverified'],
     [kit.includes('Start over on a page with only a chosen photo and nothing drawn keeps the photo on the page'), 'the recovery check no longer allows photo-only Start over'],
     [kit.includes('Device backup (iCloud Backup, Google One backup) was off for the whole study. If it was on at any point, confirm separately')

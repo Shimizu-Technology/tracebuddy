@@ -116,7 +116,7 @@ Run the tasks in this order. Say each prompt once, then watch without coaching. 
     - "Is there anything on the Grown-ups screen that worried you or didn't make sense?"
     Write the answers in your own words. Don't correct the grown-up during the session; explain afterward if they want.
 11. **Play time.** Offer more play time. Note whether the child draws again without being asked, and why they stop. Write each drawing they made on its own line (P1, P2, …), described in words.
-12. **R2 After play.** If the child made any drawing in play time, close the app fully and open it again. Ask for each recorded drawing in turn, using the child's own words where you can: "Can you show me the [dog] you made?" Mark each one found, not found, or not checked. R2 passes only if every recorded drawing was found. If any was not checked (the child left, didn't want to, or ran out of time), mark R2 "not run" and list which ones weren't checked.
+12. **R2 After play.** If the child made any drawing in play time, close the app fully and open it again. Ask for each recorded drawing in turn, using the child's own words where you can: "Can you show me the [dog] you made?" Mark each one found, not found, or not checked. R2 passes only if every recorded drawing was found. If any checked drawing was not found, R2 fails, even if others were not checked. If none was not found but some were not checked (the child left, didn't want to, or ran out of time), mark R2 "not run" and list which ones weren't checked.
 
 ### Day 2
 

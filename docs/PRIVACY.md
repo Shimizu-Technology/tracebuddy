@@ -52,7 +52,7 @@ Which steps apply depends on the app:
 In both native interfaces:
 
 - A drawing stays in Recently Deleted with no time limit, until a grown-up restores it or removes it for good, or until Clear all (2.0) or Clear local work (1.x) empties it.
-- Start over on a page that only has a chosen photo, with nothing drawn on it, keeps the photo on the page. Nothing goes to Recently Deleted.
+- In the 2.0 interface, Start over on a page that only has a chosen photo, with nothing drawn on it, keeps the photo on the page and adds nothing to Recently Deleted. In 1.x, Clear drawing is turned off on such a page.
 - If a drawing's photo is missing, Recently Deleted can offer to bring back only its marks. A drawing that was only a photo can't come back once that photo is gone.
 - Remove for good takes the drawing out of Recently Deleted. It doesn't reach a copy that was already restored to My drawings, and it keeps any photo another saved drawing still uses. Removal can report success before every unused photo file is gone; TraceBuddy retries that cleanup later. A grown-up can also remove an unreadable recovery file.
 - New drawing backups leave out what is in Recently Deleted. A backup file made earlier can still contain it, and nothing here changes that file. Restoring it skips the matching drawing only while that drawing is in Recently Deleted on this device. After Remove for good, restoring an older backup can bring the drawing back.
@@ -65,8 +65,8 @@ Lesson progress stays on the device with the lesson's drawing. Draw it again kee
 
 When a lesson drawing is restored from Recently Deleted, where it goes depends on the lesson now:
 
-- If nothing new is in the lesson and it hasn't moved to another step, the drawing goes back into the lesson at its own step.
-- If the lesson has a newer drawing or has moved to another step, the drawing comes back as one separate picture in My drawings. If a picture with all the same marks is already there, for example from Draw it again, that picture is the copy. The lesson keeps its newer drawing and step.
+- If nothing new is drawn in the lesson and the lesson is still at that drawing's step or at the first step, the drawing goes back into the lesson at its own step.
+- If the lesson has a newer drawing or is at some other step, the drawing comes back as one separate picture in My drawings. If a picture with all the same marks is already there, for example from Draw it again, that picture is the copy. The lesson keeps its newer drawing and step.
 
 Trying the restore again after an interruption never makes a second copy.
 
@@ -77,7 +77,7 @@ Backups are in Grown-ups, which only the 2.0 interface has, on iPhone, iPad and 
 Restoring starts with a file the grown-up chooses, a review of what it holds, a hold and a final decision. The original file stays where it was. A restore can:
 
 - add drawings that aren't on this device, including one removed for good if the backup still has it;
-- replace a drawing here with the backup's newer version. The newer version can change which photos the drawing uses: a photo sticker that isn't in it goes, and TraceBuddy then removes that photo's private file if no other drawing uses it. The restore is skipped when the newer version would drop the drawing's paper photo, or when a photo it needs can't be read from the backup while the copy here is fine;
+- replace a drawing here with the backup's newer version. The newer version can change which photos the drawing uses: a photo sticker that isn't in it goes, and TraceBuddy then tries to remove that photo's private file if no other drawing uses it. If that removal fails, the file can stay on the device until a later cleanup removes it. That drawing is skipped when the newer version would drop its paper photo, or when one of its photos can't be checked in the backup and the photo here isn't known to be lost. Other drawings in the backup can still restore;
 - repair a drawing here whose photo is missing, when the backup has a readable copy of that photo.
 
 A drawing that is in Recently Deleted on this device is skipped, and the app says so. Restoring the same file twice does not add a second copy.
