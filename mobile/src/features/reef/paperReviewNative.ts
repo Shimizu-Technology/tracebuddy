@@ -9,7 +9,10 @@ const settle = <T>(promise: Promise<unknown>, read: (value: unknown) => T, fallb
 /** Development builds can use a drawn test page in memory instead of the camera. */
 export const paperSyntheticAllowed = Boolean(paperReviewModule?.syntheticAllowed())
 
-/** Whether paper review can open here: it needs the iOS native module and a supported camera. Grown-ups' notes use it too. */
+/**
+ * Whether paper review can open here: the iOS review module and the native camera coordinator are both in this build.
+ * It doesn't check camera hardware or permission; the review handles those after it opens. Grown-ups' notes use it too.
+ */
 export function paperReviewAvailable() {
   return Boolean(paperReviewModule && hasTraceBuddyCamera())
 }

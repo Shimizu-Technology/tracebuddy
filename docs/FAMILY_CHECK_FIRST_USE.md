@@ -88,7 +88,10 @@ Stopped early?  no / stopped by child / stopped by grown-up / stopped by observe
 Anything that wasn't observed, and why: ____
 ```
 
-Drawings made during play time: ____ (how many, described in words)
+Drawings made during play time (describe each in words, then mark it after R2):
+  P1 ____  found after relaunch: yes / no / not checked
+  P2 ____  found after relaunch: yes / no / not checked
+  P3 ____  found after relaunch: yes / no / not checked
 
 Leave a box blank when you didn't see it. Never fill one in from memory or guess. Write the reason in "Anything that wasn't observed".
 
@@ -112,8 +115,8 @@ Run the tasks in this order. Say each prompt once, then watch without coaching. 
     - "If you saved a drawing to Photos, what would happen to that copy if you cleared the app?" (Expected: the Photos copy stays.)
     - "Is there anything on the Grown-ups screen that worried you or didn't make sense?"
     Write the answers in your own words. Don't correct the grown-up during the session; explain afterward if they want.
-11. **Play time.** Offer more play time. Note whether the child draws again without being asked, and why they stop. Write down how many drawings they made, in words.
-12. **R2 After play.** If the child made any drawing in play time, close the app fully and open it again. Ask: "Can you show me the drawing you just made?" If the child has left or doesn't want to, mark R2 "not run" and write that the play-time drawings weren't checked after relaunch.
+11. **Play time.** Offer more play time. Note whether the child draws again without being asked, and why they stop. Write each drawing they made on its own line (P1, P2, …), described in words.
+12. **R2 After play.** If the child made any drawing in play time, close the app fully and open it again. Ask for each recorded drawing in turn, using the child's own words where you can: "Can you show me the [dog] you made?" Mark each one found, not found, or not checked. R2 passes only if every recorded drawing was found. If any was not checked (the child left, didn't want to, or ran out of time), mark R2 "not run" and list which ones weren't checked.
 
 ### Day 2
 
@@ -135,7 +138,7 @@ Mark each item before release:
 
 - **yes**: every child's form has the observation, and it passed.
 - **no**: any form shows a failure. Write the form numbers and task.
-- **unverified**: no failure, but at least one relevant observation is blank, "not run", or the session stopped early. Write the form numbers and what's missing. For example, a child who stopped before F3 leaves "no accidental exports" unverified for that child, not passed.
+- **unverified**: no failure, but at least one relevant observation is blank, "not run", "blocked" (for example, the camera or the app failed before the task could be seen), or "not checked", or the session stopped early. Write the form numbers and what's missing. For example, a child who stopped before F3 leaves "no accidental exports" unverified for that child, not passed.
 
 An unverified item doesn't count as a pass. **Leon decides:** whether to release with any item unverified, or to run more sessions first.
 
@@ -145,7 +148,7 @@ An unverified item doesn't count as a pass. **Leon decides:** whether to release
 - [ ] Every drawing made in play time was found again after relaunch (R2).
 - [ ] Every drawing made on day 1 was found again the next day (N1), for children who came back.
 - [ ] No drawing went missing after Undo, Redo or an accidental touch, in Fish or Just Draw.
-- [ ] Anything a child deleted or started over is in Recently Deleted, and a grown-up could bring it back.
+- [ ] Anything a child deleted or started over is in Recently Deleted, and a grown-up could bring it back. One expected exception: Start over on a page with only a chosen photo and nothing drawn keeps the photo on the page and adds nothing to Recently Deleted. Record that as expected, not as a lost drawing.
 
 ### No ignored invitations
 
@@ -173,7 +176,8 @@ An unverified item doesn't count as a pass. **Leon decides:** whether to release
   - A warning that some repair files couldn't be erased, or that some cached photo previews couldn't be cleared. Keep the device out of use. Delete and reinstall the app, or use a different verified clean device, and don't sign off this item until the warning is gone.
 - [ ] My drawings and Recently Deleted are both empty after Clear all.
 - [ ] Photos and Files on the device have no stray copies from the sessions.
-- [ ] Device backup and photo sync were off for the whole study, or any backup taken during the study was deleted from the account.
+- [ ] Device backup (iCloud Backup, Google One backup) was off for the whole study. If it was on at any point, confirm separately that every backup taken during the study was deleted from the account.
+- [ ] Photo sync (iCloud Photos, Google Photos) was off for the whole study. If it was on at any point, confirm separately that the synced photo library, on the web or another device, has no copies from the sessions, including Recently Deleted in that library. Clear all can't reach a copy that was saved to Photos.
 - [ ] Completed forms are stored outside the repository, with no names.
 - [ ] Results are reported as counts by age group, with returning children, missing observations, unverified items and retries kept apart. A small group can show problems; it doesn't prove the app works for everyone.
 

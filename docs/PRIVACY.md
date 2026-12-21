@@ -77,7 +77,7 @@ Backups are in Grown-ups, which only the 2.0 interface has, on iPhone, iPad and 
 Restoring starts with a file the grown-up chooses, a review of what it holds, a hold and a final decision. The original file stays where it was. A restore can:
 
 - add drawings that aren't on this device, including one removed for good if the backup still has it;
-- replace a drawing here with the backup's newer version, but only when that loses no photo;
+- replace a drawing here with the backup's newer version. The newer version can change which photos the drawing uses: a photo sticker that isn't in it goes, and TraceBuddy then removes that photo's private file if no other drawing uses it. The restore is skipped when the newer version would drop the drawing's paper photo, or when a photo it needs can't be read from the backup while the copy here is fine;
 - repair a drawing here whose photo is missing, when the backup has a readable copy of that photo.
 
 A drawing that is in Recently Deleted on this device is skipped, and the app says so. Restoring the same file twice does not add a second copy.
@@ -101,13 +101,13 @@ When a clear doesn't finish:
 
 - **"Clear all couldn't start":** nothing was removed. The work is still there. Free some space and run Clear all again.
 - **The app closes right after the final confirmation, before the clear is recorded:** nothing is removed, and nothing resumes. The drawings are still there when the app opens again. A grown-up has to run Clear all again.
-- **The app closes after the clear is recorded:** the app holds local work on "Local work is on hold" and finishes the clear when it opens again, or when a grown-up chooses Try again.
+- **The app closes after the clear is recorded:** the app holds local work on "Local work is on hold" and tries to finish the clear when it opens again, or when a grown-up chooses Try again. If the device keeps failing, the app stays on hold and the work stays hidden until a try succeeds.
 
 ### Reef and paper review (internal builds only)
 
 The reef and paper review are trials. Production builds turn both off, and only internal builds that opt in show them. The reef keeps a reference to up to two saved drawings on the device; it holds no extra copy of the picture. Clear all empties it.
 
-Paper review needs the iOS app and a supported camera. It isn't available on Android, even in a build that turns it on, and Grown-ups only mentions it where it can open. It lets a grown-up photograph a paper drawing and check a crop of the page. Starting needs a deliberate hold or the accessible action, then the grown-up question; the crop needs a second grown-up decision. The photo and its previews stay in memory in native code. They are not saved to the device, Photos or TraceBuddy's storage. Retake, cancel, finishing, leaving the app or an interruption erases them. This is separate from Snap your drawing in the ordinary paper flow, which saves a still photo in My drawings only when Keep it is chosen.
+Paper review opens only where the iOS review module and the native camera coordinator are both in the build. It isn't available on Android, even in a build that turns it on, and Grown-ups only mentions it where it can open. Camera permission and missing camera hardware are handled inside the review once it opens. It lets a grown-up photograph a paper drawing and check a crop of the page. Starting needs a deliberate hold or the accessible action, then the grown-up question; the crop needs a second grown-up decision. The photo and its previews stay in memory in native code. They are not saved to the device, Photos or TraceBuddy's storage. Retake, cancel, finishing, leaving the app or an interruption erases them. This is separate from Snap your drawing in the ordinary paper flow, which saves a still photo in My drawings only when Keep it is chosen.
 
 ## Permissions
 

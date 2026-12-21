@@ -119,6 +119,31 @@ async function checkSourceAndNotices(failures) {
     privacyDoc.includes('do not include accounts, a backend, analytics, ads, or cloud uploads'),
     'docs/PRIVACY.md is missing the no-analytics statement',
   )
+  checkGuidanceClaims(failures, privacyDoc, await fs.readFile(path.join(rootDir, 'docs/FAMILY_CHECK_FIRST_USE.md'), 'utf8'))
+}
+
+/** Claims in the privacy guidance and the #112 kit that review found wrong once (#207). Keep them from coming back. */
+function checkGuidanceClaims(failures, privacyDoc, kit) {
+  const doc = [
+    // Restore: a newer backup version can change the photos a drawing uses (drawingBackupModel.ts).
+    [!/loses no photo|no photo would be lost/i.test(privacyDoc), 'promises a newer backup version never loses a photo'],
+    [privacyDoc.includes('The newer version can change which photos the drawing uses'), 'no longer says a newer backup version can change its photos'],
+    // A recorded clear is retried, and can stay on hold (localClear.ts).
+    [privacyDoc.includes('tries to finish the clear') && privacyDoc.includes('the app stays on hold'), 'describes a recorded clear as always finishing'],
+    // The paper gate checks the native pieces, not camera hardware (paperReviewNative.ts).
+    [!privacyDoc.includes('supported camera') && privacyDoc.includes('native camera coordinator'), 'misdescribes what the paper review gate checks'],
+    [privacyDoc.includes('the lesson is still at that step') || privacyDoc.includes("hasn't moved to another step"), 'drops the step condition for a lesson drawing coming back'],
+  ]
+  for (const [ok, message] of doc) if (!ok) failures.push(`docs/PRIVACY.md ${message}`)
+  const kitClaims = [
+    [kit.includes('Ask for each recorded drawing in turn') && kit.includes('R2 passes only if every recorded drawing was found'), 'R2 checks only one play-time drawing'],
+    [/\*\*unverified\*\*:[^\n]*"blocked"/.test(kit), 'a blocked observation no longer leaves an item unverified'],
+    [kit.includes('Start over on a page with only a chosen photo and nothing drawn keeps the photo on the page'), 'the recovery check no longer allows photo-only Start over'],
+    [kit.includes('Device backup (iCloud Backup, Google One backup) was off for the whole study. If it was on at any point, confirm separately')
+      && kit.includes('Photo sync (iCloud Photos, Google Photos) was off for the whole study. If it was on at any point, confirm separately'),
+      'clean-up no longer confirms device backup and photo sync separately'],
+  ]
+  for (const [ok, message] of kitClaims) if (!ok) failures.push(`docs/FAMILY_CHECK_FIRST_USE.md: ${message}`)
 }
 
 async function checkBuiltBundle(failures, bundleDir, env = process.env) {
