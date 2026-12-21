@@ -293,6 +293,13 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const chooseView = (next: PageView) => {
     setToggled({ view: next, step })
     if (next === 'upright') retry()
+    // Upright while tracing unlocked (the Angled fallback after the upright page failed, or Angled chosen by hand) would
+    // be the qualified position without the lock. It goes back to the grown-up's check, whose Looks right locks it.
+    // After a failure the fit's view is still Upright, so what shows is what counts.
+    if (next === 'upright' && shownView !== 'upright' && draft.step === 'trace' && guardNow.current === 'open' && protects({ ...position, view: 'upright' })) {
+      setPaused(false)
+      return update({ ...setView(draft, next), step: 'confirm' })
+    }
     if (next !== draft.view) update(setView(draft, next))
   }
   /** Use this page: only the sheet found now, all four ticked for it. */

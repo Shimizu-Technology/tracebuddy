@@ -1430,6 +1430,11 @@ for (const hand of ['right', 'left'] as const) {
     assert.equal(screen.calls.spoken.at(-1), 'Showing the angled view')
     choose(tree, 'upright')
     tree = follow(screen)
+    // Fix round 2 (#215): Upright while tracing unlocked is the qualified position, which goes to the grown-up's check.
+    if (step === 'trace') {
+      assert.equal(screen.fit.draft.step, 'confirm')
+      continue
+    }
     side(tree).onUprightState('showing')
     screen.render()
     assert.equal(screen.calls.spoken.at(-1), 'Showing the upright page')
@@ -2146,6 +2151,22 @@ for (const hand of ['right', 'left'] as const) {
       tree = follow(screen)
       assert.deepEqual([screen.childMode.armed, screen.childMode.locked], [[true, false], false], 'the Angled picture: not the qualified position')
       assert.ok(labels(tree).includes('Refit'), 'the usual controls')
+      // Fix round 2 (#215): Upright again from there is the qualified position, so it goes back to the grown-up's check,
+      // never on to unlocked tracing. Looks right there locks it.
+      ;(found(tree, 'ViewChoice')[0].props.onChange as (view: string) => void)('upright')
+      tree = follow(screen)
+      assert.deepEqual([screen.fit.draft.step, screen.fit.draft.view, panelOf(tree).title, screen.childMode.armed], ['confirm', 'upright', 'Is the Fish still on the paper?', [true, false]])
+      side(tree).onUprightState('showing')
+      press(screen.render(), 'Looks right')
+      tree = follow(screen)
+      assert.deepEqual([screen.fit.draft.step, screen.childMode.armed.at(-1), labels(tree)], ['trace', true, ['Pause']], 'locked by Looks right')
+    }
+    // The same from Angled chosen by hand while tracing unlocked; anywhere unqualified, Upright stays on the tracing step.
+    for (const [name, options, checks] of [['qualified', {}, true], ['iPad', { isPad: true }, false]] as const) {
+      const screen = lock({ ...four, view: 'angled' }, options)
+      ;(found(screen.render(), 'ViewChoice')[0].props.onChange as (view: string) => void)('upright')
+      follow(screen)
+      assert.deepEqual([screen.fit.draft.step, screen.fit.draft.view, screen.childMode.armed], [checks ? 'confirm' : 'trace', 'upright', []], name)
     }
 
     // Fix round 1 (#215), item 4: nothing behind the cue reaches VoiceOver: not "Starting the camera…" with the camera
@@ -2763,6 +2784,31 @@ for (const os of ['web', 'ios'] as const) {
       assert.equal(padding.paddingTop, pad + topInset, `${where}: below the status bar`)
     }
     assert.deepEqual(pauseCueLayoutModule.pauseCueLayout({ width: 600, height: 800 }, 1).picture, { width: 220, height: 154 }, 'room enough: the whole picture')
+    // Fix round 2 (#215): what covers the top is room the cue doesn't have.
+    {
+      const view = { width: 600, height: 420 }
+      const open = pauseCueLayoutModule.pauseCueLayout(view, 2, 0)
+      const covered = pauseCueLayoutModule.pauseCueLayout(view, 2, 200)
+      assert.ok(covered.picture.height < open.picture.height, 'a smaller picture below a covered top')
+      assert.ok(covered.fits && covered.picture.height + gap + covered.words <= view.height - 200 - pad * 2, 'and it fits below it')
+    }
+    // Too little room for a picture that says anything: the words show alone, never a speck of a picture.
+    {
+      let alone = 0
+      for (let height = 120; height <= 600; height += 1) {
+        const view = { width: 400, height }
+        const { picture, words } = pauseCueLayoutModule.pauseCueLayout(view, 3)
+        assert.ok(picture.width === 0 || picture.width >= 48, `${height} pt: ${picture.width}`)
+        if (picture.width === 0 && height - pad * 2 - words - gap > 0) alone += 1
+      }
+      assert.ok(alone > 0, 'some heights have a little room, and still show the words alone')
+      const view = { width: 400, height: 260 }
+      assert.equal(pauseCueLayoutModule.pauseCueLayout(view, 3).picture.width, 0)
+      const tree = runtime.render(() => PauseCue({ view, fontScale: 3, topInset: 0 })) as unknown as El
+      const [scroll] = [tree.props.children].flat() as El[]
+      const [picture, words] = scroll.props.children as [El | null, El]
+      assert.deepEqual([picture, words.props.children], [null, traceGuardCopyModule.pauseCue], 'no picture drawn, the words alone')
+    }
   }
 
   // The lock itself (LockBadge, Stick to paper's): a tap only says how, a hold opens it, and with VoiceOver the hold does
@@ -2827,6 +2873,8 @@ for (const os of ['web', 'ios'] as const) {
     })(runtime.render(() => LockBadge({ onUnlock: () => undefined, unlockLine: traceGuardCopyModule.unlockLine })))].find(({ type }) => type === 'Pressable')!.props as Record<string, (event?: unknown) => void>
     side().onPress()
     assert.equal(alerts.at(-1)!.line, 'The buttons come back so a grown-up can check the picture.')
+    side().onAccessibilityAction({ nativeEvent: { actionName: 'unlock' } })
+    assert.equal(alerts.at(-1)!.line, 'The buttons come back so a grown-up can check the picture.', 'the VoiceOver action too')
   }
 
   // Child mode (useChildModeGuard) arms and disarms; the side fit's own swipe stays off after Unlock, as its route has it.
