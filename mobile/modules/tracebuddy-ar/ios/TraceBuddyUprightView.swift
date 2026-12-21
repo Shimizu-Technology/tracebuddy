@@ -70,6 +70,10 @@ final class TraceBuddyUprightView: UIView {
   /// Over the page until its first frame is drawn, so nothing from an earlier one flashes by, and while a followed Fish
   /// that had to go hasn't been replaced on the screen (#119 review).
   private let cover = UIView()
+  /// Over the page while the pipeline asks for it to be covered: the last page the screen showed without the Fish, so
+  /// the Fish goes on the next refresh without waiting for a drawable, and the page never flashes black when there is
+  /// one (#218 review). The black cover is used only when there isn't.
+  private let still = UIImageView()
   /// The first frame of this showing is on the screen.
   private var uncovered = false
   /// The pipeline asks for the page to be covered.
@@ -104,6 +108,9 @@ final class TraceBuddyUprightView: UIView {
     backgroundColor = .black
     surface.backgroundColor = .black
     addSubview(surface)
+    still.contentMode = .scaleToFill
+    still.isHidden = true
+    addSubview(still)
     cover.backgroundColor = .black
     cover.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     addSubview(cover)
@@ -171,6 +178,7 @@ final class TraceBuddyUprightView: UIView {
     CATransaction.begin()
     CATransaction.setDisableActions(true)
     surface.frame = page.rect
+    still.frame = page.rect
     surface.metalLayer.contentsScale = scale
     surface.metalLayer.drawableSize = CGSize(width: (page.rect.width * scale).rounded(), height: (page.rect.height * scale).rounded())
     CATransaction.commit()
@@ -210,7 +218,13 @@ final class TraceBuddyUprightView: UIView {
   }
 
   private func applyCover() {
-    cover.isHidden = uncovered && !veiled
+    if !veiled { still.image = nil }
+    let page = veiled && uncovered && still.image != nil
+    CATransaction.begin()
+    CATransaction.setDisableActions(true)
+    still.isHidden = !page
+    cover.isHidden = uncovered && (!veiled || page)
+    CATransaction.commit()
   }
 
   private func build() {
@@ -250,6 +264,9 @@ final class TraceBuddyUprightView: UIView {
       onFollow?(session, phase)
     case .veil(let on):
       veiled = on
+      if on, let picture = pipeline.coverPicture() {
+        still.image = UIImage(cgImage: picture, scale: surface.metalLayer.contentsScale, orientation: .up)
+      }
       applyCover()
     }
   }

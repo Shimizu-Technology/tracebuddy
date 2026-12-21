@@ -206,8 +206,8 @@ final class TraceBuddyUprightPicture: @unchecked Sendable {
   deinit { recycle?(texture) }
 }
 
-/// Pages kept without their Fish (#119): private to the GPU, so no copy of the picture is ever readable by the app,
-/// and reused. One is kept for drawing again; the rest are passes on their way to the screen.
+/// Pages kept without their Fish (#119), reused. One is kept for drawing again and for covering the screen; the rest
+/// are passes on their way to the screen. Nothing is kept beyond the showing and nothing leaves the phone.
 final class TraceBuddyPlainPages: @unchecked Sendable {
   /// More than are ever in use at once: the kept page and two passes in flight.
   static let spare = 3
@@ -227,7 +227,9 @@ final class TraceBuddyPlainPages: @unchecked Sendable {
     } else {
       let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: TraceBuddyUprightRenderer.pixelFormat, width: width, height: height, mipmapped: false)
       descriptor.usage = [.renderTarget, .shaderRead]
-      descriptor.storageMode = .private
+      // Readable by the processor where memory is shared (every iPhone), so the kept page can cover the screen without
+      // waiting for a drawable (#218 review); private elsewhere, where the cover stays black.
+      descriptor.storageMode = device.hasUnifiedMemory ? .shared : .private
       guard let made = device.makeTexture(descriptor: descriptor) else { return nil }
       lock.withLock { self.made += 1 }
       texture = made

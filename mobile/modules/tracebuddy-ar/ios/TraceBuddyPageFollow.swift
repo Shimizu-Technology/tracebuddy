@@ -109,6 +109,9 @@ enum TraceBuddyFollowSkip: String, Sendable {
   case overAge
   /// Its capture time couldn't be read on the display's clock.
   case untimed
+  /// It couldn't reach the screen before the recovery limit (or the start limit). Only an estimate says so: the
+  /// deadline itself ends following, on the clock, when it comes (#218 review).
+  case tooLate
 }
 
 /// For the checks, and the record a device run keeps: never pixels.
@@ -118,6 +121,8 @@ struct TraceBuddyFollowCounts: Equatable, Sendable {
   var replayed = 0
   var overAge = 0
   var untimed = 0
+  /// Expected on the screen only at or past the recovery or start limit: never drawn.
+  var tooLate = 0
   /// Shown later than expected, or over age when shown: never counted as continuous.
   var late = 0
   /// Never shown by the screen at all.
@@ -177,8 +182,12 @@ struct TraceBuddyFollowJudge {
       counts.overAge += 1
       return .skip(.overAge)
     }
-    // Shown at or past the recovery limit is too late, even for a good pair.
-    if let why = lossDue(at: expectedAt) { return lose(why) }
+    // Expected at or past the recovery limit: too late to show, even for a good pair. Not a loss yet: that comes on
+    // the clock, at the deadline itself, never from an estimate (#218 review).
+    if lossDue(at: expectedAt) != nil {
+      counts.tooLate += 1
+      return .skip(.tooLate)
+    }
     if Self.shiftMm(predicted(at: captured), corners, page: page) > Limits.jumpMm + Limits.jumpRoundoffMm { return lose(.jump) }
     previous = trusted
     trusted = (corners, captured)
@@ -191,19 +200,21 @@ struct TraceBuddyFollowJudge {
   ///
   /// A pair shown late, or over age, was on the screen with its Fish all the same: following stops being continuous
   /// at once (`held`), so the pipeline takes the Fish away, and the clock runs on from the last pair counted.
+  ///
+  /// An answer about a presentation older than one already counted, from a handler that ran out of order, says
+  /// nothing: the screen has already moved past it (#218 review).
   mutating func presented(captured: UInt64, expectedAt: UInt64, at shown: UInt64?) -> TraceBuddyFollowPhase? {
     guard !lost else { return nil }
     guard let shown else {
       counts.unshown += 1
       return nil
     }
+    if let lastShown, shown <= lastShown { return nil }
     // A delayed screen update, or a pair too old by the time it showed: never continuous tracking.
-    if (shown > expectedAt && Self.ms(expectedAt, shown) > Limits.lateMs) || shown < captured || Self.ms(captured, shown) > Limits.maxAgeMs {
+    if (shown > expectedAt && Self.ms(expectedAt, shown) > Limits.lateMs) || Self.overAge(captured: captured, shown: shown) {
       counts.late += 1
       return hide()
     }
-    // An answer older than one already counted, from a handler that ran out of order.
-    if let lastShown, shown <= lastShown { return nil }
     if let why = lossDue(at: shown) { return lose(why).phase }
     // A pair arriving exactly at the miss boundary still scores the miss, if the deadline hasn't already.
     if phase == .following, let lastShown, Self.ms(lastShown, shown) >= Limits.missMs { counts.missed += 1 }
@@ -286,6 +297,12 @@ struct TraceBuddyFollowJudge {
   }
 
   // MARK: Geometry
+
+  /// Whether a pair captured at `captured` is too old to carry the Fish when shown at `shown`, or the clock can't be
+  /// trusted (shown before it was captured).
+  static func overAge(captured: UInt64, shown: UInt64) -> Bool {
+    shown < captured || ms(captured, shown) > Limits.maxAgeMs
+  }
 
   static func ms(_ from: UInt64, _ to: UInt64) -> Double {
     to >= from ? Double(to - from) / 1e6 : -Double(from - to) / 1e6

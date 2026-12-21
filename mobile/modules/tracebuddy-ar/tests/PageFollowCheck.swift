@@ -172,11 +172,32 @@ struct PageFollowCheck {
       _ = aged.judge(TraceBuddyPageObservation(corners: sheet, confidence: 1, captured: at + ms(2)), expectedAt: at + ms(45))
       expect(aged.presented(captured: at + ms(2), expectedAt: at + ms(45), at: at + ms(2) + ms(100.5)) == .held, "100.5 ms old when shown: hidden at once")
     }
+    // An answer about an older presentation than one already counted says nothing, even one that would be late: the
+    // screen has already moved past it (#218 review).
+    do {
+      var (judge, last) = following()
+      let look = { (captured: UInt64) in TraceBuddyPageObservation(corners: sheet, confidence: 1, captured: captured) }
+      _ = judge.judge(look(last + ms(1)), expectedAt: last + ms(18))
+      _ = judge.judge(look(last + ms(15)), expectedAt: last + ms(39))
+      expect(judge.presented(captured: last + ms(15), expectedAt: last + ms(39), at: last + ms(40)) == nil && judge.lastShown == last + ms(40),
+             "the newer presentation answered first: counted")
+      expect(judge.presented(captured: last + ms(1), expectedAt: last + ms(18), at: last + ms(36)) == nil && judge.phase == .following
+             && judge.counts.late == 0 && judge.lastShown == last + ms(40), "then the older one, late as it was, says nothing")
+    }
     // At or past 75 ms: a grown-up, even for a good pair at the deadline.
     do {
       var (judge, last) = following()
       _ = judge.tick(now: last + ms(50))
-      expect(pair(&judge, captured: last + ms(60), shown: last + ms(75), corners: sheet).verdict == .lose(.gap), "a pair at exactly 75 ms")
+      // Only expected at 75 ms: skipped, and held until the deadline ends it on the clock (#218 review).
+      expect(pair(&judge, captured: last + ms(60), shown: last + ms(75), corners: sheet).verdict == .skip(.tooLate) && judge.phase == .held,
+             "a pair expected at exactly 75 ms is skipped, never a loss from an estimate")
+      expect(judge.counts.tooLate == 1 && judge.tick(now: last + ms(75)) == .lost(.gap), "the deadline at 75 ms ends it")
+      var (shownLate, then) = following()
+      _ = shownLate.tick(now: then + ms(50))
+      expect(shownLate.judge(TraceBuddyPageObservation(corners: sheet, confidence: 1, captured: then + ms(55)), expectedAt: then + ms(70)) == .show(sheet),
+             "expected at 70 ms: drawn")
+      expect(shownLate.presented(captured: then + ms(55), expectedAt: then + ms(70), at: then + ms(75)) == .lost(.gap),
+             "but really shown at exactly 75 ms: a grown-up, on the screen's own clock")
       var (timed, at) = following()
       _ = timed.tick(now: at + ms(50))
       expect(timed.tick(now: at + ms(75)) == .lost(.gap), "a deadline at 75 ms")
@@ -580,6 +601,20 @@ struct PageFollowCheck {
     return buffer
   }
 
+  /// How many pixels of a cover picture the Fish colours, and how many are the white spots on the page.
+  static func coverPixels(_ picture: CGImage) -> (fish: Int, white: Int) {
+    guard let data = picture.dataProvider?.data, let bytes = CFDataGetBytePtr(data) else { return (0, 0) }
+    var fish = 0, white = 0
+    for row in 0..<picture.height {
+      for column in 0..<picture.width {
+        let at = row * picture.bytesPerRow + column * 4
+        let (blue, green, red) = (bytes[at], bytes[at + 1], bytes[at + 2])
+        if red > 200, green > 200, blue > 200 { white += 1 } else if red > 180, green < 80, blue < 80 { fish += 1 }
+      }
+    }
+    return (fish, white)
+  }
+
   /// What the page on screen shows: the light spots above and below its middle, and how many pixels the Fish colours.
   static func readBack(_ texture: MTLTexture) -> (far: CGPoint?, near: CGPoint?, fish: Int) {
     let width = texture.width, height = texture.height
@@ -686,7 +721,9 @@ struct PageFollowCheck {
     attached(seenNow, "the last page shown, still where its own frame put it")
     expect(screen.count == 0 && screen.plainCount == 1, "a redraw is never a new pair for the screen to count")
     expect(pipeline.followScreen == (fish: true, veiled: false), "the Fish is on the screen until that pass shows")
-    screen.show(at: lastShown + ms(50) + refresh, fish: false)
+    // On the first refresh after the miss, and before the recovery pair drawn after it: the screen shows passes in the
+    // order they were committed.
+    screen.show(at: lastShown + ms(55), fish: false)
     probe.wait(.screened, "the pass without the Fish shown")
     expect(pipeline.followScreen == (fish: false, veiled: false), "then it is gone")
 
@@ -916,6 +953,15 @@ struct PageFollowCheck {
       expect(rig.recorder.due == covered, "covered two refreshes after the Fish had to go")
       rig.tick(at: covered, "the cover")
       expect(rig.recorder.veils == [true] && !rig.visibleFish, "the page is covered: no Fish shows")
+      // Covered with the last page the screen showed, without the Fish, read without a drawable: never black when
+      // there is one (#218 review).
+      if let picture = rig.pipeline.coverPicture() {
+        let seen = coverPixels(picture)
+        expect(picture.width == rig.target.texture.width && picture.height == rig.target.texture.height, "the cover is the page's size")
+        expect(seen.fish == 0 && seen.white > 50, "the cover is the page without the Fish: \(seen)")
+      } else {
+        expect(false, "a page the screen showed without the Fish covers it, not black")
+      }
       let committed = rig.probe.count(.committed)
       rig.target.release()
       rig.probe.wait(.followed, "the waiting frame judged")
@@ -943,6 +989,7 @@ struct PageFollowCheck {
       rig.pipeline.settle()
       expect(rig.pipeline.followJudge()?.counts.overAge == 1 && rig.screen.count == 0 && rig.probe.count(.committed) == 0,
              "101 ms old by its refresh: skipped, never drawn")
+      expect(rig.pipeline.coverPicture() == nil, "no page shown without the Fish yet: a cover would be black")
     }
     // A pair the screen showed late: the Fish goes at once, drawn again without it from that same page.
     do {
@@ -1085,7 +1132,7 @@ struct PageFollowCheck {
       rig.drain("back from Pause")
       expect(rig.tone > 0.5 && readBack(rig.target.texture).fish == 0, "the kept page, without the camera's frame or the Fish")
     }
-    print("Follow faults passed: a stalled drawable, a late screen, a pair on its way at the miss, an old showing's answer, a pair covered by a loss, a redraw, Pause, an untimed frame, and no camera buffer kept")
+    print("Follow faults passed: a stalled drawable covered with the kept page, a late screen, a pair on its way at the miss, an old showing's answer, a pair covered by a loss, a redraw, Pause, an untimed frame, and no camera buffer kept")
   }
 
   // MARK: PR #218 presentation regressions

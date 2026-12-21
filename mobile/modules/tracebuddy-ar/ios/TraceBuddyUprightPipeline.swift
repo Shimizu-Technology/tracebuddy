@@ -147,6 +147,8 @@ enum TraceBuddyUprightEvent: Sendable, Equatable {
   case follow(session: Int, phase: TraceBuddyFollowPhase)
   /// The Fish should have left the screen and no pass without it has reached the screen yet (a stuck display or no
   /// drawable): cover the page until one does, rather than leave a Fish that isn't continuous any more (#119 review).
+  /// The cover is the last page the screen showed without the Fish (`coverPicture`), laid over the Metal layer so it
+  /// needs no drawable; black only when there is no such page yet (#218 review).
   case veil(Bool)
 }
 
@@ -170,14 +172,15 @@ func traceBuddyUprightKeepsLast(frozen: Bool, visible: Bool, page: Bool, failed:
 }
 
 /// Who a followed pass (#119) belongs to: the showing it was drawn in, the way it was turned, the run, and how many
-/// passes without the Fish were drawn in that run before it. The screen's answer for it counts only while all of them
-/// are still current, as a finished pass counts only for the showing that drew it (#182).
+/// passes without the Fish had been committed before it. The screen's answer for it counts only while all of them are
+/// still current, checked in the same step that applies it, as a finished pass counts only for the showing that drew
+/// it (#182, #218 review).
 struct TraceBuddyFollowOwner: Equatable, Sendable {
   let ticket: Int
   let closes: Int
   let turn: AVCaptureVideoOrientation
   let session: Int
-  let generation: Int
+  let covers: Int
 }
 
 /// Points in a pass the checks can wait on or hold (UprightPageCheck.swift). The app sets no probe.
@@ -198,7 +201,8 @@ enum TraceBuddyUprightProbe: Sendable {
   case finished
   /// On the queue, once a followed frame (#119) has been judged, whatever the verdict.
   case followed
-  /// On the follow queue, after reading the showing for a presentation report, before applying the report.
+  /// On the follow queue, as a presentation report arrives, with no lock held, before the one step that checks its
+  /// showing, turn and run and applies it: the checks hold it here to change them under it.
   case followShowingRead
   /// On the follow queue, once the screen's answer for a followed pair, or a deadline, has been judged.
   case followTimed
@@ -262,7 +266,13 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
   /// The last frame drawn and the way it was turned: Pause keeps it, and a resized page is drawn again from it. While
   /// following, only a page the screen really showed is kept, and only without its Fish and without the camera's frame:
   /// the GPU's own copy, drawn again straight (`transform` the identity), newer `captured` replacing older (#119 review).
-  private var last: (picture: TraceBuddyUprightPicture, turn: AVCaptureVideoOrientation, closes: Int, transform: simd_float3x3?, captured: UInt64?)?
+  private var last: (picture: TraceBuddyUprightPicture, turn: AVCaptureVideoOrientation, closes: Int, transform: simd_float3x3?, captured: UInt64?)? {
+    // The same page, without the Fish, is what covers the screen when a hide can't wait for a drawable (#218 review).
+    didSet {
+      let page = last.flatMap { $0.picture.isCameraFrame ? nil : (picture: $0.picture, turn: $0.turn, closes: $0.closes) }
+      followLock.withLock { still = page }
+    }
+  }
   private var failures = 0
   private var failing: Int?
   private var announced: Int?
@@ -278,6 +288,17 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
   // Under `followLock` (#119). When both are needed, `lock` is taken first.
   private let followLock = NSLock()
   private var run: TraceBuddyFollowRun?
+  /// The Fish must leave the screen: drawn again without it, or covered.
+  private var hidePending = false
+  /// Passes with the Fish committed and not yet answered for by the screen, from any run.
+  private var fishInFlight = 0
+  /// Passes without the Fish committed so far. A pass with the Fish committed before the latest of them is covered by
+  /// it on the screen: its page doesn't stay there (#218 review).
+  private var covers = 0
+  /// The newest pass with the Fish: `covers` when it was committed, and when its answer is due at the latest.
+  private var latestFish: (covers: Int, due: UInt64)?
+  /// The kept page, without the Fish, while it is a page the GPU drew: what `coverPicture` reads.
+  private var still: (picture: TraceBuddyUprightPicture, turn: AVCaptureVideoOrientation, closes: Int)?
   /// The newest pass the screen has shown, by when, and whether it carried the Fish.
   private var screen: (at: UInt64, fish: Bool)?
   /// The page is covered: the Fish had to go and nothing without it has reached the screen yet.
@@ -351,11 +372,7 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     // The page left the screen, and its Fish with it: following isn't continuous until a fresh pair shows (#119).
     followLock.withLock {
       screen = nil
-      veilDue = nil
-      if veiled {
-        veiled = false
-        events(.veil(false))
-      }
+      uncover()
       if let run { changed(run, run.judge.hide()) }
     }
     queue.async {
@@ -411,6 +428,29 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
   /// For the checks: whether the newest pass the screen showed carried the Fish, and whether the page is covered.
   var followScreen: (fish: Bool, veiled: Bool) {
     followLock.withLock { (screen?.fish == true, veiled) }
+  }
+
+  /// The page to cover the screen with (#218 review): the last page the screen showed while following, without the
+  /// Fish, read back as a picture the view lays over the Metal layer, so covering never waits for a drawable. Nil when
+  /// there is none for the showing and turn on screen now, or this GPU keeps it where the processor can't read it: the
+  /// cover is black then. From any thread.
+  func coverPicture() -> CGImage? {
+    let now: (turn: AVCaptureVideoOrientation, discarded: Int) = lock.withLock { (self.turn, self.discarded) }
+    // Held while it is read, so its texture can't go back to the pool and be drawn into meanwhile.
+    let kept: (picture: TraceBuddyUprightPicture, turn: AVCaptureVideoOrientation, closes: Int)? = followLock.withLock { self.still }
+    guard let page = kept, page.turn == now.turn, page.closes > now.discarded else { return nil }
+    let texture = page.picture.texture
+    guard texture.storageMode == .shared, texture.pixelFormat == .bgra8Unorm else { return nil }
+    let width = texture.width, height = texture.height, row = width * 4
+    var bytes = Data(count: row * height)
+    bytes.withUnsafeMutableBytes { buffer in
+      guard let base = buffer.baseAddress else { return }
+      texture.getBytes(base, bytesPerRow: row, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0)
+    }
+    guard let provider = CGDataProvider(data: bytes as CFData), let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+    return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: row, space: space,
+                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue),
+                   provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
   }
 
   /// For the checks: everything already asked of both queues, and what that asked of them in turn, has run.
@@ -490,7 +530,7 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
   private func redrawNow() {
     let following: Bool = followLock.withLock {
       guard let run else { return false }
-      run.hidePending = true
+      hidePending = true
       changed(run, run.judge.hide())
       return true
     }
@@ -563,16 +603,22 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     lock.lock()
     // The page may have closed, or turned, since this pass began (#182). A followed pass also needs its run, still
     // following: it is then counted on its way to the screen until the screen answers for it (#119).
+    // A pass without the Fish is counted too: any Fish committed before it is covered by it (#218 review).
     var sent = belongs(ticket, turn)
     var owner: TraceBuddyFollowOwner?
-    if sent, let followed {
+    if sent {
       let closes = self.closes
-      owner = followLock.withLock {
-        guard let run, run === followed.run, !run.judge.lost else { return nil }
-        run.fishInFlight += 1
-        return TraceBuddyFollowOwner(ticket: ticket, closes: closes, turn: turn, session: run.session, generation: run.generation)
+      followLock.withLock {
+        guard let followed else {
+          covers += 1
+          return
+        }
+        guard let run, run === followed.run, !run.judge.lost else { return }
+        fishInFlight += 1
+        latestFish = (covers, followed.expected &+ TraceBuddyFollowJudge.nanos(TraceBuddyFollowLimits.lateMs))
+        owner = TraceBuddyFollowOwner(ticket: ticket, closes: closes, turn: turn, session: run.session, covers: covers)
       }
-      sent = owner != nil
+      if followed != nil { sent = owner != nil }
     }
     if sent {
       let owner = owner
@@ -648,8 +694,10 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
       if let run, run.session == wanted?.session { return run }
       ended = run
       // A run ending (Pause, a loss, Unlock) with its Fish on the screen, or about to go: the page stands still from
-      // here, so it is drawn again without the Fish now, and covered if that can't reach the screen.
-      if let run, run.hidePending || screen?.fish == true {
+      // here, so it is drawn again without the Fish now, and covered if that can't reach the screen. A Fish still on
+      // its way is taken away when the screen answers for it, from the page it showed (#218 review).
+      if run != nil, hidePending || screen?.fish == true {
+        hidePending = true
         unshow = true
         watchHide()
       }
@@ -665,7 +713,7 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     }
     // The tracker only ever runs on the queue.
     if let ended { queue.async { ended.tracker.stop() } }
-    if unshow { queue.async { self.drawLast() } }
+    if unshow { queue.async { self.hideFish() } }
     // While following, no camera frame is kept beyond its own pass: the fixed page's kept frame is let go.
     if began { queue.async { if self.last?.picture.isCameraFrame == true { self.last = nil } } }
     return current
@@ -712,15 +760,14 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
   }
 
   /// Takes the Fish off the screen: the last page the screen showed, drawn again without it. Not while a newer pair is
-  /// already on its way there, unless following is over: that pair shows the newly checked place on the same refresh,
-  /// and if it doesn't reach the screen on time, its answer asks again (#119 review).
+  /// already on its way there and the run can still take it: that pair shows the newly checked place on the same
+  /// refresh, the page is covered meanwhile, and if it doesn't reach the screen on time, its answer asks again (#119,
+  /// #218 review).
   private func hideFish() {
     let go: Bool = followLock.withLock {
-      guard let run, run.hidePending else { return false }
-      if !run.judge.lost, run.fishInFlight > 0 { return false }
-      run.hidePending = false
-      // Passes sent before this one show before it, and it covers them: their answers say nothing now.
-      run.generation += 1
+      guard hidePending else { return false }
+      if fishInFlight > 0, let run, !run.judge.lost { return false }
+      hidePending = false
       return true
     }
     if go { drawLast() }
@@ -735,27 +782,45 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
 
   // MARK: Following, on the follow queue
 
-  /// The screen's answer for a followed pass: counted only for the showing, turn, run and hide it was drawn after.
+  /// The screen's answer for a followed pass, applied in one step with the check that it is still the showing's, the
+  /// turn's and the run's it was drawn for, with nothing without the Fish drawn after it: only then does it count
+  /// (#218 review). Whatever it counts for, a Fish the screen showed and nobody wants is taken away, from the page it
+  /// showed if that page stays there; one over age is covered at once, whatever else is still to draw.
   private func followShown(_ pass: TraceBuddyFollowPass, owner: TraceBuddyFollowOwner, at shown: UInt64?) {
     defer { probe?(.followTimed, owner.session) }
-    let showing = lock.withLock { open && ticket == owner.ticket && closes == owner.closes && turn == owner.turn }
     probe?(.followShowingRead, owner.ticket)
-    followLock.withLock {
-      pass.run.fishInFlight -= 1
-      if let shown { saw(at: shown, fish: true) }
-      let ours = run.map { $0 === pass.run } ?? false
-      guard showing, ours, let run, owner.generation == run.generation else {
-        // Shown all the same, under a hide drawn after it or for a showing gone: covered unless that hide shows.
-        if ours, let run { settleHide(run) }
-        if shown != nil { watchHide() }
-        return
-      }
-      // Only a page the screen really showed is kept for drawing again, before any hide that draws it.
-      if shown != nil { queue.async { self.keep(pass, owner: owner) } }
-      changed(run, run.judge.presented(captured: pass.captured, expectedAt: pass.expected, at: shown))
-      settleHide(run)
-      scheduleTick()
+    lock.lock()
+    defer { lock.unlock() }
+    let showing = open && ticket == owner.ticket && closes == owner.closes && turn == owner.turn
+    let wanted = follow?.session == owner.session
+    followLock.lock()
+    defer { followLock.unlock() }
+    fishInFlight -= 1
+    if fishInFlight == 0 { latestFish = nil }
+    let counts = showing && wanted && run === pass.run && owner.covers == covers
+    guard let shown else {
+      // Never shown: the screen is as it was.
+      if counts, let run { changed(run, run.judge.presented(captured: pass.captured, expectedAt: pass.expected, at: nil)) }
+      return settleHide()
     }
+    // About a presentation older than one already heard of, from a handler that ran out of order: the screen has
+    // moved past it, so it says nothing now.
+    guard shown > screen?.at ?? 0 else { return settleHide() }
+    saw(at: shown, fish: true)
+    // Nothing without the Fish drawn after it: the screen stays on this page, so it is kept for drawing again.
+    if showing, owner.covers == covers { queue.async { self.keep(pass, owner: owner) } }
+    var counted = false
+    if counts, let run {
+      let phase = run.judge.presented(captured: pass.captured, expectedAt: pass.expected, at: shown)
+      counted = run.judge.lastShown == shown
+      changed(run, phase)
+    }
+    if !counted {
+      requestHide()
+      if TraceBuddyFollowJudge.overAge(captured: pass.captured, shown: shown) { cover() }
+    }
+    settleHide()
+    scheduleTick()
   }
 
   /// The screen's answer for a pass without the Fish.
@@ -771,10 +836,15 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
       if let run { changed(run, run.judge.tick(now: now)) }
       if let due = veilDue, now >= due {
         veilDue = nil
-        // The Fish had to go, and nothing without it has reached the screen: cover the page until something does.
+        // The Fish had to go, and nothing without it has reached the screen: cover the page until something does. A
+        // pair drawn after the hide and still due on time shows the newly checked place, or answers for itself: it is
+        // waited for, never flashed over with a cover (#218 review).
         if screen?.fish == true, run?.judge.phase != .following, !veiled {
-          veiled = true
-          events(.veil(true))
+          if fishInFlight > 0, let latestFish, latestFish.covers == covers, now < latestFish.due, let run, !run.judge.lost {
+            veilDue = latestFish.due
+          } else {
+            cover()
+          }
         }
       }
       scheduleTick()
@@ -791,28 +861,31 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     guard let phase else { return }
     switch phase {
     case .held, .lost:
-      run.hidePending = true
       if phase.isLost { queue.async { run.tracker.stop() } }
-      watchHide()
-      queue.async { self.hideFish() }
+      requestHide()
     case .following:
-      run.hidePending = false
-      veilDue = nil
-      if veiled {
-        veiled = false
-        events(.veil(false))
-      }
+      hidePending = false
+      uncover()
     case .starting:
       break
     }
     report(run, phase)
   }
 
-  /// A hide waiting on passes ahead of it is drawn once the screen has answered for all of them.
-  private func settleHide(_ run: TraceBuddyFollowRun) {
-    guard run.hidePending else { return }
+  /// The Fish must leave the screen: drawn again without it, covered if that can't reach the screen in time, and
+  /// covered now if a pair already on its way means no page can be drawn over it yet (#218 review).
+  private func requestHide() {
+    hidePending = true
     watchHide()
-    if run.fishInFlight == 0 || run.judge.lost { queue.async { self.hideFish() } }
+    if fishInFlight > 0, let run, !run.judge.lost { cover() }
+    queue.async { self.hideFish() }
+  }
+
+  /// A hide waiting on passes ahead of it is drawn once the screen has answered for them.
+  private func settleHide() {
+    guard hidePending else { return }
+    watchHide()
+    queue.async { self.hideFish() }
   }
 
   /// With the Fish on the screen when it should be gone, the page is covered unless a pass without it shows in time.
@@ -822,15 +895,25 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     scheduleTick()
   }
 
+  /// Covers the page now, if the Fish is on the screen.
+  private func cover() {
+    guard screen?.fish == true, !veiled else { return }
+    veiled = true
+    veilDue = nil
+    events(.veil(true))
+  }
+
+  private func uncover() {
+    veilDue = nil
+    guard veiled else { return }
+    veiled = false
+    events(.veil(false))
+  }
+
   private func saw(at shown: UInt64, fish: Bool) {
     guard shown > screen?.at ?? 0 else { return }
     screen = (shown, fish)
-    guard !fish else { return }
-    veilDue = nil
-    if veiled {
-      veiled = false
-      events(.veil(false))
-    }
+    if !fish { uncover() }
   }
 
   private func report(_ run: TraceBuddyFollowRun, _ phase: TraceBuddyFollowPhase) {
@@ -887,12 +970,6 @@ final class TraceBuddyFollowRun: @unchecked Sendable {
   // Under the pipeline's follow lock.
   var judge: TraceBuddyFollowJudge
   var reported: TraceBuddyFollowPhase?
-  /// Passes without the Fish drawn so far: a pass sent before the latest one is covered by it.
-  var generation = 0
-  /// Passes with the Fish sent and not yet answered for by the screen.
-  var fishInFlight = 0
-  /// The Fish must leave the screen.
-  var hidePending = false
   // On the pipeline's queue only.
   let tracker: TraceBuddyPageTracking
   var layer: TraceBuddyGuideLayer?
