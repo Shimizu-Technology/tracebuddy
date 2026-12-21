@@ -281,3 +281,17 @@ export function loupePicture(target: Point, frame: Rect): Rect {
     height: frame.height * zoom,
   }
 }
+
+/** The page check's Near and Far labels (#117): a pill this big, this far from its dot. */
+export const foundPill = { width: 46, height: 26, gap: 12 } as const
+
+/**
+ * Where a Near or Far pill goes beside its dot: to the right, or to the left when the right would run off the view. It
+ * never runs past any edge of the view.
+ */
+export function foundPillAt(at: Point, view: Size): Point {
+  const { width, height, gap } = foundPill
+  const right = at.x + gap
+  const x = right + width <= view.width ? right : at.x - gap - width
+  return { x: Math.min(Math.max(0, x), Math.max(0, view.width - width)), y: Math.min(Math.max(0, at.y - height / 2), Math.max(0, view.height - height)) }
+}
