@@ -14,7 +14,7 @@ final class TraceBuddyPaperReviewStore {
   private static let cropQueue = DispatchQueue(label: "com.shimizutechnology.tracebuddy.paper.crop", qos: .userInitiated)
   private let core: TraceBuddyPaperReviewCore<TraceBuddyPaperPixels>
   private let views = NSHashTable<TraceBuddyPaperReviewView>.weakObjects()
-  private var approvedPostcard: (id: String, revision: Int, version: String)?
+  private var approvedPostcard: (reference: TraceBuddyPostcardFile.Reference, revision: Int, version: String)?
   private var observers: [NSObjectProtocol] = []
 
   /// The module's event sender, for a request that ended without JavaScript asking.
@@ -60,7 +60,7 @@ final class TraceBuddyPaperReviewStore {
   /// Cancel, retake, source change, Finish and failure all end here: the photo, preview, a crop being made and a
   /// still in the camera's hands are all zeroed.
   func end(_ id: String) {
-    if approvedPostcard?.id == id { approvedPostcard = nil }
+    if approvedPostcard?.reference.id == id { approvedPostcard = nil }
     core.end(id)
   }
 
@@ -122,15 +122,20 @@ final class TraceBuddyPaperReviewStore {
     return (pixels.width, pixels.height)
   }
 
-  func encodePostcard(_ id: String, revision: Int, version: String) -> String? {
-    guard let png = core.postcard(id, revision: revision, version: version)?.postcardPNG() else { return nil }
-    approvedPostcard = (id, revision, version)
-    return png.base64EncodedString()
+  func postcardPixels(_ id: String, revision: Int, version: String) -> TraceBuddyPaperPixels? {
+    core.postcard(id, revision: revision, version: version)
   }
 
-  func canPublishPostcard(_ id: String) -> Bool {
-    guard UIApplication.shared.applicationState == .active, let result = approvedPostcard, result.id == id else { return false }
-    return core.postcard(id, revision: result.revision, version: result.version) != nil
+  func approvePostcard(_ reference: TraceBuddyPostcardFile.Reference, revision: Int, version: String) -> Bool {
+    guard postcardPixels(reference.id, revision: revision, version: version) != nil else { return false }
+    approvedPostcard = (reference, revision, version)
+    return true
+  }
+
+  func canPublishPostcard(_ reference: TraceBuddyPostcardFile.Reference) -> Bool {
+    guard UIApplication.shared.applicationState == .active, let result = approvedPostcard,
+          result.reference == reference else { return false }
+    return postcardPixels(reference.id, revision: result.revision, version: result.version) != nil
   }
 
   func setCrop(_ id: String, revision: Int, quad: TraceBuddyPaperQuad) -> Bool {

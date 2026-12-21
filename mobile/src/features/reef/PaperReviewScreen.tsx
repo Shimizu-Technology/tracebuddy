@@ -10,6 +10,7 @@ import TraceBuddyCameraView from '../../../modules/tracebuddy-ar/src/TraceBuddyC
 import { paperReviewModule, TraceBuddyPaperReviewView } from '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
 import type { PaperReviewPart } from '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
 import type { GrownUpQuestion } from '../../../../shared/approvalItem'
+import { PostcardSpaceError, readPostcard } from '../../data/reefPostcardRecord'
 import { currentLocalWork, onLocalClear } from '../../data/localClearAdmission'
 import { changeReefPostcard, openPostcardSlot, postcardSlotForSource, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
 import type { ReefSlot, ReefSource } from '../../data/reefScene'
@@ -402,7 +403,9 @@ export default function PaperReviewScreen() {
             {part('postcard', 'Postcard preview', { width: finalWidth, height: finalWidth / aspect })}
             {!scene && <Text tone="muted" accessibilityLiveRegion="polite">Opening the reef…</Text>}
             {scene?.unreadable && <Text accessibilityLiveRegion="polite">The reef couldn’t open.</Text>}
-            {state.failed && <Text accessibilityLiveRegion="polite">The postcard couldn’t be kept. Check the reef and try again.</Text>}
+            {state.failed && <Text accessibilityLiveRegion="polite">{state.failed === 'full'
+              ? 'Postcard space is full. Remove an old postcard for good in Recently Deleted, then try again.'
+              : 'The postcard couldn’t be kept. Check the reef and try again.'}</Text>}
             {(state.failed || scene?.unreadable) && <Button label="Try again" target="adult" onPress={() => {
               flow?.choosePostcard()
               setScene(undefined)
@@ -486,9 +489,16 @@ function selectDestination(flow: PaperReviewFlow, scene: Scene, slot: ReefSlot, 
   flow.choosePostcard(async (id, revision, preview, current) => {
     const native = paperReviewModule
     if (!native?.encodePostcard || !isLocal() || !current()) return false
-    const png = await native.encodePostcard(id, revision, preview)
-    if (typeof png !== 'string' || !current() || !isLocal()) return false
-    return changeReefPostcard(scene, slot, { kind: 'keep', postcard: { id, png }, source }, () => current() && isLocal())
+    const ref = await native.encodePostcard(id, revision, preview)
+    if (!ref || !current() || !isLocal()) return false
+    try {
+      const postcard = readPostcard(ref)
+      if (postcard.id !== id) return false
+      return await changeReefPostcard(scene, slot, { kind: 'keep', postcard, source }, () => current() && isLocal())
+    } catch (error) {
+      if (error instanceof PostcardSpaceError) return 'full'
+      throw error
+    }
   })
 }
 

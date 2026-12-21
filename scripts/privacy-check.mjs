@@ -141,6 +141,8 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
       && privacyDoc.includes('The camera frame and unapproved previews stay in native memory.')
       && privacyDoc.includes('The saved postcard has no camera metadata, GPS, embedded thumbnail or pixels from outside the crop.'),
       'misstates what the reef stores on the device'],
+    [privacyDoc.includes('Each postcard is stored in its own PNG file.')
+      && privacyDoc.includes('The reef record holds its ID and checksum.'), 'misstates what the postcard files and reef record hold'],
     [privacyDoc.includes('The grown-up checks the crop and separately confirms the exact postcard shown.')
       && privacyDoc.includes('Making or removing a postcard leaves the original in My drawings alone.'), 'omits the final approval or original photo protection'],
     [privacyDoc.includes('Clear all and Delete all erase the reef, its postcards and their Recently Deleted copies, even when both reef flags are off.')

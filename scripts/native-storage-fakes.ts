@@ -17,6 +17,7 @@ import * as localSettings from '../mobile/src/data/localSettings'
 import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup'
 import * as practiceSource from '../mobile/src/data/practiceSource'
 import * as previousWork from '../mobile/src/data/previousWork'
+import * as reefPostcardRecord from '../mobile/src/data/reefPostcardRecord'
 import * as reefScenePersistence from '../mobile/src/data/reefScenePersistence'
 import * as storageKeys from '../mobile/src/data/storageKeys'
 import type { SavedPracticeSession } from '../mobile/practiceStorageModel'
@@ -25,7 +26,10 @@ import { loadHookModule } from './paper-hook-harness'
 
 export const docs = 'file:///sandbox/Documents/'
 export const replayRoot = `${docs}${libraryReplay.libraryReplayFolder}/`
-export const postcardFile = docs + 'tracebuddy-keepsakes/.reef/scene.json'
+export const postcardFolder = docs + 'tracebuddy-keepsakes/.reef/'
+export const postcardFile = postcardFolder + 'scene.json'
+export const postcardPath = (id: string) => postcardFolder + id + '.png'
+export const postcardBytes = (id: string) => 'synthetic-postcard-pixels-' + id
 export const recordRoot = `${docs}${drawingRecords.drawingRecordFolder}/`
 
 type NativeStorage = typeof import('../mobile/src/data/nativeStorage')
@@ -71,6 +75,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     onImageDiskClear?: () => void
     imageMemoryClearFails?: boolean
     nativeTemporaryClearFails?: boolean
+    postcardFull?: boolean
   } = {}
   const appStateListeners = new Set<(state: string) => void>()
   const appState = {
@@ -187,6 +192,13 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     },
     getFreeDiskStorageAsync: async () => 1e9,
   }
+  function postcardIds(record: string) {
+    const { paper, slots } = JSON.parse(record)
+    if (!paper) return []
+    return [...paper.postcards, ...paper.recovery, ...slots.map((slot) => (slot?.friend ?? slot)?.postcard)]
+      .filter(Boolean).map(({ id }) => id as string)
+  }
+
   const native = loadHookModule<NativeStorage>('mobile/src/data/nativeStorage.ts', {
     '@react-native-async-storage/async-storage': { __esModule: true, default: asyncStorage },
     'expo-file-system/legacy': fileSystem,
@@ -219,16 +231,38 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     '../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { paperReviewModule: {
       async readPostcardScene() {
         const found = files.get(postcardFile)
-        if (!found) throw new Error('The postcard file is missing')
+        if (!found || postcardIds(found).some((id) => !files.has(postcardPath(id)))) throw new Error('The postcard file is missing')
         return found
       },
-      async writePostcardScene(record: string) {
+      async writePostcardScene(record: string, request: string | null) {
+        if (request && faults.postcardFull) return 'full'
         if (faults.writeFails?.(postcardFile)) throw new Error('Injected postcard write failure')
+        const ids = postcardIds(record)
+        if (ids.some((id) => id !== request && !files.has(postcardPath(id)))) throw new Error('The postcard file is missing')
+        if (request) {
+          if (!ids.includes(request)) throw new Error('The new file needs a reference')
+          files.set(postcardPath(request), postcardBytes(request))
+        }
         files.set(postcardFile, record)
-        return true
+        faults.beforeMutation?.(`published ${postcardFile}`)
+        return 'saved'
+      },
+      async sweepPostcards() {
+        await fileSystem.deleteAsync(postcardFolder + 'scene.pending', { idempotent: true })
+        await fileSystem.deleteAsync(postcardFolder + 'postcard.pending', { idempotent: true })
+        const found = files.get(postcardFile)
+        if (!found) return
+        const expected = postcardIds(found).map(postcardPath)
+        if (expected.some((uri) => !files.has(uri))) return
+        for (const uri of files.keys()) {
+          if (uri.startsWith(postcardFolder) && uri.endsWith('.png') && !expected.includes(uri)) {
+            await fileSystem.deleteAsync(uri, { idempotent: true })
+          }
+        }
       },
     } },
     './reefScenePersistence': reefScenePersistence,
+    './reefPostcardRecord': reefPostcardRecord,
     './drawingRecords': drawingRecords,
     './drawingToolPreferences': drawingToolPreferences,
     './favoritePreference': favoritePreference,

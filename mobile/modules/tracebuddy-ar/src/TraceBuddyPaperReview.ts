@@ -17,7 +17,9 @@ declare class TraceBuddyPaperReviewModule extends NativeModule<{ onPaperReviewEn
   loadExisting(requestId: string, uri: string | null, viewTag: number | null): Promise<unknown>;
   encodePostcard(requestId: string, revision: number, preview: string): Promise<unknown>;
   readPostcardScene(): Promise<string>;
-  writePostcardScene(record: string, requestId: string | null): Promise<boolean>;
+  readPostcardURL(id: string, checksum: string): Promise<string>;
+  sweepPostcards(): Promise<void>;
+  writePostcardScene(record: string, requestId: string | null): Promise<'saved' | 'revoked' | 'full'>;
   loadSynthetic(requestId: string): Promise<unknown>;
   setCrop(requestId: string, revision: number, quad: number[]): Promise<unknown>;
   /** Only for the preview version that the page and all four edges are drawing now. */

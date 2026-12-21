@@ -1,50 +1,194 @@
+import CryptoKit
 import Foundation
 
 enum TraceBuddyPostcardFile {
-  // Existing Clear all (including on rollback) removes this directory. The normal
-  // drawing-image sweep skips the dot directory, and no drawing path can name it.
+  struct Reference: Decodable, Equatable {
+    let id: String
+    let checksum: String
+
+    var valid: Bool {
+      UUID(uuidString: id)?.uuidString == id && checksum.utf8.count == 64
+        && checksum.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
+    }
+  }
+
+  struct Prepared {
+    let reference: Reference
+    let png: Data
+
+    init(id: String, png: Data) {
+      self.reference = Reference(id: id, checksum: Self.checksum(png))
+      self.png = png
+    }
+
+    static func checksum(_ bytes: Data) -> String {
+      SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    }
+  }
+
+  enum WriteResult: String { case saved, revoked, full }
+
+  private struct Version: Decodable { let version: Int }
+  private struct Scene: Decodable {
+    struct Slot: Decodable {
+      struct Friend: Decodable { let postcard: Reference? }
+      let friend: Friend?
+      let postcard: Reference?
+    }
+    struct Paper: Decodable {
+      let postcards: [Reference?]
+      let recovery: [Reference]
+    }
+    let slots: [Slot?]
+    let paper: Paper
+  }
+
+  // Clear all (including on rollback) owns this directory. Normal gallery
+  // cleanup and backup skip it. Files are addressed by validated local IDs.
   static let folder = "tracebuddy-keepsakes/.reef"
-  static let maxBytes = 16 * 1024 * 1024
+  static let sceneVersion = 5
+  static let maxPostcardBytes = 10 * 1024 * 1024
+  private static let maxSceneBytes = 2 * 1024 * 1024
+  private static let missing = CocoaError(.fileReadCorruptFile)
 
   static func directory() throws -> URL {
     try FileManager.default.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: false)
       .appendingPathComponent(folder, isDirectory: true)
   }
 
-  static func read(in directory: URL) throws -> String {
-    try discardStage(in: directory)
-    let url = directory.appendingPathComponent("scene.json")
-    let length = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-    guard length > 0, length <= maxBytes else { throw CocoaError(.fileReadCorruptFile) }
-    return try String(contentsOf: url, encoding: .utf8)
+  private static func references(_ record: Data) throws -> [Reference] {
+    let decoder = JSONDecoder()
+    let version = try decoder.decode(Version.self, from: record).version
+    if (1...3).contains(version) { return [] }
+    guard version == sceneVersion else { throw missing }
+    let scene = try decoder.decode(Scene.self, from: record)
+    var kept = scene.paper.postcards.compactMap { $0 } + scene.paper.recovery
+    kept += scene.slots.compactMap { $0?.friend?.postcard ?? $0?.postcard }
+    guard scene.slots.count == 2, scene.paper.postcards.count == 2,
+          kept.allSatisfy(\.valid), Set(kept.map(\.id)).count == kept.count else { throw missing }
+    return kept
   }
 
-  static func write(_ record: String, in directory: URL) throws {
+  private static func size(_ url: URL) throws -> Int {
+    let fields = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+    guard fields.isRegularFile == true, let size = fields.fileSize, size > 0 else { throw missing }
+    return size
+  }
+
+  private static func file(_ id: String, in directory: URL) -> URL {
+    directory.appendingPathComponent(id + ".png")
+  }
+
+  private static func load(in directory: URL) throws -> (Data, [Reference]) {
+    let url = directory.appendingPathComponent("scene.json")
+    guard try size(url) <= maxSceneBytes else { throw missing }
+    let record = try Data(contentsOf: url)
+    let refs = try references(record)
+    for ref in refs {
+      guard try size(file(ref.id, in: directory)) <= maxPostcardBytes else { throw missing }
+    }
+    return (record, refs)
+  }
+
+  static func read(in directory: URL) throws -> String {
+    let (record, _) = try load(in: directory)
+    guard let value = String(data: record, encoding: .utf8) else { throw missing }
+    return value
+  }
+
+  static func postcardURL(_ ref: Reference, in directory: URL) throws -> URL {
+    guard ref.valid else { throw missing }
+    let url = file(ref.id, in: directory)
+    guard try size(url) <= maxPostcardBytes,
+          Prepared.checksum(try Data(contentsOf: url)) == ref.checksum else { throw missing }
+    return url
+  }
+
+  /// The JS library queue orders scene writes with drawing recovery and Clear all.
+  /// All disk operations here run on the module's file queue. The caller checks
+  /// the grown-up request again at the final publication boundary.
+  static func write(_ record: String, in directory: URL, incoming: Prepared? = nil,
+                    isCurrent: () -> Bool = { true }) throws -> WriteResult {
     let bytes = Data(record.utf8)
-    guard bytes.count <= maxBytes else { throw CocoaError(.fileWriteOutOfSpace) }
+    guard bytes.count <= maxSceneBytes else { return .full }
+    let refs = try references(bytes)
+    if let incoming, !refs.contains(incoming.reference) { throw missing }
+    var total = 0
+    for ref in refs {
+      if let incoming, ref == incoming.reference { total += incoming.png.count }
+      else { total += try size(file(ref.id, in: directory)) }
+      if total > maxPostcardBytes { return .full }
+    }
+
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    try discardStage(in: directory)
-    var stage = directory.appendingPathComponent("scene.pending")
-    defer { try? discardStage(in: directory) }
-    // An interrupted staging file must not travel with a device backup.
-    try Data().write(to: stage)
+    let sceneStage = directory.appendingPathComponent("scene.pending")
+    let imageStage = directory.appendingPathComponent("postcard.pending")
+    let scene = directory.appendingPathComponent("scene.json")
+    var unpublishedImage: URL?
+    defer {
+      try? removeIfPresent(sceneStage)
+      try? removeIfPresent(imageStage)
+      if let unpublishedImage { try? removeIfPresent(unpublishedImage) }
+    }
+    try stage(bytes, at: sceneStage)
+    if let incoming {
+      let target = file(incoming.reference.id, in: directory)
+      // A published file is immutable. An interrupted retry can reuse the
+      // already complete file with the exact checksum.
+      if FileManager.default.fileExists(atPath: target.path) {
+        _ = try postcardURL(incoming.reference, in: directory)
+      } else {
+        try stage(incoming.png, at: imageStage)
+        try publish(imageStage, to: target)
+        unpublishedImage = target
+      }
+    }
+    guard isCurrent() else { return .revoked }
+    try publish(sceneStage, to: scene)
+    if let unpublishedImage { includeInBackup(unpublishedImage) }
+    unpublishedImage = nil
+    includeInBackup(scene)
+    return .saved
+  }
+
+  /// Run after the surrounding operation can no longer undo its scene write,
+  /// or at startup. A failed read leaves all possibly owned files alone.
+  static func sweep(in directory: URL) throws {
+    try removeIfPresent(directory.appendingPathComponent("scene.pending"))
+    try removeIfPresent(directory.appendingPathComponent("postcard.pending"))
+    let (_, refs) = try load(in: directory)
+    let kept = Set(refs.map(\.id))
+    for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) where url.pathExtension == "png" {
+      let name = url.deletingPathExtension().lastPathComponent
+      if UUID(uuidString: name)?.uuidString == name && !kept.contains(name) { try removeIfPresent(url) }
+    }
+  }
+
+  private static func stage(_ bytes: Data, at url: URL) throws {
+    try removeIfPresent(url)
+    var target = url
+    try Data().write(to: target)
     var protection = URLResourceValues()
     protection.isExcludedFromBackup = true
-    try stage.setResourceValues(protection)
-    try bytes.write(to: stage)
-    var target = directory.appendingPathComponent("scene.json")
-    // Same-volume rename is one publication, even when the destination exists.
+    try target.setResourceValues(protection)
+    try bytes.write(to: target)
+  }
+
+  private static func publish(_ stage: URL, to target: URL) throws {
     guard rename(stage.path, target.path) == 0 else {
       throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
-    // Publication already landed. Backup inclusion is best effort and never
-    // turns a committed action into a retry or a duplicate.
+  }
+
+  private static func includeInBackup(_ url: URL) {
+    var target = url
+    var protection = URLResourceValues()
     protection.isExcludedFromBackup = false
     try? target.setResourceValues(protection)
   }
 
-  private static func discardStage(in directory: URL) throws {
-    do { try FileManager.default.removeItem(at: directory.appendingPathComponent("scene.pending")) }
+  private static func removeIfPresent(_ url: URL) throws {
+    do { try FileManager.default.removeItem(at: url) }
     catch let error as CocoaError where error.code == .fileNoSuchFile { }
   }
 }

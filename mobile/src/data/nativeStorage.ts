@@ -17,6 +17,7 @@ import { parsePendingRestoreReceipt, serializePendingRestoreReceipt } from './lo
 import { createPracticeSessionId, drawingImageFolders, drawingImagePath, rebasePracticeImageUri } from './practiceSource'
 import { createPreviousWorkStorage } from './previousWork'
 import type { DeletedPhotoFiles } from './recentlyDeleted'
+import { PostcardSpaceError } from './reefPostcardRecord'
 import { createReefScenePersistence } from './reefScenePersistence'
 import { localSettingKeys, pendingRestoreReceiptKey, reefSceneKey } from './storageKeys'
 import type { LocalSettingKey } from './storageKeys'
@@ -96,10 +97,10 @@ export async function sweepExpiredHandoffsInQueue(nowSeconds = Date.now() / 1000
   const docs = FileSystem.documentDirectory
   if (Platform.OS === 'ios' && docs) {
     const postcards = docs + 'tracebuddy-keepsakes/.reef/'
-    await removeVerified(postcards + 'scene.pending').catch(() => undefined)
     // A device restore with no pointer must never bring back a leftover postcard file.
     const marker = await AsyncStorage.getItem(reefSceneKey).catch(() => undefined)
     if (marker === null) await removeVerified(postcards).catch(() => undefined)
+    else await reefSceneStorage.sweep().catch(() => undefined)
   }
   // A chooser may return before the selected app reads its URI. Sweep only old handoffs.
   const cache = FileSystem.cacheDirectory
@@ -259,7 +260,12 @@ const reefSceneStorage = createReefScenePersistence(AsyncStorage, reefSceneKey, 
   async write(record, request) {
     const native = paperReviewModule
     if (!native?.writePostcardScene) throw new Error('Postcard storage is unavailable')
-    return native.writePostcardScene(record, request)
+    const result = await native.writePostcardScene(record, request)
+    if (result === 'full') throw new PostcardSpaceError()
+    return result === 'saved'
+  },
+  async sweep() {
+    await paperReviewModule?.sweepPostcards?.()
   },
 })
 

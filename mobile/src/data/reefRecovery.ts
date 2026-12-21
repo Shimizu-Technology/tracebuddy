@@ -9,6 +9,7 @@ type RecoveryItem = { key: string; session: SavedPracticeSession }
 type ReefRecoveryStorage = {
   getItem: (key: string) => Promise<string | null>
   setItem: (key: string, value: string) => Promise<void>
+  sweep?: () => Promise<void>
 }
 
 /** Manages hidden reef slots and their recovery keys inside the library queue. */
@@ -94,7 +95,10 @@ export function createReefRecovery(
     return { ...active, noticed: identify(drawing, sessionId).revision }
   }
 
+  async function sweep() { await storage.sweep?.() }
+
   return {
+    sweep,
     async hide(item: RecoveryItem) {
       await changeSlot(async (friend) => friend.recoveryKey || !await belongsToLiveDrawing(friend, item.session)
         ? friend : { ...friend, noticed: undefined, recoveryKey: item.key })
@@ -104,6 +108,7 @@ export function createReefRecovery(
         if (!friend.recoveryKey || !sameKey(friend.recoveryKey, key)) return friend
         return restoredFriend(friend, other, drawing)
       })
+      await sweep()
     },
     /** An older build may return or remove the drawing without touching its hidden reef slot. */
     async reconcile(readRecoveryItems: () => Promise<RecoveryItem[]>, readDrawings: () => Promise<SavedPracticeSession[]>) {
@@ -140,6 +145,7 @@ export function createReefRecovery(
         }
         return active
       })
+      await sweep()
       return edited
     },
     async purge(item: RecoveryItem | { key: string; session?: never }, kept: RecoveryItem[], ownershipUncertain: boolean) {

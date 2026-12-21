@@ -130,7 +130,11 @@ export type PreviousWorkOptions = {
   clearImagesInQueue?: (kept: readonly string[]) => Promise<boolean>
   /** The stored photos, so Recently Deleted can keep a copy of each one it needs. */
   photoFiles?: DeletedPhotoFiles
-  reefSceneStorage?: { read(): Promise<string | null>; write(value: string): Promise<boolean> }
+  reefSceneStorage?: {
+    read(): Promise<string | null>
+    write(value: string, isCurrent?: OperationGuard, request?: string | null, deferCleanup?: boolean): Promise<boolean>
+    sweep(): Promise<void>
+  }
 }
 
 /** In-memory callback cause for a single record whose stored bytes are unreadable (distinct from I/O errors). */
@@ -260,8 +264,9 @@ export function createPreviousWorkStorage(
   const reefRecovery = createReefRecovery(reefStorage ? {
     getItem: () => reefStorage.read(),
     async setItem(_key, value) {
-      if (!await reefStorage.write(value)) throw new Error('Could not save reef recovery')
+      if (!await reefStorage.write(value, undefined, null, true)) throw new Error('Could not save reef recovery')
     },
+    sweep: () => reefStorage.sweep().catch(() => undefined),
   } : storage, drawingSignature, (id, strict = false) => readRecordRawInQueue(id, strict), listSessionIdsInQueue)
   const recentlyDeleted = replay && createRecentlyDeleted({
     replay,

@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { readdirSync, readFileSync } from 'node:fs'
 
 import { offerPaperEntry, takePaperEntry } from '../mobile/src/features/reef/paperEntry.ts'
+import * as postcardRecord from '../mobile/src/data/reefPostcardRecord.ts'
 import * as contract from '../mobile/src/features/reef/paperReviewContract.ts'
 import { PaperReviewFlow, defaultQuad, isDeliberate, paperEntryAllowed, paperHoldMs, returnsToPlay, validQuad } from '../mobile/src/features/reef/paperReviewModel.ts'
 import type {
@@ -519,6 +520,9 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
   })
   showPostcard(flow)
   assert.ok(flow.confirmResult(holdOn(flow)))
+  assert.equal(flow.moveCorner(0, { x: 0.2, y: 0.2 }), false, 'corner edits cannot replace a final save in flight')
+  flow.adjust()
+  assert.equal(flow.state.step, 'approved', 'the adjustment screen cannot open during a final save')
   flow.appState('background')
   write.resolve()
   await settle()
@@ -802,11 +806,15 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
     'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
     '../../../modules/tracebuddy-ar/src/TraceBuddyCameraView': { __esModule: true, default: 'CameraView' },
     '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { TraceBuddyPaperReviewView: 'PaperReviewView',
-      paperReviewModule: { encodePostcard: async () => 'iVBORw0KGgoAAAA=' } },
+      paperReviewModule: { encodePostcard: async (id: string) => ({ id, checksum: 'a'.repeat(64) }) } },
+    '../../data/reefPostcardRecord': postcardRecord,
     '../../data/localClearAdmission': { currentLocalWork: () => () => true, onLocalClear: () => () => undefined },
     '../../data/reefScene': { readReefScene: async () => ({ slots: [null, null] }),
       openPostcardSlot: () => 0, postcardSlotForSource: () => undefined,
-      changeReefPostcard: async (_expected, _slot, _action, current) => Boolean(current() && ++kept) },
+      changeReefPostcard: async (_expected, _slot, _action, current) => {
+        if (width === 390) throw new postcardRecord.PostcardSpaceError()
+        return Boolean(current() && ++kept)
+      } },
     './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' },
     './usePostcardSource': { usePostcardSource: () => ({ load: noop, cancel: noop }) },
     '../../devKit': { reefPaperEnabled: true },
@@ -941,8 +949,14 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
   assert.equal(kept, 0)
   await answer(render())
   await settle()
-  assert.equal(kept, 1)
-  assert.equal(port.current, null, 'keeping ends the request')
+  if (width === 390) {
+    assert.equal(kept, 0, 'a full store did not publish the postcard')
+    assert.match(text(render()), /Postcard space is full.*Recently Deleted/, 'the grown-up gets a way to make room')
+    assert.ok(port.current, 'full storage keeps the current review available')
+  } else {
+    assert.equal(kept, 1)
+    assert.equal(port.current, null, 'keeping ends the request')
+  }
   runtime.unmount()
   title('the screen hands every part’s report to the flow, keeps the hold asleep until all five agree, and asks VoiceOver users the question')
 }
@@ -1276,10 +1290,15 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
   for (const name of paperFiles) {
     const implementation = read(ios + name)
     // One existing local photo can be read, and only a drawn, crop-confirmed postcard can be encoded.
-    const reviewOnly = implementation.replace('URL(string: uri)', '').replace('png.base64EncodedString()', '')
+    const reviewOnly = implementation.replace('URL(string: uri)', '')
+      .replace('try TraceBuddyPostcardFile.postcardURL(reference, in: TraceBuddyPostcardFile.directory()).absoluteString', '')
     assert.doesNotMatch(reviewOnly, forbidden, name)
   }
   const module = read(`${ios}TraceBuddyPaperReviewModule.swift`)
+  for (const name of ['encodePostcard', 'readPostcardScene', 'readPostcardURL', 'writePostcardScene', 'sweepPostcards']) {
+    const block = module.slice(module.indexOf(`AsyncFunction("${name}")`)).split('    AsyncFunction(')[0]
+    assert.match(block, /\.runOnQueue\(postcardQueue\)/, `${name} must run off the main thread`)
+  }
   assert.equal((module.match(/sendEvent\(/g) ?? []).length, 1)
   assert.match(module, /sendEvent\("onPaperReviewEnded", TraceBuddyPaperBridge\.ended\(/)
   assert.match(module, /TraceBuddyPaperBridge\.capture\(id: id/)

@@ -1,10 +1,21 @@
 import ExpoModulesCore
 import UIKit
 
-/// The grown-up paper review's requests and its review view (#128). Every value returned or sent from here is built by
-/// TraceBuddyPaperBridge: a request ID, numbers, a state word or a yes or no. The photo itself is taken by the
-/// ordinary camera view (TraceBuddyCameraView.capturePaper) straight into TraceBuddyPaperReviewStore.
+/// Unapproved camera frames go straight into TraceBuddyPaperReviewStore from the ordinary camera view.
+/// Review events return only IDs, geometry and state. Approved postcard files have a separate serial I/O queue.
 public final class TraceBuddyPaperReviewModule: Module {
+  private let postcardQueue = DispatchQueue(label: "TraceBuddy.postcard-files", qos: .userInitiated)
+  // Only the file queue owns the encoded result, and only after the adult's
+  // final gesture. The PNG never crosses into JavaScript.
+  private var preparedPostcard: TraceBuddyPostcardFile.Prepared?
+
+  private func dropPrepared(_ id: String) {
+    postcardQueue.async { [weak self] in
+      guard let self, self.preparedPostcard?.reference.id == id else { return }
+      self.preparedPostcard = nil
+    }
+  }
+
   public func definition() -> ModuleDefinition {
     Name("TraceBuddyPaperReview")
 
@@ -14,6 +25,7 @@ public final class TraceBuddyPaperReviewModule: Module {
       DispatchQueue.main.async { [weak self] in
         MainActor.assumeIsolated {
           TraceBuddyPaperReviewStore.shared.onEnded = { id, reason in
+            self?.dropPrepared(id)
             self?.sendEvent("onPaperReviewEnded", TraceBuddyPaperBridge.ended(id: id, reason: reason))
           }
         }
@@ -30,8 +42,9 @@ public final class TraceBuddyPaperReviewModule: Module {
       return MainActor.assumeIsolated { TraceBuddyPaperReviewStore.shared.begin(source) }
     }.runOnQueue(.main)
 
-    AsyncFunction("end") { (id: String) in
+    AsyncFunction("end") { [weak self] (id: String) in
       MainActor.assumeIsolated { TraceBuddyPaperReviewStore.shared.end(id) }
+      self?.dropPrepared(id)
     }.runOnQueue(.main)
 
     AsyncFunction("requestAccess") { (id: String, promise: Promise) in
@@ -55,26 +68,50 @@ public final class TraceBuddyPaperReviewModule: Module {
       }
     }.runOnQueue(.main)
 
-    AsyncFunction("encodePostcard") { (id: String, revision: Int, version: String) -> String? in
-      MainActor.assumeIsolated {
-        TraceBuddyPaperReviewStore.shared.encodePostcard(id, revision: revision, version: version)
-      }
-    }.runOnQueue(.main)
+    AsyncFunction("encodePostcard") { [weak self] (id: String, revision: Int, version: String) -> [String: String]? in
+      guard let self, let page = DispatchQueue.main.sync(execute: {
+        MainActor.assumeIsolated { TraceBuddyPaperReviewStore.shared.postcardPixels(id, revision: revision, version: version) }
+      }), let png = page.postcardPNG() else { return nil }
+      let prepared = TraceBuddyPostcardFile.Prepared(id: id, png: png)
+      guard DispatchQueue.main.sync(execute: {
+        MainActor.assumeIsolated {
+          TraceBuddyPaperReviewStore.shared.approvePostcard(prepared.reference, revision: revision, version: version)
+        }
+      }) else { return nil }
+      self.preparedPostcard = prepared
+      return ["id": id, "checksum": prepared.reference.checksum]
+    }.runOnQueue(postcardQueue)
 
     AsyncFunction("readPostcardScene") { () throws -> String in
       try TraceBuddyPostcardFile.read(in: TraceBuddyPostcardFile.directory())
-    }.runOnQueue(.main)
+    }.runOnQueue(postcardQueue)
 
-    AsyncFunction("writePostcardScene") { (record: String, requestId: String?) throws -> Bool in
-      try MainActor.assumeIsolated {
-        if let requestId {
-          let review = TraceBuddyPaperReviewStore.shared
-          guard review.canPublishPostcard(requestId) else { return false }
-        }
-        try TraceBuddyPostcardFile.write(record, in: TraceBuddyPostcardFile.directory())
-        return true
+    AsyncFunction("readPostcardURL") { (id: String, checksum: String) throws -> String in
+      let reference = TraceBuddyPostcardFile.Reference(id: id, checksum: checksum)
+      return try TraceBuddyPostcardFile.postcardURL(reference, in: TraceBuddyPostcardFile.directory()).absoluteString
+    }.runOnQueue(postcardQueue)
+
+    AsyncFunction("sweepPostcards") { () throws in
+      try TraceBuddyPostcardFile.sweep(in: TraceBuddyPostcardFile.directory())
+    }.runOnQueue(postcardQueue)
+
+    AsyncFunction("writePostcardScene") { [weak self] (record: String, requestId: String?) throws -> String in
+      let prepared: TraceBuddyPostcardFile.Prepared?
+      if let requestId {
+        guard let incoming = self?.preparedPostcard, incoming.reference.id == requestId else { return "revoked" }
+        prepared = incoming
+      } else {
+        prepared = nil
       }
-    }.runOnQueue(.main)
+      let outcome = try TraceBuddyPostcardFile.write(record, in: TraceBuddyPostcardFile.directory(), incoming: prepared) {
+        guard let prepared else { return true }
+        return DispatchQueue.main.sync {
+          MainActor.assumeIsolated { TraceBuddyPaperReviewStore.shared.canPublishPostcard(prepared.reference) }
+        }
+      }
+      if requestId != nil && outcome == .saved { self?.preparedPostcard = nil }
+      return outcome.rawValue
+    }.runOnQueue(postcardQueue)
 
     AsyncFunction("setCrop") { (id: String, revision: Int, values: [Double]) -> Bool in
       guard let quad = TraceBuddyPaperQuad(values) else { return false }

@@ -352,6 +352,8 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
       settled = false
     }
     cancelled.delete(key)
+    // Only now is the reef purge beyond its rollback point.
+    await reef.sweep()
     await prune()
     return 'removed'
   }

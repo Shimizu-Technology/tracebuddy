@@ -1,3 +1,4 @@
+import { postcardSceneVersion } from './reefPostcardRecord'
 import type { OperationGuard } from '../../practiceOperations'
 
 type Setting = {
@@ -7,10 +8,11 @@ type Setting = {
 
 type PostcardFile = {
   read(): Promise<string>
+  sweep(): Promise<void>
   write(record: string, request: string | null): Promise<boolean>
 }
 
-export const postcardScenePointer = '{"version":4,"paperFile":true}'
+export const postcardScenePointer = JSON.stringify({ version: postcardSceneVersion, paperFile: true })
 
 /**
  * The old setting becomes a rollback guard before the first approved photo can land.
@@ -27,17 +29,26 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
       JSON.parse(record)
       return record
     },
-    async write(record: string, isCurrent: OperationGuard = () => true, request: string | null = null) {
+    async sweep() {
+      if (await settings.getItem(key) === postcardScenePointer) await file.sweep()
+    },
+    async write(record: string, isCurrent: OperationGuard = () => true, request: string | null = null, deferCleanup = false) {
       if (!isCurrent()) return false
       const raw = await settings.getItem(key)
       if (!isCurrent()) return false
-      if (raw === postcardScenePointer) return file.write(record, request)
-      if (JSON.parse(record).version === 4) {
+      async function publish() {
+        if (!isCurrent()) return false
+        const saved = await file.write(record, request)
+        if (saved && !deferCleanup) await file.sweep().catch(() => undefined)
+        return saved
+      }
+      if (raw === postcardScenePointer) return publish()
+      if (JSON.parse(record).version === postcardSceneVersion) {
         // No postcard bytes are handed to the file until the version refusal is on disk.
         const legacy = raw ?? '{"version":2,"slots":[null,null]}'
         if (!await file.write(legacy, null) || !isCurrent()) return false
         await settings.setItem(key, postcardScenePointer)
-        return isCurrent() && file.write(record, request)
+        return publish()
       }
       await settings.setItem(key, record)
       return true
