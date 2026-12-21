@@ -493,9 +493,15 @@ When logging real-device issues, capture:
 - Expected result.
 - Actual result.
 
+## Reef fish updates (#211)
+
+- With VoiceOver and large text in portrait and landscape, send a drawing to the reef, edit it in My drawings, then open the reef. Verify that VoiceOver announces the Update question once after loading and reaches Update, Keep the old one, and Cancel in that order. Choose Cancel and reopen the reef. Check that the approved fish is still there and the question stays closed.
+
 ## Reef paper postcards (#129)
 
 **Status: device acceptance pending.** The private iOS path needs both reef flags. Keep both flags off for release.
+
+The pre-release #219 head `d5d5ff32` wrote an inline v4 reef record. Current builds refuse that record on dev devices and leave its bytes in place. Use a clean synthetic install for the tests below.
 
 - On iPhone and iPad, cover 390 px and 1280 px class layouts in portrait and landscape with large text and VoiceOver. Verify UX-02 and UX-05 through the photo, corner and edge review, final preview, reef, and Recently Deleted. Check focus and announcements for loading, empty, changed and failed states. Capture the same final review at both widths using a synthetic page.
 - Take a photo with a colored marker outside the paper and faint lines inside it. Verify that the final postcard, reopened reef, and recovery all show the same crop without that marker. Repeat from an existing keepsake and a decorated copy. Verify both originals still open unchanged.

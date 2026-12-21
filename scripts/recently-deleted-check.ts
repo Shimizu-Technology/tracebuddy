@@ -1627,7 +1627,7 @@ await test('Recently Deleted says what it is doing in every state, and what to d
   assert.ok(stale.kind === 'ready' && stale.notice, 'a failed refresh keeps what is shown and says so')
   assert.deepEqual(recentlyDeletedLabel(found[0]).title, 'Cat')
   assert.match(recentlyDeletedLabel(found[0]).restore, /^Restore Cat, deleted: /)
-  for (const outcome of ['restored', 'copied', 'taken', 'missing', 'failed', 'full', 'photo-lost', 'unconfirmed'] as const) assert.ok(restoreMessage(found[0], outcome).detail.length > 10)
+  for (const outcome of ['restored', 'copied', 'diverged', 'taken', 'missing', 'failed', 'full', 'photo-lost', 'unconfirmed'] as const) assert.ok(restoreMessage(found[0], outcome).detail.length > 10)
   // A damaged file is reported and left where it is.
   const [file] = itemFiles(env)
   env.files.set(file, '{torn')
@@ -1834,6 +1834,26 @@ await test('#108, #109: marks-only restore makes a picture of a lesson that move
   assert.deepEqual(flatten(tree).filter(({ type }) => type === 'Text').map(({ props }) => props.children), [message.title, message.detail])
   assert.match(message.detail, /delete that drawing, then try restoring this one again/)
   assert.deepEqual([marks(await other.library.readDrawing('chosen')), await kept(other)], [[8], [[3]]])
+
+  // Diverged archive copies with a lost photo show the diverged guidance inside the marks-only sheet too.
+  const divergedEnv = nativeEnv()
+  divergedEnv.files.set(chosenFile, png)
+  const baseArchive = lessonDrawing([1, 2], 1, {
+    stickers: [{ stickerId: 'shell', kind: 'image', label: 'Shell', x: 5, y: 5, width: 90, height: 90, rotation: 0, opacity: 1, uri: chosenFile }],
+  })
+  const archiveId = lessonArchiveId(baseArchive)
+  const deletedCopy = { ...baseArchive, sessionId: archiveId, strokes: [ink(1), ink(3)], updatedAt: '2026-01-09T00:00:00.000Z' }
+  await saveDrawing(divergedEnv, deletedCopy)
+  await divergedEnv.library.deleteDrawing(archiveId)
+  divergedEnv.files.delete(chosenFile)
+  for (const mirror of photoCopies(divergedEnv)) divergedEnv.files.delete(mirror)
+  await saveDrawing(divergedEnv, { ...baseArchive, sessionId: archiveId, stickers: [] })
+  const divergedRes = await decideMarks(divergedEnv)
+  assert.equal(divergedRes.done, false)
+  const divergedTree = sheetIn('ios', divergedRes.sheet().check.state, () => undefined, 'restore-marks')
+  const divergedMsg = restoreMessage(divergedRes.item, 'diverged')
+  assert.deepEqual(flatten(divergedTree).filter(({ type }) => type === 'Text').map(({ props }) => props.children), [divergedMsg.title, divergedMsg.detail])
+  assert.equal(divergedMsg.detail, 'Each one has marks the other doesn’t, so both are kept. To bring this one back, delete Fish in My drawings, then restore this one. The one you delete will wait here in Recently Deleted.')
 })
 
 if (failed.length) {

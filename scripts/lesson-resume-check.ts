@@ -190,7 +190,7 @@ async function openLesson(env: Env) {
     setStep: (step: number) => { state.step = step }, setPhase: (phase: string) => { state.phase = phase },
     leaveLesson: () => { state.closed = true },
     alertSaveFailure: (again?: () => void) => { state.alerts.push('save'); state.again = again; feedback.alertSaveFailure(again) },
-    alertStartOverFailure: () => { state.alerts.push('start over'); feedback.alertStartOverFailure() },
+    alertStartOverFailure: (retryable?: boolean) => { state.alerts.push('start over'); feedback.alertStartOverFailure(retryable) },
     alertChangedElsewhere: (saveCopy: () => void) => { state.alerts.push('changed'); feedback.alertChangedElsewhere(saveCopy) },
   })
   const settled = async () => { await turns(() => !running.current); editor.render() }
@@ -714,6 +714,41 @@ await test('Clear all or leaving during any read of a progress save stops its wr
     assert.equal(status, 'revoked', `read ${at}`)
     assert.deepEqual(progressOf(env), before, `read ${at}`)
   }
+})
+
+await test('#205 nit: Draw again after a one-off Recently Deleted read failure says try again instead of storage advice', async () => {
+  const { home } = await finishedFish()
+  // Delete a previous archive so Recently Deleted holds a file whose read can fail once.
+  const prep = nativeEnv(home)
+  const oldDrawing = (await prep.library.readDrawing(fishId))!
+  const deletedArchive = { ...oldDrawing, sessionId: lessonPractice.lessonArchiveId(oldDrawing), strokes: [ink('old')], updatedAt: '2026-01-02T00:00:00.000Z' }
+  assert.equal(await prep.library.saveDrawing(deletedArchive, openDrawingLease(deletedArchive.sessionId, null)), 'saved')
+  assert.equal(await prep.library.deleteDrawing(deletedArchive.sessionId), true)
+  const keptFile = [...home.files.keys()].find((uri) => uri.includes('recently-deleted-'))!
+  assert.ok(keptFile)
+
+  // One-off read failure on the Recently Deleted file during Draw again -> "Try again." (no storage-space advice).
+  const env = nativeEnv(home)
+  const player = await openLesson(env)
+  let failedOnce = false
+  env.faults.readFails = (uri) => uri === keptFile && !failedOnce
+  await player.drawAgain()
+  const retryDialog = player.state.dialogs.at(-1)!
+  assert.equal(retryDialog.title, 'Couldn’t start over')
+  assert.equal(retryDialog.message, 'Your drawing is still here. Try again.')
+  assert.doesNotMatch(retryDialog.message, /space/i, 'no storage-space advice on a one-off read failure')
+  // Trying again once the read succeeds works cleanly.
+  failedOnce = true
+  await player.drawAgain()
+  assert.deepEqual([player.state.phase, player.state.step], ['lesson', 0])
+
+  // A non-read failure (e.g. settings write failure) still shows the storage-space advice.
+  const writeFail = await finishedFish()
+  writeFail.env.faults.setFails = (key) => key === learningProgressKey
+  await writeFail.player.drawAgain()
+  const spaceDialog = writeFail.player.state.dialogs.at(-1)!
+  assert.equal(spaceDialog.title, 'Couldn’t start over')
+  assert.match(spaceDialog.message, /space/i, 'storage-space advice kept for non-read failures')
 })
 
 if (failed.length) {

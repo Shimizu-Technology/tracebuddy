@@ -24,9 +24,10 @@ import { isWorthKeeping } from './drawingWork'
 import { createRecentlyDeleted, isSameDeletedKey } from './recentlyDeleted'
 import type { DeletedPhotoFiles, DeletedReason, RecentlyDeletedItem, RecoverOutcome, RemoveDeletedTarget, RestoreMarksApproval } from './recentlyDeleted'
 import { createReefRecovery } from './reefRecovery'
+import type { createReefScenePersistence } from './reefScenePersistence'
 import { drawingImageUris } from './practiceImageCleanup'
 import { normalizePreviousWorkSession, parseRecord, UnreadableDrawingRecordError, isUnreadableDrawingRecordError } from './previousWorkRecord'
-import { learningProgressKey, legacyPracticeAutosavePrefix, previousWorkIndexKey, previousWorkSessionPrefix } from './storageKeys'
+import { learningProgressKey, legacyPracticeAutosavePrefix, previousWorkIndexKey, previousWorkSessionPrefix, reefSceneKey } from './storageKeys'
 
 export function previousWorkSessionKey(sessionId: string) {
   return `${previousWorkSessionPrefix}${sessionId}`
@@ -41,6 +42,7 @@ export function serializePreviousWorkIndex(ids: string[]) {
 }
 
 export { isLibraryReplayRepairError } from './libraryReplay'
+export { isTransientRecentlyDeletedReadError } from './recentlyDeleted'
 export { isUnreadableDrawingRecordError, normalizePreviousWorkSession, parsePreviousWorkSession, UnreadableDrawingRecordError } from './previousWorkRecord'
 
 /**
@@ -130,11 +132,7 @@ export type PreviousWorkOptions = {
   clearImagesInQueue?: (kept: readonly string[]) => Promise<boolean>
   /** The stored photos, so Recently Deleted can keep a copy of each one it needs. */
   photoFiles?: DeletedPhotoFiles
-  reefSceneStorage?: {
-    read(): Promise<string | null>
-    write(value: string, isCurrent?: OperationGuard, request?: string | null, deferCleanup?: boolean): Promise<boolean>
-    sweep(): Promise<void>
-  }
+  reefSceneStorage?: Pick<ReturnType<typeof createReefScenePersistence>, 'readSnapshot' | 'write' | 'sweep'>
 }
 
 /** In-memory callback cause for a single record whose stored bytes are unreadable (distinct from I/O errors). */
@@ -262,12 +260,18 @@ export function createPreviousWorkStorage(
 
   const reefStorage = options.reefSceneStorage
   const reefRecovery = createReefRecovery(reefStorage ? {
-    getItem: () => reefStorage.read(),
-    async setItem(_key, value) {
-      if (!await reefStorage.write(value, undefined, null, true)) throw new Error('Could not save reef recovery')
+    read: () => reefStorage.readSnapshot(),
+    async write(value, snapshot) {
+      if (!await reefStorage.write(value, undefined, null, true, snapshot)) throw new Error('Could not save reef recovery')
     },
     sweep: () => reefStorage.sweep().catch(() => undefined),
-  } : storage, drawingSignature, (id, strict = false) => readRecordRawInQueue(id, strict), listSessionIdsInQueue)
+  } : {
+    async read() {
+      const setting = await storage.getItem(reefSceneKey)
+      return { record: setting, setting }
+    },
+    write: (value) => storage.setItem(reefSceneKey, value),
+  }, drawingSignature, (id, strict = false) => readRecordRawInQueue(id, strict), listSessionIdsInQueue)
   const recentlyDeleted = replay && createRecentlyDeleted({
     replay,
     storage,

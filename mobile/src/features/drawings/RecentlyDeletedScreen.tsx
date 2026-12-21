@@ -120,7 +120,7 @@ export default function RecentlyDeletedScreen() {
         if (focused.current && isCurrent()) receipt.current = restoreMessage(item, outcome)
         return 'done'
       }
-      if (outcome === 'taken') return restoreMessage(item, outcome)
+      if (outcome === 'taken' || outcome === 'diverged') return restoreMessage(item, outcome)
       if (outcome === 'full') return outcome
       return outcome === 'failed' || outcome === 'unconfirmed' ? 'failed' : 'changed'
     })

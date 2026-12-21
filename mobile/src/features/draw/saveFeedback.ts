@@ -35,8 +35,8 @@ export function alertChangedElsewhere(saveCopy: () => void) {
 }
 
 /** Draw again in a lesson. Start over says what went wrong in its own sheet. */
-export function alertStartOverFailure() {
-  Alert.alert('Couldn’t start over', `${stillHere} ${checkSpace}.`)
+export function alertStartOverFailure(retryable = false) {
+  Alert.alert('Couldn’t start over', retryable ? `${stillHere} Try again.` : `${stillHere} ${checkSpace}.`)
 }
 
 /**

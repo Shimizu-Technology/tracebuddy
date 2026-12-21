@@ -5,7 +5,7 @@ import { operationGuard } from '../../../practiceOperations'
 import type { OperationGuard } from '../../../practiceOperations'
 import type { BrushToolId, SavedPracticeSession } from '../../../practiceStorageModel'
 import {
-  checkDrawing, deleteLeasedDrawing, drawingCopy, drawingSignature, hasDrawingMarks, isLibraryReplayRepairError, isUntouchedDraft, newDrawing, nextEditTime,
+  checkDrawing, deleteLeasedDrawing, drawingCopy, drawingSignature, hasDrawingMarks, isLibraryReplayRepairError, isTransientRecentlyDeletedReadError, isUntouchedDraft, newDrawing, nextEditTime,
   openDrawingLease, readStampChange, registerOpenDrawing, saveDrawing, startOverDrawing,
 } from '../../data/drawingLibrary'
 import type { DrawingLease, DrawingWriteOutcome } from '../../data/drawingLibrary'
@@ -29,7 +29,7 @@ export type SaveOutcome = 'saved' | 'empty' | 'failed' | 'deleted' | 'changed'
  * Start over. `cleared`: a fresh drawing is open, and what was on the page is in Recently Deleted. Anything else leaves the
  * drawing as it was. `full`: there is no space to keep it there. `edited`: the page isn't the approved one any more.
  */
-export type ClearOutcome = 'cleared' | 'failed' | 'full' | 'deleted' | 'changed' | 'edited'
+export type ClearOutcome = 'cleared' | 'failed' | 'retry' | 'full' | 'deleted' | 'changed' | 'edited'
 /** A grown-up's Start over: exactly this page, and only while their check is open. */
 export type ClearApproval = { page: SavedPracticeSession; isCurrent: OperationGuard }
 type LeasedWriteStatus = 'current' | 'changed' | 'deleted' | 'revoked'
@@ -575,7 +575,8 @@ export function useDrawSession(initial: SavedPracticeSession, wasSaved: boolean,
       cleared = true
       return 'cleared'
     } catch (error) {
-      return isLibraryReplayRepairError(error) && error.reason === 'insufficient-space' ? 'full' : 'failed'
+      if (isLibraryReplayRepairError(error) && error.reason === 'insufficient-space') return 'full'
+      return isTransientRecentlyDeletedReadError(error) ? 'retry' : 'failed'
     } finally {
       clearing.current = false
       // Clear revoked any save in flight. The marks are still on screen, so save them again.

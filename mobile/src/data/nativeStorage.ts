@@ -19,6 +19,7 @@ import { createPreviousWorkStorage } from './previousWork'
 import type { DeletedPhotoFiles } from './recentlyDeleted'
 import { PostcardSpaceError } from './reefPostcardRecord'
 import { createReefScenePersistence } from './reefScenePersistence'
+import { isDamagedLegacyReef } from './reefSceneRecord'
 import { localSettingKeys, pendingRestoreReceiptKey, reefSceneKey } from './storageKeys'
 import type { LocalSettingKey } from './storageKeys'
 
@@ -337,6 +338,29 @@ export async function removeLocalSettingInQueue(key: LocalSettingKey, isCurrent:
   return writeIfCurrent(isCurrent, () => AsyncStorage.removeItem(key))
 }
 
+async function readDamagedLegacyReefInQueue() {
+  const held = await settingsHold()
+  if (held) throw held
+  const raw = await AsyncStorage.getItem(reefSceneKey)
+  const docs = FileSystem.documentDirectory
+  if (raw === null || !docs || !isDamagedLegacyReef(raw)) return null
+  // A damaged setting may be all that remains of a postcard pointer. Do not
+  // reset it if the file store could still own approved art.
+  const folder = await FileSystem.getInfoAsync(docs + 'tracebuddy-keepsakes/.reef/')
+  return folder.exists ? null : raw
+}
+
+export function readDamagedLegacyReef() {
+  return queueSettingsOperation(readDamagedLegacyReefInQueue)
+}
+
+export function resetDamagedLegacyReef(expected: string, isCurrent: OperationGuard) {
+  return queueSettingsOperation(async () => {
+    if (!isCurrent() || await readDamagedLegacyReefInQueue() !== expected) return false
+    return removeLocalSettingInQueue(reefSceneKey, isCurrent)
+  })
+}
+
 // Bound to a token under tracebuddy-replay/staging/ so an older build's Clear all (which removes staging/
 // but does not know pendingRestoreReceiptKey) invalidates any pre-clear receipt, and closing/superseding
 // removes both the epoch token and the AsyncStorage key so a single-store removal failure cannot replay it.
@@ -381,10 +405,26 @@ export function readPendingRestoreReceipt(isCurrent: OperationGuard = () => true
   })
 }
 
+let restoreReceiptRevocation: Promise<unknown> = Promise.resolve()
+
+/**
+ * Closing a result must outlast a write already landing in the settings queue, even if the app is then killed
+ * before the queued clear runs. This deletes the epoch at once, outside the queue, so that key reads as stale.
+ * A write that starts after it waits for the delete, so it can't pick up the epoch being deleted.
+ */
+export function revokePendingRestoreReceipt(): Promise<boolean> {
+  const file = restoreReceiptEpochFile
+  if (!file) return Promise.resolve(false)
+  const revoked = restoreReceiptRevocation.then(() => FileSystem.deleteAsync(file, { idempotent: true })).then(() => true, () => false)
+  restoreReceiptRevocation = revoked
+  return revoked
+}
+
 export function writePendingRestoreReceipt(entry: PersistedRestoreReceipt, isCurrent: OperationGuard = () => true): Promise<boolean> {
   return queueSettingsOperation(async () => {
     const held = await settingsHold()
     if (held) throw held
+    await restoreReceiptRevocation
     if (!isCurrent()) return false
     const generation = await ensureRestoreReceiptEpochInQueue()
     if (!isCurrent()) return false
