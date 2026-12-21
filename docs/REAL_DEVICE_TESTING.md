@@ -386,6 +386,7 @@ Use the same fit for both views, on an iPhone 15 Pro Max, an iPad mini 6 and an 
 - [ ] Far edge: draw a 1 mm pencil line and a crayon line along the far edge. Note whether each is still clear in Upright, and the phone's height and tilt.
 - [ ] Focus holds: with Upright on, wave a hand over the page for 30 seconds, then rest it near the lens. The picture doesn't refocus, zoom, or change lens, and the nine points haven't moved.
 - [ ] Smoothness: draw quickly for a minute in each view. Note any delay or dropped frames. Trace for ten minutes and note heat.
+- [ ] Turning the device (#182): with Upright live, turn the device to each side and back ten times, quickly, and a few times while drawing. Not even for a moment is a frame drawn turned the wrong way, mirrored or stretched. The page leaves Upright or waits, then comes back the right way up.
 - [ ] Pause in each view: the picture stops at once and says Paused. Move the pencil: nothing changes on screen. Continue shows the live page. Refit asks first. Paused, open Control Center or take a call: you come back to "Is the Fish still on the paper?", live and not paused.
 - [ ] Nothing notices a hidden tip or a moved page by itself. Slide the paper 1 cm: the Fish doesn't move and no message appears. Refit fixes it.
 - [ ] Choose "Trace from above instead", trace on On paper, take a Snap, and come back: one camera at a time, On paper's preview fills the screen and focuses as usual, and the side fit asks to be checked in the view you left.

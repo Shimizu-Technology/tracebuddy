@@ -3,12 +3,8 @@
 // TypeScript side's numbers; scripts/side-fit-check.ts fails if they go out of date. Then the render pipeline that feeds
 // it on a device: frames in flight are capped and dropped beyond that, the texture cache is flushed, failures and stalls
 // are reported, nothing is committed after closing, and a paused frame is kept and drawn again. Not part of the pod.
-// Run on a Mac:
-//   xcrun swiftc -parse-as-library -o /tmp/upright-page-check \
-//     mobile/modules/tracebuddy-ar/ios/TraceBuddyUprightRenderer.swift \
-//     mobile/modules/tracebuddy-ar/ios/TraceBuddyUprightPipeline.swift \
-//     mobile/modules/tracebuddy-ar/tests/UprightPageCheck.swift \
-//     && /tmp/upright-page-check mobile/modules/tracebuddy-ar/tests/upright-pages.json
+// Run on a Mac with npm run check:upright-native (scripts/upright-native-check.sh), part of npm run check. Every check
+// here needs a Metal device. Without one this skips, or fails under TRACEBUDDY_NATIVE_STRICT=1 (the macOS CI job).
 @preconcurrency import AVFoundation
 import CoreVideo
 import Foundation
@@ -92,7 +88,12 @@ struct UprightPageCheck {
 
   static func main() throws {
     let cases = try JSONDecoder().decode([Case].self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])))
-    guard let device = MTLCreateSystemDefaultDevice() else { return expect(false, "this Mac has no GPU to check with") }
+    guard let device = MTLCreateSystemDefaultDevice() else {
+      let strict = ProcessInfo.processInfo.environment["TRACEBUDDY_NATIVE_STRICT"] == "1"
+      expect(!strict, "no Metal device: none of the upright page checks can run (TRACEBUDDY_NATIVE_STRICT=1)")
+      return print("SKIP: upright page Swift checks: no Metal device on this machine")
+    }
+    print("Metal device: \(device.name)")
     let renderer = try TraceBuddyUprightRenderer(device: device)
     var worst = 0.0
     for item in cases {
@@ -149,6 +150,57 @@ struct UprightPageCheck {
     }
   }
 
+  /// Holds a pass at one probe point, and tells when passes finish.
+  final class Probe: @unchecked Sendable {
+    private let lock = NSLock()
+    private var holds: [(point: TraceBuddyUprightProbe, entered: DispatchSemaphore, release: DispatchSemaphore)] = []
+    private var seen: [TraceBuddyUprightProbe] = []
+    private let done = DispatchSemaphore(value: 0)
+
+    /// How many times a pass has reached `point`.
+    func count(_ point: TraceBuddyUprightProbe) -> Int {
+      lock.withLock { seen.filter { $0 == point }.count }
+    }
+
+    /// The next pass to reach `point` waits there: `entered` once it has, until `release`.
+    func hold(at point: TraceBuddyUprightProbe) -> (entered: DispatchSemaphore, release: DispatchSemaphore) {
+      let hold = (point: point, entered: DispatchSemaphore(value: 0), release: DispatchSemaphore(value: 0))
+      lock.withLock { holds.append(hold) }
+      return (hold.entered, hold.release)
+    }
+
+    func see(_ point: TraceBuddyUprightProbe, _ ticket: Int) {
+      let hold = lock.withLock { () -> (point: TraceBuddyUprightProbe, entered: DispatchSemaphore, release: DispatchSemaphore)? in
+        seen.append(point)
+        guard let index = holds.firstIndex(where: { $0.point == point }) else { return nil }
+        return holds.remove(at: index)
+      }
+      if let hold {
+        hold.entered.signal()
+        hold.release.wait()
+      }
+      if point == .finished { done.signal() }
+    }
+
+    /// Whether a finished pass has run all it does, waiting at most `seconds`.
+    func finished(within seconds: Double = 5) -> Bool {
+      done.wait(timeout: .now() + seconds) == .success
+    }
+  }
+
+  /// True the first time only: the GPU fails the first pass.
+  final class FirstOnly: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taken = false
+
+    func take() -> Bool {
+      lock.withLock {
+        defer { taken = true }
+        return !taken
+      }
+    }
+  }
+
   final class Events: @unchecked Sendable {
     private let lock = NSLock()
     private var seen: [TraceBuddyUprightEvent] = []
@@ -191,10 +243,12 @@ struct UprightPageCheck {
     let frame = frame(aspect: item.aspect, spot: spot.picture)
     let turn = AVCaptureVideoOrientation.portrait
 
-    func made(_ target: Target, gate: TraceBuddyFrameGate = TraceBuddyFrameGate(slots: TraceBuddyUprightPipeline.framesInFlight)) -> (TraceBuddyUprightPipeline, DispatchQueue, Events) {
+    func made(_ target: Target, gate: TraceBuddyFrameGate = TraceBuddyFrameGate(slots: TraceBuddyUprightPipeline.framesInFlight),
+              probe: Probe? = nil, fails: (@Sendable (Int) -> Bool)? = nil) -> (TraceBuddyUprightPipeline, DispatchQueue, Events) {
       let queue = DispatchQueue(label: "upright-check")
       let events = Events()
-      let pipeline = TraceBuddyUprightPipeline(target: target, queue: queue, gate: gate) { events.record($0) }
+      let pipeline = TraceBuddyUprightPipeline(target: target, queue: queue, gate: gate, probe: probe.map { probe in { probe.see($0, $1) } },
+                                               failsPass: fails) { events.record($0) }
       let built = DispatchSemaphore(value: 0)
       pipeline.build(device: device) { ok in
         expect(ok, "the shader compiles")
@@ -300,6 +354,7 @@ struct UprightPageCheck {
     pipeline.feed.offer(frame, turn: turn)
     queue.sync {}
     expect(queue.sync { pipeline.dropped } == 1 && target.count == 0, "the frame is dropped, without asking for a drawable")
+    expect(queue.sync { pipeline.pictures } == 0, "nor wrapping it as a Metal texture the cache could hold (#182)")
     expect(events.next(within: 0.3) == nil, "and nothing is shown")
     full.leave()
     full.leave()
@@ -331,5 +386,292 @@ struct UprightPageCheck {
       queue.sync {}
     }
     expect(events.next() == .failed(ticket: 2), "the next showing counts its own")
+
+    try followUpChecks(frame: frame, page: page, turn: turn, made: made, clear: clear, drawnHere: drawnHere, texture: texture)
+  }
+
+  /// The #182 follow-ups from the #178 review.
+  fileprivate static func followUpChecks(
+    frame: CVPixelBuffer, page: TraceBuddyUprightPage, turn: AVCaptureVideoOrientation,
+    made: (Target, TraceBuddyFrameGate, Probe?, (@Sendable (Int) -> Bool)?) -> (TraceBuddyUprightPipeline, DispatchQueue, Events),
+    clear: () -> Void, drawnHere: () -> Bool, texture: MTLTexture
+  ) throws {
+    let slots = { TraceBuddyFrameGate(slots: TraceBuddyUprightPipeline.framesInFlight) }
+
+    // A cleanup queued by closing runs after a quick reopen has drawn a frame: that newer frame is kept, so pausing and
+    // then resizing still shows it.
+    do {
+      let target = Target(texture)
+      let (pipeline, queue, events) = made(target, slots(), nil, nil)
+      queue.suspend()
+      pipeline.show(page, turn: turn, ticket: 1)
+      pipeline.feed.open(for: turn)
+      pipeline.feed.offer(frame, turn: turn)
+      pipeline.close(keepLast: false)
+      pipeline.show(page, turn: turn, ticket: 2)
+      pipeline.feed.open(for: turn)
+      pipeline.feed.offer(frame, turn: turn)
+      queue.resume()
+      expect(events.next() == .shown(ticket: 2), "the reopened page draws its frame")
+      queue.sync {}
+      pipeline.close(keepLast: true)
+      clear()
+      pipeline.show(page, turn: turn, ticket: 3)
+      pipeline.redraw()
+      expect(events.next() == .shown(ticket: 3), "a late cleanup never wipes a newer showing's kept frame")
+      expect(drawnHere(), "and the kept frame is drawn where it belongs")
+    }
+
+    // A pass that finishes after its page closed says nothing to the next showing: no "shown", no fresh stall clock.
+    // And the cache is flushed once it finishes, not only when the next pass starts.
+    do {
+      let probe = Probe()
+      let target = Target(texture)
+      let (pipeline, queue, events) = made(target, slots(), probe, nil)
+      pipeline.show(page, turn: turn, ticket: 1)
+      pipeline.feed.open(for: turn)
+      let ending = probe.hold(at: .completing)
+      pipeline.feed.offer(frame, turn: turn)
+      // The pass is committed and the GPU has finished it.
+      ending.entered.wait()
+      pipeline.close(keepLast: false)
+      pipeline.show(page, turn: turn, ticket: 2)
+      let clock = pipeline.aliveSince
+      ending.release.signal()
+      expect(probe.finished(), "the closed showing's pass finishes")
+      expect(events.all.isEmpty, "a pass from a closed showing is never announced")
+      expect(pipeline.aliveSince == clock, "nor restarts the next showing's stall clock")
+      expect(queue.sync { pipeline.flushes } == 3, "flushed when the pass is sent, when it finishes and when the page closes")
+    }
+
+    // The same, with the close and reopen landing just after the pass was found current: the check and the restarted
+    // clock are one step, so the reopened page's clock still runs from its reopening.
+    do {
+      let probe = Probe()
+      let target = Target(texture)
+      let (pipeline, _, _) = made(target, slots(), probe, nil)
+      pipeline.show(page, turn: turn, ticket: 1)
+      pipeline.feed.open(for: turn)
+      let judged = probe.hold(at: .judged)
+      pipeline.feed.offer(frame, turn: turn)
+      judged.entered.wait()
+      pipeline.close(keepLast: false)
+      pipeline.show(page, turn: turn, ticket: 2)
+      let clock = pipeline.aliveSince
+      judged.release.signal()
+      expect(probe.finished(), "the pass finishes")
+      expect(pipeline.aliveSince == clock, "a pass judged before a close and reopen never moves the reopened page's stall clock")
+    }
+
+    // A pass begun for a page that has since turned the other way, under the same ticket, is never committed.
+    do {
+      let probe = Probe()
+      let gate = slots()
+      let target = Target(texture)
+      let (pipeline, queue, events) = made(target, gate, probe, nil)
+      pipeline.show(page, turn: turn, ticket: 1)
+      pipeline.feed.open(for: turn)
+      let hold = (entered: DispatchSemaphore(value: 0), release: DispatchSemaphore(value: 0))
+      target.hold = hold
+      pipeline.feed.offer(frame, turn: turn)
+      hold.entered.wait()
+      pipeline.show(page, turn: .landscapeLeft, ticket: 1)
+      hold.release.signal()
+      queue.sync {}
+      // Counted when submitted, so the GPU finishing early can't hide it.
+      expect(probe.count(.committed) == 0, "a pass for a page since turned is never submitted to the GPU")
+      expect(gate.enter() && gate.enter() && !gate.enter(), "a pass for a page since turned is never committed: its slot is back")
+      gate.leave()
+      gate.leave()
+      expect(events.next(within: 0.3) == nil, "nor shown")
+    }
+
+    // A pass committed before the page turned, and finished after, says nothing to the turned page either.
+    do {
+      let probe = Probe()
+      let target = Target(texture)
+      let (pipeline, _, events) = made(target, slots(), probe, nil)
+      pipeline.show(page, turn: turn, ticket: 1)
+      pipeline.feed.open(for: turn)
+      let ending = probe.hold(at: .completing)
+      pipeline.feed.offer(frame, turn: turn)
+      ending.entered.wait()
+      pipeline.show(page, turn: .landscapeLeft, ticket: 1)
+      let clock = pipeline.aliveSince
+      ending.release.signal()
+      expect(probe.finished(), "the pass finishes")
+      expect(events.all.isEmpty && pipeline.aliveSince == clock, "a pass for a page since turned is never announced, nor restarts its clock")
+    }
+
+    // Paused, the page closes and reopens while the old pass still holds the only slot: the kept frame dropped for
+    // the reopened page is drawn once the old pass gives the slot back, and the old pass itself says nothing.
+    do {
+      let probe = Probe()
+      let target = Target(texture)
+      let (pipeline, queue, events) = made(target, TraceBuddyFrameGate(slots: 1), probe, nil)
+      pipeline.show(page, turn: turn, ticket: 1)
+      pipeline.feed.open(for: turn)
+      let ending = probe.hold(at: .completing)
+      pipeline.feed.offer(frame, turn: turn)
+      ending.entered.wait()
+      pipeline.close(keepLast: true)
+      clear()
+      pipeline.show(page, turn: turn, ticket: 2)
+      pipeline.redraw()
+      expect(queue.sync { pipeline.dropped } == 1, "the kept frame waits while the old pass holds the slot")
+      ending.release.signal()
+      expect(events.next() == .shown(ticket: 2), "and is drawn for the reopened page once the old pass gives it back")
+      expect(events.all == [.shown(ticket: 2)], "the old pass is never announced")
+      expect(drawnHere(), "the kept frame is drawn where it belongs")
+    }
+
+    // The same, with the redraw for the reopened page run before the close's cleanup: that late cleanup lets go only
+    // of a redraw wanted before its close, never the reopened page's.
+    do {
+      let probe = Probe()
+      let target = Target(texture)
+      let (pipeline, queue, events) = made(target, TraceBuddyFrameGate(slots: 1), probe, nil)
+      pipeline.show(page, turn: turn, ticket: 1)
+      pipeline.feed.open(for: turn)
+      let ending = probe.hold(at: .completing)
+      pipeline.feed.offer(frame, turn: turn)
+      ending.entered.wait()
+      queue.suspend()
+      pipeline.redraw()
+      pipeline.close(keepLast: true)
+      pipeline.show(page, turn: turn, ticket: 2)
+      queue.resume()
+      expect(queue.sync { pipeline.dropped } == 1, "the redraw, run for the reopened page, waits for the slot")
+      ending.release.signal()
+      expect(events.next() == .shown(ticket: 2), "a late cleanup never drops the reopened page's redraw")
+    }
+
+    // A redraw wanted before a close is never drawn for the next showing, even by a pass that finishes before the
+    // close's cleanup has run: that frame was let go.
+    do {
+      let probe = Probe()
+      let target = Target(texture)
+      let (pipeline, queue, events) = made(target, TraceBuddyFrameGate(slots: 1), probe, nil)
+      pipeline.show(page, turn: turn, ticket: 1)
+      pipeline.feed.open(for: turn)
+      let ending = probe.hold(at: .completing)
+      pipeline.feed.offer(frame, turn: turn)
+      ending.entered.wait()
+      pipeline.redraw()
+      expect(queue.sync { pipeline.dropped } == 1, "a redraw waits for the slot")
+      queue.suspend()
+      let queued = probe.hold(at: .queued)
+      ending.release.signal()
+      queued.entered.wait()
+      queued.release.signal()
+      pipeline.close(keepLast: false)
+      pipeline.show(page, turn: turn, ticket: 2)
+      queue.resume()
+      expect(probe.finished(), "the first showing's pass finishes")
+      expect(target.count == 1 && events.next(within: 0.3) == nil, "the first showing's redraw is never drawn for the next")
+    }
+
+    // A redraw about to be tried when the page closes without keeping its frame and reopens the same way up: the
+    // ownership check and the draw look at the page once, so the let-go frame is never drawn.
+    do {
+      let probe = Probe()
+      let target = Target(texture)
+      let (pipeline, queue, events) = made(target, TraceBuddyFrameGate(slots: 1), probe, nil)
+      pipeline.show(page, turn: turn, ticket: 1)
+      pipeline.feed.open(for: turn)
+      let ending = probe.hold(at: .completing)
+      pipeline.feed.offer(frame, turn: turn)
+      ending.entered.wait()
+      pipeline.redraw()
+      expect(queue.sync { pipeline.dropped } == 1, "a redraw waits for the slot")
+      let redrawing = probe.hold(at: .redrawing)
+      ending.release.signal()
+      redrawing.entered.wait()
+      pipeline.close(keepLast: false)
+      pipeline.show(page, turn: turn, ticket: 2)
+      redrawing.release.signal()
+      expect(probe.finished(), "the first pass finishes")
+      queue.sync {}
+      expect(target.count == 1 && probe.count(.committed) == 1, "a redraw caught by a close and reopen is never drawn")
+      expect(events.next() == .shown(ticket: 1) && events.next(within: 0.3) == nil, "nor shown for the reopened page")
+    }
+
+    // A redraw queued before a close that keeps no frame, and run once the page has reopened the same way up: the
+    // let-go frame is never drawn, even though the close's cleanup hasn't run yet.
+    do {
+      let target = Target(texture)
+      let (pipeline, queue, events) = made(target, slots(), nil, nil)
+      pipeline.show(page, turn: turn, ticket: 1)
+      pipeline.feed.open(for: turn)
+      pipeline.feed.offer(frame, turn: turn)
+      expect(events.next() == .shown(ticket: 1), "the first frame is shown")
+      queue.suspend()
+      pipeline.redraw()
+      pipeline.close(keepLast: false)
+      pipeline.show(page, turn: turn, ticket: 2)
+      queue.resume()
+      queue.sync {}
+      expect(target.count == 1 && events.next(within: 0.3) == nil, "a frame let go by a close is never drawn for the next showing")
+    }
+
+    // A camera frame offered before a close, taken from the feed just before it, belongs to the closed showing: after
+    // a close that keeps nothing and a reopen the same way up, it is neither drawn nor kept.
+    do {
+      let probe = Probe()
+      let target = Target(texture)
+      let (pipeline, queue, events) = made(target, slots(), probe, nil)
+      pipeline.show(page, turn: turn, ticket: 1)
+      pipeline.feed.open(for: turn)
+      let dequeued = probe.hold(at: .dequeued)
+      pipeline.feed.offer(frame, turn: turn)
+      dequeued.entered.wait()
+      pipeline.close(keepLast: false)
+      pipeline.show(page, turn: turn, ticket: 2)
+      pipeline.feed.open(for: turn)
+      dequeued.release.signal()
+      queue.sync {}
+      expect(target.count == 0 && queue.sync { pipeline.pictures } == 0, "a frame from before the close is never drawn for the reopened page")
+      pipeline.redraw()
+      queue.sync {}
+      expect(target.count == 0 && events.next(within: 0.3) == nil, "nor kept to be drawn again")
+    }
+
+    // A pass for the page on screen that the GPU fails gives its slot back too: the redraw it held up is drawn.
+    do {
+      let probe = Probe()
+      let target = Target(texture)
+      let first = FirstOnly()
+      let (pipeline, queue, events) = made(target, TraceBuddyFrameGate(slots: 1), probe, { _ in first.take() })
+      pipeline.show(page, turn: turn, ticket: 1)
+      pipeline.feed.open(for: turn)
+      let ending = probe.hold(at: .completing)
+      pipeline.feed.offer(frame, turn: turn)
+      ending.entered.wait()
+      pipeline.redraw()
+      expect(queue.sync { pipeline.dropped } == 1, "a redraw waits for the slot")
+      ending.release.signal()
+      expect(events.next() == .shown(ticket: 1), "and is drawn once the failed pass gives the slot back")
+      expect(target.count == 2, "as a second pass")
+    }
+
+    // A frame turned another way than the page is never drawn, even if the feed was opened for it.
+    do {
+      let target = Target(texture)
+      let (pipeline, queue, events) = made(target, slots(), nil, nil)
+      pipeline.show(page, turn: .landscapeLeft, ticket: 1)
+      pipeline.feed.open(for: turn)
+      pipeline.feed.offer(frame, turn: turn)
+      queue.sync {}
+      expect(target.count == 0 && queue.sync { pipeline.pictures } == 0, "a frame turned another way than the page is never drawn")
+      expect(events.next(within: 0.3) == nil, "nor shown")
+    }
+
+    // Only a paused page still asked for, and not failed, keeps its last frame.
+    expect(traceBuddyUprightKeepsLast(frozen: true, visible: true, page: true, failed: false), "a paused page keeps its frame")
+    expect(!traceBuddyUprightKeepsLast(frozen: true, visible: true, page: false, failed: false), "with no page, the frame goes")
+    expect(!traceBuddyUprightKeepsLast(frozen: true, visible: true, page: true, failed: true), "a failed page lets its frame go")
+    expect(!traceBuddyUprightKeepsLast(frozen: false, visible: true, page: true, failed: false), "a live page keeps none")
+    expect(!traceBuddyUprightKeepsLast(frozen: true, visible: false, page: true, failed: false), "nor one whose camera went away")
+    print("Upright pipeline follow-ups (#182) passed")
   }
 }
