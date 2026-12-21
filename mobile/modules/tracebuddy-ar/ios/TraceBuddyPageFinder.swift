@@ -52,6 +52,11 @@ final class TraceBuddyPageFinder: @unchecked Sendable {
     self.sight = sight
   }
 
+  /// Nanoseconds from `start` to `end`, never wrapping: a stamp a little ahead of the clock is no time at all.
+  static func elapsed(from start: UInt64, to end: UInt64) -> Double {
+    end >= start ? Double(end - start) : 0
+  }
+
   static func hostNanos() -> UInt64 {
     let now = CMClockGetTime(CMClockGetHostTimeClock())
     return UInt64(max(0, CMTimeGetSeconds(now)) * 1e9)
@@ -83,7 +88,7 @@ final class TraceBuddyPageFinder: @unchecked Sendable {
   func offer(_ frame: CVPixelBuffer, turn: AVCaptureVideoOrientation, captured: UInt64) {
     lock.lock()
     let now = clock()
-    guard let request, !busy, lastLook.map({ Double(now &- $0) / 1e9 >= Self.interval }) ?? true else {
+    guard let request, !busy, lastLook.map({ Self.elapsed(from: $0, to: now) / 1e9 >= Self.interval }) ?? true else {
       lock.unlock()
       return
     }
@@ -106,7 +111,7 @@ final class TraceBuddyPageFinder: @unchecked Sendable {
       busy = false
       // Looking stopped or changed while Vision ran: this look says nothing.
       guard frame != nil, admitted == generation else { return nil }
-      return TraceBuddyPageSighting(request: request, quads: quads, turn: turn, ageMs: Double(clock() &- captured) / 1e6)
+      return TraceBuddyPageSighting(request: request, quads: quads, turn: turn, ageMs: Self.elapsed(from: captured, to: clock()) / 1e6)
     }
     if let sighting { sight(sighting) }
   }

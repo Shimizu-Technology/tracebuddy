@@ -57,8 +57,12 @@ export const pageCheckLimits = {
 /** What one look found, read from the native event: each rectangle's corners clockwise down the picture. */
 export type PageSighting = { request: number; quads: readonly Corners[]; turn: ViewTurn; ageMs: number }
 
-/** The sheet the checks agree on so far. `id` changes when it is a different sheet, or the same one moved. */
-export type Placement = { id: number; corners: Corners; turn: ViewTurn; agreeing: number; seenAt: number }
+/**
+ * The sheet the checks agree on so far. `id` changes when it is a different sheet, or the same one moved. `anchor` is
+ * where it was first seen: every later look is measured against it, so a slow slide in small steps still counts as a
+ * move once it adds up past the limit.
+ */
+export type Placement = { id: number; corners: Corners; anchor: Corners; turn: ViewTurn; agreeing: number; seenAt: number }
 
 /**
  * - blank: no rectangle at all, a blank desk.
@@ -131,7 +135,8 @@ export function readSighting(check: PageCheck, sighting: PageSighting, { view, h
   const lost = (problem: PageProblem): PageCheck => ({ ...check, placement: null, problem })
   if (sighting.turn !== view.turn) return lost('stale')
   // A late frame: the sheet as it was, not as it is. The placement isn't renewed by it.
-  if (!(sighting.ageMs <= pageCheckLimits.maxAgeMs)) return { ...check, problem: 'stale' }
+  // A negative age is a clock that can't be trusted: never a frame from the future.
+  if (!(sighting.ageMs >= 0 && sighting.ageMs <= pageCheckLimits.maxAgeMs)) return { ...check, problem: 'stale' }
   const distinct = sighting.quads.filter((quad, index) => sighting.quads.slice(0, index).every((other) => !sameRectangle(quad, other)))
   if (distinct.length === 0) return lost('blank')
   if (distinct.length > 1) return lost('competing')
@@ -140,7 +145,7 @@ export function readSighting(check: PageCheck, sighting: PageSighting, { view, h
   if (fitProblem(corners, view, qualifiedPosition.size, qualifiedPosition.orientation)) return lost('uncertain')
   const seenAt = now - sighting.ageMs
   const before = check.placement
-  if (before && before.turn === sighting.turn && shiftMm(before.corners, corners, pageSize(qualifiedPosition.size, qualifiedPosition.orientation)) <= pageCheckLimits.agreeMm) {
+  if (before && before.turn === sighting.turn && shiftMm(before.anchor, corners, pageSize(qualifiedPosition.size, qualifiedPosition.orientation)) <= pageCheckLimits.agreeMm) {
     return { ...check, problem: null, placement: { ...before, corners, agreeing: before.agreeing + 1, seenAt } }
   }
   // A first sighting, or one that doesn't match the last: start counting again. A move is said, not hidden.
@@ -149,7 +154,7 @@ export function readSighting(check: PageCheck, sighting: PageSighting, { view, h
     ...check,
     placements,
     problem: before ? 'uncertain' : null,
-    placement: { id: placements, corners, turn: sighting.turn, agreeing: 1, seenAt },
+    placement: { id: placements, corners, anchor: corners, turn: sighting.turn, agreeing: 1, seenAt },
   }
 }
 

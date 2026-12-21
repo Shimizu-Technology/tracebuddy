@@ -49,15 +49,22 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   /// The look the screen asks for, or nil. The finder looks only while frames show, so resigning or going to the
   /// background stops it and lets go of its frame.
   private var findPage: Int?
-  private lazy var finder = TraceBuddyPageFinder(queue: DispatchQueue(label: "com.shimizutechnology.tracebuddy.page.finder", qos: .userInitiated)) { [weak self] sighting in
-    let payload: [String: Any] = ["request": sighting.request, "quads": sighting.quads, "turn": Self.name(of: sighting.turn), "ageMs": sighting.ageMs]
-    DispatchQueue.main.async {
-      MainActor.assumeIsolated {
-        // A look stopped or replaced since says nothing.
-        guard let self, self.lookingFor == sighting.request else { return }
-        self.onPageSighting(payload)
+  private var madeFinder: TraceBuddyPageFinder?
+  /// Made the first time the side fit needs it. On paper's preview never asks for a look, so it never makes one.
+  private var finder: TraceBuddyPageFinder {
+    if let madeFinder { return madeFinder }
+    let made = TraceBuddyPageFinder(queue: DispatchQueue(label: "com.shimizutechnology.tracebuddy.page.finder", qos: .userInitiated)) { [weak self] sighting in
+      let payload: [String: Any] = ["request": sighting.request, "quads": sighting.quads, "turn": Self.name(of: sighting.turn), "ageMs": sighting.ageMs]
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          // A look stopped or replaced since says nothing.
+          guard let self, self.lookingFor == sighting.request else { return }
+          self.onPageSighting(payload)
+        }
       }
     }
+    madeFinder = made
+    return made
   }
   private var lastFrame: [String: AnyHashable] = [:]
   private var watchesTurns = false
@@ -188,7 +195,10 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   private var lookingFor: Int? { fitsPicture && facts.revealed ? findPage : nil }
 
   private func applyFindPage() {
-    finder.look(request: lookingFor)
+    // Without a look there is nothing to start, and nothing to stop in a finder that was never made.
+    let request = lookingFor
+    guard request != nil || madeFinder != nil else { return }
+    finder.look(request: request)
   }
 
   /// Pause: the picture on screen stays, angled or upright, while the session goes on. Not carried over to a later

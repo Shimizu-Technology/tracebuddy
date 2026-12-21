@@ -175,6 +175,16 @@ struct PageFinderCheck {
     queue.sync {}
     expect(seen.all.count == 3 && !finder.holdsFrame, "stopped: nothing more")
 
+    // A frame stamped a little ahead of the host clock (rounding, or skew between the two) is a frame from now, never
+    // one hundreds of years old.
+    finder.look(request: 4)
+    clock.advance(1)
+    finder.offer(picture, turn: .portrait, captured: clock.now + 1_000)
+    queue.sync {}
+    expect(seen.all.count == 4 && seen.all[3].ageMs == 0, "a frame from just ahead is 0 ms old: \(seen.all.last?.ageMs ?? -1)")
+    expect(TraceBuddyPageFinder.elapsed(from: 5, to: 3) == 0 && TraceBuddyPageFinder.elapsed(from: 3, to: 5) == 2, "elapsed never wraps")
+    finder.look(request: nil)
+
     // Looking stops while Vision is still at work on a frame (the app resigning mid-look): that look never answers.
     let started = DispatchSemaphore(value: 0), carryOn = DispatchSemaphore(value: 0)
     let slowSeen = Seen()

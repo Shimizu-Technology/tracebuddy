@@ -25,7 +25,7 @@ import { CameraArt, CornerMap, SheetArt, StandArt } from './SideFitArt'
 import { cornerNames, problemCopy } from './sideFitCopy'
 import { cameraLongOverShort, frameRect, loupe, loupeCenter, pageSize, shownFrame, spareCorner, typicalFieldOfView } from './sideFitGeometry'
 import { sideFitLayout } from './sideFitLayout'
-import { draftProblem, fittedCorners, flipPicture, lookAgain, markByHand, needsCamera, previousStep, setCorner, setSize, shownStep, stepDraftFade, takeFoundPage, turnPage, undoCorner } from './sideFitModel'
+import { draftProblem, fittedCorners, flipPicture, lookAgain, markByHand, needsCamera, previousStep, setCorner, setSize, setView, shownStep, stepDraftFade, takeFoundPage, turnPage, undoCorner } from './sideFitModel'
 import type { DraftProblem, PageView, SideFitDraft, SideFitView } from './sideFitModel'
 import { Action, Choice, FadeRow, HoldStill, Notice, Panel, Tick, ViewChoice } from './SideFitPanel'
 import { standHeight } from './sideFitPose'
@@ -43,6 +43,11 @@ const fish = { id: 'fish', level: 'simple' }
 
 /** The same sheet with near and far the other way round. */
 const swapNearFar = (placement: Placement): Placement => ({ ...placement, corners: [placement.corners[2], placement.corners[3], placement.corners[0], placement.corners[1]] })
+
+/** What the grown-up confirmed so far, and for which sheet: `key` names one placement of one look (confirmingKey). */
+type Confirming = { key: string | null; swapped: boolean; ticks: PageTicks }
+const notConfirming: Confirming = { key: null, swapped: false, ticks: noTicks }
+const confirmingKey = (request: number, placement: Placement) => `${request}:${placement.id}`
 
 function leave() {
   if (router.canGoBack()) router.back()
@@ -95,9 +100,10 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const [paused, setPaused] = useState(false)
   // Angled or Upright was tapped on this step, so say which one shows. Any other way here, the step speaks for itself.
   const [toggled, setToggled] = useState<{ view: PageView; step: string } | null>(null)
-  // The page check (#117): near and far turned round by the grown-up, and what they ticked for which sheet.
-  const [swapped, setSwapped] = useState(false)
-  const [ticks, setTicks] = useState<{ id: number | null; ticks: PageTicks }>({ id: null, ticks: noTicks })
+  // The page check (#117): what the grown-up ticked, and whether they turned near and far round, for which sheet. The
+  // sheet is named by its look and its placement in that look: looks are numbered afresh for as long as this screen
+  // lives, so nothing ticked for one look can count for another.
+  const [confirming, setConfirming] = useState<Confirming>(notConfirming)
   const [pageFinder] = useState(() => Platform.OS === 'ios' && hasTraceBuddyPageFinder())
   const focused = useIsFocused()
   // Navigation happens at most once, and never after the screen is gone: a clear that finishes after Back must not take
@@ -145,12 +151,16 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   })
   const finds = deferred === null
   const finding = step === 'find'
-  if (!finding && swapped) setSwapped(false)
   const page = usePageCheck({ looking: finding && finds && focused && !leaving && (standIn || camera.camera === 'live'), standIn, view: seen?.optics ?? null, hand: draft.hand })
+  // The look stopped (Back, Cancel, leaving the step, resigning, the background): what was ticked for it goes too.
+  if (page.findPage === null && confirming !== notConfirming) setConfirming(notConfirming)
   const sighted = pageFinding(page.check, { now: page.now(), turn: seen?.optics.turn })
+  const sheetKey = sighted.kind === 'found' && page.check ? confirmingKey(page.check.request, sighted.placement) : null
+  // A different sheet, or the same one moved, is checked afresh: ticks and the swap count only for the sheet they were given for.
+  const mine = sheetKey !== null && confirming.key === sheetKey
+  const swapped = mine && confirming.swapped
   const placement = sighted.kind === 'found' ? (swapped ? swapNearFar(sighted.placement) : sighted.placement) : null
-  // A different sheet, or the same one moved, is checked afresh: ticks count only for the sheet they were given for.
-  const ticked = placement && ticks.id === placement.id ? ticks.ticks : noTicks
+  const ticked = mine ? confirming.ticks : noTicks
   const nearFar = placement && nearFarPoints(placement.corners)
 
   useEffect(() => {
@@ -229,17 +239,21 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const chooseView = (next: PageView) => {
     setToggled({ view: next, step })
     if (next === 'upright') retry()
-    if (next !== draft.view) update({ ...draft, view: next })
+    if (next !== draft.view) update(setView(draft, next))
   }
   /** Use this page: only the sheet found now, all four ticked for it. */
   const acceptPage = () => {
     const now = pageFinding(page.check, { now: page.now(), turn: seen?.optics.turn })
-    if (now.kind !== 'found' || ticks.id !== now.placement.id || !allTicked(ticks.ticks)) return
+    if (now.kind !== 'found' || !page.check || confirming.key !== confirmingKey(page.check.request, now.placement) || !allTicked(confirming.ticks)) return
     checked()
-    update(takeFoundPage(draft, swapped ? swapNearFar(now.placement) : now.placement))
+    setConfirming(notConfirming)
+    update(takeFoundPage(draft, confirming.swapped ? swapNearFar(now.placement) : now.placement))
   }
   const tick = (name: keyof PageTicks, value: boolean) => {
-    if (placement) setTicks({ id: placement.id, ticks: { ...ticked, [name]: value } })
+    if (sheetKey) setConfirming({ key: sheetKey, swapped, ticks: { ...ticked, [name]: value } })
+  }
+  const swapPage = () => {
+    if (sheetKey) setConfirming({ key: sheetKey, swapped: !swapped, ticks: { ...ticked, near: false, far: false } })
   }
   const traceFromAbove = () => {
     if (leaving) return
@@ -401,7 +415,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             onCameraReady={ignore}
             onMountError={camera.onMountError}
             sideFit={{
-              holdFocus: draft.corners.length > 0 || drag !== null, loupe: nativeLoupe, upright: nativeUpright, frozen, findPage: page.findPage,
+              holdFocus: !finding && (draft.corners.length > 0 || drag !== null), loupe: nativeLoupe, upright: nativeUpright, frozen, findPage: page.findPage,
               onCameraFrame: cameraFrame, onUprightState, onPageSighting: page.onPageSighting,
             }}
           />
@@ -445,10 +459,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
                 <Tick label={tickLabels.tall} checked={ticked.tall} onChange={(value) => tick('tall', value)} />
                 <Tick label={tickLabels.near} checked={ticked.near} onChange={(value) => tick('near', value)} />
                 <Tick label={tickLabels.far} checked={ticked.far} onChange={(value) => tick('far', value)} />
-                <Action label="Swap near and far" quiet onPress={() => {
-                  setSwapped(!swapped)
-                  setTicks({ id: placement.id, ticks: { ...ticked, near: false, far: false } })
-                }} />
+                <Action label="Swap near and far" quiet onPress={swapPage} />
               </>
             ) : null}
             {finds ? <Text>If the paper isn’t Letter, or doesn’t stand tall, tap Mark the corners myself.</Text> : null}

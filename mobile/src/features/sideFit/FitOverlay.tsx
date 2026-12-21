@@ -7,7 +7,7 @@ import { fitArt } from '../paper/paperModel'
 import type { PageOrientation, Point, Size } from '../paper/paperModel'
 import { paperTheme } from '../paper/paperTheme'
 import { cornerNames } from './sideFitCopy'
-import { frameToView, loupe, pageSize, pageTransform, project } from './sideFitGeometry'
+import { foundPill, foundPillAt, frameToView, loupe, pageSize, pageTransform, project } from './sideFitGeometry'
 import type { Corners, PaperSize, Rect } from './sideFitGeometry'
 import { pageToUpright } from './uprightGeometry'
 import { outlinePaths } from './warpSvg'
@@ -107,16 +107,17 @@ const edge = { stroke: theme.colors.coral, strokeWidth: 2, strokeDasharray: '8 6
 export function FoundPage({ view, frame, corners, near, far }: { view: Size; frame: Rect; corners: Corners; near: Point; far: Point }) {
   const points = corners.map((corner) => frameToView(corner, frame))
   const dots = [{ label: 'Far', at: frameToView(far, frame) }, { label: 'Near', at: frameToView(near, frame) }]
+    .map((dot) => ({ ...dot, pill: foundPillAt(dot.at, view) }))
   return (
     <View accessible accessibilityRole="image" accessibilityLabel="The page the app found, with a Near dot and a Far dot" pointerEvents="none" style={StyleSheet.absoluteFill}>
       <Svg width={view.width} height={view.height}>
         <Polygon points={points.map(({ x, y }) => `${x},${y}`).join(' ')} fill="none" stroke={theme.colors.surface} strokeWidth={6} />
         <Polygon points={points.map(({ x, y }) => `${x},${y}`).join(' ')} fill="none" stroke={theme.colors.coral} strokeWidth={3} />
-        {dots.map(({ label, at }) => (
+        {dots.map(({ label, at, pill }) => (
           <G key={label}>
             <Circle cx={at.x} cy={at.y} r={7} fill={theme.colors.coral} stroke={theme.colors.surface} strokeWidth={3} />
-            <SvgRect x={at.x + 12} y={at.y - 13} width={46} height={26} rx={13} fill={theme.colors.surface} stroke={theme.colors.ink} strokeWidth={2} />
-            <SvgText x={at.x + 35} y={at.y + 5} fontSize={14} fontFamily={theme.fontFamily[800]} fill={theme.colors.ink} textAnchor="middle">{label}</SvgText>
+            <SvgRect x={pill.x} y={pill.y} width={foundPill.width} height={foundPill.height} rx={foundPill.height / 2} fill={theme.colors.surface} stroke={theme.colors.ink} strokeWidth={2} />
+            <SvgText x={pill.x + foundPill.width / 2} y={pill.y + foundPill.height / 2 + 5} fontSize={14} fontFamily={theme.fontFamily[800]} fill={theme.colors.ink} textAnchor="middle">{label}</SvgText>
           </G>
         ))}
       </Svg>

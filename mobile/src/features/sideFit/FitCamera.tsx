@@ -50,8 +50,10 @@ export function FitCamera({ view, origin, seen, standIn, draft, outlines, flagge
   // The touch that holds the corner. Set by the touch itself, so a second finger can't take over mid-drag.
   const held = useRef<{ id: string; index: number; grab: Point } | null>(null)
 
-  // No Fish while a corner moves: the native loupe lies under everything drawn here, and the Fish would cover it.
-  const fitted = seen && !drag && draft.step !== 'mark' ? fittedCorners(draft, seen.optics) : null
+  // No Fish while a corner moves: the native loupe lies under everything drawn here, and the Fish would cover it. Only a
+  // fit being checked or traced shows it: on the page check, corners kept from an earlier fit must not draw over the
+  // sheet being found.
+  const fitted = seen && !drag && (draft.step === 'confirm' || draft.step === 'trace') ? fittedCorners(draft, seen.optics) : null
   const center = drag && loupeCenter(drag.finger, view)
 
   function finger({ nativeEvent }: GestureResponderEvent): Point | null {

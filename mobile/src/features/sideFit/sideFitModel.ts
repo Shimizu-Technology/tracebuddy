@@ -3,6 +3,7 @@ import type { PageOrientation, Point } from '../paper/paperModel'
 import { paperTheme } from '../paper/paperTheme'
 import { fitProblem, insideFrame, likelyOrientation } from './sideFitGeometry'
 import type { Corners, FitProblem, Optics, PaperSize } from './sideFitGeometry'
+import { qualifiedPosition } from './pageCheck'
 import type { Placement } from './pageCheck'
 import type { Hand } from './sideFitPose'
 
@@ -115,6 +116,16 @@ export function setSize(draft: SideFitDraft, size: PaperSize, view: SideFitView)
 function reorder(draft: SideFitDraft, quarters: number, orientation: PageOrientation): SideFitDraft {
   if (draft.corners.length !== 4) return draft
   return { ...draft, orientation, source: 'manual', corners: draft.corners.map((_, index) => draft.corners[(index + quarters) % 4]) }
+}
+
+/**
+ * Angled or Upright. The page check finds the sheet only for the qualified view (pageCheck.ts), so a found fit shown
+ * any other way is the grown-up's from then on: manual for good, with its corners kept. Back then goes to marking them,
+ * never to a page check this view can't use.
+ */
+export function setView(draft: SideFitDraft, view: PageView): SideFitDraft {
+  if (view === draft.view) return draft
+  return { ...draft, view, source: draft.source === 'found' && view !== qualifiedPosition.view ? 'manual' : draft.source }
 }
 
 /** The child sees the page the other way round: a quarter turn, and choosing the first way again undoes it. */

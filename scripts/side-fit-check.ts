@@ -1754,6 +1754,107 @@ for (const hand of ['right', 'left'] as const) {
       assert.equal(ticks(tree).length, 0, `${state}: answers to the old look are dropped`)
       assert.ok([...walk(tree)].some(({ props }) => props.children === 'Looking for the paper…'))
     }
+    // Fix round 1 (#212), item 1: what was ticked, and a swap, belong to one sheet in one look. Every look's sheets are
+    // counted from 1 again, so without that a cleared tick came back for the next look's first sheet.
+    type Shown = { found: { corners: Point[]; near: Point; far: Point } | null }
+    const shownCorners = (tree: unknown) => (fitCamera(tree) as unknown as Shown).found?.corners
+    const confirmAll = (screen: ReturnType<typeof open>) => {
+      say(screen, [sheet])
+      const plain = shownCorners(say(screen, [sheet]))
+      tickAll(screen)
+      press(screen.render(), 'Swap near and far')
+      tickAll(screen)
+      const tree = screen.render()
+      assert.ok(!disabled(tree, 'Use this page'), 'all four ticked, swapped')
+      assert.notDeepEqual(shownCorners(tree), plain)
+      return plain
+    }
+    const afresh = (screen: ReturnType<typeof open>, plain: Point[] | undefined, why: string) => {
+      say(screen, [sheet])
+      const tree = say(screen, [sheet])
+      assert.equal(ticks(tree).length, 4, `${why}: the sheet is found again`)
+      assert.deepEqual(ticks(tree).map(({ props }) => props.checked), [false, false, false, false], `${why}: nothing ticked comes back`)
+      assert.deepEqual(shownCorners(tree), plain, `${why}: nor the swap`)
+      assert.ok(disabled(tree, 'Use this page'), `${why}: Use this page waits for new ticks`)
+    }
+    for (const state of ['inactive', 'background']) {
+      const screen = open(finding, 'ios', { live: true, finder: true })
+      const plain = confirmAll(screen)
+      screen.appState.set(state)
+      screen.render()
+      screen.appState.set('active')
+      afresh(screen, plain, state)
+    }
+    // Leaving the screen's focus (another screen on top) and coming back.
+    {
+      const screen = open(finding, 'ios', { live: true, finder: true })
+      const plain = confirmAll(screen)
+      screen.navigation.focused = false
+      screen.render()
+      screen.navigation.focused = true
+      afresh(screen, plain, 'back into focus')
+    }
+    // Use this page, then Back: the sheet is looked for again and confirmed again.
+    {
+      const screen = open(finding, 'ios', { live: true, finder: true })
+      const plain = confirmAll(screen)
+      press(screen.render(), 'Use this page')
+      screen.fit.draft = screen.calls.change.at(-1)!
+      assert.equal(pageSide(screen.render()).findPage, null, 'confirming: no look')
+      screen.back()
+      screen.fit.draft = screen.calls.change.at(-1)!
+      assert.equal(screen.fit.draft.step, 'find')
+      afresh(screen, plain, 'Use this page, then Back')
+    }
+    // Back to the stand and on again: a new look.
+    {
+      const screen = open(finding, 'ios', { live: true, finder: true })
+      const plain = confirmAll(screen)
+      screen.back()
+      screen.fit.draft = screen.calls.change.at(-1)!
+      assert.equal(screen.fit.draft.step, 'stand')
+      screen.render()
+      press(screen.render(), 'Next')
+      screen.fit.draft = screen.calls.change.at(-1)!
+      afresh(screen, plain, 'Back to the stand, then Next')
+    }
+    // A different sheet in the same look: the swap goes with the ticks.
+    {
+      const screen = open(finding, 'ios', { live: true, finder: true })
+      confirmAll(screen)
+      const moved = sheet.map((value, index) => (index % 2 === 0 ? value - 0.03 : value))
+      say(screen, [moved])
+      const tree = say(screen, [moved])
+      assert.deepEqual(ticks(tree).map(({ props }) => props.checked), [false, false, false, false])
+      const expected = pageCheckModule.orderForPage(pageCheckModule.readQuad(moved)!, 'right', 0.75)
+      assert.deepEqual(shownCorners(tree), expected, 'a new sheet is shown as found, not swapped')
+    }
+
+    // Item 3: Back from marking to the page check with four corners marked by hand: only the page being found shows,
+    // the camera's focus is free, and the fit stays the grown-up's.
+    {
+      const screen = open({ ...four, step: 'mark' }, 'ios', { live: true, finder: true })
+      screen.render()
+      screen.back()
+      const back = screen.calls.change.at(-1)!
+      assert.deepEqual([back.step, back.corners.length, back.source], ['find', 4, 'manual'])
+      screen.fit.draft = back
+      const tree = say(screen, [sheet])
+      assert.equal((pageSide(tree) as PageSide & { holdFocus: boolean }).holdFocus, false, 'the page check holds no focus')
+      press(say(screen, [sheet]), 'Mark the corners myself')
+      assert.equal(screen.calls.change.at(-1)!.source, 'manual')
+    }
+
+    // Item 6: the page check at the largest text: the panel scrolls, and every tick and button is still there.
+    {
+      const screen = open(finding, 'ios', { live: true, finder: true, fontScale: 3 })
+      say(screen, [sheet])
+      const tree = say(screen, [sheet])
+      assert.equal(found(tree, 'Panel')[0].props.largeText, true)
+      assert.equal(ticks(tree).length, 4)
+      for (const label of ['Use this page', 'Mark the corners myself', 'Cancel', 'Swap near and far']) assert.equal(found(tree, 'Action', { label }).length, 1, label)
+    }
+
     {
       const screen = open(finding, 'ios', { live: true, finder: true })
       say(screen, [sheet])
@@ -1765,7 +1866,8 @@ for (const hand of ['right', 'left'] as const) {
 
     // A found sheet goes back to looking on Back, and its tracing step stays the fixed camera.
     {
-      const placed = sideFitModel.takeFoundPage(finding, { id: 1, corners: seeSheet('letter', 'portrait', recommendedPose('right', 'phone', 0.75)), turn: 'portrait', agreeing: 2, seenAt: 0 })
+      const foundSheet = seeSheet('letter', 'portrait', recommendedPose('right', 'phone', 0.75))
+      const placed = sideFitModel.takeFoundPage(finding, { id: 1, corners: foundSheet, anchor: foundSheet, turn: 'portrait', agreeing: 2, seenAt: 0 })
       let screen = open(placed, 'ios', { live: true, finder: true })
       screen.render()
       screen.back()
@@ -1811,6 +1913,19 @@ for (const hand of ['right', 'left'] as const) {
     options.forEach(({ onPress }) => (onPress as () => void)())
   }
   assert.deepEqual(picked, ['upright', 'angled'], 'the one that is on does nothing')
+  // Fix round 1 (#212), item 6: a tick is an adult-size switch that says whether it is on, and turns it over.
+  {
+    const changed: boolean[] = []
+    for (const checked of [false, true]) {
+      const tick = panels.Tick({ label: 'It’s Letter paper', checked, onChange: (value) => changed.push(value) }) as unknown as El
+      assert.equal(tick.type, 'PressTarget')
+      assert.deepEqual([tick.props.accessibilityLabel, tick.props.checked], ['It’s Letter paper', checked])
+      const style = Object.assign({}, ...([tick.props.style].flat(Infinity) as object[]).filter(Boolean)) as { minHeight: number }
+      assert.equal(style.minHeight, themeModule.theme.target.adult)
+      ;(tick.props.onPress as () => void)()
+    }
+    assert.deepEqual(changed, [true, false])
+  }
   const order = (largeText: boolean, actionsFirst: boolean) => {
     const panel = panels.Panel({ title: 'T', onBack: () => undefined, children: 'body', footer: 'actions', largeText, actionsFirst, padding: { top: 0, right: 0, bottom: 0, left: 0 } }) as unknown as El
     const [scroll, under] = panel.props.children as [El, El | null]
@@ -1859,6 +1974,61 @@ for (const hand of ['right', 'left'] as const) {
   }
   assert.equal(label(0), themeModule.theme.space.md)
   assert.equal(label(24), themeModule.theme.space.md + 24, 'below the status bar')
+}
+
+// Fix round 1 (#212), item 3: the Fish shows only for a fit being checked or traced. On the page check, corners kept
+// from an earlier fit by hand never draw over the sheet being found.
+{
+  type El = { type: unknown; props: Record<string, unknown> }
+  const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
+  const runtime = createHookRuntime()
+  const { FitCamera } = loadHookModule<typeof import('../mobile/src/features/sideFit/FitCamera')>('mobile/src/features/sideFit/FitCamera.tsx', stubbedModules({
+    react: runtime.React,
+    'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+    'react-native': { StyleSheet: { create: <T>(styles: T) => styles, absoluteFill: {} }, View: 'View' },
+    '../../ui/Text': { Text: 'Text' },
+    '../../ui/theme': themeModule,
+    '../paper/paperTheme': paperThemeModule,
+    './FitOverlay': { CornerHandles: 'CornerHandles', CornerMarks: 'CornerMarks', FoundPage: 'FoundPage', LoupeRim: 'LoupeRim', PageGuide: 'PageGuide' },
+    './SideFitArt': { SideStandIn: 'SideStandIn', UprightStandIn: 'UprightStandIn' },
+    './sideFitGeometry': sideFitGeometryModule,
+    './sideFitModel': sideFitModel,
+  }))
+  const shown = (step: SideFitDraft['step']) => {
+    const view = { width: 390, height: 520 }
+    const seen = { frame: sideFitGeometryModule.frameRect(view, 0.75, 'fit'), optics: { aspect: 0.75, fieldOfView: 71.6, turn: 'portrait' as const } }
+    const corners = seeSheet('letter', 'portrait', recommendedPose('right', 'phone', 0.75))
+    const tree = runtime.render(() => FitCamera({
+      view, origin: { x: 0, y: 0 }, seen, standIn: false, draft: { ...mark(good), step }, outlines: [], flagged: null, drag: null, upright: null,
+      paused: false, topInset: 0, found: { corners, near: corners[3], far: corners[0] }, onDrag: () => undefined, onCorner: () => undefined, children: null,
+    })) as unknown as El
+    const types: unknown[] = []
+    const walk = (node: unknown) => {
+      if (Array.isArray(node)) return node.forEach(walk)
+      if (!node || typeof node !== 'object' || !('props' in node)) return
+      types.push((node as El).type)
+      Object.values((node as El).props).forEach(walk)
+    }
+    walk(tree)
+    return types
+  }
+  const find = shown('find')
+  assert.ok(find.includes('FoundPage') && !find.includes('PageGuide'), 'the page check: the found sheet, and no Fish')
+  for (const step of ['confirm', 'trace'] as const) assert.ok(shown(step).includes('PageGuide'), `${step}: the Fish`)
+  assert.ok(!shown('mark').includes('PageGuide'), 'marking: no Fish')
+}
+
+// Fix round 1 (#212), item 6: the Near and Far pills stay inside the camera view, wherever the dots are.
+{
+  const { foundPill, foundPillAt } = sideFitGeometryModule
+  const view = { width: 390, height: 520 }
+  const inside = ({ x, y }: Point) => x >= 0 && y >= 0 && x + foundPill.width <= view.width && y + foundPill.height <= view.height
+  assert.deepEqual(foundPillAt({ x: 100, y: 200 }, view), { x: 100 + foundPill.gap, y: 200 - foundPill.height / 2 }, 'to the right of the dot')
+  const right = foundPillAt({ x: 370, y: 200 }, view)
+  assert.ok(inside(right) && right.x + foundPill.width < 370, 'by the right edge: to the left of the dot')
+  for (const at of [{ x: 0, y: 0 }, { x: 390, y: 520 }, { x: 5, y: 515 }, { x: 389, y: 3 }, { x: 200, y: 260 }]) {
+    assert.ok(inside(foundPillAt(at, view)), `inside for a dot at ${JSON.stringify(at)}`)
+  }
 }
 
 // 14. The corners from a keyboard (#174): in the browser each corner is a tab stop that the arrow keys move. The
@@ -1986,6 +2156,26 @@ for (const os of ['web', 'ios'] as const) {
   near(shiftMm(sheet, nudged(2.5), pageMm), 2.5, 1e-6, 'a 2.5 mm slide')
   assert.equal(look(found, [nudged(2.9)]).placement?.agreeing, 3, 'under 3 mm is the same sheet')
   assert.equal(look(found, [nudged(3.1)]).problem, 'uncertain', 'over 3 mm is not')
+  // Fix round 1 (#212), item 2: a slow slide, 2.5 mm a look, never more than 3 mm from the look before. It is measured
+  // from where the sheet was first seen, so once it adds up past 3 mm it is a new placement, and the ticks go with it.
+  {
+    let sliding = found
+    const steps: { mm: number; id: number | undefined; problem: string | null }[] = []
+    for (let step = 1; step <= 4; step += 1) {
+      // 1 cm toward the side the picture has room for, in four looks.
+      sliding = look(sliding, [nudged(-2.5 * step)])
+      steps.push({ mm: 2.5 * step, id: sliding.placement?.id, problem: sliding.problem })
+    }
+    assert.deepEqual(steps.map(({ id }) => id === found.placement?.id), [true, false, false, false], `the slide is caught once past 3 mm: ${JSON.stringify(steps)}`)
+    assert.equal(steps[1].problem, 'uncertain', 'and said, not hidden')
+    assert.deepEqual([steps[2].id === steps[1].id, steps[3].id === steps[1].id], [true, false], 'and again once it is past 3 mm from the new place')
+    // Jitter around where it was first seen never adds up.
+    let still = found
+    for (let step = 0; step < 20; step += 1) still = look(still, [nudged(step % 2 === 0 ? 2 : -2)])
+    assert.deepEqual([still.placement?.id, still.problem], [found.placement?.id, null], 'jitter about the first place is the same sheet')
+  }
+  // Item 4: a negative age is a clock not to be trusted, never a frame from the future.
+  assert.deepEqual([look(found, [sheet], { ageMs: -1 }).problem, look(found, [sheet], { ageMs: -1 }).placement?.seenAt], ['stale', found.placement?.seenAt])
   // An answer to an earlier look changes nothing, whatever it says.
   assert.equal(look(found, [], { request: 0 }), found)
   // Unreadable numbers are never a rectangle.
@@ -2000,7 +2190,7 @@ for (const os of ['web', 'ios'] as const) {
   // A manual fit never becomes a found one: only taking the found sheet on the find step makes one, and every change
   // by hand after that makes it manual for good.
   const four = mark(good)
-  const placement = { id: 1, corners: sheet, turn: 'portrait' as const, agreeing: 2, seenAt: 0 }
+  const placement = { id: 1, corners: sheet, anchor: sheet, turn: 'portrait' as const, agreeing: 2, seenAt: 0 }
   const findStep: SideFitDraft = { ...newDraft, step: 'find' }
   const taken = sideFitModel.takeFoundPage(findStep, placement)
   assert.deepEqual([taken.step, taken.source, taken.size, taken.orientation], ['confirm', 'found', 'letter', 'portrait'])
@@ -2008,6 +2198,16 @@ for (const os of ['web', 'ios'] as const) {
     assert.equal(sideFitModel.takeFoundPage({ ...four, step }, placement).source, 'manual', `${step}: never found`)
   }
   assert.equal(sideFitModel.markByHand(findStep, placement).source, 'manual')
+  // Item 5: the page is found only for the upright page. Choosing Angled for a found fit makes it manual for good, so
+  // Back marks its corners instead of looking from a view the check can't use. Upright again doesn't make it found.
+  {
+    const angled = sideFitModel.setView(taken, 'angled')
+    assert.deepEqual([angled.view, angled.source, angled.corners], ['angled', 'manual', taken.corners])
+    assert.equal(sideFitModel.setView(angled, 'upright').source, 'manual')
+    assert.equal(sideFitModel.setView(taken, 'upright'), taken, 'the view already on changes nothing')
+    assert.equal(sideFitModel.checkAgain(angled).step, 'confirm', 'reopened: checked as a manual fit, not looked for again')
+    assert.equal(sideFitModel.setView({ ...four, view: 'upright' }, 'angled').source, 'manual')
+  }
   const view = optics()
   const byHand: [string, SideFitDraft][] = [
     ['drag a corner', sideFitModel.setCorner(taken, 1, { x: sheet[1].x + 0.004, y: sheet[1].y }, view).draft],
