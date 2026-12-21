@@ -54,13 +54,25 @@ type StoredItem = Omit<RecentlyDeletedItem, 'photo'> & { replaces: readonly stri
 /** A photo that was copied for a drawing is gone, and so is its copy. Trying again doesn't change that. */
 class LostPhotoError extends Error {}
 
+/** A Recently Deleted file couldn't be read for now. Trying again usually works. */
+export class TransientRecentlyDeletedReadError extends Error {
+  constructor(message = 'A recovery copy could not be read') {
+    super(message)
+    this.name = 'TransientRecentlyDeletedReadError'
+  }
+}
+
+export const isTransientRecentlyDeletedReadError = (error: unknown): error is TransientRecentlyDeletedReadError =>
+  error instanceof Error && error.name === 'TransientRecentlyDeletedReadError'
+
 /**
  * `copied`: its lesson has started again, so it is a picture of its own in My drawings, and the lesson is as it was.
+ * `diverged`: another version of the same drawing is in My drawings with different marks. Both stay untouched.
  * `taken`: another drawing is where this one was. Both stay as they are.
  * `missing`: it isn't in Recently Deleted any more. `photo-lost`: a photo that was kept for it can't be put back, so it
  * stays in Recently Deleted with whatever is left of that photo.
  */
-export type RecoverOutcome = 'restored' | 'copied' | 'taken' | 'missing' | 'photo-lost' | 'changed'
+export type RecoverOutcome = 'restored' | 'copied' | 'diverged' | 'taken' | 'missing' | 'photo-lost' | 'changed'
 
 export type RemoveDeletedTarget = { kind: 'drawing'; item: RecentlyDeletedItem } | { kind: 'unreadable'; key: string }
 export type RemoveDeletedOutcome = 'removed' | 'changed' | 'revoked'
@@ -91,6 +103,8 @@ const nameOf = (key: string) => key.replace(/(\.again)?\.json$/, '')
 export const isSameDeletedKey = (a: string, b: string) => nameOf(a) === nameOf(b)
 
 const lessonOf = (sessionId: string) => sessionId.startsWith(lessonSlotId('')) ? sessionId.slice(lessonSlotId('').length) : undefined
+const isSameArchiveVersion = (live: SavedPracticeSession, stored: SavedPracticeSession) =>
+  Boolean(lessonArchiveParts(stored.sessionId)) && live.createdAt === stored.createdAt && isSameDrawingHere(live, stored)
 
 export function createRecentlyDeleted({ replay, storage, normalize, signature, readCopies, readRecord, listIds, writeVerified, removeRecordVerified, photoFiles, reef }: {
   replay: LibraryReplayStore
@@ -380,6 +394,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     }
     await reef.restore(item, session, reefRecord)
     await remove(keys)
+    returned.delete(nameOf(item.key))
   }
 
   const marksReturnNames = (item: StoredItem) => namesEndingWith(item).map(replay.marksReturnName)
@@ -427,9 +442,9 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
       // An older app's Draw again can re-archive a stale slot copy onto an archive ID held in Recently Deleted.
       // Keep the deletion when Recently Deleted already covers `live` (the kept copy is already durable, so removing
       // `live` first is crash-safe); return to My drawings only when `live` has new marks the deleted copy lacks.
-      if (live && lessonArchiveParts(item.session.sessionId) && live.createdAt === item.session.createdAt && isSameDrawingHere(live, item.session)) {
-        if (keepsEveryMark(item.session, live)) await removeRecordVerified(live.sessionId)
-        else if (keepsEveryMark(live, item.session)) return finishReturn(item)
+      if (live && isSameArchiveVersion(live, item.session)) {
+        if (keepsEveryMark(item.session, live, true)) await removeRecordVerified(live.sessionId)
+        else if (keepsEveryMark(live, item.session, true)) return finishReturn(item)
       }
       // It is gone, or another drawing has the place now.
       const extra = files.filter((file) => file !== item).map(({ key }) => key)
@@ -536,9 +551,9 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
       }
       if (!reused) {
         if (taken.some(({ name }) => name === key)) await replay.removeRecentlyDeleted(key)
+        returned.delete(nameOf(key)) // It is here again, whatever became of it before.
         await replay.publishRecentlyDeleted(key, value)
         cancelled.delete(key)
-        returned.delete(nameOf(key)) // It is here again, whatever became of it before.
       }
     } catch (error) {
       await prune()
@@ -684,14 +699,16 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
       returning = normalize(marks)!
     }
     const lesson = lessonOf(session.sessionId)
-    const occupied = () => lesson === undefined ? 'taken' as const : returnAsCopy(item, returning, lesson, isCurrent, reefRecord)
+    const occupied = (existing?: SavedPracticeSession | null) =>
+      lesson !== undefined ? returnAsCopy(item, returning, lesson, isCurrent, reefRecord)
+        : existing && isSameArchiveVersion(existing, session) ? 'diverged' as const : 'taken' as const
     let live: SavedPracticeSession | null
     try { live = await readRecord(session.sessionId) } catch (error) {
       if (isUnreadableDrawingRecordError(error)) return occupied()
       throw error
     }
     if (!live || signature(live) !== signature(session)) {
-      if (live && holdsWork(live)) return occupied()
+      if (live && holdsWork(live)) return occupied(live)
       if (lesson !== undefined) {
         // Nothing is drawn, but the lesson can still have moved on since.
         const { step } = lessonPlace(parseLessonProgress(await storage.getItem(learningProgressKey)), lesson)
@@ -728,7 +745,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     /** The drawing IDs held in Recently Deleted, without reading or checking photos. Rejects on temporary read failures; corrupt files can't name or restore an ID. */
     async reservedIds() {
       const { items, failedKeys } = await readItems()
-      if (failedKeys.length > 0) throw new Error('A recovery copy could not be read')
+      if (failedKeys.length > 0) throw new TransientRecentlyDeletedReadError()
       const ids = new Set<string>()
       for (const { session, copy } of items) {
         ids.add(session.sessionId)

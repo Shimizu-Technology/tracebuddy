@@ -72,6 +72,7 @@ export function restoreMessage({ session }: RecentlyDeletedItem, outcome: Restor
   if (outcome === 'restored') return { title: `${title} is back`, detail: 'You can find it in My drawings.' }
   if (outcome === 'missing') return { title: `${title} isn’t here anymore`, detail: 'Look in My drawings. It may already be back.' }
   if (outcome === 'copied') return { title: `${title} is back`, detail: 'This lesson was started again, so the older drawing is now a separate picture in My drawings. The lesson hasn’t changed.' }
+  if (outcome === 'diverged') return { title: `Another version of ${title} is in My drawings`, detail: `Each one has marks the other doesn’t, so both are kept. To bring this one back, delete ${title} in My drawings, then restore this one. The one you delete will wait here in Recently Deleted.` }
   if (outcome === 'taken') return { title: `Couldn’t restore ${title}`, detail: 'Look in My drawings. If there’s a newer drawing in its place, delete that drawing, then try restoring this one again.' }
   if (outcome === 'photo-lost') return { title: `Couldn’t restore ${title}`, detail: 'One of its photos is missing or damaged and can’t be put back. The drawing is still in Recently Deleted.' }
   if (outcome === 'unconfirmed') return { title: `Couldn’t finish restoring ${title}`, detail: `Look in My drawings and in Recently Deleted. ${checkSpace}.` }

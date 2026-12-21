@@ -42,6 +42,7 @@ export function serializePreviousWorkIndex(ids: string[]) {
 }
 
 export { isLibraryReplayRepairError } from './libraryReplay'
+export { isTransientRecentlyDeletedReadError } from './recentlyDeleted'
 export { isUnreadableDrawingRecordError, normalizePreviousWorkSession, parsePreviousWorkSession, UnreadableDrawingRecordError } from './previousWorkRecord'
 
 /**

@@ -207,6 +207,7 @@ function mountDrawSession(io: {
         hasDrawingContent: () => true,
         hasDrawingMarks: () => true,
         isLibraryReplayRepairError: () => false,
+        isTransientRecentlyDeletedReadError: () => false,
         registerOpenDrawing: () => () => undefined,
         isUntouchedBlankDrawing: () => false,
         isUntouchedDraft: () => false,
