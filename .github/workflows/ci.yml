@@ -40,6 +40,9 @@ jobs:
       - name: Page finder Swift checks
         if: always()
         run: bash scripts/page-finder-check.sh
+      - name: Page follow Swift checks
+        if: always()
+        run: bash scripts/page-follow-check.sh
 
   validate:
     runs-on: ubuntu-latest

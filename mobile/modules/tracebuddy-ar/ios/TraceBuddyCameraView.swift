@@ -18,6 +18,8 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   let onUprightState = EventDispatcher()
   /// Side fitting's page check only (#117): the rectangles one look saw, as numbers. Never a frame.
   let onPageSighting = EventDispatcher()
+  /// Following the page (#119): each change of a run, as its number and a word. Never a frame.
+  let onFollowState = EventDispatcher()
 
   private static let connectionCheckInterval: TimeInterval = 0.1
   private static let turnSettleInterval: TimeInterval = 0.6
@@ -45,6 +47,9 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
   private let loupe = TraceBuddyLoupe()
   private let upright = TraceBuddyUprightView(frame: .zero)
   private var uprightRecord: TraceBuddyUprightRecord?
+  private var followRecord: TraceBuddyFollowRecord?
+  /// The run asked for now: a change for any other says nothing.
+  private var followSession: Int?
   private var frozen = false
   /// The look the screen asks for, or nil. The finder looks only while frames show, so resigning or going to the
   /// background stops it and lets go of its frame.
@@ -82,6 +87,12 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     addSubview(upright)
     layer.addSublayer(loupe.container)
     upright.onState = { [weak self] state in self?.onUprightState(["state": state.rawValue]) }
+    upright.onFollow = { [weak self] session, phase in
+      guard let self, self.followSession == session else { return }
+      var payload: [String: Any] = ["session": session, "state": phase.name]
+      if case .lost(let why) = phase { payload["reason"] = why.rawValue }
+      self.onFollowState(payload)
+    }
 
     let center = NotificationCenter.default
     center.addObserver(self, selector: #selector(appWillResignActive), name: UIApplication.willResignActiveNotification, object: nil)
@@ -179,9 +190,38 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
 
   /// Framing is a prop of its own and may arrive after this one: the page waits for it rather than being refused.
   private func applyUpright() {
-    guard let record = uprightRecord, fitsPicture else { return upright.setPage(nil, turn: .portrait) }
-    guard let page = record.page, let turn = Self.orientation(named: record.turn) else { return upright.refuse() }
+    guard let record = uprightRecord, fitsPicture else {
+      applyFollow(page: false)
+      return upright.setPage(nil, turn: .portrait)
+    }
+    guard let page = record.page, let turn = Self.orientation(named: record.turn) else {
+      applyFollow(page: false)
+      return upright.refuse()
+    }
     upright.setPage(page, turn: turn)
+    applyFollow(page: true)
+  }
+
+  /// Follow the sheet (#119) on the upright page, or stop with nil. A record that can't be followed is a loss at once:
+  /// the screen hears it, and never a Fish drawn from it.
+  func setFollow(_ record: TraceBuddyFollowRecord?) {
+    followRecord = record
+    applyUpright()
+  }
+
+  /// Only with an upright page on the way: following draws its Fish in the page's own passes.
+  private func applyFollow(page: Bool) {
+    guard page, let record = followRecord else {
+      followSession = nil
+      return upright.setFollow(nil)
+    }
+    followSession = record.session
+    guard let request = record.request else {
+      upright.setFollow(nil)
+      onFollowState(["session": record.session, "state": "lost", "reason": TraceBuddyFollowLoss.invalid.rawValue])
+      return
+    }
+    upright.setFollow(request)
   }
 
   /// Look for the sheet (#117) under this request, or stop with nil.

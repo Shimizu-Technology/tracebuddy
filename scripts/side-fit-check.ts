@@ -36,6 +36,7 @@ import * as uprightGeometryModule from '../mobile/src/features/sideFit/uprightGe
 import * as pageCheckModule from '../mobile/src/features/sideFit/pageCheck'
 import * as pageCheckCopyModule from '../mobile/src/features/sideFit/pageCheckCopy'
 import * as traceModeModule from '../mobile/src/features/sideFit/traceMode'
+import * as followGuideModule from '../mobile/src/features/sideFit/followGuide'
 import * as traceGuardModule from '../mobile/src/features/sideFit/traceGuard'
 import * as traceGuardCopyModule from '../mobile/src/features/sideFit/traceGuardCopy'
 import * as pauseCueLayoutModule from '../mobile/src/features/sideFit/pauseCueLayout'
@@ -1040,17 +1041,18 @@ for (const hand of ['right', 'left'] as const) {
   const props = { native: true, wanted: true, releaseKey: 0, expoRef: { current: null }, nativeRef: { current: null }, onCamera: none,
     onReleased: none, onBlocked: none, onCameraLost: none, onCameraReady: none, onMountError: none }
   const ordinary = runtime.render(PaperCamera as never, props as never) as Element
-  assert.deepEqual(['framing', 'holdFocus', 'loupe', 'upright', 'frozen', 'onUprightState', 'onCameraFrame', 'findPage', 'onPageSighting'].filter((name) => name in ordinary.props), [])
+  assert.deepEqual(['framing', 'holdFocus', 'loupe', 'upright', 'frozen', 'onUprightState', 'onCameraFrame', 'findPage', 'onPageSighting', 'follow', 'onFollowState'].filter((name) => name in ordinary.props), [])
   const frames: unknown[] = []
   const side = runtime.render(PaperCamera as never, { ...props, sideFit: {
     holdFocus: true, loupe: null, upright: null, frozen: true, findPage: 7, onCameraFrame: (frame: unknown) => frames.push(frame), onUprightState: (state: unknown) => frames.push(state),
-    onPageSighting: (sighting: unknown) => frames.push(sighting),
+    onPageSighting: (sighting: unknown) => frames.push(sighting), follow: { session: 2 }, onFollowState: (state: unknown) => frames.push(state),
   } } as never) as Element
   assert.deepEqual([side.props.framing, side.props.holdFocus, side.props.active], ['fit', true, true])
   ;(side.props.onCameraFrame as (event: unknown) => void)({ nativeEvent: 'frame' })
   ;(side.props.onUprightState as (event: unknown) => void)({ nativeEvent: { state: 'showing' } })
   ;(side.props.onPageSighting as (event: unknown) => void)({ nativeEvent: 'sighting' })
-  assert.deepEqual([frames, side.props.frozen, side.props.findPage], [['frame', 'showing', 'sighting'], true, 7])
+  ;(side.props.onFollowState as (event: unknown) => void)({ nativeEvent: 'held' })
+  assert.deepEqual([frames, side.props.frozen, side.props.findPage, side.props.follow], [['frame', 'showing', 'sighting', 'held'], true, 7, { session: 2 }])
 }
 
 // 12. Words. A hand-placed Fish is never said to follow, track or stick, and never called locked: that word and the
@@ -1102,7 +1104,7 @@ for (const hand of ['right', 'left'] as const) {
 
   type Insets = { top: number; right: number; bottom: number; left: number }
   const noInsets: Insets = { top: 0, right: 0, bottom: 0, left: 0 }
-  const open = (draft: SideFitDraft, os: 'web' | 'ios', { live = false, fontScale = 1, insets = noInsets, window = phone, finder = false, isPad = false } = {}) => {
+  const open = (draft: SideFitDraft, os: 'web' | 'ios', { live = false, fontScale = 1, insets = noInsets, window = phone, finder = false, isPad = false, follower = false } = {}) => {
     const runtime = createHookRuntime()
     const calls = { refit: [] as SideFitDraft[], change: [] as SideFitDraft[], alerts: [] as { title: string; buttons: { text: string; onPress?: () => void }[] }[], left: 0, clearAgain: 0, discard: 0, away: 0, opened: [] as unknown[], spoken: [] as (string | null)[] }
     const results = { discard: true, clearAgain: true }
@@ -1164,7 +1166,8 @@ for (const hand of ['right', 'left'] as const) {
       'expo-keep-awake': { activateKeepAwakeAsync: async () => undefined, deactivateKeepAwake: async () => undefined },
       'expo-router': { router: { canGoBack: () => true, back: () => { calls.left += 1 }, replace: () => { calls.left += 1 }, push: () => undefined, navigate: (to: unknown) => { calls.opened.push(to) } }, useIsFocused: () => navigation.focused },
       'react-native-safe-area-context': { useSafeAreaInsets: () => insets },
-      '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { hasTraceBuddySideFit: () => true, hasTraceBuddyPageFinder: () => finder },
+      '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { hasTraceBuddySideFit: () => true, hasTraceBuddyPageFinder: () => finder, hasTraceBuddyPageFollower: () => follower },
+      './followGuide': followGuideModule,
       '../../data/usePictureLine': { usePictureLine: () => ({ status: 'ready', xml: '' }) },
       '../../ui/Text': { Text: 'Text' },
       '../../ui/theme': themeModule,
@@ -1897,7 +1900,7 @@ for (const hand of ['right', 'left'] as const) {
       screen.back()
       assert.deepEqual([screen.calls.change.at(-1)?.step, screen.calls.change.at(-1)?.corners.length], ['find', 0])
       screen = open({ ...placed, step: 'trace' }, 'ios', { live: true, finder: true })
-      assert.equal(found(screen.render(), 'Panel')[0].props.title, 'Keep the paper and phone still', 'a found sheet is not followed yet')
+      assert.equal(found(screen.render(), 'Panel')[0].props.title, 'Keep the paper and phone still', 'a found sheet traced without Looks right, or by a build that can\'t, is never followed')
     }
 
     // In the browser the stand-in reports its own drawn sheet, and says it is a drawing.
@@ -1925,7 +1928,7 @@ for (const hand of ['right', 'left'] as const) {
     const cover = (tree: unknown) => (found(tree, 'FitCamera')[0].props.cover as El | undefined)?.type
     const saying = (tree: unknown, text: string) => found(tree, 'Text', { children: text }).length
     /** Looks right over a live camera, from a fit the grown-up checked. */
-    const lock = (draft: SideFitDraft = four, options: { finder?: boolean; isPad?: boolean; insets?: Insets; window?: { width: number; height: number } } = {}) => {
+    const lock = (draft: SideFitDraft = four, options: { finder?: boolean; isPad?: boolean; insets?: Insets; window?: { width: number; height: number }; follower?: boolean } = {}) => {
       const screen = open({ ...draft, step: 'confirm' }, 'ios', { live: true, ...options })
       side(screen.render()).onUprightState('showing')
       press(screen.render(), 'Looks right')
@@ -2248,6 +2251,147 @@ for (const hand of ['right', 'left'] as const) {
         assert.ok(Math.min(room.width, room.height) >= paperThemeModule.paperTheme.size.badge + themeModule.theme.space.lg * 2, `${where}: room for the lock`)
       }
     }
+
+    // 17. Following a moving page (#119): only a found sheet the grown-up confirmed, traced locked at the qualified
+    //     position and shown upright, by a build that can follow it. The native view then draws the Fish in each frame's
+    //     own pass, so this screen draws none over the moving picture. "Following paper" shows only while following is
+    //     continuous, and a loss, a jump, an invalid fit or a long gap pauses for a grown-up (#215), never on its own.
+    {
+      const mode = traceModeModule
+      type Report = { session: number; state: string; reason?: string }
+      type Moving = { follow: { session: number; corners: number[]; page: number[]; guide: number[][]; fade: number; ink: number[] } | null; onFollowState: (report: Report) => void }
+      const moving = (tree: unknown) => side(tree) as unknown as Moving
+      const camera = (tree: unknown) => found(tree, 'FitCamera')[0].props as { nativeGuide: boolean; guideShown: boolean }
+      const sheet = seeSheet('letter', 'portrait', recommendedPose('right', 'phone', 0.75))
+      const foundFit = sideFitModel.takeFoundPage({ ...newDraft, step: 'find' }, { id: 1, corners: sheet, anchor: sheet, turn: 'portrait', agreeing: 2, seenAt: 0 })
+      const following = (options: Parameters<typeof lock>[1] = {}) => lock(foundFit, { finder: true, follower: true, ...options })
+      const report = (screen: ReturnType<typeof open>, state: string, session = moving(screen.render()).follow?.session ?? 1, reason?: string) => {
+        moving(screen.render()).onFollowState({ session, state, ...(reason ? { reason } : {}) })
+        return screen.render()
+      }
+
+      // Looks right starts run 1 from the fit just checked. No Fish from this screen, and none from the native view until
+      // its first pair shows: the title waits.
+      {
+        const screen = following()
+        let tree = screen.render()
+        const request = moving(tree).follow!
+        const fitted = sideFitModel.fittedCorners(screen.fit.draft, { aspect: 390 / 520, fieldOfView: 71.6, turn: 'portrait' })!
+        assert.deepEqual([request.session, request.corners, request.page, request.fade], [1, fitted.flatMap(({ x, y }) => [x, y]), [215.9, 279.4], screen.fit.draft.fade])
+        assert.deepEqual(request.ink, followGuideModule.inkNumbers(themeModule.theme.colors.ink))
+        assert.deepEqual([camera(tree).nativeGuide, camera(tree).guideShown], [true, false], 'the screen draws no Fish over the moving picture')
+        assert.deepEqual([panelOf(tree).title, saying(tree, mode.followTracingLine), saying(tree, copy.guardTracingLine)], [mode.followWaitTitle, 1, 0])
+        assert.deepEqual([labels(tree), Boolean(badge(tree)), screen.childMode.armed], [['Pause'], true, [true]], 'locked, as any trace at the qualified position')
+
+        // Continuous: "Following paper", and VoiceOver hears the Fish on the paper.
+        tree = report(screen, 'following')
+        assert.deepEqual([panelOf(tree).title, camera(tree).guideShown], [mode.sideFitModeTitle.following, true])
+        // A missed update hides the Fish natively and takes the title away; a fresh pair brings both back on its own.
+        tree = report(screen, 'held')
+        assert.deepEqual([panelOf(tree).title, camera(tree).guideShown, cover(tree), screen.childMode.armed], [mode.followWaitTitle, false, undefined, [true]], 'held: no pause')
+        tree = report(screen, 'following')
+        assert.equal(panelOf(tree).title, mode.sideFitModeTitle.following, 'recovered without a grown-up')
+        // A report about another run says nothing.
+        for (const session of [0, 2]) tree = report(screen, 'lost', session, 'jump')
+        assert.deepEqual([panelOf(tree).title, moving(tree).follow?.session], [mode.sideFitModeTitle.following, 1])
+
+        // A loss: the protected pause, the Fish and the native run gone at once, the lock kept.
+        tree = report(screen, 'lost', 1, 'jump')
+        assert.deepEqual([panelOf(tree).title, cover(tree), labels(tree), Boolean(badge(tree)), screen.childMode.armed], [copy.guardPausedTitle, 'PauseCue', [], true, [true]])
+        assert.deepEqual([moving(tree).follow, side(tree).frozen, camera(tree).nativeGuide], [null, true, false], 'nothing follows, the picture stands still')
+        // Nothing revives it: not a late report, a frame, time, or coming back to the app.
+        report(screen, 'following', 1)
+        side(screen.render()).onCameraFrame({ ...screen.feed.report })
+        screen.timers.advance(60_000)
+        screen.appState.set('active')
+        tree = screen.render()
+        assert.deepEqual([panelOf(tree).title, cover(tree), moving(tree).follow], [copy.guardPausedTitle, 'PauseCue', null], 'never revived')
+
+        // Only the grown-up: Unlock, look for the page again, check it, Looks right. That is run 2, from the new fit.
+        badge(tree)!.onUnlock()
+        tree = lookedAgain(screen)
+        assert.deepEqual([screen.fit.draft.step, screen.fit.draft.corners.length, moving(tree).follow], ['find', 0, null], 'the sheet is looked for again')
+        screen.fit.draft = { ...foundFit, step: 'confirm' }
+        side(screen.render()).onUprightState('showing')
+        press(screen.render(), 'Looks right')
+        tree = follow(screen)
+        assert.deepEqual([moving(tree).follow?.session, panelOf(tree).title, screen.childMode.armed.at(-1)], [2, mode.followWaitTitle, true])
+        tree = report(screen, 'following', 1)
+        assert.equal(panelOf(tree).title, mode.followWaitTitle, 'run 1 says nothing about run 2')
+      }
+
+      // Every way following can end needs a grown-up: a loss, an invalid fit, a jump, a long gap, no start, or a state
+      // this app can't read.
+      for (const [state, reason] of [['lost', 'loss'], ['lost', 'invalid'], ['lost', 'jump'], ['lost', 'gap'], ['lost', 'start'], ['frozen', undefined]] as const) {
+        const screen = following()
+        if (state === 'lost') report(screen, 'following')
+        const tree = report(screen, state, 1, reason)
+        assert.deepEqual([panelOf(tree).title, cover(tree), moving(tree).follow], [copy.guardPausedTitle, 'PauseCue', null], `${state} ${reason ?? ''}`)
+      }
+
+      // The child's Pause and every other interruption end the run too, and nothing old shows on the way back.
+      for (const [name, away, back] of [
+        ['Pause', (screen: ReturnType<typeof open>) => press(screen.render(), 'Pause'), () => undefined],
+        ['the background', (screen: ReturnType<typeof open>) => screen.appState.set('background'), (screen: ReturnType<typeof open>) => screen.appState.set('active')],
+        ['a turn', (screen: ReturnType<typeof open>) => side(screen.render()).onCameraFrame({ ...screen.feed.report, turn: 'landscapeLeft' }),
+          (screen: ReturnType<typeof open>) => side(screen.render()).onCameraFrame({ ...screen.feed.report, turn: 'portrait' })],
+        ['another screen', (screen: ReturnType<typeof open>) => { screen.navigation.focused = false }, (screen: ReturnType<typeof open>) => { screen.navigation.focused = true }],
+      ] as const) {
+        const screen = following()
+        report(screen, 'following')
+        away(screen)
+        screen.render()
+        back(screen)
+        let tree = screen.render()
+        assert.deepEqual([panelOf(tree).title, cover(tree), moving(tree).follow, camera(tree).nativeGuide], [copy.guardPausedTitle, 'PauseCue', null, false], name)
+        tree = report(screen, 'following', 1)
+        assert.equal(panelOf(tree).title, copy.guardPausedTitle, `${name}: a late report changes nothing`)
+      }
+
+      // Never followed: a fit by hand, a build that can't, a position the research hasn't qualified, or Angled.
+      for (const [name, draft, options] of [
+        ['by hand', four, { finder: true, follower: true }],
+        ['an older build', foundFit, { finder: true, follower: false }],
+        ['iPad', foundFit, { finder: true, follower: true, isPad: true }],
+        ['Angled', { ...foundFit, view: 'angled' as const }, { finder: true, follower: true }],
+      ] as const) {
+        const screen = lock(draft, options)
+        const tree = screen.render()
+        assert.deepEqual([moving(tree).follow, camera(tree).nativeGuide, panelOf(tree).title], [null, false, mode.sideFitModeTitle.fixed], name)
+        assert.equal(saying(tree, mode.followTracingLine), 0, `${name}: still asks to keep the paper still`)
+      }
+
+      // UX-02 while following, at 390 and 1280 points, both ways round and at the largest text: Pause and the lock come
+      // first in every state, with room for the lock.
+      for (const window of [{ width: 390, height: 844 }, { width: 844, height: 390 }, { width: 1280, height: 800 }, { width: 800, height: 1280 }]) {
+        for (const fontScale of [1, 3]) {
+          const screen = following()
+          Object.assign(screen.size, window, { fontScale })
+          const where = `${window.width}×${window.height} at ${fontScale}×`
+          const large = fontScale >= themeModule.theme.layout.stackedHeaderFontScale
+          for (const state of ['starting', 'following', 'held']) {
+            const tree = state === 'starting' ? screen.render() : report(screen, state)
+            const panel = panelOf(tree)
+            assert.deepEqual([panel.largeText, panel.actionsFirst, found(panel.footer, 'Action', { label: 'Pause' }).length, found(panel.footer, 'LockBadge').length],
+              [large, true, 1, 1], `${where}, ${state}`)
+            assert.equal(camera(tree).guideShown, state === 'following', `${where}, ${state}: VoiceOver hears the Fish only while it shows`)
+          }
+          const tree = report(screen, 'lost', 1, 'gap')
+          assert.deepEqual([panelOf(tree).largeText, panelOf(tree).spoken, cover(tree), found(panelOf(tree).footer, 'LockBadge').length], [large, copy.pauseCue, 'PauseCue', 1], `${where}: lost`)
+        }
+      }
+
+      // UX-05: Back, Close and the swipes stay refused while following; reopening never brings a followed fit back.
+      {
+        const screen = following()
+        report(screen, 'following')
+        assert.equal(screen.back(), true)
+        const tree = screen.render()
+        assert.deepEqual([screen.calls.left, saying(tree, copy.guardBlocked), panelOf(tree).title], [0, 1, mode.sideFitModeTitle.following], 'Back')
+        const stored = sideFitModel.parseDraft(sideFitModel.serializeDraft({ ...screen.fit.draft, step: 'trace' }))!
+        assert.deepEqual([stored.step, stored.corners.length], ['find', 0], 'reopened: looked for again')
+      }
+    }
   }
 }
 
@@ -2375,21 +2519,22 @@ for (const hand of ['right', 'left'] as const) {
     './sideFitGeometry': sideFitGeometryModule,
     './sideFitModel': sideFitModel,
   }))
-  const shown = (step: SideFitDraft['step'], cover?: unknown) => {
+  const shown = (step: SideFitDraft['step'], cover?: unknown, native: { nativeGuide?: boolean; guideShown?: boolean } = {}) => {
     const view = { width: 390, height: 520 }
     const seen = { frame: sideFitGeometryModule.frameRect(view, 0.75, 'fit'), optics: { aspect: 0.75, fieldOfView: 71.6, turn: 'portrait' as const } }
     const corners = seeSheet('letter', 'portrait', recommendedPose('right', 'phone', 0.75))
     const tree = runtime.render(() => FitCamera({
       view, origin: { x: 0, y: 0 }, seen, standIn: false, draft: { ...mark(good), step }, outlines: [], flagged: null, drag: null, upright: null,
       paused: false, topInset: 0, found: { corners, near: corners[3], far: corners[0] }, onDrag: () => undefined, onCorner: () => undefined,
-      children: { type: 'PaperCamera', props: {} }, cover: cover as never,
+      children: { type: 'PaperCamera', props: {} }, cover: cover as never, ...native,
     })) as unknown as El
     const types: unknown[] = []
     const walk = (node: unknown) => {
       if (Array.isArray(node)) return node.forEach(walk)
       if (!node || typeof node !== 'object' || !('props' in node)) return
-      types.push((node as El).type)
-      Object.values((node as El).props).forEach(walk)
+      const { type, props } = node as El
+      types.push(props.accessibilityLabel ? `${String(type)}: ${String(props.accessibilityLabel)}` : type)
+      Object.values(props).forEach(walk)
     }
     walk(tree)
     return types
@@ -2398,6 +2543,14 @@ for (const hand of ['right', 'left'] as const) {
   assert.ok(find.includes('FoundPage') && !find.includes('PageGuide'), 'the page check: the found sheet, and no Fish')
   for (const step of ['confirm', 'trace'] as const) assert.ok(shown(step).includes('PageGuide'), `${step}: the Fish`)
   assert.ok(!shown('mark').includes('PageGuide'), 'marking: no Fish')
+  // #119: while the native view follows the page it draws the Fish in each frame's own pass, so nothing here draws one
+  // over the moving picture. VoiceOver still hears it, only while it is on the page.
+  for (const guideShown of [false, true]) {
+    const types = shown('trace', undefined, { nativeGuide: true, guideShown })
+    assert.ok(!types.includes('PageGuide'), 'no Fish from the screen')
+    assert.equal(types.filter((type) => type === 'View: Fish lines on the paper').length, guideShown ? 1 : 0, `VoiceOver, ${guideShown ? 'shown' : 'hidden'}`)
+  }
+  assert.ok(!shown('trace', undefined, { guideShown: true }).includes('View: Fish lines on the paper'), 'a fixed page: PageGuide speaks for itself')
   // #118: behind the protected pause's cover, only the camera itself and the cover, on every step.
   for (const step of ['find', 'mark', 'confirm', 'trace'] as const) {
     assert.deepEqual(shown(step, { type: 'PauseCue', props: {} }), ['View', 'PaperCamera', 'PauseCue'], `${step} behind the pause`)
@@ -2638,9 +2791,9 @@ for (const os of ['web', 'ios'] as const) {
   assert.equal(sideFitModel.parseDraft(JSON.stringify({ version: 1, ...four, source: undefined }))!.source, 'manual', 'fits from before #117 were by hand')
   assert.equal(sideFitModel.parseDraft(sideFitModel.serializeDraft({ ...findStep, hand: 'left' }))!.step, 'find')
 
-  // Three ways the guide stays put, kept apart. Following needs everything at once, and doesn't exist yet.
+  // Three ways the guide stays put, kept apart. Following (#119) needs everything at once.
   const { sideFitMode, sideFitModeTitle, followsPaper } = traceModeModule
-  assert.equal(followsPaper, false, 'following the paper is p4.03')
+  assert.equal(followsPaper, true, 'following the paper is built (p4.03), where the build, position and fit allow it')
   for (const source of ['manual', 'found'] as const) {
     for (const step of ['find', 'mark', 'confirm', 'trace'] as const) {
       for (const current of [false, true]) {
@@ -2649,7 +2802,7 @@ for (const os of ['web', 'ios'] as const) {
           assert.equal(sideFitMode({ step, source }, { current }, follows), expected, `${source} ${step} ${current} ${follows}`)
         }
       }
-      assert.equal(sideFitMode({ step, source }, { current: true }), 'fixed', 'today, never following')
+      assert.equal(sideFitMode({ step, source }, { current: true }), source === 'found' && step === 'trace' ? 'following' : 'fixed', 'only a found sheet being traced')
     }
   }
   assert.deepEqual(sideFitModeTitle, { fixed: 'Keep the paper and phone still', following: 'Following paper' })
@@ -2900,6 +3053,77 @@ for (const os of ['web', 'ios'] as const) {
     assert.deepEqual([options.at(-1)?.gestureEnabled, childModeState.has(owner)], [swipes ?? true, false], `swipes after Unlock: ${swipes ?? 'default'}`)
   }
   assert.match(readFileSync(new URL('../mobile/app/_layout.tsx', import.meta.url), 'utf8'), /name="side-fit" options=\{\{ gestureEnabled: false \}\}/)
+}
+
+// 18. Following a moving page (#119), as rules: who follows, what a native report changes, and the numbers that cross
+//     the bridge. The timing rules themselves live in the native view and are checked there (PageFollowCheck.swift).
+{
+  const { followsFit, readFollow, startRun, followLost, endsRun, continuous, tracingTitle, sideFitModeTitle, followWaitTitle } = traceModeModule
+  const found = { step: 'trace' as const, source: 'found' as const }
+  const all = { draft: found, tracing: true, upright: true, build: true }
+  assert.equal(followsFit(all), true, 'everything at once')
+  for (const [name, change] of [
+    ['by hand', { draft: { ...found, source: 'manual' as const } }], ['before tracing', { draft: { ...found, step: 'confirm' as const } }],
+    ['unlocked', { tracing: false }], ['Angled or no live page', { upright: false }], ['an older build or the stand-in', { build: false }],
+  ] as const) {
+    assert.equal(followsFit({ ...all, ...change }), false, name)
+  }
+  // A run moves only on reports about itself; nothing comes back from a loss; a state it can't read ends it.
+  const run = startRun(4)
+  assert.deepEqual(run, { session: 4, state: 'starting' })
+  assert.equal(readFollow(null, { session: 4, state: 'following' }), null)
+  assert.equal(readFollow(run, { session: 3, state: 'lost' }), run, 'another run')
+  assert.equal(readFollow(run, { session: 4, state: 'starting' }), run, 'no change')
+  const on = readFollow(run, { session: 4, state: 'following' })!
+  assert.deepEqual([on.state, continuous(on), continuous(readFollow(on, { session: 4, state: 'held' }))], ['following', true, false])
+  const over = readFollow(on, { session: 4, state: 'lost', reason: 'jump' })
+  assert.deepEqual([followLost(over), readFollow(over, { session: 4, state: 'following' })], [true, over], 'lost is final')
+  assert.equal(readFollow(on, { session: 4, state: 'sideways' as never })!.state, 'lost', 'a state this app can\'t read')
+  assert.deepEqual([endsRun({ session: 1, state: 'lost' }), endsRun({ session: 1, state: 'held' }), endsRun({ session: 1, state: 'x' as never })], [true, false, true])
+  assert.deepEqual([tracingTitle(null, false), tracingTitle(on, false), tracingTitle(run, true), tracingTitle(on, true), tracingTitle(null, true)],
+    [sideFitModeTitle.fixed, sideFitModeTitle.fixed, followWaitTitle, sideFitModeTitle.following, followWaitTitle])
+
+  // The Fish the native view draws is the one PageGuide lays on the upright page: the same centred square of line art,
+  // as outlines 0 to 1 across and down the page, for the real Fish.
+  const { followRequest, guideNumbers, inkNumbers } = followGuideModule
+  const outlines = readOutlines(readFileSync(new URL('../shared/art/simple/fish/line.svg', import.meta.url), 'utf8'))
+  const page = pageSize('letter', 'portrait')
+  const rect = uprightPage(page, { width: 390, height: 443 })
+  const art = fitArt(page)
+  const numbers = guideNumbers(outlines, page)
+  assert.equal(numbers.length, outlines.length, 'one list per path')
+  let points = 0
+  numbers.forEach((path, index) => {
+    const kept = outlines[index].filter((outline) => outline.length >= 3)
+    let at = 0
+    for (const outline of kept) {
+      assert.equal(path[at], outline.length)
+      outline.forEach((point, which) => {
+        const onPage = { x: (page.width - art.width) / 2 + point.x * art.width, y: (page.height - art.height) / 2 + point.y * art.height }
+        const drawn = pageToUpright(onPage, page, rect)
+        const native = frameToView({ x: path[at + 1 + which * 2], y: path[at + 2 + which * 2] }, rect)
+        nearPoint(native, drawn, 1e-9, `path ${index + 1}, point ${which + 1}: where PageGuide draws it`)
+        assert.ok(path[at + 1 + which * 2] > 0 && path[at + 1 + which * 2] < 1 && path[at + 2 + which * 2] > 0 && path[at + 2 + which * 2] < 1, 'on the page')
+        points += 1
+      })
+      at += 1 + outline.length * 2
+    }
+    assert.equal(at, path.length)
+  })
+  assert.ok(points > 100, `the whole Fish: ${points} points`)
+  assert.deepEqual(inkNumbers('#ff8000'), [1, 128 / 255, 0])
+  assert.throws(() => inkNumbers('red'))
+  const request = followRequest({ session: 3, corners: good, size: 'a4', orientation: 'landscape', outlines, fade: 0.6, ink: '#000000' })
+  assert.deepEqual([request.session, request.corners, request.page, request.fade, request.ink], [3, good.flatMap(({ x, y }) => [x, y]), [297, 210], 0.6, [0, 0, 0]])
+  // Only numbers cross: no picture, no file, no text beyond the run's own word.
+  assert.ok(JSON.stringify(request).match(/^[[\]{}",:.\-\deE a-z]*$/), 'numbers only')
+
+  // The native side's limits, named once (TraceBuddyPageFollow.swift), are the spec's.
+  const swift = readFileSync(new URL('../mobile/modules/tracebuddy-ar/ios/TraceBuddyPageFollow.swift', import.meta.url), 'utf8')
+  for (const [name, value] of [['targetHz', '30.0'], ['maxAgeMs', '100.0'], ['missMs', '1.5 * 1000 / targetHz'], ['selfRecoveryMs', '75.0'], ['jumpMm', '3.0']]) {
+    assert.match(swift, new RegExp(`static let ${name} = ${value.replace(/[.*/]/g, '\\$&')}\n`), name)
+  }
+  assert.equal(swift.match(/75/g)?.length, 1, 'the recovery limit is written once, in its one constant')
 }
 
 console.log('Side fit checks passed')

@@ -56,6 +56,8 @@ final class TraceBuddyUprightView: UIView {
 
   /// The state for the page that is asked for now. Never called while none is.
   var onState: ((State) -> Void)?
+  /// Following the page (#119): each change for the run it names.
+  var onFollow: ((Int, TraceBuddyFollowPhase) -> Void)?
   var feed: TraceBuddyUprightFeed { pipeline.feed }
 
   private static let watchInterval: TimeInterval = 0.5
@@ -103,7 +105,15 @@ final class TraceBuddyUprightView: UIView {
 
   override func didMoveToWindow() {
     super.didMoveToWindow()
+    // A followed pass is expected on the screen's next refresh (#119).
+    let rate = Double(max(1, window?.screen.maximumFramesPerSecond ?? 60))
+    pipeline.setRefresh(nanoseconds: UInt64(1e9 / rate))
     place()
+  }
+
+  /// Follow the sheet as it moves (#119), or stop with nil. The Fish is then drawn here, in each frame's own pass.
+  func setFollow(_ request: TraceBuddyFollowRequest?) {
+    pipeline.follow(request)
   }
 
   /// The page to show, or nil for the preview. A failed page is tried again only after nil.
@@ -221,6 +231,8 @@ final class TraceBuddyUprightView: UIView {
     case .failed(let ticket):
       guard ticket == showing, page != nil, state != .failed else { return }
       fail()
+    case .follow(let session, let phase):
+      onFollow?(session, phase)
     }
   }
 

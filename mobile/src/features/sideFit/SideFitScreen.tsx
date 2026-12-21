@@ -6,8 +6,8 @@ import { router, useIsFocused } from 'expo-router'
 import { StatusBar } from 'expo-status-bar'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
-import { hasTraceBuddyPageFinder, hasTraceBuddySideFit } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
-import type { NativeCameraFrame, TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
+import { hasTraceBuddyPageFinder, hasTraceBuddyPageFollower, hasTraceBuddySideFit } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
+import type { NativeCameraFrame, NativeFollowState, TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
 import { resolvePicture } from '../../data/catalog'
 import { usePictureLine } from '../../data/usePictureLine'
 import { Text } from '../../ui/Text'
@@ -20,6 +20,7 @@ import { useCameraAccess } from '../paper/useCameraAccess'
 import { useChildModeGuard } from '../paper/useChildModeGuard'
 import { FitCamera } from './FitCamera'
 import type { Drag } from './FitCamera'
+import { followRequest } from './followGuide'
 import { allTicked, deferral, nearFarPoints, noTicks, pageFinding } from './pageCheck'
 import type { PageTicks, Placement } from './pageCheck'
 import { deferralCopy, pageCheckTitle, pageFoundLine, pageLooking, pageProblemCopy, tickLabels } from './pageCheckCopy'
@@ -35,7 +36,8 @@ import { PauseCue } from './PauseCue'
 import { childMode, guardAfter, hidesGuide, interrupted, protects } from './traceGuard'
 import type { GuardEvent, TraceGuard } from './traceGuard'
 import { backToPause, guardBlocked, guardPausedLine, guardPausedTitle, guardTracingLine, pauseCue, unlockLine } from './traceGuardCopy'
-import { sideFitMode, sideFitModeTitle } from './traceMode'
+import { continuous, endsRun, followsFit, followTracingLine, readFollow, sideFitMode, sideFitModeTitle, startRun, tracingTitle } from './traceMode'
+import type { FollowRun } from './traceMode'
 import { unitToFrame, uprightPage } from './uprightGeometry'
 import { useFitReport } from './useFitReport'
 import { usePageCheck } from './usePageCheck'
@@ -111,6 +113,11 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   // lives, so nothing ticked for one look can count for another.
   const [confirming, setConfirming] = useState<Confirming>(notConfirming)
   const [pageFinder] = useState(() => Platform.OS === 'ios' && hasTraceBuddyPageFinder())
+  const [pageFollower] = useState(() => Platform.OS === 'ios' && hasTraceBuddyPageFollower())
+  // Moving with the paper (#119): one run per Looks right, numbered so a report about an earlier run says nothing. Set
+  // with the guard, in the handler that starts tracing.
+  const [run, setRun] = useState<FollowRun | null>(null)
+  const runs = useRef(0)
   const focused = useIsFocused()
   // Who may change the trace (#118, traceGuard.ts). Set in the handler that changes it, with child mode armed or
   // disarmed in the same step, so nothing unprotected shows for a frame. The ref answers handlers that run before the
@@ -129,6 +136,13 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     if (childMode(next) !== childMode(before)) setChildMode(childMode(next))
     setBlocked(false)
     setGuard(next)
+    // Every Looks right that locks starts a new run from the fit just checked; nothing carries over from an earlier one.
+    if (next === 'tracing') {
+      runs.current += 1
+      setRun(startRun(runs.current))
+    } else {
+      setRun(null)
+    }
   }, [setChildMode])
   const interrupt = useCallback(() => moveGuard({ type: 'interrupt' }), [moveGuard])
   // A call, Control Center, the Home screen or a lock of the phone: the picture can't be trusted while it was away.
@@ -230,6 +244,22 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     return transform && turn ? { ...uprightRect, transform, turn } : null
   }, [fitted, turn, uprightOn, uprightRect])
   const frozen = (paused && step === 'trace') || hidesGuide(guard)
+  // Only a found sheet, locked at the qualified position and shown upright by a build that can, moves with the paper.
+  // The native view then draws the Fish in each frame's own pass, and this screen draws none.
+  const moving = followsFit({ draft, tracing: guard === 'tracing', upright: uprightOn && !standIn, build: pageFollower && !standIn })
+  const session = moving ? run?.session : undefined
+  const nativeFollow = useMemo(
+    () => (session !== undefined && fitted && outlines
+      ? followRequest({ session, corners: fitted, size: draft.size, orientation: draft.orientation, outlines, fade: draft.fade, ink: theme.colors.ink })
+      : null),
+    [draft.fade, draft.orientation, draft.size, fitted, outlines, session],
+  )
+  /** What the native view says about the run. A loss pauses for a grown-up, like any other doubt (traceGuard.ts). */
+  const onFollowState = useCallback((report: NativeFollowState) => {
+    if (guardNow.current !== 'tracing' || report.session !== runs.current) return
+    setRun((current) => readFollow(current, report))
+    if (endsRun(report)) interrupt()
+  }, [interrupt])
   const announced = toggled?.step === step && fitted ? toggled.view : null
   useSpoken(announced === 'upright' && status === 'showing' ? 'Showing the upright page' : announced === 'angled' && status === 'off' ? 'Showing the angled view' : null)
 
@@ -487,7 +517,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     <View style={[styles.split, beside ? styles.beside : null, { paddingTop: beside ? 0 : insets.top, paddingLeft: beside ? insets.left : 0 }]}>
       <StatusBar style="light" animated />
       <FitCamera view={view} origin={{ x: beside ? insets.left : 0, y: beside ? 0 : insets.top }} seen={seen} standIn={standIn} draft={draft}
-        outlines={outlines} flagged={flagged} drag={drag} found={placement && nearFar ? { corners: placement.corners, ...nearFar } : null} upright={uprightOn ? { page: uprightRect, showing: status === 'showing' } : null} paused={frozen} topInset={topInset}
+        outlines={outlines} flagged={flagged} drag={drag} nativeGuide={nativeFollow !== null} guideShown={continuous(run)} found={placement && nearFar ? { corners: placement.corners, ...nearFar } : null} upright={uprightOn ? { page: uprightRect, showing: status === 'showing' } : null} paused={frozen} topInset={topInset}
         onDrag={setDrag} onCorner={placeCorner} cover={hidesGuide(guard) ? <PauseCue view={view} fontScale={window.fontScale} topInset={topInset} /> : undefined}>
         {!standIn && camera.cameraOn ? (
           <PaperCamera
@@ -511,7 +541,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             onMountError={camera.onMountError}
             sideFit={{
               holdFocus: !finding && (draft.corners.length > 0 || drag !== null), loupe: nativeLoupe, upright: nativeUpright, frozen, findPage: page.findPage,
-              onCameraFrame: cameraFrame, onUprightState, onPageSighting: page.onPageSighting,
+              onCameraFrame: cameraFrame, onUprightState, onPageSighting: page.onPageSighting, follow: nativeFollow, onFollowState,
             }}
           />
         ) : null}
@@ -521,7 +551,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
       </FitCamera>
       <View style={{ width: panel.width, height: panel.height }}>
         {guard === 'tracing' ? (
-          <Panel title={sideFitModeTitle[sideFitMode(draft, { current: false })]} largeText={largeText} actionsFirst padding={padding}
+          <Panel title={tracingTitle(run, moving)} largeText={largeText} actionsFirst padding={padding}
             footer={(
               <>
                 <Action label="Pause" onPress={() => moveGuard({ type: 'pause' })} />
@@ -529,7 +559,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
               </>
             )}>
             {blocked ? <Text>{guardBlocked}</Text> : null}
-            <Text>{guardTracingLine}</Text>
+            <Text>{moving ? followTracingLine : guardTracingLine}</Text>
           </Panel>
         ) : guard === 'paused' ? (
           <Panel title={guardPausedTitle} spoken={pauseCue} largeText={largeText} actionsFirst padding={padding} footer={<LockBadge onUnlock={unlock} unlockLine={unlockLine} />}>

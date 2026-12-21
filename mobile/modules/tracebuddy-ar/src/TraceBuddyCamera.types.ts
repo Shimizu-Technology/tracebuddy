@@ -77,6 +77,32 @@ export type NativePageSighting = {
   ageMs: number;
 };
 
+/**
+ * Follow the sheet as it moves (#119), from the fit the grown-up confirmed. Numbers only. The native view then draws
+ * the Fish itself, in each frame's own pass, laid through the corners fit to that same frame.
+ */
+export type NativeFollow = {
+  /** One run, from Looks right to a pause or a loss. A report names the run it is about. */
+  session: number;
+  /** x0, y0 … x3, y3: the confirmed fit, clockwise from the page's top left, 0 to 1 down the whole picture. */
+  corners: readonly number[];
+  /** The sheet's width and height in millimetres. */
+  page: readonly number[];
+  /** The Fish's outlines on the page, 0 to 1: per path, each outline's point count, then its x and y pairs. */
+  guide: readonly (readonly number[])[];
+  fade: number;
+  /** Red, green and blue, 0 to 1. */
+  ink: readonly number[];
+};
+
+/**
+ * - starting: no pair shown yet, so no Fish.
+ * - following: the last pair was shown on time; the Fish is on the page.
+ * - held: an update was missed; the Fish is hidden, and only a fresh pair before the recovery limit shows it again.
+ * - lost: over until a grown-up checks the page (`reason`: loss, invalid, jump, gap or start).
+ */
+export type NativeFollowState = { session: number; state: 'starting' | 'following' | 'held' | 'lost'; reason?: string };
+
 export type NativeCameraPhoto = { uri: string; width: number; height: number };
 
 export type TraceBuddyCameraHandle = {
@@ -114,6 +140,9 @@ export type TraceBuddyCameraViewProps = {
   /** With framing 'fit': look for the sheet under this request, or nil to stop (#117). */
   findPage?: number | null;
   onPageSighting?: (event: { nativeEvent: NativePageSighting }) => void;
+  /** With `upright` only: follow the sheet (#119), or null to keep the page where it was fit. */
+  follow?: NativeFollow | null;
+  onFollowState?: (event: { nativeEvent: NativeFollowState }) => void;
   /** Only while `upright` is set. */
   onUprightState?: (event: { nativeEvent: { state: NativeUprightState } }) => void;
   onCameraFrame?: (event: { nativeEvent: NativeCameraFrame }) => void;
