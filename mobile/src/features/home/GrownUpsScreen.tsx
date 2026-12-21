@@ -17,8 +17,10 @@ import { LockIcon } from '../../ui/icons'
 import { PageHeader } from '../../ui/PageHeader'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
+import { reefEnabled, reefPaperEnabled } from '../../devKit'
 import { ArtistChoice } from './ArtistChoice'
 import { ClearLocalWork, LocalClearProgress } from './ClearLocalWork'
+import { grownUpPrivacyNotes, privacyNotesHeading } from './privacyNotes'
 import { useClearConfirmation } from './useClearConfirmation'
 
 export default function GrownUpsScreen() {
@@ -133,6 +135,12 @@ export default function GrownUpsScreen() {
               {(fileChoice === 'choosing' || selection) && <Button label={fileChoice === 'choosing' ? 'Cancel file choice' : 'Clear selection'} target="adult"
                 variant="quiet" onPress={discardSelection} />}
               {fileProblem ? <Text accessibilityLiveRegion="polite">{fileProblem}</Text> : null}
+            </View>
+          )}
+          {Platform.OS !== 'web' && (
+            <View style={styles.section}>
+              <Text variant="heading" accessibilityRole="header">{privacyNotesHeading}</Text>
+              {grownUpPrivacyNotes({ reef: reefEnabled, paper: reefPaperEnabled }).map((note) => <Text key={note} tone="muted">{note}</Text>)}
             </View>
           )}
           <View style={styles.section}>

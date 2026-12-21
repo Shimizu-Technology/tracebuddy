@@ -47,8 +47,38 @@ In the web app, deleting work removes its saved session. In the iPhone, iPad and
 
 What takes a drawing out of Recently Deleted depends on the app's interface:
 
-- **2.0 interface:** a grown-up can restore or permanently remove one drawing. They can also remove an unreadable recovery file. An older backup may contain a copy that can come back if a grown-up confirms restoring that backup after removal.
+- **2.0 interface:** a grown-up opens Recently Deleted in Grown-ups. They can restore a drawing or permanently remove it. They can also remove an unreadable recovery file. An older backup may contain a copy that can come back if a grown-up confirms restoring that backup after removal.
 - **1.x interface:** a grown-up has the same Recently Deleted choices. Clear local work also removes everything in Recently Deleted along with other local work.
+
+### Lessons, Draw again and recovery
+
+Lesson progress stays on the device with the lesson's drawing. Draw again keeps the finished picture in My drawings and starts the lesson again at the first step. If a lesson drawing in Recently Deleted is restored after the lesson started again or moved on, it comes back as one separate picture in My drawings. The lesson keeps its newer drawing and step. Trying the restore again after an interruption never makes a second copy.
+
+### Drawing backups (iPhone, iPad and Android)
+
+In Grown-ups, a grown-up can hold Back up drawings and confirm. The app makes one backup file with saved drawings, the photos used in them that are still available, lesson progress and favorites, and opens the system share sheet. Drawings in Recently Deleted are left out. The file is not encrypted. Once it is handed to the share sheet, the grown-up decides where it goes; it can leave the device if it is sent to someone or saved to a synced folder such as iCloud Drive or Google Drive. TraceBuddy can't change or delete that file later.
+
+Restoring starts with a file the grown-up chooses, a review of what it holds, a hold and a final decision. Restoring adds drawings to TraceBuddy on this device and leaves the original file where it was. A drawing removed for good can come back if an older backup still has it. A drawing that is in Recently Deleted on this device is skipped, and the app says so. Restoring the same file twice does not add a second copy.
+
+### Clear all local work (2.0 interface)
+
+In Grown-ups, after the grown-up check and two confirmations, Clear all removes TraceBuddy's drawings, photos, words, setup, preferences, Recently Deleted and repair items, previews and the reef on this device. It can't be undone. It also cancels any backup, share, print or Save to Photos that is still waiting for approval.
+
+Clear all has limits:
+
+- Copies already saved to Photos, backup files, shared files and prints stay where they went. A share sheet that is still open may lose access to TraceBuddy's copy.
+- Device backups such as iCloud or Google backups follow the device's settings.
+- Camera and Photos permissions stay the same.
+- If the app can't remove every cached photo preview, it says so. Deleting the app removes that cache.
+- If the device refuses to erase some repair files, the app moves them out of reach, tries again on later launches and says so.
+
+If the app closes during Clear all, it holds local work until the clear finishes the next time it opens.
+
+### Reef and paper review (internal builds only)
+
+The reef and paper review are trials. They are off in production builds and on only in internal builds that turn them on. The reef keeps a reference to up to two saved drawings on the device; it holds no extra copy of the picture. Clear all empties it.
+
+Paper review lets a grown-up photograph a paper drawing and check a crop of the page. Taking the photo needs a deliberate hold and the grown-up question, and the crop needs a second grown-up decision. The photo and its previews stay in memory in native code. They are not saved to the device, Photos or TraceBuddy's storage. Retake, cancel, finishing, leaving the app or an interruption erases them.
 
 ## Permissions
 

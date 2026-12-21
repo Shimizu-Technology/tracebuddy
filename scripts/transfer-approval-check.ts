@@ -3,6 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 import { mock } from 'node:test'
 import * as localClearAdmission from '../mobile/src/data/localClearAdmission'
+import * as privacyNotes from '../mobile/src/features/home/privacyNotes'
 
 const baseline = process.argv[2]
 const read = (path: string) => baseline
@@ -783,6 +784,8 @@ await round2('the native backup hook keeps the write and receipt across a Grown-
     '../../data/artistLevel': { readArtistLevel: async () => null },
     '../../data/localClear': { localClearState: () => ({ phase: 'ready' }), runLocalClear: async () => { clears += 1 } },
     './ClearLocalWork': { ClearLocalWork: 'ClearLocalWork' },
+    './privacyNotes': privacyNotes,
+    '../../devKit': { reefEnabled: false, reefPaperEnabled: false },
     './useClearConfirmation': { useClearConfirmation },
     '../../data/drawingBackup': { pickDrawingBackup: async (isCurrent: () => boolean) => {
       opened += 1
@@ -803,6 +806,15 @@ await round2('the native backup hook keeps the write and receipt across a Grown-
   activate('Open grown-up settings', 'onConfirm')
   assert.ok(elements(runtime.render(GrownUpsScreen)).some(({ props }) =>
     props.children === 'Bring back a drawing that was deleted or started over, or remove it for good.'))
+  assert.ok(elements(runtime.render(GrownUpsScreen)).some(({ props }) => props.children === 'Where drawings are kept'))
+  const reefNote = 'The reef shows drawings already saved here. Clear all empties it too.'
+  const paperNote = 'A paper drawing photo for the reef stays in memory and is erased when the review ends.'
+  assert.deepEqual(privacyNotes.grownUpPrivacyNotes({ reef: true, paper: true }).slice(-2), [reefNote, paperNote])
+  assert.equal(privacyNotes.grownUpPrivacyNotes({ reef: true, paper: false }).at(-1), reefNote)
+  assert.equal(privacyNotes.grownUpPrivacyNotes({ reef: false, paper: true }).some((note) => note.includes('reef')), false)
+  for (const note of privacyNotes.grownUpPrivacyNotes({ reef: false, paper: false })) {
+    assert.ok(elements(runtime.render(GrownUpsScreen)).some(({ props }) => props.children === note), note)
+  }
   activate('Choose backup file', 'onPress')
   activate('Cancel file choice', 'onPress')
   assert.equal(control('Choose backup file').disabled, true)
