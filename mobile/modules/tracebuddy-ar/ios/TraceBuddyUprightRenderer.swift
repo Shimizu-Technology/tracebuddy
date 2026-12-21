@@ -175,6 +175,36 @@ final class TraceBuddyUprightRenderer: @unchecked Sendable {
     return true
   }
 
+  /// `picture` drawn through `page` into a page of its own, the size of `width` by `height`, readable by the processor
+  /// if `readable` (#218 review). Waits for the GPU: it runs only at a run's start or end, never per frame. Nil if it
+  /// couldn't be drawn.
+  func flatten(_ picture: TraceBuddyUprightPicture, page: TraceBuddyUprightPage, width: Int, height: Int, readable: Bool) -> TraceBuddyUprightPicture? {
+    guard let target = plainPages.take(width: width, height: height, device: device, readable: readable) else { return nil }
+    let pass = MTLRenderPassDescriptor()
+    pass.colorAttachments[0].texture = target.texture
+    pass.colorAttachments[0].loadAction = .clear
+    pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+    pass.colorAttachments[0].storeAction = .store
+    guard let commands = encode(picture, page: page, pass: pass, drawable: nil, finished: { _ in }) else { return nil }
+    commands.commit()
+    commands.waitUntilCompleted()
+    return commands.status == .completed ? target : nil
+  }
+
+  /// A kept page copied as it is into a page of its own, readable by the processor if `readable`. Waits for the GPU,
+  /// as `flatten` does. Nil if it couldn't be copied.
+  func copy(_ picture: TraceBuddyUprightPicture, readable: Bool) -> TraceBuddyUprightPicture? {
+    let source = picture.texture
+    guard let target = plainPages.take(width: source.width, height: source.height, device: device, readable: readable),
+          let commands = queue.makeCommandBuffer(), let blit = commands.makeBlitCommandEncoder() else { return nil }
+    blit.copy(from: source, to: target.texture)
+    blit.endEncoding()
+    commands.addCompletedHandler { _ in withExtendedLifetime(picture) {} }
+    commands.commit()
+    commands.waitUntilCompleted()
+    return commands.status == .completed ? target : nil
+  }
+
   /// Lets go of textures for frames that are gone.
   func flush() {
     CVMetalTextureCacheFlush(cache, 0)
@@ -203,6 +233,9 @@ final class TraceBuddyUprightPicture: @unchecked Sendable {
   /// Whether this holds a camera buffer.
   var isCameraFrame: Bool { wrapped != nil }
 
+  /// Whether the processor can read its pixels: a kept page where memory is shared, for the cover (#218 review).
+  var isReadable: Bool { wrapped == nil && texture.storageMode == .shared }
+
   deinit { recycle?(texture) }
 }
 
@@ -214,6 +247,9 @@ final class TraceBuddyPlainPages: @unchecked Sendable {
   private let lock = NSLock()
   private var free: [MTLTexture] = []
   private(set) var made = 0
+  /// Bumped by `purge`: a page handed out before it never comes back to the pool, so no page drawn before a release can
+  /// be handed out again with its pixels (#218 review).
+  private var epoch = 0
 
   #if TRACEBUDDY_PAGE_FOLLOW_CHECK
   /// Inspect returned textures without taking them out of the pool or allocating a replacement.
@@ -222,11 +258,14 @@ final class TraceBuddyPlainPages: @unchecked Sendable {
   }
   #endif
 
-  /// A page the size of a pass. Nil if Metal can't make one.
-  func take(width: Int, height: Int, device: MTLDevice) -> TraceBuddyUprightPicture? {
-    let reused: MTLTexture? = lock.withLock {
+  /// A page the size of a pass. Nil if Metal can't make one. `readable`: the processor can read it where memory is
+  /// shared, for the cover; otherwise it is private to the GPU.
+  func take(width: Int, height: Int, device: MTLDevice, readable: Bool = true) -> TraceBuddyUprightPicture? {
+    let storage: MTLStorageMode = readable && device.hasUnifiedMemory ? .shared : .private
+    let (reused, epoch): (MTLTexture?, Int) = lock.withLock {
       free.removeAll { $0.width != width || $0.height != height }
-      return free.popLast()
+      guard let index = free.lastIndex(where: { $0.storageMode == storage }) else { return (nil, self.epoch) }
+      return (free.remove(at: index), self.epoch)
     }
     let texture: MTLTexture
     if let reused {
@@ -236,14 +275,22 @@ final class TraceBuddyPlainPages: @unchecked Sendable {
       descriptor.usage = [.renderTarget, .shaderRead]
       // Readable by the processor where memory is shared (every iPhone), so the kept page can cover the screen without
       // waiting for a drawable (#218 review); private elsewhere, where the cover stays black.
-      descriptor.storageMode = device.hasUnifiedMemory ? .shared : .private
+      descriptor.storageMode = storage
       guard let made = device.makeTexture(descriptor: descriptor) else { return nil }
       lock.withLock { self.made += 1 }
       texture = made
     }
     return TraceBuddyUprightPicture(kept: texture) { [weak self] texture in
       guard let self else { return }
-      self.lock.withLock { if self.free.count < Self.spare { self.free.append(texture) } }
+      self.lock.withLock { if self.epoch == epoch, self.free.count < Self.spare { self.free.append(texture) } }
+    }
+  }
+
+  /// Lets go of every page in the pool, and of every page handed out so far once it comes back (#218 review).
+  func purge() {
+    lock.withLock {
+      epoch += 1
+      free.removeAll()
     }
   }
 }

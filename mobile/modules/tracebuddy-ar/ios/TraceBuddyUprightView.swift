@@ -218,12 +218,13 @@ final class TraceBuddyUprightView: UIView {
   }
 
   private func applyCover() {
+    // The cover's picture is let go with the cover: nothing the processor can read outlives it here (#218 review).
     if !veiled { still.image = nil }
-    let page = veiled && uncovered && still.image != nil
+    let layers = traceBuddyCoverLayers(uncovered: uncovered, veiled: veiled, picture: still.image != nil)
     CATransaction.begin()
     CATransaction.setDisableActions(true)
-    still.isHidden = !page
-    cover.isHidden = uncovered && (!veiled || page)
+    still.isHidden = !layers.page
+    cover.isHidden = !layers.black
     CATransaction.commit()
   }
 
@@ -264,6 +265,7 @@ final class TraceBuddyUprightView: UIView {
       onFollow?(session, phase)
     case .veil(let on):
       veiled = on
+      // Sent again while the cover is up when a page to show becomes available: black gives way to it (#218 review).
       if on, let picture = pipeline.coverPicture() {
         still.image = UIImage(cgImage: picture, scale: surface.metalLayer.contentsScale, orientation: .up)
       }

@@ -225,6 +225,21 @@ struct TraceBuddyFollowJudge {
     return phase
   }
 
+  /// A pair already taken, judged again on a newer estimate just before it is committed with the Fish: false, counted,
+  /// if by then it would be over age, or reach the screen at or past the recovery or start limit (#218 review).
+  mutating func commits(captured: UInt64, expectedAt: UInt64) -> Bool {
+    guard !lost else { return false }
+    if Self.overAge(captured: captured, shown: expectedAt) {
+      counts.overAge += 1
+      return false
+    }
+    if lossDue(at: expectedAt) != nil {
+      counts.tooLate += 1
+      return false
+    }
+    return true
+  }
+
   /// The Fish has been taken off the screen for a reason that isn't a deadline (a redraw, the page leaving the screen):
   /// following isn't continuous until a fresh pair is shown. Returns the new phase if it changed.
   mutating func hide() -> TraceBuddyFollowPhase? {

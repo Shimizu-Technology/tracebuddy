@@ -1138,6 +1138,155 @@ struct PageFollowCheck {
     print("Follow faults passed: a stalled drawable covered with the kept page, a late screen, a pair on its way at the miss, an old showing's answer, a pair covered by a loss, a redraw, Pause, an untimed frame, and no camera buffer kept")
   }
 
+  /// A switch the checks arm once, from any thread.
+  final class Once: @unchecked Sendable {
+    private let lock = NSLock()
+    private var armed = false
+    func arm() { lock.withLock { armed = true } }
+    func take() -> Bool {
+      lock.withLock {
+        defer { armed = false }
+        return armed
+      }
+    }
+  }
+
+  /// The cover and the pages kept for it (#218 review), beyond Codex's reproductions.
+  static func coverChecks(device: MTLDevice) {
+    // The view's layers: the kept page over the Metal layer while a cover is asked for and there is one; black before
+    // the showing's first frame, and for a cover with no page to show.
+    let table: [(uncovered: Bool, veiled: Bool, picture: Bool, page: Bool, black: Bool)] = [
+      (false, false, false, false, true), (false, true, true, false, true), (true, false, true, false, false),
+      (true, false, false, false, false), (true, true, true, true, false), (true, true, false, false, true),
+    ]
+    for row in table {
+      let layers = traceBuddyCoverLayers(uncovered: row.uncovered, veiled: row.veiled, picture: row.picture)
+      expect(layers.page == row.page && layers.black == row.black, "the view's cover layers for \(row): \(layers)")
+    }
+    // A fresh pair lifts the cover where it is counted: here, the cover raised at the miss with that pair on its way.
+    do {
+      let rig = Rig(device: device)
+      rig.following()
+      let last = rig.lastShown
+      rig.offer(captured: last + ms(30), at: last + ms(55) - rig.refresh)
+      rig.tick(at: last + ms(50), "the miss with a pair on its way")
+      expect(rig.recorder.veils == [true], "covered at the miss: \(rig.recorder.veils)")
+      rig.clock.set(last + ms(55))
+      rig.screen.show(at: last + ms(55))
+      rig.probe.wait(.followTimed, "the pair shown on time")
+      expect(rig.recorder.veils == [true, false] && rig.recorder.follows.last == "following", "the fresh pair lifts the cover: \(rig.recorder.veils)")
+      // The page leaving the screen takes any cover with it.
+      rig.offer(captured: last + ms(60), at: last + ms(85) - rig.refresh)
+      rig.tick(at: last + ms(55) + ms(50), "a second miss with a pair on its way")
+      expect(rig.recorder.veils == [true, false, true], "covered again: \(rig.recorder.veils)")
+      rig.pipeline.close(keepLast: true)
+      expect(rig.recorder.veils.last == false, "closing takes the cover down: \(rig.recorder.veils)")
+    }
+    // A guide-free pass the screen dropped is drawn again while the Fish it was to take away still shows: after Pause
+    // no camera frame will replace it.
+    do {
+      let rig = Rig(device: device)
+      rig.following()
+      rig.pipeline.feed.close()
+      rig.pipeline.follow(nil)
+      rig.drain("paused")
+      expect(rig.screen.plainCount == 1, "the page drawn again without the Fish")
+      rig.screen.show(at: nil, fish: false)
+      rig.probe.wait(.screened, "that pass dropped")
+      rig.drain("drawn again")
+      expect(rig.screen.plainCount == 1, "a dropped guide-free pass is drawn again")
+      rig.showPlainIfQueued(at: rig.lastShown + 2 * rig.refresh)
+      expect(!rig.visibleFish && rig.recorder.veils.isEmpty, "then the Fish is gone, with no cover")
+    }
+    // Judged again at commit: a pair that by then could reach the screen only at or past 75 ms is never drawn.
+    do {
+      let late = Once()
+      let rig = Rig(device: device, beforeFollowCommit: { clock in if late.take() { clock.set(clock.now + ms(3)) } })
+      rig.following()
+      let last = rig.lastShown
+      rig.tick(at: last + ms(50), "the miss")
+      rig.drain("the hide")
+      late.arm()
+      rig.offer(captured: last + ms(52), at: last + ms(57))
+      expect(rig.screen.count == 0 && rig.pipeline.followJudge()?.counts.tooLate == 1,
+             "expected at 73.7 ms when judged and 76.7 ms at commit: not drawn with the Fish")
+    }
+    // Only a fixed page the screen confirmed covers once following starts. With no run and no cover, nothing readable
+    // is kept; a new run makes the kept page readable again for its own cover.
+    do {
+      let rig = Rig(device: device)
+      rig.pipeline.show(rig.page, turn: rig.turn, ticket: 1)
+      rig.pipeline.feed.open(for: rig.turn)
+      rig.pipeline.feed.offer(frame(sheet), turn: rig.turn, captured: t0)
+      rig.probe.wait(.committed, "a fixed page")
+      rig.drain("the fixed page")
+      rig.screen.show(at: nil, fish: false)
+      rig.probe.wait(.screened, "the fixed page dropped")
+      rig.start()
+      rig.pipeline.settle()
+      expect(rig.pipeline.coverPicture() == nil, "a fixed page the screen never showed doesn't cover")
+      rig.following(pairs: 1)
+      rig.pipeline.follow(nil)
+      rig.drain("paused")
+      rig.showPlainIfQueued(at: rig.lastShown + rig.refresh)
+      rig.pipeline.settle()
+      expect(rig.pipeline.coverPicture() == nil, "paused, with no cover: nothing readable")
+      rig.pipeline.follow(rig.request(2))
+      rig.pipeline.settle()
+      if let picture = rig.pipeline.coverPicture() {
+        let seen = coverPixels(picture)
+        expect(seen.fish == 0 && seen.white > 50, "a new run covers with the page kept from the last: \(seen)")
+      } else {
+        expect(false, "a new run makes the kept page readable again for its cover")
+      }
+    }
+    // A page handed out before the pool is purged never comes back to it, even when let go afterwards.
+    do {
+      let pages = TraceBuddyPlainPages()
+      var held = pages.take(width: 8, height: 8, device: device)
+      let kept = pages.take(width: 8, height: 8, device: device)
+      expect(held != nil && kept != nil, "two pages from the pool")
+      pages.purge()
+      held = nil
+      expect(pages.returnedTexturesForPageFollowCheck().isEmpty, "a page let go after a purge isn't pooled again")
+      withExtendedLifetime((held, kept)) {}
+    }
+    // The page leaving the screen takes its Fish with it: nothing covers the next showing for it.
+    do {
+      let rig = Rig(device: device)
+      rig.following()
+      rig.pipeline.close(keepLast: true)
+      rig.pipeline.show(rig.page, turn: rig.turn, ticket: 2)
+      rig.pipeline.settle()
+      rig.tick(at: rig.lastShown + 3 * rig.refresh, "well past the backstop, in the new showing")
+      expect(rig.recorder.veils.isEmpty, "no cover in the new showing for the old one's Fish: \(rig.recorder.veils)")
+    }
+    // Pause with the first Fish on its way: the page it showed is readable only while a cover needs it.
+    for overAge in [true, false] {
+      let rig = Rig(device: device)
+      rig.start()
+      let capture = t0 + ms(10)
+      rig.offer(captured: capture, at: capture + ms(overAge ? 99 : 20) - rig.refresh)
+      rig.pipeline.feed.close()
+      rig.pipeline.follow(nil)
+      rig.pipeline.settle()
+      let shown = capture + ms(overAge ? 101 : 20)
+      rig.clock.set(shown)
+      rig.screen.show(at: shown)
+      rig.probe.wait(.followTimed, "the first Fish answered for after Pause")
+      rig.drain("its page kept and drawn again without the Fish")
+      if overAge {
+        expect(rig.recorder.veils.last == true && rig.pipeline.coverPicture() != nil, "over age: covered with its page, readable while covered")
+        rig.showPlainIfQueued(at: shown + rig.refresh)
+        rig.pipeline.settle()
+        expect(rig.recorder.veils.last == false && rig.pipeline.coverPicture() == nil, "the cover lifts, and nothing readable stays")
+      } else {
+        expect(rig.recorder.veils.isEmpty && rig.pipeline.coverPicture() == nil, "on time, no cover: its page is kept, but not readable")
+      }
+    }
+    print("Cover checks passed: the view's layers, a fresh pair lifting it, close, a dropped redraw drawn again, the age judged at commit, and readable pages only while a run or a cover needs them")
+  }
+
   // MARK: PR #218 presentation regressions
 
   /// Assertion failures are collected so a single run reports every independent regression.
@@ -1711,6 +1860,7 @@ struct PageFollowCheck {
       print("Metal device: \(device.name)")
       gpu(device: device)
       faults(device: device)
+      coverChecks(device: device)
     } else {
       expect(ProcessInfo.processInfo.environment["TRACEBUDDY_NATIVE_STRICT"] != "1", "no Metal device: the GPU follow checks can't run (TRACEBUDDY_NATIVE_STRICT=1)")
       print("SKIP: follow checks on the GPU: no Metal device on this machine")
