@@ -119,7 +119,7 @@ class SyntheticPort implements PaperReviewPort {
     return true
   }
 
-  /** The native views drew the current crop's page and four edges: this version is on screen. */
+  /** The native views drew the current crop's page and four edges from this version. */
   showPreview() {
     const request = this.current!
     request.preview = `00000000-0000-4000-9000-${String(++this.next).padStart(12, '0')}`
@@ -197,7 +197,7 @@ function show(flow: PaperReviewFlow) {
   return preview
 }
 
-/** The grown-up's hold on "Use this page", begun while the current preview was on screen (its session). */
+/** The grown-up's hold on "Use this page", begun while the current preview was drawn (its session). */
 function holdOn(flow: PaperReviewFlow): PaperGesture {
   const state = flow.state
   return { kind: 'hold', heldMs: paperHoldMs, ...(state.step === 'review' ? { session: state.armed } : {}) }
@@ -352,8 +352,8 @@ async function toApproved(flow: PaperReviewFlow) {
   title('editing the crop clears both approvals, and a confirmation for an earlier crop is dropped')
 }
 
-// 3b. Nothing is confirmed that hasn't been seen: the hold needs the preview version native code drew in full for
-//     this exact crop, and native code checks that same version.
+// 3b. Nothing is confirmed that hasn't been drawn: the hold needs the preview version that native code drew in the
+//     page and all four edges for this exact crop, and native code checks that same version.
 {
   const { flow, port } = setup()
   await toCamera(flow)
@@ -361,7 +361,7 @@ async function toApproved(flow: PaperReviewFlow) {
   await settle()
   flow.checkPage()
   assert.ok(flow.state.step === 'review' && flow.state.preview === null)
-  assert.equal(flow.confirmCrop(holdOn(flow)), false, 'no preview on screen yet')
+  assert.equal(flow.confirmCrop(holdOn(flow)), false, 'no preview drawn yet')
   assert.ok(!port.calls.some((call) => call.startsWith('confirm')), 'native code is never asked')
   const shown = port.showPreview()
   const send = (part: contract.PaperViewPart, state: contract.PaperViewState, extra: Partial<contract.PaperViewReport> = {}) =>
@@ -428,7 +428,7 @@ async function toApproved(flow: PaperReviewFlow) {
   assert.equal(contract.previewFailed(recovered, id, 3), false, 'failed, then showing: not failed any more')
   assert.equal(contract.shownPreview(recovered, id, 3), v1, 'and the hold wakes')
   assert.equal(contract.previewFailed([...allShowing, reportOf('page', 'failed')], id, 3), true)
-  title('a crop can be confirmed only while the page and all four edges show one preview version of it')
+  title('a crop can be confirmed only while the page and all four edges draw one preview version of it')
 }
 
 // 3c. Retake while a confirmation is on its way ends the request at once; the late answer approves nothing.
@@ -496,8 +496,8 @@ async function toApproved(flow: PaperReviewFlow) {
 {
   const runtime = createHookRuntime()
   const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
-  const { PaperHold } = loadHookModule<typeof import('../mobile/src/features/reef/PaperHold')>('mobile/src/features/reef/PaperHold.tsx', {
-    react: runtime.React, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+  const loadHold = (React: unknown) => loadHookModule<typeof import('../mobile/src/features/reef/PaperHold')>('mobile/src/features/reef/PaperHold.tsx', {
+    react: React, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
     'react-native': { Pressable: 'Pressable', View: 'View', StyleSheet: { create: <T>(value: T) => value } },
     'react-native-reanimated': {
       __esModule: true, default: { View: 'AnimatedView' }, cancelAnimation: () => undefined, withTiming: (value: number) => value,
@@ -508,7 +508,8 @@ async function toApproved(flow: PaperReviewFlow) {
     '../../ui/theme': { theme: { target: {}, space: {}, radius: {}, colors: {}, pastels: {}, fontFamily: {}, opacity: {} } },
     '../../ui/useReduceMotion': { useReduceMotion: () => false },
     './paperReviewModel': { paperHoldMs },
-  })
+  }).PaperHold
+  const PaperHold = loadHold(runtime.React)
   const gestures: PaperGesture[] = []
   const button = runtime.render(PaperHold, { label: 'Use this page', glyph: 'Check' as never, onGesture: (gesture: PaperGesture) => gestures.push(gesture) }) as unknown as
     { props: Record<string, (event?: unknown) => void> & { accessibilityHint: string } }
@@ -524,19 +525,7 @@ async function toApproved(flow: PaperReviewFlow) {
 
   // A press that spans a moment when the button was disabled, or a new session, is over (Codex review 3, P3).
   const held = createHookRuntime()
-  const { PaperHold: Hold } = loadHookModule<typeof import('../mobile/src/features/reef/PaperHold')>('mobile/src/features/reef/PaperHold.tsx', {
-    react: held.React, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
-    'react-native': { Pressable: 'Pressable', View: 'View', StyleSheet: { create: <T>(value: T) => value } },
-    'react-native-reanimated': {
-      __esModule: true, default: { View: 'AnimatedView' }, cancelAnimation: () => undefined, withTiming: (value: number) => value,
-      useSharedValue: () => ({ get: () => 0, set: () => undefined }), useAnimatedStyle: () => ({}),
-      Easing: { linear: 'linear' }, ReduceMotion: { Never: 'never' },
-    },
-    '../../ui/Icon': { Icon: 'Icon' }, '../../ui/Text': { Text: 'Text' },
-    '../../ui/theme': { theme: { target: {}, space: {}, radius: {}, colors: {}, pastels: {}, fontFamily: {}, opacity: {} } },
-    '../../ui/useReduceMotion': { useReduceMotion: () => false },
-    './paperReviewModel': { paperHoldMs },
-  })
+  const Hold = loadHold(held.React)
   const holds: PaperGesture[] = []
   type HoldProps = { disabled?: boolean; session?: number }
   const renderHold = ({ disabled: off, session }: HoldProps) => held.render(Hold, { label: 'Use this page', glyph: 'Check' as never, disabled: off, session,
@@ -564,6 +553,25 @@ async function toApproved(flow: PaperReviewFlow) {
   fresh.props.onLongPress()
   assert.equal(holds.length, 1)
   assert.ok(holds[0]!.kind === 'hold' && holds[0]!.session === 3, 'a fresh press reports the session it began under')
+
+  // React runs passive effects some time after the commit, and a touch can land in between; layout effects run in
+  // the commit. A hold that starts on the render where "Use this page" wakes is for the new session and counts (#203).
+  const woke = createHookRuntime()
+  const passive: (() => void)[] = []
+  const Woke = loadHold({ ...woke.React, useLayoutEffect: woke.React.useEffect,
+    useEffect: (effect: () => void, deps?: readonly unknown[]) => woke.React.useEffect(() => { passive.push(effect) }, deps) })
+  const flush = () => passive.splice(0).forEach((run) => run())
+  const wokeHolds: PaperGesture[] = []
+  const renderWoke = ({ disabled: off, session }: HoldProps) => woke.render(Woke, { label: 'Use this page', glyph: 'Check' as never, disabled: off, session,
+    onGesture: (gesture: PaperGesture) => wokeHolds.push(gesture) }) as unknown as { props: Record<string, () => void> }
+  renderWoke({ disabled: true, session: 0 })
+  flush()
+  const awake = renderWoke({ session: 1 })
+  awake.props.onPressIn()
+  flush()
+  awake.props.onLongPress()
+  assert.equal(wokeHolds.length, 1, 'the hold begun on the waking render counts')
+  assert.ok(wokeHolds[0]!.kind === 'hold' && wokeHolds[0]!.session === 1, 'for the session the button woke into')
   title('VoiceOver’s double-tap and actions rotor reach the hold as the accessible activation')
 }
 
@@ -586,7 +594,7 @@ async function toApproved(flow: PaperReviewFlow) {
   flow.cancelRecheck()
   assert.ok(flow.state.step === 'review' && flow.state.recheck === null, 'Not now')
   assert.ok(!port.calls.some((call) => call.startsWith('confirm')), 'nothing was confirmed')
-  // An edge that stops showing takes the question away: it was asked for a preview no longer on screen.
+  // An edge that stops drawing takes the question away: it was asked for a preview no longer drawn in full.
   flow.confirmCrop(voiceOver)
   const requestId = flow.requestId!, revision = port.current!.revision
   flow.previewReport({ requestId, part: 'left', revision, state: 'concealed' })
@@ -1103,7 +1111,7 @@ async function toApproved(flow: PaperReviewFlow) {
   // payload is built by TraceBuddyPaperBridge (tests/PaperReviewChecks.swift checks those payloads natively).
   const ios = 'mobile/modules/tracebuddy-ar/ios/'
   const paperFiles = readdirSync(new URL(`../${ios}`, import.meta.url)).filter((name) => /^TraceBuddyPaper.*\.swift$/.test(name))
-  assert.deepEqual(paperFiles.sort(), ['TraceBuddyPaperPixels.swift', 'TraceBuddyPaperRequestLedger.swift', 'TraceBuddyPaperReviewCore.swift',
+  assert.deepEqual(paperFiles.sort(), ['TraceBuddyPaperLayout.swift', 'TraceBuddyPaperPixels.swift', 'TraceBuddyPaperRequestLedger.swift', 'TraceBuddyPaperReviewCore.swift',
     'TraceBuddyPaperReviewModule.swift', 'TraceBuddyPaperReviewStore.swift', 'TraceBuddyPaperReviewView.swift'])
   // Memory about to be freed or handed back is zeroed with memset_s, which the optimiser keeps (Codex review 2, 6).
   for (const name of paperFiles) assert.doesNotMatch(read(ios + name), /\bmemset\(|\bbzero\(/, `${name}: no plain memset`)
@@ -1115,10 +1123,14 @@ async function toApproved(flow: PaperReviewFlow) {
   assert.match(module, /TraceBuddyPaperBridge\.capture\(id: id/)
   const view = read(`${ios}TraceBuddyPaperReviewView.swift`)
   // The view draws and reports what the vault decides (tests/PaperReviewChecks.swift drives TraceBuddyPaperVault.present
-  // and TraceBuddyPaperReviewCore with the same arguments): its own props, its identity and whether it is on screen.
+  // and TraceBuddyPaperReviewCore with the same arguments): its own props, its identity and whether it is mounted
+  // in a window at a non-zero size (not whether it is scrolled into view).
   assert.match(view, /let visible = window != nil && bounds\.width > 0 && bounds\.height > 0\s*let shown = store\.present\(self, id: requestId, part: part\.rawValue, revision: revision, visible: visible\)/)
   assert.match(view, /if let report = shown\.report, shown\.key != lastState \{\s*lastState = shown\.key\s*onReviewState\(report\)/)
   assert.match(view, /onImageFrame\(TraceBuddyPaperBridge\.imageFrame\(/)
+  // Where the page and edges go is TraceBuddyPaperLayout's, which tests/PaperReviewChecks.swift checks (#203).
+  assert.match(view, /TraceBuddyPaperLayout\.place\(\$0, page: size, in: bounds\)[^\n]*\s*picture\.contentsRect = place\?\.contents [^\n]*\s*picture\.frame = place\?\.frame \?\? \.zero/)
+  assert.doesNotMatch(view, /picture\.frame = bounds|static func (band|fit)\(/, 'no strip is stretched across the view')
   assert.equal((view.match(/on(ReviewState|ImageFrame)\(/g) ?? []).length, 2)
   assert.match(view, /override func didMoveToWindow\(\) \{\s*super\.didMoveToWindow\(\)\s*refresh\(\)/, 'leaving the window reports and hides its part')
   assert.match(view, /func setRevision\(_ value: Int\) \{ guard revision != value else \{ return \}; revision = value; refresh\(\) \}/)

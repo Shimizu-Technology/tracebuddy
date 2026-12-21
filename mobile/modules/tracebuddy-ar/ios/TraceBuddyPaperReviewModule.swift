@@ -50,7 +50,7 @@ public final class TraceBuddyPaperReviewModule: Module {
       return MainActor.assumeIsolated { TraceBuddyPaperReviewStore.shared.setCrop(id, revision: revision, quad: quad) }
     }.runOnQueue(.main)
 
-    // Only for the preview version whose page and four edges are on screen now.
+    // Only for the preview version that the page and all four edges are drawing now (TraceBuddyPaperVault.confirm).
     AsyncFunction("confirmCrop") { (id: String, revision: Int, values: [Double], preview: String) -> Bool in
       guard let quad = TraceBuddyPaperQuad(values) else { return false }
       return MainActor.assumeIsolated { TraceBuddyPaperReviewStore.shared.confirm(id, revision: revision, quad: quad, preview: preview) }

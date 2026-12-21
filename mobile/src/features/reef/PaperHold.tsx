@@ -1,4 +1,4 @@
-import { useEffect, useRef } from 'react'
+import { useLayoutEffect, useRef } from 'react'
 import { Pressable, StyleSheet, View } from 'react-native'
 import Animated, { cancelAnimation, Easing, ReduceMotion, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated'
 
@@ -33,9 +33,11 @@ export function PaperHold({ label, glyph, disabled, session, onGesture }: {
   const reduceMotion = useReduceMotion()
   const fill = useAnimatedStyle(() => ({ width: `${progress.get() * 100}%` }))
   const pressed = useRef<{ at: number; session?: number } | null>(null)
-  // What the button is now, for a long-press callback created by an earlier render.
+  // What the button is now, for a long-press callback created by an earlier render. A layout effect, so it is current
+  // before any touch can reach a render: a press that starts on the render where the button wakes belongs to the new
+  // session, and nothing later ends it (#203).
   const now = useRef({ disabled, session })
-  useEffect(() => {
+  useLayoutEffect(() => {
     const before = now.current
     now.current = { disabled, session }
     if (!disabled && session === before.session) return
@@ -65,7 +67,8 @@ export function PaperHold({ label, glyph, disabled, session, onGesture }: {
       onLongPress={() => {
         const press = pressed.current
         pressed.current = null
-        if (!press || now.current.disabled || press.session !== now.current.session) return
+        // A change of session or a moment disabled has already cleared `pressed`, so the press is in the current session.
+        if (!press || now.current.disabled) return
         onGesture(press.session === undefined ? { kind: 'hold', heldMs: Date.now() - press.at } : { kind: 'hold', heldMs: Date.now() - press.at, session: press.session })
       }}
       onPress={() => {

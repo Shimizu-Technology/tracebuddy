@@ -13,8 +13,10 @@ import type { PaperViewReport } from './paperReviewContract'
 // - The crop confirmation is a second, separate decision: a hold of at least `paperHoldMs` on the page-only preview
 //   with its magnified edges. The accessible activation (VoiceOver's double-tap, the actions rotor) can't approve on
 //   its own, since anyone can make one: it asks the grown-up question again, for that same crop and preview, and
-//   only the right answer confirms. A tap never confirms anything, and nothing can be confirmed while native code
-//   isn't showing that exact crop's page and four edges: the confirmation names the preview version they all show.
+//   only the right answer confirms. A tap never confirms anything, and nothing can be confirmed unless native code
+//   reports that the page and all four edges are drawn from one preview version of that exact crop, and the
+//   confirmation names that version. Drawn means each part's view is mounted in the active window at a non-zero
+//   size. It doesn't mean the part is scrolled into view: the review scrolls.
 // - Moving a corner makes a new crop revision and clears both approvals (the crop's and, from #129, the result's).
 // - Retake, a source change, cancel, finishing, backgrounding or an interruption ends the request. Native code erases
 //   the photo and every preview of it, and starting again needs a fresh question.
@@ -57,7 +59,7 @@ export type PaperReviewState =
   | (Request & { step: 'camera'; live: boolean; capturing: boolean; missed: boolean; problem: CameraProblem | null })
   | (Photo & { step: 'crop' })
   /**
-   * `reports`: the latest report from each part for this crop. `preview`: the version the page and all four edges show
+   * `reports`: the latest report from each part for this crop. `preview`: the version the page and all four edges draw
    * now, or null whenever they don't all agree. `failed`: the page couldn't be made. `recheck`: the grown-up question
    * an accessible activation asked, bound to the crop revision and preview version it was asked for. `armed`: a new
    * number each time `preview` becomes available, so a hold that spans a moment without it can't confirm.
@@ -83,7 +85,7 @@ export type PaperReviewPort = {
   setCrop(requestId: string, revision: number, quad: Quad): Promise<boolean>
   /**
    * True once native code recorded the grown-up's confirmation of exactly this crop revision, its corners and the
-   * preview version that is on screen in full.
+   * preview version that the page and all four edges draw.
    */
   confirmCrop(requestId: string, revision: number, quad: Quad, preview: string): Promise<boolean>
 }
@@ -303,7 +305,7 @@ export class PaperReviewFlow {
   }
 
   /**
-   * One review part's report from native code. The hold wakes only while the page and all four edges show one
+   * One review part's report from native code. The hold wakes only while the page and all four edges draw one
    * preview version of this exact crop, and sleeps again the moment one stops (concealed, missing, waiting, failed).
    */
   previewReport(report: PaperViewReport) {
