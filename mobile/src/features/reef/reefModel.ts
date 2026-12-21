@@ -1,8 +1,9 @@
-import type { PracticeSticker, PracticeStroke, SavedPracticeSession } from '../../../practiceStorageModel'
+import type { PracticeStroke, SavedPracticeSession } from '../../../practiceStorageModel'
 import { hasChildInk } from '../../data/blankPage'
 import { bundledLineForSource } from '../../data/catalog'
 import type { PictureLine } from '../../data/pictureLineModel'
 import { practiceStickerShapes } from '../../data/practiceStickerShapes'
+import type { ReefSnapshot } from '../../data/reefSnapshot'
 import { theme } from '../../ui/theme'
 
 export type InkCoverage = (strokes: readonly PracticeStroke[]) => boolean
@@ -11,13 +12,7 @@ export function hasReefMarks(drawing: Pick<SavedPracticeSession, 'strokes'>, has
   return hasChildInk(drawing.strokes) && hasCoverage(drawing.strokes)
 }
 
-export type ReefAppearance = {
-  document: Pick<SavedPracticeSession, 'strokes' | 'guideOpacity' | 'guideHidden' | 'stamp'>
-    & { source?: never; paperPhoto?: never; stickers: (Pick<PracticeSticker, 'stickerId' | 'label' | 'x' | 'y' | 'width' | 'height' | 'opacity' | 'rotation'>
-      & { kind: 'shape'; svg: string })[] }
-  guideSvg?: string
-  needsPreview: boolean
-}
+export type ReefAppearance = ReefSnapshot & { needsPreview: boolean }
 
 type ReadLine = (line: PictureLine) => Promise<string | undefined>
 
