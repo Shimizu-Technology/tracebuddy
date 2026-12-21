@@ -43,6 +43,7 @@ import type { CanvasHandle } from './DrawingCanvas'
 import { BrushTray, ShadeFan } from './DrawingPickers'
 import { ColorRail, DrawTools } from './DrawTools'
 import { useDrawMore } from './drawMoreState'
+import { setLiveDrawingSession } from './liveDrawingSession'
 import {
   emptyDrawingToolPreferences,
   isDrawBrush,
@@ -224,6 +225,17 @@ function ActiveDrawing({
   const [lastBrush, setLastBrush] = useState<DrawBrushId>(resolvedTools.lastBrush)
   const [lastStrokeBrush, setLastStrokeBrush] = useState<StrokeBrushId>(resolvedTools.lastStrokeBrush)
   const navigation = useNavigation()
+  // Track this route's live sessionId in memory so On paper sees a Save-a-copy switch without remounting the editor.
+  const routeKey = useRef<string | undefined>(undefined)
+  if (routeKey.current === undefined) {
+    const state = navigation.getState?.()
+    const current = state?.routes[state.index]
+    if (current?.name === 'draw/[id]' && typeof current.key === 'string') routeKey.current = current.key
+  }
+  useEffect(() => {
+    if (!routeKey.current) return
+    return setLiveDrawingSession(routeKey.current, session.sessionId)
+  }, [session.sessionId])
   // What the More sheet left for this screen once it closes: leave a deleted drawing, or explain a changed one.
   const afterMore = useRef<'leave' | 'changed' | null>(null)
   const { width, height, fontScale } = useWindowDimensions()

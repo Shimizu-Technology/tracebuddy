@@ -351,8 +351,16 @@ export function lessonSide({ slot, archives, record, step, damaged = false }: {
     id: firstAttemptId(archive.createdAt), drawing: archive.createdAt, updatedAt: lessonArchiveParts(archive.sessionId)?.endedAt ?? archive.updatedAt,
   })).sort((a, b) => revision(b.updatedAt) - revision(a.updatedAt))
   const side = { slot, leftover: null, archives, step, problem: false }
-  const endedWith = (refs: EndedLessonAttempt[], extra: EndedLessonAttempt[] = archived) =>
-    [...refs, ...extra.filter((ref, index) => ![...refs, ...extra.slice(0, index)].some(({ drawing }) => drawing === ref.drawing))]
+  const endedWith = (refs: EndedLessonAttempt[], extra: EndedLessonAttempt[] = archived) => {
+    const seen = new Set(refs.map(({ drawing }) => drawing))
+    const result = [...refs]
+    for (const ref of extra) {
+      if (seen.has(ref.drawing)) continue
+      seen.add(ref.drawing)
+      result.push(ref)
+    }
+    return result
+  }
   const successor = (createdAt: string, endedAt: string) => ({ ...emptySuccessor(createdAt, endedAt), inferred: true as const })
 
   if (slot) {

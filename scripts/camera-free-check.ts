@@ -4,12 +4,16 @@ import { readdirSync, readFileSync } from 'node:fs'
 import { StackActions, StackRouter } from '../mobile/node_modules/expo-router/build/react-navigation/routers'
 import * as lessons from '../shared/lessons/drawingLessons'
 import { drawingLessonById } from '../shared/lessons/drawingLessons'
+import { lessonGeometryLoaders } from '../shared/lessons/lesson-geometry.generated'
+import { newDrawing } from '../mobile/src/data/drawingSession'
+import { setLiveDrawingSession } from '../mobile/src/features/draw/liveDrawingSession'
+import * as lessonPractice from '../mobile/src/features/learn/lessonPractice'
 import { lessonSessionId } from '../mobile/src/features/learn/lessonPractice'
 import * as cameraFreeModule from '../mobile/src/features/paper/cameraFree'
 import { cameraFreePlan } from '../mobile/src/features/paper/cameraFree'
 import * as drawInsteadModule from '../mobile/src/features/paper/drawInstead'
 import { pictureRouteParams } from '../mobile/src/features/paper/paperPicture'
-import { createHookRuntime, loadHookModule, ticks } from './paper-hook-harness'
+import { createHookRuntime, loadHookModule, stubbedModules, ticks } from './paper-hook-harness'
 
 // Drawing the same picture without the camera (#113), with the real stack router and fakes for the camera.
 
@@ -81,7 +85,7 @@ const fromDrawing = (drawParams: object = fish, app = createApp()) => {
   const steps = fromPicture()
   steps.options()!.onSteps()
   assert.deepEqual(names(steps.state()), ['index', 'learn/[level]/[id]'])
-  assert.deepEqual(top(steps.state()).params, fish, 'the lesson for this very picture')
+  assert.deepEqual(top(steps.state()).params, { ...fish, cards: '1' }, 'the lesson for this very picture in step-cards entry mode')
   steps.dispatch(StackActions.pop())
   assert.deepEqual(names(steps.state()), ['index'], 'Close leaves the step cards; the camera card does not come back')
 
@@ -121,6 +125,236 @@ const fromDrawing = (drawParams: object = fish, app = createApp()) => {
   assert.equal(fromDrawing({ id: 'fish', sessionId: 'another' }).app.options()!.steps, 'open')
   // Start fresh on the finished lesson is a new drawing under the lesson's ID: its step cards are safe to open.
   assert.equal(fromDrawing({ id: 'fish', sessionId: lessonSessionId(fishLesson), fresh: '1' }).app.options()!.steps, 'open')
+
+  // #171-1 (r4990483351): after Save a copy, the draw route params keep the lesson's sessionId, while the live
+  // editor holds the copy under a new sessionId. cameraFreePlan must read the live sessionId and offer step cards.
+  {
+    const savedCopy = fromDrawing({ id: 'fish', sessionId: lessonSessionId(fishLesson) })
+    const releaseLesson = setLiveDrawingSession(savedCopy.drawing, lessonSessionId(fishLesson))
+    assert.equal(savedCopy.app.options()!.steps, 'used', 'while live editor holds the lesson slot, step cards stay hidden')
+    const releaseCopy = setLiveDrawingSession(savedCopy.drawing, 'practice-saved-copy-1')
+    assert.equal(savedCopy.app.options()!.steps, 'open', 'after Save a copy, live sessionId differs so step cards are offered')
+    releaseLesson()
+    releaseCopy()
+  }
+
+  // Also verify DrawScreen itself keeps liveDrawingSession updated on Save a copy without calling setParams.
+  {
+    let setParamsCalls = 0
+    const routeKey = 'draw-route-key-live'
+    const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
+    const native = {
+      StyleSheet: { create: <T,>(styles: T) => styles, absoluteFill: {} },
+      View: 'View', ScrollView: 'ScrollView', Pressable: 'Pressable', ActivityIndicator: 'ActivityIndicator',
+      Platform: { OS: 'ios', isPad: false },
+      AppState: { addEventListener: () => ({ remove() {} }) },
+      BackHandler: { addEventListener: () => ({ remove() {} }) },
+      useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }),
+    }
+    const lessonDrawing = { ...newDrawing({ kind: 'drawing', drawingId: 'fish', drawingName: 'Fish', drawingTheme: 'Ocean' }), sessionId: lessonSessionId(fishLesson), lessonFinished: true }
+    let currentSession = lessonDrawing
+    let setSessionFn: ((next: typeof lessonDrawing) => void) | undefined
+    let active = createHookRuntime()
+    const React = new Proxy({}, { get: (_t, name) => (active.React as unknown as Record<string | symbol, unknown>)[name] })
+    const { default: DrawScreen } = loadHookModule<typeof import('../mobile/src/features/draw/DrawScreen')>('mobile/src/features/draw/DrawScreen.tsx', stubbedModules({
+      react: React,
+      'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+      'react-native': native,
+      'expo-router': {
+        useLocalSearchParams: () => ({ id: 'fish', sessionId: lessonSessionId(fishLesson) }),
+        useNavigation: () => ({
+          getState: () => ({ index: 1, routes: [{ key: 'home', name: 'index' }, { key: routeKey, name: 'draw/[id]', params: { id: 'fish', sessionId: lessonSessionId(fishLesson) } }] }),
+          setParams: () => { setParamsCalls += 1 },
+        }),
+        useFocusEffect: () => undefined,
+        router: { push() {} },
+      },
+      'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
+      'react-native-gesture-handler': { Gesture: { Pan: () => ({ activeOffsetY: () => ({ failOffsetX: () => ({ onEnd: () => ({}) }) }) }) } },
+      '../../data/usePictureLine': { usePictureLine: () => ({ status: 'ready', xml: '<svg/>' }) },
+      '../../data/catalog': { lineForSource: () => ({}), paramsForSource: () => fish, resolvePicture: () => fishPicture, sourceForPicture: () => lessonDrawing.source },
+      '../../data/nativeStorage': { drawingToolPreference: { read: async () => ({ value: { brushToolId: 'marker', markerWidth: 9, markerColor: '#18243A', colorChoices: {} } }), update: async () => undefined } },
+      '../../data/drawingLibrary': { newDrawing, isWorthKeeping: () => true },
+      '../../data/drawingImageFiles': { keepDrawingImages: () => async () => undefined },
+      '../drawings/drawingsModel': { drawFallbackViewState: () => ({ kind: 'loading' }) },
+      '../../ui/theme': await import('../mobile/src/ui/theme'),
+      '../learn/lessonPractice': lessonPractice,
+      '../learn/lessonStorage': { readDrawingToOpen: async () => lessonDrawing },
+      '../paper/usePhotoLease': { photoHandoff: { hold: () => async () => undefined } },
+      './liveDrawingSession': await import('../mobile/src/features/draw/liveDrawingSession'),
+      './drawMoreState': { useDrawMore: () => ({ setMore() {} }) },
+      './drawingToolsModel': await import('../mobile/src/features/draw/drawingToolsModel'),
+      './fillGuide': { supportsFill: () => true },
+      './guideVisibility': await import('../mobile/src/features/draw/guideVisibility'),
+      './canvasFeedback': { editorSurface: () => ({ canvasDisabled: false }) },
+      '../done/finishDestinationModel': await import('../mobile/src/features/done/finishDestinationModel'),
+      './useDrawSession': {
+        useDrawSession: (initial: typeof lessonDrawing) => {
+          const [session, setSession] = active.React.useState(initial)
+          currentSession = session
+          setSessionFn = setSession
+          return { session, change() {}, saveLatest: async () => 'saved', saveInBackground: async () => 'saved', saveCopy: async () => 'saved', freeze: async () => session, release() {}, clear: async () => 'cleared', refreshStamp: async () => true, verify: async () => undefined, canRedo: false, saveFailed: false, changedElsewhere: false, deleted: false }
+        },
+      },
+    }))
+    let screen = jsx(DrawScreen, {}) as { type: (p: unknown) => unknown; props: Record<string, unknown> }
+    for (let step = 0; step < 2; step += 1) {
+      active = createHookRuntime()
+      active.render(screen.type, screen.props)
+      await ticks(2)
+      screen = active.render(screen.type, screen.props) as typeof screen
+    }
+    const drawRuntime = createHookRuntime()
+    active = drawRuntime
+    drawRuntime.render(screen.type, screen.props)
+    const stackWithPaper = {
+      index: 2,
+      routes: [
+        { key: 'home', name: 'index' },
+        { key: routeKey, name: 'draw/[id]', params: { id: 'fish', sessionId: lessonSessionId(fishLesson) } },
+        { key: 'paper-1', name: 'paper', params: fish },
+      ],
+    }
+    assert.equal(cameraFreePlan(stackWithPaper, fish, fishPicture).steps.kind, 'used', 'DrawScreen registers lesson sessionId')
+    setSessionFn!({ ...currentSession, sessionId: 'practice-copy-from-screen' })
+    drawRuntime.render(screen.type, screen.props)
+    assert.equal(setParamsCalls, 0, 'Save a copy never calls setParams')
+    assert.equal(cameraFreePlan(stackWithPaper, fish, fishPicture).steps.kind, 'open', 'DrawScreen updates live sessionId so step cards appear')
+    drawRuntime.unmount()
+  }
+}
+
+// 2b. #171-2 (review 6427048664): Follow step cards on an already-finished Fish opens Step 1 without resetting the finished attempt.
+{
+  const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
+  const textOf = (value: unknown): string => Array.isArray(value) ? value.map(textOf).join('') : typeof value === 'string' || typeof value === 'number' ? String(value) : ''
+  type Elem = { type: unknown; props: Record<string, unknown> }
+  const walk = (node: unknown, open: readonly unknown[] = []): Elem[] => {
+    if (Array.isArray(node)) return node.flatMap((child) => walk(child, open))
+    if (!node || typeof node !== 'object' || !('props' in node)) return []
+    const el = node as Elem
+    if (open.includes(el.type)) return walk((el.type as (p: unknown) => unknown)(el.props), open)
+    return [el, ...walk(el.props.children, open)]
+  }
+  const finishedFish = {
+    ...newDrawing({ kind: 'drawing', drawingId: 'fish', drawingName: 'Fish', drawingTheme: 'Ocean' }),
+    sessionId: lessonSessionId(fishLesson),
+    strokes: [{ path: 'M 1 1 L 5 5', color: '#18243A', width: 9, opacity: 1, mode: 'draw' as const, lessonStep: 0 }],
+    lessonFinished: true,
+  }
+  const finishedProgress = { version: 1 as const, completedLessonIds: [fishLesson.id], stepByLessonId: { [fishLesson.id]: fishLesson.stepCount - 1 } }
+
+  async function mountLesson(cardsParam?: string) {
+    let progressSaves = 0
+    let restarts = 0
+    let backCalls = 0
+    let active = createHookRuntime()
+    const React = new Proxy({}, {
+      get: (_t, name) => name === 'useEffectEvent'
+        ? <T extends (...args: never[]) => unknown>(fn: T) => fn
+        : name === 'useSyncExternalStore'
+          ? (_sub: unknown, get: () => unknown) => get()
+          : (active.React as unknown as Record<string | symbol, unknown>)[name],
+    })
+    const cueMod = await import('../mobile/src/features/learn/lessonCue')
+    const themeMod = await import('../mobile/src/ui/theme')
+    const lessonMod = loadHookModule<typeof import('../mobile/src/features/learn/LessonScreen')>('mobile/src/features/learn/LessonScreen.tsx', stubbedModules({
+      react: React,
+      'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+      'react-native': {
+        StyleSheet: { create: <T,>(styles: T) => styles },
+        ActivityIndicator: 'ActivityIndicator', Alert: { alert() {} },
+        AppState: { currentState: 'active', addEventListener: () => ({ remove() {} }) },
+        ScrollView: 'ScrollView', View: 'View',
+        useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }),
+      },
+      'react-native-reanimated': { __esModule: true, default: { View: 'AnimatedView' }, ReduceMotion: { System: 0 }, ZoomIn: { duration: () => ({ reduceMotion: () => ({}) }) }, useReducedMotion: () => true },
+      'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
+      'expo-router': {
+        useLocalSearchParams: () => ({ level: 'simple', id: 'fish', ...(cardsParam ? { cards: cardsParam } : {}) }),
+        useNavigation: () => ({ dispatch() {} }),
+        useFocusEffect: () => undefined,
+        router: { canGoBack: () => true, back: () => { backCalls += 1 }, replace() {}, dismissTo() {} },
+      },
+      'expo-router/react-navigation': { usePreventRemove: () => undefined },
+      '../../../../shared/lessons/drawingLessons': lessons,
+      '../../../../shared/lessons/lesson-geometry.generated': { lessonGeometryLoaders },
+      '../../data/catalog': { resolvePicture: () => fishPicture, sourceForPicture: () => finishedFish.source },
+      '../../data/drawingLibrary': { newDrawing },
+      '../../data/usePictureLine': { usePictureLine: () => ({ status: 'ready', xml: '<svg/>' }) },
+      '../../ui/Button': { Button: 'Button' },
+      '../../ui/CanvasButton': { CanvasButton: 'CanvasButton' },
+      '../../ui/Icon': { Icon: 'Icon' },
+      '../../ui/PressTarget': { PressTarget: 'PressTarget' },
+      '../../ui/Text': { Text: 'Text' },
+      '../../ui/theme': themeMod,
+      '../../ui/useReduceMotion': { useReduceMotion: () => true },
+      '../draw/canvasFeedback': { editorSurface: () => ({ canvasDisabled: false }) },
+      '../draw/drawingHistory': await import('../mobile/src/features/draw/drawingHistory'),
+      '../draw/useDrawSession': {
+        useDrawSession: (initial: typeof finishedFish) => ({
+          session: initial, change() {}, lessonHistory: { byStep: {} }, clearLessonStep() {}, undoLessonStep() {}, redoLessonStep() {},
+          saveLatest: async () => 'saved', saveInBackground: async () => 'saved', saveCopy: async () => 'saved', release() {}, clear: async () => 'cleared',
+          withLease: async (run: (lease: unknown) => Promise<unknown>) => run({ id: initial.sessionId }), verify: async () => undefined,
+          saveFailed: false, changedElsewhere: false, deleted: false,
+        }),
+      },
+      './lessonCue': cueMod,
+      './lessonPractice': lessonPractice,
+      './lessonStorage': {
+        lessonProgressGuard: () => () => true,
+        readLessonAttempt: async () => ({ drawing: finishedFish, progress: finishedProgress, archive: null }),
+        readLessonMuted: async () => true,
+        saveLessonMuted: async () => undefined,
+        saveLessonProgress: async () => { progressSaves += 1; return 'current' },
+        restartSavedLesson: async () => { restarts += 1; return 'current' },
+      },
+      './useLessonSpeech': { useLessonSpeech: () => ({ speak() {}, speakAutomatically() {}, stop() {} }) },
+    }))
+    // LessonScreen -> LoadLesson -> LessonPlayer
+    active = createHookRuntime()
+    const loadEl = active.render(lessonMod.default as never) as Elem
+    active = createHookRuntime()
+    active.render(loadEl.type as never, loadEl.props as never)
+    await ticks(3)
+    const playerEl = active.render(loadEl.type as never, loadEl.props as never) as Elem
+    const playerRuntime = createHookRuntime()
+    active = playerRuntime
+    const renderPlayer = () => walk(playerRuntime.render(playerEl.type as never, playerEl.props as never), [lessonMod.LessonControls, lessonMod.LessonControl])
+    return {
+      renderPlayer,
+      initialSession: (playerEl.props.data as { initial: typeof finishedFish }).initial,
+      counts: () => ({ progressSaves, restarts, backCalls }),
+      unmount: () => playerRuntime.unmount(),
+    }
+  }
+
+  // Opening normally (no cards param) still shows the finished celebration screen.
+  const normal = await mountLesson()
+  const normalTree = normal.renderPlayer()
+  assert.ok(normalTree.some(({ type }) => typeof type === 'function' && (type as { name: string }).name === 'LessonFinish'), 'normal entry on finished lesson still shows completion screen')
+  normal.unmount()
+
+  // Opening from Follow step cards (cards='1') shows Step 1 of N without resetting or modifying the finished lesson.
+  const cards = await mountLesson('1')
+  assert.notEqual(cards.initialSession.sessionId, lessonSessionId(fishLesson), 'cards mode uses a separate blank drawing, not the lesson slot')
+  const firstTree = cards.renderPlayer()
+  const texts = firstTree.filter(({ type }) => type === 'Text').map(({ props }) => textOf(props.children))
+  assert.ok(texts.includes(`Step 1 of ${fishLesson.stepCount}`), `Follow step cards opens Step 1, got: ${JSON.stringify(texts)}`)
+  assert.equal(firstTree.some(({ type }) => typeof type === 'function' && (type as { name: string }).name === 'LessonFinish'), false, 'does not show completion screen')
+  // Stepping through all steps and tapping Finish never writes lesson progress or restarts the finished attempt.
+  for (let s = 0; s < fishLesson.stepCount - 1; s += 1) {
+    const advance = cards.renderPlayer().find(({ type, props }) => type === 'PressTarget' && (props.accessibilityLabel === 'Skip' || props.accessibilityLabel === 'Next'))!
+    ;(advance.props.onPress as () => void)()
+    await ticks(3)
+  }
+  const lastTree = cards.renderPlayer()
+  const lastTexts = lastTree.filter(({ type }) => type === 'Text').map(({ props }) => textOf(props.children))
+  assert.ok(lastTexts.includes(`Step ${fishLesson.stepCount} of ${fishLesson.stepCount}`), 'reaches the final step card')
+  const finishBtn = lastTree.find(({ type, props }) => type === 'PressTarget' && props.accessibilityLabel === 'Finish')!
+  ;(finishBtn.props.onPress as () => void)()
+  assert.deepEqual(cards.counts(), { progressSaves: 0, restarts: 0, backCalls: 1 }, 'stepping through cards and finishing never modifies the finished lesson')
+  cards.unmount()
 }
 
 // 3. No step cards for this exact picture: on-screen drawing only. Without the 2.0 routes, neither.

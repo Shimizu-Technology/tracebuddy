@@ -13,7 +13,7 @@ import { drawingRestoreDetails, drawingRestoreText } from '../mobile/src/data/dr
 import { isCompleteImage, isCompleteImageFile } from '../mobile/src/data/imageCompleteness'
 import { normalizePreviousWorkSession } from '../mobile/src/data/previousWork'
 import { artFavoritesKey, learningProgressKey, legacyPracticeAutosavePrefix, whoIsDrawingKey } from '../mobile/src/data/storageKeys'
-import { gif, heic, jpeg, jpegWithPreview, png, webp } from './image-fixtures'
+import { gif, heic, jpeg, jpegWithPreview, png, pngRed, webp } from './image-fixtures'
 import { backupJson, docs, nativeEnv, recordRoot, withinTurns } from './native-storage-fakes'
 import { loadHookModule } from './paper-hook-harness'
 import * as drawingBackupModelModule from '../mobile/src/data/drawingBackupModel'
@@ -598,9 +598,7 @@ await test('a photo address this app can’t read counts as missing and doesn’
 })
 
 await test('a photo file that can’t be read is treated as unknown and doesn’t stop the restore', async () => {
-  const wideBytes = Buffer.from(png, 'base64')
-  wideBytes[19] = 2
-  const widePng = wideBytes.toString('base64')
+  const widePng = pngRed
   const env = nativeEnv()
   env.files.set(`${uploads}local.png`, widePng)
   env.faults.readFails = (uri) => uri === `${uploads}local.png`
@@ -612,9 +610,7 @@ await test('a photo file that can’t be read is treated as unknown and doesn’
 })
 
 await test('a newer backup photo restored during a photo read fault keeps its own photo and settles to the clean result (#188)', async () => {
-  const wideBytes = Buffer.from(png, 'base64')
-  wideBytes[19] = 2
-  const widePng = wideBytes.toString('base64')
+  const widePng = pngRed
   assert.equal(isCompleteImage(widePng), true)
 
   // Ordinary drawing: newer backup with another valid photo, then retried cleanly.
@@ -717,9 +713,7 @@ await test('a newer backup photo restored during a photo read fault keeps its ow
 })
 
 await test('PR #192 finding 1: older repair applies only approved slots, never overwriting an intact base photo or newer sticker', async () => {
-  const wideBytes = Buffer.from(png, 'base64')
-  wideBytes[19] = 2
-  const widePng = wideBytes.toString('base64')
+  const widePng = pngRed
   const tallBytes = Buffer.from(png, 'base64')
   tallBytes[23] = 2
   const tallPng = tallBytes.toString('base64')
@@ -913,9 +907,7 @@ await test('PR #192 hunk coverage: lesson photo loss cache (:445) and cut-off ba
 })
 
 await test('PR #192 round 3 finding 1: decoder-only rejection is unknown (never lost) across older, newer, lesson and unrelated probes', async () => {
-  const wideBytes = Buffer.from(png, 'base64')
-  wideBytes[19] = 2
-  const widePng = wideBytes.toString('base64')
+  const widePng = pngRed
   const lessonSlot = 'lesson:simple/fish'
   const sticker = (uri: string) => ({ kind: 'image' as const, stickerId: 'shell', label: 'Shell', uri, x: 5, y: 5, width: 90, height: 90, rotation: 0, opacity: 1 })
   const baseLesson = { ...newDrawing({ kind: 'drawing', drawingId: 'fish', drawingName: 'Fish', drawingTheme: 'Ocean' }), sessionId: lessonSlot, title: 'Fish', createdAt: june(1), strokes: [ink('M 1 1 L 2 2')] }
@@ -1084,9 +1076,7 @@ await test('PR #192 round 3 finding 2 & lesson hunks: local-only read fault defe
 })
 
 await test('PR #192 round 3 finding 3 & identity hunks: search past unknown in copy family and stop only if no definite match exists', async () => {
-  const wideBytes = Buffer.from(png, 'base64')
-  wideBytes[19] = 2
-  const widePng = wideBytes.toString('base64')
+  const widePng = pngRed
   const env = nativeEnv()
   const uriA = `${uploads}legacy-a.png`
   env.files.set(uriA, png)
@@ -1128,9 +1118,7 @@ await test('PR #192 round 3 finding 4: temporary photo-read recovery guidance te
     '../../data/libraryReplay': libraryReplayModule,
     '../../data/libraryRecoveryText': libraryRecoveryTextModule,
   })
-  const wideBytes = Buffer.from(png, 'base64')
-  wideBytes[19] = 2
-  const widePng = wideBytes.toString('base64')
+  const widePng = pngRed
 
   // 1. Skipped ordinary update from a temporary photo-read fault: must tell user to retry the same file, NOT make a new backup.
   const envSkip = nativeEnv()
@@ -1177,6 +1165,27 @@ await test('PR #192 round 3 finding 4: temporary photo-read recovery guidance te
   // 4. Unreadable recovery record still keeps its dedicated Recently Deleted message.
   const recordProblem = transfer.backupProblem('restore', new DrawingBackupError('unreadable-deleted', 1))
   assert.match(recordProblem.detail, /Recently Deleted/)
+
+  // 5. #167-2: a restore that stops partway with a LibraryReplayRepairError (e.g. out of space or pending lesson)
+  //    must tell the family to restore the same file again to finish the rest of the backup.
+  const partialResult = {
+    added: 1, updated: 0, unchanged: 0, skipped: 0, conflicts: 0, restartConflicts: 0,
+    incomplete: 0, missingPhotos: 0, unfinished: 2, settingsFailed: false,
+  }
+  const fullStop = transfer.backupProblem('restore', new drawingBackupModelModule.DrawingRestoreWriteError(
+    partialResult,
+    { cause: new libraryReplayModule.LibraryReplayRepairError('insufficient-space', 'Not enough space') },
+  ))
+  assert.equal(fullStop.title, 'Restore stopped')
+  assert.match(fullStop.detail, /Added 1 drawing\. 2 drawings not restored yet\./)
+  assert.match(fullStop.detail, /restore the same file again to finish/i)
+
+  const pendingStop = transfer.backupProblem('restore', new drawingBackupModelModule.DrawingRestoreWriteError(
+    partialResult,
+    { cause: new libraryReplayModule.LibraryReplayRepairError('pending-operation', 'Still finishing') },
+  ))
+  assert.equal(pendingStop.title, 'Restore stopped')
+  assert.match(pendingStop.detail, /restore the same file again to finish/i)
 })
 
 await test('PR #192 round 4 finding 1: persistent undecodable lesson photo defers only that lesson and restores the rest', async () => {

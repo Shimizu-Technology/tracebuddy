@@ -308,6 +308,46 @@ await check('Save to Photos previews and exports the hidden guide as hidden, wit
   assert.deepEqual(await exported({ ...toggleGuide(fish()), strokes: [fill] }), { guides: [], keys: [], previewKeys: [], ...saved })
   assert.deepEqual(await exported(photo()), { guides: [0.24], keys: ['guide-base'], previewKeys: ['guide-base'], ...saved })
   assert.deepEqual(await exported(toggleGuide(photo())), { guides: [], keys: [], previewKeys: [], ...saved })
+
+  // #167 (from #141 merge review): assert the rendered "Saved to Photos" heading and copy in PhotoSaveSheet's saved step.
+  const sheetRuntime = createHookRuntime()
+  const { PhotoSaveSheet } = loadHookModule<typeof import('../mobile/src/features/photos/PhotoSaveSheet')>('mobile/src/features/photos/PhotoSaveSheet.tsx', {
+    react: sheetRuntime.React,
+    'react/jsx-runtime': jsxRuntime,
+    'react-native': {
+      ...native,
+      AccessibilityInfo: { announceForAccessibility: () => undefined, setAccessibilityFocus: () => undefined },
+      ActivityIndicator: 'ActivityIndicator',
+      Linking: { openSettings: async () => undefined },
+      Modal: 'Modal',
+      Platform: { OS: 'ios' },
+      findNodeHandle: () => null,
+      useWindowDimensions: () => ({ width: 390, height: 844 }),
+    },
+    'react-native-safe-area-context': { useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
+    '../../../KeepsakeEscape': { __esModule: true, default: 'KeepsakeEscape' },
+    '../../ui/Button': { Button: 'Button' },
+    '../../ui/Text': { Text: 'Text' },
+    '../../ui/theme': { theme },
+    '../../ui/useReduceMotion': { useReduceMotion: () => true },
+    './photoSaveFlow': { isPhotoSaveBusy: () => false },
+    './sheetDismissal': { createSheetDismissal: () => ({ committed: () => false, frame: () => undefined, unmounted: () => undefined, nativeDismissed: () => undefined }) },
+    './sheetFocus': { createSheetFocus: () => ({ committed: () => undefined, shown: () => undefined, unmounted: () => undefined }) },
+  }, { requestAnimationFrame: () => 0, cancelAnimationFrame: () => undefined })
+  const textOf = (value: unknown): string => Array.isArray(value) ? value.map(textOf).join('') : typeof value === 'string' || typeof value === 'number' ? String(value) : ''
+  const rendered = elements(sheetRuntime.render(PhotoSaveSheet as never, {
+    state: { step: 'saved', flowId: 1 },
+    flow: { end: () => undefined, dismiss: () => undefined } as never,
+    title: 'Fish',
+    revision: 'rev-1',
+    renderPreview: () => null,
+  } as never))
+  sheetRuntime.unmount()
+  const header = rendered.find(({ type, props }) => type === 'Text' && props.accessibilityRole === 'header')
+  assert.equal(textOf(header?.props.children), 'Saved to Photos', 'PhotoSaveSheet renders the Saved to Photos heading')
+  const texts = rendered.filter(({ type }) => type === 'Text').map(({ props }) => textOf(props.children))
+  assert.ok(texts.includes('A copy of Fish is in Photos. Your drawing is still in My drawings.'), `PhotoSaveSheet renders the saved copy, got: ${JSON.stringify(texts)}`)
+  assert.ok(rendered.some(({ type, props }) => type === 'Button' && props.label === 'Done'), 'PhotoSaveSheet renders the Done button')
 })
 
 const { PressTarget } = loadHookModule<typeof import('../mobile/src/ui/PressTarget')>('mobile/src/ui/PressTarget.tsx', {

@@ -3,6 +3,7 @@
 // The real lessonStorage.ts, drawingBackup.ts, drawingLibrary.ts and nativeStorage.ts run over in-memory fakes; a
 // relaunch is a fresh set of modules on the same device. Synthetic data only. No device render.
 import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
 import { drawingLessonById } from '../shared/lessons/drawingLessons'
 import type { DrawingLesson } from '../shared/lessons/drawingLessons'
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
@@ -18,11 +19,11 @@ import { openDrawingLease, previousWorkSessionKey } from '../mobile/src/data/pre
 import { learningProgressKey } from '../mobile/src/data/storageKeys'
 import { clearRemovedNothing } from '../mobile/src/data/legacyClearSession'
 import { isEmptyLessonAttempt, lessonArchiveId, lessonResume, lessonSessionId } from '../mobile/src/features/learn/lessonPractice'
-import { png } from './image-fixtures'
-import { createLibraryReplayStore, digestReplayPayload, recentlyDeletedPrefix } from '../mobile/src/data/libraryReplay'
-import { copyFiles } from './file-times'
+import { png, pngBlue, pngRed } from './image-fixtures'
+import { createLibraryReplayStore, digestReplayPayload, LibraryReplayRepairError, recentlyDeletedPrefix } from '../mobile/src/data/libraryReplay'
+import { copyFiles, setFileTimeSource } from './file-times'
 import { backupJson, docs, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
-import { changedFixtures, olderApp } from './older-app'
+import { changedFixtures, olderApp, olderJournalApp } from './older-app'
 import { mountEditor } from './native-draw-save-fixtures'
 
 const passed: string[] = []
@@ -93,11 +94,16 @@ async function opened(env: Env, lesson = fish) {
 }
 /** My drawings without the active lesson drawing. */
 const archived = async (env: Env) => (await all(env)).filter(({ sessionId }) => sessionId !== slotId).map(marks).sort()
-async function assertFish(env: Env, expected: { open: string | null; step: number; finished?: boolean; archives: string[] }, label: string) {
+async function assertFish(env: Env, expected: { open: string | null; step: number; finished?: boolean; archives: string[]; butterfly?: number }, label: string) {
   assert.deepEqual(await opened(env), { marks: expected.open, step: expected.step, finished: expected.finished ?? false }, `${label}: the lesson`)
   assert.deepEqual(await archived(env), expected.archives, `${label}: every other picture, once`)
   assert.equal((await relaunch(env).galleryDrawings()).some(isEmptyLessonAttempt), false, `${label}: no empty tile`)
-  assert.equal(progressOf(env).stepByLessonId[butterfly] ?? 3, 3, `${label}: another lesson keeps its step`)
+  const savedButterfly = progressOf(env).stepByLessonId[butterfly]
+  if (expected.butterfly !== undefined) {
+    assert.equal(savedButterfly, expected.butterfly, `${label}: another lesson keeps its step`)
+  } else {
+    assert.ok(savedButterfly === undefined || savedButterfly === 3, `${label}: another lesson keeps its step`)
+  }
 }
 /** The marks of everything in Recently Deleted. */
 const recentlyDeleted = async (env: Env) => (await relaunch(env).library.readRecentlyDeleted()).items.map(({ session }) => marks(session)).sort()
@@ -115,7 +121,7 @@ async function pair() {
   await save(first, finished('a1 a2', day(1), day(2)), last)
   const second = nativeEnv()
   await restore(second, await share(first))
-  await assertFish(second, { open: 'a1 a2', step: last, finished: true, archives: [] }, 'the copy')
+  await assertFish(second, { open: 'a1 a2', step: last, finished: true, archives: [], butterfly: 3 }, 'the copy')
   return [first, second] as const
 }
 const newerA = finished('a1 a2 a3', day(1), late(5))
@@ -305,7 +311,7 @@ async function assertLeftAlone(env: Env, json: string, label: string, conflicts 
     assert.equal(result?.conflicts, conflicts, `${label}: reported`)
     const { title, message } = drawingRestoreText(result!)
     assert.equal(title, 'Some things weren’t restored')
-    assert.match(message, /Left out \d lesson drawings? because we couldn’t tell how (it matches|they match) the lesson here\. Your lesson here hasn’t changed\./)
+    assert.match(message, /Left out \d lesson drawings? because we couldn’t tell how (it matches|they match) the lesson here\. Your current lesson drawing and step didn’t change\./)
     assert.equal(await state(env), before, `${label}: this device is untouched`)
   }
 }
@@ -595,20 +601,24 @@ await test('a lesson an older app changed while its restore was unfinished keeps
 await test('Draw again stopped at any write, then backed up: the other device gets one attempt', async () => {
   for (let stopAt = 1; ; stopAt += 1) {
     const [first, second] = await pair()
+    const beforeId = recordOf(first)?.active.id
     const writes = stops(first, stopAt)
     await drawAgain(first).catch(() => undefined)
     if (writes() < stopAt) { assert.ok(stopAt > 4); break }
+    // Capture the persisted successor ID immediately after the injected stop, before recovery or backup can change it.
+    const committedId = recordOf(first)?.active.id
+    const started = committedId && committedId !== beforeId ? committedId : undefined
     const env = relaunch(first)
     const json = await share(env)
     await restore(second, json)
     const here = await opened(env)
     assert.ok(here.marks === null ? here.step === 0 : here.finished, `stop ${stopAt}`)
-    await assertFish(second, { open: here.marks, step: here.step, finished: here.finished, archives: here.marks === null ? ['a1 a2'] : [] }, `stop ${stopAt}`)
-    const started = here.marks === null ? undefined : recordOf(env)?.active.id
+    if (started) assert.equal(recordOf(env)?.active.id, started, `stop ${stopAt}: recovery keeps the committed successor ID`)
+    await assertFish(second, { open: here.marks, step: here.step, finished: here.finished, archives: here.marks === null ? ['a1 a2'] : [], butterfly: 3 }, `stop ${stopAt}`)
     if (here.marks !== null) await drawAgain(env)
     if (started) assert.equal(recordOf(env)?.active.id, started, `stop ${stopAt}: trying again goes on with the same new attempt`)
     assert.equal(recordOf(env)?.ended.length, 1, `stop ${stopAt}: one restart, however many tries`)
-    await assertFish(env, { open: null, step: 0, archives: ['a1 a2'] }, `stop ${stopAt}, tried again`)
+    await assertFish(env, { open: null, step: 0, archives: ['a1 a2'], butterfly: 3 }, `stop ${stopAt}, tried again`)
   }
 })
 
@@ -661,7 +671,7 @@ await test('an unreadable drawing here gives way to a whole one, and never to an
   const result = await restore(second, await share(first))
   assert.equal(second.files.get(file), '{torn')
   assert.deepEqual([result?.conflicts, result?.restartConflicts], [1, 1], 'the restart that was left out is reported')
-  assert.match(drawingRestoreText(result!).message, /A lesson was started again in the backup, but we couldn’t tell how that matches the lesson here\. Your lesson here hasn’t changed\./)
+  assert.match(drawingRestoreText(result!).message, /A lesson was started again in the backup, but we couldn’t tell how that matches the lesson here\. Your current lesson drawing and step didn’t change\./)
   await restore(second, backup)
   assert.deepEqual((await opened(second)).marks, 'a1 a2')
 })
@@ -835,7 +845,7 @@ await test('two devices that each say their own attempt replaced the other\'s ar
     const before = await state(env)
     const result = await restore(env, json)
     assert.ok(result!.conflicts >= 1)
-    assert.match(drawingRestoreText(result!).message, /Your lesson here hasn’t changed/)
+    assert.match(drawingRestoreText(result!).message, /Your current lesson drawing and step didn’t change/)
     assert.equal(await state(env), before)
   }
 })
@@ -888,7 +898,7 @@ await test('a restart whose earlier pictures were all deleted still arrives, and
     assert.deepEqual([result?.conflicts, result?.restartConflicts, result?.unfinished], [1, restarts, 0], label)
     const { title, message } = drawingRestoreText(result!)
     assert.equal(title, 'Some things weren’t restored')
-    assert.match(message, /Your lesson here hasn’t changed\./)
+    assert.match(message, /Your current lesson drawing and step didn’t change\./)
     assert.equal(await state(env), before, label)
   }
   // This device says the opposite: the picture it has replaced that restart.
@@ -943,7 +953,7 @@ await test('a damaged record leaves out every drawing of that lesson when the le
   const before = await state(second)
   const result = await restore(second, JSON.stringify(backup))
   assert.deepEqual([result?.added, result?.updated, result?.unchanged, result?.conflicts], [0, 0, 1, 2], 'A is here already, B and C stay out')
-  assert.match(drawingRestoreText(result!).message, /Left out 2 lesson drawings because we couldn’t tell how they match the lesson here\. Your lesson here hasn’t changed\./)
+  assert.match(drawingRestoreText(result!).message, /Left out 2 lesson drawings because we couldn’t tell how they match the lesson here\. Your current lesson drawing and step didn’t change\./)
   assert.equal(await state(second), before)
 })
 
@@ -990,19 +1000,39 @@ await test('a staged restore that contradicts itself is abandoned with the lesso
   for (const [label, edit, point] of [['its record', selfCycle, untouched], ['its record, once archived', selfCycle, copied], ['its shape', () => ({ kind: 'lesson-restore' }), untouched]] as const) {
     const env = await stagedChange(second, json, edit, point)
     const reasons: unknown[] = []
-    const load = () => env.native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => reasons.push(reason))
-    await load()
-    await load()
+    const load = (target: Env) => target.native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => reasons.push(reason))
+    await load(env)
+    await load(env)
     assert.deepEqual(reasons, ['lesson-conflict', 'lesson-conflict'], `${label}: until a gallery has shown it`)
-    env.native.previousWorkStorage.noteLessonConflictShown()
-    await load()
-    assert.equal(reasons.length, 2, `${label}: and then no more`)
+    // A restart before My drawings acknowledges the conflict must keep the notice persisted.
+    const reopened = relaunch(env)
+    await load(reopened)
+    assert.deepEqual(reasons, ['lesson-conflict', 'lesson-conflict', 'lesson-conflict'], `${label}: survives a restart before acknowledgement`)
+    await reopened.native.previousWorkStorage.noteLessonConflictShown()
+    await load(reopened)
+    const afterAck = relaunch(reopened)
+    await load(afterAck)
+    assert.equal(reasons.length, 3, `${label}: and then no more, even after another restart`)
     assert.match(libraryRecoveryText('lesson-conflict', true).detail, /Your lesson here hasn’t changed/)
-    assert.equal(await state(env), before, label)
-    assert.deepEqual(pendingIntents(env), [], label)
-    await share(env)
-    assert.equal((await restore(env, json))?.conflicts, 0)
-    await assertFish(env, { open: 'b1', step: 1, archives: ['a1 a2'] }, `${label}, restored again`)
+    assert.equal(await state(afterAck), before, label)
+    assert.deepEqual(pendingIntents(afterAck), [], label)
+    await share(afterAck)
+    assert.equal((await restore(afterAck, json))?.conflicts, 0)
+    await assertFish(afterAck, { open: 'b1', step: 1, archives: ['a1 a2'], butterfly: 3 }, `${label}, restored again`)
+  }
+  // If persisting the conflict notice fails, the intent stays pending rather than retiring and losing the notice.
+  {
+    const env = await stagedChange(second, json, selfCycle, untouched)
+    env.faults.writeFails = (uri) => uri.endsWith('lesson-conflicts.json')
+    const reasons: unknown[] = []
+    await env.native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => reasons.push(reason))
+    assert.ok(pendingIntents(env).length > 0, 'intent is not retired before persisting the conflict notice')
+    env.faults.writeFails = undefined
+    const recovered = relaunch(env)
+    const laterReasons: unknown[] = []
+    await recovered.native.previousWorkStorage.loadPreviousWorkSessions(() => true, (reason) => laterReasons.push(reason))
+    assert.deepEqual(laterReasons, ['lesson-conflict'], 'notice is persisted and reported once writes recover')
+    assert.deepEqual(pendingIntents(recovered), [])
   }
   // Once the old drawing has left the lesson, keeping it isn't possible: the restore finishes without the bad record.
   for (const point of [blank, mixed]) {
@@ -1025,7 +1055,7 @@ await test('a staged restore that contradicts itself is abandoned with the lesso
 })
 
 // The released app's own storage code (fixtures/app-c414810) over a device where this build stopped part way.
-type Place = { open: string | null; step: number; finished?: boolean; archives: string[] }
+type Place = { open: string | null; step: number; finished?: boolean; archives: string[]; butterfly?: number }
 async function rollBack(target: Env, json: string, point: keyof typeof points, work: (app: ReturnType<typeof olderApp>) => Promise<unknown>, done: Place, label: string) {
   const stopped = copyOf(target)
   points[point](stopped)
@@ -1064,7 +1094,7 @@ await test('the released app editing another lesson during an unfinished restore
     }
     for (const point of Object.keys(points) as (keyof typeof points)[]) {
       if (!B && point === 'with the old drawing out and the new one not in') continue // Nothing new goes in.
-      await rollBack(second, json, point, edit, { open: B && 'b1', step: B ? 1 : 0, archives: ['a1 a2'] }, B ? 'B' : 'empty B')
+      await rollBack(second, json, point, edit, { open: B && 'b1', step: B ? 1 : 0, archives: ['a1 a2'], butterfly: 3 }, B ? 'B' : 'empty B')
     }
   }
 })
@@ -2939,12 +2969,8 @@ const fishArchiveId = (created: string, ended: string) => `keepsake-${slotId}-${
 
 const shellFile = (name: string) => `${docs}tracebuddy-uploads/${name}.png`
 const shell = (uri: string) => ({ stickerId: 'shell', kind: 'image' as const, label: 'Shell', x: 5, y: 5, width: 90, height: 90, rotation: 0, opacity: 1, uri })
-/** Another whole picture: the same one, said to be wider. */
-const widePng = (() => {
-  const bytes = Buffer.from(png, 'base64')
-  bytes[19] = 2
-  return bytes.toString('base64')
-})()
+/** Another whole picture: a valid decodable PNG with a different pixel color. */
+const widePng = pngRed
 /** What each picture on a device shows: its marks and its sticker's photo. */
 const photosOn = async (env: Env) => (await all(env)).map((drawing) => {
   const bytes = drawing.stickers.map(({ uri }) => env.files.get(uri!))
@@ -3220,7 +3246,7 @@ await test('CodeRabbit: a damaged record alone is never called a lesson that was
   assert.deepEqual([result.conflicts, result.restartConflicts], [1, 0])
   const { message } = drawingRestoreText(result)
   assert.doesNotMatch(message, /started again|Left out/)
-  assert.match(message, /Part of the backup is damaged, so we couldn’t tell how a lesson in it matches the lesson here\. Your lesson here hasn’t changed\./)
+  assert.match(message, /Part of the backup is damaged, so we couldn’t tell how a lesson in it matches the lesson here\. Your current lesson drawing and step didn’t change\./)
 })
 
 await test('CodeRabbit: Draw again never says it is done once another action took over, and its player still can\'t save over the empty lesson', async () => {
@@ -3273,11 +3299,313 @@ await test('C1-3: two photos the backup doesn\'t have stay two, even when this d
   const json = await share(source)
   const env = nativeEnv()
   env.faults.infoFails = (uri) => uri.endsWith('.png')
+  // Stop right after staging to inspect the staged photo comparison identities before completion removes staging.
+  let stagedPhotos: Record<string, string | null> | undefined
+  const origWrite = env.fileSystem.writeAsStringAsync
+  env.fileSystem.writeAsStringAsync = async (uri, content, opts) => {
+    if (uri.endsWith('/input.json')) stagedPhotos = JSON.parse(content).photos
+    return origWrite(uri, content, opts)
+  }
   await restore(env, json)
   env.faults.infoFails = undefined
   const [one, two] = (await env.library.readDrawing(slotId))?.stickers ?? []
   assert.ok(one && two)
   assert.notEqual(one.uri, two.uri)
+  assert.ok(stagedPhotos && one.uri && two.uri)
+  assert.equal(stagedPhotos[one.uri], null, 'missing backup photo is marked null (lost)')
+  assert.equal(stagedPhotos[two.uri], null, 'second missing backup photo is marked null (lost)')
+  // And two distinct non-null photos that cannot be decoded locally still get distinct comparison identities.
+  const distinctSource = nativeEnv()
+  distinctSource.files.set(shellFile('r'), pngRed)
+  distinctSource.files.set(shellFile('b'), pngBlue)
+  await save(distinctSource, { ...finished('a1', day(1), day(2)), stickers: [shell(shellFile('r')), { ...shell(shellFile('b')), stickerId: 'shell2' }] }, last)
+  const distinctEnv = nativeEnv()
+  let distinctPhotos: Record<string, string | null> | undefined
+  const origDistinctWrite = distinctEnv.fileSystem.writeAsStringAsync
+  distinctEnv.fileSystem.writeAsStringAsync = async (uri, content, opts) => {
+    if (uri.endsWith('/input.json')) distinctPhotos = JSON.parse(content).photos
+    return origDistinctWrite(uri, content, opts)
+  }
+  await restore(distinctEnv, await share(distinctSource))
+  const [rSticker, bSticker] = (await distinctEnv.library.readDrawing(slotId))?.stickers ?? []
+  assert.ok(distinctPhotos && rSticker?.uri && bSticker?.uri)
+  assert.notEqual(distinctPhotos[rSticker.uri], distinctPhotos[bSticker.uri], 'two distinct photos get distinct comparison identities')
+})
+
+// --- #167 follow-ups ----------------------------------------------------------------------------------------------------
+await test('#167-1: rolling back to the pre-#151 journal reader (1d3ed6bf) while a lesson restore is pending does not hold unrelated drawings', async () => {
+  const [first, second] = await pair()
+  // An unrelated drawing and an existing Fish archive on the target device.
+  const cat = { ...newDrawing({ kind: 'drawing', drawingId: 'cat', drawingName: 'Cat', drawingTheme: 'Animals' }), sessionId: 'cat-1', strokes: inks('c1') }
+  assert.equal(await second.library.saveNewDrawing(cat), true)
+  const existingArchive = archiveOf(finished('old1', day(3), day(4)))
+  assert.equal(await second.library.saveNewDrawing(existingArchive), true)
+
+  await drawAgain(first)
+  await save(first, fishDrawing('b1', day(10), day(11)), 1)
+  const json = await share(first)
+
+  // Stop after publishing the lesson restore intent, before any drawing write lands.
+  second.faults.writeFails = (uri) => uri.startsWith(recordRoot)
+  await assert.rejects(restore(second, json))
+  second.faults.writeFails = undefined
+
+  // Boot the exact pre-#151 journal reader (1d3ed6bf) over the device's files.
+  const rolled = olderJournalApp({ kv: new Map(second.kv), files: copyFiles(second.files) })
+  const reasons: (string | undefined)[] = []
+  const gallery = await rolled.storage.loadPreviousWorkSessions(() => true, (reason) => reasons.push(reason))
+  assert.deepEqual(gallery.map(({ sessionId }) => sessionId), ['cat-1'], 'unrelated drawing stays visible in My drawings')
+  assert.deepEqual(reasons, ['unsupported-intent'], 'scoped unsupported-intent instead of corrupt-intent whole-library hold')
+  const readCat = await rolled.storage.readPreviousWorkSession('cat-1')
+  assert.equal(marks(readCat), 'c1', 'unrelated drawing opens cleanly')
+  assert.equal(await rolled.storage.savePreviousWorkSession({ ...readCat!, strokes: inks('c1 c2'), updatedAt: late(1) }, () => true), true, 'unrelated drawing saves cleanly')
+  await assert.rejects(rolled.storage.readPreviousWorkSession(slotId), /unsupported|pending/i, 'restoring lesson slot stays held')
+  await assert.rejects(rolled.storage.readPreviousWorkSession(existingArchive.sessionId), /unsupported|pending/i, 'restoring lesson archive stays held')
+  assert.ok(Array.isArray(await rolled.replay.collectReferencedImageUris()), 'image collector parses the pending intent without throwing')
+
+  // Current build returns, finishes the pending lesson restore, and preserves the older build's edit to cat-1.
+  const returned = nativeEnv({ kv: new Map(rolled.kv), files: copyFiles(rolled.files) })
+  await assertFish(returned, { open: 'b1', step: 1, archives: ['a1 a2', 'c1 c2', 'old1'], butterfly: 3 }, 'returned build finishes lesson restore')
+  assert.equal(marks(await returned.library.readDrawing('cat-1')), 'c1 c2', 'unrelated edit on rolled-back build survived')
+
+  // Current build also still finishes a legacy `kind: "lesson-restore"` intent staged by #151..#230.
+  const legacyEnv = nativeEnv({ kv: new Map(second.kv), files: copyFiles(second.files) })
+  const [intentUri] = pendingIntents(legacyEnv)
+  const parsedIntent = JSON.parse(legacyEnv.files.get(intentUri)!)
+  assert.equal(parsedIntent.kind, 'lesson-restart', 'new build stages under pre-#151 compatible kind')
+  legacyEnv.files.set(intentUri, JSON.stringify({ ...parsedIntent, kind: 'lesson-restore' }))
+  await assertFish(relaunch(legacyEnv), { open: 'b1', step: 1, archives: ['a1 a2', 'c1', 'old1'], butterfly: 3 }, 'legacy lesson-restore kind still replays')
+})
+
+await test('#167-3 & #167-4: older app step saved after restore progress committed is preserved (even when equal to displaced step)', async () => {
+  const [first, second] = await pair()
+  await drawAgain(first)
+  await save(first, fishDrawing('b1', day(10), day(11)), 1)
+  const json = await share(first)
+
+  // Case A (r4989622604): restore writes B, writes step 1, marks progress committed, and stops before retiring the intent.
+  // Older app advances landed B to step 2 without rewriting B. Replay must keep step 2 (not move back to step 1).
+  {
+    const stopped = copyOf(second)
+    stopped.faults.removeFails = (uri) => uri.includes('/intents/')
+    await assert.rejects(restore(stopped, json))
+    stopped.faults.removeFails = undefined
+    const rolled = { kv: new Map(stopped.kv), files: copyFiles(stopped.files) }
+    await olderApp(rolled).lessons.saveLessonProgress(fish, 2)
+    const returned = nativeEnv({ kv: new Map(rolled.kv), files: copyFiles(rolled.files) })
+    await assertFish(returned, { open: 'b1', step: 2, archives: ['a1 a2'] }, 'r4989622604: landed B keeps step 2')
+    assert.deepEqual(pendingIntents(returned), [])
+  }
+
+  // Case B (r4989622601): restore writes B + step 1 + progress marker and stops before retiring the intent.
+  // Older app edits B (or leaves B) and saves step `last` (equal to displaced A's step!). Replay must keep `last`.
+  for (const editDrawing of [false, true]) {
+    const stopped = copyOf(second)
+    stopped.faults.removeFails = (uri) => uri.includes('/intents/')
+    await assert.rejects(restore(stopped, json))
+    stopped.faults.removeFails = undefined
+    const rolled = { kv: new Map(stopped.kv), files: copyFiles(stopped.files) }
+    const old = olderApp(rolled)
+    if (editDrawing) {
+      const current = (await old.native.previousWorkStorage.readPreviousWorkSession(slotId))!
+      await old.native.previousWorkStorage.savePreviousWorkSession({ ...current, strokes: inks('b1 b2'), updatedAt: late(1) }, () => true)
+    }
+    await old.lessons.saveLessonProgress(fish, last)
+    const returned = nativeEnv({ kv: new Map(rolled.kv), files: copyFiles(rolled.files) })
+    await assertFish(returned, { open: editDrawing ? 'b1 b2' : 'b1', step: last, archives: ['a1 a2'] }, `r4989622601 (${editDrawing ? 'edited' : 'unchanged'}): keeps step ${last}`)
+    assert.deepEqual(pendingIntents(returned), [])
+  }
+
+  // Contrast: if restore stopped BEFORE writing progress (no progress.done, step is still displaced A's step `last`),
+  // replay still applies B's planned step 1.
+  {
+    const stopped = copyOf(second)
+    points['with the new drawing in and the old step'](stopped)
+    await assert.rejects(restore(stopped, json))
+    stopped.faults.setFails = undefined
+    await assertFish(relaunch(stopped), { open: 'b1', step: 1, archives: ['a1 a2'], butterfly: 3 }, 'interrupted before progress write still applies step 1')
+  }
+})
+
+await test('#167-5: lessonSide deduplicates archives in one pass while preserving newest-first order and explicit ref precedence', async () => {
+  const a1 = archiveOf(finished('a1', day(1), day(2)), { updatedAt: day(2) })
+  const a1Newer = { ...a1, sessionId: fishArchiveId(day(1), day(3)), updatedAt: day(3) }
+  const b1 = archiveOf(finished('b1', day(4), day(5)), { updatedAt: day(5) })
+  const record: LessonAttemptRecord = {
+    active: { id: 'act', startedAt: day(10) },
+    ended: [{ id: 'explicit-a', drawing: day(1), updatedAt: day(2) }],
+  }
+  const side = lessonSide({ slot: null, archives: [a1, a1Newer, b1], record, step: 0 })
+  assert.deepEqual(side.ended.map(({ id, drawing }) => [id, drawing]), [
+    ['explicit-a', day(1)],
+    [`first-${day(4)}`, day(4)],
+  ])
+  // Deduplicating multiple archives of the same attempt without an explicit ref keeps the newest one first.
+  const noRecord = lessonSide({ slot: fishDrawing('c1', day(10), day(11)), archives: [a1, a1Newer, b1], step: 1 })
+  assert.deepEqual(noRecord.ended.map(({ drawing, updatedAt }) => [drawing, updatedAt]), [
+    [day(4), day(5)],
+    [day(1), day(3)],
+  ])
+})
+
+await test('#167-7: conflict alert does not claim the whole lesson was unchanged when an archive was added', async () => {
+  const [first, second] = [nativeEnv(), nativeEnv()]
+  await save(first, finished('a1', day(1), day(2)), last)
+  await save(second, finished('z1', day(1), day(3)), last) // Same createdAt, different artwork -> slot conflict.
+  // Add an independent archive in second that first does not have.
+  const extraArchive = archiveOf(finished('extra1', day(5), day(6)))
+  assert.equal(await second.library.saveNewDrawing(extraArchive), true)
+  const result = (await restore(first, await share(second)))!
+  assert.equal(result.added, 1)
+  assert.equal(result.conflicts, 1)
+  const { message } = drawingRestoreText(result)
+  assert.match(message, /Added 1 drawing\./)
+  assert.match(message, /Your current lesson drawing and step didn’t change\./)
+  assert.doesNotMatch(message, /Your lesson here hasn’t changed/)
+})
+
+await test('#167-8: restoring identical twin photos reuses the first file instead of writing another', async () => {
+  const A = finished('a1', day(1), day(2))
+  const source = nativeEnv()
+  source.files.set(shellFile('one'), png)
+  source.files.set(shellFile('two'), png)
+  await save(source, { ...A, updatedAt: day(5), stickers: [shell(shellFile('one')), { ...shell(shellFile('two')), stickerId: 'shell2' }] }, last)
+  const json = await share(source)
+  assert.equal(JSON.parse(json).images.length, 2, 'backup holds two refs with identical bytes')
+
+  // 1. On an empty device, identical twin photos write only ONE image file (not two).
+  const empty = nativeEnv()
+  let emptyWrites = 0
+  const origEmptyWrite = empty.fileSystem.writeAsStringAsync
+  empty.fileSystem.writeAsStringAsync = async (uri, content, opts) => {
+    if (uri.startsWith(`${docs}tracebuddy-uploads/`)) emptyWrites += 1
+    return origEmptyWrite(uri, content, opts)
+  }
+  await restore(empty, json)
+  assert.equal(emptyWrites, 1, 'twin photo reuses the first restored file instead of writing a second copy')
+
+  // 2. When local already has the photo, restore writes ZERO new image files (succeeds even when photo writes fail).
+  const local = nativeEnv()
+  local.files.set(shellFile('existing'), png)
+  await save(local, { ...A, updatedAt: day(4), stickers: [shell(shellFile('existing'))] }, last)
+  local.faults.writeFails = (uri) => uri.startsWith(`${docs}tracebuddy-uploads/`)
+  const res = await restore(local, json)
+  assert.equal(res?.updated, 1, 'reuses local photo for both twin refs without writing any new photo file')
+
+  // 3. Distinct valid PNG photos still write separately.
+  const distinct = nativeEnv()
+  distinct.files.set(shellFile('one'), pngRed)
+  distinct.files.set(shellFile('two'), pngBlue)
+  await save(distinct, { ...A, updatedAt: day(5), stickers: [shell(shellFile('one')), { ...shell(shellFile('two')), stickerId: 'shell2' }] }, last)
+  const fresh = nativeEnv()
+  let distinctWrites = 0
+  const origFreshWrite = fresh.fileSystem.writeAsStringAsync
+  fresh.fileSystem.writeAsStringAsync = async (uri, content, opts) => {
+    if (uri.startsWith(`${docs}tracebuddy-uploads/`)) distinctWrites += 1
+    return origFreshWrite(uri, content, opts)
+  }
+  await restore(fresh, await share(distinct))
+  assert.equal(distinctWrites, 2, 'different photos still write separately')
+})
+
+await test('#167-11: beginClear removes clear.pending when move succeeds without leaving a visible marker (clear-unverified)', async () => {
+  const storeFiles = new Map<string, string>()
+  const store = createLibraryReplayStore({
+    list: async (subdir) => [...storeFiles.keys()].filter((k) => k.startsWith(`${subdir}/`)).map((k) => k.slice(subdir.length + 1)),
+    exists: async (path) => storeFiles.has(path),
+    read: async (path) => storeFiles.get(path) ?? null,
+    write: async (path, value) => { storeFiles.set(path, value) },
+    // Simulate a silent move failure: returns normally, leaves clear.pending behind, and never creates clear.json.
+    moveNoOverwrite: async () => undefined,
+    remove: async (path) => { storeFiles.delete(path) },
+  })
+  await assert.rejects(
+    store.beginClear(async () => new Map()),
+    (error: unknown) => error instanceof LibraryReplayRepairError && error.reason === 'clear-unverified',
+  )
+  assert.equal(storeFiles.has('clear.pending'), false, 'clear.pending is cleaned up before throwing clear-unverified')
+})
+
+await test('#167-14/15/16: Delete all checks createdAt before file mark on same-second same-size replacement, and avoids clock-rollback unread-row collisions', async () => {
+  const fixedSecond = 1_767_225_600
+  setFileTimeSource(() => fixedSecond)
+  try {
+    // 1. Readable at start (createdAt day(1)), replaced after Delete all stops with a new drawing (createdAt day(2))
+    //    having the EXACT same byte length and the EXACT same whole-second modificationTime.
+    const env = nativeEnv()
+    const oldDrawing = fishDrawing('a1', day(1), day(1))
+    const newDrawingSameSize = fishDrawing('b1', day(2), day(2))
+    assert.equal(Buffer.byteLength(JSON.stringify(oldDrawing)), Buffer.byteLength(JSON.stringify(newDrawingSameSize)), 'test setup: identical byte sizes')
+    await save(env, oldDrawing, 1)
+
+    // Stop Delete all after the marker is published, before the slot file is removed.
+    env.faults.removeFails = (uri) => uri.startsWith(recordRoot)
+    await assert.rejects(env.native.previousWorkStorage.queueLocalClear(() => env.native.previousWorkStorage.clearAllSessionsInQueue()))
+    env.faults.removeFails = undefined
+
+    // Older app replaces the slot with a brand-new drawing of identical byte size at the exact same second.
+    const slotFile = recordRoot + drawingRecordFileName(slotId)
+    env.files.set(slotFile, JSON.stringify(newDrawingSameSize))
+    assert.equal(Buffer.byteLength(env.files.get(slotFile)!), Buffer.byteLength(JSON.stringify(oldDrawing)))
+
+    // Resuming Delete all must check createdAt first and KEEP the new drawing!
+    const reopened = relaunch(env)
+    assert.equal(marks(await reopened.library.readDrawing(slotId)), 'b1', 'same-size same-second replacement with new createdAt is kept')
+
+    // 2. Contrast: a drawing that was UNREADABLE when Delete all started (only its file mark was recorded)
+    //    and later becomes readable with the same file mark IS still removed.
+    const envUnread = nativeEnv()
+    await save(envUnread, oldDrawing, 1)
+    let readFailed = true
+    envUnread.faults.readFails = (uri) => readFailed && uri === slotFile
+    envUnread.faults.removeFails = (uri) => uri.startsWith(recordRoot)
+    await assert.rejects(envUnread.native.previousWorkStorage.queueLocalClear(() => envUnread.native.previousWorkStorage.clearAllSessionsInQueue()))
+    readFailed = false
+    envUnread.faults.readFails = undefined
+    envUnread.faults.removeFails = undefined
+    const reopenedUnread = relaunch(envUnread)
+    assert.equal(await reopenedUnread.library.readDrawing(slotId), null, 'unreadable-at-start copy matched by file mark is still removed once readable')
+
+    // 3. Unread AsyncStorage row marks generated across a restart + clock rollback (where clearsConfirmed resets) never repeat.
+    const rowKey = previousWorkSessionKey('row-only')
+    const realNow = Date.now
+    Date.now = () => 1_700_000_000_000
+    const marksSeen: string[] = []
+    try {
+      const req = createRequire(import.meta.url)
+      const prevPath = req.resolve('../mobile/src/data/previousWork.ts')
+      for (let launch = 0; launch < 2; launch += 1) {
+        delete req.cache[prevPath]
+        const freshPrev = req(prevPath) as typeof import('../mobile/src/data/previousWork')
+        const kv = new Map<string, string>([[rowKey, '{bad']])
+        const storeFiles = new Map<string, string>()
+        const replayStore = createLibraryReplayStore({
+          list: async (subdir) => [...storeFiles.keys()].filter((k) => k.startsWith(`${subdir}/`)).map((k) => k.slice(subdir.length + 1)),
+          exists: async (path) => storeFiles.has(path),
+          read: async (path) => storeFiles.get(path) ?? null,
+          write: async (path, value) => { storeFiles.set(path, value) },
+          moveNoOverwrite: async (from, to) => { storeFiles.set(to, storeFiles.get(from)!); storeFiles.delete(from) },
+          remove: async (path) => { storeFiles.delete(path) },
+        })
+        const storage = freshPrev.createPreviousWorkStorage({
+          getAllKeys: async () => [...kv.keys()],
+          getItem: async (key) => { if (key === rowKey) throw new Error('EIO'); return kv.get(key) ?? null },
+          setItem: async (key, value) => { kv.set(key, value) },
+          removeItem: async (key) => { if (key === rowKey) throw new Error('stop after marker'); kv.delete(key) },
+        }, undefined, replayStore)
+        await assert.rejects(storage.queueLocalClear(() => storage.clearAllSessionsInQueue()))
+        const marker = JSON.parse(storeFiles.get('clear.json')!)
+        const entry = (marker.drawings as [string, string[]][]).find(([id]) => id === 'row-only')
+        assert.ok(entry?.[1]?.[0]?.startsWith('unread row '))
+        marksSeen.push(entry[1][0])
+      }
+    } finally {
+      Date.now = realNow
+    }
+    assert.notEqual(marksSeen[0], marksSeen[1], 'unread row marks never repeat after a restart and clock rollback')
+  } finally {
+    setFileTimeSource(undefined)
+  }
 })
 
 await test('C1-4: two Draw agains that started at the same moment are never one attempt, even when the page here is blank', async () => {

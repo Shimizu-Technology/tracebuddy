@@ -1,6 +1,7 @@
 // One lesson's restore, committed as a whole: its archives, its active drawing and the step that goes with it. The change
-// is staged in the library journal first, so a stop or a full device at any write finishes on the next read instead of
-// leaving one attempt's drawing at another attempt's step. previousWork.ts runs it inside the library queue.
+// is staged in the library journal first, so a stop or a full device at any write finishes this staged lesson on the next
+// read instead of leaving one attempt's drawing at another attempt's step. Any later drawings, lessons or settings from
+// the backup file still require restoring that file again. previousWork.ts runs it inside the library queue.
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { hasDrawingContent, isSamePhotoFile } from './drawingSession'
 import type { SamePhoto } from './drawingSession'
@@ -62,6 +63,9 @@ export function createLessonRestoreReplay(deps: {
   listDeletedIds?: () => Promise<ReadonlySet<string>>
   /** Keeps an older version of a drawing that stays visible, or one from a change that was abandoned. */
   retain: (operationId: string, label: string, session: SavedPracticeSession) => Promise<void>
+  /** Tracks whether this staged restore's progress write already committed before the intent retired. */
+  markProgressCommitted?: (operationId: string) => Promise<void>
+  isProgressCommitted?: (operationId: string) => Promise<boolean>
 }) {
   const digest = (session: SavedPracticeSession | null) => session && digestReplayPayload(deps.signature(session))
 
@@ -200,8 +204,13 @@ export function createLessonRestoreReplay(deps: {
       }
     }
 
-    /** The step to keep with a drawing an older app saved here. Its own step, unless that is still the replaced drawing's. */
-    const stepHere = here.step === before.step ? after.step : here.step
+    const progressCommitted = await deps.isProgressCommitted?.(operationId) ?? false
+    /**
+     * The step to keep with the restored drawing (or an older app's edit of it). Once this restore's progress write has
+     * committed, whatever step is stored now belongs to the restored drawing even if it equals the replaced drawing's old
+     * step. Before progress commits, a step still equal to before.step is the replaced drawing's stale step.
+     */
+    const stepHere = progressCommitted ? here.step : here.step === before.step ? after.step : here.step
     /** Where the lesson stays when the drawing in it now isn't the one to replace. Undefined: finish as planned. */
     function placeToKeep(): LessonPlace | undefined {
       const { state, drawing } = now
@@ -210,6 +219,7 @@ export function createLessonRestoreReplay(deps: {
         return state === slot.state || drawing?.createdAt === slot.to ? { ...after, step: stepHere } : here
       }
       if (over && !drawing) return { ...here, ...(after.record ? { record: withRestartedLesson(after.record, over) } : {}) }
+      if (progressCommitted && state === digest(incoming)) return { ...after, step: here.step }
       if (landed || state === planned.before || state === digest(incoming)) return undefined
       if (!drawing) return incoming ? undefined : here // Bytes nobody can read give way to a whole drawing only.
       if (incoming && isRestored(drawing)) {
@@ -256,6 +266,7 @@ export function createLessonRestoreReplay(deps: {
       if (incoming) await deps.writeVerified(incoming)
     }
     await writePlace(lessonId, kept ?? after, completed, planned !== undefined)
+    await deps.markProgressCommitted?.(operationId)
     return 'done'
   }
 

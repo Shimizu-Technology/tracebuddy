@@ -63,6 +63,7 @@ const removalsOf = (id: string) => removalCounts.get(id) ?? 0
 
 // Confirmed Delete alls in this run. Memory only, like the removal counts: work captured before one is obsolete.
 let clearsConfirmed = 0
+let unreadRowNonce = 0
 
 /** How many Delete alls were confirmed in this run. A replay of one left by an earlier run doesn't count. */
 export function libraryClearCount() {
@@ -256,6 +257,8 @@ export function createPreviousWorkStorage(
     listIds: listSessionIdsInQueue,
     listDeletedIds: () => recentlyDeleted?.reservedIds() ?? Promise.resolve(new Set<string>()),
     retain: async (operationId, label, session) => { await replay?.retainForRepair(operationId, label, session) },
+    markProgressCommitted: replay ? (operationId) => replay.markProgressCommitted(operationId) : undefined,
+    isProgressCommitted: replay ? (operationId) => replay.isProgressCommitted(operationId) : undefined,
   })
 
   const reefStorage = options.reefSceneStorage
@@ -358,7 +361,7 @@ export function createPreviousWorkStorage(
    * mark, so it can always be deleted, and a later drawing at its ID isn't taken for it. Without even that, Delete all stops
    * before its marker, with nothing removed. A copy an earlier marker (`covered`) already covers is recorded as it is there.
    */
-  async function readClearScopeInQueue(covered?: ClearScope): Promise<ClearScope> {
+  async function readClearScopeInQueue(covered?: ClearScope, clearId?: string): Promise<ClearScope> {
     const scope = new Map<string, string[]>()
     const add = (id: string, marks: string[]) => {
       const known = covered ? marks.filter((mark) => scopeHas(covered, id, mark)) : []
@@ -372,10 +375,10 @@ export function createPreviousWorkStorage(
           // A row has no size or date to go by. This mark matches nothing later: this Delete all removes the row in the same
           // turn, and if it is interrupted first, the row is never removed as covered.
           if (!isStoredRow(name)) throw error
-          own = `unread row ${Date.now().toString(36)}-${clearsConfirmed}`
+          own = `unread row ${clearId ?? 'clear'}-${unreadRowNonce += 1}-${Math.random().toString(36).slice(2, 10)}`
           return []
         })
-        add(id, own === null ? created : [...created, own])
+        add(id, own === null ? created : created.length > 0 ? [...created, `fallback ${own}`] : [own])
         // An older app can still upgrade this row to a drawing, which then has the row's date.
         if (id.startsWith(legacyPracticeAutosavePrefix)) legacyUpgradeScope(id).ids.forEach((upgraded) => add(upgraded, created))
       }
@@ -387,10 +390,10 @@ export function createPreviousWorkStorage(
 
   /**
    * What an older app drew since the Delete all that recorded `scope`. A covered drawing stays covered when that app edited
-   * it or moved it from its lesson to an archive, whose ID has the creation time too. Any other copy that can't be read, for
-   * now or because its bytes are damaged, rejects, which holds the library and keeps the marker: it may be a drawing made
-   * since, whose photos are unknown, so no photo could be shown to be unused. Retry finishes once it reads, and a new Delete
-   * all covers it by its mark.
+   * it or moved it from its lesson to an archive, whose ID has the creation time too. Readable files check `createdAt`
+   * first so a replacement at the same ID with the same byte size and whole-second timestamp is kept; a plain file/row
+   * mark only covers a copy that was unreadable when Delete all started, while `fallback …` covers a previously readable
+   * copy only when `read()` fails later.
    */
   async function readDrawnSinceInQueue(scope: ClearScope): Promise<DrawnSince> {
     const names = new Set<string>()
@@ -398,18 +401,20 @@ export function createPreviousWorkStorage(
     const images: string[] = []
     for (const { name, id, mark, read } of await listCopiesInQueue()) {
       if (scope.get(id) === null) continue
-      const own = await mark().catch(() => null)
-      if (own !== null && scopeHas(scope, id, own)) continue
       const archive = lessonArchiveParts(id)
       const isCovered = (createdAt: string) => scopeHas(scope, id, createdAt)
         || (archive !== undefined && scopeHas(scope, lessonSlotId(archive.lesson.id), createdAt))
       let session: SavedPracticeSession | null
       try { session = await read() } catch (error) {
+        const own = await mark().catch(() => null)
+        if (own !== null && (scopeHas(scope, id, own) || scopeHas(scope, id, `fallback ${own}`))) continue
         if (archive && isCovered(archive.createdAt)) continue
         // Nothing is removed yet.
         throw error
       }
       if (!session || isCovered(savedTime(session.createdAt))) continue
+      const own = await mark().catch(() => null)
+      if (own !== null && scopeHas(scope, id, own)) continue
       names.add(name)
       images.push(...drawingImageUris(session))
       if (id.startsWith(lessonSlotId(''))) lessonIds.add(id.slice(lessonSlotId('').length))
@@ -574,8 +579,12 @@ export function createPreviousWorkStorage(
         const payload = await replay.readVerifiedPayload(intent)
         const abandoned = lesson !== undefined && await lessonRestore.replay(intent.operationId, lesson, payload) === 'abandoned'
         if (lesson === undefined) await legacyUpgrade!.execute(intent, payload)
+        // Persist the pending conflict notice before retiring the intent so it survives an app restart.
+        if (abandoned) {
+          await replay.recordLessonConflict(lesson)
+          abandonedLessons.add(lesson)
+        }
         await replay.completeIntent(intent)
-        if (abandoned) abandonedLessons.add(lesson)
       } catch (error) {
         barrier.pending = true
         if (lesson) barrier.lessons.add(lesson)
@@ -652,7 +661,9 @@ export function createPreviousWorkStorage(
 
   /** A lesson restore always targets its slot, so a stop holds every record of that lesson. */
   function restoringLesson(intent: LibraryReplayIntent) {
-    const slot = intent.kind === 'lesson-restore' && intent.targetSessionIds.find((id) => id.startsWith(lessonSlotId('')))
+    const isRestore = intent.kind === 'lesson-restore'
+      || (intent.kind === 'lesson-restart' && intent.operationId.startsWith(`${lessonRestoreOperationPrefix}-`))
+    const slot = isRestore && intent.targetSessionIds.find((id) => id.startsWith(lessonSlotId('')))
     return slot ? slot.slice(lessonSlotId('').length) : undefined
   }
 
@@ -670,8 +681,10 @@ export function createPreviousWorkStorage(
     }
     const intent = await replay.stageAndPublish({
       operationId,
-      kind: 'lesson-restore',
-      targetSessionIds: [lessonSlotId(change.lessonId), ...change.records.map(({ sessionId }) => sessionId)],
+      // Published under `lesson-restart`, which pre-#151 journal readers already accept: on rollback they hold only
+      // `targetSessionIds` as `unsupported-intent` instead of treating the intent as corrupt and holding the whole library.
+      kind: 'lesson-restart',
+      targetSessionIds: [lessonSlotId(change.lessonId), ...change.archives, ...change.records.map(({ sessionId }) => sessionId)],
       targetStorageKeys: [learningProgressKey],
       referencedImageUris: change.records.flatMap(({ session }) => drawingImageUris(session)),
       payload: JSON.stringify(change),
@@ -679,6 +692,7 @@ export function createPreviousWorkStorage(
     await lessonRestore.execute(operationId, change)
     await replay.completeIntent(intent)
     abandonedLessons.delete(change.lessonId)
+    await replay.clearLessonConflicts([change.lessonId]).catch(() => undefined)
     return true
   }
 
@@ -711,9 +725,12 @@ export function createPreviousWorkStorage(
     if (barrier.pending) {
       onUnreadable?.(barrierError(barrier).reason)
       if (barrier.all) return []
-    } else if (onUnreadable && abandonedLessons.size > 0) {
-      onUnreadable('lesson-conflict')
-      reportedLessons = [...abandonedLessons]
+    } else if (onUnreadable) {
+      for (const id of await replay?.readLessonConflicts().catch(() => []) ?? []) abandonedLessons.add(id)
+      if (abandonedLessons.size > 0) {
+        onUnreadable('lesson-conflict')
+        reportedLessons = [...abandonedLessons]
+      }
     }
     // The old index is only a cache. A missing entry or a failed index write
     // cannot hide a committed drawing, even when the index parses correctly.
@@ -768,12 +785,21 @@ export function createPreviousWorkStorage(
 
   async function deleteSessionInQueue(id: string, before?: SavedPracticeSession | null) {
     await admitInQueue(id)
-    // The queue excludes restore and other writers until this check finishes. A failed Start over
-    // must keep its editor writable only when we can verify the same committed drawing survived.
+    // The queue excludes restore and other writers until this check finishes. A failed delete keeps an editor's lease
+    // only when the same committed drawing survived; a transient read-back error propagates without revoking the lease
+    // (a genuine removal is still caught on the next read when the record is absent or changed).
     try {
       await removeSessionData(id)
     } catch (error) {
-      const remaining = before && await readRecordRawInQueue(id, false).catch(() => null)
+      let remaining: SavedPracticeSession | null = null
+      if (before) {
+        try {
+          remaining = await readRecordRawInQueue(id, false)
+        } catch (readError) {
+          if (isUnreadableDrawingRecordError(readError)) noteRemoval(id)
+          throw readError
+        }
+      }
       if (!before || !remaining || drawingSignature(remaining) !== drawingSignature(before)) noteRemoval(id)
       throw error
     }
@@ -1074,8 +1100,15 @@ export function createPreviousWorkStorage(
     recoverDeletedInQueue,
     permanentlyRemoveDeletedInQueue,
     deletedRemovalRevision: () => recentlyDeleted?.removalRevision() ?? 0,
-    /** The gallery now shows what its read reported. Until then every read reports it again. */
-    noteLessonConflictShown: () => { reportedLessons.splice(0).forEach((lesson) => abandonedLessons.delete(lesson)) },
+    /** The gallery now shows what its read reported. Until then every read (even after a restart) reports it again. */
+    noteLessonConflictShown: () => {
+      const shown = reportedLessons.splice(0)
+      shown.forEach((lesson) => abandonedLessons.delete(lesson))
+      if (replay && shown.length > 0) {
+        return queuePreviousWorkWrite(() => replay.clearLessonConflicts(shown)).catch(() => undefined)
+      }
+      return Promise.resolve()
+    },
     checkLeaseInQueue,
     writeLeasedInQueue,
     clearAllSessionsInQueue,

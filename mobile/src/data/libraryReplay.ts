@@ -128,6 +128,12 @@ function stagedIntentPath(operationId: string) {
   return `staging/${operationId}/intent.pending`
 }
 
+function progressDonePath(operationId: string) {
+  return `staging/${operationId}/progress.done`
+}
+
+const lessonConflictsPath = 'lesson-conflicts.json'
+
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string')
 }
@@ -424,6 +430,50 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     await io.remove(stagingDirPath(intent.operationId)).catch(() => undefined)
   }
 
+  /** Records that a staged lesson restore's progress write already committed before the intent retired. */
+  async function markProgressCommitted(operationId: string) {
+    const path = progressDonePath(operationId)
+    if (await io.read(path) === '1') return
+    await io.write(path, '1')
+    if (await io.read(path) !== '1') {
+      throw new LibraryReplayRepairError('corrupt-staged-input', `Progress marker ${path} failed readback verification`, operationId)
+    }
+  }
+
+  async function isProgressCommitted(operationId: string) {
+    return await io.read(progressDonePath(operationId)) === '1'
+  }
+
+  /** Lesson IDs whose abandoned restore notice has not yet been shown by My drawings. */
+  async function readLessonConflicts(): Promise<string[]> {
+    const raw = await io.read(lessonConflictsPath)
+    if (raw === null) return []
+    try {
+      const parsed = JSON.parse(raw)
+      return isStringArray(parsed) ? [...new Set(parsed)] : []
+    } catch {
+      return []
+    }
+  }
+
+  async function recordLessonConflict(lessonId: string) {
+    const existing = await readLessonConflicts()
+    if (existing.includes(lessonId)) return
+    const next = JSON.stringify([...existing, lessonId])
+    await io.write(lessonConflictsPath, next)
+    if (await io.read(lessonConflictsPath) !== next) {
+      throw new LibraryReplayRepairError('corrupt-staged-input', 'Lesson conflict notice failed readback verification')
+    }
+  }
+
+  async function clearLessonConflicts(lessonIds: readonly string[]) {
+    if (lessonIds.length === 0 || !await io.exists(lessonConflictsPath)) return
+    const remove = new Set(lessonIds)
+    const remaining = (await readLessonConflicts()).filter((id) => !remove.has(id))
+    if (remaining.length === 0) await io.remove(lessonConflictsPath)
+    else await io.write(lessonConflictsPath, JSON.stringify(remaining))
+  }
+
   /**
    * Keeps a version that replay chose not to publish (an older or displaced copy) for later repair. The name
    * carries the content digest, so a retry never replaces a different retained copy. Readback must match.
@@ -541,7 +591,7 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
    * Resolves only when verified markers cover everything `readScope` found. With an earlier clear still pending, a marker
    * that can't be saved rejects as pending-operation: only what the earlier one covers may be removed.
    */
-  async function beginClear(readScope?: (covered?: ClearScope) => Promise<ClearScope>, clearId = `clear-${Date.now().toString(36)}`) {
+  async function beginClear(readScope?: (covered?: ClearScope, clearId?: string) => Promise<ClearScope>, clearId = `clear-${Date.now().toString(36)}`) {
     let prior: ClearMarkerState = 'none'
     let scope: ClearScope | null = null
     const isCovered = (by: ClearScope | null) => !by || (scope !== null && scopeIncludes(by, scope))
@@ -558,7 +608,7 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
       const covered = earlier.scope
       if (!covered) return
       try {
-        scope = await readScope?.(covered) ?? null
+        scope = await readScope?.(covered, clearId) ?? null
         if (isCovered(covered)) return
         // A move can land and report a failure, or the reverse. Only what reads back counts.
         const failure = await publishMarker(await confirmationPath(clearId), makeClearMarker(clearId, scope)).then(() => undefined, (error: unknown) => error)
@@ -572,7 +622,7 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     }
     const target = prior === 'damaged' ? await confirmationPath(clearId) : clearMarkerPath
     try {
-      scope = await readScope?.() ?? null
+      scope = await readScope?.(undefined, clearId) ?? null
       await publishMarker(target, makeClearMarker(clearId, scope))
     } catch (error) {
       // A move can succeed before reporting failure. A failed read must leave that decision intact.
@@ -586,9 +636,11 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     const published = await readClear()
     if (published.clear === 'none' || (published.clear === 'confirmed' && !isCovered(published.scope))) {
       // A successful move without a visible destination doesn't prove that either copy is authoritative.
+      await io.remove(clearStagingPath).catch(() => undefined)
       throw new LibraryReplayRepairError('clear-unverified', 'Clear marker missing or different after publication')
     }
     if (published.clear === 'damaged') {
+      await io.remove(clearStagingPath).catch(() => undefined)
       throw new LibraryReplayRepairError('corrupt-clear-marker', 'Clear marker failed readback verification')
     }
   }
@@ -625,6 +677,7 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     await io.remove('repair').catch(() => undefined)
     if (await io.exists('repair')) await discardStuckRepair()
     await io.remove(clearStagingPath)
+    if (await io.exists(lessonConflictsPath)) await io.remove(lessonConflictsPath)
     for (const folder of ['intents', 'staging', 'repair']) {
       if ((await io.list(folder)).length > 0) throw new Error(`Library ${folder} could not be removed`)
     }
@@ -684,6 +737,11 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     isOutOfSpaceFor,
     readVerifiedPayload,
     completeIntent,
+    markProgressCommitted,
+    isProgressCommitted,
+    readLessonConflicts,
+    recordLessonConflict,
+    clearLessonConflicts,
     retainForRepair,
     listRecentlyDeleted,
     listRecentlyDeletedPhotos,

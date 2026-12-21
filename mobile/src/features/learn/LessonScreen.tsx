@@ -43,7 +43,7 @@ import { lessonProgressGuard, readLessonAttempt, readLessonMuted, restartSavedLe
 import { useLessonSpeech } from './useLessonSpeech'
 
 type Resume = ReturnType<typeof lessonResume>
-type OpenLesson = { initial: SavedPracticeSession; wasSaved: boolean; progress: Resume; muted: boolean }
+type OpenLesson = { initial: SavedPracticeSession; wasSaved: boolean; progress: Resume; muted: boolean; cardsOnly?: boolean }
 type Support = 'trace' | 'copy'
 type Phase = 'lesson' | 'finish'
 
@@ -51,22 +51,26 @@ const cueTimers = { setTimeout: (run: () => void, ms: number) => setTimeout(run,
 const celebration = ZoomIn.duration(360).reduceMotion(ReduceMotion.System)
 
 export default function LessonScreen() {
-  const { id, level } = useLocalSearchParams<{ id: string; level: string }>()
+  const { id, level, cards } = useLocalSearchParams<{ id: string; level: string; cards?: string }>()
   const lesson = useMemo(() => {
     const metadata = drawingLessonById(`${level}/${id}`)
     const geometry = metadata && lessonGeometryLoaders[metadata.id]?.()
     return metadata && geometry ? { ...metadata, ...geometry } : undefined
   }, [id, level])
-  if (lesson) return <LoadLesson key={lesson.id} lesson={lesson} />
+  if (lesson) return <LoadLesson key={`${lesson.id}:${cards === '1' ? 'cards' : 'lesson'}`} lesson={lesson} cards={cards === '1'} />
   return <LessonLoading status="error" />
 }
 
-function LoadLesson({ lesson }: { lesson: DrawingLesson }) {
+function LoadLesson({ lesson, cards }: { lesson: DrawingLesson; cards: boolean }) {
   const picture = useMemo(() => resolvePicture({ id: lesson.pictureId, level: lesson.level }), [lesson])
   const [attempt, setAttempt] = useState(0)
   const guide = usePictureLine(picture, attempt)
   const guideSvg = guide.status === 'ready' ? guide.xml : undefined
   const [loaded, setLoaded] = useState<{ attempt: number; value: OpenLesson | null }>()
+  const cardsInitial = useMemo(
+    () => picture && guideSvg !== undefined ? newDrawing(sourceForPicture(picture, guideSvg)) : undefined,
+    [guideSvg, picture],
+  )
 
   useEffect(() => {
     if (!picture || guideSvg === undefined) return
@@ -81,7 +85,13 @@ function LoadLesson({ lesson }: { lesson: DrawingLesson }) {
   }, [attempt, guideSvg, lesson, picture])
 
   const attemptResult = loaded?.attempt === attempt ? loaded.value : undefined
-  if (attemptResult) return <LessonPlayer lesson={lesson} data={attemptResult} />
+  if (attemptResult) {
+    // Follow step cards on an already-finished lesson opens Step 1 on a separate blank page so the finished attempt stays intact.
+    const data = cards && attemptResult.progress.finished && cardsInitial
+      ? { initial: cardsInitial, wasSaved: false, progress: { step: 0, finished: false }, muted: attemptResult.muted, cardsOnly: true }
+      : attemptResult
+    return <LessonPlayer lesson={lesson} data={data} />
+  }
   const failed = !picture || guide.status === 'error' || attemptResult === null
   return <LessonLoading status={failed ? 'error' : 'loading'} detail={attemptResult === null ? `${checkSpace}.` : undefined} retry={() => setAttempt((value) => value + 1)} />
 }
@@ -275,6 +285,19 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     }, () => alertSaveFailure(() => goTo(next)))
   }
 
+  /** Step navigation when following step cards over an already-finished lesson: never alters saved lesson progress. */
+  function goToCard(next: number) {
+    stop()
+    void transact(async () => {
+      const outcome = await saveLatest()
+      if (outcome !== 'saved') return outcome
+      setReplay((value) => value + 1)
+      setStep(next)
+      setPhase('lesson')
+      return 'saved'
+    }, () => alertSaveFailure(() => goToCard(next)))
+  }
+
   function finish() {
     stop()
     const isCurrent = lessonProgressGuard(() => mounted.current)
@@ -436,9 +459,9 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
         redoKind={redoKind}
         locked={locked}
         compact={compactControls}
-        onBack={() => goTo(step - 1)}
+        onBack={() => (data.cardsOnly ? goToCard : goTo)(step - 1)}
         onReplay={replayStep}
-        onAdvance={last ? finish : () => goTo(step + 1)}
+        onAdvance={last ? (data.cardsOnly ? leaveLesson : finish) : () => (data.cardsOnly ? goToCard : goTo)(step + 1)}
         onUndo={undoStep}
         onRedo={redoStep}
         onClearStep={clearStep}

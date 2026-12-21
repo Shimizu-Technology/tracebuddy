@@ -287,11 +287,12 @@ On paper's ordinary preview and guide-free Snap now run on the native camera coo
 
 ### 8a. Drawing without the camera (#113)
 
-`npm run check:camera-free` covers the routes and the permission rules with fakes. Check these on an iPhone and an iPad, in both orientations.
+`npm run check:camera-free` covers the routes and the permission rules with fakes. Start Metro with `EXPO_PUBLIC_TB2=1` (or use a build that enables it) — without that flag, the camera-free choices below are hidden. Check these on an iPhone and an iPad, in both orientations.
 
 - On a fresh install, open the simple Fish On paper, tap Turn on camera and choose Don't Allow. Confirm "The camera is off" offers Draw on the screen, Follow step cards and Open Settings. Each of the first two opens the Fish in one tap, and no second camera question appears, also after leaving and choosing On paper again.
 - Draw a few lines on the Fish, then More, Trace on paper instead. With the camera off, confirm Back to your drawing returns to the same lines. Then open More, Trace on paper instead again, choose Follow step cards, then Close, and confirm it returns to the same lines too.
-- Finish the Fish lesson, tap Color it, add color, then trace on paper with the camera off. Confirm Back to your drawing is the only drawing choice (Open Settings is still offered), and the color is intact.
+- Finish the Fish lesson, tap Color it, add color, then trace on paper with the camera off. Confirm Back to your drawing is the only drawing choice (Open Settings is still offered), and the color is intact. Also confirm that opening the finished Fish from the Picture sheet On paper with the camera off offers Follow step cards and opens Step 1 without resetting the finished Fish lesson.
+- If a lesson drawing is changed elsewhere and saved as a copy (Save a copy), then Trace on paper instead is opened with the camera off, confirm Follow step cards is offered (because the live drawing underneath is the copy, not the lesson's saved slot).
 - Open a picture without step cards (the detailed Fish, a word, a photo). Confirm the card says so and Draw on the screen still works.
 - Tap Open Settings and come back without changing anything: the same card, no system question. Then turn Camera on and come back. iOS may close an app when its camera setting changes: if TraceBuddy is still on the card, the preview must start; if it reopened at Home, choosing On paper must go straight to the preview, and the drawing must still be in My drawings.
 - With VoiceOver and the largest accessibility text, confirm the card's title is announced once, every button can be reached by scrolling, and Close stays visible above the card. In the step cards, turn read-aloud off and confirm the steps still work with Next and Close.

@@ -16,7 +16,7 @@ export function drawingRestoreDetails(result: DrawingRestoreResult) {
   if (left) details.push(`Left out ${left} lesson ${left === 1 ? 'drawing' : 'drawings'} because we couldn’t tell how ${left === 1 ? 'it matches' : 'they match'} the lesson here.`)
   if (restartConflicts) details.push(`${restartConflicts === 1 ? 'A lesson was' : `${restartConflicts} lessons were`} started again in the backup, but we couldn’t tell how that matches the lesson here.`)
   if (recordConflicts) details.push(`Part of the backup is damaged, so we couldn’t tell how ${recordConflicts === 1 ? 'a lesson in it matches' : `${recordConflicts} lessons in it match`} the lesson here.`)
-  if (conflicts) details.push('Your lesson here hasn’t changed.')
+  if (conflicts) details.push('Your current lesson drawing and step didn’t change.')
   if (incomplete) details.push(`${drawings(incomplete)} here ${incomplete === 1 ? 'has' : 'have'} a missing or unreadable photo.`)
   if (missingPhotos) details.push(missingPhotos === 1 ? 'One photo couldn’t be restored.' : `${missingPhotos} photos couldn’t be restored.`)
   if (unfinished) details.push(`${drawings(unfinished)} not restored yet.`)

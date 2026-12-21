@@ -23,8 +23,8 @@ import { openDrawingLease, previousWorkSessionKey } from '../mobile/src/data/pre
 import { learningProgressKey } from '../mobile/src/data/storageKeys'
 import { emptyLessonEditHistory, undoLessonStepEdit } from '../mobile/src/features/draw/drawingHistory'
 import { lessonArchiveId, lessonSessionId } from '../mobile/src/features/learn/lessonPractice'
-import { png } from './image-fixtures'
-import { copyFiles } from './file-times'
+import { pngVariants } from './image-fixtures'
+import { copyFiles, setFileTimeSource } from './file-times'
 import { backupJson, docs, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
 import { olderApp } from './older-app'
 
@@ -63,12 +63,8 @@ const stroke = (mark: number, lessonStep: number, mode: 'draw' | 'erase' = 'draw
 const sticker = (mark: number): PracticeSticker => ({ stickerId: 'star', kind: 'shape', label: `${mark}`, x: 1, y: 1, width: 90, height: 90, rotation: 0, opacity: 1, svg: '<svg/>' })
 /** A sticker with a photo is always the same one in the same place, so only the photo can tell two of them apart. */
 const photoSticker = (uri: string): PracticeSticker => ({ stickerId: 'shell', kind: 'image', label: 'Shell', x: 5, y: 5, width: 90, height: 90, rotation: 0, opacity: 1, uri })
-/** Whole little pictures that differ in their size, in base64. */
-const photoFiles = [1, 2, 3].map((width) => {
-  const bytes = Buffer.from(png, 'base64')
-  bytes[19] = width
-  return bytes.toString('base64')
-})
+/** Whole little pictures with distinct valid PNG pixel data, in base64. */
+const photoFiles = [...pngVariants]
 /** What the photo at each address shows, on any device or in a backup. Addresses are never used twice. Null: the file is gone. */
 const photoAt = new Map<string, string | null>()
 const isPhotoFile = (uri: string) => uri.startsWith(`${docs}tracebuddy-uploads/`)
@@ -232,6 +228,8 @@ function inject(env: Env, { kind, at: when, unread }: Fault, pick: number) {
 const newFish = (): SavedPracticeSession => ({ ...newDrawing({ kind: 'drawing', drawingId: 'fish', drawingName: 'Fish', drawingTheme: 'Ocean' }), sessionId: slotId, title: 'Fish' })
 
 async function run(steps: readonly Step[], trace?: (line: string) => void) {
+  // Exercise whole-second modification times and clock rollbacks in Delete all checks.
+  setFileTimeSource(() => Math.floor(Date.now() / 1000))
   clock = RealDate.parse('2026-03-01T00:00:00.000Z')
   const clocks = [clock, clock]
   ids = 0
@@ -573,8 +571,12 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       // The same file again changes nothing.
       const before = [await pictures(one), places(one)]
       assert.deepEqual([await pictures(two), places(two)], before, `backup ${index} restored again changes something`)
-      // Photos that couldn't be compared the first time can be now, and then there is no conflict left.
-      const conflicts = (step.fault?.kind === 'read photo' || step.fault?.kind === 'decode photo') && result.conflicts ? again?.conflicts : result.conflicts
+      // Photos that couldn't be compared the first time can be now: compare against one clean restore from `pre`
+      // (so a conflict caused only by a photo read/decode fault must clear to 0, never comparing `again` with itself).
+      const clean = (step.fault?.kind === 'read photo' || step.fault?.kind === 'decode photo') && result.conflicts && pre
+        ? await withinTurns(pre.backupModule(backup).pickAndRestoreDrawingBackup(), 'one clean restore for conflict check')
+        : undefined
+      const conflicts = clean ? clean.conflicts : result.conflicts
       assert.deepEqual([again?.added, again?.updated, again?.conflicts], [0, 0, conflicts], `backup ${index} restored again reports something new`)
       // What the first restore brought can show what replaced what, so the second may still note that. After that, nothing.
       const progress = progressOf(two)

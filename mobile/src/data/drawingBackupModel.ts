@@ -484,6 +484,8 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
       const { base64 } = backupImage(ref)
       // Two photos the backup doesn't have aren't known to be one.
       const twin = base64 === null ? undefined : refs.find((other) => photos[other] && backupImage(other).base64 === base64)
+      const twinRestored = twin ? restoredImages.get(`drawing:${twin}`) : undefined
+      if (twinRestored && !restoredImages.has(`drawing:${ref}`)) restoredImages.set(`drawing:${ref}`, twinRestored)
       const { uri, readable: imageReadable, lost: imageLost } = await restoreImage(ref, 'drawing')
       photos[ref] = imageLost ? null : twin ? photos[twin] : ref
       photos[uri] = photos[ref]
