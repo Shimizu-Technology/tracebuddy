@@ -218,12 +218,12 @@ export function syncLessonHistoryAfterChange(
     && prevStrokes.every((stroke, index) => stroke === nextStrokes[index])
   ) {
     const added = nextStrokes[nextStrokes.length - 1]
-    const mergedOrder = mergeStrokeOrder(mergeStrokeOrder(history.order, prevStrokes), nextStrokes)
     if (added.lessonStep === undefined) {
-      return Object.keys(history.byStep).length === 0
-        ? history
-        : { byStep: history.byStep, order: pruneStrokeOrder(mergedOrder, history.byStep, nextStrokes) }
+      if (Object.keys(history.byStep).length === 0) return history
+      const merged = mergeStrokeOrder(mergeStrokeOrder(history.order, prevStrokes), nextStrokes)
+      return { byStep: history.byStep, order: pruneStrokeOrder(merged, history.byStep, nextStrokes) }
     }
+    const mergedOrder = mergeStrokeOrder(mergeStrokeOrder(history.order, prevStrokes), nextStrokes)
     const current = lessonStepHistory(history, added.lessonStep)
     return withLessonStepHistory(
       history,

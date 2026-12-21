@@ -137,7 +137,9 @@ async function clearPrivateCachesInQueue() {
   await clearNativeTemporaryFiles()
 }
 
-async function clearExpoImageCacheInQueue() {
+const maxExpoImageClearAttempts = 6
+
+async function clearExpoImageCacheInQueue(waitIfBackground = true) {
   if (Platform.OS !== 'ios' && Platform.OS !== 'android') return false
   const cache = FileSystem.cacheDirectory
   const diskDirectory = Platform.OS === 'ios' ? 'com.hackemist.SDImageCache/default/' : 'image_manager_disk_cache/'
@@ -149,12 +151,16 @@ async function clearExpoImageCacheInQueue() {
   // On Android, backing out destroys the Activity so expo-image's clearDiskCache returns false immediately
   // and Alert.alert has no Activity to attach to. Wait for an active Activity while the clear marker is still
   // on disk (if the OS kills the process meanwhile, next-launch startup recovery finishes it while active).
-  // Give a genuine active failure one more try. Old previews are never read back into the cleared library.
+  // Give a genuine active failure one more try, and cap total attempts so a broken wait cannot loop forever.
+  // Old previews are never read back into the cleared library.
   let activeFailures = 0
-  while (activeFailures < 2) {
-    await waitForAndroidActive()
+  for (let attempts = 0; activeFailures < 2 && attempts < maxExpoImageClearAttempts; attempts += 1) {
+    if (waitIfBackground) await waitForAndroidActive()
     if (await clearImageCache().catch(() => false)) return false
-    if (Platform.OS === 'android' && !isAppActive()) continue
+    if (Platform.OS === 'android' && !isAppActive()) {
+      if (!waitIfBackground) return true
+      continue
+    }
     activeFailures += 1
   }
   return true
@@ -178,24 +184,33 @@ async function clearLocalSettingsInQueue(kept: readonly string[]) {
  * are left in it. While a drawing that stays can't be read, its images aren't known, so the clear holds before this.
  */
 async function clearStoredImagesInQueue(kept: readonly string[]) {
-  await clearPrivateCachesInQueue()
-  if (FileSystem.documentDirectory) {
-    const uris = new Set(kept.map((uri) => rebasePracticeImageUri(uri, FileSystem.documentDirectory)))
-    for (const folder of drawingImageFolders) {
-      const directory = `${FileSystem.documentDirectory}${folder}/`
-      const info = () => FileSystem.getInfoAsync(directory)
-      const listUnused = async () => (await info()).exists
-        ? (await FileSystem.readDirectoryAsync(directory)).map((name) => directory + name).filter((uri) => !uris.has(uri)) : []
-      if ([...uris].some((uri) => uri.startsWith(directory))) {
-        for (const uri of await listUnused()) await FileSystem.deleteAsync(uri, { idempotent: true })
-        if ((await listUnused()).length > 0) throw new Error('Stored images could not be removed')
-      } else {
-        await FileSystem.deleteAsync(directory, { idempotent: true })
-        if ((await info()).exists) throw new Error('Stored images could not be removed')
+  let failure: unknown
+  let failed = false
+  try {
+    await clearPrivateCachesInQueue()
+    if (FileSystem.documentDirectory) {
+      const uris = new Set(kept.map((uri) => rebasePracticeImageUri(uri, FileSystem.documentDirectory)))
+      for (const folder of drawingImageFolders) {
+        const directory = `${FileSystem.documentDirectory}${folder}/`
+        const info = () => FileSystem.getInfoAsync(directory)
+        const listUnused = async () => (await info()).exists
+          ? (await FileSystem.readDirectoryAsync(directory)).map((name) => directory + name).filter((uri) => !uris.has(uri)) : []
+        if ([...uris].some((uri) => uri.startsWith(directory))) {
+          for (const uri of await listUnused()) await FileSystem.deleteAsync(uri, { idempotent: true })
+          if ((await listUnused()).length > 0) throw new Error('Stored images could not be removed')
+        } else {
+          await FileSystem.deleteAsync(directory, { idempotent: true })
+          if ((await info()).exists) throw new Error('Stored images could not be removed')
+        }
       }
     }
+  } catch (error) {
+    failure = error
+    failed = true
   }
-  return clearExpoImageCacheInQueue()
+  const cachesLeft = await clearExpoImageCacheInQueue(!failed)
+  if (failed) throw failure
+  return cachesLeft
 }
 
 const stagedPhoto = replayDirectory && `${replayDirectory}staging/recently-deleted-photo/photo.pending`
