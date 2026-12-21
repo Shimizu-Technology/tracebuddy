@@ -11,7 +11,7 @@ import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { canAuthorizeCameraRelease, hasTraceBuddyCamera, isTraceBuddyARSupported } from '../../../modules/tracebuddy-ar/src/TraceBuddyARModule'
 import type { TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
-import { devKitEnabled } from '../../devKit'
+import { devKitEnabled, sideFitEnabled } from '../../devKit'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
 import { discardPaperShot, savePaperKeepsake } from '../../data/paperKeepsake'
 import type { PaperShot } from '../../data/paperKeepsake'
@@ -98,7 +98,9 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const [locked, setLocked] = useState(false)
   const [tips, setTips] = useState(false)
   const [done, setDone] = useState(false)
-  const [snap, setSnap] = useState<Snap | null>(null)
+  const [sideSnap, setSideSnap] = useState(() => sideFitEnabled && params.finishSnap === 'side')
+  const sideSnapOpen = useRef(sideSnap)
+  const [snap, setSnap] = useState<Snap | null>(() => sideSnap ? { step: 'aim' } : null)
   const [snapBusy, setSnapBusy] = useState(false)
   // The photo whose Keep it failed: it stays in review with Try again. A new photo never shows that error.
   const [keepFailed, setKeepFailed] = useState<string | null>(null)
@@ -313,40 +315,55 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const dropShot = useCallback(() => shots.drop(), [shots])
   useEffect(() => () => shots.close(), [shots])
 
-  // Not showing frames (interrupted, stopped, failed), the app going inactive or another screen on top: a
-  // photo in flight no longer opens review, and an unkept review goes back to aiming. A Keep still running is
-  // canceled: it holds its file until it settles, publishes nothing unless its drawing was already written, and
-  // reports nothing (see keepReviewedShot).
+  const leaveSnap = useCallback(() => {
+    if (sideSnap && !sideSnapOpen.current) return
+    sideSnapOpen.current = false
+    setSideSnap(false)
+    shots.invalidate()
+    dropShot()
+    if (!sideSnap) setCelebrated(true)
+    setSnap(null)
+  }, [dropShot, shots, sideSnap])
+
+  // An interruption drops the unkept review. If a Keep might already have landed, end this optional Snap
+  // rather than taking a second photo after recovery.
   const cameraLost = !camera.cameraReady || Boolean(camera.access)
   const retireSnap = useCallback(() => {
+    if (sideSnapOpen.current && shots.hasUnconfirmedKeep()) return leaveSnap()
     shots.invalidate()
     dropShot()
     setSnap((current) => (current?.step === 'review' ? { step: 'aim' } : current))
-  }, [dropShot, shots])
+  }, [dropShot, leaveSnap, shots])
   useSnapRetirement(retireSnap, cameraLost)
 
-  const leaveSnap = useCallback(() => {
+  const retake = useCallback(() => {
+    if (sideSnap && (!sideSnapOpen.current || shots.hasUnconfirmedKeep())) return
     shots.invalidate()
     dropShot()
-    setCelebrated(true)
-    setSnap(null)
-  }, [dropShot, shots])
+    setKeepFailed(null)
+    setSnap({ step: 'aim' })
+  }, [dropShot, shots, sideSnap])
+
+  // A swipe, Close on the permission card or a route removal retires this optional photo before the exit animation.
+  useEffect(() => {
+    if (!sideSnap) return undefined
+    return navigation.addListener('beforeRemove', leaveSnap)
+  }, [leaveSnap, navigation, sideSnap])
 
   // Android Back steps out of snapping instead of leaving On paper, like a picker in Draw.
   useEffect(() => {
     if (!snap) return undefined
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
-      if (snap.step === 'review' && !snapBusy) {
-        dropShot()
-        setSnap({ step: 'aim' })
+      if (snap.step === 'review' && (!snapBusy || sideSnap)) {
+        retake()
       } else if (snap.step === 'aim') leaveSnap()
       return true
     })
     return () => subscription.remove()
-  }, [dropShot, leaveSnap, snap, snapBusy])
+  }, [leaveSnap, retake, sideSnap, snap, snapBusy])
 
   const shoot = useCallback(async () => {
-    if (snapWorking.current || !camera.cameraReady) return
+    if (snapWorking.current || !camera.cameraReady || !shots.isOpen() || (sideSnap && !sideSnapOpen.current)) return
     snapWorking.current = true
     setSnapBusy(true)
     // The Simulator has no camera: the photo is of the table stand-in, so the whole flow can be tried.
@@ -355,29 +372,37 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
       : async () => (nativeCamera ? nativeCameraRef.current?.takePhoto(0.85) : cameraRef.current?.takePictureAsync({ quality: 0.85, exif: false }))
     try {
       const outcome = await captureShot(shots, take, imageSize)
-      if (outcome.kind === 'review') setSnap({ step: 'review', shot: outcome.shot })
-      if (outcome.kind === 'failed') setToast('That photo didn’t work. Try again.')
+      if (outcome.kind === 'review' && shots.isReviewing(outcome.shot.uri)) setSnap({ step: 'review', shot: outcome.shot })
+      if (outcome.kind === 'failed' && (!sideSnap || sideSnapOpen.current)) setToast('That photo didn’t work. Try again.')
     } finally {
       snapWorking.current = false
       if (shots.isOpen()) setSnapBusy(false)
     }
-  }, [camera.camera, camera.cameraReady, nativeCamera, shots])
+  }, [camera.camera, camera.cameraReady, nativeCamera, shots, sideSnap])
 
   const keepShot = useCallback(async (shot: PaperShot) => {
-    if (snapWorking.current || line.status !== 'ready') return
+    if (snapWorking.current || (!sideSnap && line.status !== 'ready')) return
     snapWorking.current = true
     setKeepFailed(null)
     setSnapBusy(true)
     try {
       // The Keep is canceled by anything that retires this review; the library checks that where it publishes.
+      // The completed trace already has its subject. Keep can still save its raw photo if the guide can't reload.
+      const guideSvg = line.status === 'ready' ? line.xml : ''
       const outcome = await keepReviewedShot(shots, shot, (isCurrent, earlier) =>
-        savePaperKeepsake(picture.picture, line.xml, shot, isCurrent, earlier))
+        savePaperKeepsake(picture.picture, guideSvg, shot, isCurrent, earlier))
+      // A Retake may have arrived after the library admitted the record. If that Keep landed (or its
+      // acknowledgement was lost), this finish is spent. A second Keep could create another drawing.
+      if (sideSnap && sideSnapOpen.current && (outcome.kind === 'kept' || outcome.kind === 'unconfirmed') && !shots.isReviewing(shot.uri)) {
+        leaveSnap()
+        return
+      }
       // Only the review this Keep came from may react. Closed or retired meanwhile (the family may be aiming again,
       // or back to tracing): no feedback, and a drawing that was published stays in My drawings.
-      if (!shots.isOpen()) return
+      if (!shots.isReviewing(shot.uri)) return
       if (outcome.kind === 'kept' && outcome.reviewing) {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined)
-        setKept(true)
+        if (!sideSnap) setKept(true)
         leaveSnap()
       } else if (outcome.kind === 'failed' || (outcome.kind === 'unconfirmed' && outcome.reviewing)) {
         // Unconfirmed looks the same to the child: Try again first checks whether the photo was kept already.
@@ -387,7 +412,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
       snapWorking.current = false
       if (shots.isOpen()) setSnapBusy(false)
     }
-  }, [leaveSnap, line, picture.picture, shots])
+  }, [leaveSnap, line, picture.picture, shots, sideSnap])
 
   const sides = { left: insets.left + theme.space.lg, right: insets.right + theme.space.lg }
   const faderHeight = Math.min(paperTheme.size.fader.maxHeight, window.height * paperTheme.size.fader.heightFraction)
@@ -397,7 +422,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
     locked,
     done,
     snapStep: snap?.step ?? null,
-    cameraOn: camera.cameraOn,
+    cameraOn: camera.cameraOn || sideSnap,
     hasCameraAccessPrompt: Boolean(camera.access),
     handedOff,
     controls,
@@ -512,7 +537,11 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
           reduceMotion={reduceMotion}
           onAllow={camera.retry}
           onOpenSettings={camera.openSettings}
-          cameraFree={cameraFree}
+          cameraFree={sideSnap && cameraFree ? {
+            ...cameraFree,
+            onDraw: () => { leaveSnap(); cameraFree.onDraw() },
+            onSteps: () => { leaveSnap(); cameraFree.onSteps() },
+          } : cameraFree}
         />
       ) : null}
       {/* Permission choices come first: nothing below covers them. */}
@@ -536,14 +565,14 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
           onNewPicture={() => finishCelebration(() => router.dismissTo('/'))}
         />
       ) : null}
-      {snap?.step === 'aim' && camera.cameraOn && !camera.access ? (
+      {snap?.step === 'aim' && (camera.cameraOn || sideSnap) && !camera.access ? (
         <SnapAim page={page} center={center} ready={camera.cameraReady} busy={snapBusy}
-          onShoot={() => void shoot()} onBack={leaveSnap} />
+          onShoot={() => void shoot()} onBack={leaveSnap} onSkip={sideSnap ? leaveSnap : undefined} />
       ) : null}
       {snap?.step === 'review' && !camera.access ? (
         <SnapReview shot={snap.shot} saving={snapBusy} keepFailed={keepFailed === snap.shot.uri}
-          onRetake={() => { dropShot(); setSnap({ step: 'aim' }) }}
-          onKeep={() => void keepShot(snap.shot)} />
+          keepUnconfirmed={sideSnap && shots.hasUnconfirmedKeep()}
+          onRetake={retake} onKeep={() => void keepShot(snap.shot)} onSkip={sideSnap ? leaveSnap : undefined} />
       ) : null}
     </View>
   )

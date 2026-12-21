@@ -58,6 +58,7 @@ export function createSnapShots(discard: (uri: string) => void) {
   return {
     isOpen: () => open,
     pending: () => pending,
+    hasUnconfirmedKeep: () => unconfirmed !== undefined,
     /** This photo is still the one in review: a save's late result may report to it. */
     isReviewing: (uri: string) => open && pending === uri,
     drop,

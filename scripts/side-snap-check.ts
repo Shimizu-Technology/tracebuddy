@@ -1,0 +1,494 @@
+import assert from 'node:assert/strict'
+
+import * as catalog from '../mobile/src/data/catalog'
+import * as drawingSession from '../mobile/src/data/drawingSession'
+import * as paperKeepsakeModel from '../mobile/src/data/paperKeepsakeModel'
+import * as practiceSource from '../mobile/src/data/practiceSource'
+import * as previousWork from '../mobile/src/data/previousWork'
+import * as drawingsModel from '../mobile/src/features/drawings/drawingsModel'
+import * as paperModel from '../mobile/src/features/paper/paperModel'
+import * as paperPicture from '../mobile/src/features/paper/paperPicture'
+import * as paperTheme from '../mobile/src/features/paper/paperTheme'
+import * as snapShots from '../mobile/src/features/paper/snapShots'
+import * as theme from '../mobile/src/ui/theme'
+import { createFakeTimers, createHookRuntime, loadHookModule, shared, stubbedModules } from './paper-hook-harness'
+import { docs, nativeEnv, recordRoot, withinTurns } from './native-storage-fakes'
+
+const params = { id: 'fish', level: 'simple', finishSnap: 'side' }
+const keptDirectory = docs + practiceSource.keepsakeImageFolder + '/'
+const readyLine = { status: 'ready', xml: '<svg viewBox="0 0 100 100"><path d="M0 0L10 10"/></svg>' }
+const insets = { top: 24, bottom: 24, left: 12, right: 12 }
+
+type Element = { type: string | ((props: never) => unknown); props: Record<string, unknown> }
+const jsx = (type: Element['type'], props: Element['props']) => ({ type, props })
+const jsxRuntime = { jsx, jsxs: jsx, Fragment: 'Fragment' }
+
+function* elements(node: unknown): Generator<Element> {
+  if (Array.isArray(node)) {
+    for (const item of node) yield* elements(item)
+  } else if (node && typeof node === 'object' && 'type' in node && 'props' in node) {
+    const element = node as Element
+    yield element
+    for (const child of Object.values(element.props)) yield* elements(child)
+  }
+}
+
+function find(tree: unknown, type: string, label?: string) {
+  return [...elements(tree)].find((element) => element.type === type &&
+    (label === undefined || element.props.label === label || element.props.accessibilityLabel === label))
+}
+
+function requireElement(tree: unknown, type: string, label?: string) {
+  const result = find(tree, type, label)
+  assert.ok(result, `${label ?? type} is reachable`)
+  return result
+}
+
+function press(tree: unknown, type: string, label: string) {
+  const { props } = requireElement(tree, type, label)
+  assert.ok(!props.disabled, `${label} is enabled`)
+  ;(props.onPress as () => void)()
+}
+
+function hold() {
+  let release!: () => void
+  const pending = new Promise<void>((resolve) => { release = resolve })
+  return { pending, release }
+}
+
+async function settle() {
+  // Give a camera promise and the real library queue enough turns to reach their deterministic gates.
+  for (let turn = 0; turn < 30; turn += 1) await new Promise<void>((resolve) => setImmediate(resolve))
+}
+
+const newDisk = () => nativeEnv({ kv: new Map(), files: new Map(), imageCleanup: true, sideFitEnabled: true })
+
+function open(disk = newDisk(), { enabled = true, starting = false, line = readyLine } = {}) {
+  const runtime = createHookRuntime()
+  let activeRuntime = createHookRuntime()
+  const react = new Proxy({}, { get: (_, key) => Reflect.get(activeRuntime.React, key) })
+  const timers = createFakeTimers()
+  const dimensions = { width: 390, height: 844, fontScale: 1 }
+  const navListeners = new Map<string, Set<() => void>>()
+  const emit = (event: string) => navListeners.get(event)?.forEach((listener) => listener())
+  const navigation = {
+    isFocused: () => true,
+    addListener(event: string, listener: () => void) {
+      const listeners = navListeners.get(event) ?? new Set()
+      listeners.add(listener)
+      navListeners.set(event, listeners)
+      return () => listeners.delete(listener)
+    },
+  }
+  const routeCalls: string[] = []
+  const haptics: string[] = []
+  const announced: string[] = []
+  const ordinaryCamera = {
+    camera: starting ? 'starting' : 'live', cameraReady: !starting, cameraOn: !starting, access: null as null | 'denied',
+    granted: !starting, openSettings: () => routeCalls.push('settings'), restart: () => routeCalls.push('camera restart'),
+  }
+  const paper = {
+    Platform: { OS: 'ios' }, StyleSheet: { create: <T>(value: T) => value, absoluteFill: {} },
+    View: 'View', ScrollView: 'ScrollView', Image: 'Image',
+    BackHandler: { addEventListener: () => ({ remove: () => undefined }) },
+    AppState: disk.appState, useWindowDimensions: () => dimensions,
+    AccessibilityInfo: { announceForAccessibility: (text: string) => announced.push(text) },
+  }
+  const safeArea = { useSafeAreaInsets: () => insets }
+  const router = { back: () => { routeCalls.push('back'); emit('beforeRemove') }, push: () => routeCalls.push('push'), dismissTo: () => routeCalls.push('dismiss') }
+  const steadySetup = { page: 'portrait', hydrated: true }
+  const state = { capturing: null as Promise<void> | null, delivering: null as Promise<void> | null, confirmingKeep: null as Promise<void> | null, next: 1 }
+  const takePhoto = async () => {
+    const uri = disk.fileSystem.cacheDirectory + `TraceBuddyCamera/snap-${state.next++}.jpg`
+    await state.capturing
+    disk.files.set(uri, Buffer.from(uri).toString('base64'))
+    return { uri, width: 3024, height: 4032 }
+  }
+
+  const keepsake = loadHookModule<typeof import('../mobile/src/data/paperKeepsake')>('mobile/src/data/paperKeepsake.ts', {
+    'expo-file-system/legacy': disk.fileSystem,
+    './catalog': catalog,
+    './drawingImageFiles': disk.drawingImageFiles,
+    './drawingSession': drawingSession,
+    './nativeStorage': disk.native,
+    './paperKeepsakeModel': paperKeepsakeModel,
+    './practiceSource': practiceSource,
+    './previousWork': previousWork,
+  })
+  const { useSnapRetirement } = loadHookModule<typeof import('../mobile/src/features/paper/useSnapRetirement')>('mobile/src/features/paper/useSnapRetirement.ts', {
+    react: runtime.React, 'react-native': paper, 'expo-router': { useNavigation: () => navigation },
+  })
+  const { PaperScreen } = loadHookModule<typeof import('../mobile/src/features/paper/PaperScreen')>('mobile/src/features/paper/PaperScreen.tsx', stubbedModules({
+    react, 'react/jsx-runtime': jsxRuntime, 'react-native': paper,
+    'react-native-safe-area-context': safeArea,
+    'react-native-reanimated': { default: { View: 'Animated.View' }, useSharedValue: shared },
+    'expo-router': { router, useNavigation: () => navigation },
+    'expo-keep-awake': { activateKeepAwakeAsync: async () => {}, deactivateKeepAwake: async () => {} },
+    'expo-haptics': { NotificationFeedbackType: { Success: 'success' }, notificationAsync: async (value: string) => haptics.push(value) },
+    '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { hasTraceBuddyCamera: () => true, isTraceBuddyARSupported: () => true, canAuthorizeCameraRelease: () => true },
+    '../../devKit': { sideFitEnabled: enabled },
+    '../../data/paperKeepsake': keepsake,
+    '../../data/nativeStorage': { readLocalSetting: async () => 'seen' },
+    '../../data/localSettings': { parseParentSetupSeen: () => true },
+    '../../data/usePictureLine': { usePictureLine: () => line },
+    '../../ui/theme': theme,
+    './Celebration': { Celebration: 'Celebration' },
+    './GuideLayer': { GuideLayer: 'GuideLayer', GuideTouchLayer: 'GuideTouchLayer' },
+    './PaperCamera': { PaperCamera: 'PaperCamera' },
+    './PaperControls': { TopBar: 'TopBar', BottomBar: 'BottomBar', Pill: 'Pill' },
+    './paperModel': paperModel,
+    './paperNavigation': {
+      cameraFreeOptions: (_navigation: unknown, _params: unknown, picture: catalog.Picture) => ({
+        steps: 'open', fromDrawing: false,
+        onDraw: () => routeCalls.push(`draw ${picture.id}`),
+        onSteps: () => routeCalls.push(`steps ${picture.id}`),
+      }),
+    },
+    './paperPicture': paperPicture,
+    './paperStore': { usePaperOptions: () => ({}), paperStore: { startPicture() {}, connect() {} } },
+    './paperTheme': paperTheme,
+    './PermissionCard': { PermissionCard: 'PermissionCard' },
+    './SnapPhoto': { SnapAim: 'SnapAim', SnapReview: 'SnapReview' },
+    './snapShots': {
+      ...snapShots,
+      async captureShot(...args: Parameters<typeof snapShots.captureShot>) {
+        const result = await snapShots.captureShot(...args)
+        await state.delivering
+        return result
+      },
+      async keepReviewedShot(shots: snapShots.SnapShots, shot: Parameters<typeof snapShots.keepReviewedShot>[1], save: Parameters<typeof snapShots.keepReviewedShot>[2]) {
+        const result = await snapShots.keepReviewedShot(shots, shot, async (...args) => {
+          const written = await save(...args)
+          await state.confirmingKeep
+          return written
+        })
+        await state.delivering
+        return result
+      },
+    },
+    './useCameraAccess': { useCameraAccess: () => ordinaryCamera },
+    './useRememberedSetup': { useRememberedSetup: () => steadySetup },
+    './useSceneLift': { useSceneLift: () => ({}) },
+    './useSnapRetirement': { useSnapRetirement },
+    './useStickHandoff': { useStickHandoff: () => ({ handedOff: false, releaseKey: 0 }) },
+  }), timers)
+
+  const screen = activeRuntime.render(PaperScreen, { params }) as unknown as Element
+  activeRuntime = runtime
+  let reviewRuntime = createHookRuntime()
+  let previousShot: string | null = null
+  function renderControl(name: 'SnapAim' | 'SnapReview', control: Element) {
+    if (name === 'SnapReview') {
+      const uri = (control.props.shot as { uri: string }).uri
+      if (uri !== previousShot) {
+        reviewRuntime.unmount()
+        reviewRuntime = createHookRuntime()
+        previousShot = uri
+      }
+    }
+    const child = name === 'SnapReview' ? reviewRuntime : createHookRuntime()
+    const withFailureNotice = (type: Element['type'], props: Element['props']) =>
+      typeof type === 'function' && type.name === 'KeepFailed' ? type(props as never) : jsx(type, props)
+    const components = loadHookModule<typeof import('../mobile/src/features/paper/SnapPhoto')>('mobile/src/features/paper/SnapPhoto.tsx', stubbedModules({
+      react: child.React, 'react/jsx-runtime': { ...jsxRuntime, jsx: withFailureNotice }, 'react-native': paper,
+      'react-native-safe-area-context': safeArea,
+      '../../ui/theme': theme, '../../ui/Button': { Button: 'Button' }, '../../ui/Text': { Text: 'Text' },
+      '../../ui/PressTarget': { PressTarget: 'PressTarget' },
+      './PaperControls': { GlassButton: 'GlassButton', Pill: 'Pill' },
+      './paperTheme': paperTheme,
+    }))
+    return child.render(components[name] as (props: never) => unknown, control.props as never)
+  }
+  function render() {
+    const tree = runtime.render(screen.type as (props: never) => unknown, screen.props as never)
+    const preview = find(tree, 'PaperCamera')
+    if (preview) (preview.props.nativeRef as { current: unknown }).current = { takePhoto }
+    return tree
+  }
+  function aim() { return renderControl('SnapAim', requireElement(render(), 'SnapAim')) }
+  function review() { return renderControl('SnapReview', requireElement(render(), 'SnapReview')) }
+  async function shoot() { press(aim(), 'PressTarget', 'Take the photo'); await settle(); return review() }
+  const sessions = () => disk.native.previousWorkStorage.loadPreviousWorkSessions()
+  const tempFiles = () => [...disk.files.keys()].filter((uri) => uri.includes('/TraceBuddyCamera/'))
+  const keptFiles = () => [...disk.files.keys()].filter((uri) => uri.startsWith(keptDirectory))
+  return { render, aim, review, shoot, sessions, tempFiles, keptFiles, emit, runtime, dimensions, announced, haptics, ordinaryCamera, state, routeCalls, disk }
+}
+
+function ordinaryPreview(screen: ReturnType<typeof open>) {
+  const tree = screen.render()
+  const preview = requireElement(tree, 'PaperCamera')
+  assert.equal(preview.props.wanted, true, 'ordinary preview still wants the camera')
+  assert.equal(preview.props.sideFit, undefined, 'ordinary camera uses no upright pipeline or tracker')
+  requireElement(tree, 'GuideLayer')
+  requireElement(tree, 'BottomBar')
+  assert.equal(find(tree, 'SnapAim'), undefined, 'the optional Snap ends')
+  assert.equal(find(tree, 'SnapReview'), undefined, 'review stays closed')
+  assert.equal(find(tree, 'Celebration'), undefined, 'Keep or Skip returns straight to live preview')
+  assert.deepEqual(screen.routeCalls, [], 'no route change, AR restart or export')
+}
+
+async function reopenPhoto(disk: ReturnType<typeof nativeEnv>, sessionId: string) {
+  const loader = createHookRuntime()
+  let active = loader
+  const exports: string[] = []
+  const { default: PaperKeepsakeScreen } = loadHookModule<typeof import('../mobile/src/features/drawings/PaperKeepsakeScreen')>('mobile/src/features/drawings/PaperKeepsakeScreen.tsx', stubbedModules({
+    react: new Proxy({}, { get: (_, name) => Reflect.get(active.React, name) }),
+    'react/jsx-runtime': jsxRuntime,
+    'expo-router': { useLocalSearchParams: () => ({ sessionId }), router: { replace: (to: string) => exports.push(to) } },
+    'react-native': {
+      ActivityIndicator: 'ActivityIndicator', View: 'View', Image: 'Image', ScrollView: 'ScrollView',
+      StyleSheet: { create: (styles: unknown) => styles, absoluteFill: {} },
+      useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }),
+    },
+    'react-native-safe-area-context': { useSafeAreaInsets: () => insets },
+    '../../data/drawingLibrary': disk.library,
+    '../../data/drawingImageFiles': disk.drawingImageFiles,
+    '../../data/drawingPhotos': { currentDrawingImageUri: (uri: string) => uri },
+    '../../data/practiceSource': practiceSource,
+    '../../data/practiceImageCleanup': { drawingImageUris: () => [] },
+    '../../ui/theme': theme,
+    '../paper/paperTheme': paperTheme,
+    './drawingsModel': drawingsModel,
+    './usePaperCopy': { usePaperCopy: () => ({}) },
+    '../draw/usePhotoExport': { usePhotoExport: () => ({ hold: () => exports.push('Photos') }) },
+  }))
+  loader.render(PaperKeepsakeScreen)
+  await settle()
+  const view = loader.render(PaperKeepsakeScreen) as unknown as Element
+  assert.equal(typeof view.type, 'function', 'the saved photo viewer opens without a redirect')
+  active = createHookRuntime()
+  const image = requireElement(active.render(view.type as (props: never) => unknown, view.props as never), 'Image')
+  assert.deepEqual(exports, [], 'reopening does not start Photos or change destination')
+  return (image.props.source as { uri: string }).uri
+}
+
+{
+  const screen = open()
+  const preview = requireElement(screen.render(), 'PaperCamera')
+  assert.equal(find(screen.render(), 'GuideLayer'), undefined, 'side-fit opens ordinary Snap with the guide hidden')
+  assert.equal(preview.props.sideFit, undefined)
+  const first = await screen.shoot()
+  const [rejected] = screen.tempFiles()
+  press(first, 'Button', 'Retake')
+  assert.equal(screen.disk.files.has(rejected), false, 'Retake discards the first photo')
+  const second = await screen.shoot()
+  const [chosen] = screen.tempFiles()
+  screen.disk.faults.copyFails = (uri) => uri.startsWith(keptDirectory)
+  press(second, 'Button', 'Keep it')
+  await settle()
+  const failed = screen.review()
+  assert.equal(find(failed, 'Image')?.props.accessibilityLabel, 'The photo of your drawing')
+  assert.ok(screen.announced.includes('Couldn’t keep the photo. Tap Retry or Retake.'), 'VoiceOver hears the save error')
+  assert.deepEqual(await screen.sessions(), [], 'a failed save has published nothing')
+  assert.deepEqual(screen.tempFiles(), [chosen], 'the chosen review waits for Retry')
+  const bytes = screen.disk.files.get(chosen)
+  screen.disk.faults.copyFails = undefined
+  press(failed, 'Button', 'Retry')
+  await settle()
+  ordinaryPreview(screen)
+  assert.equal(requireElement(screen.render(), 'PaperCamera').props.nativeRef, preview.props.nativeRef, 'Keep uses the same ordinary camera')
+  ;(requireElement(screen.render(), 'BottomBar').props.onDone as () => void)()
+  const later = requireElement(screen.render(), 'Celebration')
+  assert.deepEqual([later.props.kept, later.props.returning], [false, false], 'an ordinary Done can start a fresh celebration after side-fit Snap')
+  ;(later.props.onSnap as () => void)()
+  assert.equal(find(screen.aim(), 'Button', 'Skip photo'), undefined, 'the side-fit entry is spent once ordinary preview returns')
+  const [kept] = await screen.sessions()
+  assert.equal((await screen.sessions()).length, 1, 'Retake and Retry keep exactly one photo')
+  assert.equal(screen.disk.files.get(kept.paperPhoto!.uri), bytes, 'the library has the guide-free still that was confirmed')
+  assert.equal(catalog.paramsForSource(kept.source).id, 'fish', 'the photo belongs to the traced Fish')
+  assert.deepEqual(screen.tempFiles(), [], 'both capture files were discarded')
+  const again = open(screen.disk)
+  press(again.aim(), 'Button', 'Skip photo')
+  ordinaryPreview(again)
+  assert.equal((await again.sessions()).length, 1, 'skipping on a second run keeps only the first photo')
+
+  const abandoned = screen.disk.fileSystem.cacheDirectory + 'TraceBuddyCamera/abandoned.jpg'
+  screen.disk.files.set(abandoned, 'old temporary photo')
+  const reopened = nativeEnv({ kv: screen.disk.kv, files: screen.disk.files, imageCleanup: true, sideFitEnabled: true })
+  const { runLocalClear } = loadHookModule<typeof import('../mobile/src/data/localClear')>('mobile/src/data/localClear.ts', stubbedModules({
+    './nativeStorage': reopened.native,
+  }))
+  assert.equal((await runLocalClear('retry')).kind, 'complete')
+  assert.equal(reopened.files.has(abandoned), false, 'cold start discards an abandoned camera file before opening the library')
+  const [row] = await reopened.native.previousWorkStorage.loadPreviousWorkSessions()
+  const destination = drawingsModel.reopenDestination(row)
+  assert.equal(destination.kind, 'keepsake', 'My drawings opens the photo viewer directly')
+  assert.ok(destination.kind === 'keepsake')
+  const uri = await reopenPhoto(reopened, destination.href.params.sessionId)
+  assert.equal(uri, row.paperPhoto!.uri)
+  assert.equal(reopened.files.get(uri), bytes, 'reopening shows the same app-local photo')
+  assert.deepEqual(reopened.shared, [], 'opening and keeping never hand a file to an export')
+}
+
+{
+  const screen = open()
+  const delivery = hold()
+  screen.state.delivering = delivery.pending
+  const aim = screen.aim()
+  press(aim, 'PressTarget', 'Take the photo')
+  await settle()
+  assert.equal(screen.tempFiles().length, 1, 'the shot is on disk before React opens review')
+  press(aim, 'Button', 'Skip photo')
+  delivery.release()
+  await settle()
+  ordinaryPreview(screen)
+  assert.deepEqual(screen.tempFiles(), [], 'skipping also discards a capture whose result is already on its way')
+}
+
+{
+  const screen = open()
+  const review = await screen.shoot()
+  const delivery = hold()
+  screen.state.confirmingKeep = delivery.pending
+  press(review, 'Button', 'Keep it')
+  await settle()
+  assert.equal((await screen.sessions()).length, 1, 'Keep was already written before the family moved on')
+  press(screen.review(), 'Button', 'Retake')
+  delivery.release()
+  await settle()
+  ordinaryPreview(screen)
+  assert.equal((await screen.sessions()).length, 1, 'late confirmation of an already kept photo leaves no route to a second Keep')
+}
+
+{
+  const screen = open()
+  const review = await screen.shoot()
+  const delivery = hold()
+  screen.state.delivering = delivery.pending
+  press(review, 'Button', 'Keep it')
+  await settle()
+  press(screen.review(), 'Button', 'Skip photo')
+  delivery.release()
+  await settle()
+  ordinaryPreview(screen)
+  assert.deepEqual(screen.haptics, [], 'late Keep cannot cue success after Skip')
+}
+
+for (const next of ['Retry', 'interrupt'] as const) {
+  const screen = open()
+  const review = await screen.shoot()
+  const staleRetake = requireElement(review, 'Button', 'Retake').props.onPress as () => void
+  screen.disk.faults.moveLost = (uri) => {
+    if (!uri.startsWith(recordRoot)) return false
+    screen.disk.faults.infoFails = (uri) => uri.startsWith(recordRoot)
+    return true
+  }
+  press(review, 'Button', 'Keep it')
+  await settle()
+  assert.equal(requireElement(screen.review(), 'Button', 'Retake').props.disabled, true, 'a save with a lost acknowledgement cannot lead to a second photo')
+  staleRetake()
+  const uncertain = screen.review()
+  assert.ok(screen.announced.includes('Couldn’t check the save. Tap Retry or Skip photo.'))
+  screen.disk.faults.infoFails = screen.disk.faults.moveLost = undefined
+  if (next === 'Retry') press(uncertain, 'Button', 'Retry')
+  else { screen.disk.setAppState('inactive'); screen.disk.setAppState('active') }
+  await settle()
+  ordinaryPreview(screen)
+  assert.equal((await screen.sessions()).length, 1, `${next} preserves exactly one record after a lost acknowledgement`)
+}
+
+for (const action of ['Skip', 'Back', 'interrupt'] as const) {
+  const screen = open()
+  const parked = hold()
+  screen.state.capturing = parked.pending
+  const aim = screen.aim()
+  press(aim, 'PressTarget', 'Take the photo')
+  if (action === 'Skip') press(aim, 'Button', 'Skip photo')
+  if (action === 'Back') screen.emit('beforeRemove')
+  if (action === 'interrupt') { screen.disk.setAppState('inactive'); screen.disk.setAppState('active') }
+  parked.release()
+  await settle()
+  const next = screen.render()
+  assert.equal(find(next, 'SnapReview'), undefined, `${action}: late capture cannot reopen the review`)
+  assert.deepEqual(screen.tempFiles(), [], `${action}: late capture is discarded`)
+  assert.deepEqual(await screen.sessions(), [], `${action}: nothing is kept`)
+  if (action === 'Skip') {
+    press(aim, 'PressTarget', 'Take the photo')
+    await settle()
+    assert.equal(screen.state.next, 2, 'even a queued shutter tap after Skip takes no photo')
+  }
+}
+
+for (const action of ['Retake', 'Skip', 'Back', 'Draw', 'step cards'] as const) {
+  const screen = open()
+  const review = await screen.shoot()
+  const copy = hold()
+  screen.disk.faults.writeGate = (uri) => uri.startsWith(keptDirectory) ? copy.pending : undefined
+  press(review, 'Button', 'Keep it')
+  await settle()
+  assert.equal(requireElement(screen.review(), 'Button', 'Keeping…').props.disabled, true, 'a pending Keep refuses a second save tap')
+  if (action === 'Retake') press(screen.review(), 'Button', 'Retake')
+  if (action === 'Skip') press(screen.review(), 'Button', 'Skip photo')
+  if (action === 'Back') screen.emit('beforeRemove')
+  if (action === 'Draw' || action === 'step cards') {
+    screen.ordinaryCamera.access = 'denied'
+    screen.ordinaryCamera.cameraOn = screen.ordinaryCamera.cameraReady = screen.ordinaryCamera.granted = false
+    const recovering = screen.render()
+    const card = requireElement(recovering, 'PermissionCard')
+    assert.equal(card.props.access, 'denied', 'the usual denied recovery card replaces Snap')
+    ;(card.props.onOpenSettings as () => void)()
+    const choices = card.props.cameraFree as { onDraw: () => void; onSteps: () => void }
+    if (action === 'Draw') choices.onDraw()
+    else choices.onSteps()
+    assert.deepEqual(screen.routeCalls, ['settings', action === 'Draw' ? 'draw fish' : 'steps fish'], 'Settings and camera-free Fish both remain reachable')
+    // A permission result after leaving for Draw updates the camera only. It cannot re-enter optional Snap.
+    screen.ordinaryCamera.access = null
+    screen.ordinaryCamera.cameraOn = screen.ordinaryCamera.cameraReady = screen.ordinaryCamera.granted = true
+  }
+  copy.release()
+  await settle()
+  assert.deepEqual(await screen.sessions(), [], `${action}: late save publishes no record`)
+  assert.deepEqual(screen.keptFiles(), [], `${action}: no staged photo remains`)
+  assert.deepEqual(screen.tempFiles(), [], `${action}: no temporary photo remains`)
+  const next = screen.render()
+  assert.equal(find(next, 'SnapReview'), undefined, `${action}: late save cannot reopen review`)
+  if (action === 'Retake') requireElement(next, 'SnapAim')
+  else assert.equal(find(next, 'SnapAim'), undefined, `${action}: late callbacks cannot reopen Snap`)
+}
+
+{
+  const screen = open(undefined, { starting: true })
+  const loading = screen.aim()
+  assert.equal(requireElement(loading, 'Pill').props.text, 'Starting the camera…')
+  assert.equal(find(screen.render(), 'TopBar'), undefined, 'the waiting Snap shows one exit control')
+  assert.equal(requireElement(loading, 'PressTarget', 'Take the photo').props.disabled, true)
+  press(loading, 'Button', 'Skip photo')
+  screen.ordinaryCamera.cameraOn = screen.ordinaryCamera.cameraReady = screen.ordinaryCamera.granted = true
+  assert.equal(find(screen.render(), 'SnapAim'), undefined, 'Skip is available before permission or frames arrive')
+}
+
+{
+  const screen = open(undefined, { line: { status: 'error', xml: '' } })
+  press(await screen.shoot(), 'Button', 'Keep it')
+  await settle()
+  assert.equal((await screen.sessions()).length, 1, 'a guide that cannot reload does not block keeping a guide-free photo')
+}
+
+for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280]]) {
+  const screen = open()
+  Object.assign(screen.dimensions, { width, height, fontScale: 3 })
+  requireElement(screen.aim(), 'Button', 'Skip photo')
+  const review = await screen.shoot()
+  const actions = requireElement(review, 'ScrollView')
+  for (const label of ['Retake', 'Keep it', 'Skip photo']) requireElement(actions, 'Button', label)
+  assert.equal(requireElement(review, 'Image').props.accessibilityLabel, 'The photo of your drawing')
+  screen.runtime.unmount()
+}
+
+{
+  const screen = open(undefined, { enabled: false })
+  ordinaryPreview(screen)
+  const { props } = requireElement(screen.render(), 'BottomBar')
+  ;(props.onDone as () => void)()
+  const celebration = requireElement(screen.render(), 'Celebration')
+  ;(celebration.props.onSnap as () => void)()
+  assert.ok(find(screen.aim(), 'GlassButton', 'Back'), 'ordinary Snap still goes back to the celebration')
+  assert.equal(find(screen.aim(), 'Button', 'Skip photo'), undefined, 'flag off keeps the usual Snap controls')
+  const disk = nativeEnv()
+  const abandoned = disk.fileSystem.cacheDirectory + 'TraceBuddyCamera/previous.jpg'
+  disk.files.set(abandoned, 'old camera file')
+  await withinTurns(disk.native.sweepExpiredHandoffsInQueue(), 'ordinary startup cleanup')
+  assert.ok(disk.files.has(abandoned), 'flag off keeps ordinary cold-start behavior')
+}
+
+console.log('Side-fit Snap checks passed')

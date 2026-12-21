@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Alert, AppState, BackHandler, Platform, StyleSheet, useWindowDimensions, View } from 'react-native'
 import type { CameraView } from 'expo-camera'
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake'
-import { router, useIsFocused } from 'expo-router'
+import { router, useIsFocused, useNavigation } from 'expo-router'
 import { StatusBar } from 'expo-status-bar'
 import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
@@ -97,8 +97,9 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const [drag, setDrag] = useState<Drag | null>(null)
   // A corner that couldn't be put down. Four corners that don't fit speak for themselves (draftProblem).
   const [refused, setRefused] = useState<DraftProblem | null>(null)
-  // Cancel or Done was tapped. The screen goes once the fit is cleared from storage.
-  const [leaving, setLeaving] = useState(false)
+  // Cancel leaves after clearing the fit. Done clears it and hands the camera to ordinary Snap.
+  const [leaving, setLeaving] = useState<'cancel' | 'snap' | null>(null)
+  const leavingNow = useRef(false)
   // A clear is still running: Cancel, Done and Try again wait for it, so a second tap can't clear or leave twice.
   const [clearing, setClearing] = useState(false)
   // Try again on "This fit wasn't cleared": that panel stays while it runs, so the step behind it never flashes.
@@ -119,6 +120,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const [run, setRun] = useState<FollowRun | null>(null)
   const runs = useRef(0)
   const focused = useIsFocused()
+  const navigation = useNavigation()
   // Who may change the trace (#118, traceGuard.ts). Set in the handler that changes it, with child mode armed or
   // disarmed in the same step, so nothing unprotected shows for a frame. The ref answers handlers that run before the
   // next render.
@@ -178,6 +180,55 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const sideways = window.width > window.height
 
   const standIn = Platform.OS === 'web' || camera.camera === 'none'
+  const [release, setRelease] = useState<{ key: number; failed: boolean } | null>(null)
+  const releaseKey = useRef(0)
+  const awaitingStop = useRef<number | null>(null)
+  const finishInterrupted = useRef(false)
+  const failRelease = useCallback((key: number) => {
+    if (awaitingStop.current !== key || left.current || !mounted.current) return
+    awaitingStop.current = null
+    setRelease({ key, failed: true })
+  }, [])
+  useEffect(() => {
+    const interrupted = () => {
+      finishInterrupted.current = true
+      if (awaitingStop.current !== null) failRelease(awaitingStop.current)
+    }
+    const blur = navigation.addListener('blur', interrupted)
+    const app = AppState.addEventListener('change', (state) => { if (state !== 'active') interrupted() })
+    return () => { blur(); app.remove() }
+  }, [failRelease, navigation])
+  useEffect(() => {
+    if (!release || release.failed) return undefined
+    const timer = setTimeout(() => failRelease(release.key), paperTheme.timing.cameraReleaseMs)
+    return () => clearTimeout(timer)
+  }, [failRelease, release])
+
+  const openSnap = () => {
+    if (gone() || !navigation.isFocused() || AppState.currentState !== 'active' || finishInterrupted.current) return false
+    left.current = true
+    router.replace({ pathname: '/paper/[id]', params: { ...fish, finishSnap: 'side' } })
+    return true
+  }
+  const beginRelease = () => {
+    if (gone()) return
+    if (standIn && openSnap()) return
+    // Negative keys cannot certify an unrelated Stick to paper handoff.
+    const key = --releaseKey.current
+    const waiting = !finishInterrupted.current && navigation.isFocused() && AppState.currentState === 'active'
+    awaitingStop.current = waiting ? key : null
+    setRelease({ key, failed: !waiting })
+  }
+  const retryRelease = () => {
+    if (awaitingStop.current !== null) return
+    finishInterrupted.current = false
+    beginRelease()
+  }
+  const onReleased = (key: number) => {
+    if (awaitingStop.current !== key) return
+    if (openSnap()) awaitingStop.current = null
+    else failRelease(key)
+  }
   const seen = useMemo(() => {
     if (standIn) {
       const aspect = sideways ? cameraLongOverShort : 1 / cameraLongOverShort
@@ -220,7 +271,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const fitting = step === 'confirm' || step === 'trace'
   const fitted = useMemo(() => (fitting && seen ? fittedCorners(draft, seen.optics) : null), [draft, fitting, seen])
   // Under another screen the native camera shows nothing: the page starts again on the way back.
-  const { status, onUprightState, retry } = useUpright(draft.view === 'upright' && Boolean(fitted) && focused, standIn)
+  const { status, onUprightState, retry } = useUpright(draft.view === 'upright' && Boolean(fitted) && focused && leaving !== 'snap', standIn)
   const uprightOn = status === 'waiting' || status === 'showing'
   const shownView: PageView = uprightOn ? 'upright' : 'angled'
   // The camera stopped, permission went, another screen covers this one, the device turned, the upright page failed (the
@@ -286,7 +337,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const back = useCallback(() => {
     // Locked: Back is refused, as Close and the swipes are.
     if (childMode(guardNow.current)) return setBlocked(true)
-    if (leaving) return leaveOnce()
+    if (leavingNow.current) return leaveOnce()
     // Reviewing after Unlock: Back is the way back to the pause.
     if (guardNow.current === 'review') {
       setDrag(null)
@@ -302,7 +353,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     const before = previousStep(step === 'camera' ? 'find' : draft.step, finds)
     if (before) update({ ...draft, step: before })
     else leaveOnce()
-  }, [draft, finds, leaveOnce, leaving, moveGuard, step, update])
+  }, [draft, finds, leaveOnce, moveGuard, step, update])
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -347,7 +398,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     if (sheetKey) setConfirming({ key: sheetKey, swapped: !swapped, ticks: { ...ticked, near: false, far: false } })
   }
   const traceFromAbove = () => {
-    if (leaving) return
+    if (leavingNow.current) return
     setDrag(null)
     setPaused(false)
     // Another way to draw: coming back is an ordinary check, not a review of a pause.
@@ -375,8 +426,8 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
       { text: 'Refit', onPress: startRefit },
     ])
   }
-  /** One clear at a time. With `then: 'leave'`, the screen goes once storage is clear. */
-  const clear = (run: () => Promise<boolean>, then?: 'leave') => {
+  /** One clear at a time. The camera switch or exit waits until storage is clear. */
+  const clear = (run: () => Promise<boolean>, after?: () => void) => {
     if (clearingNow.current || gone()) return
     clearingNow.current = true
     setClearing(true)
@@ -385,13 +436,13 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
       if (gone()) return
       setClearing(false)
       setRetryingLeave(false)
-      if (cleared && then === 'leave') leaveOnce()
+      if (cleared) after?.()
     })
   }
   /** Looks right. At the qualified position tracing locks (#118): from here on only Pause and Unlock. */
   const startTracing = () => {
     // A Looks right left over from before the pause: only the grown-up's Unlock goes on from a protected pause.
-    if (childMode(guardNow.current)) return
+    if (leavingNow.current || childMode(guardNow.current)) return
     checked()
     setPaused(false)
     update({ ...draft, step: 'trace' })
@@ -410,17 +461,28 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   }
   const pauseAgain = () => {
     // Cancel or Done is clearing the fit: the screen is about to go, and child mode would hold it here.
-    if (leaving || clearingNow.current) return
+    if (leavingNow.current || clearingNow.current) return
     setDrag(null)
     setRefused(null)
     moveGuard({ type: 'backToPause' })
   }
   const cancel = () => {
-    if (clearingNow.current) return
+    if (clearingNow.current || leavingNow.current) return
     setDrag(null)
     setRefused(null)
-    setLeaving(true)
-    clear(discard, 'leave')
+    leavingNow.current = true
+    setLeaving('cancel')
+    clear(discard, leaveOnce)
+  }
+  const finish = () => {
+    if (clearingNow.current || leavingNow.current || childMode(guardNow.current) || gone()) return
+    setDrag(null)
+    setRefused(null)
+    moveGuard({ type: 'leave' })
+    leavingNow.current = true
+    finishInterrupted.current = false
+    setLeaving('snap')
+    clear(discard, beginRelease)
   }
 
   const problem = cameraStep ? refused ?? (seen && draftProblem(draft, seen.optics)) : null
@@ -458,7 +520,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   })() : null
 
   // Locked, the camera layout stays whatever happens to the camera, its permission or the fit's step.
-  if (!cameraStep && !guarded) {
+  if (!cameraStep && !guarded && leaving !== 'snap') {
     return (
       <View style={styles.page}>
         {step === 'sheet' ? (
@@ -495,12 +557,13 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
                   moveGuard({ type: 'leave' })
                   router.push({ pathname: '/draw/[id]', params: fish })
                 }} />
+                {reviewing ? <Action label="Done" quiet onPress={finish} /> : null}
               </>
             )}>
             <View style={styles.art}><CameraArt width={artWidth} /></View>
             <Text>{camera.access === 'denied'
               ? 'Turn on Camera for TraceBuddy in Settings, then come back here.'
-              : 'TraceBuddy shows your paper on the screen. This trial takes no photos or videos.'}</Text>
+              : 'TraceBuddy shows your paper while you trace. You can take a photo when you finish.'}</Text>
           </Panel>
         ) : null}
       </View>
@@ -516,19 +579,19 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   return (
     <View style={[styles.split, beside ? styles.beside : null, { paddingTop: beside ? 0 : insets.top, paddingLeft: beside ? insets.left : 0 }]}>
       <StatusBar style="light" animated />
-      <FitCamera view={view} origin={{ x: beside ? insets.left : 0, y: beside ? 0 : insets.top }} seen={seen} standIn={standIn} draft={draft}
+      <FitCamera view={view} origin={{ x: beside ? insets.left : 0, y: beside ? 0 : insets.top }} seen={leaving === 'snap' ? null : seen} standIn={standIn} draft={draft}
         outlines={outlines} flagged={flagged} drag={drag} nativeGuide={nativeFollow !== null} guideShown={continuous(run)} found={placement && nearFar ? { corners: placement.corners, ...nearFar } : null} upright={uprightOn ? { page: uprightRect, showing: status === 'showing' } : null} paused={frozen} topInset={topInset}
         onDrag={setDrag} onCorner={placeCorner} cover={hidesGuide(guard) ? <PauseCue view={view} fontScale={window.fontScale} topInset={topInset} /> : undefined}>
-        {!standIn && camera.cameraOn ? (
+        {!standIn && (camera.cameraOn || release) ? (
           <PaperCamera
             native
-            wanted
-            releaseKey={0}
+            wanted={!release}
+            releaseKey={release?.key ?? 0}
             expoRef={expoRef}
             nativeRef={nativeRef}
             onCamera={camera.onNativeCamera}
-            onReleased={ignore}
-            onBlocked={ignore}
+            onReleased={onReleased}
+            onBlocked={failRelease}
             onCameraLost={() => {
               setDrag(null)
               if (childMode(guardNow.current)) return interrupt()
@@ -540,13 +603,13 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             onCameraReady={ignore}
             onMountError={camera.onMountError}
             sideFit={{
-              holdFocus: !finding && (draft.corners.length > 0 || drag !== null), loupe: nativeLoupe, upright: nativeUpright, frozen, findPage: page.findPage,
+              holdFocus: !release && !finding && (draft.corners.length > 0 || drag !== null), loupe: nativeLoupe, upright: nativeUpright, frozen: !release && frozen, findPage: page.findPage,
               onCameraFrame: cameraFrame, onUprightState, onPageSighting: page.onPageSighting, follow: nativeFollow, onFollowState,
             }}
           />
         ) : null}
         {/* Behind the pause these would still reach VoiceOver. */}
-        {!seen && !cameraFailed && !hidesGuide(guard) ? <View style={styles.waiting}><Text style={styles.onCamera}>Starting the camera…</Text></View> : null}
+        {!seen && !cameraFailed && !leaving && !hidesGuide(guard) ? <View style={styles.waiting}><Text style={styles.onCamera}>Starting the camera…</Text></View> : null}
         {status === 'waiting' && !hidesGuide(guard) ? <View style={styles.waiting}><Text style={styles.onCamera}>Getting the upright page ready…</Text></View> : null}
       </FitCamera>
       <View style={{ width: panel.width, height: panel.height }}>
@@ -569,11 +632,17 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
         ) : leaving && ((fit.clearFailed && !clearing) || retryingLeave) ? (
           <Panel title="This fit wasn’t cleared" onBack={leaveOnce} largeText={largeText} padding={padding}
             footer={<Action label="Try again" disabled={clearing} onPress={() => {
-              if (clearingNow.current) return
+              if (clearingNow.current || releaseKey.current !== 0) return
               setRetryingLeave(true)
-              clear(fit.clearAgain, 'leave')
+              if (leaving === 'snap') finishInterrupted.current = false
+              clear(fit.clearAgain, leaving === 'snap' ? beginRelease : leaveOnce)
             }} />}>
             <Text>Your phone couldn’t clear these corners. Tap Try again.</Text>
+          </Panel>
+        ) : leaving === 'snap' ? (
+          <Panel title={release?.failed ? 'The camera is still busy' : 'Getting the photo ready…'} onBack={leaveOnce} largeText={largeText} padding={padding}
+            footer={release?.failed ? <Action label="Try again" onPress={retryRelease} /> : undefined}>
+            {release?.failed ? <Text>Tap Try again, or go back.</Text> : null}
           </Panel>
         ) : cameraFailed ? (
           <Panel title="The camera didn’t start" onBack={back} largeText={largeText} padding={padding}
@@ -584,6 +653,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
                 {reviewing ? (
                   <>
                     {fromAbove}
+                    <Action label="Done" quiet onPress={finish} />
                     <Action label="Cancel" quiet disabled={clearing} onPress={cancel} />
                   </>
                 ) : null}
@@ -597,7 +667,8 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
               <>
                 {finds ? <Action label="Use this page" disabled={!placement || !allTicked(ticked) || clearing} onPress={acceptPage} /> : null}
                 <Action label="Mark the corners myself" quiet={finds} onPress={() => update(markByHand(draft, placement))} />
-                {reviewing ? <Action label={backToPause} quiet disabled={clearing || leaving} onPress={pauseAgain} /> : null}
+                {reviewing ? <Action label={backToPause} quiet disabled={clearing || Boolean(leaving)} onPress={pauseAgain} /> : null}
+                {reviewing ? <Action label="Done" quiet disabled={clearing} onPress={finish} /> : null}
                 <Action label="Cancel" quiet disabled={clearing} onPress={cancel} />
               </>
             )}>
@@ -626,7 +697,8 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
                 {good ? <Action label="Next" onPress={() => update({ ...draft, step: 'confirm' })} /> : null}
                 <Action label="Undo" quiet disabled={next === 0} onPress={() => update(undoCorner(draft))} />
                 {fit.returning || problem?.reason === 'turned' || (problem && next === 4) ? <Action label="Refit" quiet onPress={startRefit} /> : null}
-                {reviewing ? <Action label={backToPause} quiet disabled={clearing || leaving} onPress={pauseAgain} /> : null}
+                {reviewing ? <Action label={backToPause} quiet disabled={clearing || Boolean(leaving)} onPress={pauseAgain} /> : null}
+                {reviewing ? <Action label="Done" quiet disabled={clearing} onPress={finish} /> : null}
                 <Action label="Cancel" quiet disabled={clearing} onPress={cancel} />
               </>
             )}>
@@ -654,7 +726,8 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
               <>
                 <Action label="Looks right" disabled={!good || !outlines || !pictureReady} onPress={startTracing} />
                 <Action label="Refit" quiet onPress={startRefit} />
-                {reviewing ? <Action label={backToPause} quiet disabled={clearing || leaving} onPress={pauseAgain} /> : null}
+                {reviewing ? <Action label={backToPause} quiet disabled={clearing || Boolean(leaving)} onPress={pauseAgain} /> : null}
+                {reviewing ? <Action label="Done" quiet disabled={clearing} onPress={finish} /> : null}
                 <Action label="Cancel" quiet disabled={clearing} onPress={cancel} />
               </>
             )}>
@@ -680,7 +753,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
               <>
                 <Action label="Continue" onPress={() => setPaused(false)} />
                 <Action label="Refit" quiet onPress={askRefit} />
-                <Action label="Done" quiet disabled={clearing} onPress={cancel} />
+                <Action label="Done" quiet disabled={clearing} onPress={finish} />
               </>
             )}>
             {unsaved}
@@ -694,7 +767,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
               <>
                 <Action label="Pause" disabled={!pictureReady || clearing} onPress={() => setPaused(true)} />
                 <Action label="Refit" quiet onPress={askRefit} />
-                <Action label="Done" quiet disabled={clearing} onPress={cancel} />
+                <Action label="Done" quiet disabled={clearing} onPress={finish} />
               </>
             )}>
             {unsaved}

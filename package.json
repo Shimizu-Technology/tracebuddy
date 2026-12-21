@@ -10,7 +10,7 @@
     "dev": "vite",
     "build": "tsc -b && vite build",
     "lint": "eslint .",
-    "check": "node scripts/run-checks.mjs check:netlify-ignore art:check glyphs:check check:text-guide check:picture-line-model check:picture-sections lint build check:privacy-static check:finish-find-model check:practice-model check:discovery-model check:learning-model check:drawing-lessons check:setup-model check:family-model check:mobile-print check:ar-model check:paper-model check:side-fit check:camera-free check:native-practice-model check:drawing-tools check:just-draw check:native-practice-operations check:native-safety-model check:photo-approval check:transfer-approval check:native-finish-find-model check:finish-destination check:reef check:native-storage-model check:home-model check:find-drawing check:drawing-backup check:recently-deleted check:guide-visibility check:paper-copy check:audit-model check:contrast mobile:typecheck mobile:doctor check:reef-paper check:paper-native check:lesson-recovery check:clear-all check:page-finder check:upright-native check:postcard-native check:page-follow check:run-checks",
+    "check": "node scripts/run-checks.mjs check:netlify-ignore art:check glyphs:check check:text-guide check:picture-line-model check:picture-sections lint build check:privacy-static check:finish-find-model check:practice-model check:discovery-model check:learning-model check:drawing-lessons check:setup-model check:family-model check:mobile-print check:ar-model check:paper-model check:side-fit check:camera-free check:native-practice-model check:drawing-tools check:just-draw check:native-practice-operations check:native-safety-model check:photo-approval check:transfer-approval check:native-finish-find-model check:finish-destination check:reef check:native-storage-model check:home-model check:find-drawing check:drawing-backup check:recently-deleted check:guide-visibility check:paper-copy check:audit-model check:contrast mobile:typecheck mobile:doctor check:reef-paper check:paper-native check:lesson-recovery check:clear-all check:page-finder check:upright-native check:postcard-native check:page-follow check:run-checks check:side-snap",
     "check:netlify-ignore": "bash scripts/netlify-ignore-check.sh",
     "check:privacy": "node scripts/privacy-check.mjs",
     "check:privacy-static": "node scripts/privacy-check.mjs --static",
@@ -83,7 +83,8 @@
     "check:lesson-cue": "tsx scripts/lesson-cue-check.ts",
     "check:lesson-clear-step": "tsx scripts/lesson-clear-step-check.ts",
     "check:drawing-lessons": "tsx scripts/drawing-lessons-check.ts && npm run check:lesson-cue && npm run check:lesson-clear-step",
-    "check:run-checks": "tsx scripts/run-checks-check.ts"
+    "check:run-checks": "tsx scripts/run-checks-check.ts",
+    "check:side-snap": "tsx scripts/side-snap-check.ts"
   },
   "dependencies": {
     "react": "^19.2.6",
