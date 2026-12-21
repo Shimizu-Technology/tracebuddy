@@ -381,10 +381,26 @@ export function readPendingRestoreReceipt(isCurrent: OperationGuard = () => true
   })
 }
 
+let restoreReceiptRevocation: Promise<unknown> = Promise.resolve()
+
+/**
+ * Closing a result must outlast a write already landing in the settings queue, even if the app is then killed
+ * before the queued clear runs. This deletes the epoch at once, outside the queue, so that key reads as stale.
+ * A write that starts after it waits for the delete, so it can't pick up the epoch being deleted.
+ */
+export function revokePendingRestoreReceipt(): Promise<boolean> {
+  const file = restoreReceiptEpochFile
+  if (!file) return Promise.resolve(false)
+  const revoked = restoreReceiptRevocation.then(() => FileSystem.deleteAsync(file, { idempotent: true })).then(() => true, () => false)
+  restoreReceiptRevocation = revoked
+  return revoked
+}
+
 export function writePendingRestoreReceipt(entry: PersistedRestoreReceipt, isCurrent: OperationGuard = () => true): Promise<boolean> {
   return queueSettingsOperation(async () => {
     const held = await settingsHold()
     if (held) throw held
+    await restoreReceiptRevocation
     if (!isCurrent()) return false
     const generation = await ensureRestoreReceiptEpochInQueue()
     if (!isCurrent()) return false

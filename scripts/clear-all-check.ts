@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { spawnSync } from 'node:child_process'
-import { test } from 'node:test'
+import { mock, test } from 'node:test'
 
-import { TransferApproval } from '../shared/transferApproval'
+import { TransferApproval, receiptWriteWaitMs, transferItem } from '../shared/transferApproval'
 import * as captureUtils from '../mobile/captureUtils'
 import { documentCapture } from '../mobile/nativeSafetyModel'
 import { photoAccessAllowed } from '../mobile/practiceModel'
@@ -1337,6 +1337,17 @@ await test('Clear all that fails partway holds the persisted restore receipt and
   // Restart while the fault still holds: startup retry stays held and refuses settings reads.
   const stillFailing = nativeEnv({ kv: env.kv, files: env.files })
   stillFailing.faults.removeFails = (uri) => uri.startsWith(recordRoot)
+  // #220: a relaunched process starts with local work open, so until startup recovery runs only the marker on
+  // disk holds settings. A receipt write is refused before it makes an epoch, not just before the key write.
+  const epochFile = `${replayRoot}staging/restore-receipt/epoch.txt`
+  stillFailing.files.delete(epochFile)
+  admission.reopenLocalWork()
+  await assert.rejects(stillFailing.native.writePendingRestoreReceipt({
+    scope: 'drawing backups',
+    receipt: { title: 'Drawings restored', detail: 'Added 1 drawing.' },
+  }))
+  assert.equal(stillFailing.files.has(epochFile), false, 'a held Clear all keeps the receipt write from creating an epoch')
+  assert.equal(stillFailing.kv.has(pendingRestoreReceiptKey), false, 'and writes no key')
   const stillFailingApp = await open(stillFailing)
   assert.equal(stillFailingApp.localClearState().phase, 'held')
   await assert.rejects(stillFailing.native.readLocalSetting(pendingRestoreReceiptKey))
@@ -1371,6 +1382,132 @@ await test('Clear all that fails partway holds the persisted restore receipt and
   } finally {
     unsubscribe()
   }
+})
+
+await test('closing a restore result while its write is stalled stays closed after a kill before the queued clear (#221)', async () => {
+  const env = nativeEnv()
+  await open(env)
+  const scope = 'drawing backups'
+  const receipt = { title: 'Drawings restored', detail: 'Added 1 drawing.' }
+  let release!: () => void
+  const stalled = new Promise<void>((resolve) => { release = resolve })
+  env.faults.setGate = (key) => key === pendingRestoreReceiptKey ? stalled : undefined
+  let killed: { kv: Map<string, string>; files: Map<string, string> } | undefined
+  env.faults.afterSet = (key) => {
+    if (key === pendingRestoreReceiptKey && !killed) killed = { kv: new Map(env.kv), files: new Map(env.files) }
+  }
+  // setTimeout is mocked for the receipt wait, so settle with setImmediate.
+  const settle = async () => { for (let i = 0; i < 40; i += 1) await new Promise<void>((resolve) => setImmediate(resolve)) }
+  let unsubscribe = () => {}
+  const { drawingBackupApproval: approval } = loadHookModule<typeof import('../mobile/src/features/transfers/useNativeTransfer')>(
+    'mobile/src/features/transfers/useNativeTransfer.tsx', stubbedModules({
+      'react-native': { AppState: { currentState: 'active' }, Platform: { OS: 'ios' } },
+      '../../../../shared/transferApproval': { TransferApproval },
+      '../../data/localClearAdmission': {
+        ...admission,
+        onLocalClear: (...args: Parameters<typeof admission.onLocalClear>) => {
+          unsubscribe = admission.onLocalClear(...args)
+          return unsubscribe
+        },
+      },
+      '../../data/localSettings': localSettings,
+      '../../data/nativeStorage': env.native,
+      '../../data/storageKeys': storageKeys,
+    }))
+  mock.timers.enable({ apis: ['setTimeout'] })
+  try {
+    approval.setScope(scope)
+    await settle()
+    const item = transferItem('backup file', 'one drawing')
+    assert.equal(approval.start({
+      action: 'restore',
+      prepare: () => ({ item, title: 'Restore drawings?', detail: 'From the backup.', confirmLabel: 'Restore', execute: (commit) => {
+        assert.equal(commit(), true)
+        return receipt
+      } }),
+      failure: () => ({ title: 'Could not finish restoring drawings', detail: 'Keep your backup and try again.' }),
+    }, scope), true)
+    const question = approval.snapshot()
+    assert.equal(question.step, 'challenge')
+    await approval.answer(question.id, question.question.answer)
+    const decision = approval.snapshot()
+    assert.equal(decision.step, 'decide')
+    const confirming = approval.confirm(decision.id, decision.decision.item)
+    await settle()
+    assert.ok(env.files.has(`${replayRoot}staging/restore-receipt/epoch.txt`), 'the write made its epoch and is stalled on the key')
+    mock.timers.tick(receiptWriteWaitMs)
+    await settle()
+    assert.deepEqual(approval.snapshot(), { step: 'notice', id: decision.id, ...receipt })
+    approval.cancel(decision.id)
+    await settle()
+    release()
+    await confirming
+    await settle()
+    assert.ok(killed, 'the stalled write landed after Close')
+    const relaunched = nativeEnv(killed)
+    assert.equal(await relaunched.native.readPendingRestoreReceipt(), null, 'a kill before the queued clear runs shows nothing on relaunch')
+    assert.equal(env.kv.has(pendingRestoreReceiptKey), false, 'the queued clear still erases the key')
+  } finally {
+    release()
+    mock.timers.reset()
+    unsubscribe()
+  }
+})
+
+await test('a receipt write after a Close waits for the revoke, so it never writes against the epoch being deleted (#221)', async () => {
+  const env = nativeEnv()
+  await open(env)
+  const epochFile = `${replayRoot}staging/restore-receipt/epoch.txt`
+  const older = { scope: 'drawing backups', receipt: { title: 'Drawings restored', detail: 'Added 1 drawing.' } }
+  const newer = { scope: 'drawing backups', receipt: { title: 'Drawings restored', detail: 'Added 2 drawings.' } }
+  assert.equal(await env.native.writePendingRestoreReceipt(older), true)
+  assert.ok(env.files.has(epochFile))
+  let release!: () => void
+  const deleting = new Promise<void>((resolve) => { release = resolve })
+  let held = false
+  env.faults.removeGate = (uri) => {
+    if (uri !== epochFile || held) return undefined
+    held = true
+    return deleting
+  }
+  const revoking = env.native.revokePendingRestoreReceipt()
+  const writing = env.native.writePendingRestoreReceipt(newer)
+  for (let i = 0; i < 20; i += 1) await tick()
+  release()
+  assert.equal(await revoking, true)
+  assert.equal(await writing, true)
+  const relaunched = nativeEnv({ kv: env.kv, files: env.files })
+  assert.deepEqual(await relaunched.native.readPendingRestoreReceipt(), newer, 'the newer receipt survives the earlier revoke')
+})
+
+await test('a Close that lands while a receipt write is making a new epoch leaves no receipt (#221)', async () => {
+  const env = nativeEnv()
+  await open(env)
+  const epochFile = `${replayRoot}staging/restore-receipt/epoch.txt`
+  assert.equal(env.files.has(epochFile), false)
+  let release!: () => void
+  const making = new Promise<void>((resolve) => { release = resolve })
+  let reached = false
+  env.faults.writeGate = (uri) => {
+    if (uri !== epochFile) return undefined
+    reached = true
+    return making
+  }
+  // As in the app's store, a Close moves the token first and then revokes.
+  let current = true
+  const writing = env.native.writePendingRestoreReceipt({
+    scope: 'drawing backups',
+    receipt: { title: 'Drawings restored', detail: 'Added 1 drawing.' },
+  }, () => current)
+  for (let i = 0; i < 20; i += 1) await tick()
+  assert.ok(reached, 'the write is making its epoch')
+  current = false
+  assert.equal(await env.native.revokePendingRestoreReceipt(), true)
+  release()
+  assert.equal(await writing, false, 'the closed write stops after its epoch')
+  assert.equal(env.kv.has(pendingRestoreReceiptKey), false, 'and writes no key')
+  const relaunched = nativeEnv({ kv: env.kv, files: env.files })
+  assert.equal(await relaunched.native.readPendingRestoreReceipt(), null)
 })
 
 await test('an older build’s Clear all invalidates a pre-clear pending restore receipt on return to the new build (#185 rollback)', async () => {

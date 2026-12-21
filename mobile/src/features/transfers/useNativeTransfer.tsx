@@ -8,7 +8,7 @@ import { TransferApproval } from '../../../../shared/transferApproval'
 import type { RestoreReceiptStore, TransferRequest, TransferView } from '../../../../shared/transferApproval'
 import { traceBuddyPhotoActions } from '../../../modules/tracebuddy-actions/src/TraceBuddyActions'
 import { localWorkAllowed, onLocalClear } from '../../data/localClearAdmission'
-import { clearPendingRestoreReceipt, readPendingRestoreReceipt, writePendingRestoreReceipt } from '../../data/nativeStorage'
+import { clearPendingRestoreReceipt, readPendingRestoreReceipt, revokePendingRestoreReceipt, writePendingRestoreReceipt } from '../../data/nativeStorage'
 import { nextSurfaceWatchOrder } from '../photos/photoSession'
 import { createSheetDismissal } from '../photos/sheetDismissal'
 import { photoSaveHoldMs } from '../photos/usePhotoSave'
@@ -54,6 +54,8 @@ const restoreReceiptStore: RestoreReceiptStore = {
   async clear() {
     const token = ++receiptToken
     if (!localWorkAllowed()) throw new Error('Local work is paused')
+    // The queued clear can wait behind a stalled write. Revoke now so a kill in between can't bring the result back.
+    void revokePendingRestoreReceipt()
     if (!await clearPendingRestoreReceipt(() => localWorkAllowed() && token === receiptToken)) {
       if (token === receiptToken) throw new Error('Restore receipt was not cleared')
     }
