@@ -184,7 +184,7 @@ await scenario('sources: layout-commit teardown, admission, focus source, interr
   const photoSession = read('src/features/photos/photoSession.ts')
   assert.match(hook, /useLayoutEffect\(\(\) => \{\n\s+session\.setMounted\(true\)\n\s+return \(\) => session\.setMounted\(false\)/, 'armed and disarmed with the commit')
   assert.match(photoSession, /if \(!next\) \{\n\s+focusReturn\.blurred\(\)\n\s+flow\.end\('left'\)/, 'disarming ends the flow at once')
-  assert.match(photoSession, /admit: \(surface\) => mounted && focused/)
+  assert.match(photoSession, /admit: \(surface\) => localWorkAllowed\(\) && mounted && focused/)
   assert.match(hook, /return \(\) => \{\n\s+subscription\.remove\(\)\n\s+flow\.end\('left'\)/, 'the passive cleanup still runs')
   assert.match(hook, /focusReturn\.sourceChanged\(surface\)/)
 })

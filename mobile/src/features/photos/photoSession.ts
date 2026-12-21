@@ -2,6 +2,7 @@
 // view, the Save button's view, the sheet's presence until its Modal is actually gone, and focus return. No React
 // Native imports (the platform comes in as `env`), so the scripts drive this exact session in Node.
 import { createFocusReturn } from './focusReturn'
+import { localWorkAllowed, onLocalClear } from '../../data/localClearAdmission'
 import { PhotoSaveFlow, samePhotoItem } from './photoSaveFlow'
 import type { PhotoActionsNative, PhotoItem, PhotoSaveState, PhotoStage } from './photoSaveFlow'
 
@@ -79,6 +80,7 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
   let focused = false
   // Armed while this surface is committed: disarmed in the same commit that removes or replaces it.
   let mounted = false
+  let stopClearListener: (() => void) | undefined
   let sheet: V | null = null
   let button: V | null = null
   // The flow the native module watches now (Android), so an interruption that arrives after that flow ended (Cancel,
@@ -93,7 +95,7 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
     onChange,
     // At entry: mounted, this route focused, the app active, the button enabled and on the surface showing now, and no
     // earlier sheet still on screen (a hold queued while it closes can't start a new presentation over its dismissal).
-    admit: (surface) => mounted && focused && env.appState() === 'active' && live.enabled !== false && !!live.item
+    admit: (surface) => localWorkAllowed() && mounted && focused && env.appState() === 'active' && live.enabled !== false && !!live.item
       && !presence.present && (live.surface === undefined || surface === live.surface) && (live.canStart?.() ?? true),
     surface: () => (sheet ? env.tagOf(sheet) : null),
     // Android: the native module watches the sheet's own window. The Modal's content may mount a frame or two later,
@@ -135,6 +137,11 @@ export function createPhotoSession<V>(initial: PhotoSaveInputs, onChange: (state
     /** Commit of this surface's layout effect (and its replay): arm. Its cleanup ends any flow and disarms at once. */
     setMounted(next: boolean) {
       mounted = next
+      stopClearListener?.()
+      stopClearListener = next ? onLocalClear(() => {
+        focusReturn.blurred()
+        flow.clear()
+      }) : undefined
       if (!next) {
         focusReturn.blurred()
         flow.end('left')

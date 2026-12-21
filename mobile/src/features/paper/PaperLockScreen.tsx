@@ -79,7 +79,7 @@ function GuideTexture({ target, picture, guideSvg, preset, onReady, onError }: {
         <View style={styles.captureGuide}>
           {picture.kind === 'drawing'
             ? <SvgXml xml={guideSvg} width="100%" height="100%" />
-            : <Image source={{ uri: picture.uri }} contentFit="contain" style={styles.fill} onLoad={onReady} onError={onError} />}
+            : <Image source={{ uri: picture.uri }} contentFit="contain" cachePolicy="memory" style={styles.fill} onLoad={onReady} onError={onError} />}
         </View>
       </View>
     </View>

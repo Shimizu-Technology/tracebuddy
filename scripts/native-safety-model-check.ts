@@ -120,6 +120,7 @@ async function exportRun(phase: Phase, ending: Ending) {
     setExportReadiness: update, setIsSavingImage: update, setSelectedStickerId: update,
     requestAnimationFrame: (callback: () => void) => { if (phase === 'frame') void held.then(callback); else queueMicrotask(callback) },
     documentCapture, exportDocumentRef: { current: {} }, saveTemporaryCapture, photoCaptureResult, releaseFileCapture, Platform: { OS: 'ios' },
+    queuePreviousWorkWrite: async (run: () => Promise<unknown>) => run(),
     captureRef: async () => { events.push('capture'); if (phase === 'capture') await held; return 'tmp.png' },
     releaseCapture: () => { events.push('release') },
   }) as import('../mobile/src/features/photos/photoSaveFlow.ts').PhotoStage

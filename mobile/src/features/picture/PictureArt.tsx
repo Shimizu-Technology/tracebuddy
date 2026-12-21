@@ -13,7 +13,7 @@ export function PictureArt({ picture }: { picture: Picture }) {
   const colorXml = picture.colorXml?.()
   return (
     <View style={styles.art} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-      {image ? <Image source={image} style={StyleSheet.absoluteFill} contentFit="contain" />
+      {image ? <Image source={image} style={StyleSheet.absoluteFill} contentFit="contain" cachePolicy={picture.uploadedImage ? 'memory' : 'disk'} />
         : colorXml ? <SvgXml xml={colorXml} width="100%" height="100%" /> : <LineArt picture={picture} />}
     </View>
   )

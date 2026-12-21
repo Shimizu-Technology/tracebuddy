@@ -204,6 +204,7 @@ const clearStagingPath = 'clear.pending'
  * never removed to make room: the new confirmation publishes beside it, so some marker holds the barrier at every step.
  */
 const clearConfirmationFolder = 'clear-confirmations'
+const discardedRepairFolder = 'discarded-repair'
 
 /**
  * The confirmed Delete all record. Its check covers every field, so torn or partial bytes never authorize removal.
@@ -589,16 +590,42 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     }
   }
 
+  async function discardStuckRepair() {
+    // A file that resists unlinking can still leave the live repair namespace by renaming its parent.
+    // Neither replay nor earlier readers look in the destination. A failed or uncertain rename holds the clear.
+    const used = new Set(await io.list(discardedRepairFolder))
+    let slot = 0
+    while (used.has(String(slot))) slot += 1
+    const target = `${discardedRepairFolder}/${slot}`
+    const failure = await io.moveNoOverwrite('repair', target).then(() => undefined, (error: unknown) => error)
+    if (await io.exists('repair') || !await io.exists(target)) throw failure ?? new Error('Repair folder could not be moved')
+  }
+
+  /** Leaves only inaccessible files if the device still refuses to delete them. */
+  async function sweepDiscardedRepair() {
+    if (!await io.exists(discardedRepairFolder).catch(() => true)) return false
+    await io.remove(discardedRepairFolder).catch(() => undefined)
+    return io.exists(discardedRepairFolder).catch(() => true)
+  }
+
+  /** Startup with no marker: discard a staged confirmation that never published and retry old repair cleanup. */
+  async function sweepClearLeftovers() {
+    if (await io.exists(clearStagingPath)) await io.remove(clearStagingPath).catch(() => undefined)
+    return sweepDiscardedRepair()
+  }
+
   /** Supersedes every pending operation: intents first, so no staged input can publish after this point. */
   async function clearOperations() {
     for (const fileName of await listIntentNames()) await io.remove(`intents/${fileName}`)
     await io.remove('intents')
     await io.remove('staging')
-    await io.remove('repair')
+    await io.remove('repair').catch(() => undefined)
+    if (await io.exists('repair')) await discardStuckRepair()
     await io.remove(clearStagingPath)
     for (const folder of ['intents', 'staging', 'repair']) {
       if ((await io.list(folder)).length > 0) throw new Error(`Library ${folder} could not be removed`)
     }
+    return sweepDiscardedRepair()
   }
 
   /** Retires a confirmed marker last, and only once its removal reads back. */
@@ -667,6 +694,7 @@ export function createLibraryReplayStore(io: LibraryReplayIO) {
     readClearMarker,
     beginClear,
     clearOperations,
+    sweepClearLeftovers,
     endClear,
     collectReferencedImageUris,
   }

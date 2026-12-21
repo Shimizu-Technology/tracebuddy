@@ -563,6 +563,18 @@ private fun reviewCases() {
 }
 
 fun main() {
+  scenario("Clear all revokes native Photos publication and a queued share or print on the same gate") {
+    val h = Harness()
+    val approval = h.gate.beginSave(h.decided(), h.raw) ?: error("No Photos approval")
+    val beforeClear = h.gate.transferEpoch()
+    h.gate.cancelTransfers()
+    same(h.gate.atGate(approval) { error("Canceled Photos publication reached the system") }, null, "late Photos")
+    check(!h.gate.dispatchTransfer(beforeClear) { error("Canceled transfer reached the system") }, "old share/print epoch")
+    var delivered = 0
+    check(h.gate.dispatchTransfer(h.gate.transferEpoch()) { delivered += 1 }, "a fresh transfer can start")
+    h.gate.cancelTransfers()
+    same(delivered, 1, "a handoff that already crossed the gate stays delivered")
+  }
   reviewCases()
   lifecycleCases()
   promptCases()

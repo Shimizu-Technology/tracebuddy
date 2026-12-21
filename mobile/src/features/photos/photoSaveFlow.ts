@@ -371,7 +371,7 @@ export class PhotoSaveFlow {
           const final = bound()
           if (!isLive() || !final) return
           this.set({ step: 'working', flowId, phase: 'saving' })
-          result = await native.save(id, final, fileUri)
+          if (isLive()) result = await native.save(id, final, fileUri)
         },
       })
       if (!isLive()) {
@@ -457,5 +457,10 @@ export class PhotoSaveFlow {
   /** Closes a result message. */
   dismiss() {
     if (!isPhotoSaveBusy(this.state)) this.finish({ step: 'idle' })
+  }
+
+  clear() {
+    this.handedOver = null
+    this.finish({ step: 'idle' })
   }
 }

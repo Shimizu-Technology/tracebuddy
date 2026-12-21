@@ -1,13 +1,17 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import * as FileSystem from 'expo-file-system/legacy'
+import { Image } from 'expo-image'
+import { Platform } from 'react-native'
 
+import { clearNativeTemporaryFiles } from '../../modules/tracebuddy-actions/src/TraceBuddyActions'
 import { createOperationQueue, writeIfCurrent } from '../../practiceOperations'
 import type { OperationGuard } from '../../practiceOperations'
 import { createDrawingRecords, drawingRecordFolder } from './drawingRecords'
 import { createDrawingToolPreference } from './drawingToolPreferences'
 import { createArtFavoritePreference } from './favoritePreference'
 import { createLibraryReplayStore, LibraryReplayRepairError, libraryReplayFolder } from './libraryReplay'
-import { drawingImagePath, practiceImageFolder, rebasePracticeImageUri } from './practiceSource'
+import { localWorkAllowed, notifyLocalClearDeleting } from './localClearAdmission'
+import { drawingImageFolders, drawingImagePath, rebasePracticeImageUri } from './practiceSource'
 import { createPreviousWorkStorage } from './previousWork'
 import type { DeletedPhotoFiles } from './recentlyDeleted'
 import { localSettingKeys } from './storageKeys'
@@ -68,6 +72,59 @@ const libraryReplay = replayDirectory ? createLibraryReplayStore({
 }) : undefined
 
 export const queueDrawingPreferencesOperation = createOperationQueue()
+export const backupStagingDirectory = FileSystem.cacheDirectory && `${FileSystem.cacheDirectory}drawing-backup-staging/`
+
+const recipientReadWindowSeconds = 60 * 60
+const backupHandoff = (name: string) => name.startsWith('drawing-backup-') && name !== 'drawing-backup-staging'
+const generatedCaches = new Set(['drawing-backup-staging', 'Print', 'ImagePicker', 'Camera', 'TraceBuddyCamera', 'DocumentPicker'])
+
+async function cacheEntries(directory: string) {
+  return (await FileSystem.getInfoAsync(directory)).exists ? FileSystem.readDirectoryAsync(directory) : []
+}
+
+async function removeVerified(uri: string) {
+  const failure = await FileSystem.deleteAsync(uri, { idempotent: true }).then(() => undefined, (error: unknown) => error)
+  if ((await FileSystem.getInfoAsync(uri)).exists) throw failure ?? new Error('Some private files could not be removed')
+}
+
+/** A chooser may return before the selected app reads its URI. Only sweep old handoffs during ordinary startup. */
+export async function sweepExpiredHandoffsInQueue(nowSeconds = Date.now() / 1000) {
+  const cache = FileSystem.cacheDirectory
+  if (!cache) return
+  const printDirectory = `${cache}Print/`
+  const handoffs = [
+    ...(await cacheEntries(cache)).filter(backupHandoff).map((name) => cache + name),
+    ...(await cacheEntries(printDirectory)).filter((name) => name.endsWith('.pdf')).map((name) => printDirectory + name),
+  ]
+  for (const uri of handoffs) {
+    const info = await FileSystem.getInfoAsync(uri).catch(() => null)
+    if (info?.exists && info.modificationTime > 0 && nowSeconds - info.modificationTime >= recipientReadWindowSeconds) {
+      await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined)
+    }
+  }
+}
+
+async function clearPrivateCachesInQueue() {
+  const cache = FileSystem.cacheDirectory
+  if (cache) {
+    // Print includes PDFs made by earlier builds. ImagePicker and Camera contain original app-cache copies.
+    const owned = (name: string) => generatedCaches.has(name) || backupHandoff(name) || name.startsWith('ReactNative-snapshot-image')
+    for (const name of (await cacheEntries(cache)).filter(owned)) await removeVerified(cache + name)
+    if ((await cacheEntries(cache)).some(owned)) throw new Error('Some private cache files could not be removed')
+  }
+  await clearNativeTemporaryFiles()
+  if (Platform.OS !== 'ios' && Platform.OS !== 'android') return false
+
+  const diskDirectory = Platform.OS === 'ios' ? 'com.hackemist.SDImageCache/default/' : 'image_manager_disk_cache/'
+  async function clearImageCache() {
+    const diskCleared = await Image.clearDiskCache().catch(() => false)
+    const memoryCleared = await Image.clearMemoryCache().catch(() => false)
+    return diskCleared && memoryCleared && (!cache || (await cacheEntries(cache + diskDirectory)).length === 0)
+  }
+  // Give a transient failure one more try. Old previews are never read back into the cleared library.
+  if (await clearImageCache().catch(() => false)) return false
+  return !await clearImageCache().catch(() => false)
+}
 
 /**
  * Delete all removes settings only after its marker is durable, and checks they are gone. It runs inside the library
@@ -81,25 +138,29 @@ async function clearLocalSettingsInQueue(kept: readonly string[]) {
   if (left.length > 0) throw new Error('Some settings could not be removed')
 }
 
-const storedImageDirectory = FileSystem.documentDirectory && `${FileSystem.documentDirectory}${practiceImageFolder}/`
-
 /**
  * The stored TraceBuddy images Clear all has always removed. Part of the durable clear: the marker retires only after
  * the folder is verifiably gone, so an interruption or failure retries on the next launch. Images of drawings that stay
  * are left in it. While a drawing that stays can't be read, its images aren't known, so the clear holds before this.
  */
 async function clearStoredImagesInQueue(kept: readonly string[]) {
-  if (!storedImageDirectory) return
+  const cachesLeft = await clearPrivateCachesInQueue()
+  if (!FileSystem.documentDirectory) return cachesLeft
   const uris = new Set(kept.map((uri) => rebasePracticeImageUri(uri, FileSystem.documentDirectory)))
-  const listUnused = async () => (await FileSystem.getInfoAsync(storedImageDirectory)).exists
-    ? (await FileSystem.readDirectoryAsync(storedImageDirectory)).map((name) => storedImageDirectory + name).filter((uri) => !uris.has(uri)) : []
-  if ([...uris].some((uri) => uri.startsWith(storedImageDirectory))) {
-    for (const uri of await listUnused()) await FileSystem.deleteAsync(uri, { idempotent: true })
-    if ((await listUnused()).length > 0) throw new Error('Stored images could not be removed')
-    return
+  for (const folder of drawingImageFolders) {
+    const directory = `${FileSystem.documentDirectory}${folder}/`
+    const info = () => FileSystem.getInfoAsync(directory)
+    const listUnused = async () => (await info()).exists
+      ? (await FileSystem.readDirectoryAsync(directory)).map((name) => directory + name).filter((uri) => !uris.has(uri)) : []
+    if ([...uris].some((uri) => uri.startsWith(directory))) {
+      for (const uri of await listUnused()) await FileSystem.deleteAsync(uri, { idempotent: true })
+      if ((await listUnused()).length > 0) throw new Error('Stored images could not be removed')
+    } else {
+      await FileSystem.deleteAsync(directory, { idempotent: true })
+      if ((await info()).exists) throw new Error('Stored images could not be removed')
+    }
   }
-  await FileSystem.deleteAsync(storedImageDirectory, { idempotent: true })
-  if ((await FileSystem.getInfoAsync(storedImageDirectory)).exists) throw new Error('Stored images could not be removed')
+  return cachesLeft
 }
 
 const stagedPhoto = replayDirectory && `${replayDirectory}staging/recently-deleted-photo/photo.pending`
@@ -127,6 +188,8 @@ const photoFiles: DeletedPhotoFiles | undefined = FileSystem.documentDirectory &
 } : undefined
 
 export const previousWorkStorage = createPreviousWorkStorage(AsyncStorage, files, libraryReplay, {
+  allowNewWork: localWorkAllowed,
+  onClearDeleting: notifyLocalClearDeleting,
   clearSettingsInQueue: clearLocalSettingsInQueue,
   clearImagesInQueue: clearStoredImagesInQueue,
   photoFiles,

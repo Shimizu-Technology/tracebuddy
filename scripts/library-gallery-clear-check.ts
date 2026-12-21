@@ -32,7 +32,7 @@ const bindings = {
   setPreviousWorkSessions: (next: SavedPracticeSession[] | ((rows: SavedPracticeSession[]) => SavedPracticeSession[])) => {
     gallery = typeof next === 'function' ? next(gallery) : next
   },
-  deleteAllPreviousWorkSessions: () => h.appDeleteAll(store),
+  deleteAllPreviousWorkSessions: () => h.appDeleteAll(store).then(() => ({ kind: 'complete', repairLeft: false })),
   refreshPreviousWork: () => { refreshRequested = true },
   Alert: { alert: (_title: string, _detail: string, buttons?: Array<{ onPress: () => void }>) => {
     if (buttons) confirm = buttons[1].onPress

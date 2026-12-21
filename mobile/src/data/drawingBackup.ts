@@ -4,6 +4,7 @@ import * as Sharing from 'expo-sharing'
 import { Image, Platform } from 'react-native'
 
 import type { TransferCommit } from '../../../shared/transferApproval'
+import { nativeFileTransfers } from '../../modules/tracebuddy-actions/src/TraceBuddyActions'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import {
   buildDrawingBackup, DrawingBackupError, isDrawingImageFile, maxDrawingBackupBytes,
@@ -16,8 +17,9 @@ import { fileHasBase64, isCompleteImage, isCompleteImageFile } from './imageComp
 import { exportLessonAttempts, parseLessonProgress, settleUnfinishedLesson } from './lessonAttempts'
 import type { LessonProgress } from './lessonAttempts'
 import { lessonSlotId } from './lessonRestoreReplay'
+import { currentLocalWork } from './localClearAdmission'
 import {
-  artFavoritePreference, previousWorkStorage, queueDrawingPreferencesOperation, readLocalSettingInQueue, writeLocalSettingInQueue,
+  artFavoritePreference, backupStagingDirectory, previousWorkStorage, queueDrawingPreferencesOperation, readLocalSettingInQueue, writeLocalSettingInQueue,
 } from './nativeStorage'
 import { drawingImageUris } from './practiceImageCleanup'
 import { isUnreadableDrawingRecordError } from './previousWork'
@@ -123,10 +125,15 @@ async function hasImage(savedUri: string, base64: string | null): Promise<boolea
 }
 
 export async function prepareDrawingBackup(legacyCanvasSize: { width: number; height: number }) {
+  const isCurrent = currentLocalWork()
+  const requireCurrent = () => { if (!isCurrent()) throw new Error('Backup preparation ended') }
   const backup = await previousWorkStorage.queuePreviousWorkWrite(async () => {
-    await previousWorkStorage.migrateLegacyPracticeAutosavesInQueue(legacyCanvasSize, () => true, true)
+    requireCurrent()
+    await previousWorkStorage.migrateLegacyPracticeAutosavesInQueue(legacyCanvasSize, isCurrent, true)
     return queueDrawingPreferencesOperation(async () => {
+      requireCurrent()
       const saved = await previousWorkStorage.readSessionsInQueue()
+      requireCurrent()
       const { progress: stored, artFavorites, legacyFavorites } = await readBackupSettings()
       const progress = settleLessons(stored, new Map(Object.keys(stored.unfinishedLessons ?? {}).map((id) =>
         [id, saved.find(({ sessionId }) => sessionId === lessonSlotId(id)) ?? null])))
@@ -134,10 +141,14 @@ export async function prepareDrawingBackup(legacyCanvasSize: { width: number; he
       const plainProgress = { version: progress.version, completedLessonIds: progress.completedLessonIds, stepByLessonId: progress.stepByLessonId }
       return buildDrawingBackup({ drawings, lessonAttempts, progress: plainProgress, artFavorites, legacyFavorites },
         (uri) => rebasePracticeImageUri(uri, FileSystem.documentDirectory),
-        (uri, maxBytes) => readDrawingBackupImage(uri, FileSystem.documentDirectory, maxBytes, backupImageFiles))
+        (uri, maxBytes) => {
+          requireCurrent()
+          return readDrawingBackupImage(uri, FileSystem.documentDirectory, maxBytes, backupImageFiles)
+        })
     })
   })
 
+  requireCurrent()
   const date = new Date()
   const day = [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((part) => String(part).padStart(2, '0')).join('-')
   const json = JSON.stringify(backup)
@@ -146,26 +157,47 @@ export async function prepareDrawingBackup(legacyCanvasSize: { width: number; he
     name: `TraceBuddy-drawings-${day}.json`,
     count: backup.drawings.length,
     missingPhotos: backup.images.filter((image) => image.base64 === null).length,
+    isCurrent,
     json,
   }
 }
 
-export async function shareDrawingBackup(backup: Awaited<ReturnType<typeof prepareDrawingBackup>>, commit: TransferCommit) {
+export async function shareDrawingBackup(backup: Awaited<ReturnType<typeof prepareDrawingBackup>>, commit: TransferCommit, isApproved = () => true) {
+  const isCurrent = () => backup.isCurrent() && isApproved()
   const cache = FileSystem.cacheDirectory
-  if (!cache || !await Sharing.isAvailableAsync()) throw new Error('File sharing is unavailable')
+  if (!isCurrent()) return null
+  if (!cache || !backupStagingDirectory || !nativeFileTransfers || !await Sharing.isAvailableAsync()) throw new Error('File sharing is unavailable')
+  if (!isCurrent()) return null
   const directory = `${cache}drawing-backup-${backup.id}/`
   const uri = `${directory}${backup.name}`
+  const staging = `${backupStagingDirectory}${backup.id}/`
+  const stagedUri = `${staging}${backup.name}`
+  let handedOff = false
   try {
-    await FileSystem.makeDirectoryAsync(directory, { intermediates: true })
-    await FileSystem.writeAsStringAsync(uri, backup.json)
-    const info = await FileSystem.getInfoAsync(uri)
-    if (!info.exists || info.isDirectory) throw new Error('Backup file is unavailable')
-    if (info.size > maxDrawingBackupBytes) throw new DrawingBackupError('too-large')
+    // Clear can revoke immediately and then drain an already accepted write. An abandoned staged file is covered
+    // by the durable clear. A chooser that already has the file uses the separate handoff path.
+    await previousWorkStorage.queuePreviousWorkWrite(async () => {
+      if (!isCurrent()) return
+      await FileSystem.makeDirectoryAsync(staging, { intermediates: true })
+      if (!isCurrent()) return
+      await FileSystem.writeAsStringAsync(stagedUri, backup.json)
+      const info = await FileSystem.getInfoAsync(stagedUri)
+      if (!info.exists || info.isDirectory) throw new Error('Backup file is unavailable')
+      if (info.size > maxDrawingBackupBytes) throw new DrawingBackupError('too-large')
+      if (!isCurrent()) return
+      await FileSystem.makeDirectoryAsync(directory, { intermediates: true })
+      if (isCurrent()) await FileSystem.moveAsync({ from: stagedUri, to: uri })
+    })
+    if (!isCurrent()) return null
+    const epoch = nativeFileTransfers.transferEpoch()
     if (!commit()) return null
-    await Sharing.shareAsync(uri, { mimeType: 'application/json', UTI: 'public.json', dialogTitle: 'Back up drawings' })
+    handedOff = await nativeFileTransfers.shareFile(epoch, uri, 'application/json', 'Back up drawings')
+    if (!handedOff) return null
     return { missingPhotos: backup.missingPhotos }
   } finally {
-    await FileSystem.deleteAsync(directory, { idempotent: true }).catch(() => undefined)
+    await FileSystem.deleteAsync(staging, { idempotent: true }).catch(() => undefined)
+    // Android receivers can still read their URI after the chooser returns.
+    if (!handedOff || Platform.OS !== 'android') await FileSystem.deleteAsync(directory, { idempotent: true }).catch(() => undefined)
   }
 }
 

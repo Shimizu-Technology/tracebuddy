@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { isLibraryReplayRepairError } from '../mobile/src/data/libraryReplay'
+import { clearLeftoverMessage } from '../mobile/src/data/legacyClearSession'
 
 const app = ts.createSourceFile('App.tsx', readFileSync('mobile/App.tsx', 'utf8'), ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX)
 
@@ -66,6 +67,7 @@ export function householdBindings(shared: Record<string, unknown>, loaded: { pre
       resumeRecoveryRef: ref(false), householdStatusRef: ref({ preferences: 'ready', progress: 'ready' }), galleryRequestRef: ref(0),
       // A module import in App.tsx the clear callbacks use.
       isLibraryReplayRepairError,
+      clearLeftoverMessage,
     },
   }
 }

@@ -578,6 +578,7 @@ await check('export of decorated copy composites base photo + ink through #141 g
       '../../../captureUtils': readiness((wanted) => { exportKeys = wanted }),
       '../../../nativeSafetyModel': { documentCapture },
       '../../data/practiceSource': { drawingTitle },
+      '../../data/nativeStorage': { previousWorkStorage: { queuePreviousWorkWrite: async (run: () => Promise<unknown>) => run() } },
       '../../data/usePictureLine': { readPictureLine: async () => ({ status: 'ready', xml: '' }) },
       '../photos/exportRevision': exportRevision,
       './ApprovalPreview': ApprovalPreview,

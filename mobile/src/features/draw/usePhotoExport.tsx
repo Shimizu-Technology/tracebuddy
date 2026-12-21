@@ -7,6 +7,7 @@ import { documentCapture } from '../../../nativeSafetyModel'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { lineForSource } from '../../data/catalog'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
+import { previousWorkStorage } from '../../data/nativeStorage'
 import { isPaperCopy } from '../../data/paperCopyIdentity'
 import { drawingTitle } from '../../data/practiceSource'
 import { readPictureLine } from '../../data/usePictureLine'
@@ -79,9 +80,12 @@ export function usePhotoExport(session: SavedPracticeSession | null | undefined,
       await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))
       if (!node.current || !isCurrent()) return
       await saveTemporaryCapture(
-        () => captureRef(node, {
-          width: documentCapture.width, height: documentCapture.height,
-          format: 'png', quality: 1, result: photoCaptureResult(Platform.OS), useRenderInContext: true,
+        () => previousWorkStorage.queuePreviousWorkWrite(() => {
+          if (!isCurrent()) throw new Error('Capture cancelled')
+          return captureRef(node, {
+            width: documentCapture.width, height: documentCapture.height,
+            format: 'png', quality: 1, result: photoCaptureResult(Platform.OS), useRenderInContext: true,
+          })
         }),
         handOff,
         releaseFileCapture(releaseCapture),

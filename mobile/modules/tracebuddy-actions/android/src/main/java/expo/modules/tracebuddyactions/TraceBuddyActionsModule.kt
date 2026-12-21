@@ -4,8 +4,10 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Application
+import android.content.ClipData
 import android.content.ContentValues
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Build
@@ -14,12 +16,15 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Environment
 import android.provider.MediaStore
+import android.print.PrintAttributes
+import android.print.PrintManager
 import android.view.View
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.webkit.MimeTypeMap
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
+import androidx.core.content.FileProvider
 import expo.modules.interfaces.permissions.PermissionsStatus
 import expo.modules.kotlin.Promise
 import expo.modules.kotlin.functions.Queues
@@ -78,6 +83,8 @@ class TraceBuddyActionsModule : Module() {
   private val main = Handler(Looper.getMainLooper())
   private val io = PhotoWorker("TraceBuddyActions")
   private var application: Application? = null
+  private var sharing: Promise? = null // Main thread only, until the chooser returns.
+  private val shareRequestCode = 8525
 
   private val lifecycle = object : Application.ActivityLifecycleCallbacks {
     override fun onActivityStopped(activity: Activity) {
@@ -128,7 +135,7 @@ class TraceBuddyActionsModule : Module() {
     OnDestroy {
       application?.unregisterActivityLifecycleCallbacks(lifecycle)
       application = null
-      gate.revokeAll()
+      gate.cancelTransfers()
       main.post {
         unwatch()
         endFocusWait(false)
@@ -137,6 +144,54 @@ class TraceBuddyActionsModule : Module() {
     }
 
     Function("isAvailable") { true }
+
+    Function("transferEpoch") { gate.transferEpoch() }
+    Function("cancelTransfers") { gate.cancelTransfers() }
+
+    AsyncFunction("shareFile") { epoch: Int, source: String, mime: String, title: String, promise: Promise ->
+      val activity = appContext.throwingActivity
+      check(sharing == null) { "A share sheet is already open" }
+      val file = localTransferFile(source)
+      val uri = FileProvider.getUriForFile(activity, activity.packageName + ".SharingFileProvider", file)
+      val intent = Intent(Intent.ACTION_SEND).apply {
+        setTypeAndNormalize(mime)
+        putExtra(Intent.EXTRA_STREAM, uri)
+        clipData = ClipData.newRawUri(file.name, uri)
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+      }
+      val chooser = Intent.createChooser(intent, title)
+      val started = gate.dispatchTransfer(epoch) {
+        activity.startActivityForResult(chooser, shareRequestCode)
+        sharing = promise
+      }
+      if (!started) promise.resolve(false)
+    }.runOnQueue(Queues.MAIN)
+
+    OnActivityResult { _, (requestCode) ->
+      if (requestCode == shareRequestCode) {
+        sharing?.resolve(true)
+        sharing = null
+      }
+    }
+
+    // The spooler can read after PrintManager.print returns. Give it the PDF bytes so it owns its copy.
+    AsyncFunction("printFile") { epoch: Int, source: String, promise: Promise ->
+      val file = localTransferFile(source)
+      val pdf = file.readBytes()
+      main.post {
+        try {
+          val manager = appContext.throwingActivity.getSystemService(Context.PRINT_SERVICE) as PrintManager
+          val attributes = PrintAttributes.Builder()
+            .setMediaSize(PrintAttributes.MediaSize.UNKNOWN_PORTRAIT)
+            .setMinMargins(PrintAttributes.Margins.NO_MARGINS)
+            .build()
+          val started = gate.dispatchTransfer(epoch) { manager.print(file.name, WorksheetPrintDocument(file.name, pdf), attributes) }
+          promise.resolve(started)
+        } catch (error: Exception) {
+          promise.reject("ERR_PRINT_FILE", error.message, error)
+        }
+      }
+    }
 
     // The flow's sheet is showing: watch that view's own window. True: watched and ready (its window has had focus and
     // still has). False: not mounted or not focused yet (JavaScript asks again, and keeps the question unanswerable),
@@ -215,6 +270,15 @@ class TraceBuddyActionsModule : Module() {
     // Synchronous on the JavaScript thread: recorded before it returns. If the final gate is making the copy
     // visible right now, this waits for that one system call and then reports what actually happened.
     Function("revoke") { id: String -> gate.revoke(id) }
+  }
+
+  private fun localTransferFile(source: String): File {
+    val uri = Uri.parse(source)
+    require(uri.scheme == "file") { "Expected a local transfer file" }
+    val file = File(requireNotNull(uri.path)).canonicalFile
+    val cache = requireNotNull(context).cacheDir.canonicalFile
+    require(file.path.startsWith(cache.path + File.separator) && file.isFile) { "Transfer file is outside the app cache" }
+    return file
   }
 
   // Main thread. Watches one sheet view's window for one flow at a time; its callbacks carry their order, so an

@@ -48,6 +48,7 @@ internal class PhotoGate<P : Any>(
     private set
   private var focused = false
   private var watch: Watch? = null
+  private var transferGeneration = 0
 
   // Everything to settle or report once the lock is released.
   private inner class Effects {
@@ -119,11 +120,13 @@ internal class PhotoGate<P : Any>(
 
   fun hostPaused(): Unit = locked {
     host = Host.PAUSED
+    transferGeneration += 1
     interrupt(keepPrompt = true, report = true, reason = "paused")
   }
 
   fun hostStopped(): Unit = locked {
     host = Host.PAUSED
+    transferGeneration += 1
     interrupt(keepPrompt = false, report = true, reason = "stopped")
   }
 
@@ -320,6 +323,20 @@ internal class PhotoGate<P : Any>(
 
   /** Every approval, including one waiting on its prompt. */
   fun revokeAll(): Unit = locked { interrupt(keepPrompt = false, report = false, reason = "destroyed") }
+
+  fun transferEpoch(): Int = synchronized(this) { transferGeneration }
+
+  fun cancelTransfers(): Unit = locked {
+    transferGeneration += 1
+    interrupt(keepPrompt = false, report = false, reason = "cleared")
+  }
+
+  // Used on the main thread. Clear all takes this lock before starting any storage work.
+  fun dispatchTransfer(epoch: Int, handoff: () -> Unit): Boolean = synchronized(this) {
+    if (epoch != transferGeneration || host != Host.RESUMED) return@synchronized false
+    handoff()
+    true
+  }
 
   fun stage(id: String): Stage? = synchronized(this) { approvals[id]?.stage }
 }

@@ -97,7 +97,7 @@ console.log('Hold props: tap ignored on native, hold and accessible activate ope
 
 // The Swift gate: one lock for state, synchronous revoke serialized with consume + performChanges, active-only dispatch.
 const swift = read('modules/tracebuddy-actions/ios/TraceBuddyActionsModule.swift')
-assert.equal(swift.match(/AsyncFunction\("/g)?.length, 5, 'open, decide, requestAccess, check and save')
+assert.equal(swift.match(/AsyncFunction\("(?:open|decide|requestAccess|check|save)"\)/g)?.length, 5, 'open, decide, requestAccess, check and save')
 assert.match(swift, /Function\("revoke"\) \{ \(id: String\) -> String in\n\s+let \(result, access\): \(String, Promise\?\) = self\.locked \{/, 'revoke is synchronous and takes the gate lock')
 assert.doesNotMatch(swift, /AsyncFunction\("revoke"\)/)
 assert.match(swift, /return \(self\.dispatched\.contains\(id\) \? "dispatched" : "unknown", nil\)/, 'revoke reports whether Photos was already called')
@@ -111,7 +111,7 @@ assert.match(swift, /guard self\.locked\(\{ self\.approvals\[id\] === approval \
 assert.match(swift, /guard let approval = self\.valid\(id, raw, in: \[\.decided\]\), self\.appActive else/, 'no prompt is started while inactive')
 assert.match(swift, /approval\.stage = \.returning/, 'a grant that arrives while inactive waits for didBecomeActive')
 assert.match(swift, /didBecomeActiveNotification[\s\S]{0,400}where approval\.stage == \.returning/)
-assert.match(swift, /willResignActiveNotification[\s\S]{0,200}self\.appActive = false \}\n\s+self\.revokeAll\(keepAwaitingAccess: true\)/)
+assert.match(swift, /willResignActiveNotification[\s\S]{0,200}self\.appActive = false \}\n\s+self\.revokeAll\(keepAwaitingAccess: true, cancelTransfers: true\)/)
 assert.match(swift, /didEnterBackgroundNotification[\s\S]{0,200}self\.revokeAll\(keepAwaitingAccess: false\)/)
 assert.equal(swift.match(/Self\.remove\(staged\)/g)?.length, 3, 'the owned copy is deleted on every path after the copy')
 assert.match(swift, /destination == "photos"/)
@@ -132,7 +132,7 @@ let moduleKt = ''
 try { moduleKt = read(kotlinPath); kotlin = moduleKt + ['PhotoStorage.kt', 'PhotoGate.kt', 'LegacyPublication.kt'].map(kotlinFile).join('') } catch { /* asserted next */ }
 assert.ok(kotlin, `${kotlinPath} exists`)
 assert.match(kotlin, /^package expo\.modules\.tracebuddyactions$/m)
-assert.equal(moduleKt.match(/AsyncFunction\("/g)?.length, 7, 'watch, whenFocused, open, decide, requestAccess, check and save')
+assert.equal(moduleKt.match(/AsyncFunction\("(?:watch|whenFocused|open|decide|requestAccess|check|save)"\)/g)?.length, 7, 'watch, whenFocused, open, decide, requestAccess, check and save')
 assert.match(moduleKt, /onViewDetachedFromWindow\(v: View\) \{\s*if \(focusWait === this\) endFocusWait\(false\)/, 'a detached opener retires only its own wait')
 assert.match(moduleKt, /wait\.observer\.removeOnWindowFocusChangeListener\(wait\)/, 'remove from the original window observer')
 assert.match(wrapper, /typeof module\.whenFocused === 'function'/, 'feature-detect the focus wait on older modules')

@@ -39,7 +39,6 @@ function screen() {
     active: undefined as SavedPracticeSession | null | undefined,
   }
   let confirm!: () => void
-  const ignore = () => undefined
   const bindings: Record<string, unknown> = {
     ...household.bindings,
     navigationRef: { current: { current: 'gallery', history: ['picker', 'practice'] } },
@@ -47,10 +46,10 @@ function screen() {
     legacyMigrationCompleteRef: { current: true },
     legacyMigrationCanvasSizeRef: { current: { width: 1000, height: 1000 } },
     beginLegacyClear, clearRemovedNothing, cachedWorkReachable, goBack,
-    deleteAllPreviousWorkSessions: () => h.appDeleteAll(store).then(() => ({ imageCleanupPending: false })),
+    deleteAllPreviousWorkSessions: () => h.appDeleteAll(store).then(() => ({ kind: 'complete', repairLeft: false })),
     loadPreviousWorkSessions: store.loadPreviousWorkSessions,
     loadPreviousWorkSessionsWithLegacyMigration: store.loadPreviousWorkSessionsWithLegacyMigration,
-    cleanupOrphanedStoredImages: ignore,
+    cleanupOrphanedStoredImages: async () => undefined,
     setPreviousWorkSessions: (next: SavedPracticeSession[]) => { state.sessions = next },
     setPreviousWorkProblem: (next: { reason?: string } | null) => { state.problem = next },
     setActivePracticeSession: (next: SavedPracticeSession | null) => { state.active = next },

@@ -80,7 +80,8 @@ export function HoldButton({ label, glyph, disabled, onConfirm, parentGate = fal
       onLongPress={() => {
         if (disabled || held.current || dialogOpen.current) return
         held.current = true
-        onConfirm()
+        if (parentGate) askToConfirm()
+        else onConfirm()
       }}
       style={({ pressed }) => [styles.button, pressed && styles.pressed, disabled && styles.disabled]}
     >
