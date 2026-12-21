@@ -66,9 +66,22 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     removeIgnored?: (uri: string) => boolean
     getObserved?: (key: string) => void
     imageDiskClear?: 'fails' | 'leaves-files'
+    onImageDiskClear?: () => void
     imageMemoryClearFails?: boolean
     nativeTemporaryClearFails?: boolean
   } = {}
+  const appStateListeners = new Set<(state: string) => void>()
+  const appState = {
+    currentState: 'active',
+    addEventListener(_event: string, listener: (state: string) => void) {
+      appStateListeners.add(listener)
+      return { remove: () => appStateListeners.delete(listener) }
+    },
+  }
+  const setAppState = (next: string) => {
+    appState.currentState = next
+    for (const listener of [...appStateListeners]) listener(next)
+  }
   /** Every photo read, with how many bytes it returned. */
   const photoReads: { uri: string; bytes: number }[] = []
   // Photos are kept here as base64 text. Everything else is the text itself.
@@ -178,6 +191,9 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     'expo-image': { Image: {
       async clearDiskCache() {
         cacheCalls.push('image-disk')
+        faults.onImageDiskClear?.()
+        // Matches ExpoImageModule.kt:188: Android clearDiskCache returns false straight away when no Activity is active.
+        if (platform === 'android' && appState.currentState !== 'active') return false
         if (faults.imageDiskClear === 'fails') return false
         if (faults.imageDiskClear !== 'leaves-files') {
           const dir = platform === 'ios' ? 'com.hackemist.SDImageCache/default/' : 'image_manager_disk_cache/'
@@ -190,7 +206,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
         return !faults.imageMemoryClearFails
       },
     } },
-    'react-native': { Platform: { OS: platform } },
+    'react-native': { AppState: appState, Platform: { OS: platform } },
     '../../modules/tracebuddy-actions/src/TraceBuddyActions': {
       async clearNativeTemporaryFiles() {
         cacheCalls.push('native-temporary')
@@ -321,7 +337,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
     return shown as SavedPracticeSession[]
   }
   const markers = () => [...files.keys()].filter((uri) => uri.startsWith(`${replayRoot}clear`))
-  return { kv, files, faults, log, cacheCalls, photoReads, native, nativeFileTransfers, backupModule, shared, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem, imageCleanup, drawingImageFiles }
+  return { kv, files, faults, log, cacheCalls, photoReads, native, nativeFileTransfers, backupModule, shared, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem, imageCleanup, drawingImageFiles, appState, setAppState }
 }
 
 /** A valid v1 backup as the app writes it. */

@@ -3,7 +3,7 @@ import { usePreventRemove } from 'expo-router/react-navigation'
 import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react'
 import { ActivityIndicator, Alert, AppState, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import Animated, { ReduceMotion, ZoomIn, useReducedMotion } from 'react-native-reanimated'
-import { SafeAreaView } from 'react-native-safe-area-context'
+import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { drawingLessonById } from '../../../../shared/lessons/drawingLessons'
 import type { DrawingLesson } from '../../../../shared/lessons/drawingLessons'
@@ -38,7 +38,7 @@ import type { SaveOutcome } from '../draw/useDrawSession'
 import { LessonArt, StillExample } from './LessonArt'
 import { WatchArt } from './WatchArt'
 import { createLessonCue, demoTimeline } from './lessonCue'
-import { lessonResume, lessonSessionId } from './lessonPractice'
+import { lessonPlayerLayout, lessonResume, lessonSessionId } from './lessonPractice'
 import { lessonProgressGuard, readLessonAttempt, readLessonMuted, restartSavedLesson, saveLessonMuted, saveLessonProgress } from './lessonStorage'
 import { useLessonSpeech } from './useLessonSpeech'
 
@@ -131,12 +131,9 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     return () => { mounted.current = false }
   }, [])
   const navigation = useNavigation()
+  const insets = useSafeAreaInsets()
   const { width, height, fontScale } = useWindowDimensions()
-  const sideBySide = width > height
-  // Four 64 pt buttons leave a 390 pt phone about 94 pt for the title; large text puts the title on its own row.
-  const stackedHeader = !sideBySide && fontScale >= theme.layout.stackedHeaderFontScale
-  // Six 64 pt child targets need two rows of three on narrow screens so every button stays reachable without clipping.
-  const compactControls = width < 520
+  const { sideBySide, stackedHeader, compactControls } = lessonPlayerLayout({ width, height, fontScale }, insets)
   const systemReduceMotion = useReducedMotion()
   const reduceMotion = useReduceMotion(systemReduceMotion)
   const { say } = lesson.steps[step]
@@ -358,26 +355,20 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
     void saveLessonMuted(!muted).catch(() => Alert.alert('Could not save sound setting'))
   }
 
-  const title = (
-    <Text accessibilityRole="header" variant="heading" style={[styles.title, stackedHeader && styles.stackedTitle]}
-      numberOfLines={2} adjustsFontSizeToFit minimumFontScale={0.75} maxFontSizeMultiplier={1.4}>{lesson.title}</Text>
-  )
   const header = (
-    <View style={styles.headerBlock}>
-      {stackedHeader && title}
-      <View style={styles.header}>
-        <CanvasButton glyph={XIcon} label="Close lesson" onPress={leaveLesson} disabled={busy} />
-        {stackedHeader ? <View style={styles.headerGap} /> : title}
-        <CanvasButton glyph={muted ? SpeakerSlashIcon : SpeakerHighIcon}
-          label={muted ? 'Turn read-aloud on' : 'Turn read-aloud off'}
-          selected={!muted} onPress={toggleMute} />
-        {phase !== 'finish' && <CanvasButton glyph={ImageIcon} selected={still} disabled={reduceMotion || busy}
-          label={reduceMotion ? 'Still example, Reduce Motion is on' : still ? 'Show the moving example' : 'Show a still example'}
-          onPress={toggleStill} />}
-        {phase !== 'finish' && <CanvasButton glyph={ArrowClockwiseIcon} label="Turn picture" haptic
-          onPress={() => canvas.current?.turn()} disabled={busy} />}
-      </View>
-    </View>
+    <LessonHeader
+      title={lesson.title}
+      stacked={stackedHeader}
+      showLessonActions={phase !== 'finish'}
+      muted={muted}
+      still={still}
+      reduceMotion={reduceMotion}
+      busy={busy}
+      onClose={leaveLesson}
+      onToggleMute={toggleMute}
+      onToggleStill={toggleStill}
+      onTurn={() => canvas.current?.turn()}
+    />
   )
 
   if (phase === 'finish') {
@@ -452,6 +443,47 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
         onClearStep={clearStep}
       />
     </SafeAreaView>
+  )
+}
+
+export type LessonHeaderProps = {
+  title: string
+  stacked: boolean
+  showLessonActions: boolean
+  muted: boolean
+  still: boolean
+  reduceMotion: boolean
+  busy: boolean
+  onClose: () => void
+  onToggleMute: () => void
+  onToggleStill: () => void
+  onTurn: () => void
+}
+
+export function LessonHeader({
+  title: titleText, stacked, showLessonActions, muted, still, reduceMotion, busy,
+  onClose, onToggleMute, onToggleStill, onTurn,
+}: LessonHeaderProps) {
+  const title = (
+    <Text accessibilityRole="header" variant="heading" style={[styles.title, stacked && styles.stackedTitle]}
+      numberOfLines={2} adjustsFontSizeToFit minimumFontScale={0.75} maxFontSizeMultiplier={1.4}>{titleText}</Text>
+  )
+  return (
+    <View style={styles.headerBlock}>
+      {stacked && title}
+      <View style={styles.header}>
+        <CanvasButton glyph={XIcon} label="Close lesson" onPress={onClose} disabled={busy} />
+        {stacked ? <View style={styles.headerGap} /> : title}
+        <CanvasButton glyph={muted ? SpeakerSlashIcon : SpeakerHighIcon}
+          label={muted ? 'Turn read-aloud on' : 'Turn read-aloud off'}
+          selected={!muted} onPress={onToggleMute} />
+        {showLessonActions && <CanvasButton glyph={ImageIcon} selected={still} disabled={reduceMotion || busy}
+          label={reduceMotion ? 'Still example, Reduce Motion is on' : still ? 'Show the moving example' : 'Show a still example'}
+          onPress={onToggleStill} />}
+        {showLessonActions && <CanvasButton glyph={ArrowClockwiseIcon} label="Turn picture" haptic
+          onPress={onTurn} disabled={busy} />}
+      </View>
+    </View>
   )
 }
 

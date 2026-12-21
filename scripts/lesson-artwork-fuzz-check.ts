@@ -21,7 +21,8 @@ import { lessonArchiveParts, parseLessonAttemptRecord, parseLessonProgress } fro
 import { recentlyDeletedPhotoPrefix, recentlyDeletedPrefix } from '../mobile/src/data/libraryReplay'
 import { openDrawingLease, previousWorkSessionKey } from '../mobile/src/data/previousWork'
 import { learningProgressKey } from '../mobile/src/data/storageKeys'
-import { lessonArchiveId, lessonSessionId, undoLessonStroke } from '../mobile/src/features/learn/lessonPractice'
+import { emptyLessonEditHistory, undoLessonStepEdit } from '../mobile/src/features/draw/drawingHistory'
+import { lessonArchiveId, lessonSessionId } from '../mobile/src/features/learn/lessonPractice'
 import { png } from './image-fixtures'
 import { copyFiles } from './file-times'
 import { backupJson, docs, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
@@ -338,7 +339,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
       const drawn = at([...new Set(strokes.map((item) => item.lessonStep ?? 0))], pickToo) ?? 0
       const change = (): Partial<SavedPracticeSession> => {
         if (how === 'undo' && stickers.length) return { stickers: stickers.slice(0, -1) }
-        if (how === 'undo') return { strokes: inLesson ? undoLessonStroke(strokes, drawn) : strokes.slice(0, -1) }
+        if (how === 'undo') return { strokes: inLesson ? undoLessonStepEdit(strokes, drawn, emptyLessonEditHistory).strokes : strokes.slice(0, -1) }
         if (how === 'clear') return { strokes: strokes.filter((item) => item.lessonStep !== drawn) }
         if (how === 'erase') return { strokes: [...strokes, stroke(mark += 1, lessonStep, 'erase')] }
         if (how === 'redraw') return { strokes: [stroke(mark += 1, lessonStep)], stickers: [] }
