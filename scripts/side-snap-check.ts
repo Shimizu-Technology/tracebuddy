@@ -71,13 +71,16 @@ function open(disk = newDisk(), { enabled = true, starting = false, line = ready
   const dimensions = { width: 390, height: 844, fontScale: 1 }
   type NavigationEvent = { preventDefault: () => void }
   const navListeners = new Map<string, Set<(event: NavigationEvent) => void>>()
+  let focused = true
   const emit = (event: string) => {
+    if (event === 'blur') focused = false
+    if (event === 'focus') focused = true
     let prevented = false
     navListeners.get(event)?.forEach((listener) => listener({ preventDefault: () => { prevented = true } }))
     return prevented
   }
   const navigation = {
-    isFocused: () => true,
+    isFocused: () => focused,
     getState: () => ({ index: 0, routes: [{ name: 'paper' }] }),
     addListener(event: string, listener: (event: NavigationEvent) => void) {
       const listeners = navListeners.get(event) ?? new Set()
@@ -107,7 +110,7 @@ function open(disk = newDisk(), { enabled = true, starting = false, line = ready
   }
   const safeArea = { useSafeAreaInsets: () => insets }
   const router = { back: () => { routeCalls.push('back'); emit('beforeRemove') }, push: () => routeCalls.push('push'), dismissTo: () => routeCalls.push('dismiss') }
-  const steadySetup = { page: 'portrait', hydrated: true }
+  const steadySetup = { page: 'portrait', hydrated: true, changePage: () => undefined }
   const state = { capturing: null as Promise<void> | null, delivering: null as Promise<void> | null, confirmingKeep: null as Promise<void> | null, next: 1 }
   const takePhoto = async () => {
     const uri = disk.fileSystem.cacheDirectory + `TraceBuddyCamera/snap-${state.next++}.jpg`
@@ -136,7 +139,10 @@ function open(disk = newDisk(), { enabled = true, starting = false, line = ready
     'expo-router': { router, useNavigation: () => navigation },
     'expo-router/build/react-navigation/core': { usePreventRemove: (blocked: boolean) => { nativeRemovalBlocked = blocked } },
     'expo-keep-awake': { activateKeepAwakeAsync: async () => {}, deactivateKeepAwake: async () => {} },
-    'expo-haptics': { NotificationFeedbackType: { Success: 'success' }, notificationAsync: async (value: string) => haptics.push(value) },
+    'expo-haptics': {
+      NotificationFeedbackType: { Success: 'success' }, notificationAsync: async (value: string) => haptics.push(value),
+      ImpactFeedbackStyle: { Medium: 'medium' }, impactAsync: async () => undefined,
+    },
     '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { hasTraceBuddyCamera: () => true, isTraceBuddyARSupported: () => true, canAuthorizeCameraRelease: () => true },
     '../../devKit': { sideFitEnabled: enabled },
     '../../data/paperKeepsake': keepsake,
@@ -146,6 +152,7 @@ function open(disk = newDisk(), { enabled = true, starting = false, line = ready
     '../../ui/theme': theme,
     './Celebration': { Celebration: 'Celebration' },
     './GuideLayer': { GuideLayer: 'GuideLayer', GuideTouchLayer: 'GuideTouchLayer' },
+    './LockBadge': { LockBadge: 'LockBadge' },
     './PaperCamera': { PaperCamera: 'PaperCamera' },
     './PaperControls': { TopBar: 'TopBar', BottomBar: 'BottomBar', Pill: 'Pill' },
     './paperModel': paperModel,
@@ -157,7 +164,7 @@ function open(disk = newDisk(), { enabled = true, starting = false, line = ready
       }),
     },
     './paperPicture': paperPicture,
-    './paperStore': { usePaperOptions: () => ({}), paperStore: { startPicture() {}, connect() {} } },
+    './paperStore': { usePaperOptions: () => ({}), paperStore: { startPicture() {}, connect() {}, set() {} } },
     './paperTheme': paperTheme,
     './PermissionCard': { PermissionCard: 'PermissionCard' },
     './SnapPhoto': { SnapAim: 'SnapAim', SnapReview: 'SnapReview' },
@@ -179,6 +186,7 @@ function open(disk = newDisk(), { enabled = true, starting = false, line = ready
       },
     },
     './useCameraAccess': { useCameraAccess: () => ordinaryCamera },
+    './useChildModeGuard': { useChildModeGuard: () => () => undefined },
     './useRememberedSetup': { useRememberedSetup: () => steadySetup },
     './useSceneLift': { useSceneLift: () => ({}) },
     './useSnapRetirement': { useSnapRetirement },
@@ -211,10 +219,15 @@ function open(disk = newDisk(), { enabled = true, starting = false, line = ready
     }))
     return child.render(components[name] as (props: never) => unknown, control.props as never)
   }
+  let announcedPills = new Set<unknown>()
   function render() {
     const tree = runtime.render(screen.type as (props: never) => unknown, screen.props as never)
     const preview = find(tree, 'PaperCamera')
     if (preview) (preview.props.nativeRef as { current: unknown }).current = { takePhoto }
+    // The real Pill's effect speaks when an announcing pill mounts or its message changes.
+    const nextPills = new Set([...elements(tree)].filter((node) => node.type === 'Pill' && node.props.announce).map((node) => node.props.text))
+    for (const text of nextPills) if (!announcedPills.has(text)) paper.AccessibilityInfo.announceForAccessibility(text as string)
+    announcedPills = nextPills
     return tree
   }
   function aim() { return renderControl('SnapAim', requireElement(render(), 'SnapAim')) }
@@ -235,7 +248,7 @@ function open(disk = newDisk(), { enabled = true, starting = false, line = ready
   const tempFiles = () => [...disk.files.keys()].filter((uri) => uri.includes('/TraceBuddyCamera/'))
   const keptFiles = () => [...disk.files.keys()].filter((uri) => uri.startsWith(keptDirectory))
   const back = () => [...hardwareBack].at(-1)?.()
-  return { render, aim, review, recovery, shoot, sessions, tempFiles, keptFiles, emit, back, runtime, dimensions, announced, haptics,
+  return { render, aim, review, recovery, shoot, sessions, tempFiles, keptFiles, emit, back, runtime, dimensions, announced, haptics, timers,
     nativeRemovalBlocked: () => nativeRemovalBlocked, ordinaryCamera, state, routeCalls, disk }
 }
 
@@ -289,6 +302,7 @@ async function reopenPhoto(disk: ReturnType<typeof nativeEnv>, sessionId: string
 
 const mayBeSaved = 'Your photo may already be in My drawings.'
 const unknownKeep = 'We couldn’t tell if the photo was kept. Tap Try again to check.'
+const confirmedKeep = 'This photo is in My drawings.'
 
 async function unconfirmedKeep(screen: ReturnType<typeof open>) {
   const review = await screen.shoot()
@@ -378,14 +392,25 @@ probes.push(['Interruption with unknown outcome', async () => {
       screen.ordinaryCamera.cameraOn = screen.ordinaryCamera.cameraReady = screen.ordinaryCamera.granted = true
     } else {
       screen.emit('blur')
+      const covered = screen.render()
+      assert.ok(![...elements(covered)].some((node) => node.props.text === mayBeSaved),
+        'a covering screen delays presentation of the interrupted Keep notice')
+      screen.emit('focus')
     }
     const tree = screen.render()
-    assert.ok([...elements(tree)].some((node) => node.type === 'Pill' && node.props.text === mayBeSaved && node.props.announce),
+    assert.ok([...elements(tree)].some((node) => node.type === 'Pill' && node.props.text === mayBeSaved),
       interruption + ': the preview explains where the photo may be')
+    assert.equal(screen.announced.filter((text) => text.includes(mayBeSaved)).length, 1, interruption + ': the notice is announced once')
     ordinaryPreview(screen)
     screen.disk.faults.infoFails = screen.disk.faults.moveLost = undefined
     assert.equal((await screen.sessions()).length, 1, interruption + ': the possibly saved photo remains in My drawings')
     assert.deepEqual(screen.tempFiles(), [], interruption + ': the temporary capture is discarded')
+    if (interruption === 'permission') {
+      screen.ordinaryCamera.access = 'denied'
+      const laterCard = screen.recovery()
+      assert.ok(![...elements(laterCard)].some((node) => node.type === 'Text' && node.props.children === mayBeSaved),
+        'a second permission card does not inherit the notice from recovery')
+    }
   }
 }])
 probes.push(['Interruption while confirmation settles', async () => {
@@ -425,6 +450,100 @@ probes.push(['Queued aim controls', async () => {
   ordinaryPreview(screen)
   assert.equal((await screen.sessions()).length, 1, 'a queued aiming Skip cannot dismiss an unsettled Keep')
 }])
+
+async function openWithNotice(text: string) {
+  const screen = open()
+  await unconfirmedKeep(screen)
+  const review = screen.review()
+  if (text === confirmedKeep) {
+    screen.disk.faults.infoFails = screen.disk.faults.moveLost = undefined
+    press(review, 'Button', 'Try again')
+    await settle()
+  } else {
+    screen.disk.setAppState('background')
+    screen.disk.setAppState('active')
+  }
+  const hasNotice = () => [...elements(screen.render())].some((node) => node.type === 'Pill' && node.props.text === text)
+  assert.ok(hasNotice(), 'the save notice appears on return to live preview')
+  return { screen, hasNotice }
+}
+
+for (const text of [mayBeSaved, confirmedKeep]) {
+  probes.push([`Timer for ${text}`, async () => {
+    const { screen, hasNotice } = await openWithNotice(text)
+    screen.timers.advance(paperTheme.paperTheme.timing.keepNoticeMs - 1)
+    assert.ok(hasNotice(), 'the save notice remains readable for its full duration')
+    screen.timers.advance(1)
+    assert.equal(hasNotice(), false, 'the save notice expires on its own')
+  }])
+  probes.push([`One announcement for ${text}`, async () => {
+    const { screen, hasNotice } = await openWithNotice(text)
+    ;(requireElement(screen.render(), 'BottomBar').props.onPage as () => void)()
+    screen.render()
+    screen.timers.advance(paperTheme.paperTheme.timing.toastMs)
+    assert.ok(hasNotice(), 'the notice remains readable after the shorter page toast')
+    assert.equal(screen.announced.filter((announcement) => announcement.includes(text)).length, 1,
+      'VoiceOver does not repeat the notice after a toast')
+  }])
+}
+
+probes.push(['Notice waits for the foreground', async () => {
+  const screen = open()
+  await unconfirmedKeep(screen)
+  screen.review()
+  screen.disk.setAppState('background')
+  screen.render()
+  screen.timers.advance(paperTheme.paperTheme.timing.keepNoticeMs * 2)
+  assert.equal(screen.announced.filter((text) => text.includes(mayBeSaved)).length, 0, 'a backgrounded notice has not been announced')
+  screen.disk.setAppState('active')
+  assert.ok([...elements(screen.render())].some((node) => node.type === 'Pill' && node.props.text === mayBeSaved),
+    'a background trip cannot expire an unseen notice')
+}])
+
+probes.push(['Leave before the notice renders', async () => {
+  const screen = open()
+  await unconfirmedKeep(screen)
+  screen.review()
+  screen.disk.setAppState('inactive')
+  screen.emit('blur')
+  screen.disk.setAppState('active')
+  screen.emit('focus')
+  assert.ok(![...elements(screen.render())].some((node) => node.props.text === mayBeSaved),
+    'leaving also clears a notice queued before the screen could render it')
+}])
+
+for (const action of ['Done', 'Snap', 'lock', 'leaving', 'permission'] as const) {
+  probes.push([`Clear notice on ${action}`, async () => {
+    const { screen, hasNotice } = await openWithNotice(mayBeSaved)
+    const bar = requireElement(screen.render(), 'BottomBar').props
+    if (action === 'Done' || action === 'Snap') {
+      ;(bar.onDone as () => void)()
+      const celebration = requireElement(screen.render(), 'Celebration').props
+      if (action === 'Snap') {
+        ;(celebration.onSnap as () => void)()
+        ;(requireElement(screen.render(), 'SnapAim').props.onBack as () => void)()
+      }
+      ;(requireElement(screen.render(), 'Celebration').props.onKeepTracing as () => void)()
+    } else if (action === 'lock') {
+      ;(bar.onLock as () => void)()
+      ;(requireElement(screen.render(), 'LockBadge').props.onUnlock as () => void)()
+      screen.render()
+      screen.timers.advance(paperTheme.paperTheme.timing.toastMs)
+    } else if (action === 'leaving') {
+      screen.emit('blur')
+      screen.emit('focus')
+    } else {
+      screen.ordinaryCamera.access = 'denied'
+      screen.ordinaryCamera.cameraOn = screen.ordinaryCamera.cameraReady = screen.ordinaryCamera.granted = false
+      const card = screen.recovery()
+      assert.ok(![...elements(card)].some((node) => node.type === 'Text' && node.props.children === mayBeSaved),
+        'an unrelated permission card does not show an earlier save notice')
+      screen.ordinaryCamera.access = null
+      screen.ordinaryCamera.cameraOn = screen.ordinaryCamera.cameraReady = screen.ordinaryCamera.granted = true
+    }
+    assert.equal(hasNotice(), false, `${action} clears the save notice rather than temporarily hiding it`)
+  }])
+}
 const failures: Error[] = []
 for (const [name, check] of probes) {
   try {

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { BackHandler, Image, Platform, StyleSheet, useWindowDimensions, View } from 'react-native'
+import { AccessibilityInfo, AppState, BackHandler, Image, Platform, StyleSheet, useWindowDimensions, View } from 'react-native'
 import type { CameraView } from 'expo-camera'
 import * as Haptics from 'expo-haptics'
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake'
@@ -61,6 +61,7 @@ const uncertainPhotoNotice = 'Your photo may already be in My drawings.'
 
 /** Snap your drawing: aiming with the live camera, then the photo just taken. */
 type Snap = { step: 'aim' } | { step: 'review'; shot: PaperShot }
+type KeepNotice = { text: string; surface: 'pending' | 'preview' | 'recovery' }
 
 function imageSize(uri: string) {
   return new Promise<{ width: number; height: number }>((resolve, reject) => Image.getSize(uri, (width, height) => resolve({ width, height }), reject))
@@ -100,11 +101,12 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const [locked, setLocked] = useState(false)
   const [tips, setTips] = useState(false)
   const [done, setDone] = useState(false)
-  const [sideSnap, setSideSnap] = useState(() => sideFitEnabled && params.finishSnap === 'side')
+  const fromSideFit = sideFitEnabled && params.finishSnap === 'side'
+  const [sideSnap, setSideSnap] = useState(fromSideFit)
   const sideSnapOpen = useRef(sideSnap)
   const [snap, setSnap] = useState<Snap | null>(() => sideSnap ? { step: 'aim' } : null)
   const [snapBusy, setSnapBusy] = useState(false)
-  const [keepNotice, setKeepNotice] = useState<string>()
+  const [keepNotice, setKeepNotice] = useState<KeepNotice>()
   // The photo whose Keep it failed: it stays in review with Try again. A new photo never shows that error.
   const [keepFailed, setKeepFailed] = useState<string | null>(null)
   // A photo was kept this visit, and the well-done card has been shown once already.
@@ -191,6 +193,41 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
     return () => clearTimeout(hide)
   }, [toast])
 
+  // Present an interrupted Keep when the family can see it. Only the recovery card present at that
+  // point can show the notice. Returning from that card can move it to the preview without repeating it.
+  const cameraAccess = camera.access
+  if (keepNotice?.surface === 'recovery' && !cameraAccess) {
+    setKeepNotice({ ...keepNotice, surface: 'preview' })
+  } else if (keepNotice?.surface === 'preview' && cameraAccess) {
+    setKeepNotice(undefined)
+  }
+  useEffect(() => {
+    if (keepNotice?.surface !== 'pending') return undefined
+
+    const present = () => {
+      if (AppState.currentState !== 'active' || !navigation.isFocused()) return
+      const surface = cameraAccess && keepNotice.text === uncertainPhotoNotice ? 'recovery' : 'preview'
+      setKeepNotice((current) => current === keepNotice ? { ...current, surface } : current)
+    }
+    present()
+    const app = AppState.addEventListener('change', present)
+    const focus = navigation.addListener('focus', present)
+    return () => { app.remove(); focus() }
+  }, [cameraAccess, keepNotice, navigation])
+
+  const presentedKeepNotice = keepNotice?.surface !== 'pending' ? keepNotice?.text : undefined
+  useEffect(() => {
+    if (!presentedKeepNotice) return undefined
+    AccessibilityInfo.announceForAccessibility(presentedKeepNotice)
+    const hide = setTimeout(() => setKeepNotice(undefined), paperTheme.timing.keepNoticeMs)
+    return () => clearTimeout(hide)
+  }, [presentedKeepNotice])
+
+  useEffect(() => {
+    if (!fromSideFit) return undefined
+    return navigation.addListener('blur', () => setKeepNotice(undefined))
+  }, [fromSideFit, navigation])
+
   const closeTips = useCallback(() => {
     setTips(false)
     void writeLocalSetting(parentSetupSeenKey, () => parentSetupSeenValue, () => true).catch(() => undefined)
@@ -271,6 +308,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   })
 
   const lock = useCallback(() => {
+    setKeepNotice(undefined)
     // Child mode starts only over a camera that is showing the paper (or the Simulator's stand-in).
     if (!camera.cameraReady) {
       setToast('Wait for the camera, then lock')
@@ -341,7 +379,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
   const cameraLost = !camera.cameraReady || Boolean(camera.access)
   const retireSnap = useCallback(() => {
     if (sideSnapOpen.current && !reviewCanClose()) {
-      setKeepNotice(uncertainPhotoNotice)
+      setKeepNotice({ text: uncertainPhotoNotice, surface: 'pending' })
       return leaveSnap()
     }
     shots.invalidate()
@@ -415,7 +453,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
       if (!shots.isReviewing(shot.uri)) return
       if (outcome.kind === 'kept' && outcome.reviewing) {
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined)
-        if (checkingEarlierKeep) setKeepNotice('This photo is in My drawings.')
+        if (checkingEarlierKeep) setKeepNotice({ text: 'This photo is in My drawings.', surface: 'pending' })
         if (!sideSnap) setKept(true)
         leaveSnap()
       } else if (outcome.kind === 'failed' || (outcome.kind === 'unconfirmed' && outcome.reviewing)) {
@@ -538,13 +576,13 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
             setToast(setup.page === 'portrait' ? 'Wide page' : 'Tall page')
           }}
           onLock={lock}
-          onDone={() => setDone(true)}
+          onDone={() => { setKeepNotice(undefined); setDone(true) }}
         />
       ) : null}
 
       {toast ? <Pill text={toast} announce style={[styles.absolute, { bottom: insets.bottom + barHeight }]} /> : null}
-      {keepNotice && !toast && !camera.access && !done && !snap && !locked ? (
-        <Pill text={keepNotice} announce style={[styles.absolute, { bottom: insets.bottom + barHeight }]} />
+      {keepNotice?.surface === 'preview' && !toast && !camera.access && !done && !snap && !locked ? (
+        <Pill text={keepNotice.text} style={[styles.absolute, { bottom: insets.bottom + barHeight }]} />
       ) : null}
       {locked ? <LockBadge onUnlock={unlock} style={[styles.absolute, { right: insets.right + theme.space.lg, bottom: insets.bottom + theme.space.lg }]} /> : null}
 
@@ -554,7 +592,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
           reduceMotion={reduceMotion}
           onAllow={camera.retry}
           onOpenSettings={camera.openSettings}
-          keepNotice={keepNotice}
+          keepNotice={keepNotice?.surface === 'recovery' ? keepNotice.text : undefined}
           cameraFree={sideSnap && cameraFree ? {
             ...cameraFree,
             onDraw: () => { leaveSnap(); cameraFree.onDraw() },
@@ -578,7 +616,7 @@ function PaperSession({ picture, params }: { picture: PaperPicture; params: Pape
           reduceMotion={reduceMotion}
           kept={kept}
           returning={celebrated}
-          onSnap={() => setSnap({ step: 'aim' })}
+          onSnap={() => { setKeepNotice(undefined); setSnap({ step: 'aim' }) }}
           onKeepTracing={() => finishCelebration(() => undefined)}
           onNewPicture={() => finishCelebration(() => router.dismissTo('/'))}
         />

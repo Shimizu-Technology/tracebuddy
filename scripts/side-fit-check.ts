@@ -1234,6 +1234,17 @@ for (const hand of ['right', 'left'] as const) {
     return camera.props as { wanted: boolean; releaseKey: number; onReleased: (key: number) => void; onBlocked: (key: number) => void;
       sideFit: { upright: unknown; follow: unknown; findPage: unknown; frozen: boolean } }
   }
+  {
+    const screen = open(tracing, 'ios', { live: true })
+    const before = screen.render()
+    press(before, 'Done')
+    await ticks()
+    const release = finishCamera(screen.render())
+    press(before, 'Done')
+    await ticks()
+    assert.equal(screen.calls.discard, 1, 'a queued Done cannot clear the fit again while the camera stops')
+    assert.equal(finishCamera(screen.render()).releaseKey, release.releaseKey, 'a queued Done cannot replace the pending stop')
+  }
   for (const next of ['stop', 'inactive again', 'background', 'Back'] as const) {
     const screen = open(tracing, 'ios', { live: true, fontScale: 3 })
     press(screen.render(), 'Done')

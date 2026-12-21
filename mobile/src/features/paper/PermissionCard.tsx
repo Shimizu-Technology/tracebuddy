@@ -66,7 +66,7 @@ export function PermissionCard({ access, reduceMotion, onAllow, onOpenSettings, 
   const denied = access === 'denied'
   // Sideways there is little height: the two ways to draw share a row, unless large text needs the width.
   const sideBySide = width > height && fontScale < theme.layout.stackedHeaderFontScale && cameraFree?.steps === 'open'
-  useAnnounce(keepNotice ? `${title}. ${keepNotice}` : title)
+  useAnnounce(title)
 
   const draw = cameraFree ? (
     <View style={[styles.actions, sideBySide && styles.row]}>
