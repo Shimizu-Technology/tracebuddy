@@ -28,6 +28,7 @@ import type { LibraryReplayStore } from './libraryReplay'
 import { drawingImageUris } from './practiceImageCleanup'
 import { isUnreadableDrawingRecordError } from './previousWorkRecord'
 import type { createReefRecovery } from './reefRecovery'
+import type { ReefSceneSnapshot } from './reefScenePersistence'
 import { learningProgressKey } from './storageKeys'
 
 /** `delete`: from My drawings. `start-over`: the page was cleared to begin again. */
@@ -295,9 +296,9 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     restorePhotos(item).catch((error: unknown) => { if (!(error instanceof LostPhotoError)) throw error })
 
   /** The drawing is at `copy`, and `file` is the last of its files that goes. A photo that can't be put back for now stops this. */
-  async function finishCopy({ file, copy, drawing }: RecoveredCopy) {
+  async function finishCopy({ file, copy, drawing }: RecoveredCopy, reefRecord?: ReefSceneSnapshot) {
     await restorePhotosLeft(file)
-    await reef.restore(file.key, drawing)
+    await reef.restore(file, drawing, reefRecord)
     await remove(namesEndingWith(file))
     returned.set(nameOf(file.key), copy)
   }
@@ -313,6 +314,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     libraryPending: boolean,
   ): Promise<RemoveDeletedOutcome> {
     if (!isCurrent()) return 'revoked'
+    const reefRecord = await reef.read()
     const { items, unreadableKeys } = await readItems()
     let key: string
     if (target.kind === 'drawing') {
@@ -346,28 +348,27 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
       if (!unreadableKeys.includes(key)) return 'changed'
     }
     if (!isCurrent()) return 'revoked'
-    // Purge before the final unlink, while the recovery file can still name the dependent snapshot on retry.
-    const undoPurge = await reef.purge(
-      target.kind === 'drawing' ? { key, session: target.item.session } : { key },
+    // Persist erasure intent with the fish still attached to its recovery file. The fish is
+    // erased only when that file is gone. A failed acknowledgement can be resolved on reopen.
+    const removal = await reef.prepareRemoval(
+      reefRecord,
+      target.kind === 'drawing' ? { key, session: target.item.session, deletedAt: target.item.deletedAt } : { key },
       items,
       libraryPending || unreadableKeys.length > 0,
+      isCurrent,
     )
     try {
       if (!await replay.removeRecentlyDeleted(key, isCurrent)) {
-        if (undoPurge) await undoPurge()
+        await removal?.cancel()
         return 'revoked'
       }
-    } catch (error) {
-      if (undoPurge && await replay.readRecoveryFile(key) !== null) await undoPurge()
-      throw error
     } finally {
       // Also invalidate a queued confirmation if an unlink or its readback reported an ambiguous error.
       removalRevision += 1
       settled = false
     }
     cancelled.delete(key)
-    // Only now is the reef purge beyond its rollback point.
-    await reef.sweep()
+    await removal?.finish()
     await prune()
     return 'removed'
   }
@@ -381,7 +382,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
   }
 
   /** The drawing is in My drawings exactly as it was kept. Its photos and its lesson's step come back first, then the copy goes. */
-  async function finishReturn(item: StoredItem, keys: readonly string[] = namesFor(item.session)) {
+  async function finishReturn(item: StoredItem, keys: readonly string[] = namesFor(item.session), reefRecord?: ReefSceneSnapshot) {
     const { session, place } = item
     await restorePhotos(item)
     const lesson = lessonOf(session.sessionId)
@@ -391,7 +392,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
       const next = withRecoveredLesson(settleUnfinishedLesson(progress, lesson, session), lesson, session, place)
       if (next !== progress) await storage.setItem(learningProgressKey, JSON.stringify(next))
     }
-    await reef.restore(item.key, session)
+    await reef.restore(item, session, reefRecord)
     await remove(keys)
     returned.delete(nameOf(item.key))
   }
@@ -412,8 +413,8 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     return undefined
   }
 
-  async function finishMarksReturn(item: StoredItem, session: SavedPracticeSession) {
-    await finishReturn({ ...item, session }, namesEndingWith(item))
+  async function finishMarksReturn(item: StoredItem, session: SavedPracticeSession, reefRecord?: ReefSceneSnapshot) {
+    await finishReturn({ ...item, session }, namesEndingWith(item), reefRecord)
     for (const name of marksReturnNames(item)) await replay.removeRecentlyDeleted(name)
   }
 
@@ -516,6 +517,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
    * If the copy can't be kept, `replace` never runs.
    */
   async function keepWhile<T>(session: SavedPracticeSession, reason: DeletedReason, replace: () => Promise<T>, done: (result: T) => boolean): Promise<T> {
+    const reefRecord = await reef.read()
     const id = session.sessionId
     const lesson = lessonOf(id)
     const copies = await readCopies(id)
@@ -531,12 +533,14 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     const copied = await copyPhotos(session)
     // What an earlier file of this drawing answers for, this one does too.
     const photoList = [...new Set([...copied.photos, ...earlierItems.flatMap((item) => item.photos ?? [])])]
-    const value = contentsOf({ session, deletedAt: new Date().toISOString(), reason, replaces, photos: photoList, place })
+    const deletedAt = new Date().toISOString()
+    const value = contentsOf({ session, deletedAt, reason, replaces, photos: photoList, place })
     // While an older version is in My drawings, the file has to name that one, so an earlier file can't stand in for it.
     // Nor can one that doesn't answer for all the photos.
     const reused = copies.length === 0 && earlier.length > 0 && photoList.every((path) => earlierItems[0].photos?.includes(path))
     // With both names taken, at least one more whole file or a damaged one is there. A whole one stays until this is done.
     const key = reused ? earlier[0] : names.find((name) => !taken.some((file) => file.name === name)) ?? names.find((name) => name !== earlier[0])!
+    const item = { key, session, deletedAt: reused ? earlierItems[0].deletedAt : deletedAt }
     const photos = copied.copies
     // An earlier file stays until the new one is complete and has done its work, so failing here never costs it.
     if (!reused || photos.length > 0) await replay.requireRoomFor(value, photos.map((photo) => photo.value), [id])
@@ -555,19 +559,20 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
       await prune()
       throw error
     }
+    let hidFish = false
     const undo = async () => {
       if (reused) return cancelled.has(key) ? remove([key]) : undefined
       const live = await readRecord(id)
       // Gone or changed: it did leave, whatever was reported.
       if (replaces.length > 0 && (!live || !replaces.includes(digest(live)))) return
       cancelled.add(key)
-      if (live) await reef.restore(key, live)
+      if (live && hidFish) await reef.restore(item, live)
       await remove([key])
     }
     const replaceLive = async () => {
       leavingId = id
       try {
-        await reef.hide({ key, session })
+        hidFish = await reef.hide(item, reefRecord)
         return await replace()
       } finally { leavingId = undefined }
     }
@@ -628,7 +633,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
    * Puts a drawing next to its lesson, which has started again. Nothing about the lesson changes, also not its step.
    * `session` is the drawing as it comes back, which a grown-up can have approved without its lost photos.
    */
-  async function returnAsCopy(item: StoredItem, session: SavedPracticeSession, lesson: string, isCurrent: () => boolean): Promise<RecoverOutcome> {
+  async function returnAsCopy(item: StoredItem, session: SavedPracticeSession, lesson: string, isCurrent: () => boolean, reefRecord: ReefSceneSnapshot): Promise<RecoverOutcome> {
     settled = false
     const used = new Set(await listIds())
     const archives: LessonArchive[] = []
@@ -646,7 +651,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     const place = placeForArchive(session, archives)
     if (!isCurrent()) return 'changed'
     if (place.kind === 'held') {
-      await finishCopy({ file: item, copy: place.archive.id, drawing: place.archive.drawing })
+      await finishCopy({ file: item, copy: place.archive.id, drawing: place.archive.drawing }, reefRecord)
       return 'copied'
     }
     // What else is in Recently Deleted still needs its own ID, and the one it is coming back at.
@@ -663,7 +668,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     if (!isCurrent()) return 'changed'
     const drawing = { ...session, sessionId: landing.copy, updatedAt: lessonArchiveParts(landing.copy)!.endedAt }
     await writeBack(drawing)
-    await finishCopy({ ...landing, drawing })
+    await finishCopy({ ...landing, drawing }, reefRecord)
     return 'copied'
   }
 
@@ -673,10 +678,11 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     if (failedKeys.some((failedKey) => isSameDeletedKey(failedKey, key))) throw new Error('A recovery copy could not be read')
     const files = items.filter((file) => isSameDeletedKey(file.key, key))
     if (files.length === 0) return await isBackAsCopy(key) ? 'copied' : 'missing'
+    const reefRecord = await reef.read()
     const { landed, unknown } = await findCopies(files)
     if (landed) {
       settled = false
-      await finishCopy(landed)
+      await finishCopy(landed, reefRecord)
       return 'copied'
     }
     if (unknown.length > 0) throw unknown[0].error
@@ -694,7 +700,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     }
     const lesson = lessonOf(session.sessionId)
     const occupied = (existing?: SavedPracticeSession | null) =>
-      lesson !== undefined ? returnAsCopy(item, returning, lesson, isCurrent)
+      lesson !== undefined ? returnAsCopy(item, returning, lesson, isCurrent, reefRecord)
         : existing && isSameArchiveVersion(existing, session) ? 'diverged' as const : 'taken' as const
     let live: SavedPracticeSession | null
     try { live = await readRecord(session.sessionId) } catch (error) {
@@ -724,7 +730,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
       if (!marksApproval) await restorePhotos(item)
       await writeBack(returning)
     }
-    await (marksApproval ? finishMarksReturn(item, returning) : finishReturn(item))
+    await (marksApproval ? finishMarksReturn(item, returning, reefRecord) : finishReturn(item, undefined, reefRecord))
     return 'restored'
   }
 
@@ -734,7 +740,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     async recoveryItems() {
       const { items, unreadableKeys } = await readItems()
       if (unreadableKeys.length > 0) throw new Error('A recovery copy could not be read')
-      return byDrawing(items).map(newestOf).map(({ key, session }) => ({ key, session }))
+      return byDrawing(items).map(newestOf).map(({ key, session, deletedAt }) => ({ key, session, deletedAt }))
     },
     /** The drawing IDs held in Recently Deleted, without reading or checking photos. Rejects on temporary read failures; corrupt files can't name or restore an ID. */
     async reservedIds() {

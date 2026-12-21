@@ -83,11 +83,9 @@ enum TraceBuddyPostcardFile {
     let url = directory.appendingPathComponent("scene.json")
     guard try size(url) <= maxSceneBytes else { throw missing }
     let record = try Data(contentsOf: url)
-    let refs = try references(record)
-    for ref in refs {
-      guard try size(file(ref.id, in: directory)) <= maxPostcardBytes else { throw missing }
-    }
-    return (record, refs)
+    // The scene owns references even when a PNG is missing. The image reader
+    // handles unavailable bytes without blocking other drawing operations.
+    return (record, try references(record))
   }
 
   static func read(in directory: URL) throws -> String {
@@ -108,46 +106,74 @@ enum TraceBuddyPostcardFile {
   /// All disk operations here run on the module's file queue. The caller checks
   /// the grown-up request again at the final publication boundary.
   static func write(_ record: String, in directory: URL, incoming: Prepared? = nil,
+                    verifyBackup: (URL) throws -> Void = requireBackupEligibility,
                     isCurrent: () -> Bool = { true }) throws -> WriteResult {
     let bytes = Data(record.utf8)
     guard bytes.count <= maxSceneBytes else { return .full }
     let refs = try references(bytes)
+    // An edit may carry a missing reference forward, but cannot introduce one.
     if let incoming, !refs.contains(incoming.reference) { throw missing }
-    var total = 0
-    for ref in refs {
-      if let incoming, ref == incoming.reference { total += incoming.png.count }
-      else { total += try size(file(ref.id, in: directory)) }
-      if total > maxPostcardBytes { return .full }
+    var total = incoming?.png.count ?? 0
+    var previous: [Reference]?
+    for ref in refs where ref != incoming?.reference {
+      do {
+        total += try size(file(ref.id, in: directory))
+      } catch {
+        if previous == nil { previous = try load(in: directory).1 }
+        guard previous?.contains(ref) == true else { throw error }
+      }
     }
+    if incoming != nil, total > maxPostcardBytes { return .full }
 
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    let sceneStage = directory.appendingPathComponent("scene.pending")
-    let imageStage = directory.appendingPathComponent("postcard.pending")
+    var staging = directory.appendingPathComponent(".staging", isDirectory: true)
+    let sceneStage = staging.appendingPathComponent("scene.json")
+    let imageStage = staging.appendingPathComponent("postcard.png")
+    let readyScene = directory.appendingPathComponent("scene.ready")
     let scene = directory.appendingPathComponent("scene.json")
     var unpublishedImage: URL?
     defer {
-      try? removeIfPresent(sceneStage)
-      try? removeIfPresent(imageStage)
+      try? removeIfPresent(staging)
+      try? removeIfPresent(readyScene)
       if let unpublishedImage { try? removeIfPresent(unpublishedImage) }
     }
-    try stage(bytes, at: sceneStage)
-    if let incoming {
-      let target = file(incoming.reference.id, in: directory)
-      // A published file is immutable. An interrupted retry can reuse the
-      // already complete file with the exact checksum.
-      if FileManager.default.fileExists(atPath: target.path) {
+    try removeIfPresent(staging)
+    try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+    var protection = URLResourceValues()
+    protection.isExcludedFromBackup = true
+    try staging.setResourceValues(protection)
+    guard try isExcludedFromBackup(staging) else { throw CocoaError(.fileWriteUnknown) }
+    try bytes.write(to: sceneStage)
+
+    // Exclude the staging directory, not its files. Clearing a file's
+    // exclusion can return before macOS clears the on-disk attribute.
+    let target = incoming.map { file($0.reference.id, in: directory) }
+    var hadImage = false
+    var stageImage = false
+    if let incoming, let target {
+      hadImage = FileManager.default.fileExists(atPath: target.path)
+      if hadImage {
         _ = try postcardURL(incoming.reference, in: directory)
-      } else {
-        try stage(incoming.png, at: imageStage)
-        try publish(imageStage, to: target)
-        unpublishedImage = target
       }
+      // A retry from an older writer may have left an explicitly excluded PNG.
+      stageImage = try !hadImage || isExcludedFromBackup(target)
+      if stageImage { try incoming.png.write(to: imageStage) }
     }
     guard isCurrent() else { return .revoked }
-    try publish(sceneStage, to: scene)
-    if let unpublishedImage { includeInBackup(unpublishedImage) }
+    // The completed record leaves staging before its PNG. The previous scene
+    // remains authoritative until both files are ready and approval is current.
+    try publish(sceneStage, to: readyScene)
+    try verifyBackup(readyScene)
+    if let target {
+      if stageImage {
+        try publish(imageStage, to: target)
+        if !hadImage { unpublishedImage = target }
+      }
+      try verifyBackup(target)
+    }
+    guard isCurrent() else { return .revoked }
+    try publish(readyScene, to: scene)
     unpublishedImage = nil
-    includeInBackup(scene)
     return .saved
   }
 
@@ -156,6 +182,8 @@ enum TraceBuddyPostcardFile {
   static func sweep(in directory: URL) throws {
     try removeIfPresent(directory.appendingPathComponent("scene.pending"))
     try removeIfPresent(directory.appendingPathComponent("postcard.pending"))
+    try removeIfPresent(directory.appendingPathComponent(".staging", isDirectory: true))
+    try removeIfPresent(directory.appendingPathComponent("scene.ready"))
     let (_, refs) = try load(in: directory)
     let kept = Set(refs.map(\.id))
     for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) where url.pathExtension == "png" {
@@ -164,27 +192,21 @@ enum TraceBuddyPostcardFile {
     }
   }
 
-  private static func stage(_ bytes: Data, at url: URL) throws {
-    try removeIfPresent(url)
-    var target = url
-    try Data().write(to: target)
-    var protection = URLResourceValues()
-    protection.isExcludedFromBackup = true
-    try target.setResourceValues(protection)
-    try bytes.write(to: target)
-  }
-
   private static func publish(_ stage: URL, to target: URL) throws {
     guard rename(stage.path, target.path) == 0 else {
       throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
     }
   }
 
-  private static func includeInBackup(_ url: URL) {
-    var target = url
-    var protection = URLResourceValues()
-    protection.isExcludedFromBackup = false
-    try? target.setResourceValues(protection)
+  private static func isExcludedFromBackup(_ url: URL) throws -> Bool {
+    guard let excluded = try URL(fileURLWithPath: url.path).resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup else {
+      throw CocoaError(.fileWriteUnknown)
+    }
+    return excluded
+  }
+
+  private static func requireBackupEligibility(_ url: URL) throws {
+    guard try !isExcludedFromBackup(url) else { throw CocoaError(.fileWriteUnknown) }
   }
 
   private static func removeIfPresent(_ url: URL) throws {

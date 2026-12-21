@@ -702,6 +702,65 @@ assert.equal(swimmers(await guard.load()).length, 1)
 guard.unmount()
 title('A guide that becomes available after a preview forces fresh approval')
 
+{
+  const device = nativeEnv()
+  const { native, kv, files, faults } = device
+  const broken = '{"version":2,"slots":'
+  kv.set(reefSceneKey, broken)
+  const drawn = await native.readDamagedLegacyReef()
+  assert.equal(drawn, broken, 'offer repair for a truncated pre-postcard record')
+  const changed = JSON.stringify({ version: 2, slots: [] })
+  kv.set(reefSceneKey, changed)
+  assert.equal(await native.readDamagedLegacyReef(), changed, 'offer repair for unreadable legacy JSON')
+  assert.equal(await native.resetDamagedLegacyReef(drawn!, () => true), false, 'a changed reef cancels the old reset')
+  assert.equal(kv.get(reefSceneKey), changed)
+
+  for (const protectedValue of [
+    JSON.stringify({ version: 4, paperFile: true }), postcardScenePointer,
+    '{"version":5', '{"version":', '{"version":6,"slots":', '{"paperFile":',
+    JSON.stringify({ version: 3, slots: [null, null] }),
+  ]) {
+    kv.set(reefSceneKey, protectedValue)
+    assert.equal(await native.readDamagedLegacyReef(), null, 'a protected version or paper marker must not offer reset')
+    assert.equal(await native.resetDamagedLegacyReef(protectedValue, () => true), false)
+    assert.equal(kv.get(reefSceneKey), protectedValue)
+  }
+  const markerlessV4 = JSON.stringify({ version: 4, slots: [] })
+  kv.set(reefSceneKey, markerlessV4)
+  assert.equal(await native.readDamagedLegacyReef(), null, 'v4 cannot be repaired even without a paper marker')
+  assert.equal(await native.resetDamagedLegacyReef(markerlessV4, () => true), false)
+  assert.equal(kv.get(reefSceneKey), markerlessV4)
+  kv.set(reefSceneKey, broken)
+  files.set(postcardFile, 'possible postcard ownership')
+  assert.equal(await native.readDamagedLegacyReef(), null, 'an existing postcard directory prevents a legacy reset')
+  assert.equal(await native.resetDamagedLegacyReef(broken, () => true), false)
+  assert.equal(kv.get(reefSceneKey), broken)
+  assert.equal(files.get(postcardFile), 'possible postcard ownership')
+  files.delete(postcardFile)
+  const clearMarker = replayRoot + 'clear.json'
+  files.set(clearMarker, 'damaged clear marker')
+  await assert.rejects(native.readDamagedLegacyReef(), 'repair stays hidden while Clear all is held')
+  await assert.rejects(native.resetDamagedLegacyReef(broken, () => true))
+  assert.equal(kv.get(reefSceneKey), broken)
+  files.delete(clearMarker)
+  const current = localClearAdmission.currentLocalWork()
+  localClearAdmission.closeLocalWork(() => undefined)
+  localClearAdmission.reopenLocalWork()
+  let checkedReef = false
+  faults.getObserved = (key) => { if (key === reefSceneKey) checkedReef = true }
+  assert.equal(await native.resetDamagedLegacyReef(broken, current), false, 'a pre-clear approval cannot reset the reef after reopening')
+  assert.equal(checkedReef, false, 'an already revoked approval stops before reading the setting')
+  faults.getObserved = undefined
+  let approved = true
+  faults.readGate = (uri) => {
+    if (uri === postcardFolder) approved = false
+    return undefined
+  }
+  assert.equal(await native.resetDamagedLegacyReef(broken, () => approved), false, 'approval revoked during the file lookup stops the reset')
+  assert.equal(kv.get(reefSceneKey), broken)
+  title('Legacy repair refuses stale approval, a pending clear and possible postcard data')
+}
+
 const remembered = app.device.kv.get(reefSceneKey)!
 for (const stored of ['{broken', JSON.stringify({ version: 4, paperFile: true }), JSON.stringify({ version: 6, slots: [null, null] }), remembered]) {
   app.device.kv.set(reefSceneKey, stored)
@@ -734,7 +793,44 @@ const repair = mountScreen(app, { offer: offerDrawing(app, mixed) })
 const stopped = await repair.load()
 assert.ok(message(stopped, 'The reef couldn’t open') && !findControl(stopped, 'Send to the reef'))
 assert.equal(app.device.kv.get(reefSceneKey), '{broken', 'a send leaves unreadable bytes alone')
-app.device.kv.delete(reefSceneKey)
+assert.equal(findControl(stopped, 'Start a new reef'), undefined, 'a child cannot reset an unreadable reef')
+{
+  const adult = createHookRuntime()
+  const { LegacyReefRepair } = loadHookModule<typeof import('../mobile/src/features/reef/LegacyReefRepair')>(
+    'mobile/src/features/reef/LegacyReefRepair.tsx', {
+      ...ui, react: adult.React, 'react/jsx-runtime': jsxRuntime, 'react-native': plain,
+      'expo-router': { useFocusEffect: (effect: () => void | (() => void)) => adult.React.useEffect(effect, [effect]) },
+      '../../data/nativeStorage': app.device.native, './ReefAdultAction': { ReefAdultAction: 'ReefAdultAction' },
+    },
+  )
+  const renderRepair = (disabled = false) => nodes(adult.render(LegacyReefRepair, { disabled }))
+  renderRepair()
+  await settle()
+  const action = findControl(renderRepair(), 'Start a new reef')
+  assert.ok(action, 'a grown-up can opt to reset a corrupt legacy reef')
+  assert.ok(renderRepair().some(({ props }) => props.accessibilityRole === 'header' && props.children === 'Reef'),
+    'VoiceOver can find the Reef heading above the reset')
+  assert.equal(findControl(renderRepair(true), 'Start a new reef')?.props.disabled, true, 'a disabled repair disables Start a new reef')
+  assert.equal(app.device.kv.get(reefSceneKey), '{broken', 'showing the action changes nothing')
+  const existingDrawings = await app.device.galleryDrawings()
+  const existingFiles = new Map(app.device.files)
+  const confirm = action.props.onConfirm as (current: () => boolean) => void
+  app.device.faults.beforeMutation = (step) => {
+    if (step === 'remove ' + reefSceneKey) throw new Error('storage is unavailable')
+  }
+  confirm(() => true)
+  await settle()
+  assert.ok(message(renderRepair(), 'The reef couldn’t be reset. Try again.'), 'a failed reset explains how to retry')
+  assert.equal(app.device.kv.get(reefSceneKey), '{broken')
+  app.device.faults.beforeMutation = undefined
+  confirm(() => true)
+  await settle()
+  assert.ok(message(renderRepair(), 'The reef is ready to start again.'))
+  assert.equal(app.device.kv.has(reefSceneKey), false)
+  assert.deepEqual(await app.device.galleryDrawings(), existingDrawings, 'starting a new reef keeps every gallery drawing')
+  assert.deepEqual(app.device.files, existingFiles, 'reset only removes the old reef setting')
+  adult.unmount()
+}
 tap(stopped, 'Try again')
 tap(await repair.load(), 'Send to the reef')
 assert.equal(swimmers(await repair.load()).length, 1, 'retry can send after storage becomes readable')
@@ -890,7 +986,7 @@ title('Draw again and interrupted Draw again keep the archive linked and give th
 
 {
   const collision = boot()
-  const { library } = collision.device
+  const { library, kv } = collision.device
   assert.ok(await library.saveNewDrawing(firstAttempt))
   const firstSend = mountScreen(collision, { offer: offerDrawing(collision, firstAttempt) })
   originalMark(await firstSend.load())
@@ -900,7 +996,18 @@ title('Draw again and interrupted Draw again keep the archive linked and give th
   const archive = (await library.readDrawing(lessonArchiveId(firstAttempt)))!
   await editDrawing(collision, { ...archive, strokes: [shape] })
   const distinct = { ...firstAttempt, updatedAt: '2026-01-01T02:00:00.000Z', strokes: [scribble] }
-  assert.ok(await library.saveNewDrawing({ ...distinct, sessionId: lessonArchiveId(distinct) }))
+  const secondArchiveId = lessonArchiveId(distinct)
+  assert.notEqual(secondArchiveId, archive.sessionId)
+  assert.ok(await library.saveNewDrawing({ ...distinct, sessionId: secondArchiveId }))
+  assert.equal(await library.readDrawing(attemptId), null)
+  const stored = kv.get(reefSceneKey)
+  const visit = mountScreen(collision)
+  const uncertain = await visit.load()
+  originalMark(uncertain)
+  assert.ok(!message(uncertain, 'Your fish swam away.'), 'ambiguous archives never announce a lost fish')
+  assert.equal(kv.get(reefSceneKey), stored, 'the visit does not rewrite the approved look or notice')
+  assert.ok(await library.readDrawing(archive.sessionId) && await library.readDrawing(secondArchiveId))
+  visit.unmount()
   assert.ok(await library.saveNewDrawing(other))
   const secondSend = mountScreen(collision, { offer: offerDrawing(collision, other) })
   originalMark(await secondSend.load())
@@ -947,11 +1054,27 @@ title('Draw again and interrupted Draw again keep the archive linked and give th
 
   assert.ok(await reopened.device.library.deleteDrawing(saved.sessionId))
   const [remove] = (await reopened.device.library.readRecentlyDeleted()).items
-  const beforeFailedPurge = kv.get(reefSceneKey)
-  reopened.device.faults.removeFails = (uri) => uri.endsWith('/' + remove.key)
+  const beforeFailedPurge = reefSceneRecord.parseScene(kv.get(reefSceneKey)!).slots[0]!
+  const recoveryPath = replayRoot + 'repair/' + remove.key
+  const { faults } = reopened.device
+  let attempted = false
+  faults.beforeMutation = (step) => { if (step === 'delete ' + recoveryPath) attempted = true }
+  faults.removeFails = (uri) => uri === recoveryPath
+  faults.infoFails = (uri) => attempted && uri === recoveryPath
+  faults.readFails = (uri) => attempted && uri === recoveryPath
   await assert.rejects(reopened.device.library.permanentlyRemoveDeleted({ kind: 'drawing', item: remove }, () => true))
-  reopened.device.faults.removeFails = undefined
-  assert.equal(kv.get(reefSceneKey), beforeFailedPurge, 'a failed recovery-file removal leaves the fish restorable')
+  faults.beforeMutation = faults.removeFails = faults.infoFails = faults.readFails = undefined
+  assert.ok(attempted && reopened.device.files.has(recoveryPath), 'the failed unlink left the recovery file')
+  const removing = reefSceneRecord.parseScene(kv.get(reefSceneKey)!).slots
+  assert.deepEqual(removing[0], { ...beforeFailedPurge, removing: remove.deletedAt },
+    'an unlink and readback failure leaves the fish and its removal intent with the recovery file')
+  assert.equal(reopened.scene.sameReefSlots(removing, [beforeFailedPurge, removing[1]]), false,
+    'a scene captured before erasure intent cannot overwrite that intent')
+  assert.ok(await reopened.device.library.saveNewDrawing(nextAttempt))
+  const reserve = mountScreen(reopened, { offer: offerDrawing(reopened, nextAttempt) })
+  const choice = await reserve.load()
+  assert.ok(findControl(choice, 'Swap the swimmer'), 'pending erasure reserves the place until the family chooses')
+  reserve.unmount()
   assert.equal(await reopened.device.library.permanentlyRemoveDeleted({ kind: 'drawing', item: remove }, () => true), 'removed')
   assert.equal((await slots(reopened))[0], null, 'Remove for good purges the dependent slot')
   assert.ok(!kv.get(reefSceneKey)!.includes(saved.strokes[2].path), 'Remove for good purges the artwork bytes')
@@ -963,6 +1086,82 @@ title('Draw again and interrupted Draw again keep the archive linked and give th
   assert.deepEqual(swimmerStrokes(await afterPurge.load()), other.strokes, 'bringing back ordinary work cannot revive a purged fish')
   afterPurge.unmount()
 }
+
+{
+  const recovery = await sentFish()
+  const { library, kv, files, faults } = recovery.device
+  const primary = recordRoot + drawingRecordFileName(saved.sessionId)
+  const backedUp = await recovery.device.backupModule('').prepareDrawingBackup({ width: 390, height: 844 })
+  const failReef = (key: string) => key === reefSceneKey
+  const liveFiles = new Map(files)
+  let staged = false
+  faults.beforeMutation = (step) => { if (step.includes('staging/recently-deleted')) staged = true }
+  faults.getFails = failReef
+  await assert.rejects(library.deleteDrawing(saved.sessionId))
+  assert.equal(staged, false, 'Delete reads the reef before staging recovery')
+  assert.deepEqual(files, liveFiles, 'a failed reef read leaves Delete with no staged recovery write')
+  faults.getFails = faults.beforeMutation = undefined
+  assert.ok(await library.deleteDrawing(saved.sessionId))
+  const [item] = (await library.readRecentlyDeleted()).items
+  const recoveryPath = replayRoot + 'repair/' + item.key
+  const keptFiles = new Map(files)
+  faults.getFails = failReef
+  await assert.rejects(library.restoreDeletedDrawing(item.key))
+  assert.ok(!files.has(primary), 'a failed reef read stops Restore before it publishes the drawing')
+  await assert.rejects(library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true))
+  assert.deepEqual(files, keptFiles, 'failed reef reads leave Restore and Remove for good with no pending file writes')
+  faults.getFails = undefined
+
+  let unlinked = false
+  faults.beforeMutation = (step) => { if (step === 'delete ' + recoveryPath) unlinked = true }
+  faults.infoFails = (uri) => unlinked && uri === recoveryPath
+  await assert.rejects(library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true))
+  assert.ok(unlinked && !files.has(recoveryPath), 'the unlink landed before its failed acknowledgement')
+  assert.equal(reefSceneRecord.parseScene(kv.get(reefSceneKey)!).slots[0]?.removing, item.deletedAt,
+    'the erasure intent survives an unlink that could not be acknowledged')
+  const reopened = boot(nativeEnv(recovery.device))
+  assert.ok(await reopened.device.backupModule(backedUp.json).pickAndRestoreDrawingBackup())
+  assert.ok(await reopened.device.library.readDrawing(saved.sessionId))
+  assert.equal((await slots(reopened))[0], null, 'erasure completes before gallery candidates can claim a removed fish')
+}
+
+{
+  const recovery = await sentFish()
+  const { library, faults } = recovery.device
+  assert.ok(await library.deleteDrawing(saved.sessionId))
+  const [item] = (await library.readRecentlyDeleted()).items
+  faults.removeFails = (uri) => uri === replayRoot + 'repair/' + item.key
+  await assert.rejects(library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true))
+  const reopened = boot(nativeEnv(recovery.device))
+  const primary = recordRoot + drawingRecordFileName(saved.sessionId)
+  let writing = false
+  reopened.device.faults.beforeMutation = (step) => { if (step.endsWith(' to ' + primary)) writing = true }
+  reopened.device.faults.getFails = (key) => writing && key === reefSceneKey
+  assert.equal(await reopened.device.library.restoreDeletedDrawing(item.key), 'restored', 'the original kept drawing can still be restored after an unlink failure')
+  assert.ok(writing, 'the restore loses reef read access as the drawing lands')
+  reopened.device.faults.beforeMutation = reopened.device.faults.getFails = undefined
+  const restored = mountScreen(reopened)
+  originalMark(await restored.load())
+  restored.unmount()
+}
+
+{
+  const recovery = await sentFish()
+  const { library, files, kv, faults } = recovery.device
+  assert.ok(await library.deleteDrawing(saved.sessionId))
+  const [item] = (await library.readRecentlyDeleted()).items
+  const path = replayRoot + 'repair/' + item.key
+  const later = JSON.parse(files.get(path)!)
+  later.deleted.at = new Date(Date.parse(item.deletedAt) + 1000).toISOString()
+  faults.removeFails = (uri) => uri === path
+  await assert.rejects(library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true))
+  // A later delete of identical drawing bytes can reuse the file name.
+  files.set(path, JSON.stringify(later))
+  const reopened = boot(nativeEnv(recovery.device))
+  assert.equal(await reopened.device.library.restoreDeletedDrawing(item.key), 'restored')
+  assert.equal(reefSceneRecord.parseScene(kv.get(reefSceneKey)!).slots[0], null, 'an earlier removal cannot be reversed by a later recovery file at the same key')
+}
+title('Reef read failures write nothing and an uncertain unlink leaves durable evidence for Restore or erasure')
 
 {
   const occupied = boot()
@@ -1226,12 +1425,12 @@ title('Remove for good keeps fish when the owner is live, unreadable, or held by
   const whileDeleted = mountScreen(upgraded)
   assert.equal(swimmers(await whileDeleted.load()).length, 0)
   const [rebound] = await slots(upgraded)
-  assert.equal(rebound?.recoveryKey, deletedAgain.key, 'an older build’s edit and re-delete rebind the hidden fish')
-  assert.deepEqual(rebound?.snapshot, reefSceneRecord.parseScene(hidden).slots[0]?.snapshot, 'rebind keeps the approved marks')
+  assert.equal(rebound?.recoveryKey, removed.key, 'an older build’s edit and re-delete cannot prove ownership')
+  assert.deepEqual(rebound?.snapshot, reefSceneRecord.parseScene(hidden).slots[0]?.snapshot, 'uncertain ownership keeps the approved marks hidden')
   whileDeleted.unmount()
   assert.equal(await upgraded.device.library.restoreDeletedDrawing(deletedAgain.key), 'restored')
   const afterRestore = mountScreen(upgraded)
-  originalMark(await afterRestore.load())
+  assert.equal(swimmers(await afterRestore.load()).length, 0, 'restoring an unverified replacement recovery file cannot revive the fish')
   afterRestore.unmount()
 }
 
@@ -1257,11 +1456,8 @@ title('Remove for good keeps fish when the owner is live, unreadable, or held by
   const [item] = (await library.readRecentlyDeleted()).items
   const hidden = JSON.parse(kv.get(reefSceneKey)!)
   hidden.slots[1] = hidden.slots[0]
-  kv.delete(reefSceneKey)
-  assert.equal(await library.restoreDeletedDrawing(item.key), 'restored')
   kv.set(reefSceneKey, JSON.stringify(hidden))
-  const upgraded = boot(nativeEnv(recovery.device))
-  await slots(upgraded)
+  assert.equal(await library.restoreDeletedDrawing(item.key), 'restored')
   const after = JSON.parse(kv.get(reefSceneKey)!).slots
   assert.equal(after[0].sessionId, saved.sessionId)
   assert.equal(after[1], null, 'the second hidden slot sees the fish already brought back in the first slot')
@@ -1287,12 +1483,14 @@ for (const where of ['My drawings', 'Recently Deleted'] as const) {
   assert.equal(kv.get(reefSceneKey), hidden, `two plausible lesson archives in ${where} leave the slot unchanged`)
 }
 
-for (const action of ['restore', 'edited restore', 'purge', 'unreadable recovery', 'unreadable drawing', 'corrupt drawing'] as const) {
+for (const action of ['restore', 'edited restore', 'purge', 'backup after purge', 'unreadable recovery', 'unreadable drawing', 'corrupt drawing'] as const) {
   const recovery = await sentFish()
   const { library, kv } = recovery.device
   assert.ok(await library.saveNewDrawing(other))
   assert.ok(await recovery.scene.saveReefSlot(1, await slots(recovery), other, model.snapshotForAppearance((await sanitized(other))!), () => true))
   const before = (await slots(recovery))[1]
+  const drawingBackup = action === 'backup after purge'
+    ? await recovery.device.backupModule('').prepareDrawingBackup({ width: 390, height: 844 }) : undefined
   if (action === 'restore') await editDrawing(recovery, { ...saved, strokes: [scribble] })
   assert.ok(await library.deleteDrawing(saved.sessionId))
   const [item] = (await library.readRecentlyDeleted()).items
@@ -1305,8 +1503,9 @@ for (const action of ['restore', 'edited restore', 'purge', 'unreadable recovery
     if (action === 'edited restore') {
       await editDrawing(recovery, { ...saved, strokes: [shape], updatedAt: new Date(Date.parse(saved.updatedAt) + 1000).toISOString() })
     }
-  } else if (action === 'purge') {
+  } else if (action === 'purge' || action === 'backup after purge') {
     assert.equal(await library.permanentlyRemoveDeleted({ kind: 'drawing', item }, () => true), 'removed')
+    if (drawingBackup) assert.ok(await recovery.device.backupModule(drawingBackup.json).pickAndRestoreDrawingBackup())
   }
   kv.set(reefSceneKey, hidden)
   const reopened = boot(nativeEnv(recovery.device))
@@ -1319,17 +1518,12 @@ for (const action of ['restore', 'edited restore', 'purge', 'unreadable recovery
   }
   const screen = mountScreen(reopened)
   const tree = await screen.load()
-  if (action === 'restore' || action === 'edited restore') {
-    originalMark(tree)
-    assert.equal(swimmers(tree).length, 2)
-    assert.equal(JSON.parse(kv.get(reefSceneKey)!).version, 2)
-    if (action === 'edited restore') {
-      assert.ok(message(tree, 'Your drawing changed. Your fish kept its old look.'), 'an edited rollback restore announces the kept look')
-      assert.ok(!findControl(tree, 'Update'))
-      const again = mountScreen(reopened)
-      assert.ok(!message(await again.load(), 'Your drawing changed. Your fish kept its old look.'))
-      again.unmount()
-    }
+  if (action === 'restore' || action === 'edited restore' || action === 'backup after purge') {
+    assert.ok(await reopened.device.library.readDrawing(saved.sessionId), 'the rollback drawing is available in My drawings')
+    assert.equal(swimmers(tree).length, 1, 'rollback cannot revive a fish based only on a matching gallery drawing')
+    const retained = reefSceneRecord.parseScene(kv.get(reefSceneKey)!).slots[0]
+    assert.equal(retained?.recoveryKey, item.key, 'a matching drawing alone leaves the old reef appearance hidden')
+    assert.deepEqual(retained?.snapshot, reefSceneRecord.parseScene(hidden).slots[0]?.snapshot)
   } else if (action === 'purge') {
     assert.equal(swimmers(tree).length, 1)
     assert.equal(JSON.parse(kv.get(reefSceneKey)!).slots[0], null, 'a rollback purge erases the orphaned reef snapshot on reopen')
@@ -1339,7 +1533,7 @@ for (const action of ['restore', 'edited restore', 'purge', 'unreadable recovery
   assert.deepEqual(reefSceneRecord.parseScene(kv.get(reefSceneKey)!).slots[1], before, 'rollback reconciliation leaves the companion alone')
   screen.unmount()
 }
-title('Rollback keeps re-deleted marks, restores verified fish, and leaves unreadable or ambiguous records alone')
+title('Rollback keeps uncertain marks hidden and backup restore cannot revive a fish based on drawing bytes alone')
 
 {
   const recovery = await sentFish()
@@ -1449,14 +1643,13 @@ for (const style of ['v1', 'v2', 'rollback', 'rollback v1 collision', 'replay', 
   if (style.startsWith('rollback')) recovery.device.kv.set(reefSceneKey, hidden)
   const restarted = boot(nativeEnv(recovery.device))
   const [friend] = await slots(restarted)
-  assert.ok(lessonAttempts.lessonArchiveParts(friend!.sessionId), 'the fish follows the recovered copy out of the lesson slot')
-  if (style === 'rollback v1 collision') {
-    assert.notEqual(friend!.updatedAt, firstAttempt.updatedAt, 'the original edit time identifies a shifted copy beside another archive')
-    assert.notEqual(friend!.sessionId, lessonArchiveId(firstAttempt))
-  }
+  if (style.startsWith('rollback')) assert.equal(friend?.recoveryKey, item.key, 'a copy restored during rollback does not unhide the fish')
+  else assert.ok(lessonAttempts.lessonArchiveParts(friend!.sessionId), 'the fish follows an explicit restore out of the lesson slot')
   assert.equal((await library.readDrawing(attemptId))?.strokes[0]?.path, nextAttempt.strokes[0].path)
   const reopened = mountScreen(restarted)
-  originalMark(await reopened.load())
+  const scene = await reopened.load()
+  if (style.startsWith('rollback')) assert.equal(swimmers(scene).length, 0)
+  else originalMark(scene)
   assert.ok(!findControl(reopened.render(), 'Update'))
   reopened.unmount()
 }
@@ -1859,9 +2052,36 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
   blocked.unmount()
   device.files.set(postcardFile, valid)
   device.files.delete(postcardPath(live.id))
-  assert.equal((await scene.readReefScene()).unreadable, true, 'a missing approved PNG means the scene is unreadable')
-  assert.equal(device.files.get(postcardFile), valid)
+  assert.equal(await device.library.deleteDrawing(edited.sessionId), true, 'deleting a drawing with no link to the missing postcard still works')
+  const withoutPNG = await scene.readReefScene()
+  assert.deepEqual(withoutPNG.paper, paperBefore, 'the delete preserves active and recovered references even with a missing PNG')
   assert.equal(device.files.get(postcardPath(recovered.id)), pngsBefore[1])
+  const open = mountScreen(app, { paper: true })
+  const missingCard = (await open.load()).find(({ type }) => type === 'PostcardArtwork')
+  assert.deepEqual(missingCard?.props.card, live, 'the Reef still mounts the card with the missing file')
+  open.unmount()
+  const display = createHookRuntime()
+  const { PostcardArtwork } = loadHookModule<typeof import('../mobile/src/features/reef/PostcardArtwork')>(
+    'mobile/src/features/reef/PostcardArtwork.tsx', {
+      ...ui, react: display.React, 'react/jsx-runtime': jsxRuntime, 'react-native': plain,
+      'expo-image': { Image: 'Image' },
+      '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { paperReviewModule: {
+        async readPostcardURL(id: string) {
+          const path = postcardPath(id)
+          if (!device.files.has(path)) throw new Error('The PNG is missing')
+          return path
+        },
+      } },
+    },
+  )
+  const painted = () => nodes(display.render(PostcardArtwork, { card: live, side: 112 }))
+  painted()
+  await settle()
+  assert.ok(message(painted(), 'This postcard couldn’t open.'), 'a missing file reports an error on its own card')
+  assert.ok(!painted().some(({ type }) => type === 'Image'))
+  display.unmount()
+  const [deletedEdited] = (await device.library.readRecentlyDeleted()).items
+  assert.equal(await device.library.restoreDeletedDrawing(deletedEdited.key), 'restored')
   device.files.set(postcardPath(live.id), pngsBefore[0]!)
 
   assert.ok(await device.library.saveNewDrawing(firstAttempt))
