@@ -1285,12 +1285,13 @@ await test('the device rehearsal gives retention and explicit cache removal sepa
 await test('Clear all erases a persisted pending restore receipt so a restart stays idle (#185)', async () => {
   const env = nativeEnv()
   const app = await open(env)
-  env.kv.set(pendingRestoreReceiptKey, localSettings.serializePendingRestoreReceipt({
+  assert.equal(await env.native.writePendingRestoreReceipt({
     scope: 'drawing backups',
     receipt: { title: 'Some things weren’t restored', detail: 'Restore the same file again to finish.' },
-  }))
+  }), true)
   assert.equal((await app.runLocalClear('clear')).kind, 'complete')
   assert.equal(env.kv.has(pendingRestoreReceiptKey), false, 'Clear all removes pendingRestoreReceiptKey')
+  assert.equal(env.files.has(`${replayRoot}staging/restore-receipt/epoch.txt`), false, 'Clear all removes restore receipt epoch token')
 
   // Restarted app unlocking Grown-ups sees no stale receipt.
   const rebooted = nativeEnv({ kv: env.kv, files: env.files })
@@ -1323,10 +1324,10 @@ await test('Clear all that fails partway holds the persisted restore receipt and
   const env = nativeEnv()
   const app = await open(env)
   await env.native.previousWorkStorage.savePreviousWorkSession(drawing, () => true)
-  env.kv.set(pendingRestoreReceiptKey, localSettings.serializePendingRestoreReceipt({
+  assert.equal(await env.native.writePendingRestoreReceipt({
     scope: 'drawing backups',
     receipt: { title: 'Some things weren’t restored', detail: 'Restore the same file again to finish.' },
-  }))
+  }), true)
   // Fail partway after the durable clear marker is published.
   env.faults.removeFails = (uri) => uri.startsWith(recordRoot)
   assert.equal((await app.runLocalClear('clear')).kind, 'failed')
@@ -1367,6 +1368,52 @@ await test('Clear all that fails partway holds the persisted restore receipt and
     approval.setScope('drawing backups')
     for (let i = 0; i < 10; i += 1) await tick()
     assert.equal(approval.snapshot().step, 'idle', 'restarted Grown-ups stays idle after retried Clear all')
+  } finally {
+    unsubscribe()
+  }
+})
+
+await test('an older build’s Clear all invalidates a pre-clear pending restore receipt on return to the new build (#185 rollback)', async () => {
+  const env = nativeEnv()
+  await open(env)
+  assert.equal(await env.native.writePendingRestoreReceipt({
+    scope: 'drawing backups',
+    receipt: { title: 'Some things weren’t restored', detail: 'Restore the same file again to finish.' },
+  }), true)
+  assert.ok(env.kv.has(pendingRestoreReceiptKey))
+  assert.ok(env.files.has(`${replayRoot}staging/restore-receipt/epoch.txt`))
+
+  // Simulate rollback to a pre-#185 build running Clear all: it clears every pre-#185 setting key and
+  // tracebuddy-replay/{intents,staging,repair}, leaving the unknown pendingRestoreReceiptKey in AsyncStorage,
+  // and then saves a new drawing on the older build.
+  const prePrSettings = localSettingKeys.filter((key) => key !== pendingRestoreReceiptKey)
+  await env.asyncStorage.multiRemove(prePrSettings)
+  await env.fileSystem.deleteAsync(`${replayRoot}staging`, { idempotent: true })
+  await env.native.previousWorkStorage.savePreviousWorkSession(drawing, () => true)
+  assert.ok(env.kv.has(pendingRestoreReceiptKey), 'older build left unknown pendingRestoreReceiptKey behind')
+  assert.equal(env.files.has(`${replayRoot}staging/restore-receipt/epoch.txt`), false, 'older build Clear all erased tracebuddy-replay/staging')
+
+  // Returning to the new build must reject the pre-clear receipt and clean up the stale key.
+  const upgraded = nativeEnv({ kv: env.kv, files: env.files })
+  let unsubscribe = () => {}
+  const { drawingBackupApproval: approval } = loadHookModule<typeof import('../mobile/src/features/transfers/useNativeTransfer')>(
+    'mobile/src/features/transfers/useNativeTransfer.tsx', stubbedModules({
+      'react-native': { AppState: { currentState: 'active' }, Platform: { OS: 'ios' } },
+      '../../../../shared/transferApproval': { TransferApproval },
+      '../../data/localClearAdmission': {
+        ...admission,
+        onLocalClear: (...args: Parameters<typeof admission.onLocalClear>) => {
+          unsubscribe = admission.onLocalClear(...args)
+          return unsubscribe
+        },
+      },
+      '../../data/nativeStorage': upgraded.native,
+    }))
+  try {
+    approval.setScope('drawing backups')
+    for (let i = 0; i < 10; i += 1) await tick()
+    assert.equal(approval.snapshot().step, 'idle', 'pre-clear restore receipt must not appear after older build Clear all')
+    assert.equal(env.kv.has(pendingRestoreReceiptKey), false, 'stale pre-clear key is cleaned up on read')
   } finally {
     unsubscribe()
   }

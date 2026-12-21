@@ -31,6 +31,8 @@ export type ReconciledDrawing = {
   unknownPhoto: ReadonlySet<string>
   /** Skipped for a permanent reason (such as an omitted paperPhoto), even if another photo also failed verification. */
   permanentSkip?: true
+  /** Skipped while a local photo could not be read to verify whether it is lost, so retrying the same backup may unblock it. */
+  blockedByUnknownLocal?: true
 }
 
 export type IdentifiedPhotos = {

@@ -322,7 +322,9 @@ for (const level of ['simple', 'detailed']) {
 // Pending restore receipt serialization and strict validation (#185).
 const validReceipt = { scope: 'drawing backups', receipt: { title: 'Restore complete', detail: 'Added 1 drawing.' } }
 assert.deepEqual(parsePendingRestoreReceipt(serializePendingRestoreReceipt(validReceipt)), validReceipt)
-const maxReceipt = { scope: 's'.repeat(128), receipt: { title: 't'.repeat(256), detail: 'd'.repeat(4096) } }
+const generatedReceipt = { ...validReceipt, generation: 'work-gen-1' }
+assert.deepEqual(parsePendingRestoreReceipt(serializePendingRestoreReceipt(generatedReceipt)), generatedReceipt)
+const maxReceipt = { scope: 's'.repeat(128), receipt: { title: 't'.repeat(256), detail: 'd'.repeat(4096) }, generation: 'g'.repeat(128) }
 assert.deepEqual(parsePendingRestoreReceipt(serializePendingRestoreReceipt(maxReceipt)), maxReceipt)
 for (const malformed of [
   null,
@@ -338,6 +340,9 @@ for (const malformed of [
   JSON.stringify({ version: 1, scope: 'drawing backups', title: 't'.repeat(257), detail: 'ok' }),
   JSON.stringify({ version: 1, scope: 'drawing backups', title: 'ok', detail: '' }),
   JSON.stringify({ version: 1, scope: 'drawing backups', title: 'ok', detail: 'd'.repeat(4097) }),
+  JSON.stringify({ version: 1, scope: 'drawing backups', title: 'ok', detail: 'ok', generation: '' }),
+  JSON.stringify({ version: 1, scope: 'drawing backups', title: 'ok', detail: 'ok', generation: 'g'.repeat(129) }),
+  JSON.stringify({ version: 1, scope: 'drawing backups', title: 'ok', detail: 'ok', generation: 42 }),
 ]) {
   assert.equal(parsePendingRestoreReceipt(malformed), null, `rejects malformed receipt ${String(malformed).slice(0, 60)}`)
 }

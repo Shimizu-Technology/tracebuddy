@@ -74,9 +74,11 @@ export class TransferApproval {
   private restoring = false
   private pendingRestore: { id: number; scope: string; receipt: TransferReceipt; dismissedVisit: number | null } | null = null
   private receiptVersion = 0
+  private persistAttempt = 0
+  private clearAttempt = 0
   private hydrated = false
   private hydrating: Promise<void> | null = null
-  private needsPersist: { version: number; entry: PersistedRestoreReceipt } | null = null
+  private needsPersist: { version: number; attempt: number; entry: PersistedRestoreReceipt } | null = null
   private needsClear = false
   private showingRestoreReceipt = false
   private listeners = new Set<() => void>()
@@ -117,20 +119,21 @@ export class TransferApproval {
 
   resume() {
     if (this.needsPersist && this.needsPersist.version === this.receiptVersion && this.active()) {
-      this.persistReceipt(this.needsPersist.version, this.needsPersist.entry)
+      void this.persistReceipt(this.needsPersist.version, this.needsPersist.entry)
     } else if (this.needsClear && this.active()) {
       this.dropPersistedReceipt()
     }
     this.showRestoreReceipt()
   }
 
-  private persistReceipt(version: number, entry: PersistedRestoreReceipt) {
-    if (!this.receiptStore) return
+  private persistReceipt(version: number, entry: PersistedRestoreReceipt): Promise<void> {
+    if (!this.receiptStore) return Promise.resolve()
+    const attempt = ++this.persistAttempt
     this.needsClear = false
-    this.needsPersist = { version, entry }
-    void Promise.resolve(this.receiptStore.write(entry)).then(
+    this.needsPersist = { version, attempt, entry }
+    return Promise.resolve(this.receiptStore.write(entry)).then(
       () => {
-        if (this.needsPersist?.version === version) this.needsPersist = null
+        if (this.needsPersist?.attempt === attempt) this.needsPersist = null
       },
       () => undefined,
     )
@@ -138,14 +141,22 @@ export class TransferApproval {
 
   private dropPersistedReceipt() {
     const version = ++this.receiptVersion
+    const attempt = ++this.clearAttempt
     this.needsPersist = null
-    this.needsClear = false
     this.hydrated = true
-    if (this.receiptStore) {
-      void Promise.resolve(this.receiptStore.clear()).catch(() => {
-        if (version === this.receiptVersion) this.needsClear = true
-      })
+    if (!this.receiptStore) {
+      this.needsClear = false
+      return
     }
+    this.needsClear = true
+    void Promise.resolve(this.receiptStore.clear()).then(
+      () => {
+        if (this.clearAttempt === attempt && this.receiptVersion === version) this.needsClear = false
+      },
+      () => {
+        if (this.receiptVersion === version) this.needsClear = true
+      },
+    )
   }
 
   private hydratePendingRestore() {
@@ -289,19 +300,23 @@ export class TransferApproval {
       })
       return true
     }
-    const finish = (receipt: TransferReceipt | void) => {
+    const finish = async (receipt: TransferReceipt | void) => {
       if (didCommit && request.action === 'restore') {
+        if (receipt && clearVersion === this.clearVersion) {
+          const version = ++this.receiptVersion
+          this.hydrated = true
+          if (this.receiptStore) await this.persistReceipt(version, { scope, receipt })
+          if (clearVersion !== this.clearVersion) {
+            this.restoring = false
+            this.notify()
+            return
+          }
+          // Re-check presentation after the durable write in case the grown-up left while it was landing.
+          const presented = ownsPresentation()
+          this.pendingRestore = { id, scope, receipt, dismissedVisit: presented ? null : visit }
+        }
         const presented = ownsPresentation()
         this.restoring = false
-        if (receipt) {
-          // A dismissed restore waits for another unlock, even if it finishes before the user leaves.
-          if (clearVersion === this.clearVersion) {
-            const version = ++this.receiptVersion
-            this.hydrated = true
-            this.pendingRestore = { id, scope, receipt, dismissedVisit: presented ? null : visit }
-            this.persistReceipt(version, { scope, receipt })
-          }
-        }
         if (presented) this.clearCommit()
         if (this.showRestoreReceipt()) return
         if (presented) this.reset()
@@ -318,10 +333,10 @@ export class TransferApproval {
       if (!this.current(id)) return
       receipt = await decision.execute(commit, () => this.current(id) && this.view.step === 'working' && sameItem(item, currentItem()))
     } catch (error) {
-      if (didCommit ? request.action === 'restore' || ownsPresentation() : this.current(id)) finish(request.failure(error))
+      if (didCommit ? request.action === 'restore' || ownsPresentation() : this.current(id)) await finish(request.failure(error))
       return
     }
-    finish(receipt)
+    await finish(receipt)
   }
 
   private notice(id: number, receipt: TransferReceipt) {

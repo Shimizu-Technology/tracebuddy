@@ -8,9 +8,7 @@ import { TransferApproval } from '../../../../shared/transferApproval'
 import type { RestoreReceiptStore, TransferRequest, TransferView } from '../../../../shared/transferApproval'
 import { traceBuddyPhotoActions } from '../../../modules/tracebuddy-actions/src/TraceBuddyActions'
 import { localWorkAllowed, onLocalClear } from '../../data/localClearAdmission'
-import { parsePendingRestoreReceipt, serializePendingRestoreReceipt } from '../../data/localSettings'
-import { readLocalSetting, removeLocalSetting, writeLocalSetting } from '../../data/nativeStorage'
-import { pendingRestoreReceiptKey } from '../../data/storageKeys'
+import { clearPendingRestoreReceipt, readPendingRestoreReceipt, writePendingRestoreReceipt } from '../../data/nativeStorage'
 import { nextSurfaceWatchOrder } from '../photos/photoSession'
 import { createSheetDismissal } from '../photos/sheetDismissal'
 import { photoSaveHoldMs } from '../photos/usePhotoSave'
@@ -44,25 +42,21 @@ const restoreReceiptStore: RestoreReceiptStore = {
   async read() {
     if (!localWorkAllowed()) return null
     const token = receiptToken
-    const raw = await readLocalSetting(pendingRestoreReceiptKey)
-    const parsed = parsePendingRestoreReceipt(raw)
-    if (raw !== null && !parsed && token === receiptToken) {
-      void removeLocalSetting(pendingRestoreReceiptKey, () => localWorkAllowed() && token === receiptToken).catch(() => undefined)
-    }
-    return parsed ?? null
+    return (await readPendingRestoreReceipt(() => localWorkAllowed() && token === receiptToken)) ?? null
   },
   async write(entry) {
     if (!localWorkAllowed()) throw new Error('Local work is paused')
     const token = ++receiptToken
-    const serialized = serializePendingRestoreReceipt(entry)
-    if (!await writeLocalSetting(pendingRestoreReceiptKey, () => serialized, () => localWorkAllowed() && token === receiptToken)) {
+    if (!await writePendingRestoreReceipt(entry, () => localWorkAllowed() && token === receiptToken)) {
       if (token === receiptToken) throw new Error('Restore receipt was not saved')
     }
   },
   async clear() {
     const token = ++receiptToken
-    if (!localWorkAllowed()) return
-    await removeLocalSetting(pendingRestoreReceiptKey, () => localWorkAllowed() && token === receiptToken)
+    if (!localWorkAllowed()) throw new Error('Local work is paused')
+    if (!await clearPendingRestoreReceipt(() => localWorkAllowed() && token === receiptToken)) {
+      if (token === receiptToken) throw new Error('Restore receipt was not cleared')
+    }
   },
 }
 // Back can unmount Grown-ups while its restore still owns the storage queues.

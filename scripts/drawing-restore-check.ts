@@ -1367,19 +1367,39 @@ await test('#200: omitted paperPhoto or permanently blocked skip does not advise
   assert.match(text.message, /make a new backup/i, 'New-backup advice must not be suppressed when paperPhoto was omitted')
   assert.doesNotMatch(text.message, /Try the same backup again/i, 'Retry advice must not appear when retrying cannot change the drawing')
 
-  // Same when a backup permanently omits a local base photo (base64: null) and a sticker read also fails.
+  // Same when a backup permanently omits a known-readable local base photo (base64: null) and a sticker read also fails.
   const envMissingBase = nativeEnv()
-  envMissingBase.files.set(`${uploads}local.png`, png)
+  const localBase = `${uploads}local.png`
+  envMissingBase.files.set(localBase, png)
   envMissingBase.files.set(stickerUri, png)
-  await put(envMissingBase, { ...photoDrawing(1, 'M 1 1 L 2 2'), stickers: [sticker] })
+  await put(envMissingBase, { ...photoDrawing(1, 'M 1 1 L 2 2', localBase), stickers: [sticker] })
   const missingBaseBackup = await backupJson({
     drawings: [{ ...photoDrawing(3, 'M 5 5 L 9 9'), stickers: [{ ...sticker, uri: `${uploads}incoming-sticker.png` }] }],
   }, async (uri) => ({ extension: 'png', base64: uri.endsWith('incoming-sticker.png') ? png : null }))
-  envMissingBase.faults.readFails = (uri) => uri.startsWith(uploads)
+  // Local base photo is readable; only the incoming sticker fails to read -> permanently blocked skip.
+  envMissingBase.faults.readFails = (uri) => uri !== localBase && uri.startsWith(uploads)
   const missingRes = (await restore(envMissingBase, missingBaseBackup))!
   assert.deepEqual([missingRes.skipped, missingRes.retryablePhotos, missingRes.photoReadFailed], [1, undefined, undefined])
   assert.doesNotMatch(drawingRestoreText(missingRes).message, /Try the same backup again/i)
   assert.match(drawingRestoreText(missingRes).message, /make a new backup/i)
+
+  // CodeRabbit #217 finding 1: when the local base photo itself hits a transient read failure (unknownHere),
+  // it may turn out truncated/lost on retry, so retry advice MUST stay shown alongside new-backup advice.
+  const envUnknownLocal = nativeEnv()
+  envUnknownLocal.files.set(localBase, cutOff)
+  await put(envUnknownLocal, photoDrawing(1, 'M 1 1 L 2 2', localBase))
+  const omittedBaseOnly = await photoBackup(photoDrawing(3, 'M 5 5 L 9 9'), null)
+  envUnknownLocal.faults.readFails = (uri) => uri === localBase
+  const unknownLocalRes = (await restore(envUnknownLocal, omittedBaseOnly))!
+  assert.deepEqual([unknownLocalRes.skipped, unknownLocalRes.retryablePhotos, unknownLocalRes.photoReadFailed], [1, undefined, true])
+  const unknownLocalText = drawingRestoreText(unknownLocalRes)
+  assert.match(unknownLocalText.message, /Try the same backup again/i, 'Keep retry advice when blocking local photo read failed transiently')
+  assert.match(unknownLocalText.message, /make a new backup/i, 'Keep new-backup advice when backup omitted the base photo')
+  // Once the read fault clears, retrying discovers local base is truncated (lost) and updates to the newer marks!
+  envUnknownLocal.faults.readFails = undefined
+  const unblockedRes = (await restore(envUnknownLocal, omittedBaseOnly))!
+  assert.deepEqual([unblockedRes.updated, unblockedRes.skipped, unblockedRes.incomplete], [1, 0, 1])
+  assert.deepEqual((await photoOf(envUnknownLocal)).ink, ['M 5 5 L 9 9'])
 
   // When a backup has BOTH the omitted-paperPhoto drawing AND a separate retryable drawing,
   // retry copy refers only to the 1 waiting drawing ("it"), alongside new-backup advice.
