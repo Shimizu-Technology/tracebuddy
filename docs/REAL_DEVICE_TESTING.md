@@ -477,6 +477,17 @@ When logging real-device issues, capture:
 
 - With VoiceOver and large text in portrait and landscape, send a drawing to the reef, edit it in My drawings, then open the reef. Verify that VoiceOver announces the Update question once after loading and reaches Update, Keep the old one, and Cancel in that order. Choose Cancel and reopen the reef. Check that the approved fish is still there and the question stays closed.
 
+## Reef screen drawings (#189, #191)
+
+**Status: pre-release device and family checks pending.** Use a private build with the reef enabled.
+
+- On a low-end Android device, finish a drawing with about 300 visible strokes. Record the time from the sheet's first frame to the reef action appearing and check for dropped frames during and after entry. Repeat with an eraser stroke that leaves some ink, so both eligibility paths are measured. Record the device model and OS.
+- With VoiceOver on iOS and TalkBack on Android, verify that the save confirmation and primary finish actions come before the reef offer. Enter the reef and check that focus reaches the drawing action and the quiet exit in an empty and a full reef. Repeat the edit and Cancel flow from [Reef fish updates](#reef-fish-updates-211).
+- Capture the same on-screen finish and full reef at 390 px and 1280 px class widths. Check portrait, landscape and large text for clipped labels or actions.
+- Save and send a drawing with a bundled guide. Go offline, edit the gallery drawing, quit and reopen the app, then open the reef from My drawings. Cancel the update and verify that the original ink and guide remain and the reef still animates. Check that accepting a later update changes the same reef place and that the drawing can still replay from My drawings while offline.
+- With Reduce Motion on, repeat finish, send and reopen. Check that the reef offer appears without the entry wait, the fish stay still, and the drawing and exit actions stay available. Turn Reduce Motion off and check that the two fish visibly swim toward each other to greet without crowding or overlapping their artwork.
+- Before public reef release, run the family studies tracked in [#112](https://github.com/Shimizu-Technology/tracebuddy/issues/112) and [#116](https://github.com/Shimizu-Technology/tracebuddy/issues/116). Record whether children recognize their saved fish, can return to it, and can leave the reef to draw again.
+
 ## Reef removal during rollback (#216, #227)
 
 - Make a drawing backup, delete the drawing, then pause Remove for good after its recovery file is unlinked and before the reef is updated. Roll back in place and import the backup. Try #190, #209 and #214 for a vector reef, and #224 and #226 for a reef with a linked postcard. The older build should refuse the reef calmly. Delete, Start over, Restore and Remove for good should still work on other drawings where the build offers them. #190 predates Remove for good. Upgrade in place and check that the removed fish stays gone and the companion and its art stay.
