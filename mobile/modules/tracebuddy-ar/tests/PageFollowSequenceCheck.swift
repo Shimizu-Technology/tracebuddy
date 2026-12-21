@@ -151,16 +151,33 @@ extension PageFollowCheck {
 
   /// A FIFO screen submission, independent of what the pipeline later accepts as a trusted presentation.
   private final class SequenceScreen: @unchecked Sendable {
-    typealias Pass = TraceBuddyUprightPipeline.CheckPresentation
+    struct Pass {
+      let ticket: Int
+      let turn: AVCaptureVideoOrientation
+      let ownerEpoch: Int
+      let captured: UInt64?
+      let expected: UInt64
+    }
+
     struct Pending {
       let pass: Pass
       let report: @Sendable (UInt64?) -> Void
     }
     private let lock = NSLock()
     private var queue: [Pending] = []
+    private var epoch = 0
 
-    func add(_ pass: Pass, _ report: @escaping @Sendable (UInt64?) -> Void) {
-      lock.withLock { queue.append(Pending(pass: pass, report: report)) }
+    var ownerEpoch: Int { lock.withLock { epoch } }
+
+    // Sequence inputs change the owner with the render queue drained or parked before commit.
+    func changeOwner() { lock.withLock { epoch += 1 } }
+
+    func add(_ submission: TraceBuddyUprightPipeline.CheckPresentation, _ report: @escaping @Sendable (UInt64?) -> Void) {
+      lock.withLock {
+        let pass = Pass(ticket: submission.ticket, turn: submission.turn, ownerEpoch: epoch,
+                        captured: submission.captured, expected: submission.expected)
+        queue.append(Pending(pass: pass, report: report))
+      }
     }
 
     var waiting: [Pass] { lock.withLock { queue.map(\.pass) } }
@@ -231,7 +248,7 @@ extension PageFollowCheck {
   }
 
   private final class FollowSequence {
-    typealias Pass = TraceBuddyUprightPipeline.CheckPresentation
+    typealias Pass = SequenceScreen.Pass
     private enum Input: String { case fixed, following, paused, closed, background }
 
     let clock = Clock(), tracker = Tracker(), recorder = Recorder(), probe = Probe()
@@ -285,7 +302,7 @@ extension PageFollowCheck {
     private var activeSession: Int? { input == .following ? session : nil }
 
     private func current(_ pass: Pass) -> Bool {
-      isOpen && pass.ticket == ticket && pass.turn == turn
+      isOpen && pass.ticket == ticket && pass.turn == turn && pass.ownerEpoch == screen.ownerEpoch
     }
 
     private func assert(_ condition: Bool, _ invariant: String, _ detail: @autoclosure () -> String) {
@@ -336,9 +353,8 @@ extension PageFollowCheck {
         }
       }
       // A drawable can slip after commit. Check the visible composite after the report and view
-      // update, plus the one-refresh backstop, rather than treating the fake's delayed scanout
-      // as something the pipeline can prevent before it receives the report.
-      if isOpen, !view.covered, let visiblePass, let capture = visiblePass.pass.captured {
+      // update, plus the one-refresh backstop. Only the current showing and turn can change the cover.
+      if !view.covered, let visiblePass, current(visiblePass.pass), let capture = visiblePass.pass.captured {
         assert(visiblePass.at >= capture && visiblePass.at - capture <= ms(100), "visible Fish age",
                "an over-age Fish remained visible after its presentation report")
         if let suppressBy, now >= suppressBy {
@@ -374,6 +390,7 @@ extension PageFollowCheck {
     }
 
     private func changeOwner() {
+      screen.changeOwner()
       colour += 5
       source = nil
       confirmed = false
@@ -481,6 +498,7 @@ extension PageFollowCheck {
           }
         } else {
           trusted = true
+          suppressBy = nil
           pausedRetries = 0
         }
         if oldCover && trusted { freshUnderCover += 1 }
