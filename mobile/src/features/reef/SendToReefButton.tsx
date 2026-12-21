@@ -1,5 +1,5 @@
 import { router } from 'expo-router'
-import { memo, useMemo } from 'react'
+import { memo, useEffect, useState } from 'react'
 
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
 import { reefSource } from '../../data/reefScene'
@@ -9,15 +9,27 @@ import { hasVisibleInk } from './inkCoverage'
 import { hasReefMarks } from './reefModel'
 import { offerReefDrawing } from './reefVisit'
 
-export function SendToReefButton(props: { saved: SavedPracticeSession; disabled?: boolean }) {
+type SendToReefProps = { saved: SavedPracticeSession; reduceMotion: boolean; disabled?: boolean }
+
+export function SendToReefButton(props: SendToReefProps) {
   return reefEnabled ? <EnabledSendToReefButton {...props} /> : null
 }
 
-const EnabledSendToReefButton = memo(function EnabledSendToReefButton({ saved, disabled }: { saved: SavedPracticeSession; disabled?: boolean }) {
-  const eligible = useMemo(() => {
-    try { return hasReefMarks({ strokes: saved.strokes }, hasVisibleInk) } catch { return false }
-  }, [saved.strokes])
-  if (!eligible) return null
+// Let both finish screens enter before the synchronous Skia readback. The drawing sheet's fly-in runs for 520 ms.
+const eligibilityDelay = 600
+
+const EnabledSendToReefButton = memo(function EnabledSendToReefButton({ saved, reduceMotion, disabled }: SendToReefProps) {
+  const [eligibleStrokes, setEligibleStrokes] = useState<SavedPracticeSession['strokes']>()
+  const { strokes } = saved
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      let eligible = false
+      try { eligible = hasReefMarks({ strokes }, hasVisibleInk) } catch { /* Leave the button out if the drawing cannot be checked. */ }
+      setEligibleStrokes(eligible ? strokes : undefined)
+    }, reduceMotion ? 0 : eligibilityDelay)
+    return () => clearTimeout(timer)
+  }, [reduceMotion, strokes])
+  if (eligibleStrokes !== strokes) return null
 
   return <Button label="Send to the reef" variant="secondary" disabled={disabled} onPress={() => {
     const offer = offerReefDrawing(reefSource(saved))

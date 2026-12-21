@@ -23,6 +23,7 @@ import { parseLearningProgress } from './localSettings'
 import { isWorthKeeping } from './drawingWork'
 import { createRecentlyDeleted, isSameDeletedKey } from './recentlyDeleted'
 import type { DeletedPhotoFiles, DeletedReason, RecentlyDeletedItem, RecoverOutcome, RemoveDeletedTarget, RestoreMarksApproval } from './recentlyDeleted'
+import { createReefRecovery } from './reefRecovery'
 import { drawingImageUris } from './practiceImageCleanup'
 import { normalizePreviousWorkSession, parseRecord, UnreadableDrawingRecordError, isUnreadableDrawingRecordError } from './previousWorkRecord'
 import { learningProgressKey, legacyPracticeAutosavePrefix, previousWorkIndexKey, previousWorkSessionPrefix } from './storageKeys'
@@ -254,6 +255,7 @@ export function createPreviousWorkStorage(
     retain: async (operationId, label, session) => { await replay?.retainForRepair(operationId, label, session) },
   })
 
+  const reefRecovery = createReefRecovery(storage, drawingSignature, (id, strict = false) => readRecordRawInQueue(id, strict), listSessionIdsInQueue)
   const recentlyDeleted = replay && createRecentlyDeleted({
     replay,
     storage,
@@ -265,6 +267,7 @@ export function createPreviousWorkStorage(
     writeVerified: writeVerifiedInQueue,
     removeRecordVerified: removeRecordVerifiedInQueue,
     photoFiles: options.photoFiles,
+    reef: reefRecovery,
   })
 
   /** The stored versions of one drawing that can be read, the current one first. A failed read rejects. */
@@ -628,7 +631,7 @@ export function createPreviousWorkStorage(
         await removeRecordVerifiedInQueue(id)
       }
       return 'removed'
-    }) ?? 'changed'
+    }, barrier.pending) ?? 'changed'
   }
 
   /** A lesson restore always targets its slot, so a stop holds every record of that lesson. */
@@ -1024,6 +1027,18 @@ export function createPreviousWorkStorage(
     finishPendingClearInQueue,
     /** Finishes a confirmed Delete all and replays what it can. Blocked work stays held for its own admission. */
     settleLibraryInQueue: async () => { await settleInQueue() },
+    async reconcileReefInQueue() {
+      await admitLibraryInQueue()
+      if (!recentlyDeleted) throw new Error('Recently Deleted is unavailable')
+      return reefRecovery.reconcile(recentlyDeleted.recoveryItems, async () => {
+        const drawings: SavedPracticeSession[] = []
+        for (const id of await listSessionIdsInQueue()) {
+          const drawing = await readRecordRawInQueue(id, true)
+          if (drawing) drawings.push(drawing)
+        }
+        return drawings
+      })
+    },
     admitLibraryInQueue,
     /** Throws while unfinished library work may still change this drawing. In-queue only. */
     admitSessionInQueue: admitInQueue,

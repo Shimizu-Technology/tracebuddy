@@ -1,13 +1,13 @@
 import { router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router'
-import { useCallback, useRef, useState } from 'react'
-import { ActivityIndicator, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { AccessibilityInfo, ActivityIndicator, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { blankPictureId } from '../../data/blankPage'
 import { readDrawing } from '../../data/drawingLibrary'
 import { isRecordReadError, libraryClearCount } from '../../data/previousWork'
 import { matchesReefSource, readReefFriend, readReefScene, reefSlotIndexes, reefSource, sameReefFriend, sameReefSlots, saveReefNotices, saveReefSlot } from '../../data/reefScene'
-import type { ReefFriend, ReefSlot, ReefSlots, ReefSource } from '../../data/reefScene'
+import type { ReefFriend, ReefSlot, ReefSlots } from '../../data/reefScene'
 import { sameSnapshot } from '../../data/reefSnapshot'
 import { readOfflinePictureLine } from '../../data/usePictureLine'
 import { reefPaperEnabled } from '../../devKit'
@@ -45,15 +45,17 @@ const swapLabels = ['Swap the swimmer', 'Swap the rock friend'] as const
 // Same words as the swap buttons, so VoiceOver users can match them.
 const artworkLabels = ['The swimmer, your drawing', 'The rock friend, your drawing'] as const
 const emptyScene = { kind: 'scene', drawings: [null, null], occupied: [false, false] } as const
+const updateQuestion = 'Your drawing changed. Update your fish?'
 
 function appearanceOf(drawing: Parameters<typeof prepareReefAppearance>[0]) {
   return prepareReefAppearance(drawing, hasVisibleInk, readOfflinePictureLine)
 }
 
-async function readFriend(source: ReefSource | null, isCurrent: () => boolean) {
-  if (!source || !isCurrent()) return { drawing: null, unknown: false }
+async function readFriend(source: ReefFriend | null, isCurrent: () => boolean) {
+  if (!source || source.recoveryKey || !isCurrent()) return { drawing: null, unknown: false }
   try {
-    return { drawing: await readReefFriend(source, readDrawing), unknown: false }
+    const drawing = await readReefFriend(source, readDrawing)
+    return drawing === 'ambiguous' ? { drawing: null, unknown: true } : { drawing, unknown: false }
   } catch (error) {
     if (!isRecordReadError(error)) throw error
     return { drawing: null, unknown: true }
@@ -71,6 +73,7 @@ export default function ReefScreen() {
   const pendingApproval = useRef<{ attempt: number; approval: Approval } | undefined>(undefined)
   const [greet, setGreet] = useState(false)
   const request = useRef<{ offer: string; source: ReefVisitSource } | undefined>(undefined)
+  const announcedUpdate = useRef<string | undefined>(undefined)
 
   const cancelled = useRef(false)
 
@@ -109,7 +112,7 @@ export default function ReefScreen() {
     }
 
     async function load() {
-      const { slots: stored, unreadable } = await readReefScene()
+      const { slots: stored, unreadable, edited: editedOnRecovery = false } = await readReefScene()
       if (!mayShowScene()) return
       const [first, second] = await Promise.all([readFriend(stored[0], isCurrent), readFriend(stored[1], isCurrent)])
       if (!mayShowScene()) return
@@ -118,7 +121,7 @@ export default function ReefScreen() {
       const drawings: [ReefAppearance | null, ReefAppearance | null] = [null, null]
       const occupied: [boolean, boolean] = [false, false]
       let deleted = false
-      let edited = false
+      let edited = editedOnRecovery
       let noticesChanged = false
       let edit: { source: ReefVisitSource; prepared: PreparedReefAppearance } | undefined
 
@@ -157,13 +160,16 @@ export default function ReefScreen() {
       }
 
       if (!mayShowScene()) return
+      if (unreadable && stored.some((friend) => friend?.recoveryKey)) {
+        return setView({ kind: 'scene', drawings, occupied, unreadable })
+      }
       let expected = stored
       if (noticesChanged) {
         // If settings are unavailable, keep the reef usable and try the notice on the next visit.
         const noticed = await saveReefNotices(stored, hydrated, isCurrent).catch(() => false)
         if (!mayShowScene()) return
         if (noticed) expected = hydrated
-        else { deleted = false; edited = false; edit = undefined }
+        else { deleted = false; edited = editedOnRecovery; edit = undefined }
       }
       const scene = { kind: 'scene', drawings, occupied, unreadable, deleted, edited } as const
       const source = incoming?.source ?? approval?.proposal.source ?? edit?.source
@@ -180,7 +186,10 @@ export default function ReefScreen() {
         return setView({ ...scene, offerChanged: true })
       }
 
-      const existing = reefSlotIndexes.find((slot) => expected[slot] && sameReefFriend(expected[slot]!, drawing))
+      const existing = reefSlotIndexes.find((slot) => {
+        const friend = expected[slot]
+        return friend && !friend.recoveryKey && sameReefFriend(friend, drawing)
+      })
       const friend = existing === undefined ? null : expected[existing]
       if (friend && matchesReefSource(friend, reefSource(drawing, friend.sessionId))) {
         request.current = undefined
@@ -245,6 +254,14 @@ export default function ReefScreen() {
 
   const hasDrawing = view.kind === 'scene' && view.drawings.some(Boolean)
   const proposal = view.kind === 'scene' ? view.proposal : undefined
+  useEffect(() => {
+    if (proposal?.action.kind !== 'update' || cancelled.current || !navigation.isFocused()) return
+    const key = JSON.stringify([proposal.source.sessionId, proposal.source.revision])
+    if (announcedUpdate.current === key) return
+    announcedUpdate.current = key
+    AccessibilityInfo.announceForAccessibility(updateQuestion)
+  }, [navigation, proposal])
+
   const full = view.kind === 'scene' && view.occupied.every(Boolean)
   const retry = () => setAttempt(attempt + 1)
   const approve = (proposal: Proposal, slot: ReefSlot) => {
@@ -318,7 +335,7 @@ export default function ReefScreen() {
                 <>
                   <Text variant="heading" accessibilityRole="header" style={styles.center}>
                     {proposal.action.kind === 'swap' ? 'Which friend should swap?'
-                      : proposal.action.kind === 'update' ? 'Your drawing changed. Update your fish?' : 'See what will swim'}
+                      : proposal.action.kind === 'update' ? updateQuestion : 'See what will swim'}
                   </Text>
                   <View style={[styles.scene, { height: layout.sceneHeight }]} accessible accessibilityLabel="Preview of your drawing">
                     <ReefArtwork appearance={proposal.appearance} side={layout.artworkSide} />

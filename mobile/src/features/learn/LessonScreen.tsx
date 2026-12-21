@@ -590,7 +590,7 @@ function LessonFinish({ lesson, session, busy, reduceMotion, color, again, more 
         <Button label="Color it" onPress={color} disabled={busy} haptic />
         <Button label="Draw it again" variant="secondary" onPress={again} disabled={busy} />
         <Button label="More lessons" variant="quiet" onPress={more} disabled={busy} />
-        {reefEnabled && <SendToReefButton saved={session} disabled={busy} />}
+        {reefEnabled && <SendToReefButton saved={session} reduceMotion={reduceMotion} disabled={busy} />}
       </View>
     </ScrollView>
   )

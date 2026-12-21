@@ -83,6 +83,27 @@ const playerDeclarations = [
   'goTo', 'finish', 'drawAgain', 'replayStep', 'clearStep', 'undoStep', 'redoStep',
 ].map(functionNamed).join('\n')
 
+await test('the lesson finish shows where the drawing is saved with the reef on and off', () => {
+  type Element = { type: string; props: { children?: unknown; label?: string; reduceMotion?: boolean } }
+  const react = { createElement: (type: string, props: object, ...children: unknown[]) => ({ type, props: { ...props, children } }) }
+  const session = newDrawing(lessonSourceFor(fish))
+  const props = { lesson: fish, session, reduceMotion: true, busy: false, color() {}, again() {}, more() {} }
+  for (const reefEnabled of [false, true]) {
+    const Finish = evaluate<(args: typeof props) => Element>(functionNamed('LessonFinish'), 'LessonFinish', {
+      React: react, theme, reefEnabled, styles: {}, useWindowDimensions: () => ({ width: 390, height: 844 }),
+      ScrollView: 'ScrollView', View: 'View', Text: 'Text', Button: 'Button', Animated: { View: 'Animated.View' },
+      Icon: 'Icon', SparkleIcon: 'SparkleIcon', PracticeInk: 'PracticeInk', LessonArt: 'LessonArt', SendToReefButton: 'SendToReefButton',
+    })
+    const tree = Finish(props).props.children as Element[]
+    assert.ok(tree.some(({ type, props }) =>
+      type === 'Text' && (props.children as unknown[]).includes('Saved to My drawings')))
+    const actions = tree.at(-1)!.props.children as (Element | false)[]
+    const send = actions.find((action) => action && action.type === 'SendToReefButton')
+    assert.equal(Boolean(send), reefEnabled)
+    if (send) assert.equal(send.props.reduceMotion, true, 'the reef action uses the lesson finish’s motion setting')
+  }
+})
+
 type Dialog = { title: string; message: string; buttons: { text: string; onPress?: () => void }[] }
 function loadSaveFeedback(dialogs: Dialog[], announced: string[]) {
   return loadHookModule<typeof import('../mobile/src/features/draw/saveFeedback')>('mobile/src/features/draw/saveFeedback.ts', {
