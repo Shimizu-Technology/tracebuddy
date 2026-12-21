@@ -14,7 +14,10 @@ import { useSpoken } from './useSpoken'
 
 type Props = {
   title: string
-  onBack: () => void
+  /** None while the controls are protected (#118): nothing on the panel leaves or goes back. */
+  onBack?: () => void
+  /** Said when the panel appears, if not the title. */
+  spoken?: string
   children: ReactNode
   /** Stays in reach under the scrolling part, except at the largest text sizes, where it scrolls along. */
   footer?: ReactNode
@@ -24,15 +27,15 @@ type Props = {
   padding: { right: number; bottom: number; top: number; left: number }
 }
 
-export function Panel({ title, onBack, children, footer, largeText, actionsFirst = false, padding }: Props) {
-  useSpoken(title)
+export function Panel({ title, onBack, spoken, children, footer, largeText, actionsFirst = false, padding }: Props) {
+  useSpoken(spoken ?? title)
   // In the scrolling part the content's own padding is enough; under it, the footer has its own.
   const actions = footer ? <View style={[styles.footer, largeText ? null : styles.footerUnder]}>{footer}</View> : null
   return (
     <View style={[styles.panel, { paddingRight: padding.right, paddingBottom: padding.bottom, paddingTop: padding.top, paddingLeft: padding.left }]}>
       <ScrollView contentContainerStyle={styles.content} alwaysBounceVertical={false}>
         <View style={styles.heading}>
-          <CanvasButton glyph={CaretLeftIcon} label="Back" onPress={onBack} style={styles.back} />
+          {onBack ? <CanvasButton glyph={CaretLeftIcon} label="Back" onPress={onBack} style={styles.back} /> : null}
           <Text variant="heading" accessibilityRole="header" style={styles.title}>{title}</Text>
         </View>
         {largeText && actionsFirst ? actions : null}

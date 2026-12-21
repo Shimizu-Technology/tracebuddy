@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { Alert, BackHandler, Platform, StyleSheet, useWindowDimensions, View } from 'react-native'
+import { Alert, AppState, BackHandler, Platform, StyleSheet, useWindowDimensions, View } from 'react-native'
 import type { CameraView } from 'expo-camera'
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake'
 import { router, useIsFocused } from 'expo-router'
@@ -13,9 +13,11 @@ import { usePictureLine } from '../../data/usePictureLine'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import type { Point } from '../paper/paperModel'
+import { LockBadge } from '../paper/LockBadge'
 import { PaperCamera } from '../paper/PaperCamera'
 import { paperTheme } from '../paper/paperTheme'
 import { useCameraAccess } from '../paper/useCameraAccess'
+import { useChildModeGuard } from '../paper/useChildModeGuard'
 import { FitCamera } from './FitCamera'
 import type { Drag } from './FitCamera'
 import { allTicked, deferral, nearFarPoints, noTicks, pageFinding } from './pageCheck'
@@ -29,6 +31,10 @@ import { draftProblem, fittedCorners, flipPicture, lookAgain, markByHand, needsC
 import type { DraftProblem, PageView, SideFitDraft, SideFitView } from './sideFitModel'
 import { Action, Choice, FadeRow, HoldStill, Notice, Panel, Tick, ViewChoice } from './SideFitPanel'
 import { standHeight } from './sideFitPose'
+import { PauseCue } from './PauseCue'
+import { childMode, guardAfter, hidesGuide, interrupted, protects } from './traceGuard'
+import type { GuardEvent, TraceGuard } from './traceGuard'
+import { backToPause, guardBlocked, guardPausedLine, guardPausedTitle, guardTracingLine, pauseCue, unlockLine } from './traceGuardCopy'
 import { sideFitMode, sideFitModeTitle } from './traceMode'
 import { unitToFrame, uprightPage } from './uprightGeometry'
 import { useFitReport } from './useFitReport'
@@ -106,6 +112,32 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const [confirming, setConfirming] = useState<Confirming>(notConfirming)
   const [pageFinder] = useState(() => Platform.OS === 'ios' && hasTraceBuddyPageFinder())
   const focused = useIsFocused()
+  // Who may change the trace (#118, traceGuard.ts). Set in the handler that changes it, with child mode armed or
+  // disarmed in the same step, so nothing unprotected shows for a frame. The ref answers handlers that run before the
+  // next render.
+  const [guard, setGuard] = useState<TraceGuard>('open')
+  const guardNow = useRef<TraceGuard>('open')
+  // Close, Back or a swipe was refused while locked: say how to unlock.
+  const [blocked, setBlocked] = useState(false)
+  const [owner] = useState(() => ({}))
+  const setChildMode = useChildModeGuard(owner, childMode(guard), useCallback(() => setBlocked(true), []), false)
+  const moveGuard = useCallback((event: GuardEvent) => {
+    const before = guardNow.current
+    const next = guardAfter(before, event)
+    if (next === before) return
+    guardNow.current = next
+    if (childMode(next) !== childMode(before)) setChildMode(childMode(next))
+    setBlocked(false)
+    setGuard(next)
+  }, [setChildMode])
+  const interrupt = useCallback(() => moveGuard({ type: 'interrupt' }), [moveGuard])
+  // A call, Control Center, the Home screen or a lock of the phone: the picture can't be trusted while it was away.
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (state) => { if (state !== 'active') interrupt() })
+    return () => subscription.remove()
+  }, [interrupt])
+  const guarded = childMode(guard)
+  const reviewing = guard === 'review'
   // Navigation happens at most once, and never after the screen is gone: a clear that finishes after Back must not take
   // the family away from wherever they are now.
   const mounted = useRef(false)
@@ -145,13 +177,15 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   }, [camera.camera, report, sideways, standIn, view])
 
   // Only the research position looks for the page; anything else is deferred to marking the corners (#117).
-  const deferred = deferral({
-    device: Platform.OS === 'ios' && Platform.isPad ? 'tablet' : 'phone', size: draft.size, orientation: draft.orientation, view: draft.view,
-    aspect: seen ? seen.optics.aspect : null, finder: standIn || pageFinder,
-  })
+  const position = {
+    device: Platform.OS === 'ios' && Platform.isPad ? 'tablet' as const : 'phone' as const, size: draft.size, orientation: draft.orientation, view: draft.view,
+    aspect: seen ? seen.optics.aspect : null,
+  }
+  const deferred = deferral({ ...position, finder: standIn || pageFinder })
   const finds = deferred === null
   const finding = step === 'find'
-  const page = usePageCheck({ looking: finding && finds && focused && !leaving && (standIn || camera.camera === 'live'), standIn, view: seen?.optics ?? null, hand: draft.hand })
+  // Nobody looks for the page behind a protected pause: only a grown-up's Unlock starts a look.
+  const page = usePageCheck({ looking: finding && finds && focused && !leaving && !guarded && (standIn || camera.camera === 'live'), standIn, view: seen?.optics ?? null, hand: draft.hand })
   // The look stopped (Back, Cancel, leaving the step, resigning, the background): what was ticked for it goes too.
   if (page.findPage === null && confirming !== notConfirming) setConfirming(notConfirming)
   const sighted = pageFinding(page.check, { now: page.now(), turn: seen?.optics.turn })
@@ -175,6 +209,15 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const { status, onUprightState, retry } = useUpright(draft.view === 'upright' && Boolean(fitted) && focused, standIn)
   const uprightOn = status === 'waiting' || status === 'showing'
   const shownView: PageView = uprightOn ? 'upright' : 'angled'
+  // The camera stopped, permission went, another screen covers this one, the device turned, the upright page failed (the
+  // Angled picture would take its place), or the fit went back to be checked: the Fish may no longer sit on the paper.
+  // Tracing pauses, and only a grown-up's Unlock goes on from there. It stays paused when the reason goes. The ref may
+  // still say tracing: every handler treats tracing and paused alike, and Pause or an interruption from either ends in
+  // the same pause.
+  if (guard === 'tracing' && interrupted({
+    step: draft.step, focused, cameraOn: camera.granted && camera.access !== 'unavailable', turn: seen?.optics.turn, fitTurn: draft.turn,
+    uprightFailed: draft.view === 'upright' && status === 'failed',
+  })) setGuard(guardAfter(guard, { type: 'interrupt' }))
   const topInset = beside ? insets.top : 0
   const bottomInset = beside ? insets.bottom : 0
   const uprightRect = useMemo(
@@ -186,13 +229,16 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     const transform = uprightOn && fitted ? unitToFrame(fitted) : null
     return transform && turn ? { ...uprightRect, transform, turn } : null
   }, [fitted, turn, uprightOn, uprightRect])
-  const frozen = paused && step === 'trace'
+  const frozen = (paused && step === 'trace') || hidesGuide(guard)
   const announced = toggled?.step === step && fitted ? toggled.view : null
   useSpoken(announced === 'upright' && status === 'showing' ? 'Showing the upright page' : announced === 'angled' && status === 'off' ? 'Showing the angled view' : null)
 
   const { change, checked, discard, away } = fit
   /** Where the picture is and which way the device is turned, from the native camera. */
   const cameraFrame = (frame: NativeCameraFrame) => {
+    // Locked, a frame changes nothing but where the picture is: a turn pauses tracing (interrupted), and the fit waits
+    // for the grown-up's Unlock to be checked again.
+    if (childMode(guardNow.current)) return onCameraFrame(frame)
     // Turned while paused: the paused picture can't stay, and a live one never takes its place unasked. The fit is
     // checked again, as when the camera is lost, and the turned notice says what to do.
     if (frozen && draft.corners.length > 0 && frame.turn !== draft.turn) {
@@ -208,7 +254,15 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   }, [change])
 
   const back = useCallback(() => {
+    // Locked: Back is refused, as Close and the swipes are.
+    if (childMode(guardNow.current)) return setBlocked(true)
     if (leaving) return leaveOnce()
+    // Reviewing after Unlock: Back is the way back to the pause.
+    if (guardNow.current === 'review') {
+      setDrag(null)
+      setRefused(null)
+      return moveGuard({ type: 'backToPause' })
+    }
     setDrag(null)
     setPaused(false)
     setRefused(null)
@@ -218,7 +272,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     const before = previousStep(step === 'camera' ? 'find' : draft.step, finds)
     if (before) update({ ...draft, step: before })
     else leaveOnce()
-  }, [draft, finds, leaveOnce, leaving, step, update])
+  }, [draft, finds, leaveOnce, leaving, moveGuard, step, update])
 
   useEffect(() => {
     const subscription = BackHandler.addEventListener('hardwareBackPress', () => {
@@ -239,6 +293,13 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const chooseView = (next: PageView) => {
     setToggled({ view: next, step })
     if (next === 'upright') retry()
+    // Upright while tracing unlocked (the Angled fallback after the upright page failed, or Angled chosen by hand) would
+    // be the qualified position without the lock. It goes back to the grown-up's check, whose Looks right locks it.
+    // After a failure the fit's view is still Upright, so what shows is what counts.
+    if (next === 'upright' && shownView !== 'upright' && draft.step === 'trace' && guardNow.current === 'open' && protects({ ...position, view: 'upright' })) {
+      setPaused(false)
+      return update({ ...setView(draft, next), step: 'confirm' })
+    }
     if (next !== draft.view) update(setView(draft, next))
   }
   /** Use this page: only the sheet found now, all four ticked for it. */
@@ -259,6 +320,8 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     if (leaving) return
     setDrag(null)
     setPaused(false)
+    // Another way to draw: coming back is an ordinary check, not a review of a pause.
+    moveGuard({ type: 'leave' })
     away()
     router.navigate({ pathname: '/paper/[id]', params: fish })
   }
@@ -294,6 +357,33 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
       setRetryingLeave(false)
       if (cleared && then === 'leave') leaveOnce()
     })
+  }
+  /** Looks right. At the qualified position tracing locks (#118): from here on only Pause and Unlock. */
+  const startTracing = () => {
+    // A Looks right left over from before the pause: only the grown-up's Unlock goes on from a protected pause.
+    if (childMode(guardNow.current)) return
+    checked()
+    setPaused(false)
+    update({ ...draft, step: 'trace' })
+    // What shows is what counts: with the upright page failed, the Angled picture isn't the qualified position.
+    moveGuard({ type: 'trace', protects: protects({ ...position, view: shownView }) })
+  }
+  /** The grown-up's deliberate Unlock: a fresh look at the fit, never tracing again by itself. */
+  const unlock = () => {
+    if (!childMode(guardNow.current)) return
+    setDrag(null)
+    setPaused(false)
+    setRefused(null)
+    moveGuard({ type: 'unlock' })
+    // The fit is checked again, and a found page is looked for again (checkAgain). Hand, fade, view and size stay.
+    away()
+  }
+  const pauseAgain = () => {
+    // Cancel or Done is clearing the fit: the screen is about to go, and child mode would hold it here.
+    if (leaving || clearingNow.current) return
+    setDrag(null)
+    setRefused(null)
+    moveGuard({ type: 'backToPause' })
   }
   const cancel = () => {
     if (clearingNow.current) return
@@ -337,7 +427,8 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
     return { x: drag.at.x, y: drag.at.y, centerX: center.x, centerY: center.y, radius: loupe.radius, zoom: loupe.zoom }
   })() : null
 
-  if (!cameraStep) {
+  // Locked, the camera layout stays whatever happens to the camera, its permission or the fit's step.
+  if (!cameraStep && !guarded) {
     return (
       <View style={styles.page}>
         {step === 'sheet' ? (
@@ -370,7 +461,10 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
                 {camera.access === 'denied'
                   ? <Action label="Open Settings" onPress={camera.openSettings} />
                   : <Action label="Turn on camera" onPress={camera.retry} />}
-                <Action label="Draw on the screen instead" quiet onPress={() => router.push({ pathname: '/draw/[id]', params: fish })} />
+                <Action label="Draw on the screen instead" quiet onPress={() => {
+                  moveGuard({ type: 'leave' })
+                  router.push({ pathname: '/draw/[id]', params: fish })
+                }} />
               </>
             )}>
             <View style={styles.art}><CameraArt width={artWidth} /></View>
@@ -394,7 +488,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
       <StatusBar style="light" animated />
       <FitCamera view={view} origin={{ x: beside ? insets.left : 0, y: beside ? 0 : insets.top }} seen={seen} standIn={standIn} draft={draft}
         outlines={outlines} flagged={flagged} drag={drag} found={placement && nearFar ? { corners: placement.corners, ...nearFar } : null} upright={uprightOn ? { page: uprightRect, showing: status === 'showing' } : null} paused={frozen} topInset={topInset}
-        onDrag={setDrag} onCorner={placeCorner}>
+        onDrag={setDrag} onCorner={placeCorner} cover={hidesGuide(guard) ? <PauseCue view={view} fontScale={window.fontScale} topInset={topInset} /> : undefined}>
         {!standIn && camera.cameraOn ? (
           <PaperCamera
             native
@@ -407,6 +501,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             onBlocked={ignore}
             onCameraLost={() => {
               setDrag(null)
+              if (childMode(guardNow.current)) return interrupt()
               // The paused picture is gone, and a live one can't take its place unasked: check the fit first.
               if (!frozen) return
               setPaused(false)
@@ -420,11 +515,28 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             }}
           />
         ) : null}
-        {!seen && !cameraFailed ? <View style={styles.waiting}><Text style={styles.onCamera}>Starting the camera…</Text></View> : null}
-        {status === 'waiting' ? <View style={styles.waiting}><Text style={styles.onCamera}>Getting the upright page ready…</Text></View> : null}
+        {/* Behind the pause these would still reach VoiceOver. */}
+        {!seen && !cameraFailed && !hidesGuide(guard) ? <View style={styles.waiting}><Text style={styles.onCamera}>Starting the camera…</Text></View> : null}
+        {status === 'waiting' && !hidesGuide(guard) ? <View style={styles.waiting}><Text style={styles.onCamera}>Getting the upright page ready…</Text></View> : null}
       </FitCamera>
       <View style={{ width: panel.width, height: panel.height }}>
-        {leaving && ((fit.clearFailed && !clearing) || retryingLeave) ? (
+        {guard === 'tracing' ? (
+          <Panel title={sideFitModeTitle[sideFitMode(draft, { current: false })]} largeText={largeText} actionsFirst padding={padding}
+            footer={(
+              <>
+                <Action label="Pause" onPress={() => moveGuard({ type: 'pause' })} />
+                <LockBadge onUnlock={unlock} unlockLine={unlockLine} />
+              </>
+            )}>
+            {blocked ? <Text>{guardBlocked}</Text> : null}
+            <Text>{guardTracingLine}</Text>
+          </Panel>
+        ) : guard === 'paused' ? (
+          <Panel title={guardPausedTitle} spoken={pauseCue} largeText={largeText} actionsFirst padding={padding} footer={<LockBadge onUnlock={unlock} unlockLine={unlockLine} />}>
+            {blocked ? <Text>{guardBlocked}</Text> : null}
+            <Text>{guardPausedLine}</Text>
+          </Panel>
+        ) : leaving && ((fit.clearFailed && !clearing) || retryingLeave) ? (
           <Panel title="This fit wasn’t cleared" onBack={leaveOnce} largeText={largeText} padding={padding}
             footer={<Action label="Try again" disabled={clearing} onPress={() => {
               if (clearingNow.current) return
@@ -435,7 +547,18 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
           </Panel>
         ) : cameraFailed ? (
           <Panel title="The camera didn’t start" onBack={back} largeText={largeText} padding={padding}
-            footer={<Action label="Try again" onPress={camera.retry} />}>
+            footer={(
+              <>
+                <Action label="Try again" onPress={camera.retry} />
+                {/* After Unlock the grown-up can always get out, even if the camera never comes back. */}
+                {reviewing ? (
+                  <>
+                    {fromAbove}
+                    <Action label="Cancel" quiet disabled={clearing} onPress={cancel} />
+                  </>
+                ) : null}
+              </>
+            )}>
             <Text>Close other camera apps and try again.{next > 0 ? ' Your corners are still here.' : ''}</Text>
           </Panel>
         ) : step === 'find' ? (
@@ -444,6 +567,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
               <>
                 {finds ? <Action label="Use this page" disabled={!placement || !allTicked(ticked) || clearing} onPress={acceptPage} /> : null}
                 <Action label="Mark the corners myself" quiet={finds} onPress={() => update(markByHand(draft, placement))} />
+                {reviewing ? <Action label={backToPause} quiet disabled={clearing || leaving} onPress={pauseAgain} /> : null}
                 <Action label="Cancel" quiet disabled={clearing} onPress={cancel} />
               </>
             )}>
@@ -472,6 +596,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
                 {good ? <Action label="Next" onPress={() => update({ ...draft, step: 'confirm' })} /> : null}
                 <Action label="Undo" quiet disabled={next === 0} onPress={() => update(undoCorner(draft))} />
                 {fit.returning || problem?.reason === 'turned' || (problem && next === 4) ? <Action label="Refit" quiet onPress={startRefit} /> : null}
+                {reviewing ? <Action label={backToPause} quiet disabled={clearing || leaving} onPress={pauseAgain} /> : null}
                 <Action label="Cancel" quiet disabled={clearing} onPress={cancel} />
               </>
             )}>
@@ -497,8 +622,9 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
           <Panel title={fit.returning ? 'Is the Fish still on the paper?' : 'Is the Fish on the paper?'} onBack={back} largeText={largeText} padding={padding}
             footer={(
               <>
-                <Action label="Looks right" disabled={!good || !outlines || !pictureReady} onPress={() => { checked(); setPaused(false); update({ ...draft, step: 'trace' }) }} />
+                <Action label="Looks right" disabled={!good || !outlines || !pictureReady} onPress={startTracing} />
                 <Action label="Refit" quiet onPress={startRefit} />
+                {reviewing ? <Action label={backToPause} quiet disabled={clearing || leaving} onPress={pauseAgain} /> : null}
                 <Action label="Cancel" quiet disabled={clearing} onPress={cancel} />
               </>
             )}>

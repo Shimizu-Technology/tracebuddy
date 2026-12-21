@@ -18,8 +18,11 @@ guardRoutingQueue(routingQueue as unknown as RoutingQueue, childModeState.isActi
  * navigation is refused at its source from then on, see childModeNavigation.ts) and the swipe-back gestures
  * are turned off in the same commit as the lock. Nothing may then remove the screen (swipe, back, a parent
  * dismiss) until a grown-up unlocks. System links are ignored app-wide while locked (app/+native-intent.tsx).
+ *
+ * `swipesWhenOpen`: whether this screen's own swipe-back works outside child mode. A screen that never allows it (the
+ * side fit, #118) keeps it off after Unlock too.
  */
-export function useChildModeGuard(owner: object, locked: boolean, onBlocked: () => void) {
+export function useChildModeGuard(owner: object, locked: boolean, onBlocked: () => void, swipesWhenOpen = true) {
   const navigation = useNavigation()
   const blocked = useRef(onBlocked)
   useEffect(() => { blocked.current = onBlocked }, [onBlocked])
@@ -29,9 +32,9 @@ export function useChildModeGuard(owner: object, locked: boolean, onBlocked: () 
 
   const setChildMode = useCallback((active: boolean) => {
     childModeState.set(owner, active)
-    navigation.setOptions({ gestureEnabled: !active })
+    navigation.setOptions({ gestureEnabled: !active && swipesWhenOpen })
     navigation.getParent()?.setOptions({ gestureEnabled: !active })
-  }, [navigation, owner])
+  }, [navigation, owner, swipesWhenOpen])
 
   useEffect(() => {
     // Registered from mount and reading the flag, so they guard from the moment child mode starts.
