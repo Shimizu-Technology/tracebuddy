@@ -86,7 +86,7 @@ export async function saveNewDrawing(session: SavedPracticeSession) {
 }
 
 export { drawingCopy, hasDrawingContent, hasDrawingMarks, isUntouchedBlankDrawing, isUntouchedDraft, isUntouchedPaperCopy, isWorthKeeping, newDrawing, nextEditTime } from './drawingSession'
-export { drawingSignature, isLibraryReplayRepairError, openDrawingLease, registerOpenDrawing } from './previousWork'
+export { drawingSignature, isLibraryReplayRepairError, isTransientRecentlyDeletedReadError, openDrawingLease, registerOpenDrawing } from './previousWork'
 export type { DrawingLease } from './previousWork'
 export type { RecentlyDeletedItem, RecoverOutcome, RemoveDeletedTarget } from './recentlyDeleted'
 

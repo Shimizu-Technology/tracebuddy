@@ -467,6 +467,12 @@ await check('Start over in More clears only the page that was read, and only whi
   assert.deepEqual([approval.page === page, approval.isCurrent === isCurrent], [true, true])
   screen.outcome = 'edited'
   assert.equal(await target.remove(isCurrent), 'changed')
+  screen.outcome = 'retry'
+  assert.equal(await target.remove(isCurrent), 'failed', 'a one-off read failure does not close Start over as done')
+  screen.outcome = 'full'
+  assert.equal(await target.remove(isCurrent), 'full')
+  screen.outcome = 'failed'
+  assert.equal(await target.remove(isCurrent), 'failed')
 })
 
 /** The real More sheet over what the screen gave it. */

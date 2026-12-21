@@ -290,16 +290,18 @@ function LessonPlayer({ lesson, data }: { lesson: DrawingLesson; data: OpenLesso
 
   function drawAgain() {
     // A failed restart says so and offers no Try again: a save retry never repeats it.
+    let retryable = false
     void transact(async () => {
       await canvas.current?.hold()
       const outcome = await clear((lease, isCurrent) => restartSavedLesson(lesson, lease, isCurrent))
+      if (outcome === 'retry') { retryable = true; return 'failed' }
       if (outcome !== 'cleared') return outcome === 'full' || outcome === 'edited' ? 'failed' : outcome
       setRoom({ width: 0, height: 0 })
       setReplay((value) => value + 1)
       setStep(0)
       setPhase('lesson')
       return 'saved'
-    }, alertStartOverFailure)
+    }, () => alertStartOverFailure(retryable))
   }
 
   /**
