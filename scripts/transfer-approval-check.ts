@@ -487,6 +487,8 @@ await round2('Grown-ups shows exactly the privacy notes this build can back, onl
   for (const { reef, paper, native, extra } of cases) {
     const label = `reef ${reef}, paper ${paper}, ${native}`
     const runtime = createHookRuntime()
+    let transfer = { finishing: false, restoring: false, sheet: null }
+    let clearPhase: 'ready' | 'clearing' = 'ready'
     const { useClearConfirmation } = loadHookModule<typeof import('../mobile/src/features/home/useClearConfirmation')>('mobile/src/features/home/useClearConfirmation.ts', stubbedModules({
       react: runtime.React, 'react/jsx-runtime': jsxRuntime,
       'react-native': { AppState: { currentState: 'active', addEventListener: () => ({ remove() {} }) } },
@@ -498,14 +500,14 @@ await round2('Grown-ups shows exactly the privacy notes this build can back, onl
       'react-native': { StyleSheet: { create: (styles: unknown) => styles }, Platform: { OS: 'ios' },
         useWindowDimensions: () => ({ width: 390, height: 844 }) },
       '../../data/artistLevel': { readArtistLevel: async () => null },
-      '../../data/localClear': { localClearState: () => ({ phase: 'ready' }), runLocalClear: async () => undefined },
-      './ClearLocalWork': { ClearLocalWork: 'ClearLocalWork' },
+      '../../data/localClear': { localClearState: () => ({ phase: clearPhase }), runLocalClear: async () => undefined },
+      './ClearLocalWork': { ClearLocalWork: 'ClearLocalWork', LocalClearProgress: 'LocalClearProgress' },
       './privacyNotes': privacyNotes,
       '../../devKit': { reefEnabled: reef, reefPaperEnabled: reef && paper },
       '../reef/LegacyReefRepair': { LegacyReefRepair: 'LegacyReefRepair' },
       '../reef/paperReviewNative': loadPaperReviewNative(native),
       './useClearConfirmation': { useClearConfirmation },
-      '../transfers/useNativeTransfer': { useNativeTransfer: () => ({ finishing: false, restoring: false, sheet: null }), transferHold: () => ({}) },
+      '../transfers/useNativeTransfer': { useNativeTransfer: () => transfer, transferHold: () => ({}) },
       '../../ui/theme': { theme: { colors: {}, space: {}, sample: {} } },
     }))
     try {
@@ -517,6 +519,19 @@ await round2('Grown-ups shows exactly the privacy notes this build can back, onl
       assert.deepEqual(renderedPrivacyNotes(runtime.render(GrownUpsScreen)), [...expectedPrivacyNotes, ...extra], label)
       assert.equal(elements(runtime.render(GrownUpsScreen)).some(({ type }) => type === 'LegacyReefRepair'), reef,
         'only an unlocked, reef-enabled grown-up can access the repair')
+      if (reef) {
+        const repair = () => elements(runtime.render(GrownUpsScreen)).find(({ type }) => type === 'LegacyReefRepair')
+        assert.equal(repair()?.props.disabled, false)
+        transfer = { ...transfer, finishing: true }
+        assert.equal(repair()?.props.disabled, true, 'a finishing transfer disables reef reset')
+        transfer = { ...transfer, finishing: false, restoring: true }
+        assert.equal(repair()?.props.disabled, true, 'a running restore disables reef reset')
+        transfer = { ...transfer, restoring: false }
+        clearPhase = 'clearing'
+        assert.equal(repair(), undefined, 'the reef reset cannot be used during Clear all')
+        clearPhase = 'ready'
+        assert.equal(repair()?.props.disabled, false, 'the reef reset is available again after Clear all settles')
+      }
     } finally {
       runtime.unmount()
     }

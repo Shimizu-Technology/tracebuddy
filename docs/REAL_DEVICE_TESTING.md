@@ -473,6 +473,10 @@ When logging real-device issues, capture:
 - Expected result.
 - Actual result.
 
+## Reef fish updates (#211)
+
+- With VoiceOver and large text in portrait and landscape, send a drawing to the reef, edit it in My drawings, then open the reef. Verify that VoiceOver announces the Update question once after loading and reaches Update, Keep the old one, and Cancel in that order. Choose Cancel and reopen the reef. Check that the approved fish is still there and the question stays closed.
+
 ## Reef paper postcards (#129)
 
 **Status: device acceptance pending.** The private iOS path needs both reef flags. Keep both flags off for release.

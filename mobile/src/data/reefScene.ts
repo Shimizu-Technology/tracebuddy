@@ -32,8 +32,8 @@ export async function readReefScene(): Promise<Scene> {
     if (!scene.slots.some((friend) => friend?.recoveryKey)) return scene
     return await previousWorkStorage.queuePreviousWorkWrite(async () => {
       try {
-        const edited = await previousWorkStorage.reconcileReefInQueue()
-        return { ...parseScene(await readLocalSettingInQueue(reefSceneKey)), edited }
+        await previousWorkStorage.reconcileReefInQueue()
+        return parseScene(await readLocalSettingInQueue(reefSceneKey))
       } catch {
         return { ...parseScene(await readLocalSettingInQueue(reefSceneKey)), unreadable: true }
       }
@@ -47,7 +47,7 @@ export function sameReefSlots(left: ReefSlots, right: ReefSlots) {
   return reefSlotIndexes.every((slot) => {
     const a = left[slot]
     const b = right[slot]
-    return a && b ? matchesReefSource(a, b) && a.noticed === b.noticed && a.recoveryKey === b.recoveryKey
+    return a && b ? matchesReefSource(a, b) && a.noticed === b.noticed && a.recoveryKey === b.recoveryKey && a.removing === b.removing
       && a.postcard?.id === b.postcard?.id && a.postcard?.checksum === b.postcard?.checksum
       && JSON.stringify(a.snapshot) === JSON.stringify(b.snapshot) : a === b
   })
