@@ -1,4 +1,5 @@
 import { familyActivities, guidedLessons, normalizeDrawingPreferences, normalizeLearningProgress, normalizeTraceAlignment } from '../../../shared'
+import type { PersistedRestoreReceipt } from '../../../shared/transferApproval'
 import { makeNativeModePreference, normalizeModePreference } from '../../finishFindModel'
 import type { NativeTraceMode } from '../../finishFindModel'
 import { selectedFamilyActivity } from '../../nativeSafetyModel'
@@ -54,4 +55,30 @@ export function parseModePreference(raw: string | null, arSupported: boolean) {
 
 export function serializeModePreference(surface: NativeTraceMode) {
   return JSON.stringify(makeNativeModePreference(surface))
+}
+
+export type StoredPendingRestoreReceipt = PersistedRestoreReceipt & { generation?: string }
+
+export function parsePendingRestoreReceipt(raw: string | null): StoredPendingRestoreReceipt | null {
+  if (!raw) return null
+  try {
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+    const { version, scope, title, detail, generation } = parsed as Record<string, unknown>
+    if (version !== 1
+      || typeof scope !== 'string' || scope.length === 0 || scope.length > 128
+      || typeof title !== 'string' || title.length === 0 || title.length > 256
+      || typeof detail !== 'string' || detail.length === 0 || detail.length > 4096
+      || (generation !== undefined && (typeof generation !== 'string' || generation.length === 0 || generation.length > 128))) return null
+    return { scope, receipt: { title, detail }, ...(generation !== undefined ? { generation } : {}) }
+  } catch {
+    return null
+  }
+}
+
+export function serializePendingRestoreReceipt({ scope, receipt, generation }: StoredPendingRestoreReceipt) {
+  return JSON.stringify({
+    version: 1, scope, title: receipt.title, detail: receipt.detail,
+    ...(generation !== undefined ? { generation } : {}),
+  })
 }

@@ -3,6 +3,7 @@ import * as FileSystem from 'expo-file-system/legacy'
 import { Image } from 'expo-image'
 import { AppState, Platform } from 'react-native'
 
+import type { PersistedRestoreReceipt } from '../../../shared/transferApproval'
 import { paperReviewModule } from '../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
 import { clearNativeTemporaryFiles } from '../../modules/tracebuddy-actions/src/TraceBuddyActions'
 import { createOperationQueue, writeIfCurrent } from '../../practiceOperations'
@@ -12,11 +13,12 @@ import { createDrawingToolPreference } from './drawingToolPreferences'
 import { createArtFavoritePreference } from './favoritePreference'
 import { createLibraryReplayStore, LibraryReplayRepairError, libraryReplayFolder } from './libraryReplay'
 import { localWorkAllowed, notifyLocalClearDeleting } from './localClearAdmission'
-import { drawingImageFolders, drawingImagePath, rebasePracticeImageUri } from './practiceSource'
+import { parsePendingRestoreReceipt, serializePendingRestoreReceipt } from './localSettings'
+import { createPracticeSessionId, drawingImageFolders, drawingImagePath, rebasePracticeImageUri } from './practiceSource'
 import { createPreviousWorkStorage } from './previousWork'
 import type { DeletedPhotoFiles } from './recentlyDeleted'
 import { createReefScenePersistence } from './reefScenePersistence'
-import { localSettingKeys, reefSceneKey } from './storageKeys'
+import { localSettingKeys, pendingRestoreReceiptKey, reefSceneKey } from './storageKeys'
 import type { LocalSettingKey } from './storageKeys'
 
 const directory = FileSystem.documentDirectory && `${FileSystem.documentDirectory}${drawingRecordFolder}/`
@@ -317,6 +319,95 @@ export async function writeLocalSettingInQueue(key: LocalSettingKey, value: stri
   // The screen can close while the marker lookup is pending. Recheck just before handing off the value.
   return key === reefSceneKey ? reefSceneStorage.write(value, isCurrent, postcardRequest)
     : writeIfCurrent(isCurrent, () => AsyncStorage.setItem(key, value))
+}
+
+export function removeLocalSetting(key: LocalSettingKey, isCurrent: OperationGuard = () => true) {
+  return queueSettingsOperation(async () => isCurrent() && removeLocalSettingInQueue(key, isCurrent))
+}
+
+export async function removeLocalSettingInQueue(key: LocalSettingKey, isCurrent: OperationGuard = () => true) {
+  const held = await settingsHold()
+  if (held) throw held
+  return writeIfCurrent(isCurrent, () => AsyncStorage.removeItem(key))
+}
+
+// Bound to a token under tracebuddy-replay/staging/ so an older build's Clear all (which removes staging/
+// but does not know pendingRestoreReceiptKey) invalidates any pre-clear receipt, and closing/superseding
+// removes both the epoch token and the AsyncStorage key so a single-store removal failure cannot replay it.
+const restoreReceiptEpochDirectory = replayDirectory && `${replayDirectory}staging/restore-receipt/`
+const restoreReceiptEpochFile = restoreReceiptEpochDirectory && `${restoreReceiptEpochDirectory}epoch.txt`
+
+async function readRestoreReceiptEpochInQueue() {
+  if (!restoreReceiptEpochFile) return null
+  const info = await FileSystem.getInfoAsync(restoreReceiptEpochFile)
+  if (!info.exists || info.isDirectory) return null
+  const value = (await FileSystem.readAsStringAsync(restoreReceiptEpochFile)).trim()
+  return value.length > 0 && value.length <= 128 ? value : null
+}
+
+async function ensureRestoreReceiptEpochInQueue() {
+  if (!restoreReceiptEpochDirectory || !restoreReceiptEpochFile) return undefined
+  const existing = await readRestoreReceiptEpochInQueue()
+  if (existing) return existing
+  const next = createPracticeSessionId()
+  await FileSystem.makeDirectoryAsync(restoreReceiptEpochDirectory, { intermediates: true })
+  await FileSystem.writeAsStringAsync(restoreReceiptEpochFile, next)
+  return next
+}
+
+export function readPendingRestoreReceipt(isCurrent: OperationGuard = () => true): Promise<PersistedRestoreReceipt | null> {
+  return queueSettingsOperation(async () => {
+    const raw = await readLocalSettingInQueue(pendingRestoreReceiptKey)
+    if (raw === null) return null
+    const parsed = parsePendingRestoreReceipt(raw)
+    if (!parsed) {
+      if (isCurrent()) await AsyncStorage.removeItem(pendingRestoreReceiptKey).catch(() => undefined)
+      return null
+    }
+    if (restoreReceiptEpochFile) {
+      const epoch = await readRestoreReceiptEpochInQueue()
+      if (!epoch || parsed.generation !== epoch) {
+        if (isCurrent()) await AsyncStorage.removeItem(pendingRestoreReceiptKey).catch(() => undefined)
+        return null
+      }
+    }
+    return { scope: parsed.scope, receipt: parsed.receipt }
+  })
+}
+
+export function writePendingRestoreReceipt(entry: PersistedRestoreReceipt, isCurrent: OperationGuard = () => true): Promise<boolean> {
+  return queueSettingsOperation(async () => {
+    const held = await settingsHold()
+    if (held) throw held
+    if (!isCurrent()) return false
+    const generation = await ensureRestoreReceiptEpochInQueue()
+    if (!isCurrent()) return false
+    return writeLocalSettingInQueue(pendingRestoreReceiptKey, serializePendingRestoreReceipt({ ...entry, generation }), isCurrent)
+  })
+}
+
+export function clearPendingRestoreReceipt(isCurrent: OperationGuard = () => true): Promise<boolean> {
+  return queueSettingsOperation(async () => {
+    const held = await settingsHold()
+    if (held) throw held
+    if (!isCurrent()) return false
+    let failure: unknown
+    if (restoreReceiptEpochFile) {
+      try {
+        await FileSystem.deleteAsync(restoreReceiptEpochFile, { idempotent: true })
+      } catch (error) {
+        failure = error
+      }
+    }
+    if (!isCurrent()) return false
+    try {
+      await AsyncStorage.removeItem(pendingRestoreReceiptKey)
+    } catch (error) {
+      failure ??= error
+    }
+    if (failure !== undefined) throw failure
+    return true
+  })
 }
 
 /** Reading favorites can migrate them (a write), so they take the same admission as every other setting. */

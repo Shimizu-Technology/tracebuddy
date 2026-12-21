@@ -3,7 +3,7 @@ import type { LearningProgress } from '../../../shared'
 import { drawingLessonById } from '../../../shared/lessons/drawingLessons'
 import { lessonForSession } from '../features/learn/lessonPractice'
 import { undatedDrawingTime, type SavedPracticeSession } from '../../practiceStorageModel'
-import { isUntouchedDraft } from './paperCopyIdentity'
+import { isPaperCopy, isUntouchedDraft } from './paperCopyIdentity'
 import { canUseDrawingRecordFile } from './drawingRecords'
 import { legacyFavoriteSubjects, mergeLegacyFavoriteSubjects } from './legacyFavoriteSubjects'
 import { isHistoricalLegacyPracticeSessionId } from './legacyPractice'
@@ -379,7 +379,11 @@ function stickerSlots({ stickers }: SavedPracticeSession) {
 /** Each image a drawing uses, by the place it has in the drawing. */
 function imageSlots(session: SavedPracticeSession) {
   const slots = new Map<string, { uri: string; kind: DrawingImageKind }>()
-  if (session.source.uploadedImage) slots.set('source', { uri: session.source.uploadedImage.uri, kind: 'drawing' })
+  // A decorated paper copy shares its photo with the paper keepsake in tracebuddy-keepsakes/ (which 2.0 rebases,
+  // backs up and sweeps alongside uploads/, and 1.x never deletes).
+  if (session.source.uploadedImage) {
+    slots.set('source', { uri: session.source.uploadedImage.uri, kind: isPaperCopy(session) ? 'keepsake' : 'drawing' })
+  }
   if (session.paperPhoto) slots.set('paper', { uri: session.paperPhoto.uri, kind: 'keepsake' })
   const names = stickerSlots(session)
   session.stickers.forEach((sticker, i) => {
@@ -522,12 +526,18 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
     if (newer) {
       // Unverified photo data never authorizes replacing a local photo that isn't known to be lost.
       const droppedPaperPhoto = Boolean(local?.paperPhoto && !drawing.paperPhoto)
+      // Only a known-readable local photo (!missingHere) is a permanent blocker; a slot in unknownHere may turn out
+      // lost on a clean retry, which would let the newer drawing restore.
+      const permanentlyBlocked = droppedPaperPhoto
+        || [...unreadable].some((slot) => !unknownIncoming.has(slot) && here.has(slot) && !missingHere.has(slot))
+      const blockedByUnknownLocal = [...unreadable].some((slot) => unknownHere.has(slot))
       const losesPhoto = Boolean(local && (droppedPaperPhoto
         || [...unreadable].some((slot) => here.has(slot) && !lostHere.has(slot))))
       if (losesPhoto) {
         return {
           outcome: 'skipped', session: null, newer: false, withoutPhoto: unreadable, unknownPhoto: unknownIncoming,
-          ...(droppedPaperPhoto ? { permanentSkip: true } : {}),
+          ...(permanentlyBlocked ? { permanentSkip: true } : {}),
+          ...(blockedByUnknownLocal ? { blockedByUnknownLocal: true } : {}),
         }
       }
       return { outcome: local ? 'updated' : 'added', session: withImages(drawing, uris), newer: true, withoutPhoto: unreadable, unknownPhoto: unknownIncoming }
@@ -547,13 +557,13 @@ export async function mergeDrawingBackup(whole: DrawingBackup, io: DrawingRestor
     return { outcome: 'updated', session: withImages(local, repairedUris), newer: false, withoutPhoto: missingHere, unknownPhoto: retryable }
   }
 
-  function report(drawing: SavedPracticeSession, id: string, { outcome, withoutPhoto, unknownPhoto, permanentSkip }: ReconciledDrawing) {
+  function report(drawing: SavedPracticeSession, id: string, { outcome, withoutPhoto, unknownPhoto, permanentSkip, blockedByUnknownLocal }: ReconciledDrawing) {
     const incoming = imageSlots(drawing)
     result[outcome] += 1
     if (outcome !== 'skipped' && withoutPhoto.size > 0) result.incomplete += 1
-    if ((outcome === 'skipped' || withoutPhoto.size > 0) && unknownPhoto.size > 0) {
+    if (!permanentSkip && (outcome === 'skipped' || withoutPhoto.size > 0) && (unknownPhoto.size > 0 || blockedByUnknownLocal)) {
       result.photoReadFailed = true
-      if (!permanentSkip && [...withoutPhoto].every((slot) => unknownPhoto.has(slot))) {
+      if (unknownPhoto.size > 0 && [...withoutPhoto].every((slot) => unknownPhoto.has(slot))) {
         result.retryablePhotos = (result.retryablePhotos ?? 0) + 1
       }
     }
