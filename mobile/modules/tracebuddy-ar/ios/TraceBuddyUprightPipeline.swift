@@ -66,7 +66,7 @@ final class TraceBuddyPassSlot: @unchecked Sendable {
 final class TraceBuddyUprightFeed: @unchecked Sendable {
   private let lock = NSLock()
   private var turn: AVCaptureVideoOrientation?
-  private var latest: TraceBuddyHeld<CVPixelBuffer>?
+  private var latest: (frame: TraceBuddyHeld<CVPixelBuffer>, turn: AVCaptureVideoOrientation)?
   private var scheduled = false
   private let deliver: @Sendable () -> Void
 
@@ -90,12 +90,13 @@ final class TraceBuddyUprightFeed: @unchecked Sendable {
     latest = nil
   }
 
-  func nextFrame() -> CVPixelBuffer? {
+  /// The waiting frame and the way it was turned when it came, so the pipeline can check it against the page's (#182).
+  func nextFrame() -> (frame: CVPixelBuffer, turn: AVCaptureVideoOrientation)? {
     lock.lock()
     defer { lock.unlock() }
     scheduled = false
     defer { latest = nil }
-    return latest?.value
+    return latest.map { ($0.frame.value, $0.turn) }
   }
 
   /// On the engine's frame queue.
@@ -109,7 +110,7 @@ final class TraceBuddyUprightFeed: @unchecked Sendable {
     lock.lock()
     defer { lock.unlock() }
     guard self.turn == turn else { return }
-    latest = TraceBuddyHeld(frame)
+    latest = (TraceBuddyHeld(frame), turn)
     guard !scheduled else { return }
     scheduled = true
     deliver()
@@ -133,6 +134,12 @@ enum TraceBuddyUprightEvent: Sendable, Equatable {
   case shown(ticket: Int)
   /// Passes keep failing: no drawable, or the GPU didn't draw.
   case failed(ticket: Int)
+}
+
+/// Whether a page leaving the screen keeps its last frame for when it comes back. Only a paused page that is still
+/// asked for and hasn't failed does: otherwise one camera buffer would stay held for nothing (#182).
+func traceBuddyUprightKeepsLast(frozen: Bool, visible: Bool, page: Bool, failed: Bool) -> Bool {
+  frozen && visible && page && !failed
 }
 
 /// Draws each camera frame the feed delivers, on its own serial queue (#115 review). The main thread only opens and closes
@@ -159,19 +166,25 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
   private var page: TraceBuddyUprightPage?
   private var turn = AVCaptureVideoOrientation.portrait
   private var lastAlive = DispatchTime.now()
+  /// Bumped by each `close`. A frame kept on the queue carries the one it was drawn in, so a cleanup that runs late
+  /// lets go only of frames from before its close, never a newer showing's (#182).
+  private var closes = 0
 
   // On the queue only.
   private var renderer: TraceBuddyUprightRenderer?
   /// The last frame drawn and the way it was turned: Pause keeps it, and a resized page is drawn again from it.
-  private var last: (picture: TraceBuddyUprightPicture, turn: AVCaptureVideoOrientation)?
+  private var last: (picture: TraceBuddyUprightPicture, turn: AVCaptureVideoOrientation, closes: Int)?
   private var failures = 0
   private var failing: Int?
   private var announced: Int?
-  private var redrawWanted = false
+  /// The kept frame was dropped while the GPU was busy, in the showing between this many closes and the next.
+  private var redrawWanted: Int?
   /// Frames let go because the GPU still had `framesInFlight` passes. For the checks.
   private(set) var dropped = 0
   /// Texture cache flushes. For the checks.
   private(set) var flushes = 0
+  /// Camera frames wrapped as Metal textures. For the checks.
+  private(set) var pictures = 0
 
   /// `queue` is the pipeline's own serial queue; `events` runs on it.
   init(target: TraceBuddyUprightTarget, queue: DispatchQueue, gate: TraceBuddyFrameGate = TraceBuddyFrameGate(slots: framesInFlight),
@@ -214,10 +227,13 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     lock.lock()
     open = false
     page = nil
+    let closing = closes
+    closes += 1
     lock.unlock()
     queue.async {
-      if !keepLast { self.last = nil }
-      self.redrawWanted = false
+      // A page shown again before this runs may already have drawn a frame: that one stays.
+      if !keepLast, let last = self.last, last.closes <= closing { self.last = nil }
+      if let wanted = self.redrawWanted, wanted <= closing { self.redrawWanted = nil }
       self.flush()
     }
   }
@@ -244,36 +260,55 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
 
   // MARK: On the queue
 
-  private func current() -> (page: TraceBuddyUprightPage, turn: AVCaptureVideoOrientation, ticket: Int)? {
+  private func current() -> (page: TraceBuddyUprightPage, turn: AVCaptureVideoOrientation, ticket: Int, closes: Int)? {
     lock.lock()
     defer { lock.unlock() }
     guard open, let page else { return nil }
-    return (page, turn, ticket)
+    return (page, turn, ticket, closes)
+  }
+
+  /// Whether `ticket` is the showing on screen now.
+  private func isCurrent(_ ticket: Int) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return open && self.ticket == ticket
   }
 
   private func drawNext() {
-    guard let frame = feed.nextFrame(), let now = current(), let renderer else { return }
-    guard let picture = renderer.picture(of: frame) else { return failed(now.ticket) }
-    last = (picture, now.turn)
-    redrawWanted = false
+    guard let next = feed.nextFrame(), let now = current(), let renderer else { return }
+    // Corners marked in a picture turned one way say nothing about a frame turned another (#182).
+    guard next.turn == now.turn else { return }
+    // Under GPU load or heat, frames are dropped here rather than waited for, before the frame is wrapped as a Metal
+    // texture: a dropped frame never holds a buffer from the camera's small pool in the cache (#182).
+    guard gate.enter() else {
+      dropped += 1
+      return
+    }
+    pictures += 1
+    guard let picture = renderer.picture(of: next.frame) else {
+      gate.leave()
+      return failed(now.ticket)
+    }
+    last = (picture, next.turn, now.closes)
+    redrawWanted = nil
     draw(picture, page: now.page, ticket: now.ticket)
   }
 
   private func drawLast() {
     guard let now = current(), let last, last.turn == now.turn else { return }
-    redrawWanted = false
+    // A kept frame dropped here is drawn again when a pass finishes.
+    guard gate.enter() else {
+      dropped += 1
+      redrawWanted = now.closes
+      return
+    }
+    redrawWanted = nil
     draw(last.picture, page: now.page, ticket: now.ticket)
   }
 
+  /// Runs holding one of the gate's slots, which it gives back if the pass isn't committed.
   private func draw(_ picture: TraceBuddyUprightPicture, page: TraceBuddyUprightPage, ticket: Int) {
-    guard let renderer else { return }
-    // Under GPU load or heat, frames are dropped here rather than waited for. A kept frame that has to be drawn again
-    // is drawn when a pass finishes.
-    guard gate.enter() else {
-      dropped += 1
-      if last?.picture === picture { redrawWanted = true }
-      return
-    }
+    guard let renderer else { return gate.leave() }
     // Lets go of textures for frames already drawn, every pass, so none pile up in the cache.
     defer { flush() }
     guard let into = target.nextTarget() else {
@@ -306,6 +341,10 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
   }
 
   private func finished(_ drew: Bool, ticket: Int) {
+    // The pass let go of its frame: flush now, above all for the last pass of a page already closed (#182).
+    flush()
+    // A pass from an earlier showing says nothing about this one's failures or stall clock (#182).
+    guard isCurrent(ticket) else { return }
     guard drew else { return failed(ticket) }
     failures = 0
     markAlive()
@@ -313,7 +352,7 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
       announced = ticket
       events(.shown(ticket: ticket))
     }
-    if redrawWanted { drawLast() }
+    if redrawWanted != nil { drawLast() }
   }
 
   private func flush() {

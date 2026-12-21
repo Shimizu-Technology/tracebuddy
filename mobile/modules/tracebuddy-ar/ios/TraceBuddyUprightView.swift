@@ -173,11 +173,12 @@ final class TraceBuddyUprightView: UIView {
     watch()
   }
 
-  private func leaveScreen() {
+  private func leaveScreen(failing: Bool = false) {
     showing += 1
     live = false
-    // Kept while paused, for the page coming back; let go once the camera's frames are gone.
-    pipeline.close(keepLast: frozen && visible)
+    // Kept while paused, for the page coming back; let go once the camera's frames are gone, and when no page is asked
+    // for or it failed (#182).
+    pipeline.close(keepLast: traceBuddyUprightKeepsLast(frozen: frozen, visible: visible, page: page != nil, failed: failing || state == .failed))
     isHidden = true
     cover.isHidden = false
   }
@@ -233,7 +234,7 @@ final class TraceBuddyUprightView: UIView {
   }
 
   private func fail() {
-    leaveScreen()
+    leaveScreen(failing: true)
     report(.failed)
   }
 
