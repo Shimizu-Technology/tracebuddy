@@ -69,7 +69,7 @@ final class TraceBuddyUprightFeed: @unchecked Sendable {
   private var turn: AVCaptureVideoOrientation?
   /// The showing that frames offered now belong to: the pipeline's close count, set as it closes (#182).
   private var owner = 0
-  private var latest: (frame: TraceBuddyHeld<CVPixelBuffer>, turn: AVCaptureVideoOrientation, owner: Int, captured: UInt64)?
+  private var latest: (frame: TraceBuddyHeld<CVPixelBuffer>, turn: AVCaptureVideoOrientation, owner: Int, captured: UInt64?)?
   private var scheduled = false
   private let deliver: @Sendable () -> Void
 
@@ -97,8 +97,8 @@ final class TraceBuddyUprightFeed: @unchecked Sendable {
 
   /// The waiting frame, the way it was turned when it came and the showing it came in, so the pipeline can check both
   /// against the page's (#182).
-  /// `captured`: when the camera took it, on the host clock in nanoseconds (#119).
-  func nextFrame() -> (frame: CVPixelBuffer, turn: AVCaptureVideoOrientation, owner: Int, captured: UInt64)? {
+  /// `captured`: when the camera took it, on the host clock in nanoseconds, or nil if that couldn't be read (#119).
+  func nextFrame() -> (frame: CVPixelBuffer, turn: AVCaptureVideoOrientation, owner: Int, captured: UInt64?)? {
     lock.lock()
     defer { lock.unlock() }
     scheduled = false
@@ -106,15 +106,16 @@ final class TraceBuddyUprightFeed: @unchecked Sendable {
     return latest.map { ($0.frame.value, $0.turn, $0.owner, $0.captured) }
   }
 
-  /// On the engine's frame queue.
-  func offer(_ sampleBuffer: CMSampleBuffer, turn: AVCaptureVideoOrientation) {
+  /// On the engine's frame queue. `clock`: the capture session's synchronization clock, which stamps its frames; the
+  /// stamp is converted from it to the host clock the screen's presentations use (#119 review).
+  func offer(_ sampleBuffer: CMSampleBuffer, turn: AVCaptureVideoOrientation, clock: AnyObject?) {
     guard let frame = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
-    let stamp = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-    offer(frame, turn: turn, captured: stamp.isValid ? UInt64(max(0, CMTimeGetSeconds(stamp)) * 1e9) : TraceBuddyUprightPipeline.hostNanos())
+    offer(frame, turn: turn, captured: TraceBuddyUprightPipeline.hostNanos(of: CMSampleBufferGetPresentationTimeStamp(sampleBuffer), on: clock))
   }
 
-  /// A newer frame replaces one not drawn yet, so none pile up.
-  func offer(_ frame: CVPixelBuffer, turn: AVCaptureVideoOrientation, captured: UInt64 = TraceBuddyUprightPipeline.hostNanos()) {
+  /// A newer frame replaces one not drawn yet, so none pile up. `captured`: nil when its time is unknown, which only
+  /// matters to following: such a frame is never shown with the Fish.
+  func offer(_ frame: CVPixelBuffer, turn: AVCaptureVideoOrientation, captured: UInt64? = nil) {
     lock.lock()
     defer { lock.unlock() }
     guard self.turn == turn else { return }
@@ -144,6 +145,9 @@ enum TraceBuddyUprightEvent: Sendable, Equatable {
   case failed(ticket: Int)
   /// Following the page (#119) changed for the run `session`: only changes are sent.
   case follow(session: Int, phase: TraceBuddyFollowPhase)
+  /// The Fish should have left the screen and no pass without it has reached the screen yet (a stuck display or no
+  /// drawable): cover the page until one does, rather than leave a Fish that isn't continuous any more (#119 review).
+  case veil(Bool)
 }
 
 /// Follow the sheet as it moves (#119): what the view asks for, from the grown-up's confirmed fit.
@@ -165,6 +169,17 @@ func traceBuddyUprightKeepsLast(frozen: Bool, visible: Bool, page: Bool, failed:
   frozen && visible && page && !failed
 }
 
+/// Who a followed pass (#119) belongs to: the showing it was drawn in, the way it was turned, the run, and how many
+/// passes without the Fish were drawn in that run before it. The screen's answer for it counts only while all of them
+/// are still current, as a finished pass counts only for the showing that drew it (#182).
+struct TraceBuddyFollowOwner: Equatable, Sendable {
+  let ticket: Int
+  let closes: Int
+  let turn: AVCaptureVideoOrientation
+  let session: Int
+  let generation: Int
+}
+
 /// Points in a pass the checks can wait on or hold (UprightPageCheck.swift). The app sets no probe.
 enum TraceBuddyUprightProbe: Sendable {
   /// On the queue, once a camera frame is taken from the feed and before it is checked against the page.
@@ -183,12 +198,17 @@ enum TraceBuddyUprightProbe: Sendable {
   case finished
   /// On the queue, once a followed frame (#119) has been judged, whatever the verdict.
   case followed
-  /// On the queue, once the screen's answer for a followed pair, or a deadline, has been judged.
+  /// On the follow queue, once the screen's answer for a followed pair, or a deadline, has been judged.
   case followTimed
+  /// On the follow queue, once the screen's answer for a pass without the Fish has been heard.
+  case screened
 }
 
 /// Draws each camera frame the feed delivers, on its own serial queue (#115 review). The main thread only opens and closes
 /// it: after `close` returns, no further pass is committed, so nothing reaches the GPU once the app is leaving.
+///
+/// Following the page (#119) keeps its rules (TraceBuddyFollowJudge) under their own lock and runs their deadlines on
+/// their own queue: a pass may wait for a drawable or the GPU, and a deadline never waits behind it (#119 review).
 final class TraceBuddyUprightPipeline: @unchecked Sendable {
   /// Two passes on the GPU while the third frame is drawn into: more only adds delay.
   static let framesInFlight = 2
@@ -196,18 +216,24 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
   static let failuresAllowed = 5
   /// The page is showing, the camera is live, and no frame has reached the screen for this long.
   static let stallSeconds = 2.0
+  /// Refreshes allowed, once the Fish must leave the screen, for a pass without it to get there: past them the page is
+  /// covered until one does (#119 review). Two: the next refresh, and one more for a pass already queued ahead of it.
+  static let hideRefreshes: UInt64 = 2
 
   private let target: TraceBuddyUprightTarget
   private let queue: DispatchQueue
+  /// Following's deadlines and the screen's answers (#119).
+  private let followQueue: DispatchQueue
   private let gate: TraceBuddyFrameGate
   private let events: @Sendable (TraceBuddyUprightEvent) -> Void
   private let probe: (@Sendable (TraceBuddyUprightProbe, Int) -> Void)?
   private let failsPass: (@Sendable (Int) -> Bool)?
   // Following (#119). Each is nil in the app, which uses Vision, the host clock, the drawable's own presented time and
-  // a timer on the queue; the checks drive frame timing through them.
+  // a timer on the follow queue; the checks drive frame timing through them.
   private let makeTracker: () -> TraceBuddyPageTracking
   private let clock: @Sendable () -> UInt64
-  private let display: ((MTLDrawable?, @escaping @Sendable (UInt64?) -> Void) -> Void)?
+  /// The screen's answer for a pass, and whether that pass carries the Fish.
+  private let display: ((MTLDrawable?, Bool, @escaping @Sendable (UInt64?) -> Void) -> Void)?
   private let timer: (@Sendable (UInt64) -> Void)?
   /// Made in `init` and never replaced. It exists before the renderer: the camera may start first.
   private(set) var feed: TraceBuddyUprightFeed!
@@ -231,12 +257,10 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
 
   // On the queue only.
   private var renderer: TraceBuddyUprightRenderer?
-  /// The last frame drawn and the way it was turned: Pause keeps it, and a resized page is drawn again from it. A
-  /// followed frame keeps the transform it was fit to, so it is never drawn again through another frame's fit.
-  private var last: (picture: TraceBuddyUprightPicture, turn: AVCaptureVideoOrientation, closes: Int, transform: simd_float3x3?)?
-  /// The page being followed, on the queue only.
-  private var run: TraceBuddyFollowRun?
-  private var tickTimer: DispatchSourceTimer?
+  /// The last frame drawn and the way it was turned: Pause keeps it, and a resized page is drawn again from it. While
+  /// following, only a page the screen really showed is kept, and only without its Fish and without the camera's frame:
+  /// the GPU's own copy, drawn again straight (`transform` the identity), newer `captured` replacing older (#119 review).
+  private var last: (picture: TraceBuddyUprightPicture, turn: AVCaptureVideoOrientation, closes: Int, transform: simd_float3x3?, captured: UInt64?)?
   private var failures = 0
   private var failing: Int?
   private var announced: Int?
@@ -249,19 +273,33 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
   /// Camera frames wrapped as Metal textures. For the checks.
   private(set) var pictures = 0
 
-  /// `queue` is the pipeline's own serial queue; `events` runs on it. `probe` and `failsPass` are for the checks, with
-  /// the pass's ticket: `failsPass` returning true makes a pass the GPU ran count as one it failed.
+  // Under `followLock` (#119). When both are needed, `lock` is taken first.
+  private let followLock = NSLock()
+  private var run: TraceBuddyFollowRun?
+  /// The newest pass the screen has shown, by when, and whether it carried the Fish.
+  private var screen: (at: UInt64, fish: Bool)?
+  /// The page is covered: the Fish had to go and nothing without it has reached the screen yet.
+  private var veiled = false
+  /// When the page is covered if the Fish is still on the screen by then.
+  private var veilDue: UInt64?
+  /// `hideRefreshes` refreshes.
+  private var hideAllowance: UInt64 = 2 * 16_666_667
+  private var tickTimer: DispatchSourceTimer?
+
+  /// `queue` is the pipeline's own serial queue; `events` runs on it or on the follow queue. `probe` and `failsPass` are
+  /// for the checks, with the pass's ticket: `failsPass` returning true makes a pass the GPU ran count as one it failed.
   /// `tracker`, `clock`, `display` and `timer` are for the checks too: a tracker that answers known corners, a clock
-  /// they set, the screen's answer for each followed pass, and the time the next deadline is due, which they run
-  /// themselves with `tickFollow`.
+  /// they set, the screen's answer for each pass, and the time the next deadline is due, which they run themselves
+  /// with `tickFollow`.
   init(target: TraceBuddyUprightTarget, queue: DispatchQueue, gate: TraceBuddyFrameGate = TraceBuddyFrameGate(slots: framesInFlight),
        probe: (@Sendable (TraceBuddyUprightProbe, Int) -> Void)? = nil, failsPass: (@Sendable (Int) -> Bool)? = nil,
        tracker: (() -> TraceBuddyPageTracking)? = nil, clock: (@Sendable () -> UInt64)? = nil,
-       display: ((MTLDrawable?, @escaping @Sendable (UInt64?) -> Void) -> Void)? = nil, timer: (@Sendable (UInt64) -> Void)? = nil,
+       display: ((MTLDrawable?, Bool, @escaping @Sendable (UInt64?) -> Void) -> Void)? = nil, timer: (@Sendable (UInt64) -> Void)? = nil,
        events: @escaping @Sendable (TraceBuddyUprightEvent) -> Void) {
     self.target = target
     self.gate = gate
     self.queue = queue
+    followQueue = DispatchQueue(label: "\(queue.label).follow", qos: .userInteractive)
     self.probe = probe
     self.failsPass = failsPass
     makeTracker = tracker ?? { TraceBuddyVisionPageTracker() }
@@ -308,11 +346,20 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     // Under the lock, so a frame offered from here on belongs to the next showing.
     feed.close(owner: closes)
     lock.unlock()
+    // The page left the screen, and its Fish with it: following isn't continuous until a fresh pair shows (#119).
+    followLock.withLock {
+      screen = nil
+      veilDue = nil
+      if veiled {
+        veiled = false
+        events(.veil(false))
+      }
+      if let run { changed(run, run.judge.hide()) }
+    }
     queue.async {
       // A page shown again before this runs may already have drawn a frame: that one stays.
       if !keepLast, let last = self.last, last.closes <= closing { self.last = nil }
       if let wanted = self.redrawWanted, wanted <= closing { self.redrawWanted = nil }
-      _ = self.syncRun()
       self.flush()
     }
   }
@@ -322,28 +369,54 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     DispatchTime.now().uptimeNanoseconds
   }
 
+  /// A capture stamp on `clock` (the capture session's synchronization clock) in host nanoseconds: the clock of
+  /// `hostNanos()` and of the screen's presentation times. Nil for a stamp that isn't a number, or no clock (#119 review).
+  static func hostNanos(of stamp: CMTime, on clock: AnyObject?) -> UInt64? {
+    guard let clock, stamp.isNumeric else { return nil }
+    let host = CMSyncConvertTime(stamp, from: clock, to: CMClockGetHostTimeClock())
+    guard host.isNumeric, host.value >= 0 else { return nil }
+    var base = mach_timebase_info_data_t()
+    guard mach_timebase_info(&base) == KERN_SUCCESS, base.denom > 0 else { return nil }
+    let wide = CMClockConvertHostTimeToSystemUnits(host).multipliedFullWidth(by: UInt64(base.numer))
+    guard wide.high < UInt64(base.denom) else { return nil }
+    return UInt64(base.denom).dividingFullWidth(wide).quotient
+  }
+
   /// Follow the sheet (#119), or stop with nil. A new session starts afresh from its confirmed fit; the same session
   /// only takes the new fade.
   func follow(_ request: TraceBuddyFollowRequest?) {
-    lock.lock()
-    follow = request
-    lock.unlock()
-    queue.async { _ = self.syncRun() }
+    lock.withLock { follow = request }
+    followQueue.async { self.syncRun() }
   }
 
   /// The screen's refresh, so a pass is expected on it a refresh after it is drawn.
   func setRefresh(nanoseconds: UInt64) {
-    lock.withLock { refresh = max(1, nanoseconds) }
+    let value = max(1, nanoseconds)
+    lock.withLock { refresh = value }
+    followLock.withLock { hideAllowance = value * Self.hideRefreshes }
   }
 
   /// Runs a deadline the checks' `timer` was told of.
   func tickFollow() {
-    queue.async { self.tick() }
+    followQueue.async { self.tick() }
   }
 
-  /// For the checks: the run's judge, read on the queue.
+  /// For the checks: the run's judge.
   func followJudge() -> TraceBuddyFollowJudge? {
-    queue.sync { run?.judge }
+    followLock.withLock { run?.judge }
+  }
+
+  /// For the checks: whether the newest pass the screen showed carried the Fish, and whether the page is covered.
+  var followScreen: (fish: Bool, veiled: Bool) {
+    followLock.withLock { (screen?.fish == true, veiled) }
+  }
+
+  /// For the checks: everything already asked of both queues, and what that asked of them in turn, has run.
+  func settle() {
+    for _ in 0..<3 {
+      followQueue.sync {}
+      queue.sync {}
+    }
   }
 
   /// The live picture starts (again) now: a stall is counted from here.
@@ -368,9 +441,10 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     return Double(now.uptimeNanoseconds &- lastAlive.uptimeNanoseconds) / 1e9 >= Self.stallSeconds
   }
 
-  /// Draws the kept frame again with the current page: after a resize, or when a paused page comes back.
+  /// Draws the kept frame again with the current page: after a resize, or when a paused page comes back. While
+  /// following, drawing again is never a new pair: the Fish goes until a fresh one shows (#119 review).
   func redraw() {
-    queue.async { self.drawLast() }
+    queue.async { self.redrawNow() }
   }
 
   // MARK: On the queue
@@ -394,7 +468,7 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     // A frame offered before a close belongs to the showing it closed, never the next (#182). Corners marked in a
     // picture turned one way say nothing about a frame turned another.
     guard next.owner == now.closes, next.turn == now.turn else { return }
-    if now.follow != nil { return followNext(next, page: now.page, closes: now.closes, ticket: now.ticket, renderer: renderer) }
+    if now.follow != nil { return followNext(next, page: now.page, ticket: now.ticket, renderer: renderer) }
     // Under GPU load or heat, frames are dropped here rather than waited for, before the frame is wrapped as a Metal
     // texture: a dropped frame never holds a buffer from the camera's small pool in the cache (#182).
     guard gate.enter() else {
@@ -406,9 +480,19 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
       gate.leave()
       return failed(now.ticket)
     }
-    last = (picture, next.turn, now.closes, nil)
+    last = (picture, next.turn, now.closes, nil, nil)
     redrawWanted = nil
     draw(picture, page: now.page, turn: next.turn, ticket: now.ticket)
+  }
+
+  private func redrawNow() {
+    let following: Bool = followLock.withLock {
+      guard let run else { return false }
+      run.hidePending = true
+      changed(run, run.judge.hide())
+      return true
+    }
+    if following { hideFish() } else { drawLast() }
   }
 
   /// `wanted`: only for the showing a dropped redraw was wanted in, judged on the same look at the page that draws.
@@ -422,7 +506,7 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
       return
     }
     redrawWanted = nil
-    // A followed frame through its own fit, and never with the Fish: drawing it again is never a new pair (#119).
+    // A page kept from following is drawn again straight, and never with the Fish: drawing it again is never a new pair.
     let page = last.transform.map { TraceBuddyUprightPage(rect: now.page.rect, transform: $0) } ?? now.page
     draw(last.picture, page: page, turn: last.turn, ticket: now.ticket)
   }
@@ -435,14 +519,14 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     drawLast(wanted: wanted)
   }
 
-  /// Runs holding one of the gate's slots, which it gives back if the pass isn't committed. `guide`: the Fish, fit to
-  /// this same frame, and `presented` hears when the screen showed it (#119).
+  /// Runs holding one of the gate's slots, which it gives back if the pass isn't committed. `into`: a drawable already
+  /// in hand. `followed`: the Fish fit to this same frame, the page to keep without it, and the run it is for (#119).
   private func draw(_ picture: TraceBuddyUprightPicture, page: TraceBuddyUprightPage, turn: AVCaptureVideoOrientation, ticket: Int,
-                    guide: TraceBuddyFollowRequest? = nil, presented: (@Sendable (UInt64?) -> Void)? = nil) {
+                    into given: TraceBuddyUprightTargetTexture? = nil, followed: TraceBuddyFollowPass? = nil) {
     guard let renderer else { return gate.leave() }
     // Lets go of textures for frames already drawn, every pass, so none pile up in the cache.
     defer { flush() }
-    guard let into = target.nextTarget() else {
+    guard let into = given ?? target.nextTarget() else {
       gate.leave()
       return failed(ticket)
     }
@@ -452,13 +536,17 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
     pass.colorAttachments[0].storeAction = .store
     let slot = TraceBuddyPassSlot(gate)
-    let fish = guide.flatMap { guidePass($0, width: into.texture.width, height: into.texture.height, device: renderer.device) }
-    // Following draws a pass only with its Fish: without one there is nothing to show for this frame.
-    if guide != nil, fish == nil {
-      slot.abandon()
-      return failed(ticket)
+    var fish: TraceBuddyGuidePass?
+    if let followed {
+      // Following draws a pass only with its Fish, and with its page kept without it: otherwise nothing shows of it.
+      guard followed.plain.texture.width == into.texture.width, followed.plain.texture.height == into.texture.height,
+            let made = guidePass(followed.request, run: followed.run, width: into.texture.width, height: into.texture.height, device: renderer.device) else {
+        slot.abandon()
+        return failed(ticket)
+      }
+      fish = made
     }
-    guard let commands = renderer.encode(picture, page: page, pass: pass, drawable: into.drawable, guide: fish, finished: { [weak self] ran in
+    guard let commands = renderer.encode(picture, page: page, pass: pass, drawable: into.drawable, guide: fish, plain: followed?.plain, finished: { [weak self] ran in
       self?.probe?(.completing, ticket)
       let drew = ran && self?.failsPass?(ticket) != true
       // Metal can call this for a buffer let go without being committed: that pass says nothing.
@@ -470,30 +558,53 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
       slot.abandon()
       return failed(ticket)
     }
-    if let presented {
-      if let display {
-        display(into.drawable, presented)
-      } else if let drawable = into.drawable {
-        #if targetEnvironment(simulator)
-        // The Simulator's Metal has no presented report (and no camera): nothing it shows counts as followed.
-        _ = drawable
-        presented(nil)
-        #else
-        drawable.addPresentedHandler { shown in presented(shown.presentedTime > 0 ? UInt64(shown.presentedTime * 1e9) : nil) }
-        #endif
-      } else {
-        presented(nil)
-      }
-    }
     lock.lock()
-    // The page may have closed, or turned, since this pass began (#182).
-    let sent = belongs(ticket, turn)
+    // The page may have closed, or turned, since this pass began (#182). A followed pass also needs its run, still
+    // following: it is then counted on its way to the screen until the screen answers for it (#119).
+    var sent = belongs(ticket, turn)
+    var owner: TraceBuddyFollowOwner?
+    if sent, let followed {
+      let closes = self.closes
+      owner = followLock.withLock {
+        guard let run, run === followed.run, !run.judge.lost else { return nil }
+        run.fishInFlight += 1
+        return TraceBuddyFollowOwner(ticket: ticket, closes: closes, turn: turn, session: run.session, generation: run.generation)
+      }
+      sent = owner != nil
+    }
     if sent {
+      let owner = owner
+      // Before the commit, so the screen's answer can't be missed.
+      listen(into.drawable, fish: followed != nil) { [weak self] shown in
+        guard let self else { return }
+        if let followed, let owner {
+          self.followQueue.async { self.followShown(followed, owner: owner, at: shown) }
+        } else {
+          self.followQueue.async { self.plainShown(at: shown) }
+        }
+      }
       slot.committed()
       commands.commit()
     }
     lock.unlock()
     if sent { probe?(.committed, ticket) } else { slot.abandon() }
+  }
+
+  /// The screen's answer for a pass: when it showed it, or nil if it never did.
+  private func listen(_ drawable: MTLDrawable?, fish: Bool, _ heard: @escaping @Sendable (UInt64?) -> Void) {
+    if let display { return display(drawable, fish, heard) }
+    guard let drawable else {
+      // No screen here (the Mac checks' plain textures): a pass with the Fish was never shown.
+      if fish { heard(nil) }
+      return
+    }
+    #if targetEnvironment(simulator)
+    // The Simulator's Metal has no presented report (and no camera): nothing it shows counts as followed.
+    _ = drawable
+    heard(nil)
+    #else
+    drawable.addPresentedHandler { shown in heard(shown.presentedTime > 0 ? UInt64((shown.presentedTime * 1e9).rounded()) : nil) }
+    #endif
   }
 
   private func finished(_ drew: Bool, turn: AVCaptureVideoOrientation, ticket: Int) {
@@ -522,83 +633,201 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     redrawIfWanted()
   }
 
-  // MARK: Following (#119), on the queue
+  // MARK: Following (#119)
 
-  /// The run the view asks for now: a new session starts one, and nil ends it.
+  /// The run the view asks for now: a new session starts one, and nil ends it. From either queue.
+  @discardableResult
   private func syncRun() -> TraceBuddyFollowRun? {
     let wanted = lock.withLock { follow }
-    if let run, run.session == wanted?.session { return run }
-    if let run {
-      run.tracker.stop()
-      self.run = nil
-      tickTimer?.cancel()
-      tickTimer = nil
+    var ended: TraceBuddyFollowRun?
+    var began = false
+    var unshow = false
+    let current: TraceBuddyFollowRun? = followLock.withLock {
+      if let run, run.session == wanted?.session { return run }
+      ended = run
+      // A run ending (Pause, a loss, Unlock) with its Fish on the screen, or about to go: the page stands still from
+      // here, so it is drawn again without the Fish now, and covered if that can't reach the screen.
+      if let run, run.hidePending || screen?.fish == true {
+        unshow = true
+        watchHide()
+      }
+      run = nil
+      defer { scheduleTick() }
+      guard let wanted else { return nil }
+      let made = TraceBuddyFollowRun(session: wanted.session, judge: TraceBuddyFollowJudge(corners: wanted.corners, page: wanted.page, started: clock()),
+                                     tracker: makeTracker())
+      run = made
+      began = true
+      report(made, made.judge.phase)
+      return made
     }
-    guard let wanted else { return nil }
-    let run = TraceBuddyFollowRun(session: wanted.session, judge: TraceBuddyFollowJudge(corners: wanted.corners, page: wanted.page, started: clock()),
-                                  tracker: makeTracker())
-    self.run = run
-    report(run, run.judge.phase)
-    scheduleTick(run)
-    return run
+    // The tracker only ever runs on the queue.
+    if let ended { queue.async { ended.tracker.stop() } }
+    if unshow { queue.async { self.drawLast() } }
+    // While following, no camera frame is kept beyond its own pass: the fixed page's kept frame is let go.
+    if began { queue.async { if self.last?.picture.isCameraFrame == true { self.last = nil } } }
+    return current
   }
 
   /// One frame of a followed page: tracked, judged, and drawn with its own Fish only if the judge says so.
-  private func followNext(_ next: (frame: CVPixelBuffer, turn: AVCaptureVideoOrientation, owner: Int, captured: UInt64),
-                          page: TraceBuddyUprightPage, closes: Int, ticket: Int, renderer: TraceBuddyUprightRenderer) {
+  private func followNext(_ next: (frame: CVPixelBuffer, turn: AVCaptureVideoOrientation, owner: Int, captured: UInt64?),
+                          page: TraceBuddyUprightPage, ticket: Int, renderer: TraceBuddyUprightRenderer) {
     defer { probe?(.followed, ticket) }
-    // After a loss nothing new is shown: the last frame stays, without the Fish, until the grown-up.
-    guard let run = syncRun(), !run.judge.lost else { return }
+    // After a loss nothing new is tracked or shown: the last page stays, without the Fish, until the grown-up.
+    guard let run = syncRun(), let from = followLock.withLock({ run.judge.lost ? nil : run.judge.corners }) else { return }
     guard gate.enter() else {
       dropped += 1
       return
     }
-    let seen = run.tracker.track(next.frame, from: run.judge.corners)
-    let expected = clock() &+ lock.withLock { refresh }
-    let verdict = run.judge.judge(TraceBuddyPageObservation(corners: seen?.corners, confidence: seen?.confidence ?? 0, captured: next.captured),
-                                  expectedAt: expected)
-    guard case .show(let corners) = verdict, let transform = TraceBuddyFollowJudge.unitToPicture(corners),
-          let fitted = TraceBuddyUprightPage(rect: page.rect, rowMajor: transform), let request = lock.withLock({ follow }) else {
-      gate.leave()
-      if case .lose = verdict { changed(run, run.judge.phase) }
-      return
-    }
-    pictures += 1
-    guard let picture = renderer.picture(of: next.frame) else {
+    let seen = run.tracker.track(next.frame, from: from)
+    // The drawable first: a wait for one counts in the frame's age when it is judged (#119 review).
+    guard let into = target.nextTarget() else {
       gate.leave()
       return failed(ticket)
     }
-    last = (picture, next.turn, closes, fitted.transform)
+    let expected = clock() &+ lock.withLock { refresh }
+    let observation = TraceBuddyPageObservation(corners: seen?.corners, confidence: seen?.confidence ?? 0, captured: next.captured)
+    let verdict: TraceBuddyFollowVerdict = followLock.withLock {
+      let verdict = run.judge.judge(observation, expectedAt: expected)
+      if case .lose = verdict { changed(run, run.judge.phase) }
+      return verdict
+    }
+    guard case .show(let corners) = verdict, let captured = next.captured, let transform = TraceBuddyFollowJudge.unitToPicture(corners),
+          let fitted = TraceBuddyUprightPage(rect: page.rect, rowMajor: transform), let request = lock.withLock({ follow }),
+          request.session == run.session else {
+      gate.leave()
+      return
+    }
+    pictures += 1
+    guard let picture = renderer.picture(of: next.frame),
+          let plain = renderer.plainPages.take(width: into.texture.width, height: into.texture.height, device: renderer.device) else {
+      gate.leave()
+      return failed(ticket)
+    }
     redrawWanted = nil
-    let session = run.session, captured = next.captured
-    draw(picture, page: fitted, turn: next.turn, ticket: ticket, guide: request) { [weak self] shown in
-      guard let self else { return }
-      self.queue.async { self.presented(session: session, captured: captured, expected: expected, at: shown) }
+    draw(picture, page: fitted, turn: next.turn, ticket: ticket, into: into,
+         followed: TraceBuddyFollowPass(run: run, request: request, plain: plain, captured: captured, expected: expected))
+  }
+
+  /// Takes the Fish off the screen: the last page the screen showed, drawn again without it. Not while a newer pair is
+  /// already on its way there, unless following is over: that pair shows the newly checked place on the same refresh,
+  /// and if it doesn't reach the screen on time, its answer asks again (#119 review).
+  private func hideFish() {
+    let go: Bool = followLock.withLock {
+      guard let run, run.hidePending else { return false }
+      if !run.judge.lost, run.fishInFlight > 0 { return false }
+      run.hidePending = false
+      // Passes sent before this one show before it, and it covers them: their answers say nothing now.
+      run.generation += 1
+      return true
+    }
+    if go { drawLast() }
+  }
+
+  /// Keeps a page the screen really showed, without its Fish, for drawing again.
+  private func keep(_ pass: TraceBuddyFollowPass, owner: TraceBuddyFollowOwner) {
+    if let last, let kept = last.captured, kept >= pass.captured { return }
+    guard owner.closes > lock.withLock({ discarded }) else { return }
+    last = (pass.plain, owner.turn, owner.closes, matrix_identity_float3x3, pass.captured)
+  }
+
+  // MARK: Following, on the follow queue
+
+  /// The screen's answer for a followed pass: counted only for the showing, turn, run and hide it was drawn after.
+  private func followShown(_ pass: TraceBuddyFollowPass, owner: TraceBuddyFollowOwner, at shown: UInt64?) {
+    defer { probe?(.followTimed, owner.session) }
+    let showing = lock.withLock { open && ticket == owner.ticket && closes == owner.closes && turn == owner.turn }
+    followLock.withLock {
+      pass.run.fishInFlight -= 1
+      if let shown { saw(at: shown, fish: true) }
+      let ours = run.map { $0 === pass.run } ?? false
+      guard showing, ours, let run, owner.generation == run.generation else {
+        // Shown all the same, under a hide drawn after it or for a showing gone: covered unless that hide shows.
+        if ours, let run { settleHide(run) }
+        if shown != nil { watchHide() }
+        return
+      }
+      // Only a page the screen really showed is kept for drawing again, before any hide that draws it.
+      if shown != nil { queue.async { self.keep(pass, owner: owner) } }
+      changed(run, run.judge.presented(captured: pass.captured, expectedAt: pass.expected, at: shown))
+      settleHide(run)
+      scheduleTick()
     }
   }
 
-  private func presented(session: Int, captured: UInt64, expected: UInt64, at shown: UInt64?) {
-    defer { probe?(.followTimed, session) }
-    guard let run, run.session == session else { return }
-    changed(run, run.judge.presented(captured: captured, expectedAt: expected, at: shown))
-    scheduleTick(run)
+  /// The screen's answer for a pass without the Fish.
+  private func plainShown(at shown: UInt64?) {
+    defer { probe?(.screened, 0) }
+    guard let shown else { return }
+    followLock.withLock { saw(at: shown, fish: false) }
   }
 
   private func tick() {
-    guard let run else { return }
-    defer { probe?(.followTimed, run.session) }
-    changed(run, run.judge.tick(now: clock()))
-    scheduleTick(run)
+    let now = clock()
+    let session: Int = followLock.withLock {
+      if let run { changed(run, run.judge.tick(now: now)) }
+      if let due = veilDue, now >= due {
+        veilDue = nil
+        // The Fish had to go, and nothing without it has reached the screen: cover the page until something does.
+        if screen?.fish == true, run?.judge.phase != .following, !veiled {
+          veiled = true
+          events(.veil(true))
+        }
+      }
+      scheduleTick()
+      return run?.session ?? 0
+    }
+    probe?(.followTimed, session)
   }
 
-  /// A miss or a loss hides the Fish by the next refresh: the last frame is drawn again without it.
+  // MARK: Following, under the follow lock
+
+  /// A miss or a loss takes the Fish away by the next refresh, and a loss lets go of the tracker; a fresh pair on the
+  /// screen needs nothing taken away or covered.
   private func changed(_ run: TraceBuddyFollowRun, _ phase: TraceBuddyFollowPhase?) {
     guard let phase else { return }
-    if phase == .held || phase.isLost {
-      if phase.isLost { run.tracker.stop() }
-      drawLast()
+    switch phase {
+    case .held, .lost:
+      run.hidePending = true
+      if phase.isLost { queue.async { run.tracker.stop() } }
+      watchHide()
+      queue.async { self.hideFish() }
+    case .following:
+      run.hidePending = false
+      veilDue = nil
+      if veiled {
+        veiled = false
+        events(.veil(false))
+      }
+    case .starting:
+      break
     }
     report(run, phase)
+  }
+
+  /// A hide waiting on passes ahead of it is drawn once the screen has answered for all of them.
+  private func settleHide(_ run: TraceBuddyFollowRun) {
+    guard run.hidePending else { return }
+    watchHide()
+    if run.fishInFlight == 0 || run.judge.lost { queue.async { self.hideFish() } }
+  }
+
+  /// With the Fish on the screen when it should be gone, the page is covered unless a pass without it shows in time.
+  private func watchHide() {
+    guard screen?.fish == true, !veiled, veilDue == nil else { return }
+    veilDue = clock() &+ hideAllowance
+    scheduleTick()
+  }
+
+  private func saw(at shown: UInt64, fish: Bool) {
+    guard shown > screen?.at ?? 0 else { return }
+    screen = (shown, fish)
+    guard !fish else { return }
+    veilDue = nil
+    if veiled {
+      veiled = false
+      events(.veil(false))
+    }
   }
 
   private func report(_ run: TraceBuddyFollowRun, _ phase: TraceBuddyFollowPhase) {
@@ -607,21 +836,22 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     events(.follow(session: run.session, phase: phase))
   }
 
-  private func scheduleTick(_ run: TraceBuddyFollowRun) {
+  private func scheduleTick() {
     tickTimer?.cancel()
     tickTimer = nil
-    guard let due = run.judge.nextDeadline else { return }
+    guard let due = [run?.judge.nextDeadline, veilDue].compactMap({ $0 }).min() else { return }
     if let timer { return timer(due) }
-    let source = DispatchSource.makeTimerSource(flags: .strict, queue: queue)
+    let source = DispatchSource.makeTimerSource(flags: .strict, queue: followQueue)
     source.schedule(deadline: DispatchTime(uptimeNanoseconds: due), leeway: .nanoseconds(500_000))
     source.setEventHandler { [weak self] in self?.tick() }
     source.resume()
     tickTimer = source
   }
 
-  /// The Fish for a pass of this size: drawn once per size and shape, then kept for the run.
-  private func guidePass(_ request: TraceBuddyFollowRequest, width: Int, height: Int, device: MTLDevice) -> TraceBuddyGuidePass? {
-    guard let run else { return nil }
+  // MARK: Shared
+
+  /// The Fish for a pass of this size: drawn once per size and shape, then kept for the run. On the queue.
+  private func guidePass(_ request: TraceBuddyFollowRequest, run: TraceBuddyFollowRun, width: Int, height: Int, device: MTLDevice) -> TraceBuddyGuidePass? {
     if let layer = run.layer, layer.texture.width == width, layer.texture.height == height, layer.shape == request.guide {
       return TraceBuddyGuidePass(layer: layer, ink: request.ink, fade: request.fade)
     }
@@ -648,17 +878,42 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
   }
 }
 
-/// One run of following, on the pipeline's queue only.
-final class TraceBuddyFollowRun {
+/// One run of following.
+final class TraceBuddyFollowRun: @unchecked Sendable {
   let session: Int
+  // Under the pipeline's follow lock.
   var judge: TraceBuddyFollowJudge
+  var reported: TraceBuddyFollowPhase?
+  /// Passes without the Fish drawn so far: a pass sent before the latest one is covered by it.
+  var generation = 0
+  /// Passes with the Fish sent and not yet answered for by the screen.
+  var fishInFlight = 0
+  /// The Fish must leave the screen.
+  var hidePending = false
+  // On the pipeline's queue only.
   let tracker: TraceBuddyPageTracking
   var layer: TraceBuddyGuideLayer?
-  var reported: TraceBuddyFollowPhase?
 
   init(session: Int, judge: TraceBuddyFollowJudge, tracker: TraceBuddyPageTracking) {
     self.session = session
     self.judge = judge
     self.tracker = tracker
+  }
+}
+
+/// A followed pass on its way to the screen: its run, its Fish, the page kept without it, and its timing.
+final class TraceBuddyFollowPass: @unchecked Sendable {
+  let run: TraceBuddyFollowRun
+  let request: TraceBuddyFollowRequest
+  let plain: TraceBuddyUprightPicture
+  let captured: UInt64
+  let expected: UInt64
+
+  init(run: TraceBuddyFollowRun, request: TraceBuddyFollowRequest, plain: TraceBuddyUprightPicture, captured: UInt64, expected: UInt64) {
+    self.run = run
+    self.request = request
+    self.plain = plain
+    self.captured = captured
+    self.expected = expected
   }
 }

@@ -384,7 +384,7 @@ final class TraceBuddyCameraView: ExpoView, TraceBuddyCameraClient, @unchecked S
     setNeedsLayout()
     emitState()
     // Frames for side fitting only; any other preview runs without them.
-    coordinator.engine.prepareFrames(fitsPicture ? TraceBuddySideFitFrames(loupe: loupe, upright: upright.feed, finder: finder) : nil)
+    coordinator.engine.prepareFrames(fitsPicture ? TraceBuddySideFitFrames(loupe: loupe, upright: upright.feed, finder: finder, session: coordinator.engine.session) : nil)
     // The engine claims this start right before startRunning, after configuration and a fresh permission
     // check; giving the grant back first (resign, leaving, another camera) cancels it.
     coordinator.engine.start(generation: generation) { [weak self] result in

@@ -2284,6 +2284,8 @@ for (const hand of ['right', 'left'] as const) {
         assert.deepEqual([labels(tree), Boolean(badge(tree)), screen.childMode.armed], [['Pause'], true, [true]], 'locked, as any trace at the qualified position')
 
         // Continuous: "Following paper", and VoiceOver hears the Fish on the paper.
+        const said = panelOf(tree).spoken
+        assert.equal(said, mode.followWaitTitle, 'said once as tracing starts')
         tree = report(screen, 'following')
         assert.deepEqual([panelOf(tree).title, camera(tree).guideShown], [mode.sideFitModeTitle.following, true])
         // A missed update hides the Fish natively and takes the title away; a fresh pair brings both back on its own.
@@ -2291,6 +2293,11 @@ for (const hand of ['right', 'left'] as const) {
         assert.deepEqual([panelOf(tree).title, camera(tree).guideShown, cover(tree), screen.childMode.armed], [mode.followWaitTitle, false, undefined, [true]], 'held: no pause')
         tree = report(screen, 'following')
         assert.equal(panelOf(tree).title, mode.sideFitModeTitle.following, 'recovered without a grown-up')
+        // Routine misses and recoveries change the title, never what VoiceOver is told: nothing queues or interrupts (#119 review).
+        for (const state of ['held', 'following', 'held', 'following']) {
+          tree = report(screen, state)
+          assert.equal(panelOf(tree).spoken, said, `${state}: nothing announced`)
+        }
         // A report about another run says nothing.
         for (const session of [0, 2]) tree = report(screen, 'lost', session, 'jump')
         assert.deepEqual([panelOf(tree).title, moving(tree).follow?.session], [mode.sideFitModeTitle.following, 1])
@@ -3058,7 +3065,7 @@ for (const os of ['web', 'ios'] as const) {
 // 18. Following a moving page (#119), as rules: who follows, what a native report changes, and the numbers that cross
 //     the bridge. The timing rules themselves live in the native view and are checked there (PageFollowCheck.swift).
 {
-  const { followsFit, readFollow, startRun, followLost, endsRun, continuous, tracingTitle, sideFitModeTitle, followWaitTitle } = traceModeModule
+  const { followsFit, readFollow, startRun, followLost, endsRun, continuous, tracingTitle, tracingSpoken, sideFitModeTitle, followWaitTitle } = traceModeModule
   const found = { step: 'trace' as const, source: 'found' as const }
   const all = { draft: found, tracing: true, upright: true, build: true }
   assert.equal(followsFit(all), true, 'everything at once')
@@ -3082,6 +3089,7 @@ for (const os of ['web', 'ios'] as const) {
   assert.deepEqual([endsRun({ session: 1, state: 'lost' }), endsRun({ session: 1, state: 'held' }), endsRun({ session: 1, state: 'x' as never })], [true, false, true])
   assert.deepEqual([tracingTitle(null, false), tracingTitle(on, false), tracingTitle(run, true), tracingTitle(on, true), tracingTitle(null, true)],
     [sideFitModeTitle.fixed, sideFitModeTitle.fixed, followWaitTitle, sideFitModeTitle.following, followWaitTitle])
+  assert.deepEqual([tracingSpoken(true), tracingSpoken(false)], [followWaitTitle, undefined], 'following says one steady thing; fixed says its title')
 
   // The Fish the native view draws is the one PageGuide lays on the upright page: the same centred square of line art,
   // as outlines 0 to 1 across and down the page, for the real Fish.

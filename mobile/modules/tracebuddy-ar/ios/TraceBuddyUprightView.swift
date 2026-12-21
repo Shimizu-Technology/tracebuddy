@@ -9,18 +9,22 @@ final class TraceBuddySideFitFrames: NSObject, AVCaptureVideoDataOutputSampleBuf
   let loupe: TraceBuddyLoupe
   let upright: TraceBuddyUprightFeed
   let finder: TraceBuddyPageFinder
+  /// The session whose synchronization clock stamps these frames: following converts the stamps to the host clock the
+  /// screen uses (#119 review). Only its clock is read.
+  private let session: TraceBuddyHeld<AVCaptureSession>
 
-  init(loupe: TraceBuddyLoupe, upright: TraceBuddyUprightFeed, finder: TraceBuddyPageFinder) {
+  init(loupe: TraceBuddyLoupe, upright: TraceBuddyUprightFeed, finder: TraceBuddyPageFinder, session: AVCaptureSession) {
     self.loupe = loupe
     self.upright = upright
     self.finder = finder
+    self.session = TraceBuddyHeld(session)
   }
 
   func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
     // The loupe takes the frame last: the turn is read from the connection first, so a reconfiguration during the
     // loupe's work can't tag this frame with a later turn (#182).
     defer { loupe.frame(sampleBuffer) }
-    upright.offer(sampleBuffer, turn: connection.videoOrientation)
+    upright.offer(sampleBuffer, turn: connection.videoOrientation, clock: session.value.synchronizationClock)
     finder.offer(sampleBuffer, turn: connection.videoOrientation)
   }
 }
@@ -63,8 +67,13 @@ final class TraceBuddyUprightView: UIView {
   private static let watchInterval: TimeInterval = 0.5
   private let surface: TraceBuddyMetalSurface
   private let pipeline: TraceBuddyUprightPipeline
-  /// Over the page until its first frame is drawn, so nothing from an earlier one flashes by.
+  /// Over the page until its first frame is drawn, so nothing from an earlier one flashes by, and while a followed Fish
+  /// that had to go hasn't been replaced on the screen (#119 review).
   private let cover = UIView()
+  /// The first frame of this showing is on the screen.
+  private var uncovered = false
+  /// The pipeline asks for the page to be covered.
+  private var veiled = false
   private var page: TraceBuddyUprightPage?
   private var turn = AVCaptureVideoOrientation.portrait
   private var built = false
@@ -196,7 +205,12 @@ final class TraceBuddyUprightView: UIView {
     // for or it failed (#182).
     pipeline.close(keepLast: traceBuddyUprightKeepsLast(frozen: frozen, visible: visible, page: page != nil, failed: failing || state == .failed))
     isHidden = true
-    cover.isHidden = false
+    uncovered = false
+    applyCover()
+  }
+
+  private func applyCover() {
+    cover.isHidden = uncovered && !veiled
   }
 
   private func build() {
@@ -225,7 +239,8 @@ final class TraceBuddyUprightView: UIView {
     switch event {
     case .shown(let ticket):
       guard ticket == showing, page != nil, state != .failed, !isHidden else { return }
-      cover.isHidden = true
+      uncovered = true
+      applyCover()
       report(.showing)
       watch()
     case .failed(let ticket):
@@ -233,6 +248,9 @@ final class TraceBuddyUprightView: UIView {
       fail()
     case .follow(let session, let phase):
       onFollow?(session, phase)
+    case .veil(let on):
+      veiled = on
+      applyCover()
     }
   }
 

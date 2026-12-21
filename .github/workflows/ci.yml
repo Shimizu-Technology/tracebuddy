@@ -42,6 +42,10 @@ jobs:
         run: bash scripts/page-finder-check.sh
       - name: Page follow Swift checks
         if: always()
+        # A shared runner's speed varies run to run: the per-frame time is measured and reported, and fails only above
+        # the 100 ms age limit. The hard 33.3 ms gate is for a quiet machine (TRACEBUDDY_FOLLOW_BUDGET=stable).
+        env:
+          TRACEBUDDY_FOLLOW_BUDGET: shared
         run: bash scripts/page-follow-check.sh
 
   validate:

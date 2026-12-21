@@ -25,6 +25,9 @@ enum TraceBuddyFollowLimits {
   static let selfRecoveryMs = 75.0
   /// A pose correction beyond this at any of nine points on the page, after the predicted motion, is a jump.
   static let jumpMm = 3.0
+  /// Exactly `jumpMm` is not a jump: this much over it is floating-point roundoff in the nine-point measure, a
+  /// millionth of a millimetre, never a real correction.
+  static let jumpRoundoffMm = 1e-6
   /// A presentation counts only if the screen showed it at most half a target period after it was expected.
   static let lateMs = 0.5 * 1000 / targetHz
   /// The tracker's own confidence below this is a loss.
@@ -82,8 +85,9 @@ enum TraceBuddyFollowPhase: Equatable, Sendable {
 struct TraceBuddyPageObservation: Sendable {
   let corners: [CGPoint]?
   let confidence: Double
-  /// The frame's capture time on the host clock, in nanoseconds.
-  let captured: UInt64
+  /// The frame's capture time on the host clock, in nanoseconds, or nil if it couldn't be read on that clock: such a
+  /// frame's age is unknown, so it is never shown with the Fish.
+  let captured: UInt64?
 }
 
 /// What to do with one frame.
@@ -103,6 +107,8 @@ enum TraceBuddyFollowSkip: String, Sendable {
   case replayed
   /// It would be over `maxAgeMs` old when shown, or the clock can't be trusted.
   case overAge
+  /// Its capture time couldn't be read on the display's clock.
+  case untimed
 }
 
 /// For the checks, and the record a device run keeps: never pixels.
@@ -111,6 +117,7 @@ struct TraceBuddyFollowCounts: Equatable, Sendable {
   var missed = 0
   var replayed = 0
   var overAge = 0
+  var untimed = 0
   /// Shown later than expected, or over age when shown: never counted as continuous.
   var late = 0
   /// Never shown by the screen at all.
@@ -145,11 +152,15 @@ struct TraceBuddyFollowJudge {
   /// The corners to start the tracker from: the last ones taken.
   var corners: [CGPoint] { trusted.corners }
 
-  /// One frame the tracker has looked at, `expectedAt` the screen's next refresh after it would be drawn.
+  /// One frame the tracker has looked at, `expectedAt` the screen's next refresh after it would be drawn: estimated
+  /// with the drawable already in hand, so a wait for one counts in the frame's age.
+  ///
+  /// Judging never changes the phase for a miss: only the deadline itself does (`tick`), so a pair judged past the
+  /// miss and then never shown can't swallow the hide.
   mutating func judge(_ seen: TraceBuddyPageObservation, expectedAt: UInt64) -> TraceBuddyFollowVerdict {
     guard !lost else { return .ignore }
     // Late, replayed or out of order: discarded, and the delivery clock isn't reset.
-    if trusted.captured > 0, seen.captured <= trusted.captured {
+    if let captured = seen.captured, trusted.captured > 0, captured <= trusted.captured {
       counts.replayed += 1
       return .skip(.replayed)
     }
@@ -157,22 +168,29 @@ struct TraceBuddyFollowJudge {
     // delivery gap.
     guard let found = seen.corners, seen.confidence >= Limits.minConfidence else { return lose(.loss) }
     guard let corners = Self.inPageOrder(found, like: trusted.corners), Self.problem(corners) == nil else { return lose(.invalid) }
+    guard let captured = seen.captured else {
+      counts.untimed += 1
+      return .skip(.untimed)
+    }
     // A clock that says a frame was captured after it would be shown can't be trusted.
-    guard expectedAt >= seen.captured, Self.ms(seen.captured, expectedAt) <= Limits.maxAgeMs else {
+    guard expectedAt >= captured, Self.ms(captured, expectedAt) <= Limits.maxAgeMs else {
       counts.overAge += 1
       return .skip(.overAge)
     }
-    // Shown at or past the recovery limit is too late, even for a good pair. At or past a miss, the miss still counts.
-    if case .lost(let why)? = deadline(at: expectedAt) { return .lose(why) }
-    if Self.shiftMm(predicted(at: seen.captured), corners, page: page) > Limits.jumpMm { return lose(.jump) }
+    // Shown at or past the recovery limit is too late, even for a good pair.
+    if let why = lossDue(at: expectedAt) { return lose(why) }
+    if Self.shiftMm(predicted(at: captured), corners, page: page) > Limits.jumpMm + Limits.jumpRoundoffMm { return lose(.jump) }
     previous = trusted
-    trusted = (corners, seen.captured)
+    trusted = (corners, captured)
     return .show(corners)
   }
 
   /// The screen's answer for a pair that was drawn: when it was shown, or nil if it never was. A pair counts as a
   /// new trusted presentation only if it was shown on time and no older than `maxAgeMs`. Returns the new phase if
   /// it changed.
+  ///
+  /// A pair shown late, or over age, was on the screen with its Fish all the same: following stops being continuous
+  /// at once (`held`), so the pipeline takes the Fish away, and the clock runs on from the last pair counted.
   mutating func presented(captured: UInt64, expectedAt: UInt64, at shown: UInt64?) -> TraceBuddyFollowPhase? {
     guard !lost else { return nil }
     guard let shown else {
@@ -182,15 +200,25 @@ struct TraceBuddyFollowJudge {
     // A delayed screen update, or a pair too old by the time it showed: never continuous tracking.
     if (shown > expectedAt && Self.ms(expectedAt, shown) > Limits.lateMs) || shown < captured || Self.ms(captured, shown) > Limits.maxAgeMs {
       counts.late += 1
-      return nil
+      return hide()
     }
     // An answer older than one already counted, from a handler that ran out of order.
     if let lastShown, shown <= lastShown { return nil }
-    if let change = deadline(at: shown), change.isLost { return change }
+    if let why = lossDue(at: shown) { return lose(why).phase }
+    // A pair arriving exactly at the miss boundary still scores the miss, if the deadline hasn't already.
+    if phase == .following, let lastShown, Self.ms(lastShown, shown) >= Limits.missMs { counts.missed += 1 }
     lastShown = shown
     counts.shown += 1
     guard phase != .following else { return nil }
     phase = .following
+    return phase
+  }
+
+  /// The Fish has been taken off the screen for a reason that isn't a deadline (a redraw, the page leaving the screen):
+  /// following isn't continuous until a fresh pair is shown. Returns the new phase if it changed.
+  mutating func hide() -> TraceBuddyFollowPhase? {
+    guard phase == .following else { return nil }
+    phase = .held
     return phase
   }
 
@@ -212,15 +240,19 @@ struct TraceBuddyFollowJudge {
 
   // MARK: Rules
 
+  /// What ends following at `now`, if anything: the recovery limit, or the start limit before any pair showed.
+  /// Changes nothing.
+  private func lossDue(at now: UInt64) -> TraceBuddyFollowLoss? {
+    guard let lastShown else { return now >= started && Self.ms(started, now) >= Limits.startMs ? .start : nil }
+    return now > lastShown && Self.ms(lastShown, now) >= Limits.selfRecoveryMs ? .gap : nil
+  }
+
   /// The deadlines at `now`: a miss hides the Fish, and the recovery limit (or the start limit) ends following.
   private mutating func deadline(at now: UInt64) -> TraceBuddyFollowPhase? {
-    guard let lastShown else {
-      return now >= started && Self.ms(started, now) >= Limits.startMs ? lose(.start).phase : nil
-    }
-    let elapsed = now > lastShown ? Self.ms(lastShown, now) : 0
-    if elapsed >= Limits.selfRecoveryMs { return lose(.gap).phase }
-    // A pair arriving exactly at the miss boundary still scores a miss.
-    if elapsed >= Limits.missMs, phase == .following {
+    if let why = lossDue(at: now) { return lose(why).phase }
+    guard let lastShown else { return nil }
+    // At exactly the boundary it is a miss.
+    if now > lastShown, Self.ms(lastShown, now) >= Limits.missMs, phase == .following {
       phase = .held
       counts.missed += 1
       return phase

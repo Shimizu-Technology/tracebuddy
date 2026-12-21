@@ -36,7 +36,7 @@ import { PauseCue } from './PauseCue'
 import { childMode, guardAfter, hidesGuide, interrupted, protects } from './traceGuard'
 import type { GuardEvent, TraceGuard } from './traceGuard'
 import { backToPause, guardBlocked, guardPausedLine, guardPausedTitle, guardTracingLine, pauseCue, unlockLine } from './traceGuardCopy'
-import { continuous, endsRun, followsFit, followTracingLine, readFollow, sideFitMode, sideFitModeTitle, startRun, tracingTitle } from './traceMode'
+import { continuous, endsRun, followsFit, followTracingLine, readFollow, sideFitMode, sideFitModeTitle, startRun, tracingSpoken, tracingTitle } from './traceMode'
 import type { FollowRun } from './traceMode'
 import { unitToFrame, uprightPage } from './uprightGeometry'
 import { useFitReport } from './useFitReport'
@@ -551,7 +551,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
       </FitCamera>
       <View style={{ width: panel.width, height: panel.height }}>
         {guard === 'tracing' ? (
-          <Panel title={tracingTitle(run, moving)} largeText={largeText} actionsFirst padding={padding}
+          <Panel title={tracingTitle(run, moving)} spoken={tracingSpoken(moving)} largeText={largeText} actionsFirst padding={padding}
             footer={(
               <>
                 <Action label="Pause" onPress={() => moveGuard({ type: 'pause' })} />

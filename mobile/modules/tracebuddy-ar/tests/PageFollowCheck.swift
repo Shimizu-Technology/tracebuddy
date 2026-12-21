@@ -138,11 +138,39 @@ struct PageFollowCheck {
       let (verdict, change) = pair(&judge, captured: shown - ms(20), shown: shown, corners: sheet)
       expect(verdict == .show(sheet) && change == .following, "\(recovery) ms: recovers without a grown-up")
     }
-    // A pair arriving exactly at the miss boundary still scores the miss, and recovers.
+    // A pair arriving exactly at the miss boundary still scores the miss, whether the deadline ran first or not.
     do {
       var (judge, last) = following()
       let (_, change) = pair(&judge, captured: last + ms(20), shown: last + ms(50), corners: sheet)
-      expect(change == .following && judge.counts.missed == 1 && judge.phase == .following, "a pair at 50 ms: a miss is scored, then shown")
+      expect(change == nil && judge.counts.missed == 1 && judge.phase == .following, "a pair at 50 ms before the deadline ran: a miss is scored, and it shows")
+      var (timed, at) = following()
+      expect(timed.tick(now: at + ms(50)) == .held, "the deadline at 50 ms")
+      let (_, back) = pair(&timed, captured: at + ms(20), shown: at + ms(50), corners: sheet)
+      expect(back == .following && timed.counts.missed == 1, "then the pair at 50 ms shows the new place: one miss, not two")
+    }
+    // Judging a pair never changes the phase for a miss: only the deadline does, so a pair judged past the miss and
+    // then never shown can't swallow the hide (#119 review).
+    do {
+      var (judge, last) = following()
+      let verdict = judge.judge(TraceBuddyPageObservation(corners: sheet, confidence: 1, captured: last + ms(30)), expectedAt: last + ms(55))
+      expect(verdict == .show(sheet) && judge.phase == .following && judge.counts.missed == 0, "a pair expected at 55 ms is taken, and nothing is hidden yet")
+      expect(judge.tick(now: last + ms(50)) == .held, "the deadline at 50 ms still hides the Fish")
+      expect(judge.presented(captured: last + ms(30), expectedAt: last + ms(55), at: nil) == nil && judge.phase == .held, "and the pair never shown leaves it hidden")
+      expect(judge.tick(now: last + ms(75)) == .lost(.gap), "until 75 ms")
+    }
+    // A pair the screen showed late, or over age, was on the screen with its Fish all the same: never continuous, so
+    // the Fish goes at once (#119 review).
+    do {
+      var (judge, last) = following()
+      _ = judge.judge(TraceBuddyPageObservation(corners: sheet, confidence: 1, captured: last + ms(10)), expectedAt: last + ms(20))
+      expect(judge.presented(captured: last + ms(10), expectedAt: last + ms(20), at: last + ms(20 + Limits.lateMs + 1)) == .held,
+             "shown late, before any miss: hidden at once")
+      expect(judge.lastShown == last && judge.counts.late == 1, "and the clock still runs from the last pair counted")
+      var (aged, at) = following()
+      _ = aged.judge(TraceBuddyPageObservation(corners: sheet, confidence: 1, captured: at + ms(1)), expectedAt: at + ms(30))
+      expect(aged.presented(captured: at + ms(1), expectedAt: at + ms(30), at: at + ms(40)) == nil, "on time and young: counted")
+      _ = aged.judge(TraceBuddyPageObservation(corners: sheet, confidence: 1, captured: at + ms(2)), expectedAt: at + ms(45))
+      expect(aged.presented(captured: at + ms(2), expectedAt: at + ms(45), at: at + ms(2) + ms(100.5)) == .held, "100.5 ms old when shown: hidden at once")
     }
     // At or past 75 ms: a grown-up, even for a good pair at the deadline.
     do {
@@ -189,15 +217,20 @@ struct PageFollowCheck {
       var (judge, last) = following()
       let expected = last + ms(33.3)
       _ = judge.judge(TraceBuddyPageObservation(corners: sheet, confidence: 1, captured: last + ms(10)), expectedAt: expected)
-      expect(judge.presented(captured: last + ms(10), expectedAt: expected, at: expected + ms(Limits.lateMs + 0.1)) == nil && judge.lastShown == last,
-             "shown more than half a period late: not counted")
+      expect(judge.presented(captured: last + ms(10), expectedAt: expected, at: expected + ms(Limits.lateMs + 0.1)) == .held && judge.lastShown == last,
+             "shown more than half a period late: not counted, and the Fish goes")
       expect(judge.counts.late == 1, "and recorded")
       _ = judge.judge(TraceBuddyPageObservation(corners: sheet, confidence: 1, captured: last + ms(15)), expectedAt: last + ms(40))
       expect(judge.presented(captured: last + ms(15), expectedAt: last + ms(40), at: nil) == nil && judge.counts.unshown == 1, "never shown")
-      expect(judge.tick(now: last + ms(50)) == .held, "so the screen's delay is a miss")
+      expect(judge.tick(now: last + ms(75)) == .lost(.gap), "so the screen's delay runs on to the gap")
+      var (unseen, when0) = following()
+      _ = unseen.judge(TraceBuddyPageObservation(corners: sheet, confidence: 1, captured: when0 + ms(15)), expectedAt: when0 + ms(40))
+      expect(unseen.presented(captured: when0 + ms(15), expectedAt: when0 + ms(40), at: nil) == nil && unseen.tick(now: when0 + ms(50)) == .held,
+             "a pair never shown is a miss at 50 ms")
       var (aged, at) = following()
       _ = aged.judge(TraceBuddyPageObservation(corners: sheet, confidence: 1, captured: at - ms(60)), expectedAt: at + ms(30))
-      expect(aged.presented(captured: at - ms(60), expectedAt: at + ms(30), at: at + ms(41)) == nil, "on time by its tolerance, but 101 ms old when shown")
+      expect(aged.presented(captured: at - ms(60), expectedAt: at + ms(30), at: at + ms(41)) == .held && aged.lastShown == at,
+             "on time by its tolerance, but 101 ms old when shown: not counted, and the Fish goes")
       var (onTime, when) = following()
       _ = onTime.judge(TraceBuddyPageObservation(corners: sheet, confidence: 1, captured: when + ms(10)), expectedAt: when + ms(33))
       expect(onTime.presented(captured: when + ms(10), expectedAt: when + ms(33), at: when + ms(40)) == nil && onTime.lastShown == when + ms(40),
@@ -243,6 +276,33 @@ struct PageFollowCheck {
       var (jumped, at) = following()
       expect(pair(&jumped, captured: at + ms(10), shown: at + ms(33), corners: shifted(3.2)).verdict == .lose(.jump), "3.2 mm from rest is a jump")
       expect(Judge.shiftMm(sheet, shifted(3.2), page: page) > 3 && Judge.shiftMm(sheet, sheet, page: page) < 1e-6, "measured on the paper")
+    }
+    // Exactly 3 mm is not a jump, even where the nine-point measure rounds it a hair over; 3.01 mm is (#119 review).
+    do {
+      let wide = CGSize(width: 216, height: 279.4)
+      let rest = [CGPoint(x: 0.23, y: 0.2), CGPoint(x: 0.78, y: 0.2), CGPoint(x: 0.78, y: 0.8), CGPoint(x: 0.23, y: 0.8)]
+      let slid = { (mm: Double) in rest.map { CGPoint(x: $0.x + mm / 216 * 0.55, y: $0.y) } }
+      expect(Judge.shiftMm(rest, slid(3), page: wide) > 3, "the measure rounds exactly 3 mm up here: \(Judge.shiftMm(rest, slid(3), page: wide))")
+      for (mm, followed) in [(3.0, true), (3.01, false)] {
+        var judge = Judge(corners: rest, page: wide, started: t0)
+        for frame in 0..<3 {
+          let shown = t0 + ms(200 + Double(frame) * 1000 / 30)
+          _ = judge.judge(TraceBuddyPageObservation(corners: rest, confidence: 1, captured: shown - ms(20)), expectedAt: shown)
+          _ = judge.presented(captured: shown - ms(20), expectedAt: shown, at: shown)
+        }
+        let shown = t0 + ms(300)
+        let verdict = judge.judge(TraceBuddyPageObservation(corners: slid(mm), confidence: 1, captured: shown - ms(20)), expectedAt: shown)
+        expect(followed ? verdict == .show(slid(mm)) : verdict == .lose(.jump), "\(mm) mm from rest: \(verdict)")
+      }
+    }
+    // A frame whose capture time couldn't be read on the screen's clock: never shown with the Fish, and the clock runs on.
+    do {
+      var (judge, last) = following()
+      expect(judge.judge(TraceBuddyPageObservation(corners: sheet, confidence: 1, captured: nil), expectedAt: last + ms(20)) == .skip(.untimed),
+             "an untimed frame is skipped")
+      expect(judge.counts.untimed == 1 && judge.lastShown == last, "counted, the clock not reset")
+      expect(judge.judge(TraceBuddyPageObservation(corners: nil, confidence: 0, captured: nil), expectedAt: last + ms(20)) == .lose(.loss),
+             "but a loss is a loss, whenever it was seen")
     }
     // The start: no pair shown within a second is a loss; no Fish shows meanwhile.
     do {
@@ -343,14 +403,22 @@ struct PageFollowCheck {
     func stop() { lock.withLock { stopped += 1 } }
   }
 
-  /// The screen: each followed pass waits here until the check says when it was shown.
+  /// The screen: each pass waits here until the check says when it was shown, or that it never was.
   final class Screen: @unchecked Sendable {
     private let lock = NSLock()
-    private var waiting: [@Sendable (UInt64?) -> Void] = []
-    func add(_ report: @escaping @Sendable (UInt64?) -> Void) { lock.withLock { waiting.append(report) } }
-    var count: Int { lock.withLock { waiting.count } }
-    func show(at time: UInt64?) {
-      let report = lock.withLock { waiting.removeFirst() }
+    private var waiting: [(fish: Bool, report: @Sendable (UInt64?) -> Void)] = []
+    func add(fish: Bool, _ report: @escaping @Sendable (UInt64?) -> Void) { lock.withLock { waiting.append((fish, report)) } }
+    /// Passes with the Fish waiting.
+    var count: Int { lock.withLock { waiting.filter(\.fish).count } }
+    /// Passes without it waiting.
+    var plainCount: Int { lock.withLock { waiting.filter { !$0.fish }.count } }
+    /// The oldest waiting pass with the Fish (or without it) is shown at `time`, or never with nil.
+    func show(at time: UInt64?, fish: Bool = true) {
+      let report = lock.withLock { () -> (@Sendable (UInt64?) -> Void)? in
+        guard let index = waiting.firstIndex(where: { $0.fish == fish }) else { return nil }
+        return waiting.remove(at: index).report
+      }
+      guard let report else { return expect(false, "a pass \(fish ? "with" : "without") the Fish waits for the screen") }
       report(time)
     }
   }
@@ -368,6 +436,12 @@ struct PageFollowCheck {
       }
     }
     var due: UInt64? { lock.withLock { dues.last } }
+    var veils: [Bool] {
+      events.compactMap { event in
+        guard case .veil(let on) = event else { return nil }
+        return on
+      }
+    }
     func add(_ event: TraceBuddyUprightEvent) { lock.withLock { list.append(event) } }
     func schedule(_ time: UInt64) { lock.withLock { dues.append(time) } }
   }
@@ -384,20 +458,44 @@ struct PageFollowCheck {
         return made
       }
     }
-    func see(_ point: TraceBuddyUprightProbe) { semaphore(point).signal() }
+    private var counts: [String: Int] = [:]
+    func see(_ point: TraceBuddyUprightProbe) {
+      lock.withLock { counts["\(point)", default: 0] += 1 }
+      semaphore(point).signal()
+    }
+    func count(_ point: TraceBuddyUprightProbe) -> Int { lock.withLock { counts["\(point)", default: 0] } }
     func wait(_ point: TraceBuddyUprightProbe, _ message: String) {
       expect(semaphore(point).wait(timeout: .now() + 5) == .success, "\(message): reached \(point)")
     }
   }
 
+  /// What passes draw into. `stall` makes the next ask wait, as a layer with no drawable free does, until `release`.
   final class Target: TraceBuddyUprightTarget, @unchecked Sendable {
     private let lock = NSLock()
     let texture: MTLTexture
     private var asked = 0
+    private var held: DispatchSemaphore?
+    /// Signalled when an ask starts waiting.
+    let waiting = DispatchSemaphore(value: 0)
     init(_ texture: MTLTexture) { self.texture = texture }
     var count: Int { lock.withLock { asked } }
+    func stall() { lock.withLock { held = DispatchSemaphore(value: 0) } }
+    func release() {
+      let gate = lock.withLock { () -> DispatchSemaphore? in
+        defer { held = nil }
+        return held
+      }
+      gate?.signal()
+    }
     func nextTarget() -> TraceBuddyUprightTargetTexture? {
-      lock.withLock { asked += 1 }
+      let gate = lock.withLock { () -> DispatchSemaphore? in
+        asked += 1
+        return held
+      }
+      if let gate {
+        waiting.signal()
+        gate.wait()
+      }
       return TraceBuddyUprightTargetTexture(texture: texture, drawable: nil)
     }
   }
@@ -405,7 +503,8 @@ struct PageFollowCheck {
   static let frameWidth = 1080, frameHeight = 1440
 
   /// A camera frame: a grey desk, the sheet on it, and a white spot at its near and far points. `desk` adds grain.
-  static func frame(_ corners: [CGPoint], desk grain: Bool = false, spots: Bool = true) -> CVPixelBuffer {
+  /// `tone`: the sheet's grey, to tell one frame from another on the screen.
+  static func frame(_ corners: [CGPoint], desk grain: Bool = false, spots: Bool = true, tone: Double = 0.35) -> CVPixelBuffer {
     let options = [kCVPixelBufferMetalCompatibilityKey: true, kCVPixelBufferIOSurfacePropertiesKey: [:]] as [CFString: Any]
     var made: CVPixelBuffer?
     expect(CVPixelBufferCreate(nil, frameWidth, frameHeight, kCVPixelFormatType_32BGRA, options as CFDictionary, &made) == kCVReturnSuccess, "a frame")
@@ -432,7 +531,7 @@ struct PageFollowCheck {
     let context = CGContext(data: bytes, width: frameWidth, height: frameHeight, bitsPerComponent: 8, bytesPerRow: stride, space: CGColorSpaceCreateDeviceRGB(),
                             bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue)!
     let place = { (point: CGPoint) in CGPoint(x: point.x * CGFloat(frameWidth), y: (1 - point.y) * CGFloat(frameHeight)) }
-    context.setFillColor(CGColor(red: grain ? 0.96 : 0.35, green: grain ? 0.95 : 0.35, blue: grain ? 0.92 : 0.35, alpha: 1))
+    context.setFillColor(CGColor(red: grain ? 0.96 : tone, green: grain ? 0.95 : tone, blue: grain ? 0.92 : tone, alpha: 1))
     context.beginPath()
     for (index, corner) in corners.enumerated() {
       if index == 0 { context.move(to: place(corner)) } else { context.addLine(to: place(corner)) }
@@ -486,7 +585,7 @@ struct PageFollowCheck {
     let clock = Clock(), tracker = Tracker(), screen = Screen(), recorder = Recorder(), probe = Probe()
     let queue = DispatchQueue(label: "page-follow-check")
     let pipeline = TraceBuddyUprightPipeline(target: target, queue: queue, probe: { point, _ in probe.see(point) }, tracker: { tracker },
-                                             clock: { clock.now }, display: { _, report in screen.add(report) },
+                                             clock: { clock.now }, display: { _, fish, report in screen.add(fish: fish, report) },
                                              timer: { recorder.schedule($0) }) { recorder.add($0) }
     let built = DispatchSemaphore(value: 0)
     pipeline.build(device: device) { ok in
@@ -515,7 +614,7 @@ struct PageFollowCheck {
     pipeline.show(TraceBuddyUprightPage(rect: rect, rowMajor: Judge.unitToPicture(sheet)!)!, turn: turn, ticket: 1)
     pipeline.feed.open(for: turn)
     pipeline.follow(request(1))
-    queue.sync {}
+    pipeline.settle()
     expect(recorder.follows == ["starting"], "following starts with no Fish: \(recorder.follows)")
     expect(recorder.due == t0 + ms(Limits.startMs), "the start deadline is due")
 
@@ -544,7 +643,7 @@ struct PageFollowCheck {
     }
     expect(recorder.follows == ["starting", "following"], "following once the first pair showed: \(recorder.follows)")
 
-    // A missed update: the deadline hides the Fish by redrawing the last frame through its own fit, without it.
+    // A missed update: the deadline hides the Fish by drawing again the page the screen last showed, without it.
     let passes = target.count
     clock.set(recorder.due!)
     pipeline.tickFollow()
@@ -553,8 +652,12 @@ struct PageFollowCheck {
     var seenNow = readBack(target.texture)
     expect(recorder.follows.last == "held" && target.count == passes + 1, "held, with one pass to hide the Fish: \(recorder.follows)")
     expect(seenNow.fish == 0, "no Fish after a missed update")
-    attached(seenNow, "the last frame, still through its own fit")
-    expect(screen.count == 0, "a redraw is never a new pair for the screen to count")
+    attached(seenNow, "the last page shown, still where its own frame put it")
+    expect(screen.count == 0 && screen.plainCount == 1, "a redraw is never a new pair for the screen to count")
+    expect(pipeline.followScreen == (fish: true, veiled: false), "the Fish is on the screen until that pass shows")
+    screen.show(at: lastShown + ms(50) + refresh, fish: false)
+    probe.wait(.screened, "the pass without the Fish shown")
+    expect(pipeline.followScreen == (fish: false, veiled: false), "then it is gone")
 
     // A fresh pair before 75 ms: the Fish comes back on the newly verified alignment, on its own.
     corners = seen(base: sheet, turn: 10, slide: CGPoint(x: 61, y: 0))
@@ -573,11 +676,11 @@ struct PageFollowCheck {
     expect(recorder.follows.suffix(2) == ["held", "following"], "following again: \(recorder.follows)")
 
     // An over-age frame is never drawn: the screen keeps the last pair, with its Fish, and the clock runs on.
-    let beforeOld = target.count
+    let committedBefore = probe.count(.committed)
     clock.set(lastShown + ms(20))
     pipeline.feed.offer(frame(seen(base: sheet, turn: 10, slide: CGPoint(x: 62, y: 0))), turn: turn, captured: lastShown + ms(20) + refresh - ms(101))
     probe.wait(.followed, "an old frame")
-    expect(target.count == beforeOld && screen.count == 0, "an over-age frame is skipped, nothing drawn")
+    expect(probe.count(.committed) == committedBefore && screen.count == 0, "an over-age frame is skipped, nothing drawn")
 
     // A loss with newer video still arriving: the Fish goes at once, and the newer frame is never shown.
     tracker.next = nil
@@ -601,12 +704,12 @@ struct PageFollowCheck {
 
     // A grown-up's new run starts afresh, from its own confirmed fit; an old run's deadline says nothing.
     pipeline.follow(request(2))
-    queue.sync {}
+    pipeline.settle()
     pipeline.tickFollow()
     probe.wait(.followTimed, "an early tick")
     expect(recorder.events.last == .follow(session: 2, phase: .starting), "run 2 starts: \(recorder.events.last.map { "\($0)" } ?? "none")")
     pipeline.follow(nil)
-    queue.sync {}
+    pipeline.settle()
     expect(pipeline.followJudge() == nil && tracker.stopped >= 2, "stopping ends the run and lets go of the tracker")
     // Back to the fixed page: no Fish of its own (the screen draws it), and nothing waits for the screen.
     tracker.next = sheet
@@ -614,8 +717,331 @@ struct PageFollowCheck {
     probe.wait(.finished, "a fixed frame")
     expect(readBack(target.texture).fish == 0 && screen.count == 0, "a fixed page draws no Fish natively")
     pipeline.close(keepLast: false)
-    queue.sync {}
+    pipeline.settle()
     print("Follow on the GPU passed: \(frames + 1) frames attached within \(String(format: "%.2f", worst)) mm near and far, the Fish in its own frame's pass")
+  }
+
+  // MARK: Faults on the GPU (#119 review)
+
+  /// Whether anything still holds a camera frame's pixels: the GPU's texture of it keeps its surface in use, which is
+  /// also what keeps the camera's small pool from handing that buffer out again. The buffer object itself goes at once.
+  static func held(_ surface: IOSurfaceRef, by pipeline: TraceBuddyUprightPipeline) -> Bool {
+    let deadline = Date().addingTimeInterval(2)
+    while IOSurfaceIsInUse(surface), Date() < deadline {
+      pipeline.settle()
+      Thread.sleep(forTimeInterval: 0.01)
+    }
+    return IOSurfaceIsInUse(surface)
+  }
+
+  /// A pipeline following the sheet through fakes, a pair at a time.
+  final class Rig {
+    let target: Target
+    let clock = Clock(), tracker = Tracker(), screen = Screen(), recorder = Recorder(), probe = Probe()
+    let queue = DispatchQueue(label: "page-follow-rig")
+    let pipeline: TraceBuddyUprightPipeline
+    let refresh = ms(1000.0 / 60)
+    let rect = CGRect(x: 0, y: 0, width: 216, height: 279.4)
+    let turn = AVCaptureVideoOrientation.portrait
+    /// When the screen showed the last pair counted.
+    var lastShown: UInt64 = 0
+    /// The pixels of the last frame offered.
+    var surface: IOSurfaceRef?
+    var next: UInt64 = t0 + ms(10)
+
+    init(device: MTLDevice) {
+      let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: TraceBuddyUprightRenderer.pixelFormat, width: 432, height: 559, mipmapped: false)
+      descriptor.usage = [.renderTarget, .shaderRead]
+      descriptor.storageMode = .shared
+      let target = Target(device.makeTexture(descriptor: descriptor)!)
+      let (clock, tracker, screen, recorder, probe) = (self.clock, self.tracker, self.screen, self.recorder, self.probe)
+      self.target = target
+      pipeline = TraceBuddyUprightPipeline(target: target, queue: queue, probe: { point, _ in probe.see(point) }, tracker: { tracker },
+                                           clock: { clock.now }, display: { _, fish, report in screen.add(fish: fish, report) },
+                                           timer: { recorder.schedule($0) }) { recorder.add($0) }
+      let built = DispatchSemaphore(value: 0)
+      pipeline.build(device: device) { ok in
+        expect(ok, "the shader compiles")
+        built.signal()
+      }
+      built.wait()
+      pipeline.setRefresh(nanoseconds: refresh)
+    }
+
+    var page: TraceBuddyUprightPage { TraceBuddyUprightPage(rect: rect, rowMajor: Judge.unitToPicture(sheet)!)! }
+
+    func request(_ session: Int) -> TraceBuddyFollowRequest {
+      TraceBuddyFollowRequest(session: session, corners: sheet, page: PageFollowCheck.page,
+                              guide: TraceBuddyGuideShape(encoded: [[4, 0.4, 0.45, 0.6, 0.45, 0.6, 0.55, 0.4, 0.55]])!, fade: 1, ink: SIMD3(1, 0, 0))
+    }
+
+    /// Opens showing `ticket` and starts run 1.
+    func start(ticket: Int = 1) {
+      pipeline.show(page, turn: turn, ticket: ticket)
+      pipeline.feed.open(for: turn)
+      pipeline.follow(request(1))
+      pipeline.settle()
+    }
+
+    /// Every pass committed so far has been finished by the GPU and the queue.
+    func drain(_ message: String) {
+      let deadline = Date().addingTimeInterval(5)
+      repeat {
+        pipeline.settle()
+        if probe.count(.finished) >= probe.count(.committed) { return }
+        Thread.sleep(forTimeInterval: 0.002)
+      } while Date() < deadline
+      expect(false, "\(message): every pass finished")
+    }
+
+    /// One frame of the sheet, captured at `captured` and judged with the clock at `at`, so it is expected a refresh
+    /// later. Waits until it has been judged and, if drawn, finished.
+    func offer(_ corners: [CGPoint] = sheet, captured: UInt64?, at now: UInt64, tone: Double = 0.35) {
+      clock.set(now)
+      tracker.next = corners
+      let committed = probe.count(.committed)
+      autoreleasepool {
+        let buffer = frame(corners, tone: tone)
+        surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
+        pipeline.feed.offer(buffer, turn: turn, captured: captured)
+      }
+      probe.wait(.followed, "a frame judged")
+      if probe.count(.committed) > committed { drain("a followed pass") }
+    }
+
+    /// A pair drawn and shown on time, a refresh after it was drawn.
+    func pair(tone: Double = 0.35) {
+      let captured = next
+      offer(captured: captured, at: captured + ms(2), tone: tone)
+      expect(screen.count == 1, "a pair waits for the screen")
+      lastShown = captured + ms(2) + refresh
+      screen.show(at: lastShown)
+      probe.wait(.followTimed, "a pair shown")
+      next = captured + ms(1000.0 / 30)
+    }
+
+    /// Run 1 following, its last pair shown at `lastShown`.
+    func following(pairs: Int = 3) {
+      start()
+      for _ in 0..<pairs { pair() }
+      pipeline.settle()
+      expect(recorder.follows == ["starting", "following"], "following: \(recorder.follows)")
+    }
+
+    func tick(at now: UInt64, _ message: String) {
+      clock.set(now)
+      pipeline.tickFollow()
+      probe.wait(.followTimed, message)
+    }
+
+    /// Whether a Fish shows on the screen as the pipeline knows it: on the newest pass shown, and not covered.
+    var visibleFish: Bool {
+      let screen = pipeline.followScreen
+      return screen.fish && !screen.veiled
+    }
+
+    /// The sheet's grey on the page as last drawn, from a point clear of the Fish and the spots: a sheet of 0.6 reads
+    /// above a half, one of 0.35 below.
+    var tone: Double {
+      let texture = target.texture
+      var pixel = [UInt8](repeating: 0, count: 4)
+      texture.getBytes(&pixel, bytesPerRow: texture.width * 4, from: MTLRegionMake2D(texture.width / 4, texture.height / 2, 1, 1), mipmapLevel: 0)
+      return Double(pixel[2]) / 255
+    }
+  }
+
+  static func faults(device: MTLDevice) {
+    // A layer with no drawable free: drawing waits, the deadlines don't. The miss hides at 50 ms and the gap pauses at
+    // 75 ms on time, the Fish still on the screen is covered, and the frame that waited is never shown with a Fish.
+    do {
+      let rig = Rig(device: device)
+      rig.following()
+      let last = rig.lastShown
+      rig.target.stall()
+      rig.clock.set(last + ms(12))
+      rig.tracker.next = sheet
+      rig.pipeline.feed.offer(frame(sheet), turn: rig.turn, captured: last + ms(10))
+      expect(rig.target.waiting.wait(timeout: .now() + 5) == .success, "the pass waits for a drawable")
+      rig.tick(at: last + ms(50), "the miss while drawing waits")
+      expect(rig.recorder.follows.last == "held", "held at 50 ms while drawing waits: \(rig.recorder.follows)")
+      expect(rig.visibleFish, "the old Fish is still on the screen: nothing could be drawn")
+      expect(rig.recorder.due == last + ms(75), "the gap is due at 75 ms")
+      rig.tick(at: last + ms(75), "the gap while drawing waits")
+      expect(rig.recorder.follows.last == "lost(gap)", "a grown-up at 75 ms, on time: \(rig.recorder.follows)")
+      let covered = last + ms(50) + 2 * rig.refresh
+      expect(rig.recorder.due == covered, "covered two refreshes after the Fish had to go")
+      rig.tick(at: covered, "the cover")
+      expect(rig.recorder.veils == [true] && !rig.visibleFish, "the page is covered: no Fish shows")
+      let committed = rig.probe.count(.committed)
+      rig.target.release()
+      rig.probe.wait(.followed, "the waiting frame judged")
+      rig.drain("the hide drawn")
+      expect(rig.screen.count == 0, "the frame that waited is never drawn with a Fish")
+      expect(rig.probe.count(.committed) == committed + 1 && rig.screen.plainCount == 1, "only the page without the Fish is drawn")
+      expect(readBack(rig.target.texture).fish == 0, "and it has none")
+      rig.screen.show(at: covered + rig.refresh, fish: false)
+      rig.probe.wait(.screened, "the hide shown")
+      expect(rig.recorder.veils == [true, false] && !rig.visibleFish, "once it shows, the cover goes")
+    }
+    // A wait for a drawable counts in the frame's age: a frame that would be 101 ms old by the time it can be shown is
+    // never drawn with a Fish.
+    do {
+      let rig = Rig(device: device)
+      rig.start()
+      rig.target.stall()
+      rig.clock.set(t0 + ms(6))
+      rig.tracker.next = sheet
+      rig.pipeline.feed.offer(frame(sheet), turn: rig.turn, captured: t0 + ms(5))
+      expect(rig.target.waiting.wait(timeout: .now() + 5) == .success, "the pass waits for a drawable")
+      rig.clock.set(t0 + ms(89.4))
+      rig.target.release()
+      rig.probe.wait(.followed, "judged once the drawable came")
+      rig.pipeline.settle()
+      expect(rig.pipeline.followJudge()?.counts.overAge == 1 && rig.screen.count == 0 && rig.probe.count(.committed) == 0,
+             "101 ms old by its refresh: skipped, never drawn")
+    }
+    // A pair the screen showed late: the Fish goes at once, drawn again without it from that same page.
+    do {
+      let rig = Rig(device: device)
+      rig.following()
+      let last = rig.lastShown
+      rig.offer(captured: last + ms(10), at: last + ms(12), tone: 0.6)
+      let expected = last + ms(12) + rig.refresh
+      rig.screen.show(at: expected + ms(Limits.lateMs + 1))
+      rig.probe.wait(.followTimed, "the late pair")
+      rig.drain("the Fish taken away")
+      expect(rig.recorder.follows.last == "held" && rig.pipeline.followJudge()?.counts.late == 1, "shown late: held at once: \(rig.recorder.follows)")
+      expect(rig.screen.plainCount == 1 && readBack(rig.target.texture).fish == 0, "the page drawn again without the Fish")
+      expect(rig.tone > 0.5, "the page the screen showed, late as it was: \(rig.tone)")
+      expect(rig.pipeline.followJudge()?.lastShown == last, "and the clock still runs from the last pair counted")
+    }
+    // A pair already on its way when the miss comes: the miss still hides at 50 ms, whatever becomes of the pair.
+    for shown in [nil, ms(55)] as [UInt64?] {
+      let rig = Rig(device: device)
+      rig.following()
+      let last = rig.lastShown
+      rig.offer(captured: last + ms(30), at: last + ms(55) - rig.refresh, tone: 0.6)
+      expect(rig.screen.count == 1, "a pair expected at 55 ms waits for the screen")
+      let drawn = rig.probe.count(.committed)
+      rig.tick(at: last + ms(50), "the miss")
+      rig.pipeline.settle()
+      expect(rig.recorder.follows.last == "held", "held at 50 ms with a pair on its way: \(rig.recorder.follows)")
+      expect(rig.probe.count(.committed) == drawn, "no old page drawn over the pair on its way")
+      rig.screen.show(at: shown.map { last + $0 })
+      rig.probe.wait(.followTimed, "the pair answered for")
+      rig.drain("after the answer")
+      if shown == nil {
+        expect(rig.recorder.follows.last == "held" && rig.probe.count(.committed) == drawn + 1, "never shown: the Fish goes: \(rig.recorder.follows)")
+        expect(readBack(rig.target.texture).fish == 0 && rig.tone < 0.5, "the last page the screen showed, without the Fish")
+      } else {
+        expect(rig.recorder.follows.suffix(2) == ["held", "following"], "shown on the first missed refresh: following again: \(rig.recorder.follows)")
+        expect(rig.probe.count(.committed) == drawn && readBack(rig.target.texture).fish > 1000, "only the newly checked place shows, never an old page")
+      }
+    }
+    // A pass is the showing's that drew it: closed and opened again, an old answer counts for nothing.
+    do {
+      let rig = Rig(device: device)
+      rig.following()
+      let last = rig.lastShown
+      rig.offer(captured: last + ms(10), at: last + ms(12))
+      rig.pipeline.close(keepLast: true)
+      rig.pipeline.show(rig.page, turn: rig.turn, ticket: 2)
+      rig.pipeline.settle()
+      expect(rig.recorder.follows.last == "held", "the page left the screen, and its Fish with it: \(rig.recorder.follows)")
+      rig.screen.show(at: last + ms(12) + rig.refresh)
+      rig.probe.wait(.followTimed, "the old showing's answer")
+      expect(rig.pipeline.followJudge()?.lastShown == last && rig.recorder.follows.last == "held", "the old showing's pass counts for nothing in the new one")
+    }
+    // Only a page the screen really showed is kept: a newer pass it never showed is never drawn again.
+    do {
+      let rig = Rig(device: device)
+      rig.following()
+      let last = rig.lastShown
+      rig.offer(seen(base: sheet, slide: CGPoint(x: 1, y: 0)), captured: last + ms(10), at: last + ms(12), tone: 0.6)
+      expect(rig.tone > 0.5, "the newer pass was drawn")
+      rig.screen.show(at: nil)
+      rig.probe.wait(.followTimed, "never shown")
+      rig.tick(at: last + ms(50), "the miss")
+      rig.drain("the Fish taken away")
+      expect(readBack(rig.target.texture).fish == 0 && rig.tone < 0.5, "the page drawn again is the one the screen showed: \(rig.tone)")
+    }
+    // A loss draws the page again without the Fish at once, even with a pair on its way: that pair shows first, and the
+    // hide drawn after it covers it, so its answer neither counts nor replaces the page kept for drawing again.
+    do {
+      let rig = Rig(device: device)
+      rig.following()
+      let last = rig.lastShown
+      rig.offer(seen(base: sheet, slide: CGPoint(x: 1, y: 0)), captured: last + ms(10), at: last + ms(12), tone: 0.6)
+      rig.tracker.next = nil
+      rig.clock.set(last + ms(40))
+      rig.pipeline.feed.offer(frame(sheet), turn: rig.turn, captured: last + ms(38))
+      rig.probe.wait(.followed, "the loss")
+      rig.drain("the hide at the loss")
+      expect(rig.recorder.follows.last == "lost(loss)" && rig.screen.plainCount == 1, "lost, the page drawn again at once: \(rig.recorder.follows)")
+      rig.screen.show(at: last + ms(12) + rig.refresh)
+      rig.probe.wait(.followTimed, "the pair sent before the hide, shown")
+      rig.pipeline.redraw()
+      rig.drain("drawn again")
+      expect(rig.tone < 0.5 && readBack(rig.target.texture).fish == 0, "drawn again: the page the hide showed, never the pair it covered: \(rig.tone)")
+    }
+    // Drawing again (a new size) is never a new pair: the Fish goes, and the words say so.
+    do {
+      let rig = Rig(device: device)
+      rig.following()
+      rig.pipeline.redraw()
+      rig.drain("drawn again")
+      expect(rig.recorder.follows.last == "held", "held: \(rig.recorder.follows)")
+      expect(rig.screen.plainCount == 1 && readBack(rig.target.texture).fish == 0, "drawn again without the Fish")
+    }
+    // Pause (or Unlock, or a loss) ends the run while its Fish is on the screen: the page, standing still from here, is
+    // drawn again without it at once.
+    do {
+      let rig = Rig(device: device)
+      rig.following()
+      rig.pipeline.follow(nil)
+      rig.drain("the run ended")
+      expect(rig.screen.plainCount == 1 && readBack(rig.target.texture).fish == 0, "the page drawn again without the Fish")
+      expect(rig.visibleFish, "the Fish is on the screen until that shows")
+      rig.screen.show(at: rig.lastShown + rig.refresh, fish: false)
+      rig.probe.wait(.screened, "shown")
+      expect(!rig.visibleFish && rig.recorder.veils.isEmpty, "then it is gone, with no cover needed")
+    }
+    // An untimed frame: never shown with a Fish.
+    do {
+      let rig = Rig(device: device)
+      rig.following()
+      rig.offer(captured: nil, at: rig.lastShown + ms(12))
+      expect(rig.pipeline.followJudge()?.counts.untimed == 1 && rig.screen.count == 0, "an untimed frame is never drawn")
+    }
+    // No camera buffer outlives its pass while following, even with the camera stopped and the page kept for Pause: not
+    // the fixed page's kept frame once following starts, and not a followed frame.
+    do {
+      let rig = Rig(device: device)
+      rig.pipeline.show(rig.page, turn: rig.turn, ticket: 1)
+      rig.pipeline.feed.open(for: rig.turn)
+      var fixed: IOSurfaceRef?
+      autoreleasepool {
+        let buffer = frame(sheet)
+        fixed = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
+        rig.pipeline.feed.offer(buffer, turn: rig.turn, captured: t0)
+      }
+      rig.probe.wait(.finished, "a fixed frame")
+      rig.drain("a fixed frame")
+      expect(IOSurfaceIsInUse(fixed!), "the fixed page keeps its last camera frame, for Pause (#182)")
+      rig.start()
+      expect(!held(fixed!, by: rig.pipeline), "that frame is let go as following starts, before any pair shows")
+      rig.following()
+      rig.pair(tone: 0.6)
+      let followed = rig.surface!
+      rig.pipeline.close(keepLast: true)
+      rig.drain("paused")
+      expect(!held(followed, by: rig.pipeline), "a followed frame is let go once its pass has run, with the page kept for Pause")
+      rig.pipeline.show(rig.page, turn: rig.turn, ticket: 2)
+      rig.pipeline.redraw()
+      rig.drain("back from Pause")
+      expect(rig.tone > 0.5 && readBack(rig.target.texture).fish == 0, "the kept page, without the camera's frame or the Fish")
+    }
+    print("Follow faults passed: a stalled drawable, a late screen, a pair on its way at the miss, an old showing's answer, a pair covered by a loss, a redraw, Pause, an untimed frame, and no camera buffer kept")
   }
 
   // MARK: Vision and the per-frame budget
@@ -624,27 +1050,34 @@ struct PageFollowCheck {
   /// reaches the screen's next refresh and stays well inside the 100 ms age limit, and the queue is free again long
   /// before the next frame at 30 Hz.
   static let deviceBudgetMs = 1000.0 / 60
-  /// What this check fails above on a CI Mac: one 30 Hz period. Slower than that, no rate of 30 matched pairs a second
-  /// is possible on any machine.
-  static let ciLimitMs = 1000 / Limits.targetHz
+  /// What this check fails above on a machine known to hold its speed (TRACEBUDDY_FOLLOW_BUDGET=stable): one 30 Hz
+  /// period. Slower than that, no rate of 30 matched pairs a second is possible on that machine.
+  static let stableLimitMs = 1000 / Limits.targetHz
+  /// Anywhere else (a shared CI runner, a Mac busy with other work), the time is measured and reported, and fails only
+  /// above the age limit itself: slower than that, no pair could ever be shown, on any machine. A hard gate on time
+  /// needs a machine whose speed holds still (#119 review).
+  static let sharedLimitMs = Limits.maxAgeMs
 
-  /// A busy shared runner can stall any one round, so the budget is measured up to three times and the best round's
-  /// p95 is the one gated. Every round must still follow the sheet within 2 mm.
+  /// A busy machine can stall any one round, so the budget is measured up to three times and the best round's p95 is
+  /// the one gated. Every round must still follow the sheet within 2 mm.
   static let budgetRounds = 3
+
+  static var shared: Bool { ProcessInfo.processInfo.environment["TRACEBUDDY_FOLLOW_BUDGET"] != "stable" }
 
   static func vision(device: MTLDevice?) {
     let rank = { (values: [Double], share: Double) in values.sorted()[max(0, Int((share * Double(values.count)).rounded(.up)) - 1)] }
+    let limit = shared ? sharedLimitMs : stableLimitMs
     var best: (total: [Double], tracking: [Double], worst: Double)?
     for round in 1...budgetRounds {
       guard let measured = visionRound(device: device) else { return }
       if best == nil || rank(measured.total, 0.95) < rank(best!.total, 0.95) { best = measured }
-      if rank(best!.total, 0.95) <= ciLimitMs || round == budgetRounds {
+      if rank(best!.total, 0.95) <= limit || round == budgetRounds {
         let (total, tracking, worst) = best!
         let p95 = rank(total, 0.95)
-        print(String(format: "Per-frame budget: target %.1f ms on a device (tracking, judging and the pass); measured here %.2f ms median, %.2f ms p95, %.2f ms worst (best of %d round%@); tracking alone %.2f ms p95; near and far within %.2f mm%@",
+        print(String(format: "Per-frame budget: target %.1f ms on a device (tracking, judging and the two-target pass); measured here %.2f ms median, %.2f ms p95, %.2f ms worst (best of %d round%@); tracking alone %.2f ms p95; near and far within %.2f mm%@; gate %.1f ms p95 (%@)",
                      deviceBudgetMs, rank(total, 0.5), p95, total.max() ?? 0, round, round == 1 ? "" : "s", rank(tracking, 0.95), worst,
-                     device == nil ? " (no Metal device: tracking only)" : ""))
-        expect(p95 <= ciLimitMs, "p95 \(p95) ms is over one 30 Hz period (\(ciLimitMs) ms)")
+                     device == nil ? " (no Metal device: tracking only)" : "", limit, shared ? "the age limit; TRACEBUDDY_FOLLOW_BUDGET=stable for one 30 Hz period" : "a stable machine: one 30 Hz period"))
+        expect(p95 <= limit, "p95 \(p95) ms is over \(limit) ms")
         return
       }
     }
@@ -664,6 +1097,13 @@ struct PageFollowCheck {
       return device.makeTexture(descriptor: descriptor)!
     }
     let fish = device.flatMap { TraceBuddyGuideLayer.make(TraceBuddyGuideShape(encoded: [[4, 0.4, 0.45, 0.6, 0.45, 0.6, 0.55, 0.4, 0.55]])!, width: 648, height: 838, device: $0) }
+    // Under TRACEBUDDY_NATIVE_STRICT=1 the whole path is timed or the check fails: never tracking alone (#119 review).
+    if device != nil || ProcessInfo.processInfo.environment["TRACEBUDDY_NATIVE_STRICT"] == "1" {
+      guard renderer != nil, target != nil, fish != nil else {
+        expect(false, "the timed path draws every pass: a renderer, a target and the Fish")
+        return nil
+      }
+    }
     var total: [Double] = [], tracking: [Double] = []
     var worst = 0.0
     let frames = 45
@@ -682,16 +1122,22 @@ struct PageFollowCheck {
         return nil
       }
       if let renderer, let target, let fish {
+        // The app's own pass: the page with its Fish, and the page kept without it.
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = target
         pass.colorAttachments[0].loadAction = .clear
         pass.colorAttachments[0].storeAction = .store
         let done = DispatchSemaphore(value: 0)
-        expect(renderer.draw(picture, page: TraceBuddyUprightPage(rect: rect, rowMajor: Judge.unitToPicture(fitted)!)!, pass: pass, drawable: nil,
-                             guide: TraceBuddyGuidePass(layer: fish, ink: SIMD3(1, 0, 0), fade: 1)) { drew in
-          expect(drew, "the GPU drew the followed pass")
-          done.signal()
-        }, "the pass was sent")
+        guard let wrapped = renderer.picture(of: picture), let plain = renderer.plainPages.take(width: 648, height: 838, device: renderer.device),
+              let commands = renderer.encode(wrapped, page: TraceBuddyUprightPage(rect: rect, rowMajor: Judge.unitToPicture(fitted)!)!, pass: pass, drawable: nil,
+                                             guide: TraceBuddyGuidePass(layer: fish, ink: SIMD3(1, 0, 0), fade: 1), plain: plain, finished: { drew in
+                expect(drew, "the GPU drew the followed pass")
+                done.signal()
+              }) else {
+          expect(false, "the followed pass was encoded")
+          return nil
+        }
+        commands.commit()
         done.wait()
         renderer.flush()
       }
@@ -710,6 +1156,52 @@ struct PageFollowCheck {
     return total.isEmpty ? nil : (total, tracking, worst)
   }
 
+  // MARK: Clocks
+
+  /// The capture session stamps frames on its own synchronization clock; following compares them with the screen's
+  /// presentation times, on the host clock. A stamp is converted between the two, never read as host time (#119 review).
+  static func clocks() {
+    let host = CMClockGetHostTimeClock()
+    let now = TraceBuddyUprightPipeline.hostNanos()
+    guard let onHost = TraceBuddyUprightPipeline.hostNanos(of: CMClockGetTime(host), on: host) else { return expect(false, "the host clock's own time") }
+    expect(onHost >= now && onHost - now < ms(5), "the host clock's own time is host time: \(Double(onHost) - Double(now)) ns")
+    // A session clock 1000 seconds ahead of the host clock, as any other clock may be.
+    var made: CMTimebase?
+    expect(CMTimebaseCreateWithSourceClock(allocator: nil, sourceClock: host, timebaseOut: &made) == noErr, "a timebase")
+    let session = made!
+    CMTimebaseSetTime(session, time: CMTimeAdd(CMClockGetTime(host), CMTime(seconds: 1000, preferredTimescale: 1_000_000_000)))
+    CMTimebaseSetRate(session, rate: 1)
+    let stamp = CMTimebaseGetTime(session)
+    let before = TraceBuddyUprightPipeline.hostNanos()
+    guard let converted = TraceBuddyUprightPipeline.hostNanos(of: stamp, on: session) else { return expect(false, "a stamp on the session's clock") }
+    expect(abs(Double(converted) - Double(before)) < 5e6, "a stamp on a clock 1000 s ahead is now on the host clock: off by \(abs(Double(converted) - Double(before)) / 1e6) ms")
+    for (name, bad) in [("invalid", CMTime.invalid), ("indefinite", CMTime.indefinite), ("infinite", CMTime.positiveInfinity)] {
+      expect(TraceBuddyUprightPipeline.hostNanos(of: bad, on: session) == nil, "an \(name) stamp has no time")
+    }
+    expect(TraceBuddyUprightPipeline.hostNanos(of: stamp, on: nil) == nil, "no clock, no time")
+    // Through the feed, as the camera delivers it.
+    let feed = TraceBuddyUprightFeed {}
+    feed.open(for: .portrait)
+    let buffer = frame(sheet)
+    var format: CMVideoFormatDescription?
+    expect(CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer, formatDescriptionOut: &format) == noErr, "a format")
+    for (name, time, timed) in [("stamped", CMTimebaseGetTime(session), true), ("unstamped", CMTime.invalid, false)] {
+      var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid)
+      var sample: CMSampleBuffer?
+      expect(CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: buffer, formatDescription: format!, sampleTiming: &timing, sampleBufferOut: &sample) == noErr,
+             "a sample")
+      let offered = TraceBuddyUprightPipeline.hostNanos()
+      feed.offer(sample!, turn: .portrait, clock: session)
+      let captured = feed.nextFrame()?.captured
+      if timed {
+        expect(captured.map { abs(Double($0) - Double(offered)) < 5e6 } == true, "\(name): captured now on the host clock, not 1000 s ahead: \(captured.map(String.init) ?? "none")")
+      } else {
+        expect(captured == nil, "\(name): no capture time, never one made up from its arrival")
+      }
+    }
+    print("Clocks passed: capture stamps converted from the session's clock to the screen's, and an unreadable one has no time")
+  }
+
   static func shapes() {
     expect(TraceBuddyGuideShape(encoded: [[3, 0, 0, 1, 0, 1, 1]]) != nil, "a triangle")
     expect(TraceBuddyGuideShape(encoded: [[3, 0, 0, 1, 0, 1, 1, 4, 0, 0, 1, 0, 1, 1, 0, 1], []]) != nil, "two outlines in one path, and an empty path")
@@ -722,11 +1214,13 @@ struct PageFollowCheck {
   static func main() {
     shapes()
     rules()
+    clocks()
     motions()
     let device = MTLCreateSystemDefaultDevice()
     if let device {
       print("Metal device: \(device.name)")
       gpu(device: device)
+      faults(device: device)
     } else {
       expect(ProcessInfo.processInfo.environment["TRACEBUDDY_NATIVE_STRICT"] != "1", "no Metal device: the GPU follow checks can't run (TRACEBUDDY_NATIVE_STRICT=1)")
       print("SKIP: follow checks on the GPU: no Metal device on this machine")

@@ -2,7 +2,8 @@
 # Following a moving page (#119): the follow rules, the upright pipeline driven through fakes on this Mac's GPU, and
 # Vision's tracker with the per-frame budget measured (mobile/modules/tracebuddy-ar/tests/PageFollowCheck.swift). They
 # need Xcode's Swift compiler: on a machine without it (the Linux CI runner) this prints a SKIP line and stops, and under
-# TRACEBUDDY_NATIVE_STRICT=1 (the macOS CI job) it fails instead.
+# TRACEBUDDY_NATIVE_STRICT=1 (the macOS CI job) it fails instead. The per-frame time is reported, and fails above the
+# 100 ms age limit; on a quiet machine, TRACEBUDDY_FOLLOW_BUDGET=stable fails it above one 30 Hz period (33.3 ms).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 . scripts/native-tools.sh

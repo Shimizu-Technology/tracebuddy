@@ -75,12 +75,29 @@ final class TraceBuddyUprightRenderer: @unchecked Sendable {
     float cover = guide.sample(smooth, in.page).r * ink.a;
     return float4(mix(color, ink.rgb, cover), 1);
   }
+
+  // A followed pass (#119): the page with its Fish for the screen, and the same page without it, kept on the GPU so
+  // the Fish can be taken away later without keeping the camera's frame.
+  struct Followed { float4 shown [[color(0)]]; float4 plain [[color(1)]]; };
+
+  fragment Followed uprightFollowed(Corner in [[stage_in]], texture2d<float> picture [[texture(0)]], texture2d<float> guide [[texture(1)]],
+                                    constant float3x3 &transform [[buffer(0)]], constant float4 &ink [[buffer(1)]]) {
+    constexpr sampler smooth(filter::linear, address::clamp_to_edge);
+    float3 seen = transform * float3(in.page, 1);
+    float3 color = picture.sample(smooth, seen.xy / seen.z).rgb;
+    float cover = guide.sample(smooth, in.page).r * ink.a;
+    return { float4(mix(color, ink.rgb, cover), 1), float4(color, 1) };
+  }
   """
 
   let device: MTLDevice
   private let queue: MTLCommandQueue
   private let pipeline: MTLRenderPipelineState
+  /// Two targets: the screen's, and the page kept without the Fish (#119).
+  private let followed: MTLRenderPipelineState
   private let cache: CVMetalTextureCache
+  /// The kept pages without the Fish, reused so none is made per frame.
+  let plainPages = TraceBuddyPlainPages()
   /// Bound when a pass has no Fish.
   private let noGuide: TraceBuddyGuideLayer
 
@@ -93,6 +110,9 @@ final class TraceBuddyUprightRenderer: @unchecked Sendable {
     descriptor.fragmentFunction = library.makeFunction(name: "uprightPixel")
     descriptor.colorAttachments[0].pixelFormat = Self.pixelFormat
     pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+    descriptor.fragmentFunction = library.makeFunction(name: "uprightFollowed")
+    descriptor.colorAttachments[1].pixelFormat = Self.pixelFormat
+    followed = try device.makeRenderPipelineState(descriptor: descriptor)
     var made: CVMetalTextureCache?
     guard let queue = device.makeCommandQueue(),
           CVMetalTextureCacheCreate(nil, nil, device, nil, &made) == kCVReturnSuccess, let cache = made,
@@ -117,12 +137,20 @@ final class TraceBuddyUprightRenderer: @unchecked Sendable {
   /// `finished` runs once, on a Metal thread, with whether the GPU drew it, if the buffer is committed. Nil if the pass
   /// couldn't be encoded.
   /// `guide`: the Fish laid flat on the page, fit to this same frame, or nil for none.
+  /// `plain`: where the same page is also drawn without the Fish (#119), the size of the pass. The camera's frame is
+  /// let go once the GPU has run the pass; `plain` is what may be drawn again.
   func encode(_ picture: TraceBuddyUprightPicture, page: TraceBuddyUprightPage, pass: MTLRenderPassDescriptor, drawable: MTLDrawable?,
-              guide: TraceBuddyGuidePass? = nil, finished: @escaping @Sendable (Bool) -> Void) -> MTLCommandBuffer? {
+              guide: TraceBuddyGuidePass? = nil, plain: TraceBuddyUprightPicture? = nil,
+              finished: @escaping @Sendable (Bool) -> Void) -> MTLCommandBuffer? {
+    if let plain {
+      pass.colorAttachments[1].texture = plain.texture
+      pass.colorAttachments[1].loadAction = .dontCare
+      pass.colorAttachments[1].storeAction = .store
+    }
     guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return nil }
     var transform = page.transform
     var ink = guide.map { SIMD4<Float>($0.ink, Float(max(0, min(1, $0.fade)))) } ?? SIMD4<Float>(0, 0, 0, 0)
-    encoder.setRenderPipelineState(pipeline)
+    encoder.setRenderPipelineState(plain == nil ? pipeline : followed)
     encoder.setFragmentTexture(picture.texture, index: 0)
     encoder.setFragmentTexture((guide?.layer ?? noGuide).texture, index: 1)
     encoder.setFragmentBytes(&transform, length: MemoryLayout<simd_float3x3>.stride, index: 0)
@@ -130,9 +158,9 @@ final class TraceBuddyUprightRenderer: @unchecked Sendable {
     encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
     encoder.endEncoding()
     if let drawable { commands.present(drawable) }
-    // The frame's texture must outlive the pass.
+    // The frame's texture, and the kept page being drawn, must outlive the pass.
     commands.addCompletedHandler { buffer in
-      withExtendedLifetime(picture) { finished(buffer.status == .completed) }
+      withExtendedLifetime((picture, plain)) { finished(buffer.status == .completed) }
     }
     return commands
   }
@@ -153,14 +181,61 @@ final class TraceBuddyUprightRenderer: @unchecked Sendable {
   }
 }
 
-/// A camera frame on the GPU. Holding it holds the frame: the last one drawn is kept for Pause.
+/// A picture on the GPU: a camera frame (holding it holds the camera's buffer), or a page kept without its Fish (#119),
+/// given back to its pool when let go.
 final class TraceBuddyUprightPicture: @unchecked Sendable {
   let texture: MTLTexture
-  private let wrapped: CVMetalTexture
+  private let wrapped: CVMetalTexture?
+  private let recycle: (@Sendable (MTLTexture) -> Void)?
 
   init(texture: MTLTexture, wrapped: CVMetalTexture) {
     self.texture = texture
     self.wrapped = wrapped
+    recycle = nil
+  }
+
+  init(kept texture: MTLTexture, recycle: @escaping @Sendable (MTLTexture) -> Void) {
+    self.texture = texture
+    wrapped = nil
+    self.recycle = recycle
+  }
+
+  /// Whether this holds a camera buffer.
+  var isCameraFrame: Bool { wrapped != nil }
+
+  deinit { recycle?(texture) }
+}
+
+/// Pages kept without their Fish (#119): private to the GPU, so no copy of the picture is ever readable by the app,
+/// and reused. One is kept for drawing again; the rest are passes on their way to the screen.
+final class TraceBuddyPlainPages: @unchecked Sendable {
+  /// More than are ever in use at once: the kept page and two passes in flight.
+  static let spare = 3
+  private let lock = NSLock()
+  private var free: [MTLTexture] = []
+  private(set) var made = 0
+
+  /// A page the size of a pass. Nil if Metal can't make one.
+  func take(width: Int, height: Int, device: MTLDevice) -> TraceBuddyUprightPicture? {
+    let reused: MTLTexture? = lock.withLock {
+      free.removeAll { $0.width != width || $0.height != height }
+      return free.popLast()
+    }
+    let texture: MTLTexture
+    if let reused {
+      texture = reused
+    } else {
+      let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: TraceBuddyUprightRenderer.pixelFormat, width: width, height: height, mipmapped: false)
+      descriptor.usage = [.renderTarget, .shaderRead]
+      descriptor.storageMode = .private
+      guard let made = device.makeTexture(descriptor: descriptor) else { return nil }
+      lock.withLock { self.made += 1 }
+      texture = made
+    }
+    return TraceBuddyUprightPicture(kept: texture) { [weak self] texture in
+      guard let self else { return }
+      self.lock.withLock { if self.free.count < Self.spare { self.free.append(texture) } }
+    }
   }
 }
 

@@ -81,3 +81,10 @@ export function tracingTitle(run: FollowRun | null, follows: boolean) {
   if (!follows) return sideFitModeTitle.fixed
   return continuous(run) ? sideFitModeTitle.following : followWaitTitle
 }
+
+/**
+ * What VoiceOver is told as tracing starts, or undefined for the title. While following, the title changes with every
+ * missed update and recovery; those are routine, so they are never announced: the title says them for anyone who looks,
+ * and only a loss speaks, through the pause (#119 review).
+ */
+export const tracingSpoken = (follows: boolean) => (follows ? followWaitTitle : undefined)
