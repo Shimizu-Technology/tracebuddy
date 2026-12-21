@@ -421,6 +421,75 @@ function elements(tree: unknown): Element[] {
   return [element, ...elements(element.props.children)]
 }
 
+// Grown-ups' "Where drawings are kept" (#112). The expected words are written out here, not read from privacyNotes.ts.
+const expectedPrivacyNotes = [
+  'Drawings, photos you pick, and lesson progress stay on this device. TraceBuddy has no accounts and sends nothing to us.',
+  'Delete and Start over move a drawing to Recently Deleted. It stays there with no time limit until a grown-up brings it back or removes it for good, or until Clear all. A chosen photo with nothing drawn on it stays on the page after Start over, so nothing goes to Recently Deleted. If a photo is missing, a drawing may come back with only its marks, or not at all.',
+  'Remove for good takes a drawing out of Recently Deleted. A copy already brought back stays in My drawings, and a photo another drawing uses stays with that drawing. Unused photos can take longer to clear; TraceBuddy tries again later.',
+  'Draw it again keeps the finished picture in My drawings and starts the lesson at the first step. Bringing back an older lesson drawing puts it back in the lesson, at its own step, if nothing new is in the lesson. Otherwise it comes back as a separate picture in My drawings, or as a matching picture already there.',
+  'A backup can hold your child’s drawings and the photos in them, and it isn’t encrypted. Once a backup, a copy saved to Photos, or anything you share or print leaves TraceBuddy, removing a drawing or using Clear all doesn’t change it. Restoring an older backup can bring back a drawing you removed.',
+  'Clear all removes TraceBuddy’s drawings, photos, settings and Recently Deleted on this device, with two limits. If the device won’t erase some repair files, TraceBuddy moves them out of reach, tells you, and tries again each time it opens. If some photo previews can’t be cleared, TraceBuddy tells you; deleting the app removes them.',
+]
+const expectedReefNote = 'The reef shows drawings already saved here. Clear all empties it too.'
+const expectedPaperNote = 'A paper drawing photo for the reef stays in memory and is erased when the review ends.'
+
+/** The texts in Grown-ups' privacy section as rendered, or null when the section isn't on screen. */
+function renderedPrivacyNotes(tree: unknown) {
+  const all = elements(tree)
+  const section = all.find(({ props }) => Array.isArray(props.children)
+    && (props.children as unknown[]).some((child) => (child as Element | null)?.props?.children === 'Where drawings are kept'))
+  if (!section) {
+    assert.equal(all.some(({ props }) => typeof props.children === 'string' && expectedPrivacyNotes.includes(props.children)), false,
+      'a privacy note renders outside its section')
+    return null
+  }
+  return elements(section.props.children).map(({ props }) => props.children).filter((text) => text !== 'Where drawings are kept')
+}
+
+await round2('Grown-ups shows exactly the privacy notes this build can back, only after the grown-up check', async () => {
+  const cases: { reef: boolean; paper: boolean; available: boolean; extra: string[] }[] = [
+    { reef: false, paper: false, available: true, extra: [] },
+    { reef: false, paper: true, available: true, extra: [] },
+    { reef: true, paper: false, available: true, extra: [expectedReefNote] },
+    { reef: true, paper: true, available: true, extra: [expectedReefNote, expectedPaperNote] },
+    // Android, or no supported camera: paper review can't open, so its note stays out.
+    { reef: true, paper: true, available: false, extra: [expectedReefNote] },
+  ]
+  for (const { reef, paper, available, extra } of cases) {
+    const label = `reef ${reef}, paper ${paper}, available ${available}`
+    const runtime = createHookRuntime()
+    const { useClearConfirmation } = loadHookModule<typeof import('../mobile/src/features/home/useClearConfirmation')>('mobile/src/features/home/useClearConfirmation.ts', stubbedModules({
+      react: runtime.React, 'react/jsx-runtime': jsxRuntime,
+      'react-native': { AppState: { currentState: 'active', addEventListener: () => ({ remove() {} }) } },
+    }))
+    const { default: GrownUpsScreen } = loadHookModule<typeof import('../mobile/src/features/home/GrownUpsScreen')>('mobile/src/features/home/GrownUpsScreen.tsx', stubbedModules({
+      react: { ...runtime.React, useSyncExternalStore }, 'react/jsx-runtime': jsxRuntime,
+      'expo-router': { useFocusEffect: (effect: () => () => void) => runtime.React.useEffect(effect, [effect]) },
+      'expo-router/react-navigation': { usePreventRemove: () => undefined },
+      'react-native': { StyleSheet: { create: (styles: unknown) => styles }, Platform: { OS: 'ios' },
+        useWindowDimensions: () => ({ width: 390, height: 844 }) },
+      '../../data/artistLevel': { readArtistLevel: async () => null },
+      '../../data/localClear': { localClearState: () => ({ phase: 'ready' }), runLocalClear: async () => undefined },
+      './ClearLocalWork': { ClearLocalWork: 'ClearLocalWork' },
+      './privacyNotes': privacyNotes,
+      '../../devKit': { reefEnabled: reef, reefPaperEnabled: reef && paper },
+      '../reef/paperReviewNative': { paperReviewAvailable: () => available },
+      './useClearConfirmation': { useClearConfirmation },
+      '../transfers/useNativeTransfer': { useNativeTransfer: () => ({ finishing: false, restoring: false, sheet: null }), transferHold: () => ({}) },
+      '../../ui/theme': { theme: { colors: {}, space: {}, sample: {} } },
+    }))
+    try {
+      assert.equal(renderedPrivacyNotes(runtime.render(GrownUpsScreen)), null, `${label}: hidden before the grown-up check`)
+      const unlock = elements(runtime.render(GrownUpsScreen)).find(({ props }) => props.label === 'Open grown-up settings')
+      assert.ok(unlock, label)
+      ;(unlock.props.onConfirm as () => void)()
+      assert.deepEqual(renderedPrivacyNotes(runtime.render(GrownUpsScreen)), [...expectedPrivacyNotes, ...extra], label)
+    } finally {
+      runtime.unmount()
+    }
+  }
+})
+
 await round2('native working sheet renders Close and allows hardware Back and Escape after the timeout', async () => {
   const runtime = createHookRuntime()
   const { NativeTransferSheet } = loadHookModule<typeof import('../mobile/src/features/transfers/NativeTransferSheet')>('mobile/src/features/transfers/NativeTransferSheet.tsx', {
@@ -786,6 +855,7 @@ await round2('the native backup hook keeps the write and receipt across a Grown-
     './ClearLocalWork': { ClearLocalWork: 'ClearLocalWork' },
     './privacyNotes': privacyNotes,
     '../../devKit': { reefEnabled: false, reefPaperEnabled: false },
+    '../reef/paperReviewNative': { paperReviewAvailable: () => false },
     './useClearConfirmation': { useClearConfirmation },
     '../../data/drawingBackup': { pickDrawingBackup: async (isCurrent: () => boolean) => {
       opened += 1
@@ -806,15 +876,6 @@ await round2('the native backup hook keeps the write and receipt across a Grown-
   activate('Open grown-up settings', 'onConfirm')
   assert.ok(elements(runtime.render(GrownUpsScreen)).some(({ props }) =>
     props.children === 'Bring back a drawing that was deleted or started over, or remove it for good.'))
-  assert.ok(elements(runtime.render(GrownUpsScreen)).some(({ props }) => props.children === 'Where drawings are kept'))
-  const reefNote = 'The reef shows drawings already saved here. Clear all empties it too.'
-  const paperNote = 'A paper drawing photo for the reef stays in memory and is erased when the review ends.'
-  assert.deepEqual(privacyNotes.grownUpPrivacyNotes({ reef: true, paper: true }).slice(-2), [reefNote, paperNote])
-  assert.equal(privacyNotes.grownUpPrivacyNotes({ reef: true, paper: false }).at(-1), reefNote)
-  assert.equal(privacyNotes.grownUpPrivacyNotes({ reef: false, paper: true }).some((note) => note.includes('reef')), false)
-  for (const note of privacyNotes.grownUpPrivacyNotes({ reef: false, paper: false })) {
-    assert.ok(elements(runtime.render(GrownUpsScreen)).some(({ props }) => props.children === note), note)
-  }
   activate('Choose backup file', 'onPress')
   activate('Cancel file choice', 'onPress')
   assert.equal(control('Choose backup file').disabled, true)

@@ -18,6 +18,7 @@ import { PageHeader } from '../../ui/PageHeader'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { reefEnabled, reefPaperEnabled } from '../../devKit'
+import { paperReviewAvailable } from '../reef/paperReviewNative'
 import { ArtistChoice } from './ArtistChoice'
 import { ClearLocalWork, LocalClearProgress } from './ClearLocalWork'
 import { grownUpPrivacyNotes, privacyNotesHeading } from './privacyNotes'
@@ -140,7 +141,7 @@ export default function GrownUpsScreen() {
           {Platform.OS !== 'web' && (
             <View style={styles.section}>
               <Text variant="heading" accessibilityRole="header">{privacyNotesHeading}</Text>
-              {grownUpPrivacyNotes({ reef: reefEnabled, paper: reefPaperEnabled }).map((note) => <Text key={note} tone="muted">{note}</Text>)}
+              {grownUpPrivacyNotes({ reef: reefEnabled, paper: reefPaperEnabled && paperReviewAvailable() }).map((note) => <Text key={note} tone="muted">{note}</Text>)}
             </View>
           )}
           <View style={styles.section}>
