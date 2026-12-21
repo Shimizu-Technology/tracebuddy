@@ -1287,6 +1287,131 @@ struct PageFollowCheck {
     print("Cover checks passed: the view's layers, a fresh pair lifting it, close, a dropped redraw drawn again, the age judged at commit, and readable pages only while a run or a cover needs them")
   }
 
+  /// The cover's owner (#218, fix round 4): every step that can change the cover is for the showing and turn on screen,
+  /// and nothing the processor can read outlives its need however late the render queue runs.
+  static func ownershipChecks(device: MTLDevice) {
+    func holdQueue(_ rig: Rig) -> DispatchSemaphore {
+      let parked = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+      rig.queue.async {
+        parked.signal()
+        expect(resume.wait(timeout: .now() + 5) == .success, "the check releases the render queue")
+      }
+      expect(parked.wait(timeout: .now() + 5) == .success, "the render queue is held")
+      return resume
+    }
+    func readableKept(_ rig: Rig) -> Bool {
+      let textures = rig.pipeline.pageTexturesForPageFollowCheck()
+      return rig.pipeline.coverPicture() != nil || !textures.pooled.isEmpty || textures.retained.contains { $0.storageMode != .private }
+    }
+    // A showing opened while the last one's Fish is on its way starts covered, and the old showing's page without the
+    // Fish, shown after it, lifts nothing in the new one.
+    do {
+      let rig = Rig(device: device)
+      rig.following()
+      let last = rig.lastShown
+      rig.offer(captured: last + ms(10), at: last + ms(12))
+      rig.pipeline.follow(nil)
+      rig.drain("the hide at Pause")
+      expect(rig.screen.count == 1 && rig.screen.plainCount == 1, "a Fish and the hide behind it are on their way")
+      rig.pipeline.close(keepLast: true)
+      rig.pipeline.show(rig.page, turn: rig.turn, ticket: 2)
+      expect(rig.recorder.veils == [true], "the new showing starts covered: \(rig.recorder.veils)")
+      rig.showPlainIfQueued(at: last + ms(12) + rig.refresh)
+      expect(rig.recorder.veils == [true], "the old showing's page without the Fish lifts nothing: \(rig.recorder.veils)")
+      rig.clock.set(last + ms(120))
+      rig.screen.show(at: last + ms(120))
+      rig.probe.wait(.followTimed, "the old showing's Fish, over age")
+      expect(rig.recorder.veils == [true], "and its Fish shows under the cover: \(rig.recorder.veils)")
+    }
+    // A fixed page the screen confirms after a newer one was drawn is still the cover's page: the newer one was dropped.
+    do {
+      let rig = Rig(device: device)
+      rig.pipeline.show(rig.page, turn: rig.turn, ticket: 1)
+      rig.pipeline.feed.open(for: rig.turn)
+      rig.pipeline.feed.offer(frame(sheet), turn: rig.turn, captured: t0)
+      rig.probe.wait(.committed, "fixed page A")
+      rig.drain("fixed page A")
+      rig.pipeline.feed.offer(frame(sheet, spots: false, tone: 0.7), turn: rig.turn, captured: t0 + ms(2))
+      rig.probe.wait(.committed, "fixed page B")
+      rig.drain("fixed page B")
+      rig.showPlainIfQueued(at: t0 + ms(17))
+      rig.screen.show(at: nil, fish: false)
+      rig.probe.wait(.screened, "B dropped")
+      rig.start()
+      let kept = rig.pipeline.coverPicture().map(coverPixels)
+      expect(kept.map { $0.fish == 0 && $0.white > 50 } == true, "A, confirmed after B was drawn, covers: \(String(describing: kept))")
+      rig.pipeline.close(keepLast: false)
+    }
+    // A fixed page drawn before following starts and confirmed after it: its camera frame is let go at the start, and
+    // the page it showed still covers.
+    do {
+      let rig = Rig(device: device)
+      rig.pipeline.show(rig.page, turn: rig.turn, ticket: 1)
+      rig.pipeline.feed.open(for: rig.turn)
+      rig.pipeline.feed.offer(frame(sheet), turn: rig.turn, captured: t0)
+      rig.probe.wait(.committed, "a fixed page")
+      rig.drain("a fixed page")
+      rig.start()
+      expect(rig.pipeline.coverPicture() == nil, "nothing confirmed yet: a cover would be black")
+      rig.showPlainIfQueued(at: t0 + ms(17))
+      rig.pipeline.settle()
+      let kept = rig.pipeline.coverPicture().map(coverPixels)
+      expect(kept.map { $0.fish == 0 && $0.white > 50 } == true, "confirmed once following started, it covers: \(String(describing: kept))")
+      rig.pipeline.close(keepLast: false)
+    }
+    // A hide that finds nothing to draw (the page turned meanwhile) is the last thing that needed a readable page.
+    do {
+      let rig = Rig(device: device)
+      rig.following(pairs: 1)
+      let resume = holdQueue(rig)
+      rig.pipeline.show(rig.page, turn: .landscapeRight, ticket: 1)
+      rig.tick(at: rig.lastShown + ms(50), "the miss after the turn")
+      rig.pipeline.follow(nil)
+      rig.pipeline.settleFollowForSequenceCheck()
+      resume.signal()
+      rig.drain("the late hide")
+      rig.pipeline.settle()
+      expect(!readableKept(rig), "Pause settled with nothing readable after a hide with nothing to draw")
+    }
+    // A run that starts and is paused before the render queue gets to it: what its start made readable is let go.
+    do {
+      let rig = Rig(device: device)
+      rig.pipeline.show(rig.page, turn: rig.turn, ticket: 1)
+      rig.pipeline.feed.open(for: rig.turn)
+      rig.pipeline.feed.offer(frame(sheet), turn: rig.turn, captured: t0)
+      rig.probe.wait(.committed, "a fixed page")
+      rig.drain("a fixed page")
+      rig.showPlainIfQueued(at: t0 + ms(17))
+      let resume = holdQueue(rig)
+      rig.pipeline.follow(rig.request(1))
+      rig.pipeline.settleFollowForSequenceCheck()
+      rig.pipeline.follow(nil)
+      rig.pipeline.settleFollowForSequenceCheck()
+      resume.signal()
+      rig.pipeline.settle()
+      expect(!readableKept(rig), "Pause settled with nothing readable after a late start")
+    }
+    // A pair encoded before the page turns away and back is never committed: the page is a new turn's.
+    do {
+      final class Turner: @unchecked Sendable {
+        var pipeline: TraceBuddyUprightPipeline?
+        var page: TraceBuddyUprightPage?
+      }
+      let turner = Turner()
+      let rig = Rig(device: device, beforeFollowCommit: { _ in
+        guard let pipeline = turner.pipeline, let page = turner.page else { return }
+        pipeline.show(page, turn: .landscapeRight, ticket: 1)
+        pipeline.show(page, turn: .portrait, ticket: 1)
+      })
+      turner.pipeline = rig.pipeline
+      turner.page = rig.page
+      rig.start()
+      rig.offer(captured: t0 + ms(10), at: t0 + ms(12))
+      expect(rig.screen.count == 0, "a pair drawn before the turn away and back isn't committed")
+    }
+    print("Cover owner checks passed: a new showing covered for the old one's Fish, old answers lifting nothing, pages confirmed after newer ones and after following starts, nothing readable after a late hide or start, and a pair from before a turn away and back")
+  }
+
   // MARK: PR #218 presentation regressions
 
   /// Assertion failures are collected so a single run reports every independent regression.
@@ -1861,6 +1986,7 @@ struct PageFollowCheck {
       gpu(device: device)
       faults(device: device)
       coverChecks(device: device)
+      ownershipChecks(device: device)
     } else {
       expect(ProcessInfo.processInfo.environment["TRACEBUDDY_NATIVE_STRICT"] != "1", "no Metal device: the GPU follow checks can't run (TRACEBUDDY_NATIVE_STRICT=1)")
       print("SKIP: follow checks on the GPU: no Metal device on this machine")

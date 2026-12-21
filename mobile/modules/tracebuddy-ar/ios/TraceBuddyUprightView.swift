@@ -78,6 +78,8 @@ final class TraceBuddyUprightView: UIView {
   private var uncovered = false
   /// The pipeline asks for the page to be covered.
   private var veiled = false
+  /// The showing and turn the page on `still` belongs to: a page for any other is never shown (#218 review).
+  private var stillOwner: TraceBuddyDisplayOwner?
   private var page: TraceBuddyUprightPage?
   private var turn = AVCaptureVideoOrientation.portrait
   private var built = false
@@ -263,10 +265,15 @@ final class TraceBuddyUprightView: UIView {
       fail()
     case .follow(let session, let phase):
       onFollow?(session, phase)
-    case .veil(let on):
-      veiled = on
-      // Sent again while the cover is up when a page to show becomes available: black gives way to it (#218 review).
-      if on, let picture = pipeline.coverPicture() {
+    case .veil:
+      // The event only says the cover changed: what to show is read now, with the showing and turn it belongs to, so an
+      // event that arrives after a turn or a new showing can't put up an old cover or an old page. Sent again while
+      // the cover is up when a page to show becomes available: black gives way to it (#218 review).
+      let now = pipeline.coverState()
+      veiled = now.covered
+      if stillOwner != now.owner { still.image = nil }
+      stillOwner = now.owner
+      if let picture = now.picture {
         still.image = UIImage(cgImage: picture, scale: surface.metalLayer.contentsScale, orientation: .up)
       }
       applyCover()
