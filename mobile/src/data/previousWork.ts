@@ -245,8 +245,21 @@ export function createPreviousWorkStorage(
 
   /** Lessons whose unfinished restore was abandoned, until My drawings has said so, and those the last read reported. */
   const abandonedLessons = new Set<string>()
+  /** Lessons acknowledged or cleanly restored whose removal from `lesson-conflicts.json` is still pending or failed. */
+  const dismissedLessons = new Set<string>()
   let conflictsLoaded = false
   let reportedLessons: string[] = []
+
+  async function flushDismissedConflictsInQueue() {
+    if (!replay || dismissedLessons.size === 0) return
+    const targets = [...dismissedLessons]
+    try {
+      await replay.clearLessonConflicts(targets)
+      for (const id of targets) dismissedLessons.delete(id)
+    } catch {
+      // Keep in dismissedLessons so hydration skips them and the next queue turn retries the file removal.
+    }
+  }
 
   const lessonRestore = createLessonRestoreReplay({
     storage,
@@ -584,6 +597,7 @@ export function createPreviousWorkStorage(
         // Persist the pending conflict notice before retiring the intent so it survives an app restart.
         if (abandoned) {
           await replay.recordLessonConflict(lesson)
+          dismissedLessons.delete(lesson)
           abandonedLessons.add(lesson)
         }
         await replay.completeIntent(intent)
@@ -607,6 +621,7 @@ export function createPreviousWorkStorage(
         barrier.errors.push(asRepairError(error, undefined, [sessionId]))
       }, removing)
     } catch (error) { return blockAll(error) }
+    await flushDismissedConflictsInQueue()
     return barrier
   }
 
@@ -694,7 +709,8 @@ export function createPreviousWorkStorage(
     await lessonRestore.execute(operationId, change)
     await replay.completeIntent(intent)
     abandonedLessons.delete(change.lessonId)
-    await replay.clearLessonConflicts([change.lessonId]).catch(() => undefined)
+    dismissedLessons.add(change.lessonId)
+    await flushDismissedConflictsInQueue()
     return true
   }
 
@@ -728,11 +744,13 @@ export function createPreviousWorkStorage(
       onUnreadable?.(barrierError(barrier).reason)
       if (barrier.all) return []
     } else if (onUnreadable) {
-      // Load persisted conflict notices into memory once per run so a queued read ahead of clearLessonConflicts
-      // cannot re-add a notice that noteLessonConflictShown() has already acknowledged.
+      // Load persisted conflict notices into memory once per run, skipping any lesson already acknowledged or
+      // cleanly restored whose file removal has not yet landed.
       if (!conflictsLoaded && replay) {
         try {
-          for (const id of await replay.readLessonConflicts()) abandonedLessons.add(id)
+          for (const id of await replay.readLessonConflicts()) {
+            if (!dismissedLessons.has(id)) abandonedLessons.add(id)
+          }
           conflictsLoaded = true
         } catch { /* Retry hydrating persisted conflicts on the next gallery read. */ }
       }
@@ -1114,9 +1132,12 @@ export function createPreviousWorkStorage(
     /** The gallery now shows what its read reported. Until then every read (even after a restart) reports it again. */
     noteLessonConflictShown: () => {
       const shown = reportedLessons.splice(0)
-      shown.forEach((lesson) => abandonedLessons.delete(lesson))
+      shown.forEach((lesson) => {
+        abandonedLessons.delete(lesson)
+        dismissedLessons.add(lesson)
+      })
       if (replay && shown.length > 0) {
-        return queuePreviousWorkWrite(() => replay.clearLessonConflicts(shown)).catch(() => undefined)
+        return queuePreviousWorkWrite(() => flushDismissedConflictsInQueue()).catch(() => undefined)
       }
       return Promise.resolve()
     },

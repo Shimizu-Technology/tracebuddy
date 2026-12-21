@@ -58,7 +58,9 @@ export function inkPngDataUri(strokes: readonly PracticeStroke[], size: number) 
 // RGBA_8888 puts alpha in the fourth byte, independent of the host's word order.
 const inkAlphaMask = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1 ? 0xff000000 : 0x000000ff
 
-export function hasVisibleInk(strokes: readonly PracticeStroke[]) {
+export type VisibleInkCheck = { visible: boolean; path: 'sample' | 'full' }
+
+export function checkVisibleInk(strokes: readonly PracticeStroke[]): VisibleInkCheck {
   const size = 1000
   const first = strokes[0]
   // Without an eraser, later marks cannot remove alpha. Check a few pixels from
@@ -69,13 +71,20 @@ export function hasVisibleInk(strokes: readonly PracticeStroke[]) {
       const { x, y } = parsed.path.getPoint(0)
       if (x >= 0 && x < size && y >= 0 && y < size) {
         const side = 8
+        // Keep the 8x8 sample strictly inside the 1000x1000 page so off-page ink can never make the sample return true.
         const start = (point: number) => Math.min(Math.max(0, Math.floor(point) - side / 2), size - side)
         const crop = { x: start(x), y: start(y), side }
-        if (readInkSurface([first], size, (image) => readInkAlpha(image, side), crop)) return true
+        if (readInkSurface([first], size, (image) => readInkAlpha(image, side), crop)) {
+          return { visible: true, path: 'sample' }
+        }
       }
     }
   }
-  return readInkSurface(strokes, size, (image) => readInkAlpha(image, size))
+  return { visible: readInkSurface(strokes, size, (image) => readInkAlpha(image, size)), path: 'full' }
+}
+
+export function hasVisibleInk(strokes: readonly PracticeStroke[]) {
+  return checkVisibleInk(strokes).visible
 }
 
 function readInkAlpha(image: SkImage, size: number) {
