@@ -368,6 +368,7 @@ final class TraceBuddyCaptureEngine: NSObject, TraceBuddySessionDriver, @uncheck
     // Nothing in the camera's own folder is ever kept: Keep copies the photo elsewhere. Clear what a previous
     // run left behind if it ended between taking and discarding a photo.
     try? FileManager.default.removeItem(at: Self.shotDirectory)
+    // A camera switch must also drop the upright page's queued and kept frames: two cameras can share a turn (#182).
     guard let device = AVCaptureDevice.default(.builtInWideAngleCamera, for: .video, position: .back) else {
       hasDevice = false
       return false

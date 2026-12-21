@@ -13,6 +13,28 @@ permissions:
   contents: read
 
 jobs:
+  # The native Swift checks on a Mac, where the Linux runner can only skip them. Under TRACEBUDDY_NATIVE_STRICT=1 a
+  # missing xcrun, Swift compiler, macOS SDK or Metal device fails the job instead of skipping a check. Nothing cached.
+  native:
+    name: native
+    runs-on: macos-latest
+    timeout-minutes: 15
+    env:
+      TRACEBUDDY_NATIVE_STRICT: "1"
+
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Show the Swift toolchain
+        run: |
+          xcrun --sdk macosx --show-sdk-path
+          xcrun swiftc --version
+      - name: Upright page Swift checks
+        run: bash scripts/upright-native-check.sh
+      - name: Paper review Swift checks
+        run: bash scripts/paper-native-check.sh
+
   validate:
     runs-on: ubuntu-latest
     timeout-minutes: 50

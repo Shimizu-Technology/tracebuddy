@@ -14,7 +14,9 @@ final class TraceBuddySideFitFrames: NSObject, AVCaptureVideoDataOutputSampleBuf
   }
 
   func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-    loupe.frame(sampleBuffer)
+    // The loupe takes the frame last: the turn is read from the connection first, so a reconfiguration during the
+    // loupe's work can't tag this frame with a later turn (#182).
+    defer { loupe.frame(sampleBuffer) }
     upright.offer(sampleBuffer, turn: connection.videoOrientation)
   }
 }

@@ -142,6 +142,18 @@ func traceBuddyUprightKeepsLast(frozen: Bool, visible: Bool, page: Bool, failed:
   frozen && visible && page && !failed
 }
 
+/// Points in a pass the checks can wait on or hold (UprightPageCheck.swift). The app sets no probe.
+enum TraceBuddyUprightProbe: Sendable {
+  /// On Metal's thread, as a committed pass ends, before it gives back its slot.
+  case completing
+  /// On Metal's thread, once the ended pass is queued to be finished.
+  case queued
+  /// On the queue, once the finished pass has been judged against the showing on screen.
+  case judged
+  /// On the queue, when everything the finished pass does is done.
+  case finished
+}
+
 /// Draws each camera frame the feed delivers, on its own serial queue (#115 review). The main thread only opens and closes
 /// it: after `close` returns, no further pass is committed, so nothing reaches the GPU once the app is leaving.
 final class TraceBuddyUprightPipeline: @unchecked Sendable {
@@ -156,6 +168,7 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
   private let queue: DispatchQueue
   private let gate: TraceBuddyFrameGate
   private let events: @Sendable (TraceBuddyUprightEvent) -> Void
+  private let probe: (@Sendable (TraceBuddyUprightProbe, Int) -> Void)?
   /// Made in `init` and never replaced. It exists before the renderer: the camera may start first.
   private(set) var feed: TraceBuddyUprightFeed!
 
@@ -186,12 +199,14 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
   /// Camera frames wrapped as Metal textures. For the checks.
   private(set) var pictures = 0
 
-  /// `queue` is the pipeline's own serial queue; `events` runs on it.
+  /// `queue` is the pipeline's own serial queue; `events` runs on it. `probe` is for the checks, with the pass's ticket.
   init(target: TraceBuddyUprightTarget, queue: DispatchQueue, gate: TraceBuddyFrameGate = TraceBuddyFrameGate(slots: framesInFlight),
+       probe: (@Sendable (TraceBuddyUprightProbe, Int) -> Void)? = nil,
        events: @escaping @Sendable (TraceBuddyUprightEvent) -> Void) {
     self.target = target
     self.gate = gate
     self.queue = queue
+    self.probe = probe
     self.events = events
     feed = TraceBuddyUprightFeed { [weak self] in
       guard let self else { return }
@@ -245,6 +260,13 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     lastAlive = .now()
   }
 
+  /// When the stall clock last started. For the checks.
+  var aliveSince: DispatchTime {
+    lock.lock()
+    defer { lock.unlock() }
+    return lastAlive
+  }
+
   /// Whether no frame has reached the screen for `stallSeconds` since the last one, or since `markAlive`.
   func stalled(now: DispatchTime = .now()) -> Bool {
     lock.lock()
@@ -267,11 +289,9 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     return (page, turn, ticket, closes)
   }
 
-  /// Whether `ticket` is the showing on screen now.
-  private func isCurrent(_ ticket: Int) -> Bool {
-    lock.lock()
-    defer { lock.unlock() }
-    return open && self.ticket == ticket
+  /// Whether a pass for `ticket`, turned `turn`, belongs to the showing on screen now. Under `lock`.
+  private func belongs(_ ticket: Int, _ turn: AVCaptureVideoOrientation) -> Bool {
+    open && self.ticket == ticket && self.turn == turn
   }
 
   private func drawNext() {
@@ -291,7 +311,7 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     }
     last = (picture, next.turn, now.closes)
     redrawWanted = nil
-    draw(picture, page: now.page, ticket: now.ticket)
+    draw(picture, page: now.page, turn: next.turn, ticket: now.ticket)
   }
 
   private func drawLast() {
@@ -303,11 +323,18 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
       return
     }
     redrawWanted = nil
-    draw(last.picture, page: now.page, ticket: now.ticket)
+    draw(last.picture, page: now.page, turn: last.turn, ticket: now.ticket)
+  }
+
+  /// A kept frame dropped while the GPU was busy is drawn once a pass gives back its slot, if it was dropped in the
+  /// showing on screen now, whichever showing that pass was for (#182).
+  private func redrawIfWanted() {
+    guard let wanted = redrawWanted, let now = current(), wanted == now.closes else { return }
+    drawLast()
   }
 
   /// Runs holding one of the gate's slots, which it gives back if the pass isn't committed.
-  private func draw(_ picture: TraceBuddyUprightPicture, page: TraceBuddyUprightPage, ticket: Int) {
+  private func draw(_ picture: TraceBuddyUprightPicture, page: TraceBuddyUprightPage, turn: AVCaptureVideoOrientation, ticket: Int) {
     guard let renderer else { return gate.leave() }
     // Lets go of textures for frames already drawn, every pass, so none pile up in the cache.
     defer { flush() }
@@ -322,16 +349,19 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     pass.colorAttachments[0].storeAction = .store
     let slot = TraceBuddyPassSlot(gate)
     guard let commands = renderer.encode(picture, page: page, pass: pass, drawable: into.drawable, finished: { [weak self] drew in
+      self?.probe?(.completing, ticket)
       // Metal can call this for a buffer let go without being committed: that pass says nothing.
       guard slot.release() else { return }
       guard let self else { return }
-      self.queue.async { self.finished(drew, ticket: ticket) }
+      self.queue.async { self.finished(drew, turn: turn, ticket: ticket) }
+      self.probe?(.queued, ticket)
     }) else {
       slot.abandon()
       return failed(ticket)
     }
     lock.lock()
-    let sent = open && self.ticket == ticket
+    // The page may have closed, or turned, since this pass began (#182).
+    let sent = belongs(ticket, turn)
     if sent {
       slot.committed()
       commands.commit()
@@ -340,19 +370,25 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
     if !sent { slot.abandon() }
   }
 
-  private func finished(_ drew: Bool, ticket: Int) {
+  private func finished(_ drew: Bool, turn: AVCaptureVideoOrientation, ticket: Int) {
+    defer { probe?(.finished, ticket) }
     // The pass let go of its frame: flush now, above all for the last pass of a page already closed (#182).
     flush()
-    // A pass from an earlier showing says nothing about this one's failures or stall clock (#182).
-    guard isCurrent(ticket) else { return }
+    // A pass from an earlier showing says nothing about this one's failures or stall clock, so the check and the
+    // restarted clock are one step: a close and reopen can't come between them (#182).
+    lock.lock()
+    let belonged = belongs(ticket, turn)
+    if belonged, drew { lastAlive = .now() }
+    lock.unlock()
+    probe?(.judged, ticket)
+    guard belonged else { return redrawIfWanted() }
     guard drew else { return failed(ticket) }
     failures = 0
-    markAlive()
     if announced != ticket {
       announced = ticket
       events(.shown(ticket: ticket))
     }
-    if redrawWanted != nil { drawLast() }
+    redrawIfWanted()
   }
 
   private func flush() {
