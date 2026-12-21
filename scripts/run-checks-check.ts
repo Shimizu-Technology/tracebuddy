@@ -6,6 +6,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import {
+  DEFAULT_CLEANUP_WAIT_MS,
   DEFAULT_HEARTBEAT_MS,
   DEFAULT_KILL_GRACE_MS,
   DEFAULT_TIMEOUT_MS,
@@ -40,6 +41,16 @@ function isPidAlive(pid: number) {
   } catch {
     return false
   }
+}
+
+async function waitForDead(pids: readonly number[], maxMs = 1500) {
+  const deadline = Date.now() + maxMs
+  while (Date.now() < deadline) {
+    if (pids.every((pid) => !isPidAlive(pid))) return
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  const survivors = pids.filter(isPidAlive)
+  assert.deepEqual(survivors, [], `expected PIDs to be dead, still alive: ${survivors.join(', ')}`)
 }
 
 async function waitForPids(file: string, count: number, maxMs = 6000) {
@@ -84,6 +95,7 @@ await test('parseJobs, defaultJobs and parseNonNegativeInt validate bounds', () 
   assert.equal(DEFAULT_HEARTBEAT_MS, 60_000)
   assert.ok(DEFAULT_TIMEOUT_MS >= 600_000)
   assert.ok(DEFAULT_KILL_GRACE_MS >= 1_000)
+  assert.ok(DEFAULT_CLEANUP_WAIT_MS >= 1_000)
   assert.equal(parseNonNegativeInt('0', 60_000, 'test'), 0)
   assert.equal(parseNonNegativeInt('1500', 60_000, 'test'), 1500)
   assert.throws(() => parseNonNegativeInt('-1', 60_000, 'test'), /non-negative integer/)
@@ -373,6 +385,7 @@ await test('SIGINT (130) and SIGTERM (143) track redirected-stdio SIGTERM-ignori
   const dir = mkdtempSync(path.join(os.tmpdir(), 'tracebuddy-signals-'))
   try {
     const stubbornBg = path.join(dir, 'stubborn-bg.mjs')
+    const markSecond = path.join(dir, 'mark-second.mjs')
     writeFileSync(stubbornBg, `
       import { writeFileSync } from 'node:fs'
       process.on('SIGTERM', () => {})
@@ -380,6 +393,24 @@ await test('SIGINT (130) and SIGTERM (143) track redirected-stdio SIGTERM-ignori
       writeFileSync(process.argv[2], String(process.pid))
       setTimeout(() => {}, 30000)
     `)
+    writeFileSync(markSecond, `
+      import { writeFileSync } from 'node:fs'
+      writeFileSync(process.argv[2], 'ran')
+    `)
+
+    // Control run (no cancellation): verify the queued-task marker command actually creates its file when allowed to run.
+    const controlMarker = path.join(dir, 'control-marker.txt')
+    const controlResult = await runChecks({
+      scriptNames: ['check:second'],
+      scripts: { 'check:second': `node ${JSON.stringify(markSecond)} ${JSON.stringify(controlMarker)}` },
+      cwd: dir,
+      jobs: 1,
+      heartbeatMs: 0,
+      log: () => undefined,
+      logError: () => undefined,
+    })
+    assert.equal(controlResult.ok, true, 'control marker run succeeded')
+    assert.equal(existsSync(controlMarker), true, 'control marker command creates its file without cancellation')
 
     // Subcase 1 & 2: SIGINT (130) and SIGTERM (143) with redirected-stdio SIGTERM-ignoring bg + queued second task.
     const runStubbornSignal = async (signal: 'SIGINT' | 'SIGTERM', expectedCode: number) => {
@@ -392,7 +423,7 @@ await test('SIGINT (130) and SIGTERM (143) track redirected-stdio SIGTERM-ignori
           scriptNames: ['check:first', 'check:second'],
           scripts: {
             'check:first': ${JSON.stringify(`node ${JSON.stringify(stubbornBg)} ${JSON.stringify(bgPidFile)} >/dev/null 2>&1 & sleep 30`)},
-            'check:second': ${JSON.stringify(`node -e "require('node:fs').writeFileSync(${JSON.stringify(afterAbortFile)}, 'ran')"`)},
+            'check:second': ${JSON.stringify(`node ${JSON.stringify(markSecond)} ${JSON.stringify(afterAbortFile)}`)},
           },
           cwd: ${JSON.stringify(subDir)},
           jobs: 1,
@@ -478,7 +509,7 @@ await test('SIGINT (130) and SIGTERM (143) track redirected-stdio SIGTERM-ignori
         const elapsedMs = Date.now() - firstAt
         assert.equal(code, 130, 'double SIGINT exits 130')
         assert.ok(elapsedMs < 3500, `second SIGINT force-killed immediately instead of waiting 10s grace (${elapsedMs}ms)`)
-        assert.equal(isPidAlive(bgPid), false, `double SIGINT: PID ${bgPid} dead before exit`)
+        await waitForDead([bgPid])
       } finally {
         try { child.kill('SIGKILL') } catch { /* Already exited. */ }
       }
@@ -490,6 +521,75 @@ await test('SIGINT (130) and SIGTERM (143) track redirected-stdio SIGTERM-ignori
       runBashSigtermOnSigint(),
       runDoubleSigint(),
     ])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+await test('bounded cleanup wait and second Ctrl-C forced exit report incomplete cleanup when a process group never empties', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'tracebuddy-stuck-group-'))
+  try {
+    // 1. Timeout path with a group that never reports ESRCH (simulates a Linux zombie or uninterruptible kernel wait).
+    const timeoutErrors: string[] = []
+    const timeoutStart = Date.now()
+    const timeoutResult = await runChecks({
+      scriptNames: ['check:stuck'],
+      scripts: { 'check:stuck': 'bash -c "sleep 30"' },
+      cwd: dir,
+      jobs: 1,
+      heartbeatMs: 0,
+      timeoutMs: 300,
+      killGraceMs: 100,
+      cleanupWaitMs: 200,
+      isGroupAliveFn: () => true,
+      log: () => undefined,
+      logError: (line) => timeoutErrors.push(line),
+    })
+    const timeoutElapsed = Date.now() - timeoutStart
+    assert.equal(timeoutResult.ok, false)
+    assert.ok(timeoutElapsed < 3500, `timeout cleanup wait must be bounded, took ${timeoutElapsed}ms`)
+    assert.equal(timeoutResult.failed[0].code, 124)
+    assert.equal(timeoutResult.failed[0].cleanupIncomplete, true)
+    assert.match(timeoutErrors.join('\n'), /cleanup incomplete: check:stuck \(pgid \d+\)/)
+
+    // 2. First SIGINT with a group that never empties: waits killGraceMs + cleanupWaitMs, logs incomplete cleanup, exits 130.
+    const runStuckShutdown = async (doubleSigint: boolean) => {
+      const subDir = mkdtempSync(path.join(dir, doubleSigint ? 'double-' : 'bounded-'))
+      const pidFile = path.join(subDir, 'stuck.pid')
+      const { child, exited } = spawnDriver(subDir, `
+        import { runChecks } from ${JSON.stringify(runnerUrl)}
+        await runChecks({
+          scriptNames: ['check:stuck'],
+          scripts: { 'check:stuck': ${JSON.stringify(`bash -c 'echo $$ > ${JSON.stringify(pidFile)}; sleep 30'`)} },
+          cwd: ${JSON.stringify(subDir)},
+          jobs: 1,
+          heartbeatMs: 0,
+          timeoutMs: 30000,
+          killGraceMs: ${doubleSigint ? 10000 : 150},
+          cleanupWaitMs: ${doubleSigint ? 10000 : 200},
+          isGroupAliveFn: () => true,
+        })
+      `)
+      try {
+        const [pid] = await waitForPids(pidFile, 1)
+        const startedAt = Date.now()
+        child.kill('SIGINT')
+        if (doubleSigint) {
+          await new Promise((resolve) => setTimeout(resolve, 100))
+          child.kill('SIGINT')
+        }
+        const { code, output } = await exited(4000)
+        const elapsedMs = Date.now() - startedAt
+        assert.equal(code, 130, `${doubleSigint ? 'double' : 'bounded'} SIGINT exits 130`)
+        assert.ok(elapsedMs < 3000, `${doubleSigint ? 'second Ctrl-C exits immediately' : 'bounded shutdown wait exits promptly'} (${elapsedMs}ms)`)
+        assert.match(output, /cleanup incomplete: check:stuck \(pgid \d+\)/)
+        await waitForDead([pid])
+      } finally {
+        try { child.kill('SIGKILL') } catch { /* Already exited. */ }
+      }
+    }
+
+    await Promise.all([runStuckShutdown(false), runStuckShutdown(true)])
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

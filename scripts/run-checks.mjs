@@ -65,6 +65,7 @@ const PRIORITY_PATTERNS = [
 export const DEFAULT_HEARTBEAT_MS = 60_000
 export const DEFAULT_TIMEOUT_MS = 600_000
 export const DEFAULT_KILL_GRACE_MS = 2_000
+export const DEFAULT_CLEANUP_WAIT_MS = 5_000
 
 const useProcessGroups = process.platform !== 'win32'
 
@@ -208,7 +209,7 @@ function killProcessTree(child, signal) {
   try { child.kill(signal) } catch { /* Already exited. */ }
 }
 
-function runCommand(command, { cwd, env, timeoutMs, killGraceMs, onSpawn }) {
+function runCommand(command, { cwd, env, timeoutMs, killGraceMs, cleanupWaitMs, isGroupAliveFn = isGroupAlive, onSpawn }) {
   return new Promise((resolve) => {
     const startedAt = Date.now()
     const child = spawn(command, {
@@ -243,13 +244,19 @@ function runCommand(command, { cwd, env, timeoutMs, killGraceMs, onSpawn }) {
 
     const settleAfterGroupExit = (outcome) => {
       clearTimers()
-      // If a timed-out check left a detached-stdio descendant alive after its shell closed, SIGKILL the group and wait until empty.
-      if (timedOut && pgid !== undefined && isGroupAlive(pgid)) {
+      // If a timed-out check left a detached-stdio descendant alive after its shell closed, SIGKILL the group and wait up to cleanupWaitMs.
+      if (timedOut && pgid !== undefined && isGroupAliveFn(pgid)) {
         killGroup(pgid, 'SIGKILL')
+        const waitDeadline = Date.now() + cleanupWaitMs
         const poll = setInterval(() => {
-          if (!isGroupAlive(pgid)) {
+          if (!isGroupAliveFn(pgid)) {
             clearInterval(poll)
             resolve(outcome)
+            return
+          }
+          if (Date.now() >= waitDeadline) {
+            clearInterval(poll)
+            resolve({ ...outcome, code: 124, cleanupIncomplete: true, pgid })
           }
         }, 10)
         return
@@ -297,6 +304,8 @@ export async function runChecks({
   heartbeatMs = DEFAULT_HEARTBEAT_MS,
   timeoutMs = DEFAULT_TIMEOUT_MS,
   killGraceMs = DEFAULT_KILL_GRACE_MS,
+  cleanupWaitMs = DEFAULT_CLEANUP_WAIT_MS,
+  isGroupAliveFn = isGroupAlive,
   log = (line) => console.log(line),
   logError = (line) => console.error(line),
 }) {
@@ -320,21 +329,29 @@ export async function runChecks({
   const runningTasks = new Map()
   const results = []
   const activeChildren = new Set()
-  /** POSIX PGIDs kept tracked until `isGroupAlive(pgid)` confirms ESRCH, even if the shell exits first. */
-  const trackedGroups = new Set()
+  /** POSIX PGID -> check name, kept tracked until `isGroupAliveFn(pgid)` confirms ESRCH, even if the shell exits first. */
+  const trackedGroups = new Map()
   let runningExclusive = false
   let aborted = false
   let shuttingDown = false
   let finishShutdown
+  let clearShutdownTimers
 
   const pruneDeadGroups = () => {
-    for (const pgid of trackedGroups) {
-      if (!isGroupAlive(pgid)) trackedGroups.delete(pgid)
+    for (const pgid of trackedGroups.keys()) {
+      if (!isGroupAliveFn(pgid)) trackedGroups.delete(pgid)
+    }
+  }
+
+  const reportIncompleteCleanup = () => {
+    pruneDeadGroups()
+    for (const [pgid, name] of trackedGroups) {
+      logError(`cleanup incomplete: ${name} (pgid ${pgid})`)
     }
   }
 
   const signalAll = (signal) => {
-    for (const pgid of trackedGroups) {
+    for (const pgid of trackedGroups.keys()) {
       try { killGroup(pgid, signal) } catch { /* Best effort. */ }
     }
     for (const child of activeChildren) {
@@ -345,26 +362,39 @@ export async function runChecks({
   const shutdown = (exitCode) => {
     aborted = true
     if (shuttingDown) {
+      // A second Ctrl-C / signal escalates immediately and forces exit so an unkillable group cannot trap the terminal.
       signalAll('SIGKILL')
-      finishShutdown?.()
-      return
+      clearShutdownTimers?.()
+      reportIncompleteCleanup()
+      process.exit(exitCode)
     }
     shuttingDown = true
     pruneDeadGroups()
     if (activeChildren.size === 0 && trackedGroups.size === 0) process.exit(exitCode)
     // Use SIGTERM for detached process groups so non-interactive shell descendants (which ignore SIGINT) stop too.
     signalAll('SIGTERM')
+    let cleanupDeadline
+    const stopTimers = () => {
+      clearInterval(poll)
+      clearTimeout(deadline)
+      if (cleanupDeadline) clearTimeout(cleanupDeadline)
+    }
+    clearShutdownTimers = stopTimers
     const tryFinish = () => {
       pruneDeadGroups()
       if (activeChildren.size === 0 && trackedGroups.size === 0) {
-        clearInterval(poll)
-        clearTimeout(deadline)
+        stopTimers()
         process.exit(exitCode)
       }
     }
     const deadline = setTimeout(() => {
       signalAll('SIGKILL')
       tryFinish()
+      cleanupDeadline = setTimeout(() => {
+        stopTimers()
+        reportIncompleteCleanup()
+        process.exit(exitCode)
+      }, cleanupWaitMs)
     }, killGraceMs)
     finishShutdown = tryFinish
     const poll = setInterval(tryFinish, 15)
@@ -401,6 +431,8 @@ export async function runChecks({
   try {
     await new Promise((resolveAll) => {
       const schedule = () => {
+        pruneDeadGroups()
+
         // First mark any pending tasks whose dependency failed as skipped.
         let changed = true
         while (changed) {
@@ -465,15 +497,17 @@ export async function runChecks({
           env: taskEnv,
           timeoutMs,
           killGraceMs,
+          cleanupWaitMs,
+          isGroupAliveFn,
           onSpawn: (child) => {
             spawnedChild = child
             activeChildren.add(child)
-            if (useProcessGroups && child.pid) trackedGroups.add(child.pid)
+            if (useProcessGroups && child.pid) trackedGroups.set(child.pid, task.name)
           },
         }).then((outcome) => {
           if (spawnedChild) {
             activeChildren.delete(spawnedChild)
-            if (!aborted && spawnedChild.pid && !isGroupAlive(spawnedChild.pid)) trackedGroups.delete(spawnedChild.pid)
+            if (!aborted && spawnedChild.pid && !isGroupAliveFn(spawnedChild.pid)) trackedGroups.delete(spawnedChild.pid)
           }
           runningTasks.delete(task.id)
           if (isSerial) runningExclusive = false
@@ -490,6 +524,9 @@ export async function runChecks({
           } else {
             const detail = outcome.timedOut ? `timed out, ${formatSeconds(outcome.durationMs)}` : `exit ${outcome.code}, ${formatSeconds(outcome.durationMs)}`
             logError(`FAIL ${task.name} (${detail})`)
+            if (outcome.cleanupIncomplete && outcome.pgid !== undefined) {
+              logError(`cleanup incomplete: ${task.name} (pgid ${outcome.pgid})`)
+            }
             const trimmed = outcome.output.trimEnd()
             if (trimmed) {
               logError(`--- ${task.name} output ---`)
