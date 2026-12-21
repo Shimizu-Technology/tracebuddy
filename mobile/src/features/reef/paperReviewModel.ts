@@ -27,7 +27,7 @@ import type { PaperViewReport } from './paperReviewContract'
 export type Point = { x: number; y: number }
 /** Top left, top right, bottom right, bottom left, from 0 to 1 across and down the photo as it is shown. */
 export type Quad = readonly [Point, Point, Point, Point]
-export type PaperSource = 'camera' | 'synthetic'
+export type PaperSource = 'camera' | 'synthetic' | 'existing'
 /** What the confirm control saw. Only a long enough hold or the accessible activate action counts. */
 /**
  * `session`: for the crop's hold, the `armed` number the hold started under. A hold that began before the preview last
@@ -66,7 +66,8 @@ export type PaperReviewState =
    */
   | (Photo & { step: 'review'; confirming: boolean; reports: readonly PaperViewReport[]; preview: string | null; failed: boolean; recheck: Recheck | null; armed: number })
   /** The crop is confirmed. #129 continues from here with the postcard or cutout and its own final confirmation. */
-  | (Photo & { step: 'approved' })
+  | (Photo & { step: 'approved'; cropPreview: string; shown: boolean; armed: number; selected: boolean;
+      recheck: Recheck | null; saving: boolean; failed: boolean })
   | { step: 'ended'; reason: PaperEnd }
 
 export type PaperAccess = 'granted' | 'denied' | 'revoked'
@@ -120,6 +121,8 @@ export function validQuad(quad: readonly Point[]): quad is Quad {
   return area >= 0.04 && shortest >= 0.08
 }
 
+type KeepPostcard = (requestId: string, revision: number, preview: string, isCurrent: () => boolean) => Promise<boolean>
+
 export type PaperReviewDeps = {
   /** Null where there is no native review. */
   port: PaperReviewPort | null
@@ -151,6 +154,7 @@ export class PaperReviewFlow {
   private questions = 0
   private armings = 0
   private disposed = false
+  private keep?: KeepPostcard
 
   constructor(private readonly deps: PaperReviewDeps) {}
 
@@ -172,6 +176,7 @@ export class PaperReviewFlow {
   /** Ends any request natively (erasing its photo), so nothing that was asked for it can land any more. */
   private endRequest(reason: PaperEnd) {
     this.operation += 1
+    this.keep = undefined
     const request = requestOf(this.current)
     if (request) this.deps.port?.end(request.requestId, reason)
   }
@@ -212,7 +217,11 @@ export class PaperReviewFlow {
       }
       if (!requestId) return this.end('interrupted')
       // The in-memory test page needs no camera, so no camera permission either.
-      if (source === 'synthetic') return this.set({ step: 'camera', requestId, source, live: false, capturing: false, missed: false, problem: null })
+      if (source !== 'camera') {
+        this.set({ step: 'camera', requestId, source, live: false, capturing: false, missed: false, problem: null })
+        if (source === 'existing') this.capture()
+        return
+      }
       this.askAccess({ requestId, source })
     }, () => { if (operation === this.operation) this.end('failed') })
   }
@@ -258,7 +267,7 @@ export class PaperReviewFlow {
 
   capture() {
     const state = this.current
-    const ready = state.step === 'camera' && !state.capturing && (state.live || state.source === 'synthetic')
+    const ready = state.step === 'camera' && !state.capturing && (state.live || state.source !== 'camera')
     if (!ready || !this.deps.port) return
     const operation = ++this.operation
     const { requestId, source } = state
@@ -280,6 +289,7 @@ export class PaperReviewFlow {
   /** A new crop revision: both approvals go, and the grown-up is back to adjusting the corners. */
   private setPhoto(photo: Photo, revision: number, quad: Quad) {
     const operation = ++this.operation
+    this.keep = undefined
     const next: Photo = { ...photoFields(photo), crop: { revision, quad }, approvals: { crop: null, result: null } }
     this.set({ step: 'crop', ...next })
     void this.deps.port!.setCrop(next.requestId, revision, quad).then((saved) => {
@@ -290,7 +300,7 @@ export class PaperReviewFlow {
   moveCorner(index: number, point: Point) {
     const photo = photoOf(this.current)
     const confirming = this.current.step === 'review' && this.current.confirming
-    if (!photo || !(index >= 0 && index < 4) || confirming) return false
+    if (!photo || (this.current.step === 'approved' && this.current.saving) || !(index >= 0 && index < 4) || confirming) return false
     const quad = photo.crop.quad.map((corner, at) => (at === index ? { x: point.x, y: point.y } : corner))
     if (!validQuad(quad)) return false
     this.setPhoto(photo, photo.crop.revision + 1, quad)
@@ -310,7 +320,12 @@ export class PaperReviewFlow {
    */
   previewReport(report: PaperViewReport) {
     const state = this.current
-    if (state.step !== 'review' || report.requestId !== state.requestId || report.revision !== state.crop.revision) return
+    if (state.step === 'approved' && report.part === 'postcard' && report.requestId === state.requestId && report.revision === state.crop.revision) {
+      const shown = report.state === 'showing' && report.preview === state.cropPreview
+      if (shown !== state.shown) this.set({ ...state, shown, recheck: null, armed: ++this.armings })
+      return
+    }
+    if (state.step !== 'review' || report.part === 'postcard' || report.requestId !== state.requestId || report.revision !== state.crop.revision) return
     const reports = [...state.reports.filter((other) => other.part !== report.part), report]
     const preview = shownPreview(reports, state.requestId, state.crop.revision)
     // A question asked for another preview (or none) no longer stands.
@@ -323,8 +338,10 @@ export class PaperReviewFlow {
   /** Back to the corners without changing them. */
   adjust() {
     const state = this.current
-    if (state.step !== 'review' || state.confirming) return
+    if ((state.step !== 'review' && state.step !== 'approved')
+      || (state.step === 'review' ? state.confirming : state.saving)) return
     this.operation += 1
+    this.keep = undefined
     this.set({ ...photoFields(state), step: 'crop', approvals: { crop: null, result: null } })
   }
 
@@ -350,6 +367,7 @@ export class PaperReviewFlow {
   /** The answer to the question the accessible activation asked. Only the right one, for the same crop and preview, confirms. */
   answerRecheck(questionId: number, choice: number) {
     const state = this.current
+    if (state.step === 'approved') return this.answerResult(questionId, choice)
     if (state.step !== 'review' || !state.recheck || state.recheck.question.id !== questionId || state.confirming) return
     const { recheck } = state
     if (choice !== recheck.question.answer) {
@@ -364,7 +382,7 @@ export class PaperReviewFlow {
   /** Not now: back to the page, nothing confirmed. */
   cancelRecheck() {
     const state = this.current
-    if (state.step === 'review' && state.recheck) this.set({ ...state, recheck: null })
+    if ((state.step === 'review' || state.step === 'approved') && state.recheck) this.set({ ...state, recheck: null })
   }
 
   private sendConfirmation(state: PaperReviewState & { step: 'review' }, preview: string) {
@@ -375,20 +393,59 @@ export class PaperReviewFlow {
       const now = this.current
       if (operation !== this.operation || now.step !== 'review' || now.requestId !== requestId || now.crop.revision !== crop.revision) return
       if (!confirmed) return this.end('failed')
-      this.set({ ...photoFields(now), step: 'approved', approvals: { crop: crop.revision, result: null } })
+      if (now.preview !== preview) return this.end('failed')
+      this.set({ ...photoFields(now), step: 'approved', approvals: { crop: crop.revision, result: null }, cropPreview: preview,
+        shown: false, armed: ++this.armings, selected: false, recheck: null, saving: false, failed: false })
     }, () => { if (operation === this.operation) this.end('failed') })
   }
 
-  /**
-   * The seam for #129: the separate final confirmation of the exact postcard or cutout `result`, which needs the
-   * current crop's confirmation. A changed result needs confirming again; a corner move clears both.
-   */
-  confirmResult(gesture: PaperGesture, result: string) {
+  /** Changing the reef destination revokes holds, questions and the previous selection. */
+  choosePostcard(keep?: KeepPostcard) {
     const state = this.current
-    // A timed hold only: #129 gives the accessible activation its own grown-up question here too.
-    if (state.step !== 'approved' || state.approvals.crop !== state.crop.revision || !result || gesture.kind !== 'hold' || !isDeliberate(gesture, this.deps.holdMs)) return false
-    this.set({ ...state, approvals: { crop: state.approvals.crop, result } })
+    if (state.step !== 'approved' || state.saving) return
+    this.keep = keep
+    this.set({ ...state, selected: Boolean(keep), recheck: null, armed: ++this.armings, failed: false })
+  }
+
+  confirmResult(gesture: PaperGesture) {
+    const state = this.current
+    if (state.step !== 'approved' || !state.selected || !state.shown || state.saving || state.recheck || !this.keep) return false
+    if (gesture.kind === 'accessibility') {
+      const question = createGrownUpQuestion(++this.questions, this.deps.random)
+      this.set({ ...state, recheck: { question, wrong: false, revision: state.crop.revision, preview: state.cropPreview } })
+      return true
+    }
+    if (gesture.kind !== 'hold' || gesture.session !== state.armed || !isDeliberate(gesture, this.deps.holdMs)) return false
+    this.savePostcard()
     return true
+  }
+
+  private answerResult(questionId: number, choice: number) {
+    const state = this.current
+    if (state.step !== 'approved' || !state.shown || !state.selected || !state.recheck || state.recheck.question.id !== questionId) return
+    if (choice !== state.recheck.question.answer) {
+      this.set({ ...state, recheck: { ...state.recheck, question: createGrownUpQuestion(++this.questions, this.deps.random), wrong: true } })
+      return
+    }
+    this.savePostcard()
+  }
+
+  private savePostcard() {
+    const state = this.current
+    const keep = this.keep
+    if (state.step !== 'approved' || !keep) return
+    const operation = ++this.operation
+    const { requestId, crop, cropPreview, armed } = state
+    const isCurrent = () => this.operation === operation && this.current.step === 'approved'
+      && this.current.shown && this.current.armed === armed
+    this.set({ ...state, recheck: null, saving: true, failed: false, approvals: { crop: crop.revision, result: cropPreview } })
+    void keep(requestId, crop.revision, cropPreview, isCurrent).catch(() => false).then((kept) => {
+      const now = this.current
+      if (operation !== this.operation || now.step !== 'approved') return
+      if (kept) return this.end('done')
+      this.keep = undefined
+      this.set({ ...now, selected: false, saving: false, failed: true, armed: ++this.armings, approvals: { crop: crop.revision, result: null } })
+    })
   }
 
   /**
@@ -440,11 +497,6 @@ export class PaperReviewFlow {
   cancel() {
     if (this.current.step === 'closed' || this.current.step === 'ended') return
     this.end('canceled')
-  }
-
-  /** For now the approved crop ends here; nothing is saved (#129 adds the postcard and the reef). */
-  finish() {
-    if (this.current.step === 'approved') this.end('done')
   }
 
   /** The screen went away. Ends any request without telling it. */

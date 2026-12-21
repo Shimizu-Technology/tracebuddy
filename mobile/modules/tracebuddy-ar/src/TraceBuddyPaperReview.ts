@@ -14,6 +14,10 @@ declare class TraceBuddyPaperReviewModule extends NativeModule<{ onPaperReviewEn
   begin(source: string): Promise<unknown>;
   end(requestId: string): Promise<void>;
   requestAccess(requestId: string): Promise<unknown>;
+  loadExisting(requestId: string, uri: string | null, viewTag: number | null): Promise<unknown>;
+  encodePostcard(requestId: string, revision: number, preview: string): Promise<unknown>;
+  readPostcardScene(): Promise<string>;
+  writePostcardScene(record: string, requestId: string | null): Promise<boolean>;
   loadSynthetic(requestId: string): Promise<unknown>;
   setCrop(requestId: string, revision: number, quad: number[]): Promise<unknown>;
   /** Only for the preview version that the page and all four edges are drawing now. */
@@ -26,7 +30,7 @@ const module = Platform.OS === 'ios' ? requireOptionalNativeModule<TraceBuddyPap
 export const paperReviewModule = module && typeof module.isAvailable === 'function' && module.isAvailable() ? module : null;
 
 /** Which part of the review to draw. The edges fill their views, so a view larger than the page magnifies its edge. */
-export type PaperReviewPart = 'frame' | 'page' | 'top' | 'right' | 'bottom' | 'left';
+export type PaperReviewPart = 'frame' | 'page' | 'top' | 'right' | 'bottom' | 'left' | 'postcard';
 
 export type TraceBuddyPaperReviewViewProps = {
   requestId: string;

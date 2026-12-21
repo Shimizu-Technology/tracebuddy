@@ -51,6 +51,10 @@ export function renderInkPng(strokes: readonly PracticeStroke[], size: number) {
   return readInkSurface(strokes, size, (image) => image.encodeToBytes(ImageFormat.PNG))
 }
 
+export function inkPngDataUri(strokes: readonly PracticeStroke[], size: number) {
+  return 'data:image/png;base64,' + readInkSurface(strokes, size, (image) => image.encodeToBase64(ImageFormat.PNG))
+}
+
 // RGBA_8888 puts alpha in the fourth byte, independent of the host's word order.
 const inkAlphaMask = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1 ? 0xff000000 : 0x000000ff
 

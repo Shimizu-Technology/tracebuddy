@@ -6,6 +6,8 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { isLibraryReplayRepairError, permanentlyRemoveDeleted, readRecentlyDeleted, restoreDeletedDrawing } from '../../data/drawingLibrary'
 import type { RecentlyDeletedItem, RemoveDeletedTarget } from '../../data/drawingLibrary'
+import { reefPaperEnabled } from '../../devKit'
+import { PostcardRecovery } from '../reef/PostcardRecovery'
 import { Button } from '../../ui/Button'
 import { PageHeader } from '../../ui/PageHeader'
 import { Text } from '../../ui/Text'
@@ -25,6 +27,7 @@ function leave() {
 }
 
 export default function RecentlyDeletedScreen() {
+  const [postcards, setPostcards] = useState(0)
   const [load, setLoad] = useState<RecentlyDeletedLoad>({ unreadable: 0 })
   const [refreshing, setRefreshing] = useState(false)
   const [restoring, setRestoring] = useState<string | null>(null)
@@ -139,10 +142,11 @@ export default function RecentlyDeletedScreen() {
         numColumns={columns}
         columnWrapperStyle={columns > 1 ? styles.row : undefined}
         contentContainerStyle={styles.grid}
-        ListHeaderComponent={view.kind === 'ready' ? (
+        ListHeaderComponent={view.kind === 'ready' || reefPaperEnabled ? (
           <View style={styles.header}>
-            <Text tone="muted">Bring drawings back from here or ask a grown-up to remove them for good. New backups leave these drawings out.</Text>
-            {view.notice && <View style={styles.notice}>
+            {reefPaperEnabled && <PostcardRecovery onCount={setPostcards} />}
+            {view.kind === 'ready' && <Text tone="muted">Bring drawings back from here or ask a grown-up to remove them for good. New backups leave these drawings out.</Text>}
+            {view.kind === 'ready' && view.notice && <View style={styles.notice}>
               <Text style={styles.label} accessibilityLiveRegion="polite">{view.notice.title}</Text>
               <Text tone="muted">{view.notice.detail}</Text>
               <View style={styles.actions}>{tryAgain}{view.notice.unreadable && removeUnreadable}</View>
@@ -157,6 +161,8 @@ export default function RecentlyDeletedScreen() {
               {tryAgain}{view.unreadable && removeUnreadable}<Button label="Go back" target="adult" variant="quiet" onPress={leave} />
             </View>
           </View>
+        ) : view.kind === 'empty' && postcards > 0 ? (
+          <Button label="Go back" target="adult" variant="quiet" onPress={leave} />
         ) : view.kind === 'empty' ? (
           <View style={styles.empty}>
             <Text variant="heading" style={styles.center}>Nothing here</Text>

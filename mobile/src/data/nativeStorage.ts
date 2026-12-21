@@ -3,6 +3,7 @@ import * as FileSystem from 'expo-file-system/legacy'
 import { Image } from 'expo-image'
 import { AppState, Platform } from 'react-native'
 
+import { paperReviewModule } from '../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
 import { clearNativeTemporaryFiles } from '../../modules/tracebuddy-actions/src/TraceBuddyActions'
 import { createOperationQueue, writeIfCurrent } from '../../practiceOperations'
 import type { OperationGuard } from '../../practiceOperations'
@@ -14,7 +15,8 @@ import { localWorkAllowed, notifyLocalClearDeleting } from './localClearAdmissio
 import { drawingImageFolders, drawingImagePath, rebasePracticeImageUri } from './practiceSource'
 import { createPreviousWorkStorage } from './previousWork'
 import type { DeletedPhotoFiles } from './recentlyDeleted'
-import { localSettingKeys } from './storageKeys'
+import { createReefScenePersistence } from './reefScenePersistence'
+import { localSettingKeys, reefSceneKey } from './storageKeys'
 import type { LocalSettingKey } from './storageKeys'
 
 const directory = FileSystem.documentDirectory && `${FileSystem.documentDirectory}${drawingRecordFolder}/`
@@ -87,8 +89,17 @@ async function removeVerified(uri: string) {
   if ((await FileSystem.getInfoAsync(uri)).exists) throw failure ?? new Error('Some private files could not be removed')
 }
 
-/** A chooser may return before the selected app reads its URI. Only sweep old handoffs during ordinary startup. */
+/** Startup cleanup in the library queue, before review or drawing writes can resume. */
 export async function sweepExpiredHandoffsInQueue(nowSeconds = Date.now() / 1000) {
+  const docs = FileSystem.documentDirectory
+  if (Platform.OS === 'ios' && docs) {
+    const postcards = docs + 'tracebuddy-keepsakes/.reef/'
+    await removeVerified(postcards + 'scene.pending').catch(() => undefined)
+    // A device restore with no pointer must never bring back a leftover postcard file.
+    const marker = await AsyncStorage.getItem(reefSceneKey).catch(() => undefined)
+    if (marker === null) await removeVerified(postcards).catch(() => undefined)
+  }
+  // A chooser may return before the selected app reads its URI. Sweep only old handoffs.
   const cache = FileSystem.cacheDirectory
   if (!cache) return
   const printDirectory = `${cache}Print/`
@@ -237,12 +248,26 @@ const photoFiles: DeletedPhotoFiles | undefined = FileSystem.documentDirectory &
   },
 } : undefined
 
+const reefSceneStorage = createReefScenePersistence(AsyncStorage, reefSceneKey, {
+  async read() {
+    const native = paperReviewModule
+    if (!native?.readPostcardScene) throw new Error('Postcard storage is unavailable')
+    return native.readPostcardScene()
+  },
+  async write(record, request) {
+    const native = paperReviewModule
+    if (!native?.writePostcardScene) throw new Error('Postcard storage is unavailable')
+    return native.writePostcardScene(record, request)
+  },
+})
+
 export const previousWorkStorage = createPreviousWorkStorage(AsyncStorage, files, libraryReplay, {
   allowNewWork: localWorkAllowed,
   onClearDeleting: notifyLocalClearDeleting,
   clearSettingsInQueue: clearLocalSettingsInQueue,
   clearImagesInQueue: clearStoredImagesInQueue,
   photoFiles,
+  reefSceneStorage,
 })
 
 /**
@@ -275,7 +300,7 @@ export function queueSettingsOperation<T>(operation: () => Promise<T>): Promise<
 export async function readLocalSettingInQueue(key: LocalSettingKey) {
   const held = await settingsHold()
   if (held) throw held
-  return AsyncStorage.getItem(key)
+  return key === reefSceneKey ? reefSceneStorage.read() : AsyncStorage.getItem(key)
 }
 
 export function readLocalSetting(key: LocalSettingKey) {
@@ -286,11 +311,12 @@ export function writeLocalSetting(key: LocalSettingKey, serialize: () => string,
   return queueSettingsOperation(async () => isCurrent() && writeLocalSettingInQueue(key, serialize(), isCurrent))
 }
 
-export async function writeLocalSettingInQueue(key: LocalSettingKey, value: string, isCurrent: OperationGuard = () => true) {
+export async function writeLocalSettingInQueue(key: LocalSettingKey, value: string, isCurrent: OperationGuard = () => true, postcardRequest: string | null = null) {
   const held = await settingsHold()
   if (held) throw held
   // The screen can close while the marker lookup is pending. Recheck just before handing off the value.
-  return writeIfCurrent(isCurrent, () => AsyncStorage.setItem(key, value))
+  return key === reefSceneKey ? reefSceneStorage.write(value, isCurrent, postcardRequest)
+    : writeIfCurrent(isCurrent, () => AsyncStorage.setItem(key, value))
 }
 
 /** Reading favorites can migrate them (a write), so they take the same admission as every other setting. */

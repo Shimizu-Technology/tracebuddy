@@ -1,5 +1,5 @@
 import { router, useFocusEffect, useLocalSearchParams } from 'expo-router'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { AccessibilityInfo, ActivityIndicator, AppState, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import type { GestureResponderEvent, LayoutChangeEvent, ViewStyle } from 'react-native'
@@ -7,9 +7,13 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import type { NativeCameraEvent, TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
 import TraceBuddyCameraView from '../../../modules/tracebuddy-ar/src/TraceBuddyCameraView'
-import { TraceBuddyPaperReviewView } from '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
+import { paperReviewModule, TraceBuddyPaperReviewView } from '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
 import type { PaperReviewPart } from '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
 import type { GrownUpQuestion } from '../../../../shared/approvalItem'
+import { currentLocalWork, onLocalClear } from '../../data/localClearAdmission'
+import { changeReefPostcard, openPostcardSlot, postcardSlotForSource, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
+import type { ReefSlot, ReefSource } from '../../data/reefScene'
+import type { Scene } from '../../data/reefSceneRecord'
 import { reefPaperEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
 import { CheckIcon, LockIcon } from '../../ui/icons'
@@ -26,6 +30,8 @@ import { readImageFrame, readViewState } from './paperReviewContract'
 import { PaperReviewFlow, returnsToPlay } from './paperReviewModel'
 import type { CameraEvent, PaperEnd, PaperGesture, PaperReviewState, Point } from './paperReviewModel'
 import { createPaperReviewPort, onPaperReviewEnded, paperSyntheticAllowed } from './paperReviewNative'
+import { PostcardArtwork } from './PostcardArtwork'
+import { usePostcardSource } from './usePostcardSource'
 import { PaperHold } from './PaperHold'
 
 type Drag = { index: number; grab: Point; at: Point; finger: Point }
@@ -56,6 +62,12 @@ export default function PaperReviewScreen() {
   const window = useWindowDimensions()
   const insets = useSafeAreaInsets()
   const camera = useRef<TraceBuddyCameraHandle>(null)
+  const source = useRef<ReefSource | undefined>(undefined)
+  const scroll = useRef<ScrollView>(null)
+  const { load: loadSource, cancel: cancelSource, art } = usePostcardSource()
+  const [scene, setScene] = useState<Scene>()
+  const [slot, setSlot] = useState<ReefSlot>()
+  const [sceneAttempt, setSceneAttempt] = useState(0)
   const [flow, setFlow] = useState<PaperReviewFlow | null>(null)
   const [state, setState] = useState<PaperReviewState>({ step: 'closed' })
   const [cameraKey, setCameraKey] = useState(0)
@@ -71,38 +83,73 @@ export default function PaperReviewScreen() {
   }, [])
 
   useFocusEffect(useCallback(() => {
+    const open = takePaperEntry(entry)
+    source.current = open?.source
+    const isLocal = currentLocalWork()
     const port = createPaperReviewPort((requestId) => {
       const shoot = camera.current?.capturePaper
       return shoot ? shoot.call(camera.current, requestId) : Promise.reject(new Error('No camera'))
-    })
+    }, (id) => source.current && isLocal() ? loadSource(id, source.current) : Promise.resolve(null))
     const next = new PaperReviewFlow({
       port,
       enabled: reefPaperEnabled,
       onChange: (changed) => {
         setState(changed)
+        if (changed.step !== 'approved') {
+          setScene(undefined)
+          setSlot(undefined)
+        }
         setDrag(null)
         held.current = null
-        if (returnsToPlay(changed)) leave()
+        if (changed.step === 'ended' || changed.step === 'check') cancelSource()
+        if (changed.step === 'ended' && changed.reason === 'done' && source.current) router.replace('/reef')
+        else if (returnsToPlay(changed)) leave()
       },
     })
     setFlow(next)
     setState(next.state)
+    setScene(undefined)
+    setSlot(undefined)
     // The reef's hold, used once. Without it (reopened, or a link) the screen waits for its own hold.
-    const gesture = takePaperEntry(entry)
-    if (gesture) next.open(gesture)
+    if (open && isLocal()) next.open(open.gesture, open.source ? 'existing' : 'camera')
     const appState = AppState.addEventListener('change', (value) => {
       next.appState(value === 'active' ? 'active' : value === 'background' ? 'background' : 'inactive')
     })
+    const cleared = onLocalClear(() => next.cancel())
     const ended = onPaperReviewEnded((requestId, reason) => next.nativeEnded(requestId, reason))
     return () => {
       appState.remove()
       ended()
+      cleared()
       next.dispose()
+      cancelSource()
     }
-  }, [entry, leave]))
+  }, [cancelSource, entry, leave, loadSource]))
+
+  const finalRequest = state.step === 'approved' ? state.requestId : null
+  const revision = state.step === 'approved' ? state.crop.revision : null
+  useLayoutEffect(() => {
+    if (finalRequest) scroll.current?.scrollTo({ y: 0, animated: false })
+  }, [finalRequest, revision])
+  useEffect(() => {
+    if (!finalRequest || revision === null || !flow) return
+    let active = true
+    const isLocal = currentLocalWork()
+    void readReefScene().then((found) => {
+      if (!active || !isLocal() || flow.requestId !== finalRequest || flow.state.step !== 'approved') return
+      setScene(found)
+      const preferred = postcardSlotForSource(found, source.current) ?? openPostcardSlot(found)
+      if (preferred !== undefined && !found.unreadable) select(found, preferred)
+    })
+    function select(found: Scene, preferred: ReefSlot) {
+      setSlot(preferred)
+      selectDestination(flow!, found, preferred, source.current)
+    }
+    return () => { active = false }
+  }, [finalRequest, flow, revision, sceneAttempt])
 
   // VoiceOver hears what changed without moving to it: a question, a wrong answer, a checked page or a cleared photo.
-  const recheck = state.step === 'review' ? state.recheck : null
+  const recheck = state.step === 'review' || state.step === 'approved' ? state.recheck : null
   const spoken = state.step === 'check' && state.wrong ? `That isn’t right. Try this one: ${state.question.text.replace('+', 'plus')}`
     : recheck ? `${recheck.wrong ? 'That isn’t right. ' : ''}Grown-ups only. ${recheck.question.text.replace('+', 'plus')}`
       : state.step === 'approved' ? 'Page checked'
@@ -123,7 +170,7 @@ export default function PaperReviewScreen() {
   const landscape = window.width > window.height
 
   function start(gesture: PaperGesture) {
-    flow?.open(gesture)
+    if (currentLocalWork()()) flow?.open(gesture, source.current ? 'existing' : 'camera')
   }
 
   function onCamera({ nativeEvent }: { nativeEvent: NativeCameraEvent }) {
@@ -181,8 +228,8 @@ export default function PaperReviewScreen() {
 
   function waiting(text: string) {
     return (
-      <View style={styles.state} accessibilityRole="progressbar" accessibilityLabel={text}>
-        <ActivityIndicator color={theme.colors.ink} />
+      <View style={styles.state}>
+        <ActivityIndicator color={theme.colors.ink} accessibilityRole="progressbar" accessibilityLabel={text} />
         <Text tone="muted">{text}</Text>
         {cancelButton}
       </View>
@@ -224,18 +271,23 @@ export default function PaperReviewScreen() {
         {backButton}
       </>
       case 'check': return <>
-        {question(state, state.after === 'retake' ? 'Answer again to take a new photo.'
+        {question(state, state.source === 'existing' ? 'A grown-up checks the saved drawing before it can join the reef.' : state.after === 'retake' ? 'Answer again to take a new photo.'
           : state.after === 'source' ? 'Answer again to use the other picture.'
             : 'A grown-up answers this first. Nothing has been taken yet.', (questionId, choice) => flow?.answer(questionId, choice))}
-        {paperSyntheticAllowed && (
+        {paperSyntheticAllowed && state.source !== 'existing' && (
           <Button label={state.source === 'synthetic' ? 'Use the camera' : 'Use a test page'} target="adult" variant="secondary"
             onPress={() => flow?.changeSource(state.source === 'synthetic' ? 'camera' : 'synthetic')} />
         )}
         {cancelButton}
       </>
-      case 'opening':
+      case 'opening': return waiting(state.source === 'existing' ? 'Opening the saved drawing…' : 'Getting the camera ready…')
       case 'permission': return waiting('Getting the camera ready…')
       case 'camera': {
+        if (state.source === 'existing') return state.missed ? <>
+          <Text accessibilityLiveRegion="polite">The saved drawing couldn’t open.</Text>
+          <Button label="Try again" target="adult" onPress={() => flow?.retake()} />
+          {cancelButton}
+        </> : waiting('Opening the saved drawing…')
         const width = Math.min(contentWidth, roomHeight * (landscape ? 4 / 3 : 3 / 4))
         const box = { width, height: width * (landscape ? 3 / 4 : 4 / 3) }
         const synthetic = state.source === 'synthetic'
@@ -341,12 +393,50 @@ export default function PaperReviewScreen() {
               onReviewState={report} />
           </View>
         )
-        if (state.step === 'approved') return <>
-          <Text variant="heading" accessibilityRole="header" accessibilityLiveRegion="polite">Page checked</Text>
-          {part('page', 'The page you checked', page)}
-          <Text tone="muted">Nothing has been saved. Finish clears the photo.</Text>
-          <Button label="Finish" target="adult" onPress={() => flow?.finish()} />
-        </>
+        if (state.step === 'approved') {
+          const existing = scene && postcardSlotForSource(scene, source.current)
+          const finalWidth = Math.min(contentWidth, roomHeight * 0.82 * aspect)
+          return <>
+            <Text variant="heading" accessibilityRole="header" accessibilityLiveRegion="polite">Page checked</Text>
+            <Text tone="muted">Only this page will go in the reef.</Text>
+            {part('postcard', 'Postcard preview', { width: finalWidth, height: finalWidth / aspect })}
+            {!scene && <Text tone="muted" accessibilityLiveRegion="polite">Opening the reef…</Text>}
+            {scene?.unreadable && <Text accessibilityLiveRegion="polite">The reef couldn’t open.</Text>}
+            {state.failed && <Text accessibilityLiveRegion="polite">The postcard couldn’t be kept. Check the reef and try again.</Text>}
+            {(state.failed || scene?.unreadable) && <Button label="Try again" target="adult" onPress={() => {
+              flow?.choosePostcard()
+              setScene(undefined)
+              setSlot(undefined)
+              setSceneAttempt((count) => count + 1)
+            }} />}
+            {scene && !scene.unreadable && !state.failed && <>
+              {openPostcardSlot(scene) === undefined && existing === undefined && <>
+                <Text>Choose a reef place to swap.</Text>
+                {reefSlotIndexes.map((index) => {
+                  const oldCard = scene.paper?.postcards[index]
+                  return <View key={index} style={styles.place}>
+                    {oldCard && <PostcardArtwork card={oldCard} side={80} />}
+                    <Button label={reefSlotLabels[index]} target="adult"
+                      disabled={state.saving} accessibilityLabel={slot === index ? reefSlotLabels[index] + ', selected' : reefSlotLabels[index]}
+                      variant={slot === index ? 'primary' : 'secondary'} onPress={() => {
+                        setSlot(index)
+                        if (flow) selectDestination(flow, scene, index, source.current)
+                      }} />
+                  </View>
+                })}
+              </>}
+              {slot !== undefined && scene.paper?.postcards[slot] && <Text>The old postcard will go to Recently Deleted.</Text>}
+              {state.recheck ? question(state.recheck, 'Answer to keep this postcard.', (id, choice) => flow?.answerRecheck(id, choice),
+                <Button label="Not now" target="adult" variant="quiet" onPress={() => flow?.cancelRecheck()} />) : (
+                <PaperHold label={state.saving ? 'Keeping the postcard…' : 'Keep this postcard'} glyph={CheckIcon}
+                  disabled={!state.shown || !state.selected || state.saving} session={state.armed} onGesture={(gesture) => flow?.confirmResult(gesture)} />
+              )}
+            </>}
+            <Button label="Move the corners" target="adult" variant="secondary" disabled={state.saving} onPress={() => flow?.adjust()} />
+            {retakeButton}
+            {cancelButton}
+          </>
+        }
         return <>
           <Text variant="heading" accessibilityRole="header">Check the page</Text>
           <Text tone="muted">Look along every edge. If a hand, a face or anything else is on the page, retake the photo.</Text>
@@ -381,13 +471,25 @@ export default function PaperReviewScreen() {
 
   return (
     <SafeAreaView style={styles.page}>
-      <ScrollView contentContainerStyle={styles.scroll} scrollEnabled={!drag}>
+      {art}
+      <ScrollView ref={scroll} contentContainerStyle={styles.scroll} scrollEnabled={!drag}>
         <PageHeader title="A paper drawing" stacked={window.fontScale >= theme.layout.stackedHeaderFontScale}
           onBack={() => { if (state.step === 'closed' || state.step === 'ended') leave(); else flow?.cancel() }} />
         <View style={[styles.content, { width: contentWidth }]}>{body()}</View>
       </ScrollView>
     </SafeAreaView>
   )
+}
+
+function selectDestination(flow: PaperReviewFlow, scene: Scene, slot: ReefSlot, source?: ReefSource) {
+  const isLocal = currentLocalWork()
+  flow.choosePostcard(async (id, revision, preview, current) => {
+    const native = paperReviewModule
+    if (!native?.encodePostcard || !isLocal() || !current()) return false
+    const png = await native.encodePostcard(id, revision, preview)
+    if (typeof png !== 'string' || !current() || !isLocal()) return false
+    return changeReefPostcard(scene, slot, { kind: 'keep', postcard: { id, png }, source }, () => current() && isLocal())
+  })
 }
 
 const styles = StyleSheet.create({
@@ -398,6 +500,7 @@ const styles = StyleSheet.create({
   centered: { alignItems: 'center', justifyContent: 'center', gap: theme.space.sm },
   onDark: { color: theme.colors.surface },
   columns: { flexDirection: 'row', justifyContent: 'center', gap: theme.space.md },
+  place: { gap: theme.space.sm },
   state: { gap: theme.space.md, alignItems: 'center', padding: theme.space.lg },
   center: { textAlign: 'center' },
   reserved: { opacity: 0 },

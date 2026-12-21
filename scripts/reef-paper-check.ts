@@ -200,13 +200,13 @@ function show(flow: PaperReviewFlow) {
 /** The grown-up's hold on "Use this page", begun while the current preview was drawn (its session). */
 function holdOn(flow: PaperReviewFlow): PaperGesture {
   const state = flow.state
-  return { kind: 'hold', heldMs: paperHoldMs, ...(state.step === 'review' ? { session: state.armed } : {}) }
+  return { kind: 'hold', heldMs: paperHoldMs, ...((state.step === 'review' || state.step === 'approved') ? { session: state.armed } : {}) }
 }
 
 /** The question on screen (review's recheck or the check step), answered right or wrong. */
 function answerRecheck(flow: PaperReviewFlow, right: boolean) {
   const state = flow.state
-  if (state.step !== 'review' || !state.recheck) throw new Error('no recheck question')
+  if ((state.step !== 'review' && state.step !== 'approved') || !state.recheck) throw new Error('no recheck question')
   const { question } = state.recheck
   flow.answerRecheck(question.id, right ? question.answer : question.choices.find((choice) => choice !== question.answer)!)
 }
@@ -217,6 +217,15 @@ async function toApproved(flow: PaperReviewFlow) {
   await settle()
   assert.equal(flow.state.step, 'approved')
 }
+
+function showPostcard(flow: PaperReviewFlow, preview?: string) {
+  const state = flow.state
+  assert.equal(state.step, 'approved')
+  if (state.step !== 'approved') return
+  flow.previewReport({ requestId: state.requestId, revision: state.crop.revision,
+    part: 'postcard', state: 'showing', preview: preview ?? state.cropPreview })
+}
+
 
 // 1. Flag off: nothing new can be reached, not by the model, a route, a link, a deep link or a production build.
 {
@@ -299,8 +308,8 @@ async function toApproved(flow: PaperReviewFlow) {
   answerRecheck(flow, true)
   await settle()
   assert.equal(flow.state.step, 'approved', 'the right answer confirms')
-  assert.equal(flow.confirmResult(tap, 'postcard-1'), false, 'nor the final confirmation (#129)')
-  assert.equal(flow.confirmResult(voiceOver, 'postcard-1'), false, 'which needs a timed hold until #129 asks its own question')
+  assert.equal(flow.confirmResult(tap), false, 'nor the final confirmation (#129)')
+  assert.equal(flow.confirmResult(voiceOver), false, 'crop confirmation alone cannot approve a postcard')
   title('a child tap can’t open the review, answer for a grown-up or confirm a crop')
 }
 
@@ -308,15 +317,18 @@ async function toApproved(flow: PaperReviewFlow) {
 {
   const { flow, port } = setup()
   await toApproved(flow)
-  assert.ok(flow.confirmResult(hold, 'postcard-1'))
-  assert.ok(flow.state.step === 'approved' && flow.state.approvals.crop === 1 && flow.state.approvals.result === 'postcard-1')
+  flow.choosePostcard(async () => true)
+  showPostcard(flow)
+  const beforeMove = holdOn(flow)
+  assert.ok(flow.confirmResult(voiceOver))
+  assert.equal(flow.state.step === 'approved' && flow.state.approvals.result, null)
   assert.ok(flow.moveCorner(0, { x: 0.15, y: 0.12 }))
   assert.equal(flow.state.step, 'crop')
   assert.ok(flow.state.step === 'crop' && flow.state.approvals.crop === null && flow.state.approvals.result === null, 'both approvals cleared')
   await settle()
   assert.equal(port.current?.confirmed, undefined, 'native code dropped its confirmation too')
   assert.equal(port.current?.revision, 2)
-  assert.equal(flow.confirmResult(hold, 'postcard-1'), false)
+  assert.equal(flow.confirmResult(beforeMove), false)
 
   // A corner move while a confirmation is on its way: the late answer is for the old crop and is dropped.
   flow.checkPage()
@@ -450,18 +462,137 @@ async function toApproved(flow: PaperReviewFlow) {
   title('Retake while confirming ends the request, and the late confirmation is dropped')
 }
 
-// 3d. Finish ends the request and erases the photo, like every other way out.
+// 3d. Keeping the approved postcard ends the request and erases the original, like every other way out.
 {
   const { flow, port } = setup()
   await toApproved(flow)
   const id = flow.requestId!
-  flow.finish()
+  let keeps = 0
+  flow.choosePostcard(async (request, revision, preview, isCurrent) => {
+    assert.equal(request, id)
+    assert.equal(revision, 1)
+    assert.ok(preview)
+    assert.ok(isCurrent())
+    keeps += 1
+    return true
+  })
+  assert.equal(flow.confirmResult(holdOn(flow)), false, 'the final still must be presented')
+  showPostcard(flow, 'changed')
+  assert.equal(flow.confirmResult(holdOn(flow)), false, 'a changed still cannot be kept')
+  showPostcard(flow)
+  const beforeSwap = holdOn(flow)
+  flow.choosePostcard(async () => { keeps += 1; return true })
+  assert.equal(flow.confirmResult(beforeSwap), false, 'a hold cannot survive a destination change')
+  assert.equal(flow.confirmResult(tap), false)
+  assert.ok(flow.confirmResult(voiceOver))
+  answerRecheck(flow, false)
+  assert.equal(keeps, 0, 'a wrong answer cannot encode or keep a photo')
+  answerRecheck(flow, true)
+  await settle()
+  assert.equal(keeps, 1)
   assert.deepEqual(flow.state, { step: 'ended', reason: 'done' })
   assert.ok(returnsToPlay(flow.state))
   assert.deepEqual(port.ended.at(-1), { id, reason: 'done' }, 'native code was told')
   assert.equal(port.current, null, 'no request left')
   assert.ok(port.allErasedExcept(undefined), 'the photo is zeroed')
-  title('Finish ends the request and erases the photo')
+  title('The final still, destination and accessible approval must agree before keeping and clearing the photo')
+}
+
+// A saved photo goes into the same crop flow without a camera permission prompt.
+{
+  const { flow, port } = setup()
+  assert.ok(flow.open(hold, 'existing'))
+  rightAnswer(flow)
+  await settle()
+  assert.equal(flow.state.step, 'crop')
+  assert.ok(port.calls.every((call) => !call.startsWith('access')))
+  flow.checkPage()
+  show(flow)
+  assert.ok(flow.confirmCrop(holdOn(flow)))
+  await settle()
+  const write = deferred()
+  let kept = false
+  flow.choosePostcard(async (_id, _revision, _preview, current) => {
+    await write.promise
+    kept = current()
+    return kept
+  })
+  showPostcard(flow)
+  assert.ok(flow.confirmResult(holdOn(flow)))
+  flow.appState('background')
+  write.resolve()
+  await settle()
+  assert.equal(kept, false)
+  assert.equal(port.current, null)
+  assert.deepEqual(flow.state, { step: 'ended', reason: 'background' })
+  title('A saved photo uses the same crop and an interrupted final save loses its authority')
+}
+
+// The saved-source adapter either reads the original locally or waits for the decorated document to be drawn.
+{
+  const runtime = createHookRuntime()
+  const captureUtils = await import('../mobile/captureUtils.ts')
+  const jsx = (type: string, props: Record<string, unknown>) => ({ type, props })
+  const root = 'file:///sandbox/Documents/'
+  const localPhoto = root + 'tracebuddy-keepsakes/source.jpg'
+  const ref = { sessionId: 'paper-source', createdAt: 'first', updatedAt: 'last', revision: 'revision' }
+  const strokes = [{ path: 'M 0 0 L 1 1' }]
+  const copy = { ...ref, source: { kind: 'upload', uploadedImage: { uri: localPhoto } }, strokes, stickers: [] }
+  const photo = { ...copy, paperPhoto: { uri: localPhoto }, strokes: [] }
+  type ExistingSource = typeof copy & { paperPhoto?: { uri: string } }
+  let chosen: ExistingSource = photo
+  const loaded: unknown[][] = []
+  const { usePostcardSource } = loadHookModule<typeof import('../mobile/src/features/reef/usePostcardSource')>(
+    'mobile/src/features/reef/usePostcardSource.tsx', {
+      'expo-file-system/legacy': { documentDirectory: root },
+      react: runtime.React, 'react/jsx-runtime': { jsx, jsxs: jsx },
+      'react-native': { View: 'View', StyleSheet: { create: (x: unknown) => x }, findNodeHandle: () => 91 },
+      '../../../captureUtils': captureUtils,
+      '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': {
+        paperReviewModule: { loadExisting: async (...args: unknown[]) => { loaded.push(args); return true } },
+      },
+      '../../data/drawingLibrary': { readDrawing: async () => chosen },
+      '../../data/practiceImageCleanup': { drawingImageUris: () => [chosen.source.uploadedImage.uri] },
+      '../../data/practiceSource': { drawingImagePath: (uri: string) => uri.startsWith(root) ? uri.slice(root.length) : null },
+      '../../data/paperCopyIdentity': { isPaperCopy: (source: ExistingSource) => !source.paperPhoto },
+      '../../data/drawingPhotos': { currentDrawingImageUri: (uri: string) => uri },
+      '../../data/reefScene': {
+        reefSource: (source: typeof photo) => source,
+        matchesReefSource: (before: typeof ref, after: typeof ref) => before.revision === after.revision,
+      },
+      '../draw/DrawingDocument': { DrawingDocument: 'DrawingDocument' },
+      '../draw/recordInk': { inkPngDataUri: (value: unknown) => { assert.equal(value, strokes); return 'memory-ink' } },
+    }, { requestAnimationFrame: (run: () => void) => setImmediate(run) },
+  )
+  const render = () => runtime.render(usePostcardSource)
+  assert.equal(await render().load('photo', ref), true)
+  assert.deepEqual(loaded, [['photo', localPhoto, null]])
+
+  chosen = { ...photo, paperPhoto: undefined, strokes }
+  const rendering = render().load('copy', ref)
+  await settle()
+  assert.equal(loaded.length, 1, 'the copy waits until both the base and marks are ready')
+  const art = render().art as unknown as { props: { children: { props: { children: { props: {
+    session: unknown; inkUri: string; onImageLoad: (key: string) => void
+  } } } } } }
+  const document = art.props.children.props.children.props
+  assert.equal(document.session, chosen, 'the decorated revision supplies its own layers')
+  assert.equal(document.inkUri, 'memory-ink')
+  document.onImageLoad('guide-base')
+  document.onImageLoad('ink')
+  assert.equal(await rendering, true)
+  assert.deepEqual(loaded.at(-1), ['copy', null, 91], 'native reads the composed view instead of the whole original')
+
+  const canceled = render().load('canceled', ref)
+  await settle()
+  render().cancel()
+  await assert.rejects(canceled, /Capture cancelled/)
+  assert.equal(loaded.length, 2, 'leaving before render hands nothing to native review')
+  chosen = photo
+  assert.equal(await render().load('stale', { ...ref, revision: 'another' }), null)
+  assert.equal(loaded.length, 2, 'a changed saved drawing cannot reach the crop')
+  runtime.unmount()
+  title('Existing photos and decorated copies hand only their selected revision to native review')
 }
 
 // 3e. Development builds: the test page is chosen during the question, before any camera permission, and still
@@ -488,7 +619,7 @@ async function toApproved(flow: PaperReviewFlow) {
   assert.equal(flow.state.step, 'crop')
   const screen = read('mobile/src/features/reef/PaperReviewScreen.tsx')
   const check = screen.slice(screen.indexOf("case 'check': return"), screen.indexOf("case 'opening':"))
-  assert.match(check, /paperSyntheticAllowed && \(/, 'the question offers the test page in development builds')
+  assert.match(check, /paperSyntheticAllowed && state.source !== 'existing' && \(/, 'the question offers the test page in development builds')
   title('the development test page is chosen before any camera permission and still needs the answer')
 }
 
@@ -643,12 +774,14 @@ async function toApproved(flow: PaperReviewFlow) {
 
 // 3h. The screen itself, in the hook harness with fake native views: copy, the reports reaching the flow, the hold
 //     waking and sleeping with them, and the VoiceOver question in place of the hold.
-{
+for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280]]) {
   type Element = { type: unknown; props: Record<string, unknown> & { children?: unknown } }
   const runtime = createHookRuntime()
   const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
   const port = new SyntheticPort()
   const model = await import('../mobile/src/features/reef/paperReviewModel.ts')
+  let kept = 0
+  const noop = () => undefined
   const geometry = {
     frameToView: (point: { x: number; y: number }) => point, viewToFrame: (point: { x: number; y: number }) => point,
     insideFrame: () => true, loupe: { radius: 40, zoom: 2 }, loupeCenter: () => null,
@@ -664,11 +797,18 @@ async function toApproved(flow: PaperReviewFlow) {
     'react-native': {
       AccessibilityInfo: { announceForAccessibility: () => undefined }, ActivityIndicator: 'ActivityIndicator',
       AppState: { addEventListener: () => ({ remove: () => undefined }) }, ScrollView: 'ScrollView', View: 'View',
-      StyleSheet: { create: () => style, absoluteFill: {} }, useWindowDimensions: () => ({ width: 390, height: 844, fontScale: 1 }),
+      StyleSheet: { create: () => style, absoluteFill: {} }, useWindowDimensions: () => ({ width, height, fontScale: 2.5 }),
     },
     'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
     '../../../modules/tracebuddy-ar/src/TraceBuddyCameraView': { __esModule: true, default: 'CameraView' },
-    '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { TraceBuddyPaperReviewView: 'PaperReviewView' },
+    '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { TraceBuddyPaperReviewView: 'PaperReviewView',
+      paperReviewModule: { encodePostcard: async () => 'iVBORw0KGgoAAAA=' } },
+    '../../data/localClearAdmission': { currentLocalWork: () => () => true, onLocalClear: () => () => undefined },
+    '../../data/reefScene': { readReefScene: async () => ({ slots: [null, null] }),
+      openPostcardSlot: () => 0, postcardSlotForSource: () => undefined,
+      changeReefPostcard: async (_expected, _slot, _action, current) => Boolean(current() && ++kept) },
+    './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' },
+    './usePostcardSource': { usePostcardSource: () => ({ load: noop, cancel: noop }) },
     '../../devKit': { reefPaperEnabled: true },
     '../../ui/Button': { Button: 'Button' }, '../../ui/icons': { CheckIcon: 'CheckIcon', LockIcon: 'LockIcon' },
     '../../ui/PageHeader': { PageHeader: 'PageHeader' }, '../../ui/Text': { Text: 'Text' },
@@ -676,7 +816,7 @@ async function toApproved(flow: PaperReviewFlow) {
     '../paper/paperTheme': { paperTheme: { colors: {} } },
     '../sideFit/FitOverlay': { CornerHandles: 'CornerHandles', CornerMarks: 'CornerMarks', LoupeRim: 'LoupeRim' },
     '../sideFit/sideFitGeometry': geometry,
-    './paperEntry': { takePaperEntry: (entry: string | undefined) => (entry === 'from-the-reef' ? hold : undefined) },
+    './paperEntry': { takePaperEntry: (entry: string | undefined) => (entry === 'from-the-reef' ? { gesture: hold } : undefined) },
     './paperReviewContract': contract,
     './paperReviewModel': model,
     './paperReviewNative': { createPaperReviewPort: () => port, onPaperReviewEnded: () => () => undefined, paperSyntheticAllowed: true },
@@ -784,8 +924,25 @@ async function toApproved(flow: PaperReviewFlow) {
   tree = render()
   assert.match(text(tree), /Page checked/, 'the right answer confirms')
   assert.equal(port.current?.confirmed, 1)
-  press(tree, 'Finish')
-  assert.equal(port.current, null, 'Finish ends the request')
+  assert.ok(find(tree, 'ScrollView').length === 1)
+  assert.equal(find(tree, 'PaperReviewView').some((view) => view.props.part === 'postcard'), true)
+  await settle()
+  tree = render()
+  const finish = () => find(tree, 'PaperHold', 'Keep this postcard')[0]!
+  assert.equal(finish().props.disabled, true)
+  report(tree, 'showing', ['postcard'], preview)
+  await settle()
+  tree = render()
+  assert.equal(finish().props.disabled, false)
+  ;(finish().props.onGesture as (gesture: PaperGesture) => void)(voiceOver)
+  tree = render()
+  assert.match(text(tree), /Answer to keep this postcard/)
+  await answer(tree, false)
+  assert.equal(kept, 0)
+  await answer(render())
+  await settle()
+  assert.equal(kept, 1)
+  assert.equal(port.current, null, 'keeping ends the request')
   runtime.unmount()
   title('the screen hands every part’s report to the flow, keeps the hold asleep until all five agree, and asks VoiceOver users the question')
 }
@@ -1045,7 +1202,7 @@ async function toApproved(flow: PaperReviewFlow) {
   }
   // The review writes nothing: the flow, its port and its screen don't reach the library, the reef or Photos.
   const writers = /data\/(reefScene|nativeStorage|drawingLibrary|previousWork|drawingImageFiles|paperKeepsake|drawingPhotos)|expo-file-system|expo-media-library|tracebuddy-actions/
-  for (const file of ['paperReviewModel.ts', 'paperReviewNative.ts', 'paperReviewContract.ts', 'paperEntry.ts', 'PaperReviewScreen.tsx', 'PaperHold.tsx']) {
+  for (const file of ['paperReviewModel.ts', 'paperReviewNative.ts', 'paperReviewContract.ts', 'PaperHold.tsx']) {
     assert.doesNotMatch(read(`mobile/src/features/reef/${file}`), writers, file)
   }
   // Disposing (the screen went away) ends quietly.
@@ -1058,7 +1215,7 @@ async function toApproved(flow: PaperReviewFlow) {
   assert.equal(flow.open(hold), false, 'a disposed flow never revives')
   // The entry from the reef is used once: back and reopen show the screen's own hold, never the old entry.
   const entry = offerPaperEntry(hold)!
-  assert.deepEqual(takePaperEntry(entry), hold)
+  assert.deepEqual(takePaperEntry(entry), { gesture: hold, source: undefined })
   assert.equal(takePaperEntry(entry), undefined)
   assert.equal(takePaperEntry(undefined), undefined)
   title('cancel or deny returns to screen play with nothing kept, and nothing revives')
@@ -1100,7 +1257,7 @@ async function toApproved(flow: PaperReviewFlow) {
   }
   assert.match(port, /cameraShot\(requestId\), readCapture/)
   const types = read('mobile/modules/tracebuddy-ar/src/TraceBuddyPaperReview.ts')
-  assert.doesNotMatch(types, /Promise<(string|boolean|\{)/, 'native answers are typed unknown')
+  assert.doesNotMatch(types.slice(0, types.indexOf('  readPostcardScene')), /Promise<(string|boolean|\{)/, 'review answers are typed unknown')
   assert.match(read('mobile/modules/tracebuddy-ar/src/TraceBuddyCamera.types.ts'), /capturePaper\?\(requestId: string\): Promise<unknown>/)
   // No image component, URI or cache anywhere on the JavaScript side of the review.
   for (const file of ['PaperReviewScreen.tsx', 'paperReviewNative.ts', 'paperReviewModel.ts']) {
@@ -1116,7 +1273,12 @@ async function toApproved(flow: PaperReviewFlow) {
   // Memory about to be freed or handed back is zeroed with memset_s, which the optimiser keeps (Codex review 2, 6).
   for (const name of paperFiles) assert.doesNotMatch(read(ios + name), /\bmemset\(|\bbzero\(/, `${name}: no plain memset`)
   const forbidden = /FileManager|\.write\(to|writeToFile|absoluteString|base64EncodedString|URLCache|NSCache|UIImageView|UIImageWriteToSavedPhotosAlbum|PHPhotoLibrary|PHAsset|UIPasteboard|temporaryDirectory|cachesDirectory|CGImageDestination|jpegData|pngData|NSURL|URL\(/
-  for (const name of paperFiles) assert.doesNotMatch(read(ios + name), forbidden, name)
+  for (const name of paperFiles) {
+    const implementation = read(ios + name)
+    // One existing local photo can be read, and only a drawn, crop-confirmed postcard can be encoded.
+    const reviewOnly = implementation.replace('URL(string: uri)', '').replace('png.base64EncodedString()', '')
+    assert.doesNotMatch(reviewOnly, forbidden, name)
+  }
   const module = read(`${ios}TraceBuddyPaperReviewModule.swift`)
   assert.equal((module.match(/sendEvent\(/g) ?? []).length, 1)
   assert.match(module, /sendEvent\("onPaperReviewEnded", TraceBuddyPaperBridge\.ended\(/)
@@ -1176,9 +1338,9 @@ async function toApproved(flow: PaperReviewFlow) {
   for (const [notification, call] of [['willResignActiveNotification', 'resignedActive'], ['didBecomeActiveNotification', 'becameActive'], ['didEnterBackgroundNotification', 'enteredBackground']]) {
     assert.match(vaultStore, new RegExp(`forName: UIApplication\\.${notification}, object: nil, queue: \\.main\\) \\{ _ in\\s*MainActor\\.assumeIsolated \\{ TraceBuddyPaperReviewStore\\.shared\\.core\\.${call}\\(\\) \\}`), notification)
   }
-  assert.match(vaultStore, /func end\(_ id: String\) \{ core\.end\(id\) \}/)
+  assert.match(vaultStore, /func end\(_ id: String\) \{[\s\S]*?core\.end\(id\)/)
   // The finished page goes into the ticket, which a cancel wipes, never into the main-thread closure (Codex review 3, P2).
-  assert.match(vaultStore, /Self\.cropQueue\.async \{\s*\/\/[^\n]*\n\s*job\.ticket\.deliver\(job\.frame\.page\(job\.quad, ticket: job\.ticket\)\)\s*DispatchQueue\.main\.async \{\s*MainActor\.assumeIsolated \{ done\(\) \}/)
+  assert.match(vaultStore, /Self\.cropQueue\.async \{\s*\/\/[^\n]*\n\s*job\.ticket\.deliver\(job\.frame\.page\(job\.quad, maxSide: 900, ticket: job\.ticket, opaque: true\)\)\s*DispatchQueue\.main\.async \{\s*MainActor\.assumeIsolated \{ done\(\) \}/)
   assert.equal((vaultStore.match(/\.page\(/g) ?? []).length, 1, 'the only crop is the queued one')
   assert.match(vaultStore, /core\.refresh = \{\s*for view in views\.allObjects \{ view\.refresh\(\) \}/)
   assert.match(vaultStore, /core\.expectStill\(id, from: source\)/)
@@ -1195,7 +1357,9 @@ async function toApproved(flow: PaperReviewFlow) {
   assert.match(pixels, /#if DEBUG\s+\/\/\/[^\n]*\n[^\n]*\n\s*static func synthetic\(\)/)
   const store = read(`${ios}TraceBuddyPaperReviewStore.swift`)
   assert.match(store, /nonisolated static var syntheticAllowed: Bool \{\s*#if DEBUG\s*return true\s*#else\s*return false/)
-  title('the bridge carries only request IDs, geometry, states and answers')
+  assert.match(read('mobile/src/features/reef/PostcardArtwork.tsx'), /cachePolicy="none"/, 'the approved image has no disk cache')
+  assert.match(read(ios + 'TraceBuddyPostcardFile.swift'), /folder = "tracebuddy-keepsakes\/\.reef"/, 'the old clear covers the v4 file')
+  title('raw review bridge stays in memory, and approved artwork opts out of the image cache')
 }
 
 console.log('✓ reef paper review checks passed')

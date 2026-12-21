@@ -432,8 +432,8 @@ const expectedPrivacyNotes = [
   'A backup can hold your child’s drawings and the photos in them, and it isn’t encrypted. Once a backup, a copy saved to Photos, or anything you share or print leaves TraceBuddy, removing a drawing or using Clear all doesn’t change it. Restoring an older backup can bring back a drawing you removed.',
   'Clear all removes TraceBuddy’s drawings, photos, settings and Recently Deleted on this device, with two limits. If the device won’t erase some repair files (the files TraceBuddy uses to bring drawings back and finish interrupted changes), TraceBuddy moves them out of reach, tells you, and tries again each time it opens. If some photo previews can’t be cleared, TraceBuddy tells you; deleting the app removes them.',
 ]
-const expectedReefNote = 'The reef shows drawings already saved here. Clear all empties it too.'
-const expectedPaperNote = 'A paper drawing photo for the reef stays in memory and is erased when the review ends.'
+const expectedReefNote = 'The reef stays on this device. Clear all empties it too.'
+const expectedPaperNote = 'The reef keeps just the page a grown-up approves. Postcards made in the reef go to Recently Deleted when removed. Drawing backups leave reef postcards out.'
 
 /** The texts in Grown-ups' privacy section as rendered, or null when the section isn't on screen. */
 function renderedPrivacyNotes(tree: unknown) {

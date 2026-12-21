@@ -56,8 +56,8 @@ export function readImageFrame(value: unknown): PaperImageFrame | null {
 
 export type PaperViewState = 'showing' | 'missing' | 'concealed' | 'failed' | 'waiting'
 const viewStates: readonly PaperViewState[] = ['showing', 'missing', 'concealed', 'failed', 'waiting']
-export type PaperViewPart = 'frame' | 'page' | 'top' | 'right' | 'bottom' | 'left'
-const viewParts: readonly PaperViewPart[] = ['frame', 'page', 'top', 'right', 'bottom', 'left']
+export type PaperViewPart = 'frame' | 'page' | 'top' | 'right' | 'bottom' | 'left' | 'postcard'
+const viewParts: readonly PaperViewPart[] = ['frame', 'page', 'top', 'right', 'bottom', 'left', 'postcard']
 
 /**
  * One review part's state for one crop revision. `preview` names the preview version it drew, present only (and

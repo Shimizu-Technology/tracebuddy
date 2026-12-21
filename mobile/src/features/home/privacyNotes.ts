@@ -12,8 +12,8 @@ export const privacyNotes = {
   lessons: 'Draw it again keeps the finished picture in My drawings and starts the lesson at the first step. Bringing back an older lesson drawing puts it back in the lesson, at its own step, if nothing new is drawn there and the lesson is still at that step or the first step. Otherwise it comes back as a separate picture in My drawings, or as a matching picture already there.',
   copies: 'A backup can hold your child’s drawings and the photos in them, and it isn’t encrypted. Once a backup, a copy saved to Photos, or anything you share or print leaves TraceBuddy, removing a drawing or using Clear all doesn’t change it. Restoring an older backup can bring back a drawing you removed.',
   clearAll: 'Clear all removes TraceBuddy’s drawings, photos, settings and Recently Deleted on this device, with two limits. If the device won’t erase some repair files (the files TraceBuddy uses to bring drawings back and finish interrupted changes), TraceBuddy moves them out of reach, tells you, and tries again each time it opens. If some photo previews can’t be cleared, TraceBuddy tells you; deleting the app removes them.',
-  reef: 'The reef shows drawings already saved here. Clear all empties it too.',
-  paper: 'A paper drawing photo for the reef stays in memory and is erased when the review ends.',
+  reef: 'The reef stays on this device. Clear all empties it too.',
+  paper: 'The reef keeps just the page a grown-up approves. Postcards made in the reef go to Recently Deleted when removed. Drawing backups leave reef postcards out.',
 } as const
 
 /** `paper` means paper review can actually open on this device, not only that its flag is on. */

@@ -1,4 +1,5 @@
 import ExpoModulesCore
+import UIKit
 
 /// The grown-up paper review's requests and its review view (#128). Every value returned or sent from here is built by
 /// TraceBuddyPaperBridge: a request ID, numbers, a state word or a yes or no. The photo itself is taken by the
@@ -42,6 +43,36 @@ public final class TraceBuddyPaperReviewModule: Module {
     AsyncFunction("loadSynthetic") { (id: String) -> [String: Any]? in
       MainActor.assumeIsolated {
         TraceBuddyPaperReviewStore.shared.loadSynthetic(id).map { TraceBuddyPaperBridge.capture(id: id, width: $0.width, height: $0.height) }
+      }
+    }.runOnQueue(.main)
+
+    AsyncFunction("loadExisting") { [weak self] (id: String, uri: String?, tag: Int?) -> [String: Any]? in
+      MainActor.assumeIsolated {
+        let view = tag.flatMap { self?.appContext?.findView(withTag: $0, ofType: UIView.self) }
+        return TraceBuddyPaperReviewStore.shared.loadExisting(id, uri: uri, view: view).map {
+          TraceBuddyPaperBridge.capture(id: id, width: $0.width, height: $0.height)
+        }
+      }
+    }.runOnQueue(.main)
+
+    AsyncFunction("encodePostcard") { (id: String, revision: Int, version: String) -> String? in
+      MainActor.assumeIsolated {
+        TraceBuddyPaperReviewStore.shared.encodePostcard(id, revision: revision, version: version)
+      }
+    }.runOnQueue(.main)
+
+    AsyncFunction("readPostcardScene") { () throws -> String in
+      try TraceBuddyPostcardFile.read(in: TraceBuddyPostcardFile.directory())
+    }.runOnQueue(.main)
+
+    AsyncFunction("writePostcardScene") { (record: String, requestId: String?) throws -> Bool in
+      try MainActor.assumeIsolated {
+        if let requestId {
+          let review = TraceBuddyPaperReviewStore.shared
+          guard review.canPublishPostcard(requestId) else { return false }
+        }
+        try TraceBuddyPostcardFile.write(record, in: TraceBuddyPostcardFile.directory())
+        return true
       }
     }.runOnQueue(.main)
 

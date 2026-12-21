@@ -14,6 +14,7 @@ final class TraceBuddyPaperReviewStore {
   private static let cropQueue = DispatchQueue(label: "com.shimizutechnology.tracebuddy.paper.crop", qos: .userInitiated)
   private let core: TraceBuddyPaperReviewCore<TraceBuddyPaperPixels>
   private let views = NSHashTable<TraceBuddyPaperReviewView>.weakObjects()
+  private var approvedPostcard: (id: String, revision: Int, version: String)?
   private var observers: [NSObjectProtocol] = []
 
   /// The module's event sender, for a request that ended without JavaScript asking.
@@ -26,7 +27,7 @@ final class TraceBuddyPaperReviewStore {
     core = TraceBuddyPaperReviewCore(appActive: UIApplication.shared.applicationState == .active) { job, done in
       Self.cropQueue.async {
         // The page waits in the ticket, which a cancel wipes, until the core takes it on the main thread.
-        job.ticket.deliver(job.frame.page(job.quad, ticket: job.ticket))
+        job.ticket.deliver(job.frame.page(job.quad, maxSide: 900, ticket: job.ticket, opaque: true))
         DispatchQueue.main.async {
           MainActor.assumeIsolated { done() }
         }
@@ -58,7 +59,10 @@ final class TraceBuddyPaperReviewStore {
 
   /// Cancel, retake, source change, Finish and failure all end here: the photo, preview, a crop being made and a
   /// still in the camera's hands are all zeroed.
-  func end(_ id: String) { core.end(id) }
+  func end(_ id: String) {
+    if approvedPostcard?.id == id { approvedPostcard = nil }
+    core.end(id)
+  }
 
   func isCurrent(_ id: String) -> Bool { core.isCurrent(id) }
 
@@ -97,6 +101,36 @@ final class TraceBuddyPaperReviewStore {
     #else
     return nil
     #endif
+  }
+
+  func loadExisting(_ id: String, uri: String?, view: UIView?) -> (width: Int, height: Int)? {
+    guard core.mayCapture(id, from: .existing) else { return nil }
+    let pixels: TraceBuddyPaperPixels?
+    if let view, view.window != nil, view.bounds.width > 0, view.bounds.height > 0 {
+      let side = 1200
+      pixels = TraceBuddyPaperPixels.drawn(width: side, height: side) { context in
+        context.translateBy(x: 0, y: CGFloat(side))
+        context.scaleBy(x: CGFloat(side) / view.bounds.width, y: -CGFloat(side) / view.bounds.height)
+        view.layer.render(in: context)
+      }
+    } else if let uri, let url = URL(string: uri) {
+      pixels = TraceBuddyPaperPixels.existingPhoto(url)
+    } else {
+      pixels = nil
+    }
+    guard let pixels, deposit(id, from: .existing, pixels: pixels) else { return nil }
+    return (pixels.width, pixels.height)
+  }
+
+  func encodePostcard(_ id: String, revision: Int, version: String) -> String? {
+    guard let png = core.postcard(id, revision: revision, version: version)?.postcardPNG() else { return nil }
+    approvedPostcard = (id, revision, version)
+    return png.base64EncodedString()
+  }
+
+  func canPublishPostcard(_ id: String) -> Bool {
+    guard UIApplication.shared.applicationState == .active, let result = approvedPostcard, result.id == id else { return false }
+    return core.postcard(id, revision: result.revision, version: result.version) != nil
   }
 
   func setCrop(_ id: String, revision: Int, quad: TraceBuddyPaperQuad) -> Bool {

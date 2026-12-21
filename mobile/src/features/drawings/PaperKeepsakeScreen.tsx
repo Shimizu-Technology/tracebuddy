@@ -21,6 +21,7 @@ import { paperTheme } from '../paper/paperTheme'
 import { photoHandoff } from '../paper/usePhotoLease'
 import { resolveKeepsakeRead, singleItemViewState } from './drawingsModel'
 import type { SingleItemStatus } from './drawingsModel'
+import { AddPhotoPostcard } from '../reef/PostcardSource'
 import { usePaperCopy } from './usePaperCopy'
 
 function leaveKeepsake() {
@@ -154,6 +155,7 @@ function Keepsake({ session }: { session: PaperKeepsake }) {
         <CanvasButton ref={paperCopyFocus} glyph={PaintBrushIcon} label="Decorate a copy" showLabel
           accessibilityHint="Opens a separate editable copy of this photo."
           disabled={failed || saving || copyingPaper} onPress={() => { endPhotos(); openPaperCopy() }} style={!wide && styles.action} />
+        <AddPhotoPostcard session={session} onOpen={endPhotos} disabled={failed || saving || copyingPaper} />
         <Button label="Trace again" haptic accessibilityHint="Opens this picture on paper"
           disabled={saving || copyingPaper} onPress={traceAgain} style={!wide && styles.action} />
       </ScrollView>

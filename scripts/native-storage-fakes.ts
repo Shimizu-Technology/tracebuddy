@@ -17,6 +17,7 @@ import * as localSettings from '../mobile/src/data/localSettings'
 import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup'
 import * as practiceSource from '../mobile/src/data/practiceSource'
 import * as previousWork from '../mobile/src/data/previousWork'
+import * as reefScenePersistence from '../mobile/src/data/reefScenePersistence'
 import * as storageKeys from '../mobile/src/data/storageKeys'
 import type { SavedPracticeSession } from '../mobile/practiceStorageModel'
 import { deleteFile, modificationTime, moveFile, noteWrite } from './file-times'
@@ -24,6 +25,7 @@ import { loadHookModule } from './paper-hook-harness'
 
 export const docs = 'file:///sandbox/Documents/'
 export const replayRoot = `${docs}${libraryReplay.libraryReplayFolder}/`
+export const postcardFile = docs + 'tracebuddy-keepsakes/.reef/scene.json'
 export const recordRoot = `${docs}${drawingRecords.drawingRecordFolder}/`
 
 type NativeStorage = typeof import('../mobile/src/data/nativeStorage')
@@ -214,6 +216,19 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
       },
     },
     '../../practiceOperations': practiceOperations,
+    '../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { paperReviewModule: {
+      async readPostcardScene() {
+        const found = files.get(postcardFile)
+        if (!found) throw new Error('The postcard file is missing')
+        return found
+      },
+      async writePostcardScene(record: string) {
+        if (faults.writeFails?.(postcardFile)) throw new Error('Injected postcard write failure')
+        files.set(postcardFile, record)
+        return true
+      },
+    } },
+    './reefScenePersistence': reefScenePersistence,
     './drawingRecords': drawingRecords,
     './drawingToolPreferences': drawingToolPreferences,
     './favoritePreference': favoritePreference,

@@ -1,13 +1,15 @@
 import { router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router'
 import { useCallback, useEffect, useRef, useState } from 'react'
-import { AccessibilityInfo, ActivityIndicator, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
+import { AccessibilityInfo, ActivityIndicator, AppState, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { blankPictureId } from '../../data/blankPage'
 import { readDrawing } from '../../data/drawingLibrary'
 import { isRecordReadError, libraryClearCount } from '../../data/previousWork'
-import { matchesReefSource, readReefFriend, readReefScene, reefSlotIndexes, reefSource, sameReefFriend, sameReefSlots, saveReefNotices, saveReefSlot } from '../../data/reefScene'
+import { changeReefPostcard, matchesReefSource, readReefFriend, readReefScene, reefSlotIndexes, reefSource, sameReefFriend, sameReefPaper, sameReefSlots, saveReefNotices, saveReefSlot } from '../../data/reefScene'
 import type { ReefFriend, ReefSlot, ReefSlots } from '../../data/reefScene'
+import type { ReefPaper, ReefPostcard } from '../../data/reefPostcardRecord'
+import type { Scene } from '../../data/reefSceneRecord'
 import { sameSnapshot } from '../../data/reefSnapshot'
 import { readOfflinePictureLine } from '../../data/usePictureLine'
 import { reefPaperEnabled } from '../../devKit'
@@ -20,6 +22,8 @@ import { Tile } from '../../ui/Tile'
 import { hasVisibleInk } from './inkCoverage'
 import { offerPaperEntry } from './paperEntry'
 import type { PaperGesture } from './paperReviewModel'
+import { PostcardArtwork } from './PostcardArtwork'
+import { ReefAdultAction } from './ReefAdultAction'
 import { PaperHold } from './PaperHold'
 import { ReefArtwork, SwimmingDrawing } from './ReefArtwork'
 import { ReefFishPrompt, ReefRipple, ReefRock, ReefTurtle, ReefWater } from './ReefIllustration'
@@ -30,6 +34,7 @@ import type { ReefVisitSource } from './reefVisit'
 
 type Proposal = {
   source: ReefVisitSource; appearance: ReefAppearance; expected: ReefSlots
+  paper?: ReefPaper
   action: { kind: 'send' | 'update'; slot: ReefSlot } | { kind: 'swap' }
 }
 type ReefView =
@@ -37,9 +42,9 @@ type ReefView =
   | {
     kind: 'scene'; drawings: ReefSlots<ReefAppearance>; occupied: readonly [boolean, boolean]
     deleted?: boolean; edited?: boolean; unreadable?: boolean; updateFailed?: boolean; offerChanged?: boolean; tooLarge?: boolean
-    entrance?: ReefSlot; proposal?: Proposal
+    entrance?: ReefSlot; proposal?: Proposal; cards?: ReefSlots<ReefPostcard>; expected?: Scene
   }
-type Approval = { proposal: Proposal; slot: ReefSlot }
+type Approval = { proposal: Proposal; slot: ReefSlot; adult?: () => boolean }
 
 const swapLabels = ['Swap the swimmer', 'Swap the rock friend'] as const
 // Same words as the swap buttons, so VoiceOver users can match them.
@@ -71,11 +76,20 @@ export default function ReefScreen() {
   const [view, setView] = useState<ReefView>({ kind: 'loading' })
   const [attempt, setAttempt] = useState(0)
   const pendingApproval = useRef<{ attempt: number; approval: Approval } | undefined>(undefined)
+  const [postcardProblem, setPostcardProblem] = useState(false)
+  const [postcardBusy, setPostcardBusy] = useState(false)
   const [greet, setGreet] = useState(false)
   const request = useRef<{ offer: string; source: ReefVisitSource } | undefined>(undefined)
   const announcedUpdate = useRef<string | undefined>(undefined)
 
   const cancelled = useRef(false)
+  const foreground = useRef(0)
+  useEffect(() => {
+    const subscription = AppState.addEventListener('change', (state) => {
+      if (state !== 'active') foreground.current += 1
+    })
+    return () => subscription.remove()
+  }, [])
 
   const leave = () => {
     cancelled.current = true
@@ -112,14 +126,15 @@ export default function ReefScreen() {
     }
 
     async function load() {
-      const { slots: stored, unreadable, edited: editedOnRecovery = false } = await readReefScene()
+      const { slots: stored, paper, unreadable, edited: editedOnRecovery = false } = await readReefScene()
       if (!mayShowScene()) return
       const [first, second] = await Promise.all([readFriend(stored[0], isCurrent), readFriend(stored[1], isCurrent)])
       if (!mayShowScene()) return
       const friends = [first, second] as const
       const hydrated: [ReefFriend | null, ReefFriend | null] = [...stored]
+      const cards: [ReefPostcard | null, ReefPostcard | null] = reefPaperEnabled && paper ? [...paper.postcards] : [null, null]
       const drawings: [ReefAppearance | null, ReefAppearance | null] = [null, null]
-      const occupied: [boolean, boolean] = [false, false]
+      const occupied: [boolean, boolean] = [Boolean(paper?.postcards[0]), Boolean(paper?.postcards[1])]
       let deleted = false
       let edited = editedOnRecovery
       let noticesChanged = false
@@ -149,7 +164,8 @@ export default function ReefScreen() {
             hydrated[slot] = { ...friend, snapshot: prepared.snapshot }
           }
         }
-        if (!drawing || unchanged || !revision || friend.noticed === revision.revision || incoming || approval || edit) continue
+        if (friend.postcard && reefPaperEnabled && drawing) cards[slot] = friend.postcard
+        if (friend.postcard || !drawing || unchanged || !revision || friend.noticed === revision.revision || incoming || approval || edit) continue
         const prepared = await appearanceOf(drawing)
         const displayed = drawings[slot]
         if (prepared.kind === 'ready' && displayed && sameSnapshot(displayed, prepared.appearance)) continue
@@ -161,7 +177,7 @@ export default function ReefScreen() {
 
       if (!mayShowScene()) return
       if (unreadable && stored.some((friend) => friend?.recoveryKey)) {
-        return setView({ kind: 'scene', drawings, occupied, unreadable })
+        return setView({ kind: 'scene', drawings, cards, occupied, unreadable })
       }
       let expected = stored
       if (noticesChanged) {
@@ -171,7 +187,7 @@ export default function ReefScreen() {
         if (noticed) expected = hydrated
         else { deleted = false; edited = editedOnRecovery; edit = undefined }
       }
-      const scene = { kind: 'scene', drawings, occupied, unreadable, deleted, edited } as const
+      const scene = { kind: 'scene', drawings, cards, occupied, unreadable, deleted, edited, expected: { slots: expected, paper, unreadable } } as const
       const source = incoming?.source ?? approval?.proposal.source ?? edit?.source
       if (!source || source.clearCount !== clearCount) return setView(scene)
 
@@ -222,21 +238,26 @@ export default function ReefScreen() {
           if (noticed) expected = hydrated
         }
       }
-      const proposal = { source, appearance, expected, action }
+      const proposal = { source, appearance, expected, paper, action }
       const consent = approval && approval.proposal.action.kind === action.kind
         && sameReefSlots(approval.proposal.expected, expected)
+        && sameReefPaper(approval.proposal.paper, paper)
+        && (!paper?.postcards[approval.slot] || approval.adult?.())
         && JSON.stringify(approval.proposal.appearance) === JSON.stringify(appearance)
         && (action.kind === 'swap' || approval.slot === action.slot)
       const target = consent ? approval.slot : action.kind === 'send' && !appearance.needsPreview && !approval ? action.slot : undefined
       if (target === undefined) return setView({ ...scene, proposal })
 
-      const saved = await saveReefSlot(target, expected, drawing, snapshot, offerIsCurrent, hydrated).catch(() => false)
+      const adult = approval?.adult
+      const saved = await saveReefSlot(target, expected, drawing, snapshot, () => offerIsCurrent() && (!adult || adult()),
+        hydrated, paper, Boolean(adult)).catch(() => false)
       if (!mayShowScene() || !offerIsCurrent()) return
       if (!saved) {
         setView(action.kind === 'update' ? { ...scene, updateFailed: true, proposal } : { kind: 'error' })
         return
       }
       request.current = undefined
+      cards[target] = null
       drawings[target] = appearance
       occupied[target] = true
       setView({ ...scene, entrance: action.kind === 'update' ? undefined : target, unreadable: false })
@@ -252,7 +273,7 @@ export default function ReefScreen() {
     if (entry) router.push({ pathname: '/reef-paper', params: { entry } })
   }
 
-  const hasDrawing = view.kind === 'scene' && view.drawings.some(Boolean)
+  const hasDrawing = view.kind === 'scene' && (view.drawings.some(Boolean) || view.cards?.some(Boolean))
   const proposal = view.kind === 'scene' ? view.proposal : undefined
   useEffect(() => {
     if (proposal?.action.kind !== 'update' || cancelled.current || !navigation.isFocused()) return
@@ -264,8 +285,21 @@ export default function ReefScreen() {
 
   const full = view.kind === 'scene' && view.occupied.every(Boolean)
   const retry = () => setAttempt(attempt + 1)
-  const approve = (proposal: Proposal, slot: ReefSlot) => {
-    pendingApproval.current = { attempt: attempt + 1, approval: { proposal, slot } }
+  const approve = (proposal: Proposal, slot: ReefSlot, adult?: () => boolean) => {
+    if (adult && !adult()) return
+    const clearAtApproval = libraryClearCount()
+    const foregroundAtApproval = foreground.current
+    const adultIsCurrent = adult && (() => navigation.isFocused() && !cancelled.current && AppState.currentState === 'active'
+      && foreground.current === foregroundAtApproval && libraryClearCount() === clearAtApproval)
+    pendingApproval.current = { attempt: attempt + 1, approval: { proposal, slot, adult: adultIsCurrent } }
+    retry()
+  }
+  async function removePostcard(expected: Scene, slot: ReefSlot, id: string, current: () => boolean) {
+    setPostcardBusy(true)
+    const removed = await changeReefPostcard(expected, slot, { kind: 'remove', id }, current).catch(() => false)
+    setPostcardBusy(false)
+    if (!navigation.isFocused()) return
+    setPostcardProblem(!removed)
     retry()
   }
   const drawFriend = () => router.replace({ pathname: '/draw/[id]', params: { id: blankPictureId } })
@@ -298,6 +332,7 @@ export default function ReefScreen() {
                 </View>
                 {hasDrawing && reefSlotIndexes.map((slot) => {
                   const appearance = view.drawings[slot]
+                  const card = view.cards?.[slot]
                   const onRock = slot === 1
                   return (
                     <View key={slot} style={[styles.slot, onRock && styles.rockSlot]}>
@@ -306,12 +341,12 @@ export default function ReefScreen() {
                           <ReefRock />
                         </View>
                       )}
-                      {appearance ? (
+                      {card ? <PostcardArtwork card={card} side={layout.friendSide} /> : appearance ? (
                         <View accessible accessibilityLabel={artworkLabels[slot]}>
                           <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
                             <SwimmingDrawing appearance={appearance} side={layout.friendSide} distance={layout.greetDistance}
                               entrance={view.entrance === slot} onRock={onRock}
-                              greet={!view.proposal && ((greet && !view.drawings[1 - slot]) || (!onRock && view.entrance === 1))} />
+                              greet={!view.proposal && ((greet && !view.occupied[1 - slot]) || (!onRock && view.entrance === 1))} />
                           </View>
                         </View>
                       ) : !view.proposal && (
@@ -330,6 +365,7 @@ export default function ReefScreen() {
               {view.tooLarge && <Text accessibilityLiveRegion="polite" style={styles.center}>This drawing is too big to join the reef.</Text>}
               {view.offerChanged && <Text accessibilityLiveRegion="polite" style={styles.center}>This drawing couldn’t join the reef.</Text>}
               {view.updateFailed && <Text accessibilityLiveRegion="polite" style={styles.center}>Your fish couldn’t change. Its old look is safe.</Text>}
+              {postcardProblem && <Text accessibilityLiveRegion="polite">The reef changed or couldn’t save. Try again.</Text>}
               {view.unreadable && <Text accessibilityLiveRegion="polite" style={styles.center}>We couldn’t open your reef.</Text>}
               {proposal ? (
                 <>
@@ -341,8 +377,10 @@ export default function ReefScreen() {
                     <ReefArtwork appearance={proposal.appearance} side={layout.artworkSide} />
                   </View>
                   {proposal.action.kind === 'swap' ? reefSlotIndexes.map((slot) => (
-                    <Button key={slot} label={swapLabels[slot]} variant="secondary"
-                      onPress={() => approve(proposal, slot)} />
+                    proposal.paper?.postcards[slot] ? reefPaperEnabled && <ReefAdultAction key={slot}
+                      label={slot === 0 ? 'Swap the first postcard' : 'Swap the second postcard'}
+                      detail="The old postcard will go to Recently Deleted." onConfirm={(current) => approve(proposal, slot, current)} />
+                    : <Button key={slot} label={swapLabels[slot]} variant="secondary" onPress={() => approve(proposal, slot)} />
                   )) : (
                     <Button label={proposal.action.kind === 'update' ? 'Update' : 'Send to the reef'}
                       onPress={() => { if (proposal.action.kind !== 'swap') approve(proposal, proposal.action.slot) }} />
@@ -358,6 +396,15 @@ export default function ReefScreen() {
                   onPress={() => router.replace({ pathname: '/draw/[id]', params: { id: 'fish', level: 'simple' } })} />
               ) : (full || greet) && <Button label="Draw a friend" onPress={drawFriend} />}
               {full && !proposal && <Button label="Go back" variant="quiet" onPress={leave} />}
+              {reefPaperEnabled && !proposal && view.expected && reefSlotIndexes.map((slot) => {
+                const card = view.cards?.[slot]
+                const expected = view.expected!
+                return card && <ReefAdultAction key={card.id} disabled={postcardBusy || view.unreadable}
+                  label={slot === 0 ? 'Remove the first postcard' : 'Remove the second postcard'}
+                  detail={expected.paper?.postcards[slot] ? 'This postcard will go to Recently Deleted.' : 'Your drawing stays in My drawings.'}
+                  onConfirm={(current) => void removePostcard(expected, slot, card.id, current)} />
+              })}
+              {view.unreadable && !proposal && <Button label="Try again" target="adult" variant="secondary" onPress={retry} />}
               {reefPaperEnabled && !proposal && <PaperHold label="Add a paper drawing" glyph={LockIcon} onGesture={openPaper} />}
             </>
           )}
