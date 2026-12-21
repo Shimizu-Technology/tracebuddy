@@ -66,6 +66,8 @@ export const DEFAULT_HEARTBEAT_MS = 60_000
 export const DEFAULT_TIMEOUT_MS = 600_000
 export const DEFAULT_KILL_GRACE_MS = 2_000
 
+const useProcessGroups = process.platform !== 'win32'
+
 /** True when a command is a simple `&&` chain with no shell grouping, pipes, redirections or subshells. */
 function splitIndependentAndChain(command) {
   if (/[;|<>()`$&\n]/.test(command.replaceAll(' && ', ' '))) return [command]
@@ -175,28 +177,35 @@ function formatSeconds(ms) {
   return `${(ms / 1000).toFixed(1)}s`
 }
 
-/** Sends `signal` to the entire detached process group on POSIX (falling back to `child.kill`). */
-function killProcessTree(child, signal) {
-  if (child.pid && process.platform !== 'win32') {
-    try {
-      process.kill(-child.pid, signal)
-      return
-    } catch (error) {
-      if (error && error.code === 'ESRCH') return
-    }
+/** Sends `signal` to a POSIX process group by PGID. Ignores ESRCH and macOS's EPERM on tearing-down zombie groups. */
+function killGroup(pgid, signal) {
+  try {
+    process.kill(-pgid, signal)
+  } catch (error) {
+    if (error && (error.code === 'ESRCH' || error.code === 'EPERM')) return
+    throw error
   }
-  try { child.kill(signal) } catch { /* Already exited. */ }
 }
 
-/** True while any process remains in the child's detached POSIX process group. */
-function isProcessGroupAlive(child) {
-  if (!child.pid || process.platform === 'win32') return false
+/** True until `kill(-pgid, 0)` returns ESRCH (on macOS, EPERM can appear transiently while a killed member is still tearing down). */
+function isGroupAlive(pgid) {
   try {
-    process.kill(-child.pid, 0)
+    process.kill(-pgid, 0)
     return true
   } catch (error) {
     return Boolean(error && error.code === 'EPERM')
   }
+}
+
+/** Sends `signal` to the entire detached process group on POSIX (falling back to `child.kill`). */
+function killProcessTree(child, signal) {
+  if (child.pid && useProcessGroups) {
+    try {
+      killGroup(child.pid, signal)
+      return
+    } catch { /* Fall back to direct child kill. */ }
+  }
+  try { child.kill(signal) } catch { /* Already exited. */ }
 }
 
 function runCommand(command, { cwd, env, timeoutMs, killGraceMs, onSpawn }) {
@@ -206,9 +215,10 @@ function runCommand(command, { cwd, env, timeoutMs, killGraceMs, onSpawn }) {
       cwd,
       env,
       shell: true,
-      detached: process.platform !== 'win32',
+      detached: useProcessGroups,
       stdio: ['ignore', 'pipe', 'pipe'],
     })
+    const pgid = useProcessGroups && child.pid ? child.pid : undefined
     onSpawn?.(child)
     const chunks = []
     let timedOut = false
@@ -231,12 +241,27 @@ function runCommand(command, { cwd, env, timeoutMs, killGraceMs, onSpawn }) {
       if (killTimer) clearTimeout(killTimer)
     }
 
+    const settleAfterGroupExit = (outcome) => {
+      clearTimers()
+      // If a timed-out check left a detached-stdio descendant alive after its shell closed, SIGKILL the group and wait until empty.
+      if (timedOut && pgid !== undefined && isGroupAlive(pgid)) {
+        killGroup(pgid, 'SIGKILL')
+        const poll = setInterval(() => {
+          if (!isGroupAlive(pgid)) {
+            clearInterval(poll)
+            resolve(outcome)
+          }
+        }, 10)
+        return
+      }
+      resolve(outcome)
+    }
+
     child.stdout.on('data', (chunk) => chunks.push(chunk))
     child.stderr.on('data', (chunk) => chunks.push(chunk))
     child.on('error', (error) => {
-      clearTimers()
       chunks.push(Buffer.from(`${error.message}\n`))
-      resolve({
+      settleAfterGroupExit({
         code: 1,
         timedOut,
         durationMs: Date.now() - startedAt,
@@ -244,10 +269,7 @@ function runCommand(command, { cwd, env, timeoutMs, killGraceMs, onSpawn }) {
       })
     })
     child.on('close', (code, signal) => {
-      clearTimers()
-      // Ensure no detached-stdio descendant outlives a timed-out process group.
-      if (timedOut && isProcessGroupAlive(child)) killProcessTree(child, 'SIGKILL')
-      resolve({
+      settleAfterGroupExit({
         code: timedOut ? 124 : (code ?? (signal ? 1 : 0)),
         signal,
         timedOut,
@@ -298,35 +320,54 @@ export async function runChecks({
   const runningTasks = new Map()
   const results = []
   const activeChildren = new Set()
+  /** POSIX PGIDs kept tracked until `isGroupAlive(pgid)` confirms ESRCH, even if the shell exits first. */
+  const trackedGroups = new Set()
   let runningExclusive = false
   let aborted = false
   let shuttingDown = false
   let finishShutdown
 
+  const pruneDeadGroups = () => {
+    for (const pgid of trackedGroups) {
+      if (!isGroupAlive(pgid)) trackedGroups.delete(pgid)
+    }
+  }
+
+  const signalAll = (signal) => {
+    for (const pgid of trackedGroups) {
+      try { killGroup(pgid, signal) } catch { /* Best effort. */ }
+    }
+    for (const child of activeChildren) {
+      if (!child.pid || !trackedGroups.has(child.pid)) killProcessTree(child, signal)
+    }
+  }
+
   const shutdown = (exitCode) => {
     aborted = true
     if (shuttingDown) {
-      for (const child of activeChildren) killProcessTree(child, 'SIGKILL')
-      process.exit(exitCode)
+      signalAll('SIGKILL')
+      finishShutdown?.()
+      return
     }
     shuttingDown = true
-    if (activeChildren.size === 0) process.exit(exitCode)
+    pruneDeadGroups()
+    if (activeChildren.size === 0 && trackedGroups.size === 0) process.exit(exitCode)
     // Use SIGTERM for detached process groups so non-interactive shell descendants (which ignore SIGINT) stop too.
-    for (const child of activeChildren) killProcessTree(child, 'SIGTERM')
-    const deadline = setTimeout(() => {
-      for (const child of activeChildren) killProcessTree(child, 'SIGKILL')
-      process.exit(exitCode)
-    }, killGraceMs)
+    signalAll('SIGTERM')
     const tryFinish = () => {
-      const anyAlive = [...activeChildren].some((child) => isProcessGroupAlive(child))
-      if (activeChildren.size === 0 && !anyAlive) {
+      pruneDeadGroups()
+      if (activeChildren.size === 0 && trackedGroups.size === 0) {
         clearInterval(poll)
         clearTimeout(deadline)
         process.exit(exitCode)
       }
     }
+    const deadline = setTimeout(() => {
+      signalAll('SIGKILL')
+      tryFinish()
+    }, killGraceMs)
     finishShutdown = tryFinish
-    const poll = setInterval(tryFinish, 20)
+    const poll = setInterval(tryFinish, 15)
   }
   const onSigInt = () => shutdown(130)
   const onSigTerm = () => shutdown(143)
@@ -360,8 +401,6 @@ export async function runChecks({
   try {
     await new Promise((resolveAll) => {
       const schedule = () => {
-        if (aborted) return
-
         // First mark any pending tasks whose dependency failed as skipped.
         let changed = true
         while (changed) {
@@ -429,9 +468,13 @@ export async function runChecks({
           onSpawn: (child) => {
             spawnedChild = child
             activeChildren.add(child)
+            if (useProcessGroups && child.pid) trackedGroups.add(child.pid)
           },
         }).then((outcome) => {
-          if (spawnedChild) activeChildren.delete(spawnedChild)
+          if (spawnedChild) {
+            activeChildren.delete(spawnedChild)
+            if (!aborted && spawnedChild.pid && !isGroupAlive(spawnedChild.pid)) trackedGroups.delete(spawnedChild.pid)
+          }
           runningTasks.delete(task.id)
           if (isSerial) runningExclusive = false
           if (aborted) {

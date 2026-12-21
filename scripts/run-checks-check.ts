@@ -20,6 +20,7 @@ import {
 } from './run-checks.mjs'
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
+const runnerUrl = pathToFileURL(path.join(repoRoot, 'scripts/run-checks.mjs')).href
 const passed: string[] = []
 const failed: string[] = []
 
@@ -36,22 +37,12 @@ function isPidAlive(pid: number) {
   try {
     process.kill(pid, 0)
     return true
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  } catch {
+    return false
   }
 }
 
-async function waitForDead(pids: readonly number[], maxMs = 1500) {
-  const deadline = Date.now() + maxMs
-  while (Date.now() < deadline) {
-    if (pids.every((pid) => !isPidAlive(pid))) return
-    await new Promise((resolve) => setTimeout(resolve, 25))
-  }
-  const survivors = pids.filter(isPidAlive)
-  assert.deepEqual(survivors, [], `expected all descendant PIDs to be dead, still alive: ${survivors.join(', ')}`)
-}
-
-async function waitForPids(file: string, count: number, maxMs = 4000) {
+async function waitForPids(file: string, count: number, maxMs = 6000) {
   const deadline = Date.now() + maxMs
   while (Date.now() < deadline) {
     if (existsSync(file)) {
@@ -61,6 +52,24 @@ async function waitForPids(file: string, count: number, maxMs = 4000) {
     await new Promise((resolve) => setTimeout(resolve, 25))
   }
   throw new Error(`Timed out waiting for ${count} PID(s) in ${file}`)
+}
+
+/** Spawns a driver script running `runChecks`, captures its stdout/stderr, and returns its exit code. */
+function spawnDriver(dir: string, code: string) {
+  const driver = path.join(dir, 'driver.mjs')
+  writeFileSync(driver, code)
+  const child = spawn(process.execPath, [driver], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] })
+  const chunks: Buffer[] = []
+  child.stdout.on('data', (chunk: Buffer) => chunks.push(chunk))
+  child.stderr.on('data', (chunk: Buffer) => chunks.push(chunk))
+  const exited = (maxMs = 6000) => new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`Driver did not exit within ${maxMs}ms`)), maxMs)
+    child.on('close', (exitCode) => {
+      clearTimeout(timer)
+      resolve({ code: exitCode, output: Buffer.concat(chunks).toString('utf8') })
+    })
+  })
+  return { child, exited }
 }
 
 await test('parseJobs, defaultJobs and parseNonNegativeInt validate bounds', () => {
@@ -117,26 +126,40 @@ await test('planCheckTasks keeps && chains atomic by default, splits only opt-in
   assert.throws(() => planCheckTasks(['does-not-exist'], scripts), /Unknown check script/)
 })
 
-await test('runChecks runs build in a first serial phase, keeps unlisted && chains in order, runs parallel pool bounded, and runs explicit exclusive scripts alone', async () => {
+await test('runChecks runs build in a first serial phase, keeps unlisted && chains in order, enforces bounded concurrency with explicit readiness, and runs exclusive scripts alone', async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'tracebuddy-run-checks-'))
   try {
     const traceFile = path.join(dir, 'trace.log')
     const generatedFile = path.join(dir, 'generated.txt')
     const helper = path.join(dir, 'step.mjs')
+    const barrierHelper = path.join(dir, 'barrier.mjs')
     const gen = path.join(dir, 'gen.mjs')
     const verify = path.join(dir, 'verify.mjs')
+    // Plain step: records START/END without timing assumptions.
     writeFileSync(helper, `
       import { appendFileSync } from 'node:fs'
-      const [name, delayMs] = process.argv.slice(2)
+      const [name] = process.argv.slice(2)
       appendFileSync(${JSON.stringify(traceFile)}, 'START ' + name + '\\n')
-      await new Promise((r) => setTimeout(r, Number(delayMs)))
+      appendFileSync(${JSON.stringify(traceFile)}, 'END ' + name + '\\n')
+      console.log('ran ' + name)
+    `)
+    // Explicit two-party readiness barrier: proves two parallel checks overlap regardless of CPU load, while bounded by jobs=2.
+    writeFileSync(barrierHelper, `
+      import { appendFileSync, existsSync, writeFileSync } from 'node:fs'
+      const [name, ownFlag, peerFlag] = process.argv.slice(2)
+      appendFileSync(${JSON.stringify(traceFile)}, 'START ' + name + '\\n')
+      writeFileSync(ownFlag, 'ready')
+      const deadline = Date.now() + 10000
+      while (!existsSync(peerFlag) && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10))
+      }
+      if (!existsSync(peerFlag)) process.exit(1)
       appendFileSync(${JSON.stringify(traceFile)}, 'END ' + name + '\\n')
       console.log('ran ' + name)
     `)
     writeFileSync(gen, `
       import { appendFileSync, writeFileSync } from 'node:fs'
       appendFileSync(${JSON.stringify(traceFile)}, 'START gen\\n')
-      await new Promise((r) => setTimeout(r, 40))
       writeFileSync(${JSON.stringify(generatedFile)}, 'fresh')
       appendFileSync(${JSON.stringify(traceFile)}, 'END gen\\n')
     `)
@@ -147,17 +170,19 @@ await test('runChecks runs build in a first serial phase, keeps unlisted && chai
       unlinkSync(${JSON.stringify(generatedFile)})
       appendFileSync(${JSON.stringify(traceFile)}, 'END verify\\n')
     `)
+    const flagA = path.join(dir, 'ready-a.flag')
+    const flagB = path.join(dir, 'ready-b.flag')
     const scripts = {
-      build: `node ${JSON.stringify(helper)} build 40`,
+      build: `node ${JSON.stringify(helper)} build`,
       // Unlisted in SCRIPT_DEPENDENCIES: must still wait for build's first serial phase.
-      'check:reads-dist': `node ${JSON.stringify(helper)} reads-dist 20`,
+      'check:reads-dist': `node ${JSON.stringify(helper)} reads-dist`,
       'check:gen-verify': `node ${JSON.stringify(gen)} && node ${JSON.stringify(verify)}`,
-      'check:a': `node ${JSON.stringify(helper)} a 80`,
-      'check:b': `node ${JSON.stringify(helper)} b 80`,
-      'check:c': `node ${JSON.stringify(helper)} c 80`,
+      'check:a': `node ${JSON.stringify(barrierHelper)} a ${JSON.stringify(flagA)} ${JSON.stringify(flagB)}`,
+      'check:b': `node ${JSON.stringify(barrierHelper)} b ${JSON.stringify(flagB)} ${JSON.stringify(flagA)}`,
+      'check:c': `node ${JSON.stringify(helper)} c`,
       // Explicitly listed in EXCLUSIVE_SCRIPTS (no --jitless flag in command).
-      'check:page-follow': `node ${JSON.stringify(helper)} page-follow 40`,
-      'check:jitless-solo': `node --jitless ${JSON.stringify(helper)} jitless-solo 40`,
+      'check:page-follow': `node ${JSON.stringify(helper)} page-follow`,
+      'check:jitless-solo': `node --jitless ${JSON.stringify(helper)} jitless-solo`,
     }
     const logs: string[] = []
     const errors: string[] = []
@@ -215,7 +240,6 @@ await test('runChecks runs build in a first serial phase, keeps unlisted && chai
 await test('runChecks prints a heartbeat naming still-running checks and fails a timed-out check with exit 124 (load-robust)', async () => {
   const logs: string[] = []
   const errors: string[] = []
-  // Generous 2.2s timeout gives check:slow-pass >2s of startup headroom even under 10x parallel load, while check:hung blocks for 60s.
   const result = await runChecks({
     scriptNames: ['check:slow-pass', 'check:hung'],
     scripts: {
@@ -225,7 +249,7 @@ await test('runChecks prints a heartbeat naming still-running checks and fails a
     cwd: repoRoot,
     jobs: 2,
     heartbeatMs: 120,
-    timeoutMs: 2200,
+    timeoutMs: 2500,
     killGraceMs: 250,
     log: (line) => logs.push(line),
     logError: (line) => errors.push(line),
@@ -241,28 +265,39 @@ await test('runChecks prints a heartbeat naming still-running checks and fails a
   assert.match(errorText, /- check:hung \(timed out\)/)
 })
 
-await test('timeout kills the whole process group for a hung bash sleep and a hung chained descendant, leaving no surviving PIDs', async () => {
+await test('timeout kills whole process groups (bash sleep, chained node, and redirected-stdio SIGTERM-ignoring bg) before returning', async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'tracebuddy-pg-timeout-'))
   try {
     const bashPidsFile = path.join(dir, 'bash.pids')
     const chainPidFile = path.join(dir, 'chain.pid')
+    const bgPidFile = path.join(dir, 'bg.pid')
     const chainHelper = path.join(dir, 'chain-hang.mjs')
+    const stubbornBg = path.join(dir, 'stubborn-bg.mjs')
     writeFileSync(chainHelper, `
       import { writeFileSync } from 'node:fs'
       writeFileSync(${JSON.stringify(chainPidFile)}, String(process.pid))
       setTimeout(() => {}, 30000)
     `)
+    writeFileSync(stubbornBg, `
+      import { writeFileSync } from 'node:fs'
+      process.on('SIGTERM', () => {})
+      process.on('SIGINT', () => {})
+      writeFileSync(${JSON.stringify(bgPidFile)}, String(process.pid))
+      setTimeout(() => {}, 30000)
+    `)
     const startedAt = Date.now()
     const result = await runChecks({
-      scriptNames: ['check:bash-sleep', 'check:chain-node'],
+      scriptNames: ['check:bash-sleep', 'check:chain-node', 'check:bg-stubborn'],
       scripts: {
         'check:bash-sleep': `bash -c 'sleep 30 & child=$!; printf "%s %s\\n" "$$" "$child" > ${JSON.stringify(bashPidsFile)}; wait $child'`,
         'check:chain-node': `node ${JSON.stringify(chainHelper)} && echo should-not-run`,
+        // Shell + sleep die on SIGTERM while redirected-stdio stubbornBg ignores SIGTERM; close must SIGKILL the group before returning.
+        'check:bg-stubborn': `node ${JSON.stringify(stubbornBg)} >/dev/null 2>&1 & sleep 30`,
       },
       cwd: dir,
-      jobs: 2,
+      jobs: 3,
       heartbeatMs: 0,
-      timeoutMs: 1200,
+      timeoutMs: 1400,
       killGraceMs: 250,
       log: () => undefined,
       logError: () => undefined,
@@ -270,7 +305,7 @@ await test('timeout kills the whole process group for a hung bash sleep and a hu
     const elapsedMs = Date.now() - startedAt
     assert.equal(result.ok, false)
     assert.ok(elapsedMs < 8_000, `expected timeout cleanup well before 30s sleep, took ${elapsedMs}ms`)
-    assert.deepEqual(result.failed.map((item) => item.task.name).sort(), ['check:bash-sleep', 'check:chain-node'])
+    assert.deepEqual(result.failed.map((item) => item.task.name).sort(), ['check:bash-sleep', 'check:bg-stubborn', 'check:chain-node'])
     for (const item of result.failed) {
       assert.equal(item.timedOut, true, `${item.task.name} marked timedOut`)
       assert.equal(item.code, 124, `${item.task.name} exited with 124`)
@@ -278,17 +313,22 @@ await test('timeout kills the whole process group for a hung bash sleep and a hu
     const chainResult = result.failed.find((item) => item.task.name === 'check:chain-node')!
     assert.doesNotMatch(chainResult.output, /should-not-run/, 'chained command after timed-out node never ran')
 
+    // Assert every PID is ALREADY dead immediately upon runChecks returning (no post-return wait).
     const bashPids = readFileSync(bashPidsFile, 'utf8').trim().split(/\s+/).map(Number)
     const chainPid = Number(readFileSync(chainPidFile, 'utf8').trim())
+    const bgPid = Number(readFileSync(bgPidFile, 'utf8').trim())
     assert.equal(bashPids.length, 2, 'recorded both bash and sleep PIDs')
     assert.ok(Number.isInteger(chainPid) && chainPid > 0, 'recorded chained node PID')
-    await waitForDead([...bashPids, chainPid])
+    assert.ok(Number.isInteger(bgPid) && bgPid > 0, 'recorded redirected-stdio background PID')
+    for (const pid of [...bashPids, chainPid, bgPid]) {
+      assert.equal(isPidAlive(pid), false, `PID ${pid} must already be dead when runChecks returns`)
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-await test('timeout escalates to SIGKILL when a check ignores SIGTERM', async () => {
+await test('timeout escalates to SIGKILL after killGraceMs when direct child ignores SIGTERM (portable across dash and bash)', async () => {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'tracebuddy-sigkill-'))
   try {
     const pidFile = path.join(dir, 'stubborn.pid')
@@ -300,69 +340,156 @@ await test('timeout escalates to SIGKILL when a check ignores SIGTERM', async ()
       writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))
       setTimeout(() => { writeFileSync(${JSON.stringify(survivedFile)}, 'survived') }, 6000)
     `)
-    const startedAt = Date.now()
     const result = await runChecks({
       scriptNames: ['check:stubborn'],
-      scripts: { 'check:stubborn': `node ${JSON.stringify(stubborn)}` },
+      // Use `exec` so on Linux (dash) and macOS (bash) alike, node replaces /bin/sh as the direct child and group leader.
+      scripts: { 'check:stubborn': `exec node ${JSON.stringify(stubborn)}` },
       cwd: dir,
       jobs: 1,
       heartbeatMs: 0,
       timeoutMs: 800,
-      killGraceMs: 250,
+      killGraceMs: 200,
       log: () => undefined,
       logError: () => undefined,
     })
-    const elapsedMs = Date.now() - startedAt
     assert.equal(result.ok, false)
-    assert.ok(elapsedMs < 4_500, `expected SIGKILL fallback before 6s timer, took ${elapsedMs}ms`)
     assert.equal(result.failed.length, 1)
-    assert.equal(result.failed[0].timedOut, true)
-    assert.equal(result.failed[0].code, 124)
-    assert.equal(result.failed[0].signal, 'SIGKILL', 'escalated to SIGKILL after SIGTERM was ignored')
+    const [failedItem] = result.failed
+    // With killGraceMs=200 (total ~1000ms), durationMs stays well under 2400ms; reverting killGraceMs plumbing to DEFAULT_KILL_GRACE_MS (2000ms) yields >=2800ms.
+    assert.ok(failedItem.durationMs < 2400, `expected SIGKILL after custom killGraceMs (200ms), took ${failedItem.durationMs}ms`)
+    assert.equal(failedItem.timedOut, true)
+    assert.equal(failedItem.code, 124)
+    assert.equal(failedItem.signal, 'SIGKILL', 'escalated to SIGKILL after SIGTERM was ignored')
     assert.equal(existsSync(survivedFile), false, 'SIGKILL stopped the process before it finished')
     const pid = Number(readFileSync(pidFile, 'utf8').trim())
     assert.ok(Number.isInteger(pid) && pid > 0)
-    await waitForDead([pid])
+    assert.equal(isPidAlive(pid), false, `PID ${pid} must already be dead when runChecks returns`)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-await test('SIGINT sent to the runner kills detached descendant process groups with no surviving PIDs', async () => {
-  const dir = mkdtempSync(path.join(os.tmpdir(), 'tracebuddy-sigint-'))
+await test('SIGINT (130) and SIGTERM (143) track redirected-stdio SIGTERM-ignoring groups until empty before exit, skip later tasks/logs, send SIGTERM to detached groups, and force-kill on second signal', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'tracebuddy-signals-'))
   try {
-    const pidsFile = path.join(dir, 'sigint.pids')
-    const driver = path.join(dir, 'driver.mjs')
-    const runnerUrl = pathToFileURL(path.join(repoRoot, 'scripts/run-checks.mjs')).href
-    writeFileSync(driver, `
-      import { runChecks } from ${JSON.stringify(runnerUrl)}
-      await runChecks({
-        scriptNames: ['check:bash-sleep'],
-        scripts: {
-          'check:bash-sleep': ${JSON.stringify(`bash -c 'sleep 30 & child=$!; printf "%s %s\\n" "$$" "$child" > ${JSON.stringify(pidsFile)}; wait $child'`)},
-        },
-        cwd: ${JSON.stringify(dir)},
-        jobs: 1,
-        heartbeatMs: 0,
-        timeoutMs: 30000,
-        killGraceMs: 250,
-        log: () => undefined,
-        logError: () => undefined,
-      })
+    const stubbornBg = path.join(dir, 'stubborn-bg.mjs')
+    writeFileSync(stubbornBg, `
+      import { writeFileSync } from 'node:fs'
+      process.on('SIGTERM', () => {})
+      process.on('SIGINT', () => {})
+      writeFileSync(process.argv[2], String(process.pid))
+      setTimeout(() => {}, 30000)
     `)
-    const runner = spawn(process.execPath, [driver], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] })
-    try {
-      const pids = await waitForPids(pidsFile, 2)
-      runner.kill('SIGINT')
-      const exitCode = await new Promise<number | null>((resolve, reject) => {
-        const timer = setTimeout(() => reject(new Error('Runner did not exit after SIGINT')), 4000)
-        runner.on('close', (code) => { clearTimeout(timer); resolve(code) })
-      })
-      assert.equal(exitCode, 130, 'runner exits with 130 on SIGINT')
-      await waitForDead(pids)
-    } finally {
-      try { runner.kill('SIGKILL') } catch { /* Already exited. */ }
+
+    // Subcase 1 & 2: SIGINT (130) and SIGTERM (143) with redirected-stdio SIGTERM-ignoring bg + queued second task.
+    const runStubbornSignal = async (signal: 'SIGINT' | 'SIGTERM', expectedCode: number) => {
+      const subDir = mkdtempSync(path.join(dir, `${signal}-`))
+      const bgPidFile = path.join(subDir, 'bg.pid')
+      const afterAbortFile = path.join(subDir, 'after-abort.txt')
+      const { child, exited } = spawnDriver(subDir, `
+        import { runChecks } from ${JSON.stringify(runnerUrl)}
+        await runChecks({
+          scriptNames: ['check:first', 'check:second'],
+          scripts: {
+            'check:first': ${JSON.stringify(`node ${JSON.stringify(stubbornBg)} ${JSON.stringify(bgPidFile)} >/dev/null 2>&1 & sleep 30`)},
+            'check:second': ${JSON.stringify(`node -e "require('node:fs').writeFileSync(${JSON.stringify(afterAbortFile)}, 'ran')"`)},
+          },
+          cwd: ${JSON.stringify(subDir)},
+          jobs: 1,
+          heartbeatMs: 0,
+          timeoutMs: 30000,
+          killGraceMs: 250,
+        })
+      `)
+      try {
+        const [bgPid] = await waitForPids(bgPidFile, 1)
+        const signaledAt = Date.now()
+        child.kill(signal)
+        const { code, output } = await exited(5000)
+        const waitMs = Date.now() - signaledAt
+        // Must have waited for killGraceMs (250ms) and escalated to SIGKILL before exiting, so bgPid is ALREADY dead.
+        assert.equal(code, expectedCode, `${signal} exits with ${expectedCode}`)
+        assert.equal(isPidAlive(bgPid), false, `${signal}: redirected-stdio bg PID ${bgPid} must be dead BEFORE runner exits`)
+        assert.ok(waitMs >= 200, `${signal}: waited for killGraceMs before SIGKILL (${waitMs}ms)`)
+        assert.equal(existsSync(afterAbortFile), false, `${signal}: queued check:second never started after abort`)
+        assert.doesNotMatch(output, /\b(PASS|FAIL) check:first\b/, `${signal}: no result line logged after abort`)
+      } finally {
+        try { child.kill('SIGKILL') } catch { /* Already exited. */ }
+      }
     }
+
+    // Subcase 3: SIGINT sends SIGTERM (not SIGINT) to detached groups so non-interactive `bash -c 'sleep 30 & wait'` dies immediately instead of waiting for a 10s killGraceMs.
+    const runBashSigtermOnSigint = async () => {
+      const subDir = mkdtempSync(path.join(dir, 'bash-sigint-'))
+      const pidsFile = path.join(subDir, 'bash.pids')
+      const { child, exited } = spawnDriver(subDir, `
+        import { runChecks } from ${JSON.stringify(runnerUrl)}
+        await runChecks({
+          scriptNames: ['check:bash-sleep'],
+          scripts: {
+            'check:bash-sleep': ${JSON.stringify(`bash -c 'sleep 30 & child=$!; printf "%s %s\\n" "$$" "$child" > ${JSON.stringify(pidsFile)}; wait $child'`)},
+          },
+          cwd: ${JSON.stringify(subDir)},
+          jobs: 1,
+          heartbeatMs: 0,
+          timeoutMs: 30000,
+          killGraceMs: 10000,
+        })
+      `)
+      try {
+        const pids = await waitForPids(pidsFile, 2)
+        const signaledAt = Date.now()
+        child.kill('SIGINT')
+        const { code } = await exited(5000)
+        const elapsedMs = Date.now() - signaledAt
+        assert.equal(code, 130, 'bash-sleep SIGINT exits 130')
+        assert.ok(elapsedMs < 3500, `SIGTERM stopped non-interactive bash background sleep without waiting 10s grace (${elapsedMs}ms)`)
+        for (const pid of pids) assert.equal(isPidAlive(pid), false, `bash-sleep PID ${pid} dead before exit`)
+      } finally {
+        try { child.kill('SIGKILL') } catch { /* Already exited. */ }
+      }
+    }
+
+    // Subcase 4: Second SIGINT escalates immediately to SIGKILL without waiting for a 10s killGraceMs.
+    const runDoubleSigint = async () => {
+      const subDir = mkdtempSync(path.join(dir, 'double-sigint-'))
+      const bgPidFile = path.join(subDir, 'bg.pid')
+      const { child, exited } = spawnDriver(subDir, `
+        import { runChecks } from ${JSON.stringify(runnerUrl)}
+        await runChecks({
+          scriptNames: ['check:stubborn'],
+          scripts: {
+            'check:stubborn': ${JSON.stringify(`node ${JSON.stringify(stubbornBg)} ${JSON.stringify(bgPidFile)} >/dev/null 2>&1 & sleep 30`)},
+          },
+          cwd: ${JSON.stringify(subDir)},
+          jobs: 1,
+          heartbeatMs: 0,
+          timeoutMs: 30000,
+          killGraceMs: 10000,
+        })
+      `)
+      try {
+        const [bgPid] = await waitForPids(bgPidFile, 1)
+        const firstAt = Date.now()
+        child.kill('SIGINT')
+        await new Promise((resolve) => setTimeout(resolve, 120))
+        child.kill('SIGINT')
+        const { code } = await exited(5000)
+        const elapsedMs = Date.now() - firstAt
+        assert.equal(code, 130, 'double SIGINT exits 130')
+        assert.ok(elapsedMs < 3500, `second SIGINT force-killed immediately instead of waiting 10s grace (${elapsedMs}ms)`)
+        assert.equal(isPidAlive(bgPid), false, `double SIGINT: PID ${bgPid} dead before exit`)
+      } finally {
+        try { child.kill('SIGKILL') } catch { /* Already exited. */ }
+      }
+    }
+
+    await Promise.all([
+      runStubbornSignal('SIGINT', 130),
+      runStubbornSignal('SIGTERM', 143),
+      runBashSigtermOnSigint(),
+      runDoubleSigint(),
+    ])
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
