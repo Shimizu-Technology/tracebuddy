@@ -19,6 +19,10 @@ export function readDrawing(sessionId: string) {
   return previousWorkStorage.readPreviousWorkSession(sessionId)
 }
 
+export function isDrawingListedInGallery(sessionId: string) {
+  return previousWorkStorage.isDrawingListedInGallery(sessionId)
+}
+
 /** `changed`: another writer replaced the record this lease knew. `revoked`: the caller's guard turned false. */
 export type DrawingWriteOutcome = 'saved' | 'changed' | 'deleted' | 'revoked'
 

@@ -8,7 +8,7 @@ import * as captureUtils from '../mobile/captureUtils'
 import { documentCapture } from '../mobile/nativeSafetyModel'
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
 import { isUntouchedBlankDrawing } from '../mobile/src/data/blankPage'
-import { catalogPictures, lineForSource, paramsForSource, resolvePicture, sourceForPicture } from '../mobile/src/data/catalog'
+import { catalogPictures, lineForSource, paperCopyPicture, paramsForPicture, paramsForSource, resolvePicture, sourceForPicture } from '../mobile/src/data/catalog'
 import { buildDrawingBackup, parseDrawingBackup } from '../mobile/src/data/drawingBackupModel'
 import * as drawingSession from '../mobile/src/data/drawingSession'
 import {
@@ -17,6 +17,7 @@ import {
   isUntouchedDraft,
   isUntouchedPaperCopy,
   makePaperCopyDrawing,
+  makePaperCopySource,
   paperCopyDrawingId,
   paperCopyErrorView,
   paperCopyTitle,
@@ -122,19 +123,24 @@ await check('paper copy creates a separate editable drawing using the photo once
   assert.equal(copy.source.drawingId, paperCopyDrawingId)
   assert.equal(copy.source.uploadedImage?.uri, keepsake.paperPhoto.uri, 'copy references the same photo URI')
   assert.equal(copy.source.drawingSvg, '', 'no catalog SVG fallback')
+  assert.equal(copy.guideOpacity, 0.66, 'keeps maximum older-2.0 guideOpacity (0.66)')
   assert.equal(copy.title, paperCopyTitle(keepsake))
   assert.equal(drawingTitle(copy), `${drawingTitle(keepsake)} copy`, 'drawingTitle preserves paper copy title')
   assert.equal(hasGuide(copy.source, ''), false, 'base photo is not a hideable tracing guide')
   assert.equal(supportsFill('', copy.source.kind === 'upload'), false, 'Fill is disabled on photo base')
   assert.deepEqual(lineForSource(copy.source), { kind: 'inline', xml: '' })
 
-  // Route params round-trip cleanly into resolvePicture, and never open camera tracing.
+  // Shared catalog.ts helpers: direct builder and route-param round-trip produce identical sources and params.
   const params = paramsForPaperCopy(keepsake)
+  const directSource = makePaperCopySource(keepsake)
+  assert.deepEqual(params, paramsForSource(directSource), 'paramsForPaperCopy matches catalog paramsForSource')
   const resolved = resolvePicture(params)
   assert.ok(resolved, 'resolvePicture resolves paper copy params')
   assert.equal(resolved.id, paperCopyDrawingId)
   assert.equal(resolved.uploadedImage?.uri, keepsake.paperPhoto.uri)
   assert.equal(resolved.name, paperCopyTitle(keepsake))
+  assert.deepEqual(sourceForPicture(resolved, ''), directSource, 'makePaperCopySource matches catalog sourceForPicture')
+  assert.deepEqual(paramsForPicture(paperCopyPicture(resolved.name, resolved.uploadedImage!)), params)
   assert.equal(resolvePaperPicture(params), null, 'paper copy never opens camera tracing')
   assert.equal(reopenDestination(keepsake).kind, 'keepsake', 'original keeps photo viewer destination')
   assert.equal(reopenDestination(copy).kind, 'draw', 'copy reopens in Draw')
@@ -348,6 +354,36 @@ await check('untouched copy leaves nothing on Back, Done, background, or Undo af
     async () => ({ extension: 'jpg', base64: sampleJpegBase64 }),
   )
   assert.deepEqual(built.drawings.map((d) => d.sessionId), [keepsake.sessionId], 'backup omits untouched paper copy')
+
+  // Gallery filter (#184): if a saved copy is undone to empty and its record cannot be deleted because storage
+  // was down, My drawings must still filter out the empty copy record so no empty copy tile appears.
+  {
+    const galleryEnv = nativeEnv()
+    galleryEnv.files.set(keepsakePhotoUri, sampleJpegBase64)
+    assert.equal(await galleryEnv.library.saveNewDrawing(keepsake), true)
+    const copy = makePaperCopyDrawing(keepsake)
+    const editor = mountEditor(galleryEnv.library, copy, false)
+    editor.view.change((s) => ({ ...s, strokes: [sampleStroke] }))
+    editor.render()
+    await flushAutosave(editor)
+    assert.ok(await galleryEnv.library.readDrawing(copy.sessionId), 'autosave persisted the drawn copy')
+
+    // Undo to empty and let autosave write the emptied record, then make deletion fail because storage is down.
+    editor.view.undoStroke()
+    editor.render()
+    await flushAutosave(editor)
+    galleryEnv.faults.removeFails = (uri) => uri.includes(copy.sessionId)
+    // Back closes cleanly even when delete fails while storage is down, leaving the emptied record on disk.
+    assert.equal(await editor.view.saveLatest('leave'), 'empty', 'Back closes cleanly when delete fails while storage is down')
+    editor.unmount()
+    galleryEnv.faults.removeFails = undefined
+
+    // The emptied paper copy record is still sitting on disk, yet My drawings must not show an empty copy tile.
+    const leftover = await galleryEnv.library.readDrawing(copy.sessionId)
+    assert.ok(leftover && leftover.strokes.length === 0 && isPaperCopy(leftover), 'emptied copy record remained on disk after failed delete')
+    const listed = await galleryEnv.galleryDrawings()
+    assert.deepEqual(listed.map((d) => d.sessionId), [keepsake.sessionId], 'My drawings filters out emptied paper copy tile')
+  }
 })
 
 // 5. Drawing on the copy, reopening with marks & base photo, storage-full save retry, and original immutability.
@@ -626,6 +662,15 @@ await check('export of decorated copy composites base photo + ink through #141 g
   assert.deepEqual(copyExport.exportKeys, ['guide-base', 'ink'])
   assert.deepEqual(copyExport.capturedInkStrokes, [sampleStroke])
   assert.deepEqual(copyExport.saved, ['file:///exported-copy.png'])
+
+  // Safeguard (#184): even if guideHidden is set on a paper copy (e.g. from an older build),
+  // both ApprovalPreview and usePhotoExport still include the base photo readiness key ('guide-base').
+  const hiddenCopyExport = await runPhotoExport(toggleGuide(drawnCopy))
+  assert.equal(hiddenCopyExport.step, 'saved')
+  assert.deepEqual(hiddenCopyExport.previewKeys, ['guide-base'])
+  assert.deepEqual(hiddenCopyExport.exportKeys, ['guide-base', 'ink'])
+  assert.deepEqual(hiddenCopyExport.capturedInkStrokes, [sampleStroke])
+  assert.deepEqual(hiddenCopyExport.saved, ['file:///exported-copy.png'])
 
   const origExport = await runPhotoExport(keepsake)
   assert.equal(origExport.step, 'saved')

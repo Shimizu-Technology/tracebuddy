@@ -9,7 +9,7 @@ import { keepsakeStamps, toggleStamp } from '../../../../shared/finishFind'
 import { KeepsakeStampIcon } from '../../../KeepsakeStamp'
 import type { KeepsakeStamp } from '../../../finishFindModel'
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
-import { nextEditTime, openDrawingLease, readDrawing, saveDrawing } from '../../data/drawingLibrary'
+import { isDrawingListedInGallery, nextEditTime, openDrawingLease, readDrawing, saveDrawing } from '../../data/drawingLibrary'
 import { Button } from '../../ui/Button'
 import { Icon } from '../../ui/Icon'
 import { CheckIcon, ImagesSquareIcon, SparkleIcon } from '../../ui/icons'
@@ -30,7 +30,7 @@ import {
   finishDestinationPresentation,
   stampFailureFeedback,
 } from './finishDestinationModel'
-import type { StampFeedback } from './finishDestinationModel'
+import type { FinishDestinationAvailability, StampFeedback } from './finishDestinationModel'
 
 const celebration = FadeInDown.duration(260).reduceMotion(ReduceMotion.System)
 
@@ -39,6 +39,7 @@ type LoadedDone = {
   attempt: number
   session: SavedPracticeSession | null
   status: Exclude<SingleItemStatus, 'loading'>
+  availability: FinishDestinationAvailability
 }
 
 function leaveDone() {
@@ -47,7 +48,7 @@ function leaveDone() {
 }
 
 export default function DoneSheet() {
-  const { sessionId } = useLocalSearchParams<{ sessionId: string; confirm?: string }>()
+  const { sessionId } = useLocalSearchParams<{ sessionId: string }>()
   const [reloadToken, setReloadToken] = useState(0)
   // The loaded drawing counts only for the id it was read for: a new requested id shows loading, never the old one.
   const [loaded, setLoaded] = useState<LoadedDone>()
@@ -61,10 +62,12 @@ export default function DoneSheet() {
     void Promise.all([
       readDrawing(sessionId),
       readReduceMotion(),
-    ]).then(([saved]) => {
+      isDrawingListedInGallery(sessionId).catch(() => false),
+    ]).then(([saved, , listed]) => {
       if (!active) return
       const nextStatus = singleItemReadStatus({ ok: true, session: saved })
-      setLoaded({ id: sessionId, attempt: reloadToken, session: saved, status: nextStatus })
+      const availability: FinishDestinationAvailability = listed ? 'in-my-drawings' : 'saved-only'
+      setLoaded({ id: sessionId, attempt: reloadToken, session: saved, status: nextStatus, availability })
       if (saved && hapticPlayed.current !== sessionId) {
         hapticPlayed.current = sessionId
         void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => undefined)
@@ -72,12 +75,12 @@ export default function DoneSheet() {
     }).catch((error: unknown) => {
       if (!active) return
       const nextStatus = singleItemReadStatus({ ok: false, error })
-      setLoaded({ id: sessionId, attempt: reloadToken, session: null, status: nextStatus })
+      setLoaded({ id: sessionId, attempt: reloadToken, session: null, status: nextStatus, availability: 'saved-only' })
     })
     return () => { active = false }
   }, [reloadToken, sessionId])
 
-  if (status === 'ready' && session) return <Keepsake key={session.sessionId} initial={session} />
+  if (status === 'ready' && session && current) return <Keepsake key={session.sessionId} initial={session} availability={current.availability} />
   const view = singleItemViewState(status, 'drawing')
   return (
     <ScrollView contentContainerStyle={styles.state}>
@@ -102,7 +105,7 @@ export default function DoneSheet() {
   )
 }
 
-function Keepsake({ initial }: { initial: SavedPracticeSession }) {
+function Keepsake({ initial, availability = 'in-my-drawings' }: { initial: SavedPracticeSession; availability?: FinishDestinationAvailability }) {
   const [session, setSession] = useState(initial)
   const [stamping, setStamping] = useState(false)
   const [stampFeedback, setStampFeedback] = useState<StampFeedback | null>(null)
@@ -117,11 +120,10 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
   // On iPad the sheet is narrower than the window: lay out from the sheet's own size once it is known.
   const [frame, setFrame] = useState<{ width: number; height: number } | null>(null)
   const layout = doneSheetLayout({ width: frame?.width ?? window.width, height: frame?.height ?? window.height, fontScale: window.fontScale })
-  const presentation = finishDestinationPresentation(reduceMotion)
+  const presentation = finishDestinationPresentation(reduceMotion, availability)
   const confirmationKey = finishConfirmationKey(initial)
-  const [decision] = useState(() => doneSheetConfirmation.confirm(confirmationKey, reduceMotion))
+  const [decision] = useState(() => doneSheetConfirmation.confirm(confirmationKey, reduceMotion, availability))
   const stampsDisabled = stampFeedback?.kind === 'deleted' || stampFeedback?.kind === 'changed'
-  const missingView = stampFeedback?.kind === 'deleted' ? singleItemViewState('missing', 'drawing') : null
   const flightDistance = layout.flightDistance
 
   const progress = useSharedValue(decision.animate ? 0 : 1)
@@ -147,7 +149,11 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
     const message = decision.announce
     if (!message) return
     announced.current = confirmationKey
-    AccessibilityInfo.announceForAccessibility(message)
+    if (typeof AccessibilityInfo.announceForAccessibilityWithOptions === 'function') {
+      AccessibilityInfo.announceForAccessibilityWithOptions(message, { queue: true })
+    } else {
+      AccessibilityInfo.announceForAccessibility(message)
+    }
   }, [confirmationKey, decision.announce])
 
   usePreventRemove(stamping, ({ data }) => {
@@ -191,7 +197,7 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
         AccessibilityInfo.announceForAccessibility(stampLabel ? `${stampLabel} stamp added.` : 'Stamp removed.')
       } else {
         const kind = outcome === 'deleted' || outcome === 'changed' ? outcome : 'failed'
-        const feedback = stampFailureFeedback(kind, stamp, stampAction)
+        const feedback = stampFailureFeedback(kind, stamp, stampAction, availability)
         setStampFeedback(feedback)
         AccessibilityInfo.announceForAccessibility(`${feedback.title} ${feedback.detail}`)
       }
@@ -221,26 +227,29 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
               <DrawingThumbnail side={Math.max(1, layout.previewSide)} session={session} />
             </View>
 
-            {missingView?.kind === 'missing' ? (
+            {stampsDisabled && stampFeedback ? (
               <View
                 style={[styles.destinationCard, styles.destinationCardWarning]}
                 accessible
-                accessibilityLabel={`${missingView.title} ${missingView.detail}`}
+                accessibilityLabel={`${stampFeedback.title} ${stampFeedback.detail}`}
               >
                 <View style={styles.destinationCopy}>
-                  <Text variant="body" style={styles.destinationTitle}>{missingView.title}</Text>
-                  <Text variant="small" tone="muted">{missingView.detail}</Text>
+                  <Text variant="body" style={styles.destinationTitle}>{stampFeedback.title}</Text>
+                  <Text variant="small" tone="muted">{stampFeedback.detail}</Text>
                 </View>
               </View>
-            ) : stampFeedback?.kind === 'changed' ? (
+            ) : availability === 'saved-only' ? (
               <View
-                style={[styles.destinationCard, styles.destinationCardWarning]}
+                style={styles.destinationCard}
                 accessible
-                accessibilityLabel="This drawing changed somewhere else. Go back to My drawings to see the newer drawing."
+                accessibilityLabel={`${presentation.statusLabel}. ${presentation.detailLabel}`}
               >
+                <View style={styles.savedOnlyBadge} accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
+                  <Icon glyph={CheckIcon} size={18} />
+                </View>
                 <View style={styles.destinationCopy}>
-                  <Text variant="body" style={styles.destinationTitle}>This drawing changed somewhere else.</Text>
-                  <Text variant="small" tone="muted">Go back to My drawings to see the newer drawing.</Text>
+                  <Text variant="body" style={styles.destinationTitle}>{presentation.statusLabel}</Text>
+                  <Text variant="small" tone="muted">{presentation.detailLabel}</Text>
                 </View>
               </View>
             ) : (
@@ -287,7 +296,7 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
                   </PressTarget>
                 ))}
               </View>
-              {stampFeedback && (
+              {stampFeedback && stampFeedback.kind === 'failed' && (
                 <View style={styles.stampError}>
                   <Text variant="label" style={styles.stampErrorTitle}>{stampFeedback.title}</Text>
                   <Text variant="small" tone="muted" style={styles.stampErrorDetail}>{stampFeedback.detail}</Text>
@@ -349,6 +358,11 @@ const styles = StyleSheet.create({
   arrivedBadge: {
     position: 'absolute', right: -theme.space.xs, bottom: -theme.space.xs,
     width: 22, height: 22, borderRadius: theme.radius.full,
+    backgroundColor: theme.pastels.butter, borderColor: theme.colors.ink, borderWidth: 1.5,
+    alignItems: 'center', justifyContent: 'center',
+  },
+  savedOnlyBadge: {
+    width: 36, height: 36, borderRadius: theme.radius.full,
     backgroundColor: theme.pastels.butter, borderColor: theme.colors.ink, borderWidth: 1.5,
     alignItems: 'center', justifyContent: 'center',
   },

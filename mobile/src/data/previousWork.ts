@@ -969,6 +969,16 @@ export function createPreviousWorkStorage(
     if (barrier.pending) throw barrierError(barrier)
   }
 
+  /**
+   * Whether a readable drawing is free of an unretired legacy autosave row that could cause
+   * My drawings' legacy migration to hold the drawing back until a later refresh.
+   */
+  async function isDrawingListedInGalleryInQueue(id: string) {
+    if (!id.startsWith('legacy-')) return true
+    const keys = await storage.getAllKeys()
+    return !keys.some((key) => key.startsWith(legacyPracticeAutosavePrefix) && legacyUpgradeScope(key).ids.includes(id))
+  }
+
   return {
     queuePreviousWorkWrite,
     queueLocalClear,
@@ -1002,6 +1012,7 @@ export function createPreviousWorkStorage(
     /** Kept for callers of the earlier name: the same durable Delete all. */
     clearSessionFilesInQueue: clearAllSessionsInQueue,
     readPreviousWorkSession: (id: string) => queuePreviousWorkWrite(() => readSessionInQueue(id)),
+    isDrawingListedInGallery: (id: string) => queuePreviousWorkWrite(() => isDrawingListedInGalleryInQueue(id)),
     loadPreviousWorkSessions: (isCurrent: OperationGuard = () => true, onUnreadable?: UnreadableReport) =>
       queuePreviousWorkWrite(() => loadSessionsInQueue(isCurrent, onUnreadable)),
     loadPreviousWorkSessionsWithLegacyMigration: (size: { width: number; height: number }, isCurrent: OperationGuard = () => true, onUnreadable?: UnreadableReport) =>

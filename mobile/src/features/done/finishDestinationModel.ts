@@ -141,21 +141,50 @@ export const savedToMyDrawingsText = 'Saved to My drawings'
 export const savedToMyDrawingsDetail = 'Find it anytime in My drawings.'
 export const savedToMyDrawingsAnnouncement = 'Saved to My drawings.'
 
+export const savedDrawingOnlyText = 'Drawing saved'
+export const savedDrawingOnlyDetail = 'Your drawing is safe here. Refresh My drawings if you don’t see it yet.'
+export const savedDrawingOnlyAnnouncement = 'Drawing saved.'
+
+/**
+ * Separates a committed save on disk (`saved-only`) from verified availability in My drawings
+ * (`in-my-drawings`), for example when an unretired legacy autosave row can cause the gallery's
+ * legacy migration to hold the drawing back until a later refresh.
+ */
+export type FinishDestinationAvailability = 'in-my-drawings' | 'saved-only'
+
 export type FinishDestinationPresentation = {
+  availability: FinishDestinationAvailability
   mode: 'still' | 'animated'
   animateEntry: boolean
   statusLabel: string
   detailLabel: string
-  destinationLabel: string
+  destinationLabel: string | null
   announcement: string
 }
 
 /**
  * Presentation contract for showing the finished thumbnail entering My drawings.
  * Reduce Motion gets a still equivalent with the same clear "Saved to My drawings" state.
+ * When gallery visibility is not yet verified (`saved-only`), the sheet shows a calm saved state
+ * without promising that My drawings lists the drawing yet.
  */
-export function finishDestinationPresentation(reduceMotion: boolean): FinishDestinationPresentation {
+export function finishDestinationPresentation(
+  reduceMotion: boolean,
+  availability: FinishDestinationAvailability = 'in-my-drawings',
+): FinishDestinationPresentation {
+  if (availability === 'saved-only') {
+    return {
+      availability,
+      mode: 'still',
+      animateEntry: false,
+      statusLabel: savedDrawingOnlyText,
+      detailLabel: savedDrawingOnlyDetail,
+      destinationLabel: null,
+      announcement: savedDrawingOnlyAnnouncement,
+    }
+  }
   return {
+    availability,
     mode: reduceMotion ? 'still' : 'animated',
     animateEntry: !reduceMotion,
     statusLabel: savedToMyDrawingsText,
@@ -181,20 +210,12 @@ export function finishConfirmationKey(session: FinishConfirmationSession): strin
   return `${session.sessionId}:${session.finishedAt ?? ''}:${session.updatedAt}`
 }
 
-const maxRememberedConfirmations = 200
-
-function rememberConfirmationKey(keys: Set<string>, key: string) {
-  keys.add(key)
-  if (keys.size > maxRememberedConfirmations) {
-    const oldest = keys.values().next().value
-    if (oldest !== undefined) keys.delete(oldest)
-  }
-}
-
 /**
  * Ensures each confirmed save key animates at most once (and never under Reduce Motion)
  * and announces the save result to VoiceOver once, even across re-renders, rotations,
- * stamp changes, or sheet remounts within the running app.
+ * stamp changes, or sheet remounts (including deep-link remounts of an earlier revision
+ * later in the same app run). Keys stay for the process lifetime so stamp toggles or later
+ * saves never evict an older revision and cause it to re-announce.
  */
 export function createFinishConfirmation() {
   const presentedKeys = new Set<string>()
@@ -202,20 +223,24 @@ export function createFinishConfirmation() {
   const announcedKeys = new Set<string>()
 
   return {
-    confirm(key: string, reduceMotion: boolean): FinishConfirmationDecision {
-      const presentation = finishDestinationPresentation(reduceMotion)
+    confirm(
+      key: string,
+      reduceMotion: boolean,
+      availability: FinishDestinationAvailability = 'in-my-drawings',
+    ): FinishConfirmationDecision {
+      const presentation = finishDestinationPresentation(reduceMotion, availability)
       const firstPresentation = !presentedKeys.has(key)
-      if (firstPresentation) rememberConfirmationKey(presentedKeys, key)
+      if (firstPresentation) presentedKeys.add(key)
       const animate = firstPresentation && presentation.animateEntry && !animatedKeys.has(key)
-      if (animate) rememberConfirmationKey(animatedKeys, key)
+      if (animate) animatedKeys.add(key)
       const announce = !announcedKeys.has(key) ? presentation.announcement : null
-      if (announce) rememberConfirmationKey(announcedKeys, key)
+      if (announce) announcedKeys.add(key)
       return { animate, announce, presentation }
     },
     /** Records a later revision (for example after adding a stamp on the Done sheet) so remounts do not replay confirmation. */
     markPresented(key: string) {
-      rememberConfirmationKey(presentedKeys, key)
-      rememberConfirmationKey(announcedKeys, key)
+      presentedKeys.add(key)
+      announcedKeys.add(key)
     },
     hasAnimated(key: string) {
       return animatedKeys.has(key)
@@ -257,14 +282,15 @@ export function stampFailureFeedback(
   kind: StampFailureKind,
   stamp: KeepsakeStamp,
   action: StampAction = 'add',
+  availability: FinishDestinationAvailability = 'in-my-drawings',
 ): StampFeedback {
   const verb = action === 'remove' ? 'removed' : 'added'
   if (kind === 'deleted') {
     return {
       kind,
       stamp,
-      title: 'This drawing was deleted.',
-      detail: `The stamp was not ${verb}.`,
+      title: 'This drawing isn’t here anymore.',
+      detail: `The stamp was not ${verb}. Go back to My drawings to pick another picture.`,
       canRetry: false,
     }
   }
@@ -273,17 +299,18 @@ export function stampFailureFeedback(
       kind,
       stamp,
       title: 'This drawing changed somewhere else.',
-      detail: `The stamp was not ${verb}. Go back to see the newer drawing.`,
+      detail: `The stamp was not ${verb}. Go back to My drawings to see the newer drawing.`,
       canRetry: false,
     }
   }
+  const savedWhere = availability === 'in-my-drawings' ? 'Your drawing is still saved in My drawings.' : 'Your drawing is still saved.'
   return {
     kind,
     stamp,
     title: action === 'remove' ? 'Couldn’t remove the stamp.' : 'Couldn’t save the stamp.',
     detail: action === 'remove'
-      ? 'Your drawing is still saved in My drawings. Try removing the stamp again.'
-      : 'Your drawing is still saved in My drawings. Try adding the stamp again.',
+      ? `${savedWhere} Try removing the stamp again.`
+      : `${savedWhere} Try adding the stamp again.`,
     canRetry: true,
   }
 }

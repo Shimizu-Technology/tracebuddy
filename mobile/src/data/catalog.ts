@@ -119,6 +119,21 @@ function readParam(value: string | string[] | undefined) {
   return typeof value === 'string' ? value : undefined
 }
 
+export function paperCopyPicture(name: string, photo: UploadedImage): Picture {
+  return {
+    id: paperCopyDrawingId,
+    name,
+    category: 'fun',
+    line: { kind: 'inline', xml: '' },
+    uploadedImage: {
+      uri: photo.uri,
+      name,
+      ...(photo.width ? { width: photo.width } : {}),
+      ...(photo.height ? { height: photo.height } : {}),
+    },
+  }
+}
+
 export function resolvePicture(params: IncomingParams): Picture | null {
   const level = readParam(params.level) === 'detailed' ? 'detailed' : 'simple'
   const legacy = readParam(params.legacy) === '1'
@@ -137,18 +152,12 @@ export function resolvePicture(params: IncomingParams): Picture | null {
     const id = readParam(params.id)
     if (isPaperCopyId(id)) {
       const name = readParam(params.photoName)?.trim() || `${photoDrawingName} (on paper) copy`
-      return {
-        id: paperCopyDrawingId,
+      return paperCopyPicture(name, {
+        uri,
         name,
-        category: 'fun',
-        line: { kind: 'inline', xml: '' },
-        uploadedImage: {
-          uri,
-          name,
-          width: Number(readParam(params.photoWidth)) || undefined,
-          height: Number(readParam(params.photoHeight)) || undefined,
-        },
-      }
+        width: Number(readParam(params.photoWidth)) || undefined,
+        height: Number(readParam(params.photoHeight)) || undefined,
+      })
     }
     const name = photoDrawingName
     return {
@@ -193,6 +202,7 @@ export function sourceForPicture(picture: Picture, guideSvg: string): PracticeSo
       drawingId: paperCopyDrawingId,
       drawingName: picture.name,
       drawingTheme: paperCopyDrawingTheme,
+      // Empty string (not undefined) keeps older readers from falling back to catalog art.
       drawingSvg: '',
       uploadedImage: picture.uploadedImage,
     }
@@ -256,14 +266,7 @@ export function bundledLineForSource(source: PracticeSource): PictureLine | unde
 export function paramsForSource(source: PracticeSource): PictureParams {
   if (isBlankSource(source)) return { id: blankPictureId, level: 'simple' }
   if (isPaperCopySource(source) && source.uploadedImage) {
-    const photo = source.uploadedImage
-    return {
-      id: paperCopyDrawingId,
-      photo: photo.uri,
-      photoName: source.drawingName,
-      ...(photo.width ? { photoWidth: String(photo.width) } : {}),
-      ...(photo.height ? { photoHeight: String(photo.height) } : {}),
-    }
+    return paramsForPicture(paperCopyPicture(source.drawingName, source.uploadedImage))
   }
   const { drawing, uploadedImage } = drawingFromPracticeSource(source)
   if (uploadedImage) return paramsForPicture({ ...legacyPicture(drawing), uploadedImage })
