@@ -1234,6 +1234,83 @@ for (const hand of ['right', 'left'] as const) {
     return camera.props as { wanted: boolean; releaseKey: number; onReleased: (key: number) => void; onBlocked: (key: number) => void;
       sideFit: { upright: unknown; follow: unknown; findPage: unknown; frozen: boolean } }
   }
+  for (const next of ['stop', 'inactive again', 'background', 'Back'] as const) {
+    const screen = open(tracing, 'ios', { live: true, fontScale: 3 })
+    press(screen.render(), 'Done')
+    await ticks()
+    const old = finishCamera(screen.render())
+    screen.appState.set('inactive')
+    const waiting = screen.render()
+    assert.equal(found(waiting, 'Panel', { title: 'Getting the camera ready…' }).length, 1, 'a short interruption keeps the handoff waiting')
+    old.onReleased(old.releaseKey)
+    assert.deepEqual(screen.calls.replaced, [], 'a stop received while inactive cannot open Snap')
+    if (next === 'background') screen.appState.set('background')
+    if (next === 'Back') screen.back()
+    screen.appState.set('active')
+    const resumed = finishCamera(screen.render())
+    if (next === 'background' || next === 'Back') {
+      assert.equal(resumed.releaseKey, old.releaseKey, `${next} cancels the automatic retry`)
+      resumed.onReleased(resumed.releaseKey)
+      assert.deepEqual(screen.calls.replaced, [], `${next} cannot reopen Snap after returning`)
+    } else {
+      assert.notEqual(resumed.releaseKey, old.releaseKey, 'active again checks the stopped session under a fresh key')
+      assert.equal(resumed.wanted, false, 'the side camera remains released while checking again')
+      old.onReleased(old.releaseKey)
+      assert.deepEqual(screen.calls.replaced, [], 'the old stop cannot authorize the new attempt')
+      if (next === 'stop') {
+        resumed.onReleased(resumed.releaseKey)
+        assert.deepEqual(screen.calls.replaced, [snapRoute], 'a fresh stop opens Snap without another tap')
+      } else {
+        screen.appState.set('inactive')
+        screen.appState.set('active')
+        assert.equal(finishCamera(screen.render()).releaseKey, resumed.releaseKey, 'only one automatic retry per tap')
+        const busy = screen.render()
+        assert.equal(found(busy, 'Text', { children: 'Tap Try again, or tap Back.' }).length, 1, 'a second interruption gives the manual next step')
+        press(busy, 'Try again')
+        const manual = finishCamera(screen.render())
+        screen.appState.set('inactive')
+        press(busy, 'Try again')
+        assert.equal(finishCamera(screen.render()).releaseKey, manual.releaseKey, 'a queued retry cannot replace the suspended stop')
+        screen.appState.set('active')
+        assert.notEqual(finishCamera(screen.render()).releaseKey, manual.releaseKey, 'an explicit Try again gets its own single automatic retry')
+      }
+    }
+  }
+  {
+    const screen = open(tracing, 'ios', { live: true })
+    const done = screen.render()
+    press(done, 'Done')
+    screen.back()
+    assert.equal(screen.calls.left, 1, 'Back in the same frame as Done exits before the handoff')
+    await ticks()
+    assert.deepEqual(screen.calls.replaced, [], 'a same-frame Back cannot open Snap later')
+  }
+  {
+    const screen = open(tracing, 'ios', { live: true })
+    screen.results.discard = false
+    screen.results.clearAgain = false
+    press(screen.render(), 'Done')
+    await ticks()
+    const failure = screen.render()
+    press(failure, 'Try again')
+    await ticks()
+    screen.results.clearAgain = true
+    press(failure, 'Try again')
+    await ticks()
+    const release = finishCamera(screen.render())
+    press(failure, 'Try again')
+    await ticks()
+    assert.equal(screen.calls.clearAgain, 2, 'a queued clear retry cannot restart an active camera release')
+    assert.equal(finishCamera(screen.render()).releaseKey, release.releaseKey)
+  }
+  {
+    const screen = open(tracing, 'ios', { live: true })
+    screen.gates.discard = new Promise(() => undefined)
+    press(screen.render(), 'Done')
+    screen.camera.camera = 'starting'
+    const waiting = screen.render()
+    assert.equal(found(waiting, 'Text', { children: 'Starting the camera…' }).length, 0, 'the outgoing camera has no competing loading message')
+  }
   {
     const screen = open({ ...tracing, view: 'upright' }, 'ios', { live: true })
     const before = screen.render()
@@ -1288,8 +1365,8 @@ for (const hand of ['right', 'left'] as const) {
     const screen = open({ ...four, step: 'confirm' }, 'ios')
     screen.camera.granted = false
     screen.camera.access = 'ask'
-    assert.equal(found(screen.render(), 'Text', { children: 'TraceBuddy shows your paper while you trace. You can take a photo when you finish.' }).length, 1,
-      'the permission question explains optional capture')
+    assert.equal(found(screen.render(), 'Text', { children: 'TraceBuddy uses the camera to show your paper while you trace. At the end you can take a photo. It stays on this device.' }).length, 1,
+      'the permission question tells families the photo stays on the device')
   }
 
   // Item 2: a fit that isn't saved says so on every step that saves, tracing too.
@@ -1369,7 +1446,7 @@ for (const hand of ['right', 'left'] as const) {
     press(tree, label)
     const busy = screen.render()
     if (label === 'Done') {
-      assert.equal(found(busy, 'Panel', { title: 'Getting the photo ready…' }).length, 1, 'Done explains the wait')
+      assert.equal(found(busy, 'Panel', { title: 'Getting the camera ready…' }).length, 1, 'Done explains the wait')
       assert.equal(found(busy, 'Action', { label }).length, 0, 'Done cannot be tapped again while the fit clears')
     } else {
       assert.equal(found(busy, 'Action', { label })[0]?.props.disabled, true, 'Cancel waits while the fit clears')
@@ -2019,6 +2096,32 @@ for (const hand of ['right', 'left'] as const) {
       screen.fit.draft = sideFitModel.checkAgain(screen.fit.draft)
       screen.fit.returning = true
       return screen.render()
+    }
+    {
+      const screen = lock()
+      badge(screen.render())!.onUnlock()
+      const review = lookedAgain(screen)
+      press(review, 'Done')
+      const changes = screen.calls.change.length
+      press(review, 'Looks right')
+      assert.equal(screen.calls.change.length, changes, 'Looks right queued in the same frame as Done cannot restart tracing')
+      await ticks()
+      const release = finishCamera(screen.render())
+      press(review, 'Cancel')
+      await ticks()
+      assert.deepEqual([screen.calls.discard, screen.calls.left], [1, 0], 'a queued Cancel cannot end an active camera handoff')
+      release.onReleased(release.releaseKey)
+      assert.deepEqual(screen.calls.replaced, [snapRoute])
+    }
+    {
+      const screen = lock()
+      badge(screen.render())!.onUnlock()
+      const review = lookedAgain(screen)
+      screen.results.discard = false
+      press(review, 'Cancel')
+      await ticks()
+      press(review, copy.backToPause)
+      assert.equal(screen.childMode.armed.at(-1), false, 'a queued Back to pause cannot relock after Cancel failed to clear the fit')
     }
 
     for (const step of ['find', 'mark', 'confirm', 'permission'] as const) {

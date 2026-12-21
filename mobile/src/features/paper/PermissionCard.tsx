@@ -26,6 +26,7 @@ type Props = {
   reduceMotion: boolean
   onAllow: () => void
   onOpenSettings: () => void
+  keepNotice?: string
   /** Left out where there is no Draw route (the 2.0 flag is off): the options are hidden. */
   cameraFree?: CameraFree
 }
@@ -58,14 +59,14 @@ function useAnnounce(text: string) {
  * Explains the camera in one sentence before the system asks, and always offers the same picture without it.
  * Once the family has said no, drawing comes first and Settings last: nothing here asks again.
  */
-export function PermissionCard({ access, reduceMotion, onAllow, onOpenSettings, cameraFree }: Props) {
+export function PermissionCard({ access, reduceMotion, onAllow, onOpenSettings, cameraFree, keepNotice }: Props) {
   const insets = useSafeAreaInsets()
   const { width, height, fontScale } = useWindowDimensions()
   const { title, line } = copy[access]
   const denied = access === 'denied'
   // Sideways there is little height: the two ways to draw share a row, unless large text needs the width.
   const sideBySide = width > height && fontScale < theme.layout.stackedHeaderFontScale && cameraFree?.steps === 'open'
-  useAnnounce(title)
+  useAnnounce(keepNotice ? `${title}. ${keepNotice}` : title)
 
   const draw = cameraFree ? (
     <View style={[styles.actions, sideBySide && styles.row]}>
@@ -84,6 +85,7 @@ export function PermissionCard({ access, reduceMotion, onAllow, onOpenSettings, 
     <BottomCard reduceMotion={reduceMotion} accessibilityLabel={title}
       maxHeight={Math.max(0, height - insets.top - insets.bottom - paperTheme.size.topButton - theme.space.xl)}>
       <Text variant="heading" accessibilityRole="header">{title}</Text>
+      {keepNotice ? <Text>{keepNotice}</Text> : null}
       {denied && cameraFree
         ? <Text tone="muted">{cameraFree.fromDrawing ? 'That’s okay. Your drawing is right where you left it.' : 'That’s okay. You can still draw this picture.'}</Text>
         : null}

@@ -180,26 +180,54 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const sideways = window.width > window.height
 
   const standIn = Platform.OS === 'web' || camera.camera === 'none'
-  const [release, setRelease] = useState<{ key: number; failed: boolean } | null>(null)
+  const [release, setRelease] = useState<{ key: number; status: 'waiting' | 'inactive' | 'failed' } | null>(null)
   const releaseKey = useRef(0)
   const awaitingStop = useRef<number | null>(null)
+  const pausedStop = useRef<number | null>(null)
+  const resumedStop = useRef(false)
   const finishInterrupted = useRef(false)
+  const requestStop = useCallback((waiting: boolean) => {
+    // Negative keys cannot certify an unrelated Stick to paper handoff.
+    const key = --releaseKey.current
+    awaitingStop.current = waiting ? key : null
+    setRelease({ key, status: waiting ? 'waiting' : 'failed' })
+  }, [])
   const failRelease = useCallback((key: number) => {
     if (awaitingStop.current !== key || left.current || !mounted.current) return
     awaitingStop.current = null
-    setRelease({ key, failed: true })
+    setRelease({ key, status: 'failed' })
   }, [])
   useEffect(() => {
     const interrupted = () => {
       finishInterrupted.current = true
+      const paused = pausedStop.current
+      pausedStop.current = null
+      if (paused !== null && mounted.current && !left.current) setRelease({ key: paused, status: 'failed' })
       if (awaitingStop.current !== null) failRelease(awaitingStop.current)
     }
     const blur = navigation.addListener('blur', interrupted)
-    const app = AppState.addEventListener('change', (state) => { if (state !== 'active') interrupted() })
+    const app = AppState.addEventListener('change', (state) => {
+      if (left.current || !mounted.current) return
+      if (state === 'active') {
+        if (pausedStop.current === null || !navigation.isFocused()) return
+        // The native view stays inactive. A fresh key asks it to confirm its stop in this active period.
+        pausedStop.current = null
+        resumedStop.current = true
+        finishInterrupted.current = false
+        requestStop(true)
+      } else if (state === 'inactive' && !resumedStop.current && awaitingStop.current !== null) {
+        const key = awaitingStop.current
+        awaitingStop.current = null
+        pausedStop.current = key
+        setRelease({ key, status: 'inactive' })
+      } else if (state !== 'inactive' || pausedStop.current === null) {
+        interrupted()
+      }
+    })
     return () => { blur(); app.remove() }
-  }, [failRelease, navigation])
+  }, [failRelease, navigation, requestStop])
   useEffect(() => {
-    if (!release || release.failed) return undefined
+    if (!release || release.status !== 'waiting') return undefined
     const timer = setTimeout(() => failRelease(release.key), paperTheme.timing.cameraReleaseMs)
     return () => clearTimeout(timer)
   }, [failRelease, release])
@@ -213,14 +241,11 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
   const beginRelease = () => {
     if (gone()) return
     if (standIn && openSnap()) return
-    // Negative keys cannot certify an unrelated Stick to paper handoff.
-    const key = --releaseKey.current
-    const waiting = !finishInterrupted.current && navigation.isFocused() && AppState.currentState === 'active'
-    awaitingStop.current = waiting ? key : null
-    setRelease({ key, failed: !waiting })
+    requestStop(!finishInterrupted.current && navigation.isFocused() && AppState.currentState === 'active')
   }
   const retryRelease = () => {
-    if (awaitingStop.current !== null) return
+    if (awaitingStop.current !== null || pausedStop.current !== null) return
+    resumedStop.current = false
     finishInterrupted.current = false
     beginRelease()
   }
@@ -563,7 +588,7 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             <View style={styles.art}><CameraArt width={artWidth} /></View>
             <Text>{camera.access === 'denied'
               ? 'Turn on Camera for TraceBuddy in Settings, then come back here.'
-              : 'TraceBuddy shows your paper while you trace. You can take a photo when you finish.'}</Text>
+              : 'TraceBuddy uses the camera to show your paper while you trace. At the end you can take a photo. It stays on this device.'}</Text>
           </Panel>
         ) : null}
       </View>
@@ -640,9 +665,9 @@ function SideFit({ fit, draft }: { fit: ReturnType<typeof useSideFit>; draft: Si
             <Text>Your phone couldn’t clear these corners. Tap Try again.</Text>
           </Panel>
         ) : leaving === 'snap' ? (
-          <Panel title={release?.failed ? 'The camera is still busy' : 'Getting the photo ready…'} onBack={leaveOnce} largeText={largeText} padding={padding}
-            footer={release?.failed ? <Action label="Try again" onPress={retryRelease} /> : undefined}>
-            {release?.failed ? <Text>Tap Try again, or go back.</Text> : null}
+          <Panel title={release?.status === 'failed' ? 'The camera is still busy' : 'Getting the camera ready…'} onBack={leaveOnce} largeText={largeText} padding={padding}
+            footer={release?.status === 'failed' ? <Action label="Try again" onPress={retryRelease} /> : undefined}>
+            {release?.status === 'failed' ? <Text>Tap Try again, or tap Back.</Text> : null}
           </Panel>
         ) : cameraFailed ? (
           <Panel title="The camera didn’t start" onBack={back} largeText={largeText} padding={padding}

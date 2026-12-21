@@ -69,11 +69,17 @@ function open(disk = newDisk(), { enabled = true, starting = false, line = ready
   const react = new Proxy({}, { get: (_, key) => Reflect.get(activeRuntime.React, key) })
   const timers = createFakeTimers()
   const dimensions = { width: 390, height: 844, fontScale: 1 }
-  const navListeners = new Map<string, Set<() => void>>()
-  const emit = (event: string) => navListeners.get(event)?.forEach((listener) => listener())
+  type NavigationEvent = { preventDefault: () => void }
+  const navListeners = new Map<string, Set<(event: NavigationEvent) => void>>()
+  const emit = (event: string) => {
+    let prevented = false
+    navListeners.get(event)?.forEach((listener) => listener({ preventDefault: () => { prevented = true } }))
+    return prevented
+  }
   const navigation = {
     isFocused: () => true,
-    addListener(event: string, listener: () => void) {
+    getState: () => ({ index: 0, routes: [{ name: 'paper' }] }),
+    addListener(event: string, listener: (event: NavigationEvent) => void) {
       const listeners = navListeners.get(event) ?? new Set()
       listeners.add(listener)
       navListeners.set(event, listeners)
@@ -83,6 +89,8 @@ function open(disk = newDisk(), { enabled = true, starting = false, line = ready
   const routeCalls: string[] = []
   const haptics: string[] = []
   const announced: string[] = []
+  let nativeRemovalBlocked = false
+  const hardwareBack = new Set<() => boolean>()
   const ordinaryCamera = {
     camera: starting ? 'starting' : 'live', cameraReady: !starting, cameraOn: !starting, access: null as null | 'denied',
     granted: !starting, openSettings: () => routeCalls.push('settings'), restart: () => routeCalls.push('camera restart'),
@@ -90,7 +98,10 @@ function open(disk = newDisk(), { enabled = true, starting = false, line = ready
   const paper = {
     Platform: { OS: 'ios' }, StyleSheet: { create: <T>(value: T) => value, absoluteFill: {} },
     View: 'View', ScrollView: 'ScrollView', Image: 'Image',
-    BackHandler: { addEventListener: () => ({ remove: () => undefined }) },
+    BackHandler: { addEventListener: (_event: string, handler: () => boolean) => {
+      hardwareBack.add(handler)
+      return { remove: () => hardwareBack.delete(handler) }
+    } },
     AppState: disk.appState, useWindowDimensions: () => dimensions,
     AccessibilityInfo: { announceForAccessibility: (text: string) => announced.push(text) },
   }
@@ -123,6 +134,7 @@ function open(disk = newDisk(), { enabled = true, starting = false, line = ready
     'react-native-safe-area-context': safeArea,
     'react-native-reanimated': { default: { View: 'Animated.View' }, useSharedValue: shared },
     'expo-router': { router, useNavigation: () => navigation },
+    'expo-router/build/react-navigation/core': { usePreventRemove: (blocked: boolean) => { nativeRemovalBlocked = blocked } },
     'expo-keep-awake': { activateKeepAwakeAsync: async () => {}, deactivateKeepAwake: async () => {} },
     'expo-haptics': { NotificationFeedbackType: { Success: 'success' }, notificationAsync: async (value: string) => haptics.push(value) },
     '../../../modules/tracebuddy-ar/src/TraceBuddyARModule': { hasTraceBuddyCamera: () => true, isTraceBuddyARSupported: () => true, canAuthorizeCameraRelease: () => true },
@@ -207,11 +219,24 @@ function open(disk = newDisk(), { enabled = true, starting = false, line = ready
   }
   function aim() { return renderControl('SnapAim', requireElement(render(), 'SnapAim')) }
   function review() { return renderControl('SnapReview', requireElement(render(), 'SnapReview')) }
+  function recovery() {
+    const props = requireElement(render(), 'PermissionCard').props
+    const child = createHookRuntime()
+    const { PermissionCard } = loadHookModule<typeof import('../mobile/src/features/paper/PermissionCard')>('mobile/src/features/paper/PermissionCard.tsx', stubbedModules({
+      react: child.React, 'react/jsx-runtime': jsxRuntime, 'react-native': paper,
+      'react-native-safe-area-context': safeArea,
+      '../../ui/theme': theme, '../../ui/Button': { Button: 'Button' }, '../../ui/Text': { Text: 'Text' },
+      './BottomCard': { BottomCard: 'BottomCard' }, './paperTheme': paperTheme,
+    }))
+    return child.render(PermissionCard, props as Parameters<typeof PermissionCard>[0])
+  }
   async function shoot() { press(aim(), 'PressTarget', 'Take the photo'); await settle(); return review() }
   const sessions = () => disk.native.previousWorkStorage.loadPreviousWorkSessions()
   const tempFiles = () => [...disk.files.keys()].filter((uri) => uri.includes('/TraceBuddyCamera/'))
   const keptFiles = () => [...disk.files.keys()].filter((uri) => uri.startsWith(keptDirectory))
-  return { render, aim, review, shoot, sessions, tempFiles, keptFiles, emit, runtime, dimensions, announced, haptics, ordinaryCamera, state, routeCalls, disk }
+  const back = () => [...hardwareBack].at(-1)?.()
+  return { render, aim, review, recovery, shoot, sessions, tempFiles, keptFiles, emit, back, runtime, dimensions, announced, haptics,
+    nativeRemovalBlocked: () => nativeRemovalBlocked, ordinaryCamera, state, routeCalls, disk }
 }
 
 function ordinaryPreview(screen: ReturnType<typeof open>) {
@@ -262,6 +287,154 @@ async function reopenPhoto(disk: ReturnType<typeof nativeEnv>, sessionId: string
   return (image.props.source as { uri: string }).uri
 }
 
+const mayBeSaved = 'Your photo may already be in My drawings.'
+const unknownKeep = 'We couldn’t tell if the photo was kept. Tap Try again to check.'
+
+async function unconfirmedKeep(screen: ReturnType<typeof open>) {
+  const review = await screen.shoot()
+  screen.disk.faults.moveLost = (uri) => {
+    if (!uri.startsWith(recordRoot)) return false
+    screen.disk.faults.infoFails = (uri) => uri.startsWith(recordRoot)
+    return true
+  }
+  press(review, 'Button', 'Keep it')
+  await settle()
+  return review
+}
+
+// Exercise each review probe independently, so a failure in P1 can't hide P2 or P3.
+const probes: [string, () => Promise<void>][] = []
+for (const action of ['Skip photo', 'Retake', 'Android Back'] as const) {
+  probes.push([action, async () => {
+    const screen = open()
+    const review = await screen.shoot()
+    const delivery = hold()
+    screen.state.confirmingKeep = delivery.pending
+    press(review, 'Button', 'Keep it')
+    await settle()
+    assert.equal((await screen.sessions()).length, 1, action + ': the Keep wrote before its confirmation arrived')
+    // A press queued before React disables the review must have the same rule.
+    if (action === 'Android Back') assert.equal(screen.back(), true)
+    else (requireElement(review, 'Button', action).props.onPress as () => void)()
+    await settle()
+    assert.equal((await screen.sessions()).length, 1, action + ': the selected Keep still publishes once')
+    const saving = screen.review()
+    assert.ok(screen.nativeRemovalBlocked(), 'the native stack also keeps the unsettled review on screen')
+    assert.ok(screen.emit('beforeRemove'), 'a route removal cannot dismiss a pending Keep')
+    if (action !== 'Android Back') {
+      assert.equal(requireElement(saving, 'Button', action).props.disabled, true, action + ' is disabled until the Keep settles')
+    } else {
+      assert.equal(screen.back(), true)
+      requireElement(screen.render(), 'SnapReview')
+    }
+    delivery.release()
+    await settle()
+    ordinaryPreview(screen)
+    assert.equal((await screen.sessions()).length, 1, action + ': the single confirmed photo stays in My drawings')
+    assert.deepEqual(screen.tempFiles(), [], action + ': the temporary capture is discarded')
+  }])
+}
+probes.push(['Unknown outcome', async () => {
+  const screen = open()
+  const oldReview = await unconfirmedKeep(screen)
+  const uncertain = screen.review()
+  assert.equal(find(uncertain, 'Button', 'Skip photo'), undefined, 'an unknown outcome offers no Skip photo')
+  assert.equal(find(uncertain, 'Button', 'Retake'), undefined, 'an unknown outcome offers no Retake')
+  for (const label of ['Skip photo', 'Retake']) {
+    (requireElement(oldReview, 'Button', label).props.onPress as () => void)()
+  }
+  assert.equal(screen.back(), true)
+  assert.ok(screen.emit('beforeRemove'), 'Back cannot dismiss an unknown Keep')
+  assert.ok(screen.announced.includes(unknownKeep), 'VoiceOver hears how to check the unknown save')
+  ;(requireElement(uncertain, 'Image').props.onError as () => void)()
+  const unreadable = screen.review()
+  assert.ok(![...elements(unreadable)].some((node) => node.props.children === 'This photo couldn’t open. Take it again.'),
+    'an unreadable review cannot suggest Retake before reconciliation')
+  screen.disk.faults.infoFails = screen.disk.faults.moveLost = undefined
+  press(unreadable, 'Button', 'Try again')
+  await settle()
+  ordinaryPreview(screen)
+  assert.ok([...elements(screen.render())].some((node) => node.type === 'Pill' && node.props.text === 'This photo is in My drawings.'),
+    'a successful check tells the family the photo was kept')
+  assert.equal((await screen.sessions()).length, 1, 'Try again reconciles the existing photo without a duplicate')
+}])
+probes.push(['Interruption with unknown outcome', async () => {
+  for (const interruption of ['background', 'permission', 'blur'] as const) {
+    const screen = open()
+    await unconfirmedKeep(screen)
+    screen.review()
+    if (interruption === 'background') {
+      screen.disk.setAppState('background')
+      screen.render()
+      screen.disk.setAppState('active')
+    } else if (interruption === 'permission') {
+      screen.ordinaryCamera.access = 'denied'
+      screen.ordinaryCamera.cameraOn = screen.ordinaryCamera.cameraReady = screen.ordinaryCamera.granted = false
+      const card = screen.recovery()
+      assert.ok([...elements(card)].some((node) => node.type === 'Text' && node.props.children === mayBeSaved),
+        'permission recovery shows where the photo may be')
+      assert.ok(screen.announced.some((text) => text.includes(mayBeSaved)), 'permission recovery reads the notice with VoiceOver')
+      screen.ordinaryCamera.access = null
+      screen.ordinaryCamera.cameraOn = screen.ordinaryCamera.cameraReady = screen.ordinaryCamera.granted = true
+    } else {
+      screen.emit('blur')
+    }
+    const tree = screen.render()
+    assert.ok([...elements(tree)].some((node) => node.type === 'Pill' && node.props.text === mayBeSaved && node.props.announce),
+      interruption + ': the preview explains where the photo may be')
+    ordinaryPreview(screen)
+    screen.disk.faults.infoFails = screen.disk.faults.moveLost = undefined
+    assert.equal((await screen.sessions()).length, 1, interruption + ': the possibly saved photo remains in My drawings')
+    assert.deepEqual(screen.tempFiles(), [], interruption + ': the temporary capture is discarded')
+  }
+}])
+probes.push(['Interruption while confirmation settles', async () => {
+  const screen = open()
+  const review = await screen.shoot()
+  const delivery = hold()
+  screen.state.confirmingKeep = delivery.pending
+  press(review, 'Button', 'Keep it')
+  await settle()
+  assert.equal((await screen.sessions()).length, 1, 'the record lands before the camera interruption')
+  screen.render()
+  screen.disk.setAppState('inactive')
+  screen.disk.setAppState('active')
+  delivery.release()
+  await settle()
+  ordinaryPreview(screen)
+  assert.ok([...elements(screen.render())].some((node) => node.type === 'Pill' && node.props.text === mayBeSaved),
+    'an interruption before the Keep settles discloses the possibly saved photo')
+  assert.equal((await screen.sessions()).length, 1, 'an interruption cannot create another photo')
+  assert.deepEqual(screen.haptics, [], 'an interrupted Keep gives the notice without a late success cue')
+}])
+probes.push(['Queued aim controls', async () => {
+  const screen = open()
+  const oldAim = screen.aim()
+  await screen.shoot()
+  press(oldAim, 'PressTarget', 'Take the photo')
+  await settle()
+  assert.equal(screen.state.next, 2, 'a queued aiming shutter cannot replace a photo already in review')
+  const delivery = hold()
+  screen.state.confirmingKeep = delivery.pending
+  press(screen.review(), 'Button', 'Keep it')
+  await settle()
+  press(oldAim, 'Button', 'Skip photo')
+  requireElement(screen.render(), 'SnapReview')
+  delivery.release()
+  await settle()
+  ordinaryPreview(screen)
+  assert.equal((await screen.sessions()).length, 1, 'a queued aiming Skip cannot dismiss an unsettled Keep')
+}])
+const failures: Error[] = []
+for (const [name, check] of probes) {
+  try {
+    await check()
+  } catch (error) {
+    failures.push(new Error(name, { cause: error }))
+  }
+}
+if (failures.length) throw new AggregateError(failures, 'Side Snap review probes')
+
 {
   const screen = open()
   const preview = requireElement(screen.render(), 'PaperCamera')
@@ -278,12 +451,12 @@ async function reopenPhoto(disk: ReturnType<typeof nativeEnv>, sessionId: string
   await settle()
   const failed = screen.review()
   assert.equal(find(failed, 'Image')?.props.accessibilityLabel, 'The photo of your drawing')
-  assert.ok(screen.announced.includes('Couldn’t keep the photo. Tap Retry or Retake.'), 'VoiceOver hears the save error')
+  assert.ok(screen.announced.includes('Couldn’t keep the photo. Tap Try again or Retake.'), 'VoiceOver hears the save error')
   assert.deepEqual(await screen.sessions(), [], 'a failed save has published nothing')
   assert.deepEqual(screen.tempFiles(), [chosen], 'the chosen review waits for Retry')
   const bytes = screen.disk.files.get(chosen)
   screen.disk.faults.copyFails = undefined
-  press(failed, 'Button', 'Retry')
+  press(failed, 'Button', 'Try again')
   await settle()
   ordinaryPreview(screen)
   assert.equal(requireElement(screen.render(), 'PaperCamera').props.nativeRef, preview.props.nativeRef, 'Keep uses the same ordinary camera')
@@ -335,58 +508,6 @@ async function reopenPhoto(disk: ReturnType<typeof nativeEnv>, sessionId: string
   assert.deepEqual(screen.tempFiles(), [], 'skipping also discards a capture whose result is already on its way')
 }
 
-{
-  const screen = open()
-  const review = await screen.shoot()
-  const delivery = hold()
-  screen.state.confirmingKeep = delivery.pending
-  press(review, 'Button', 'Keep it')
-  await settle()
-  assert.equal((await screen.sessions()).length, 1, 'Keep was already written before the family moved on')
-  press(screen.review(), 'Button', 'Retake')
-  delivery.release()
-  await settle()
-  ordinaryPreview(screen)
-  assert.equal((await screen.sessions()).length, 1, 'late confirmation of an already kept photo leaves no route to a second Keep')
-}
-
-{
-  const screen = open()
-  const review = await screen.shoot()
-  const delivery = hold()
-  screen.state.delivering = delivery.pending
-  press(review, 'Button', 'Keep it')
-  await settle()
-  press(screen.review(), 'Button', 'Skip photo')
-  delivery.release()
-  await settle()
-  ordinaryPreview(screen)
-  assert.deepEqual(screen.haptics, [], 'late Keep cannot cue success after Skip')
-}
-
-for (const next of ['Retry', 'interrupt'] as const) {
-  const screen = open()
-  const review = await screen.shoot()
-  const staleRetake = requireElement(review, 'Button', 'Retake').props.onPress as () => void
-  screen.disk.faults.moveLost = (uri) => {
-    if (!uri.startsWith(recordRoot)) return false
-    screen.disk.faults.infoFails = (uri) => uri.startsWith(recordRoot)
-    return true
-  }
-  press(review, 'Button', 'Keep it')
-  await settle()
-  assert.equal(requireElement(screen.review(), 'Button', 'Retake').props.disabled, true, 'a save with a lost acknowledgement cannot lead to a second photo')
-  staleRetake()
-  const uncertain = screen.review()
-  assert.ok(screen.announced.includes('Couldn’t check the save. Tap Retry or Skip photo.'))
-  screen.disk.faults.infoFails = screen.disk.faults.moveLost = undefined
-  if (next === 'Retry') press(uncertain, 'Button', 'Retry')
-  else { screen.disk.setAppState('inactive'); screen.disk.setAppState('active') }
-  await settle()
-  ordinaryPreview(screen)
-  assert.equal((await screen.sessions()).length, 1, `${next} preserves exactly one record after a lost acknowledgement`)
-}
-
 for (const action of ['Skip', 'Back', 'interrupt'] as const) {
   const screen = open()
   const parked = hold()
@@ -409,7 +530,15 @@ for (const action of ['Skip', 'Back', 'interrupt'] as const) {
   }
 }
 
-for (const action of ['Retake', 'Skip', 'Back', 'Draw', 'step cards'] as const) {
+{
+  const screen = open()
+  press(await screen.shoot(), 'Button', 'Skip photo')
+  ordinaryPreview(screen)
+  assert.deepEqual(await screen.sessions(), [], 'P4: Skip before starting a Keep writes nothing')
+  assert.deepEqual(screen.tempFiles(), [], 'P4: Skip before starting a Keep removes the temporary file')
+}
+
+for (const action of ['Draw', 'step cards'] as const) {
   const screen = open()
   const review = await screen.shoot()
   const copy = hold()
@@ -417,9 +546,6 @@ for (const action of ['Retake', 'Skip', 'Back', 'Draw', 'step cards'] as const) 
   press(review, 'Button', 'Keep it')
   await settle()
   assert.equal(requireElement(screen.review(), 'Button', 'Keeping…').props.disabled, true, 'a pending Keep refuses a second save tap')
-  if (action === 'Retake') press(screen.review(), 'Button', 'Retake')
-  if (action === 'Skip') press(screen.review(), 'Button', 'Skip photo')
-  if (action === 'Back') screen.emit('beforeRemove')
   if (action === 'Draw' || action === 'step cards') {
     screen.ordinaryCamera.access = 'denied'
     screen.ordinaryCamera.cameraOn = screen.ordinaryCamera.cameraReady = screen.ordinaryCamera.granted = false
@@ -442,8 +568,16 @@ for (const action of ['Retake', 'Skip', 'Back', 'Draw', 'step cards'] as const) 
   assert.deepEqual(screen.tempFiles(), [], `${action}: no temporary photo remains`)
   const next = screen.render()
   assert.equal(find(next, 'SnapReview'), undefined, `${action}: late save cannot reopen review`)
-  if (action === 'Retake') requireElement(next, 'SnapAim')
-  else assert.equal(find(next, 'SnapAim'), undefined, `${action}: late callbacks cannot reopen Snap`)
+  assert.equal(find(next, 'SnapAim'), undefined, `${action}: late callbacks cannot reopen Snap`)
+}
+
+for (const label of ['Draw on the screen', 'Follow step cards']) {
+  const screen = open(undefined, { starting: true })
+  screen.ordinaryCamera.access = 'denied'
+  press(screen.recovery(), 'Button', label)
+  screen.ordinaryCamera.access = null
+  screen.ordinaryCamera.cameraOn = screen.ordinaryCamera.cameraReady = screen.ordinaryCamera.granted = true
+  assert.equal(find(screen.render(), 'SnapAim'), undefined, label + ' ends an optional Snap before the camera recovers')
 }
 
 {

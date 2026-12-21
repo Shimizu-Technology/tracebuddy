@@ -84,10 +84,10 @@ export function SnapReview({ shot, saving, keepFailed = false, keepUnconfirmed =
     <>
       {wide ? question : null}
       {keepFailed && !saving ? <KeepFailed wide={wide} optional={Boolean(onSkip)} unconfirmed={keepUnconfirmed} /> : null}
-      <Button label="Retake" variant="secondary" disabled={keepUnconfirmed || (saving && !onSkip)} onPress={onRetake} style={!wide && styles.action} />
-      <Button label={saving ? 'Keeping…' : keepFailed ? (onSkip ? 'Retry' : 'Try again') : 'Keep it'} haptic disabled={saving || failed} onPress={onKeep}
+      {!keepUnconfirmed ? <Button label="Retake" variant="secondary" disabled={saving} onPress={onRetake} style={!wide && styles.action} /> : null}
+      <Button label={saving ? 'Keeping…' : keepFailed ? 'Try again' : 'Keep it'} haptic disabled={saving || (failed && !keepUnconfirmed)} onPress={onKeep}
         style={!wide && styles.action} accessibilityHint="Saves the photo in My drawings" />
-      {onSkip ? <Button label="Skip photo" variant="secondary" onPress={onSkip} style={!wide && styles.action} /> : null}
+      {onSkip && !keepUnconfirmed ? <Button label="Skip photo" variant="secondary" disabled={saving} onPress={onSkip} style={!wide && styles.action} /> : null}
     </>
   )
   return (
@@ -99,7 +99,7 @@ export function SnapReview({ shot, saving, keepFailed = false, keepUnconfirmed =
     }]}>
       {wide ? null : question}
       <View style={[styles.photoArea, !wide && styles.photoAreaUpright]}>
-        {failed ? <Text style={[styles.onCamera, styles.center]}>This photo couldn’t open. Take it again.</Text> : (
+        {failed ? (!keepUnconfirmed && <Text style={[styles.onCamera, styles.center]}>This photo couldn’t open. Take it again.</Text>) : (
           <Image source={{ uri: shot.uri }} resizeMode="contain" style={StyleSheet.absoluteFill}
             accessible accessibilityRole="image" accessibilityLabel="The photo of your drawing" onError={() => setFailed(true)} />
         )}
@@ -116,8 +116,8 @@ export function SnapReview({ shot, saving, keepFailed = false, keepUnconfirmed =
 
 /** Announced once when it appears. It comes just before the buttons, so VoiceOver reads it, then Retake, then Try again. */
 function KeepFailed({ wide, optional, unconfirmed }: { wide: boolean; optional: boolean; unconfirmed: boolean }) {
-  const message = unconfirmed ? 'Couldn’t check the save. Tap Retry or Skip photo.'
-    : optional ? 'Couldn’t keep the photo. Tap Retry or Retake.'
+  const message = unconfirmed ? 'We couldn’t tell if the photo was kept. Tap Try again to check.'
+    : optional ? 'Couldn’t keep the photo. Tap Try again or Retake.'
       : 'Couldn’t keep the photo. It’s still here: try again, or retake it.'
   useEffect(() => { AccessibilityInfo.announceForAccessibility(message) }, [message])
   return (
