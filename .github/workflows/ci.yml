@@ -37,6 +37,9 @@ jobs:
       - name: Paper review Swift checks
         if: always()
         run: bash scripts/paper-native-check.sh
+      - name: Stored postcard Swift checks
+        if: always()
+        run: bash scripts/postcard-native-check.sh
       - name: Page finder Swift checks
         if: always()
         run: bash scripts/page-finder-check.sh

@@ -8,7 +8,7 @@ import UIKit
 /// so the app switcher's snapshot never holds the photo, and nothing for a request or revision that isn't current.
 @MainActor
 final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
-  enum Part: String { case frame, page, top, right, bottom, left }
+  enum Part: String { case frame, page, top, right, bottom, left, postcard }
 
   let onReviewState = EventDispatcher()
   let onImageFrame = EventDispatcher()

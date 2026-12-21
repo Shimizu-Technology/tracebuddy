@@ -1330,9 +1330,25 @@ await test('PR #192 round 4 finding 3: PNG chunk walk rejects damaged boundaries
   for (const [label, bytes] of Object.entries({ interlaced, ancillary, splitIdat, apng, largeIdat, withPhoneTail })) {
     assert.equal(await isWhole(bytes, label), true, label)
   }
+
+  // #200: a 10 MB PNG written in small (8 KiB) chunks (common on Android) takes far fewer reads than 48 KiB windows (~214).
+  const smallChunk = pngChunk('IDAT', Buffer.alloc(8192, 0x22))
+  const tenMbSmallChunks = Buffer.concat([sig, ihdr, ...Array.from({ length: 1280 }, () => smallChunk), iend])
+  assert.ok(tenMbSmallChunks.length > 10 * 1024 * 1024)
+  let reads = 0
+  const ok = await isCompleteImageFile(tenMbSmallChunks.length, async (position, length) => {
+    reads += 1
+    assert.ok(position >= 0 && length > 0 && position + length <= tenMbSmallChunks.length)
+    return tenMbSmallChunks.subarray(position, position + length).toString('base64')
+  })
+  assert.equal(ok, true, '10 MB small-chunk PNG is complete')
+  assert.ok(reads <= 20, `10 MB small-chunk PNG should take <= 20 reads (took ${reads})`)
+  // Truncating inside the last IDAT still reports incomplete identically to in-memory validation.
+  const truncatedTenMb = tenMbSmallChunks.subarray(0, tenMbSmallChunks.length - 20)
+  assert.equal(await isWhole(truncatedTenMb, 'truncated 10 MB small-chunk PNG'), false)
 })
 
-await test('PR #192 round 4 finding 4: omitted paperPhoto is not counted as exclusively retryable', async () => {
+await test('#200: omitted paperPhoto or permanently blocked skip does not advise retrying the same backup', async () => {
   const env = nativeEnv()
   const paperUri = `${docs}tracebuddy-keepsakes/paper.png`
   const stickerUri = `${uploads}sticker.png`
@@ -1346,10 +1362,107 @@ await test('PR #192 round 4 finding 4: omitted paperPhoto is not counted as excl
 
   env.faults.readFails = (uri) => uri.startsWith(uploads)
   const res = (await restore(env, newerWithoutPaper))!
-  assert.deepEqual([res.skipped, res.retryablePhotos, res.photoReadFailed], [1, undefined, true])
+  assert.deepEqual([res.skipped, res.retryablePhotos, res.photoReadFailed], [1, undefined, undefined])
   const text = drawingRestoreText(res)
   assert.match(text.message, /make a new backup/i, 'New-backup advice must not be suppressed when paperPhoto was omitted')
-  assert.match(text.message, /Try the same backup again/i)
+  assert.doesNotMatch(text.message, /Try the same backup again/i, 'Retry advice must not appear when retrying cannot change the drawing')
+
+  // Same when a backup permanently omits a known-readable local base photo (base64: null) and a sticker read also fails.
+  const envMissingBase = nativeEnv()
+  const localBase = `${uploads}local.png`
+  envMissingBase.files.set(localBase, png)
+  envMissingBase.files.set(stickerUri, png)
+  await put(envMissingBase, { ...photoDrawing(1, 'M 1 1 L 2 2', localBase), stickers: [sticker] })
+  const missingBaseBackup = await backupJson({
+    drawings: [{ ...photoDrawing(3, 'M 5 5 L 9 9'), stickers: [{ ...sticker, uri: `${uploads}incoming-sticker.png` }] }],
+  }, async (uri) => ({ extension: 'png', base64: uri.endsWith('incoming-sticker.png') ? png : null }))
+  // Local base photo is readable; only the incoming sticker fails to read -> permanently blocked skip.
+  envMissingBase.faults.readFails = (uri) => uri !== localBase && uri.startsWith(uploads)
+  const missingRes = (await restore(envMissingBase, missingBaseBackup))!
+  assert.deepEqual([missingRes.skipped, missingRes.retryablePhotos, missingRes.photoReadFailed], [1, undefined, undefined])
+  assert.doesNotMatch(drawingRestoreText(missingRes).message, /Try the same backup again/i)
+  assert.match(drawingRestoreText(missingRes).message, /make a new backup/i)
+
+  // CodeRabbit #217 finding 1: when the local base photo itself hits a transient read failure (unknownHere),
+  // it may turn out truncated/lost on retry, so retry advice MUST stay shown alongside new-backup advice.
+  const envUnknownLocal = nativeEnv()
+  envUnknownLocal.files.set(localBase, cutOff)
+  await put(envUnknownLocal, photoDrawing(1, 'M 1 1 L 2 2', localBase))
+  const omittedBaseOnly = await photoBackup(photoDrawing(3, 'M 5 5 L 9 9'), null)
+  envUnknownLocal.faults.readFails = (uri) => uri === localBase
+  const unknownLocalRes = (await restore(envUnknownLocal, omittedBaseOnly))!
+  assert.deepEqual([unknownLocalRes.skipped, unknownLocalRes.retryablePhotos, unknownLocalRes.photoReadFailed], [1, undefined, true])
+  const unknownLocalText = drawingRestoreText(unknownLocalRes)
+  assert.match(unknownLocalText.message, /Try the same backup again/i, 'Keep retry advice when blocking local photo read failed transiently')
+  assert.match(unknownLocalText.message, /make a new backup/i, 'Keep new-backup advice when backup omitted the base photo')
+  // Once the read fault clears, retrying discovers local base is truncated (lost) and updates to the newer marks!
+  envUnknownLocal.faults.readFails = undefined
+  const unblockedRes = (await restore(envUnknownLocal, omittedBaseOnly))!
+  assert.deepEqual([unblockedRes.updated, unblockedRes.skipped, unblockedRes.incomplete], [1, 0, 1])
+  assert.deepEqual((await photoOf(envUnknownLocal)).ink, ['M 5 5 L 9 9'])
+
+  // When a backup has BOTH the omitted-paperPhoto drawing AND a separate retryable drawing,
+  // retry copy refers only to the 1 waiting drawing ("it"), alongside new-backup advice.
+  const envMixed = nativeEnv()
+  envMixed.files.set(paperUri, png)
+  envMixed.files.set(stickerUri, png)
+  envMixed.files.set(`${uploads}local.png`, png)
+  await put(envMixed, { ...drawing('work-paper', 'Owl', 'M 1 1 L 2 2', 1), paperPhoto: { uri: paperUri }, stickers: [sticker] })
+  await put(envMixed, photoDrawing(1, 'M 1 1 L 2 2'))
+  const mixedBackup = await backupJson({
+    drawings: [
+      { ...drawing('work-paper', 'Owl', 'M 5 5 L 9 9', 3), stickers: [{ ...sticker, uri: `${uploads}incoming-sticker.png` }] },
+      photoDrawing(3, 'M 5 5 L 9 9', `${uploads}incoming-photo.png`),
+    ],
+  }, async () => ({ extension: 'png', base64: png }))
+  envMixed.faults.readFails = (uri) => uri.startsWith(uploads)
+  const mixedRes = (await restore(envMixed, mixedBackup))!
+  assert.deepEqual([mixedRes.skipped, mixedRes.retryablePhotos, mixedRes.photoReadFailed], [2, 1, true])
+  const mixedText = drawingRestoreText(mixedRes)
+  assert.match(mixedText.message, /Try the same backup again\. If it still doesn’t come back, the photo may not open on this device\./)
+  assert.match(mixedText.message, /make a new backup/i)
+})
+
+await test('#200: deferred older-app unfinished Draw again on an empty device excludes its lesson step from settings merge (drawingBackupModel.ts:633)', async () => {
+  const lessonSlot = 'lesson:simple/fish'
+  const sticker = (uri: string) => ({ kind: 'image' as const, stickerId: 'shell', label: 'Shell', uri, x: 5, y: 5, width: 90, height: 90, rotation: 0, opacity: 1 })
+  const finishedLesson: SavedPracticeSession = {
+    ...newDrawing({ kind: 'drawing', drawingId: 'fish', drawingName: 'Fish', drawingTheme: 'Ocean' }),
+    sessionId: lessonSlot, title: 'Fish', createdAt: june(1), updatedAt: june(2),
+    strokes: [ink('M 1 1 L 2 2')], stickers: [sticker(`${uploads}shell.png`)],
+    lessonFinished: true, finishedAt: june(2),
+  }
+  // Archive saved from the unfinished Draw again (ID carries endedAt = june(2)), with an earlier updatedAt
+  // (e.g. device clock moved back) so the leftover slot is newer and triggers reconcile's unknown-photo skip.
+  const archive: SavedPracticeSession = { ...finishedLesson, sessionId: lessonArchiveId(finishedLesson), updatedAt: june(1) }
+  // Older app backup (no envelopeVersion, no lessonAttempts) containing the unfinished Draw again (step 0)
+  // plus an unrelated lesson step (simple/cat: 2).
+  const built = JSON.parse(await backupJson({
+    drawings: [finishedLesson, archive],
+    progress: { version: 1, completedLessonIds: ['simple/fish'], stepByLessonId: { 'simple/fish': 0, 'simple/cat': 2 } },
+  }, async () => ({ extension: 'png', base64: png })))
+  delete built.envelopeVersion
+  delete built.lessonAttempts
+  const olderUnfinishedBackup = JSON.stringify(built)
+
+  // Empty local device (no Fish drawing, no Fish attempt record, no damagedLessons).
+  const env = nativeEnv()
+  env.faults.decodeFails = (uri) => uri.startsWith(uploads)
+  const deferredRes = (await restore(env, olderUnfinishedBackup))!
+  assert.deepEqual([deferredRes.deferred, deferredRes.unfinished], [2, 0], 'Unfinished Draw again defers when photo decodability is unknown')
+  assert.deepEqual(await list(env), [], 'No Fish drawings written while deferred')
+  const progressAfterDefer = JSON.parse(env.kv.get(learningProgressKey)!)
+  assert.deepEqual(progressAfterDefer.stepByLessonId, { 'simple/cat': 2 },
+    'Deferred lesson step must stay out of stepByLessonId even when local device has no drawings for that lesson')
+
+  // Clean retry settles identically to a single clean restore on an empty device.
+  env.faults.decodeFails = undefined
+  const clean = nativeEnv()
+  await restore(clean, olderUnfinishedBackup)
+  const retryRes = (await restore(env, olderUnfinishedBackup))!
+  assert.equal(retryRes.deferred, undefined)
+  assert.deepEqual((await list(env)).map(({ sessionId }) => sessionId).sort(), (await list(clean)).map(({ sessionId }) => sessionId).sort())
+  assert.deepEqual(JSON.parse(env.kv.get(learningProgressKey)!).stepByLessonId, JSON.parse(clean.kv.get(learningProgressKey)!).stepByLessonId)
 })
 
 await test('PR #192 round 4 finding 5: persistent decoder rejection on ordinary drawings does not promise retry will finish', async () => {

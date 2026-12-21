@@ -153,6 +153,7 @@ struct PaperReviewChecks {
     cropStopsAtOnce()
     takeZeroesTheCameraBuffer()
     edgesKeepThePageProportions()
+    postcardRequiresDrawnApprovedCrop()
     print("✓ paper review ledger, vault, core, crop isolation and cancelling, wiping and bridge payloads")
   }
 
@@ -163,7 +164,7 @@ struct PaperReviewChecks {
   /// What the views do: ask for the page, make the crop it hands out (here, with `make`), then show every part.
   @discardableResult
   fileprivate static func showPreview(_ vault: inout TraceBuddyPaperVault<Frame>, _ id: String, revision: Int, version: String,
-                          make: () -> Frame?, parts: [TraceBuddyPaperPart] = TraceBuddyPaperPart.allCases) -> Bool {
+                          make: () -> Frame?, parts: [TraceBuddyPaperPart] = TraceBuddyPaperPart.cropParts) -> Bool {
     let asked = vault.present(viewer(0), id: id, part: "page", revision: revision, visible: true)
     guard asked.state == "waiting", let job = asked.crop else { return false }
     job.ticket.deliver(make())
@@ -173,6 +174,24 @@ struct PaperReviewChecks {
       guard shown.state == "showing", shown.preview == version else { return false }
     }
     return true
+  }
+
+  static func postcardRequiresDrawnApprovedCrop() {
+    var vault = TraceBuddyPaperVault<Frame>(appActive: true)
+    let quad = TraceBuddyPaperQuad(corners)!
+    _ = vault.begin(id: "paper", source: .existing)
+    expect(vault.deposit("paper", from: .existing, frame: Frame()), "load existing review without camera")
+    expect(vault.setCrop("paper", revision: 1, quad: quad), "set page")
+    let page = Frame()
+    expect(showPreview(&vault, "paper", revision: 1, version: "page", make: { page }), "draw edges")
+    expect(vault.present(viewer(5), id: "paper", part: "postcard", revision: 1, visible: true).state == "missing", "before approval the final still cannot draw")
+    expect(vault.confirm("paper", revision: 1, quad: quad, version: "page"), "approve exactly this page")
+    expect(vault.postcard("paper", revision: 1, version: "page") == nil, "the final part must draw")
+    expect(vault.present(viewer(5), id: "paper", part: "postcard", revision: 1, visible: true).pixels === page, "the final still draws the exact page")
+    expect(vault.postcard("paper", revision: 1, version: "changed") == nil, "deny a changed result")
+    expect(vault.postcard("paper", revision: 1, version: "page") === page, "accept the displayed version")
+    _ = vault.present(viewer(5), id: "paper", part: "postcard", revision: 1, visible: false)
+    expect(vault.postcard("paper", revision: 1, version: "page") == nil, "leaving revokes the final presentation")
   }
 
   // 6. Every exit wipes every bitmap: the photo, a refused late photo, each preview and a crop still being made.
@@ -669,7 +688,7 @@ struct PaperReviewChecks {
           let drawn = (place.contents.width * page.width) / (place.contents.height * page.height)
           expect(abs(place.frame.width / place.frame.height - drawn) < drawn * 1e-6, "\(part) of \(page) in \(view.size) keeps its proportions")
           expect(view.insetBy(dx: -0.01, dy: -0.01).contains(place.frame), "\(part) of \(page) stays in \(view.size)")
-          expect(place.contents.width <= 1 && place.contents.height <= 1 && (part == .page || min(place.contents.width, place.contents.height) <= 0.5),
+          expect(place.contents.width <= 1 && place.contents.height <= 1 && (part == .page || part == .postcard || min(place.contents.width, place.contents.height) <= 0.5),
                  "\(part) of \(page) shows at most half the page")
         }
       }

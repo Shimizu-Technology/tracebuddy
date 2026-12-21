@@ -12,6 +12,7 @@ import Foundation
 enum TraceBuddyPaperSource: String {
   case camera
   case synthetic
+  case existing
 }
 
 /// Why a request ended, as JavaScript reads it (paperReviewContract.ts readEnded).
@@ -165,7 +166,10 @@ protocol TraceBuddyWipeable: AnyObject {
 /// The parts of the page-only preview that must all be drawn, from one preview version, before the crop can be
 /// confirmed (TraceBuddyPaperVault.confirm says what drawn guarantees).
 enum TraceBuddyPaperPart: String, CaseIterable {
+  case postcard
   case page, top, right, bottom, left
+
+  static let cropParts: [Self] = [.page, .top, .right, .bottom, .left]
 }
 
 /// One crop made off the main thread, from start to the moment the vault takes its page. The vault cancels it the
@@ -399,6 +403,7 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
     guard !id.isEmpty, ledger.isCurrent(id) else { hide(viewer); return shown("missing") }
     // Revision 0 is "not set yet": props arrive one at a time.
     guard revision > 0 else { hide(viewer); return shown("waiting") }
+    if part == .postcard && confirmed(id) != revision { hide(viewer); return shown("missing") }
     if let current = preview, current.id == id, current.revision == revision {
       hide(viewer)
       preview?.shown[part] = viewer
@@ -435,8 +440,15 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
   /// drawn from that version (see the type's note: mounted and drawn, not necessarily scrolled into view).
   mutating func confirm(_ id: String, revision: Int, quad: TraceBuddyPaperQuad, version: String) -> Bool {
     guard let current = preview, current.id == id, current.revision == revision, current.version == version,
-          Set(current.shown.keys) == Set(TraceBuddyPaperPart.allCases) else { return false }
+          Set(current.shown.keys).isSuperset(of: TraceBuddyPaperPart.allCases.filter { $0 != .postcard }) else { return false }
     return ledger.confirm(id, revision: revision, quad: quad)
+  }
+
+  func postcard(_ id: String, revision: Int, version: String) -> Frame? {
+    guard appActive, confirmed(id) == revision, let preview,
+          preview.id == id, preview.revision == revision, preview.version == version,
+          preview.shown[.postcard] != nil else { return nil }
+    return preview.pixels
   }
 
   func confirmed(_ id: String) -> Int? { ledger.confirmed(id) }

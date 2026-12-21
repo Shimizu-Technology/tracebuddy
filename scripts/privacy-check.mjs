@@ -137,17 +137,31 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
     [privacyDoc.includes("tries to remove that photo's private file") && privacyDoc.includes('the file can stay on the device'), 'promises a restore always removes an unused photo file'],
     // A skipped restore skips only that drawing (drawingBackupModel.ts).
     [privacyDoc.includes('Other drawings in the backup can still restore'), 'implies one skipped drawing stops the whole restore'],
-    [privacyDoc.includes('The reef keeps the child’s marks for up to two drawings on the device, along with a guide reference or a small inline guide.')
-      && privacyDoc.includes('The reef record contains no photos.'), 'misstates what the reef stores on the device'],
+    [privacyDoc.includes('The reef has two places for saved drawings and approved paper postcards.')
+      && privacyDoc.includes('The camera frame and unapproved previews stay in native memory.')
+      && privacyDoc.includes('The saved postcard has no camera metadata, GPS, embedded thumbnail or pixels from outside the crop.'),
+      'misstates what the reef stores on the device'],
+    [privacyDoc.includes('Each postcard is stored in its own PNG file.')
+      && privacyDoc.includes('The reef record holds its ID and checksum.'), 'misstates what the postcard files and reef record hold'],
+    [privacyDoc.includes('The grown-up checks the crop and separately confirms the exact postcard shown.')
+      && privacyDoc.includes('Making or removing a postcard leaves the original in My drawings alone.'), 'omits the final approval or original photo protection'],
+    [privacyDoc.includes('Clear all and Delete all erase the reef, its postcards and their Recently Deleted copies, even when both reef flags are off.')
+      && privacyDoc.includes('TraceBuddy drawing backups omit postcards and their recovery copies.')
+      && privacyDoc.includes('An approved postcard may be included in a device backup.')
+      && privacyDoc.includes('Older TraceBuddy builds refuse the newer reef record.'), 'misstates postcard clear, backups or rollback'],
+    [privacyDoc.includes('Replacing or removing one moves it to Recently Deleted.')
+      && privacyDoc.includes('keeps any displaced standalone postcard in Recently Deleted.'), 'omits visible postcard recovery'],
     [privacyDoc.includes('It also removes the drawing’s fish and its saved marks from the reef.'), 'omits permanent removal of the reef fish and its marks'],
     [privacyDoc.includes('A deleted drawing’s fish stays hidden and its marks can stay in the reef record until the drawing is restored, removed for good, or cleared.')
       && privacyDoc.includes('Reusing the fish’s place also removes those marks.'), 'misstates when hidden reef marks are kept and removed'],
     // Photo-only Start over is a 2.0 case; 1.x disables Clear drawing there (App.tsx).
     [privacyDoc.includes('In the 2.0 interface, Start over on a page that only has a chosen photo'), 'puts photo-only Start over under both native interfaces'],
+    // Pending restore receipt persistence (#185): counts and fixed status messages only, cleared on close, replacement or Clear all.
+    [privacyDoc.includes('After a restore, the native app keeps a short summary of the result (counts and fixed status messages, no drawing names or photos) until a grown-up closes it, starts another backup or restore, or uses Clear all.'), 'omits or misstates the persisted restore summary'],
   ]
   for (const [ok, message] of doc) if (!ok) failures.push(`docs/PRIVACY.md ${message}`)
   const kitClaims = [
-    [kit.includes('the reef record stays on the device and holds the child’s marks with a guide reference or a small inline guide. It contains no photos. Clear all removes the reef record.'),
+    [kit.includes('the reef stays on the device. It can hold screen drawings and, if the paper trial is enabled, postcards a grown-up approved. Clear all removes the reef and its Recently Deleted postcards.'),
       'misstates what the reef stores or what Clear all removes'],
     [kit.includes('Ask for each recorded drawing in turn') && kit.includes('R2 passes only if every recorded drawing was found'), 'R2 checks only one play-time drawing'],
     [kit.includes('If any checked drawing was not found, R2 fails, even if others were not checked'), 'an observed R2 failure can be recorded as not run'],

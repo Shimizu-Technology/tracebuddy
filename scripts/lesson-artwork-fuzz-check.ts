@@ -180,7 +180,7 @@ type Outcome = {
   /** The drawings in the file a restore read. If it finished an earlier Delete all first, it can bring deleted ones back. */
   inBackup?: SavedPracticeSession[]
 }
-const totals = { steps: 0, restores: 0, conflicts: 0, faults: 0, learnBlocked: 0, deletedAll: 0, deleteAllStopped: 0, deleteAllNotRecorded: 0, deleteAllUnread: 0, drawnBeforeDeleteAll: 0, keptThroughDeleteAll: 0, recentlyDeleted: 0, recovered: 0, copied: 0, recoveredThrough: 0, placeTaken: 0, leftOut: 0, keptUnread: 0 }
+const totals = { steps: 0, restores: 0, deferred: 0, conflicts: 0, faults: 0, learnBlocked: 0, deletedAll: 0, deleteAllStopped: 0, deleteAllNotRecorded: 0, deleteAllUnread: 0, drawnBeforeDeleteAll: 0, keptThroughDeleteAll: 0, recentlyDeleted: 0, recovered: 0, copied: 0, recoveredThrough: 0, placeTaken: 0, leftOut: 0, keptUnread: 0 }
 
 const at = <T>(list: readonly T[], pick: number) => list[Math.floor(pick * list.length)] as T | undefined
 const copyOf = ({ kv, files }: { kv: Map<string, string>; files: Map<string, string> }) => nativeEnv({ kv: new Map(kv), files: copyFiles(files) })
@@ -543,6 +543,7 @@ async function run(steps: readonly Step[], trace?: (line: string) => void) {
         takes(staleFallback)
       }
       totals.restores += 1
+      if (result.deferred) totals.deferred += 1
       assert.equal(result.recentlyDeleted ?? 0, outcome.inBackup.filter(isDeleted).length, 'the restore says what it left out')
       totals.leftOut += result.recentlyDeleted ?? 0
       if (result.conflicts) totals.conflicts += 1
@@ -734,7 +735,10 @@ function makeSteps(seed: number): Step[] {
   while (steps.length < length) {
     const kind = at(bag, random())!
     const faulty = random() < 0.22 && kind !== 'tear' && kind !== 'mend' && kind !== 'clock' && !kind.startsWith('older')
-    const fault = faulty ? { kind: at(['stop', 'stop', 'one', 'full', 'lost', 'read slot', 'read archive', 'read photo', 'decode photo', 'look'] as const, random())!, at: 1 + Math.floor(random() * random() * 24) } : undefined
+    const faultKinds = kind.startsWith('restore')
+      ? ['stop', 'stop', 'stop', 'one', 'full', 'lost', 'read slot', 'read archive', 'read photo', 'read photo', 'read photo', 'decode photo', 'decode photo', 'decode photo', 'look'] as const
+      : ['stop', 'stop', 'one', 'full', 'lost', 'read slot', 'read archive', 'read photo', 'decode photo', 'look'] as const
+    const fault = faulty ? { kind: at(faultKinds, random())!, at: 1 + Math.floor(random() * random() * 24) } : undefined
     const device = random() < 0.5 ? 0 : 1
     steps.push(step(kind, device, fault))
     // An older app that finds a restore unfinished is rare, and the hardest to get right.
@@ -767,6 +771,31 @@ function makeSteps(seed: number): Step[] {
       steps.push(extra(at(['recover', 'recover through', 'restore', 'restore twice', 'again', 'delete', 'draw'] as const, recovery())!, stops()))
     }
     steps.push(extra('recover through', stops()), extra('restore'))
+  }
+  // From numbers of its own again: photo stickers on both devices, then restores under read and decode faults (#200).
+  const photoFault = randomNumbers(seed ^ 0x7a3c9e11)
+  if (photoFault() < 0.4) {
+    const on = photoFault() < 0.5 ? 0 : 1
+    const other = on ? 0 : 1
+    const extra = (kind: Kind, device: 0 | 1 = on, fault?: Fault): Step => ({ kind, device, pick: photoFault(), ...(fault ? { fault } : {}) })
+    const fault = (): Fault => ({ kind: at(['read photo', 'decode photo'] as const, photoFault())!, at: 1 + Math.floor(photoFault() * 6) })
+    const latestOn = (device: 0 | 1, injected?: Fault): Step => ({ ...extra('restore', device, injected), pick: 0 })
+    steps.push(extra('draw', on), extra('photo', on), extra(photoFault() < 0.25 ? 'older back up' : 'back up', on), latestOn(other))
+    const branch = photoFault()
+    if (branch < 0.4) {
+      // Same attempt edited on both devices with a photo sticker, then restored under a read/decode fault.
+      steps.push(extra(photoFault() < 0.5 ? 'draw' : 'photo', on), extra(photoFault() < 0.5 ? 'photo' : 'draw', other),
+        extra('back up', on), latestOn(other, fault()))
+    } else if (branch < 0.75) {
+      // Unrelated newer attempt with a photo sticker taking over a local photo lesson under a read/decode fault.
+      steps.push(extra('finish', on), extra('again', on), extra('draw', on), extra('photo', on),
+        extra(photoFault() < 0.35 ? 'older back up' : 'back up', on), latestOn(other, fault()))
+    } else {
+      // Archive with a photo sticker updated on one device and restored under a read/decode fault.
+      steps.push(extra('finish', on), extra('again', on), extra('photo on archive', on),
+        extra('back up', on), latestOn(other), extra('photo on archive', other), extra('back up', other), latestOn(on, fault()))
+    }
+    if (photoFault() < 0.5) steps.push(latestOn(other))
   }
   return steps
 }
