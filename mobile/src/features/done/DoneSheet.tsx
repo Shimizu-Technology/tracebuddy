@@ -304,7 +304,7 @@ function Keepsake({ initial }: { initial: SavedPracticeSession }) {
               <Button label="Draw another" variant="primary" haptic onPress={() => router.dismissTo('/')} style={styles.action} disabled={stamping} />
             </View>
 
-            {!stampsDisabled && <SendToReefButton saved={session} disabled={stamping || saving} />}
+            {!stampsDisabled && <SendToReefButton saved={session} reduceMotion={reduceMotion} disabled={stamping || saving} />}
 
             <View style={styles.exportSection}>
               <PhotoSaveButton ref={returnFocus} hold={photoSaveHold} busy={saving} disabled={stamping} style={styles.secondaryExport} />

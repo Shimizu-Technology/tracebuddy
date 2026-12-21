@@ -680,7 +680,7 @@ function mountDoneSheet(options: {
 await check('DoneSheet places the optional reef action below the confirmed save and drawing choices', async () => {
   const saved = { ...blank(), sessionId: 'reef-done' }
   const read = deferred<SavedPracticeSession>()
-  const sheet = mountDoneSheet({ sessionId: saved.sessionId, reefEnabled: true, readDrawing: () => read.promise })
+  const sheet = mountDoneSheet({ sessionId: saved.sessionId, reefEnabled: true, reduceMotion: true, readDrawing: () => read.promise })
   assert.ok(!walkTree(sheet.renderShell()).some((node) => node.type === 'SendToReefButton'))
   read.resolve(saved)
   await settle(10)
@@ -690,6 +690,7 @@ await check('DoneSheet places the optional reef action below the confirmed save 
   const another = nodes.findIndex((node) => node.props.label === 'Draw another')
   const reef = nodes.findIndex((node) => node.type === 'SendToReefButton')
   assert.ok(confirmation >= 0 && confirmation < keep && keep < another && another < reef, 'reef follows the save and both drawing choices')
+  assert.equal(nodes[reef].props.reduceMotion, true, 'the reef action uses the drawing sheet’s motion setting')
   assert.deepEqual(sheet.navigated, [], 'save never opens the reef')
   sheet.unmount()
 })

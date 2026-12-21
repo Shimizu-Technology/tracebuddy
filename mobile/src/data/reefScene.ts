@@ -28,9 +28,14 @@ export async function readReefScene(): Promise<Scene> {
   try {
     const scene = parseScene(await readLocalSetting(reefSceneKey))
     if (!scene.slots.some((friend) => friend?.recoveryKey)) return scene
-    // A drawing may have landed just before the app stopped. Finish that recovery before showing its reef place.
-    await previousWorkStorage.queuePreviousWorkWrite(previousWorkStorage.settleLibraryInQueue)
-    return parseScene(await readLocalSetting(reefSceneKey))
+    return await previousWorkStorage.queuePreviousWorkWrite(async () => {
+      try {
+        await previousWorkStorage.reconcileReefInQueue()
+      } catch {
+        return { ...parseScene(await readLocalSettingInQueue(reefSceneKey)), unreadable: true }
+      }
+      return parseScene(await readLocalSettingInQueue(reefSceneKey))
+    })
   } catch {
     return { slots: emptySlots, unreadable: true }
   }

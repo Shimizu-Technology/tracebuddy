@@ -160,6 +160,9 @@ export default function ReefScreen() {
       }
 
       if (!mayShowScene()) return
+      if (unreadable && stored.some((friend) => friend?.recoveryKey)) {
+        return setView({ kind: 'scene', drawings, occupied, unreadable })
+      }
       let expected = stored
       if (noticesChanged) {
         // If settings are unavailable, keep the reef usable and try the notice on the next visit.

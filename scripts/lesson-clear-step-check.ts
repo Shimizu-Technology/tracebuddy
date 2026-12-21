@@ -84,7 +84,7 @@ const playerDeclarations = [
 ].map(functionNamed).join('\n')
 
 await test('the lesson finish shows where the drawing is saved with the reef on and off', () => {
-  type Element = { type: string; props: { children?: unknown; label?: string } }
+  type Element = { type: string; props: { children?: unknown; label?: string; reduceMotion?: boolean } }
   const react = { createElement: (type: string, props: object, ...children: unknown[]) => ({ type, props: { ...props, children } }) }
   const session = newDrawing(lessonSourceFor(fish))
   const props = { lesson: fish, session, reduceMotion: true, busy: false, color() {}, again() {}, more() {} }
@@ -98,7 +98,9 @@ await test('the lesson finish shows where the drawing is saved with the reef on 
     assert.ok(tree.some(({ type, props }) =>
       type === 'Text' && (props.children as unknown[]).includes('Saved to My drawings')))
     const actions = tree.at(-1)!.props.children as (Element | false)[]
-    assert.equal(actions.some((action) => action && action.type === 'SendToReefButton'), reefEnabled)
+    const send = actions.find((action) => action && action.type === 'SendToReefButton')
+    assert.equal(Boolean(send), reefEnabled)
+    if (send) assert.equal(send.props.reduceMotion, true, 'the reef action uses the lesson finish’s motion setting')
   }
 })
 

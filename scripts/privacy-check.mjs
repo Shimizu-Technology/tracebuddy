@@ -139,6 +139,9 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
     [privacyDoc.includes('Other drawings in the backup can still restore'), 'implies one skipped drawing stops the whole restore'],
     [privacyDoc.includes('The reef keeps the child’s marks for up to two drawings on the device, along with a guide reference or a small inline guide.')
       && privacyDoc.includes('The reef record contains no photos.'), 'misstates what the reef stores on the device'],
+    [privacyDoc.includes('It also removes the drawing’s fish and its saved marks from the reef.'), 'omits permanent removal of the reef fish and its marks'],
+    [privacyDoc.includes('A deleted drawing’s fish stays hidden and its marks can stay in the reef record until the drawing is restored, removed for good, or cleared.')
+      && privacyDoc.includes('Reusing the fish’s place also removes those marks.'), 'misstates when hidden reef marks are kept and removed'],
     // Photo-only Start over is a 2.0 case; 1.x disables Clear drawing there (App.tsx).
     [privacyDoc.includes('In the 2.0 interface, Start over on a page that only has a chosen photo'), 'puts photo-only Start over under both native interfaces'],
   ]

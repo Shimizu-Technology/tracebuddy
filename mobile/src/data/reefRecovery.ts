@@ -1,4 +1,5 @@
 import type { SavedPracticeSession } from '../../practiceStorageModel'
+import { recentlyDeletedPrefix } from './libraryReplay'
 import { matchesReefSource, parseScene, reefSlotIndexes, resolveReefArchive, sameReefDrawing, serializeReefScene, sourceForReefDrawing } from './reefSceneRecord'
 import type { ReefFriend, ReefSource } from './reefSceneRecord'
 import { reefSceneKey } from './storageKeys'
@@ -18,9 +19,13 @@ export function createReefRecovery(
 ) {
   const identify = (drawing: SavedPracticeSession, id = drawing.sessionId) => sourceForReefDrawing(drawing, id, signature)
   const sameKey = (a: string, b: string) => a.replace(/\.again\.json$/, '.json') === b.replace(/\.again\.json$/, '.json')
+  const keyFor = (source: ReefSource) => `${recentlyDeletedPrefix}${source.revision}.json`
 
   async function belongsTo(source: ReefSource, drawing: SavedPracticeSession, purging: boolean) {
-    if (source.sessionId === drawing.sessionId) return !source.sessionId.startsWith('lesson:') || source.createdAt === drawing.createdAt
+    if (source.sessionId === drawing.sessionId) {
+      if (source.sessionId.startsWith('lesson:')) return source.createdAt === drawing.createdAt
+      return !purging || matchesReefSource(source, identify(drawing))
+    }
     if (!source.sessionId.startsWith('lesson:') || !sameReefDrawing(source, drawing)) return false
     if ((await readDrawing(source.sessionId))?.createdAt === source.createdAt) return false
     const archive = await resolveReefArchive(source, await listIds(), readDrawing, identify)
@@ -40,11 +45,22 @@ export function createReefRecovery(
     const next: [ReefFriend | null, ReefFriend | null] = [...slots]
     for (const slot of reefSlotIndexes) {
       const friend = slots[slot]
-      if (friend) next[slot] = await update(friend, slots[1 - slot])
+      if (friend) next[slot] = await update(friend, next[1 - slot])
     }
     if (next[0] === slots[0] && next[1] === slots[1]) return
     await storage.setItem(reefSceneKey, serializeReefScene(next))
     return () => storage.setItem(reefSceneKey, raw)
+  }
+
+  function restoredFriend(friend: ReefFriend, other: ReefFriend | null, drawing: SavedPracticeSession) {
+    const { sessionId, createdAt, updatedAt, revision, snapshot } = friend
+    const active = { sessionId, createdAt, updatedAt, revision, snapshot }
+    if (other && !other.recoveryKey && sameReefDrawing(other, drawing)) return null
+    const source = identify(drawing)
+    if (sessionId === source.sessionId) return { ...active, noticed: source.revision }
+    // A recovered copy has a new ID and edit time. A v1 reference can follow only if its sent drawing still matches.
+    if (snapshot || matchesReefSource(active, identify({ ...drawing, updatedAt }, sessionId))) return { ...source, snapshot }
+    return { ...active, noticed: identify(drawing, sessionId).revision }
   }
 
   return {
@@ -55,14 +71,28 @@ export function createReefRecovery(
     async restore(key: string, drawing: SavedPracticeSession) {
       await changeSlot(async (friend, other) => {
         if (!friend.recoveryKey || !sameKey(friend.recoveryKey, key)) return friend
-        const { sessionId, createdAt, updatedAt, revision, snapshot } = friend
-        const active = { sessionId, createdAt, updatedAt, revision, snapshot }
-        if (other && !other.recoveryKey && sameReefDrawing(other, drawing)) return null
-        const source = identify(drawing)
-        if (sessionId === source.sessionId) return { ...active, noticed: source.revision }
-        // A recovered copy has a new ID and edit time. A v1 reference can follow only if its sent drawing still matches.
-        if (snapshot || matchesReefSource(active, identify({ ...drawing, updatedAt }, sessionId))) return { ...source, snapshot }
-        return { ...active, noticed: identify(drawing, active.sessionId).revision }
+        return restoredFriend(friend, other, drawing)
+      })
+    },
+    /** An older build may return or remove the drawing without touching its hidden reef slot. */
+    async reconcile(readRecoveryKeys: () => Promise<string[]>, readDrawings: () => Promise<SavedPracticeSession[]>) {
+      let keys: string[] | undefined
+      let gallery: SavedPracticeSession[] | undefined
+      await changeSlot(async (friend, other) => {
+        const key = friend.recoveryKey
+        if (!key) return friend
+        keys ??= await readRecoveryKeys()
+        if (keys.some((kept) => sameKey(kept, key))) return friend
+
+        gallery ??= await readDrawings()
+        const candidates = gallery.filter((drawing) => drawing.createdAt === friend.createdAt && sameReefDrawing(friend, drawing))
+        if (!candidates.length) return null
+        const restored = candidates.filter((drawing) =>
+          sameKey(keyFor(identify(drawing)), key)
+          || (drawing.sessionId !== friend.sessionId
+            && (sameKey(keyFor(identify(drawing, friend.sessionId)), key)
+              || sameKey(keyFor(identify({ ...drawing, updatedAt: friend.updatedAt }, friend.sessionId)), key))))
+        return restored.length === 1 ? restoredFriend(friend, other, restored[0]) : friend
       })
     },
     async purge(item: RecoveryItem) {
