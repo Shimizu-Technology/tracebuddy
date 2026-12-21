@@ -10,7 +10,7 @@ import { createDrawingRecords, drawingRecordFolder } from './drawingRecords'
 import { createDrawingToolPreference } from './drawingToolPreferences'
 import { createArtFavoritePreference } from './favoritePreference'
 import { createLibraryReplayStore, LibraryReplayRepairError, libraryReplayFolder } from './libraryReplay'
-import { localWorkAllowed } from './localClearAdmission'
+import { localWorkAllowed, notifyLocalClearDeleting } from './localClearAdmission'
 import { drawingImageFolders, drawingImagePath, rebasePracticeImageUri } from './practiceSource'
 import { createPreviousWorkStorage } from './previousWork'
 import type { DeletedPhotoFiles } from './recentlyDeleted'
@@ -113,21 +113,17 @@ async function clearPrivateCachesInQueue() {
     if ((await cacheEntries(cache)).some(owned)) throw new Error('Some private cache files could not be removed')
   }
   await clearNativeTemporaryFiles()
-  if (Platform.OS === 'ios' || Platform.OS === 'android') {
-    const diskCleared = await Image.clearDiskCache()
-    const memoryCleared = await Image.clearMemoryCache()
-    if (!diskCleared || !memoryCleared) throw new Error('Image caches could not be cleared')
+  if (Platform.OS !== 'ios' && Platform.OS !== 'android') return false
 
-    if (cache) {
-      const diskCache = cache + (Platform.OS === 'ios' ? 'com.hackemist.SDImageCache/' : 'image_manager_disk_cache/')
-      const entries = await cacheEntries(diskCache)
-      // SDWebImage can leave its empty default namespace in place after clearing.
-      const empty = Platform.OS === 'ios' && entries.length === 1 && entries[0] === 'default'
-        ? (await cacheEntries(diskCache + 'default/')).length === 0
-        : entries.length === 0
-      if (!empty) throw new Error('Image disk cache is not empty')
-    }
+  const diskDirectory = Platform.OS === 'ios' ? 'com.hackemist.SDImageCache/default/' : 'image_manager_disk_cache/'
+  async function clearImageCache() {
+    const diskCleared = await Image.clearDiskCache().catch(() => false)
+    const memoryCleared = await Image.clearMemoryCache().catch(() => false)
+    return diskCleared && memoryCleared && (!cache || (await cacheEntries(cache + diskDirectory)).length === 0)
   }
+  // Give a transient failure one more try. Old previews are never read back into the cleared library.
+  if (await clearImageCache().catch(() => false)) return false
+  return !await clearImageCache().catch(() => false)
 }
 
 /**
@@ -148,8 +144,8 @@ async function clearLocalSettingsInQueue(kept: readonly string[]) {
  * are left in it. While a drawing that stays can't be read, its images aren't known, so the clear holds before this.
  */
 async function clearStoredImagesInQueue(kept: readonly string[]) {
-  await clearPrivateCachesInQueue()
-  if (!FileSystem.documentDirectory) return
+  const cachesLeft = await clearPrivateCachesInQueue()
+  if (!FileSystem.documentDirectory) return cachesLeft
   const uris = new Set(kept.map((uri) => rebasePracticeImageUri(uri, FileSystem.documentDirectory)))
   for (const folder of drawingImageFolders) {
     const directory = `${FileSystem.documentDirectory}${folder}/`
@@ -164,6 +160,7 @@ async function clearStoredImagesInQueue(kept: readonly string[]) {
       if ((await info()).exists) throw new Error('Stored images could not be removed')
     }
   }
+  return cachesLeft
 }
 
 const stagedPhoto = replayDirectory && `${replayDirectory}staging/recently-deleted-photo/photo.pending`
@@ -192,6 +189,7 @@ const photoFiles: DeletedPhotoFiles | undefined = FileSystem.documentDirectory &
 
 export const previousWorkStorage = createPreviousWorkStorage(AsyncStorage, files, libraryReplay, {
   allowNewWork: localWorkAllowed,
+  onClearDeleting: notifyLocalClearDeleting,
   clearSettingsInQueue: clearLocalSettingsInQueue,
   clearImagesInQueue: clearStoredImagesInQueue,
   photoFiles,

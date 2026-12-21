@@ -116,13 +116,17 @@ export type LeaseStatus = 'current' | 'changed' | 'deleted'
 
 type PreviousWorkIO = Pick<typeof AsyncStorage, 'getAllKeys' | 'getItem' | 'setItem' | 'removeItem'>
 
+export type ClearLeftovers = { repairLeft: boolean; cachesLeft: boolean }
+
 export type PreviousWorkOptions = {
   /** The native app closes new admissions while a grown-up clear owns the queue. */
   allowNewWork?: () => boolean
+  /** Called in the clear turn after marker verification and before deletion. */
+  onClearDeleting?: () => void
   /** Local settings Clear all also removes except `kept`, verified. Runs only once the clear is durably confirmed. */
   clearSettingsInQueue?: (kept: readonly string[]) => Promise<void>
-  /** Stored drawing images Clear all also removes except `kept`, verified absent before the marker retires. */
-  clearImagesInQueue?: (kept: readonly string[]) => Promise<void>
+  /** Verifies stored drawing images are gone except `kept`. Returns whether image caches could not be cleared. */
+  clearImagesInQueue?: (kept: readonly string[]) => Promise<boolean>
   /** The stored photos, so Recently Deleted can keep a copy of each one it needs. */
   photoFiles?: DeletedPhotoFiles
 }
@@ -423,20 +427,21 @@ export function createPreviousWorkStorage(
    * Settings and library data, then an independent check that all of it is gone. The marker is retired last. `scope` is
    * what the verified markers cover. Null is everything: an old marker without a set, or one that this very turn recorded.
    */
-  async function finishClearInQueue(scope: ClearScope | null) {
+  async function finishClearInQueue(scope: ClearScope | null): Promise<ClearLeftovers> {
     const { names, lessonIds, images } = scope ? await readDrawnSinceInQueue(scope) : nothingDrawnSince
     const clearSettings = async () => options.clearSettingsInQueue?.(await keepLessonStepsInQueue(lessonIds))
+    options.onClearDeleting?.()
     // Keeping a lesson's step is a write, which a full device refuses until the covered drawings and photos are gone.
     if (lessonIds.size === 0) await clearSettings()
     const repairLeft = await clearLibraryDataInQueue(names)
-    await options.clearImagesInQueue?.(images)
+    const cachesLeft = await options.clearImagesInQueue?.(images) ?? false
     if (lessonIds.size > 0) await clearSettings()
     if ((await storage.getAllKeys()).some((key) => isLibraryKey(key) && !names.has(key))
       || (await files?.listOwnedFiles() ?? []).some((name) => !names.has(name))) {
       throw new Error('Some library data could not be removed')
     }
     await replay?.endClear()
-    return repairLeft
+    return { repairLeft, cachesLeft }
   }
 
   /**
@@ -472,9 +477,12 @@ export function createPreviousWorkStorage(
   }
 
   /** Startup/Retry must resolve the clear before routes that can show work or start transfers are mounted. */
-  async function finishPendingClearInQueue() {
+  async function finishPendingClearInQueue(): Promise<ClearLeftovers | null> {
     const state = await replay?.readClearMarker() ?? 'none'
-    if (state === 'none') return await replay?.sweepClearLeftovers() ?? false
+    if (state === 'none') {
+      await replay?.sweepClearLeftovers()
+      return null
+    }
     const { clear, scope } = await replay!.listPending()
     if (clear !== 'confirmed') throw new LibraryReplayRepairError('corrupt-clear-marker', 'An unfinished Clear all could not be read')
     return finishClearInQueue(scope)

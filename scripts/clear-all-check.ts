@@ -11,6 +11,7 @@ import * as legacyClear from '../mobile/src/data/legacyClearSession'
 import * as admission from '../mobile/src/data/localClearAdmission'
 import { newDrawing } from '../mobile/src/data/drawingSession'
 import { drawingRecordFileName } from '../mobile/src/data/drawingRecords'
+import * as drawingRestoreText from '../mobile/src/data/drawingRestoreText'
 import { drawingImageFolders } from '../mobile/src/data/practiceSource'
 import * as practiceSource from '../mobile/src/data/practiceSource'
 import { drawingPreferencesKey, learningProgressKey, legacyPracticeAutosavePrefix, localSettingKeys, reefSceneKey } from '../mobile/src/data/storageKeys'
@@ -19,9 +20,10 @@ import * as paperCopyIdentity from '../mobile/src/data/paperCopyIdentity'
 import * as exportRevision from '../mobile/src/features/photos/exportRevision'
 import * as photoSaveFlow from '../mobile/src/features/photos/photoSaveFlow'
 import type { PhotoStage } from '../mobile/src/features/photos/photoSaveFlow'
+import { theme } from '../mobile/src/ui/theme'
 import { NativeDouble } from './photo-approval-native-double'
-import { docs, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
-import { createHookRuntime, loadHookModule, tick } from './paper-hook-harness'
+import { backupJson, docs, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
+import { createHookRuntime, loadHookModule, stubbedModules, tick } from './paper-hook-harness'
 import { callback, moduleFunctions } from './app-callback-harness'
 
 type Env = ReturnType<typeof nativeEnv>
@@ -65,6 +67,31 @@ async function open(env: Env) {
   const app = loadClear(env)
   await app.runLocalClear('retry')
   return app
+}
+
+function mountClearLayout(env: Env) {
+  const app = loadClear(env)
+  const runtime = createHookRuntime()
+  const alerts: { title: string; detail: string }[] = []
+  let startup: ReturnType<typeof app.runLocalClear> | undefined
+  const { default: RootLayout } = loadHookModule<typeof import('../mobile/app/_layout')>('mobile/app/_layout.tsx', stubbedModules({
+    react: { ...runtime.React, useSyncExternalStore: (_subscribe: unknown, snapshot: typeof app.localClearState) => snapshot() },
+    'react/jsx-runtime': { jsx: () => null, jsxs: () => null },
+    'react-native': {
+      Alert: { alert: (title: string, detail: string) => alerts.push({ title, detail }) },
+      Platform: { OS: 'ios' }, StyleSheet: { create: (object: unknown) => object },
+      useWindowDimensions: () => ({ height: 844, fontScale: 1 }),
+    },
+    'expo-font': { useFonts: () => [true, null] },
+    'expo-router': { Stack: {}, SplashScreen: { preventAutoHideAsync: async () => undefined, hideAsync: async () => undefined } },
+    '../src/data/localClear': { ...app, runLocalClear: () => { startup = app.runLocalClear('retry'); return startup } },
+    '../src/data/legacyClearSession': legacyClear,
+    '../src/ui/theme': { theme },
+  }))
+  const render = () => runtime.render(RootLayout)
+  render()
+  assert.ok(startup)
+  return { app, alerts, render, startup }
 }
 
 function deferred() {
@@ -203,35 +230,42 @@ await test('startup ages out Android chooser sources but Clear all also verifies
   assert.deepEqual([...env.files.keys()], [cache + 'unrelated/sibling'])
 })
 
-await test('Clear all holds its marker until Expo Image clears memory and both native disk caches verify empty', async () => {
+await test('Clear all retries Expo Image once and reopens with a warning if a cache still cannot be verified', async () => {
   for (const [platform, cacheFile] of [
     ['ios', 'com.hackemist.SDImageCache/default/photo.jpg'],
     ['android', 'image_manager_disk_cache/photo.0'],
   ] as const) {
-    const env = nativeEnv({ kv: new Map(), files: new Map(), platform })
-    const photo = env.fileSystem.cacheDirectory + cacheFile
-    const app = await open(env)
-    env.faults.imageDiskClear = 'fails'
-    assert.equal((await app.runLocalClear('clear')).kind, 'failed', `${platform}: disk API failure even with an empty directory`)
-    assert.equal(app.localClearState().phase, 'held', platform)
-    assert.ok(env.files.has(marker), platform)
-    assert.deepEqual(env.cacheCalls, ['native-temporary', 'image-disk', 'image-memory'], platform)
-
-    env.files.set(photo, 'previously rendered child photo')
-    env.faults.imageDiskClear = 'leaves-files'
-    assert.equal((await app.runLocalClear('retry')).kind, 'failed', `${platform}: native success with files still present`)
-    assert.ok(env.files.has(marker) && env.files.has(photo), platform)
-
-    env.faults.imageDiskClear = undefined
-    env.faults.imageMemoryClearFails = true
-    assert.equal((await app.runLocalClear('retry')).kind, 'failed', `${platform}: memory cache failure`)
-    assert.ok(env.files.has(marker), platform)
-    assert.equal(env.files.has(photo), false, platform)
-
-    env.faults.imageMemoryClearFails = false
-    assert.equal((await app.runLocalClear('retry')).kind, 'complete', platform)
-    assert.equal(app.localClearState().phase, 'ready', platform)
-    assert.equal(env.files.has(marker), false, platform)
+    for (const fault of ['disk API', 'memory API', 'readback', 'transient readback'] as const) {
+      const label = `${platform}: ${fault}`
+      const env = nativeEnv({ kv: new Map(), files: new Map(), platform })
+      const photo = env.fileSystem.cacheDirectory + cacheFile
+      const drawingPhoto = `${docs}${practiceSource.practiceImageFolder}/saved.jpg`
+      const sibling = env.fileSystem.cacheDirectory + 'com.hackemist.SDImageCache/other-library/preview.jpg'
+      const { app, alerts, render, startup } = mountClearLayout(env)
+      await startup
+      await env.native.previousWorkStorage.savePreviousWorkSession(drawing, () => true)
+      env.files.set(drawingPhoto, 'saved photo')
+      if (platform === 'ios') env.files.set(sibling, 'other library preview')
+      if (fault.endsWith('readback')) env.files.set(photo, 'cached child photo')
+      env.faults.imageDiskClear = fault === 'disk API' ? 'fails' : fault.endsWith('readback') ? 'leaves-files' : undefined
+      env.faults.imageMemoryClearFails = fault === 'memory API'
+      const diskDirectory = photo.slice(0, photo.lastIndexOf('/') + 1)
+      env.faults.readGate = (uri) => {
+        if (uri === diskDirectory && fault === 'transient readback') env.faults.imageDiskClear = undefined
+        return undefined
+      }
+      const cachesLeft = fault !== 'transient readback'
+      assert.deepEqual(await app.runLocalClear('clear'), { kind: 'complete', repairLeft: false, cachesLeft }, label)
+      render()
+      assert.deepEqual(alerts, [{ title: 'Local work cleared', detail: cachesLeft ? legacyClear.photoCacheLeftMessage : 'Pick a picture to start again.' }], label)
+      assert.equal(app.localClearState().phase, 'ready', label)
+      assert.deepEqual(env.cacheCalls, ['native-temporary', 'image-disk', 'image-memory', 'image-disk', 'image-memory'], label)
+      assert.equal(env.files.has(marker), false, label)
+      assert.equal(env.files.has(drawingPhoto), false, label)
+      assert.equal(env.files.has(photo), fault === 'readback', label)
+      assert.equal(env.files.has(sibling), platform === 'ios', label)
+      assert.deepEqual(await env.native.previousWorkStorage.loadPreviousWorkSessions(), [], label)
+    }
   }
 })
 
@@ -249,6 +283,67 @@ await test('Clear all calls native temporary cleanup once per attempt and holds 
   assert.equal((await app.runLocalClear('retry')).kind, 'complete')
   assert.equal(calls().length, 2)
   assert.equal(env.files.has(marker), false)
+})
+
+await test('a slow committed restore keeps its receipt when Clear all cannot publish the marker', async () => {
+  for (const failToStart of [true, false]) {
+    const env = nativeEnv()
+    const app = await open(env)
+    const backup = env.backupModule(await backupJson({ drawings: [drawing] }))
+    const picked = await backup.pickDrawingBackup(admission.currentLocalWork())
+    assert.ok(picked)
+    const { restoreTransfer } = loadHookModule<typeof import('../mobile/src/features/transfers/backupTransfer')>(
+      'mobile/src/features/transfers/backupTransfer.ts', stubbedModules({
+        '../../data/drawingBackup': backup,
+        '../../data/drawingRestoreText': drawingRestoreText,
+      }))
+    let unsubscribe = () => {}
+    const { drawingBackupApproval: approval } = loadHookModule<typeof import('../mobile/src/features/transfers/useNativeTransfer')>(
+      'mobile/src/features/transfers/useNativeTransfer.tsx', stubbedModules({
+        'react-native': { AppState: { currentState: 'active' }, Platform: { OS: 'ios' } },
+        '../../../../shared/transferApproval': { TransferApproval },
+        '../../data/localClearAdmission': {
+          ...admission,
+          onLocalClear: (...args: Parameters<typeof admission.onLocalClear>) => {
+            unsubscribe = admission.onLocalClear(...args)
+            return unsubscribe
+          },
+        },
+      }))
+    const copying = deferred()
+    const resume = deferred()
+    env.faults.writeGate = (uri) => {
+      if (!uri.startsWith(recordRoot)) return
+      copying.resolve()
+      return resume.promise
+    }
+    approval.setScope('drawing backups')
+    assert.equal(approval.start(restoreTransfer(picked), 'drawing backups'), true)
+    const challenge = approval.snapshot()
+    assert.equal(challenge.step, 'challenge')
+    await approval.answer(challenge.id, challenge.question.answer)
+    const decision = approval.snapshot()
+    assert.equal(decision.step, 'decide')
+    const restore = approval.confirm(decision.id, decision.decision.item)
+    try {
+      await withinTurns(copying.promise, 'restore started writing')
+      assert.equal(approval.isRestoring(), true)
+      if (failToStart) env.faults.writeFails = (uri) => uri === replayRoot + 'clear.pending'
+      const clear = app.runLocalClear('clear')
+      assert.equal(env.files.has(marker), false)
+      resume.resolve()
+      await Promise.all([restore, clear])
+      assert.equal(app.localClearState().result, failToStart ? 'not-started' : 'cleared')
+      const shown = approval.snapshot()
+      assert.equal(shown.step, failToStart ? 'notice' : 'idle')
+      if (shown.step === 'notice') assert.deepEqual({ title: shown.title, detail: shown.detail }, { title: 'Restore complete', detail: 'Added 1 drawing.' })
+      assert.equal((await env.native.previousWorkStorage.loadPreviousWorkSessions()).length, failToStart ? 1 : 0)
+    } finally {
+      resume.resolve()
+      await restore
+      unsubscribe()
+    }
+  }
 })
 
 await test('storage admission refuses a new queue turn before the busy clear has even written its marker', async () => {
@@ -552,6 +647,28 @@ function stuckRepair(uri: string) {
   return uri === `${replayRoot}repair` || uri === repair || uri.startsWith(`${replayRoot}discarded-repair`)
 }
 
+await test('startup warns once after finishing a pending clear, and stays silent on subsequent launches', async () => {
+  const env = await seeded()
+  const interrupted = await open(env)
+  env.faults.removeFails = (uri) => stuckRepair(uri) || uri.startsWith(recordRoot)
+  assert.equal((await interrupted.runLocalClear('clear')).kind, 'failed')
+  assert.ok(env.files.has(marker))
+
+  for (const recovering of [true, false]) {
+    const restarted = nativeEnv(env)
+    restarted.faults.removeFails = stuckRepair
+    const { app, alerts, render, startup } = mountClearLayout(restarted)
+    await startup
+    render()
+    render()
+    assert.equal(app.localClearState().phase, 'ready')
+    assert.equal(app.localClearState().revision, 0)
+    assert.equal(restarted.files.has(marker), false)
+    assert.ok(restarted.files.has(`${replayRoot}discarded-repair/0/stuck.json`))
+    assert.deepEqual(alerts, recovering ? [{ title: 'Local work cleared', detail: legacyClear.repairFilesLeftMessage }] : [])
+  }
+})
+
 await test('stuck repair exits the live namespace and can never settle into a fresh library', async () => {
   for (const lostAcknowledgement of [false, true]) {
     const env = await seeded()
@@ -559,7 +676,7 @@ await test('stuck repair exits the live namespace and can never settle into a fr
     env.faults.removeFails = stuckRepair
     if (lostAcknowledgement) env.faults.moveLost = (to) => to.includes('/discarded-repair/')
     await app.runLocalClear('clear')
-    assert.equal(app.localClearState().result, 'repair-left')
+    assert.deepEqual(app.localClearState().leftovers, { repairLeft: true, cachesLeft: false })
     assert.deepEqual([...env.files.keys()], [`${replayRoot}discarded-repair/0/stuck.json`])
     const restarted = nativeEnv(env)
     restarted.faults.removeFails = stuckRepair
@@ -895,4 +1012,39 @@ await test('the picker discards a copy returned after Clear all and drops its so
   assert.ok(fresh && env.files.has(fresh.photo.uri))
   assert.equal(env.files.has(path), false)
   await fresh.release()
+
+  const discarding = deferred()
+  const finishDiscard = deferred()
+  env.faults.removeGate = (uri) => {
+    if (uri !== path) return
+    discarding.resolve()
+    return finishDiscard.promise
+  }
+  const duringDiscard = pickDrawingPhoto()
+  await withinTurns(discarding.promise, 'picker reached cache cleanup')
+  assert.ok([...env.files.keys()].some((uri) => uri.startsWith(`${docs}${practiceSource.practiceImageFolder}/`)))
+  assert.equal((await app.runLocalClear('clear')).kind, 'complete')
+  finishDiscard.resolve()
+  assert.equal(await duringDiscard, null)
+  assert.deepEqual([...env.files], [])
+})
+
+await test('all three Expo Image photo views opt out of disk caching', () => {
+  assert.match(readFileSync('mobile/src/features/picture/PictureArt.tsx', 'utf8'),
+    /<Image source=\{image\}[^>]*cachePolicy=\{picture\.uploadedImage \? 'memory' : 'disk'\}/)
+  for (const file of ['GuideLayer.tsx', 'PaperLockScreen.tsx']) {
+    assert.match(readFileSync(`mobile/src/features/paper/${file}`, 'utf8'),
+      /<Image source=\{\{ uri: picture\.uri \}\}[^>]*cachePolicy="memory"/, file)
+  }
+})
+
+await test('the device rehearsal gives retention and explicit cache removal separate seeded runs', () => {
+  const guide = readFileSync('docs/REAL_DEVICE_TESTING.md', 'utf8')
+  const retention = guide.split('\n').find((line) => line.includes('fresh chooser handoff'))
+  assert.match(retention ?? '', /without Clear all.*within one hour.*after the file is over one hour old/)
+  const clearing = guide.split('\n').find((line) => line.includes('Clear all with populated caches'))
+  for (const fixture of ['drawing-backup-*/', 'Print/', 'ImagePicker/', 'com.hackemist.SDImageCache/default/', 'image_manager_disk_cache/']) {
+    assert.ok(clearing?.includes(fixture), fixture)
+  }
+  assert.match(clearing ?? '', /Before clearing.*every fixture is present.*Run Clear all.*empty or absent/)
 })

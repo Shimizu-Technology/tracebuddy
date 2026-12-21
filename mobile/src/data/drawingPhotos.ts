@@ -66,11 +66,6 @@ export async function pickDrawingPhoto(): Promise<{ photo: UploadedImage; releas
         await FileSystem.copyAsync({ from: photo.uri, to: uri })
       })
     }
-    if (!isCurrent()) {
-      await release()
-      return null
-    }
-    return { photo: { uri, name: photoDrawingName, width: photo.width, height: photo.height }, release }
   } catch (error) {
     await release()
     if (!isCurrent()) return null
@@ -78,6 +73,11 @@ export async function pickDrawingPhoto(): Promise<{ photo: UploadedImage; releas
   } finally {
     await discardPickedPhoto(photo.uri)
   }
+  if (!isCurrent()) {
+    await release()
+    return null
+  }
+  return { photo: { uri, name: photoDrawingName, width: photo.width, height: photo.height }, release }
 }
 
 // Saving to Photos goes only through the grown-up decision and the native TraceBuddyActions gate

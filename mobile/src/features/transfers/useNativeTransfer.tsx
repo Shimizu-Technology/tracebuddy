@@ -38,7 +38,10 @@ const isAppActive = () => Platform.OS === 'web' || AppState.currentState === 'ac
 const canTransfer = () => isAppActive() && localWorkAllowed()
 // Back can unmount Grown-ups while its restore still owns the storage queues.
 export const drawingBackupApproval = new TransferApproval(canTransfer)
-onLocalClear(drawingBackupApproval.clear)
+onLocalClear(drawingBackupApproval.invalidate, {
+  deleting: drawingBackupApproval.clear,
+  reopened: () => drawingBackupApproval.resume(),
+})
 
 export function useNativeTransfer(scope: string | null, sharedApproval?: TransferApproval) {
   const focused = useRef(false)

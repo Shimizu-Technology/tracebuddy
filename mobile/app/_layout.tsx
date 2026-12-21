@@ -10,7 +10,7 @@ import { SafeAreaProvider } from 'react-native-safe-area-context'
 
 import { devKitEnabled, reefEnabled, reefPaperEnabled, traceBuddy2Enabled } from '../src/devKit'
 import { localClearState, runLocalClear, subscribeLocalClear } from '../src/data/localClear'
-import { repairFilesLeftMessage } from '../src/data/legacyClearSession'
+import { clearLeftoverMessage } from '../src/data/legacyClearSession'
 import { DrawMoreProvider } from '../src/features/draw/DrawMoreProvider'
 import { LocalClearRecovery } from '../src/features/home/ClearLocalWork'
 import { smallSheetOptions } from '../src/ui/Sheet'
@@ -42,10 +42,8 @@ export default function RootLayout() {
   const clear = useSyncExternalStore(subscribeLocalClear, localClearState)
   useEffect(() => { void runLocalClear('retry') }, [])
   useEffect(() => {
-    if (clear.phase !== 'ready' || clear.revision === 0) return
-    if (clear.result === 'cleared') Alert.alert('Local work cleared', 'Pick a picture to start again.')
-    if (clear.result === 'repair-left') {
-      Alert.alert('Local work cleared', repairFilesLeftMessage)
+    if (clear.phase === 'ready' && (clear.result === 'cleared' || clear.leftovers)) {
+      Alert.alert('Local work cleared', clearLeftoverMessage(clear.leftovers) ?? 'Pick a picture to start again.')
     }
   }, [clear])
 

@@ -37,6 +37,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
   const platform = device?.platform ?? 'ios'
   const faults: {
     removeFails?: (uri: string) => boolean
+    removeGate?: (uri: string) => Promise<void> | undefined
     writeFails?: (uri: string) => boolean
     /** A failed AsyncStorage write, for example of one setting. */
     setFails?: (key: string) => boolean
@@ -161,6 +162,7 @@ export function nativeEnv(device?: { kv: Map<string, string>; files: Map<string,
       if (faults.moveLost?.(to)) throw new Error(`injected lost acknowledgement moving to ${to}`)
     },
     async deleteAsync(uri: string) {
+      await faults.removeGate?.(uri)
       faults.beforeMutation?.(`delete ${uri}`)
       if (faults.removeFails?.(uri)) throw new Error(`injected EIO removing ${uri}`)
       if (faults.removeIgnored?.(uri)) return

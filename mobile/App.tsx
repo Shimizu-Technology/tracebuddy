@@ -51,7 +51,7 @@ import {
   modePreferenceKey, parentSetupSeenKey,
   resumeContextKey, savedAlignmentKey,
 } from './src/data/storageKeys'
-import { beginLegacyClear, cachedWorkReachable, clearRemovedNothing, repairFilesLeftMessage } from './src/data/legacyClearSession'
+import { beginLegacyClear, cachedWorkReachable, clearLeftoverMessage, clearRemovedNothing } from './src/data/legacyClearSession'
 import { runLocalClear } from './src/data/localClear'
 import { currentLocalWork } from './src/data/localClearAdmission'
 import { discardPickedPhoto } from './src/data/drawingPhotos'
@@ -1264,7 +1264,8 @@ function TraceBuddyMobile() {
               }
               householdStatusRef.current = { preferences: 'ready', progress: 'ready' }
               resetHousehold()
-              if (result.repairLeft) Alert.alert('Local work cleared', repairFilesLeftMessage)
+              const message = clearLeftoverMessage(result)
+              if (message) Alert.alert('Local work cleared', message)
             })
             .catch((error: unknown) => {
               clearFailed = true
