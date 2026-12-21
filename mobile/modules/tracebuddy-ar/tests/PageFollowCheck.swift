@@ -817,7 +817,8 @@ struct PageFollowCheck {
     var surface: IOSurfaceRef?
     var next: UInt64 = t0 + ms(10)
 
-    init(device: MTLDevice, refreshRate: Double = 60, showingRead: ShowingReadBarrier? = nil) {
+    init(device: MTLDevice, refreshRate: Double = 60, showingRead: ShowingReadBarrier? = nil,
+         beforeFollowCommit: (@Sendable (Clock) -> Void)? = nil) {
       let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: TraceBuddyUprightRenderer.pixelFormat, width: 432, height: 559, mipmapped: false)
       descriptor.usage = [.renderTarget, .shaderRead]
       descriptor.storageMode = .shared
@@ -827,6 +828,7 @@ struct PageFollowCheck {
       refresh = ms(1000 / refreshRate)
       pipeline = TraceBuddyUprightPipeline(target: target, queue: queue, probe: { point, _ in
         if point == .followShowingRead { showingRead?.holdIfArmed() }
+        if point == .beforeFollowCommit { beforeFollowCommit?(clock) }
         probe.see(point)
       }, tracker: { tracker },
                                            clock: { clock.now }, display: { _, fish, report in screen.add(fish: fish, report) },
@@ -868,14 +870,15 @@ struct PageFollowCheck {
 
     /// One frame of the sheet, captured at `captured` and judged with the clock at `at`, so it is expected a refresh
     /// later. Waits until it has been judged and, if drawn, finished.
-    func offer(_ corners: [CGPoint] = sheet, captured: UInt64?, at now: UInt64, tone: Double = 0.35) {
+    func offer(_ corners: [CGPoint] = sheet, captured: UInt64?, at now: UInt64, tone: Double = 0.35,
+               orientation: AVCaptureVideoOrientation? = nil) {
       clock.set(now)
       tracker.next = corners
       let committed = probe.count(.committed)
       autoreleasepool {
         let buffer = frame(corners, tone: tone)
         surface = CVPixelBufferGetIOSurface(buffer)?.takeUnretainedValue()
-        pipeline.feed.offer(buffer, turn: turn, captured: captured)
+        pipeline.feed.offer(buffer, turn: orientation ?? turn, captured: captured)
       }
       probe.wait(.followed, "a frame judged")
       if probe.count(.committed) > committed { drain("a followed pass") }
@@ -1335,6 +1338,202 @@ struct PageFollowCheck {
     }
   }
 
+  /// Delivers cover events as the view does. A readback after the fact doesn't replace the image already on screen.
+  struct CoverViewProbe {
+    private var received = 0
+    private(set) var visible = false
+    private var image: CGImage?
+
+    var hasGuideFreePage: Bool {
+      guard let image else { return false }
+      let pixels = coverPixels(image)
+      return pixels.fish == 0 && pixels.white > 50
+    }
+
+    func pageIsVisible(in rig: Rig) -> Bool {
+      visible ? hasGuideFreePage : !rig.screen.displayedFish
+    }
+
+    mutating func receive(from rig: Rig) {
+      let events = rig.recorder.veils
+      for on in events.dropFirst(received) {
+        visible = on
+        if on {
+          if let picture = rig.pipeline.coverPicture() { image = picture }
+        } else {
+          image = nil
+        }
+      }
+      received = events.count
+    }
+  }
+
+  static func pauseCoverRecovery(device: MTLDevice, results: inout RegressionResults) {
+    let rig = Rig(device: device)
+    rig.start()
+    let capture = t0 + ms(10), shown = capture + ms(101)
+    rig.offer(captured: capture, at: capture + ms(99) - rig.refresh)
+    expect(rig.screen.count == 1, "the first Fish is in flight before Pause")
+    rig.pipeline.feed.close()
+    rig.pipeline.follow(nil)
+    rig.pipeline.settle()
+
+    let parked = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+    rig.queue.async {
+      parked.signal()
+      expect(resume.wait(timeout: .now() + 5) == .success, "the test releases the render queue")
+    }
+    expect(parked.wait(timeout: .now() + 5) == .success, "the render queue cannot install the plain copy yet")
+    rig.clock.set(shown)
+    rig.screen.show(at: shown)
+    rig.probe.wait(.followTimed, "the first Fish reported late after Pause")
+    var cover = CoverViewProbe()
+    cover.receive(from: rig)
+    resume.signal()
+    rig.drain("the paused page is ready without the Fish")
+    cover.receive(from: rig)
+    results.check("Pause cover picks up a newly available page", cover.pageIsVisible(in: rig),
+      "once the plain page is ready, the cover should show it while the Metal redraw is still waiting. Events: \(rig.recorder.veils), image on cover: \(cover.hasGuideFreePage), image available for readback: \(rig.pipeline.coverPicture() != nil)")
+
+    // The GPU finished the redraw, but the screen can still drop its drawable. The frozen feed supplies no next frame.
+    if rig.screen.plainCount > 0 {
+      rig.screen.show(at: nil, fish: false)
+      rig.probe.wait(.screened, "the only guide-free redraw was dropped")
+    }
+    rig.tick(at: shown + ms(1_000), "allow Pause to recover without a camera frame")
+    rig.drain("any replacement after the dropped redraw")
+    let retryCount = rig.screen.plainCount
+    rig.showPlainIfQueued(at: shown + ms(1_000) + rig.refresh)
+    cover.receive(from: rig)
+    results.check("Pause recovers when its guide-free redraw is dropped", cover.pageIsVisible(in: rig),
+      "retry the dropped redraw or keep the guide-free page visible through the cover without another camera frame. After one second: cover events \(rig.recorder.veils), image on cover: \(cover.hasGuideFreePage), queued retries: \(retryCount)")
+  }
+
+  static func coverFromFixedPage(device: MTLDevice, results: inout RegressionResults) {
+    let rig = Rig(device: device)
+    rig.pipeline.show(rig.page, turn: rig.turn, ticket: 1)
+    rig.pipeline.feed.open(for: rig.turn)
+    rig.pipeline.feed.offer(frame(sheet), turn: rig.turn, captured: t0)
+    rig.probe.wait(.committed, "a fixed guide-free page committed")
+    rig.drain("the fixed page before following")
+    expect(rig.screen.plainCount == 1, "the fixed page can be confirmed on screen")
+    rig.showPlainIfQueued(at: t0 + ms(1))
+    rig.start()
+
+    let capture = t0 + ms(10), shown = capture + ms(101)
+    rig.offer(captured: capture, at: capture + ms(99) - rig.refresh)
+    expect(rig.screen.count == 1, "the first Fish committed after the fixed page")
+    // Leave the render queue blocked when the cover is applied. The fixed page is the only earlier confirmed page.
+    let parked = DispatchSemaphore(value: 0), resume = DispatchSemaphore(value: 0)
+    rig.queue.async {
+      parked.signal()
+      expect(resume.wait(timeout: .now() + 5) == .success, "the test releases the render queue")
+    }
+    expect(parked.wait(timeout: .now() + 5) == .success, "the replacement cannot draw yet")
+    rig.clock.set(shown)
+    rig.screen.show(at: shown)
+    rig.probe.wait(.followTimed, "the first Fish reported late")
+    var cover = CoverViewProbe()
+    cover.receive(from: rig)
+    resume.signal()
+    rig.drain("the render queue was released after the cover event")
+    results.check("first late Fish can cover with the confirmed fixed page", cover.pageIsVisible(in: rig),
+      "a confirmed fixed page from the same showing and turn should remain available as a guide-free fallback. Black cover: \(cover.visible && !cover.hasGuideFreePage)")
+  }
+
+  static func coverAcrossTurns(device: MTLDevice, results: inout RegressionResults) {
+    for turnBack in [false, true] {
+      let rig = Rig(device: device)
+      rig.start()
+      let seed = t0 + ms(91), staleCapture = t0 + ms(10), staleShown = staleCapture + ms(101)
+      rig.offer(captured: t0 + ms(1), at: seed - rig.refresh)
+      rig.screen.show(at: seed)
+      rig.probe.wait(.followTimed, "the original portrait pair was trusted")
+      rig.pipeline.settle()
+      let landscape = AVCaptureVideoOrientation.landscapeRight
+      let staleTurn = turnBack ? landscape : rig.turn
+      let currentTurn = turnBack ? rig.turn : landscape
+      if turnBack {
+        rig.pipeline.show(rig.page, turn: landscape, ticket: 1)
+        rig.pipeline.feed.open(for: landscape)
+      }
+      rig.offer(captured: staleCapture, at: staleCapture + ms(99) - rig.refresh, orientation: staleTurn)
+      expect(rig.screen.count == 1, "the Fish is still in flight when the turn changes")
+      rig.pipeline.show(rig.page, turn: currentTurn, ticket: 1)
+      rig.pipeline.feed.open(for: currentTurn)
+      rig.clock.set(staleShown)
+      rig.screen.show(at: staleShown)
+      rig.probe.wait(.followTimed, "the obsolete turn's drawable reported late")
+      var cover = CoverViewProbe()
+      cover.receive(from: rig)
+      let obscuredByOldReport = cover.visible
+
+      if !turnBack {
+        results.check("obsolete portrait report cannot raise a landscape cover",
+          !obscuredByOldReport && rig.pipeline.followJudge()?.lastShown == seed,
+          "the old turn cannot affect cover or tracking for the current turn. Veil events: \(rig.recorder.veils)")
+      }
+      rig.drain("any plain replacement committed after the obsolete report")
+      if rig.screen.plainCount > 0 {
+        rig.screen.show(at: nil, fish: false)
+        rig.probe.wait(.screened, "the obsolete report's plain replacement was dropped")
+      }
+      let fresh = seed + ms(25)
+      rig.offer(captured: fresh - ms(20), at: fresh - rig.refresh, tone: 0.7, orientation: currentTurn)
+      expect(rig.screen.count == 1, "a fresh current-turn pair reached the screen")
+      rig.clock.set(fresh)
+      rig.screen.show(at: fresh)
+      rig.probe.wait(.followTimed, "the fresh pair was presented in the current turn")
+      cover.receive(from: rig)
+      let counted = rig.pipeline.followJudge()?.lastShown == fresh
+      let scenario = turnBack ? "fresh portrait lifts a stale page after turning back and dropping the plain replacement" :
+        "fresh landscape lifts a cover without a phase change"
+      results.check(scenario, counted && !cover.visible,
+        "a fresh trusted pair must clear any cover even when the judge was already Following. Pair counted: \(counted), old report raised cover: \(obscuredByOldReport), cover still visible: \(cover.visible), phases: \(rig.recorder.follows)")
+    }
+  }
+
+  static func ageAtCommit(device: MTLDevice, results: inout RegressionResults) {
+    let rig = Rig(device: device, beforeFollowCommit: { clock in clock.set(clock.now + ms(2)) })
+    rig.start()
+    let capture = t0 + ms(10)
+    rig.offer(captured: capture, at: capture + ms(99) - rig.refresh)
+    expect(rig.probe.count(.beforeFollowCommit) == 1, "clock advanced once after encoding and before the commit decision")
+    results.check("Fish cannot commit after its estimate crosses 100 ms during encoding", rig.screen.count == 0,
+      "the pair was estimated to reach the screen at 99 ms during judgment and 101 ms just before commit. Fish drawables submitted: \(rig.screen.count)")
+  }
+
+  static func releaseReadablePages(device: MTLDevice, results: inout RegressionResults) {
+    for action in ["Pause", "Unlock", "background"] {
+      let rig = Rig(device: device)
+      rig.following(pairs: 1)
+      if action == "background" {
+        // The same close used when camera visibility goes false on resigning active.
+        let keep = traceBuddyUprightKeepsLast(frozen: true, visible: false, page: true, failed: false)
+        rig.pipeline.close(keepLast: keep)
+      } else {
+        if action == "Pause" { rig.pipeline.feed.close() }
+        rig.pipeline.follow(nil)
+        rig.drain("\(action) with no new camera frame")
+        rig.showPlainIfQueued(at: rig.lastShown + rig.refresh)
+      }
+      rig.pipeline.settle()
+
+      let textures = rig.pipeline.pageTexturesForPageFollowCheck()
+      func hasOldMarkers(_ texture: MTLTexture) -> Bool {
+        guard texture.storageMode == .shared || texture.storageMode == .managed else { return false }
+        guard texture.width == rig.target.texture.width, texture.height == rig.target.texture.height else { return false }
+        let markers = readBack(texture)
+        return markers.near != nil || markers.far != nil
+      }
+      let retainedWithMarkers = textures.retained.filter(hasOldMarkers).count
+      let pooledWithMarkers = textures.pooled.filter(hasOldMarkers).count
+      let coverReadable = rig.pipeline.coverPicture() != nil
+      results.check("\(action) releases CPU-readable page pixels", !coverReadable && retainedWithMarkers == 0 && pooledWithMarkers == 0,
+        "no readable page may survive once the transition settles. Image available: \(coverReadable), retained textures with old markers: \(retainedWithMarkers), same-size pooled textures with old markers: \(pooledWithMarkers)")
+    }
+  }
+
   // MARK: Vision and the per-frame budget
 
   /// The budget per followed frame on a device: tracking, judging and the pass within one 60 Hz refresh, so a pair
@@ -1525,7 +1724,14 @@ struct PageFollowCheck {
       presentationOwnership(device: device, results: &results)
       stoppedOrCovered(device: device, results: &results)
       print("Page follow presentation regressions: \(results.count - results.failures) passed, \(results.failures) failed (\(results.count) total)")
-      if results.failures > 0 { exit(1) }
+      var coverResults = RegressionResults()
+      pauseCoverRecovery(device: device, results: &coverResults)
+      coverFromFixedPage(device: device, results: &coverResults)
+      coverAcrossTurns(device: device, results: &coverResults)
+      ageAtCommit(device: device, results: &coverResults)
+      releaseReadablePages(device: device, results: &coverResults)
+      print("Page follow cover and lifetime regressions: \(coverResults.count - coverResults.failures) passed, \(coverResults.failures) failed (\(coverResults.count) total)")
+      if results.failures > 0 || coverResults.failures > 0 { exit(1) }
     }
     print("Page follow checks passed")
   }

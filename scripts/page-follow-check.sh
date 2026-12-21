@@ -11,7 +11,7 @@ needs_native_tools "page follow Swift checks" check:page-follow
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 ios=mobile/modules/tracebuddy-ar/ios
-xcrun swiftc -parse-as-library -suppress-warnings -o "$out/page-follow-check" \
+xcrun swiftc -D TRACEBUDDY_PAGE_FOLLOW_CHECK -parse-as-library -suppress-warnings -o "$out/page-follow-check" \
   "$ios/TraceBuddyUprightRenderer.swift" "$ios/TraceBuddyUprightPipeline.swift" "$ios/TraceBuddyPageFollow.swift" \
   "$ios/TraceBuddyPageTracker.swift" mobile/modules/tracebuddy-ar/tests/PageFollowCheck.swift
 "$out/page-follow-check"

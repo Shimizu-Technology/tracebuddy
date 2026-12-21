@@ -201,6 +201,10 @@ enum TraceBuddyUprightProbe: Sendable {
   case finished
   /// On the queue, once a followed frame (#119) has been judged, whatever the verdict.
   case followed
+  #if TRACEBUDDY_PAGE_FOLLOW_CHECK
+  /// After encoding a Fish pass, before the commit decision. The check advances the injected clock here.
+  case beforeFollowCommit
+  #endif
   /// On the follow queue, as a presentation report arrives, with no lock held, before the one step that checks its
   /// showing, turn and run and applies it: the checks hold it here to change them under it.
   case followShowingRead
@@ -453,6 +457,16 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
                    provider: provider, decode: nil, shouldInterpolate: true, intent: .defaultIntent)
   }
 
+  #if TRACEBUDDY_PAGE_FOLLOW_CHECK
+  /// Inspect only after the fake screen and both queues have finished, with no more frames coming.
+  func pageTexturesForPageFollowCheck() -> (retained: [MTLTexture], pooled: [MTLTexture]) {
+    queue.sync {
+      let coverTexture = followLock.withLock { still?.picture.texture }
+      return ([last?.picture.texture, coverTexture].compactMap { $0 }, renderer?.plainPages.returnedTexturesForPageFollowCheck() ?? [])
+    }
+  }
+  #endif
+
   /// For the checks: everything already asked of both queues, and what that asked of them in turn, has run.
   func settle() {
     for _ in 0..<3 {
@@ -600,6 +614,9 @@ final class TraceBuddyUprightPipeline: @unchecked Sendable {
       slot.abandon()
       return failed(ticket)
     }
+    #if TRACEBUDDY_PAGE_FOLLOW_CHECK
+    if followed != nil { probe?(.beforeFollowCommit, ticket) }
+    #endif
     lock.lock()
     // The page may have closed, or turned, since this pass began (#182). A followed pass also needs its run, still
     // following: it is then counted on its way to the screen until the screen answers for it (#119).

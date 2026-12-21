@@ -215,6 +215,13 @@ final class TraceBuddyPlainPages: @unchecked Sendable {
   private var free: [MTLTexture] = []
   private(set) var made = 0
 
+  #if TRACEBUDDY_PAGE_FOLLOW_CHECK
+  /// Inspect returned textures without taking them out of the pool or allocating a replacement.
+  func returnedTexturesForPageFollowCheck() -> [MTLTexture] {
+    lock.withLock { free }
+  }
+  #endif
+
   /// A page the size of a pass. Nil if Metal can't make one.
   func take(width: Int, height: Int, device: MTLDevice) -> TraceBuddyUprightPicture? {
     let reused: MTLTexture? = lock.withLock {
