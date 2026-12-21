@@ -1,7 +1,7 @@
 import AsyncStorage from '@react-native-async-storage/async-storage'
 import * as FileSystem from 'expo-file-system/legacy'
 import { Image } from 'expo-image'
-import { Platform } from 'react-native'
+import { AppState, Platform } from 'react-native'
 
 import { clearNativeTemporaryFiles } from '../../modules/tracebuddy-actions/src/TraceBuddyActions'
 import { createOperationQueue, writeIfCurrent } from '../../practiceOperations'
@@ -104,6 +104,28 @@ export async function sweepExpiredHandoffsInQueue(nowSeconds = Date.now() / 1000
   }
 }
 
+const isAppActive = () => AppState?.currentState === 'active' || AppState?.currentState == null
+
+function waitForAndroidActive() {
+  if (Platform.OS !== 'android' || isAppActive() || typeof AppState?.addEventListener !== 'function') {
+    return Promise.resolve()
+  }
+  return new Promise<void>((resolve) => {
+    let done = false
+    const finish = () => {
+      if (done) return
+      done = true
+      subscription.remove()
+      resolve()
+    }
+    const subscription = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') finish()
+    })
+    // Re-check in case AppState became active before the listener attached.
+    if (isAppActive()) finish()
+  })
+}
+
 async function clearPrivateCachesInQueue() {
   const cache = FileSystem.cacheDirectory
   if (cache) {
@@ -113,17 +135,29 @@ async function clearPrivateCachesInQueue() {
     if ((await cacheEntries(cache)).some(owned)) throw new Error('Some private cache files could not be removed')
   }
   await clearNativeTemporaryFiles()
-  if (Platform.OS !== 'ios' && Platform.OS !== 'android') return false
+}
 
+async function clearExpoImageCacheInQueue() {
+  if (Platform.OS !== 'ios' && Platform.OS !== 'android') return false
+  const cache = FileSystem.cacheDirectory
   const diskDirectory = Platform.OS === 'ios' ? 'com.hackemist.SDImageCache/default/' : 'image_manager_disk_cache/'
   async function clearImageCache() {
     const diskCleared = await Image.clearDiskCache().catch(() => false)
     const memoryCleared = await Image.clearMemoryCache().catch(() => false)
     return diskCleared && memoryCleared && (!cache || (await cacheEntries(cache + diskDirectory)).length === 0)
   }
-  // Give a transient failure one more try. Old previews are never read back into the cleared library.
-  if (await clearImageCache().catch(() => false)) return false
-  return !await clearImageCache().catch(() => false)
+  // On Android, backing out destroys the Activity so expo-image's clearDiskCache returns false immediately
+  // and Alert.alert has no Activity to attach to. Wait for an active Activity while the clear marker is still
+  // on disk (if the OS kills the process meanwhile, next-launch startup recovery finishes it while active).
+  // Give a genuine active failure one more try. Old previews are never read back into the cleared library.
+  let activeFailures = 0
+  while (activeFailures < 2) {
+    await waitForAndroidActive()
+    if (await clearImageCache().catch(() => false)) return false
+    if (Platform.OS === 'android' && !isAppActive()) continue
+    activeFailures += 1
+  }
+  return true
 }
 
 /**
@@ -144,23 +178,24 @@ async function clearLocalSettingsInQueue(kept: readonly string[]) {
  * are left in it. While a drawing that stays can't be read, its images aren't known, so the clear holds before this.
  */
 async function clearStoredImagesInQueue(kept: readonly string[]) {
-  const cachesLeft = await clearPrivateCachesInQueue()
-  if (!FileSystem.documentDirectory) return cachesLeft
-  const uris = new Set(kept.map((uri) => rebasePracticeImageUri(uri, FileSystem.documentDirectory)))
-  for (const folder of drawingImageFolders) {
-    const directory = `${FileSystem.documentDirectory}${folder}/`
-    const info = () => FileSystem.getInfoAsync(directory)
-    const listUnused = async () => (await info()).exists
-      ? (await FileSystem.readDirectoryAsync(directory)).map((name) => directory + name).filter((uri) => !uris.has(uri)) : []
-    if ([...uris].some((uri) => uri.startsWith(directory))) {
-      for (const uri of await listUnused()) await FileSystem.deleteAsync(uri, { idempotent: true })
-      if ((await listUnused()).length > 0) throw new Error('Stored images could not be removed')
-    } else {
-      await FileSystem.deleteAsync(directory, { idempotent: true })
-      if ((await info()).exists) throw new Error('Stored images could not be removed')
+  await clearPrivateCachesInQueue()
+  if (FileSystem.documentDirectory) {
+    const uris = new Set(kept.map((uri) => rebasePracticeImageUri(uri, FileSystem.documentDirectory)))
+    for (const folder of drawingImageFolders) {
+      const directory = `${FileSystem.documentDirectory}${folder}/`
+      const info = () => FileSystem.getInfoAsync(directory)
+      const listUnused = async () => (await info()).exists
+        ? (await FileSystem.readDirectoryAsync(directory)).map((name) => directory + name).filter((uri) => !uris.has(uri)) : []
+      if ([...uris].some((uri) => uri.startsWith(directory))) {
+        for (const uri of await listUnused()) await FileSystem.deleteAsync(uri, { idempotent: true })
+        if ((await listUnused()).length > 0) throw new Error('Stored images could not be removed')
+      } else {
+        await FileSystem.deleteAsync(directory, { idempotent: true })
+        if ((await info()).exists) throw new Error('Stored images could not be removed')
+      }
     }
   }
-  return cachesLeft
+  return clearExpoImageCacheInQueue()
 }
 
 const stagedPhoto = replayDirectory && `${replayDirectory}staging/recently-deleted-photo/photo.pending`

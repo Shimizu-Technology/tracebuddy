@@ -292,7 +292,7 @@ await test('pure step history: clear one step, one Undo restores exact order, Re
   assert.equal(clearedAgain.changed, false)
   assert.equal(clearedAgain.history, cleared.history)
 
-  // One Undo restores every cleared stroke at its exact original index.
+  // One Undo restores every cleared stroke in its original order relative to surviving strokes.
   const undone = undoLessonStepEdit(cleared.strokes, 2, cleared.history)
   assert.equal(undone.changed, true)
   assert.deepEqual(undone.strokes, strokes)
@@ -329,6 +329,49 @@ await test('pure step history: clear one step, one Undo restores exact order, Re
   assert.deepEqual(redoClear.strokes, [s0, s1, s1b, plain], 'first Redo re-applies the Clear')
   const redoNew = redoLessonStepEdit(redoClear.strokes, 2, redoClear.history)
   assert.deepEqual(redoNew.strokes, afterNew, 'second Redo restores the new stroke')
+})
+
+await test('pure step history: cross-step Clear/Undo/Redo keeps original stroke order and Redo stays per step', () => {
+  const a0 = strokeFor('A0', 0)
+  const b0 = strokeFor('B0', 1)
+  const a1 = strokeFor('A1', 0)
+  const b1 = strokeFor('B1', 1)
+  const initial: PracticeStroke[] = [a0, b0, a1, b1]
+
+  // Canonical #177 case: [A0(s0), B0(s1), A1(s0), B1(s1)] -> Clear s0, Clear s1, Undo s0, Undo s1.
+  const c0 = clearLessonStepStrokes(initial, 0, emptyLessonEditHistory)
+  assert.deepEqual(c0.strokes, [b0, b1])
+  const c1 = clearLessonStepStrokes(c0.strokes, 1, c0.history)
+  assert.deepEqual(c1.strokes, [])
+  const u0 = undoLessonStepEdit(c1.strokes, 0, c1.history)
+  assert.deepEqual(u0.strokes, [a0, a1])
+  const u1 = undoLessonStepEdit(u0.strokes, 1, u0.history)
+  assert.deepEqual(u1.strokes, initial, 'Undo s0 then Undo s1 preserves [A0, B0, A1, B1]')
+
+  // Reverse undo order (Undo s1 then Undo s0) also preserves original order.
+  const u1First = undoLessonStepEdit(c1.strokes, 1, c1.history)
+  assert.deepEqual(u1First.strokes, [b0, b1])
+  const u0Second = undoLessonStepEdit(u1First.strokes, 0, u1First.history)
+  assert.deepEqual(u0Second.strokes, initial, 'Undo s1 then Undo s0 preserves [A0, B0, A1, B1]')
+
+  // Single-stroke Undo + cross-step Clear + Redo + Undo also keeps relative order.
+  const singleUndo = undoLessonStepEdit(initial, 0, emptyLessonEditHistory)
+  assert.deepEqual(singleUndo.strokes, [a0, b0, b1])
+  const clearOther = clearLessonStepStrokes(singleUndo.strokes, 1, singleUndo.history)
+  assert.deepEqual(clearOther.strokes, [a0])
+  const singleRedo = redoLessonStepEdit(clearOther.strokes, 0, clearOther.history)
+  assert.deepEqual(singleRedo.strokes, [a0, a1])
+  const restoreOther = undoLessonStepEdit(singleRedo.strokes, 1, singleRedo.history)
+  assert.deepEqual(restoreOther.strokes, initial, 'Redo s0 then Undo s1 preserves [A0, B0, A1, B1]')
+
+  // Redo stays per step (Leon decision): editing step 0 does not discard step 1's Redo.
+  const a2 = strokeFor('A2', 0)
+  const editedS0 = [...u1.strokes, a2]
+  const afterS0Edit = drawingHistory.syncLessonHistoryAfterChange(u1.strokes, editedS0, u1.history)
+  assert.equal(canRedoLessonStep(0, afterS0Edit), false, 'editing step 0 discards step 0 Redo')
+  assert.equal(canRedoLessonStep(1, afterS0Edit), true, 'editing step 0 keeps step 1 Redo')
+  const redoneS1 = redoLessonStepEdit(editedS0, 1, afterS0Edit)
+  assert.deepEqual(redoneS1.strokes, [a0, a1, a2], 'step 1 Redo clears only step 1 and keeps step 0 work')
 })
 
 // --- 2. Full end-to-end on Fish and Cat, including replay, relaunch at each point, attempts & completion history ----
@@ -724,7 +767,7 @@ await test('Clear step is distinct from Delete and Start over, which remain grow
 })
 
 // --- 8. UX layout & VoiceOver at 390 px and 1280 px in both orientations with large text ----------------------------
-await test('LessonControls at 390 px and 1280 px (portrait & landscape, 1x..3.12x): reachable, >= 64 pt, zero truncation, step-named VoiceOver', () => {
+await test('LessonControls and LessonHeader at 390 px and 1280 px (portrait & landscape, 1x..3.12x): reachable, >= 64 pt, zero truncation, stacked large-text header in landscape, safe-area compact controls', () => {
   type Element = { type: unknown; props: Record<string, unknown> }
   const jsx = (type: unknown, props: Record<string, unknown>): Element => ({ type, props })
   const jsxRuntime = { jsx, jsxs: jsx, Fragment: 'Fragment' }
@@ -740,36 +783,113 @@ await test('LessonControls at 390 px and 1280 px (portrait & landscape, 1x..3.12
     'react-native-reanimated': { __esModule: true, default: { createAnimatedComponent: () => 'Pressable' }, useSharedValue: () => ({}), useAnimatedStyle: () => ({}) },
     './theme': { theme }, './useReduceMotion': { useReduceMotion: () => true },
   })
+  const { CanvasButton } = loadHookModule<typeof import('../mobile/src/ui/CanvasButton')>('mobile/src/ui/CanvasButton.tsx', {
+    'react/jsx-runtime': jsxRuntime, 'react-native': { StyleSheet: native.StyleSheet, View: 'View' },
+    './Icon': { Icon: 'Icon' }, './PressTarget': { PressTarget }, './Text': { Text: 'Text' }, './theme': { theme },
+  })
   const runtime = createHookRuntime()
-  const { LessonControls, LessonControl } = loadHookModule<typeof import('../mobile/src/features/learn/LessonScreen')>(
+  const { LessonControls, LessonControl, LessonHeader } = loadHookModule<typeof import('../mobile/src/features/learn/LessonScreen')>(
     'mobile/src/features/learn/LessonScreen.tsx',
     stubbedModules({
       react: runtime.React,
       'react/jsx-runtime': jsxRuntime,
       'react-native': native,
       'react-native-reanimated': { __esModule: true, default: { View: 'View' }, ReduceMotion: { System: 0 }, ZoomIn: { duration: () => ({ reduceMotion: () => ({}) }) }, useReducedMotion: () => true },
-      'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView' },
+      'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, right: 0, bottom: 0, left: 0 }) },
+      '../../ui/CanvasButton': { CanvasButton },
       '../../ui/Icon': { Icon: 'Icon' },
       '../../ui/PressTarget': { PressTarget },
       '../../ui/Text': { Text: 'Text' },
       '../../ui/theme': { theme },
       '../draw/drawingHistory': drawingHistory,
+      './lessonPractice': lessonPractice,
     }),
   )
+  const { lessonPlayerLayout } = lessonPractice
 
-  const open: unknown[] = [LessonControls, LessonControl, PressTarget]
+  // Compact controls switch on safe-area width (< 520), not raw window width.
+  assert.match(screenText, /useSafeAreaInsets\(\)/, 'LessonScreen reads safe-area insets')
+  assert.equal(lessonPlayerLayout({ width: 560, height: 390, fontScale: 1 }, { left: 48, right: 48 }).compactControls, true,
+    '560 pt window with 96 pt horizontal safe-area insets (464 pt safe width) uses compact controls')
+  assert.equal(lessonPlayerLayout({ width: 560, height: 390, fontScale: 1 }, { left: 0, right: 0 }).compactControls, false,
+    '560 pt window without horizontal insets stays single-row')
+
+  const open: unknown[] = [LessonControls, LessonControl, LessonHeader, CanvasButton, PressTarget]
   const windows = [
-    { name: '390 portrait', width: 390, height: 844, expectedRows: 2 },
-    { name: '390 landscape', width: 844, height: 390, expectedRows: 1 },
-    { name: '1280 portrait', width: 800, height: 1280, expectedRows: 1 },
-    { name: '1280 landscape', width: 1280, height: 800, expectedRows: 1 },
+    { name: '390 portrait', width: 390, height: 844, insets: { left: 0, right: 0 }, expectedRows: 2 },
+    { name: '390 landscape', width: 844, height: 390, insets: { left: 59, right: 59 }, expectedRows: 1 },
+    { name: '560 landscape notched', width: 560, height: 390, insets: { left: 48, right: 48 }, expectedRows: 2 },
+    { name: '1280 portrait', width: 800, height: 1280, insets: { left: 0, right: 0 }, expectedRows: 1 },
+    { name: '1280 landscape', width: 1280, height: 800, insets: { left: 0, right: 0 }, expectedRows: 1 },
   ]
   const fontScales = [1, 1.35, 2, 3.12]
 
+  const findHeaderTitle = (box: ReturnType<typeof layout>, x = 0, y = 0): { x: number; y: number; width: number; height: number; truncated?: boolean } | undefined => {
+    const left = x + box.x
+    const top = y + box.y
+    if (box.element.type === 'Text' && box.element.props.accessibilityRole === 'header') {
+      return { x: left, y: top, width: box.width, height: box.height, truncated: box.truncated }
+    }
+    for (const child of box.children) {
+      const found = findHeaderTitle(child, left, top)
+      if (found) return found
+    }
+    return undefined
+  }
+
   for (const win of windows) {
-    const compact = win.width < 520
-    const containerWidth = compact ? win.width : Math.min(win.width, 720)
     for (const fontScale of fontScales) {
+      const metrics = lessonPlayerLayout({ width: win.width, height: win.height, fontScale }, win.insets)
+      const expectStackedHeader = fontScale >= theme.layout.stackedHeaderFontScale
+      assert.equal(metrics.stackedHeader, expectStackedHeader,
+        `${win.name} at ${fontScale}x: stackedHeader is ${expectStackedHeader} (including landscape with large text)`)
+
+      // Header layout check (portrait and landscape, default and large text).
+      const headerWidth = metrics.safeWidth
+      const headerBox = layout(jsx(LessonHeader, {
+        title: 'Draw a Sea Turtle',
+        stacked: metrics.stackedHeader,
+        showLessonActions: true,
+        muted: false,
+        still: false,
+        reduceMotion: false,
+        busy: false,
+        onClose() {},
+        onToggleMute() {},
+        onToggleStill() {},
+        onTurn() {},
+      }), headerWidth, { fontScale, open })
+      const headerTargets = targets(headerBox).filter((item) => item.label !== 'undefined')
+      const headerButtons = headerTargets.filter((item) => item.words.length === 0)
+      assert.equal(headerButtons.length, 4, `${win.name} at ${fontScale}x: all 4 header buttons rendered`)
+      const headerTitle = findHeaderTitle(headerBox)
+      assert.ok(headerTitle, `${win.name} at ${fontScale}x: header title rendered`)
+      assert.equal(headerTitle.truncated, false, `${win.name} at ${fontScale}x: header title not truncated`)
+      const minButtonY = Math.min(...headerButtons.map(({ y }) => y))
+      if (expectStackedHeader) {
+        assert.ok(headerTitle.y + headerTitle.height <= minButtonY + 0.5,
+          `${win.name} at ${fontScale}x: stacked header title (${headerTitle.y}..${headerTitle.y + headerTitle.height}) sits above buttons (${minButtonY})`)
+      } else {
+        assert.ok(headerTitle.y >= minButtonY - 0.5,
+          `${win.name} at ${fontScale}x: inline header title (${headerTitle.y}) shares row with buttons (${minButtonY})`)
+      }
+      for (const button of headerButtons) {
+        assert.ok(button.x >= theme.space.md - 0.5 && button.x + button.width <= headerWidth - theme.space.md + 0.5,
+          `${win.name} at ${fontScale}x: header button ${button.label} stays inside ${headerWidth}`)
+        assert.ok(button.width >= theme.target.child - 0.01 && button.height >= theme.target.child - 0.01,
+          `${win.name} at ${fontScale}x: header button ${button.label} >= 64x64`)
+      }
+      for (let i = 0; i < headerButtons.length; i += 1) {
+        for (let j = i + 1; j < headerButtons.length; j += 1) {
+          const a = headerButtons[i]
+          const b = headerButtons[j]
+          const overlap = a.x < b.x + b.width - 0.5 && a.x + a.width > b.x + 0.5 && a.y < b.y + b.height - 0.5 && a.y + a.height > b.y + 0.5
+          assert.equal(overlap, false, `${win.name} at ${fontScale}x: header ${a.label} overlaps ${b.label}`)
+        }
+      }
+
+      const compact = metrics.compactControls
+      const containerWidth = compact ? metrics.safeWidth : Math.min(metrics.safeWidth, 720)
       for (const variant of [
         { last: false, hasStepStrokes: true, primaryWord: 'Next' },
         { last: false, hasStepStrokes: false, primaryWord: 'Skip' },

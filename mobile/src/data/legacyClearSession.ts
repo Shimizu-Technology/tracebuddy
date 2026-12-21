@@ -4,11 +4,15 @@
 import { isLibraryReplayRepairError } from './libraryReplay'
 import type { ClearLeftovers } from './previousWork'
 
-export const repairFilesLeftMessage = 'This device couldn’t erase some repair files. TraceBuddy can’t open them. Pick a picture to start again.'
+const startAgainMessage = 'Pick a picture to start again.'
+const repairFilesLeftDetail = 'This device couldn’t erase some repair files. TraceBuddy can’t open them.'
+export const repairFilesLeftMessage = `${repairFilesLeftDetail} ${startAgainMessage}`
 export const photoCacheLeftMessage = 'TraceBuddy couldn’t clear all cached photo previews. Deleting the app removes its cache.'
 
 export function clearLeftoverMessage(leftovers: ClearLeftovers | undefined) {
-  if (leftovers?.repairLeft && leftovers.cachesLeft) return `${repairFilesLeftMessage}\n\n${photoCacheLeftMessage}`
+  if (leftovers?.repairLeft && leftovers.cachesLeft) {
+    return `${repairFilesLeftDetail}\n\n${photoCacheLeftMessage}\n\n${startAgainMessage}`
+  }
   if (leftovers?.repairLeft) return repairFilesLeftMessage
   if (leftovers?.cachesLeft) return photoCacheLeftMessage
 }

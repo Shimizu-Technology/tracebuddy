@@ -6,7 +6,8 @@ import { hasDrawingContent } from '../../data/drawingSession'
 import { keepsEveryMark } from '../../data/lessonArtworkInvariant'
 import { isUnreadableDrawingRecordError } from '../../data/previousWorkRecord'
 import { momentAfter, savedTime } from '../../../practiceStorageModel'
-import type { PracticeStroke, SavedPracticeSession } from '../../../practiceStorageModel'
+import type { SavedPracticeSession } from '../../../practiceStorageModel'
+import { theme } from '../../ui/theme'
 
 const lessonSessionPrefix = 'lesson:'
 
@@ -62,9 +63,19 @@ export function isEmptyLessonAttempt(session: SavedPracticeSession) {
   return lessonForSession(session.sessionId) !== undefined && !hasDrawingContent(session)
 }
 
-export function undoLessonStroke(strokes: PracticeStroke[], step: number) {
-  const last = strokes.findLastIndex((stroke) => stroke.lessonStep === step)
-  return last === -1 ? strokes : [...strokes.slice(0, last), ...strokes.slice(last + 1)]
+export function lessonPlayerLayout(
+  window: { width: number; height: number; fontScale: number },
+  insets: { left: number; right: number } = { left: 0, right: 0 },
+) {
+  const safeWidth = Math.max(0, window.width - insets.left - insets.right)
+  return {
+    sideBySide: window.width > window.height,
+    // Large text puts the lesson title on its own row in both portrait and landscape so the buttons never squeeze it.
+    stackedHeader: window.fontScale >= theme.layout.stackedHeaderFontScale,
+    // Six 64 pt child targets need two rows of three when safe-area width is narrow so every button stays reachable without clipping.
+    compactControls: safeWidth < 520,
+    safeWidth,
+  }
 }
 
 type LessonDrawingRecords = {
