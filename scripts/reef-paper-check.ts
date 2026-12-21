@@ -1363,7 +1363,7 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
   assert.equal((vaultStore.match(/\.page\(/g) ?? []).length, 1, 'the only crop is the queued one')
   assert.match(vaultStore, /core\.refresh = \{\s*for view in views\.allObjects \{ view\.refresh\(\) \}/)
   assert.match(vaultStore, /core\.expectStill\(id, from: source\)/)
-  assert.match(read('package.json'), /npm run check:paper-native/)
+  assert.match((JSON.parse(read('package.json')) as { scripts: { check: string } }).scripts.check, /\bcheck:paper-native\b/)
   const cameraView = read(`${ios}TraceBuddyCameraView.swift`)
   const capturePaper = cameraView.slice(cameraView.indexOf('func capturePaper('), cameraView.indexOf('// MARK: State'))
   assert.match(capturePaper, /promise\.resolve\(TraceBuddyPaperBridge\.capture\(id: requestId/)

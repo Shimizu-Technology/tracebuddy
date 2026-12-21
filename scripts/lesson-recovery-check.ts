@@ -15,10 +15,11 @@ import { isLibraryReplayRepairError, recentlyDeletedPhotoPrefix, recentlyDeleted
 import { drawingSignature, isUnreadableDrawingRecordError, openDrawingLease, previousWorkSessionKey } from '../mobile/src/data/previousWork'
 import { learningProgressKey } from '../mobile/src/data/storageKeys'
 import { reopenDestination } from '../mobile/src/features/drawings/drawingsModel'
+import { restoreMessage, settledRestore } from '../mobile/src/features/drawings/recentlyDeletedModel'
 import { lessonArchiveId, lessonSessionId } from '../mobile/src/features/learn/lessonPractice'
 import { copyFiles } from './file-times'
 import { png } from './image-fixtures'
-import { docs, nativeEnv, recordRoot, withinTurns } from './native-storage-fakes'
+import { docs, nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
 import { olderApp } from './older-app'
 
 const passed: string[] = []
@@ -1008,6 +1009,159 @@ await test('#202 finding 5: a damaged lesson file over an older row of the same 
   assert.deepEqual([marks(opened.drawing), opened.progress.stepByLessonId[fish.id]], [[1, 2], 2], 'legacy-only row still opens')
   await drawAgain(legacy)
   assert.deepEqual((await pictures(relaunch(legacy))).map(marks), [[1, 2]], 'legacy-only row supports Draw again')
+})
+
+await test('#197: stale returned entry is cleared on a post-move readback fault and in finishReturn so settledRestore reports restored', async () => {
+  // Part A: exact #197 replay — keepWhile clears `returned` before publishRecentlyDeleted can fail on target readback.
+  const env = await restarted()
+  const [item1] = await items(env)
+  assert.equal(await env.library.restoreDeletedDrawing(item1.key), 'copied')
+  assert.equal(await env.library.deleteDrawing(slotId), true)
+  env.faults.readFails = (uri) => uri.endsWith(item1.key)
+  await assert.rejects(env.library.startOverDrawing(older, openDrawingLease(slotId, null), () => true))
+  clearFaults(env)
+  const afterStartOver = await env.library.readRecentlyDeleted()
+  const again = afterStartOver.items.find(({ session }) => marks(session)![0] === 1)!
+  assert.ok(again, 'older landed in Recently Deleted despite readback fault')
+  assert.deepEqual(afterStartOver.copied, [], 'keepWhile cleared stale returned entry ahead of publishRecentlyDeleted')
+  let failures = 0
+  env.faults.removeFails = (uri) => isItemFile(uri) && (failures += 1) === 1
+  await assert.rejects(env.library.restoreDeletedDrawing(again.key))
+  clearFaults(env)
+  const found = await env.library.readRecentlyDeleted()
+  assert.deepEqual(marks(await env.library.readDrawing(slotId)), [1, 2])
+  assert.deepEqual(found.copied, [], 'copied list stays empty after settling into the free slot')
+  assert.equal(settledRestore(again, 'failed', found), 'restored', 'receipt says restored, not copied')
+
+  // Part B: finishReturn clears `returned` even if keepWhile took the reused path (or a recovery file reappeared without !reused).
+  const reused = await restarted()
+  const [first] = await items(reused)
+  const [savedFile] = [...reused.files.keys()].filter(isItemFile)
+  const savedRaw = reused.files.get(savedFile)!
+  assert.equal(await reused.library.restoreDeletedDrawing(first.key), 'copied')
+  assert.equal(await reused.library.deleteDrawing(slotId), true)
+  // Re-plant the recovery file while `returned` still maps `older` -> copy, then run Start over (reused = true) and restore with a step-3 fault.
+  reused.files.set(savedFile, savedRaw)
+  assert.equal(await reused.library.startOverDrawing(older, openDrawingLease(slotId, null), () => true), 'saved')
+  const [replanted] = (await items(reused)).filter(({ session }) => marks(session)![0] === 1)
+  let removeCount = 0
+  reused.faults.removeFails = (uri) => isItemFile(uri) && (removeCount += 1) === 1
+  await assert.rejects(reused.library.restoreDeletedDrawing(replanted.key))
+  clearFaults(reused)
+  const settled = await reused.library.readRecentlyDeleted()
+  assert.deepEqual(marks(await reused.library.readDrawing(slotId)), [1, 2])
+  assert.deepEqual(settled.copied, [], 'finishReturn cleared stale returned entry')
+  assert.equal(settledRestore(replanted, 'failed', settled), 'restored', 'receipt says restored after finishReturn')
+})
+
+await test('#197: stale deleted-marks-return plan with mismatched deletedAt does not settle a newer deletion', async () => {
+  const env = nativeEnv()
+  const hat = await lostPicture(env)
+  const marksOnly: SavedPracticeSession = { ...hat.session, stickers: [] }
+  // Put the marks-only drawing at live `'hat'` (matching `plan.session`) and plant a stale plan whose `deletedAt` differs from `hat.deletedAt`.
+  await save(env, marksOnly)
+  const stalePlan = JSON.stringify({ version: 1, deletedAt: '2020-01-01T00:00:00.000Z', session: marksOnly })
+  env.files.set(`${replayRoot}repair/deleted-marks-return-${hat.key}`, stalePlan)
+  const next = relaunch(env)
+  assert.deepEqual(await kept(next), [[4]], 'current recovery file stays in Recently Deleted when plan deletedAt mismatches')
+  assert.equal(next.files.has(`${replayRoot}repair/deleted-marks-return-${hat.key}`), false, 'stale plan is removed')
+})
+
+await test('#197: marks-only restore accepts a renamed key alias and rejects an unrelated key', async () => {
+  for (const from of [0, 1]) {
+    const env = nativeEnv()
+    const shown = await lostPicture(env)
+    const names = namesOf(env)
+    const raw = env.files.get(names[0])!
+    env.files.delete(names[0])
+    env.files.set(names[from], raw)
+    const currentKey = names[from].slice(names[from].lastIndexOf('/') + 1)
+    const aliasKey = names[1 - from].slice(names[1 - from].lastIndexOf('/') + 1)
+    // `key` is the renamed alias while `marksApproval.item.key` holds the current key.
+    assert.equal(
+      await env.library.restoreDeletedDrawing(aliasKey, approve({ ...shown, key: currentKey })),
+      'restored',
+      `from=${from}: renamed key matches marksApproval.item.key`,
+    )
+    assert.deepEqual([(await gallery(env)).map(marks), await kept(env)], [[[4]], []], `from=${from}`)
+  }
+  // An unrelated key must still be rejected as 'changed'.
+  const mismatch = nativeEnv()
+  const hat = await lostPicture(mismatch)
+  const other = { ...lessonDrawing([9], 2024), sessionId: 'dog' }
+  await save(mismatch, other)
+  await mismatch.library.deleteDrawing('dog')
+  const dog = (await items(mismatch)).find(({ session }) => session.sessionId === 'dog')!
+  assert.equal(await mismatch.library.restoreDeletedDrawing(dog.key, approve(hat)), 'changed', 'unrelated key is rejected')
+  assert.deepEqual((await kept(mismatch)).sort(), [[4], [9]])
+})
+
+await test('#205: diverged archive copies stay untouched and Restore returns diverged with a clear message, while erased continuations settle', async () => {
+  // Part A: child undoes mark 2 and draws mark 3 ([1, 3]), deletes the archive, and an older app writes stale [1, 2] back onto the archive ID.
+  const env = nativeEnv()
+  env.files.set(photo, png)
+  await saveLesson(env, older, 2)
+  await drawAgain(env)
+  const [archive] = await pictures(env)
+  const diverged: SavedPracticeSession = {
+    ...archive, strokes: [ink(1), ink(3)], updatedAt: '2026-01-09T00:00:00.000Z',
+  }
+  await save(env, diverged)
+  await saveLesson(env, newer, 2)
+  const slotFile = recordRoot + drawingRecordFileName(slotId)
+  env.files.set(slotFile, '{torn')
+  env.files.delete(`${slotFile}.previous`)
+  env.kv.set(previousWorkSessionKey(slotId), JSON.stringify(older))
+  assert.equal(await env.library.deleteDrawing(archive.sessionId), true)
+  const old = olderApp(env)
+  const slot = (await old.native.previousWorkStorage.readPreviousWorkSession(slotId))!
+  assert.equal(await old.lessons.restartSavedLesson(fish, slot, () => true), true)
+
+  // Relaunch twice: neither copy loses marks and undone mark 2 is never revived into [1, 3].
+  const next = relaunch(relaunch(env))
+  assert.deepEqual([(await pictures(next)).map(marks), await kept(next)], [[[1, 2]], [[1, 3]]], 'both diverged copies stay intact')
+  const [deletedItem] = await items(next)
+  assert.equal(await next.library.restoreDeletedDrawing(deletedItem.key), 'diverged', 'Restore reports diverged instead of taken')
+  const message = restoreMessage(deletedItem, 'diverged')
+  assert.match(message.title, /Another version of Fish is in My drawings/)
+  assert.match(message.detail, /delete the version in My drawings first, then restore this one/)
+  assert.match(message.detail, /Recently Deleted/)
+  // Way out: deleting My drawings' [1, 2] keeps both in Recently Deleted, then restoring [1, 3] succeeds with [1, 2] still safe.
+  assert.equal(await next.library.deleteDrawing(archive.sessionId), true)
+  assert.deepEqual((await kept(next)).sort(), [[1, 2], [1, 3]])
+  const target = (await items(next)).find(({ session }) => marks(session)![1] === 3)!
+  assert.equal(await next.library.restoreDeletedDrawing(target.key), 'restored')
+  assert.deepEqual([(await pictures(relaunch(next))).map(marks), await kept(relaunch(next))], [[[1, 3]], [[1, 2]]])
+
+  // Part B: strictly later erased continuation on the same archive ID ([1, 2, eraser] at T2 vs [1, 2] at T1) settles safely to one place.
+  const eraser: PracticeStroke = { path: 'M 2 0 L 2 9', color: '#18243A', width: 4, opacity: 1, mode: 'erase' }
+  const erasedDeleted = nativeEnv()
+  erasedDeleted.files.set(photo, png)
+  await saveLesson(erasedDeleted, older, 2)
+  await drawAgain(erasedDeleted)
+  const [erasedArchive] = await pictures(erasedDeleted)
+  await save(erasedDeleted, { ...erasedArchive, strokes: [...erasedArchive.strokes, eraser], updatedAt: '2026-01-09T00:00:00.000Z' })
+  await saveLesson(erasedDeleted, newer, 2)
+  erasedDeleted.files.set(slotFile, '{torn')
+  erasedDeleted.files.delete(`${slotFile}.previous`)
+  erasedDeleted.kv.set(previousWorkSessionKey(slotId), JSON.stringify(older))
+  assert.equal(await erasedDeleted.library.deleteDrawing(erasedArchive.sessionId), true)
+  const oldErased = olderApp(erasedDeleted)
+  assert.equal(await oldErased.lessons.restartSavedLesson(fish, (await oldErased.native.previousWorkStorage.readPreviousWorkSession(slotId))!, () => true), true)
+  const afterErased = relaunch(erasedDeleted)
+  assert.deepEqual([await pictures(afterErased), (await items(afterErased)).map(({ session }) => session.strokes.length)], [[], [3]], 'erased deleted archive settles over stale live copy')
+
+  // Reverse direction: live archive has a strictly later erased continuation over an older deleted copy -> keeps live copy and clears Recently Deleted.
+  const erasedLive = nativeEnv()
+  erasedLive.files.set(photo, png)
+  await saveLesson(erasedLive, older, 2)
+  await drawAgain(erasedLive)
+  const [liveArchive] = await pictures(erasedLive)
+  assert.equal(await erasedLive.library.deleteDrawing(liveArchive.sessionId), true)
+  const newerErasedLive: SavedPracticeSession = { ...liveArchive, strokes: [...liveArchive.strokes, eraser], updatedAt: '2026-01-09T00:00:00.000Z' }
+  assert.equal(await olderApp(erasedLive).native.previousWorkStorage.savePreviousWorkSession(newerErasedLive, () => true), true)
+  const afterErasedLive = relaunch(erasedLive)
+  assert.deepEqual([(await pictures(afterErasedLive)).map(({ strokes }) => strokes.length), await kept(afterErasedLive)], [[3], []], 'erased live archive settles over older deleted copy')
 })
 
 if (failed.length) {

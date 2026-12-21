@@ -351,7 +351,7 @@ function ActiveDrawing({
     await canvas.current?.hold()
     const resetBrush: DrawBrushId = lastBrush === 'fill' && !fillAvailable ? lastStrokeBrush : lastBrush
     const outcome = await clear(undefined, resetBrush, approval)
-    if (outcome === 'failed' || outcome === 'full') return outcome
+    if (outcome === 'failed' || outcome === 'retry' || outcome === 'full') return outcome === 'full' ? 'full' : 'failed'
     if (outcome === 'edited') return 'changed'
     if (outcome === 'deleted') afterMore.current = 'leave'
     if (outcome === 'changed') afterMore.current = 'changed'
