@@ -38,6 +38,7 @@ import * as pageCheckCopyModule from '../mobile/src/features/sideFit/pageCheckCo
 import * as traceModeModule from '../mobile/src/features/sideFit/traceMode'
 import * as traceGuardModule from '../mobile/src/features/sideFit/traceGuard'
 import * as traceGuardCopyModule from '../mobile/src/features/sideFit/traceGuardCopy'
+import * as pauseCueLayoutModule from '../mobile/src/features/sideFit/pauseCueLayout'
 import { angledToUpright, pageToUpright, unitToFrame, uprightMargin, uprightPage, uprightToAngled } from '../mobile/src/features/sideFit/uprightGeometry'
 import { frameReportMs } from '../mobile/src/features/sideFit/useFitReport'
 import { uprightStartMs } from '../mobile/src/features/sideFit/useUpright'
@@ -1915,11 +1916,11 @@ for (const hand of ['right', 'left'] as const) {
     const copy = traceGuardCopyModule
     const panelOf = (tree: unknown) => found(tree, 'Panel')[0].props
     const labels = (tree: unknown) => found(tree, 'Action').map(({ props }) => props.label)
-    const badge = (tree: unknown) => found(tree, 'LockBadge')[0]?.props as { onUnlock: () => void } | undefined
+    const badge = (tree: unknown) => found(tree, 'LockBadge')[0]?.props as { onUnlock: () => void; unlockLine?: string } | undefined
     const cover = (tree: unknown) => (found(tree, 'FitCamera')[0].props.cover as El | undefined)?.type
     const saying = (tree: unknown, text: string) => found(tree, 'Text', { children: text }).length
     /** Looks right over a live camera, from a fit the grown-up checked. */
-    const lock = (draft: SideFitDraft = four, options: { finder?: boolean; isPad?: boolean } = {}) => {
+    const lock = (draft: SideFitDraft = four, options: { finder?: boolean; isPad?: boolean; insets?: Insets; window?: { width: number; height: number } } = {}) => {
       const screen = open({ ...draft, step: 'confirm' }, 'ios', { live: true, ...options })
       side(screen.render()).onUprightState('showing')
       press(screen.render(), 'Looks right')
@@ -2106,6 +2107,107 @@ for (const hand of ['right', 'left'] as const) {
       lookedAgain(screen)
       press(tracingTree, 'Pause')
       assert.equal(panelOf(screen.render()).title, 'Is the Fish still on the paper?', 'an old Pause doesn\'t lock the review')
+    }
+
+    // Fix round 1 (#215), item 1: after Unlock with the camera still failing, the grown-up can always get out: try the
+    // camera again, trace from above, or Cancel. Back still goes back to the pause, which is no trap any more.
+    for (const way of ['Cancel', 'Trace from above instead'] as const) {
+      const screen = lock()
+      screen.camera.access = 'unavailable'
+      assert.equal(panelOf(screen.render()).title, copy.guardPausedTitle)
+      badge(screen.render())!.onUnlock()
+      const tree = lookedAgain(screen)
+      assert.equal(panelOf(tree).title, 'The camera didn’t start')
+      assert.deepEqual(labels(tree), ['Try again', 'Trace from above instead', 'Cancel'], 'every way out')
+      press(tree, way)
+      await ticks()
+      if (way === 'Cancel') assert.deepEqual([screen.calls.discard, screen.calls.left, screen.childMode.armed], [1, 1, [true, false]], 'Cancel leaves, unlocked')
+      else assert.deepEqual([screen.calls.opened.length, screen.childMode.armed], [1, [true, false]], 'On paper opens, unlocked')
+    }
+    {
+      // Without a review, the panel is as before.
+      const screen = open({ ...four, step: 'confirm' }, 'ios', { live: true })
+      screen.camera.access = 'unavailable'
+      assert.deepEqual(labels(screen.render()), ['Try again'])
+    }
+
+    // Fix round 1 (#215), item 2: the upright page failing while locked would show the live Angled picture: it pauses
+    // and hides the Fish like any other doubt. After Unlock the check says so, and tracing in the Angled view that shows
+    // instead isn't locked.
+    {
+      const screen = lock()
+      side(screen.render()).onUprightState('failed')
+      let tree = screen.render()
+      assert.deepEqual([panelOf(tree).title, cover(tree), labels(tree), screen.childMode.armed], [copy.guardPausedTitle, 'PauseCue', [], [true]])
+      badge(tree)!.onUnlock()
+      tree = lookedAgain(screen)
+      assert.equal(found(tree, 'Notice', { title: 'The upright page didn’t open' }).length, 1)
+      press(tree, 'Looks right')
+      tree = follow(screen)
+      assert.deepEqual([screen.childMode.armed, screen.childMode.locked], [[true, false], false], 'the Angled picture: not the qualified position')
+      assert.ok(labels(tree).includes('Refit'), 'the usual controls')
+    }
+
+    // Fix round 1 (#215), item 4: nothing behind the cue reaches VoiceOver: not "Starting the camera…" with the camera
+    // gone, nor "Getting the upright page ready…" after a return.
+    {
+      const screen = lock()
+      press(screen.render(), 'Pause')
+      screen.navigation.focused = false
+      screen.render()
+      screen.navigation.focused = true
+      let tree = screen.render()
+      assert.deepEqual([cover(tree), saying(tree, 'Getting the upright page ready…')], ['PauseCue', 0], 'the upright page starting again')
+      screen.feed.report = null as never
+      tree = screen.render()
+      assert.deepEqual([cover(tree), saying(tree, 'Starting the camera…')], ['PauseCue', 0], 'the camera gone')
+    }
+    // Item 3: the cue is told the text size and what covers the top of the camera view beside the panel.
+    {
+      const screen = lock(four, { insets: { top: 24, right: 0, bottom: 20, left: 0 }, window: { width: 1180, height: 820 } })
+      screen.size.fontScale = 3
+      press(screen.render(), 'Pause')
+      const coverProps = (found(screen.render(), 'FitCamera')[0].props.cover as El).props
+      assert.deepEqual([coverProps.fontScale, coverProps.topInset], [3, 24])
+    }
+
+    // Fix round 1 (#215), item 5: a way out after Unlock (Trace from above, Draw on the screen) ends the review: coming
+    // back is an ordinary check, whose Back steps back instead of locking.
+    {
+      const screen = lock()
+      press(screen.render(), 'Pause')
+      badge(screen.render())!.onUnlock()
+      press(lookedAgain(screen), 'Trace from above instead')
+      let tree = screen.render()
+      assert.equal(found(tree, 'Action', { label: copy.backToPause }).length, 0, 'no review on return')
+      screen.back()
+      tree = follow(screen)
+      assert.deepEqual([screen.fit.draft.step, panelOf(tree).title, screen.childMode.armed], ['mark', 'All four corners', [true, false]], 'Back steps back, unlocked')
+    }
+    {
+      const screen = lock()
+      press(screen.render(), 'Pause')
+      screen.camera.granted = false
+      screen.camera.cameraOn = false
+      badge(screen.render())!.onUnlock()
+      const tree = lookedAgain(screen)
+      assert.equal(panelOf(tree).title, 'Use the camera')
+      press(tree, 'Draw on the screen instead')
+      screen.render()
+      screen.back()
+      assert.deepEqual([screen.calls.change.at(-1)?.step, screen.childMode.armed], ['stand', [true, false]], 'Draw on the screen: Back steps back')
+    }
+
+    // Fix round 1 (#215), items 6 and 7: the side fit's lock says what Unlock leads to here, and a refusal is said only
+    // until the next move: the pause doesn't repeat it.
+    {
+      const screen = lock()
+      assert.equal(badge(screen.render())!.unlockLine as unknown, copy.unlockLine)
+      screen.back()
+      assert.equal(saying(screen.render(), copy.guardBlocked), 1)
+      press(screen.render(), 'Pause')
+      const tree = screen.render()
+      assert.deepEqual([saying(tree, copy.guardBlocked), (badge(tree) as { unlockLine?: string }).unlockLine], [0, copy.unlockLine])
     }
 
     // UX-02: at 390 and 1280 points, both ways round, and at the largest text, Pause and the lock come first.
@@ -2566,14 +2668,14 @@ for (const os of ['web', 'ios'] as const) {
   type Guard = traceGuardModule.TraceGuard
   type Event = traceGuardModule.GuardEvent
   const guards: Guard[] = ['open', 'tracing', 'paused', 'review']
-  const events: Event[] = [{ type: 'trace', protects: true }, { type: 'trace', protects: false }, { type: 'pause' }, { type: 'interrupt' }, { type: 'unlock' }, { type: 'backToPause' }]
+  const events: Event[] = [{ type: 'trace', protects: true }, { type: 'trace', protects: false }, { type: 'pause' }, { type: 'interrupt' }, { type: 'unlock' }, { type: 'backToPause' }, { type: 'leave' }]
   const table = Object.fromEntries(guards.map((guard) => [guard, events.map((event) => guardAfter(guard, event))]))
   assert.deepEqual(table, {
-    //        trace+     trace-    pause      interrupt  unlock     backToPause
-    open: ['tracing', 'open', 'open', 'open', 'open', 'open'],
-    tracing: ['tracing', 'tracing', 'paused', 'paused', 'review', 'tracing'],
-    paused: ['paused', 'paused', 'paused', 'paused', 'review', 'paused'],
-    review: ['tracing', 'open', 'review', 'review', 'review', 'paused'],
+    //        trace+     trace-    pause      interrupt  unlock     backToPause leave
+    open: ['tracing', 'open', 'open', 'open', 'open', 'open', 'open'],
+    tracing: ['tracing', 'tracing', 'paused', 'paused', 'review', 'tracing', 'tracing'],
+    paused: ['paused', 'paused', 'paused', 'paused', 'review', 'paused', 'paused'],
+    review: ['tracing', 'open', 'review', 'review', 'review', 'paused', 'open'],
   })
   assert.deepEqual(guards.map(childMode), [false, true, true, false])
   assert.deepEqual(guards.map(hidesGuide), [false, false, true, false])
@@ -2603,11 +2705,11 @@ for (const os of ['web', 'ios'] as const) {
   }
 
   // What interrupts tracing.
-  const live = { step: 'trace', focused: true, cameraOn: true, turn: 'portrait', fitTurn: 'portrait' } as const
+  const live = { step: 'trace', focused: true, cameraOn: true, turn: 'portrait', fitTurn: 'portrait', uprightFailed: false } as const
   assert.equal(interrupted(live), false)
   for (const [name, change] of [
     ['checked again', { step: 'confirm' }], ['looked for again', { step: 'find' }], ['covered', { focused: false }], ['no camera', { cameraOn: false }],
-    ['no picture', { turn: null }], ['turned', { turn: 'landscapeLeft' }],
+    ['no picture', { turn: null }], ['turned', { turn: 'landscapeLeft' }], ['upright page failed', { uprightFailed: true }],
   ] as const) assert.equal(interrupted({ ...live, ...change }), true, name)
 
   // The words: the lock is only ever the controls'. The Fish is never locked, followed or stuck.
@@ -2628,13 +2730,39 @@ for (const os of ['web', 'ios'] as const) {
     const { PauseCue } = loadHookModule<typeof import('../mobile/src/features/sideFit/PauseCue')>('mobile/src/features/sideFit/PauseCue.tsx', stubbedModules({
       react: runtime.React,
       'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
-      'react-native': { StyleSheet: { create: <T>(styles: T) => styles, absoluteFill: {} }, View: 'View' },
+      'react-native': { ScrollView: 'ScrollView', StyleSheet: { create: <T>(styles: T) => styles, absoluteFill: {} }, View: 'View' },
       '../../ui/theme': themeModule,
       '../paper/paperTheme': paperThemeModule,
+      './pauseCueLayout': pauseCueLayoutModule,
       './traceGuardCopy': traceGuardCopyModule,
     }))
-    const cue = runtime.render(() => PauseCue({ view: { width: 390, height: 520 } })) as unknown as El
+    const cue = runtime.render(() => PauseCue({ view: { width: 390, height: 520 }, fontScale: 1, topInset: 0 })) as unknown as El
     assert.deepEqual([cue.props.accessible, cue.props.accessibilityRole, cue.props.accessibilityLabel], [true, 'image', traceGuardCopyModule.pauseCue])
+
+    // Fix round 1 (#215), item 3: on 390 and 1280 point screens, both ways round, before and after a return from the
+    // background (which brings the fit back to be checked) and at the largest text, the picture and the words fit the
+    // camera view below the status bar. If the words need more anyway, the cue scrolls.
+    const { pad, gap } = pauseCueLayoutModule.pauseCueSpace
+    const screens: [string, { width: number; height: number }, { top: number; right: number; bottom: number; left: number }][] = [
+      ['iPhone upright', { width: 390, height: 844 }, { top: 59, right: 0, bottom: 34, left: 0 }],
+      ['iPhone on its side', { width: 844, height: 390 }, { top: 0, right: 59, bottom: 21, left: 59 }],
+      ['1280 wide', { width: 1280, height: 800 }, { top: 24, right: 0, bottom: 20, left: 0 }],
+      ['1280 tall', { width: 800, height: 1280 }, { top: 24, right: 0, bottom: 20, left: 0 }],
+    ]
+    for (const [name, window, insets] of screens) for (const tracing of [true, false]) for (const fontScale of [1, 2, 3]) {
+      const { beside, camera } = sideFitLayout(window, insets, tracing)
+      const topInset = beside ? insets.top : 0
+      const { picture, words, fits } = pauseCueLayoutModule.pauseCueLayout(camera, fontScale, topInset)
+      const where = `${name}, ${tracing ? 'tracing' : 'after a return'}, ${fontScale}× text`
+      assert.ok(fits && picture.height + (picture.width ? gap : 0) + words <= camera.height - topInset - pad * 2, `${where}: the cue fits (${picture.height} + ${words} in ${camera.height - topInset})`)
+      assert.ok(picture.width <= camera.width - pad * 2, `${where}: the picture fits across`)
+      const tree = runtime.render(() => PauseCue({ view: camera, fontScale, topInset })) as unknown as El
+      const [scroll] = [tree.props.children].flat() as El[]
+      assert.equal(scroll.type, 'ScrollView', `${where}: the cue can scroll`)
+      const padding = Object.assign({}, ...[scroll.props.contentContainerStyle].flat() as object[]) as { paddingTop: number }
+      assert.equal(padding.paddingTop, pad + topInset, `${where}: below the status bar`)
+    }
+    assert.deepEqual(pauseCueLayoutModule.pauseCueLayout({ width: 600, height: 800 }, 1).picture, { width: 220, height: 154 }, 'room enough: the whole picture')
   }
 
   // The lock itself (LockBadge, Stick to paper's): a tap only says how, a hold opens it, and with VoiceOver the hold does
@@ -2642,14 +2770,14 @@ for (const os of ['web', 'ios'] as const) {
   for (const reader of [false, true]) {
     const runtime = createHookRuntime()
     const timers = createFakeTimers()
-    const alerts: { title: string; buttons: { text: string; onPress?: () => void }[] }[] = []
+    const alerts: { title: string; line: string; buttons: { text: string; onPress?: () => void }[] }[] = []
     const { childExitHoldMs } = await import('../mobile/nativeSafetyModel')
     const { LockBadge } = loadHookModule<typeof import('../mobile/src/features/paper/LockBadge')>('mobile/src/features/paper/LockBadge.tsx', stubbedModules({
       react: runtime.React,
       'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
       'react-native': {
         AccessibilityInfo: { isScreenReaderEnabled: async () => reader, addEventListener: () => ({ remove: () => undefined }), announceForAccessibility: () => undefined },
-        Alert: { alert: (title: string, _: string, buttons: { text: string; onPress?: () => void }[]) => alerts.push({ title, buttons }) },
+        Alert: { alert: (title: string, line: string, buttons: { text: string; onPress?: () => void }[]) => alerts.push({ title, line, buttons }) },
         Pressable: 'Pressable', StyleSheet: { create: <T>(styles: T) => styles }, View: 'View',
       },
       'react-native-reanimated': {
@@ -2689,6 +2817,16 @@ for (const os of ['web', 'ios'] as const) {
     assert.equal(unlocked, 0, 'Stay locked')
     alerts[1].buttons.find(({ text }) => text === 'Unlock')!.onPress!()
     assert.equal(unlocked, 1, 'Unlock, answered on purpose')
+    // Fix round 1 (#215), item 6: Stick to paper's line by default; the side fit says its own.
+    assert.deepEqual(alerts.map(({ line }) => line), ['The picture can move again and the buttons come back.', 'The picture can move again and the buttons come back.'])
+    const side = () => [...(function* all(node: unknown): Generator<El> {
+      if (Array.isArray(node)) { for (const child of node) yield* all(child); return }
+      if (!node || typeof node !== 'object' || !('props' in node)) return
+      yield node as El
+      for (const value of Object.values((node as El).props)) yield* all(value)
+    })(runtime.render(() => LockBadge({ onUnlock: () => undefined, unlockLine: traceGuardCopyModule.unlockLine })))].find(({ type }) => type === 'Pressable')!.props as Record<string, (event?: unknown) => void>
+    side().onPress()
+    assert.equal(alerts.at(-1)!.line, 'The buttons come back so a grown-up can check the picture.')
   }
 
   // Child mode (useChildModeGuard) arms and disarms; the side fit's own swipe stays off after Unlock, as its route has it.

@@ -26,6 +26,8 @@ export type GuardEvent =
   | { type: 'unlock' }
   /** The grown-up stopped reviewing without tracing again. */
   | { type: 'backToPause' }
+  /** The grown-up chose another way to draw (Trace from above, Draw on the screen): nothing is protected any more. */
+  | { type: 'leave' }
 
 /** Close, Back, swipes and every adjustment are off. */
 export const childMode = (guard: TraceGuard) => guard === 'tracing' || guard === 'paused'
@@ -41,6 +43,7 @@ export function guardAfter(guard: TraceGuard, event: GuardEvent): TraceGuard {
     case 'interrupt': return guard === 'tracing' ? 'paused' : guard
     case 'unlock': return childMode(guard) ? 'review' : guard
     case 'backToPause': return guard === 'review' ? 'paused' : guard
+    case 'leave': return guard === 'review' ? 'open' : guard
   }
 }
 
@@ -64,9 +67,11 @@ export type PictureState = {
   turn: ViewTurn | null | undefined
   /** The turn the corners were marked in. */
   fitTurn: ViewTurn | null
+  /** The upright page was asked for and its renderer failed: the live picture would show the Angled view instead. */
+  uprightFailed: boolean
 }
 
 /** The Fish can't be trusted to sit on the paper any more. Tracing pauses, and stays paused until a grown-up unlocks. */
-export function interrupted({ step, focused, cameraOn, turn, fitTurn }: PictureState) {
-  return step !== 'trace' || !focused || !cameraOn || turn !== fitTurn
+export function interrupted({ step, focused, cameraOn, turn, fitTurn, uprightFailed }: PictureState) {
+  return step !== 'trace' || !focused || !cameraOn || turn !== fitTurn || uprightFailed
 }

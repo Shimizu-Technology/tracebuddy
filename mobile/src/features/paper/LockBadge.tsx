@@ -18,15 +18,20 @@ const ringWidth = paperTheme.size.ring + 2
 const radius = (size - ringWidth) / 2
 const circumference = 2 * Math.PI * radius
 
-function confirmUnlock(onUnlock: () => void) {
-  Alert.alert('Unlock the controls?', 'The picture can move again and the buttons come back.', [
+const paperUnlockLine = 'The picture can move again and the buttons come back.'
+
+function confirmUnlock(onUnlock: () => void, line: string) {
+  Alert.alert('Unlock the controls?', line, [
     { text: 'Stay locked', style: 'cancel' },
     { text: 'Unlock', onPress: onUnlock },
   ])
 }
 
-/** The only control in child mode. A 1.5-second hold unlocks; a tap only explains how. */
-export function LockBadge({ onUnlock, style }: { onUnlock: () => void; style?: StyleProp<ViewStyle> }) {
+/**
+ * The only control in child mode. A 1.5-second hold unlocks; a tap only explains how. `unlockLine` is what VoiceOver's
+ * Unlock question says will happen: Stick to paper's own line unless a screen says otherwise.
+ */
+export function LockBadge({ onUnlock, style, unlockLine = paperUnlockLine }: { onUnlock: () => void; style?: StyleProp<ViewStyle>; unlockLine?: string }) {
   const progress = useSharedValue(0)
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const completed = useRef(false)
@@ -74,7 +79,7 @@ export function LockBadge({ onUnlock, style }: { onUnlock: () => void; style?: S
   }
 
   function press() {
-    if (screenReader) confirmUnlock(onUnlock)
+    if (screenReader) confirmUnlock(onUnlock, unlockLine)
     else if (!completed.current) setHint(true)
   }
 
@@ -90,7 +95,7 @@ export function LockBadge({ onUnlock, style }: { onUnlock: () => void; style?: S
         accessibilityLabel="Locked"
         accessibilityHint="Double-tap to unlock the controls."
         accessibilityActions={[{ name: 'activate' }, { name: 'unlock', label: 'Unlock controls' }]}
-        onAccessibilityAction={() => confirmUnlock(onUnlock)}
+        onAccessibilityAction={() => confirmUnlock(onUnlock, unlockLine)}
         onPressIn={startHold}
         onPressOut={endHold}
         onPress={press}

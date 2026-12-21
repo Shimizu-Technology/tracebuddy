@@ -13,5 +13,8 @@ export const guardPausedLine = 'Grown-ups: hold the lock to unlock. Then check t
 /** Close, Back or a swipe while locked. The same words as Stick to paper. */
 export const guardBlocked = 'Hold the lock to unlock first'
 
+/** What Unlock leads to, asked with VoiceOver. Stick to paper's lock says its own line. */
+export const unlockLine = 'The buttons come back so a grown-up can check the picture.'
+
 /** A grown-up reviewing goes back to the protected pause without tracing. */
 export const backToPause = 'Back to pause'
