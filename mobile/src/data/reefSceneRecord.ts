@@ -8,12 +8,12 @@ import { maxReefRecordLength, readReefSnapshot } from './reefSnapshot'
 import type { ReefSnapshot } from './reefSnapshot'
 
 export type ReefSource = Pick<SavedPracticeSession, 'sessionId' | 'createdAt' | 'updatedAt'> & { revision: string }
-export type ReefFriend = ReefSource & { snapshot?: ReefSnapshot; noticed?: string; recoveryKey?: string; postcard?: ReefPostcard }
+export type ReefFriend = ReefSource & { snapshot?: ReefSnapshot; noticed?: string; recoveryKey?: string; removing?: string | true; postcard?: ReefPostcard }
 export type ReefSlots<T = ReefFriend> = readonly [T | null, T | null]
 export const reefSlotIndexes = [0, 1] as const
 export type ReefSlot = typeof reefSlotIndexes[number]
 
-export type Scene = { slots: ReefSlots; unreadable?: true; newer?: true; edited?: boolean; paper?: ReefPaper }
+export type Scene = { slots: ReefSlots; unreadable?: true; newer?: true; paper?: ReefPaper }
 export const emptySlots = [null, null] as const
 const snapshotVersion = 2
 const recoveryVersion = 3
@@ -59,13 +59,14 @@ function readSlot(value: unknown, version: number): ReefFriend | null {
   }
 }
 
-function readAvailableSlot(value: unknown, version: number) {
+function readAvailableSlot(value: unknown, version: number): ReefFriend | null {
   try {
     if (version >= recoveryVersion && value && typeof value === 'object' && 'recoveryKey' in value && 'friend' in value) {
       const { recoveryKey, friend } = value
       if (typeof recoveryKey !== 'string' || recoveryKey.length > 256 || !recoveryKey.endsWith('.json')) return null
       const source = readSlot(friend, version)
-      return source && { ...source, recoveryKey }
+      const removing = 'removing' in value ? value.removing : undefined
+      return source && { ...source, recoveryKey, ...((removing === true || typeof removing === 'string' && removing.length <= 64) && { removing }) }
     }
     return readSlot(value, version)
   } catch { return null }
@@ -120,8 +121,8 @@ export function serializeReefScene(slots: ReefSlots, paper?: ReefPaper) {
   const version = paper ? postcardSceneVersion : slots.some((friend) => friend?.recoveryKey) ? recoveryVersion : snapshotVersion
   const record = JSON.stringify({ version, slots: slots.map((slot) => {
     if (!slot?.recoveryKey) return slot
-    const { recoveryKey, ...friend } = slot
-    return { recoveryKey, friend }
+    const { recoveryKey, removing, ...friend } = slot
+    return { recoveryKey, ...(removing && { removing }), friend }
   }), ...(paper && { paper }) })
   if (paper && record.length > maxPostcardSceneLength) throw new PostcardSpaceError()
   if (!paper && record.length > maxReefRecordLength) throw new Error('Reef scene is too large')

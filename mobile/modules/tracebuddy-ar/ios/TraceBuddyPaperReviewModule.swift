@@ -103,12 +103,12 @@ public final class TraceBuddyPaperReviewModule: Module {
       } else {
         prepared = nil
       }
-      let outcome = try TraceBuddyPostcardFile.write(record, in: TraceBuddyPostcardFile.directory(), incoming: prepared) {
+      let outcome = try TraceBuddyPostcardFile.write(record, in: TraceBuddyPostcardFile.directory(), incoming: prepared, isCurrent: {
         guard let prepared else { return true }
         return DispatchQueue.main.sync {
           MainActor.assumeIsolated { TraceBuddyPaperReviewStore.shared.canPublishPostcard(prepared.reference) }
         }
-      }
+      })
       if requestId != nil && outcome == .saved { self?.preparedPostcard = nil }
       return outcome.rawValue
     }.runOnQueue(postcardQueue)

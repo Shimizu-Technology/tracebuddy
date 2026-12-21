@@ -28,6 +28,7 @@ export function LegacyReefRepair({ disabled }: { disabled: boolean }) {
   if (status === 'ready') return <Text accessibilityLiveRegion="polite">The reef is ready to start again.</Text>
   if (damaged === null) return null
   return <View style={styles.repair}>
+    <Text variant="heading" accessibilityRole="header">Reef</Text>
     <Text>The reef couldn’t open.</Text>
     {status === 'failed' && <Text accessibilityLiveRegion="polite">The reef couldn’t be reset. Try again.</Text>}
     <ReefAdultAction label="Start a new reef" detail="This clears the old reef. Your drawings stay in My drawings."

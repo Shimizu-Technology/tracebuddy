@@ -13,6 +13,7 @@ type PostcardFile = {
 }
 
 export const postcardScenePointer = JSON.stringify({ version: postcardSceneVersion, paperFile: true })
+export type ReefSceneSnapshot = { record: string | null; setting: string | null }
 
 /**
  * The old setting becomes a rollback guard before the first approved photo can land.
@@ -20,21 +21,25 @@ export const postcardScenePointer = JSON.stringify({ version: postcardSceneVersi
  * lands still reads the old setting. Once it lands, the atomic file is authoritative.
  */
 export function createReefScenePersistence(settings: Setting, key: string, file: PostcardFile) {
+  async function readSnapshot(): Promise<ReefSceneSnapshot> {
+    const setting = await settings.getItem(key)
+    if (setting !== postcardScenePointer) return { record: setting, setting }
+    const record = await file.read()
+    // A torn or unreadable side of the pointer is not an empty legacy setting.
+    JSON.parse(record)
+    return { record, setting }
+  }
+
   return {
-    async read() {
-      const raw = await settings.getItem(key)
-      if (raw !== postcardScenePointer) return raw
-      const record = await file.read()
-      // A torn or unreadable side of the pointer is not an empty legacy setting.
-      JSON.parse(record)
-      return record
-    },
+    readSnapshot,
+    read: async () => (await readSnapshot()).record,
     async sweep() {
       if (await settings.getItem(key) === postcardScenePointer) await file.sweep()
     },
-    async write(record: string, isCurrent: OperationGuard = () => true, request: string | null = null, deferCleanup = false) {
+    async write(record: string, isCurrent: OperationGuard = () => true, request: string | null = null, deferCleanup = false, snapshot?: ReefSceneSnapshot) {
       if (!isCurrent()) return false
-      const raw = await settings.getItem(key)
+      // Drawing recovery reads this before its first write and keeps the library queue through publication.
+      const raw = snapshot ? snapshot.setting : await settings.getItem(key)
       if (!isCurrent()) return false
       async function publish() {
         if (!isCurrent()) return false
