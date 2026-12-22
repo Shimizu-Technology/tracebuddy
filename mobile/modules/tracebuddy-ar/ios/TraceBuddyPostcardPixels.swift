@@ -3,8 +3,10 @@ import Foundation
 import ImageIO
 
 extension TraceBuddyPaperPixels {
-  static func existingPhoto(_ url: URL) -> TraceBuddyPaperPixels? {
-    guard url.isFileURL, let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
+  /// A kept photo or upload, decoded upright into a bitmap of our own: pixels only, none of the file's metadata.
+  /// `documents` is the app's Documents folder; the privacy checks (#130) pass a folder of their own.
+  static func existingPhoto(_ url: URL, documents: URL? = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first) -> TraceBuddyPaperPixels? {
+    guard url.isFileURL, let documents else { return nil }
     let parent = url.resolvingSymlinksInPath().deletingLastPathComponent().path
     let roots = ["tracebuddy-keepsakes", "tracebuddy-uploads"].map {
       documents.appendingPathComponent($0).resolvingSymlinksInPath().path

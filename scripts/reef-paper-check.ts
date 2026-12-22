@@ -1266,6 +1266,13 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
   assert.equal(contract.readViewState({ requestId: id, part: 'page', revision: 2, state: 'showing', preview: 'file:///a.png' }), null)
   assert.equal(contract.readViewState({ requestId: id, part: 'page', revision: 2, state: 'file:///a' }), null)
   assert.equal(contract.readViewState({ requestId: id, part: 'page', revision: 1.5, state: 'waiting' }), null)
+  // React Native's new architecture adds the view's tag as `target` to every view event (#130). Only that is let through.
+  assert.deepEqual(contract.readImageFrame({ requestId: id, x: 0, y: 1, width: 2, height: 3, target: 1756 }), { requestId: id, x: 0, y: 1, width: 2, height: 3 })
+  assert.deepEqual(contract.readViewState({ requestId: id, part: 'top', revision: 2, state: 'showing', preview, target: 12 }),
+    { requestId: id, part: 'top', revision: 2, state: 'showing', preview }, 'a shown edge reads with its view tag')
+  assert.equal(contract.readImageFrame({ requestId: id, x: 0, y: 1, width: 2, height: 3, target: 'file:///a.png' }), null, 'a target that is not a tag is refused')
+  assert.equal(contract.readViewState({ requestId: id, part: 'page', revision: 2, state: 'waiting', target: 1.5 }), null)
+  assert.equal(contract.readImageFrame({ requestId: id, x: 0, y: 1, width: 2, height: 3, target: 4, image: 'data:,' }), null, 'a tag never lets another key through')
 
   // Every port answer passes a reader; the native types say `unknown` so nothing can skip one.
   const port = read('mobile/src/features/reef/paperReviewNative.ts')

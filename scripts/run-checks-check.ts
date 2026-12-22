@@ -643,7 +643,7 @@ await test('root package.json check script includes every expected check and con
     'check:recently-deleted', 'check:guide-visibility', 'check:paper-copy', 'check:audit-model',
     'check:contrast', 'mobile:typecheck', 'mobile:doctor', 'check:reef-paper', 'check:paper-native',
     'check:lesson-recovery', 'check:clear-all', 'check:page-finder', 'check:upright-native',
-    'check:postcard-native', 'check:run-checks',
+    'check:postcard-native', 'check:paper-privacy', 'check:paper-privacy-native', 'check:run-checks',
   ]
   for (const name of required) {
     assert.ok(names.includes(name), `package.json check includes ${name}`)
@@ -651,7 +651,7 @@ await test('root package.json check script includes every expected check and con
   }
   assert.ok(FIRST_PHASE_SCRIPTS.has('build'))
   for (const serial of [
-    'check:page-finder', 'check:upright-native', 'check:postcard-native',
+    'check:page-finder', 'check:upright-native', 'check:postcard-native', 'check:paper-privacy-native',
     'check:paper-native', 'check:native-practice-model', 'check:page-follow',
   ]) {
     assert.ok(EXCLUSIVE_SCRIPTS.has(serial), `EXCLUSIVE_SCRIPTS includes ${serial}`)

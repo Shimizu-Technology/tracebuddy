@@ -29,6 +29,7 @@ export const EXCLUSIVE_SCRIPTS = new Set([
   'check:page-finder',
   'check:upright-native',
   'check:postcard-native',
+  'check:paper-privacy-native',
   'check:paper-native',
   'check:native-practice-model',
   'check:page-follow',

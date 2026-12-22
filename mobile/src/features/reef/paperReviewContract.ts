@@ -20,6 +20,16 @@ function exactKeys(value: unknown, keys: readonly string[]): value is Record<str
 }
 
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
+
+/**
+ * A view event's payload without the `target` React Native's new architecture adds to every native view event (the
+ * view's integer tag, #130). Anything else in `target`, or any other extra key, still makes the event unreadable.
+ */
+function viewEvent(value: unknown): unknown {
+  if (typeof value !== 'object' || value === null || Array.isArray(value) || !('target' in value)) return value
+  const { target, ...rest } = value as Record<string, unknown>
+  return Number.isInteger(target) && (target as number) >= 0 ? rest : null
+}
 const pixels = (value: unknown): value is number => finite(value) && Number.isInteger(value) && value > 0 && value <= 20000
 
 export function readCapture(value: unknown): PaperCapture | null {
@@ -46,7 +56,8 @@ export function readEnded(value: unknown): { requestId: string; reason: PaperEnd
 /** Where the native view drew the whole photo, in its own points. */
 export type PaperImageFrame = { requestId: string; x: number; y: number; width: number; height: number }
 
-export function readImageFrame(value: unknown): PaperImageFrame | null {
+export function readImageFrame(event: unknown): PaperImageFrame | null {
+  const value = viewEvent(event)
   if (!exactKeys(value, ['requestId', 'x', 'y', 'width', 'height'])) return null
   const requestId = readRequestId(value.requestId)
   const { x, y, width, height } = value
@@ -65,7 +76,8 @@ const viewParts: readonly PaperViewPart[] = ['frame', 'page', 'top', 'right', 'b
  */
 export type PaperViewReport = { requestId: string; part: PaperViewPart; revision: number; state: PaperViewState; preview?: string }
 
-export function readViewState(value: unknown): PaperViewReport | null {
+export function readViewState(event: unknown): PaperViewReport | null {
+  const value = viewEvent(event)
   const showsPreview = typeof value === 'object' && value !== null && 'preview' in value
   if (!exactKeys(value, showsPreview ? ['requestId', 'part', 'revision', 'state', 'preview'] : ['requestId', 'part', 'revision', 'state'])) return null
   const requestId = readRequestId(value.requestId)
