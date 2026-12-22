@@ -70,7 +70,7 @@ These are two separate questions, and the answers differ.
   - "The reef stays on this device" was not accurate for approved postcards. They are in `Documents` and go into device backups. Since #248 the note reads: *"The reef stays on this device. Approved paper pictures in the reef can be included in iCloud or computer backups. Clear all empties the reef too."*
   - My photo: #249 (6ec1a6f) changed the photo note to *"Photos you pick from now on are stored without location data or camera details…"*, which matches the new behaviour. Before #249, TraceBuddy kept the file the device provided, along with any details that file contained.
 - Web (`public/privacy.html`): it says nothing about the reef or postcards, and nothing about device backups compared with drawing backups. It also says nothing about the metadata of picked photos. It was not edited here, because a merge would publish it.
-- `docs/PRIVACY.md`: updated in this branch. It now covers the memory-only review, the backup-excluded staging folder and sweep, hidden damaged postcards, flag-off behaviour, and the My photo metadata in backups.
+- `docs/PRIVACY.md`: updated in this branch. It now covers the memory-only review, the backup-excluded staging folder and sweep, hidden damaged postcards, flag-off behaviour, and backups. Its My photo wording is #249's: photos picked from now on, and photos in drawing backups, are cleaned of location and camera details.
 
 ## Quarantine
 
