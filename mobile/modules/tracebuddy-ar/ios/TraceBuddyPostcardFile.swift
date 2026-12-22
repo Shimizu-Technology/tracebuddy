@@ -111,13 +111,15 @@ enum TraceBuddyPostcardFile {
   /// The JS library queue orders scene writes with drawing recovery and Clear all.
   /// All disk operations here run on the module's file queue. The caller checks
   /// the grown-up request again at the final publication boundary.
-  static func write(_ record: String, in directory: URL, incoming: Prepared? = nil,
+  /// `carried` is the reef setting a migration moves into this file (#248, round 10): JS reads it in the same library queue
+  /// turn, since native can't open it. A postcard can lose its picture and keep its name (a restore, or a sidecar left alone).
+  static func write(_ record: String, in directory: URL, incoming: Prepared? = nil, carried: String? = nil,
                     verifyBackup: (URL) throws -> Void = requireBackupEligibility,
                     isCurrent: () -> Bool = { true }) throws -> WriteResult {
     let bytes = Data(record.utf8)
     guard bytes.count <= maxSceneBytes else { return .full }
     let refs = try references(bytes)
-    // An edit may carry a missing reference forward, but cannot introduce one.
+    // An edit may carry a missing reference forward, from the scene file or the setting it migrates, but cannot introduce one.
     if let incoming, !refs.contains(incoming.reference) { throw missing }
     var total = incoming?.png.count ?? 0
     var previous: [Reference]?
@@ -125,7 +127,15 @@ enum TraceBuddyPostcardFile {
       do {
         total += try size(file(ref.id, in: directory))
       } catch {
-        if previous == nil { previous = try load(in: directory).1 }
+        if previous == nil {
+          let sceneURL = directory.appendingPathComponent("scene.json")
+          previous = FileManager.default.fileExists(atPath: sceneURL.path) ? try load(in: directory).1 : []
+          if let carried {
+            let setting = Data(carried.utf8)
+            guard setting.count <= maxSceneBytes else { throw missing }
+            previous?.append(contentsOf: try references(setting))
+          }
+        }
         guard previous?.contains(ref) == true else { throw error }
       }
     }

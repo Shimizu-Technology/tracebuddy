@@ -41,6 +41,15 @@ export function keptReef(scene: Scene) {
 export function postcardsLocked(scene: Scene) {
   return keptReef(scene) || Boolean(scene.dormant)
 }
+
+/**
+ * I3 for every reef write (#248, round 10): send, swap, update and Keep the old one. A scene with paper saves through the
+ * scene file, which a dormant file this build can't read refuses, so none is offered. A scene without paper saves only its
+ * setting, which still works beside such a file.
+ */
+export function reefWritesLocked(scene: Scene) {
+  return keptReef(scene) || Boolean(scene.dormant && scene.paper)
+}
 export const emptySlots = [null, null] as const
 const snapshotVersion = 2
 const recoveryVersion = 3

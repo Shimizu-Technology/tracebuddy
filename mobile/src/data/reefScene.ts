@@ -12,7 +12,7 @@ import { readReefSnapshot } from './reefSnapshot'
 import type { ReefSnapshot } from './reefSnapshot'
 import { reefSceneKey } from './storageKeys'
 
-export { keptReef, matchesReefSource, postcardsLocked, reefSlotIndexes, slotPostcard } from './reefSceneRecord'
+export { keptReef, matchesReefSource, postcardsLocked, reefSlotIndexes, reefWritesLocked, slotPostcard } from './reefSceneRecord'
 export { isReefPicture } from './reefPostcardRecord'
 export type { ReefFriend, ReefSlot, ReefSlots, ReefSource } from './reefSceneRecord'
 export type { ReefFolder } from './nativeStorage'

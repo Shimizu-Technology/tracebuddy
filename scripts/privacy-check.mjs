@@ -180,7 +180,15 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
     [privacyDoc.includes('Replacing or removing one moves it to Recently Deleted.')
       && privacyDoc.includes('keeps any displaced standalone postcard in Recently Deleted.')
       && privacyDoc.includes('is also replaced only when a grown-up approves it, and that postcard goes to Recently Deleted too.'), 'omits visible postcard recovery'],
-    [privacyDoc.includes('TraceBuddy never deletes a reef file on its own: a launch, a visit to the reef or Recently Deleted, or a retry deletes nothing. The one exception is a Clear all a grown-up already confirmed: if the app closed before it finished, the next launch finishes it (see above). Only three grown-up actions delete reef files')
+    [privacyDoc.includes('Apart from a failed save removing its own uncommitted files, TraceBuddy never deletes a reef file on its own: a launch, a visit to the reef or Recently Deleted, or a retry deletes nothing. The one exception is a Clear all a grown-up already confirmed: if the app closed before it finished, the next launch finishes it (see above). Only three grown-up actions delete reef files')
+      // Round 10 (#248): a failed native save can unlink the picture it just moved into place; the text says so, no more.
+      && privacyDoc.includes('A save that fails removes only what it created itself: its staging, and a new postcard picture it had just moved into place before the reef record that would name it was committed.')
+      && privacyDoc.includes('the record is read back from the file before TraceBuddy relies on it')
+      && privacyDoc.includes('A postcard is listed and can be removed whichever of its files are still there, even none.')
+      && privacyDoc.includes('when the save can\'t work, the reef or the paper review says so before anything is tried')
+      && privacyDoc.includes('A quick second tap on a reef button does nothing.')
+      && privacyDoc.includes('Clear local work removes the same local work, the reef included, and takes the same grown-up check first: a hold, then the grown-up question, then its own confirmation.')
+      && !privacyDoc.includes('whose pictures are there go to Recently Deleted')
       && !privacyDoc.includes('not at launch, on a visit')
       && privacyDoc.includes('No save names fewer postcards than the reef records already name')
       && privacyDoc.includes('It reports success only once no reef record names the postcard.')

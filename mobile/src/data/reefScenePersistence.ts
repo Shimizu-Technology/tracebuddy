@@ -12,10 +12,12 @@ type Setting = {
 type PostcardFile = {
   /** The scene file as it is on disk, whatever its version, or null when there is none. */
   existing?(): Promise<string | null>
-  /** The names in the reef folder, to carry only postcards whose picture is still there. */
-  names?(): Promise<string[]>
   read(): Promise<string>
-  write(record: string, request: string | null): Promise<boolean>
+  /**
+   * `carried` is the setting a migration moves into the file (#248, round 10): native, which can't read the setting, lets the
+   * first record name a postcard whose picture is missing only when the scene file or this setting already names it.
+   */
+  write(record: string, request: string | null, carried?: string | null): Promise<boolean>
 }
 
 export const postcardScenePointer = JSON.stringify({ version: postcardSceneVersion, paperFile: true })
@@ -76,14 +78,26 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
   }
 
   /**
-   * A restore can bring back a postcard scene file without its pointer (#248). Its postcards whose pictures are still there
-   * and that `scene` doesn't name are adopted into Recently Deleted: every read shows them there, one by one, and every write
-   * carries them, so a save never drops one and a grown-up can remove each for good. The rest of that file is replaced.
+   * A restore can bring back a postcard scene file without its pointer (#248). Its postcards that `scene` doesn't name are
+   * adopted into Recently Deleted: every read shows them there, one by one, and every write carries them, so a save never drops
+   * one and a grown-up can remove each for good. A postcard is adopted whichever of its files are there: its picture, a
+   * sidecar, both or none (round 10). The rest of that file is replaced.
    */
-  async function dormantPostcards(onDisk: Scene, scene: Pick<Scene, 'slots' | 'paper'>, except: string | null = null) {
+  function dormantPostcards(onDisk: Scene, scene: Pick<Scene, 'slots' | 'paper'>, except: string | null = null) {
     const named = namedIn(scene)
-    const names = file.names ? new Set(await file.names()) : undefined
-    return referencedPostcards(onDisk).filter(({ id }) => id !== except && !named.has(id) && (!names || names.has(id + '.png')))
+    return referencedPostcards(onDisk).filter(({ id }) => id !== except && !named.has(id))
+  }
+
+  /**
+   * The first record of a migration landed (#248, round 10): the scene file now holds exactly those bytes, it reads, and it
+   * names every postcard in `required`. A write can report success and still not persist (power loss, a file system that
+   * lies), so the pointer never moves to a file this hasn't read back.
+   */
+  async function landed(expected: string, required: Set<string>) {
+    const found = file.existing ? await file.existing() : await file.read()
+    if (found !== expected) return false
+    const scene = parseScene(found, true)
+    return !scene.unreadable && covers(scene, required, null)
   }
 
   const adopted = (scene: Scene, carried: ReefPostcard[]) => carried.length
@@ -101,7 +115,7 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
     if (onDisk.unreadable) return { record: setting, setting, dormant: onDisk.newer ? 'newer' : 'damaged' }
     const scene = parseScene(setting)
     if (scene.unreadable) return { record: setting, setting }
-    const carried = await dormantPostcards(onDisk, scene)
+    const carried = dormantPostcards(onDisk, scene)
     return { record: carried.length ? serializeReefScene(scene.slots, adopted(scene, carried).paper) : setting, setting }
   }
 
@@ -155,8 +169,8 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
         // What the reef names now: the setting, and the scene file's postcards it adopts (I1).
         const prior = parseScene(setting)
         if (keptPrior(prior)) return false
-        const before = adopted(prior, onDisk ? await dormantPostcards(onDisk, prior) : [])
-        const carried = onDisk ? await dormantPostcards(onDisk, scene, dropping) : []
+        const before = adopted(prior, onDisk ? dormantPostcards(onDisk, prior) : [])
+        const carried = onDisk ? dormantPostcards(onDisk, scene, dropping) : []
         if (!isCurrent()) return false
         if (carried.length) {
           scene = adopted(scene, carried)
@@ -168,7 +182,9 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
         const legacy = removing || before !== prior
           ? serializeReefScene(prior.slots, before.paper ?? emptyReefPaper)
           : setting ?? '{"version":2,"slots":[null,null]}'
-        if (!await file.write(legacy, null) || !isCurrent()) return false
+        if (!await file.write(legacy, null, setting) || !isCurrent()) return false
+        // Only a first record read back from disk, naming everything the reef names now, takes the pointer (round 10).
+        if (!await landed(legacy, namedIn(before)) || !isCurrent()) return false
         await pointTo(removing ? postcardRemovalPointer : postcardScenePointer)
       } else {
         // The scene file in force: what it names must still be named (I1). One this build can't read is never replaced.

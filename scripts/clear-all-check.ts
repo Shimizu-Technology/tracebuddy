@@ -1569,3 +1569,52 @@ await test('an older build’s Clear all invalidates a pre-clear pending restore
     unsubscribe()
   }
 })
+
+// #248, round 10: the 1.x screen's Clear local work erases everything, the reef included. It takes the same grown-up gate as
+// Clear all in Grown-ups: a hold, then the grown-up question, then its own confirmation. A tap only explains the hold.
+await test('legacy Clear local work asks the grown-up question after a hold, before its confirmation', () => {
+  type Button = { text: string; onPress?: () => void }
+  const alerts: Array<{ title: string; detail?: string; buttons?: Button[] }> = []
+  const Alert = { alert: (title: string, detail?: string, buttons?: Button[]) => { alerts.push({ title, detail, buttons }) } }
+  const { askGrownUp, explainGrownUpHold, grownUpHoldMs } = loadHookModule<typeof import('../mobile/src/ui/grownUpQuestion')>(
+    'mobile/src/ui/grownUpQuestion.ts', { 'react-native': { Alert, Platform: { OS: 'ios' } } })
+  let clears = 0
+  const clearInProgress = { current: false }
+  const clear = callback('clearWithGrownUp', {
+    askGrownUp, deleteAllPreviousWork: () => { clears += 1 },
+    drawingPreferencesClearInProgressRef: clearInProgress, grownUpClearOpenRef: { current: false },
+  }) as () => void
+  const answer = (text: string) => alerts.at(-1)!.buttons!.find((button) => button.text === text)!.onPress!()
+  clear()
+  assert.deepEqual(alerts.map(({ title, detail }) => [title, detail]), [['Grown-ups only', 'What is 4 + 5?']], 'the hold asks the grown-up question first')
+  clear()
+  assert.equal(alerts.length, 1, 'a second hold or activation while it is open asks nothing more')
+  answer('7')
+  assert.equal(clears, 0, 'a wrong answer clears nothing')
+  clear()
+  answer('11')
+  assert.equal(clears, 0)
+  clear()
+  answer('9')
+  assert.equal(clears, 1, 'only the right answer goes on, to Clear all’s own confirmation')
+  clearInProgress.current = true
+  clear()
+  assert.equal(alerts.length, 3, 'nothing is asked while a clear runs')
+  explainGrownUpHold('Clear local work')
+  assert.deepEqual(alerts.at(-1), { title: 'Grown-ups only', detail: 'Touch and hold Clear local work to continue.', buttons: undefined })
+  assert.equal(grownUpHoldMs, 2000, 'the same hold as Open grown-up settings')
+  // Both buttons on the 1.x screen: a hold reaches the gate, a tap only explains, and nothing calls the clear directly.
+  const app = readFileSync('mobile/App.tsx', 'utf8')
+  const pressables = app.split('\n').filter((line) => line.includes('<Pressable')
+    && /accessibilityLabel="Clear all local (?:TraceBuddy work and preferences|Previous Work)"/.test(line))
+  assert.equal(pressables.length, 2)
+  for (const pressable of pressables) {
+    assert.match(pressable, /delayLongPress=\{grownUpHoldMs\}/)
+    assert.match(pressable, /onLongPress=\{(?:clearWithGrownUp|onDeleteAll)\}/)
+    assert.match(pressable, /onPress=\{\(\) => explainGrownUpHold\('Clear local work'\)\}/)
+    assert.match(pressable, /actionName === 'activate'\) (?:clearWithGrownUp|onDeleteAll)\(\)/)
+  }
+  assert.match(app, /onDeleteAll=\{clearWithGrownUp\}/)
+  assert.doesNotMatch(app, /onPress=\{(?:deleteAllPreviousWork|onDeleteAll)\}/, 'no tap reaches the clear')
+  assert.match(readFileSync('mobile/src/ui/HoldButton.tsx', 'utf8'), /if \(parentGate\) \{\s+askGrownUp\(onConfirm/, 'Grown-ups asks the same question')
+})

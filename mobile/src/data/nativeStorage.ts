@@ -292,16 +292,15 @@ async function reefFolderNames() {
 
 const reefSceneStorage = createReefScenePersistence(AsyncStorage, reefSceneKey, {
   existing: existingPostcardScene,
-  names: reefFolderNames,
   async read() {
     const native = paperReviewModule
     if (!native?.readPostcardScene) throw new Error('Postcard storage is unavailable')
     return native.readPostcardScene()
   },
-  async write(record, request) {
+  async write(record, request, carried = null) {
     const native = paperReviewModule
     if (!native?.writePostcardScene) throw new Error('Postcard storage is unavailable')
-    const result = await native.writePostcardScene(record, request)
+    const result = await native.writePostcardScene(record, request, carried)
     if (result === 'full') throw new PostcardSpaceError()
     return result === 'saved'
   },

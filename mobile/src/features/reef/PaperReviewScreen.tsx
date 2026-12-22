@@ -12,7 +12,7 @@ import type { PaperReviewPart } from '../../../modules/tracebuddy-ar/src/TraceBu
 import type { GrownUpQuestion } from '../../../../shared/approvalItem'
 import { PostcardSpaceError, readPostcard, ReefSceneKeptError } from '../../data/reefPostcardRecord'
 import { currentLocalWork, onLocalClear } from '../../data/localClearAdmission'
-import { changeReefPostcard, keptReef, openPostcardSlot, postcardSlotForSource, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
+import { changeReefPostcard, openPostcardSlot, postcardsLocked, postcardSlotForSource, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
 import type { ReefSlot, ReefSource } from '../../data/reefScene'
 import type { Scene } from '../../data/reefSceneRecord'
 import { reefPaperEnabled } from '../../devKit'
@@ -394,10 +394,11 @@ export default function PaperReviewScreen() {
               onReviewState={report} />
           </View>
         )
-        // A reef this build never writes over, found on saving (no pointer) or on reading it (#248).
+        // A reef this build never writes over, found on saving (no pointer) or on reading it (#248). Round 10 (I3): that
+        // includes a scene file without a pointer this build can't read, so Keep this postcard is never offered beside it.
         const kept = state.step !== 'approved' ? undefined
           : state.failed === 'newer-reef' || state.failed === 'unreadable-reef' ? state.failed
-            : scene && keptReef(scene) ? scene.newer ? 'newer-reef' : 'unreadable-reef' : undefined
+            : scene && postcardsLocked(scene) ? scene.newer || scene.dormant === 'newer' ? 'newer-reef' : 'unreadable-reef' : undefined
         if (kept) {
           // Trying again would meet the same reef (#248), so this offers one way out.
           return <>

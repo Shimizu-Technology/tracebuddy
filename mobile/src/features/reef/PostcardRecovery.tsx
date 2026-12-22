@@ -1,5 +1,5 @@
 import { useFocusEffect } from 'expo-router'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { StyleSheet, View } from 'react-native'
 
 import { readDrawing } from '../../data/drawingLibrary'
@@ -61,6 +61,8 @@ export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: n
   const [selected, select] = useState<{ id: string; slot?: ReefSlot }>()
   const [error, setError] = useState(false)
   const [busy, setBusy] = useState(false)
+  // Kids double-tap (#248, round 10): one change at a time. A second confirm while a write runs does nothing.
+  const working = useRef(false)
   const [attempt, setAttempt] = useState(0)
   // A list read before the last reload or change isn't shown.
   const fresh = loaded?.attempt === attempt && loaded.revision === revision ? loaded : undefined
@@ -96,9 +98,12 @@ export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: n
   }, [attempt, onCount, revision]))
 
   async function change(expected: Scene, slot: ReefSlot, action: { kind: 'restore' | 'erase' | 'detach'; id: string }, isCurrent: () => boolean) {
+    if (working.current) return
+    working.current = true
     const isLocal = currentLocalWork()
     setBusy(true)
     const saved = await changeReefPostcard(expected, slot, action, isCurrent).catch(() => false)
+    working.current = false
     setBusy(false)
     // The adult's approval only guards the write. Showing what happened needs only the same local work.
     if (!isLocal()) return
@@ -107,9 +112,12 @@ export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: n
   }
 
   async function removeLeftovers(listed: readonly string[], isCurrent: () => boolean) {
+    if (working.current) return
+    working.current = true
     const isLocal = currentLocalWork()
     setBusy(true)
     const removed = await removeReefLeftovers(listed, isCurrent).catch(() => false)
+    working.current = false
     setBusy(false)
     if (!isLocal()) return
     // An approval that ended while the folder was read removed nothing, and that isn't an error: the list is read again.

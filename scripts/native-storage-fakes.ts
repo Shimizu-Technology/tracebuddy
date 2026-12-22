@@ -118,6 +118,8 @@ export function nativeEnv(
   const nativeRemovals: { record: string | null; setting: string | null; keep: string[]; names: string[] }[] = []
   /** Every native scene write that began, with its record (#248): a visit or launch adds none. */
   const nativeWrites: string[] = []
+  /** The setting each scene write carried (#248, round 10), in the same order as `nativeWrites`. */
+  const nativeCarried: Array<string | null> = []
   /** Every photo read, with how many bytes it returned. */
   const photoReads: { uri: string; bytes: number }[] = []
   // Photos are kept here as base64 text. JSON state/recovery sidecars and everything else are UTF-8 text.
@@ -259,12 +261,6 @@ export function nativeEnv(
     if (!kept.every(valid) || new Set(kept.map(({ id }) => id)).size !== kept.length) fail()
     return kept.map(({ id }) => id as string)
   }
-  function postcardIds(record: string) {
-    const { paper, slots } = JSON.parse(record)
-    if (!paper) return []
-    return [...paper.postcards, ...paper.recovery, ...slots.map((slot) => (slot?.friend ?? slot)?.postcard)]
-      .filter(Boolean).map(({ id }) => id as string)
-  }
 
   /** The fake TraceBuddyPaperReview module: the postcard file functions, mirroring TraceBuddyPostcardFile. */
   const paperReview = {
@@ -277,17 +273,23 @@ export function nativeEnv(
     },
     // As TraceBuddyPostcardFile.write (#248, round 8): each write stages under its own names (`.staging-<UUID>/`,
     // `scene.<UUID>.ready`), publishes by rename, and removes only what it created. Another write's staging stays.
-    async writePostcardScene(record: string, request: string | null) {
+    async writePostcardScene(record: string, request: string | null, carried: string | null = null) {
       nativeWrites.push(record)
+      nativeCarried.push(carried)
       if (request && faults.postcardFull) return 'full'
-      nativeReferences(record)
+      const ids = nativeReferences(record)
       if (faults.writeFails?.(postcardFile)) throw new Error('Injected postcard write failure')
-      const ids = postcardIds(record)
-      if (request) {
-        const prior = files.get(postcardFile)
-        const kept = prior ? postcardIds(prior) : []
-        if (ids.some((id) => id !== request && !kept.includes(id) && !files.has(postcardPath(id)))) throw new Error('The postcard file is missing')
-        if (!ids.includes(request)) throw new Error('The new file needs a reference')
+      if (request && !ids.includes(request)) throw new Error('The new file needs a reference')
+      // As Swift (#248, round 10), for every write: a reference whose picture is missing must already be named by the scene
+      // file or by the setting a migration carries. Nothing else may introduce one.
+      let previous: string[] | undefined
+      for (const id of ids) {
+        if (id === request || files.has(postcardPath(id))) continue
+        if (!previous) {
+          const prior = files.get(postcardFile)
+          previous = [...(prior === undefined ? [] : nativeReferences(prior)), ...(carried === null ? [] : nativeReferences(carried))]
+        }
+        if (!previous.includes(id)) throw new Error('The postcard file is missing')
       }
       const token = randomUUID().toUpperCase()
       const staging = `${postcardFolder}.staging-${token}/`
@@ -539,7 +541,7 @@ export function nativeEnv(
     return shown as SavedPracticeSession[]
   }
   const markers = () => [...files.keys()].filter((uri) => uri.startsWith(`${replayRoot}clear`))
-  return { kv, files, faults, log, cacheCalls, photoReads, nativeRemovals, nativeWrites, paperReview, native, nativeFileTransfers, backupModule, shared, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem, imageCleanup, drawingImageFiles, appState, setAppState }
+  return { kv, files, faults, log, cacheCalls, photoReads, nativeRemovals, nativeWrites, nativeCarried, paperReview, native, nativeFileTransfers, backupModule, shared, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem, imageCleanup, drawingImageFiles, appState, setAppState }
 }
 
 /** A valid v1 backup as the app writes it. */

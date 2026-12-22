@@ -23,7 +23,8 @@ declare class TraceBuddyPaperReviewModule extends NativeModule<{ onPaperReviewEn
    * `{ scene, setting, keep, names }`: see removeReefFiles in nativeStorage.ts.
    */
   removeReefFiles(request: string): Promise<void>;
-  writePostcardScene(record: string, requestId: string | null): Promise<'saved' | 'revoked' | 'full'>;
+  /** `carried`: the reef setting a migration moves into the file, whose postcards may already miss their picture (#248). */
+  writePostcardScene(record: string, requestId: string | null, carried: string | null): Promise<'saved' | 'revoked' | 'full'>;
   loadSynthetic(requestId: string): Promise<unknown>;
   setCrop(requestId: string, revision: number, quad: number[]): Promise<unknown>;
   /** Only for the preview version that the page and all four edges are drawing now. */

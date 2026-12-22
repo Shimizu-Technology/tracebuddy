@@ -294,6 +294,27 @@ enum PostcardChecks {
           "the native store can seed a migration from a pending vector removal")
     check(try TraceBuddyPostcardFile.read(in: folder) == vectorRemoval, "the pending vector record is preserved across migration")
 
+    // Round 10 (#248): an inline setting can name a postcard whose picture is gone. The migration's first record carries it,
+    // because the setting it moves names it; nothing else may introduce a missing picture.
+    let seed = FileManager.default.temporaryDirectory.appendingPathComponent("reef-postcard-seed-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: seed) }
+    let gone = TraceBuddyPostcardFile.Prepared(id: UUID().uuidString, png: encoded).reference
+    let seeded = scene(gone, recovered: true)
+    expectFailure("a seeding write can't name a missing picture that no source names") {
+      try TraceBuddyPostcardFile.write(seeded, in: seed)
+    }
+    expectFailure("nor one the carried setting doesn't name") {
+      try TraceBuddyPostcardFile.write(seeded, in: seed, carried: #"{"version":2,"slots":[null,null]}"#)
+    }
+    check(!FileManager.default.fileExists(atPath: seed.appendingPathComponent("scene.json").path), "a refused seed writes no scene")
+    check((try? TraceBuddyPostcardFile.write(seeded, in: seed, carried: seeded)) == .saved,
+          "the migration seeds a postcard whose picture is missing when the setting it moves names it")
+    check(try TraceBuddyPostcardFile.read(in: seed) == seeded, "the seeded record is exactly the setting")
+    expectFailure("the carried setting can't vouch for another missing picture") {
+      try TraceBuddyPostcardFile.write(scene(gone, other: revoked.reference), in: seed, carried: seeded)
+    }
+    check(try TraceBuddyPostcardFile.write(scene(nil), in: seed) == .saved, "removal drops the name with no picture to remove")
+
     var types: [String] = []
     var offset = 8
     while offset < stored.count {

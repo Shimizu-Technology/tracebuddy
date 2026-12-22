@@ -498,9 +498,13 @@ const unsentRecord = app.device.kv.get(reefSceneKey)
 await one.load()
 assert.equal(app.device.kv.get(reefSceneKey), unsentRecord, 'storage recovering saves nothing on its own')
 assert.ok(await app.device.library.readDrawing(saved.sessionId), 'the drawing is still in My drawings')
-tap(one.render(), 'Send again')
+// Round 10 (#248, Codex P2-3): kids double-tap. Both taps reach the same Send again; the second does nothing, and the drawing
+// stays set aside until its send saves, so the fish still joins.
+const sendAgainTree = one.render()
+tap(sendAgainTree, 'Send again')
+tap(sendAgainTree, 'Send again')
 const oneTree = await one.load()
-assert.equal(swimmers(oneTree).length, 1)
+assert.equal(swimmers(oneTree).length, 1, 'a double-tapped Send again sends the fish once')
 assert.equal(JSON.parse(app.device.kv.get(reefSceneKey)!).version, 2, 'sending a fish writes a v2 record')
 assert.deepEqual(await sources(), [app.scene.reefSource(saved), null])
 assert.equal(swimmers(oneTree)[0].props.entrance, true)
@@ -531,8 +535,14 @@ assert.deepEqual(await sources(), [app.scene.reefSource(saved), null])
 preview.unmount()
 
 const accepted = mountScreen(app, { offer: offerDrawing(app, mixed) })
-tap(await accepted.load(), 'Send to the reef')
+const acceptedChoice = await accepted.load()
+let acceptedWrites = 0
+app.device.faults.setFails = (key) => { if (key === reefSceneKey) acceptedWrites += 1; return false }
+tap(acceptedChoice, 'Send to the reef')
+tap(acceptedChoice, 'Send to the reef')
 const acceptedFish = swimmers(await accepted.load())
+app.device.faults.setFails = undefined
+assert.equal(acceptedWrites, 1, 'a double-tapped Send to the reef saves once (round 10)')
 assert.equal(acceptedFish.length, 2, 'adding a friend keeps both drawings visible')
 assert.equal(acceptedFish[0].props.greet, true, 'the swimmer greets the new friend')
 assert.equal(acceptedFish[0].props.entrance, false)
@@ -639,7 +649,10 @@ assert.ok(await saveSlot(0, await slots(), saved))
 assert.ok(await app.device.library.deleteDrawing(other.sessionId))
 
 const confirmedSwap = mountScreen(app, { offer: offerDrawing(app, paperCopy) })
-tap(await confirmedSwap.load(), 'Swap the rock friend')
+// Round 10: a quick second tap on the other place doesn't change the choice the first tap made.
+const swapChoices = await confirmedSwap.load()
+tap(swapChoices, 'Swap the rock friend')
+tap(swapChoices, 'Swap the swimmer')
 const swapped = swimmers(await confirmedSwap.load())
 assert.equal(swapped.length, 2)
 const paperFriend = swapped[1].props.appearance as model.ReefAppearance
@@ -667,8 +680,13 @@ originalMark(afterEdit)
 assert.ok(findControl(afterEdit, 'Update') && findControl(afterEdit, 'Keep the old one'))
 assert.ok(!message(afterEdit, 'Your fish swam away.'))
 const savedLook = (await slots())[0]?.snapshot
+let keepWrites = 0
+app.device.faults.setFails = (key) => { if (key === reefSceneKey) keepWrites += 1; return false }
+tap(afterEdit, 'Keep the old one')
 tap(afterEdit, 'Keep the old one')
 originalMark(await changedSource.load())
+app.device.faults.setFails = undefined
+assert.equal(keepWrites, 1, 'a double-tapped Keep the old one saves its notice once (round 10)')
 assert.deepEqual((await slots())[0]?.snapshot, savedLook)
 changedSource.unmount()
 
@@ -2679,11 +2697,13 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     const choice = tree.find(({ props }) => /^\d+$/.test(String(props.label)) && (Number(props.label) === total) === right)
     assert.ok(choice)
     tap(tree, String(choice.props.label))
+    // Round 10 (#248): a quick second tap on the same answer does nothing.
+    if (right) tap(tree, String(choice.props.label))
   }
   answer(false)
   assert.equal(approvals.length, 0)
   answer(true)
-  assert.equal(approvals.length, 1)
+  assert.equal(approvals.length, 1, 'a double-tapped right answer approves once')
   assert.equal(approvals[0](), true)
   app.setAppState('background')
   app.setAppState('active')
@@ -3089,6 +3109,81 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     assert.equal(await restored.scene.hasStoredPostcards(), false, 'nothing of the reef is left')
     deleted.unmount()
     title('A restore without a pointer lists each postcard in Recently Deleted, flags off, for a grown-up to remove for good')
+  }
+
+  // Round 10 (#248, Codex P2-2): a postcard any source names is listed and removable whichever of its files are there: its
+  // picture, its sidecar, both or neither, named inline in the setting, by a scene file without a pointer, or behind the
+  // pointer. Removal drops the name from every source and deletes whichever owned files exist. Production flags (reef and
+  // paper off). Each Remove postcard for good is confirmed twice, as a quick double tap does: one removal, no error.
+  {
+    const C = card(90)
+    const sidecarOf = (id: string) => postcardFolder + id + '.cutout.png'
+    const record = JSON.stringify({ version: 5, slots: [null, null], paper: { postcards: [null, null], recovery: [C] } })
+    const subsets = { 'picture only': [true, false], 'sidecar only': [false, true], both: [true, true], neither: [false, false] } as const
+    let runs = 0
+    for (const source of ['inline', 'file', 'pointer'] as const) {
+      for (const [subset, [png, side]] of Object.entries(subsets)) {
+        const label = `${source}, ${subset}`
+        const files = new Map<string, string>()
+        if (source !== 'inline') files.set(postcardFile, record)
+        if (png) files.set(postcardPath(C.id), postcardBytes(C.id))
+        if (side) files.set(sidecarOf(C.id), 'cutout')
+        const kv = new Map<string, string>(source === 'inline' ? [[reefSceneKey, record]] : source === 'pointer' ? [[reefSceneKey, postcardScenePointer]] : [])
+        const app = boot(nativeEnv({ kv, files }))
+        const deleted = recovery(app, false, [], undefined, false)
+        let list = await deleted.load()
+        assert.deepEqual(list.filter(({ type }) => type === 'PostcardArtwork').map(({ props }) => (props.card as Card).id), [C.id], `${label}: it is listed`)
+        assert.equal(adultActions(list, 'Remove postcard for good').length, 1, `${label}: with Remove postcard for good`)
+        assert.equal(adultActions(list, 'Remove leftover files').length, 0, `${label}: none of its files is a leftover`)
+        assert.ok(!list.some(({ props }) => typeof props.children === 'string' && /Clear all local work/.test(props.children)), `${label}: no Clear all line`)
+        const remove = adultActions(list, 'Remove postcard for good')[0]
+        confirm(remove)
+        confirm(remove)
+        await deleted.load()
+        list = await deleted.load()
+        assert.ok(!message(list, 'The reef changed or couldn’t save. Try again.'), `${label}: it reports success, once`)
+        assert.ok(![postcardPath(C.id), sidecarOf(C.id)].some((uri) => app.device.files.has(uri)), `${label}: every file it had is gone`)
+        assert.ok(app.device.nativeRemovals.length <= 1, `${label}: one removal`)
+        const folder = await app.device.native.readReefFolderInQueue()
+        assert.ok(folder.state === 'readable' && !folder.keep.includes(C.id) && !folder.leftovers.length && !folder.kept.length,
+          `${label}: no source names it, and nothing is left over`)
+        assert.ok(!list.some(({ type }) => type === 'PostcardArtwork'), `${label}: it is no longer listed`)
+        deleted.unmount()
+        runs += 1
+      }
+    }
+    assert.equal(runs, 12)
+    title('A postcard any source names is listed and removed whichever of its files are there, and a double confirm removes once')
+  }
+
+  // Round 10 (#248, Codex P2-3): a quick second confirm while a change runs does nothing, for Remove leftover files and Restore.
+  {
+    const { scene, device } = boot()
+    assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 0, { kind: 'keep', postcard: card(91) }, current), 'setup: keep')
+    assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 0, { kind: 'remove', id: card(91).id }, current), 'setup: to Recently Deleted')
+    device.files.set(postcardPath(card(92).id), postcardBytes(card(92).id))
+    const deleted = recovery({ scene, device }, true)
+    let list = await deleted.load()
+    const leftovers = adultActions(list, 'Remove leftover files')[0]
+    confirm(leftovers)
+    confirm(leftovers)
+    await deleted.load()
+    list = await deleted.load()
+    assert.equal(device.nativeRemovals.length, 1, 'a double-confirmed Remove leftover files removes once')
+    assert.ok(!device.files.has(postcardPath(card(92).id)) && !message(list, 'The reef changed or couldn’t save. Try again.'))
+    tap(list, 'Restore postcard')
+    list = deleted.view()
+    const restore = adultActions(list, 'Restore postcard')[0]
+    const writes = device.nativeWrites.length
+    confirm(restore)
+    confirm(restore)
+    await deleted.load()
+    list = await deleted.load()
+    assert.equal(device.nativeWrites.length, writes + 1, 'a double-confirmed Restore saves once')
+    assert.ok(!message(list, 'The reef changed or couldn’t save. Try again.'), 'and reports no error')
+    assert.deepEqual((await scene.readReefScene()).paper, { postcards: [card(91), null], recovery: [] }, 'the postcard is back')
+    deleted.unmount()
+    title('A double-confirmed Remove leftover files or Restore postcard acts once')
   }
 
   // Review round 3 (#250). A postcard whose drawing record is gone (a restore without it) can still be removed, with paper off.
@@ -4028,10 +4123,12 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       assert.deepEqual((await app.scene.readReefScene()).paper, { postcards: [card(61), null], recovery: [card(60)] }, 'the restored postcard is in Recently Deleted')
       assert.ok([60, 61].every((n) => app.device.files.has(postcardPath(card(n).id))), 'both pictures stay')
       assert.equal(await folderState(app), 'clean', 'and the scene names both')
-      // A postcard the file names whose picture is gone isn't carried: there is nothing to show or remove.
+      // Round 10 (Codex P2-2): a postcard the file names is carried even when its picture is gone. It stays named, listed in
+      // Recently Deleted, and only a grown-up's Remove postcard for good takes the name out.
       const gone = boot(nativeEnv({ kv: new Map(), files: new Map([...reefOnly].filter(([uri]) => uri !== postcardPath(card(60).id))) }))
       assert.ok(await gone.scene.changeReefPostcard(await gone.scene.readReefScene(), 0, { kind: 'keep', postcard: card(61) }, current), 'the save lands')
-      assert.deepEqual((await gone.scene.readReefScene()).paper, { postcards: [card(61), null], recovery: [] })
+      assert.deepEqual((await gone.scene.readReefScene()).paper, { postcards: [card(61), null], recovery: [card(60)] },
+        'a postcard whose picture is gone is still carried')
       title('A save carries a restored postcard to Recently Deleted instead of dropping it')
     }
 
@@ -4165,6 +4262,13 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
           (device: ReturnType<typeof nativeEnv>) => { device.faults.postcardWriteStops = (at) => at === step && device.nativeWrites.length === write }] as [string, (device: ReturnType<typeof nativeEnv>) => void])),
         ['the pointer', (device) => { device.faults.setFails = (key) => key === reefSceneKey }],
         ['the second write failing', (device) => { device.faults.writeFails = (uri) => uri === postcardFile && device.nativeWrites.length === 2 }],
+        // Round 10 (Codex P2-1): the first write reports saved but never lands (power loss, a file system that lies). The
+        // pointer must not move to the old file, alone or when the second write then fails.
+        ['the first write lost', (device) => { device.faults.postcardWriteLost = () => device.nativeWrites.length === 1 }],
+        ['the first write lost, then the second failing', (device) => {
+          device.faults.postcardWriteLost = () => device.nativeWrites.length === 1
+          device.faults.writeFails = (uri) => uri === postcardFile && device.nativeWrites.length === 2
+        }],
       ]
       for (const [label, fault] of points) {
         const device = setup()
@@ -4176,7 +4280,12 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
         device.faults.postcardWriteStops = undefined
         device.faults.setFails = undefined
         device.faults.writeFails = undefined
+        device.faults.postcardWriteLost = undefined
         assert.equal(moved, false, `${label}: the move doesn't report success`)
+        if (label.startsWith('the first write lost')) {
+          assert.equal(device.kv.get(reefSceneKey), inline, `${label}: the pointer never moves to a file that wasn’t read back`)
+          assert.equal(device.nativeWrites.length, 1, `${label}: and nothing more is written`)
+        }
         const { folder, ids, relaunched } = await named(device)
         assert.ok(folder.state === 'readable' && [A.id, B.id].every((id) => folder.keep.includes(id)), `${label}: a readable source still names both`)
         assert.ok(folder.state === 'readable' && ![A, B].some(({ id }) => folder.leftovers.includes(id + '.png') || folder.kept.includes(id + '.png')),
@@ -4308,6 +4417,47 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
         'the write those controls would need is refused')
       assert.deepEqual(device.nativeWrites, [], 'and nothing is written')
       title('A postcard control is offered only when its write can pass: a torn scene file leaves Clear all guidance (I3)')
+    }
+
+    // Round 10 (#248, Codex P3-4): I3 for every write. Beside that torn scene file, a scene with paper saves through the file,
+    // so a send or a swap is never tried: the guidance shows up front, with no Send again, no proposal and no write. A scene
+    // without paper saves only its setting, which still works, so a screen fish still joins there.
+    {
+      const torn = '{"version":5,"slots":[null,'
+      const lockedReef = async (inline: string, label: string) => {
+        const device = nativeEnv({ kv: new Map([[reefSceneKey, inline]]), files: new Map([[postcardFile, torn],
+          [postcardPath(card(88).id), postcardBytes(card(88).id)], [postcardPath(card(89).id), postcardBytes(card(89).id)]]) })
+        const app = boot(device)
+        assert.ok(await device.library.saveNewDrawing(saved), 'setup: save')
+        assert.ok(app.scene.reefWritesLocked(await app.scene.readReefScene()), `${label}: setup: locked`)
+        const reef = mountScreen(app, { offer: offerDrawing(app, saved) })
+        const tree = await reef.load()
+        await reef.load()
+        reef.unmount()
+        assert.ok(message(tree, 'This drawing can’t join the reef right now. Your drawing is safe in My drawings.'), `${label}: it says so up front`)
+        assert.ok(message(tree, 'Some reef files can’t be read by this version of TraceBuddy. Clear all local work in Grown-ups removes them.'),
+          `${label}: with the Clear all guidance`)
+        for (const control of ['Send again', 'Send to the reef', 'Swap the swimmer', 'Swap the rock friend', 'Swap the first postcard', 'Keep the old one', 'Update']) {
+          assert.equal(findControl(tree, control), undefined, `${label}: no ${control}`)
+        }
+        assert.ok(!message(tree, 'Your fish couldn’t join the reef'), `${label}: nothing failed, because nothing was tried`)
+        assert.equal(device.kv.get(reefSceneKey), inline, `${label}: the setting is unchanged`)
+        assert.deepEqual(device.nativeWrites, [], `${label}: and nothing is written`)
+        assert.ok(await device.library.readDrawing(saved.sessionId), `${label}: the drawing is still in My drawings`)
+      }
+      await lockedReef(JSON.stringify({ version: 5, slots: [null, null], paper: { postcards: [card(88), null], recovery: [] } }), 'a send')
+      await lockedReef(JSON.stringify({ version: 5, slots: [null, null], paper: { postcards: [card(88), card(89)], recovery: [] } }), 'a swap')
+      // No paper: the setting alone changes, so the send is offered and lands.
+      const vectorOnly = nativeEnv({ kv: new Map([[reefSceneKey, '{"version":2,"slots":[null,null]}']]), files: new Map([[postcardFile, torn]]) })
+      const plain = boot(vectorOnly)
+      assert.ok(await vectorOnly.library.saveNewDrawing(saved), 'setup: save')
+      assert.equal(plain.scene.reefWritesLocked(await plain.scene.readReefScene()), false, 'a scene without paper isn’t locked')
+      const reef = mountScreen(plain, { offer: offerDrawing(plain, saved) })
+      const sent = await reef.load()
+      reef.unmount()
+      assert.equal(swimmers(sent).length, 1, 'its fish joins')
+      assert.equal(vectorOnly.files.get(postcardFile), torn, 'and the torn file is left as it is')
+      title('A locked reef offers no send or swap and shows why up front; a reef without paper still takes a fish (I3)')
     }
 
     // Round 7, CodeRabbit r5023253056: a postcard whose drawing's own copy is missing while another copy can't be read
