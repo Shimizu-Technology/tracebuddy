@@ -34,12 +34,13 @@ export async function readReefScene(): Promise<Scene> {
     if (!scene.slots.some((friend) => friend?.recoveryKey)) return scene
     return await previousWorkStorage.queuePreviousWorkWrite(async () => {
       try {
-        const { damaged, orphaned } = await previousWorkStorage.reconcileReefInQueue()
+        const { damaged, orphaned, unknown } = await previousWorkStorage.reconcileReefInQueue()
         const reconciled = parseScene(await readLocalSettingInQueue(reefSceneKey))
         // A damaged recovery copy makes only its own slot unknown, not the whole reef (#248). A postcard whose drawing is gone
         // keeps its place until a grown-up removes it.
         return {
           ...reconciled, ...(damaged.length && { damagedRecovery: damaged }), ...(orphaned.length && { orphanedRecovery: orphaned }),
+          ...(unknown.length && { unknownRecovery: unknown }),
         }
       } catch {
         // Reconciliation couldn't run (#248). A readable reef stays readable: only its hidden places are unknown.
@@ -92,7 +93,7 @@ export function postcardSlotForSource(scene: Scene, source?: ReefSource) {
   })
 }
 
-export type PostcardOutsideReef = { slot: ReefSlot; card: ReefPostcard; reason: 'deleted' | 'missing' | 'unreadable' | 'reef-off' }
+export type PostcardOutsideReef = { slot: ReefSlot; card: ReefPostcard; reason: 'deleted' | 'missing' | 'unreadable' | 'unknown' | 'reef-off' }
 
 /**
  * Every postcard the scene names that the reef can't show with a remove control (#248): Recently Deleted lists these as
@@ -109,7 +110,11 @@ export async function postcardsOutsideReef(scene: Scene, reefOn: boolean, readDr
     const friend = scene.slots[slot]
     if (!friend?.postcard) continue
     const key = friend.recoveryKey
-    if (key) found.push({ slot, card: friend.postcard, reason: scene.damagedRecovery?.includes(key) ? 'unreadable' : scene.orphanedRecovery?.includes(key) ? 'missing' : 'deleted' })
+    if (key) {
+      const reason = scene.damagedRecovery?.includes(key) ? 'unreadable' : scene.unknownRecovery?.includes(key) ? 'unknown'
+        : scene.orphanedRecovery?.includes(key) ? 'missing' : 'deleted'
+      found.push({ slot, card: friend.postcard, reason })
+    }
     else if (!reefOn) found.push({ slot, card: friend.postcard, reason: 'reef-off' })
     else {
       const drawing = await readReefFriend(friend, readDrawing).catch(() => 'unreadable' as const)
@@ -136,7 +141,7 @@ export function readReefFolder(): Promise<ReefFolder> {
 
 /** Remove leftover pictures: a grown-up's removal of exactly the files listed (#248). */
 export function removeReefLeftovers(listed: readonly string[], isCurrent: OperationGuard) {
-  return previousWorkStorage.queuePreviousWorkWrite(async () => isCurrent() && removeReefLeftoversInQueue(listed))
+  return previousWorkStorage.queuePreviousWorkWrite(async () => isCurrent() && removeReefLeftoversInQueue(listed, isCurrent))
 }
 
 /** All postcard moves and the displaced art's recovery entry are one scene publication. */

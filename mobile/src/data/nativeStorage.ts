@@ -364,13 +364,15 @@ export async function removePostcardFilesInQueue(id: string) {
 
 /**
  * Remove leftover pictures: exactly the files the grown-up was shown, and only those still left over now (#248). Returns
- * false when the folder changed, so the list is read again. Run in the library queue.
+ * false when the folder changed, so the list is read again, or when the grown-up's approval ended while the folder was read
+ * (the app went to the background or the screen lost focus): nothing is removed then. Run in the library queue.
  */
-export async function removeReefLeftoversInQueue(listed: readonly string[]) {
+export async function removeReefLeftoversInQueue(listed: readonly string[], isCurrent: () => boolean) {
   const folder = await readReefFolderInQueue()
   if (folder.state !== 'readable') return false
   const now = new Set(folder.leftovers)
   if (listed.length !== now.size || listed.some((name) => !now.has(name))) return false
+  if (!isCurrent()) return false
   await removeReefFiles(folder.record, [...listed])
   return true
 }

@@ -18,11 +18,13 @@ export type ReefSlot = typeof reefSlotIndexes[number]
 /**
  * `newer`: from a later TraceBuddy. `damaged`: a postcard scene or pending removal this build can't read (#248). This build
  * never replaces either. Read only, never saved: `damagedRecovery`, recovery keys whose Recently Deleted copy can't be read,
- * and `orphanedRecovery`, keys of postcard-carrying friends whose drawing is gone from Recently Deleted and My drawings.
+ * `orphanedRecovery`, keys of postcard-carrying friends whose drawing is gone from Recently Deleted and My drawings, and
+ * `unknownRecovery`, keys whose own copy is missing while another Recently Deleted copy can't be read, so where the drawing
+ * is can't be told.
  */
 export type Scene = {
   slots: ReefSlots; unreadable?: true; newer?: true; damaged?: true; paper?: ReefPaper
-  damagedRecovery?: readonly string[]; orphanedRecovery?: readonly string[]
+  damagedRecovery?: readonly string[]; orphanedRecovery?: readonly string[]; unknownRecovery?: readonly string[]
 }
 
 /** A scene this build must never write over: only Clear all removes it (#248). */

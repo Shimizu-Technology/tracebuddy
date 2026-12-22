@@ -119,8 +119,8 @@ const diskApis = [
   assert.match(body(storage, 'export async function removePostcardFilesInQueue('), /folder\.leftovers\.filter\(\(name\) => postcardFileOwner\(name\) === id\)/,
     'Remove postcard for good removes only files of that postcard the saved scene no longer names')
   assert.match(body(storage, 'export async function removeReefLeftoversInQueue('),
-    /if \(listed\.length !== now\.size \|\| listed\.some\(\(name\) => !now\.has\(name\)\)\) return false\s+await removeReefFiles\(folder\.record, \[\.\.\.listed\]\)/,
-    'Remove leftover pictures removes exactly what the grown-up was shown, and nothing if that changed')
+    /if \(listed\.length !== now\.size \|\| listed\.some\(\(name\) => !now\.has\(name\)\)\) return false\s+if \(!isCurrent\(\)\) return false\s+await removeReefFiles\(folder\.record, \[\.\.\.listed\]\)/,
+    'Remove leftover pictures removes exactly what the grown-up was shown, nothing if that changed, and nothing once the approval ended')
   assert.doesNotMatch(body(storage, 'export async function sweepExpiredHandoffsInQueue(').replace(/\/\/.*$/gm, ''), /postcard|reef/i, 'launch never touches the reef folder')
   assert.doesNotMatch(body(storage, 'export async function reefFilesOnDevice('), /remove|write|setItem/i, 'the Grown-ups check only reads')
   const sources = readdirSync(new URL('../mobile/src', import.meta.url), { recursive: true, encoding: 'utf8' })

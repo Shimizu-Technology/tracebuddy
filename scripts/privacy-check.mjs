@@ -120,6 +120,14 @@ async function checkSourceAndNotices(failures) {
     'docs/PRIVACY.md is missing the no-analytics statement',
   )
   checkGuidanceClaims(failures, privacyDoc, await fs.readFile(path.join(rootDir, 'docs/FAMILY_CHECK_FIRST_USE.md'), 'utf8'))
+  // The quarantine steps (#248, round 7): removing a postcard from the reef only moves it to Recently Deleted.
+  const runbook = await fs.readFile(path.join(rootDir, 'docs/PAPER_PRIVACY_CHECK.md'), 'utf8')
+  for (const [ok, message] of [
+    [!/cleanup deletes the file|It doesn't go to Recently Deleted/.test(runbook), 'says removing a drawing’s postcard from the reef deletes its file'],
+    [runbook.includes('The PNG is still on the device after this step.') && runbook.includes('**In Recently Deleted**, choose Remove postcard for good.')
+      && runbook.includes('choose Remove leftover pictures;'), 'drops a step of removing a blocked postcard'],
+    [runbook.includes('Rolling back to main also brings back main\'s startup folder delete'), 'omits main’s startup delete on rollback'],
+  ]) if (!ok) failures.push(`docs/PAPER_PRIVACY_CHECK.md ${message}`)
 }
 
 /** Claims in the privacy guidance and the #112 kit that review found wrong once (#207). Keep them from coming back. */
@@ -150,7 +158,8 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
       && privacyDoc.includes('Approved postcards can be included in iCloud or computer backups of the device')
       && privacyDoc.includes('TraceBuddy builds from before reef postcards refuse the postcard reef record and leave it alone.')
       && privacyDoc.includes('Builds that already had postcards, including the build just before paper containment (#248), read it normally')
-      && privacyDoc.includes('so any build used to roll back must carry it too.'), 'misstates postcard clear, backups or rollback'],
+      && privacyDoc.includes('so any build used to roll back must carry it too.')
+      && privacyDoc.includes('Rolling back to that build also brings back its cleanup at launch: if postcard files restored without the reef pointer are still on the device, its first launch deletes them.'), 'misstates postcard clear, backups or rollback'],
     [privacyDoc.includes('A grown-up can still remove each one with a hold and the grown-up question')
       && privacyDoc.includes('A build can also quarantine postcard versions it knows to be defective.')
       && privacyDoc.includes('so it applies from the first launch, including offline and after a device restore')

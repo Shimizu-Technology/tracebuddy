@@ -20,6 +20,8 @@ const outsideReason: Record<PostcardOutsideReef['reason'], { note: string; detai
   deleted: { note: 'Its drawing is in Recently Deleted.', detail: 'This postcard will be gone from TraceBuddy. Its drawing stays in Recently Deleted.' },
   missing: { note: 'Its drawing is no longer on this device.', detail: 'This postcard will be gone from TraceBuddy.' },
   unreadable: { note: 'Its drawing can’t be opened on this device.', detail: 'This postcard will be gone from TraceBuddy.' },
+  // Its own copy is missing while another can't be read: the drawing could be in that copy, or gone (#248).
+  unknown: { note: 'TraceBuddy can’t tell where its drawing is.', detail: 'This postcard will be gone from TraceBuddy.' },
   'reef-off': { note: 'The reef isn’t in this version of TraceBuddy.', detail: 'This postcard will be gone from TraceBuddy.' },
 }
 
@@ -88,7 +90,8 @@ export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: n
     const removed = await removeReefLeftovers(listed, isCurrent).catch(() => false)
     setBusy(false)
     if (!isLocal()) return
-    setError(!removed)
+    // An approval that ended while the folder was read removed nothing, and that isn't an error: the list is read again.
+    setError(!removed && isCurrent())
     setAttempt((value) => value + 1)
   }
 

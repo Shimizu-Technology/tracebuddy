@@ -120,7 +120,8 @@ export function createReefRecovery(
      * This never deletes a file or drops a postcard (#248). A tombstone (`removing`, written before its copy was unlinked) is a
      * grown-up's removal of a drawing: once its own copy is gone, its reef place is erased, whatever other copies say, and
      * any postcard beside it goes to Recently Deleted. A friend carrying a postcard whose drawing is gone stays, and its key
-     * is returned in `orphaned` so Recently Deleted can offer the postcard's removal.
+     * is returned in `orphaned` so Recently Deleted can offer the postcard's removal. A friend whose own copy is missing while
+     * another copy can't be read stays as it is, and its key is returned in `unknown`: its drawing may be in that copy.
      */
     async reconcile(
       readRecoveryItems: () => Promise<{ items: RecoveryItem[]; unreadableKeys: string[] }>,
@@ -130,6 +131,7 @@ export function createReefRecovery(
       let gallery: { drawings: SavedPracticeSession[]; unreadable: boolean } | undefined
       const damaged: string[] = []
       const orphaned: string[] = []
+      const unknown: string[] = []
       await changeSlot(await read(), async (friend) => {
         const key = friend.recoveryKey
         if (!key) return friend
@@ -142,7 +144,10 @@ export function createReefRecovery(
         if (kept.some((item) => sameKey(item.key, key)
           && (!friend.removing || friend.removing === true || friend.removing === item.deletedAt))) return friend
         if (friend.removing) return null
-        if (unreadableKeys.length) return friend
+        if (unreadableKeys.length) {
+          unknown.push(key)
+          return friend
+        }
 
         const matchesDrawing = (drawing: SavedPracticeSession) => sameAttempt(friend, drawing)
         if (kept.some(({ session }) => matchesDrawing(session))) return friend
@@ -158,7 +163,7 @@ export function createReefRecovery(
         orphaned.push(key)
         return friend
       })
-      return { damaged, orphaned }
+      return { damaged, orphaned, unknown }
     },
     async prepareRemoval(
       snapshot: ReefSceneSnapshot, item: RecoveryItem | { key: string; session?: never; deletedAt?: never }, kept: RecoveryItem[],

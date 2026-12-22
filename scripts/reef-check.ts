@@ -3759,6 +3759,60 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       title('A save carries a restored postcard to Recently Deleted instead of dropping it')
     }
 
+    // Round 7, CodeRabbit r5023253038: Remove leftover pictures checks the grown-up's approval again right before native
+    // removes anything. An approval that ended while the folder was read (backgrounded, lost focus) removes nothing.
+    {
+      const app = boot()
+      assert.ok(await app.scene.changeReefPostcard(await app.scene.readReefScene(), 0, { kind: 'keep', postcard: card(66) }, current), 'setup: keep')
+      const stray = postcardFolder + 'notes.png'
+      app.device.files.set(stray, 'a leftover')
+      const found = await app.device.native.readReefFolderInQueue()
+      const listed = found.state === 'readable' ? found.leftovers : []
+      assert.deepEqual(listed, ['notes.png'], 'setup: one leftover')
+      let live = true
+      app.device.faults.readGate = (uri) => { if (uri.includes('/.reef')) live = false; return undefined }
+      assert.equal(await app.scene.removeReefLeftovers(listed, () => live), false, 'an approval that ends during the read is cancelled')
+      app.device.faults.readGate = undefined
+      assert.ok(app.device.files.has(stray), 'nothing is removed')
+      assert.deepEqual(app.device.nativeRemovals, [], 'native is never asked')
+      assert.equal(await app.scene.removeReefLeftovers(listed, current), true, 'a fresh approval removes it')
+      assert.equal(app.device.files.has(stray), false)
+      title('Remove leftover pictures is cancelled if the grown-up’s approval ends before native removes anything')
+    }
+
+    // Round 7, CodeRabbit r5023253056: a postcard whose drawing's own copy is missing while another copy can't be read
+    // doesn't claim its drawing is in Recently Deleted. Where the drawing is can't be told; the postcard can still be removed.
+    {
+      const app = boot()
+      const { scene, device } = app
+      for (const drawing of [saved, third]) assert.ok(await device.library.saveNewDrawing(drawing), 'setup: save')
+      const keep = async (slot: 0 | 1, n: number, source: SavedPracticeSession) => assert.ok(await scene.changeReefPostcard(await scene.readReefScene(),
+        slot, { kind: 'keep', postcard: card(n), source: scene.reefSource(source) }, current), 'setup: keep')
+      await keep(0, 67, saved)
+      await keep(1, 68, third)
+      for (const drawing of [saved, third]) assert.ok(await device.library.deleteDrawing(drawing.sessionId), 'setup: delete')
+      const items = (await device.library.readRecentlyDeleted()).items
+      const keyOf = (drawing: SavedPracticeSession) => items.find(({ session }) => session.sessionId === drawing.sessionId)!.key
+      for (const uri of copiesOf(device, keyOf(saved))) device.files.delete(uri)
+      for (const uri of copiesOf(device, keyOf(third))) device.files.set(uri, '{torn')
+      const read = await scene.readReefScene()
+      assert.deepEqual(read.damagedRecovery, [keyOf(third)], 'only the unreadable copy is damaged')
+      assert.deepEqual(read.unknownRecovery, [keyOf(saved)], 'the missing one is unknown')
+      assert.equal(read.slots[0]?.postcard?.id, card(67).id, 'and its place and postcard stay')
+      const deleted = recovery(app, true)
+      let list = await deleted.load()
+      assert.ok(message(list, 'TraceBuddy can’t tell where its drawing is.'), 'it says so, neutrally')
+      assert.ok(!message(list, 'Its drawing is in Recently Deleted.'), 'without claiming the drawing is in Recently Deleted')
+      const at = list.filter(({ type }) => type === 'PostcardArtwork').findIndex(({ props }) => props.card.id === card(67).id)
+      confirm(adultActions(list, 'Remove postcard for good')[at])
+      await deleted.load()
+      list = await deleted.load()
+      assert.equal(list.filter(({ type }) => type === 'PostcardArtwork').length, 1, 'its tile goes')
+      assert.equal(device.files.has(postcardPath(card(67).id)), false, 'a grown-up can still remove it')
+      deleted.unmount()
+      title('A postcard whose drawing can’t be placed says so neutrally, and a grown-up can still remove it')
+    }
+
     // Round 7, P2-4: one damaged drawing in the gallery marks only what it could be, never the whole reef, with the reef off.
     {
       const app = boot()
