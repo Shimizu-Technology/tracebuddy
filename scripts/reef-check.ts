@@ -2199,6 +2199,59 @@ afterRelaunch.unmount()
 title('Delete all clears the separate record, rejects stale reopened reads and offers, and backup restore brings back only drawings')
 
 {
+  // These modules are the exact merge-base readers. Native CutoutChecks runs the
+  // same revision's Swift reader against bytes written by the new file writer.
+  const base = 'scripts/fixtures/app-15ca9e72/'
+  const oldPostcard = loadHookModule<typeof reefPostcardRecord>(base + 'reefPostcardRecord.ts.txt', {})
+  const oldRecord = loadHookModule<typeof reefSceneRecord>(base + 'reefSceneRecord.ts.txt', {
+    '../../practiceStorageModel': practiceStorageModel, './lessonAttempts': lessonAttempts,
+    './libraryReplay': libraryReplay, './reefPostcardRecord': oldPostcard, './reefSnapshot': reefSnapshot,
+  })
+  const { createReefScenePersistence: oldPersistence } = loadHookModule<{ createReefScenePersistence: typeof createReefScenePersistence }>(
+    base + 'reefScenePersistence.ts.txt', { './reefPostcardRecord': oldPostcard, './reefSceneRecord': oldRecord },
+  )
+  const active = { id: 'AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA', checksum: 'a'.repeat(64) }
+  const removed = { id: 'BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB', checksum: 'b'.repeat(64) }
+  const opaque = (id: string) => postcardFolder + id + '.cutout.png'
+  for (const paper of [
+    { postcards: [active, null], recovery: [] },
+    { postcards: [null, null], recovery: [removed] },
+    { postcards: [active, null], recovery: [removed] },
+  ]) {
+    const previous = nativeEnv({
+      kv: new Map([[reefSceneKey, postcardScenePointer]]),
+      files: new Map([
+        [postcardFile, JSON.stringify({ version: 5, slots: [null, null], paper })],
+        ...(paper.postcards[0] ? [[opaque(active.id), 'active cutout pixels']] as const : []),
+        ...(paper.recovery.length ? [[opaque(removed.id), 'recovered cutout pixels']] as const : []),
+      ]),
+    }, oldPersistence)
+    const { library, native, files } = previous
+    const before = await native.readLocalSetting(reefSceneKey)
+    assert.deepEqual(oldRecord.parseScene(before).paper, paper, 'main reads the cutout references without a new kind')
+    assert.ok(!files.has(postcardPath(active.id)) && !files.has(postcardPath(removed.id)), 'main has no postcard PNG for either reference')
+
+    assert.ok(await library.saveNewDrawing(saved))
+    assert.ok(await library.saveNewDrawing(other))
+    assert.ok(await library.deleteDrawing(saved.sessionId))
+    const removedDrawing = (await library.readRecentlyDeleted()).items.find(({ session }) => session.sessionId === saved.sessionId)!
+    assert.equal(await library.restoreDeletedDrawing(removedDrawing.key), 'restored')
+    const lease = library.openDrawingLease(other.sessionId, await library.readDrawing(other.sessionId))
+    assert.equal(await library.startOverDrawing(other, lease, () => true), 'saved')
+    const startedOver = (await library.readRecentlyDeleted()).items.find(({ session }) => session.sessionId === other.sessionId)!
+    assert.equal(await library.permanentlyRemoveDeleted({ kind: 'drawing', item: startedOver }, () => true), 'removed')
+    assert.ok(await library.readDrawing(saved.sessionId))
+    assert.equal(await library.readDrawing(other.sessionId), null)
+    assert.deepEqual((await library.readRecentlyDeleted()).items, [])
+    await native.sweepExpiredHandoffsInQueue()
+    assert.deepEqual(oldRecord.parseScene(await native.readLocalSetting(reefSceneKey)).paper, paper)
+    if (paper.postcards[0]) assert.equal(files.get(opaque(active.id)), 'active cutout pixels')
+    if (paper.recovery.length) assert.equal(files.get(opaque(removed.id)), 'recovered cutout pixels')
+  }
+  title('the merge-base reader can Delete, Start over, Restore, and Remove for good with active and recovered cutouts')
+}
+
+{
   const disabled = boot()
   assert.equal(readFlag(undefined), false)
   assert.ok(await disabled.device.library.saveNewDrawing(saved))

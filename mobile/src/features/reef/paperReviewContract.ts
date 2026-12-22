@@ -65,8 +65,8 @@ export function readImageFrame(event: unknown): PaperImageFrame | null {
     ? { requestId, x, y, width, height } : null
 }
 
-export type PaperViewState = 'showing' | 'missing' | 'concealed' | 'failed' | 'waiting' | 'empty'
-const viewStates: readonly PaperViewState[] = ['showing', 'missing', 'concealed', 'failed', 'waiting', 'empty']
+export type PaperViewState = 'showing' | 'missing' | 'concealed' | 'failed' | 'waiting' | 'empty' | 'excessive'
+const viewStates: readonly PaperViewState[] = ['showing', 'missing', 'concealed', 'failed', 'waiting', 'empty', 'excessive']
 export type PaperViewPart = 'frame' | 'page' | 'top' | 'right' | 'bottom' | 'left' | 'postcard' | 'cutout'
 const viewParts: readonly PaperViewPart[] = ['frame', 'page', 'top', 'right', 'bottom', 'left', 'postcard', 'cutout']
 
@@ -88,7 +88,7 @@ export function readViewState(event: unknown): PaperViewReport | null {
   const { revision, resultRevision } = value
   if (!requestId || !part || !state || !finite(revision) || !Number.isInteger(revision) || revision < 0
     || (isCutout && (!finite(resultRevision) || !Number.isSafeInteger(resultRevision) || resultRevision < 0))
-    || (state === 'empty' && !isCutout)) return null
+    || ((state === 'empty' || state === 'excessive') && !isCutout)) return null
   const report = { requestId, part, revision, state, ...(isCutout && { resultRevision: resultRevision as number }) }
   if (!showsPreview) return part !== 'frame' && state === 'showing' ? null : report
   const preview = readRequestId(value.preview)

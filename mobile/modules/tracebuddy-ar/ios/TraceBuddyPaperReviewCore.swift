@@ -10,6 +10,7 @@ final class TraceBuddyPaperReviewCore<Frame: TraceBuddyWipeable> {
   /// Makes the page off the main thread and hands it to the job's ticket, then calls back on the main thread.
   private let crop: (TraceBuddyPaperCropJob<Frame>, @escaping @MainActor () -> Void) -> Void
   private let newID: () -> String
+  private var approvedPostcard: (reference: TraceBuddyPostcardFile.Reference, revision: Int, version: String)?
   /// Every review view redraws from the vault.
   var refresh: @MainActor () -> Void = {}
   /// A request ended without JavaScript asking: replaced, interrupted or backgrounded.
@@ -33,18 +34,34 @@ final class TraceBuddyPaperReviewCore<Frame: TraceBuddyWipeable> {
 
   func selectResult(_ id: String, revision: Int, cropVersion: String, result: Int, moving: Bool) -> Bool {
     guard vault.selectResult(id, revision: revision, cropVersion: cropVersion, result: result, moving: moving) else { return false }
+    approvedPostcard = nil
     refresh()
     return true
   }
 
   func cutoutJob() -> TraceBuddyCutoutJob<Frame>? { vault.cutoutJob() }
 
-  func extracted(_ job: TraceBuddyCutoutJob<Frame>) {
-    if vault.extracted(job, version: newID()) { refresh() }
+  func extracted(_ job: TraceBuddyCutoutJob<Frame>, issue: TraceBuddyCutoutIssue) {
+    if vault.extracted(job, version: newID(), issue: issue) { refresh() }
   }
 
   func cutoutPixels(_ id: String, revision: Int, version: String) -> Frame? {
     vault.cutoutPixels(id, revision: revision, version: version)
+  }
+
+  func resultPixels(_ id: String, revision: Int, version: String, moving: Bool) -> Frame? {
+    moving ? cutoutPixels(id, revision: revision, version: version) : postcard(id, revision: revision, version: version)
+  }
+
+  func approvePostcard(_ reference: TraceBuddyPostcardFile.Reference, revision: Int, version: String) -> Bool {
+    guard resultPixels(reference.id, revision: revision, version: version, moving: reference.kind == .cutout) != nil else { return false }
+    approvedPostcard = (reference, revision, version)
+    return true
+  }
+
+  func canPublishPostcard(_ reference: TraceBuddyPostcardFile.Reference) -> Bool {
+    guard let result = approvedPostcard, result.reference == reference else { return false }
+    return resultPixels(reference.id, revision: result.revision, version: result.version, moving: reference.kind == .cutout) != nil
   }
 
   /// A new request, or nil while the app isn't active.
@@ -56,6 +73,7 @@ final class TraceBuddyPaperReviewCore<Frame: TraceBuddyWipeable> {
 
   /// Cancel, retake, source change, Finish and failure all end here: the photo and preview are zeroed.
   func end(_ id: String) {
+    if approvedPostcard?.reference.id == id { approvedPostcard = nil }
     if vault.end(id) { refresh() }
   }
 

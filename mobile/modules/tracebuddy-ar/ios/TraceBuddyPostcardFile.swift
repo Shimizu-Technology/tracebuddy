@@ -92,22 +92,75 @@ enum TraceBuddyPostcardFile {
     return size
   }
 
-  private static func file(_ id: String, in directory: URL) -> URL {
-    directory.appendingPathComponent(id + ".png")
+  private static func file(_ ref: Reference, in directory: URL) -> URL {
+    directory.appendingPathComponent(ref.id + (ref.kind == .cutout ? ".cutout.png" : ".png"))
+  }
+
+  /// The shared scene on disk uses v5's two-field references. The separate file
+  /// name carries the kind through older builds' scene edits, which preserve the
+  /// reference even when their ordinary postcard file is absent.
+  private static func encodeScene(_ record: Data, version: Int, cutouts: Set<String>) throws -> Data {
+    guard var scene = try JSONSerialization.jsonObject(with: record) as? [String: Any],
+          let slots = scene["slots"] as? [Any], var paper = scene["paper"] as? [String: Any],
+          let cards = paper["postcards"] as? [Any], let recovery = paper["recovery"] as? [Any] else { throw missing }
+
+    func paperRef(_ value: Any) -> Any {
+      guard var ref = value as? [String: Any], let id = ref["id"] as? String else { return value }
+      ref["kind"] = cutouts.contains(id) ? Kind.cutout.rawValue : nil
+      return ref
+    }
+    func friendWithRef(_ object: [String: Any]) -> [String: Any] {
+      var friend = object
+      if let card = friend["postcard"] { friend["postcard"] = paperRef(card) }
+      return friend
+    }
+
+    scene["version"] = version
+    scene["slots"] = slots.map { slot -> Any in
+      guard var object = slot as? [String: Any] else { return slot }
+      if let friend = object["friend"] as? [String: Any] {
+        object["friend"] = friendWithRef(friend)
+        return object
+      }
+      return friendWithRef(object)
+    }
+    paper["postcards"] = cards.map(paperRef)
+    paper["recovery"] = recovery.map(paperRef)
+    scene["paper"] = paper
+    return try JSONSerialization.data(withJSONObject: scene)
   }
 
   private static func load(in directory: URL) throws -> (Data, [Reference]) {
     let url = directory.appendingPathComponent("scene.json")
     guard try size(url) <= maxSceneBytes else { throw missing }
     let record = try Data(contentsOf: url)
-    // The scene owns references even when a PNG is missing. The image reader
-    // handles unavailable bytes without blocking other drawing operations.
-    return (record, try references(record))
+    let refs = try references(record)
+    if try JSONDecoder().decode(Version.self, from: record).version == cutoutSceneVersion {
+      // Migrate opted-in development builds. Move existing approved cutouts
+      // before publishing a scene an old reader can open. A retry can pick up
+      // either name while the version-8 record still owns the asset.
+      for ref in refs where ref.kind == .cutout {
+        let legacy = file(Reference(id: ref.id, checksum: ref.checksum), in: directory)
+        if FileManager.default.fileExists(atPath: legacy.path) {
+          try publish(legacy, to: file(ref, in: directory))
+        }
+      }
+      let compatible = try encodeScene(record, version: sceneVersion, cutouts: [])
+      try compatible.write(to: url, options: .atomic)
+      return (compatible, refs)
+    }
+    let classified = refs.map { ref in
+      let cutout = Reference(id: ref.id, checksum: ref.checksum, kind: .cutout)
+      return FileManager.default.fileExists(atPath: file(cutout, in: directory).path) ? cutout : ref
+    }
+    return (record, classified)
   }
 
   static func read(in directory: URL) throws -> String {
-    let (record, _) = try load(in: directory)
-    guard let value = String(data: record, encoding: .utf8) else { throw missing }
+    let (record, refs) = try load(in: directory)
+    let cutouts = Set(refs.filter { $0.kind == .cutout }.map(\.id))
+    let bridgeRecord = cutouts.isEmpty ? record : try encodeScene(record, version: cutoutSceneVersion, cutouts: cutouts)
+    guard let value = String(data: bridgeRecord, encoding: .utf8) else { throw missing }
     return value
   }
 
@@ -118,7 +171,7 @@ enum TraceBuddyPostcardFile {
 
   static func postcardURL(_ ref: Reference, in directory: URL) throws -> URL {
     guard ref.valid else { throw missing }
-    let url = file(ref.id, in: directory)
+    let url = file(ref, in: directory)
     guard try size(url) <= maxPostcardBytes,
           Prepared.checksum(try Data(contentsOf: url)) == ref.checksum else { throw missing }
     return url
@@ -140,7 +193,7 @@ enum TraceBuddyPostcardFile {
     var previous: [Reference]?
     for ref in refs where ref != incoming?.reference {
       do {
-        total += try size(file(ref.id, in: directory))
+        total += try size(file(ref, in: directory))
       } catch {
         if previous == nil { previous = try load(in: directory).1 }
         guard previous?.contains(ref) == true else { throw error }
@@ -166,11 +219,14 @@ enum TraceBuddyPostcardFile {
     protection.isExcludedFromBackup = true
     try staging.setResourceValues(protection)
     guard try isExcludedFromBackup(staging) else { throw CocoaError(.fileWriteUnknown) }
-    try bytes.write(to: sceneStage)
+    let sceneBytes = try JSONDecoder().decode(Version.self, from: bytes).version == cutoutSceneVersion
+      ? encodeScene(bytes, version: sceneVersion, cutouts: [])
+      : bytes
+    try sceneBytes.write(to: sceneStage)
 
     // Exclude the staging directory, not its files. Clearing a file's
     // exclusion can return before macOS clears the on-disk attribute.
-    let target = incoming.map { file($0.reference.id, in: directory) }
+    let target = incoming.map { file($0.reference, in: directory) }
     var hadImage = false
     var stageImage = false
     if let incoming, let target {
@@ -212,10 +268,11 @@ enum TraceBuddyPostcardFile {
     try removeIfPresent(directory.appendingPathComponent(".staging", isDirectory: true))
     try removeIfPresent(directory.appendingPathComponent("scene.ready"))
     let (_, refs) = try load(in: directory)
-    let kept = Set(refs.map(\.id))
+    let kept = Set(refs.map { file($0, in: directory).lastPathComponent })
     for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) where url.pathExtension == "png" {
-      let name = url.deletingPathExtension().lastPathComponent
-      if UUID(uuidString: name)?.uuidString == name && !kept.contains(name) { try removeIfPresent(url) }
+      let stem = url.deletingPathExtension().lastPathComponent
+      let id = stem.hasSuffix(".cutout") ? String(stem.dropLast(".cutout".count)) : stem
+      if UUID(uuidString: id)?.uuidString == id && !kept.contains(url.lastPathComponent) { try removeIfPresent(url) }
     }
   }
 

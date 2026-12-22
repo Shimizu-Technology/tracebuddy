@@ -94,6 +94,12 @@ async function approved(cutoutEnabled = true) {
   flow.answerRecheck(staleQuestion.id, staleQuestion.answer)
   assert.equal(flow.confirmResult(staleHold), false)
   assert.equal(flow.confirmResult(activate), false, 'late preview did not arm the new result')
+  const excessive = readViewState({ requestId: id, revision: 1, part: 'cutout', resultRevision: 2, state: 'excessive' })
+  assert.ok(excessive)
+  flow.previewReport(excessive)
+  assert.equal(flow.state.resultIssue, 'excessive')
+  assert.equal(flow.confirmResult(activate), false)
+  assert.equal(readViewState({ requestId: id, revision: 1, part: 'page', state: 'excessive' }), null)
   const empty = readViewState({ requestId: id, revision: 1, part: 'cutout', resultRevision: 2, state: 'empty' })
   assert.ok(empty)
   flow.previewReport(empty)
@@ -133,6 +139,29 @@ async function approved(cutoutEnabled = true) {
   assert.equal(disabled.flow.chooseResult('cutout'), false)
   assert.deepEqual(disabled.selections, [])
   title('separate postcard approval, cancel, and cutout-disabled flow')
+}
+
+{
+  const { flow } = await approved()
+  flow.chooseDestination(async () => 'full')
+  flow.chooseResult('postcard')
+  flow.previewReport({ requestId: id, revision: 1, part: 'postcard', state: 'showing', preview: page })
+  assert.ok(flow.state.step === 'approved')
+  assert.equal(flow.confirmResult({ ...hold, session: flow.state.armed }), true)
+  await tick()
+  assert.equal(flow.state.failed, 'full')
+  assert.equal(flow.state.selected, false)
+  flow.chooseResult('cutout')
+  assert.equal(flow.state.failed, 'full', 'switching formats must leave the retry available')
+  flow.chooseResult('cutout', 2)
+  assert.equal(flow.state.failed, 'full', 'detail changes must also leave the retry available')
+  flow.chooseDestination(async () => true)
+  assert.equal(flow.state.failed, false)
+  flow.previewReport({ requestId: id, revision: 1, part: 'cutout', state: 'showing', resultRevision: 3, preview: secondCutout })
+  assert.equal(flow.confirmResult({ ...hold, session: flow.state.armed }), true)
+  await tick()
+  assert.deepEqual(flow.state, { step: 'ended', reason: 'done' })
+  title('storage-full retry survives a result switch and saves without confirming the corners again')
 }
 
 {
@@ -217,20 +246,6 @@ const sceneWith = (card: postcard.ReefPostcard) => record.serializeReefScene(rec
   assert.deepEqual(publications, [null, id])
   assert.deepEqual((await read()).paper?.postcards, [cutout, null])
 
-  // Native v5 readers reject unknown versions before resolving image files.
-  // The old JS path sees an unreadable reef and keeps the pointer and scene.
-  const olderBuild = createReefScenePersistence(settings, keys.reefSceneKey, {
-    ...file,
-    read: async () => {
-      if (![1, 2, 3, 5, 6].includes(JSON.parse(stored).version)) throw new Error('Unsupported scene')
-      return stored
-    },
-  })
-  await assert.rejects(olderBuild.read, /Unsupported scene/)
-  assert.equal(setting, postcardScenePointer)
-  assert.deepEqual(record.parseScene(stored).paper?.postcards, [cutout, null])
-  title('older reader preserves newer file and never resolves a cutout reference')
-
   assert.equal(await reef.changeReefPostcard(await read(), 0, { kind: 'remove', id }, current), true)
   assert.deepEqual((await read()).paper?.recovery, [cutout])
   assert.deepEqual((await read()).paper?.postcards, [null, null])
@@ -244,6 +259,5 @@ const sceneWith = (card: postcard.ReefPostcard) => record.serializeReefScene(rec
   assert.equal(await reef.changeReefPostcard(beforeErase, 0, { kind: 'erase', id }, current), true)
   assert.deepEqual((await read()).paper?.recovery, [])
   assert.equal(JSON.parse(stored).version, 5)
-  assert.equal(await olderBuild.read(), stored)
-  title('cutout removal, restore, permanent removal, and v5 compatibility after erasure')
+  title('cutout removal, restore, permanent removal, and bridge version after erasure')
 }

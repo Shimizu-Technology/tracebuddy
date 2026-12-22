@@ -950,6 +950,9 @@ for (const { width, height, moving } of reviewCases) {
   if (moving) {
     press(tree, 'Bring it to life')
     tree = render()
+    report(tree, 'excessive', ['cutout'])
+    tree = render()
+    assert.match(text(tree), /Too much of the page was picked up.*Less detail or move the corners/)
     report(tree, 'empty', ['cutout'])
     tree = render()
     assert.match(text(tree), /No clear drawing appeared/)
@@ -981,6 +984,10 @@ for (const { width, height, moving } of reviewCases) {
     assert.equal(kept, 0, 'a full store did not publish the postcard')
     assert.match(text(render()), moving ? /Cutout space is full.*Recently Deleted/ : /Postcard space is full.*Recently Deleted/, 'the grown-up gets a way to make room')
     assert.ok(port.current, 'full storage keeps the current review available')
+    if (moving) {
+      press(render(), 'Use a still postcard')
+      assert.equal(find(render(), 'Button', 'Try again').length, 1, 'switching formats leaves the storage retry visible')
+    }
   } else {
     assert.equal(kept, 1)
     assert.equal(port.current, null, 'keeping ends the request')

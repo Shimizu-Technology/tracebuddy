@@ -53,6 +53,11 @@ const edges = [
 
 const cameraEvents = new Set<CameraEvent>(['live', 'none', 'failed', 'blocked', 'interrupted', 'denied'])
 const edgeDepth = 96
+const cutoutMessages = {
+  empty: 'No clear drawing appeared. Try another detail setting, retake the photo or keep a still postcard.',
+  excessive: 'Too much of the page was picked up. Try Less detail or move the corners.',
+  failed: 'The cutout couldn’t open. Try a still postcard or retake the photo.',
+}
 const cutoutAvailable = Boolean(reefCutoutEnabled && paperReviewModule?.selectPaperResult
   && paperReviewModule?.encodeCutout && paperReviewModule?.readCutoutURL)
 const sensitivityOptions = [
@@ -415,9 +420,7 @@ export default function PaperReviewScreen() {
               <Text tone="muted">Check that the drawing kept its pale marks, gaps and white details.</Text>
               {part('cutout', 'Cutout preview', { width: contentWidth, height: roomHeight * 0.68 }, state.resultRevision)}
               {!state.resultPreview && <Text accessibilityLiveRegion="polite">
-                {state.resultIssue === 'empty' ? 'No clear drawing appeared. Try another detail setting, retake the photo or keep a still postcard.'
-                  : state.resultIssue === 'failed' ? 'The cutout couldn’t open. Try a still postcard or retake the photo.'
-                    : 'Getting the cutout ready…'}
+                {state.resultIssue ? cutoutMessages[state.resultIssue] : 'Getting the cutout ready…'}
               </Text>}
               <Text accessibilityRole="header">Adjust cutout detail</Text>
               <View style={styles.detailOptions}>

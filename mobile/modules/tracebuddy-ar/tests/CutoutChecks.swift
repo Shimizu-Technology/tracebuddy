@@ -7,6 +7,7 @@ enum CutoutChecks {
   typealias Pixel = (UInt8, UInt8, UInt8, UInt8)
   typealias Ticket = TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>
 
+  @MainActor
   static func main() throws {
     let neutral = { (_: Int, _: Int) in 245 }
     let artwork = { (x: Int, y: Int) -> (Int, Int, Int) in
@@ -30,7 +31,7 @@ enum CutoutChecks {
 
     for (label, ground) in [("neutral", neutral), ("lighting ramp", lighting), ("soft shadow", shadow), ("paper grain", grain)] {
       let pixels = sheet(ground, artwork)
-      guard let result = pixels.cutout(sensitivity: 1, ticket: Ticket()) else { fatalError("Missing cutout for \(label)") }
+      guard let result = pixels.cutout(sensitivity: 1, ticket: Ticket()).picture?.pixels else { fatalError("Missing cutout for \(label)") }
       // The outermost marks are (18, 38) and (195, 109), plus four pixels of padding.
       check(result.width == 186 && result.height >= 80, "\(label): result trims to the marks")
       func at(_ x: Int, _ y: Int) -> Pixel { pixel(result, x: x - 14, y: y - 34) }
@@ -49,23 +50,34 @@ enum CutoutChecks {
 
     let blank = { (_: Int, _: Int) in (0, 0, 0) }
     for background in [neutral, lighting, shadow, grain] {
-      check(sheet(background, blank).cutout(sensitivity: 1, ticket: Ticket()) == nil, "blank or shaded paper produces no cutout")
+      check(sheet(background, blank).cutout(sensitivity: 1, ticket: Ticket()).picture?.pixels == nil, "blank or shaded paper produces no cutout")
     }
     let pale = sheet(neutral) { x, y in
       (90...128).contains(x) && (36...38).contains(y) ? (13, 13, 13) : (0, 0, 0)
     }
-    check(pale.cutout(sensitivity: 1, ticket: Ticket()) == nil, "balanced sensitivity suppresses a very faint isolated mark")
-    check(pale.cutout(sensitivity: 2, ticket: Ticket()) != nil, "more detail can recover the pale mark")
+    check(pale.cutout(sensitivity: 1, ticket: Ticket()).picture?.pixels == nil, "balanced sensitivity suppresses a very faint isolated mark")
+    check(pale.cutout(sensitivity: 2, ticket: Ticket()).picture?.pixels != nil, "more detail can recover the pale mark")
 
     let crayon = sheet(shadow) { x, y in
       (64...153).contains(x) && (53...112).contains(y) ? (143, 106, 7) : (0, 0, 0)
     }
-    let filled = crayon.cutout(sensitivity: 1, ticket: Ticket())!
+    let filled = crayon.cutout(sensitivity: 1, ticket: Ticket()).picture!.pixels
     let center = pixel(filled, x: filled.width / 2, y: filled.height / 2)
     check(center.3 == 255 && center.2 > center.0, "solid crayon wider than the filter stays filled")
     check(pixel(filled, x: 0, y: 0).3 == 0, "paper around a solid fill disappears")
 
+    let full = sheet(neutral) { x, y in
+      let margin = min(x, 219 - x, y, 165 - y)
+      return (5...8).contains(margin) ? (180, 180, 180) : (0, 0, 0)
+    }
+    if case .unavailable(.tooMuch) = full.cutout(sensitivity: 1, ticket: Ticket()) {} else {
+      check(false, "a paper-sized filled region reports over-detection")
+    }
+
+    RealisticCutoutChecks.run()
     try privacy()
+    try olderBuild()
+    approvalReset()
     print("Cutout pixels, metadata, backup staging and revocation checks passed")
   }
 
@@ -124,12 +136,12 @@ enum CutoutChecks {
     check(vault.selectResult(id, revision: 1, cropVersion: "approved-page", result: 1, moving: true), "first cutout")
     let first = vault.cutoutJob()!
     check(first.page === page, "worker receives the page only")
-    let discarded = first.page.cutout(sensitivity: 1, ticket: first.ticket)!
+    let discarded = first.page.cutout(sensitivity: 1, ticket: first.ticket).picture!.pixels
     first.ticket.deliver(discarded)
     check(vault.selectResult(id, revision: 1, cropVersion: "approved-page", result: 2, moving: true), "adjust result")
     check(first.ticket.isCancelled && discarded.wiped && !vault.extracted(first, version: "stale"), "the old result is wiped even before main accepts it")
     let second = vault.cutoutJob()!
-    let cutout = second.page.cutout(sensitivity: 2, ticket: second.ticket)!
+    let cutout = second.page.cutout(sensitivity: 2, ticket: second.ticket).picture!.pixels
     second.ticket.deliver(cutout)
     check(vault.extracted(second, version: "cutout"), "replacement result ready")
     check(vault.cutoutPixels(id, revision: 1, version: "cutout") == nil, "ready pixels need a drawn preview")
@@ -180,6 +192,80 @@ enum CutoutChecks {
     check(try TraceBuddyPostcardFile.write(oldRecord, in: folder) == .saved, "erase owned reference")
     try TraceBuddyPostcardFile.sweep(in: folder)
     check(!FileManager.default.fileExists(atPath: stored.path), "permanent removal deletes the cutout file")
+  }
+
+  /// An older build can read, edit, and sweep the scene while it owns both an
+  /// active cutout and one in recovery. Its UUID-only image reader sees neither.
+  static func olderBuild() throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent("reef-rollback-" + UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let bytes = Data("approved test pixels".utf8)
+    let first = TraceBuddyPostcardFile.Prepared(id: UUID().uuidString, png: bytes, kind: .cutout)
+    let second = TraceBuddyPostcardFile.Prepared(id: UUID().uuidString, png: bytes, kind: .cutout)
+    func ref(_ prepared: TraceBuddyPostcardFile.Prepared) -> String {
+      "{\"id\":\"\(prepared.reference.id)\",\"checksum\":\"\(prepared.reference.checksum)\",\"kind\":\"cutout\"}"
+    }
+    let firstScene = "{\"version\":8,\"slots\":[null,null],\"paper\":{\"postcards\":[\(ref(first)),null],\"recovery\":[]}}"
+    let both = "{\"version\":8,\"slots\":[null,null],\"paper\":{\"postcards\":[\(ref(second)),null],\"recovery\":[\(ref(first))]}}"
+    check(try TraceBuddyPostcardFile.write(firstScene, in: folder, incoming: first) == .saved, "first cutout is published")
+    check(try TraceBuddyPostcardFile.write(both, in: folder, incoming: second) == .saved, "scene owns active and recovered cutouts")
+    let onRollback = try TraceBuddyLegacyPostcardFile.read(in: folder)
+    let oldScene = try JSONSerialization.jsonObject(with: Data(onRollback.utf8)) as! [String: Any]
+    check(oldScene["version"] as? Int == 5 && !onRollback.contains("kind"), "main can read both references as v5")
+    for ref in [first.reference, second.reference] {
+      let oldRef = TraceBuddyLegacyPostcardFile.Reference(id: ref.id, checksum: ref.checksum)
+      check((try? TraceBuddyLegacyPostcardFile.postcardURL(oldRef, in: folder)) == nil, "main cannot resolve cutout pixels")
+    }
+    check(try TraceBuddyLegacyPostcardFile.write(onRollback, in: folder) == .saved, "main can carry the opaque references into its next write")
+    try TraceBuddyLegacyPostcardFile.sweep(in: folder)
+    check(try TraceBuddyPostcardFile.read(in: folder).contains("cutout"), "new builds recover the kind after main rewrites the scene")
+    for ref in [first.reference, second.reference] {
+      check(try Data(contentsOf: TraceBuddyPostcardFile.artworkURL(ref, in: folder)) == bytes, "main's sweep preserves the separate file")
+    }
+
+    // Simulate an opted-in build that used the initial v8 disk layout.
+    let active = try TraceBuddyPostcardFile.artworkURL(second.reference, in: folder)
+    let oldLocation = folder.appendingPathComponent(second.reference.id + ".png")
+    try FileManager.default.moveItem(at: active, to: oldLocation)
+    try Data(both.utf8).write(to: folder.appendingPathComponent("scene.json"))
+    check((try? TraceBuddyLegacyPostcardFile.read(in: folder)) == nil, "the real main reader rejects the original v8 record")
+    check(try TraceBuddyPostcardFile.read(in: folder).contains("cutout"), "new build migrates an existing v8 scene")
+    check((try? TraceBuddyLegacyPostcardFile.read(in: folder)) != nil, "main can open the migrated scene")
+    check(!FileManager.default.fileExists(atPath: oldLocation.path), "the migration removes the old cutout name")
+    check(try Data(contentsOf: TraceBuddyPostcardFile.artworkURL(second.reference, in: folder)) == bytes, "the migrated cutout is intact")
+  }
+
+  @MainActor
+  static func approvalReset() {
+    let id = UUID().uuidString
+    let page = sheet({ _, _ in 245 }, { _, _ in (0, 0, 0) })
+    let core = TraceBuddyPaperReviewCore<TraceBuddyPaperPixels>(appActive: true, newID: { id }) { job, done in
+      job.ticket.deliver(page)
+      done()
+    }
+    _ = core.begin(.synthetic)
+    check(core.deposit(id, from: .synthetic, frame: sheet({ _, _ in 230 }, { _, _ in (0, 0, 0) })), "capture for reset")
+    let quad = TraceBuddyPaperQuad([0.1, 0.1, 0.9, 0.1, 0.9, 0.9, 0.1, 0.9])!
+    check(core.setCrop(id, revision: 1, quad: quad), "crop for reset")
+    let edges = TraceBuddyPaperPart.cropParts.map { _ in NSObject() }
+    let viewer = NSObject()
+    func show(_ owner: NSObject, _ part: TraceBuddyPaperPart) {
+      _ = core.present(ObjectIdentifier(owner), id: id, part: part.rawValue, revision: 1, visible: true)
+    }
+    show(edges[0], .page)
+    for (owner, part) in zip(edges, TraceBuddyPaperPart.cropParts) { show(owner, part) }
+    check(core.confirm(id, revision: 1, quad: quad, preview: id), "approved crop")
+    show(viewer, .postcard)
+    let reference = TraceBuddyPostcardFile.Prepared(id: id, png: Data([1])).reference
+    check(core.approvePostcard(reference, revision: 1, version: id), "still was approved")
+    check(core.canPublishPostcard(reference), "original still can publish")
+    check(core.selectResult(id, revision: 1, cropVersion: id, result: 1, moving: true), "switch to a cutout")
+    check(core.selectResult(id, revision: 1, cropVersion: id, result: 2, moving: false), "return to same still crop")
+    show(viewer, .postcard)
+    check(core.postcard(id, revision: 1, version: id) != nil, "same preview is drawable again")
+    check(!core.canPublishPostcard(reference), "changing results invalidates the previous still approval")
+    check(core.approvePostcard(reference, revision: 1, version: id) && core.canPublishPostcard(reference), "a new gesture can approve")
+    core.end(id)
   }
 
   static func check(_ condition: Bool, _ message: String) {

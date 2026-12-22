@@ -268,7 +268,7 @@ export function nativeEnv(
         if (!found) return
         const expected = postcardIds(found).map(postcardPath)
         for (const uri of files.keys()) {
-          if (uri.startsWith(postcardFolder) && uri.endsWith('.png') && !expected.includes(uri)) {
+          if (uri.startsWith(postcardFolder) && /^[0-9A-F-]{36}\.png$/.test(uri.slice(postcardFolder.length)) && !expected.includes(uri)) {
             await fileSystem.deleteAsync(uri, { idempotent: true })
           }
         }

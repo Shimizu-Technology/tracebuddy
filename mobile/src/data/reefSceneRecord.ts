@@ -131,8 +131,8 @@ export function isDamagedLegacyReef(raw: string) {
 }
 
 export function serializeReefScene(slots: ReefSlots, paper?: ReefPaper) {
-  // Older readers leave a newer file alone. Once its last cutout is removed,
-  // write version 5 again so the remaining postcards can reopen on rollback.
+  // Version 8 preserves the kind across the JS/native bridge. The native writer
+  // stores a compatible v5 scene on disk and keeps cutout pixels in sidecars.
   const hasCutout = paper && [...paper.postcards, ...paper.recovery, ...slots.map((friend) => friend?.postcard)]
     .some((card) => card?.kind === 'cutout')
   const version = paper ? (hasCutout ? cutoutSceneVersion : postcardSceneVersion) : slots.some((friend) => friend?.removing) ? removalVersion

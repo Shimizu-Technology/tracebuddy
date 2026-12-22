@@ -7,7 +7,11 @@ needs_native_tools "paper cutout Swift checks" check:cutout-native
 out="$(mktemp -d)"
 trap 'rm -rf "$out"' EXIT
 ios=mobile/modules/tracebuddy-ar/ios
+# Compile main's reader in the same process, changing only its type name.
+sed 's/TraceBuddyPostcardFile/TraceBuddyLegacyPostcardFile/g' \
+  scripts/fixtures/app-15ca9e72/TraceBuddyPostcardFile.swift.txt > "$out/TraceBuddyLegacyPostcardFile.swift"
 xcrun swiftc -O -swift-version 6 -strict-concurrency=complete -warnings-as-errors -parse-as-library -o "$out/cutout-check" \
-  "$ios/TraceBuddyPaperRequestLedger.swift" "$ios/TraceBuddyPaperPixels.swift" "$ios/TraceBuddyCutoutPixels.swift" \
-  "$ios/TraceBuddyPostcardPixels.swift" "$ios/TraceBuddyPostcardFile.swift" mobile/modules/tracebuddy-ar/tests/CutoutChecks.swift
+  "$ios/TraceBuddyPaperRequestLedger.swift" "$ios/TraceBuddyPaperReviewCore.swift" "$ios/TraceBuddyPaperPixels.swift" "$ios/TraceBuddyCutoutPixels.swift" \
+  "$out/TraceBuddyLegacyPostcardFile.swift" "$ios/TraceBuddyPostcardPixels.swift" "$ios/TraceBuddyPostcardFile.swift" mobile/modules/tracebuddy-ar/tests/CutoutChecks.swift \
+  mobile/modules/tracebuddy-ar/tests/RealisticCutoutChecks.swift
 "$out/cutout-check"

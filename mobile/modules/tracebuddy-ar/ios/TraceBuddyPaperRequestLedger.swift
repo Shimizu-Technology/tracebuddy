@@ -163,6 +163,11 @@ protocol TraceBuddyWipeable: AnyObject {
   func wipe()
 }
 
+enum TraceBuddyCutoutIssue: String, Sendable {
+  case empty, failed
+  case tooMuch = "excessive"
+}
+
 /// The parts of the page-only preview that must all be drawn, from one preview version, before the crop can be
 /// confirmed (TraceBuddyPaperVault.confirm says what drawn guarantees).
 enum TraceBuddyPaperPart: String, CaseIterable {
@@ -325,7 +330,7 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
   /// The crop being made now, if any.
   private(set) var rendering: (id: String, revision: Int, ticket: TraceBuddyPaperCropTicket<Frame>)?
   private var resultRevision = 0
-  private var cutout: (ticket: TraceBuddyPaperCropTicket<Frame>, pixels: Frame?, version: String?, viewer: ObjectIdentifier?)?
+  private var cutout: (ticket: TraceBuddyPaperCropTicket<Frame>, pixels: Frame?, version: String?, viewer: ObjectIdentifier?, issue: TraceBuddyCutoutIssue)?
   /// A revision whose crop couldn't be made, so views say so instead of trying again.
   private var failed: (id: String, revision: Int)?
   /// Stills between the camera's two callbacks, by request.
@@ -415,7 +420,7 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
       hide(viewer)
       guard confirmed(id) == revision, result == resultRevision, let cutout else { return shown("waiting") }
       guard let version = cutout.version else { return shown("waiting") }
-      guard let pixels = cutout.pixels else { return shown("empty") }
+      guard let pixels = cutout.pixels else { return shown(cutout.issue.rawValue) }
       self.cutout?.viewer = viewer
       return shown("showing", pixels, preview: version)
     }
@@ -475,7 +480,7 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
     dropCutout()
     self.preview?.shown[.postcard] = nil
     resultRevision = result
-    if moving { cutout = (TraceBuddyPaperCropTicket(), nil, nil, nil) }
+    if moving { cutout = (TraceBuddyPaperCropTicket(), nil, nil, nil, .empty) }
     return true
   }
 
@@ -484,13 +489,14 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
     return TraceBuddyCutoutJob(page: preview.pixels, ticket: cutout.ticket)
   }
 
-  mutating func extracted(_ job: TraceBuddyCutoutJob<Frame>, version: String) -> Bool {
+  mutating func extracted(_ job: TraceBuddyCutoutJob<Frame>, version: String, issue: TraceBuddyCutoutIssue = .empty) -> Bool {
     guard cutout?.ticket === job.ticket, !job.ticket.isCancelled else {
       job.ticket.cancel()
       return false
     }
     cutout?.pixels = job.ticket.take()
     cutout?.version = version
+    cutout?.issue = issue
     return true
   }
 

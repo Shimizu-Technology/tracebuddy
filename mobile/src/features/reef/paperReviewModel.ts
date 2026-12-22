@@ -71,7 +71,7 @@ export type PaperReviewState =
   /** The crop is confirmed. #129 continues from here with the postcard or cutout and its own final confirmation. */
   | (Photo & { step: 'approved'; cropPreview: string; shown: boolean; armed: number; selected: boolean;
       result: PaperResult | null; resultRevision: number; resultPreview: string | null; sensitivity: CutoutSensitivity;
-      resultIssue: 'empty' | 'failed' | null;
+      resultIssue: 'empty' | 'failed' | 'excessive' | null;
       recheck: Recheck | null; saving: boolean; failed: false | 'failed' | 'full' })
   | { step: 'ended'; reason: PaperEnd }
 
@@ -332,7 +332,7 @@ export class PaperReviewFlow {
         || (report.part === 'cutout' && report.resultRevision !== state.resultRevision)) return
       const preview = report.state === 'showing' && (report.part === 'cutout' || report.preview === state.cropPreview)
         ? report.preview ?? null : null
-      const issue = report.state === 'empty' || report.state === 'failed' ? report.state : preview ? null : state.resultIssue
+      const issue = report.state === 'empty' || report.state === 'failed' || report.state === 'excessive' ? report.state : preview ? null : state.resultIssue
       if (preview !== state.resultPreview || issue !== state.resultIssue) {
         this.set({ ...state, shown: preview !== null, resultPreview: preview, resultIssue: issue, recheck: null, armed: ++this.armings })
       }
@@ -435,7 +435,7 @@ export class PaperReviewFlow {
     const operation = ++this.operation
     const resultRevision = state.resultRevision + 1
     this.set({ ...state, result, resultRevision, sensitivity: level, resultPreview: null, shown: false,
-      resultIssue: null, recheck: null, armed: ++this.armings, failed: false, approvals: { crop: state.crop.revision, result: null } })
+      resultIssue: null, recheck: null, armed: ++this.armings, failed: state.selected ? false : state.failed, approvals: { crop: state.crop.revision, result: null } })
     void select(state.requestId, state.crop.revision, state.cropPreview, resultRevision, result === 'cutout' ? level : null)
       .then((accepted) => { if (!accepted && this.operation === operation) this.end('failed') },
         () => { if (this.operation === operation) this.end('failed') })

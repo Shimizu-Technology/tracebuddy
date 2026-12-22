@@ -15,7 +15,6 @@ final class TraceBuddyPaperReviewStore {
   private static let cutoutQueue = DispatchQueue(label: "com.shimizutechnology.tracebuddy.paper.cutout", qos: .userInitiated)
   private let core: TraceBuddyPaperReviewCore<TraceBuddyPaperPixels>
   private let views = NSHashTable<TraceBuddyPaperReviewView>.weakObjects()
-  private var approvedPostcard: (reference: TraceBuddyPostcardFile.Reference, revision: Int, version: String)?
   private var observers: [NSObjectProtocol] = []
 
   /// The module's event sender, for a request that ended without JavaScript asking.
@@ -61,7 +60,6 @@ final class TraceBuddyPaperReviewStore {
   /// Cancel, retake, source change, Finish and failure all end here: the photo, preview, a crop being made and a
   /// still in the camera's hands are all zeroed.
   func end(_ id: String) {
-    if approvedPostcard?.reference.id == id { approvedPostcard = nil }
     core.end(id)
   }
 
@@ -126,12 +124,20 @@ final class TraceBuddyPaperReviewStore {
   func selectResult(_ id: String, revision: Int, cropVersion: String, result: Int, sensitivity: Int?) -> Bool {
     if let sensitivity, !(0...2).contains(sensitivity) { return false }
     guard core.selectResult(id, revision: revision, cropVersion: cropVersion, result: result, moving: sensitivity != nil) else { return false }
-    approvedPostcard = nil
     if let sensitivity, let job = core.cutoutJob() {
       Self.cutoutQueue.async {
-        job.ticket.deliver(job.ticket.isCancelled ? nil : job.page.cutout(sensitivity: sensitivity, ticket: job.ticket))
+        let extraction = job.page.cutout(sensitivity: sensitivity, ticket: job.ticket)
+        let issue: TraceBuddyCutoutIssue
+        switch extraction {
+        case .ready(let picture):
+          job.ticket.deliver(picture.pixels)
+          issue = .empty
+        case .unavailable(let reason):
+          job.ticket.deliver(nil)
+          issue = reason
+        }
         DispatchQueue.main.async {
-          MainActor.assumeIsolated { TraceBuddyPaperReviewStore.shared.core.extracted(job) }
+          MainActor.assumeIsolated { TraceBuddyPaperReviewStore.shared.core.extracted(job, issue: issue) }
         }
       }
     }
@@ -139,23 +145,15 @@ final class TraceBuddyPaperReviewStore {
   }
 
   func resultPixels(_ id: String, revision: Int, version: String, moving: Bool) -> TraceBuddyPaperPixels? {
-    moving ? core.cutoutPixels(id, revision: revision, version: version) : postcardPixels(id, revision: revision, version: version)
-  }
-
-  func postcardPixels(_ id: String, revision: Int, version: String) -> TraceBuddyPaperPixels? {
-    core.postcard(id, revision: revision, version: version)
+    core.resultPixels(id, revision: revision, version: version, moving: moving)
   }
 
   func approvePostcard(_ reference: TraceBuddyPostcardFile.Reference, revision: Int, version: String) -> Bool {
-    guard resultPixels(reference.id, revision: revision, version: version, moving: reference.kind == .cutout) != nil else { return false }
-    approvedPostcard = (reference, revision, version)
-    return true
+    core.approvePostcard(reference, revision: revision, version: version)
   }
 
   func canPublishPostcard(_ reference: TraceBuddyPostcardFile.Reference) -> Bool {
-    guard UIApplication.shared.applicationState == .active, let result = approvedPostcard,
-          result.reference == reference else { return false }
-    return resultPixels(reference.id, revision: result.revision, version: result.version, moving: reference.kind == .cutout) != nil
+    UIApplication.shared.applicationState == .active && core.canPublishPostcard(reference)
   }
 
   func setCrop(_ id: String, revision: Int, quad: TraceBuddyPaperQuad) -> Bool {
