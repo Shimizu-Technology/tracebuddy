@@ -30,12 +30,12 @@ An inspector decoded every file and counted marker pixels. It also listed PNG ch
 |---|---|---|
 | Camera capture | Code review: the still is uncompressed BGRA, copied into app-owned memory, and the camera buffer is zeroed. No file, codec or metadata is involved. Static check in `scripts/paper-privacy-check.ts`. | Pass (code and tests). Not run on hardware. |
 | Test page (camera stand-in) | Crop review, page and edge check, approval, saved postcard | Pass. The stored PNG is byte-identical to an offline crop of the same page in which every pixel outside the corners was replaced. Magenta: 0 px. Cyan: only the inside part (4,672 px against about 4,750 inside the crop; about 8,900 if the outside part had leaked). The orange marker shows in the review. This run approved that crop on purpose, so the saved postcard (`evidence/paper-privacy-130/03-reef-postcard.png`) still shows it; the retake row below shows the rejection. Chunks are IHDR, IDAT and IEND only, with no metadata and no token. |
-| Photo selection (My photo) | The kept file in `Documents/tracebuddy-uploads` | **Gap (not paper code):** the original file is kept as picked, with GPS, EXIF, TIFF and IPTC metadata and the token. |
+| Photo selection (My photo) | The kept file in `Documents/tracebuddy-uploads` | **Gap at the time (not paper code):** TraceBuddy kept the file the device provided, with the GPS, EXIF, TIFF and IPTC details and the token it contained. #249 (6ec1a6f) has since changed this: photos picked from now on are re-encoded without location or camera details. |
 | Existing kept photo → postcard | Make a reef postcard on that drawing | Pass. The postcard is 900×900 with no magenta, the cyan cut at the crop edge, no metadata and no token. |
 | Postcard save | Files written | Only `<uuid>.png` and `scene.json` under `Documents/tracebuddy-keepsakes/.reef`, written at the final hold. Nothing reached an image cache. |
 | Reef display | Screenshot, image cache | Shows the approved page only. `expo-image` uses `cachePolicy="none"`, and the SDWebImage disk cache did not change. |
 | My drawings thumbnails | Screenshot | Postcards never appear there. The reef tile is an illustration. The thumbnail of the kept photo is the photo itself, which is expected. |
-| Drawing backup and export | The JSON file handed to the share sheet | No postcards, no reef record and no postcard IDs. **Gap:** it embeds the My photo original with GPS and EXIF (same cause as above). The staged file was removed when the share sheet closed. |
+| Drawing backup and export | The JSON file handed to the share sheet | No postcards, no reef record and no postcard IDs. **Gap at the time:** it embedded the kept My photo file with its GPS and EXIF details (same cause as above; #249 now cleans photos before they leave the device). The staged file was removed when the share sheet closed. |
 | Recovery after relaunch | Relaunch with a saved postcard | The postcard is restored. No stray files. |
 | App switcher | Snapshot taken while the crop review was open | Shows the splash art. No markers. |
 | Retake and cancel (rejecting a frame) | On a fresh install: test page captured, orange marker seen on the page check (`06-retake-marker-seen.png`), **Retake**. A second frame was captured, its crop approved ("Page checked", postcard preview shown), then **Retake** and **Cancel** before the final hold. The app was relaunched. | Pass. Nothing in the app container changed after the first capture (only dev-client HTTP cache, prefs and app-switcher snapshots). `Documents` stayed empty: no `.reef`, no record. The reef shows only the turtle. A copy made the way iOS backs up held no marker pixels and no token, and no image file anywhere in the container (caches included) held a marker pixel. With no saved drawing, a drawing backup has nothing to export, and check 4 of `paper-privacy-check.ts` shows it never reads reef files. |
@@ -67,9 +67,8 @@ These are two separate questions, and the answers differ.
 ## Privacy guidance
 
 - In-app (`mobile/src/features/home/privacyNotes.ts`):
-  - "The reef stays on this device" was not accurate for approved postcards. They are in `Documents` and go into device backups. Since #248 the note reads: *"The reef stays on this device. Approved paper pictures in the reef are included in device backups to iCloud or a computer. Clear all empties the reef too."*
-  - Nothing says a My photo pick keeps its location data, or that drawing backups carry it.
-  - Suggested wording for picked photos, not yet in the app (the lines are pinned word for word in `transfer-approval-check.ts`): *"A photo you pick is kept as it is, including any location it holds, and backups include it."*
+  - "The reef stays on this device" was not accurate for approved postcards. They are in `Documents` and go into device backups. Since #248 the note reads: *"The reef stays on this device. Approved paper pictures in the reef can be included in iCloud or computer backups. Clear all empties the reef too."*
+  - My photo: #249 (6ec1a6f) changed the photo note to *"Photos you pick from now on are stored without location data or camera details…"*, which matches the new behaviour. Before #249, TraceBuddy kept the file the device provided, along with any details that file contained.
 - Web (`public/privacy.html`): it says nothing about the reef or postcards, and nothing about device backups compared with drawing backups. It also says nothing about the metadata of picked photos. It was not edited here, because a merge would publish it.
 - `docs/PRIVACY.md`: updated in this branch. It now covers the memory-only review, the backup-excluded staging folder and sweep, hidden damaged postcards, flag-off behaviour, and the My photo metadata in backups.
 
@@ -88,6 +87,8 @@ A blocked postcard:
 
 **Versions.** Postcard records have no version field. Every postcard saved so far uses the v1 crop and encoding, so `postcardVersion` returns `{ kind: 'postcard', version: 1 }` for all of them, and quarantining v1 blocks every postcard. A future crop change has to store its version with each new postcard before the list can tell old and new apart. Old builds refuse a postcard record with an extra key, so that change needs its own rollback plan. Cutouts (#132) should add `'cutout'` to `PaperArtKind` with their own versions.
 
+**A future version, without breaking older readers (not built).** Older readers accept only `{ id, checksum }` with an upper-case UUID id. A later crop could mark its postcards inside that format instead of adding a field. Today's ids come from `UUID().uuidString` and are random version-4 UUIDs, so the 13th hex digit (the first digit of the third group) is always `4`. A v2 crop could mint ids with an `8` there (a custom version-8 UUID), with its crop version in the bits around it, and `postcardVersion` would read the version from the id. No existing postcard can collide with that, and older builds read the record unchanged.
+
 **How to use it.**
 
 1. Add the affected entry, for example `{ kind: 'postcard', version: 1 }`, to `quarantinedPaperArt`.
@@ -95,8 +96,11 @@ A blocked postcard:
 3. Update the "ships with an empty quarantine list" assertion in `scripts/reef-check.ts` in the same PR.
 4. Build, check one blocked postcard on a device (it should show "A paper drawing" and be removable), and release.
 5. Keep the entry in every later build. Removing it would show those postcards again.
+6. **Rollback.** A quarantine holds only in builds that carry it. main at ad79984, the build just before containment, reads this build's reef normally, and with paper on it shows postcards and offers Restore. Any build used to roll back after a quarantine release must carry the same entry (and paper off). Never roll back to a build without it.
 
 It can't recall copies already outside TraceBuddy, such as an existing device backup, and it doesn't change builds already installed.
+
+**Removal states.** Remove for good saves the reef record first, then deletes the PNG. The committed record is the durable record of that deletion: a postcard PNG it no longer names is waiting to go. `finishPostcardCleanup` sweeps again and checks the folder, so it returns `removed` only once the file is gone, and `pending` otherwise. The reef and Recently Deleted show "Removing…" while it runs, and "A postcard you removed is still on this device" with Try again while it's pending. Every launch and every visit to either screen retries it. A postcard made from a drawing that is in Recently Deleted is listed there as a placeholder with its own Remove for good, which leaves the drawing's recovery alone.
 
 **Tests.** `scripts/reef-check.ts` covers paper off (placeholders, per-postcard removal, removal for good, a postcard swap, screen play), a device restore where the AsyncStorage pointer and a quarantined postcard both come back (blocked before first display, removable, screen play), and main at ad79984 reading what this build wrote (fixtures in `scripts/fixtures/app-ad79984`).
 

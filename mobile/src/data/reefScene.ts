@@ -1,6 +1,6 @@
 import type { OperationGuard } from '../../practiceOperations'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
-import { previousWorkStorage, readLocalSetting, readLocalSettingInQueue, writeLocalSettingInQueue } from './nativeStorage'
+import { finishPostcardCleanupInQueue, previousWorkStorage, readLocalSetting, readLocalSettingInQueue, writeLocalSettingInQueue } from './nativeStorage'
 import { drawingSignature, isRecordReadError } from './previousWork'
 import { emptySlots, matchesReefSource, parseScene, reefSlotIndexes, resolveReefArchive, sameReefDrawing, serializeReefScene, sourceForReefDrawing } from './reefSceneRecord'
 import type { ReefFriend, ReefSlot, ReefSlots, ReefSource, Scene } from './reefSceneRecord'
@@ -82,13 +82,19 @@ export function postcardSlotForSource(scene: Scene, source?: ReefSource) {
   })
 }
 
+/** 'removed' only once no postcard file the scene stopped naming is left on the device (#248). */
+export function finishPostcardCleanup(): Promise<'removed' | 'pending'> {
+  return previousWorkStorage.queuePreviousWorkWrite(finishPostcardCleanupInQueue).catch(() => 'pending' as const)
+}
+
 /** All postcard moves and the displaced art's recovery entry are one scene publication. */
 export function changeReefPostcard(
   expected: Scene, slot: ReefSlot, action:
     | { kind: 'keep'; postcard: ReefPostcard; source?: ReefSource }
     | { kind: 'restore'; id: string }
     | { kind: 'remove'; id: string }
-    | { kind: 'erase'; id: string },
+    | { kind: 'erase'; id: string }
+    | { kind: 'detach'; id: string },
   isCurrent: OperationGuard,
 ) {
   return previousWorkStorage.queuePreviousWorkWrite(async () => {
@@ -97,6 +103,15 @@ export function changeReefPostcard(
     if (scene.unreadable || !sameReefSlots(scene.slots, expected.slots) || !sameReefPaper(scene.paper, expected.paper)) return false
     const paper = scene.paper ?? emptyReefPaper
     const slots: [ReefFriend | null, ReefFriend | null] = [...scene.slots]
+    if (action.kind === 'detach') {
+      // A postcard made from a drawing now in Recently Deleted (#248). Only the postcard goes; the drawing's place and recovery stay.
+      const friend = slots[slot]
+      if (!friend?.recoveryKey || friend.removing || friend.postcard?.id !== action.id) return false
+      const rest: ReefFriend = { ...friend }
+      delete rest.postcard
+      slots[slot] = rest
+      return writeScene(slots, isCurrent, paper)
+    }
     if (action.kind === 'erase') {
       if (!paper.recovery.some(({ id }) => id === action.id)) return false
       return writeScene(slots, isCurrent, { ...paper, recovery: paper.recovery.filter(({ id }) => id !== action.id) })

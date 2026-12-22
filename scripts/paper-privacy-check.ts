@@ -155,7 +155,7 @@ const diskApis = [
   const openers = sources.filter((file) => read(file).includes('readPostcardURL'))
   assert.deepEqual(openers, ['mobile/src/features/reef/PostcardArtwork.tsx'], 'only PostcardArtwork opens a postcard file')
   const artwork = read('mobile/src/features/reef/PostcardArtwork.tsx')
-  assert.match(artwork, /const blocked = postcardBlocked\(card, reefPaperEnabled\)/)
+  assert.match(artwork, /const blocked = hidden \|\| postcardBlocked\(card, reefPaperEnabled\)/)
   assert.match(artwork, /useEffect\(\(\) => \{\n\s+if \(blocked\) return\n/, 'a blocked postcard is never read')
   title('only one component opens postcard files, and it checks paper off and the quarantine first')
 }

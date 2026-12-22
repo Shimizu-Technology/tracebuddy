@@ -24,7 +24,7 @@ import { createPreviousWorkStorage } from './previousWork'
 import type { DeletedPhotoFiles } from './recentlyDeleted'
 import { PostcardSpaceError } from './reefPostcardRecord'
 import { createReefScenePersistence } from './reefScenePersistence'
-import { isDamagedLegacyReef } from './reefSceneRecord'
+import { isDamagedLegacyReef, parseScene } from './reefSceneRecord'
 import { localSettingKeys, pendingRestoreReceiptKey, reefSceneKey } from './storageKeys'
 import type { LocalSettingKey } from './storageKeys'
 
@@ -298,6 +298,31 @@ const reefSceneStorage = createReefScenePersistence(AsyncStorage, reefSceneKey, 
     await paperReviewModule?.sweepPostcards?.()
   },
 })
+
+const postcardFileName = /^([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12})\.png$/
+
+/**
+ * Removing a postcard for good commits the scene first and deletes its PNG after (#248). The committed scene is the durable
+ * record of that deletion: a postcard PNG it no longer names is waiting to go, across relaunches and restores. This sweeps
+ * again and then checks the folder, so 'removed' means the file is really gone. Startup retries it too. Run in the library queue.
+ */
+export async function finishPostcardCleanupInQueue(): Promise<'removed' | 'pending'> {
+  const docs = FileSystem.documentDirectory
+  if (Platform.OS !== 'ios' || !docs) return 'removed'
+  const folder = docs + 'tracebuddy-keepsakes/.reef/'
+  await reefSceneStorage.sweep().catch(() => undefined)
+  try {
+    if (!(await FileSystem.getInfoAsync(folder)).exists) return 'removed'
+    const stored = (await FileSystem.readDirectoryAsync(folder)).flatMap((name) => postcardFileName.exec(name)?.[1] ?? [])
+    if (!stored.length) return 'removed'
+    const { slots, paper, unreadable } = parseScene(await reefSceneStorage.read())
+    if (unreadable) return 'pending'
+    const named = new Set([...paper?.postcards ?? [], ...paper?.recovery ?? [], ...slots.map((friend) => friend?.postcard)].map((card) => card?.id))
+    return stored.every((id) => named.has(id)) ? 'removed' : 'pending'
+  } catch {
+    return 'pending'
+  }
+}
 
 export const previousWorkStorage = createPreviousWorkStorage(AsyncStorage, files, libraryReplay, {
   allowNewWork: localWorkAllowed,

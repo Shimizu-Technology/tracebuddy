@@ -6,7 +6,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { blankPictureId } from '../../data/blankPage'
 import { readDrawing } from '../../data/drawingLibrary'
 import { isRecordReadError, libraryClearCount } from '../../data/previousWork'
-import { changeReefPostcard, matchesReefSource, readReefFriend, readReefScene, reefSlotIndexes, reefSource, sameReefFriend, sameReefPaper, sameReefSlots, saveReefNotices, saveReefSlot } from '../../data/reefScene'
+import { changeReefPostcard, finishPostcardCleanup, matchesReefSource, readReefFriend, readReefScene, reefSlotIndexes, reefSource, sameReefFriend, sameReefPaper, sameReefSlots, saveReefNotices, saveReefSlot } from '../../data/reefScene'
 import type { ReefFriend, ReefSlot, ReefSlots } from '../../data/reefScene'
 import type { ReefPaper, ReefPostcard } from '../../data/reefPostcardRecord'
 import type { Scene } from '../../data/reefSceneRecord'
@@ -77,6 +77,8 @@ export default function ReefScreen() {
   const [attempt, setAttempt] = useState(0)
   const pendingApproval = useRef<{ attempt: number; approval: Approval } | undefined>(undefined)
   const [postcardProblem, setPostcardProblem] = useState(false)
+  // A removed postcard's file is gone only once cleanup confirms it (#248).
+  const [postcardCleanup, setPostcardCleanup] = useState<'idle' | 'removing' | 'pending'>('idle')
   const [postcardBusy, setPostcardBusy] = useState(false)
   const [greet, setGreet] = useState(false)
   const request = useRef<{ offer: string; source: ReefVisitSource } | undefined>(undefined)
@@ -263,10 +265,17 @@ export default function ReefScreen() {
       cards[target] = null
       drawings[target] = appearance
       occupied[target] = true
-      setView({ ...scene, entrance: action.kind === 'update' ? undefined : target })
+      // Read back what was saved, so a postcard removal right after this send expects the current scene (#252).
+      const after = await readReefScene()
+      if (!mayShowScene()) return
+      setView({ ...scene, expected: after.unreadable ? undefined : after, entrance: action.kind === 'update' ? undefined : target })
     }
 
     void load().catch(() => { if (mayShowScene()) setView({ kind: 'error' }) })
+    // Each visit retries a postcard file an earlier removal left behind.
+    void finishPostcardCleanup().then((result) => {
+      if (isFocused()) setPostcardCleanup((before) => before === 'removing' ? before : result === 'removed' ? 'idle' : 'pending')
+    })
     return () => { active = false }
   }, [attempt, navigation, offer]))
 
@@ -299,11 +308,19 @@ export default function ReefScreen() {
   }
   async function removePostcard(expected: Scene, slot: ReefSlot, id: string, current: () => boolean) {
     setPostcardBusy(true)
+    setPostcardCleanup('removing')
     const removed = await changeReefPostcard(expected, slot, { kind: 'remove', id }, current).catch(() => false)
+    const cleanup = await finishPostcardCleanup()
     setPostcardBusy(false)
     if (!navigation.isFocused()) return
     setPostcardProblem(!removed)
+    setPostcardCleanup(cleanup === 'removed' ? 'idle' : 'pending')
     retry()
+  }
+  async function retryCleanup() {
+    setPostcardCleanup('removing')
+    const cleanup = await finishPostcardCleanup()
+    if (navigation.isFocused()) setPostcardCleanup(cleanup === 'removed' ? 'idle' : 'pending')
   }
   const drawFriend = () => router.replace({ pathname: '/draw/[id]', params: { id: blankPictureId } })
 
@@ -369,6 +386,11 @@ export default function ReefScreen() {
               {view.offerChanged && <Text accessibilityLiveRegion="polite" style={styles.center}>This drawing couldn’t join the reef.</Text>}
               {view.updateFailed && <Text accessibilityLiveRegion="polite" style={styles.center}>Your fish couldn’t change. Its old look is safe.</Text>}
               {postcardProblem && <Text accessibilityLiveRegion="polite">The reef changed or couldn’t save. Try again.</Text>}
+              {postcardCleanup === 'removing' && <Text accessibilityLiveRegion="polite">Removing…</Text>}
+              {postcardCleanup === 'pending' && <>
+                <Text accessibilityLiveRegion="polite">A postcard you removed is still on this device. TraceBuddy will try again.</Text>
+                <Button label="Try again" target="adult" variant="secondary" disabled={postcardBusy} onPress={() => void retryCleanup()} />
+              </>}
               {proposal ? (
                 <>
                   <Text variant="heading" accessibilityRole="header" style={styles.center}>

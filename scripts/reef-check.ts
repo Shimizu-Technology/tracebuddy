@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 
 import * as practiceStorageModel from '../mobile/practiceStorageModel.ts'
 import * as lessonAttempts from '../mobile/src/data/lessonAttempts.ts'
+import * as paperQuarantine from '../mobile/src/data/paperQuarantine.ts'
 import * as reefPostcardRecord from '../mobile/src/data/reefPostcardRecord.ts'
 import { createReefScenePersistence, postcardRemovalPointer, postcardScenePointer } from '../mobile/src/data/reefScenePersistence.ts'
 import * as reefSceneRecord from '../mobile/src/data/reefSceneRecord.ts'
@@ -451,6 +452,8 @@ const drawFriendHref = { pathname: '/draw/[id]', params: { id: 'blank' } }
 const offerDrawing = (booted: ReturnType<typeof boot>, drawing: SavedPracticeSession) =>
   booted.visit.offerReefDrawing(booted.scene.reefSource(drawing))
 const { reefSceneKey } = storageKeys
+// Checks that aren't about the quarantine pass an empty list, so adding an entry to the compiled list (the runbook) doesn't break them.
+const unquarantined = { postcardBlocked: (card: reefPostcardRecord.ReefPostcard, enabled: boolean) => paperQuarantine.postcardBlocked(card, enabled, []) }
 const slots = async (booted = app) => (await booted.scene.readReefScene()).slots
 const sources = async (booted = app) => (await slots(booted)).map((friend) => {
   if (!friend) return null
@@ -2284,7 +2287,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       ...ui, react: recovery.React, 'react/jsx-runtime': jsxRuntime,
       'expo-router': { useFocusEffect: (effect: () => void | (() => void)) => recovery.React.useEffect(effect, [effect]) },
       'react-native': plain, '../../data/localClearAdmission': localClearAdmission, '../../data/reefScene': scene,
-      '../../devKit': { reefPaperEnabled: true }, '../../data/paperQuarantine': await import('../mobile/src/data/paperQuarantine.ts'),
+      '../../devKit': { reefPaperEnabled: true }, '../../data/paperQuarantine': unquarantined,
       './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' }, './ReefAdultAction': { ReefAdultAction: 'ReefAdultAction' },
     },
   )
@@ -2484,7 +2487,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     'mobile/src/features/reef/PostcardArtwork.tsx', {
       ...ui, react: display.React, 'react/jsx-runtime': jsxRuntime, 'react-native': plain,
       'expo-image': { Image: 'Image' },
-      '../../devKit': { reefPaperEnabled: true }, '../../data/paperQuarantine': await import('../mobile/src/data/paperQuarantine.ts'),
+      '../../devKit': { reefPaperEnabled: true }, '../../data/paperQuarantine': unquarantined,
       '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { paperReviewModule: {
         async readPostcardURL(id: string) {
           const path = postcardPath(id)
@@ -2581,15 +2584,19 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
 
 // Paper containment (#248): removal with paper off, the compiled quarantine list, and an older build over this build's data.
 {
-  const quarantine = await import('../mobile/src/data/paperQuarantine.ts')
+  const quarantine = paperQuarantine
   type Art = typeof quarantine.quarantinedPaperArt
   type Card = reefPostcardRecord.ReefPostcard
   const v1: Art = [{ kind: 'postcard', version: 1 }]
   const card = (n: number): Card => ({ id: '22222222-0000-4000-8000-' + String(n).padStart(12, '0'), checksum: n.toString(16).padStart(64, '0') })
   const current = () => true
+  // The compiled policy. A quarantine release changes this line on purpose (docs/PAPER_PRIVACY_CHECK.md, Quarantine).
   assert.deepEqual(quarantine.quarantinedPaperArt, [], 'a build ships with an empty quarantine list')
-  assert.equal(quarantine.postcardBlocked(card(1), true), false, 'paper on, nothing quarantined: the postcard shows')
-  assert.equal(quarantine.postcardBlocked(card(1), false), true, 'paper off never shows a postcard')
+  assert.equal(quarantine.postcardBlocked(card(1), true),
+    quarantine.quarantinedPaperArt.some(({ kind, version }) => kind === 'postcard' && version === 1), 'the default list is the compiled one')
+  // Quarantine behaviour, with explicit lists.
+  assert.equal(quarantine.postcardBlocked(card(1), true, []), false, 'paper on, nothing quarantined: the postcard shows')
+  assert.equal(quarantine.postcardBlocked(card(1), false, []), true, 'paper off never shows a postcard')
   assert.equal(quarantine.postcardBlocked(card(1), true, v1), true, 'a quarantined version is blocked even with paper on')
   assert.equal(quarantine.postcardBlocked(card(1), true, [{ kind: 'postcard', version: 2 }]), false, 'another version is not')
 
@@ -2756,6 +2763,146 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     assert.equal(swimmers(await play.load()).length, 2, 'screen play keeps working under quarantine')
     play.unmount()
     title('A compiled quarantine blocks a restored postcard before its first display, offline, and removal still works')
+  }
+
+  // A postcard made from a drawing that is now in Recently Deleted can still be removed on its own (#250 review).
+  {
+    const app = boot()
+    const { scene, device } = app
+    assert.ok(await device.library.saveNewDrawing(saved), 'setup: save')
+    assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 0,
+      { kind: 'keep', postcard: card(7), source: scene.reefSource(saved) }, current), 'setup: keep')
+    assert.ok(await device.library.deleteDrawing(saved.sessionId), 'setup: delete the source')
+    const before = (await scene.readReefScene()).slots[0]
+    assert.ok(before?.recoveryKey && before.postcard?.id === card(7).id, 'the postcard is hidden with its drawing')
+    const reef = mountScreen(app, { paper: true })
+    assert.equal((await reef.load()).filter(({ type }) => type === 'PostcardArtwork').length, 0, 'the reef hides it')
+    reef.unmount()
+    const noticed = (await scene.readReefScene()).slots[0]
+
+    const deleted = recovery(app, true)
+    const list = await deleted.load()
+    const shown = list.filter(({ type }) => type === 'PostcardArtwork')
+    assert.deepEqual(shown.map(({ props }) => [props.card, props.hidden]), [[card(7), true]], 'Recently Deleted lists it, always hidden')
+    const art = artwork(true)
+    assert.ok(placeholder(await art.paint(shown[0].props)), 'with paper on, a hidden postcard is still only a placeholder')
+    assert.deepEqual(art.reads, [], 'and its file is never opened')
+    art.unmount()
+    assert.equal(findControl(list, 'Restore postcard'), undefined, 'it can’t be restored without its drawing')
+    assert.ok(deleted.count() >= 1, 'Recently Deleted counts it')
+    confirm(adultActions(list, 'Remove postcard for good')[0])
+    await deleted.load()
+    await deleted.load()
+    deleted.unmount()
+    const after = (await scene.readReefScene()).slots[0]
+    assert.equal(after?.postcard, undefined, 'only the postcard goes')
+    assert.deepEqual({ ...after, postcard: undefined }, { ...noticed, postcard: undefined }, 'the drawing’s reef place and recovery stay as they were')
+    assert.equal(device.files.has(postcardPath(card(7).id)), false, 'its PNG is gone')
+    const [item] = (await device.library.readRecentlyDeleted()).items
+    assert.equal(item?.session.sessionId, saved.sessionId, 'the drawing is still in Recently Deleted')
+    assert.equal(await device.library.restoreDeletedDrawing(item.key), 'restored', 'and can come back')
+    const back = mountScreen(app, { paper: true })
+    assert.equal((await back.load()).filter(({ type }) => type === 'PostcardArtwork').length, 0, 'without the removed postcard')
+    back.unmount()
+    title('A postcard whose drawing is in Recently Deleted can be removed for good on its own, as a placeholder')
+  }
+
+  // Remove for good reports 'removed' only once the PNG is gone, and retries a failed or interrupted deletion (#250 review).
+  {
+    const app = boot()
+    const { scene, device } = app
+    for (const n of [8, 9]) {
+      assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 0, { kind: 'keep', postcard: card(n) }, current), 'setup: keep')
+      assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 0, { kind: 'remove', id: card(n).id }, current), 'setup: remove')
+    }
+    assert.equal(await scene.finishPostcardCleanup(), 'removed', 'recovered postcards are not pending cleanup')
+    const stuck = (n: number) => (uri: string) => uri === postcardPath(card(n).id)
+    device.faults.removeFails = stuck(8)
+    const deleted = recovery(app, true)
+    let list = await deleted.load()
+    confirm(adultActions(list, 'Remove postcard for good').find((_, index) => index === list.filter(({ type }) => type === 'PostcardArtwork')
+      .findIndex(({ props }) => props.card.id === card(8).id)))
+    list = deleted.view()
+    assert.ok(message(list, 'Removing…'), 'Removing… shows while the file is deleted')
+    await deleted.load()
+    list = await deleted.load()
+    assert.deepEqual((await scene.readReefScene()).paper?.recovery, [card(9)], 'the record no longer names it')
+    assert.ok(device.files.has(postcardPath(card(8).id)), 'the injected failure left the PNG')
+    assert.equal(await scene.finishPostcardCleanup(), 'pending', 'cleanup says so')
+    assert.ok(message(list, 'A postcard you removed is still on this device. TraceBuddy will try again.'), 'a retryable message, not silence')
+    assert.ok(deleted.count() >= 2, 'Recently Deleted stays open while it’s pending')
+    device.faults.removeFails = undefined
+    tap(list, 'Try again')
+    await deleted.load()
+    list = await deleted.load()
+    assert.equal(device.files.has(postcardPath(card(8).id)), false, 'Try again removes it')
+    assert.ok(!message(list, 'A postcard you removed is still on this device. TraceBuddy will try again.'), 'and the message goes')
+    deleted.unmount()
+
+    // Both screens keep saying Removing… until cleanup answers, even after the record is saved.
+    for (const screen of ['recovery', 'reef'] as const) {
+      let release = () => {}
+      const held = new Promise<void>((resolve) => { release = resolve })
+      const slow = { ...app, scene: { ...scene, finishPostcardCleanup: async () => { await held; return scene.finishPostcardCleanup() } } }
+      assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 0, { kind: 'keep', postcard: card(11) }, current), 'setup: keep')
+      if (screen === 'recovery') assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 0, { kind: 'remove', id: card(11).id }, current), 'setup: remove')
+      const mounted = screen === 'recovery' ? recovery(slow, true) : mountScreen(slow)
+      const tree = await mounted.load()
+      const label = screen === 'recovery' ? 'Remove postcard for good' : 'Remove the first postcard'
+      confirm(screen === 'recovery' ? adultActions(tree, label).find((node) => node.props.detail === 'This postcard will be gone from TraceBuddy.')
+        : findControl(tree, label))
+      await mounted.load()
+      const waiting = await mounted.load()
+      assert.ok(message(waiting, 'Removing…'), `${screen}: Removing… stays until cleanup confirms the file is gone`)
+      release()
+      await mounted.load()
+      const finished = await mounted.load()
+      assert.ok(!message(finished, 'Removing…'), `${screen}: and goes once it does`)
+      if (screen === 'recovery') assert.equal(device.files.has(postcardPath(card(11).id)), false, 'recovery: the file is gone')
+      mounted.unmount()
+    }
+
+    // Interrupted: the record is saved, then the app stops before the file goes (here the sweep fails, then the app is closed).
+    device.faults.removeFails = stuck(9)
+    assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 0, { kind: 'erase', id: card(9).id }, current), 'erase saves the record')
+    assert.ok(device.files.has(postcardPath(card(9).id)))
+    const startup = nativeEnv({ kv: new Map(device.kv), files: new Map(device.files) })
+    await startup.native.sweepExpiredHandoffsInQueue()
+    assert.equal(startup.files.has(postcardPath(card(9).id)), false, 'the next launch deletes it')
+    const relaunched = boot(nativeEnv({ kv: new Map(device.kv), files: new Map(device.files) }))
+    relaunched.device.faults.removeFails = stuck(9)
+    await relaunched.device.native.sweepExpiredHandoffsInQueue()
+    assert.ok(relaunched.device.files.has(postcardPath(card(9).id)), 'a launch whose sweep also fails keeps the durable record')
+    const visit = mountScreen(relaunched)
+    const pending = await visit.load()
+    assert.ok(message(pending, 'A postcard you removed is still on this device. TraceBuddy will try again.'), 'the reef visit retries and says it’s pending')
+    relaunched.device.faults.removeFails = undefined
+    tap(pending, 'Try again')
+    await visit.load()
+    const done = await visit.load()
+    assert.equal(relaunched.device.files.has(postcardPath(card(9).id)), false, 'the retry on the reef deletes it')
+    assert.ok(!message(done, 'A postcard you removed is still on this device. TraceBuddy will try again.'))
+    visit.unmount()
+    title('Remove for good confirms the PNG is gone, and a failed or interrupted deletion is retried at launch and on each visit')
+  }
+
+  // Removing a postcard right after sending a screen fish works on the first try (#252).
+  {
+    const app = boot()
+    const { scene, device } = app
+    assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 1, { kind: 'keep', postcard: card(10) }, current), 'setup: keep')
+    assert.ok(await device.library.saveNewDrawing(other), 'setup: save')
+    const sent = mountScreen(app, { offer: offerDrawing(app, other) })
+    let tree = await sent.load()
+    assert.equal(swimmers(tree).length, 1, 'the screen fish joins')
+    confirm(findControl(tree, 'Remove the second postcard'))
+    await sent.load()
+    tree = await sent.load()
+    sent.unmount()
+    assert.ok(!message(tree, 'The reef changed or couldn’t save. Try again.'), 'no stale-scene error')
+    assert.deepEqual((await scene.readReefScene()).paper, { postcards: [null, null], recovery: [card(10)] }, 'the first try removes it')
+    assert.equal((await scene.readReefScene()).slots[0]?.sessionId, other.sessionId, 'the screen fish stays')
+    title('Removing a postcard right after a send uses the scene just saved')
   }
 
   // main at ad79984, the build before this one, over what this build wrote: no crash, no lost drawing or postcard.

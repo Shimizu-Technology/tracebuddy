@@ -12,10 +12,11 @@ import { theme } from '../../ui/theme'
 export const blockedPostcardLabel = 'A paper drawing'
 
 /** The only place a postcard's pixels are read. Paper off or a quarantined version gets a placeholder, never the file (#248). */
-export function PostcardArtwork({ card, side }: { card: ReefPostcard; side: number }) {
+/** `hidden`: the postcard's drawing is in Recently Deleted, so its picture stays hidden too. */
+export function PostcardArtwork({ card, side, hidden = false }: { card: ReefPostcard; side: number; hidden?: boolean }) {
   const { id, checksum } = card
   const key = id + checksum
-  const blocked = postcardBlocked(card, reefPaperEnabled)
+  const blocked = hidden || postcardBlocked(card, reefPaperEnabled)
   const [loaded, setLoaded] = useState<{ key: string; uri: string | null }>()
   useEffect(() => {
     if (blocked) return

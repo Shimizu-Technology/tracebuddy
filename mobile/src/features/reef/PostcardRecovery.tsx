@@ -1,10 +1,10 @@
 import { useFocusEffect } from 'expo-router'
-import { useCallback, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { StyleSheet, View } from 'react-native'
 
 import { currentLocalWork, onLocalClear } from '../../data/localClearAdmission'
 import { postcardBlocked } from '../../data/paperQuarantine'
-import { changeReefPostcard, openPostcardSlot, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
+import { changeReefPostcard, finishPostcardCleanup, openPostcardSlot, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
 import type { ReefSlot } from '../../data/reefScene'
 import type { Scene } from '../../data/reefSceneRecord'
 import { reefPaperEnabled } from '../../devKit'
@@ -20,7 +20,16 @@ export function PostcardRecovery({ onCount }: { onCount: (count: number) => void
   const [error, setError] = useState(false)
   const [busy, setBusy] = useState(false)
   const [attempt, setAttempt] = useState(0)
+  // A removed postcard's file is gone only once cleanup confirms it (#248). Until then: 'removing', or 'pending' with a retry.
+  const [cleanup, setCleanup] = useState<'idle' | 'removing' | 'pending'>('idle')
   const scene = loaded?.attempt === attempt ? loaded.scene : undefined
+  // Postcards made from a drawing that is now in Recently Deleted. The reef hides them; a grown-up can still remove one here.
+  const hidden = scene && !scene.unreadable ? reefSlotIndexes.flatMap((slot) => {
+    const friend = scene.slots[slot]
+    return friend?.recoveryKey && !friend.removing && friend.postcard ? [{ slot, card: friend.postcard }] : []
+  }) : []
+  const count = (scene?.paper?.recovery.length ?? 0) + hidden.length + (cleanup === 'idle' ? 0 : 1)
+  useEffect(() => { if (scene) onCount(count) }, [count, onCount, scene])
 
   useFocusEffect(useCallback(() => {
     let active = true
@@ -29,33 +38,58 @@ export function PostcardRecovery({ onCount }: { onCount: (count: number) => void
     setLoaded(undefined)
     const cleared = onLocalClear(() => { select(undefined); setLoaded(undefined); onCount(0) })
     void readReefScene().then((found) => {
-      if (active && isLocal()) {
-        setLoaded({ attempt, scene: found })
-        onCount(found.paper?.recovery.length ?? 0)
-      }
+      if (active && isLocal()) setLoaded({ attempt, scene: found })
+    })
+    // Each visit retries a postcard file an earlier removal left behind.
+    void finishPostcardCleanup().then((result) => {
+      if (active && isLocal()) setCleanup((before) => before === 'removing' ? before : result === 'removed' ? 'idle' : 'pending')
     })
     return () => { active = false; cleared() }
   }, [attempt, onCount]))
 
-  async function change(expected: Scene, slot: ReefSlot, action: { kind: 'restore' | 'erase'; id: string }, isCurrent: () => boolean) {
+  async function change(expected: Scene, slot: ReefSlot, action: { kind: 'restore' | 'erase' | 'detach'; id: string }, isCurrent: () => boolean) {
     setBusy(true)
+    const removing = action.kind !== 'restore'
+    if (removing) setCleanup('removing')
     const saved = await changeReefPostcard(expected, slot, action, isCurrent).catch(() => false)
+    const result = removing ? await finishPostcardCleanup() : 'removed'
     setBusy(false)
     if (!isCurrent()) return
     setError(!saved)
+    if (removing) setCleanup(result === 'removed' ? 'idle' : 'pending')
     setAttempt((value) => value + 1)
   }
+
+  async function retryCleanup() {
+    const isLocal = currentLocalWork()
+    setCleanup('removing')
+    const result = await finishPostcardCleanup()
+    if (isLocal()) setCleanup(result === 'removed' ? 'idle' : 'pending')
+  }
+
+  const cleanupStatus = cleanup === 'removing' ? <Text accessibilityLiveRegion="polite">Removing…</Text>
+    : cleanup === 'pending' && <View style={styles.section}>
+      <Text accessibilityLiveRegion="polite">A postcard you removed is still on this device. TraceBuddy will try again.</Text>
+      <Button label="Try again" target="adult" variant="secondary" disabled={busy} onPress={() => void retryCleanup()} />
+    </View>
 
   if (!scene) return null
   if (scene.unreadable) return <View style={styles.section}>
     <Text accessibilityLiveRegion="polite">Reef postcards couldn’t open.</Text>
     <Button label="Try again" target="adult" variant="secondary" onPress={() => setAttempt((value) => value + 1)} />
   </View>
-  if (!scene.paper?.recovery.length && !error) return null
+  if (!scene.paper?.recovery.length && !hidden.length && !error) return cleanupStatus || null
 
   return <View style={styles.section}>
     <Text variant="heading" accessibilityRole="header">Reef postcards</Text>
     {error && <Text accessibilityLiveRegion="polite">The reef changed or couldn’t save. Try again.</Text>}
+    {cleanupStatus}
+    {hidden.map(({ slot, card }) => <View key={card.id} style={styles.row}>
+      <PostcardArtwork card={card} side={112} hidden />
+      <Text tone="muted">Its drawing is in Recently Deleted.</Text>
+      <ReefAdultAction label="Remove postcard for good" detail="This postcard will be gone from TraceBuddy. Its drawing stays in Recently Deleted." disabled={busy}
+        onConfirm={(current) => void change(scene, slot, { kind: 'detach', id: card.id }, current)} />
+    </View>)}
     {scene.paper?.recovery.map((card) => {
       const restoring = selected?.id === card.id
       const slot = restoring ? selected.slot : undefined
