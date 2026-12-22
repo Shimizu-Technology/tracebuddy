@@ -15,5 +15,6 @@ xcrun swiftc -O -swift-version 6 -strict-concurrency=complete -warnings-as-error
   "$out/TraceBuddyLegacyPostcardFile.swift" "$ios/TraceBuddyPostcardPixels.swift" "$ios/TraceBuddyPostcardFile.swift" mobile/modules/tracebuddy-ar/tests/CutoutChecks.swift \
   mobile/modules/tracebuddy-ar/tests/RealisticCutoutChecks.swift \
   mobile/modules/tracebuddy-ar/tests/RobustCutoutChecks.swift \
-  mobile/modules/tracebuddy-ar/tests/CutoutPaperStructureChecks.swift
+  mobile/modules/tracebuddy-ar/tests/CutoutPaperStructureChecks.swift \
+  mobile/modules/tracebuddy-ar/tests/CutoutPaperColorChecks.swift
 "$out/cutout-check"

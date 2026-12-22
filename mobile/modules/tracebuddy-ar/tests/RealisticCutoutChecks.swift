@@ -107,23 +107,23 @@ enum RealisticCutoutChecks {
     return (rgb, label)
   }
 
-  private static func cgImage(_ rgba: [UInt8]) -> CGImage {
+  private static func cgImage(_ rgba: [UInt8], width: Int, height: Int) -> CGImage {
     let data = CFDataCreate(nil, rgba, rgba.count)!
-    return CGImage(width: W, height: H, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: W * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+    return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: CGDataProvider(data: data)!,
                    decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
   }
-  static func jpegRoundTrip(_ rgba: [UInt8], quality: Double = 0.72) -> [UInt8] {
+  static func jpegRoundTrip(_ rgba: [UInt8], width: Int = W, height: Int = H, quality: Double = 0.72) -> [UInt8] {
     let out = NSMutableData()
     let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil)!
-    CGImageDestinationAddImage(dest, cgImage(rgba), [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
+    CGImageDestinationAddImage(dest, cgImage(rgba, width: width, height: height), [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
     precondition(CGImageDestinationFinalize(dest))
     let src = CGImageSourceCreateWithData(out, nil)!
     let img = CGImageSourceCreateImageAtIndex(src, 0, nil)!
-    var back = [UInt8](repeating: 0, count: W * H * 4)
-    let ctx = CGContext(data: &back, width: W, height: H, bitsPerComponent: 8, bytesPerRow: W * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+    var back = [UInt8](repeating: 0, count: width * height * 4)
+    let ctx = CGContext(data: &back, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4, space: CGColorSpace(name: CGColorSpace.sRGB)!,
                         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
-    ctx.draw(img, in: CGRect(x: 0, y: 0, width: W, height: H))
+    ctx.draw(img, in: CGRect(x: 0, y: 0, width: width, height: height))
     return back
   }
 

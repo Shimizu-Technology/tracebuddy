@@ -154,9 +154,9 @@ private struct CutoutGrid {
     min(height - 1, max(0, y)) * width + min(width - 1, max(0, x))
   }
 
-  /// Median tiles joined smoothly to visible paper anchor the illumination fit.
-  /// A solid pigment can be locally flat, but its contour separates it from
-  /// those anchors, so the field predicts paper through the whole shape.
+  /// Fit illumination over the exposed sheet. Normalized colour supplies
+  /// independent evidence of paper, even where a wash has a feathered edge.
+  /// Neutral, smoothly varying shading belongs to the illumination model.
   func estimatePaper(_ rgb: [SIMD3<Float>], into paper: inout [SIMD3<Float>], samples: inout [UInt8], step: Int,
                      ticket: CutoutTicket) -> Bool {
     let grid = CutoutGrid(width: max(2, (width + step / 2) / step), height: max(2, (height + step / 2) / step))
@@ -186,15 +186,24 @@ private struct CutoutGrid {
 
     var labels = [Int](repeating: 0, count: tiles.count)
     defer { cutoutWipe(&labels) }
-    let groups = grid.paperRegions(tiles, labels: &labels)
+    var sheet = grid.sheetColors(tiles)
+    defer { cutoutWipe(&sheet.compatible) }
+    let groups = grid.paperRegions(tiles, compatible: sheet.compatible, labels: &labels)
     guard let largest = groups.first else { return false }
-    let primary = groups.first(where: { $0.border >= 3 }) ?? largest
-    var visible = groups.filter { $0.id != primary.id && $0.border >= 4 && $0.area * 1000 >= tiles.count * 28 }
+    let primary = groups.first(where: { $0.paper && $0.border >= 3 }) ?? largest
+    // When art covers much of a shadow, the exposed part can have a
+    // substantial margin footprint and very little area.
+    let cornerPaper = Set(groups.filter {
+      $0.id != primary.id && $0.paper && grid.crossesCorner($0.id, labels: labels)
+    }.map(\.id))
+    var visible = groups.filter {
+      $0.id != primary.id && (cornerPaper.contains($0.id) || ($0.border >= 4 && $0.area * 1000 >= tiles.count * 28))
+    }
     var anchors = labels.map { $0 == primary.id ? UInt8(1) : 0 }
     defer { cutoutWipe(&anchors) }
     // A narrow fold or rule can interrupt an otherwise continuous sheet.
     // Require several color-matched neighbors across the interruption.
-    while let matching = visible.firstIndex(where: { grid.sharesPaper($0.id, labels: labels, tiles: tiles, anchors: anchors) }) {
+    while let matching = visible.firstIndex(where: { $0.paper && grid.sharesPaper($0.id, labels: labels, tiles: tiles, anchors: anchors) }) {
       let id = visible.remove(at: matching).id
       for i in labels.indices where labels[i] == id { anchors[i] = 1 }
     }
@@ -221,18 +230,93 @@ private struct CutoutGrid {
     // crop boundary. Single-edge patches can be clipped drawings, so keep them.
     for region in visible {
       guard !ticket.isCancelled else { return false }
-      if grid.crossesCorner(region.id, labels: labels),
+      if cornerPaper.contains(region.id),
          let gain = shadowGain(region.id, labels: labels, tiles: tiles, model: modeled) {
-        applyShadow(region.id, gain: gain, labels: labels, grid: grid, xs: xs, ys: ys, rgb: rgb, paper: &paper, ticket: ticket)
+        applyShadow(region.id, gain: gain, labels: labels, grid: grid, tiles: tiles, model: modeled, xs: xs, ys: ys,
+                    colorUncertainty: sheet.uncertainty, rgb: rgb, paper: &paper, paperSamples: &samples, ticket: ticket)
       }
     }
-    return !ticket.isCancelled
+    return resolveExposure(rgb, paper: &paper, samples: samples, step: step,
+                           colorUncertainty: sheet.uncertainty, ticket: ticket)
   }
 
-  private typealias Region = (id: Int, area: Int, border: Int)
+  private typealias Region = (id: Int, area: Int, border: Int, paper: Bool)
   private static let directions = [(-1, 0), (1, 0), (0, -1), (0, 1)]
 
-  private func paperRegions(_ tiles: [SIMD3<Float>], labels: inout [Int]) -> [Region] {
+  private func chromaticity(_ rgb: SIMD3<Float>) -> SIMD3<Float> {
+    rgb / max(1, rgb.sum() / 3)
+  }
+
+  /// Colour may vary with the illuminant. Use the common paper colour and
+  /// blends with the illuminants supported by runs of exposed margin tiles.
+  /// This reference never advances with a flood, so many small steps into
+  /// a wash cannot make its interior an anchor.
+  private func sheetColors(_ rgb: [SIMD3<Float>]) -> (compatible: [UInt8], uncertainty: Float) {
+    var colors = rgb.map { chromaticity($0) }
+    var differences: [Float] = []
+    var illuminants: [SIMD3<Float>] = []
+    var border: [SIMD3<Float>] = []
+    defer {
+      cutoutWipe(&colors)
+      cutoutWipe(&differences)
+      cutoutWipe(&border)
+      cutoutWipe(&illuminants)
+    }
+
+    for i in colors.indices {
+      let x = i % width, y = i / width
+      if x + 1 < width { differences.append(cutoutMagnitude(colors[i] - colors[i + 1])) }
+      if y + 1 < height { differences.append(cutoutMagnitude(colors[i] - colors[i + width])) }
+    }
+    differences.sort()
+    // Adjacent tile medians measure paper grain and quantization. Use a
+    // lower quartile so texture and actual pigment edges don't set the noise.
+    let meanExposure = rgb.reduce(Float(0)) { $0 + $1.sum() / 3 } / Float(rgb.count)
+    let uncertainty = max(2 / max(32, meanExposure), 5 * differences[differences.count / 4])
+    for side in 0..<4 {
+      let vertical = side >= 2
+      let length = vertical ? height : width
+      let across = side.isMultiple(of: 2) ? 0 : (vertical ? width - 1 : height - 1)
+      func pixel(_ at: Int) -> Int { vertical ? at * width + across : across * width + at }
+      for i in 0..<length {
+        let current = pixel(i), before = pixel(max(0, i - 1)), after = pixel(min(length - 1, i + 1))
+        border.append(rgb[current])
+        if cutoutMagnitude(colors[before] - colors[current]) <= uncertainty,
+           cutoutMagnitude(colors[after] - colors[current]) <= uncertainty {
+          illuminants.append((rgb[before] + rgb[current] + rgb[after]) / 3)
+        }
+      }
+    }
+    let median = bandMedian(&border)
+    let reference = chromaticity(median)
+    let compatible = colors.indices.map { i -> UInt8 in
+      let offset = colors[i] - reference
+      if cutoutMagnitude(offset) <= uncertainty { return 1 }
+      return illuminants.contains { exposure in
+        let shift = chromaticity(exposure) - reference
+        let power = (shift * shift).sum()
+        if power > 0 {
+          let mixture = min(1, max(0, (offset * shift).sum() / power))
+          if cutoutMagnitude(offset - mixture * shift) <= uncertainty { return true }
+        }
+
+        // A margin may show only part of a smooth shadow. Continue the
+        // measured loss at the tile's brightness, keeping the coupling
+        // between the colour shift and the amount of dimming.
+        let loss = median - exposure
+        let depth = loss.sum()
+        guard loss.min() >= 0, depth > uncertainty * median.sum(),
+              cutoutMagnitude(shift) > uncertainty, rgb[i].sum() < exposure.sum()
+        else { return false }
+        let fraction = (median.sum() - rgb[i].sum()) / depth
+        let predicted = median - loss * fraction
+        return predicted.min() > 0 && cutoutMagnitude(colors[i] - chromaticity(predicted)) <= uncertainty
+      } ? 1 : 0
+    }
+    return (compatible, uncertainty)
+  }
+
+  private func paperRegions(_ tiles: [SIMD3<Float>], compatible: [UInt8], labels: inout [Int]) -> [Region] {
     var groups: [Region] = []
     var queue: [Int] = []
     for i in labels.indices where labels[i] == 0 {
@@ -249,7 +333,7 @@ private struct CutoutGrid {
         if x == 0 || y == 0 || x == width - 1 || y == height - 1 { border += 1 }
         for (dx, dy) in Self.directions {
           let k = index(x + dx, y + dy)
-          guard labels[k] == 0 else { continue }
+          guard labels[k] == 0, compatible[k] == compatible[i] else { continue }
           let change = tiles[k] - tiles[j]
           let delta = cutoutMagnitude(change)
           if delta > 8 {
@@ -267,7 +351,7 @@ private struct CutoutGrid {
           queue.append(k)
         }
       }
-      groups.append((id, queue.count, border))
+      groups.append((id, queue.count, border, compatible[i] != 0))
     }
     cutoutWipe(&queue)
     return groups.sorted { $0.area > $1.area }
@@ -393,7 +477,9 @@ private struct CutoutGrid {
       ratios.sort { $0[c] < $1[c] }
       gain[c] = ratios[ratios.count / 2][c]
     }
-    guard gain.min() >= 0.25, gain.min() <= 0.75, gain.max() < 0.94,
+    // The corner topology establishes a candidate shadow. A plausible
+    // exposure lowers each channel. Its depth is not a classification gate.
+    guard gain.min() > 0, gain.max() < 1,
           gain.max() - gain.min() <= 0.24 else { return nil }
     return gain
   }
@@ -401,26 +487,65 @@ private struct CutoutGrid {
   private typealias Axis = [(Int, Int, Float)]
 
   private func applyShadow(_ id: Int, gain: SIMD3<Float>, labels: [Int], grid: CutoutGrid,
-                           xs: Axis, ys: Axis, rgb: [SIMD3<Float>], paper: inout [SIMD3<Float>], ticket: CutoutTicket) {
+                           tiles: [SIMD3<Float>], model: [SIMD3<Float>],
+                           xs: Axis, ys: Axis, colorUncertainty: Float, rgb: [SIMD3<Float>],
+                           paper: inout [SIMD3<Float>], paperSamples: inout [UInt8], ticket: CutoutTicket) {
     var nearby = [UInt8](repeating: 0, count: labels.count)
+    var core = nearby
+    defer {
+      cutoutWipe(&nearby)
+      cutoutWipe(&core)
+    }
     for i in labels.indices where labels[i] == id {
       let x = i % grid.width, y = i / grid.width
+      if Self.directions.allSatisfy({ dx, dy in labels[grid.index(x + dx, y + dy)] == id }) {
+        core[i] = 1
+      }
       for dy in -3...3 {
         for dx in -3...3 { nearby[grid.index(x + dx, y + dy)] = 1 }
       }
     }
+    // A closed ink outline can pass near more than one crop edge.
+    // Only a two-dimensional patch supplies shadow-side paper samples.
+    guard core.contains(1) else { return }
+    // The shadow side is another set of paper observations. Fit its local
+    // exposure independently, since an extrapolation of the lit side alone
+    // may be inaccurate where a big patch of the page is in shade.
+    var losses = [SIMD3<Float>](repeating: 1 - gain, count: labels.count)
+    for i in losses.indices where nearby[i] != 0 {
+      let x = i % grid.width, y = i / grid.width
+      var value = SIMD3<Float>.zero
+      var weight: Float = 0
+      for dy in -3...3 {
+        for dx in -3...3 {
+          let j = grid.index(x + dx, y + dy)
+          guard core[j] != 0 else { continue }
+          let influence = 1 / Float(1 + dx * dx + dy * dy)
+          value += (1 - tiles[j] / cutoutClamp(model[j], 32, 255)) * influence
+          weight += influence
+        }
+      }
+      if weight > 0 { losses[i] = value / weight }
+    }
+
+    func lightLoss(_ x: Int, _ y: Int) -> SIMD3<Float> {
+      let (a, b, wy) = ys[y]
+      let (l, r, wx) = xs[x]
+      let upper = losses[a * grid.width + l] * (1 - wx) + losses[a * grid.width + r] * wx
+      let lower = losses[b * grid.width + l] * (1 - wx) + losses[b * grid.width + r] * wx
+      return upper * (1 - wy) + lower * wy
+    }
     var zone = [UInt8](repeating: 0, count: rgb.count)
     var fractions = [Float](repeating: 0, count: rgb.count)
     var queue: [Int] = []
+    var local = [Float](repeating: 0, count: 9)
     defer {
-      cutoutWipe(&nearby)
+      cutoutWipe(&losses)
       cutoutWipe(&zone)
       cutoutWipe(&fractions)
       cutoutWipe(&queue)
+      cutoutWipe(&local)
     }
-    let loss = 1 - gain
-    var samples = [Float](repeating: 0, count: 9)
-    defer { cutoutWipe(&samples) }
     for y in 0..<height {
       if ticket.isCancelled { return }
       let (a, b, wy) = ys[y]
@@ -430,15 +555,35 @@ private struct CutoutGrid {
         let tile = row * grid.width + (wx < 0.5 ? l : r)
         guard nearby[tile] > 0 else { continue }
         let i = y * width + x
+        if core[tile] != 0 {
+          fractions[i] = 1
+          queue.append(i)
+          continue
+        }
+        let loss = lightLoss(x, y)
+        let energy = (loss * loss).sum()
+        guard energy > 0, loss.sum() > 0 else { continue }
+        var count = 0
         for dy in -1...1 {
           for dx in -1...1 {
             let j = index(x + dx, y + dy)
-            let ratios = (1 - rgb[j] / paper[j]) / loss
-            samples[(dy + 1) * 3 + dx + 1] = ratios.sum() - ratios.min() - ratios.max()
+            let delta = 1 - rgb[j] / paper[j]
+            // A pixel can estimate how much shadow is present only if its
+            // channel changes follow the measured light-loss direction.
+            let fraction = (delta * loss).sum() / energy
+            let residual = delta - loss * fraction
+            if cutoutMagnitude(residual) <= 2 * colorUncertainty {
+              local[count] = fraction
+              count += 1
+            }
           }
         }
-        samples.sort()
-        let fraction = samples[4]
+        guard count >= 5 else { continue }
+        let fraction = local.withUnsafeMutableBufferPointer { buffer in
+          var used = UnsafeMutableBufferPointer(rebasing: buffer[..<count])
+          used.sort()
+          return used[count / 2]
+        }
         guard fraction > 0.16 else { continue }
         fractions[i] = min(1, fraction)
         zone[i] = 1
@@ -450,15 +595,74 @@ private struct CutoutGrid {
     }
     _ = drain(&zone, queue: &queue, diagonal: false, ticket: ticket)
     for i in queue {
-      let x = i % width, y = i / width
-      // A partially lit pixel must adjoin the shadow, so another object
-      // near the region cannot extend the illumination correction.
-      if fractions[i] >= 0.85 || (-4...4).contains(where: { dy in
-        (-4...4).contains { dx in fractions[index(x + dx, y + dy)] >= 0.85 }
-      }) {
-        paper[i] *= 1 - fractions[i] * loss
+      paper[i] = cutoutClamp(paper[i] * (1 - fractions[i] * lightLoss(i % width, i / width)), 30, 255)
+      // Once the illumination is factored out, the band fitter can compare
+      // ruling on both sides of the shadow on the same exposure scale.
+      paperSamples[i] = 1
+    }
+  }
+
+  /// A smooth shadow can share the primary paper region. The coarse fit
+  /// then locates the exposure change but blurs its steepest part. Resolve
+  /// that part from nearby paper votes on a finer lattice, changing only
+  /// exposure and staying within the coarse model's local light range.
+  private func resolveExposure(_ rgb: [SIMD3<Float>], paper: inout [SIMD3<Float>], samples: [UInt8],
+                               step: Int, colorUncertainty: Float, ticket: CutoutTicket) -> Bool {
+    let spacing = max(2, step / 3)
+    let cols = max(2, (width + spacing - 1) / spacing)
+    let rows = max(2, (height + spacing - 1) / spacing)
+    let xs = axisWeights(size: width, tiles: cols)
+    let ys = axisWeights(size: height, tiles: rows)
+    var gains = [Float](repeating: 1, count: cols * rows)
+    var votes: [Float] = []
+    votes.reserveCapacity(9)
+    defer {
+      cutoutWipe(&gains)
+      cutoutWipe(&votes)
+    }
+    for row in 0..<rows {
+      if ticket.isCancelled { return false }
+      let y = (row * height / rows + (row + 1) * height / rows - 1) / 2
+      for col in 0..<cols {
+        let x = (col * width / cols + (col + 1) * width / cols - 1) / 2
+        let center = paper[index(x, y)].sum()
+        var low = center, high = center
+        for (dx, dy) in Self.directions {
+          let value = paper[index(x + step * dx, y + step * dy)].sum()
+          low = min(low, value)
+          high = max(high, value)
+        }
+        let signal = (high - low) / center
+        let weight = signal * signal / (signal * signal + colorUncertainty * colorUncertainty)
+        cutoutWipe(&votes)
+        votes.removeAll(keepingCapacity: true)
+        for dy in -1...1 {
+          for dx in -1...1 {
+            let i = index(x + 2 * spacing * dx, y + 2 * spacing * dy)
+            guard samples[i] != 0,
+                  cutoutMagnitude(chromaticity(rgb[i]) - chromaticity(paper[i])) <= 2 * colorUncertainty
+            else { continue }
+            votes.append(rgb[i].sum() / paper[i].sum())
+          }
+        }
+        guard votes.count >= 5 else { continue }
+        votes.sort()
+        let gain = votes[votes.count / 2]
+        gains[row * cols + col] = 1 + weight * (min(high / center, max(low / center, gain)) - 1)
       }
     }
+    for y in 0..<height {
+      if ticket.isCancelled { return false }
+      let (a, b, wy) = ys[y]
+      for x in 0..<width {
+        let (l, r, wx) = xs[x]
+        let upper = gains[a * cols + l] * (1 - wx) + gains[a * cols + r] * wx
+        let lower = gains[b * cols + l] * (1 - wx) + gains[b * cols + r] * wx
+        let i = y * width + x
+        paper[i] = cutoutClamp(paper[i] * (upper * (1 - wy) + lower * wy), 30, 255)
+      }
+    }
+    return true
   }
 
   private func percentile(_ hist: [Int], offset: Int, size: Int, rank: Int) -> Int {
