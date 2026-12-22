@@ -3705,6 +3705,8 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
         ['an unknown field in a recovery wrapper', { version: 5, slots: [{ recoveryKey: 'kept.json', extra: 1, friend: source }, null], paper: emptyPaper }],
         // Codex, round 8: a field nested inside an otherwise valid snapshot. Remove leftovers then erased its PNG.
         ['a postcard inside a version 2 snapshot', { version: 2, slots: [{ ...source, snapshot: { ...reefSnapshotFixture, postcard: card(44) } }, null] }],
+        // Round 8: version 1 friends never held a snapshot.
+        ['a snapshot in a version 1 friend', { version: 1, slots: [{ ...source, snapshot: reefSnapshotFixture }, null] }],
         ['a postcard inside a version 5 stroke', { version: 5, slots: [{ ...source, snapshot: { ...reefSnapshotFixture,
           document: { ...reefSnapshotFixture.document, strokes: [{ ...reefSnapshotFixture.document.strokes[0], postcard: card(44) }] } } }, null], paper: emptyPaper }],
       ]
@@ -3732,6 +3734,8 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       const legacy = reefSceneRecord.parseScene(JSON.stringify(fixtures[2][1]))
       assert.deepEqual(legacy.slots.map((friend) => friend?.sessionId ?? null), [null, 'kept'], 'a vector-only setting keeps the readable neighbor')
       assert.equal(reefSceneRecord.parseScene(JSON.stringify(fixtures[1][1])).unreadable, true, 'but a misplaced postcard field is never stripped there either')
+      const v1 = reefSceneRecord.parseScene(JSON.stringify(fixtures.find(([label]) => label === 'a snapshot in a version 1 friend')![1]))
+      assert.ok(v1.unreadable && v1.damaged, 'a version 1 setting with a snapshot is damaged, not read with the snapshot dropped')
 
       // Once the scene reads, launch still deletes nothing. The unnamed picture is a leftover, and a grown-up removes exactly it.
       const device = nativeEnv({ kv: new Map([[reefSceneKey, postcardScenePointer]]), files: new Map([[postcardFile, JSON.stringify(fixtures[0][1])],
@@ -3818,6 +3822,16 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
               })), `${where}: native refuses even a hand-made request`)
             }
             assert.ok(pictures.every((uri) => device.files.has(uri)), `${where}: nothing is deleted`)
+            cases += 1
+          }
+          // A stray postcard where a plain value belongs, inside a list, is damage too.
+          const mutated = JSON.parse(clean)
+          const target = objects(mutated, 'record').find((entry) => entry.path === path)!.node
+          const plainKey = Object.keys(target).find((key) => key !== 'version' && (typeof target[key] !== 'object' || target[key] === null))
+          if (plainKey) {
+            target[plainKey] = [stray]
+            const read = reefSceneRecord.parseScene(JSON.stringify(mutated))
+            assert.ok(read.unreadable && read.damaged, `${label}: a postcard in a list at ${path}.${plainKey} is damaged`)
             cases += 1
           }
         }
@@ -4073,6 +4087,10 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       }
       await assert.rejects(device.paperReview.removeReefFiles(JSON.stringify({ scene: null, keep: [], names: [card(75).id + '.png'] })),
         'native refuses a request missing a source')
+      await assert.rejects(device.paperReview.removeReefFiles(JSON.stringify({ scene: null, setting: inline, keep: [card(73).id, card(74).id], names: [card(75).id + '.png'], skip: true })),
+        'or one with anything extra')
+      await assert.rejects(device.paperReview.removeReefFiles(JSON.stringify({ scene: null, setting: inline, keep: [card(73).id], names: [card(75).id + '.png'] })),
+        'or a keep set that leaves out a postcard the setting names, even for a file nothing names')
       await assert.rejects(device.paperReview.removeReefFiles(JSON.stringify({ scene: null, setting: postcardScenePointer, keep: [], names: [card(75).id + '.png'] })),
         'and a pointer without its scene')
       assert.ok(await app.scene.removeReefLeftovers([card(75).id + '.png'], current), 'a grown-up removes the real leftover')

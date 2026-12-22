@@ -186,8 +186,9 @@ enum PostcardChecks {
     }
     for broken in [#"{"scene":null,"keep":[],"names":[]}"#, #"{"scene":null,"setting":null,"keep":[],"names":[],"skip":true}"#,
                    #"{"scene":1,"setting":null,"keep":[],"names":[]}"#, "[]"] {
+      // The request itself is refused, before any folder check could refuse it for another reason.
       expectFailure("a removal request with a key missing, added or of the wrong type: \(broken)") {
-        try TraceBuddyPostcardFile.remove(TraceBuddyPostcardFile.Removal(broken), in: folder)
+        _ = try TraceBuddyPostcardFile.Removal(broken)
       }
     }
     for name in [ref.id + ".png", ref.id + ".cutout.png", "scene.json", "../" + orphan + ".png", "a/" + orphan + ".png", "", ".", ".."]
