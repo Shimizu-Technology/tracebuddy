@@ -2863,8 +2863,12 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
 
     // A clean removal: the scene stops naming it, then exactly its picture and sidecar go, and nothing else.
     device.nativeRemovals.length = 0
+    const unrelated = postcardFolder + 'notes.png'
+    device.files.set(unrelated, 'a leftover that isn’t this postcard’s')
     removeCard(9)
     await deleted.load()
+    assert.ok(device.files.has(unrelated), 'another leftover stays for Remove leftover pictures')
+    device.files.delete(unrelated)
     list = await deleted.load()
     assert.ok(!device.files.has(postcardPath(card(9).id)) && !device.files.has(sidecar(9)), 'its picture and sidecar are gone')
     assert.deepEqual(device.nativeRemovals.map(({ names }) => [...names].sort()), [[card(9).id + '.cutout.png', card(9).id + '.png'].sort()],
@@ -3116,6 +3120,13 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     assert.deepEqual(writes.filter((what) => what.includes('.reef')), [], 'nothing is written to the reef folder')
     assert.equal(app.device.files.has(postcardFile), false, 'and no scene appears')
     assert.equal(app.device.kv.get(reefSceneKey), undefined, 'and no pointer')
+    // Over a restored newer scene, a save Clear all overtook stops quietly instead of showing the refusal.
+    const newer = boot(nativeEnv({ kv: new Map(), files: new Map([[postcardFile, '{"version":8,"slots":[null,null]}']]) }))
+    let open = true
+    newer.device.faults.readGate = (uri) => { if (uri === postcardFile) open = false; return undefined }
+    const stopped = await newer.scene.changeReefPostcard(await newer.scene.readReefScene(), 0, { kind: 'keep', postcard: card(33) }, () => open)
+      .catch((error: unknown) => error)
+    assert.equal(stopped, false, 'a save Clear all overtook stops without the refusal')
     app.device.faults.readGate = undefined
     app.device.faults.readFails = (uri) => uri === postcardFile
     app.device.files.set(postcardFile, '{"version":8,"slots":[null,null]}')
@@ -3569,6 +3580,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
         ['an unknown field in the paper record', { version: 5, slots: [null, null], paper: { ...emptyPaper, postcards: [card(44), null], extra: 1 } }],
         ['an unknown top-level field', { version: 5, slots: [null, null], paper: { ...emptyPaper, postcards: [card(44), null] }, extra: 1 }],
         ['a removal outside its wrapper', { version: 6, slots: [{ ...source, removing: true }, null] }],
+        ['an unknown field in a recovery wrapper', { version: 5, slots: [{ recoveryKey: 'kept.json', extra: 1, friend: source }, null], paper: emptyPaper }],
       ]
       for (const [label, fixture] of fixtures) {
         const raw = JSON.stringify(fixture)
@@ -3816,6 +3828,21 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       const torn = boot(nativeEnv({ kv: new Map(device.kv), files: new Map(device.files).set(postcardFile, '{"version":5,"slots":[') }))
       const tornRead = await torn.scene.readReefScene()
       assert.ok(tornRead.unreadable && torn.scene.keptReef(tornRead), 'a torn file is damaged')
+      // Any file besides a readable scene shows the backup note, even one that is no postcard's picture.
+      for (const name of [card(65).id + '.png.tmp', card(65).id + '.cutout.png', 'notes.txt']) {
+        const only = boot(nativeEnv({ kv: new Map(device.kv), files: new Map([[postcardFile, device.files.get(postcardFile)!], [postcardFolder + name, 'x']]) }))
+        assert.equal(await only.scene.hasStoredPostcards(), true, `the note shows for ${name}`)
+      }
+      // A pointer whose scene file is gone, beside files: they may be its pictures, so the folder is kept for Clear all.
+      const sceneless = boot(nativeEnv({ kv: new Map(device.kv), files: new Map([[postcardPath(card(65).id), postcardBytes(card(65).id)]]) }))
+      assert.equal(await folderState(sceneless), 'kept', 'no per-file removal without the scene that could name them')
+      // A reef that can't be read counts as one row, even with nothing left in its folder.
+      const unopened = boot(nativeEnv({ kv: new Map([[reefSceneKey, '{"version":2,"slots":[']]), files: new Map() }))
+      const unopenedView = recovery(unopened, true)
+      const unopenedTree = await unopenedView.load()
+      assert.ok((await unopened.scene.readReefScene()).unreadable, 'setup: the setting is unreadable')
+      assert.ok(message(unopenedTree, 'Reef postcards couldn’t open.') && unopenedView.count() === 1, 'one row says so')
+      unopenedView.unmount()
       let list = await recovery(torn, true).load()
       assert.ok(message(list, kept), 'with the Clear all guidance')
       assert.equal(findControl(list, 'Try again'), undefined, 'and no Try again')
