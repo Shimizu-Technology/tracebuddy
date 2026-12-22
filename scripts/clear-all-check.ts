@@ -682,15 +682,21 @@ function legacyPicker(env: Env) {
     './drawingImageFiles': env.drawingImageFiles,
     './localClearAdmission': admission,
     './nativeStorage': env.native,
+    './photoSanitizer': {},
     './practiceSource': practiceSource,
   })
-  const { persistUploadedImage } = moduleFunctions(['persistUploadedImage', 'uploadedImageFileName', 'uploadedImageExtension'], {
+  const { persistUploadedImage } = moduleFunctions(['persistUploadedImage'], {
     FileSystem: env.fileSystem,
     queuePreviousWorkWrite: env.native.previousWorkStorage.queuePreviousWorkWrite,
     uploadedWorkDirectory: directory,
     activeStoredImageUris,
     createPracticeSessionId: () => 'legacy-pick',
     discardPickedPhoto,
+    sanitizeImportedPhotoToFile: async (from: string, dir: string, base: string) => {
+      const to = `${dir}${base}.jpg`
+      await env.fileSystem.copyAsync({ from, to })
+      return { uri: to, ext: 'jpg' as const }
+    },
   }) as { persistUploadedImage: (uri: string, name: string, isCurrent: () => boolean) => Promise<string | null> }
   env.files.set(source, 'picker photo')
   return { source, directory, destination, persistUploadedImage, activeStoredImageUris }
@@ -837,6 +843,7 @@ await test('Clear all revokes waiting 1.x and 2.0 view-shot captures before capt
         '../../data/drawingPhotos': {},
         '../../data/nativeStorage': { previousWorkStorage: { queuePreviousWorkWrite } },
         '../../data/paperCopyIdentity': paperCopyIdentity,
+        '../../data/photoSanitizer': { stageCleanPhotoForExport: async (uri: string) => ({ uri, release: async () => undefined }) },
         '../../data/practiceSource': practiceSource,
         '../../data/usePictureLine': { readPictureLine: async () => ({ status: 'ready', xml: '<svg/>' }) },
         '../photos/exportRevision': exportRevision,
@@ -1232,6 +1239,13 @@ await test('the picker discards a copy returned after Clear all and drops its so
     './drawingImageFiles': env.drawingImageFiles,
     './localClearAdmission': admission,
     './nativeStorage': env.native,
+    './photoSanitizer': {
+      sanitizeImportedPhotoToFile: async (from: string, dir: string, base: string, size?: { width?: number; height?: number }) => {
+        const to = `${dir}${base}.jpg`
+        await env.fileSystem.copyAsync({ from, to })
+        return { uri: to, width: size?.width, height: size?.height, ext: 'jpg' as const }
+      },
+    },
     './practiceSource': practiceSource,
   })
   const old = pickDrawingPhoto()

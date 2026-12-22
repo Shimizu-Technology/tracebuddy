@@ -46,6 +46,9 @@ jobs:
       - name: Paper cutout Swift checks
         if: always()
         run: bash scripts/cutout-native-check.sh
+      - name: Photo metadata Swift checks
+        if: always()
+        run: bash scripts/photo-metadata-native-check.sh
       - name: Page finder Swift checks
         if: always()
         run: bash scripts/page-finder-check.sh

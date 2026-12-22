@@ -9,6 +9,7 @@ import { lineForSource } from '../../data/catalog'
 import { currentDrawingImageUri } from '../../data/drawingPhotos'
 import { previousWorkStorage } from '../../data/nativeStorage'
 import { isPaperCopy } from '../../data/paperCopyIdentity'
+import { stageCleanPhotoForExport } from '../../data/photoSanitizer'
 import { drawingTitle } from '../../data/practiceSource'
 import { readPictureLine } from '../../data/usePictureLine'
 import { drawingPhotoItem } from '../photos/exportRevision'
@@ -45,9 +46,20 @@ export function usePhotoExport(session: SavedPracticeSession | null | undefined,
     // An earlier, cancelled capture stops here so it can't clear this one.
     pendingReadiness.current?.dispose()
     if (!approved || !isCurrent()) return
-    // A paper keepsake is already a photo in the app's internal storage: the native module reads it as it is.
+    // A paper keepsake is already a photo in internal storage: stage a metadata-free copy if needed
+    // inside the library queue so Clear all drains it before wiping cache (and the native gate also enforces clean bytes).
     if (approved.paperPhoto) {
-      await handOff(currentDrawingImageUri(approved.paperPhoto.uri))
+      const clean = await previousWorkStorage.queuePreviousWorkWrite(() => {
+        if (!isCurrent()) return Promise.resolve(null)
+        return stageCleanPhotoForExport(currentDrawingImageUri(approved.paperPhoto!.uri))
+      })
+      if (!clean) return
+      try {
+        if (!isCurrent()) return
+        await handOff(clean.uri)
+      } finally {
+        await clean.release()
+      }
       return
     }
     let ink: ReturnType<typeof createInkExport> | undefined

@@ -19,6 +19,7 @@ const library = loadHookModule<typeof import('../mobile/src/data/drawingLibrary'
   react: runtime.React,
   'react-native': { useWindowDimensions: () => ({ width: 390, height: 844 }) },
   './drawingImageFiles': { cleanupDrawingImagesInQueue: async () => undefined, cleanupOrphanedDrawingImages: async () => { sweeps += 1 } },
+  './photoSanitizer': { migrateStoredPhotoMetadata: async () => ({ migrated: 0, skipped: 0, failed: 0, aborted: false }) },
   './nativeStorage': { previousWorkStorage: {
     loadPreviousWorkSessionsWithLegacyMigration: (_size: unknown, _current: unknown, onUnreadable: Report) => new Promise((resolve, reject) => {
       reads.push({

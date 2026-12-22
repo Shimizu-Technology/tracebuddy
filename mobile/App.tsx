@@ -55,6 +55,7 @@ import { beginLegacyClear, cachedWorkReachable, clearLeftoverMessage, clearRemov
 import { runLocalClear } from './src/data/localClear'
 import { currentLocalWork } from './src/data/localClearAdmission'
 import { discardPickedPhoto } from './src/data/drawingPhotos'
+import { sanitizeImportedPhotoToFile } from './src/data/photoSanitizer'
 import type { LibraryReplayRepairReason } from './src/data/libraryReplay'
 import { isLibraryReplayRepairError } from './src/data/libraryReplay'
 import { legacyGalleryProblemText, type LegacyGalleryProblem } from './src/data/libraryRecoveryText'
@@ -390,46 +391,34 @@ async function deleteAllPreviousWorkSessions() {
   return result
 }
 
-function uploadedImageExtension(value?: string) {
-  if (!value) return null
-  const cleanValue = value.split(/[?#]/)[0]
-  const rawFileName = cleanValue.split('/').pop() ?? ''
-  const fileName = (() => {
-    try {
-      return decodeURIComponent(rawFileName)
-    } catch {
-      return rawFileName
-    }
-  })()
-  const extension = /[^/.]\.([a-zA-Z0-9]{1,8})$/.exec(fileName)?.[1]?.toLowerCase()
-  return extension ?? null
-}
-
-function uploadedImageFileName(sourceUri: string, fallbackName?: string) {
-  const extension = uploadedImageExtension(fallbackName) ?? uploadedImageExtension(sourceUri) ?? 'jpg'
-  return `${createPracticeSessionId()}.${extension}`
-}
-
 function familyWorksheetOptions(activity: FamilyActivity): WorksheetOptions {
   return { title: activity.title, subtitle: activity.description, steps: activity.steps }
 }
 
-async function persistUploadedImage(sourceUri: string, fallbackName: string, isCurrent: OperationGuard) {
+async function persistUploadedImage(sourceUri: string, _fallbackName: string, isCurrent: OperationGuard) {
   try {
     if (!isCurrent() || !FileSystem.documentDirectory) return null
     if (sourceUri.startsWith(uploadedWorkDirectory)) {
       activeStoredImageUris.add(sourceUri)
       return sourceUri
     }
-    const destinationUri = `${uploadedWorkDirectory}${uploadedImageFileName(sourceUri, fallbackName)}`
-    activeStoredImageUris.add(destinationUri)
+    const baseName = createPracticeSessionId()
+    const candidates = [`${uploadedWorkDirectory}${baseName}.jpg`, `${uploadedWorkDirectory}${baseName}.png`]
+    candidates.forEach((candidate) => activeStoredImageUris.add(candidate))
     return await queuePreviousWorkWrite(async () => {
       await FileSystem.makeDirectoryAsync(uploadedWorkDirectory, { intermediates: true })
-      if (!isCurrent()) { activeStoredImageUris.delete(destinationUri); return null }
-      await FileSystem.copyAsync({ from: sourceUri, to: destinationUri })
-      return destinationUri
+      if (!isCurrent()) {
+        candidates.forEach((candidate) => activeStoredImageUris.delete(candidate))
+        return null
+      }
+      const sanitized = await sanitizeImportedPhotoToFile(sourceUri, uploadedWorkDirectory, baseName)
+      candidates.forEach((candidate) => {
+        if (candidate !== sanitized.uri) activeStoredImageUris.delete(candidate)
+      })
+      activeStoredImageUris.add(sanitized.uri)
+      return sanitized.uri
     }).catch(() => {
-      activeStoredImageUris.delete(destinationUri)
+      candidates.forEach((candidate) => activeStoredImageUris.delete(candidate))
       return null
     })
   } finally {

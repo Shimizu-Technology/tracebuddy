@@ -481,6 +481,7 @@ await check('deleting original keeps copy image, deleting copy keeps original im
     'react-native': { useWindowDimensions: () => ({ width: 390, height: 844 }) },
     './drawingImageFiles': drawingImageFiles,
     './nativeStorage': env.native,
+    './photoSanitizer': { migrateStoredPhotoMetadata: async () => ({ migrated: 0, skipped: 0, failed: 0, aborted: false }) },
     './drawingSession': drawingSession,
     './previousWork': await import('../mobile/src/data/previousWork'),
     './practiceImageCleanup': await import('../mobile/src/data/practiceImageCleanup'),
@@ -647,6 +648,7 @@ await check('export of decorated copy composites base photo + ink through #141 g
       '../../data/catalog': { lineForSource },
       '../../data/drawingPhotos': { currentDrawingImageUri: (uri: string) => uri },
       '../../data/paperCopyIdentity': { isPaperCopy },
+      '../../data/photoSanitizer': { stageCleanPhotoForExport: async (uri: string) => ({ uri, release: async () => undefined }) },
       './DrawingDocument': { DrawingDocument },
     }
     const previewUtils = readiness((wanted) => { previewKeys = wanted })

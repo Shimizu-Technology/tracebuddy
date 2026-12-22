@@ -8,6 +8,7 @@ import { isEmptyLessonAttempt, lessonForSession } from '../features/learn/lesson
 import { deleteLessonDrawingFromLibraryQueue, settleArchivedRestartFromLibraryQueue, settleInterruptedRestarts } from '../features/learn/lessonStorage'
 import { cleanupDrawingImagesInQueue, cleanupOrphanedDrawingImages } from './drawingImageFiles'
 import { previousWorkStorage, queueDrawingPreferencesOperation } from './nativeStorage'
+import { migrateStoredPhotoMetadata } from './photoSanitizer'
 import { drawingCopy, hasDrawingContent, hasDrawingMarks, isUntouchedDraft, nextEditTime } from './drawingSession'
 import { drawingSignature, holdOpenDrawing, leaseAfterOwnRemoval, leaseRevoked, openDrawingLease } from './previousWork'
 import type { DrawingLease, HeldDrawing, LeaseStatus, UnreadableReportCause } from './previousWork'
@@ -303,6 +304,10 @@ export function useDrawingLibrary({ showsNotices = false } = {}) {
         if (!incomplete && !orphanSweepStarted) {
           orphanSweepStarted = true
           void cleanupOrphanedDrawingImages()
+          // Defer metadata migration past first render so startup and saves are never blocked.
+          const startMigration = () => { void migrateStoredPhotoMetadata().catch(() => undefined) }
+          if (typeof setTimeout === 'function') setTimeout(startMigration, 0)
+          else startMigration()
         }
       } catch {
         if (!current) return

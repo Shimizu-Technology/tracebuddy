@@ -8,6 +8,7 @@ import { newDrawing } from './drawingSession'
 import { previousWorkStorage } from './nativeStorage'
 import { makePaperKeepsake } from './paperKeepsakeModel'
 import type { PaperKeepsake } from './paperKeepsakeModel'
+import { sanitizePhotoToExactFile } from './photoSanitizer'
 import { createPracticeSessionId, keepsakeImageFolder } from './practiceSource'
 import { drawingSignature, openDrawingLease } from './previousWork'
 
@@ -76,7 +77,7 @@ export async function savePaperKeepsake(
       if (!isCurrent()) return { kind: 'canceled' }
       try {
         await FileSystem.makeDirectoryAsync(directory, { intermediates: true })
-        await FileSystem.copyAsync({ from: shot.uri, to: uri })
+        await sanitizePhotoToExactFile(shot.uri, uri)
         status = await previousWorkStorage.writeLeasedInQueue(lease, keepsake, isCurrent)
       } catch (error) {
         // The record write never started (the copy failed, or admission or the lease check threw): nothing can use
