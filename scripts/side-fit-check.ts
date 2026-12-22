@@ -1068,7 +1068,12 @@ for (const hand of ['right', 'left'] as const) {
   assert.ok(!/tap Undo/i.test(read('src/features/sideFit/sideFitCopy.ts')), 'a problem with four corners names Refit, which every step that shows it has')
   assert.deepEqual([standHeight.phone.words, standHeight.tablet.words], ['12 inches (30 cm)', '14 inches (35 cm)'])
   assert.match(read('src/devKit.ts'), /sideFitEnabled = process\.env\.EXPO_PUBLIC_SIDE_FIT === '1'/)
-  assert.ok(!read('eas.json').includes('SIDE_FIT'), 'no build turns the trial on')
+  // Only the private family test build turns the trial on. Production and the builds the store sees keep it off.
+  const builds = JSON.parse(read('eas.json')).build as Record<string, { env?: Record<string, string> }>
+  for (const [name, profile] of Object.entries(builds)) {
+    assert.equal(profile.env?.EXPO_PUBLIC_SIDE_FIT === '1', name === 'family-test', `${name}: side fit ${name === 'family-test' ? 'on' : 'off'}`)
+  }
+  assert.equal(builds['family-test'].env?.EXPO_PUBLIC_PAPER_LOCK, undefined, 'the family test build keeps Stick to paper off, as production does')
   assert.doesNotMatch(read('src/features/paper/PaperScreen.tsx'), /sideFit={/, 'On paper passes no side-fit props to the camera')
   const native = read('modules/tracebuddy-ar/ios/TraceBuddyCameraView.swift')
   assert.match(native, /previewLayer\.videoGravity = \.resizeAspectFill\n/, 'a preview fills its view unless asked')
