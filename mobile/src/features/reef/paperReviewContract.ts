@@ -65,29 +65,34 @@ export function readImageFrame(event: unknown): PaperImageFrame | null {
     ? { requestId, x, y, width, height } : null
 }
 
-export type PaperViewState = 'showing' | 'missing' | 'concealed' | 'failed' | 'waiting'
-const viewStates: readonly PaperViewState[] = ['showing', 'missing', 'concealed', 'failed', 'waiting']
-export type PaperViewPart = 'frame' | 'page' | 'top' | 'right' | 'bottom' | 'left' | 'postcard'
-const viewParts: readonly PaperViewPart[] = ['frame', 'page', 'top', 'right', 'bottom', 'left', 'postcard']
+export type PaperViewState = 'showing' | 'missing' | 'concealed' | 'failed' | 'waiting' | 'empty'
+const viewStates: readonly PaperViewState[] = ['showing', 'missing', 'concealed', 'failed', 'waiting', 'empty']
+export type PaperViewPart = 'frame' | 'page' | 'top' | 'right' | 'bottom' | 'left' | 'postcard' | 'cutout'
+const viewParts: readonly PaperViewPart[] = ['frame', 'page', 'top', 'right', 'bottom', 'left', 'postcard', 'cutout']
 
 /**
  * One review part's state for one crop revision. `preview` names the preview version it drew, present only (and
  * then required) while a page or edge is drawn.
  */
-export type PaperViewReport = { requestId: string; part: PaperViewPart; revision: number; state: PaperViewState; preview?: string }
+export type PaperViewReport = { requestId: string; part: PaperViewPart; revision: number; state: PaperViewState; preview?: string; resultRevision?: number }
 
 export function readViewState(event: unknown): PaperViewReport | null {
   const value = viewEvent(event)
   const showsPreview = typeof value === 'object' && value !== null && 'preview' in value
-  if (!exactKeys(value, showsPreview ? ['requestId', 'part', 'revision', 'state', 'preview'] : ['requestId', 'part', 'revision', 'state'])) return null
+  const isCutout = typeof value === 'object' && value !== null && 'part' in value && value.part === 'cutout'
+  if (!exactKeys(value, ['requestId', 'part', 'revision', 'state', ...(showsPreview ? ['preview'] : []),
+    ...(isCutout ? ['resultRevision'] : [])])) return null
   const requestId = readRequestId(value.requestId)
   const part = viewParts.includes(value.part as PaperViewPart) ? value.part as PaperViewPart : null
   const state = viewStates.includes(value.state as PaperViewState) ? value.state as PaperViewState : null
-  const { revision } = value
-  if (!requestId || !part || !state || !finite(revision) || !Number.isInteger(revision) || revision < 0) return null
-  if (!showsPreview) return part !== 'frame' && state === 'showing' ? null : { requestId, part, revision, state }
+  const { revision, resultRevision } = value
+  if (!requestId || !part || !state || !finite(revision) || !Number.isInteger(revision) || revision < 0
+    || (isCutout && (!finite(resultRevision) || !Number.isSafeInteger(resultRevision) || resultRevision < 0))
+    || (state === 'empty' && !isCutout)) return null
+  const report = { requestId, part, revision, state, ...(isCutout && { resultRevision: resultRevision as number }) }
+  if (!showsPreview) return part !== 'frame' && state === 'showing' ? null : report
   const preview = readRequestId(value.preview)
-  return preview && state === 'showing' && part !== 'frame' ? { requestId, part, revision, state, preview } : null
+  return preview && state === 'showing' && part !== 'frame' ? { ...report, preview } : null
 }
 
 /** The page and its four edges: all must draw one preview version before the crop can be confirmed. */

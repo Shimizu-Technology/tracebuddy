@@ -1,5 +1,5 @@
 import type { OperationGuard } from '../../practiceOperations'
-import { emptyReefPaper, postcardSceneVersion } from './reefPostcardRecord'
+import { emptyReefPaper, isPaperSceneVersion, postcardSceneVersion } from './reefPostcardRecord'
 import { parseScene, serializeReefScene } from './reefSceneRecord'
 
 type Setting = {
@@ -53,7 +53,7 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
       // Drawing recovery reads this before its first write and keeps the library queue through publication.
       let setting = snapshot ? snapshot.setting : await settings.getItem(key)
       if (!isCurrent()) return false
-      if (!isFilePointer(setting) && JSON.parse(record).version !== postcardSceneVersion) {
+      if (!isFilePointer(setting) && !isPaperSceneVersion(JSON.parse(record).version)) {
         await settings.setItem(key, record)
         return true
       }

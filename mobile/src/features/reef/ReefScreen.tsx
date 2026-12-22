@@ -12,7 +12,7 @@ import type { ReefPaper, ReefPostcard } from '../../data/reefPostcardRecord'
 import type { Scene } from '../../data/reefSceneRecord'
 import { sameSnapshot } from '../../data/reefSnapshot'
 import { readOfflinePictureLine } from '../../data/usePictureLine'
-import { reefPaperEnabled } from '../../devKit'
+import { reefCutoutEnabled, reefPaperEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
 import { LockIcon } from '../../ui/icons'
 import { PageHeader } from '../../ui/PageHeader'
@@ -25,7 +25,7 @@ import type { PaperGesture } from './paperReviewModel'
 import { PostcardArtwork } from './PostcardArtwork'
 import { ReefAdultAction } from './ReefAdultAction'
 import { PaperHold } from './PaperHold'
-import { ReefArtwork, SwimmingDrawing } from './ReefArtwork'
+import { ReefArtwork, SwimmingArtwork, SwimmingDrawing } from './ReefArtwork'
 import { ReefFishPrompt, ReefRipple, ReefRock, ReefTurtle, ReefWater } from './ReefIllustration'
 import { appearanceForSnapshot, prepareReefAppearance, reefLayout } from './reefModel'
 import type { PreparedReefAppearance, ReefAppearance } from './reefModel'
@@ -343,7 +343,12 @@ export default function ReefScreen() {
                           <ReefRock />
                         </View>
                       )}
-                      {card ? <PostcardArtwork card={card} side={layout.friendSide} /> : appearance ? (
+                      {card?.kind === 'cutout' && reefCutoutEnabled ? (
+                        <SwimmingArtwork side={layout.friendSide} distance={layout.greetDistance} entrance={view.entrance === slot}
+                          onRock={onRock} greet={!view.proposal && greet && !view.occupied[1 - slot]} wobble>
+                          <PostcardArtwork card={card} side={layout.friendSide} />
+                        </SwimmingArtwork>
+                      ) : card ? <PostcardArtwork card={card} side={layout.friendSide} /> : appearance ? (
                         <View accessible accessibilityLabel={artworkLabels[slot]}>
                           <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
                             <SwimmingDrawing appearance={appearance} side={layout.friendSide} distance={layout.greetDistance}
@@ -379,8 +384,8 @@ export default function ReefScreen() {
                   </View>
                   {proposal.action.kind === 'swap' ? reefSlotIndexes.map((slot) => (
                     proposal.paper?.postcards[slot] ? reefPaperEnabled && <ReefAdultAction key={slot}
-                      label={slot === 0 ? 'Swap the first postcard' : 'Swap the second postcard'}
-                      detail="The old postcard will go to Recently Deleted." onConfirm={(current) => approve(proposal, slot, current)} />
+                      label={`Swap the ${slot === 0 ? 'first' : 'second'} ${proposal.paper.postcards[slot]?.kind ?? 'postcard'}`}
+                      detail="The previous paper art will go to Recently Deleted." onConfirm={(current) => approve(proposal, slot, current)} />
                     : <Button key={slot} label={swapLabels[slot]} variant="secondary" onPress={() => approve(proposal, slot)} />
                   )) : (
                     <Button label={proposal.action.kind === 'update' ? 'Update' : 'Send to the reef'}
@@ -401,8 +406,8 @@ export default function ReefScreen() {
                 const card = view.cards?.[slot]
                 const expected = view.expected!
                 return card && <ReefAdultAction key={card.id} disabled={postcardBusy}
-                  label={slot === 0 ? 'Remove the first postcard' : 'Remove the second postcard'}
-                  detail={expected.paper?.postcards[slot] ? 'This postcard will go to Recently Deleted.' : 'Your drawing stays in My drawings.'}
+                  label={`Remove the ${slot === 0 ? 'first' : 'second'} ${card.kind ?? 'postcard'}`}
+                  detail={expected.paper?.postcards[slot] ? `This ${card.kind ?? 'postcard'} will go to Recently Deleted.` : 'Your drawing stays in My drawings.'}
                   onConfirm={(current) => void removePostcard(expected, slot, card.id, current)} />
               })}
               {reefPaperEnabled && !proposal && <PaperHold label="Add a paper drawing" glyph={LockIcon} onGesture={openPaper} />}

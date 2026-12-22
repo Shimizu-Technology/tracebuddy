@@ -6,6 +6,7 @@ import { currentLocalWork, onLocalClear } from '../../data/localClearAdmission'
 import { changeReefPostcard, openPostcardSlot, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
 import type { ReefSlot } from '../../data/reefScene'
 import type { Scene } from '../../data/reefSceneRecord'
+import { reefCutoutEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
@@ -46,15 +47,17 @@ export function PostcardRecovery({ onCount }: { onCount: (count: number) => void
 
   if (!scene) return null
   if (scene.unreadable) return <View style={styles.section}>
-    <Text accessibilityLiveRegion="polite">Reef postcards couldn’t open.</Text>
+    <Text accessibilityLiveRegion="polite">Reef paper art couldn’t open.</Text>
     <Button label="Try again" target="adult" variant="secondary" onPress={() => setAttempt((value) => value + 1)} />
   </View>
   if (!scene.paper?.recovery.length && !error) return null
 
   return <View style={styles.section}>
-    <Text variant="heading" accessibilityRole="header">Reef postcards</Text>
+    <Text variant="heading" accessibilityRole="header">Reef paper art</Text>
     {error && <Text accessibilityLiveRegion="polite">The reef changed or couldn’t save. Try again.</Text>}
     {scene.paper?.recovery.map((card) => {
+      const label = card.kind ?? 'postcard'
+      const canRestore = label === 'postcard' || reefCutoutEnabled
       const restoring = selected?.id === card.id
       const slot = restoring ? selected.slot : undefined
       const full = openPostcardSlot(scene) === undefined
@@ -73,16 +76,16 @@ export function PostcardRecovery({ onCount }: { onCount: (count: number) => void
               </View>
             })}
           </>}
-          {slot !== undefined && <ReefAdultAction key={slot} label="Restore postcard" disabled={busy}
-            detail={scene.paper?.postcards[slot] ? 'The old postcard will go to Recently Deleted.' : 'Bring this postcard back to the reef.'}
+          {slot !== undefined && <ReefAdultAction key={slot} label={`Restore ${label}`} disabled={busy}
+            detail={scene.paper?.postcards[slot] ? 'The previous paper art will go to Recently Deleted.' : `Bring this ${label} back to the reef.`}
             onConfirm={(current) => void change(scene, slot, { kind: 'restore', id: card.id }, current)} />}
           <Button label="Cancel" target="adult" variant="quiet" onPress={() => select(undefined)} />
         </> : <>
-          <Button label="Restore postcard" target="adult" variant="secondary" disabled={busy} onPress={() => {
+          <Button label={`Restore ${label}`} target="adult" variant="secondary" disabled={busy || !canRestore} onPress={() => {
             setError(false)
             select({ id: card.id, slot: openPostcardSlot(scene) })
           }} />
-          <ReefAdultAction label="Remove postcard for good" detail="This postcard will be gone from TraceBuddy." disabled={busy}
+          <ReefAdultAction label={`Remove ${label} for good`} detail={`This ${label} will be gone from TraceBuddy.`} disabled={busy}
             onConfirm={(current) => void change(scene, 0, { kind: 'erase', id: card.id }, current)} />
         </>}
       </View>

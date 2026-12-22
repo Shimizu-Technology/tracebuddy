@@ -2,7 +2,7 @@ import { savedTime } from '../../practiceStorageModel'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { lessonArchiveParts } from './lessonAttempts'
 import { digestReplayPayload } from './libraryReplay'
-import { postcardSceneVersion, PostcardSpaceError, readPostcard, readReefPaper } from './reefPostcardRecord'
+import { cutoutSceneVersion, isPaperSceneVersion, postcardSceneVersion, PostcardSpaceError, readPostcard, readReefPaper } from './reefPostcardRecord'
 import type { ReefPaper, ReefPostcard } from './reefPostcardRecord'
 import { maxReefRecordLength, readReefSnapshot } from './reefSnapshot'
 import type { ReefSnapshot } from './reefSnapshot'
@@ -56,7 +56,7 @@ function readSlot(value: unknown, version: number): ReefFriend | null {
   if (version === 1) return source
   return {
     ...source,
-    ...(version === postcardSceneVersion && postcard !== undefined && { postcard: readPostcard(postcard) }),
+    ...(isPaperSceneVersion(version) && postcard !== undefined && { postcard: readPostcard(postcard, version === cutoutSceneVersion) }),
     ...(snapshot !== undefined && { snapshot: readReefSnapshot(snapshot) }),
     ...(typeof noticed === 'string' && (noticed === 'deleted' || noticed.length <= 32 && revisionPattern.test(noticed)) && { noticed }),
   }
@@ -84,10 +84,10 @@ export function parseScene(raw: string | null): Scene {
   try {
     const { version: storedVersion, slots, paper: paperValue } = JSON.parse(raw)
     version = storedVersion
-    const hasPaper = version === postcardSceneVersion
+    const hasPaper = isPaperSceneVersion(version)
     const hasRemoval = version === removalVersion
     // Newer app data survives rolling back. Explicit Clear all still removes local work.
-    if (typeof version === 'number' && ((version > postcardSceneVersion && !hasRemoval) || version === 4)) {
+    if (typeof version === 'number' && ((version > postcardSceneVersion && !hasRemoval && !hasPaper) || version === 4)) {
       return { slots: emptySlots, unreadable: true, newer: true }
     }
     if (raw.length > (hasPaper ? maxPostcardSceneLength : maxReefRecordLength)
@@ -97,7 +97,7 @@ export function parseScene(raw: string | null): Scene {
     }
     const first = readAvailableSlot(slots[0], version)
     const second = readAvailableSlot(slots[1], version)
-    const paper = hasPaper ? readReefPaper(paperValue) : undefined
+    const paper = hasPaper ? readReefPaper(paperValue, version === cutoutSceneVersion) : undefined
     if (hasRemoval && (!(first?.removing || second?.removing) || slots.some((slot, index) => slot !== null && !(index === 0 ? first : second))
       || paperValue !== undefined)) throw new Error('Invalid reef removal record')
     if (paper) {
@@ -110,7 +110,7 @@ export function parseScene(raw: string | null): Scene {
     return { ...(paper && { paper }), slots: [first, first && second && !first.recoveryKey && !second.recoveryKey && sameReefDrawing(first, second) ? null : second] }
   } catch {
     // A damaged postcard or pending removal record must never be replaced by an empty scene.
-    return { slots: emptySlots, unreadable: true, ...((version === postcardSceneVersion || version === removalVersion) && { newer: true }) }
+    return { slots: emptySlots, unreadable: true, ...((isPaperSceneVersion(version) || version === removalVersion) && { newer: true }) }
   }
 }
 
@@ -131,8 +131,11 @@ export function isDamagedLegacyReef(raw: string) {
 }
 
 export function serializeReefScene(slots: ReefSlots, paper?: ReefPaper) {
-  // The file stays at v5. For scenes held in settings, the record itself blocks rollback reads.
-  const version = paper ? postcardSceneVersion : slots.some((friend) => friend?.removing) ? removalVersion
+  // Older readers leave a newer file alone. Once its last cutout is removed,
+  // write version 5 again so the remaining postcards can reopen on rollback.
+  const hasCutout = paper && [...paper.postcards, ...paper.recovery, ...slots.map((friend) => friend?.postcard)]
+    .some((card) => card?.kind === 'cutout')
+  const version = paper ? (hasCutout ? cutoutSceneVersion : postcardSceneVersion) : slots.some((friend) => friend?.removing) ? removalVersion
     : slots.some((friend) => friend?.recoveryKey) ? recoveryVersion : snapshotVersion
   const record = JSON.stringify({ version, slots: slots.map((slot) => {
     if (!slot?.recoveryKey) return slot

@@ -321,7 +321,7 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
 {
   const { flow, port } = setup()
   await toApproved(flow)
-  flow.choosePostcard(async () => true)
+  flow.chooseDestination(async () => true)
   showPostcard(flow)
   const beforeMove = holdOn(flow)
   assert.ok(flow.confirmResult(voiceOver))
@@ -472,7 +472,7 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
   await toApproved(flow)
   const id = flow.requestId!
   let keeps = 0
-  flow.choosePostcard(async (request, revision, preview, isCurrent) => {
+  flow.chooseDestination(async (request, revision, preview, isCurrent) => {
     assert.equal(request, id)
     assert.equal(revision, 1)
     assert.ok(preview)
@@ -485,7 +485,7 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
   assert.equal(flow.confirmResult(holdOn(flow)), false, 'a changed still cannot be kept')
   showPostcard(flow)
   const beforeSwap = holdOn(flow)
-  flow.choosePostcard(async () => { keeps += 1; return true })
+  flow.chooseDestination(async () => { keeps += 1; return true })
   assert.equal(flow.confirmResult(beforeSwap), false, 'a hold cannot survive a destination change')
   assert.equal(flow.confirmResult(tap), false)
   assert.ok(flow.confirmResult(voiceOver))
@@ -516,7 +516,7 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
   await settle()
   const write = deferred()
   let kept = false
-  flow.choosePostcard(async (_id, _revision, _preview, current) => {
+  flow.chooseDestination(async (_id, _revision, _preview, current) => {
     await write.promise
     kept = current()
     return kept
@@ -1291,8 +1291,8 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
   // The Swift side: the paper files never write a file, use a cache, the photo library or an image view, and every
   // payload is built by TraceBuddyPaperBridge (tests/PaperReviewChecks.swift checks those payloads natively).
   const ios = 'mobile/modules/tracebuddy-ar/ios/'
-  const paperFiles = readdirSync(new URL(`../${ios}`, import.meta.url)).filter((name) => /^TraceBuddyPaper.*\.swift$/.test(name))
-  assert.deepEqual(paperFiles.sort(), ['TraceBuddyPaperLayout.swift', 'TraceBuddyPaperPixels.swift', 'TraceBuddyPaperRequestLedger.swift', 'TraceBuddyPaperReviewCore.swift',
+  const paperFiles = readdirSync(new URL(`../${ios}`, import.meta.url)).filter((name) => /^TraceBuddy(Paper.*|CutoutPixels)\.swift$/.test(name))
+  assert.deepEqual(paperFiles.sort(), ['TraceBuddyCutoutPixels.swift', 'TraceBuddyPaperLayout.swift', 'TraceBuddyPaperPixels.swift', 'TraceBuddyPaperRequestLedger.swift', 'TraceBuddyPaperReviewCore.swift',
     'TraceBuddyPaperReviewModule.swift', 'TraceBuddyPaperReviewStore.swift', 'TraceBuddyPaperReviewView.swift'])
   // Memory about to be freed or handed back is zeroed with memset_s, which the optimiser keeps (Codex review 2, 6).
   for (const name of paperFiles) assert.doesNotMatch(read(ios + name), /\bmemset\(|\bbzero\(/, `${name}: no plain memset`)
@@ -1301,11 +1301,11 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
     const implementation = read(ios + name)
     // One existing local photo can be read, and only a drawn, crop-confirmed postcard can be encoded.
     const reviewOnly = implementation.replace('URL(string: uri)', '')
-      .replace('try TraceBuddyPostcardFile.postcardURL(reference, in: TraceBuddyPostcardFile.directory()).absoluteString', '')
+      .replaceAll('try TraceBuddyPostcardFile.artworkURL(reference, in: TraceBuddyPostcardFile.directory()).absoluteString', '')
     assert.doesNotMatch(reviewOnly, forbidden, name)
   }
   const module = read(`${ios}TraceBuddyPaperReviewModule.swift`)
-  for (const name of ['encodePostcard', 'readPostcardScene', 'readPostcardURL', 'writePostcardScene', 'sweepPostcards']) {
+  for (const name of ['encodePostcard', 'encodeCutout', 'readPostcardScene', 'readPostcardURL', 'readCutoutURL', 'writePostcardScene', 'sweepPostcards']) {
     const block = module.slice(module.indexOf(`AsyncFunction("${name}")`)).split('    AsyncFunction(')[0]
     assert.match(block, /\.runOnQueue\(postcardQueue\)/, `${name} must run off the main thread`)
   }
@@ -1316,7 +1316,7 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
   // The view draws and reports what the vault decides (tests/PaperReviewChecks.swift drives TraceBuddyPaperVault.present
   // and TraceBuddyPaperReviewCore with the same arguments): its own props, its identity and whether it is mounted
   // in a window at a non-zero size (not whether it is scrolled into view).
-  assert.match(view, /let visible = window != nil && bounds\.width > 0 && bounds\.height > 0\s*let shown = store\.present\(self, id: requestId, part: part\.rawValue, revision: revision, visible: visible\)/)
+  assert.match(view, /let visible = window != nil && bounds\.width > 0 && bounds\.height > 0\s*let shown = store\.present\(self, id: requestId, part: part\.rawValue, revision: revision, result: resultRevision, visible: visible\)/)
   assert.match(view, /if let report = shown\.report, shown\.key != lastState \{\s*lastState = shown\.key\s*onReviewState\(report\)/)
   assert.match(view, /onImageFrame\(TraceBuddyPaperBridge\.imageFrame\(/)
   // Where the page and edges go is TraceBuddyPaperLayout's, which tests/PaperReviewChecks.swift checks (#203).
@@ -1325,8 +1325,8 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
   assert.equal((view.match(/on(ReviewState|ImageFrame)\(/g) ?? []).length, 2)
   assert.match(view, /override func didMoveToWindow\(\) \{\s*super\.didMoveToWindow\(\)\s*refresh\(\)/, 'leaving the window reports and hides its part')
   assert.match(view, /func setRevision\(_ value: Int\) \{ guard revision != value else \{ return \}; revision = value; refresh\(\) \}/)
-  assert.match(read(`${ios}TraceBuddyPaperRequestLedger.swift`), /TraceBuddyPaperBridge\.viewState\(id: id, part: name, revision: revision, state: state, preview: preview\)/)
-  assert.match(read(`${ios}TraceBuddyPaperReviewStore.swift`), /core\.present\(ObjectIdentifier\(view\), id: id, part: part, revision: revision, visible: visible\)/)
+  assert.match(read(`${ios}TraceBuddyPaperRequestLedger.swift`), /TraceBuddyPaperBridge\.viewState\(id: id, part: name, revision: revision, state: state, preview: preview,\s*result: name == "cutout" \? result : nil\)/)
+  assert.match(read(`${ios}TraceBuddyPaperReviewStore.swift`), /core\.present\(ObjectIdentifier\(view\), id: id, part: part, revision: revision, result: result, visible: visible\)/)
   // The still: uncompressed, copied into an owned bitmap and zeroed, never encoded or handed to Snap's file writer.
   const coordinator = read(`${ios}TraceBuddyCameraCoordinator.swift`)
   const captureFrame = coordinator.slice(coordinator.indexOf('func captureFrame('), coordinator.indexOf('static func discard('))

@@ -24,6 +24,7 @@ export function paperReviewAvailable() {
 export function createPaperReviewPort(cameraShot: (requestId: string) => Promise<unknown>, existingShot?: (requestId: string) => Promise<unknown>): PaperReviewPort | null {
   const native = paperReviewModule
   if (!native || !paperReviewAvailable()) return null
+  const select = native.selectPaperResult
   return {
     begin: (source) => settle(native.begin(source), readRequestId, null),
     // The reason is for JavaScript's own state; native code erases the same way whatever it is.
@@ -32,6 +33,10 @@ export function createPaperReviewPort(cameraShot: (requestId: string) => Promise
     capture: (requestId, source) => settle(source === 'synthetic' ? native.loadSynthetic(requestId) : source === 'existing' ? existingShot?.(requestId) ?? Promise.resolve(null) : cameraShot(requestId), readCapture, null),
     setCrop: (requestId, revision, quad) => settle(native.setCrop(requestId, revision, flat(quad)), readAnswer, false),
     confirmCrop: (requestId, revision, quad, preview) => settle(native.confirmCrop(requestId, revision, flat(quad), preview), readAnswer, false),
+    ...(select && {
+      selectResult: (id, revision, cropPreview, result, sensitivity) => settle(
+        select.call(native, id, revision, cropPreview, result, sensitivity), readAnswer, false),
+    }),
   }
 }
 

@@ -12,6 +12,7 @@ final class TraceBuddyPaperReviewStore {
   static let shared = TraceBuddyPaperReviewStore()
 
   private static let cropQueue = DispatchQueue(label: "com.shimizutechnology.tracebuddy.paper.crop", qos: .userInitiated)
+  private static let cutoutQueue = DispatchQueue(label: "com.shimizutechnology.tracebuddy.paper.cutout", qos: .userInitiated)
   private let core: TraceBuddyPaperReviewCore<TraceBuddyPaperPixels>
   private let views = NSHashTable<TraceBuddyPaperReviewView>.weakObjects()
   private var approvedPostcard: (reference: TraceBuddyPostcardFile.Reference, revision: Int, version: String)?
@@ -122,12 +123,31 @@ final class TraceBuddyPaperReviewStore {
     return (pixels.width, pixels.height)
   }
 
+  func selectResult(_ id: String, revision: Int, cropVersion: String, result: Int, sensitivity: Int?) -> Bool {
+    if let sensitivity, !(0...2).contains(sensitivity) { return false }
+    guard core.selectResult(id, revision: revision, cropVersion: cropVersion, result: result, moving: sensitivity != nil) else { return false }
+    approvedPostcard = nil
+    if let sensitivity, let job = core.cutoutJob() {
+      Self.cutoutQueue.async {
+        job.ticket.deliver(job.ticket.isCancelled ? nil : job.page.cutout(sensitivity: sensitivity, ticket: job.ticket))
+        DispatchQueue.main.async {
+          MainActor.assumeIsolated { TraceBuddyPaperReviewStore.shared.core.extracted(job) }
+        }
+      }
+    }
+    return true
+  }
+
+  func resultPixels(_ id: String, revision: Int, version: String, moving: Bool) -> TraceBuddyPaperPixels? {
+    moving ? core.cutoutPixels(id, revision: revision, version: version) : postcardPixels(id, revision: revision, version: version)
+  }
+
   func postcardPixels(_ id: String, revision: Int, version: String) -> TraceBuddyPaperPixels? {
     core.postcard(id, revision: revision, version: version)
   }
 
   func approvePostcard(_ reference: TraceBuddyPostcardFile.Reference, revision: Int, version: String) -> Bool {
-    guard postcardPixels(reference.id, revision: revision, version: version) != nil else { return false }
+    guard resultPixels(reference.id, revision: revision, version: version, moving: reference.kind == .cutout) != nil else { return false }
     approvedPostcard = (reference, revision, version)
     return true
   }
@@ -135,7 +155,7 @@ final class TraceBuddyPaperReviewStore {
   func canPublishPostcard(_ reference: TraceBuddyPostcardFile.Reference) -> Bool {
     guard UIApplication.shared.applicationState == .active, let result = approvedPostcard,
           result.reference == reference else { return false }
-    return postcardPixels(reference.id, revision: result.revision, version: result.version) != nil
+    return resultPixels(reference.id, revision: result.revision, version: result.version, moving: reference.kind == .cutout) != nil
   }
 
   func setCrop(_ id: String, revision: Int, quad: TraceBuddyPaperQuad) -> Bool {
@@ -169,8 +189,8 @@ final class TraceBuddyPaperReviewStore {
   // MARK: What the views draw
 
   /// What one review view draws and reports now (TraceBuddyPaperVault.present).
-  func present(_ view: TraceBuddyPaperReviewView, id: String, part: String, revision: Int, visible: Bool) -> TraceBuddyPaperPresentation<TraceBuddyPaperPixels> {
-    core.present(ObjectIdentifier(view), id: id, part: part, revision: revision, visible: visible)
+  func present(_ view: TraceBuddyPaperReviewView, id: String, part: String, revision: Int, result: Int, visible: Bool) -> TraceBuddyPaperPresentation<TraceBuddyPaperPixels> {
+    core.present(ObjectIdentifier(view), id: id, part: part, revision: revision, result: result, visible: visible)
   }
 
   func register(_ view: TraceBuddyPaperReviewView) { views.add(view) }

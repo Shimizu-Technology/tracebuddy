@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import type { ReactNode } from 'react'
 import { StyleSheet, View } from 'react-native'
 import Animated, {
   cancelAnimation, Easing, ReduceMotion, useAnimatedStyle, useSharedValue, withDelay, withRepeat, withTiming,
@@ -13,8 +14,14 @@ export function ReefArtwork({ appearance, side }: { appearance: ReefAppearance; 
   return <DrawingDocument side={side} session={appearance.document} guideSvg={appearance.guideSvg} transparent />
 }
 
-export function SwimmingDrawing({ appearance, side, distance, entrance, greet, onRock }: {
-  appearance: ReefAppearance; side: number; distance: number; entrance: boolean; greet: boolean; onRock: boolean
+type SwimProps = { side: number; distance: number; entrance: boolean; greet: boolean; onRock: boolean }
+
+export function SwimmingDrawing({ appearance, ...motion }: SwimProps & { appearance: ReefAppearance }) {
+  return <SwimmingArtwork {...motion}><ReefArtwork appearance={appearance} side={motion.side} /></SwimmingArtwork>
+}
+
+export function SwimmingArtwork({ children, side, distance, entrance, greet, onRock, wobble = false }: SwimProps & {
+  children: ReactNode; wobble?: boolean
 }) {
   const reduceMotion = useReduceMotion(true)
   const x = useSharedValue(0)
@@ -32,7 +39,7 @@ export function SwimmingDrawing({ appearance, side, distance, entrance, greet, o
   useEffect(() => {
     if (reduceMotion) {
       x.set(0)
-    } else if (greet || onRock) {
+    } else if (greet || (onRock && !wobble)) {
       if (onRock && entrance) x.set(-1)
       x.set(withTiming(greet ? 1 : 0, {
         duration: 740, easing: Easing.inOut(Easing.sin), reduceMotion: ReduceMotion.System,
@@ -44,22 +51,23 @@ export function SwimmingDrawing({ appearance, side, distance, entrance, greet, o
       }), -1, true, undefined, ReduceMotion.System))
     }
     return () => cancelAnimation(x)
-  }, [entrance, greet, onRock, reduceMotion, x])
+  }, [entrance, greet, onRock, reduceMotion, wobble, x])
 
   const swimming = useAnimatedStyle(() => ({
     transform: [
-      { translateX: onRock ? (greet ? -x.get() * distance : 0) : x.get() * distance },
-      { translateY: onRock && !greet ? x.get() * distance : x.get() * -distance * 0.12 },
+      { translateX: onRock ? (greet || wobble ? -x.get() * distance : 0) : x.get() * distance },
+      { translateY: onRock && !greet && !wobble ? x.get() * distance : x.get() * -distance * 0.12 },
+      { rotate: wobble ? `${x.get() * 12}deg` : '0deg' },
     ],
-  }), [distance, greet, onRock])
+  }), [distance, greet, onRock, wobble])
   const bubbleStyle = useAnimatedStyle(() => ({ opacity: bubble.get() }))
 
-  if (reduceMotion) return <ReefArtwork appearance={appearance} side={side} />
+  if (reduceMotion) return children
   return (
     <Animated.View style={swimming}>
       <View pointerEvents="none" style={{ width: side, height: side }}>
         <Animated.View style={[styles.bubble, bubbleStyle]} />
-        <ReefArtwork appearance={appearance} side={side} />
+        {children}
       </View>
     </Animated.View>
   )

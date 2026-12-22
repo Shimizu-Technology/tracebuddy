@@ -2,9 +2,18 @@ import CryptoKit
 import Foundation
 
 enum TraceBuddyPostcardFile {
+  enum Kind: String, Decodable { case cutout }
+
   struct Reference: Decodable, Equatable {
     let id: String
     let checksum: String
+    let kind: Kind?
+
+    init(id: String, checksum: String, kind: Kind? = nil) {
+      self.id = id
+      self.checksum = checksum
+      self.kind = kind
+    }
 
     var valid: Bool {
       UUID(uuidString: id)?.uuidString == id && checksum.utf8.count == 64
@@ -16,8 +25,8 @@ enum TraceBuddyPostcardFile {
     let reference: Reference
     let png: Data
 
-    init(id: String, png: Data) {
-      self.reference = Reference(id: id, checksum: Self.checksum(png))
+    init(id: String, png: Data, kind: Kind? = nil) {
+      self.reference = Reference(id: id, checksum: Self.checksum(png), kind: kind)
       self.png = png
     }
 
@@ -47,6 +56,7 @@ enum TraceBuddyPostcardFile {
   // cleanup and backup skip it. Files are addressed by validated local IDs.
   static let folder = "tracebuddy-keepsakes/.reef"
   static let sceneVersion = 5
+  static let cutoutSceneVersion = 8
   private static let vectorRemovalVersion = 6
   static let maxPostcardBytes = 10 * 1024 * 1024
   private static let maxSceneBytes = 2 * 1024 * 1024
@@ -61,7 +71,7 @@ enum TraceBuddyPostcardFile {
     let decoder = JSONDecoder()
     let version = try decoder.decode(Version.self, from: record).version
     if (1...3).contains(version) { return [] }
-    guard version == sceneVersion || version == vectorRemovalVersion else { throw missing }
+    guard version == sceneVersion || version == vectorRemovalVersion || version == cutoutSceneVersion else { throw missing }
     let scene = try decoder.decode(Scene.self, from: record)
     let slotRefs = scene.slots.compactMap { $0?.friend?.postcard ?? $0?.postcard }
     guard scene.slots.count == 2 else { throw missing }
@@ -71,6 +81,7 @@ enum TraceBuddyPostcardFile {
     }
     guard let paper = scene.paper, paper.postcards.count == 2 else { throw missing }
     let kept = paper.postcards.compactMap { $0 } + paper.recovery + slotRefs
+    guard version == cutoutSceneVersion || kept.allSatisfy({ $0.kind == nil }) else { throw missing }
     guard kept.allSatisfy(\.valid), Set(kept.map(\.id)).count == kept.count else { throw missing }
     return kept
   }
@@ -100,6 +111,11 @@ enum TraceBuddyPostcardFile {
     return value
   }
 
+  static func artworkURL(_ ref: Reference, in directory: URL) throws -> URL {
+    guard try load(in: directory).1.contains(ref) else { throw missing }
+    return try postcardURL(ref, in: directory)
+  }
+
   static func postcardURL(_ ref: Reference, in directory: URL) throws -> URL {
     guard ref.valid else { throw missing }
     let url = file(ref.id, in: directory)
@@ -113,7 +129,8 @@ enum TraceBuddyPostcardFile {
   /// the grown-up request again at the final publication boundary.
   static func write(_ record: String, in directory: URL, incoming: Prepared? = nil,
                     verifyBackup: (URL) throws -> Void = requireBackupEligibility,
-                    isCurrent: () -> Bool = { true }) throws -> WriteResult {
+                    isCurrent: () -> Bool = { true },
+                    commit: ((@Sendable () throws -> Void) throws -> Bool)? = nil) throws -> WriteResult {
     let bytes = Data(record.utf8)
     guard bytes.count <= maxSceneBytes else { return .full }
     let refs = try references(bytes)
@@ -177,8 +194,12 @@ enum TraceBuddyPostcardFile {
       }
       try verifyBackup(target)
     }
-    guard isCurrent() else { return .revoked }
-    try publish(readyScene, to: scene)
+    if let commit {
+      guard try commit({ try publish(readyScene, to: scene) }) else { return .revoked }
+    } else {
+      guard isCurrent() else { return .revoked }
+      try publish(readyScene, to: scene)
+    }
     unpublishedImage = nil
     return .saved
   }

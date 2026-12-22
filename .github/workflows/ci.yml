@@ -43,6 +43,9 @@ jobs:
       - name: Paper privacy Swift checks
         if: always()
         run: bash scripts/paper-privacy-native-check.sh
+      - name: Paper cutout Swift checks
+        if: always()
+        run: bash scripts/cutout-native-check.sh
       - name: Page finder Swift checks
         if: always()
         run: bash scripts/page-finder-check.sh

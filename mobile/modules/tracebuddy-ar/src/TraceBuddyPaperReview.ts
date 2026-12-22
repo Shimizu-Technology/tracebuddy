@@ -15,9 +15,13 @@ declare class TraceBuddyPaperReviewModule extends NativeModule<{ onPaperReviewEn
   end(requestId: string): Promise<void>;
   requestAccess(requestId: string): Promise<unknown>;
   loadExisting(requestId: string, uri: string | null, viewTag: number | null): Promise<unknown>;
+  selectPaperResult?(requestId: string, revision: number, cropPreview: string, resultRevision: number, sensitivity: number | null): Promise<unknown>;
+  encodeCutout?(requestId: string, revision: number, preview: string): Promise<unknown>;
+  discardPaperResult?(requestId: string): Promise<void>;
   encodePostcard(requestId: string, revision: number, preview: string): Promise<unknown>;
   readPostcardScene(): Promise<string>;
   readPostcardURL(id: string, checksum: string): Promise<string>;
+  readCutoutURL?(id: string, checksum: string): Promise<string>;
   sweepPostcards(): Promise<void>;
   writePostcardScene(record: string, requestId: string | null): Promise<'saved' | 'revoked' | 'full'>;
   loadSynthetic(requestId: string): Promise<unknown>;
@@ -32,13 +36,14 @@ const module = Platform.OS === 'ios' ? requireOptionalNativeModule<TraceBuddyPap
 export const paperReviewModule = module && typeof module.isAvailable === 'function' && module.isAvailable() ? module : null;
 
 /** Which part of the review to draw. The edges fill their views, so a view larger than the page magnifies its edge. */
-export type PaperReviewPart = 'frame' | 'page' | 'top' | 'right' | 'bottom' | 'left' | 'postcard';
+export type PaperReviewPart = 'frame' | 'page' | 'top' | 'right' | 'bottom' | 'left' | 'postcard' | 'cutout';
 
 export type TraceBuddyPaperReviewViewProps = {
   requestId: string;
   part: PaperReviewPart;
   /** For the page and its edges: the crop revision to show. Any other revision shows nothing. */
   revision?: number;
+  resultRevision?: number;
   /** For the frame: the magnifier while a corner moves. */
   loupe?: NativeLoupe | null;
   onReviewState?: (event: { nativeEvent: unknown }) => void;

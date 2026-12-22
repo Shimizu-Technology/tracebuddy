@@ -31,6 +31,22 @@ final class TraceBuddyPaperReviewCore<Frame: TraceBuddyWipeable> {
     vault.postcard(id, revision: revision, version: version)
   }
 
+  func selectResult(_ id: String, revision: Int, cropVersion: String, result: Int, moving: Bool) -> Bool {
+    guard vault.selectResult(id, revision: revision, cropVersion: cropVersion, result: result, moving: moving) else { return false }
+    refresh()
+    return true
+  }
+
+  func cutoutJob() -> TraceBuddyCutoutJob<Frame>? { vault.cutoutJob() }
+
+  func extracted(_ job: TraceBuddyCutoutJob<Frame>) {
+    if vault.extracted(job, version: newID()) { refresh() }
+  }
+
+  func cutoutPixels(_ id: String, revision: Int, version: String) -> Frame? {
+    vault.cutoutPixels(id, revision: revision, version: version)
+  }
+
   /// A new request, or nil while the app isn't active.
   func begin(_ source: TraceBuddyPaperSource) -> String? {
     let (id, ended) = vault.begin(id: newID(), source: source)
@@ -75,8 +91,8 @@ final class TraceBuddyPaperReviewCore<Frame: TraceBuddyWipeable> {
   func promptAnswered(_ id: String) -> Bool { vault.promptAnswered(id) }
 
   /// What one view draws and reports now. A page that isn't made yet is started off the main thread.
-  func present(_ viewer: ObjectIdentifier, id: String, part: String, revision: Int, visible: Bool) -> TraceBuddyPaperPresentation<Frame> {
-    let shown = vault.present(viewer, id: id, part: part, revision: revision, visible: visible)
+  func present(_ viewer: ObjectIdentifier, id: String, part: String, revision: Int, result: Int = 0, visible: Bool) -> TraceBuddyPaperPresentation<Frame> {
+    let shown = vault.present(viewer, id: id, part: part, revision: revision, result: result, visible: visible)
     if let job = shown.crop {
       crop(job) { [weak self] in
         guard let self else { return job.ticket.cancel() }

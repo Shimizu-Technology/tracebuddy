@@ -228,7 +228,7 @@ let cancellations = 0
 let bubbleDelays = 0
 const timedTravel: number[] = []
 const motion = createHookRuntime()
-const { ReefArtwork, SwimmingDrawing } = loadHookModule<typeof import('../mobile/src/features/reef/ReefArtwork')>('mobile/src/features/reef/ReefArtwork.tsx', {
+const { ReefArtwork, SwimmingArtwork } = loadHookModule<typeof import('../mobile/src/features/reef/ReefArtwork')>('mobile/src/features/reef/ReefArtwork.tsx', {
   react: motion.React, 'react/jsx-runtime': jsxRuntime, 'react-native': plain,
   'react-native-reanimated': {
     __esModule: true, default: { View: 'AnimatedView' },
@@ -2281,6 +2281,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       ...ui, react: recovery.React, 'react/jsx-runtime': jsxRuntime,
       'expo-router': { useFocusEffect: (effect: () => void | (() => void)) => recovery.React.useEffect(effect, [effect]) },
       'react-native': plain, '../../data/localClearAdmission': localClearAdmission, '../../data/reefScene': scene,
+      '../../devKit': { reefCutoutEnabled: false },
       './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' }, './ReefAdultAction': { ReefAdultAction: 'ReefAdultAction' },
     },
   )
@@ -2476,7 +2477,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
   const { PostcardArtwork } = loadHookModule<typeof import('../mobile/src/features/reef/PostcardArtwork')>(
     'mobile/src/features/reef/PostcardArtwork.tsx', {
       ...ui, react: display.React, 'react/jsx-runtime': jsxRuntime, 'react-native': plain,
-      'expo-image': { Image: 'Image' },
+      'expo-image': { Image: 'Image' }, '../../devKit': { reefCutoutEnabled: false },
       '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { paperReviewModule: {
         async readPostcardURL(id: string) {
           const path = postcardPath(id)
@@ -2571,8 +2572,8 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
   title('Recovery requires a grown-up answer in VoiceOver and drops approval on interruption')
 }
 
-const swim = (onRock = false, greet = false) => motion.render(SwimmingDrawing, {
-  appearance, side: 220, distance: 45, entrance: true, onRock, greet,
+const swim = (onRock = false, greet = false, wobble = false) => motion.render(SwimmingArtwork, {
+  children: renderReefArtwork(appearance), side: 220, distance: 45, entrance: true, onRock, greet, wobble,
 }) as unknown as Node
 assert.notEqual(swim().type, 'AnimatedView')
 assert.equal(repeats, 0)
@@ -2586,9 +2587,11 @@ assert.equal(swim(false, true).type, 'AnimatedView')
 assert.equal(timedTravel.at(-1), 1, 'a ripple asks the swimmer to approach')
 assert.equal(swim(true).type, 'AnimatedView')
 assert.equal(timedTravel.at(-1), 0, 'the rock friend settles into place')
+assert.equal(swim(true, false, true).type, 'AnimatedView')
+assert.equal(repeats, 2, 'a cutout can swim in the second place')
 reduceMotion = true
 const timingCount = timedTravel.length
-assert.notEqual(swim(true).type, 'AnimatedView')
+assert.notEqual(swim(true, false, true).type, 'AnimatedView')
 assert.equal(timedTravel.length, timingCount)
 assert.ok(cancellations >= 2)
 motion.unmount()

@@ -17,3 +17,6 @@ export const reefEnabled = process.env.EXPO_PUBLIC_REEF === '1' && Platform.OS !
 // The private paper import trial (#128): a grown-up photographs a paper drawing and checks a page-only crop. Off unless
 // EXPO_PUBLIC_REEF_PAPER=1, and only with the reef. Production builds set it to 0 (eas.json).
 export const reefPaperEnabled = reefEnabled && process.env.EXPO_PUBLIC_REEF_PAPER === '1'
+
+// Cutouts share the private paper review. Production and family-test keep this off.
+export const reefCutoutEnabled = reefPaperEnabled && process.env.EXPO_PUBLIC_REEF_CUTOUT === '1'

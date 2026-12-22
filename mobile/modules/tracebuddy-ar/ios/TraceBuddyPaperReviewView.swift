@@ -8,7 +8,7 @@ import UIKit
 /// so the app switcher's snapshot never holds the photo, and nothing for a request or revision that isn't current.
 @MainActor
 final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
-  enum Part: String { case frame, page, top, right, bottom, left, postcard }
+  enum Part: String { case frame, page, top, right, bottom, left, postcard, cutout }
 
   let onReviewState = EventDispatcher()
   let onImageFrame = EventDispatcher()
@@ -20,6 +20,7 @@ final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
   private var requestId = ""
   private var part = Part.frame
   private var revision = 0
+  private var resultRevision = 0
   private var spot: TraceBuddyLoupeSpot?
   private var lastState = ""
   private var lastFrame: [String: AnyHashable] = [:]
@@ -47,9 +48,11 @@ final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
     guard next != part else { return }
     // The vault moves this view's place from the part it drew before to the new one.
     part = next
+    backgroundColor = next == .cutout ? .clear : .black
     refresh()
   }
   func setRevision(_ value: Int) { guard revision != value else { return }; revision = value; refresh() }
+  func setResultRevision(_ value: Int) { guard resultRevision != value else { return }; resultRevision = value; refresh() }
   func setLoupe(_ value: TraceBuddyLoupeSpot?) { guard spot != value else { return }; spot = value; refresh() }
 
   override func layoutSubviews() {
@@ -71,7 +74,7 @@ final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
     // In a window at a non-zero size: mounted, not necessarily scrolled into view (the review scrolls). The store
     // hears willResignActive before applicationState changes.
     let visible = window != nil && bounds.width > 0 && bounds.height > 0
-    let shown = store.present(self, id: requestId, part: part.rawValue, revision: revision, visible: visible)
+    let shown = store.present(self, id: requestId, part: part.rawValue, revision: revision, result: resultRevision, visible: visible)
     if let pixels = shown.pixels {
       let size = CGSize(width: pixels.width, height: pixels.height)
       picture.contents = pixels.image
