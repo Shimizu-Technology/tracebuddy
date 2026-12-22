@@ -96,6 +96,12 @@ enum TraceBuddyPostcardFile {
     directory.appendingPathComponent(ref.id + (ref.kind == .cutout ? ".cutout.png" : ".png"))
   }
 
+  // Older readers ignore this name and can still rewrite the v5 scene.
+  // Bind the marker to the same approved reference, including its checksum.
+  private static func cutoutKindMarker(_ ref: Reference, in directory: URL) -> URL {
+    directory.appendingPathComponent(ref.id + "." + ref.checksum + ".cutout-kind")
+  }
+
   /// The shared scene on disk uses v5's two-field references. The separate file
   /// name carries the kind through older builds' scene edits, which preserve the
   /// reference even when their ordinary postcard file is absent.
@@ -141,8 +147,12 @@ enum TraceBuddyPostcardFile {
       // either name while the version-8 record still owns the asset.
       for ref in refs where ref.kind == .cutout {
         let legacy = file(Reference(id: ref.id, checksum: ref.checksum), in: directory)
-        if FileManager.default.fileExists(atPath: legacy.path) {
+        let target = file(ref, in: directory)
+        if !FileManager.default.fileExists(atPath: target.path), FileManager.default.fileExists(atPath: legacy.path) {
           try publish(legacy, to: file(ref, in: directory))
+        }
+        if !FileManager.default.fileExists(atPath: target.path) {
+          try Data().write(to: cutoutKindMarker(ref, in: directory), options: .atomic)
         }
       }
       let compatible = try encodeScene(record, version: sceneVersion, cutouts: [])
@@ -151,7 +161,8 @@ enum TraceBuddyPostcardFile {
     }
     let classified = refs.map { ref in
       let cutout = Reference(id: ref.id, checksum: ref.checksum, kind: .cutout)
-      return FileManager.default.fileExists(atPath: file(cutout, in: directory).path) ? cutout : ref
+      return FileManager.default.fileExists(atPath: file(cutout, in: directory).path)
+        || FileManager.default.fileExists(atPath: cutoutKindMarker(ref, in: directory).path) ? cutout : ref
     }
     return (record, classified)
   }

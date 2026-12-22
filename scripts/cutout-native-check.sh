@@ -17,5 +17,6 @@ xcrun swiftc -O -swift-version 6 -strict-concurrency=complete -warnings-as-error
   mobile/modules/tracebuddy-ar/tests/RobustCutoutChecks.swift \
   mobile/modules/tracebuddy-ar/tests/CutoutPaperStructureChecks.swift \
   mobile/modules/tracebuddy-ar/tests/CutoutPaperColorChecks.swift \
-  mobile/modules/tracebuddy-ar/tests/CutoutEdgePaperChecks.swift
+  mobile/modules/tracebuddy-ar/tests/CutoutEdgePaperChecks.swift \
+  mobile/modules/tracebuddy-ar/tests/CutoutIlluminationChecks.swift
 "$out/cutout-check"

@@ -34,6 +34,7 @@ function body(source: string, start: string) {
 // Anything that could put the photo or a preview of it on disk, in a cache, the photo library or an encoded file.
 const diskApis = [
   /\b(?:FileManager|FileHandle|OutputStream|createFile|fopen|fwrite)\b/, /\.write\s*\(\s*to(?:File)?\s*:/,
+  /(?<![\w.])(?:Darwin\s*\.\s*)?(?:open|write|creat|freopen|fputs|fprintf)\s*\(/, /\bPROT_WRITE\b/,
   /temporaryDirectory/, /NSTemporaryDirectory/, /cachesDirectory/,
   /UserDefaults/, /fileDataRepresentation/, /jpegData/, /pngData/, /heicData/, /CGImageDestination/, /PHPhotoLibrary/,
   /UIImageWriteToSavedPhotosAlbum/, /NSCache/, /URLCache/,
@@ -62,6 +63,13 @@ const diskApis = [
     'let stream = OutputStream(toFileAtPath: path, append: false)',
     '_ = manager.createFile(atPath: path, contents: imageBytes)',
     'let manager = FileManager.default',
+    '_ = Darwin.open(path, O_WRONLY)',
+    '_ = write(fd, bytes, count)',
+    '_ = creat(path, mode)',
+    '_ = freopen(path, "wb", file)',
+    '_ = fputs(bytes, file)',
+    '_ = fprintf(file, "%s", bytes)',
+    '_ = mmap(nil, count, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)',
   ]) {
     assert.throws(() => assertMemoryOnly(extractor, source + '\n' + statement), /TraceBuddyCutoutPixels.swift must not use/,
       `the extractor check rejects ${statement}`)

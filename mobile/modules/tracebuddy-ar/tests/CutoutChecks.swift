@@ -87,6 +87,7 @@ enum CutoutChecks {
     CutoutPaperStructureChecks.run()
     CutoutPaperColorChecks.run()
     CutoutEdgePaperChecks.run()
+    CutoutIlluminationChecks.run()
     print("Cutout pixels, metadata, backup staging and revocation checks passed")
   }
 
@@ -242,6 +243,20 @@ enum CutoutChecks {
     check((try? TraceBuddyLegacyPostcardFile.read(in: folder)) != nil, "main can open the migrated scene")
     check(!FileManager.default.fileExists(atPath: oldLocation.path), "the migration removes the old cutout name")
     check(try Data(contentsOf: TraceBuddyPostcardFile.artworkURL(second.reference, in: folder)) == bytes, "the migrated cutout is intact")
+
+    // An interrupted development build can leave the scene but no pixels.
+    let image = try TraceBuddyPostcardFile.artworkURL(first.reference, in: folder)
+    try FileManager.default.removeItem(at: image)
+    try Data(both.utf8).write(to: folder.appendingPathComponent("scene.json"))
+    _ = try TraceBuddyPostcardFile.read(in: folder)
+    let reopenedByMain = try TraceBuddyLegacyPostcardFile.read(in: folder)
+    check(try TraceBuddyLegacyPostcardFile.write(reopenedByMain, in: folder) == .saved, "main can edit a migrated scene with missing art")
+    let reopened = try TraceBuddyPostcardFile.read(in: folder)
+    let record = try JSONSerialization.jsonObject(with: Data(reopened.utf8)) as! [String: Any]
+    let paper = record["paper"] as? [String: Any]
+    let recovery = paper?["recovery"] as? [[String: Any]]
+    check(recovery?.first?["kind"] as? String == "cutout", "the missing image keeps its cutout kind across reopen and an older write")
+    check((try? TraceBuddyPostcardFile.artworkURL(first.reference, in: folder)) == nil, "the kind marker never resolves as artwork")
   }
 
   @MainActor
