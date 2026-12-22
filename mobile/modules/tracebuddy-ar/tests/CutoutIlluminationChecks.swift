@@ -4,8 +4,9 @@ enum CutoutIlluminationChecks {
   private static let width = 780, height = 600
   private typealias RGB = SIMD3<Double>
 
-  private enum Edge { case left, right, top, bottom }
-  private enum Mark { case block, crayon, wash, band, greyBand, zigzag, hatching }
+  private enum Edge: CaseIterable { case left, right, top, bottom }
+  private enum Mark { case block, crayon, wash, band, greyBand, zigzag, hatching, lightGrey, road }
+  private enum Shade { case side, arm, diffuse }
   private enum Label: Int, CaseIterable { case other, paperInShade, rule, ink, litInk, shadeInk }
 
   private struct Scene {
@@ -14,6 +15,8 @@ enum CutoutIlluminationChecks {
     var stock: RGB
     var mark: Mark = .block
     var shadeFrom: Edge = .left
+    var shade: Shade = .side
+    var textured = false
     var depth: Double = 0
     var shadowWidth: Double = 14
     var dividedAt: Double?
@@ -58,6 +61,28 @@ enum CutoutIlluminationChecks {
       .init(name: "grey hatching sigma 1.5", seed: 542_333, stock: lilac, mark: .hatching, clipped: true, blur: 1.5),
     ]
     for scene in scenes { verify(scene) }
+    for (paper, stock) in [("white", RGB(246, 247, 246)), ("cream", RGB(246, 237, 213)),
+                           ("sage construction", RGB(187, 222, 194))] {
+      for (side, edge) in Edge.allCases.enumerated() {
+        for (pattern, spread) in [("sharp", Double(1 + side % 3) / 2), ("soft", 19.0)] {
+          verify(.init(name: "\(paper) \(edge) \(pattern) phone", seed: UInt64(201_989 + side * 39 + paper.count * 51),
+                       stock: stock, shadeFrom: edge, textured: true, depth: 0.16 + 0.038 * Double(side),
+                       shadowWidth: spread, jpeg: side.isMultiple(of: 2)))
+        }
+      }
+    }
+    for scene in [
+      Scene(name: "arm across art on white", seed: 150_033, stock: RGB(243, 245, 246), mark: .crayon,
+            shade: .arm, textured: true, depth: 0.28, shadowWidth: 15, jpeg: true),
+      Scene(name: "curve of diffuse top shade across ochre marker", seed: 679_391, stock: RGB(247, 238, 220), shadeFrom: .top,
+            shade: .diffuse, textured: true, depth: 0.23, shadowWidth: 69),
+      Scene(name: "slanted graph across sharp shade", seed: 397_941, stock: RGB(238, 231, 223), shadeFrom: .left,
+            textured: true, depth: 0.23, shadowWidth: 0.8, tilt: 0.5, graph: true, ruled: true, jpeg: true),
+      Scene(name: "interior grey stroke under side shade", seed: 617_861, stock: RGB(177, 211, 231), mark: .road,
+            shadeFrom: .right, textured: true, depth: 0.22, shadowWidth: 26, jpeg: true),
+      Scene(name: "medium grey band with pigment texture", seed: 482_351, stock: RGB(238, 242, 241),
+            mark: .lightGrey, textured: true, clipped: true, blur: 0.8),
+    ] { verify(scene) }
   }
 
   private static func smooth(_ t: Double) -> Double {
@@ -91,9 +116,10 @@ enum CutoutIlluminationChecks {
       let distance: Double
       let color: RGB
       switch scene.mark {
-      case .band, .greyBand:
+      case .band, .greyBand, .lightGrey:
         distance = 82 + 0.07 * x - y
-        color = scene.mark == .band ? RGB(32, 30, 35) : RGB(147, 147, 147)
+        let pigment = scene.mark == .lightGrey ? 183 + 8 * sin(x * 0.48 + y * 0.021) : 147
+        color = scene.mark == .band ? RGB(32, 30, 35) : RGB(repeating: pigment)
       case .zigzag:
         let phase = (x / 96).truncatingRemainder(dividingBy: 1)
         distance = min(15 - abs(y - (565 + 68 * abs(2 * phase - 1))), 169 - abs(x - 315))
@@ -105,6 +131,11 @@ enum CutoutIlluminationChecks {
       }
       let opacity = 0.5 * (1 + erf(distance / (sqrt(2) * scene.blur)))
       if opacity > 0.01 { return (color, opacity) }
+    }
+    if scene.mark == .road {
+      let distance = hypot(max(0, abs(x - 384) - 267), (y - 346) - 0.068 * (x - 384))
+      let opacity = 0.8 * smooth((24 - distance) / 2.4)
+      return (RGB(123, 125, 132), opacity)
     }
     if let boundary = scene.dividedAt {
       let (p, q, _) = axes(scene.shadeFrom, x, y)
@@ -136,9 +167,21 @@ enum CutoutIlluminationChecks {
         let fx = Double(x), fy = Double(y), i = y * width + x
         let (p, q, across) = axes(scene.shadeFrom, fx, fy)
         let edge = scene.dividedAt.map { $0 + 94 - 0.0024 * pow(q - 309, 2) } ?? (across * 0.49 + 0.08 * (q - 320))
-        let shade = 1 - smooth(0.5 + (p - edge) / (2 * scene.shadowWidth))
-        let gain = one - RGB(1.02, 1.00, 0.93) * (scene.depth * shade)
-        var color = scene.stock * (0.978 - fx * 0.000033 + fy * 0.000038) + 1.45 * cos(fx / 54 + fy / 47)
+        let distance: Double
+        switch scene.shade {
+        case .side:
+          let along = Double(scene.shadeFrom == .left || scene.shadeFrom == .right ? height : width)
+          distance = scene.textured ? max(p - edge, abs(q - 0.53 * along) - 0.34 * along) : p - edge
+        case .arm: distance = abs(fy - 260 - 0.11 * fx) - 59
+        case .diffuse: distance = (hypot((fx - 343) / 386, (fy + 98) / 435) - 1) * 386
+        }
+        let shade = 1 - smooth(0.5 + distance / (2 * scene.shadowWidth))
+        let tint = scene.shade == .diffuse ? RGB(1.14, 1, 0.84) : RGB(1.02, 1.00, 0.93)
+        let gain = one - tint * (scene.depth * shade)
+        let texture = scene.textured
+          ? 1.3 * sin(fx / 1.8 + fy / 2.4) + 1.7 * cos(fy / 2.8 - fx / 4.0) + 0.9 * sin((fx - fy) / 1.3)
+          : 0
+        var color = scene.stock * (0.978 - fx * 0.000033 + fy * 0.000038) + 1.45 * cos(fx / 54 + fy / 47) + texture
 
         let gy = (fy - 8 - slope * fx - scene.bow * sin(fx / Double(width) * .pi)) /
           (1 + scene.keystone * (fx / Double(width) - 0.5))
@@ -153,7 +196,11 @@ enum CutoutIlluminationChecks {
         }
 
         let (pigment, opacity) = pigments(scene, x: fx, y: fy)
-        color *= one - opacity * (one - pigment / 255)
+        if scene.mark == .lightGrey && opacity > 0 {
+          color = color * (1 - opacity) + pigment * opacity
+        } else {
+          color *= one - opacity * (one - pigment / 255)
+        }
         if opacity >= (scene.clipped ? 0.5 : 0.34) {
           if scene.depth > 0 && scene.dividedAt == nil && shade > 0.94 { labels[i] = .shadeInk }
           else if scene.depth > 0 && scene.dividedAt == nil && shade < 0.06 { labels[i] = .litInk }
