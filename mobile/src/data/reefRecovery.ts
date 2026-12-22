@@ -117,13 +117,16 @@ export function createReefRecovery(
      * affects only its own slot (#248): that friend stays as it is and its key is returned in `damaged`. While any copy can't
      * be read, it could belong to any hidden friend, so nothing is dropped on a guess.
      *
-     * This never deletes a file or drops a postcard (#248). A tombstone (`removing`, written before its copy was unlinked) is a
-     * grown-up's removal of a drawing: once its own copy is gone, its reef place is erased, whatever other copies say, and
-     * any postcard beside it goes to Recently Deleted. A friend carrying a postcard whose drawing is gone stays, and its key
-     * is returned in `orphaned` so Recently Deleted can offer the postcard's removal. A friend whose own copy is missing while
-     * another copy can't be read stays as it is, and its key is returned in `unknown`: its drawing may be in that copy.
+     * This only reads (#248). It never writes the scene, deletes a file or drops a postcard: it returns the reef as it should
+     * be shown, and only a grown-up's or child's own action (save, remove, swap, Clear all) saves it. A tombstone (`removing`,
+     * written before its copy was unlinked) is a grown-up's removal of a drawing: once its own copy is gone, its reef place is
+     * shown empty, whatever other copies say, and any postcard beside it shows in Recently Deleted. A friend carrying a
+     * postcard whose drawing is gone stays, and its key is returned in `orphaned` so Recently Deleted can offer the postcard's
+     * removal. A friend whose own copy is missing while another copy can't be read stays as it is, and its key is returned in
+     * `unknown`: its drawing may be in that copy.
      */
     async reconcile(
+      record: string | null,
       readRecoveryItems: () => Promise<{ items: RecoveryItem[]; unreadableKeys: string[] }>,
       readDrawings: () => Promise<{ drawings: SavedPracticeSession[]; unreadable: boolean }>,
     ) {
@@ -132,7 +135,7 @@ export function createReefRecovery(
       const damaged: string[] = []
       const orphaned: string[] = []
       const unknown: string[] = []
-      await changeSlot(await read(), async (friend) => {
+      const { slots, paper } = await editSlots(record, async (friend) => {
         const key = friend.recoveryKey
         if (!key) return friend
         found ??= await readRecoveryItems()
@@ -163,7 +166,7 @@ export function createReefRecovery(
         orphaned.push(key)
         return friend
       })
-      return { damaged, orphaned, unknown }
+      return { slots, paper, damaged, orphaned, unknown }
     },
     async prepareRemoval(
       snapshot: ReefSceneSnapshot, item: RecoveryItem | { key: string; session?: never; deletedAt?: never }, kept: RecoveryItem[],

@@ -58,21 +58,74 @@ export function sameReefDrawing(a: ReefSource, b: Pick<ReefSource, 'sessionId' |
 }
 
 /**
- * A field this build doesn't know, or one in a version that can't hold it (a postcard outside a version 5 scene, a paper
- * record outside version 5), means the whole scene is damaged, never stripped (#248). Native's validator in
- * TraceBuddyPostcardFile refuses the same records.
+ * A field this build doesn't know, or one in a place or version that can't hold it (a postcard outside a version 5 friend, a
+ * paper record outside version 5, anything inside a snapshot that a snapshot doesn't have), means the whole scene is damaged,
+ * never stripped (#248). The check is structural: `reefRecordShapes` gives every object a reef record can hold its allowed
+ * keys, for every version, and `checkRecordShape` walks the whole record against it before any value is read.
  */
 class ReefFieldError extends Error {}
 function onlyKeys(value: object, allowed: readonly string[]) {
   const unknown = Object.keys(value).find((key) => !allowed.includes(key))
   if (unknown !== undefined) throw new ReefFieldError('Unexpected reef field')
 }
-const friendKeys = ['sessionId', 'createdAt', 'updatedAt', 'revision', 'snapshot', 'noticed'] as const
+
+export type ReefShapeName = 'scene' | 'friend' | 'recovery' | 'snapshot' | 'document' | 'stroke' | 'sticker' | 'guideRef' | 'paper' | 'postcard'
+type ReefShape = { keys: readonly string[]; children?: Readonly<Record<string, { shape: ReefShapeName | 'slot'; list?: true }>> }
+const sourceKeys = ['sessionId', 'createdAt', 'updatedAt', 'revision'] as const
+
+/**
+ * Every object in a reef record, with the keys it may hold at `version` (1, 2, 3, 5 or 6). Keys listed in `children` hold
+ * objects (`list`: an array of them, where `null` is an empty place); every other key holds a string, number, boolean,
+ * null, or an array of those. A slot is a recovery wrapper (from version 3, when it has `recoveryKey`) or a friend.
+ */
+export function reefRecordShapes(version: number): Readonly<Record<ReefShapeName, ReefShape>> {
+  return {
+    scene: {
+      keys: version === postcardSceneVersion ? ['version', 'slots', 'paper'] : ['version', 'slots'],
+      children: { slots: { shape: 'slot', list: true }, ...(version === postcardSceneVersion && { paper: { shape: 'paper' } }) },
+    },
+    friend: {
+      keys: version === 1 ? sourceKeys : [...sourceKeys, 'snapshot', 'noticed', ...version === postcardSceneVersion ? ['postcard'] : []],
+      children: { ...(version !== 1 && { snapshot: { shape: 'snapshot' } }), ...(version === postcardSceneVersion && { postcard: { shape: 'postcard' } }) },
+    },
+    // #226 saved removal intents at version 3, so `removing` is read there too.
+    recovery: { keys: ['recoveryKey', 'recoveryDate', 'removing', 'friend'], children: { friend: { shape: 'friend' } } },
+    snapshot: { keys: ['document', 'guideSvg', 'guideRef'], children: { document: { shape: 'document' }, guideRef: { shape: 'guideRef' } } },
+    document: {
+      keys: ['strokes', 'stickers', 'guideOpacity', 'guideHidden', 'stamp'],
+      children: { strokes: { shape: 'stroke', list: true }, stickers: { shape: 'sticker', list: true } },
+    },
+    stroke: { keys: ['kind', 'blend', 'lessonStep', 'path', 'color', 'width', 'opacity', 'mode', 'dasharray'] },
+    sticker: { keys: ['kind', 'stickerId', 'label', 'svg', 'x', 'y', 'width', 'height', 'opacity', 'rotation'] },
+    guideRef: { keys: ['drawingId', 'revision'] },
+    paper: { keys: ['postcards', 'recovery'], children: { postcards: { shape: 'postcard', list: true }, recovery: { shape: 'postcard', list: true } } },
+    postcard: { keys: ['id', 'checksum'] },
+  }
+}
+
+function checkRecordShape(value: unknown, name: ReefShapeName | 'slot', shapes: ReturnType<typeof reefRecordShapes>, version: number) {
+  if (typeof value !== 'object' || value === null) return
+  if (Array.isArray(value)) throw new ReefFieldError('Unexpected reef list')
+  const resolved = name !== 'slot' ? name : version >= recoveryVersion && 'recoveryKey' in value ? 'recovery' : 'friend'
+  const shape = shapes[resolved]
+  onlyKeys(value, shape.keys)
+  for (const [key, child] of Object.entries(value)) {
+    const nested = shape.children?.[key]
+    if (!nested) {
+      // A value: never an object, at any depth.
+      if (typeof child === 'object' && child !== null
+        && (!Array.isArray(child) || child.some((item) => typeof item === 'object' && item !== null))) throw new ReefFieldError('Unexpected reef field')
+    } else if (nested.list && Array.isArray(child)) {
+      for (const item of child) checkRecordShape(item, nested.shape, shapes, version)
+    } else {
+      checkRecordShape(child, nested.shape, shapes, version)
+    }
+  }
+}
 
 function readSlot(value: unknown, version: number): ReefFriend | null {
   if (value === null) return null
   if (typeof value !== 'object' || !value || Array.isArray(value)) throw new Error('Invalid reef slot')
-  onlyKeys(value, version === postcardSceneVersion ? [...friendKeys, 'postcard'] : friendKeys)
   const { sessionId, createdAt, updatedAt, revision, snapshot, noticed, postcard } = value as Partial<ReefFriend>
   if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 512
     || typeof createdAt !== 'string' || !createdAt || createdAt.length > 64
@@ -94,8 +147,6 @@ function readSlot(value: unknown, version: number): ReefFriend | null {
 }
 
 function readRecoverySlot(value: object, version: number): ReefFriend {
-  // #226 saved removal intents at version 3, so `removing` is read there too.
-  onlyKeys(value, ['recoveryKey', 'recoveryDate', 'removing', 'friend'])
   const { recoveryKey, recoveryDate, removing, friend } = value as { recoveryKey?: unknown; recoveryDate?: unknown; removing?: unknown; friend?: unknown }
   if (typeof recoveryKey !== 'string' || recoveryKey.length > 256 || !recoveryKey.endsWith('.json')
     || (recoveryDate !== undefined && (typeof recoveryDate !== 'string' || recoveryDate.length > 64))
@@ -137,12 +188,13 @@ export function parseScene(raw: string | null, strict = false): Scene {
     if (typeof version === 'number' && ((version > postcardSceneVersion && !hasRemoval) || version === 4)) {
       return { slots: emptySlots, unreadable: true, newer: true }
     }
-    onlyKeys(parsed, hasPaper ? ['version', 'slots', 'paper'] : ['version', 'slots'])
     if (raw.length > (hasPaper ? maxPostcardSceneLength : maxReefRecordLength)
       || !(version === 1 || version === snapshotVersion || version === recoveryVersion || hasPaper || hasRemoval)
-      || typeof version !== 'number' || !Array.isArray(slots) || slots.length !== 2) {
+      || typeof version !== 'number') {
       throw new Error('Invalid reef scene')
     }
+    checkRecordShape(parsed, 'scene', reefRecordShapes(version), version)
+    if (!Array.isArray(slots) || slots.length !== 2) throw new Error('Invalid reef scene')
     const first = readAvailableSlot(slots[0], version, strict)
     const second = readAvailableSlot(slots[1], version, strict)
     const paper = hasPaper ? readReefPaper(paperValue) : undefined
@@ -156,9 +208,11 @@ export function parseScene(raw: string | null, strict = false): Scene {
         && sameReefDrawing(first, second))) throw new Error('Duplicate reef art')
     }
     return { ...(paper && { paper }), slots: [first, first && second && !first.recoveryKey && !second.recoveryKey && sameReefDrawing(first, second) ? null : second] }
-  } catch {
-    // A damaged postcard or pending removal record must never be replaced by an empty scene. It isn't newer (#248).
-    return { slots: emptySlots, unreadable: true, ...((version === postcardSceneVersion || version === removalVersion) && { damaged: true }) }
+  } catch (error) {
+    // A damaged postcard or pending removal record, or any record with a field out of place, must never be replaced by an
+    // empty scene. It isn't newer (#248).
+    const damaged = version === postcardSceneVersion || version === removalVersion || error instanceof ReefFieldError
+    return { slots: emptySlots, unreadable: true, ...(damaged && { damaged: true }) }
   }
 }
 

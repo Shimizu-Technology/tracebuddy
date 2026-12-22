@@ -436,6 +436,7 @@ const expectedPrivacyNotes = [
 ]
 const expectedReefNote = 'The reef stays on this device. Approved paper pictures in the reef can be included in iCloud or computer backups. Clear all empties the reef too.'
 const expectedStoredPostcardsNote = 'Paper pictures from the reef are still on this device, and they can be included in iCloud or computer backups. A grown-up can find them in Recently Deleted, and Clear all removes them.'
+const expectedStoredReefFilesNote = 'Reef files, which can include paper pictures, are still on this device, and they can be included in iCloud or computer backups. A grown-up can find them in Recently Deleted, and Clear all removes them.'
 const expectedPaperNote = 'The reef keeps just the page a grown-up approves. Postcards made in the reef go to Recently Deleted when removed. Drawing backups leave reef postcards out.'
 
 /** The texts in Grown-ups' privacy section as rendered, or null when the section isn't on screen. */
@@ -444,7 +445,7 @@ function renderedPrivacyNotes(tree: unknown) {
   const section = all.find(({ props }) => Array.isArray(props.children)
     && (props.children as unknown[]).some((child) => (child as Element | null)?.props?.children === 'Where drawings are kept'))
   if (!section) {
-    const notes = [...expectedPrivacyNotes, expectedReefNote, expectedStoredPostcardsNote, expectedPaperNote]
+    const notes = [...expectedPrivacyNotes, expectedReefNote, expectedStoredPostcardsNote, expectedStoredReefFilesNote, expectedPaperNote]
     assert.equal(all.some(({ props }) => typeof props.children === 'string' && notes.includes(props.children)), false,
       'a privacy note renders outside its section')
     return null
@@ -476,11 +477,14 @@ await round2('paper review is available only with both the iOS review module and
 })
 
 await round2('Grown-ups shows exactly the privacy notes this build can back, only after the grown-up check', async () => {
-  const cases: { reef: boolean; paper: boolean; native: PaperNative; extra: string[]; postcards?: boolean }[] = [
+  const cases: { reef: boolean; paper: boolean; native: PaperNative; extra: string[]; postcards?: false | 'pictures' | 'files' }[] = [
     { reef: false, paper: false, native: 'both', extra: [] },
     // Production pins the reef off, but postcards from an earlier reef build can still be on the device (#248).
-    { reef: false, paper: false, native: 'both', postcards: true, extra: [expectedStoredPostcardsNote] },
-    { reef: true, paper: false, native: 'both', postcards: true, extra: [expectedReefNote] },
+    { reef: false, paper: false, native: 'both', postcards: 'pictures', extra: [expectedStoredPostcardsNote] },
+    // Anything besides PNGs there (a staging folder, a file it doesn't recognise, a scene it can't read): "reef files".
+    { reef: false, paper: false, native: 'both', postcards: 'files', extra: [expectedStoredReefFilesNote] },
+    { reef: true, paper: false, native: 'both', postcards: 'pictures', extra: [expectedReefNote] },
+    { reef: true, paper: false, native: 'both', postcards: 'files', extra: [expectedReefNote] },
     { reef: false, paper: true, native: 'both', extra: [] },
     { reef: true, paper: false, native: 'both', extra: [expectedReefNote] },
     { reef: true, paper: true, native: 'both', extra: [expectedReefNote, expectedPaperNote] },

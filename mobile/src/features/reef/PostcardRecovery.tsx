@@ -5,7 +5,7 @@ import { StyleSheet, View } from 'react-native'
 import { readDrawing } from '../../data/drawingLibrary'
 import { currentLocalWork, onLocalClear } from '../../data/localClearAdmission'
 import { postcardBlocked } from '../../data/paperQuarantine'
-import { changeReefPostcard, keptReef, openPostcardSlot, postcardsOutsideReef, readReefFolder, readReefScene, reefSlotIndexes, reefSlotLabels, removeReefLeftovers, slotPostcard } from '../../data/reefScene'
+import { changeReefPostcard, isReefPicture, keptReef, openPostcardSlot, postcardsOutsideReef, readReefFolder, readReefScene, reefSlotIndexes, reefSlotLabels, removeReefLeftovers, slotPostcard } from '../../data/reefScene'
 import type { PostcardOutsideReef, ReefFolder } from '../../data/reefScene'
 import type { ReefSlot } from '../../data/reefScene'
 import type { Scene } from '../../data/reefSceneRecord'
@@ -27,17 +27,34 @@ const outsideReason: Record<PostcardOutsideReef['reason'], { note: string; detai
 
 const keptMessage = 'Reef postcards this version of TraceBuddy can’t open are still on this device. Clear all local work in Grown-ups removes them.'
 
-function leftoverMessage(count: number) {
-  return count === 1 ? '1 picture from the reef is still on this device. Remove it?'
-    : `${count} pictures from the reef are still on this device. Remove them?`
+/** A PNG counts as a picture, and anything else (a staging folder, a temporary scene, any other file) as a file (#248). */
+function counted(names: readonly string[]) {
+  const pictures = names.filter(isReefPicture).length
+  const files = names.length - pictures
+  const picturePart = pictures === 1 ? '1 picture' : `${pictures} pictures`
+  const filePart = (other: string) => files === 1 ? `1 ${other}file` : `${files} ${other}files`
+  const phrase = pictures && files ? `${picturePart} and ${filePart('other ')}` : pictures ? picturePart : filePart('')
+  const one = names.length === 1
+  return { phrase: `${phrase} from the reef ${one ? 'is' : 'are'} still on this device.`, them: one ? 'it' : 'them', files }
+}
+
+/** For entries Remove leftover files may delete. */
+function leftoverMessage(names: readonly string[]) {
+  const { phrase, them } = counted(names)
+  return `${phrase} Remove ${them}?`
+}
+
+/** For entries no rule lets TraceBuddy remove one by one: a name it doesn't recognise, or a picture an unused scene file names. */
+function unlistedMessage(names: readonly string[]) {
+  const { phrase, them } = counted(names)
+  return `${phrase} Only Clear all local work in Grown-ups removes ${them}.`
 }
 
 /**
- * Every postcard the reef can't offer, whatever this build's reef and paper flags (#248), and any reef file the scene
- * doesn't name, with Remove leftover pictures. Nothing here deletes on its own: only a grown-up's Remove postcard for good
- * or Remove leftover pictures does. `revision` changes whenever the parent reloads, for example after a drawing is
- * restored, so this reads the reef again. `onCount` is above zero whenever this shows anything, so the parent can hide
- * its empty space.
+ * Every postcard the reef can't offer, whatever this build's reef and paper flags (#248), and any reef file no source names,
+ * with Remove leftover files. Nothing here deletes on its own: only a grown-up's Remove postcard for good or Remove leftover
+ * files does. `revision` changes whenever the parent reloads, for example after a drawing is restored, so this reads the reef
+ * again. `onCount` is above zero whenever this shows anything, so the parent can hide its empty space.
  */
 export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: number) => void; revision?: number }) {
   const [loaded, setLoaded] = useState<{ attempt: number; revision: number; scene: Scene; outside: PostcardOutsideReef[]; folder: ReefFolder }>()
@@ -51,11 +68,13 @@ export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: n
   const outside = fresh?.outside ?? []
   const folder = fresh?.folder
   const leftovers = folder?.state === 'readable' ? folder.leftovers : []
-  // The folder holds files this build leaves to Clear all: a newer or damaged scene, or a setting it doesn't own.
+  const unlisted = folder?.state === 'readable' ? folder.kept : []
+  // A source this build can't read: a newer or damaged scene, or a setting it doesn't own. Its files stay until Clear all.
   const kept = folder?.state === 'kept' || Boolean(scene && keptReef(scene))
-  // What this shows: one row per postcard, or one for a scene that can't open, plus a line for leftovers, kept files or an error.
+  // What this shows: one row per postcard, or one for a scene that can't open, plus a line each for leftovers, entries only
+  // Clear all removes, kept files or a failed read, and an error.
   const count = scene?.unreadable ? 1 : (scene?.paper?.recovery.length ?? 0) + outside.length
-    + (leftovers.length || kept || folder?.state === 'unknown' ? 1 : 0) + (error ? 1 : 0)
+    + (kept || folder?.state === 'unknown' ? 1 : (leftovers.length ? 1 : 0) + (unlisted.length ? 1 : 0)) + (error ? 1 : 0)
   useEffect(() => { if (scene) onCount(count) }, [count, onCount, scene])
 
   useFocusEffect(useCallback(() => {
@@ -95,18 +114,22 @@ export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: n
     setAttempt((value) => value + 1)
   }
 
-  // Files this build can't read stay until Clear all (#248). A grown-up can remove leftover pictures one list at a time.
+  // Files this build can't read stay until Clear all (#248). A grown-up can remove leftover files one list at a time.
   const files = kept ? <Text accessibilityLiveRegion="polite">{keptMessage}</Text>
-    : leftovers.length ? <View style={styles.row}>
-      <Text accessibilityLiveRegion="polite">{leftoverMessage(leftovers.length)}</Text>
-      <ReefAdultAction label="Remove leftover pictures" detail="These pictures will be gone from TraceBuddy." disabled={busy}
-        onConfirm={(current) => void removeLeftovers(leftovers, current)} />
-    </View>
     // A failed read: reading again can fix it.
     : folder?.state === 'unknown' ? <View style={styles.section}>
-      <Text accessibilityLiveRegion="polite">Reef pictures on this device couldn’t be checked.</Text>
+      <Text accessibilityLiveRegion="polite">Reef files on this device couldn’t be checked.</Text>
       <Button label="Try again" target="adult" variant="secondary" onPress={() => setAttempt((value) => value + 1)} />
     </View>
+    : leftovers.length || unlisted.length ? <>
+      {leftovers.length > 0 && <View style={styles.row}>
+        <Text accessibilityLiveRegion="polite">{leftoverMessage(leftovers)}</Text>
+        <ReefAdultAction label="Remove leftover files" disabled={busy}
+          detail={counted(leftovers).files ? 'These files will be gone from TraceBuddy.' : 'These pictures will be gone from TraceBuddy.'}
+          onConfirm={(current) => void removeLeftovers(leftovers, current)} />
+      </View>}
+      {unlisted.length > 0 && <Text accessibilityLiveRegion="polite">{unlistedMessage(unlisted)}</Text>}
+    </>
     : null
 
   if (!scene) return null

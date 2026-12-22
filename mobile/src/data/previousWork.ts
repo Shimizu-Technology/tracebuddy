@@ -1100,10 +1100,15 @@ export function createPreviousWorkStorage(
     finishPendingClearInQueue,
     /** Finishes a confirmed Delete all and replays what it can. Blocked work stays held for its own admission. */
     settleLibraryInQueue: async () => { await settleInQueue() },
-    async reconcileReefInQueue() {
+    /**
+     * The reef as it should be shown, worked out in memory from the record `read` returns after unfinished library work is
+     * admitted (#248). Nothing is written: a visit, launch or reconciliation never saves the scene.
+     */
+    async reconcileReefInQueue(read: () => Promise<string | null>) {
       await admitLibraryInQueue()
       if (!recentlyDeleted) throw new Error('Recently Deleted is unavailable')
-      return reefRecovery.reconcile(recentlyDeleted.recoveryItems, async () => {
+      const record = await read()
+      return { record, ...await reefRecovery.reconcile(record, recentlyDeleted.recoveryItems, async () => {
         // One drawing that can't be read marks only itself (#248). The reef and its other places stay readable.
         const drawings: SavedPracticeSession[] = []
         let unreadable = false
@@ -1116,7 +1121,7 @@ export function createPreviousWorkStorage(
           if (drawing) drawings.push(drawing)
         }
         return { drawings, unreadable }
-      })
+      }) }
     },
     admitLibraryInQueue,
     /** Throws while unfinished library work may still change this drawing. In-queue only. */

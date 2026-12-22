@@ -20,6 +20,24 @@ export function postcardFileOwner(name: string): string | undefined {
   return postcardFileName.exec(name)?.[1]
 }
 
+/**
+ * What the scene writer leaves when it stops part way (#248): its staging folder and its finished scene before publication.
+ * This build names both after the write (`.staging-<UUID>`, `scene.<UUID>.ready`) and never touches another write's. Main's
+ * writer used the bare names. TraceBuddyPostcardFile.kind(of:) is the same rule in Swift.
+ */
+const temporaryReefName = /^(?:\.staging|scene\.ready|\.staging-[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}|scene\.[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\.ready)$/
+
+/**
+ * The only reef folder entries Remove leftover files may delete (#248): a postcard's picture or sidecar (`picture`), or what an
+ * interrupted scene write left (`temporary`). Anything else is never deleted one by one; Clear all removes it.
+ */
+export function reefFileKind(name: string): 'picture' | 'temporary' | undefined {
+  return postcardFileOwner(name) !== undefined ? 'picture' : temporaryReefName.test(name) ? 'temporary' : undefined
+}
+
+/** How Recently Deleted and Grown-ups count reef entries (#248): a PNG is a picture, and anything else is a file. */
+export const isReefPicture = (name: string) => /\.png$/i.test(name)
+
 /** The reef folder holds a scene this build won't replace: newer, or damaged (#248). Trying again can't change that. */
 export class ReefSceneKeptError extends Error {
   readonly newer: boolean

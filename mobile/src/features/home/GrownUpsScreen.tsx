@@ -29,7 +29,7 @@ import { useClearConfirmation } from './useClearConfirmation'
 export default function GrownUpsScreen() {
   const [level, setLevel] = useState<ArtLevel | null>(null)
   // Postcards an earlier build stored, which can be in device backups even with the reef off (#248).
-  const [postcards, setPostcards] = useState(false)
+  const [postcards, setPostcards] = useState<false | 'pictures' | 'files'>(false)
   const [unlocked, setUnlocked] = useState(false)
   const [fileChoice, setFileChoice] = useState<'choosing' | 'settling' | null>(null)
   const [selection, setSelection] = useState<PickedDrawingBackup | null>(null)

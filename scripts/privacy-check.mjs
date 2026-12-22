@@ -125,7 +125,7 @@ async function checkSourceAndNotices(failures) {
   for (const [ok, message] of [
     [!/cleanup deletes the file|It doesn't go to Recently Deleted/.test(runbook), 'says removing a drawing’s postcard from the reef deletes its file'],
     [runbook.includes('The PNG is still on the device after this step.') && runbook.includes('**In Recently Deleted**, choose Remove postcard for good.')
-      && runbook.includes('choose Remove leftover pictures;'), 'drops a step of removing a blocked postcard'],
+      && runbook.includes('choose Remove leftover files;'), 'drops a step of removing a blocked postcard'],
     [runbook.includes('Rolling back to main also brings back main\'s startup folder delete'), 'omits main’s startup delete on rollback'],
   ]) if (!ok) failures.push(`docs/PAPER_PRIVACY_CHECK.md ${message}`)
 }
@@ -165,7 +165,10 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
       && privacyDoc.includes('so it applies from the first launch, including offline and after a device restore')
       && privacyDoc.includes('A grown-up can still remove that postcard for good from Recently Deleted')
       && privacyDoc.includes('If the deletion fails or the app is closed first, nothing retries on its own: the file stays, and Recently Deleted lists it as a leftover picture.')
-      && privacyDoc.includes('Remove leftover pictures deletes exactly the files it listed, and nothing if the folder changed since.')
+      && privacyDoc.includes('Remove leftover files deletes exactly the items it listed, folders included, and nothing if the folder changed since.')
+      && privacyDoc.includes('It is offered only when every reef record can be read, and only for names TraceBuddy recognises as its own.')
+      && privacyDoc.includes('Opening the reef or Recently Deleted, and launch, don\'t write the reef record either')
+      && privacyDoc.includes('Each save stages under names of its own and never removes or replaces what another save left.')
       && privacyDoc.includes('A postcard whose drawing is no longer on the device, or can\'t be opened, is listed there the same way.')
       && privacyDoc.includes('Builds with the reef turned off, as production builds are, still list every stored postcard in Recently Deleted')
       && privacyDoc.includes('Grown-ups still says stored postcards can be included in iCloud or computer backups. That note follows the files on the device: it shows whenever any reef file other than a readable reef record is there')

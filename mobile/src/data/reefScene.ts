@@ -12,6 +12,7 @@ import type { ReefSnapshot } from './reefSnapshot'
 import { reefSceneKey } from './storageKeys'
 
 export { keptReef, matchesReefSource, reefSlotIndexes, slotPostcard } from './reefSceneRecord'
+export { isReefPicture } from './reefPostcardRecord'
 export type { ReefFriend, ReefSlot, ReefSlots, ReefSource } from './reefSceneRecord'
 export type { ReefFolder } from './nativeStorage'
 
@@ -28,27 +29,53 @@ export async function readReefFriend(source: ReefSource, readDrawing: (id: strin
     resolveReefArchive(source, await previousWorkStorage.listSessionIdsInQueue(), previousWorkStorage.readSessionInQueue, reefSource))
 }
 
+/**
+ * Notices a visit has shown (#248): that a drawing left, or that it changed. A visit never writes the scene, so they are held
+ * here for this run, keyed by the friend they belong to, and the next reef save (a send, update, swap or removal) stores them
+ * with the scene. After a relaunch an unsaved notice can show once more.
+ */
+const heldNotices = new Map<string, string>()
+const noticeKey = (friend: ReefFriend) => JSON.stringify([friend.sessionId, friend.createdAt, friend.updatedAt, friend.revision, friend.recoveryKey ?? null])
+
+function withHeldNotices(scene: Scene): Scene {
+  if (scene.unreadable || !heldNotices.size) return scene
+  const noticed = (friend: ReefFriend | null) => {
+    const notice = friend ? heldNotices.get(noticeKey(friend)) : undefined
+    return friend && notice !== undefined && friend.noticed !== notice ? { ...friend, noticed: notice } : friend
+  }
+  return { ...scene, slots: [noticed(scene.slots[0]), noticed(scene.slots[1])] }
+}
+
+/**
+ * The reef as every screen shows it and every save starts from (#248): the stored scene, its hidden places reconciled in
+ * memory, and this run's notices. Reading never writes. Run in the library queue.
+ */
+async function readSceneInQueue(): Promise<Scene> {
+  const raw = await readLocalSettingInQueue(reefSceneKey)
+  const stored = parseScene(raw)
+  if (!stored.slots.some((friend) => friend?.recoveryKey)) return withHeldNotices(stored)
+  try {
+    const { record, slots, paper, damaged, orphaned, unknown } = await previousWorkStorage.reconcileReefInQueue(() => readLocalSettingInQueue(reefSceneKey))
+    const scene = parseScene(record)
+    if (scene.unreadable) return scene
+    // A damaged recovery copy makes only its own slot unknown, not the whole reef (#248). A postcard whose drawing is gone
+    // keeps its place until a grown-up removes it.
+    return withHeldNotices({
+      slots, ...(paper && { paper }), ...(damaged.length && { damagedRecovery: damaged }), ...(orphaned.length && { orphanedRecovery: orphaned }),
+      ...(unknown.length && { unknownRecovery: unknown }),
+    })
+  } catch {
+    // Reconciliation couldn't run (#248). A readable reef stays readable: only its hidden places are unknown.
+    const unknown = stored.slots.flatMap((friend) => friend?.recoveryKey ? [friend.recoveryKey] : [])
+    return withHeldNotices({ ...stored, damagedRecovery: unknown })
+  }
+}
+
 export async function readReefScene(): Promise<Scene> {
   try {
     const scene = parseScene(await readLocalSetting(reefSceneKey))
-    if (!scene.slots.some((friend) => friend?.recoveryKey)) return scene
-    return await previousWorkStorage.queuePreviousWorkWrite(async () => {
-      try {
-        const { damaged, orphaned, unknown } = await previousWorkStorage.reconcileReefInQueue()
-        const reconciled = parseScene(await readLocalSettingInQueue(reefSceneKey))
-        // A damaged recovery copy makes only its own slot unknown, not the whole reef (#248). A postcard whose drawing is gone
-        // keeps its place until a grown-up removes it.
-        return {
-          ...reconciled, ...(damaged.length && { damagedRecovery: damaged }), ...(orphaned.length && { orphanedRecovery: orphaned }),
-          ...(unknown.length && { unknownRecovery: unknown }),
-        }
-      } catch {
-        // Reconciliation couldn't run (#248). A readable reef stays readable: only its hidden places are unknown.
-        const stored = parseScene(await readLocalSettingInQueue(reefSceneKey))
-        const unknown = stored.slots.flatMap((friend) => friend?.recoveryKey ? [friend.recoveryKey] : [])
-        return { ...stored, ...(unknown.length && { damagedRecovery: unknown }) }
-      }
-    })
+    if (!scene.slots.some((friend) => friend?.recoveryKey)) return withHeldNotices(scene)
+    return await previousWorkStorage.queuePreviousWorkWrite(readSceneInQueue)
   } catch {
     return { slots: emptySlots, unreadable: true }
   }
@@ -127,19 +154,20 @@ export async function postcardsOutsideReef(scene: Scene, reefOn: boolean, readDr
 }
 
 /**
- * Whether this device holds reef pictures, whatever this build's flags (#248), for Grown-ups' backup note. It reads only
- * the reef folder: any file besides its scene, or a scene this build can't read. Opening Grown-ups never reconciles or writes.
+ * What this device holds in the reef folder, whatever this build's flags (#248), for Grown-ups' backup note: 'pictures', 'files'
+ * (anything besides PNGs, or a scene this build can't read) or false. It reads only the reef folder. Opening Grown-ups never
+ * reconciles or writes.
  */
 export function hasStoredPostcards() {
   return reefFilesOnDevice()
 }
 
-/** What the reef folder holds, for Recently Deleted's leftover pictures (#248). Read only. */
+/** What the reef folder holds, for Recently Deleted's leftover files (#248). Read only. */
 export function readReefFolder(): Promise<ReefFolder> {
   return previousWorkStorage.queuePreviousWorkWrite(readReefFolderInQueue).catch(() => ({ state: 'unknown' as const }))
 }
 
-/** Remove leftover pictures: a grown-up's removal of exactly the files listed (#248). */
+/** Remove leftover files: a grown-up's removal of exactly the entries listed (#248). */
 export function removeReefLeftovers(listed: readonly string[], isCurrent: OperationGuard) {
   return previousWorkStorage.queuePreviousWorkWrite(async () => isCurrent() && removeReefLeftoversInQueue(listed, isCurrent))
 }
@@ -156,7 +184,8 @@ export function changeReefPostcard(
 ) {
   return previousWorkStorage.queuePreviousWorkWrite(async () => {
     if (!isCurrent() || expected.unreadable) return false
-    const scene = parseScene(await readLocalSettingInQueue(reefSceneKey))
+    // The same reconciled view the screen showed: this save stores it, with the change (#248).
+    const scene = await readSceneInQueue()
     if (scene.unreadable || !sameReefSlots(scene.slots, expected.slots) || !sameReefPaper(scene.paper, expected.paper)) return false
     const paper = scene.paper ?? emptyReefPaper
     const slots: [ReefFriend | null, ReefFriend | null] = [...scene.slots]
@@ -227,7 +256,7 @@ export function saveReefSlot(
     if (!isCurrent()) return false
     const saved = await previousWorkStorage.readSessionInQueue(drawing.sessionId)
     if (!saved || drawingSignature(saved) !== drawingSignature(drawing)) return false
-    const stored = parseScene(await readLocalSettingInQueue(reefSceneKey))
+    const stored = await readSceneInQueue()
     const { slots, paper } = stored
     const source = reefSource(saved)
     const other = slots[1 - slot]
@@ -240,14 +269,33 @@ export function saveReefSlot(
   })
 }
 
-/** Acknowledge the displayed change once, across visits. This never changes the approved appearance. */
+/**
+ * Acknowledge the displayed change once (#248). A visit never writes the scene: the notices are held for this run and saved
+ * with the next reef save. This never changes the approved appearance.
+ */
 export function saveReefNotices(expected: ReefSlots, next: ReefSlots, isCurrent: OperationGuard) {
   return previousWorkStorage.queuePreviousWorkWrite(async () => {
     if (!isCurrent()) return false
-    const stored = parseScene(await readLocalSettingInQueue(reefSceneKey))
-    return !keptReef(stored) && sameReefSlots(stored.slots, expected) && writeScene(next, isCurrent, keepPostcards(stored.slots, next, stored.paper))
+    const scene = await readSceneInQueue()
+    if (keptReef(scene) || scene.unreadable || !sameReefSlots(scene.slots, expected)) return false
+    heldNotices.clear()
+    for (const friend of next) if (friend?.noticed !== undefined) heldNotices.set(noticeKey(friend), friend.noticed)
+    return true
   }).catch((error: unknown) => {
     if (!isRecordReadError(error)) throw error
     return false
   })
+}
+
+/**
+ * Keep the old one: the child's own choice, so this run's held notices are saved with the scene now and the change isn't
+ * offered again after a relaunch (#248). Nothing else about the reef changes.
+ */
+export function saveHeldReefNotices(expected: Scene, isCurrent: OperationGuard) {
+  return previousWorkStorage.queuePreviousWorkWrite(async () => {
+    if (!isCurrent() || expected.unreadable) return false
+    const scene = await readSceneInQueue()
+    if (keptReef(scene) || scene.unreadable || !sameReefSlots(scene.slots, expected.slots) || !sameReefPaper(scene.paper, expected.paper)) return false
+    return writeScene(scene.slots, isCurrent, scene.paper)
+  }).catch(() => false)
 }

@@ -91,9 +91,9 @@ public final class TraceBuddyPaperReviewModule: Module {
       return try TraceBuddyPostcardFile.postcardURL(reference, in: TraceBuddyPostcardFile.directory()).absoluteString
     }.runOnQueue(postcardQueue)
 
-    // Only a grown-up's removal deletes reef files, and only the exact files it names (#248).
-    AsyncFunction("removeReefFiles") { (record: String?, names: [String]) throws in
-      try TraceBuddyPostcardFile.remove(names, in: TraceBuddyPostcardFile.directory(), record: record)
+    // Only a grown-up's removal deletes reef files, and only the exact entries it names, after every check (#248).
+    AsyncFunction("removeReefFiles") { (request: String) throws in
+      try TraceBuddyPostcardFile.remove(TraceBuddyPostcardFile.Removal(request), in: TraceBuddyPostcardFile.directory())
     }.runOnQueue(postcardQueue)
 
     AsyncFunction("writePostcardScene") { [weak self] (record: String, requestId: String?) throws -> String in

@@ -6,7 +6,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { blankPictureId } from '../../data/blankPage'
 import { readDrawing } from '../../data/drawingLibrary'
 import { isRecordReadError, libraryClearCount } from '../../data/previousWork'
-import { changeReefPostcard, matchesReefSource, readReefFriend, readReefScene, reefSlotIndexes, reefSource, sameReefFriend, sameReefPaper, sameReefSlots, saveReefNotices, saveReefSlot, slotPostcard } from '../../data/reefScene'
+import { changeReefPostcard, keptReef, matchesReefSource, readReefFriend, readReefScene, reefSlotIndexes, reefSource, sameReefFriend, sameReefPaper, sameReefSlots, saveHeldReefNotices, saveReefNotices, saveReefSlot, slotPostcard } from '../../data/reefScene'
 import type { ReefFriend, ReefSlot, ReefSlots } from '../../data/reefScene'
 import type { ReefPaper, ReefPostcard } from '../../data/reefPostcardRecord'
 import type { Scene } from '../../data/reefSceneRecord'
@@ -39,6 +39,8 @@ type Proposal = {
 }
 type ReefView =
   | { kind: 'loading' | 'error' }
+  // A scene this build never replaces (#248): from a newer TraceBuddy, or damaged. Trying again can't change it.
+  | { kind: 'kept'; newer: boolean }
   | {
     kind: 'scene'; drawings: ReefSlots<ReefAppearance>; occupied: readonly [boolean, boolean]
     deleted?: boolean; edited?: boolean; updateFailed?: boolean; offerChanged?: boolean; tooLarge?: boolean
@@ -126,9 +128,10 @@ export default function ReefScreen() {
     }
 
     async function load() {
-      const { slots: stored, paper, unreadable, damagedRecovery } = await readReefScene()
+      const found = await readReefScene()
+      const { slots: stored, paper, unreadable, damagedRecovery } = found
       if (!mayShowScene()) return
-      if (unreadable) return setView({ kind: 'error' })
+      if (unreadable) return setView(keptReef(found) ? { kind: 'kept', newer: Boolean(found.newer) } : { kind: 'error' })
       const [first, second] = await Promise.all([readFriend(stored[0], isCurrent), readFriend(stored[1], isCurrent)])
       if (!mayShowScene()) return
       const friends = [first, second] as const
@@ -139,7 +142,12 @@ export default function ReefScreen() {
       const occupied: [boolean, boolean] = [Boolean(paper?.postcards[0]), Boolean(paper?.postcards[1])]
       let deleted = false
       let edited = false
-      let noticesChanged = false
+      // What this visit notes, per place. A visit never writes the scene (#248): saveReefNotices holds them for this run.
+      const notices: [string | undefined, string | undefined] = [undefined, undefined]
+      const noticed = (slots: ReefSlots): ReefSlots => [
+        slots[0] && notices[0] !== undefined ? { ...slots[0], noticed: notices[0] } : slots[0],
+        slots[1] && notices[1] !== undefined ? { ...slots[1], noticed: notices[1] } : slots[1],
+      ]
       let edit: { source: ReefVisitSource; prepared: PreparedReefAppearance } | undefined
 
       for (const slot of reefSlotIndexes) {
@@ -165,7 +173,8 @@ export default function ReefScreen() {
         if (!occupied[slot]) {
           if (friend.noticed !== 'deleted') {
             hydrated[slot] = { ...friend, noticed: 'deleted' }
-            noticesChanged = deleted = true
+            notices[slot] = 'deleted'
+            deleted = true
           }
           continue
         }
@@ -189,16 +198,16 @@ export default function ReefScreen() {
         if (prepared.kind === 'ready') edit = { source: { ...reefSource(drawing), clearCount }, prepared }
         else edited = true
         hydrated[slot] = { ...hydrated[slot]!, noticed: revision.revision }
-        noticesChanged = true
+        notices[slot] = revision.revision
       }
 
       if (!mayShowScene()) return
       let expected = stored
-      if (noticesChanged) {
-        // If settings are unavailable, keep the reef usable and try the notice on the next visit.
-        const noticed = await saveReefNotices(stored, hydrated, isCurrent).catch(() => false)
+      if (notices.some((notice) => notice !== undefined)) {
+        // If the reef changed meanwhile, keep it usable and try the notice on the next visit.
+        const held = await saveReefNotices(stored, noticed(stored), isCurrent).catch(() => false)
         if (!mayShowScene()) return
-        if (noticed) expected = hydrated
+        if (held) expected = noticed(stored)
         else { deleted = false; edited = false; edit = undefined }
       }
       const scene = { kind: 'scene', drawings, cards, occupied, deleted, edited, expected: { slots: expected, paper } } as const
@@ -247,9 +256,10 @@ export default function ReefScreen() {
         const revision = reefSource(drawing, friend.sessionId).revision
         if (expected[action.slot]?.noticed !== revision) {
           hydrated[action.slot] = { ...hydrated[action.slot]!, noticed: revision }
-          const noticed = await saveReefNotices(expected, hydrated, offerIsCurrent).catch(() => false)
+          notices[action.slot] = revision
+          const held = await saveReefNotices(expected, noticed(stored), offerIsCurrent).catch(() => false)
           if (!mayShowScene() || !offerIsCurrent()) return
-          if (noticed) expected = hydrated
+          if (held) expected = noticed(stored)
         }
       }
       const proposal = { source, appearance, expected, paper, action }
@@ -334,6 +344,15 @@ export default function ReefScreen() {
               <ActivityIndicator color={theme.colors.ink} />
               <Text tone="muted">Opening the reef…</Text>
             </View>
+          ) : view.kind === 'kept' ? (
+            <View style={styles.state}>
+              <Text variant="heading" accessibilityLiveRegion="polite" style={styles.center}>
+                {view.newer ? 'The reef is from a newer TraceBuddy' : 'The reef record can’t be read'}
+              </Text>
+              {/* The same guidance as Recently Deleted: trying again can't change a kept scene (#248). */}
+              <Text tone="muted" style={styles.center}>This version of TraceBuddy keeps it as it is. Clear all local work in Grown-ups removes it.</Text>
+              <Button label="Go back" variant="quiet" onPress={leave} />
+            </View>
           ) : view.kind === 'error' ? (
             <View style={styles.state}>
               <Text variant="heading" accessibilityLiveRegion="polite" style={styles.center}>The reef couldn’t open</Text>
@@ -407,6 +426,8 @@ export default function ReefScreen() {
                   {proposal.action.kind === 'update' && <Button label="Keep the old one" variant="secondary" onPress={() => {
                     request.current = undefined
                     setView({ ...view, proposal: undefined })
+                    // The child's choice: its notice is saved now, so the change isn't offered again after a relaunch (#248).
+                    void saveHeldReefNotices({ slots: proposal.expected, paper: proposal.paper }, () => navigation.isFocused())
                   }} />}
                   <Button label="Cancel" variant="quiet" onPress={leave} />
                 </>

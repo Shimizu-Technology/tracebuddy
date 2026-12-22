@@ -14,14 +14,16 @@ export const privacyNotes = {
   clearAll: 'Clear all removes TraceBuddy’s drawings, photos, settings and Recently Deleted on this device, with two limits. If the device won’t erase some repair files (the files TraceBuddy uses to bring drawings back and finish interrupted changes), TraceBuddy moves them out of reach, tells you, and tries again each time it opens. If some photo previews can’t be cleared, TraceBuddy tells you; deleting the app removes them.',
   reef: 'The reef stays on this device. Approved paper pictures in the reef can be included in iCloud or computer backups. Clear all empties the reef too.',
   storedPostcards: 'Paper pictures from the reef are still on this device, and they can be included in iCloud or computer backups. A grown-up can find them in Recently Deleted, and Clear all removes them.',
+  storedReefFiles: 'Reef files, which can include paper pictures, are still on this device, and they can be included in iCloud or computer backups. A grown-up can find them in Recently Deleted, and Clear all removes them.',
   paper: 'The reef keeps just the page a grown-up approves. Postcards made in the reef go to Recently Deleted when removed. Drawing backups leave reef postcards out.',
 } as const
 
 /**
- * `paper` means paper review can actually open on this device, not only that its flag is on. `postcards` means the
- * device holds reef postcards, so a build with the reef off still says they can be in device backups (#248).
+ * `paper` means paper review can actually open on this device, not only that its flag is on. `postcards` says what the reef
+ * folder holds, so a build with the reef off still says it can be in device backups (#248): 'pictures' when it is only PNGs,
+ * 'files' when anything else is there too.
  */
-export function grownUpPrivacyNotes({ reef, paper, postcards = false }: { reef: boolean; paper: boolean; postcards?: boolean }): string[] {
+export function grownUpPrivacyNotes({ reef, paper, postcards = false }: { reef: boolean; paper: boolean; postcards?: false | 'pictures' | 'files' }): string[] {
   return [
     privacyNotes.device,
     privacyNotes.recentlyDeleted,
@@ -30,7 +32,7 @@ export function grownUpPrivacyNotes({ reef, paper, postcards = false }: { reef: 
     privacyNotes.lessons,
     privacyNotes.copies,
     privacyNotes.clearAll,
-    ...(reef ? [privacyNotes.reef] : postcards ? [privacyNotes.storedPostcards] : []),
+    ...(reef ? [privacyNotes.reef] : postcards === 'files' ? [privacyNotes.storedReefFiles] : postcards ? [privacyNotes.storedPostcards] : []),
     ...(reef && paper ? [privacyNotes.paper] : []),
   ]
 }

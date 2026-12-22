@@ -18,8 +18,11 @@ declare class TraceBuddyPaperReviewModule extends NativeModule<{ onPaperReviewEn
   encodePostcard(requestId: string, revision: number, preview: string): Promise<unknown>;
   readPostcardScene(): Promise<string>;
   readPostcardURL(id: string, checksum: string): Promise<string>;
-  /** Removes exactly `names` from the reef folder, for a grown-up's removal only (#248). `record`: the scene JS read, or null. */
-  removeReefFiles(record: string | null, names: string[]): Promise<void>;
+  /**
+   * Removes exactly `names` from the reef folder, for a grown-up's removal only (#248). `request` is JSON
+   * `{ scene, setting, keep, names }`: see removeReefFiles in nativeStorage.ts.
+   */
+  removeReefFiles(request: string): Promise<void>;
   writePostcardScene(record: string, requestId: string | null): Promise<'saved' | 'revoked' | 'full'>;
   loadSynthetic(requestId: string): Promise<unknown>;
   setCrop(requestId: string, revision: number, quad: number[]): Promise<unknown>;

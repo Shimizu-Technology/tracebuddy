@@ -22,9 +22,10 @@ import {
 import { createPracticeSessionId, drawingImageFolders, drawingImagePath, rebasePracticeImageUri } from './practiceSource'
 import { createPreviousWorkStorage } from './previousWork'
 import type { DeletedPhotoFiles } from './recentlyDeleted'
-import { postcardFileOwner, PostcardSpaceError } from './reefPostcardRecord'
+import { isReefPicture, postcardFileOwner, PostcardSpaceError, reefFileKind } from './reefPostcardRecord'
 import { createReefScenePersistence, isFilePointer } from './reefScenePersistence'
 import { isDamagedLegacyReef, parseScene, referencedPostcards } from './reefSceneRecord'
+import type { Scene } from './reefSceneRecord'
 import { localSettingKeys, pendingRestoreReceiptKey, reefSceneKey } from './storageKeys'
 import type { LocalSettingKey } from './storageKeys'
 
@@ -307,65 +308,92 @@ const reefSceneStorage = createReefScenePersistence(AsyncStorage, reefSceneKey, 
 })
 
 /**
+ * Every source TraceBuddy reads to decide which reef files are named (#248): the scene file's exact bytes and the reef
+ * setting's (a pointer, an inline scene, or null when absent). Native gets both with every removal and refuses if either changed.
+ */
+export type ReefSources = { scene: string | null; setting: string | null }
+
+/**
  * What the reef folder holds, read only (#248). Nothing in TraceBuddy deletes a reef file on its own: startup, visits,
- * reconciliation and retries only read and report. 'kept': a scene this build can't read (newer, damaged), or a setting it
- * doesn't own, so only Clear all removes the folder. 'unknown': a read failed, and a later try can fix it. 'readable':
- * `record` is the scene in force (null when no reef pointer is set), and `leftovers` every entry it doesn't name: a
- * postcard picture or sidecar it no longer lists, a file that matches no postcard name (`.png.tmp`, anything else), what
- * a failed or interrupted removal left, and files restored without a pointer. `scene.json` itself is never a leftover.
+ * reconciliation and retries only read and report.
+ *
+ * - 'unknown': a read failed, and a later try can fix it.
+ * - 'kept': a source this build can't read (a newer or damaged scene, a setting it can't read, or a pointer whose scene is
+ *   gone), so TraceBuddy can't tell what the reef names. Nothing goes one by one; only Clear all removes the folder.
+ * - 'readable': `keep` is every postcard any source names: the scene in force, the scene file even without a pointer, and an
+ *   inline scene in the setting. `leftovers` is every entry none of them names that the strict name rules recognise (a postcard
+ *   picture or sidecar, or what an interrupted scene write left), which Remove leftover files may delete. `kept` is every
+ *   other entry: a name the rules don't recognise, or a picture only a scene file not in force names. Clear all removes those.
+ *   `scene.json` itself is never listed.
  */
 export type ReefFolder =
-  | { state: 'kept' | 'unknown' }
-  | { state: 'readable'; record: string | null; leftovers: string[] }
+  | { state: 'unknown' }
+  | { state: 'kept'; kept: string[] }
+  | { state: 'readable'; sources: ReefSources; keep: string[]; leftovers: string[]; kept: string[] }
 
 export async function readReefFolderInQueue(): Promise<ReefFolder> {
-  if (Platform.OS !== 'ios' || !postcardFolder) return { state: 'readable', record: null, leftovers: [] }
-  let marker: string | null
+  if (Platform.OS !== 'ios' || !postcardFolder) return { state: 'readable', sources: { scene: null, setting: null }, keep: [], leftovers: [], kept: [] }
+  let setting: string | null
   let names: string[]
-  let raw: string | null
+  let scene: string | null
   try {
-    marker = await AsyncStorage.getItem(reefSceneKey)
+    setting = await AsyncStorage.getItem(reefSceneKey)
     names = await reefFolderNames()
-    raw = names.length ? await existingPostcardScene() : null
+    scene = names.length ? await existingPostcardScene() : null
   } catch {
     return { state: 'unknown' }
   }
-  const others = names.filter((name) => name !== 'scene.json')
-  const scene = raw === null ? undefined : parseScene(raw, true)
-  if (scene?.unreadable) return { state: 'kept' }
-  if (isFilePointer(marker)) {
-    if (!scene) return names.length ? { state: 'kept' } : { state: 'readable', record: null, leftovers: [] }
-    const named = new Set(referencedPostcards(scene).map(({ id }) => id))
-    return { state: 'readable', record: raw, leftovers: others.filter((name) => !named.has(postcardFileOwner(name) ?? '')) }
+  const entries = names.filter((name) => name !== 'scene.json')
+  const pointer = isFilePointer(setting)
+  const fileScene = scene === null ? undefined : parseScene(scene, true)
+  const settingScene = setting === null || pointer ? undefined : parseScene(setting)
+  if (fileScene?.unreadable || settingScene?.unreadable || (pointer && scene === null)) {
+    return entries.length || scene !== null ? { state: 'kept', kept: entries } : { state: 'readable', sources: { scene, setting }, keep: [], leftovers: [], kept: [] }
   }
-  // No pointer: the setting is the whole scene, and every file here is left over, unless the setting belongs to a newer or
-  // damaged reef that may own them.
-  if (marker !== null && parseScene(marker).unreadable) return others.length ? { state: 'kept' } : { state: 'readable', record: null, leftovers: [] }
-  return { state: 'readable', record: null, leftovers: others }
+  const ids = (found: Scene | undefined) => found ? referencedPostcards(found).map(({ id }) => id) : []
+  // What the screens show: the scene in force. The other source can still name a file, and then it isn't a leftover.
+  const shown = new Set(ids(pointer ? fileScene : settingScene))
+  const keep = new Set([...ids(fileScene), ...ids(settingScene)])
+  const leftovers: string[] = []
+  const kept: string[] = []
+  for (const name of entries) {
+    const owner = postcardFileOwner(name)
+    if (owner !== undefined && keep.has(owner)) {
+      if (!shown.has(owner)) kept.push(name)
+    } else if (reefFileKind(name)) leftovers.push(name)
+    else kept.push(name)
+  }
+  return { state: 'readable', sources: { scene, setting }, keep: [...keep], leftovers, kept }
 }
 
-async function removeReefFiles(record: string | null, names: string[]) {
+/**
+ * Native removes exactly `names`, after checking the sources are still exactly these bytes, that every postcard they name is in
+ * `keep`, that no name belongs to a postcard in `keep` or one mentioned anywhere in either source, and that every name is one
+ * the strict rules recognise (#248). If any check fails, nothing is removed.
+ */
+async function removeReefFiles(folder: Extract<ReefFolder, { state: 'readable' }>, names: string[]) {
   if (!names.length) return
   const native = paperReviewModule
   if (!native?.removeReefFiles) throw new Error('Postcard storage is unavailable')
-  await native.removeReefFiles(record, names)
+  await native.removeReefFiles(JSON.stringify({ ...folder.sources, keep: folder.keep, names }))
 }
 
 /**
  * Remove postcard for good, after the scene that no longer names it is saved (#248): that postcard's picture and every
  * sidecar it owns (`<id>.png`, `<id>.<x>.png`, by the shared strict name table), nothing else. If a file stays, it shows as
- * a leftover with Remove leftover pictures. Nothing retries on its own. Run in the library queue.
+ * a leftover with Remove leftover files. Nothing retries on its own. Run in the library queue.
  */
 export async function removePostcardFilesInQueue(id: string) {
   const folder = await readReefFolderInQueue()
-  if (folder.state !== 'readable' || folder.record === null) return
-  await removeReefFiles(folder.record, folder.leftovers.filter((name) => postcardFileOwner(name) === id)).catch(() => undefined)
+  if (folder.state !== 'readable') return
+  await removeReefFiles(folder, folder.leftovers.filter((name) => postcardFileOwner(name) === id)).catch(() => undefined)
 }
 
 /**
- * Remove leftover pictures: exactly the files the grown-up was shown, and only those still left over now (#248). Returns
- * false when the folder changed, so the list is read again, or when the grown-up's approval ended while the folder was read
- * (the app went to the background or the screen lost focus): nothing is removed then. Run in the library queue.
+ * Remove leftover files: exactly the entries the grown-up was shown, directories included, and only those still left over
+ * now (#248). Returns false when the folder changed, so the list is read again, or when the grown-up's approval ended while
+ * the folder was read (the app went to the background or the screen lost focus): nothing is removed then. Run in the
+ * library queue.
  */
 export async function removeReefLeftoversInQueue(listed: readonly string[], isCurrent: () => boolean) {
   const folder = await readReefFolderInQueue()
@@ -373,24 +401,27 @@ export async function removeReefLeftoversInQueue(listed: readonly string[], isCu
   const now = new Set(folder.leftovers)
   if (listed.length !== now.size || listed.some((name) => !now.has(name))) return false
   if (!isCurrent()) return false
-  await removeReefFiles(folder.record, [...listed])
+  await removeReefFiles(folder, [...listed])
   return true
 }
 
 /**
- * Whether the reef folder holds anything a device backup can include (#248): any file besides its scene, or a scene this
- * build can't read. Strictly read-only: it reads only the folder, never the settings pointer, and never reconciles or writes.
- * A failed read counts as yes.
+ * What the reef folder holds that a device backup can include (#248), for Grown-ups' note: 'pictures' when every entry
+ * besides the scene is a PNG, 'files' when anything else is there or the scene can't be read, and false for nothing (or
+ * only a readable scene). Strictly read-only: it reads only the folder, never the settings pointer, and never reconciles or
+ * writes. A failed read counts as 'files'.
  */
-export async function reefFilesOnDevice() {
+export async function reefFilesOnDevice(): Promise<false | 'pictures' | 'files'> {
   if (Platform.OS !== 'ios' || !postcardFolder) return false
   try {
     const names = await reefFolderNames()
-    if (names.some((name) => name !== 'scene.json')) return true
+    const entries = names.filter((name) => name !== 'scene.json')
+    if (entries.some((name) => !isReefPicture(name))) return 'files'
     const raw = names.length ? await existingPostcardScene() : null
-    return raw !== null && parseScene(raw, true).unreadable === true
+    if (raw !== null && parseScene(raw, true).unreadable === true) return 'files'
+    return entries.length ? 'pictures' : false
   } catch {
-    return true
+    return 'files'
   }
 }
 

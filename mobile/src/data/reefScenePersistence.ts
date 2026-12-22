@@ -32,7 +32,7 @@ export const isFilePointer = (setting: string | null) => setting === postcardSce
  * Its initial file contains only the prior vector scene. A restart before the guard
  * lands still reads the old setting. Once it lands, the atomic file is authoritative.
  *
- * Nothing here deletes a reef file (#248). Only a grown-up's Remove postcard for good, Remove leftover pictures and Clear
+ * Nothing here deletes a reef file (#248). Only a grown-up's Remove postcard for good, Remove leftover files and Clear
  * all do, and each names the exact files.
  */
 export function createReefScenePersistence(settings: Setting, key: string, file: PostcardFile) {
@@ -55,19 +55,14 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
     return scene.unreadable && !scene.newer && !scene.damaged ? damagedPostcardScene : raw
   }
 
+  /**
+   * Only reads (#248). A crash before recording or after resolving a removal can leave only its fence (the removal pointer);
+   * the next save clears it, never a read.
+   */
   async function readSnapshot(): Promise<ReefSceneSnapshot> {
     const setting = await settings.getItem(key)
     if (!isFilePointer(setting)) return { record: setting, setting }
-    const record = await readPointedScene()
-    if (setting === postcardRemovalPointer) {
-      const scene = parseScene(record)
-      // A crash before recording or after resolving the intent can leave only the fence.
-      if (!scene.unreadable && !scene.slots.some((friend) => friend?.removing)) {
-        const cleared = await settings.setItem(key, postcardScenePointer).then(() => true, () => false)
-        if (cleared) return { record, setting: postcardScenePointer }
-      }
-    }
-    return { record, setting }
+    return { record: await readPointedScene(), setting }
   }
 
   /**

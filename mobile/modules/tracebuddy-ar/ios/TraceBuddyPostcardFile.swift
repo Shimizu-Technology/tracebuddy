@@ -132,19 +132,24 @@ enum TraceBuddyPostcardFile {
     if incoming != nil, total > maxPostcardBytes { return .full }
 
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    var staging = directory.appendingPathComponent(".staging", isDirectory: true)
+    // Every write names its own staging folder and finished scene (#248). It removes only what it created, never another
+    // write's: a `.staging` or `scene.ready` already here (main's names, or one an interrupted write left) stays, and Recently
+    // Deleted lists it as a leftover file.
+    let token = UUID().uuidString
+    var staging = directory.appendingPathComponent(".staging-" + token, isDirectory: true)
     let sceneStage = staging.appendingPathComponent("scene.json")
     let imageStage = staging.appendingPathComponent("postcard.png")
-    let readyScene = directory.appendingPathComponent("scene.ready")
+    let readyScene = directory.appendingPathComponent("scene." + token + ".ready")
     let scene = directory.appendingPathComponent("scene.json")
+    var created: [URL] = []
     var unpublishedImage: URL?
     defer {
-      try? removeIfPresent(staging)
-      try? removeIfPresent(readyScene)
+      for url in created { try? removeIfPresent(url) }
       if let unpublishedImage { try? removeIfPresent(unpublishedImage) }
     }
-    try removeIfPresent(staging)
+    // Fails if the name is somehow taken: nothing already here is ever replaced.
     try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+    created.append(staging)
     var protection = URLResourceValues()
     protection.isExcludedFromBackup = true
     try staging.setResourceValues(protection)
@@ -168,6 +173,8 @@ enum TraceBuddyPostcardFile {
     guard isCurrent() else { return .revoked }
     // The completed record leaves staging before its PNG. The previous scene
     // remains authoritative until both files are ready and approval is current.
+    guard !FileManager.default.fileExists(atPath: readyScene.path) else { throw CocoaError(.fileWriteFileExists) }
+    created.append(readyScene)
     try publish(sceneStage, to: readyScene)
     try verifyBackup(readyScene)
     if let target {
@@ -183,26 +190,116 @@ enum TraceBuddyPostcardFile {
     return .saved
   }
 
-  /// Removes exactly the files a grown-up's removal names (#248). Nothing in TraceBuddy deletes reef files on its own:
-  /// this runs only for Remove postcard for good and Remove leftover pictures (Clear all removes the whole folder).
-  /// `record` is the scene JS read, or nil when no scene is in force (no reef pointer). With a record, `scene.json` must
-  /// still be exactly those bytes, and no name may belong to a postcard it names. Every name must be a plain entry of
-  /// this folder other than `scene.json`. If any check fails, nothing is removed.
-  static func remove(_ names: [String], in directory: URL, record: String?) throws {
-    var named = Set<String>()
-    if let record {
-      let bytes = Data(record.utf8)
-      let scene = directory.appendingPathComponent("scene.json")
-      guard bytes.count <= maxSceneBytes, try size(scene) <= maxSceneBytes, try Data(contentsOf: scene) == bytes else { throw missing }
-      named = Set(try references(bytes).map(\.id))
+  /// What a grown-up's removal is checked against (#248): every source JS read to decide which postcards the reef names.
+  /// `scene` is the scene file's exact bytes, or nil for "there is none", which is checked too. `setting` is the reef setting's
+  /// exact bytes (a pointer, an inline scene, or nil when absent): native can't open it, so JS reads it in the same library
+  /// queue turn and native checks what it names. `keep` is every postcard JS found named.
+  struct Removal {
+    let scene: String?
+    let setting: String?
+    let keep: Set<String>
+    let names: [String]
+
+    /// Decodes JSON `{ scene, setting, keep, names }`. Every key must be there, with nothing else: there is no way to skip a check.
+    init(_ json: String) throws {
+      guard let object = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
+            Set(object.keys) == ["scene", "setting", "keep", "names"],
+            let keep = object["keep"] as? [String], let names = object["names"] as? [String] else { throw missing }
+      func text(_ key: String) throws -> String? {
+        if object[key] is NSNull { return nil }
+        guard let value = object[key] as? String else { throw missing }
+        return value
+      }
+      scene = try text("scene")
+      setting = try text("setting")
+      self.keep = Set(keep)
+      self.names = names
     }
-    guard names.allSatisfy({ plainEntry($0) && owner(of: $0).map { !named.contains($0) } != false }) else { throw missing }
-    for name in names { try removeIfPresent(directory.appendingPathComponent(name)) }
+  }
+
+  /// The reef setting's two pointer values (reefScenePersistence.ts): the scene is in the file.
+  private static let pointers: Set<String> = [#"{"version":5,"paperFile":true}"#, #"{"version":7,"paperFile":true}"#]
+
+  /// Removes exactly the entries a grown-up's removal names (#248). Nothing in TraceBuddy deletes reef files on its own: this
+  /// runs only for Remove postcard for good and Remove leftover files (Clear all removes the whole folder). Refused, with
+  /// nothing removed, unless: `scene.json` is exactly `removal.scene` (absent when that is nil); a pointer setting has its
+  /// scene; every postcard either source names is in `keep`; and every name is a plain entry the strict rules recognise
+  /// (`kind(of:)`) whose postcard is neither in `keep` nor mentioned anywhere in either source, at any depth.
+  static func remove(_ removal: Removal, in directory: URL) throws {
+    let sceneURL = directory.appendingPathComponent("scene.json")
+    let onDisk: Data?
+    if FileManager.default.fileExists(atPath: sceneURL.path) {
+      guard try size(sceneURL) <= maxSceneBytes else { throw missing }
+      onDisk = try Data(contentsOf: sceneURL)
+    } else {
+      onDisk = nil
+    }
+    guard onDisk == removal.scene.map({ Data($0.utf8) }) else { throw missing }
+    var named = Set<String>()
+    var mentioned = Set<String>()
+    if let scene = removal.scene {
+      let bytes = Data(scene.utf8)
+      named.formUnion(try references(bytes).map(\.id))
+      mentioned.formUnion(try uuids(in: bytes))
+    }
+    if let setting = removal.setting {
+      if pointers.contains(setting) {
+        guard removal.scene != nil else { throw missing }
+      } else {
+        let bytes = Data(setting.utf8)
+        guard bytes.count <= maxSceneBytes else { throw missing }
+        named.formUnion(try references(bytes).map(\.id))
+        mentioned.formUnion(try uuids(in: bytes))
+      }
+    }
+    guard named.isSubset(of: removal.keep) else { throw missing }
+    let allowed = removal.names.allSatisfy { name in
+      guard plainEntry(name), kind(of: name) != nil else { return false }
+      guard let id = owner(of: name) else { return true }
+      return !removal.keep.contains(id) && !mentioned.contains(id)
+    }
+    guard allowed else { throw missing }
+    for name in removal.names { try removeIfPresent(directory.appendingPathComponent(name)) }
+  }
+
+  /// Every UUID in any string of a JSON record, keys included, upper-cased: a postcard named anywhere, even where no reader looks.
+  private static func uuids(in record: Data) throws -> Set<String> {
+    let pattern = try NSRegularExpression(pattern: "[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+    var found = Set<String>()
+    func visit(_ value: Any) {
+      if let text = value as? String {
+        let range = NSRange(text.startIndex..., in: text)
+        for match in pattern.matches(in: text, range: range) {
+          if let span = Range(match.range, in: text) { found.insert(text[span].uppercased()) }
+        }
+      } else if let list = value as? [Any] {
+        list.forEach(visit)
+      } else if let object = value as? [String: Any] {
+        for (key, child) in object { visit(key); visit(child) }
+      }
+    }
+    visit(try JSONSerialization.jsonObject(with: record, options: [.fragmentsAllowed]))
+    return found
   }
 
   /// A direct entry of the reef folder other than its scene: no path separator, no `.` or `..`, no NUL.
   static func plainEntry(_ name: String) -> Bool {
     !name.isEmpty && name != "." && name != ".." && name != "scene.json" && !name.utf8.contains(47) && !name.utf8.contains(0)
+  }
+
+  /// What a reef folder entry is by the strict name rules, or nil (#248). The same rule as reefFileKind in
+  /// reefPostcardRecord.ts: "picture" for a postcard's own file (`owner(of:)`), "temporary" for what an interrupted scene
+  /// write leaves (`.staging`, `scene.ready`, `.staging-<UUID>`, `scene.<UUID>.ready`, with an upper-case UUID).
+  static func kind(of name: String) -> String? {
+    if owner(of: name) != nil { return "picture" }
+    if name == ".staging" || name == "scene.ready" { return "temporary" }
+    func uuid(_ text: Substring) -> Bool {
+      UUID(uuidString: String(text))?.uuidString == String(text)
+    }
+    if name.hasPrefix(".staging-"), uuid(name.dropFirst(".staging-".count)) { return "temporary" }
+    if name.hasPrefix("scene."), name.hasSuffix(".ready"), name.count == "scene.".count + 36 + ".ready".count,
+       uuid(name.dropFirst("scene.".count).dropLast(".ready".count)) { return "temporary" }
+    return nil
   }
 
   /// The postcard a file name belongs to, or nil (#248). The same rule as postcardFileOwner in reefPostcardRecord.ts:
