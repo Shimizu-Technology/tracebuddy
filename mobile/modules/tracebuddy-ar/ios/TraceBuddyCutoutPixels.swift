@@ -191,19 +191,16 @@ private struct CutoutGrid {
     let groups = grid.paperRegions(tiles, compatible: sheet.compatible, labels: &labels)
     guard let largest = groups.first else { return false }
     let primary = groups.first(where: { $0.paper && $0.border >= 3 }) ?? largest
-    // When art covers much of a shadow, the exposed part can have a
-    // substantial margin footprint and very little area.
-    let cornerPaper = Set(groups.filter {
-      $0.id != primary.id && $0.paper && grid.crossesCorner($0.id, labels: labels)
-    }.map(\.id))
+    // Artwork can obscure most of a shadow. Its exposed margin is enough
+    // to propose it for a closer look, regardless of the number of sides.
     var visible = groups.filter {
-      $0.id != primary.id && (cornerPaper.contains($0.id) || ($0.border >= 4 && $0.area * 1000 >= tiles.count * 28))
+      $0.id != primary.id && $0.paper && $0.border >= 4
     }
     var anchors = labels.map { $0 == primary.id ? UInt8(1) : 0 }
     defer { cutoutWipe(&anchors) }
     // A narrow fold or rule can interrupt an otherwise continuous sheet.
     // Require several color-matched neighbors across the interruption.
-    while let matching = visible.firstIndex(where: { $0.paper && grid.sharesPaper($0.id, labels: labels, tiles: tiles, anchors: anchors) }) {
+    while let matching = visible.firstIndex(where: { grid.sharesPaper($0.id, labels: labels, tiles: tiles, anchors: anchors) }) {
       let id = visible.remove(at: matching).id
       for i in labels.indices where labels[i] == id { anchors[i] = 1 }
     }
@@ -225,13 +222,11 @@ private struct CutoutGrid {
       }
     }
 
-    // A hard corner shadow is a separate smooth patch near two perpendicular
-    // crop edges. Allow room for a sliver of table between the paper and the
-    // crop boundary. Single-edge patches can be clipped drawings, so keep them.
     for region in visible {
       guard !ticket.isCancelled else { return false }
-      if cornerPaper.contains(region.id),
-         let gain = shadowGain(region.id, labels: labels, tiles: tiles, model: modeled) {
+      if let gain = shadowGain(region.id, labels: labels, tiles: tiles, model: modeled),
+         exposureTransition(region.id, gain: gain, grid: grid, labels: labels, anchors: anchors,
+                            rgb: rgb, colorUncertainty: sheet.uncertainty) {
         applyShadow(region.id, gain: gain, labels: labels, grid: grid, tiles: tiles, model: modeled, xs: xs, ys: ys,
                     colorUncertainty: sheet.uncertainty, rgb: rgb, paper: &paper, paperSamples: &samples, ticket: ticket)
       }
@@ -247,20 +242,21 @@ private struct CutoutGrid {
     rgb / max(1, rgb.sum() / 3)
   }
 
-  /// Colour may vary with the illuminant. Use the common paper colour and
-  /// blends with the illuminants supported by runs of exposed margin tiles.
-  /// This reference never advances with a flood, so many small steps into
-  /// a wash cannot make its interior an anchor.
+  /// Test pigment against the sheet colour at its location or against the
+  /// joint brightness and colour change of a measured illuminant. The
+  /// reference never advances with a flood into the drawing.
   private func sheetColors(_ rgb: [SIMD3<Float>]) -> (compatible: [UInt8], uncertainty: Float) {
     var colors = rgb.map { chromaticity($0) }
     var differences: [Float] = []
     var illuminants: [SIMD3<Float>] = []
+    var margins = [[SIMD3<Float>]](repeating: [], count: 4)
     var border: [SIMD3<Float>] = []
     defer {
       cutoutWipe(&colors)
       cutoutWipe(&differences)
       cutoutWipe(&border)
       cutoutWipe(&illuminants)
+      for side in margins.indices { cutoutWipe(&margins[side]) }
     }
 
     for i in colors.indices {
@@ -281,34 +277,35 @@ private struct CutoutGrid {
       for i in 0..<length {
         let current = pixel(i), before = pixel(max(0, i - 1)), after = pixel(min(length - 1, i + 1))
         border.append(rgb[current])
+        let exposure = (rgb[before] + rgb[current] + rgb[after]) / 3
+        margins[side].append(exposure)
         if cutoutMagnitude(colors[before] - colors[current]) <= uncertainty,
            cutoutMagnitude(colors[after] - colors[current]) <= uncertainty {
-          illuminants.append((rgb[before] + rgb[current] + rgb[after]) / 3)
+          illuminants.append(exposure)
         }
       }
     }
     let median = bandMedian(&border)
     let reference = chromaticity(median)
     let compatible = colors.indices.map { i -> UInt8 in
-      let offset = colors[i] - reference
-      if cutoutMagnitude(offset) <= uncertainty { return 1 }
+      if cutoutMagnitude(colors[i] - reference) <= uncertainty { return 1 }
+      let x = i % width, y = i / width
+      let u = Float(x) / Float(width - 1), v = Float(y) / Float(height - 1)
+      let across = margins[2][y] * (1 - u) + margins[3][y] * u
+      let down = margins[0][x] * (1 - v) + margins[1][x] * v
+      let dx = min(u, 1 - u), dy = min(v, 1 - v)
+      let local = (across * (dy + 0.01) + down * (dx + 0.01)) / (dx + dy + 0.02)
+      if cutoutMagnitude(colors[i] - chromaticity(local)) <= uncertainty { return 1 }
       return illuminants.contains { exposure in
-        let shift = chromaticity(exposure) - reference
-        let power = (shift * shift).sum()
-        if power > 0 {
-          let mixture = min(1, max(0, (offset * shift).sum() / power))
-          if cutoutMagnitude(offset - mixture * shift) <= uncertainty { return true }
-        }
-
-        // A margin may show only part of a smooth shadow. Continue the
-        // measured loss at the tile's brightness, keeping the coupling
-        // between the colour shift and the amount of dimming.
+        // Interpolate in brightness as well as colour. Only a short
+        // continuation past the measured range is supported by the margin.
         let loss = median - exposure
         let depth = loss.sum()
         guard loss.min() >= 0, depth > uncertainty * median.sum(),
-              cutoutMagnitude(shift) > uncertainty, rgb[i].sum() < exposure.sum()
+              cutoutMagnitude(chromaticity(exposure) - reference) > uncertainty
         else { return false }
         let fraction = (median.sum() - rgb[i].sum()) / depth
+        guard (0...2).contains(fraction) else { return false }
         let predicted = median - loss * fraction
         return predicted.min() > 0 && cutoutMagnitude(colors[i] - chromaticity(predicted)) <= uncertainty
       } ? 1 : 0
@@ -375,20 +372,6 @@ private struct CutoutGrid {
       if matching >= 5 { return true }
     }
     return false
-  }
-
-  private func crossesCorner(_ id: Int, labels: [Int]) -> Bool {
-    let horizontal = max(3, width / 18)
-    let vertical = max(3, height / 18)
-    let rows = (0..<min(3, height)).contains { edge in
-      (0..<width).count { labels[edge * width + $0] == id } >= horizontal
-        || (0..<width).count { labels[(height - 1 - edge) * width + $0] == id } >= horizontal
-    }
-    let columns = (0..<min(3, width)).contains { edge in
-      (0..<height).count { labels[$0 * width + edge] == id } >= vertical
-        || (0..<height).count { labels[$0 * width + width - 1 - edge] == id } >= vertical
-    }
-    return rows && columns
   }
 
   /// A regularized quartic predicts through large gaps. Only paper anchors
@@ -477,11 +460,61 @@ private struct CutoutGrid {
       ratios.sort { $0[c] < $1[c] }
       gain[c] = ratios[ratios.count / 2][c]
     }
-    // The corner topology establishes a candidate shadow. A plausible
-    // exposure lowers each channel. Its depth is not a classification gate.
+    // A plausible exposure lowers each channel.
     guard gain.min() > 0, gain.max() < 1,
           gain.max() - gain.min() <= 0.24 else { return nil }
     return gain
+  }
+
+  /// Compare the paper exposure across an exposed boundary at the original
+  /// pixel spacing. A penumbra passes through several intermediate gains.
+  /// A hard ink edge can have one mixed pixel from sampling. Pencil hatching
+  /// never supplies a consistent dark-side plateau in the first place.
+  private func exposureTransition(_ id: Int, gain: SIMD3<Float>, grid: CutoutGrid, labels: [Int],
+                                  anchors: [UInt8], rgb: [SIMD3<Float>], colorUncertainty: Float) -> Bool {
+    let loss = 1 - gain
+    let power = (loss * loss).sum()
+    guard power > 0 else { return false }
+    let dxSize = max(1, width / grid.width), dySize = max(1, height / grid.height)
+    var observed = 0, gradual = 0
+    for i in labels.indices where labels[i] == id {
+      let tx = i % grid.width, ty = i / grid.width
+      for (dx, dy) in Self.directions {
+        guard labels[grid.index(tx + dx, ty + dy)] != id else { continue }
+        guard let reach = (1...3).first(where: {
+          anchors[grid.index(tx + $0 * dx, ty + $0 * dy)] != 0
+        }) else { continue }
+        let spacing = dx == 0 ? dySize : dxSize
+        let span = reach * spacing
+        let cx = (2 * tx + 1) * width / (2 * grid.width)
+        let cy = (2 * ty + 1) * height / (2 * grid.height)
+        let offset = max(1, (dx == 0 ? dxSize : dySize) / 4)
+        for cross in [-offset, 0, offset] {
+          let x = cx + dy * cross, y = cy + dx * cross
+          func pixel(_ t: Int) -> SIMD3<Float> { rgb[index(x + dx * t, y + dy * t)] }
+          func mean(_ t: Int) -> SIMD3<Float> { (pixel(t - 1) + pixel(t) + pixel(t + 1)) / 3 }
+          let start = -spacing, stop = span + spacing
+          let shaded = mean(start), lit = cutoutClamp(mean(stop), 32, 255)
+          let measured = 1 - shaded / lit
+          let scale = (loss * measured).sum() / power
+          // Only compare paths consistent with the candidate's gain.
+          // Mixed tiles in a broad penumbra may not show the full loss.
+          guard (0.35...1.65).contains(scale),
+                cutoutMagnitude(measured - scale * loss) <= 3 * colorUncertainty else { continue }
+          observed += 1
+          var previous = scale
+          for t in (start + 1)..<stop {
+            let value = ((1 - pixel(t) / lit) * loss).sum() / power
+            if previous <= 0.85 * scale, value >= 0.15 * scale, value < previous {
+              gradual += 1
+              break
+            }
+            previous = value
+          }
+        }
+      }
+    }
+    return observed > 0 && gradual * 2 > observed
   }
 
   private typealias Axis = [(Int, Int, Float)]
@@ -609,6 +642,9 @@ private struct CutoutGrid {
   private func resolveExposure(_ rgb: [SIMD3<Float>], paper: inout [SIMD3<Float>], samples: [UInt8],
                                step: Int, colorUncertainty: Float, ticket: CutoutTicket) -> Bool {
     let spacing = max(2, step / 3)
+    // Keep the observations farther apart than a thin pencil stroke, even
+    // when the refinement lattice is dense on a small crop.
+    let voteSpacing = max(4, spacing)
     let cols = max(2, (width + spacing - 1) / spacing)
     let rows = max(2, (height + spacing - 1) / spacing)
     let xs = axisWeights(size: width, tiles: cols)
@@ -638,7 +674,7 @@ private struct CutoutGrid {
         votes.removeAll(keepingCapacity: true)
         for dy in -1...1 {
           for dx in -1...1 {
-            let i = index(x + 2 * spacing * dx, y + 2 * spacing * dy)
+            let i = index(x + voteSpacing * dx, y + voteSpacing * dy)
             guard samples[i] != 0,
                   cutoutMagnitude(chromaticity(rgb[i]) - chromaticity(paper[i])) <= 2 * colorUncertainty
             else { continue }
@@ -689,80 +725,238 @@ private struct CutoutGrid {
     }
   }
 
-  /// Ruling has the same normalized tint on both exposed ends of a line.
-  /// Those ends provide a provisional paper class. Sample the interior only
-  /// where it agrees with that class, so a wash occupying most of the line
-  /// cannot pull its estimate down. The photo itself stays intact.
+  private struct BandFit {
+    var gains: [SIMD3<Float>]
+    var penalties: [UInt8]
+    var spread: [SIMD3<Float>]
+  }
+
+  /// Estimate each axis from exposed paper, and use the repeating profile
+  /// where a line is too occluded to estimate on its own. The intersection
+  /// of two rules has the product of their gains.
   func correctBands(_ rgb: [SIMD3<Float>], paper: inout [SIMD3<Float>], samples: [UInt8], step: Int,
                     uncertainty: inout [UInt8], ticket: CutoutTicket) -> Bool {
-    for vertical in [false, true] {
-      let length = vertical ? height : width
-      let lines = vertical ? width : height
-      let endWidth = max(1, length / 7)
-      func pixel(_ line: Int, _ i: Int) -> Int { vertical ? i * width + line : line * width + i }
-      var gains = [SIMD3<Float>](repeating: SIMD3(repeating: 1), count: lines)
-      var valid = [UInt8](repeating: 0, count: lines)
-      var votes = [SIMD3<Float>]()
-      votes.reserveCapacity(length)
-      defer {
-        cutoutWipe(&gains)
-        cutoutWipe(&valid)
-        cutoutWipe(&votes)
-      }
-      for line in 0..<lines {
-        if ticket.isCancelled { return false }
-        func edge(_ start: Int) -> SIMD3<Float>? {
-          cutoutWipe(&votes)
-          votes.removeAll(keepingCapacity: true)
-          for i in start..<(start + endWidth) {
-            let j = pixel(line, i)
-            let ratio = rgb[j] / paper[j]
-            if samples[j] != 0 && ratio.min() >= 0.44 && ratio.max() <= 1.18 { votes.append(ratio) }
-          }
-          guard votes.count * 2 >= endWidth else { return nil }
-          return bandMedian(&votes)
-        }
-        guard let near = edge(0), let far = edge(length - endWidth),
-              cutoutMagnitude(near - far) < 0.055
-        else { continue }
-        let reference = (near + far) / 2
-        if cutoutMagnitude(reference - 1) < 0.012 { valid[line] = 1; continue }
-        cutoutWipe(&votes)
-        votes.removeAll(keepingCapacity: true)
-        for i in 0..<length {
-          let j = pixel(line, i)
-          let ratio = rgb[j] / paper[j]
-          if samples[j] != 0 && cutoutMagnitude(ratio - reference) < 0.047 { votes.append(ratio) }
-        }
-        guard votes.count * 3 >= length else { continue }
-        gains[line] = bandMedian(&votes)
-        valid[line] = 1
-      }
+    guard var horizontal = fitBands(rgb, paper: paper, samples: samples, step: step, vertical: false, ticket: ticket) else { return false }
+    defer {
+      cutoutWipe(&horizontal.gains)
+      cutoutWipe(&horizontal.penalties)
+      cutoutWipe(&horizontal.spread)
+    }
+    guard var vertical = fitBands(rgb, paper: paper, samples: samples, step: step, vertical: true, ticket: ticket) else { return false }
+    defer {
+      cutoutWipe(&vertical.gains)
+      cutoutWipe(&vertical.penalties)
+      cutoutWipe(&vertical.spread)
+    }
+    guard horizontal.penalties.contains(where: { $0 != 0 }) || vertical.penalties.contains(where: { $0 != 0 }) else { return true }
 
-      var start = 0, corrected = -1
-      while start < lines {
-        if gains[start].min() >= 0.975 { start += 1; continue }
-        var end = start + 1
-        while end < lines && gains[end].min() < 0.975 { end += 1 }
-        if end - start <= max(3, step * 3) {
-          // Include fringes from sharpening and JPEG compression only
-          // where paper samples also supported that part of the profile.
-          let first = max(start - 3, corrected + 1)
-          corrected = min(end + 2, lines - 1)
-          for line in first...corrected where valid[line] != 0 {
-            let gain = cutoutClamp(gains[line], 0.45, 1.08)
-            for i in 0..<length {
-              let j = pixel(line, i)
-              paper[j] = cutoutClamp(paper[j] * gain, 30, 255)
-              let penalty = (line >= start && line < end) ? 5 : 1
-              uncertainty[j] = max(uncertainty[j], UInt8(penalty))
-            }
+    let sigma = noiseScale(samples) { _, _, i in cutoutResidual(paper[i] - rgb[i]) }
+    let horizontalFlanks = bandFlanks(horizontal.penalties)
+    let verticalFlanks = bandFlanks(vertical.penalties)
+    // Off-rule paper samples stay independent of the correction. Compare
+    // nearby exposed paper on either side when the coarse estimate is off
+    // at a lighting boundary or in the narrow margin beside a large fill.
+    for y in 0..<height {
+      if ticket.isCancelled { return false }
+      for x in 0..<width {
+        let penalty = max(horizontal.penalties[y], vertical.penalties[x])
+        guard penalty != 0 else { continue }
+        let i = y * width + x
+        let tolerance = sigma + paper[i].sum() / 3 * (horizontal.spread[y] + vertical.spread[x])
+        let gain = horizontal.gains[y] * vertical.gains[x]
+        var expected = paper[i] * gain
+        // Include only measurements consistent with paper at this phase.
+        // This keeps broad washes and strokes out of the ruling correction.
+        if cutoutStrength(cutoutResidual(expected - rgb[i]) / tolerance) >= 3 {
+          let (top, bottom) = horizontalFlanks[y]
+          let (left, right) = verticalFlanks[x]
+          let nearby = [index(left, top), index(right, top), index(left, bottom), index(right, bottom)]
+          var observed = SIMD3<Float>.zero
+          var count: Float = 0
+          for j in nearby where samples[j] != 0 {
+            let ratio = rgb[j] / paper[j]
+            guard (absComponents(cutoutResidual(paper[i] * (1 - ratio))) / sigma).max() < 4 else { continue }
+            observed += ratio
+            count += 1
           }
+          guard count >= 2 else { continue }
+          expected *= observed / count
+          let referenceNoise = tolerance + sigma / count.squareRoot()
+          guard cutoutStrength(cutoutResidual(expected - rgb[i]) / referenceNoise) < 3 else { continue }
         }
-        start = end
+        paper[i] = cutoutClamp(expected, 30, 255)
+        uncertainty[i] = penalty
       }
     }
     return true
+  }
+
+  private func bandFlanks(_ penalties: [UInt8]) -> [(Int, Int)] {
+    var flanks = penalties.indices.map { ($0, $0) }
+    var start = 0
+    while start < penalties.count {
+      if penalties[start] == 0 { start += 1; continue }
+      var end = start + 1
+      while end < penalties.count && penalties[end] != 0 { end += 1 }
+      let left = max(0, start - 2), right = min(penalties.count - 1, end + 1)
+      for i in start..<end { flanks[i] = (left, right) }
+      start = end
+    }
+    return flanks
+  }
+
+  private func fitBands(_ rgb: [SIMD3<Float>], paper: [SIMD3<Float>], samples: [UInt8], step: Int,
+                        vertical: Bool, ticket: CutoutTicket) -> BandFit? {
+    let length = vertical ? height : width
+    let lines = vertical ? width : height
+    let endWidth = max(1, length / 7)
+    func pixel(_ line: Int, _ i: Int) -> Int { vertical ? i * width + line : line * width + i }
+    var gains = [SIMD3<Float>](repeating: SIMD3(repeating: 1), count: lines)
+    var valid = [UInt8](repeating: 0, count: lines)
+    var votes = [SIMD3<Float>]()
+    votes.reserveCapacity(length)
+    defer {
+      cutoutWipe(&gains)
+      cutoutWipe(&valid)
+      cutoutWipe(&votes)
+    }
+    for line in 0..<lines {
+      if ticket.isCancelled { return nil }
+      func edge(_ start: Int) -> (ratio: SIMD3<Float>, count: Int)? {
+        cutoutWipe(&votes)
+        votes.removeAll(keepingCapacity: true)
+        for i in start..<(start + endWidth) {
+          let j = pixel(line, i)
+          let ratio = rgb[j] / paper[j]
+          if samples[j] != 0 && ratio.min() >= 0.44 && ratio.max() <= 1.18 { votes.append(ratio) }
+        }
+        guard votes.count >= min(step, endWidth) else { return nil }
+        return (bandMedian(&votes), votes.count)
+      }
+      guard let near = edge(0), let far = edge(length - endWidth),
+            cutoutMagnitude(near.ratio - far.ratio) < 0.055
+      else { continue }
+      let reference = (near.ratio + far.ratio) / 2
+      let fullEnds = min(near.count, far.count) * 2 >= endWidth
+      if cutoutMagnitude(reference - 1) < 0.012 { valid[line] = fullEnds ? 2 : 1; continue }
+      cutoutWipe(&votes)
+      votes.removeAll(keepingCapacity: true)
+      for i in 0..<length {
+        let j = pixel(line, i)
+        let ratio = rgb[j] / paper[j]
+        if samples[j] != 0 && cutoutMagnitude(ratio - reference) < 0.047 { votes.append(ratio) }
+      }
+      guard votes.count >= min(step, length) else { continue }
+      gains[line] = bandMedian(&votes)
+      // Short exposed segments are observations for a repeating pattern.
+      // An isolated line still needs distributed support across the sheet.
+      valid[line] = fullEnds && votes.count * 3 >= length ? 2 : 1
+    }
+
+    var bands: [Range<Int>] = []
+    var fit = BandFit(gains: [SIMD3<Float>](repeating: SIMD3(repeating: 1), count: lines),
+                      penalties: [UInt8](repeating: 0, count: lines),
+                      spread: [SIMD3<Float>](repeating: .zero, count: lines))
+    var start = 0, corrected = -1
+    while start < lines {
+      if gains[start].min() >= 0.975 { start += 1; continue }
+      var end = start + 1
+      while end < lines && gains[end].min() < 0.975 { end += 1 }
+      if end - start <= max(3, step * 3) {
+        bands.append(start..<end)
+        let first = max(start - 3, corrected + 1)
+        corrected = min(end + 2, lines - 1)
+        for line in first...corrected where valid[line] == 2 {
+          fit.gains[line] = cutoutClamp(gains[line], 0.45, 1.08)
+          fit.penalties[line] = (start..<end).contains(line) ? 5 : 1
+        }
+      }
+      start = end
+    }
+    completeBandPattern(&fit, observations: gains, supported: valid, bands: bands)
+    let flanks = bandFlanks(fit.penalties)
+    for line in 0..<lines where fit.penalties[line] != 0 {
+      if ticket.isCancelled { return nil }
+      let (before, after) = flanks[line]
+      cutoutWipe(&votes)
+      votes.removeAll(keepingCapacity: true)
+      for i in 0..<length {
+        let a = pixel(before, i), b = pixel(after, i)
+        guard samples[a] != 0, samples[b] != 0,
+              cutoutMagnitude(rgb[a] / paper[a] - 1) < 0.055,
+              cutoutMagnitude(rgb[b] / paper[b] - 1) < 0.055 else { continue }
+        let j = pixel(line, i)
+        let reference = ((rgb[a] / paper[a]) * Float(after - line) + (rgb[b] / paper[b]) * Float(line - before))
+          / Float(max(1, after - before))
+        let ratio = rgb[j] / cutoutClamp(paper[j] * reference, 30, 255)
+        // The periodic profile tells us where there is ruling, but the
+        // exposed segment measures this row's actual tint. Compression
+        // can change chroma from one row to the next.
+        guard abs((ratio - fit.gains[line]).sum() / 3) < 0.047 else { continue }
+        votes.append(ratio)
+      }
+      guard votes.count >= step else { continue }
+      let gain = bandMedian(&votes)
+      for i in votes.indices { votes[i] = absComponents(cutoutResidual(votes[i] - gain)) }
+      fit.gains[line] = cutoutClamp(gain, 0.45, 1.08)
+      fit.spread[line] = bandMedian(&votes) * 1.4826
+    }
+    return fit
+  }
+
+  private func absComponents(_ x: SIMD3<Float>) -> SIMD3<Float> { SIMD3(abs(x.x), abs(x.y), abs(x.z)) }
+
+  /// Replicate the observed phase and profile only when there is a repeated
+  /// pitch. Matching exposed pixels are still required when applying it.
+  private func completeBandPattern(_ fit: inout BandFit, observations: [SIMD3<Float>],
+                                   supported: [UInt8], bands: [Range<Int>]) {
+    guard bands.count >= 4 else { return }
+    let lines = fit.gains.count
+    let centers = bands.map { ($0.lowerBound + $0.upperBound - 1) / 2 }
+    var intervals = [Int](repeating: 0, count: lines)
+    for (i, center) in centers.enumerated() {
+      for next in centers.dropFirst(i + 1) { intervals[next - center] += 1 }
+    }
+    guard let pitch = (3..<lines).max(by: { intervals[$0] < intervals[$1] }),
+          intervals[pitch] >= 3 else { return }
+    let phase = centers.map { $0 % pitch }
+    guard let dominant = phase.max(by: { a, b in
+      phase.count { $0 == a } < phase.count { $0 == b }
+    }), phase.count(where: { $0 == dominant }) * 2 > bands.count else { return }
+    let sources = centers.filter { $0 % pitch == dominant }
+    let radius = min(pitch / 2, max(3, bands.map { $0.count }.max()! / 2 + 3))
+    var profile = [SIMD3<Float>]()
+    var votes = [SIMD3<Float>]()
+    var penalties = [UInt8]()
+    defer {
+      cutoutWipe(&profile)
+      cutoutWipe(&votes)
+      cutoutWipe(&penalties)
+      cutoutWipe(&intervals)
+    }
+    for offset in -radius...radius {
+      cutoutWipe(&votes)
+      votes.removeAll(keepingCapacity: true)
+      var central = 0
+      for source in sources {
+        let line = source + offset
+        guard (0..<lines).contains(line), supported[line] != 0 else { continue }
+        votes.append(observations[line])
+        if observations[line].min() < 0.975 { central += 1 }
+      }
+      profile.append(votes.isEmpty ? SIMD3(repeating: 1) : bandMedian(&votes))
+      penalties.append(central * 2 >= votes.count ? 5 : 1)
+    }
+    for center in stride(from: dominant, to: lines, by: pitch) {
+      for offset in -radius...radius {
+        let line = center + offset
+        let value = profile[offset + radius]
+        guard (0..<lines).contains(line), fit.penalties[line] < penalties[offset + radius],
+              cutoutMagnitude(value - 1) >= 0.012 else { continue }
+        fit.gains[line] = value
+        fit.penalties[line] = penalties[offset + radius]
+      }
+    }
   }
 
   private func bandMedian(_ values: inout [SIMD3<Float>]) -> SIMD3<Float> {

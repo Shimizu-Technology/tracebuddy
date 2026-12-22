@@ -33,7 +33,8 @@ function body(source: string, start: string) {
 
 // Anything that could put the photo or a preview of it on disk, in a cache, the photo library or an encoded file.
 const diskApis = [
-  /FileManager/, /\.write\(to:/, /createFile/, /temporaryDirectory/, /NSTemporaryDirectory/, /cachesDirectory/,
+  /\b(?:FileManager|FileHandle|OutputStream|createFile|fopen|fwrite)\b/, /\.write\s*\(\s*to(?:File)?\s*:/,
+  /temporaryDirectory/, /NSTemporaryDirectory/, /cachesDirectory/,
   /UserDefaults/, /fileDataRepresentation/, /jpegData/, /pngData/, /heicData/, /CGImageDestination/, /PHPhotoLibrary/,
   /UIImageWriteToSavedPhotosAlbum/, /NSCache/, /URLCache/,
 ]
@@ -45,9 +46,25 @@ const diskApis = [
     'TraceBuddyPaperReviewStore.swift', 'TraceBuddyPaperReviewCore.swift', 'TraceBuddyPaperRequestLedger.swift',
     'TraceBuddyPaperPixels.swift', 'TraceBuddyCutoutPixels.swift', 'TraceBuddyPaperReviewView.swift', 'TraceBuddyPaperLayout.swift',
   ]
-  for (const file of memoryOnly) {
-    const source = code(ios + file)
+  const assertMemoryOnly = (file: string, source: string) => {
     for (const api of diskApis) assert.doesNotMatch(source, api, `${file} must not use ${api} (#130: the review is memory only)`)
+  }
+  for (const file of memoryOnly) assertMemoryOnly(file, code(ios + file))
+
+  const extractor = 'TraceBuddyCutoutPixels.swift'
+  const source = code(ios + extractor)
+  // Isolate each API so a second banned token can't hide a missing rule.
+  for (const statement of [
+    '_ = imageBytes.write(toFile: path, atomically: false)',
+    '_ = fopen(path, "wb")',
+    '_ = fwrite(bytes, 1, count, file)',
+    'try FileHandle(forWritingTo: path).write(contentsOf: imageBytes)',
+    'let stream = OutputStream(toFileAtPath: path, append: false)',
+    '_ = manager.createFile(atPath: path, contents: imageBytes)',
+    'let manager = FileManager.default',
+  ]) {
+    assert.throws(() => assertMemoryOnly(extractor, source + '\n' + statement), /TraceBuddyCutoutPixels.swift must not use/,
+      `the extractor check rejects ${statement}`)
   }
   const coordinator = code(ios + 'TraceBuddyCameraCoordinator.swift')
   const still = body(coordinator, 'private final class TraceBuddyPaperPhotoCapture')
