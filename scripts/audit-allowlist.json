@@ -11,31 +11,5 @@
       "node_modules/zod"
     ],
     "range": "<4.6.6"
-  },
-  {
-    "advisory": "GHSA-42h4-gpjh-8xhf",
-    "package": "domutils",
-    "via": "svgo@4.1.0 -> css-select@6.0.0 -> domutils@^3.2.2",
-    "reason": "Only the art:optimize script uses svgo, run by hand on the build machine against our own committed line-art SVGs (shared/art). It is not in the web or app bundle and never sees untrusted input. No domutils 3.x release is patched, and svgo 4.1.0 (latest) requires css-select 6, which requires domutils 3.",
-    "reviewBy": "2027-01-31",
-    "project": ".",
-    "isDirect": false,
-    "nodes": [
-      "node_modules/domutils"
-    ],
-    "range": "<=4.0.2"
-  },
-  {
-    "advisory": "GHSA-42h4-gpjh-8xhf",
-    "package": "domutils",
-    "via": "react-native-svg@15.15.4 -> css-select@5.2.2 -> domutils@^3.2.2",
-    "reason": "Within react-native-svg only src/css/css.tsx (SvgCss, SvgCssUri) imports css-select. The app renders SVG with SvgXml and Svg elements only, never SvgCss, so the affected domutils functions never run, and every SVG it renders is bundled art or the app's own saved drawings. No domutils 3.x release is patched, and react-native-svg 15.16.2 (latest) still requires css-select 5.",
-    "reviewBy": "2027-01-31",
-    "project": "mobile",
-    "isDirect": false,
-    "nodes": [
-      "node_modules/domutils"
-    ],
-    "range": "<=4.0.2"
   }
 ]
