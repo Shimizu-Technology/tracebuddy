@@ -6,7 +6,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { blankPictureId } from '../../data/blankPage'
 import { readDrawing } from '../../data/drawingLibrary'
 import { isRecordReadError, libraryClearCount } from '../../data/previousWork'
-import { changeReefPostcard, finishPostcardCleanup, matchesReefSource, readReefFriend, readReefScene, reefSlotIndexes, reefSource, sameReefFriend, sameReefPaper, sameReefSlots, saveReefNotices, saveReefSlot } from '../../data/reefScene'
+import { changeReefPostcard, matchesReefSource, readReefFriend, readReefScene, reefSlotIndexes, reefSource, sameReefFriend, sameReefPaper, sameReefSlots, saveReefNotices, saveReefSlot } from '../../data/reefScene'
 import type { ReefFriend, ReefSlot, ReefSlots } from '../../data/reefScene'
 import type { ReefPaper, ReefPostcard } from '../../data/reefPostcardRecord'
 import type { Scene } from '../../data/reefSceneRecord'
@@ -25,6 +25,7 @@ import type { PaperGesture } from './paperReviewModel'
 import { PostcardArtwork } from './PostcardArtwork'
 import { ReefAdultAction } from './ReefAdultAction'
 import { PaperHold } from './PaperHold'
+import { usePostcardCleanup } from './usePostcardCleanup'
 import { ReefArtwork, SwimmingDrawing } from './ReefArtwork'
 import { ReefFishPrompt, ReefRipple, ReefRock, ReefTurtle, ReefWater } from './ReefIllustration'
 import { appearanceForSnapshot, prepareReefAppearance, reefLayout } from './reefModel'
@@ -78,7 +79,7 @@ export default function ReefScreen() {
   const pendingApproval = useRef<{ attempt: number; approval: Approval } | undefined>(undefined)
   const [postcardProblem, setPostcardProblem] = useState(false)
   // A removed postcard's file is gone only once cleanup confirms it (#248).
-  const [postcardCleanup, setPostcardCleanup] = useState<'idle' | 'removing' | 'pending'>('idle')
+  const { state: postcardCleanup, check: checkCleanup, retry: retryCleanup } = usePostcardCleanup()
   const [postcardBusy, setPostcardBusy] = useState(false)
   const [greet, setGreet] = useState(false)
   const request = useRef<{ offer: string; source: ReefVisitSource } | undefined>(undefined)
@@ -272,12 +273,10 @@ export default function ReefScreen() {
     }
 
     void load().catch(() => { if (mayShowScene()) setView({ kind: 'error' }) })
-    // Each visit retries a postcard file an earlier removal left behind.
-    void finishPostcardCleanup().then((result) => {
-      if (isFocused()) setPostcardCleanup((before) => before === 'removing' ? before : result === 'removed' ? 'idle' : 'pending')
-    })
+    // Each visit retries a postcard file an earlier removal left behind, and reads its state again from storage.
+    void checkCleanup()
     return () => { active = false }
-  }, [attempt, navigation, offer]))
+  }, [attempt, checkCleanup, navigation, offer]))
 
   // The private paper trial (#128): only a grown-up's hold opens it, once.
   function openPaper(gesture: PaperGesture) {
@@ -308,19 +307,12 @@ export default function ReefScreen() {
   }
   async function removePostcard(expected: Scene, slot: ReefSlot, id: string, current: () => boolean) {
     setPostcardBusy(true)
-    setPostcardCleanup('removing')
-    const removed = await changeReefPostcard(expected, slot, { kind: 'remove', id }, current).catch(() => false)
-    const cleanup = await finishPostcardCleanup()
+    // The cleanup state comes from storage, even if the reef is left before this finishes.
+    const removed = await checkCleanup(() => changeReefPostcard(expected, slot, { kind: 'remove', id }, current))
     setPostcardBusy(false)
     if (!navigation.isFocused()) return
     setPostcardProblem(!removed)
-    setPostcardCleanup(cleanup === 'removed' ? 'idle' : 'pending')
     retry()
-  }
-  async function retryCleanup() {
-    setPostcardCleanup('removing')
-    const cleanup = await finishPostcardCleanup()
-    if (navigation.isFocused()) setPostcardCleanup(cleanup === 'removed' ? 'idle' : 'pending')
   }
   const drawFriend = () => router.replace({ pathname: '/draw/[id]', params: { id: blankPictureId } })
 

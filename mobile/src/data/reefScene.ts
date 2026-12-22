@@ -82,6 +82,41 @@ export function postcardSlotForSource(scene: Scene, source?: ReefSource) {
   })
 }
 
+export type PostcardOutsideReef = { slot: ReefSlot; card: ReefPostcard; reason: 'deleted' | 'missing' | 'reef-off' }
+
+/**
+ * Every postcard the scene names that the reef can't show with a remove control (#248): Recently Deleted lists these as
+ * placeholders. With the reef off, that is every postcard in a reef place. With it on, a drawing's postcard whose drawing is
+ * in Recently Deleted or no longer on this device. A drawing that can't be read right now is not called missing.
+ */
+export async function postcardsOutsideReef(scene: Scene, reefOn: boolean, readDrawing: (id: string) => Promise<SavedPracticeSession | null>) {
+  if (scene.unreadable) return []
+  const found: PostcardOutsideReef[] = []
+  for (const slot of reefSlotIndexes) {
+    const placed = scene.paper?.postcards[slot]
+    if (placed && !reefOn) found.push({ slot, card: placed, reason: 'reef-off' })
+    const friend = scene.slots[slot]
+    if (!friend?.postcard || friend.removing) continue
+    if (friend.recoveryKey) found.push({ slot, card: friend.postcard, reason: 'deleted' })
+    else if (!reefOn) found.push({ slot, card: friend.postcard, reason: 'reef-off' })
+    else {
+      const drawing = await readReefFriend(friend, readDrawing).catch(() => 'ambiguous' as const)
+      if (drawing === null) found.push({ slot, card: friend.postcard, reason: 'missing' })
+    }
+  }
+  return found
+}
+
+/**
+ * Whether this device holds reef postcards, whatever this build's flags (#248). A postcard scene that can't be read
+ * counts as holding them. Grown-ups uses this for the backup note.
+ */
+export async function hasStoredPostcards() {
+  const scene = await readReefScene()
+  if (scene.unreadable) return Boolean(scene.newer)
+  return [...scene.paper?.postcards ?? [], ...scene.paper?.recovery ?? [], ...scene.slots.map((friend) => friend?.postcard)].some(Boolean)
+}
+
 /** 'removed' only once no postcard file the scene stopped naming is left on the device (#248). */
 export function finishPostcardCleanup(): Promise<'removed' | 'pending'> {
   return previousWorkStorage.queuePreviousWorkWrite(finishPostcardCleanupInQueue).catch(() => 'pending' as const)
@@ -104,13 +139,19 @@ export function changeReefPostcard(
     const paper = scene.paper ?? emptyReefPaper
     const slots: [ReefFriend | null, ReefFriend | null] = [...scene.slots]
     if (action.kind === 'detach') {
-      // A postcard made from a drawing now in Recently Deleted (#248). Only the postcard goes; the drawing's place and recovery stay.
+      // A postcard the reef can't offer for removal (#248): its drawing is in Recently Deleted or gone, or the reef is off.
+      // Only the postcard goes. A drawing's reef place and recovery stay as they are.
       const friend = slots[slot]
-      if (!friend?.recoveryKey || friend.removing || friend.postcard?.id !== action.id) return false
-      const rest: ReefFriend = { ...friend }
-      delete rest.postcard
-      slots[slot] = rest
-      return writeScene(slots, isCurrent, paper)
+      if (friend?.postcard?.id === action.id && !friend.removing) {
+        const rest: ReefFriend = { ...friend }
+        delete rest.postcard
+        slots[slot] = rest
+        return writeScene(slots, isCurrent, paper)
+      }
+      if (paper.postcards[slot]?.id !== action.id) return false
+      const postcards: [ReefPostcard | null, ReefPostcard | null] = [...paper.postcards]
+      postcards[slot] = null
+      return writeScene(slots, isCurrent, { ...paper, postcards })
     }
     if (action.kind === 'erase') {
       if (!paper.recovery.some(({ id }) => id === action.id)) return false

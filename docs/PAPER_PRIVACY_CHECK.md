@@ -67,7 +67,7 @@ These are two separate questions, and the answers differ.
 ## Privacy guidance
 
 - In-app (`mobile/src/features/home/privacyNotes.ts`):
-  - "The reef stays on this device" was not accurate for approved postcards. They are in `Documents` and go into device backups. Since #248 the note reads: *"The reef stays on this device. Approved paper pictures in the reef can be included in iCloud or computer backups. Clear all empties the reef too."*
+  - "The reef stays on this device" was not accurate for approved postcards. They are in `Documents` and can be included in device backups. Since #248 the note reads: *"The reef stays on this device. Approved paper pictures in the reef can be included in iCloud or computer backups. Clear all empties the reef too."*
   - My photo: #249 (6ec1a6f) changed the photo note to *"Photos you pick from now on are stored without location data or camera details…"*, which matches the new behaviour. Before #249, TraceBuddy kept the file the device provided, along with any details that file contained.
 - Web (`public/privacy.html`): it says nothing about the reef or postcards, and nothing about device backups compared with drawing backups. It also says nothing about the metadata of picked photos. It was not edited here, because a merge would publish it.
 - `docs/PRIVACY.md`: updated in this branch. It now covers the memory-only review, the backup-excluded staging folder and sweep, hidden damaged postcards, flag-off behaviour, and backups. Its My photo wording is #249's: photos picked from now on, and photos in drawing backups, are cleaned of location and camera details.
@@ -81,7 +81,9 @@ Added in #248. This is how to stop affected postcards from showing when a crop o
 A blocked postcard:
 
 - shows no pixels in the reef, its swap choices, or Recently Deleted. Postcards are never in previews, playback, thumbnails or drawing backups to begin with;
-- keeps its place in the reef. A grown-up can remove it with the hold and the grown-up question, and remove it for good from Recently Deleted. "Restore postcard" isn't offered for it;
+- keeps its place in the reef, and a grown-up removes it there with the hold and the grown-up question. The two kinds go different ways (`changeReefPostcard` action `remove`):
+  - A standalone postcard (made in the reef) goes to Recently Deleted. A grown-up can then remove it for good there. "Restore postcard" isn't offered for a blocked one.
+  - A postcard made from a saved drawing that is still in use clears that drawing's reef place. It doesn't go to Recently Deleted: the saved reef record stops naming its PNG, and cleanup deletes the file. The drawing stays in My drawings;
 - doesn't stop screen play. Screen drawings still swim, and a grown-up can swap a postcard place for a screen fish;
 - doesn't change anything in My drawings, including a kept photo a postcard was made from.
 
@@ -100,7 +102,9 @@ A blocked postcard:
 
 It can't recall copies already outside TraceBuddy, such as an existing device backup, and it doesn't change builds already installed.
 
-**Removal states.** Remove for good saves the reef record first, then deletes the PNG. The committed record is the durable record of that deletion: a postcard PNG it no longer names is waiting to go. `finishPostcardCleanup` sweeps again and checks the folder, so it returns `removed` only once the file is gone, and `pending` otherwise. The reef and Recently Deleted show "Removing…" while it runs, and "A postcard you removed is still on this device" with Try again while it's pending. Every launch and every visit to either screen retries it. A postcard made from a drawing that is in Recently Deleted is listed there as a placeholder with its own Remove for good, which leaves the drawing's recovery alone.
+**Removal states.** Remove for good saves the reef record first, then deletes the PNG. The committed record is the durable record of that deletion: a postcard PNG it no longer names is waiting to go. `finishPostcardCleanup` sweeps again and checks the folder, so it returns `removed` only once the file is gone, and `pending` otherwise. The reef and Recently Deleted show "Removing…" while it runs, and "A postcard you removed is still on this device" with Try again while it's pending. Every launch, every visit to either screen, and every return to the foreground checks it again from storage, so a screen never keeps an old "Removing…" after the app was backgrounded or the screen was left. Startup and Try again settle the folder the same way: with no reef pointer (a restore that brought back only files) the whole folder goes; otherwise each PNG the record doesn't name goes.
+
+**Postcards outside the reef.** Recently Deleted lists every postcard the reef can't offer for removal, as an "A paper drawing" placeholder with its own Remove for good (`changeReefPostcard` action `detach`, which takes only the postcard): one whose drawing is in Recently Deleted (the drawing's recovery stays as it is), one whose drawing is no longer on the device, and, in a build with the reef off (production pins `EXPO_PUBLIC_REEF=0`), every postcard in a reef place. Recently Deleted shows this section whatever the reef and paper flags, and Grown-ups says postcards can be in device backups whenever the device holds any, even with the reef off.
 
 **Tests.** `scripts/reef-check.ts` covers paper off (placeholders, per-postcard removal, removal for good, a postcard swap, screen play), a device restore where the AsyncStorage pointer and a quarantined postcard both come back (blocked before first display, removable, screen play), and main at ad79984 reading what this build wrote (fixtures in `scripts/fixtures/app-ad79984`).
 

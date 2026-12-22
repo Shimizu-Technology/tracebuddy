@@ -105,14 +105,7 @@ export async function sweepExpiredHandoffsInQueue(nowSeconds = Date.now() / 1000
   if (sideFitEnabled && Platform.OS === 'ios' && cache) {
     await removeVerified(cache + 'TraceBuddyCamera/').catch(() => undefined)
   }
-  const docs = FileSystem.documentDirectory
-  if (Platform.OS === 'ios' && docs) {
-    const postcards = docs + 'tracebuddy-keepsakes/.reef/'
-    // A device restore with no pointer must never bring back a leftover postcard file.
-    const marker = await AsyncStorage.getItem(reefSceneKey).catch(() => undefined)
-    if (marker === null) await removeVerified(postcards).catch(() => undefined)
-    else await reefSceneStorage.sweep().catch(() => undefined)
-  }
+  await settlePostcardFolder()
   // A chooser may return before the selected app reads its URI. Sweep only old handoffs.
   if (!cache) return
   const printDirectory = `${cache}Print/`
@@ -302,17 +295,33 @@ const reefSceneStorage = createReefScenePersistence(AsyncStorage, reefSceneKey, 
 const postcardFileName = /^([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12})\.png$/
 
 /**
+ * Startup and every cleanup retry settle the postcard folder the same way (#248). With no reef pointer (a device restore
+ * that brought back only files), nothing in the folder belongs to a scene, so all of it goes. Otherwise unnamed PNGs go.
+ * Returns the folder and the pointer it went by, or undefined when there is no folder to look after.
+ */
+async function settlePostcardFolder() {
+  const docs = FileSystem.documentDirectory
+  if (Platform.OS !== 'ios' || !docs) return undefined
+  const folder = docs + 'tracebuddy-keepsakes/.reef/'
+  const marker = await AsyncStorage.getItem(reefSceneKey).catch(() => undefined)
+  if (marker === null) await removeVerified(folder).catch(() => undefined)
+  else await reefSceneStorage.sweep().catch(() => undefined)
+  return { folder, marker }
+}
+
+/**
  * Removing a postcard for good commits the scene first and deletes its PNG after (#248). The committed scene is the durable
  * record of that deletion: a postcard PNG it no longer names is waiting to go, across relaunches and restores. This sweeps
  * again and then checks the folder, so 'removed' means the file is really gone. Startup retries it too. Run in the library queue.
  */
 export async function finishPostcardCleanupInQueue(): Promise<'removed' | 'pending'> {
-  const docs = FileSystem.documentDirectory
-  if (Platform.OS !== 'ios' || !docs) return 'removed'
-  const folder = docs + 'tracebuddy-keepsakes/.reef/'
-  await reefSceneStorage.sweep().catch(() => undefined)
+  const settled = await settlePostcardFolder()
+  if (!settled) return 'removed'
+  const { folder, marker } = settled
   try {
     if (!(await FileSystem.getInfoAsync(folder)).exists) return 'removed'
+    // With no pointer the whole folder should be gone; anything left is still waiting.
+    if (marker === null) return 'pending'
     const stored = (await FileSystem.readDirectoryAsync(folder)).flatMap((name) => postcardFileName.exec(name)?.[1] ?? [])
     if (!stored.length) return 'removed'
     const { slots, paper, unreadable } = parseScene(await reefSceneStorage.read())

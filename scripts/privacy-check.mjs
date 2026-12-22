@@ -155,8 +155,12 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
       && privacyDoc.includes('A build can also quarantine postcard versions it knows to be defective.')
       && privacyDoc.includes('so it applies from the first launch, including offline and after a device restore')
       && privacyDoc.includes('A grown-up can still remove that postcard for good from Recently Deleted')
-      && privacyDoc.includes('stops saying so only once the file is gone'),
-      'misstates postcard removal with paper off or the quarantine (#248)'],
+      && privacyDoc.includes('stops saying so only once the file is gone')
+      && privacyDoc.includes('A postcard whose drawing is no longer on the device is listed there the same way.')
+      && privacyDoc.includes('Builds with the reef turned off, as production builds are, still list every stored postcard in Recently Deleted')
+      && privacyDoc.includes('Grown-ups still says stored postcards can be included in iCloud or computer backups.')
+      && privacyDoc.includes('Removing such a postcard from the reef clears that drawing’s reef place and deletes the postcard without a Recently Deleted copy'),
+      'misstates postcard removal with paper or the reef off, or the quarantine (#248)'],
     [privacyDoc.includes('Replacing or removing one moves it to Recently Deleted.')
       && privacyDoc.includes('keeps any displaced standalone postcard in Recently Deleted.'), 'omits visible postcard recovery'],
     [privacyDoc.includes('It also removes the drawing’s fish and its saved marks from the reef.'), 'omits permanent removal of the reef fish and its marks'],
