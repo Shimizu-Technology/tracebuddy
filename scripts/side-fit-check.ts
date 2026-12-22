@@ -1083,6 +1083,14 @@ for (const hand of ['right', 'left'] as const) {
     assert.deepEqual([family.EXPO_PUBLIC_TB2, family.EXPO_PUBLIC_REEF, family.EXPO_PUBLIC_PAPER_LOCK, family.EXPO_PUBLIC_REEF_PAPER], ['1', '1', '0', '0'], `family-test (${platform})`)
   }
   assert.equal(builds['family-test'].env?.EXPO_PUBLIC_PAPER_LOCK, '0', 'the family build pins Stick to paper off itself, so turning it on in production does not reach it')
+  // The resolver follows EAS: a parent's platform env beats a child's top-level env, so a top-level pin alone can't
+  // hold against production.ios.env. Then the checks above fail, as they should.
+  const inherited = {
+    production: { env: { EXPO_PUBLIC_PAPER_LOCK: '0' }, ios: { env: { EXPO_PUBLIC_PAPER_LOCK: '1' } } },
+    'family-test': { extends: 'production', env: { EXPO_PUBLIC_PAPER_LOCK: '0' } },
+  }
+  assert.equal(effectiveEnv(inherited, 'family-test', 'ios').EXPO_PUBLIC_PAPER_LOCK, '1', 'an inherited ios.env wins over a top-level pin')
+  assert.equal(effectiveEnv(inherited, 'family-test', 'android').EXPO_PUBLIC_PAPER_LOCK, '0', 'and only on that platform')
   assert.equal(builds['family-test'].env?.EXPO_PUBLIC_REEF_PAPER, '0', 'and pins paper photos in the reef off')
   assert.doesNotMatch(read('src/features/paper/PaperScreen.tsx'), /sideFit={/, 'On paper passes no side-fit props to the camera')
   const native = read('modules/tracebuddy-ar/ios/TraceBuddyCameraView.swift')
