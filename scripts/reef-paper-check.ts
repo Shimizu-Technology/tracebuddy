@@ -11,6 +11,7 @@ import type {
 import ts from 'typescript'
 
 import { createHookRuntime, loadHookModule } from './paper-hook-harness.ts'
+import { effectiveEnv, platforms, profileChain, readBuilds } from './eas-profiles.ts'
 
 // The grown-up paper review (#128). The flow runs against an in-memory synthetic port in place of the camera and the
 // native store: it keeps a synthetic "photo" per request the way TraceBuddyPaperReviewStore does, zeroes it when the
@@ -257,10 +258,12 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
   })
   for (const path of ['/reef-paper', 'tracebuddy://reef-paper?entry=1-abc', '/reef-paper?entry=1']) assert.equal(redirectSystemPath({ path, initial: true }), '/')
   // Production and the builds made from it keep it off.
-  const eas = JSON.parse(read('mobile/eas.json'))
-  assert.equal(eas.build.production.env.EXPO_PUBLIC_REEF_PAPER, '0')
-  for (const [name, profile] of Object.entries<{ extends?: string; env?: Record<string, string> }>(eas.build)) {
-    if (name === 'production' || profile.extends === 'production') assert.notEqual(profile.env?.EXPO_PUBLIC_REEF_PAPER, '1', name)
+  const builds = readBuilds()
+  assert.equal(builds.production.env?.EXPO_PUBLIC_REEF_PAPER, '0')
+  // Every build made from production, however deep or per platform, keeps it off.
+  for (const name of Object.keys(builds)) {
+    if (!profileChain(builds, name).includes('production')) continue
+    for (const platform of platforms) assert.notEqual(effectiveEnv(builds, name, platform).EXPO_PUBLIC_REEF_PAPER, '1', `${name} (${platform})`)
   }
   title('flag off: the model, route, stack, reef entry, links and production builds can’t reach paper import')
 }

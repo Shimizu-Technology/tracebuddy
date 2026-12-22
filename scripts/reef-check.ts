@@ -326,6 +326,7 @@ assert.ok(read('mobile/src/features/home/HomeBar.tsx').includes("router.push('/d
 const eas = JSON.parse(read('mobile/eas.json')).build
 assert.equal(eas.production.env.EXPO_PUBLIC_REEF, '0')
 assert.equal(eas['testflight-2'].env.EXPO_PUBLIC_REEF, '1')
+assert.equal(eas['family-test'].env.EXPO_PUBLIC_REEF, '1', 'the private family test build shows the reef')
 for (const build of ['development', 'preview']) {
   assert.equal(eas[build].env?.EXPO_PUBLIC_TB2, undefined, `${build} keeps its original app variant`)
   assert.notEqual(eas[build].env?.EXPO_PUBLIC_REEF, '1', `${build} keeps the reef off`)

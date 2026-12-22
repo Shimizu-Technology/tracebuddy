@@ -26,6 +26,15 @@
         "EXPO_PUBLIC_PAPER_LOCK": "1",
         "EXPO_PUBLIC_REEF": "1"
       }
+    },
+    "family-test": {
+      "extends": "production",
+      "env": {
+        "EXPO_PUBLIC_PAPER_LOCK": "0",
+        "EXPO_PUBLIC_REEF": "1",
+        "EXPO_PUBLIC_REEF_PAPER": "0",
+        "EXPO_PUBLIC_SIDE_FIT": "1"
+      }
     }
   },
   "submit": {

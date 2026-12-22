@@ -317,6 +317,8 @@ Screenshot captions can be added visually if desired, but keep them honest and r
 
 Before review submission, select the newest eligible processed build in App Store Connect under **TestFlight → Builds** and verify its source commit, public version, build number, and real-device test result.
 
+The newest build isn't always eligible. Private builds such as `family-test` (side position tracing and the reef turned on for Leon's family) upload to the same App Store Connect app and show up in the same list. Before you select a build, look up its build number in EAS (`eas build:list --platform ios`) and confirm it came from the `production` profile. Never submit a `family-test` or `testflight-2` build for review.
+
 ## Pre-submit checklist
 
 - App Store name no longer includes generated suffix.

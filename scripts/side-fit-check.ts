@@ -19,6 +19,7 @@ import { cornerMap, cornerMapPoints, recommendedPose, seePagePoint, seeSheet, st
 import type { Hand, Pose } from '../mobile/src/features/sideFit/sideFitPose'
 import { createSideFitStore } from '../mobile/src/features/sideFit/sideFitStore'
 import { outlinePaths, readOutlines } from '../mobile/src/features/sideFit/warpSvg'
+import { effectiveEnv, platforms, readBuilds } from './eas-profiles'
 import * as nativeCameraModule from '../mobile/src/features/paper/nativeCamera'
 import * as sideFitModel from '../mobile/src/features/sideFit/sideFitModel'
 import * as sideFitStoreModule from '../mobile/src/features/sideFit/sideFitStore'
@@ -1068,7 +1069,29 @@ for (const hand of ['right', 'left'] as const) {
   assert.ok(!/tap Undo/i.test(read('src/features/sideFit/sideFitCopy.ts')), 'a problem with four corners names Refit, which every step that shows it has')
   assert.deepEqual([standHeight.phone.words, standHeight.tablet.words], ['12 inches (30 cm)', '14 inches (35 cm)'])
   assert.match(read('src/devKit.ts'), /sideFitEnabled = process\.env\.EXPO_PUBLIC_SIDE_FIT === '1'/)
-  assert.ok(!read('eas.json').includes('SIDE_FIT'), 'no build turns the trial on')
+  // Only the private family test build turns the trial on, by inheritance or per platform. Production and the builds
+  // the store sees keep it off, and the family build keeps Stick to paper and paper photos off whatever production does.
+  const builds = readBuilds()
+  for (const name of Object.keys(builds)) {
+    for (const platform of platforms) {
+      const env = effectiveEnv(builds, name, platform)
+      assert.equal(env.EXPO_PUBLIC_SIDE_FIT === '1', name === 'family-test', `${name} (${platform}): side fit ${name === 'family-test' ? 'on' : 'off'}`)
+    }
+  }
+  for (const platform of platforms) {
+    const family = effectiveEnv(builds, 'family-test', platform)
+    assert.deepEqual([family.EXPO_PUBLIC_TB2, family.EXPO_PUBLIC_REEF, family.EXPO_PUBLIC_PAPER_LOCK, family.EXPO_PUBLIC_REEF_PAPER], ['1', '1', '0', '0'], `family-test (${platform})`)
+  }
+  assert.equal(builds['family-test'].env?.EXPO_PUBLIC_PAPER_LOCK, '0', 'the family build pins Stick to paper off itself, so turning it on in production does not reach it')
+  // The resolver follows EAS: a parent's platform env beats a child's top-level env, so a top-level pin alone can't
+  // hold against production.ios.env. Then the checks above fail, as they should.
+  const inherited = {
+    production: { env: { EXPO_PUBLIC_PAPER_LOCK: '0' }, ios: { env: { EXPO_PUBLIC_PAPER_LOCK: '1' } } },
+    'family-test': { extends: 'production', env: { EXPO_PUBLIC_PAPER_LOCK: '0' } },
+  }
+  assert.equal(effectiveEnv(inherited, 'family-test', 'ios').EXPO_PUBLIC_PAPER_LOCK, '1', 'an inherited ios.env wins over a top-level pin')
+  assert.equal(effectiveEnv(inherited, 'family-test', 'android').EXPO_PUBLIC_PAPER_LOCK, '0', 'and only on that platform')
+  assert.equal(builds['family-test'].env?.EXPO_PUBLIC_REEF_PAPER, '0', 'and pins paper photos in the reef off')
   assert.doesNotMatch(read('src/features/paper/PaperScreen.tsx'), /sideFit={/, 'On paper passes no side-fit props to the camera')
   const native = read('modules/tracebuddy-ar/ios/TraceBuddyCameraView.swift')
   assert.match(native, /previewLayer\.videoGravity = \.resizeAspectFill\n/, 'a preview fills its view unless asked')
