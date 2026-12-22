@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs'
 
 import { drawingImagePath } from '../mobile/src/data/practiceSource.ts'
 import { readPostcard } from '../mobile/src/data/reefPostcardRecord.ts'
+import { readDrawingBackupImage } from '../mobile/src/data/drawingBackupModel.ts'
 
 // Paper privacy (#130): the boundaries that keep an unapproved paper photo off disk, out of device backups and out of
 // drawing backups and exports. The pixel checks (marker sheets, camera metadata) are in
@@ -78,7 +79,13 @@ const diskApis = [
   const write = body(files, 'isCurrent: () -> Bool = { true }) throws -> WriteResult {')
   assert.match(write, /protection\.isExcludedFromBackup = true\s+try staging\.setResourceValues\(protection\)\s+guard try isExcludedFromBackup\(staging\)/,
     'the staging folder is excluded from backups, and checked, before anything is written into it')
-  assert.ok(write.indexOf('setResourceValues(protection)') < write.indexOf('incoming.png.write'), 'the PNG is staged only after the exclusion')
+  // Every write into staging comes after the folder is excluded and the exclusion is read back.
+  const excluded = write.indexOf('guard try isExcludedFromBackup(staging)')
+  const stagedWrites = [...write.matchAll(/\.write\(to: (\w+)\)/g)]
+  assert.ok(stagedWrites.length >= 2 && stagedWrites.every((match) => match[1].endsWith('Stage')), 'the writer writes only into staging')
+  for (const match of stagedWrites) {
+    assert.ok(excluded >= 0 && match.index! > excluded, `${match[1]} is written only after staging is excluded from backups`)
+  }
   const sweep = body(files, 'static func sweep(')
   for (const left of ['scene.pending', 'postcard.pending', '.staging', 'scene.ready']) {
     assert.ok(sweep.includes(`"${left}"`), `the startup sweep removes ${left}`)
@@ -88,19 +95,38 @@ const diskApis = [
   title('a postcard being saved is excluded from device backups and swept at the next launch if the save was cut short')
 }
 
-// 4. Postcards never enter drawing backups or exports: a drawing can only name a file directly in its own folders, and
-//    the postcard store is a hidden subfolder.
+// 4. Postcards never enter drawing backups or exports. The export reads every image through readDrawingBackupImage
+//    (mobile/src/data/drawingBackup.ts), so that reader is driven here with a device whose reef files all exist: each
+//    one must come back empty without being read, and an ordinary kept photo beside them must still be exported.
 {
   const docs = 'file:///var/mobile/Containers/Data/Application/X/Documents/'
-  for (const uri of [
+  const reef = [
     `${docs}tracebuddy-keepsakes/.reef/0F8E2C9A-4D7B-4E1A-9C3F-1234567890AB.png`,
     `${docs}tracebuddy-keepsakes/.reef/scene.json`,
+    `${docs}tracebuddy-keepsakes/.reef/scene.ready`,
     `${docs}tracebuddy-keepsakes/.reef/.staging/postcard.png`,
     `${docs}tracebuddy-keepsakes/.staging`,
-  ]) assert.equal(drawingImagePath(uri, docs), null, `${uri} is never a drawing's photo`)
-  assert.equal(drawingImagePath(`${docs}tracebuddy-keepsakes/photo-1.jpg`, docs), 'tracebuddy-keepsakes/photo-1.jpg', 'a kept photo still is')
-  const backup = read('mobile/src/data/drawingBackupModel.ts')
-  assert.doesNotMatch(backup, /\.reef|postcard/i, 'the drawing backup knows nothing of reef postcards')
+    `${docs}tracebuddy-keepsakes/../tracebuddy-keepsakes/.reef/0F8E2C9A-4D7B-4E1A-9C3F-1234567890AB.png`,
+  ]
+  const kept = `${docs}tracebuddy-keepsakes/photo-1.jpg`
+  const files = new Map([...reef, kept].map((uri) => [uri, Buffer.from(`bytes of ${uri}`).toString('base64')]))
+  const reads: string[] = []
+  const io = {
+    getInfo: async (uri: string) => files.has(uri) ? { exists: true as const, isDirectory: false, size: 64 } : { exists: false as const },
+    readBase64: async (uri: string) => {
+      reads.push(uri)
+      return files.get(uri) ?? ''
+    },
+  }
+  for (const uri of reef) {
+    const image = await readDrawingBackupImage(uri, docs, 1024 * 1024, io)
+    assert.equal(image.base64, null, `the drawing backup refuses ${uri}`)
+    assert.equal(drawingImagePath(uri, docs), null, `${uri} is never a drawing's photo`)
+  }
+  assert.deepEqual(reads, [], 'no reef file is even read for a backup')
+  const control = await readDrawingBackupImage(kept, docs, 1024 * 1024, io)
+  assert.equal(control.base64, files.get(kept), 'a kept photo is still exported (the control)')
+  assert.equal(drawingImagePath(kept, docs), 'tracebuddy-keepsakes/photo-1.jpg', 'and still names a drawing photo')
   title('reef postcards and their temporary files can never be part of a drawing backup or export')
 }
 

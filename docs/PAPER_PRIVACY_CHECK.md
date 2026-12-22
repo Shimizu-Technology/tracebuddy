@@ -29,7 +29,7 @@ An inspector decoded every file and counted marker pixels. It also listed PNG ch
 | Route | What was checked | Result |
 |---|---|---|
 | Camera capture | Code review: the still is uncompressed BGRA, copied into app-owned memory, and the camera buffer is zeroed. No file, codec or metadata is involved. Static check in `scripts/paper-privacy-check.ts`. | Pass (code and tests). Not run on hardware. |
-| Test page (camera stand-in) | Crop review, page and edge check, approval, saved postcard | Pass. The stored PNG is byte-identical to an offline crop of the same page in which every pixel outside the corners was replaced. Magenta: 0 px. Cyan: only the inside part (4,672 px against about 4,750 inside the crop; about 8,900 if the outside part had leaked). The orange marker shows in the review, so a grown-up sees it and retakes. Chunks are IHDR, IDAT and IEND only, with no metadata and no token. |
+| Test page (camera stand-in) | Crop review, page and edge check, approval, saved postcard | Pass. The stored PNG is byte-identical to an offline crop of the same page in which every pixel outside the corners was replaced. Magenta: 0 px. Cyan: only the inside part (4,672 px against about 4,750 inside the crop; about 8,900 if the outside part had leaked). The orange marker shows in the review. This run approved that crop on purpose, so the saved postcard (`evidence/paper-privacy-130/03-reef-postcard.png`) still shows it; the retake row below shows the rejection. Chunks are IHDR, IDAT and IEND only, with no metadata and no token. |
 | Photo selection (My photo) | The kept file in `Documents/tracebuddy-uploads` | **Gap (not paper code):** the original file is kept as picked, with GPS, EXIF, TIFF and IPTC metadata and the token. |
 | Existing kept photo → postcard | Make a reef postcard on that drawing | Pass. The postcard is 900×900 with no magenta, the cyan cut at the crop edge, no metadata and no token. |
 | Postcard save | Files written | Only `<uuid>.png` and `scene.json` under `Documents/tracebuddy-keepsakes/.reef`, written at the final hold. Nothing reached an image cache. |
@@ -38,6 +38,7 @@ An inspector decoded every file and counted marker pixels. It also listed PNG ch
 | Drawing backup and export | The JSON file handed to the share sheet | No postcards, no reef record and no postcard IDs. **Gap:** it embeds the My photo original with GPS and EXIF (same cause as above). The staged file was removed when the share sheet closed. |
 | Recovery after relaunch | Relaunch with a saved postcard | The postcard is restored. No stray files. |
 | App switcher | Snapshot taken while the crop review was open | Shows the splash art. No markers. |
+| Retake and cancel (rejecting a frame) | On a fresh install: test page captured, orange marker seen on the page check (`06-retake-marker-seen.png`), **Retake**. A second frame was captured, its crop approved ("Page checked", postcard preview shown), then **Retake** and **Cancel** before the final hold. The app was relaunched. | Pass. Nothing in the app container changed after the first capture (only dev-client HTTP cache, prefs and app-switcher snapshots). `Documents` stayed empty: no `.reef`, no record. The reef shows only the turtle. A copy made the way iOS backs up held no marker pixels and no token, and no image file anywhere in the container (caches included) held a marker pixel. With no saved drawing, a drawing backup has nothing to export, and check 4 of `paper-privacy-check.ts` shows it never reads reef files. |
 
 ## Backup window
 
@@ -45,11 +46,17 @@ With an unapproved test frame waiting in crop review, and again after the crop w
 
 To stand in for a device backup, the container was copied the way iOS would back it up: without `Library/Caches`, `tmp` and anything marked excluded from backup. Every image in the copy was inspected. The copy taken during review held no marker pixels and no token.
 
-The app was then killed during review. Nothing on disk changed, and the backup-eligible copy held only the earlier approved postcard. A save interrupted after the final hold leaves its files in `.reef/.staging` or as `scene.ready`. The staging folder is excluded from backup before anything is written into it, and the startup sweep removes both. `PostcardChecks.swift` covers this, and the new static check pins it.
+The app was then killed during review. Nothing on disk changed, and the backup-eligible copy held only the earlier approved postcard.
 
-What a Simulator can't show: a real iCloud or Finder backup and restore. Because nothing exists on disk during review, there is nothing a backup could capture. That is an argument from storage location, not a restore test.
+A save interrupted after the final hold is different, because by then the grown-up has approved the pixels. The writer stages the record and the PNG in `.reef/.staging`, which is excluded from backup before anything is written into it. It then moves the record out as `scene.ready` and the PNG to `<uuid>.png`, and both are eligible for backup from that moment, before `scene.json` is committed (`TraceBuddyPostcardFile.write`). An interruption in that window can leave an approved but uncommitted record and PNG that a device backup would include. Only files still inside `.staging` are excluded. The next launch removes `scene.ready` and any PNG the committed record doesn't name. `PostcardChecks.swift` covers this, and `paper-privacy-check.ts` now fails if anything is written into staging before the exclusion is set and read back.
 
-Side observation: React Native's AsyncStorage folder (`Library/Application Support/…/RCTAsyncLocalStorage_V1`) is marked excluded from device backups. Drawing records therefore don't come back from a device backup, while approved postcards and their `scene.json` in `Documents` do.
+### Device backup and restore: files compared with what the app shows
+
+These are two separate questions, and the answers differ.
+
+**Files in a device backup, and in restored storage before first launch.** Approved postcard PNGs and `.reef/scene.json` are in `Documents` and eligible for device backup, so a backup and the restored storage contain them, plus any approved files left by an interrupted save (above). Unapproved frames and previews are never on disk, so a backup can't contain them. The Simulator can't make or restore a real device backup. The storage-location argument above is evidence for that, not a restore test.
+
+**Postcards the app shows after launch.** React Native's AsyncStorage folder (`Library/Application Support/…/RCTAsyncLocalStorage_V1`) was marked excluded from device backups on the Simulator. It holds the reef pointer (`reefSceneKey`). At startup, if that pointer is missing, `sweepExpiredHandoffsInQueue` deletes the whole `.reef` folder, restored postcards included (`mobile/src/data/nativeStorage.ts`, regression in `scripts/reef-check.ts`, "a restore without a pointer cannot revive an orphan"). So after a device restore that omits AsyncStorage, the restored postcard files sit on disk until first launch and are then deleted: no postcard is shown or recoverable. Drawing records are in AsyncStorage too and don't come back either. This has to be confirmed on a real device restore, on the current build and a compatible earlier one.
 
 ## Failure paths
 
@@ -83,8 +90,8 @@ React Native's new architecture adds the view's tag to every native view event a
 - `npm run check:paper-privacy` (`scripts/paper-privacy-check.ts`) checks that:
   - the review's native code has no disk, cache, encoder or Photos APIs, and the paper still is taken uncompressed;
   - JavaScript only ever receives an ID and a checksum;
-  - staging is excluded from backup before the PNG is written, and the sweep removes leftovers;
-  - postcards can never be a drawing's image in a backup;
+  - every write into staging comes after the folder is excluded from backup and the exclusion is read back, and the sweep removes leftovers (fails if the record is written first);
+  - the drawing backup reader (`readDrawingBackupImage`, which the export uses) refuses every `.reef` and staging path without reading it, and still exports a kept photo (fails if its folder guard is loosened);
   - postcards are drawn without an image cache.
 
 ## Still needs a physical device
@@ -95,6 +102,14 @@ React Native's new architecture adds the view's tag to every native view event a
 
 ## Recommendation
 
-Turn `EXPO_PUBLIC_REEF_PAPER` on for the private family build once this branch is merged. Without the event-reader fix, paper entry cannot complete. First do one short device session of the camera route. On every route that could be run, the approved crop keeps nothing from outside it and carries no camera metadata, and nothing unapproved touches disk.
+Roll out in two stages.
 
-Keep #130 open for the device backup and restore test and for quarantine or kill-switch removal. Track the My photo metadata gap separately: it affects drawing backups whether or not the reef is on.
+**(a) Supervised, now.** Once this branch is merged (without the event-reader fix, paper entry can't complete), turn `EXPO_PUBLIC_REEF_PAPER` on in a Release build for the grown-up tester to check the camera route with artificial sheets like the ones here. On every route the Simulator could run, the approved crop keeps nothing from outside it, carries no camera metadata, and nothing unapproved touches disk; a rejected frame leaves no copy anywhere.
+
+**(b) Family use with children's real drawings: not yet.** Wait for all three of these:
+
+1. A real device backup made during crop review and a restore inspected before first launch, then after launch, on the current build and a compatible earlier one.
+2. Containment that keeps per-postcard removal and screen play working when paper is turned off or a crop defect is found (#248).
+3. Corrected in-app and web wording for postcards, device backups and picked-photo metadata (#248).
+
+Keep #130 open until then. Track the My photo metadata gap separately: it affects drawing backups whether or not the reef is on.
