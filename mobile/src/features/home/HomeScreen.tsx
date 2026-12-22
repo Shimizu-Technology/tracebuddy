@@ -171,14 +171,32 @@ export default function HomeScreen() {
                   accessibilityLabel="Just Draw"
                   accessibilityHint="Opens a blank page to draw right away."
                   onPress={openBlankPage}
-                  style={[styles.justDraw, largeText && styles.justDrawStacked]}
+                  style={[styles.bigCard, styles.justDraw, largeText && styles.bigCardStacked]}
                 >
-                  <View style={styles.blankBadge}>
+                  <View style={styles.bigBadge}>
                     <Icon glyph={PencilLineIcon} />
                   </View>
-                  <View style={styles.justDrawText}>
+                  <View style={styles.bigCardText}>
                     <Text variant="heading" style={styles.bold}>Just Draw</Text>
-                    <Text style={styles.justDrawSubtitle}>Blank page</Text>
+                    <Text style={styles.bigCardSubtitle}>Blank page</Text>
+                  </View>
+                </PressTarget>
+              )}
+              {/* The side-fit trial (#114) only exists in private dev-kit builds. It is the headline of those builds,
+                  so it sits right under Just Draw as its sibling. */}
+              {sideFitEnabled && !normalizedQuery && (
+                <PressTarget
+                  accessibilityLabel="Fish from the side, private trial"
+                  accessibilityHint="Trace the fish on paper with the phone standing beside it."
+                  onPress={() => router.push('/side-fit')}
+                  style={[styles.bigCard, styles.sideFit, largeText && styles.bigCardStacked]}
+                >
+                  <View style={styles.bigBadge}>
+                    <Icon glyph={FishSimpleIcon} />
+                  </View>
+                  <View style={styles.bigCardText}>
+                    <Text variant="heading" style={styles.bold}>Fish from the side</Text>
+                    <Text style={styles.bigCardSubtitle}>Trace on paper, phone to the side</Text>
                   </View>
                 </PressTarget>
               )}
@@ -211,13 +229,6 @@ export default function HomeScreen() {
                         <Text style={[styles.bold, styles.center]}>{label}</Text>
                       </PressTarget>
                     ))}
-                    {/* The side-fit trial (#114) only exists in private dev-kit builds. */}
-                    {sideFitEnabled && (
-                      <PressTarget style={styles.special} accessibilityLabel="Fish from the side, private trial" onPress={() => router.push('/side-fit')}>
-                        <View style={[styles.specialBadge, { backgroundColor: theme.pastels.mint }]}><Icon glyph={FishSimpleIcon} /></View>
-                        <Text style={[styles.bold, styles.center]}>Fish from the side</Text>
-                      </PressTarget>
-                    )}
                   </View>
                 </>
               )}
@@ -253,17 +264,19 @@ const styles = StyleSheet.create({
   header: { gap: theme.space.lg },
   bold: { fontFamily: theme.fontFamily[800] },
   phoneTitle: { maxWidth: theme.layout.homeTitleWidth },
-  justDraw: {
+  bigCard: {
     minHeight: theme.target.child, flexDirection: 'row', alignItems: 'center', padding: theme.space.md,
-    gap: theme.space.md, backgroundColor: theme.colors.coral, borderRadius: theme.radius.tile, ...theme.floatingShadow,
+    gap: theme.space.md, borderRadius: theme.radius.tile, ...theme.floatingShadow,
   },
-  justDrawStacked: { flexDirection: 'column', alignItems: 'flex-start' },
-  blankBadge: {
+  justDraw: { backgroundColor: theme.colors.coral },
+  sideFit: { backgroundColor: theme.pastels.mint },
+  bigCardStacked: { flexDirection: 'column', alignItems: 'flex-start' },
+  bigBadge: {
     width: theme.target.child, height: theme.target.child, borderRadius: theme.space.lg,
     alignItems: 'center', justifyContent: 'center', backgroundColor: theme.colors.surface,
   },
-  justDrawText: { flex: 1, gap: theme.space.xs },
-  justDrawSubtitle: { color: theme.colors.ink },
+  bigCardText: { flex: 1, gap: theme.space.xs },
+  bigCardSubtitle: { color: theme.colors.ink },
   search: {
     marginHorizontal: theme.space.lg, marginBottom: theme.space.md, minHeight: theme.target.child, borderRadius: theme.radius.tile, paddingHorizontal: theme.space.lg,
     backgroundColor: theme.colors.surface, color: theme.colors.ink, fontSize: theme.type.body.fontSize,

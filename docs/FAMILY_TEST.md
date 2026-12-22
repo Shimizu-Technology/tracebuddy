@@ -47,7 +47,7 @@ Until the last step after the kids' sessions, nothing here erases work: where a 
 
 ### On paper, phone off to the side
 
-Tape a sheet of Letter paper down, standing tall. On Home, tap **Fish from the side**. On "Put the paper down", tap **Next**. Stand the phone or iPad by the paper as the picture shows, pick **Right hand** or **Left hand**, and tap **Next**.
+Tape a sheet of Letter paper down, standing tall. On Home, tap **Fish from the side**, the green card under **Just Draw**. On "Put the paper down", tap **Next**. Stand the phone or iPad by the paper as the picture shows, pick **Right hand** or **Left hand**, and tap **Next**.
 
 The iPhone and the iPad behave differently here. The iPhone (held upright, Letter standing tall, **Upright** view) finds the page by itself and locks tracing. The iPad has you mark the corners and doesn't lock.
 

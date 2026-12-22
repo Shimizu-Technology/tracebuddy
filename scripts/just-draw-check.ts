@@ -1017,7 +1017,8 @@ await check('PictureSheet redirects blank page directly to /draw/blank in a moun
 })
 
 // 11. J1-7: Pressing the Home Just Draw card in a mounted render routes straight to /draw/blank (and guards double-taps).
-await check('HomeScreen Just Draw card navigates directly to /draw/blank when pressed in a mounted render (J1-7)', () => {
+// `sideFit` stands in for the private builds' EXPO_PUBLIC_SIDE_FIT flag; `query` is what the search field holds.
+function mountHome(sideFit: boolean, query = '') {
   const React = createFakeReact()
   const homeSource = readFileSync(new URL('../mobile/src/features/home/HomeScreen.tsx', import.meta.url), 'utf8')
   const homeJs = ts.transpileModule(homeSource, {
@@ -1040,7 +1041,8 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
           if (!refs[refIndex]) refs[refIndex] = { current: init }
           return refs[refIndex++]
         },
-        useState: (init: unknown) => [typeof init === 'function' ? (init as () => unknown)() : init, () => undefined],
+        // Home's only string state is the search query.
+        useState: (init: unknown) => [init === '' ? query : typeof init === 'function' ? (init as () => unknown)() : init, () => undefined],
       }
       if (name === 'react-native') return {
         Alert: { alert: () => undefined }, FlatList: { name: 'FlatList' },
@@ -1062,7 +1064,7 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
       if (name === '../../data/drawingPhotos') return { pickDrawingPhoto: async () => null }
       if (name === '../../data/pictureGroups') return { groupsForPictures: () => [] }
       if (name === '../../ui/Icon') return { Icon: { name: 'Icon' } }
-      if (name === '../../devKit') return { sideFitEnabled: false }
+      if (name === '../../devKit') return { sideFitEnabled: sideFit }
       if (name === '../../ui/icons') return { FishSimpleIcon: 'Fish', ImageIcon: 'Img', PencilLineIcon: 'PencilLine', TextAaIcon: 'Text' }
       if (name === '../../ui/PressTarget') return { PressTarget: { name: 'PressTarget' } }
       if (name === '../../ui/Text') return { Text: { name: 'Text' } }
@@ -1100,7 +1102,11 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
     },
   })
 
-  const nodes = collectElementNodes(homeExports.default!())
+  return { nodes: collectElementNodes(homeExports.default!()), pushed }
+}
+
+await check('HomeScreen Just Draw card navigates directly to /draw/blank when pressed in a mounted render (J1-7)', () => {
+  const { nodes, pushed } = mountHome(false)
   const justDrawButton = nodes.find((n) => n.type === 'PressTarget' && n.props.accessibilityLabel === 'Just Draw')
   assert.ok(justDrawButton, 'HomeScreen must render a PressTarget labeled "Just Draw"')
   assert.equal(typeof justDrawButton.props.onPress, 'function', 'Just Draw PressTarget must have an onPress handler')
@@ -1115,6 +1121,46 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
   // Double-tap before focus returns must not push a second blank screen.
   ;(justDrawButton.props.onPress as () => void)()
   assert.equal(pushed.length, 1, 'double-tapping Just Draw must not push twice')
+})
+
+// Fish from the side is the private builds' headline: a big card right under Just Draw, and nowhere else on Home.
+// Production (flag off) has no trace of it.
+await check('Fish from the side sits directly under Just Draw only when the side-fit flag is on, and hides during search', () => {
+  type Node = { type: string; props: Record<string, unknown>; children: unknown[] }
+  const isSideFit = (n: Node | undefined) => typeof n?.props.accessibilityLabel === 'string' && n.props.accessibilityLabel.startsWith('Fish from the side')
+  const text = (nodes: Node[]) => JSON.stringify(nodes.map((n) => n.children))
+  // The Home header's own rendered children, in order: conditionals that render nothing drop out, but a section
+  // (a fragment, a shelf) stays one entry, so "next" means nothing at all sits between two of them.
+  const headerOf = (nodes: Node[]) => {
+    const list = nodes.find((n) => n.type === 'FlatList')
+    assert.ok(list, 'Home renders its FlatList')
+    const header = list.props.ListHeaderComponent as Node
+    return (header.children.flat(Infinity) as unknown[]).filter((child): child is Node => !!child && typeof child === 'object')
+  }
+  {
+    const { nodes } = mountHome(false)
+    assert.equal(nodes.filter(isSideFit).length, 0, 'flag off: no side-fit entry')
+    assert.ok(!text(nodes).includes('Fish from the side'), 'flag off: Home never says Fish from the side')
+  }
+  const { nodes, pushed } = mountHome(true)
+  assert.equal(nodes.filter(isSideFit).length, 1, 'flag on: exactly one side-fit entry')
+  const header = headerOf(nodes)
+  const justDraw = header.findIndex((n) => n.props.accessibilityLabel === 'Just Draw')
+  assert.ok(justDraw >= 0, 'Just Draw is a direct child of the Home header')
+  assert.ok(isSideFit(header[justDraw + 1]), 'the side-fit card is the Home header\'s very next child after Just Draw, with no section between')
+  const card = header[justDraw + 1]
+  const flat = (style: unknown): unknown[] => Array.isArray(style) ? style.flatMap(flat) : [style]
+  const [justDrawShape] = flat(header[justDraw].props.style)
+  assert.equal(flat(card.props.style)[0], justDrawShape, 'the side-fit card shares Just Draw\'s card shape')
+  assert.ok(text([card]).includes('Fish from the side'), 'its title stays "Fish from the side"')
+  ;(card.props.onPress as () => void)()
+  assert.deepEqual(pushed, ['/side-fit'], 'it opens the side-fit trial')
+  // Search results hide both big cards.
+  {
+    const { nodes } = mountHome(true, 'fish')
+    assert.equal(nodes.filter(isSideFit).length, 0, 'flag on, searching: no side-fit card')
+    assert.ok(!nodes.some((n) => n.props.accessibilityLabel === 'Just Draw'), 'flag on, searching: no Just Draw card either')
+  }
 })
 
 const plainStrokes = (strokes: PracticeStroke[] | undefined) => (

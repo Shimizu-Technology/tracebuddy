@@ -376,7 +376,7 @@ Pass if every saved picture reopens at the right screen after relaunch and the n
 
 ### 10. Fish from the side, private trial (#114)
 
-Build with `EXPO_PUBLIC_TB2=1 EXPO_PUBLIC_SIDE_FIT=1`. The flag is off by default; without it there is no row on Home and `/side-fit` goes Home. Use an iPhone 15 Pro Max, an iPad mini 6 and an iPad Air 4.
+Build with `EXPO_PUBLIC_TB2=1 EXPO_PUBLIC_SIDE_FIT=1`. The flag is off by default; without it there is no card on Home and `/side-fit` goes Home. With it, the card sits right under Just Draw. Use an iPhone 15 Pro Max, an iPad mini 6 and an iPad Air 4.
 
 - [ ] Open "Fish from the side" on a fresh install: no camera question before the camera step. Deny it, use Open Settings, allow it, and return.
 - [ ] Tape down Letter paper, stand the phone as shown, and confirm all four corners are in the picture. Repeat with A4, Wide pages and both hands. Note the height that worked.
