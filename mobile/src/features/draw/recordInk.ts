@@ -1,16 +1,14 @@
 import { AlphaType, BlendMode, ColorType, ImageFormat, PaintStyle, Skia, StrokeCap, StrokeJoin } from '@shopify/react-native-skia'
-import type { SkImage, SkPaint, SkPath } from '@shopify/react-native-skia'
+import type { SkCanvas, SkImage, SkPaint, SkPath, SkPicture } from '@shopify/react-native-skia'
 import type { PracticeStroke } from '../../../practiceStorageModel'
+import type { InkPreview } from './inkTypes'
 
 const parsedStrokes = new WeakMap<PracticeStroke, { path: SkPath; paint: SkPaint } | null>()
 
-function parseStroke(stroke: PracticeStroke) {
-  if (parsedStrokes.has(stroke)) return parsedStrokes.get(stroke)
+function makeInkStroke(stroke: PracticeStroke) {
+  'worklet'
   const path = Skia.Path.MakeFromSVGString(stroke.path)
-  if (!path) {
-    parsedStrokes.set(stroke, null)
-    return null
-  }
+  if (!path) return null
   const paint = Skia.Paint()
   paint.setAntiAlias(true)
   paint.setStyle(stroke.kind === 'fill' ? PaintStyle.Fill : PaintStyle.Stroke)
@@ -28,23 +26,52 @@ function parseStroke(stroke: PracticeStroke) {
       paint.setPathEffect(Skia.PathEffect.MakeDash(dash.length % 2 === 0 ? dash : [...dash, ...dash], 0))
     }
   }
-  const parsed = { path, paint }
+  return { path, paint }
+}
+
+function parseStroke(stroke: PracticeStroke) {
+  if (parsedStrokes.has(stroke)) return parsedStrokes.get(stroke)
+  const parsed = makeInkStroke(stroke)
   parsedStrokes.set(stroke, parsed)
   return parsed
 }
 
-export function recordInk(strokes: readonly PracticeStroke[]) {
+function recordInkPicture(draw: (canvas: SkCanvas) => void) {
+  'worklet'
   const recorder = Skia.PictureRecorder()
   try {
     const canvas = recorder.beginRecording(Skia.XYWHRect(0, 0, 1000, 1000))
-    for (const stroke of strokes) {
-      const parsed = parseStroke(stroke)
-      if (parsed) canvas.drawPath(parsed.path, parsed.paint)
-    }
+    draw(canvas)
     return recorder.finishRecordingAsPicture()
   } finally {
     recorder.dispose()
   }
+}
+
+export function recordInk(strokes: readonly PracticeStroke[]) {
+  return recordInkPicture((canvas) => {
+    for (const stroke of strokes) {
+      const parsed = parseStroke(stroke)
+      if (parsed) canvas.drawPath(parsed.path, parsed.paint)
+    }
+  })
+}
+
+export function recordInkFrame(picture: SkPicture, { pending, active }: InkPreview) {
+  'worklet'
+  if (!pending.length && !active) return picture
+
+  return recordInkPicture((canvas) => {
+    canvas.drawPicture(picture)
+    for (const { stroke } of pending) {
+      const parsed = makeInkStroke(stroke)
+      if (parsed) canvas.drawPath(parsed.path, parsed.paint)
+    }
+    if (active) {
+      const parsed = makeInkStroke(active)
+      if (parsed) canvas.drawPath(parsed.path, parsed.paint)
+    }
+  })
 }
 
 export function renderInkPng(strokes: readonly PracticeStroke[], size: number) {
