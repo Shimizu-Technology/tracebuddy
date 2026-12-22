@@ -16,7 +16,6 @@ import { DrawingDocument } from './DrawingDocument'
 import {
   createCanvasGestureState,
   defaultGestureView,
-  emptyLivePath,
   handleTouchesCancel,
   handleTouchesDown,
   handleTouchesMove,
@@ -30,7 +29,7 @@ import type { ToolUnavailableReason } from './drawingToolsModel'
 import { prepareFillGuide, supportsFill } from './fillGuide'
 import { fillDocumentScale, floodFill } from './floodFill'
 import type { FillGuideIndex } from './floodFill'
-import type { LiveInk } from './inkTypes'
+import type { InkPreview, InkStyle, LiveInk } from './inkTypes'
 import { SaveRetryButton } from './SaveRetryButton'
 import { saveActionText } from './saveFeedback'
 import type { SaveActionKind } from './saveFeedback'
@@ -93,8 +92,7 @@ export function DrawingCanvas({
   const visualRotation = useSharedValue(0)
   const [zoomed, setZoomed] = useState(false)
   const offset = { x: (area.width - side) / 2, y: (area.height - side) / 2 }
-  const livePath = useSharedValue(emptyLivePath)
-  const liveWidth = useSharedValue(1)
+  const preview = useSharedValue<InkPreview>({ active: null, pending: [] })
   const preparedFillGuide = useRef<{ guide: string; index: FillGuideIndex | null }>(null)
   const held = useSharedValue(false)
   // `disabled` (busy, a sheet or picker) refuses new touches at once, but the recognizer stays on until the touch
@@ -132,16 +130,19 @@ export function DrawingCanvas({
 
   const markerWidth = session.markerWidth
   const color = session.markerColor
-  const style = useMemo<LiveInk['style']>(() => ({
+  const style = useMemo<InkStyle>(() => ({
     color: brush.id === 'paint' ? watercolorPigment(color) : color,
     opacity: brush.opacity, mode: brush.mode, dasharray: brush.dasharray,
     ...(brush.id === 'paint' && { blend: 'multiply' }),
   }), [brush, color])
-  const live = useMemo(() => ({ path: livePath, width: liveWidth, style }), [livePath, liveWidth, style])
+  const live = useMemo<LiveInk>(() => ({
+    preview, through: lastCommit, style: readOnly || filling ? undefined : style,
+  }), [preview, lastCommit, readOnly, filling, style])
 
   function commit(stroke: PracticeStroke, serial: number) {
-    setLastCommit(serial)
     onStroke(stroke)
+    // The parent appends the stroke synchronously in this React batch.
+    setLastCommit(serial)
   }
 
   function strokeStarted() {
@@ -202,11 +203,15 @@ export function DrawingCanvas({
       manager.begin()
       manager.activate()
     }
-    if (result.effects.liveWidth !== undefined) liveWidth.set(result.effects.liveWidth)
-    if (result.effects.livePath !== undefined) livePath.set(result.effects.livePath)
-    if (result.effects.commit) {
-      scheduleOnRN(commit, result.effects.commit.stroke, result.effects.commit.serial)
+    const finished = result.effects.commit
+    if (finished || result.effects.livePath !== undefined) {
+      const { pending } = preview.get()
+      preview.set({
+        active: result.state.active?.stroke ?? null,
+        pending: finished ? [...pending, finished] : pending,
+      })
     }
+    if (finished) scheduleOnRN(commit, finished.stroke, finished.serial)
     // A palm under a landing stylus withdraws one stroke and starts the next in one result: the end goes first.
     if (result.effects.strokeCancel !== undefined) scheduleOnRN(strokeCancelled)
     if (result.effects.strokeStart !== undefined) scheduleOnRN(strokeStarted)
@@ -286,16 +291,6 @@ export function DrawingCanvas({
     return () => { current = false }
   // eslint-disable-next-line react-hooks/exhaustive-deps -- settle only reads shared values and stable callbacks
   }, [disabled])
-
-  useLayoutEffect(() => {
-    const serial = lastCommit
-    if (!serial) return
-    scheduleOnUI(() => {
-      'worklet'
-      const current = gestureState.get()
-      if (current.sequence === serial && !current.active) livePath.set(emptyLivePath)
-    })
-  }, [gestureState, lastCommit, livePath])
 
   const previousSide = useRef(side)
   useLayoutEffect(() => {
@@ -405,7 +400,7 @@ export function DrawingCanvas({
             <Animated.View pointerEvents="none" style={[styles.document, transform]}>
               <Animated.View style={[{ width: side, height: side }, turned]}>
                 <DrawingDocument side={side} session={session} guideSvg={guideSvg} guideLayer={guideLayer}
-                  live={readOnly || filling ? undefined : live} onImageError={onImageError} />
+                  live={live} onImageError={onImageError} />
               </Animated.View>
             </Animated.View>
           </View>

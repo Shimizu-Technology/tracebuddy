@@ -7,6 +7,7 @@ import * as practiceModel from '../mobile/practiceModel'
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel'
 import * as practiceStorageModel from '../mobile/practiceStorageModel'
 import type { CanvasHandle } from '../mobile/src/features/draw/DrawingCanvas'
+import type { InkProps } from '../mobile/src/features/draw/inkTypes'
 import * as drawingGestures from '../mobile/src/features/draw/drawingGestures'
 import * as strokeGeometry from '../mobile/src/features/draw/strokeGeometry'
 import * as watercolor from '../mobile/src/features/draw/watercolor'
@@ -64,9 +65,14 @@ export function mountCanvas(session: SavedPracticeSession, options: {
     useLayoutEffect: runtime.React.useEffect,
     useImperativeHandle: (ref: { current: unknown }, make: () => unknown) => { ref.current = make() },
   }
+  let ink: InkProps
+  const jsx = (type: string, props: { side: number; live?: InkProps['live']; session: SavedPracticeSession }) => {
+    if (type === 'DrawingDocument') ink = { side: props.side, live: props.live, strokes: props.session.strokes }
+    return null
+  }
   const { DrawingCanvas } = loadHookModule<typeof import('../mobile/src/features/draw/DrawingCanvas')>('mobile/src/features/draw/DrawingCanvas.tsx', {
     react: React,
-    'react/jsx-runtime': { jsx: () => null, jsxs: () => null, Fragment: 'Fragment' },
+    'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
     'react-native': { StyleSheet: { create: <T,>(styles: T) => styles }, View: 'View' },
     'react-native-gesture-handler': { Gesture: { Manual: builder }, GestureDetector: 'GestureDetector' },
     'react-native-reanimated': {
@@ -125,6 +131,7 @@ export function mountCanvas(session: SavedPracticeSession, options: {
     strokes,
     springs,
     managerEvents,
+    get ink() { return ink },
     get zoomed() { return zoomed() },
     get handle() { return ref.current! },
     get enabled() { return enabled },

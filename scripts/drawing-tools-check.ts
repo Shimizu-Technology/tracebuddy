@@ -54,6 +54,7 @@ import {
 import { mountCanvas } from './native-canvas-harness'
 import { blank, createDisk, ink, mountEditor, openLibrary, relaunchRead, settle, strokesOf } from './native-draw-save-fixtures'
 import { nativeEnv, recordRoot, replayRoot, withinTurns } from './native-storage-fakes'
+import { checkStrokeCommitFrames } from './stroke-commit-check'
 
 const passed: string[] = []
 const failed: string[] = []
@@ -1138,6 +1139,12 @@ await test('legacy stickers stay intact across strokes, Undo, Redo, and tool cha
   assert.deepEqual(JSON.parse(JSON.stringify(saved?.stickers)), legacyStickers, 'legacy shape and image stickers survive drawing, undo, redo, and save')
   editor.unmount()
 })
+
+for (const [brush, blend] of [
+  ['marker', 'srcOver'], ['crayon', 'srcOver'], ['paint', 'multiply'], ['pencil', 'srcOver'], ['eraser', 'dstOut'],
+] as const) {
+  await test(`${brush} stays visible across the committed picture handoff`, () => checkStrokeCommitFrames(brush, blend))
+}
 
 if (failed.length) {
   console.error(`Drawing tools checks: ${failed.length} failed, ${passed.length} passed\n- ${failed.join('\n- ')}`)

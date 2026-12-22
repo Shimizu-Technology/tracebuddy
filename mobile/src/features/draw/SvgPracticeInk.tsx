@@ -1,11 +1,14 @@
-import { Fragment, memo, useId, useMemo } from 'react'
+import { Fragment, memo, useId, useLayoutEffect, useMemo } from 'react'
 import type { ComponentProps, ComponentType } from 'react'
 import type { ViewStyle } from 'react-native'
 import Animated, { useAnimatedProps } from 'react-native-reanimated'
 import { Defs, G, Mask, Path, Rect, Svg } from 'react-native-svg'
+import { scheduleOnUI } from 'react-native-worklets'
 
 import type { PracticeStroke } from '../../../practiceStorageModel'
-import type { InkProps, LiveInk } from './inkTypes'
+import { emptyLivePath } from './drawingGestures'
+import { acknowledgePreview } from './inkTypes'
+import type { InkProps, InkStyle, LiveInk } from './inkTypes'
 
 // react-native-svg forwards CSS on web, but Path's props only describe its SVG attributes.
 const StyledPath = Path as ComponentType<ComponentProps<typeof Path> & { style?: ViewStyle }>
@@ -51,27 +54,46 @@ const History = memo(function History({ strokes, prefix }: { strokes: InkProps['
   }, [prefix, strokes])
 })
 
-function LivePath({ live, erase }: { live: LiveInk; erase?: boolean }) {
-  const props = useAnimatedProps(() => ({ d: live.path.get(), strokeWidth: live.width.get() }))
-  return <AnimatedPath animatedProps={props} fill="none" stroke={erase ? 'black' : live.style.color}
-    style={live.style.blend === 'multiply' ? multiply : undefined}
-    strokeOpacity={live.style.opacity} strokeDasharray={live.style.dasharray} strokeLinecap="round" strokeLinejoin="round" />
+function LivePath({ live, style, erase }: { live: LiveInk; style: InkStyle; erase?: boolean }) {
+  const props = useAnimatedProps(() => {
+    if ('path' in live) return { d: live.path.get(), strokeWidth: live.width.get() }
+    const { active, pending } = live.preview.get()
+    const latest = pending[pending.length - 1]
+    const stroke = active ?? (latest && latest.serial > live.through ? latest.stroke : null)
+    return { d: stroke?.path ?? emptyLivePath, strokeWidth: stroke?.width ?? 1 }
+  })
+  return <AnimatedPath animatedProps={props} fill="none" stroke={erase ? 'black' : style.color}
+    style={style.blend === 'multiply' ? multiply : undefined}
+    strokeOpacity={style.opacity} strokeDasharray={style.dasharray} strokeLinecap="round" strokeLinejoin="round" />
 }
 
 export const SvgPracticeInk = memo(function SvgPracticeInk({ side, strokes, live }: InkProps) {
   const prefix = useId().replaceAll(':', '')
-  const erase = live?.style.mode === 'erase'
+  const committedPreview = live && 'preview' in live ? live : undefined
+  const preview = committedPreview?.preview
+  const through = committedPreview?.through ?? 0
+  const style = live?.style
+  const erase = style?.mode === 'erase'
+  useLayoutEffect(() => {
+    if (!preview) return
+    scheduleOnUI(() => {
+      'worklet'
+      const current = preview.get()
+      const next = acknowledgePreview(current, through)
+      if (current !== next) preview.set(next)
+    })
+  }, [preview, through])
   return (
     <Svg pointerEvents="none" width={side} height={side} viewBox="0 0 1000 1000" style={isolate}>
-      {live && erase && (
+      {live && style && erase && (
         <Defs><Mask id={`${prefix}-active`} x={0} y={0} width={1000} height={1000} maskUnits="userSpaceOnUse">
-          <Rect width={1000} height={1000} fill="white" /><LivePath live={live} erase />
+          <Rect width={1000} height={1000} fill="white" /><LivePath live={live} style={style} erase />
         </Mask></Defs>
       )}
       {erase
         ? <G mask={`url(#${prefix}-active)`}><History strokes={strokes} prefix={prefix} /></G>
         : <History strokes={strokes} prefix={prefix} />}
-      {live && !erase && <LivePath live={live} />}
+      {live && style && !erase && <LivePath live={live} style={style} />}
     </Svg>
   )
 })
