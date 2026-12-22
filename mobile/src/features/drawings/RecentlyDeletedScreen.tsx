@@ -6,7 +6,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { isLibraryReplayRepairError, permanentlyRemoveDeleted, readRecentlyDeleted, restoreDeletedDrawing } from '../../data/drawingLibrary'
 import type { RecentlyDeletedItem, RemoveDeletedTarget } from '../../data/drawingLibrary'
-import { reefPaperEnabled } from '../../devKit'
+import { reefEnabled } from '../../devKit'
 import { PostcardRecovery } from '../reef/PostcardRecovery'
 import { Button } from '../../ui/Button'
 import { PageHeader } from '../../ui/PageHeader'
@@ -142,9 +142,10 @@ export default function RecentlyDeletedScreen() {
         numColumns={columns}
         columnWrapperStyle={columns > 1 ? styles.row : undefined}
         contentContainerStyle={styles.grid}
-        ListHeaderComponent={view.kind === 'ready' || reefPaperEnabled ? (
+        ListHeaderComponent={view.kind === 'ready' || reefEnabled ? (
           <View style={styles.header}>
-            {reefPaperEnabled && <PostcardRecovery onCount={setPostcards} />}
+            {/* With paper off, postcards still show here as placeholders so a grown-up can remove each one (#248). */}
+            {reefEnabled && <PostcardRecovery onCount={setPostcards} />}
             {view.kind === 'ready' && <Text tone="muted">Bring drawings back from here or ask a grown-up to remove them for good. New backups leave these drawings out.</Text>}
             {view.kind === 'ready' && view.notice && <View style={styles.notice}>
               <Text style={styles.label} accessibilityLiveRegion="polite">{view.notice.title}</Text>

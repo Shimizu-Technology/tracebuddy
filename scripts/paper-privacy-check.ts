@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 
 import { drawingImagePath } from '../mobile/src/data/practiceSource.ts'
 import { readPostcard } from '../mobile/src/data/reefPostcardRecord.ts'
@@ -146,4 +146,16 @@ const diskApis = [
   assert.match(artwork, /cachePolicy="none"/, 'postcards are drawn with no image cache')
   assert.equal((artwork.match(/<Image\b/g) ?? []).length, 1, 'the postcard has one image, and it is uncached')
   title('a postcard on screen is never copied into an image cache')
+}
+
+// 6. Paper off and the quarantine list (#248) are checked where the file is opened, so no screen can skip them.
+{
+  const sources = readdirSync(new URL('../mobile/src', import.meta.url), { recursive: true, encoding: 'utf8' })
+    .filter((file) => /\.tsx?$/.test(file)).map((file) => 'mobile/src/' + file.split('\\').join('/'))
+  const openers = sources.filter((file) => read(file).includes('readPostcardURL'))
+  assert.deepEqual(openers, ['mobile/src/features/reef/PostcardArtwork.tsx'], 'only PostcardArtwork opens a postcard file')
+  const artwork = read('mobile/src/features/reef/PostcardArtwork.tsx')
+  assert.match(artwork, /const blocked = postcardBlocked\(card, reefPaperEnabled\)/)
+  assert.match(artwork, /useEffect\(\(\) => \{\n\s+if \(blocked\) return\n/, 'a blocked postcard is never read')
+  title('only one component opens postcard files, and it checks paper off and the quarantine first')
 }

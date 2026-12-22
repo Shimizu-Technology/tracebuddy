@@ -31,6 +31,7 @@ import * as model from '../mobile/src/features/reef/reefModel.ts'
 import { theme } from '../mobile/src/ui/theme.ts'
 import { deferred, settle } from './native-draw-save-fixtures.ts'
 import { nativeEnv, postcardBytes, postcardFile, postcardFolder, postcardPath, recordRoot, replayRoot, withinTurns } from './native-storage-fakes.ts'
+import { olderReefFixture } from './older-app.ts'
 import { createFakeTimers, createHookRuntime, loadHookModule } from './paper-hook-harness.ts'
 
 const title = (message: string) => console.log(`✓ ${message}`)
@@ -404,14 +405,16 @@ const reefFile = 'mobile/src/features/reef/ReefScreen.tsx'
 function mountScreen(booted = app, options: {
   paper?: boolean; offer?: string; width?: number; height?: number; fontScale?: number
   readGuide?: typeof readLine
+  /** Another build's reef screen, such as a fixture of main. */
+  file?: string
   readDrawing?: (id: string) => Promise<SavedPracticeSession | null>
 } = {}) {
-  const { offer, width = 390, height = 844, fontScale = 1, readDrawing = booted.device.library.readDrawing, readGuide = readLine } = options
+  const { offer, width = 390, height = 844, fontScale = 1, readDrawing = booted.device.library.readDrawing, readGuide = readLine, file = reefFile } = options
   const harness = createHookRuntime()
   let focused = true
   const navigation = { isFocused: () => focused }
   const announcements: string[] = []
-  const { default: Screen } = loadHookModule<typeof import('../mobile/src/features/reef/ReefScreen')>(reefFile, {
+  const { default: Screen } = loadHookModule<typeof import('../mobile/src/features/reef/ReefScreen')>(file, {
     ...ui, react: harness.React, 'react/jsx-runtime': jsxRuntime,
     'expo-router': {
       ...navModule, useNavigation: () => navigation, useLocalSearchParams: () => ({ offer }),
@@ -2281,6 +2284,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       ...ui, react: recovery.React, 'react/jsx-runtime': jsxRuntime,
       'expo-router': { useFocusEffect: (effect: () => void | (() => void)) => recovery.React.useEffect(effect, [effect]) },
       'react-native': plain, '../../data/localClearAdmission': localClearAdmission, '../../data/reefScene': scene,
+      '../../devKit': { reefPaperEnabled: true }, '../../data/paperQuarantine': await import('../mobile/src/data/paperQuarantine.ts'),
       './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' }, './ReefAdultAction': { ReefAdultAction: 'ReefAdultAction' },
     },
   )
@@ -2321,8 +2325,11 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     assert.ok(findControl(tree, 'Remove the second postcard'))
     screen.unmount()
   }
+  // With paper off the cards keep their places, so a grown-up can still remove each one (#248). PostcardArtwork shows a placeholder.
   const hidden = mountScreen(relaunch)
-  assert.equal((await hidden.load()).filter(({ type }) => type === 'PostcardArtwork').length, 0)
+  const hiddenTree = await hidden.load()
+  assert.equal(hiddenTree.filter(({ type }) => type === 'PostcardArtwork').length, 2)
+  assert.ok(findControl(hiddenTree, 'Remove the first postcard') && findControl(hiddenTree, 'Remove the second postcard'), 'paper off keeps per-postcard removal')
   hidden.unmount()
 
   assert.ok(await device.library.saveNewDrawing(saved))
@@ -2477,6 +2484,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     'mobile/src/features/reef/PostcardArtwork.tsx', {
       ...ui, react: display.React, 'react/jsx-runtime': jsxRuntime, 'react-native': plain,
       'expo-image': { Image: 'Image' },
+      '../../devKit': { reefPaperEnabled: true }, '../../data/paperQuarantine': await import('../mobile/src/data/paperQuarantine.ts'),
       '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { paperReviewModule: {
         async readPostcardURL(id: string) {
           const path = postcardPath(id)
@@ -2569,6 +2577,224 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
   assert.equal(approvals[0](), false, 'a recovery approval is revoked across background and return')
   runtime.unmount()
   title('Recovery requires a grown-up answer in VoiceOver and drops approval on interruption')
+}
+
+// Paper containment (#248): removal with paper off, the compiled quarantine list, and an older build over this build's data.
+{
+  const quarantine = await import('../mobile/src/data/paperQuarantine.ts')
+  type Art = typeof quarantine.quarantinedPaperArt
+  type Card = reefPostcardRecord.ReefPostcard
+  const v1: Art = [{ kind: 'postcard', version: 1 }]
+  const card = (n: number): Card => ({ id: '22222222-0000-4000-8000-' + String(n).padStart(12, '0'), checksum: n.toString(16).padStart(64, '0') })
+  const current = () => true
+  assert.deepEqual(quarantine.quarantinedPaperArt, [], 'a build ships with an empty quarantine list')
+  assert.equal(quarantine.postcardBlocked(card(1), true), false, 'paper on, nothing quarantined: the postcard shows')
+  assert.equal(quarantine.postcardBlocked(card(1), false), true, 'paper off never shows a postcard')
+  assert.equal(quarantine.postcardBlocked(card(1), true, v1), true, 'a quarantined version is blocked even with paper on')
+  assert.equal(quarantine.postcardBlocked(card(1), true, [{ kind: 'postcard', version: 2 }]), false, 'another version is not')
+
+  /** The real PostcardArtwork over a native reader that records every file it is asked for. */
+  function artwork(paperEnabled: boolean, list: Art = []) {
+    const display = createHookRuntime()
+    const reads: string[] = []
+    const { PostcardArtwork } = loadHookModule<typeof import('../mobile/src/features/reef/PostcardArtwork')>(
+      'mobile/src/features/reef/PostcardArtwork.tsx', {
+        ...ui, react: display.React, 'react/jsx-runtime': jsxRuntime, 'react-native': plain, 'expo-image': { Image: 'Image' },
+        '../../devKit': { reefPaperEnabled: paperEnabled },
+        '../../data/paperQuarantine': { postcardBlocked: (shown: Card, enabled: boolean) => quarantine.postcardBlocked(shown, enabled, list) },
+        '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { paperReviewModule: {
+          async readPostcardURL(id: string) { reads.push(id); return postcardPath(id) },
+        } },
+      },
+    )
+    async function paint(props: Record<string, unknown>) {
+      const draw = () => nodes(display.render(PostcardArtwork as (props: unknown) => Node, props))
+      draw()
+      await settle()
+      return draw()
+    }
+    return { paint, reads, unmount: () => display.unmount() }
+  }
+  const placeholder = (tree: Node[]) => tree.some(({ props }) => props.accessibilityLabel === 'A paper drawing')
+    && !tree.some(({ type }) => type === 'Image')
+  async function checkPlaceholders(tree: Node[], paperEnabled: boolean, list: Art = []) {
+    const art = artwork(paperEnabled, list)
+    const shown = tree.filter(({ type }) => type === 'PostcardArtwork')
+    for (const { props } of shown) assert.ok(placeholder(await art.paint(props)), 'a blocked postcard shows the placeholder')
+    assert.deepEqual(art.reads, [], 'a blocked postcard file is never even opened')
+    art.unmount()
+    return shown.map(({ props }) => props.card as Card)
+  }
+  /** The real Recently Deleted postcard section. */
+  function recovery(booted: ReturnType<typeof boot>, paperEnabled: boolean, list: Art = [], file = 'mobile/src/features/reef/PostcardRecovery.tsx') {
+    const runtime = createHookRuntime()
+    const { PostcardRecovery } = loadHookModule<typeof import('../mobile/src/features/reef/PostcardRecovery')>(file, {
+      ...ui, react: runtime.React, 'react/jsx-runtime': jsxRuntime,
+      'expo-router': { useFocusEffect: (effect: () => void | (() => void)) => runtime.React.useEffect(effect, [effect]) },
+      'react-native': plain, '../../data/localClearAdmission': localClearAdmission, '../../data/reefScene': booted.scene,
+      '../../devKit': { reefPaperEnabled: paperEnabled },
+      '../../data/paperQuarantine': { postcardBlocked: (shown: Card, enabled: boolean) => quarantine.postcardBlocked(shown, enabled, list) },
+      './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' }, './ReefAdultAction': { ReefAdultAction: 'ReefAdultAction' },
+    })
+    let count = -1
+    const onCount = (next: number) => { count = next }
+    const view = () => nodes(runtime.render(PostcardRecovery as (props: unknown) => Node, { onCount }))
+    return { view, count: () => count, async load() { view(); await settle(); return view() }, unmount: () => runtime.unmount() }
+  }
+  const adultActions = (tree: Node[], label: string) => tree.filter(({ type, props }) => type === 'ReefAdultAction' && props.label === label)
+  const confirm = (control: Node | undefined) => {
+    assert.ok(control, 'missing grown-up action')
+    ;(control.props.onConfirm as (isCurrent: () => boolean) => void)(current)
+  }
+
+  {
+    const app = boot()
+    const { scene, device } = app
+    const keep = async (shown: Card, slot: 0 | 1, source?: SavedPracticeSession) =>
+      scene.changeReefPostcard(await scene.readReefScene(), slot, { kind: 'keep', postcard: shown, source: source && scene.reefSource(source) }, current)
+    assert.ok(await device.library.saveNewDrawing(saved), 'setup: save')
+    assert.ok(await device.library.saveNewDrawing(other), 'setup: save')
+    assert.ok(await keep(card(1), 0), 'setup: keep')
+    assert.ok(await keep(card(2), 1, saved), 'setup: keep')
+
+    const off = mountScreen(app)
+    let tree = await off.load()
+    assert.deepEqual(await checkPlaceholders(tree, false), [card(1), card(2)], 'with paper off both postcards keep their places as placeholders')
+    assert.equal(findControl(tree, 'Add a paper drawing'), undefined, 'paper entry stays off')
+    assert.ok(findControl(tree, 'Remove the second postcard'), 'a postcard made from a drawing can be removed with paper off')
+    confirm(findControl(tree, 'Remove the first postcard'))
+    await off.load()
+    tree = await off.load()
+    assert.deepEqual((await scene.readReefScene()).paper, { postcards: [null, null], recovery: [card(1)] },
+      'with paper off a grown-up removes one postcard to Recently Deleted')
+    assert.equal(device.files.get(postcardPath(card(1).id)), postcardBytes(card(1).id))
+    confirm(findControl(tree, 'Remove the second postcard'))
+    await off.load()
+    assert.equal((await scene.readReefScene()).slots[1], null)
+    assert.equal(device.files.has(postcardPath(card(2).id)), false, 'the removed postcard of a drawing is gone for good')
+    assert.ok(await device.library.readDrawing(saved.sessionId), 'its drawing stays in My drawings')
+    off.unmount()
+
+    const play = mountScreen(app, { offer: offerDrawing(app, other) })
+    assert.equal(swimmers(await play.load()).length, 1, 'screen play keeps working with paper off')
+    play.unmount()
+    assert.equal((await scene.readReefScene()).slots[0]?.sessionId, other.sessionId)
+
+    // Fill both places with postcards, as a paper-on build could have, then offer a screen drawing with paper off.
+    const fresh = boot()
+    assert.ok(await fresh.device.library.saveNewDrawing(other), 'setup: save')
+    for (const [slot, n] of [[0, 3], [1, 4]] as const) {
+      assert.ok(await fresh.scene.changeReefPostcard(await fresh.scene.readReefScene(), slot, { kind: 'keep', postcard: card(n) }, current), 'setup: keep')
+    }
+    const swap = mountScreen(fresh, { offer: offerDrawing(fresh, other) })
+    const swapTree = await swap.load()
+    confirm(findControl(swapTree, 'Swap the first postcard'))
+    assert.equal(swimmers(await swap.load()).length, 1, 'with paper off a grown-up can still swap a postcard for a screen fish')
+    swap.unmount()
+    assert.deepEqual((await fresh.scene.readReefScene()).paper, { postcards: [null, card(4)], recovery: [card(3)] })
+
+    const deleted = recovery(app, false)
+    const list = await deleted.load()
+    assert.equal(deleted.count(), 1)
+    assert.deepEqual(list.filter(({ type }) => type === 'PostcardArtwork').map(({ props }) => props.card), [card(1)])
+    assert.equal(findControl(list, 'Restore postcard'), undefined, 'with paper off a postcard can’t come back into view')
+    const [erase] = adultActions(list, 'Remove postcard for good')
+    confirm(erase)
+    await deleted.load()
+    assert.deepEqual((await scene.readReefScene()).paper?.recovery, [], 'with paper off a grown-up removes a postcard for good')
+    assert.equal(device.files.has(postcardPath(card(1).id)), false)
+    deleted.unmount()
+    title('With paper off each postcard shows as a placeholder, a grown-up can remove it, and screen play keeps working')
+  }
+
+  // A device restore brings back the pointer and the files. The first launch, offline, already blocks quarantined postcards.
+  const writer = boot()
+  {
+    const { scene, device } = writer
+    assert.ok(await device.library.saveNewDrawing(saved), 'setup: save')
+    const sent = mountScreen(writer, { offer: offerDrawing(writer, saved) })
+    originalMark(await sent.load())
+    sent.unmount()
+    for (const n of [5, 6]) assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 1, { kind: 'keep', postcard: card(n) }, current), 'setup: keep')
+    assert.deepEqual((await scene.readReefScene()).paper, { postcards: [null, card(6)], recovery: [card(5)] })
+  }
+  const restored = boot(nativeEnv({ kv: new Map(writer.device.kv), files: new Map(writer.device.files) }))
+  {
+    const { scene, device } = restored
+    await device.native.sweepExpiredHandoffsInQueue()
+    assert.equal(device.kv.get(reefSceneKey), postcardScenePointer, 'the restored pointer is present')
+    assert.ok([5, 6].every((n) => device.files.get(postcardPath(card(n).id)) === postcardBytes(card(n).id)), 'and so are both PNGs')
+    assert.ok(![...device.kv.values(), ...device.files.values()].some((value) => value.includes('quarantine')), 'nothing about quarantine is saved')
+
+    const control = artwork(true)
+    assert.ok(!placeholder(await control.paint({ card: card(6), side: 200 })), 'the control shows the picture')
+    assert.deepEqual(control.reads, [card(6).id], 'the control: an empty list opens the postcard')
+    control.unmount()
+
+    const visit = mountScreen(restored, { paper: true })
+    const tree = await visit.load()
+    assert.deepEqual(await checkPlaceholders(tree, true, v1), [card(6)], 'a quarantined postcard is blocked before its first display')
+    assert.equal(swimmers(tree).length, 1, 'the screen fish still swims')
+    confirm(findControl(tree, 'Remove the second postcard'))
+    await visit.load()
+    visit.unmount()
+    assert.deepEqual((await scene.readReefScene()).paper, { postcards: [null, null], recovery: [card(6), card(5)] },
+      'a grown-up can remove a quarantined postcard')
+
+    const deleted = recovery(restored, true, v1)
+    const list = await deleted.load()
+    assert.deepEqual(await checkPlaceholders(list, true, v1), [card(6), card(5)], 'Recently Deleted shows quarantined postcards as placeholders')
+    assert.equal(findControl(list, 'Restore postcard'), undefined, 'a quarantined postcard can’t be restored into view')
+    confirm(adultActions(list, 'Remove postcard for good')[0])
+    await deleted.load()
+    deleted.unmount()
+    assert.deepEqual((await scene.readReefScene()).paper?.recovery, [card(5)])
+    assert.equal(device.files.has(postcardPath(card(6).id)), false, 'a quarantined postcard is removed for good')
+
+    assert.ok(await device.library.saveNewDrawing(other), 'setup: save')
+    const play = mountScreen(restored, { paper: true, offer: offerDrawing(restored, other) })
+    assert.equal(swimmers(await play.load()).length, 2, 'screen play keeps working under quarantine')
+    play.unmount()
+    title('A compiled quarantine blocks a restored postcard before its first display, offline, and removal still works')
+  }
+
+  // main at ad79984, the build before this one, over what this build wrote: no crash, no lost drawing or postcard.
+  {
+    const oldPostcards = loadHookModule<typeof reefPostcardRecord>(olderReefFixture('reefPostcardRecord.ts'), {})
+    const oldRecord = loadHookModule<typeof reefSceneRecord>(olderReefFixture('reefSceneRecord.ts'), {
+      '../../practiceStorageModel': practiceStorageModel, './lessonAttempts': lessonAttempts, './libraryReplay': libraryReplay,
+      './reefPostcardRecord': oldPostcards, './reefSnapshot': reefSnapshot,
+    })
+    const oldPersistence = loadHookModule<typeof import('../mobile/src/data/reefScenePersistence')>(olderReefFixture('reefScenePersistence.ts'), {
+      './reefPostcardRecord': oldPostcards, './reefSceneRecord': oldRecord,
+    })
+    const device = nativeEnv({ kv: new Map(restored.device.kv), files: new Map(restored.device.files) }, oldPersistence.createReefScenePersistence)
+    const oldScene = loadHookModule<typeof import('../mobile/src/data/reefScene')>(olderReefFixture('reefScene.ts'), {
+      '../../practiceStorageModel': practiceStorageModel, './lessonAttempts': lessonAttempts, './reefSnapshot': reefSnapshot,
+      './libraryReplay': libraryReplay, './nativeStorage': device.native, './reefPostcardRecord': oldPostcards,
+      './reefSceneRecord': oldRecord, './previousWork': previousWork, './storageKeys': storageKeys,
+    })
+    const older = { device, scene: oldScene, visit: restored.visit }
+    await device.native.sweepExpiredHandoffsInQueue()
+    const read = await oldScene.readReefScene()
+    assert.equal(read.unreadable, undefined, 'the older reader opens the scene this build wrote')
+    assert.deepEqual(read.paper, (await restored.scene.readReefScene()).paper)
+    assert.equal(device.files.get(postcardPath(card(5).id)), postcardBytes(card(5).id), 'its startup sweep keeps the recovered PNG')
+    for (const paper of [false, true]) {
+      const screen = mountScreen(older, { paper, file: olderReefFixture('ReefScreen.tsx') })
+      const tree = await screen.load()
+      assert.ok(!message(tree, 'The reef couldn’t open'), 'the older reef opens')
+      assert.equal(swimmers(tree).length, 2, 'both screen fish swim in the older build')
+      screen.unmount()
+    }
+    const oldRecovery = recovery(older, true, [], olderReefFixture('PostcardRecovery.tsx'))
+    const list = await oldRecovery.load()
+    assert.equal(oldRecovery.count(), 1)
+    assert.ok(findControl(list, 'Restore postcard'), 'the older build can still bring the postcard back')
+    oldRecovery.unmount()
+    for (const drawing of [saved, other]) assert.ok(await device.library.readDrawing(drawing.sessionId), 'drawings survive the rollback')
+    title('The build before containment opens what this build wrote without losing a drawing or a postcard')
+  }
 }
 
 const swim = (onRock = false, greet = false) => motion.render(SwimmingDrawing, {

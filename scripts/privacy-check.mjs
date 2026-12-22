@@ -147,8 +147,12 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
       && privacyDoc.includes('Making or removing a postcard leaves the original in My drawings alone.'), 'omits the final approval or original photo protection'],
     [privacyDoc.includes('Clear all and Delete all erase the reef, its postcards and their Recently Deleted copies, even when both reef flags are off.')
       && privacyDoc.includes('TraceBuddy drawing backups omit postcards and their recovery copies.')
-      && privacyDoc.includes('An approved postcard may be included in a device backup.')
+      && privacyDoc.includes('Approved postcards are included in device backups such as iCloud or a computer backup')
       && privacyDoc.includes('Older TraceBuddy builds refuse the newer reef record.'), 'misstates postcard clear, backups or rollback'],
+    [privacyDoc.includes('A grown-up can still remove each one with a hold and the grown-up question')
+      && privacyDoc.includes('A build can also quarantine postcard versions it knows to be defective.')
+      && privacyDoc.includes('so it applies from the first launch, including offline and after a device restore'),
+      'misstates postcard removal with paper off or the quarantine (#248)'],
     [privacyDoc.includes('Replacing or removing one moves it to Recently Deleted.')
       && privacyDoc.includes('keeps any displaced standalone postcard in Recently Deleted.'), 'omits visible postcard recovery'],
     [privacyDoc.includes('It also removes the drawing’s fish and its saved marks from the reef.'), 'omits permanent removal of the reef fish and its marks'],

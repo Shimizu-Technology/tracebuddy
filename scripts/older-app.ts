@@ -46,6 +46,21 @@ const journalReleased = {
   previousWork: ['mobile/src/data/previousWork.ts', '8c8f971f114f679e0d41e8ebaba0fb60725076c4'],
 } as const
 
+/**
+ * The reef reader and screens of main at ad79984 (`git rev-parse ad79984:<path>`), the build before paper containment
+ * (#248). scripts/reef-check.ts runs them over a scene the newer build wrote, to check a rollback.
+ */
+const reefReleased = {
+  'reefPostcardRecord.ts': ['mobile/src/data/reefPostcardRecord.ts', '230be2d8e44f00bb8dcd01386a70225f2f9ccac6'],
+  'reefSceneRecord.ts': ['mobile/src/data/reefSceneRecord.ts', '83c326d87378edc41ab48e5c093f973c9293bff6'],
+  'reefScenePersistence.ts': ['mobile/src/data/reefScenePersistence.ts', 'b6afd442a701d082b053e4b15931830928944b10'],
+  'reefScene.ts': ['mobile/src/data/reefScene.ts', 'f3fbbb1dac9dd68757f440005564d17111223d28'],
+  'ReefScreen.tsx': ['mobile/src/features/reef/ReefScreen.tsx', '3f88514e00af2805395a8c6b05cff54d76e17755'],
+  'PostcardRecovery.tsx': ['mobile/src/features/reef/PostcardRecovery.tsx', '7b460430ae559226aa763a99798970f7b137a887'],
+  'PostcardArtwork.tsx': ['mobile/src/features/reef/PostcardArtwork.tsx', '26760bb417cdbf23c1f32daeae6e9f77ef8d86e1'],
+} as const
+export const olderReefFixture = (name: keyof typeof reefReleased) => `scripts/fixtures/app-ad79984/${name}.txt`
+
 /** The released files whose fixture is no longer an exact copy. Needs no git history, so it also runs in a shallow clone. */
 export function changedFixtures() {
   const check = (entries: readonly (readonly [string, readonly [string, string]])[], pathOf: (name: string) => string) =>
@@ -56,6 +71,7 @@ export function changedFixtures() {
   return [
     ...check(Object.entries(released), fixture),
     ...check(Object.entries(journalReleased), journalFixture),
+    ...check(Object.entries(reefReleased), (name) => olderReefFixture(name as keyof typeof reefReleased)),
   ]
 }
 

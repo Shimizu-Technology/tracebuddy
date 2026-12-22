@@ -3,9 +3,11 @@ import { useCallback, useState } from 'react'
 import { StyleSheet, View } from 'react-native'
 
 import { currentLocalWork, onLocalClear } from '../../data/localClearAdmission'
+import { postcardBlocked } from '../../data/paperQuarantine'
 import { changeReefPostcard, openPostcardSlot, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
 import type { ReefSlot } from '../../data/reefScene'
 import type { Scene } from '../../data/reefSceneRecord'
+import { reefPaperEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
@@ -78,10 +80,11 @@ export function PostcardRecovery({ onCount }: { onCount: (count: number) => void
             onConfirm={(current) => void change(scene, slot, { kind: 'restore', id: card.id }, current)} />}
           <Button label="Cancel" target="adult" variant="quiet" onPress={() => select(undefined)} />
         </> : <>
-          <Button label="Restore postcard" target="adult" variant="secondary" disabled={busy} onPress={() => {
+          {/* A blocked postcard (paper off or quarantined) can only be removed, never brought back into view (#248). */}
+          {!postcardBlocked(card, reefPaperEnabled) && <Button label="Restore postcard" target="adult" variant="secondary" disabled={busy} onPress={() => {
             setError(false)
             select({ id: card.id, slot: openPostcardSlot(scene) })
-          }} />
+          }} />}
           <ReefAdultAction label="Remove postcard for good" detail="This postcard will be gone from TraceBuddy." disabled={busy}
             onConfirm={(current) => void change(scene, 0, { kind: 'erase', id: card.id }, current)} />
         </>}

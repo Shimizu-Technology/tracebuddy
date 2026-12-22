@@ -62,16 +62,43 @@ These are two separate questions, and the answers differ.
 
 - **Crop or preview failure during review:** this could not be forced on the Simulator. The flow and native checks cover it (`reef-paper-check.ts`, and `PaperReviewChecks.swift` case 6: "a preview that fails to render leaves nothing held, and the views say so"). "Use this page" stays disabled, and Retake and Cancel stay available.
 - **Affected stored postcard:** one byte of the first postcard was changed on disk, so its checksum no longer matched. After relaunch the reef showed "This postcard couldn't open" in place of the picture. "Remove the first postcard", "Draw a friend" and screen play stayed available. Removal moved it to the reef's Recently Deleted list without showing it.
-- **Not built:** quarantining postcards when a crop defect becomes known. There is no in-app kill switch or quarantine list. The lever is a new build with `EXPO_PUBLIC_REEF_PAPER=0`. That build hides postcards and their Recently Deleted copies, but it also hides the per-postcard removal, so the only way to remove them is Clear all. The spec's "block affected versions before the first offline display, including after restore" therefore needs a new build, and its "keep adult removal available" is not met.
+- **Containment (added in #248):** a build with `EXPO_PUBLIC_REEF_PAPER=0` or a quarantine entry keeps each postcard in its place as an "A paper drawing" tile, without its picture, and a grown-up can still remove it. See "Quarantine" below.
 
 ## Privacy guidance
 
 - In-app (`mobile/src/features/home/privacyNotes.ts`):
-  - "The reef stays on this device" is not accurate for approved postcards. They are in `Documents` and go into device backups.
+  - "The reef stays on this device" was not accurate for approved postcards. They are in `Documents` and go into device backups. Since #248 the note reads: *"The reef stays on this device. Approved paper pictures in the reef are included in device backups to iCloud or a computer. Clear all empties the reef too."*
   - Nothing says a My photo pick keeps its location data, or that drawing backups carry it.
-  - Suggested wording, left unchanged because the lines are pinned word for word in `transfer-approval-check.ts`: *"The reef stays in TraceBuddy on this device. Approved postcards can be part of a device backup such as iCloud."* and *"A photo you pick is kept as it is, including any location it holds, and backups include it."*
+  - Suggested wording for picked photos, not yet in the app (the lines are pinned word for word in `transfer-approval-check.ts`): *"A photo you pick is kept as it is, including any location it holds, and backups include it."*
 - Web (`public/privacy.html`): it says nothing about the reef or postcards, and nothing about device backups compared with drawing backups. It also says nothing about the metadata of picked photos. It was not edited here, because a merge would publish it.
 - `docs/PRIVACY.md`: updated in this branch. It now covers the memory-only review, the backup-excluded staging folder and sweep, hidden damaged postcards, flag-off behaviour, and the My photo metadata in backups.
+
+## Quarantine
+
+Added in #248. This is how to stop affected postcards from showing when a crop or encoding defect becomes known.
+
+**What it does.** `mobile/src/data/paperQuarantine.ts` holds `quarantinedPaperArt`, a list of `{ kind, version }` entries compiled into the build. It ships empty. `PostcardArtwork` is the only code that opens a postcard file (`scripts/paper-privacy-check.ts` check 6 enforces that). Before it opens anything, it checks two things: is paper on in this build, and is the postcard's version on the list. If paper is off or the version is listed, it shows an "A paper drawing" tile and never reads the file. Because the list is part of the app and not saved with the reef, it applies on the first launch after an update, offline, after a device restore, and after a rollback to a build that carries the same entry.
+
+A blocked postcard:
+
+- shows no pixels in the reef, its swap choices, or Recently Deleted. Postcards are never in previews, playback, thumbnails or drawing backups to begin with;
+- keeps its place in the reef. A grown-up can remove it with the hold and the grown-up question, and remove it for good from Recently Deleted. "Restore postcard" isn't offered for it;
+- doesn't stop screen play. Screen drawings still swim, and a grown-up can swap a postcard place for a screen fish;
+- doesn't change anything in My drawings, including a kept photo a postcard was made from.
+
+**Versions.** Postcard records have no version field. Every postcard saved so far uses the v1 crop and encoding, so `postcardVersion` returns `{ kind: 'postcard', version: 1 }` for all of them, and quarantining v1 blocks every postcard. A future crop change has to store its version with each new postcard before the list can tell old and new apart. Old builds refuse a postcard record with an extra key, so that change needs its own rollback plan. Cutouts (#132) should add `'cutout'` to `PaperArtKind` with their own versions.
+
+**How to use it.**
+
+1. Add the affected entry, for example `{ kind: 'postcard', version: 1 }`, to `quarantinedPaperArt`.
+2. Set `EXPO_PUBLIC_REEF_PAPER=0` in `family-test` and every other profile that had it on, so no new postcards are made with the defect.
+3. Update the "ships with an empty quarantine list" assertion in `scripts/reef-check.ts` in the same PR.
+4. Build, check one blocked postcard on a device (it should show "A paper drawing" and be removable), and release.
+5. Keep the entry in every later build. Removing it would show those postcards again.
+
+It can't recall copies already outside TraceBuddy, such as an existing device backup, and it doesn't change builds already installed.
+
+**Tests.** `scripts/reef-check.ts` covers paper off (placeholders, per-postcard removal, removal for good, a postcard swap, screen play), a device restore where the AsyncStorage pointer and a quarantined postcard both come back (blocked before first display, removable, screen play), and main at ad79984 reading what this build wrote (fixtures in `scripts/fixtures/app-ad79984`).
 
 ## Defect fixed
 
@@ -109,7 +136,7 @@ Roll out in two stages.
 **(b) Family use with children's real drawings: not yet.** Wait for all three of these:
 
 1. A real device backup made during crop review and a restore inspected before first launch, then after launch, on the current build and a compatible earlier one. The backup must include a known-safe control (an approved postcard and an ordinary kept drawing) that is confirmed present in the backup and in restored storage before first launch, so an empty restore can't pass. On first offline launch, on both builds, affected older postcards must stay hidden.
-2. Containment that keeps per-postcard removal and screen play working when paper is turned off or a crop defect is found (#248).
-3. Corrected in-app and web wording for postcards, device backups and picked-photo metadata (#248).
+2. Containment that keeps per-postcard removal and screen play working when paper is turned off or a crop defect is found (#248). Built in #248; see "Quarantine".
+3. Corrected in-app and web wording for postcards, device backups and picked-photo metadata (#248). The in-app reef note is corrected in #248. The web page and the picked-photo metadata note are still open.
 
 Keep #130 open until then. Track the My photo metadata gap separately: it affects drawing backups whether or not the reef is on.

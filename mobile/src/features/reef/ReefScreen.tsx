@@ -133,7 +133,8 @@ export default function ReefScreen() {
       if (!mayShowScene()) return
       const friends = [first, second] as const
       const hydrated: [ReefFriend | null, ReefFriend | null] = [...stored]
-      const cards: [ReefPostcard | null, ReefPostcard | null] = reefPaperEnabled && paper ? [...paper.postcards] : [null, null]
+      // Postcards keep their places and removal with paper off or quarantined; PostcardArtwork then shows a placeholder (#248).
+      const cards: [ReefPostcard | null, ReefPostcard | null] = paper ? [...paper.postcards] : [null, null]
       const drawings: [ReefAppearance | null, ReefAppearance | null] = [null, null]
       const occupied: [boolean, boolean] = [Boolean(paper?.postcards[0]), Boolean(paper?.postcards[1])]
       let deleted = false
@@ -169,7 +170,7 @@ export default function ReefScreen() {
             hydrated[slot] = { ...friend, snapshot: prepared.snapshot }
           }
         }
-        if (friend.postcard && reefPaperEnabled && drawing) cards[slot] = friend.postcard
+        if (friend.postcard && drawing) cards[slot] = friend.postcard
         if (friend.postcard || !drawing || unchanged || !revision || friend.noticed === revision.revision || incoming || approval || edit) continue
         const prepared = await appearanceOf(drawing)
         const displayed = drawings[slot]
@@ -378,7 +379,7 @@ export default function ReefScreen() {
                     <ReefArtwork appearance={proposal.appearance} side={layout.artworkSide} />
                   </View>
                   {proposal.action.kind === 'swap' ? reefSlotIndexes.map((slot) => (
-                    proposal.paper?.postcards[slot] ? reefPaperEnabled && <ReefAdultAction key={slot}
+                    proposal.paper?.postcards[slot] ? <ReefAdultAction key={slot}
                       label={slot === 0 ? 'Swap the first postcard' : 'Swap the second postcard'}
                       detail="The old postcard will go to Recently Deleted." onConfirm={(current) => approve(proposal, slot, current)} />
                     : <Button key={slot} label={swapLabels[slot]} variant="secondary" onPress={() => approve(proposal, slot)} />
@@ -397,7 +398,7 @@ export default function ReefScreen() {
                   onPress={() => router.replace({ pathname: '/draw/[id]', params: { id: 'fish', level: 'simple' } })} />
               ) : (full || greet) && <Button label="Draw a friend" onPress={drawFriend} />}
               {full && !proposal && <Button label="Go back" variant="quiet" onPress={leave} />}
-              {reefPaperEnabled && !proposal && view.expected && reefSlotIndexes.map((slot) => {
+              {!proposal && view.expected && reefSlotIndexes.map((slot) => {
                 const card = view.cards?.[slot]
                 const expected = view.expected!
                 return card && <ReefAdultAction key={card.id} disabled={postcardBusy}
