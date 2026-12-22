@@ -251,7 +251,8 @@ await check('Save to Photos previews and exports the hidden guide as hidden, wit
     })
     const shared = {
       'react/jsx-runtime': jsxRuntime, '../../data/catalog': { lineForSource: () => ({}) },
-      '../../data/drawingPhotos': { currentDrawingImageUri: (uri: string) => uri }, '../../data/paperCopyIdentity': paperCopyIdentity, './DrawingDocument': { DrawingDocument },
+      '../../data/drawingPhotos': { currentDrawingImageUri: (uri: string) => uri }, '../../data/paperCopyIdentity': paperCopyIdentity,
+      '../../data/photoSanitizer': { stageCleanPhotoForExport: async (uri: string) => ({ uri, release: async () => undefined }) }, './DrawingDocument': { DrawingDocument },
     }
     const previewUtils = readiness((wanted) => { previewKeys = wanted })
     const ApprovalPreview = loadHookModule<typeof import('../mobile/src/features/draw/ApprovalPreview')>('mobile/src/features/draw/ApprovalPreview.tsx', {

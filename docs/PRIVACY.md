@@ -12,9 +12,9 @@ TraceBuddy does not record, upload, or transmit camera video. Custom words/phras
 
 ### Uploaded images
 
-Parents can upload or select a local image from the device to trace or add as a practice sticker. The image is read by the browser or Expo app and stays on the device. Web saved-work image data is stored locally in IndexedDB; mobile saved-work images are copied into app-local file storage so Previous Work sessions do not depend on temporary picker URLs.
+Parents can upload or select a local image from the device to trace or add as a practice sticker. The image is read by the browser or Expo app and stays on the device. Web saved-work image data is stored locally in IndexedDB; photos picked from now on in the mobile app are re-encoded on the device and stored in app-local file storage without location data or other camera metadata (EXIF, GPS, TIFF, maker notes, XMP, or IPTC), so Previous Work sessions do not depend on temporary picker URLs.
 
-Optional cleanup modes in the web app also run locally in the browser using canvas processing. TraceBuddy can create a temporary transparent background or line-art version for the overlay, but it does not upload the image, save it to a server, or send it to an AI service. Mobile selected images remain local app files.
+Optional cleanup modes in the web app also run locally in the browser using canvas processing. TraceBuddy can create a temporary transparent background or line-art version for the overlay, but it does not upload the image, save it to a server, or send it to an AI service. Mobile selected images remain local app files. Earlier mobile photos (including Recently Deleted photo recovery copies) are cleaned in place on the device in the background whenever they can be safely decoded, and photos restored from older backups or leaving the device in a backup or Save to Photos copy are cleaned first.
 
 ### Paper detection
 
@@ -72,7 +72,7 @@ Trying the restore again after an interruption never makes a second copy.
 
 ### Drawing backups (native 2.0 interface)
 
-Backups are in Grown-ups, which only the 2.0 interface has, on iPhone, iPad and Android. A grown-up holds Back up drawings and confirms. The app makes one backup file with saved drawings, the photos used in them that are still available, lesson progress and favorites, and opens the system share sheet. The file can hold a child's drawings and photos. A photo chosen with My photo is kept as the original file, with any location and camera details it carries, and the backup includes that file as it is. Drawings in Recently Deleted are left out. The file is plain JSON and is not encrypted. Once it is handed to the share sheet, the grown-up decides where it goes; it can leave the device if it is sent to someone or saved to a synced folder such as iCloud Drive or Google Drive. TraceBuddy can't change or delete that file later, and Clear all doesn't reach it.
+Backups are in Grown-ups, which only the 2.0 interface has, on iPhone, iPad and Android. A grown-up holds Back up drawings and confirms. The app makes one backup file with saved drawings, the photos used in them that are still available (cleaned of location data and camera metadata before leaving the device), lesson progress and favorites, and opens the system share sheet. The file can hold a child's drawings and photos. Drawings in Recently Deleted are left out. The file is plain JSON and is not encrypted. Once it is handed to the share sheet, the grown-up decides where it goes; it can leave the device if it is sent to someone or saved to a synced folder such as iCloud Drive or Google Drive. TraceBuddy can't change or delete that file later, and Clear all doesn't reach it.
 
 Restoring starts with a file the grown-up chooses, a review of what it holds, a hold and a final decision. The original file stays where it was. A restore can:
 

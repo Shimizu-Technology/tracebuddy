@@ -76,6 +76,7 @@ export function openLibrary(io: ReturnType<typeof createDisk>['io'], rows = asyn
     'react-native': { useWindowDimensions: () => ({ width: 390, height: 844 }) },
     './drawingImageFiles': { cleanupDrawingImagesInQueue: async () => undefined, cleanupOrphanedDrawingImages: async () => undefined },
     './nativeStorage': { previousWorkStorage: storage },
+    './photoSanitizer': { migrateStoredPhotoMetadata: async () => ({ migrated: 0, skipped: 0, failed: 0, aborted: false }) },
     './drawingSession': drawingSession,
     './previousWork': previousWork,
     './practiceImageCleanup': practiceImageCleanup,

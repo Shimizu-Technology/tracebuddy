@@ -21,6 +21,7 @@ import { currentLocalWork } from './localClearAdmission'
 import {
   artFavoritePreference, backupStagingDirectory, previousWorkStorage, queueDrawingPreferencesOperation, readLocalSettingInQueue, writeLocalSettingInQueue,
 } from './nativeStorage'
+import { readCleanBackupPhoto, sanitizeBackupImageBase64 } from './photoSanitizer'
 import { drawingImageUris } from './practiceImageCleanup'
 import { isUnreadableDrawingRecordError } from './previousWork'
 import { createPracticeSessionId, keepsakeImageFolder, practiceImageFolder, rebasePracticeImageUri } from './practiceSource'
@@ -79,6 +80,7 @@ async function writeMergedSettings(incoming: DrawingBackupSettings) {
 const backupImageFiles = {
   getInfo: (uri: string) => FileSystem.getInfoAsync(uri),
   readBase64: (uri: string) => FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 }),
+  readCleanImage: (uri: string, maxBytes: number) => readCleanBackupPhoto(uri, FileSystem.documentDirectory, maxBytes),
 }
 
 /** A saved photo's file. Null when there is nothing in it, or it is outside the photo folders, where some addresses throw. */
@@ -251,6 +253,48 @@ export async function restoreDrawingBackup(backup: DrawingBackup, commit: Transf
     await previousWorkStorage.admitLibraryInQueue()
     if (!commit()) return null
     const imageCandidates = new Set<string>()
+    const cleanedIncoming = new Map<string, Promise<{ base64: string; extension: 'jpg' | 'png' } | null>>()
+    const cleanedLocal = new Map<string, Promise<string | null>>()
+    const writtenByUri = new Map<string, string>()
+
+    function cleanIncoming(base64: string, extension: string) {
+      let pending = cleanedIncoming.get(base64)
+      if (!pending) {
+        pending = sanitizeBackupImageBase64(base64, extension).catch(() => null)
+        cleanedIncoming.set(base64, pending)
+      }
+      return pending
+    }
+
+    function cleanLocal(uri: string) {
+      let pending = cleanedLocal.get(uri)
+      if (!pending) {
+        pending = readCleanBackupPhoto(uri, root, maxDrawingBackupBytes).then((img) => img.base64, () => null)
+        cleanedLocal.set(uri, pending)
+      }
+      return pending
+    }
+
+    /** Matches exact bytes first, then clean bytes so pre-PR backups match migrated local photos and Recently Deleted holds. */
+    async function hasMatchingImage(savedUri: string, base64: string | null): Promise<boolean | 'unknown'> {
+      const exact = await hasImage(savedUri, base64)
+      if (exact === true || exact === 'unknown' || base64 === null) return exact
+      try {
+        const file = await photoFile(savedUri)
+        if (!file) return false
+        const ext = /\.([a-z0-9]{1,8})$/i.exec(file.uri)?.[1]?.toLowerCase() ?? 'jpg'
+        const cleaned = await cleanIncoming(base64, ext)
+        if (cleaned && cleaned.base64 !== base64) {
+          if (await fileHasBase64(file.size, file.read, cleaned.base64)) return true
+        }
+        const target = cleaned?.base64 ?? base64
+        const localClean = await cleanLocal(file.uri)
+        return localClean !== null && localClean === target
+      } catch {
+        return 'unknown'
+      }
+    }
+
     try {
       return await mergeDrawingBackup(backup, {
         readDrawing: async (id) => {
@@ -264,16 +308,20 @@ export async function restoreDrawingBackup(backup: DrawingBackup, commit: Transf
         readLessonProgress: readSettledLessonProgress,
         commitLesson: previousWorkStorage.commitLessonInQueue,
         drawingDigest: previousWorkStorage.drawingDigest,
-        isImageReadable,
-        isImageLost,
-        hasImage,
+        isImageReadable: (savedUri, written) => isImageReadable(savedUri, writtenByUri.get(savedUri) ?? written),
+        isImageLost: (savedUri, written) => isImageLost(savedUri, writtenByUri.get(savedUri) ?? written),
+        hasImage: hasMatchingImage,
         async writeImage(image, kind) {
+          const cleaned = image.base64 === null ? null : await cleanIncoming(image.base64, image.extension)
+          const extension = cleaned?.extension ?? image.extension
+          const data = cleaned?.base64 ?? image.base64
           const directory = directories[kind]
-          const destination = `${directory}${createPracticeSessionId()}.${image.extension}`
-          if (image.base64 === null) return destination
+          const destination = `${directory}${createPracticeSessionId()}.${extension}`
+          if (data === null) return destination
           imageCandidates.add(destination)
+          writtenByUri.set(destination, data)
           await FileSystem.makeDirectoryAsync(directory, { intermediates: true })
-          await FileSystem.writeAsStringAsync(destination, image.base64, { encoding: FileSystem.EncodingType.Base64 })
+          await FileSystem.writeAsStringAsync(destination, data, { encoding: FileSystem.EncodingType.Base64 })
           return destination
         },
         writeSettings: writeMergedSettings,

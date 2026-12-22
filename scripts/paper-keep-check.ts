@@ -55,6 +55,12 @@ function harness() {
     './drawingSession': drawingSession,
     './nativeStorage': env.native,
     './paperKeepsakeModel': paperKeepsakeModel,
+    './photoSanitizer': {
+      sanitizePhotoToExactFile: async (from: string, to: string) => {
+        await env.fileSystem.copyAsync({ from, to })
+        return {}
+      },
+    },
     './practiceSource': practiceSource,
     './previousWork': previousWork,
   })

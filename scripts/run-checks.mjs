@@ -31,6 +31,7 @@ export const EXCLUSIVE_SCRIPTS = new Set([
   'check:postcard-native',
   'check:paper-privacy-native',
   'check:paper-native',
+  'check:photo-metadata-native',
   'check:native-practice-model',
   'check:page-follow',
 ])

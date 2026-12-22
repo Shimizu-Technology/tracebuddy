@@ -7,6 +7,7 @@ import type { UploadedImage } from '../../practiceStorageModel'
 import { keepDrawingImages } from './drawingImageFiles'
 import { currentLocalWork } from './localClearAdmission'
 import { previousWorkStorage } from './nativeStorage'
+import { sanitizeImportedPhotoToFile } from './photoSanitizer'
 import { createPracticeSessionId, photoDrawingName, practiceImageFolder, rebasePracticeImageUri } from './practiceSource'
 
 function showPermissionRecovery(canAskAgain: boolean, message: string) {
@@ -17,13 +18,6 @@ function showPermissionRecovery(canAskAgain: boolean, message: string) {
       onPress: () => void Linking.openSettings().catch(() => Alert.alert('Open Settings', 'Choose TraceBuddy in Settings to change Photos access.')),
     }] : []),
   ])
-}
-
-function extension(value: string | null | undefined) {
-  const name = value?.split(/[?#]/, 1)[0]?.split('/').pop() ?? ''
-  let decoded = name
-  try { decoded = decodeURIComponent(name) } catch { /* The original filename can still have a valid extension. */ }
-  return /[^/.]\.([a-zA-Z0-9]{1,8})$/.exec(decoded)?.[1]?.toLowerCase()
 }
 
 export function currentDrawingImageUri(uri: string) {
@@ -55,16 +49,29 @@ export async function pickDrawingPhoto(): Promise<{ photo: UploadedImage; releas
   }
   if (!FileSystem.documentDirectory) throw new Error('App storage is unavailable')
   const directory = `${FileSystem.documentDirectory}${practiceImageFolder}/`
-  const uri = photo.uri.startsWith(directory) ? photo.uri
-    : `${directory}${createPracticeSessionId()}.${extension(photo.fileName) ?? extension(photo.uri) ?? 'jpg'}`
-  const release = keepDrawingImages([uri])
+  const baseName = createPracticeSessionId()
+  // Pin both possible re-encoded extensions (.jpg or .png) before writing so an orphan sweep cannot touch the new file.
+  const candidates = photo.uri.startsWith(directory)
+    ? [photo.uri]
+    : [`${directory}${baseName}.jpg`, `${directory}${baseName}.png`]
+  const release = keepDrawingImages(candidates)
+  let savedUri = photo.uri
+  let savedWidth = photo.width
+  let savedHeight = photo.height
   try {
-    if (uri !== photo.uri) {
-      await previousWorkStorage.queuePreviousWorkWrite(async () => {
+    if (!photo.uri.startsWith(directory)) {
+      const sanitized = await previousWorkStorage.queuePreviousWorkWrite(async () => {
         await FileSystem.makeDirectoryAsync(directory, { intermediates: true })
-        if (!isCurrent()) return
-        await FileSystem.copyAsync({ from: photo.uri, to: uri })
+        if (!isCurrent()) return null
+        return sanitizeImportedPhotoToFile(photo.uri, directory, baseName, { width: photo.width, height: photo.height })
       })
+      if (!sanitized) {
+        await release()
+        return null
+      }
+      savedUri = sanitized.uri
+      savedWidth = sanitized.width ?? photo.width
+      savedHeight = sanitized.height ?? photo.height
     }
   } catch (error) {
     await release()
@@ -77,7 +84,7 @@ export async function pickDrawingPhoto(): Promise<{ photo: UploadedImage; releas
     await release()
     return null
   }
-  return { photo: { uri, name: photoDrawingName, width: photo.width, height: photo.height }, release }
+  return { photo: { uri: savedUri, name: photoDrawingName, width: savedWidth, height: savedHeight }, release }
 }
 
 // Saving to Photos goes only through the grown-up decision and the native TraceBuddyActions gate

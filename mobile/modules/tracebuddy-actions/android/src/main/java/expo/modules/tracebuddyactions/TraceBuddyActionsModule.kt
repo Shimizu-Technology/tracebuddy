@@ -18,6 +18,7 @@ import android.os.Environment
 import android.provider.MediaStore
 import android.print.PrintAttributes
 import android.print.PrintManager
+import android.util.Base64
 import android.view.View
 import android.view.ViewTreeObserver
 import android.view.WindowManager
@@ -265,6 +266,66 @@ class TraceBuddyActionsModule : Module() {
       val ctx = context ?: return@AsyncFunction promise.resolve(gate.drop(approval, "failed"))
       // Not scheduled: the module shut down between accepting Save and scheduling the read.
       if (!io.submit { promise.resolve(publish(ctx, approval, source)) }) promise.resolve(gate.drop(approval, "revoked"))
+    }
+
+    AsyncFunction("sanitizeImage") { sourceUri: String, destinationUri: String, maxSide: Int, quality: Double, promise: Promise ->
+      val ctx = context ?: return@AsyncFunction promise.resolve(null)
+      val submitted = io.submit {
+        val result = runCatching {
+          val raw = PhotoSanitizer.readLocalUriBytes(ctx, sourceUri) ?: return@runCatching null
+          val clean = PhotoSanitizer.sanitize(raw, maxSide, quality) ?: return@runCatching null
+          val targetUri = if (destinationUri.endsWith(".auto", ignoreCase = true)) {
+            destinationUri.dropLast(5) + "." + clean.ext
+          } else {
+            destinationUri
+          }
+          if (!PhotoSanitizer.writeVerified(ctx, clean, targetUri)) return@runCatching null
+          mapOf("uri" to targetUri, "width" to clean.width, "height" to clean.height, "ext" to clean.ext)
+        }.getOrNull()
+        promise.resolve(result)
+      }
+      if (!submitted) promise.resolve(null)
+    }
+
+    AsyncFunction("sanitizeImageToBase64") { sourceUri: String, maxSide: Int, quality: Double, promise: Promise ->
+      val ctx = context ?: return@AsyncFunction promise.resolve(null)
+      val submitted = io.submit {
+        val result = runCatching {
+          val raw = PhotoSanitizer.readLocalUriBytes(ctx, sourceUri) ?: return@runCatching null
+          val clean = PhotoSanitizer.sanitize(raw, maxSide, quality) ?: return@runCatching null
+          mapOf(
+            "base64" to Base64.encodeToString(clean.bytes, Base64.NO_WRAP),
+            "width" to clean.width,
+            "height" to clean.height,
+            "ext" to clean.ext,
+          )
+        }.getOrNull()
+        promise.resolve(result)
+      }
+      if (!submitted) promise.resolve(null)
+    }
+
+    AsyncFunction("isCleanImageFile") { sourceUri: String, promise: Promise ->
+      val ctx = context ?: return@AsyncFunction promise.resolve(false)
+      val submitted = io.submit {
+        val clean = runCatching {
+          val raw = PhotoSanitizer.readLocalUriBytes(ctx, sourceUri)
+          raw != null && PhotoSanitizerMath.isCleanJpegOrPng(raw)
+        }.getOrDefault(false)
+        promise.resolve(clean)
+      }
+      if (!submitted) promise.resolve(false)
+    }
+
+    AsyncFunction("replaceImageAtomically") { tempUri: String, destinationUri: String, promise: Promise ->
+      val ctx = context ?: return@AsyncFunction promise.resolve(false)
+      val submitted = io.submit {
+        val replaced = runCatching {
+          PhotoSanitizer.replaceVerifiedFile(ctx, tempUri, destinationUri)
+        }.getOrDefault(false)
+        promise.resolve(replaced)
+      }
+      if (!submitted) promise.resolve(false)
     }
 
     // Synchronous on the JavaScript thread: recorded before it returns. If the final gate is making the copy
