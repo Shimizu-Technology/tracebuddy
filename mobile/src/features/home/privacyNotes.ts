@@ -13,7 +13,7 @@ export const privacyNotes = {
   copies: 'A backup can hold your child’s drawings and the photos in them, and it isn’t encrypted. Once a backup, a copy saved to Photos, or anything you share or print leaves TraceBuddy, removing a drawing or using Clear all doesn’t change it. Restoring an older backup can bring back a drawing you removed.',
   clearAll: 'Clear all removes TraceBuddy’s drawings, photos, settings and Recently Deleted on this device, with two limits. If the device won’t erase some repair files (the files TraceBuddy uses to bring drawings back and finish interrupted changes), TraceBuddy moves them out of reach, tells you, and tries again each time it opens. If some photo previews can’t be cleared, TraceBuddy tells you; deleting the app removes them.',
   reef: 'The reef stays on this device. Approved paper pictures in the reef can be included in iCloud or computer backups. Clear all empties the reef too.',
-  storedPostcards: 'Paper pictures kept in the reef by an earlier version of TraceBuddy are still on this device, and they can be included in iCloud or computer backups. A grown-up can remove them for good in Recently Deleted, and Clear all removes them too.',
+  storedPostcards: 'Paper pictures from the reef are still on this device, and they can be included in iCloud or computer backups. A grown-up can find them in Recently Deleted, and Clear all removes them.',
   paper: 'The reef keeps just the page a grown-up approves. Postcards made in the reef go to Recently Deleted when removed. Drawing backups leave reef postcards out.',
 } as const
 
