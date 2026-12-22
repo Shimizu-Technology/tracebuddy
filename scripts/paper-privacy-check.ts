@@ -34,7 +34,7 @@ function body(source: string, start: string) {
 // Anything that could put the photo or a preview of it on disk, in a cache, the photo library or an encoded file.
 const diskApis = [
   /\b(?:FileManager|FileHandle|OutputStream|createFile|fopen|fwrite)\b/, /\.write\s*\(\s*to(?:File)?\s*:/,
-  /(?<![\w.])(?:Darwin\s*\.\s*)?(?:open|write|creat|freopen|fputs|fprintf)\s*\(/, /\bPROT_WRITE\b/,
+  /(?<![\w.])(?:Darwin\s*\.\s*)?(?:open|openat|write|pwrite|pwritev|creat|mkstemp|mkstemps|fdopen|freopen|fputs|fprintf|fputc|putc|fwrite_unlocked)\s*\(/, /\bPROT_WRITE\b/,
   /temporaryDirectory/, /NSTemporaryDirectory/, /cachesDirectory/,
   /UserDefaults/, /fileDataRepresentation/, /jpegData/, /pngData/, /heicData/, /CGImageDestination/, /PHPhotoLibrary/,
   /UIImageWriteToSavedPhotosAlbum/, /NSCache/, /URLCache/,
@@ -69,6 +69,15 @@ const diskApis = [
     '_ = freopen(path, "wb", file)',
     '_ = fputs(bytes, file)',
     '_ = fprintf(file, "%s", bytes)',
+    '_ = Darwin.openat(directory, path, flags)',
+    '_ = pwrite(fd, bytes, count, offset)',
+    '_ = pwritev(fd, vectors, count, offset)',
+    '_ = mkstemp(pathTemplate)',
+    '_ = mkstemps(pathTemplate, suffixLength)',
+    '_ = fdopen(fd, "wb")',
+    '_ = fputc(byte, file)',
+    '_ = putc(byte, file)',
+    '_ = fwrite_unlocked(bytes, 1, count, file)',
     '_ = mmap(nil, count, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)',
   ]) {
     assert.throws(() => assertMemoryOnly(extractor, source + '\n' + statement), /TraceBuddyCutoutPixels.swift must not use/,

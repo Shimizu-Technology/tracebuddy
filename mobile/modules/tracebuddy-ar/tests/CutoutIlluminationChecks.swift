@@ -5,9 +5,16 @@ enum CutoutIlluminationChecks {
   private typealias RGB = SIMD3<Double>
 
   private enum Edge: CaseIterable { case left, right, top, bottom }
-  private enum Mark { case block, crayon, wash, band, greyBand, zigzag, hatching, lightGrey, road }
-  private enum Shade { case side, arm, diffuse }
-  private enum Label: Int, CaseIterable { case other, paperInShade, rule, ink, litInk, shadeInk }
+  private enum Mark {
+    case block, crayon, wash, band, greyBand, zigzag, hatching, lightGrey, road
+    case pencilName, pencilHatch, clippedMidGrey, clippedLightGrey, clippedWash, clippedHatch
+  }
+  private enum Shade { case side, arm, diffuse, hand }
+  private enum Label: Int, CaseIterable { case other, paperInShade, rule, ink, litInk, shadeInk, pencil }
+
+  private enum ShadowExpectation {
+    case clean, keepAmbiguous, bestEffort
+  }
 
   private struct Scene {
     var name: String
@@ -28,6 +35,8 @@ enum CutoutIlluminationChecks {
     var graph = false
     var ruled = false
     var jpeg = false
+    var marginPosition: Double?
+    var shadowExpectation: ShadowExpectation = .clean
   }
 
   static func run() {
@@ -67,7 +76,8 @@ enum CutoutIlluminationChecks {
         for (pattern, spread) in [("sharp", Double(1 + side % 3) / 2), ("soft", 19.0)] {
           verify(.init(name: "\(paper) \(edge) \(pattern) phone", seed: UInt64(201_989 + side * 39 + paper.count * 51),
                        stock: stock, shadeFrom: edge, textured: true, depth: 0.16 + 0.038 * Double(side),
-                       shadowWidth: spread, jpeg: side.isMultiple(of: 2)))
+                       shadowWidth: spread, jpeg: side.isMultiple(of: 2),
+                       shadowExpectation: pattern == "sharp" ? .keepAmbiguous : .clean))
         }
       }
     }
@@ -83,6 +93,36 @@ enum CutoutIlluminationChecks {
       Scene(name: "medium grey band with pigment texture", seed: 482_351, stock: RGB(238, 242, 241),
             mark: .lightGrey, textured: true, clipped: true, blur: 0.8),
     ] { verify(scene) }
+    artPreservation()
+  }
+
+  private static func artPreservation() {
+    let locations: [(String, Edge, Double)] = [
+      ("left", .left, 0.53), ("right", .right, 0.51), ("top", .top, 0.47), ("bottom", .bottom, 0.56),
+      ("top left", .left, 0.04), ("top right", .right, 0.04),
+      ("bottom left", .left, 0.96), ("bottom right", .right, 0.96),
+    ]
+    let pigments: [(String, Mark)] = [
+      ("mid-grey marker", .clippedMidGrey), ("light-grey marker", .clippedLightGrey),
+      ("grey wash", .clippedWash), ("grey hatching", .clippedHatch),
+    ]
+    for (i, (name, edge, position)) in locations.enumerated() {
+      for (j, (medium, mark)) in pigments.enumerated() {
+        verify(.init(name: "\(medium) clipped at \(name)", seed: UInt64(894_001 + 59 * i + j * 307),
+                     stock: i.isMultiple(of: 2) ? RGB(242, 240, 236) : RGB(242, 232, 213),
+                     mark: mark, shadeFrom: edge, textured: true, clipped: true, blur: 0.65,
+                     jpeg: i.isMultiple(of: 2), marginPosition: position))
+      }
+    }
+    for (i, (name, mark)) in [("pencil name", Mark.pencilName), ("pencil hatching", .pencilHatch)].enumerated() {
+      // The shadow covers and crosses the same artwork at every width.
+      for penumbra in [0.0, 3, 6, 12, 20] {
+        verify(.init(name: "\(name), \(penumbra) px hand penumbra", seed: UInt64(509_927 + i * 119),
+                     stock: RGB(237, 234, 225), mark: mark, shadeFrom: .bottom, shade: .hand,
+                     textured: true, depth: penumbra == 0 ? 0 : 0.27,
+                     shadowWidth: penumbra / 2, jpeg: i == 0, shadowExpectation: .bestEffort))
+      }
+    }
   }
 
   private static func smooth(_ t: Double) -> Double {
@@ -112,7 +152,25 @@ enum CutoutIlluminationChecks {
   }
 
   private static func pigments(_ scene: Scene, x: Double, y: Double) -> (RGB, Double) {
-    if scene.clipped {
+    if let position = scene.marginPosition {
+      let (p, q, _) = axes(scene.shadeFrom, x, y)
+      let along = Double(scene.shadeFrom == .left || scene.shadeFrom == .right ? height : width)
+      let center = position * along
+      let radius = hypot((p - 38) / 124, (q - center + 0.14 * p) / 104)
+      let edge = (1 - radius) * 105
+      let ridge = abs((p + 0.33 * q).truncatingRemainder(dividingBy: 12) - 6)
+      let opacity: Double
+      let gray: Double
+      switch scene.mark {
+      case .clippedMidGrey: opacity = 0.83 * smooth(0.5 + edge / 1.4); gray = 133
+      case .clippedLightGrey: opacity = 0.69 * smooth(0.5 + edge / 1.4); gray = 180
+      case .clippedWash:
+        opacity = 0.49 * smooth(edge / (2.6 + 0.8 * sin(q / 21)))
+        gray = 144
+      default: opacity = 0.61 * smooth(edge) * smooth(2.3 - ridge); gray = 117
+      }
+      if opacity > 0.005 { return (RGB(gray, gray, gray + 2), opacity) }
+    } else if scene.clipped {
       let distance: Double
       let color: RGB
       switch scene.mark {
@@ -131,6 +189,21 @@ enum CutoutIlluminationChecks {
       }
       let opacity = 0.5 * (1 + erf(distance / (sqrt(2) * scene.blur)))
       if opacity > 0.01 { return (color, opacity) }
+    }
+    if scene.mark == .pencilName || scene.mark == .pencilHatch {
+      if hypot(x - 215, y - 176) < 85 { return (RGB(167, 52, 103), 0.91) }
+      guard (99...690).contains(x) else { return (.zero, 0) }
+      if scene.mark == .pencilName {
+        let f = x / 9.8
+        let center = 434 + 9 * sin(f) + 4 * sin(x / 5)
+        let slope = 9 * cos(f) / 9.8 + 4 * cos(x / 5) / 5
+        let distance = abs(y - center) / hypot(1, slope)
+        let breakInLine = x.truncatingRemainder(dividingBy: 41) > 35
+        return (RGB(73, 74, 79), breakInLine ? 0 : 0.37 * smooth((2.25 - distance) / 1.1))
+      }
+      guard (394...478).contains(y) else { return (.zero, 0) }
+      let ridge = abs((x + 0.56 * y).truncatingRemainder(dividingBy: 14) - 7)
+      return (RGB(84, 83, 86), 0.44 * smooth(2.5 - ridge))
     }
     if scene.mark == .road {
       let distance = hypot(max(0, abs(x - 384) - 267), (y - 346) - 0.068 * (x - 384))
@@ -174,8 +247,16 @@ enum CutoutIlluminationChecks {
           distance = scene.textured ? max(p - edge, abs(q - 0.53 * along) - 0.34 * along) : p - edge
         case .arm: distance = abs(fy - 260 - 0.11 * fx) - 59
         case .diffuse: distance = (hypot((fx - 343) / 386, (fy + 98) / 435) - 1) * 386
+        case .hand:
+          var nearest = max(p - 139 + 0.13 * (q - 392), abs(q - 390) - 180)
+          for finger in 0..<4 {
+            let u = q - (256 + Double(finger) * 68) - 0.16 * (p - 140)
+            let v = max(0, p - 194 - 9 * Double(finger))
+            nearest = min(nearest, hypot(u, v) - 21)
+          }
+          distance = nearest
         }
-        let shade = 1 - smooth(0.5 + distance / (2 * scene.shadowWidth))
+        let shade = scene.depth == 0 ? 0 : 1 - smooth(0.5 + distance / (2 * scene.shadowWidth))
         let tint = scene.shade == .diffuse ? RGB(1.14, 1, 0.84) : RGB(1.02, 1.00, 0.93)
         let gain = one - tint * (scene.depth * shade)
         let texture = scene.textured
@@ -201,7 +282,11 @@ enum CutoutIlluminationChecks {
         } else {
           color *= one - opacity * (one - pigment / 255)
         }
-        if opacity >= (scene.clipped ? 0.5 : 0.34) {
+        let pencil = (scene.mark == .pencilName || scene.mark == .pencilHatch) && opacity < 0.80
+        let clipCore: Double = scene.mark == .clippedWash ? 0.29 : 0.45
+        if pencil && opacity >= 0.24 {
+          labels[i] = .pencil
+        } else if opacity >= (scene.marginPosition != nil ? clipCore : (scene.clipped ? 0.5 : 0.34)) {
           if scene.depth > 0 && scene.dividedAt == nil && shade > 0.94 { labels[i] = .shadeInk }
           else if scene.depth > 0 && scene.dividedAt == nil && shade < 0.06 { labels[i] = .litInk }
           else { labels[i] = .ink }
@@ -224,7 +309,7 @@ enum CutoutIlluminationChecks {
       return true
     }!
     let inkLabels: [Label] = [.ink, .litInk, .shadeInk]
-    for level in scene.clipped ? [0, 1, 2] : [1] {
+    for level in scene.clipped || totals[Label.pencil.rawValue] > 0 ? [0, 1, 2] : [1] {
       guard let picture = page.cutout(sensitivity: level, ticket: TraceBuddyPaperCropTicket()).picture else {
         CutoutChecks.check(false, "\(scene.name): expected drawing at detail \(level)")
         continue
@@ -250,9 +335,17 @@ enum CutoutIlluminationChecks {
       print(String(format: "field %@ level %d: art %.2f%%, shade %.2f%%, rule %.2f%%, seam %.2f, box %dx%d",
                    scene.name, level, art, percent(.paperInShade), percent(.rule), delta, picture.pixels.width, picture.pixels.height))
       CutoutChecks.check(art >= 97, "\(scene.name): keep artwork, including at a soft crop edge")
-      CutoutChecks.check(percent(.paperInShade) <= 4, "\(scene.name): remove shadowed paper even across an art band")
+      if totals[Label.pencil.rawValue] > 0 {
+        print(String(format: "pencil %@ level %d: %.2f%%", scene.name, level, percent(.pencil)))
+        CutoutChecks.check(percent(.pencil) >= 98, "\(scene.name): keep pencil through the hand shadow")
+      }
+      if scene.shadowExpectation == .clean {
+        CutoutChecks.check(percent(.paperInShade) <= 4, "\(scene.name): remove corroborated shadowed paper")
+        CutoutChecks.check(delta <= 5, "\(scene.name): lit and shaded pigment must agree in colour")
+      } else if scene.shadowExpectation == .keepAmbiguous {
+        CutoutChecks.check(percent(.paperInShade) >= 90, "\(scene.name): keep a sharp patch without independent paper evidence")
+      }
       CutoutChecks.check(percent(.rule) <= 5, "\(scene.name): follow the warped rule")
-      CutoutChecks.check(delta <= 5, "\(scene.name): lit and shaded pigment must agree in colour")
     }
   }
 }

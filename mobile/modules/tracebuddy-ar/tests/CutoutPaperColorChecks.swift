@@ -126,7 +126,10 @@ enum CutoutPaperColorChecks {
                  scene.name, percent(.wash), percent(.shade), percent(.rule), percent(.greyWash), percent(.marker),
                  result.pixels.width, result.pixels.height))
     CutoutChecks.check(scene.opacity == 0 || percent(.wash) >= 98, "\(scene.name): wash must stay in the drawing")
-    CutoutChecks.check(percent(.shade) <= 2 && percent(.rule) <= 3, "\(scene.name): shadow and ruling are paper")
+    if scene.penumbra > 3 || scene.ruling != .none {
+      CutoutChecks.check(percent(.shade) <= 2, "\(scene.name): remove the supported shade")
+    }
+    CutoutChecks.check(percent(.rule) <= 3, "\(scene.name): remove exposed ruling")
     CutoutChecks.check(percent(.greyWash) <= 2 && percent(.marker) >= 98, "\(scene.name): keep sharp grey ink and remove smooth grey illumination")
   }
 }

@@ -7,7 +7,7 @@ enum RobustCutoutChecks {
   private typealias Color = SIMD3<Double>
   private enum Label: Int, CaseIterable {
     case paper, feltTip, whiteCentre, dottedInk, signature, coloredPencil, highlighter, crayon, solid
-    case ruling, crease, hardShadowEdge, table
+    case ruling, crease, hardShadowEdge, shadowedPaper, table
   }
 
   private enum Stock: String, CaseIterable {
@@ -37,6 +37,9 @@ enum RobustCutoutChecks {
         for jpeg in [false, true] { drawing(stock: stock, sigma: sigma, jpeg: jpeg) }
       }
     }
+    // Exercise the outside-table strip on exposed paper too. In the mixed
+    // capture it can join the ambiguous shade into one edge component.
+    drawing(stock: .dotGrid, sigma: 4, jpeg: false, hardShadow: false)
   }
 
   private static func measure(_ rgba: [UInt8], level: Int, name: String,
@@ -167,8 +170,8 @@ enum RobustCutoutChecks {
     }
   }
 
-  private static func drawing(stock: Stock, sigma: Double, jpeg: Bool) {
-    let name = "\(stock.rawValue) SD \(Int(sigma)) \(jpeg ? "JPEG" : "raw")"
+  private static func drawing(stock: Stock, sigma: Double, jpeg: Bool, hardShadow: Bool = true) {
+    let name = "\(stock.rawValue) SD \(Int(sigma)) \(jpeg ? "JPEG" : "raw")\(hardShadow ? "" : " without corner shadow")"
     let labelsCount = Label.allCases.count
     var rgba = [UInt8](repeating: 255, count: width * height * 4)
     var labels = [Label](repeating: .paper, count: width * height)
@@ -220,12 +223,16 @@ enum RobustCutoutChecks {
 
         var lighting = Color(1.01 - 0.13 * fy / 650, 0.97 - 0.11 * fy / 650, 0.94 - 0.10 * fy / 650)
         if stock == .dotGrid {
-          // An angled phone shadow over the upper-right corner. The colored
-          // pencil stroke crosses the penumbra and must keep both sides.
-          let d = min((fx - 603) * 0.9 - 0.32 * fy, 221 - fy)
-          let shadow = min(1, max(0, (d + 1.5) / 3))
-          lighting *= 1 - shadow * Color(0.38, 0.37, 0.32)
-          if abs(d) < 3 && label == .paper { label = .hardShadowEdge }
+          if hardShadow {
+            // The colored pencil crosses this phone shadow's penumbra.
+            let d = min((fx - 603) * 0.9 - 0.32 * fy, 221 - fy)
+            let shadow = min(1, max(0, (d + 1.5) / 3))
+            lighting *= 1 - shadow * Color(0.38, 0.37, 0.32)
+            if label == .paper {
+              if abs(d) < 3 { label = .hardShadowEdge }
+              else if shadow > 0 { label = .shadowedPaper }
+            }
+          }
           if fx > 892 + fy * 0.026 {
             label = .table
             color = Color(93, 66, 41)
@@ -270,7 +277,9 @@ enum RobustCutoutChecks {
         for mark in [Label.feltTip, .whiteCentre, .dottedInk, .signature, .coloredPencil, .highlighter, .crayon, .solid] {
           CutoutChecks.check(percent(mark) >= 95, "\(name): kept \(percent(mark))% of \(mark)")
         }
-        for artifact in [Label.crease, .hardShadowEdge, .table] {
+        // The dot grid gives no continuous printed rule across the
+        // sharp corner patch. Its shade is allowed to stay.
+        for artifact in hardShadow ? [Label.crease] : [.crease, .table] {
           CutoutChecks.check(percent(artifact) <= 25, "\(name): kept \(percent(artifact))% of \(artifact)")
         }
         CutoutChecks.check(signatureContrast >= 1.4, "\(name): pencil signature contrast below 1.4 against reef sky")

@@ -247,7 +247,7 @@ private struct CutoutGrid {
       defer { cutoutWipe(&projection) }
       for (region, gain) in proposals {
         if ticket.isCancelled { return }
-        guard let penumbra = paperTransition(region.id, gain: gain, touchesCrop: region.border > 0,
+        guard let penumbra = paperTransition(region.id, gain: gain,
                                              grid: grid, labels: labels, anchors: paperAnchors, rgb: rgb,
                                              uncertainty: sheet.uncertainty) else { continue }
         for i in labels.indices where labels[i] == region.id { base[i] = penumbra >= 6 ? 2 : 1 }
@@ -613,14 +613,12 @@ private struct CutoutGrid {
   }
 
   /// A dim patch supplies paper evidence only when independent exposed
-  /// paper shows the same spectral gain and a resolved transition. Allow a
-  /// shorter transition for mild dimming. Deep, soft-edged neutral marks
-  /// look like dark paper inside the patch, so their edge matters.
-  private func paperTransition(_ id: Int, gain: SIMD3<Float>, touchesCrop: Bool, grid: CutoutGrid, labels: [Int],
+  /// paper shows the same spectral gain and a resolved transition.
+  /// A region clipped by a corner can still be artwork.
+  private func paperTransition(_ id: Int, gain: SIMD3<Float>, grid: CutoutGrid, labels: [Int],
                                anchors: [UInt8], rgb: [SIMD3<Float>], uncertainty: Float) -> Int? {
     let loss = 1 - gain
     let power = (loss * loss).sum()
-    let depth = loss.sum() / 3
     // A dark, narrow strip cannot certify its own paper texture.
     let interior = labels.indices.count { i in
       labels[i] == id && Self.directions.allSatisfy {
@@ -628,20 +626,6 @@ private struct CutoutGrid {
       }
     }
     guard interior >= 4 else { return nil }
-    func supportsSide(_ vertical: Bool, _ end: Bool) -> Bool {
-      let lines = vertical ? grid.width : grid.height
-      let length = vertical ? grid.height : grid.width
-      return (0..<min(2, lines)).contains { offset in
-        let side = end ? lines - 1 - offset : offset
-        return (0..<length).count { labels[vertical ? $0 * grid.width + side : side * grid.width + $0] == id } >= 3
-      }
-    }
-    let top = supportsSide(false, false), bottom = supportsSide(false, true)
-    let left = supportsSide(true, false), right = supportsSide(true, true)
-    // Crop-wide neutral art supplies only one observable transition. A
-    // corner patch has independent support at perpendicular margins.
-    let cornerSupport = top != bottom && left != right
-    let minimumWidth = cornerSupport ? (depth < 0.24 ? 2 : 3) : 5
     var widths: [Int] = []
     var pairs: [SIMD4<Int32>] = []
     defer {
@@ -674,24 +658,19 @@ private struct CutoutGrid {
             widest = max(widest, run)
           }
           widths.append(widest)
-          if !cornerSupport && depth < 0.40 {
-            let fromX = cx + first * dx + offset * dy, fromY = cy + first * dy + offset * dx
-            let toX = cx + last * dx + offset * dy, toY = cy + last * dy + offset * dx
-            pairs.append(SIMD4(Int32(fromX), Int32(fromY), Int32(toX), Int32(toY)))
-          }
+          let fromX = cx + first * dx + offset * dy, fromY = cy + first * dy + offset * dx
+          let toX = cx + last * dx + offset * dy, toY = cy + last * dy + offset * dx
+          pairs.append(SIMD4(Int32(fromX), Int32(fromY), Int32(toX), Int32(toY)))
         }
       }
     }
     guard !widths.isEmpty else { return nil }
     widths.sort()
     let median = widths[(widths.count - 1) / 2]
-    if median >= minimumWidth { return median }
-    let exposure = gain.sum() / 3
-    // At an island inside the sheet, camera noise alone can't rule out a
-    // uniform grey stroke. Require continuing print there, too.
-    let texture = touchesCrop
-      && continuousPaperTexture(pairs, rgb: rgb, gain: exposure, resolvedEdge: median >= 2)
-    return texture || continuousRuling(pairs, rgb: rgb, gain: exposure) ? max(1, median) : nil
+    if median >= 5 { return median }
+    // Grain can show through translucent marker. A short transition
+    // needs evidence of the same printed pattern on both sides.
+    return continuousRuling(pairs, rgb: rgb, gain: gain.sum() / 3) ? max(1, median) : nil
   }
 
   /// Ruling can continue through a sharp shadow even when compression
@@ -748,62 +727,22 @@ private struct CutoutGrid {
     return false
   }
 
-  /// Compare the shade and lit sides in the same capture. A local second
-  /// difference rejects the light gradient. Averaging first separates
-  /// correlated paper structure from pixel-scale camera noise.
-  private func continuousPaperTexture(_ pairs: [SIMD4<Int32>], rgb: [SIMD3<Float>], gain: Float, resolvedEdge: Bool) -> Bool {
-    guard pairs.count >= 12 else { return false }
-    func light(_ x: Int, _ y: Int) -> Float { rgb[y * width + x].sum() / 3 }
-    func smooth(_ x: Int, _ y: Int, radius: Int) -> Float {
-      var sum: Float = 0
-      for dy in -radius...radius {
-        for dx in -radius...radius { sum += light(x + dx, y + dy) }
+  /// A narrow line rises on both flanks. A shadow's penumbra generally
+  /// rises on just one. Do not train the exposure field from the line.
+  private func hasDarkRidge(_ rgb: [SIMD3<Float>], x: Int, y: Int, contrast: Float) -> Bool {
+    func light(_ u: Int, _ v: Int) -> Float { rgb[index(u, v)].sum() / 3 }
+    let center = light(x, y)
+    for (dx, dy) in [(1, 0), (0, 1), (1, 1), (1, -1)] {
+      func flank(_ distance: Int) -> Float {
+        let u = x + distance * dx, v = y + distance * dy
+        return (light(u - dy, v + dx) + light(u, v) + light(u + dy, v - dx)) / 3
       }
-      let size = 2 * radius + 1
-      return sum / Float(size * size)
-    }
-    func signature(_ x: Int, _ y: Int) -> SIMD3<Float> {
-      let fine = light(x, y) - (light(x - 1, y) + light(x + 1, y) + light(x, y - 1) + light(x, y + 1)) / 4
-      func detail(_ radius: Int, _ offset: Int) -> Float {
-        smooth(x, y, radius: radius) - (smooth(x - offset, y, radius: radius) + smooth(x + offset, y, radius: radius)
-          + smooth(x, y - offset, radius: radius) + smooth(x, y + offset, radius: radius)) / 4
-      }
-      return SIMD3(abs(fine), abs(detail(1, 3)), abs(detail(2, 6)))
-    }
-    var shaded: [SIMD3<Float>] = [], lit: [SIMD3<Float>] = []
-    defer {
-      cutoutWipe(&shaded)
-      cutoutWipe(&lit)
-    }
-    for pair in pairs {
-      for dy in [-3, 0, 3] {
-        for dx in [-3, 0, 3] {
-          let x = Int(pair.x) + dx, y = Int(pair.y) + dy
-          let u = Int(pair.z) + dx, v = Int(pair.w) + dy
-          guard min(x, u, y, v) >= 8, max(x, u) < width - 8, max(y, v) < height - 8 else { continue }
-          shaded.append(signature(x, y))
-          lit.append(signature(u, v))
-        }
+      let along = min(light(x - dy, y + dx), light(x + dy, y - dx))
+      for distance in [3, 5] {
+        if min(flank(-distance), flank(distance)) - max(center, along) >= contrast { return true }
       }
     }
-    guard lit.count >= 64 else { return false }
-    func median(_ values: inout [SIMD3<Float>], _ axis: Int) -> Float {
-      values.sort { $0[axis] < $1[axis] }
-      return values[values.count / 2][axis]
-    }
-    let litFine = median(&lit, 0), litCoarse = median(&lit, 1)
-    let shadeFine = median(&shaded, 0), shadeCoarse = median(&shaded, 1)
-    let litWide = median(&lit, 2), shadeWide = median(&shaded, 2)
-    // A five-pixel average of independent sensor noise has one fifth of
-    // its fine-scale amplitude. Require resolved texture or an optical
-    // penumbra in addition to a matching spectrum on both sides.
-    let resolvedTexture = litWide > 0.22 * litFine && shadeWide > 0.22 * shadeFine
-    guard (resolvedTexture || resolvedEdge), (0.70 * gain...1.45).contains(shadeWide / litWide) else { return false }
-    guard litFine >= 0.5, litCoarse >= max(0.45, 0.27 * litFine), shadeCoarse >= 0.27 * shadeFine else { return false }
-    // Sensor noise is added after exposure. Real paper structure can
-    // attenuate with the gain, but sensor noise can stay at its lit scale.
-    return (0.65...1.4).contains(shadeFine / litFine)
-      && (0.8 * gain...1.3).contains(shadeCoarse / litCoarse)
+    return false
   }
 
   private typealias Axis = [(Int, Int, Float)]
@@ -869,10 +808,21 @@ private struct CutoutGrid {
       return upper * (1 - wy) + lower * wy
     }
     var lit = paper
-    defer { cutoutWipe(&lit) }
+    var stroke = [UInt8](repeating: 0, count: rgb.count)
+    defer {
+      cutoutWipe(&lit)
+      cutoutWipe(&stroke)
+    }
+    func isStroke(_ x: Int, _ y: Int) -> Bool {
+      let i = index(x, y)
+      if stroke[i] != 0 { return stroke[i] == 2 }
+      let found = hasDarkRidge(rgb, x: i % width, y: i / width, contrast: max(5, 1.5 * uncertainty * 235))
+      stroke[i] = found ? 2 : 1
+      return found
+    }
     func measuredFraction(_ x: Int, _ y: Int, loss: SIMD3<Float>) -> Float? {
       let power = (loss * loss).sum()
-      guard power > uncertainty * uncertainty, loss.sum() > 0 else { return nil }
+      guard power > uncertainty * uncertainty, loss.sum() > 0, !isStroke(x, y) else { return nil }
       cutoutWipe(&fractions)
       fractions.removeAll(keepingCapacity: true)
       for dy in -1...1 {
@@ -880,7 +830,9 @@ private struct CutoutGrid {
           let k = index(x + dx, y + dy)
           let change = 1 - rgb[k] / lit[k]
           let f = (change * loss).sum() / power
-          if cutoutMagnitude(change - loss * f) <= 2 * uncertainty { fractions.append(f) }
+          if cutoutMagnitude(change - loss * f) <= 2 * uncertainty, !isStroke(x + dx, y + dy) {
+            fractions.append(f)
+          }
         }
       }
       guard fractions.count >= 5 else { return nil }
