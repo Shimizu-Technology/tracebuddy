@@ -25,7 +25,6 @@ import type { PaperGesture } from './paperReviewModel'
 import { PostcardArtwork } from './PostcardArtwork'
 import { ReefAdultAction } from './ReefAdultAction'
 import { PaperHold } from './PaperHold'
-import { usePostcardCleanup } from './usePostcardCleanup'
 import { ReefArtwork, SwimmingDrawing } from './ReefArtwork'
 import { ReefFishPrompt, ReefRipple, ReefRock, ReefTurtle, ReefWater } from './ReefIllustration'
 import { appearanceForSnapshot, prepareReefAppearance, reefLayout } from './reefModel'
@@ -78,8 +77,6 @@ export default function ReefScreen() {
   const [attempt, setAttempt] = useState(0)
   const pendingApproval = useRef<{ attempt: number; approval: Approval } | undefined>(undefined)
   const [postcardProblem, setPostcardProblem] = useState(false)
-  // A removed postcard's file is gone only once cleanup confirms it (#248).
-  const { state: postcardCleanup, check: checkCleanup, retry: retryCleanup } = usePostcardCleanup()
   const [postcardBusy, setPostcardBusy] = useState(false)
   const [greet, setGreet] = useState(false)
   const request = useRef<{ offer: string; source: ReefVisitSource } | undefined>(undefined)
@@ -275,20 +272,19 @@ export default function ReefScreen() {
         return
       }
       request.current = undefined
-      cards[target] = null
       drawings[target] = appearance
       occupied[target] = true
-      // Read back what was saved, so a postcard removal right after this send expects the current scene (#252).
+      // Read back what was saved, so a postcard removal right after this send expects the current scene (#252), and the
+      // place shows what it now holds: an update keeps its drawing's own postcard (#248).
       const after = await readReefScene()
       if (!mayShowScene()) return
+      cards[target] = after.unreadable ? null : after.slots[target]?.postcard ?? null
       setView({ ...scene, expected: after.unreadable ? undefined : after, entrance: action.kind === 'update' ? undefined : target })
     }
 
     void load().catch(() => { if (mayShowScene()) setView({ kind: 'error' }) })
-    // Each visit retries a postcard file an earlier removal left behind, and reads its state again from storage.
-    void checkCleanup()
     return () => { active = false }
-  }, [attempt, checkCleanup, navigation, offer]))
+  }, [attempt, navigation, offer]))
 
   // The private paper trial (#128): only a grown-up's hold opens it, once.
   function openPaper(gesture: PaperGesture) {
@@ -319,8 +315,8 @@ export default function ReefScreen() {
   }
   async function removePostcard(expected: Scene, slot: ReefSlot, id: string, current: () => boolean) {
     setPostcardBusy(true)
-    // The cleanup state comes from storage, even if the reef is left before this finishes.
-    const removed = await checkCleanup(() => changeReefPostcard(expected, slot, { kind: 'remove', id }, current))
+    // The postcard goes to Recently Deleted. Nothing is deleted here (#248).
+    const removed = await changeReefPostcard(expected, slot, { kind: 'remove', id }, current).catch(() => false)
     setPostcardBusy(false)
     if (!navigation.isFocused()) return
     setPostcardProblem(!removed)
@@ -390,11 +386,6 @@ export default function ReefScreen() {
               {view.offerChanged && <Text accessibilityLiveRegion="polite" style={styles.center}>This drawing couldn’t join the reef.</Text>}
               {view.updateFailed && <Text accessibilityLiveRegion="polite" style={styles.center}>Your fish couldn’t change. Its old look is safe.</Text>}
               {postcardProblem && <Text accessibilityLiveRegion="polite">The reef changed or couldn’t save. Try again.</Text>}
-              {postcardCleanup === 'removing' && <Text accessibilityLiveRegion="polite">Removing…</Text>}
-              {postcardCleanup === 'pending' && <>
-                <Text accessibilityLiveRegion="polite">A postcard is still on this device. TraceBuddy will try again.</Text>
-                <Button label="Try again" target="adult" variant="secondary" disabled={postcardBusy} onPress={() => void retryCleanup()} />
-              </>}
               {proposal ? (
                 <>
                   <Text variant="heading" accessibilityRole="header" style={styles.center}>
@@ -429,7 +420,7 @@ export default function ReefScreen() {
                 const expected = view.expected!
                 return card && <ReefAdultAction key={card.id} disabled={postcardBusy}
                   label={slot === 0 ? 'Remove the first postcard' : 'Remove the second postcard'}
-                  detail={expected.paper?.postcards[slot] ? 'This postcard will go to Recently Deleted.' : 'Your drawing stays in My drawings.'}
+                  detail={expected.paper?.postcards[slot] ? 'This postcard will go to Recently Deleted.' : 'This postcard will go to Recently Deleted. Your drawing stays in My drawings.'}
                   onConfirm={(current) => void removePostcard(expected, slot, card.id, current)} />
               })}
               {reefPaperEnabled && !proposal && <PaperHold label="Add a paper drawing" glyph={LockIcon} onGesture={openPaper} />}

@@ -9,7 +9,6 @@ type RecoveryItem = { key: string; session: SavedPracticeSession; deletedAt: str
 type ReefRecoveryStorage = {
   read: () => Promise<ReefSceneSnapshot>
   write: (value: string, snapshot: ReefSceneSnapshot) => Promise<void>
-  sweep?: () => Promise<void>
 }
 
 /** Manages hidden reef slots and their recovery keys inside the library queue. */
@@ -78,7 +77,7 @@ export function createReefRecovery(
       const friend = slots[slot]
       if (friend) next[slot] = await update(friend, next[1 - slot])
     }
-    // Invariant A (#248): taking a drawing's place away never takes its postcard, unless a grown-up's removal was recorded.
+    // Invariant A (#248): taking a drawing's place away never takes its postcard. It goes to Recently Deleted.
     const paper = keepPostcards(slots, next, stored)
     return { slots: next, previous: slots, changed: next[0] !== slots[0] || next[1] !== slots[1], paper }
   }
@@ -100,8 +99,6 @@ export function createReefRecovery(
     return { ...active, noticed: identify(drawing, sessionId).revision }
   }
 
-  async function sweep() { await storage.sweep?.() }
-
   return {
     read,
     async hide(item: RecoveryItem, snapshot: ReefSceneSnapshot) {
@@ -114,20 +111,23 @@ export function createReefRecovery(
         if (friend.removing && friend.removing !== deletedAt) return null
         return restoredFriend(friend, other, drawing)
       })
-      await sweep()
     },
     /**
      * An older build leaves no evidence that a matching drawing came back through Restore. A recovery copy that can't be read
      * affects only its own slot (#248): that friend stays as it is and its key is returned in `damaged`. While any copy can't
      * be read, it could belong to any hidden friend, so nothing is dropped on a guess.
      *
-     * Invariant A (#248): this never drops a postcard. A tombstone (`removing`, written before its copy was unlinked) is a
-     * grown-up's removal and finishes once its own copy is gone, whatever other copies say. A friend carrying a postcard
-     * whose drawing is gone stays, and its key is returned in `orphaned` so Recently Deleted can offer the postcard's removal.
+     * This never deletes a file or drops a postcard (#248). A tombstone (`removing`, written before its copy was unlinked) is a
+     * grown-up's removal of a drawing: once its own copy is gone, its reef place is erased, whatever other copies say, and
+     * any postcard beside it goes to Recently Deleted. A friend carrying a postcard whose drawing is gone stays, and its key
+     * is returned in `orphaned` so Recently Deleted can offer the postcard's removal.
      */
-    async reconcile(readRecoveryItems: () => Promise<{ items: RecoveryItem[]; unreadableKeys: string[] }>, readDrawings: () => Promise<SavedPracticeSession[]>) {
+    async reconcile(
+      readRecoveryItems: () => Promise<{ items: RecoveryItem[]; unreadableKeys: string[] }>,
+      readDrawings: () => Promise<{ drawings: SavedPracticeSession[]; unreadable: boolean }>,
+    ) {
       let found: { items: RecoveryItem[]; unreadableKeys: string[] } | undefined
-      let gallery: SavedPracticeSession[] | undefined
+      let gallery: { drawings: SavedPracticeSession[]; unreadable: boolean } | undefined
       const damaged: string[] = []
       const orphaned: string[] = []
       await changeSlot(await read(), async (friend) => {
@@ -148,12 +148,16 @@ export function createReefRecovery(
         if (kept.some(({ session }) => matchesDrawing(session))) return friend
 
         gallery ??= await readDrawings()
-        if (gallery.some(matchesDrawing)) return friend
+        if (gallery.drawings.some(matchesDrawing)) return friend
+        // A drawing that can't be read could be this one: its place stays, unknown, and nothing is dropped on a guess.
+        if (gallery.unreadable) {
+          damaged.push(key)
+          return friend
+        }
         if (!friend.postcard) return null
         orphaned.push(key)
         return friend
       })
-      await sweep()
       return { damaged, orphaned }
     },
     async prepareRemoval(
@@ -199,9 +203,8 @@ export function createReefRecovery(
           return cancel()
         },
         async finish() {
-          // The tombstoned friend's postcard goes with it: the grown-up removed that drawing for good.
+          // The drawing went for good. Its postcard, if any, goes to Recently Deleted: only Remove postcard for good deletes it.
           if (hasIntent) await storage.write(serializeReefScene(remaining, keepPostcards(slots, remaining, paper)), snapshot)
-          await sweep()
         },
       }
     },

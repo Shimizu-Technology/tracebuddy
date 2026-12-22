@@ -93,6 +93,8 @@ export function nativeEnv(
     imageMemoryClearFails?: boolean
     nativeTemporaryClearFails?: boolean
     postcardFull?: boolean
+    /** Listing this directory fails (EIO). */
+    listFails?: (uri: string) => boolean
   } = {}
   const appStateListeners = new Set<(state: string) => void>()
   const appState = {
@@ -106,8 +108,8 @@ export function nativeEnv(
     appState.currentState = next
     for (const listener of [...appStateListeners]) listener(next)
   }
-  /** Every native postcard sweep: the scene bytes JS validated and the IDs it kept (#248). */
-  const nativeSweeps: { record: string; keep: string[] }[] = []
+  /** Every native reef file removal: the scene JS read (or null) and the exact names (#248). */
+  const nativeRemovals: { record: string | null; names: string[] }[] = []
   /** Every photo read, with how many bytes it returned. */
   const photoReads: { uri: string; bytes: number }[] = []
   // Photos are kept here as base64 text. JSON state/recovery sidecars and everything else are UTF-8 text.
@@ -163,7 +165,10 @@ export function nativeEnv(
       if (files.has(uri)) return { exists: true, isDirectory: false, size: Buffer.byteLength(files.get(uri)!, isPhoto(uri) ? 'base64' : 'utf8'), modificationTime: cacheTime ?? modificationTime(files, uri), uri }
       return isDir(uri) ? { exists: true, isDirectory: true, size: 0, modificationTime: cacheTime ?? 1, uri } : { exists: false, isDirectory: false, uri }
     },
-    readDirectoryAsync: async (uri: string) => children(uri.endsWith('/') ? uri : `${uri}/`),
+    async readDirectoryAsync(uri: string) {
+      if (faults.listFails?.(uri)) throw new Error(`injected EIO listing ${uri}`)
+      return children(uri.endsWith('/') ? uri : `${uri}/`)
+    },
     async readAsStringAsync(uri: string, options: { position?: number; length?: number } = {}) {
       await faults.readGate?.(uri)
       if (!files.has(uri)) throw new Error(`No file ${uri}`)
@@ -215,11 +220,83 @@ export function nativeEnv(
     },
     getFreeDiskStorageAsync: async () => 1e9,
   }
+  // As TraceBuddyPostcardFile.references (main's validator): versions 1-3 name nothing, 5 and 6 are checked strictly.
+  function nativeReferences(record: string): string[] {
+    const fail = () => { throw new Error('The postcard scene is missing') }
+    const parsed = JSON.parse(record)
+    const version = parsed?.version
+    if ([1, 2, 3].includes(version)) return []
+    if (version !== 5 && version !== 6) fail()
+    const { slots, paper } = parsed
+    if (!Array.isArray(slots) || slots.length !== 2) fail()
+    type Ref = { id: unknown; checksum: unknown }
+    const ref = (value: unknown): Ref | null => {
+      if (value === undefined || value === null) return null
+      const { id, checksum } = value as Ref
+      if (typeof id !== 'string' || typeof checksum !== 'string') fail()
+      return { id, checksum }
+    }
+    const slotRefs = slots.flatMap((slot: { friend?: { postcard?: unknown }; postcard?: unknown } | null) => {
+      if (slot !== null && (typeof slot !== 'object' || Array.isArray(slot))) fail()
+      const found = ref(slot?.friend?.postcard) ?? ref(slot?.postcard)
+      return found ? [found] : []
+    })
+    if (version === 6) {
+      if ((paper !== undefined && paper !== null) || slotRefs.length) fail()
+      return []
+    }
+    if (!paper || !Array.isArray(paper.postcards) || paper.postcards.length !== 2 || !Array.isArray(paper.recovery)) fail()
+    const kept = [...paper.postcards.map(ref), ...paper.recovery.map(ref), ...slotRefs].filter((card): card is Ref => card !== null)
+    const valid = (card: Ref) => /^[0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12}$/.test(card.id as string) && /^[0-9a-f]{64}$/.test(card.checksum as string)
+    if (!kept.every(valid) || new Set(kept.map(({ id }) => id)).size !== kept.length) fail()
+    return kept.map(({ id }) => id as string)
+  }
   function postcardIds(record: string) {
     const { paper, slots } = JSON.parse(record)
     if (!paper) return []
     return [...paper.postcards, ...paper.recovery, ...slots.map((slot) => (slot?.friend ?? slot)?.postcard)]
       .filter(Boolean).map(({ id }) => id as string)
+  }
+
+  /** The fake TraceBuddyPaperReview module: the postcard file functions, mirroring TraceBuddyPostcardFile. */
+  const paperReview = {
+    async readPostcardScene() {
+      if (faults.readFails?.(postcardFile)) throw new Error('injected EIO reading the postcard scene')
+      const found = files.get(postcardFile)
+      if (!found) throw new Error('The postcard scene is missing')
+      nativeReferences(found)
+      return found
+    },
+    async writePostcardScene(record: string, request: string | null) {
+      if (request && faults.postcardFull) return 'full'
+      nativeReferences(record)
+      if (faults.writeFails?.(postcardFile)) throw new Error('Injected postcard write failure')
+      const ids = postcardIds(record)
+      if (request) {
+        const prior = files.get(postcardFile)
+        const kept = prior ? postcardIds(prior) : []
+        if (ids.some((id) => id !== request && !kept.includes(id) && !files.has(postcardPath(id)))) throw new Error('The postcard file is missing')
+        if (!ids.includes(request)) throw new Error('The new file needs a reference')
+        files.set(postcardPath(request), postcardBytes(request))
+      }
+      files.set(postcardFile, record)
+      faults.beforeMutation?.(`published ${postcardFile}`)
+      return 'saved'
+    },
+    // As TraceBuddyPostcardFile.remove (#248): exactly the names given, and nothing if any check fails.
+    async removeReefFiles(record: string | null, names: string[]) {
+      nativeRemovals.push({ record, names: [...names] })
+      const named = new Set<string>()
+      if (record !== null) {
+        if (files.get(postcardFile) !== record) throw new Error('The postcard scene changed')
+        for (const id of nativeReferences(record)) named.add(id)
+      }
+      const plain = (name: string) => name !== '' && name !== '.' && name !== '..' && name !== 'scene.json' && !name.includes('/') && !name.includes('\0')
+      if (!names.every((name) => plain(name) && !named.has(reefPostcardRecord.postcardFileOwner(name) ?? ''))) {
+        throw new Error('Not a reef file this removal may delete')
+      }
+      for (const name of names) await fileSystem.deleteAsync(postcardFolder + name, { idempotent: true })
+    },
   }
 
   const native = loadHookModule<NativeStorage>('mobile/src/data/nativeStorage.ts', {
@@ -253,44 +330,7 @@ export function nativeEnv(
       },
     },
     '../../practiceOperations': practiceOperations,
-    '../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { paperReviewModule: {
-      async readPostcardScene() {
-        const found = files.get(postcardFile)
-        if (!found || ![1, 2, 3, 5, 6].includes(JSON.parse(found).version)) throw new Error('The postcard scene is missing')
-        return found
-      },
-      async writePostcardScene(record: string, request: string | null) {
-        if (request && faults.postcardFull) return 'full'
-        if (![1, 2, 3, 5, 6].includes(JSON.parse(record).version)) throw new Error('Unsupported postcard scene version')
-        if (faults.writeFails?.(postcardFile)) throw new Error('Injected postcard write failure')
-        const ids = postcardIds(record)
-        if (request) {
-          const prior = files.get(postcardFile)
-          const kept = prior ? postcardIds(prior) : []
-          if (ids.some((id) => id !== request && !kept.includes(id) && !files.has(postcardPath(id)))) throw new Error('The postcard file is missing')
-          if (!ids.includes(request)) throw new Error('The new file needs a reference')
-          files.set(postcardPath(request), postcardBytes(request))
-        }
-        files.set(postcardFile, record)
-        faults.beforeMutation?.(`published ${postcardFile}`)
-        return 'saved'
-      },
-      // As TraceBuddyPostcardFile.sweep (#248, invariant C): it never reads the scene's contents. It removes only files named
-      // like a postcard's whose ID JS didn't keep, and nothing unless scene.json is exactly what JS validated.
-      async sweepPostcards(record: string, keep: string[]) {
-        nativeSweeps.push({ record, keep: [...keep] })
-        if (files.get(postcardFile) !== record || !keep.every((id) => reefPostcardRecord.postcardFileOwner(id + '.png') === id)) {
-          throw new Error('The postcard scene changed')
-        }
-        await fileSystem.deleteAsync(postcardFolder + 'scene.pending', { idempotent: true })
-        await fileSystem.deleteAsync(postcardFolder + 'postcard.pending', { idempotent: true })
-        for (const uri of [...files.keys()]) {
-          const name = uri.slice(postcardFolder.length)
-          const id = uri.startsWith(postcardFolder) ? reefPostcardRecord.postcardFileOwner(name) : undefined
-          if (id && !keep.includes(id)) await fileSystem.deleteAsync(uri, { idempotent: true })
-        }
-      },
-    } },
+    '../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { paperReviewModule: paperReview },
     './reefScenePersistence': { ...reefScenePersistence, createReefScenePersistence },
     './reefSceneRecord': reefSceneRecord,
     './reefPostcardRecord': reefPostcardRecord,
@@ -432,7 +472,7 @@ export function nativeEnv(
     return shown as SavedPracticeSession[]
   }
   const markers = () => [...files.keys()].filter((uri) => uri.startsWith(`${replayRoot}clear`))
-  return { kv, files, faults, log, cacheCalls, photoReads, nativeSweeps, native, nativeFileTransfers, backupModule, shared, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem, imageCleanup, drawingImageFiles, appState, setAppState }
+  return { kv, files, faults, log, cacheCalls, photoReads, nativeRemovals, paperReview, native, nativeFileTransfers, backupModule, shared, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem, imageCleanup, drawingImageFiles, appState, setAppState }
 }
 
 /** A valid v1 backup as the app writes it. */

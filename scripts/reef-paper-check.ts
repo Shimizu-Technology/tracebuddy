@@ -1336,7 +1336,7 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
     assert.doesNotMatch(reviewOnly, forbidden, name)
   }
   const module = read(`${ios}TraceBuddyPaperReviewModule.swift`)
-  for (const name of ['encodePostcard', 'readPostcardScene', 'readPostcardURL', 'writePostcardScene', 'sweepPostcards']) {
+  for (const name of ['encodePostcard', 'readPostcardScene', 'readPostcardURL', 'writePostcardScene', 'removeReefFiles']) {
     const block = module.slice(module.indexOf(`AsyncFunction("${name}")`)).split('    AsyncFunction(')[0]
     assert.match(block, /\.runOnQueue\(postcardQueue\)/, `${name} must run off the main thread`)
   }

@@ -42,6 +42,8 @@ export function readPostcard(value: unknown): ReefPostcard {
 }
 
 export function readReefPaper(value: unknown): ReefPaper {
+  // Any other field means the scene is damaged, never stripped (#248).
+  if (typeof value !== 'object' || !value || Object.keys(value).some((key) => key !== 'postcards' && key !== 'recovery')) throw new Error('Invalid reef paper')
   const { postcards, recovery } = value as Partial<ReefPaper>
   if (!Array.isArray(postcards) || postcards.length !== 2 || !Array.isArray(recovery)) throw new Error('Invalid reef paper')
   return {

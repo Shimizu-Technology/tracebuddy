@@ -74,7 +74,7 @@ enum PostcardChecks {
       return true
     }) == .saved, "publish a verified file left after an interrupted save")
     check(try TraceBuddyPostcardFile.write(json, in: folder) == .saved, "restore the first scene for the recovery checks")
-    try sweep(folder, keeping: [ref])
+    try removeLeftovers(folder, keeping: [ref])
 
     let revoked = TraceBuddyPostcardFile.Prepared(id: UUID().uuidString, png: encoded)
     let revokedPath = folder.appendingPathComponent(revoked.reference.id + ".png")
@@ -143,38 +143,56 @@ enum PostcardChecks {
     let orphan = UUID().uuidString
     let orphanFiles = [orphan + ".png", orphan + ".cutout.png", orphan + ".later.thumb.png"].map { folder.appendingPathComponent($0) }
     for url in [sidecar] + orphanFiles { try Data("sidecar".utf8).write(to: url) }
-    // #248, invariant C: a file whose name isn't strictly a postcard's is never removed, even for an unkept ID.
-    // Another unkept ID, so no name differs from an orphan's only by case (the macOS test volume ignores case).
+    // #248: names that aren't strictly a postcard's belong to none. Another unkept ID, so no name differs from an orphan's
+    // only by case (the macOS test volume ignores case).
     let stray = UUID().uuidString
     let strays = [stray + "..png", stray + ".Cutout.png", stray + ".png.tmp", stray.lowercased() + ".png"].map { folder.appendingPathComponent($0) }
     for url in strays { try Data("not ours".utf8).write(to: url) }
-    // Native never decides on its own: with scene bytes other than what JS validated, nothing goes.
-    expectFailure("a sweep refuses a scene that changed since JS validated it") {
-      try TraceBuddyPostcardFile.sweep(in: folder, record: json + " ", keeping: [ref.id])
+    let everything = [pending, imagePending, staging, ready, revokedPath, unrelated, sidecar] + orphanFiles + strays
+    // Round 7: nothing in TraceBuddy deletes a reef file on its own. A grown-up's removal names exact files, and native
+    // refuses the whole list if the scene changed since JS read it, or any name is the scene, not a plain entry, or
+    // belongs to a postcard the scene names.
+    expectFailure("a removal refuses a scene that changed since JS read it") {
+      try TraceBuddyPostcardFile.remove([orphan + ".png"], in: folder, record: json + " ")
     }
-    expectFailure("a sweep refuses a keep set that isn't postcard IDs") {
-      try TraceBuddyPostcardFile.sweep(in: folder, record: json, keeping: ["../" + ref.id])
+    for name in [ref.id + ".png", ref.id + ".cutout.png", "scene.json", "../" + orphan + ".png", "a/" + orphan + ".png", "", ".", ".."] {
+      expectFailure("a removal refuses \(name.debugDescription)") {
+        try TraceBuddyPostcardFile.remove([orphan + ".png", name], in: folder, record: json)
+      }
     }
-    check(orphanFiles.allSatisfy { FileManager.default.fileExists(atPath: $0.path) } && FileManager.default.fileExists(atPath: ready.path),
-          "a refused sweep removes nothing")
-    try sweep(folder, keeping: [ref])
-    check(FileManager.default.fileExists(atPath: unrelated.path), "sweep owns only UUID-named PNGs")
-    check(FileManager.default.fileExists(atPath: sidecar.path), "sweep keeps a referenced postcard's sidecar")
-    check(!orphanFiles.contains { FileManager.default.fileExists(atPath: $0.path) }, "sweep removes an unreferenced postcard with its sidecars")
-    check(strays.allSatisfy { FileManager.default.fileExists(atPath: $0.path) }, "sweep leaves names that aren't strictly a postcard's")
-    for url in strays { try FileManager.default.removeItem(at: url) }
-    check(![pending, imagePending, revokedPath, staging, ready].contains { FileManager.default.fileExists(atPath: $0.path) }, "sweep interrupted writes")
-    check(try TraceBuddyPostcardFile.read(in: folder) == json, "startup sweep leaves committed scene intact")
+    check(everything.allSatisfy { FileManager.default.fileExists(atPath: $0.path) }, "a refused removal removes nothing")
+    try removeNamed(folder, orphanFiles.map(\.lastPathComponent))
+    check(!orphanFiles.contains { FileManager.default.fileExists(atPath: $0.path) }, "a removal takes exactly the names it is given")
+    check((everything.filter { !orphanFiles.contains($0) }).allSatisfy { FileManager.default.fileExists(atPath: $0.path) }, "and nothing else")
+    try removeLeftovers(folder, keeping: [ref])
+    check(FileManager.default.fileExists(atPath: sidecar.path) && FileManager.default.fileExists(atPath: path.path),
+          "Remove leftover pictures keeps a named postcard and its sidecar")
+    check(!([pending, imagePending, staging, ready, revokedPath, unrelated] + strays).contains { FileManager.default.fileExists(atPath: $0.path) },
+          "and removes temporary files, interrupted writes and names that match no postcard")
+    check(try TraceBuddyPostcardFile.read(in: folder) == json, "a removal leaves the committed scene intact")
+    // With no scene in force (no reef pointer), native has no scene to check, and still refuses the scene file itself.
+    try Data("restored".utf8).write(to: unrelated)
+    expectFailure("a removal without a scene still refuses scene.json") {
+      try TraceBuddyPostcardFile.remove(["scene.json"], in: folder, record: nil)
+    }
+    try TraceBuddyPostcardFile.remove(["unrelated.png"], in: folder, record: nil)
+    let afterUnscoped = try TraceBuddyPostcardFile.read(in: folder)
+    check(!FileManager.default.fileExists(atPath: unrelated.path) && afterUnscoped == json,
+          "a removal without a scene takes the file it names")
 
     let recovery = scene(ref, recovered: true)
     check(try TraceBuddyPostcardFile.write(recovery, in: folder) == .saved, "moving to recovery needs only a reference")
-    try sweep(folder, keeping: [ref])
+    expectFailure("a postcard in Recently Deleted is named, so it can't be removed as a leftover") {
+      try TraceBuddyPostcardFile.remove([ref.id + ".png"], in: folder, record: recovery)
+    }
     check(try TraceBuddyPostcardFile.postcardURL(ref, in: folder) == path, "recovery retains the same file")
     let pendingRemoval = """
     {"version":5,"slots":[{"recoveryKey":"kept.json","removing":true,"friend":{"postcard":{"id":"\(ref.id)","checksum":"\(ref.checksum)"}}},null],"paper":{"postcards":[null,null],"recovery":[]}}
     """
     check((try? TraceBuddyPostcardFile.write(pendingRemoval, in: folder)) == .saved, "the native store accepts a pending postcard removal")
-    try sweep(folder, keeping: [ref])
+    expectFailure("a pending removal record still names its postcard") {
+      try TraceBuddyPostcardFile.remove([ref.id + ".png"], in: folder, record: pendingRemoval)
+    }
     check(try TraceBuddyPostcardFile.read(in: folder) == pendingRemoval && FileManager.default.fileExists(atPath: path.path),
           "the pending removal record owns its approved PNG")
     let mislabeled = pendingRemoval.replacingOccurrences(of: "\"version\":5", with: "\"version\":6")
@@ -201,7 +219,7 @@ enum PostcardChecks {
     try encoded.write(to: path)
     try Data("sidecar".utf8).write(to: sidecar)
     check(try TraceBuddyPostcardFile.write(scene(nil), in: folder) == .saved, "erase removes the reference first")
-    try sweep(folder, keeping: [])
+    try removeNamed(folder, [ref.id + ".png", ref.id + ".cutout.png"])
     check(!FileManager.default.fileExists(atPath: path.path), "permanent removal reclaims the PNG")
     check(!FileManager.default.fileExists(atPath: sidecar.path), "and its sidecar")
 
@@ -249,10 +267,18 @@ enum PostcardChecks {
     print("Postcard bytes preserve the reviewed page, exclude the surrounding target and carry no metadata chunks")
   }
 
-  /// What JS does (#248, invariant C): read the exact scene bytes it validated and name the postcards to keep.
-  static func sweep(_ folder: URL, keeping refs: [TraceBuddyPostcardFile.Reference]) throws {
+  /// What JS does for a grown-up's removal (#248): hand native the exact scene bytes it read and the exact names to remove.
+  static func removeNamed(_ folder: URL, _ names: [String]) throws {
     let record = String(decoding: try Data(contentsOf: folder.appendingPathComponent("scene.json")), as: UTF8.self)
-    try TraceBuddyPostcardFile.sweep(in: folder, record: record, keeping: refs.map(\.id))
+    try TraceBuddyPostcardFile.remove(names, in: folder, record: record)
+  }
+
+  /// Remove leftover pictures as JS lists them: every entry besides the scene that no postcard the scene names owns.
+  static func removeLeftovers(_ folder: URL, keeping refs: [TraceBuddyPostcardFile.Reference]) throws {
+    let named = Set(refs.map(\.id))
+    let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
+      .filter { $0 != "scene.json" && !(TraceBuddyPostcardFile.owner(of: $0).map(named.contains) ?? false) }
+    try removeNamed(folder, names)
   }
 
   /// The same table reef-check.ts runs against postcardFileOwner, so Swift and JS own exactly the same file names.

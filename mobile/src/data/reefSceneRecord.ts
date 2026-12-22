@@ -55,9 +55,22 @@ export function sameReefDrawing(a: ReefSource, b: Pick<ReefSource, 'sessionId' |
     && (a.sessionId === `lesson:${archive.lesson.id}` || b.sessionId === `lesson:${archive.lesson.id}`)
 }
 
+/**
+ * A field this build doesn't know, or one in a version that can't hold it (a postcard outside a version 5 scene, a paper
+ * record outside version 5), means the whole scene is damaged, never stripped (#248). Native's validator in
+ * TraceBuddyPostcardFile refuses the same records.
+ */
+class ReefFieldError extends Error {}
+function onlyKeys(value: object, allowed: readonly string[]) {
+  const unknown = Object.keys(value).find((key) => !allowed.includes(key))
+  if (unknown !== undefined) throw new ReefFieldError('Unexpected reef field')
+}
+const friendKeys = ['sessionId', 'createdAt', 'updatedAt', 'revision', 'snapshot', 'noticed'] as const
+
 function readSlot(value: unknown, version: number): ReefFriend | null {
   if (value === null) return null
-  if (typeof value !== 'object' || !value) throw new Error('Invalid reef slot')
+  if (typeof value !== 'object' || !value || Array.isArray(value)) throw new Error('Invalid reef slot')
+  onlyKeys(value, version === postcardSceneVersion ? [...friendKeys, 'postcard'] : friendKeys)
   const { sessionId, createdAt, updatedAt, revision, snapshot, noticed, postcard } = value as Partial<ReefFriend>
   if (typeof sessionId !== 'string' || !sessionId || sessionId.length > 512
     || typeof createdAt !== 'string' || !createdAt || createdAt.length > 64
@@ -65,37 +78,56 @@ function readSlot(value: unknown, version: number): ReefFriend | null {
     || typeof revision !== 'string' || revision.length > 32 || !revisionPattern.test(revision)) {
     throw new Error('Invalid reef source')
   }
+  if (noticed !== undefined && (typeof noticed !== 'string' || (noticed !== 'deleted' && !(noticed.length <= 32 && revisionPattern.test(noticed))))) {
+    throw new Error('Invalid reef notice')
+  }
   const source = { sessionId, createdAt, updatedAt, revision }
   if (version === 1) return source
   return {
     ...source,
-    ...(version === postcardSceneVersion && postcard !== undefined && { postcard: readPostcard(postcard) }),
+    ...(postcard !== undefined && { postcard: readPostcard(postcard) }),
     ...(snapshot !== undefined && { snapshot: readReefSnapshot(snapshot) }),
-    ...(typeof noticed === 'string' && (noticed === 'deleted' || noticed.length <= 32 && revisionPattern.test(noticed)) && { noticed }),
+    ...(noticed !== undefined && { noticed }),
   }
 }
 
-function readAvailableSlot(value: unknown, version: number): ReefFriend | null {
-  try {
-    if (version >= recoveryVersion && value && typeof value === 'object' && 'recoveryKey' in value && 'friend' in value) {
-      const { recoveryKey, friend } = value
-      if (typeof recoveryKey !== 'string' || recoveryKey.length > 256 || !recoveryKey.endsWith('.json')) return null
-      const source = readSlot(friend, version)
-      const removing = 'removing' in value ? value.removing : undefined
-      const recoveryDate = 'recoveryDate' in value ? value.recoveryDate : undefined
-      return source && { ...source, recoveryKey,
-        ...(typeof recoveryDate === 'string' && recoveryDate.length <= 64 && { recoveryDate }),
-        ...((removing === true || typeof removing === 'string' && removing.length <= 64) && { removing }) }
-    }
-    return readSlot(value, version)
-  } catch { return null }
+function readRecoverySlot(value: object, version: number): ReefFriend {
+  // #226 saved removal intents at version 3, so `removing` is read there too.
+  onlyKeys(value, ['recoveryKey', 'recoveryDate', 'removing', 'friend'])
+  const { recoveryKey, recoveryDate, removing, friend } = value as { recoveryKey?: unknown; recoveryDate?: unknown; removing?: unknown; friend?: unknown }
+  if (typeof recoveryKey !== 'string' || recoveryKey.length > 256 || !recoveryKey.endsWith('.json')
+    || (recoveryDate !== undefined && (typeof recoveryDate !== 'string' || recoveryDate.length > 64))
+    || (removing !== undefined && removing !== true && (typeof removing !== 'string' || removing.length > 64))) {
+    throw new Error('Invalid reef recovery')
+  }
+  const source = readSlot(friend, version)
+  if (!source) throw new Error('Invalid reef recovery')
+  return { ...source, recoveryKey, ...(recoveryDate !== undefined && { recoveryDate }), ...(removing !== undefined && { removing }) }
 }
 
-export function parseScene(raw: string | null): Scene {
+/**
+ * In an old vector-only setting (versions 1 to 3) a slot whose values can't be read is left out and its neighbor stays, as
+ * before. A postcard or removal scene (versions 5 and 6), any record read from the postcard file (`strict`), or any
+ * unexpected field makes the whole scene damaged (#248).
+ */
+function readAvailableSlot(value: unknown, version: number, strict: boolean): ReefFriend | null {
+  try {
+    if (version >= recoveryVersion && value && typeof value === 'object' && 'recoveryKey' in value) return readRecoverySlot(value, version)
+    return readSlot(value, version)
+  } catch (error) {
+    if (strict || error instanceof ReefFieldError || version > recoveryVersion) throw error
+    return null
+  }
+}
+
+/** `strict`: a record from the postcard file, where nothing is ever left out (#248). */
+export function parseScene(raw: string | null, strict = false): Scene {
   if (raw === null) return { slots: emptySlots }
   let version: unknown
   try {
-    const { version: storedVersion, slots, paper: paperValue } = JSON.parse(raw)
+    const parsed: unknown = JSON.parse(raw)
+    if (typeof parsed !== 'object' || !parsed || Array.isArray(parsed)) throw new Error('Invalid reef scene')
+    const { version: storedVersion, slots, paper: paperValue } = parsed as { version?: unknown; slots?: unknown; paper?: unknown }
     version = storedVersion
     const hasPaper = version === postcardSceneVersion
     const hasRemoval = version === removalVersion
@@ -103,13 +135,14 @@ export function parseScene(raw: string | null): Scene {
     if (typeof version === 'number' && ((version > postcardSceneVersion && !hasRemoval) || version === 4)) {
       return { slots: emptySlots, unreadable: true, newer: true }
     }
+    onlyKeys(parsed, hasPaper ? ['version', 'slots', 'paper'] : ['version', 'slots'])
     if (raw.length > (hasPaper ? maxPostcardSceneLength : maxReefRecordLength)
       || !(version === 1 || version === snapshotVersion || version === recoveryVersion || hasPaper || hasRemoval)
       || typeof version !== 'number' || !Array.isArray(slots) || slots.length !== 2) {
       throw new Error('Invalid reef scene')
     }
-    const first = readAvailableSlot(slots[0], version)
-    const second = readAvailableSlot(slots[1], version)
+    const first = readAvailableSlot(slots[0], version, strict)
+    const second = readAvailableSlot(slots[1], version, strict)
     const paper = hasPaper ? readReefPaper(paperValue) : undefined
     if (hasRemoval && (!(first?.removing || second?.removing) || slots.some((slot, index) => slot !== null && !(index === 0 ? first : second))
       || paperValue !== undefined)) throw new Error('Invalid reef removal record')
@@ -139,16 +172,15 @@ export function slotPostcard(scene: Pick<Scene, 'slots' | 'paper'>, slot: ReefSl
 }
 
 /**
- * Invariant A (#248): a postcard leaves the scene only by a grown-up's removal or Clear all. A change that takes a drawing's
- * place away keeps its postcard in Recently Deleted. Only finishing a tombstone (`removing`, a grown-up's removal for good
- * recorded before its copy was unlinked) may take its postcard with it; a swap or restore never does.
+ * Invariant A (#248): a postcard leaves the scene only by a grown-up's Remove postcard for good or Clear all. Any change that
+ * takes a drawing's place away, including a drawing's own removal for good, keeps its postcard in Recently Deleted.
  */
-export function keepPostcards(previous: ReefSlots, next: ReefSlots, paper: ReefPaper | undefined, finishTombstones = true) {
+export function keepPostcards(previous: ReefSlots, next: ReefSlots, paper: ReefPaper | undefined) {
   const stays = new Set(next.flatMap((friend) => friend?.postcard ? [friend.postcard.id] : []))
   let kept = paper
   for (const friend of previous) {
     const card = friend?.postcard
-    if (!card || (finishTombstones && friend.removing) || stays.has(card.id)) continue
+    if (!card || stays.has(card.id)) continue
     if (!kept) throw new Error('A reef postcard would be lost')
     kept = releasePostcard(kept, card)
   }

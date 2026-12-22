@@ -183,22 +183,26 @@ enum TraceBuddyPostcardFile {
     return .saved
   }
 
-  /// Run after the surrounding operation can no longer undo its scene write, or at startup (#248, invariant C). JS validated
-  /// `record` and names the postcards to keep; this never reads the scene's contents to decide anything. If `scene.json` isn't
-  /// byte-for-byte what JS validated, nothing is removed. Only files named like a postcard's (`owner(of:)`) whose ID isn't
-  /// kept are removed, so a file this build doesn't own is left for Clear all.
-  static func sweep(in directory: URL, record: String, keeping keep: [String]) throws {
-    let scene = directory.appendingPathComponent("scene.json")
-    guard try size(scene) <= maxSceneBytes, try Data(contentsOf: scene) == Data(record.utf8),
-          keep.allSatisfy({ owner(of: $0 + ".png") == $0 }) else { throw missing }
-    try removeIfPresent(directory.appendingPathComponent("scene.pending"))
-    try removeIfPresent(directory.appendingPathComponent("postcard.pending"))
-    try removeIfPresent(directory.appendingPathComponent(".staging", isDirectory: true))
-    try removeIfPresent(directory.appendingPathComponent("scene.ready"))
-    let kept = Set(keep)
-    for name in try FileManager.default.contentsOfDirectory(atPath: directory.path) {
-      if let id = owner(of: name), !kept.contains(id) { try removeIfPresent(directory.appendingPathComponent(name)) }
+  /// Removes exactly the files a grown-up's removal names (#248). Nothing in TraceBuddy deletes reef files on its own:
+  /// this runs only for Remove postcard for good and Remove leftover pictures (Clear all removes the whole folder).
+  /// `record` is the scene JS read, or nil when no scene is in force (no reef pointer). With a record, `scene.json` must
+  /// still be exactly those bytes, and no name may belong to a postcard it names. Every name must be a plain entry of
+  /// this folder other than `scene.json`. If any check fails, nothing is removed.
+  static func remove(_ names: [String], in directory: URL, record: String?) throws {
+    var named = Set<String>()
+    if let record {
+      let bytes = Data(record.utf8)
+      let scene = directory.appendingPathComponent("scene.json")
+      guard bytes.count <= maxSceneBytes, try size(scene) <= maxSceneBytes, try Data(contentsOf: scene) == bytes else { throw missing }
+      named = Set(try references(bytes).map(\.id))
     }
+    guard names.allSatisfy({ plainEntry($0) && owner(of: $0).map { !named.contains($0) } != false }) else { throw missing }
+    for name in names { try removeIfPresent(directory.appendingPathComponent(name)) }
+  }
+
+  /// A direct entry of the reef folder other than its scene: no path separator, no `.` or `..`, no NUL.
+  static func plainEntry(_ name: String) -> Bool {
+    !name.isEmpty && name != "." && name != ".." && name != "scene.json" && !name.utf8.contains(47) && !name.utf8.contains(0)
   }
 
   /// The postcard a file name belongs to, or nil (#248). The same rule as postcardFileOwner in reefPostcardRecord.ts:

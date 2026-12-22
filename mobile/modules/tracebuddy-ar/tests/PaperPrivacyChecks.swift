@@ -71,14 +71,18 @@ enum PaperPrivacyChecks {
       check(decoded.width == preview.width && decoded.height == preview.height && bytes(decoded) == bytes(preview),
             "\(name): the stored postcard decodes to exactly the reviewed preview")
       check(count(outside, in: decoded) == 0 && count(mask, in: decoded) == 0, "\(name): no outside marker in the stored postcard")
-      // No staging folder or temporary record is left beside the postcard, and the startup sweep leaves only what the
-      // record names.
+      // No staging folder or temporary record is left beside the postcard: besides the record, only postcards are there.
       let left = Set(try FileManager.default.contentsOfDirectory(atPath: folder.path))
       check(left.isDisjoint(with: [".staging", "scene.ready", "scene.pending", "postcard.pending"]), "\(name): no temporary file is left after the save")
-      // As JS does (#248): the exact scene bytes it validated, and the postcard it names.
-      try TraceBuddyPostcardFile.sweep(in: folder, record: record, keeping: [card.reference.id])
-      check(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)) == [card.reference.id + ".png", "scene.json"],
-            "\(name): after the sweep the folder holds only this postcard and its record")
+      check(left.contains(card.reference.id + ".png") && left.contains("scene.json")
+            && left.allSatisfy { $0 == "scene.json" || ($0.utf8.count == 40 && TraceBuddyPostcardFile.owner(of: $0) != nil) },
+            "\(name): after the save the folder holds only postcards and their record")
+      // Nothing removes it while the record names it (#248): native refuses, whatever JS asks.
+      do {
+        try TraceBuddyPostcardFile.remove([card.reference.id + ".png"], in: folder, record: record)
+        check(false, "\(name): native refuses to remove a postcard its record names")
+      } catch {}
+      check(FileManager.default.fileExists(atPath: folder.appendingPathComponent(card.reference.id + ".png").path), "\(name): the postcard stays")
     }
 
     // The markers inside the page stay visible, so the grown-up's enlarged review can catch them, and the starting

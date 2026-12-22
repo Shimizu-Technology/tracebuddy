@@ -155,17 +155,21 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
       && privacyDoc.includes('A build can also quarantine postcard versions it knows to be defective.')
       && privacyDoc.includes('so it applies from the first launch, including offline and after a device restore')
       && privacyDoc.includes('A grown-up can still remove that postcard for good from Recently Deleted')
-      && privacyDoc.includes('stops saying so only once the file is gone')
+      && privacyDoc.includes('If the deletion fails or the app is closed first, nothing retries on its own: the file stays, and Recently Deleted lists it as a leftover picture.')
+      && privacyDoc.includes('Remove leftover pictures deletes exactly the files it listed, and nothing if the folder changed since.')
       && privacyDoc.includes('A postcard whose drawing is no longer on the device, or can\'t be opened, is listed there the same way.')
       && privacyDoc.includes('Builds with the reef turned off, as production builds are, still list every stored postcard in Recently Deleted')
-      && privacyDoc.includes('Grown-ups still says stored postcards can be included in iCloud or computer backups. That note follows the files on the device')
+      && privacyDoc.includes('Grown-ups still says stored postcards can be included in iCloud or computer backups. That note follows the files on the device: it shows whenever any reef file other than a readable reef record is there')
+      && privacyDoc.includes('they don\'t reappear in the reef, and TraceBuddy doesn\'t delete them on its own')
       && privacyDoc.includes('If the restored reef record is from a newer TraceBuddy or can\'t be read, the files are kept instead')
-      && privacyDoc.includes('Removing such a postcard from the reef clears that drawing’s reef place and deletes the postcard without a Recently Deleted copy'),
+      && privacyDoc.includes('Removing such a postcard from the reef clears that drawing’s reef place and moves the postcard to Recently Deleted')
+      && privacyDoc.includes('If the drawing is removed for good, its postcard stays in Recently Deleted until a grown-up removes it.'),
       'misstates postcard removal with paper or the reef off, or the quarantine (#248)'],
     [privacyDoc.includes('Replacing or removing one moves it to Recently Deleted.')
       && privacyDoc.includes('keeps any displaced standalone postcard in Recently Deleted.')
       && privacyDoc.includes('is also replaced only when a grown-up approves it, and that postcard goes to Recently Deleted too.'), 'omits visible postcard recovery'],
-    [privacyDoc.includes('Apart from the restore case above, TraceBuddy doesn\'t delete a postcard on its own: only a grown-up\'s Remove for good, of the postcard or of its drawing, and Clear all do.'),
+    [privacyDoc.includes('TraceBuddy never deletes a reef file on its own: not at launch, on a visit to the reef or Recently Deleted, or on a retry. Only three grown-up actions do')
+      && !/next launch removes|first launch is designed to delete|retries at the next launch/.test(privacyDoc),
       'misstates who can delete a postcard (#248)'],
     [privacyDoc.includes('It also removes the drawing’s fish and its saved marks from the reef.'), 'omits permanent removal of the reef fish and its marks'],
     [privacyDoc.includes('A deleted drawing’s fish stays hidden and its marks can stay in the reef record until the drawing is restored, removed for good, or cleared.')
