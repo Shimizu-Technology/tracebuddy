@@ -51,6 +51,8 @@ export const theme = {
   sheet: { smallDetent: 0.32, drawDetent: 0.39, tabletClearance: 0.075 },
   layout: {
     stackedHeaderFontScale: 2,
+    // Below this width Home's bar is tight: its three controls drop to the adult target so they stay on one line.
+    tightBarWidth: 375,
     // A phone held sideways is shorter than this; Home moves its bar to a side rail.
     compactLandscapeHeight: 500,
     // The side rail never takes more than this share of a sideways phone's width; its words wrap inside.

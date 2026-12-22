@@ -22,19 +22,25 @@ type Props = {
 
 // Home's controls that stay put while the pictures scroll: Search, My drawings with its words, Grown-ups.
 // My drawings keeps its icon and words at every text size. Nothing is capped: at the largest sizes the words
-// wrap and the count moves below them instead of being shrunk or clipped.
+// wrap and the count moves below them instead of being shrunk or clipped. At the default text size the row
+// stays on one line: on narrow phones (`tight`) all three drop to the adult target with less padding, and the
+// words may shrink a little rather than wrap if a long count still doesn't fit.
 export function HomeBar({ count, searching, onSearch, rail, wordmark }: Props) {
   const { width, fontScale } = useWindowDimensions()
   const stacked = !rail && width < theme.layout.threeColumns && fontScale >= theme.layout.stackedHeaderFontScale
+  const tight = !rail && !stacked && width < theme.layout.tightBarWidth
+  const oneLine = !rail && !stacked && fontScale <= 1
   const label = count === undefined ? 'My drawings' : `My drawings, ${count === 1 ? '1 saved' : `${count} saved`}`
   const search = <CanvasButton glyph={MagnifyingGlassIcon} label="Search pictures" selected={searching}
-    style={styles.adultButton} onPress={onSearch} />
-  const grownUps = <CanvasButton glyph={UserIcon} label="Grown-ups" style={styles.adultButton} onPress={() => router.push('/grown-ups')} />
+    style={[styles.adultButton, tight && styles.tightButton]} onPress={onSearch} />
+  const grownUps = <CanvasButton glyph={UserIcon} label="Grown-ups" style={[styles.adultButton, tight && styles.tightButton]}
+    onPress={() => router.push('/grown-ups')} />
   const gallery = (
     <PressTarget accessibilityLabel={label} onPress={() => router.push('/drawings')}
-      style={[styles.drawings, rail && styles.railDrawings, stacked && styles.wideDrawings]}>
+      style={[styles.drawings, rail && styles.railDrawings, stacked && styles.wideDrawings, oneLine && styles.oneLine, tight && styles.tightDrawings]}>
       <Icon glyph={ImagesSquareIcon} />
-      <Text variant="body" style={[styles.bold, styles.drawingsText]}>
+      <Text variant="body" style={[styles.bold, styles.drawingsText]}
+        {...oneLine ? { numberOfLines: 1, adjustsFontSizeToFit: true, minimumFontScale: 0.8 } : {}}>
         {stacked && count ? `My drawings (${count})` : 'My drawings'}
       </Text>
       {!stacked && !!count && (
@@ -53,7 +59,7 @@ export function HomeBar({ count, searching, onSearch, rail, wordmark }: Props) {
   // On a phone with no wordmark beside it, the three spread across the bar (Search left, My drawings in the
   // middle, Grown-ups right) instead of bunching up on the right.
   const actions = (
-    <View style={[styles.actions, rail && styles.railActions, !rail && !wordmark && styles.spreadActions]}>
+    <View style={[styles.actions, rail && styles.railActions, !rail && !wordmark && styles.spreadActions, tight && styles.tightActions]}>
       {search}{gallery}{grownUps}
     </View>
   )
@@ -94,15 +100,19 @@ const styles = StyleSheet.create({
   railContent: { paddingHorizontal: theme.space.sm, paddingVertical: theme.space.sm },
   actions: { flexDirection: 'row', flexShrink: 1, gap: theme.space.sm, alignItems: 'center', justifyContent: 'flex-end' },
   spreadActions: { flex: 1, justifyContent: 'space-between' },
+  tightActions: { gap: theme.space.xs },
   railActions: { flexDirection: 'column', alignItems: 'stretch', gap: theme.space.sm },
   // One height for the row: the round buttons match My drawings' child-sized pill so all three share a center line.
   adultButton: { minWidth: theme.target.child, minHeight: theme.target.child },
+  tightButton: { minWidth: theme.target.adult, minHeight: theme.target.adult },
   drawings: {
     // alignContent centers the (usually single) wrapped line in the pill; the default puts it at the top.
     minHeight: theme.target.child, minWidth: theme.target.child, flexShrink: 1, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center',
     alignContent: 'center', justifyContent: 'center', gap: theme.space.sm, paddingVertical: theme.space.sm, paddingHorizontal: theme.space.md,
     backgroundColor: theme.colors.surface, borderRadius: theme.radius.full,
   },
+  oneLine: { flexWrap: 'nowrap' },
+  tightDrawings: { minHeight: theme.target.adult, paddingHorizontal: theme.space.sm, paddingVertical: theme.space.xs, gap: theme.space.xs },
   railDrawings: { flexDirection: 'column', flexWrap: 'nowrap', gap: theme.space.xs, paddingHorizontal: theme.space.sm, borderRadius: theme.radius.tile },
   drawingsText: { flexShrink: 1, textAlign: 'center' },
   count: {

@@ -1078,6 +1078,12 @@ for (const hand of ['right', 'left'] as const) {
       assert.equal(env.EXPO_PUBLIC_SIDE_FIT === '1', name === 'family-test', `${name} (${platform}): side fit ${name === 'family-test' ? 'on' : 'off'}`)
     }
   }
+  // Production pins it off, so a value set on the hosted EAS environment can't turn it on in the store build.
+  assert.equal(builds.production.env?.EXPO_PUBLIC_SIDE_FIT, '0', 'production pins side fit off')
+  for (const platform of platforms) {
+    assert.equal(effectiveEnv(builds, 'production', platform).EXPO_PUBLIC_SIDE_FIT, '0', `production (${platform}) resolves side fit to 0`)
+    assert.equal(effectiveEnv(builds, 'family-test', platform).EXPO_PUBLIC_SIDE_FIT, '1', `family-test (${platform}) resolves side fit to 1`)
+  }
   for (const platform of platforms) {
     const family = effectiveEnv(builds, 'family-test', platform)
     assert.deepEqual([family.EXPO_PUBLIC_TB2, family.EXPO_PUBLIC_REEF, family.EXPO_PUBLIC_PAPER_LOCK, family.EXPO_PUBLIC_REEF_PAPER], ['1', '1', '0', '0'], `family-test (${platform})`)
