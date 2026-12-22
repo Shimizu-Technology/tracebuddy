@@ -1,5 +1,7 @@
 # Real-Device Testing Checklist
 
+For the short family TestFlight check and kids' sessions, use the [family test kit](FAMILY_TEST.md).
+
 Automated viewport checks are useful, but TraceBuddy needs real camera testing on actual phones/tablets because camera permissions, HTTPS, development/TestFlight build behavior, stands, lighting, and browser/native camera differences are the core product risks.
 
 ## Preflight
