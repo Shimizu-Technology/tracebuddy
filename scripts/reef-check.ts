@@ -3200,6 +3200,11 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     assert.equal(await scene.hasStoredPostcards(), false, 'then nothing counts')
 
     assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 1, { kind: 'keep', postcard: card(25) }, current), 'setup: keep')
+    device.faults.getFails = (key) => key === reefSceneKey
+    const failed = await scene.readReefScene()
+    assert.ok(failed.unreadable && !failed.newer, 'setup: a storage read that fails is unreadable, not newer')
+    assert.equal(await scene.hasStoredPostcards(), true, 'a failed storage read with a postcard file on disk still counts')
+    device.faults.getFails = undefined
     const sceneFile = device.files.get(postcardFile)!
     device.files.set(postcardFile, '{"version":5,"slots":[nu')
     assert.equal((await scene.readReefScene()).unreadable, true, 'setup: the scene can’t be read')
