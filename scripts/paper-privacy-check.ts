@@ -79,13 +79,23 @@ const diskApis = [
   const write = body(files, 'isCurrent: () -> Bool = { true }) throws -> WriteResult {')
   assert.match(write, /protection\.isExcludedFromBackup = true\s+try staging\.setResourceValues\(protection\)\s+guard try isExcludedFromBackup\(staging\)/,
     'the staging folder is excluded from backups, and checked, before anything is written into it')
-  // Every write into staging comes after the folder is excluded and the exclusion is read back.
-  const excluded = write.indexOf('guard try isExcludedFromBackup(staging)')
-  const stagedWrites = [...write.matchAll(/\.write\(to: (\w+)\)/g)]
-  assert.ok(stagedWrites.length >= 2 && stagedWrites.every((match) => match[1].endsWith('Stage')), 'the writer writes only into staging')
-  for (const match of stagedWrites) {
-    assert.ok(excluded >= 0 && match.index! > excluded, `${match[1]} is written only after staging is excluded from backups`)
+  // Every write into staging comes after the folder is excluded and the exclusion is read back. Any `.write(` counts,
+  // with or without options such as `.atomic`, so an extra write can't slip past the pattern (#246 review).
+  const stagesAfterExclusion = (source: string) => {
+    const excluded = source.indexOf('guard try isExcludedFromBackup(staging)')
+    const writes = [...source.matchAll(/\.write\(/g)]
+    const stagedWrites = [...source.matchAll(/\.write\(\s*to:\s*(\w+)\s*[,)]/g)]
+    assert.equal(stagedWrites.length, writes.length, 'every write in the postcard writer names its destination')
+    assert.ok(stagedWrites.length >= 2 && stagedWrites.every((match) => match[1].endsWith('Stage')), 'the writer writes only into staging')
+    for (const match of stagedWrites) {
+      assert.ok(excluded >= 0 && match.index! > excluded, `${match[1]} is written only after staging is excluded from backups`)
+    }
   }
+  stagesAfterExclusion(write)
+  // Regression: an early write with options, ahead of the exclusion, must fail the check.
+  const early = write.replace('protection.isExcludedFromBackup = true', 'try bytes.write(to: sceneStage, options: .atomic)\n    protection.isExcludedFromBackup = true')
+  assert.notEqual(early, write, 'the regression case can be built from the writer')
+  assert.throws(() => stagesAfterExclusion(early), 'an early write with options is caught')
   const sweep = body(files, 'static func sweep(')
   for (const left of ['scene.pending', 'postcard.pending', '.staging', 'scene.ready']) {
     assert.ok(sweep.includes(`"${left}"`), `the startup sweep removes ${left}`)

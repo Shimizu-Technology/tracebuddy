@@ -56,7 +56,7 @@ These are two separate questions, and the answers differ.
 
 **Files in a device backup, and in restored storage before first launch.** Approved postcard PNGs and `.reef/scene.json` are in `Documents` and eligible for device backup, so a backup and the restored storage contain them, plus any approved files left by an interrupted save (above). Unapproved frames and previews are never on disk, so a backup can't contain them. The Simulator can't make or restore a real device backup. The storage-location argument above is evidence for that, not a restore test.
 
-**Postcards the app shows after launch.** React Native's AsyncStorage folder (`Library/Application Support/…/RCTAsyncLocalStorage_V1`) was marked excluded from device backups on the Simulator. It holds the reef pointer (`reefSceneKey`). At startup, if that pointer is missing, `sweepExpiredHandoffsInQueue` deletes the whole `.reef` folder, restored postcards included (`mobile/src/data/nativeStorage.ts`, regression in `scripts/reef-check.ts`, "a restore without a pointer cannot revive an orphan"). So after a device restore that omits AsyncStorage, the restored postcard files sit on disk until first launch and are then deleted: no postcard is shown or recoverable. Drawing records are in AsyncStorage too and don't come back either. This has to be confirmed on a real device restore, on the current build and a compatible earlier one.
+**Postcards the app shows after launch.** React Native's AsyncStorage folder (`Library/Application Support/…/RCTAsyncLocalStorage_V1`) was marked excluded from device backups on the Simulator. It holds the reef pointer (`reefSceneKey`). At startup, if that pointer is missing, `sweepExpiredHandoffsInQueue` deletes the whole `.reef` folder, restored postcards included (`mobile/src/data/nativeStorage.ts`, regression in `scripts/reef-check.ts`, "a restore without a pointer cannot revive an orphan"). So after a device restore that omits AsyncStorage, the restored postcard files sit on disk until first launch, and the first launch is designed to delete them, so no postcard is shown or recoverable. This is a best-effort cleanup, not a guarantee: being eligible for backup means the files can be in the backup and in restored storage. Drawing records are in AsyncStorage too and don't come back either. This has to be confirmed on a real device restore, on the current build and a compatible earlier one.
 
 ## Failure paths
 
@@ -108,7 +108,7 @@ Roll out in two stages.
 
 **(b) Family use with children's real drawings: not yet.** Wait for all three of these:
 
-1. A real device backup made during crop review and a restore inspected before first launch, then after launch, on the current build and a compatible earlier one.
+1. A real device backup made during crop review and a restore inspected before first launch, then after launch, on the current build and a compatible earlier one. The backup must include a known-safe control (an approved postcard and an ordinary kept drawing) that is confirmed present in the backup and in restored storage before first launch, so an empty restore can't pass. On first offline launch, on both builds, affected older postcards must stay hidden.
 2. Containment that keeps per-postcard removal and screen play working when paper is turned off or a crop defect is found (#248).
 3. Corrected in-app and web wording for postcards, device backups and picked-photo metadata (#248).
 
