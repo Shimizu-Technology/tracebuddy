@@ -8,6 +8,7 @@ import { isEmptyLessonAttempt, lessonForSession } from '../features/learn/lesson
 import { deleteLessonDrawingFromLibraryQueue, settleArchivedRestartFromLibraryQueue, settleInterruptedRestarts } from '../features/learn/lessonStorage'
 import { cleanupDrawingImagesInQueue, cleanupOrphanedDrawingImages } from './drawingImageFiles'
 import { previousWorkStorage, queueDrawingPreferencesOperation } from './nativeStorage'
+import { migrateStoredPhotoMetadata } from './photoSanitizer'
 import { drawingCopy, hasDrawingContent, hasDrawingMarks, isUntouchedDraft, nextEditTime } from './drawingSession'
 import { drawingSignature, holdOpenDrawing, leaseAfterOwnRemoval, leaseRevoked, openDrawingLease } from './previousWork'
 import type { DrawingLease, HeldDrawing, LeaseStatus, UnreadableReportCause } from './previousWork'
@@ -303,6 +304,7 @@ export function useDrawingLibrary({ showsNotices = false } = {}) {
         if (!incomplete && !orphanSweepStarted) {
           orphanSweepStarted = true
           void cleanupOrphanedDrawingImages()
+          void migrateStoredPhotoMetadata().catch(() => undefined)
         }
       } catch {
         if (!current) return

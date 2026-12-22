@@ -20,6 +20,8 @@ declare class TraceBuddyActionsModule extends NativeModule<{ onSurfaceInterrupte
   shareFile(epoch: number, source: string, mime: string, title: string): Promise<boolean>
   printFile(epoch: number, source: string): Promise<boolean>
   clearTemporaryFiles(): Promise<void>
+  sanitizeImage(sourceUri: string, destinationUri: string, maxSide: number, quality: number): Promise<SanitizedPhotoFile | null>
+  sanitizeImageToBase64(sourceUri: string, maxSide: number, quality: number): Promise<SanitizedPhotoBase64 | null>
   /** Android only: true once the window of view `view` has focus (a newer call answers an older one false). */
   whenFocused(view: number): Promise<boolean>
 }
@@ -33,6 +35,23 @@ const module = Platform.OS === 'ios' || Platform.OS === 'android'
 export const nativeFileTransfers = module && typeof module.cancelTransfers === 'function'
   && typeof module.transferEpoch === 'function' && typeof module.shareFile === 'function'
   && typeof module.printFile === 'function' ? module : null
+
+export type SanitizedPhotoFile = { uri: string; width: number; height: number; ext: 'jpg' | 'png' }
+export type SanitizedPhotoBase64 = { base64: string; width: number; height: number; ext: 'jpg' | 'png' }
+
+export type NativePhotoSanitizer = {
+  sanitizeImage: (sourceUri: string, destinationUri: string, maxSide: number, quality: number) => Promise<SanitizedPhotoFile | null>
+  sanitizeImageToBase64: (sourceUri: string, maxSide: number, quality: number) => Promise<SanitizedPhotoBase64 | null>
+}
+
+/** Native pixel re-encoder that strips all camera metadata and bakes EXIF orientation into upright pixels. */
+export const nativePhotoSanitizer: NativePhotoSanitizer | null = module
+  && typeof module.sanitizeImage === 'function' && typeof module.sanitizeImageToBase64 === 'function'
+  ? {
+      sanitizeImage: (sourceUri, destinationUri, maxSide, quality) => module.sanitizeImage(sourceUri, destinationUri, maxSide, quality),
+      sanitizeImageToBase64: (sourceUri, maxSide, quality) => module.sanitizeImageToBase64(sourceUri, maxSide, quality),
+    }
+  : null
 
 export async function clearNativeTemporaryFiles() {
   if (typeof module?.clearTemporaryFiles === 'function') await module.clearTemporaryFiles()

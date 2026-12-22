@@ -581,6 +581,7 @@ fun main() {
   watchCases()
   legacyCases()
   recoveryCases()
+  photoSanitizerCases()
   for (name in results) println("  ok  $name")
   for (failure in failures) println("  FAIL  $failure")
   println("Android Photos gate (JVM): ${results.size} passed, ${failures.size} failed")

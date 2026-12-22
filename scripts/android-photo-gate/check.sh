@@ -13,6 +13,6 @@ if [ -z "$kotlinc" ]; then
 fi
 out=$(mktemp -d "${TMPDIR:-/tmp}/photo-gate.XXXXXX")
 trap 'rm -rf "$out"' EXIT
-"$kotlinc" -nowarn -include-runtime "$src/PhotoGate.kt" "$src/LegacyPublication.kt" "$here/PhotoGateCases.kt" "$here/RecoveryCases.kt" -d "$out/cases.jar" 2>&1 | grep -v '^warning:' || true
+"$kotlinc" -nowarn -include-runtime "$src/PhotoGate.kt" "$src/LegacyPublication.kt" "$src/PhotoSanitizerMath.kt" "$here/PhotoGateCases.kt" "$here/RecoveryCases.kt" "$here/PhotoSanitizerCases.kt" -d "$out/cases.jar" 2>&1 | grep -v '^warning:' || true
 [ -f "$out/cases.jar" ] || { echo "compile failed" >&2; exit 1; }
 java ${JAVA_OPTS:-} -cp "$out/cases.jar" expo.modules.tracebuddyactions.PhotoGateCasesKt

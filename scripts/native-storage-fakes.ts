@@ -14,6 +14,7 @@ import * as lessonRestoreReplay from '../mobile/src/data/lessonRestoreReplay'
 import * as libraryReplay from '../mobile/src/data/libraryReplay'
 import * as localClearAdmission from '../mobile/src/data/localClearAdmission'
 import * as localSettings from '../mobile/src/data/localSettings'
+import * as photoMetadata from '../mobile/src/data/photoMetadata'
 import * as practiceImageCleanup from '../mobile/src/data/practiceImageCleanup'
 import * as practiceSource from '../mobile/src/data/practiceSource'
 import * as previousWork from '../mobile/src/data/previousWork'
@@ -314,6 +315,16 @@ export function nativeEnv(
       return true
     },
   }
+  const photoSanitizer = loadHookModule<typeof import('../mobile/src/data/photoSanitizer')>('mobile/src/data/photoSanitizer.ts', {
+    'expo-file-system/legacy': fileSystem,
+    '../../modules/tracebuddy-actions/src/TraceBuddyActions': { nativePhotoSanitizer: null },
+    './drawingBackupModel': drawingBackupModel,
+    './imageCompleteness': imageCompleteness,
+    './localClearAdmission': localClearAdmission,
+    './nativeStorage': native,
+    './photoMetadata': photoMetadata,
+    './practiceSource': practiceSource,
+  })
   /** drawingBackup.ts whose picker returns `backupJson` once. */
   function backupModule(backupJson: string) {
     const picked = `file:///sandbox/Caches/picked-${files.size}.json`
@@ -351,6 +362,7 @@ export function nativeEnv(
       './localClearAdmission': localClearAdmission,
       './localSettings': localSettings,
       './nativeStorage': native,
+      './photoSanitizer': photoSanitizer,
       './practiceImageCleanup': practiceImageCleanup,
       './practiceSource': practiceSource,
       './previousWork': previousWork,
@@ -385,6 +397,7 @@ export function nativeEnv(
     'react-native': { useWindowDimensions: () => ({ width: 390, height: 844 }) },
     './drawingImageFiles': drawingImageFiles,
     './nativeStorage': native,
+    './photoSanitizer': { migrateStoredPhotoMetadata: async () => ({ migrated: 0, skipped: 0, failed: 0, aborted: false }) },
     './drawingSession': drawingSession,
     './previousWork': previousWork,
     './practiceImageCleanup': practiceImageCleanup,

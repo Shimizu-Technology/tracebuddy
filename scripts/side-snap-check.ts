@@ -126,6 +126,12 @@ function open(disk = newDisk(), { enabled = true, starting = false, line = ready
     './drawingSession': drawingSession,
     './nativeStorage': disk.native,
     './paperKeepsakeModel': paperKeepsakeModel,
+    './photoSanitizer': {
+      sanitizePhotoToExactFile: async (from: string, to: string) => {
+        await disk.fileSystem.copyAsync({ from, to })
+        return {}
+      },
+    },
     './practiceSource': practiceSource,
     './previousWork': previousWork,
   })

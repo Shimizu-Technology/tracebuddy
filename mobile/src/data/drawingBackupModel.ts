@@ -16,6 +16,7 @@ import type { IdentifiedPhotos, IncomingLesson, LessonRestoreIO, ReconciledDrawi
 import type { StickerPhotos } from './lessonRestoreReplay'
 import { mapDrawingImageUris, drawingImageUris } from './practiceImageCleanup'
 import type { DrawingImageKind } from './practiceImageCleanup'
+import { base64ToBytes, bytesToBase64, inspectImageBytes, stripJpegOrPngMetadata } from './photoMetadata'
 import { drawingImageFolders } from './practiceSource'
 import { normalizePreviousWorkSession } from './previousWork'
 
@@ -88,6 +89,7 @@ function utf8ByteLength(value: string) {
 type BackupImageFileIO = {
   getInfo: (uri: string) => Promise<{ exists: false } | { exists: true; isDirectory: boolean; size: number }>
   readBase64: (uri: string) => Promise<string>
+  readCleanImage?: (uri: string, maxBytes: number) => Promise<BackupImage>
 }
 
 /** Uploads and paper photos (tracebuddy-keepsakes) are the drawing image folders. */
@@ -99,10 +101,19 @@ export function isDrawingImageFile(uri: string, documentDirectory: string | null
 export async function readDrawingBackupImage(uri: string, documentDirectory: string | null, maxBytes: number, io: BackupImageFileIO): Promise<BackupImage> {
   const extension = /\.([a-z0-9]{1,8})$/i.exec(uri)?.[1].toLowerCase() ?? 'jpg'
   if (!isDrawingImageFile(uri, documentDirectory)) return { extension, base64: null }
+  if (io.readCleanImage) return io.readCleanImage(uri, maxBytes)
   const info = await io.getInfo(uri)
   if (!info.exists || info.isDirectory || info.size === 0) return { extension, base64: null }
   checkSize(info.size, maxBytes)
-  return { extension, base64: await io.readBase64(uri) || null }
+  const rawBase64 = await io.readBase64(uri)
+  if (!rawBase64) return { extension, base64: null }
+  const rawBytes = base64ToBytes(rawBase64)
+  const report = inspectImageBytes(rawBytes)
+  if (!report.hasMetadata) return { extension, base64: rawBase64 }
+  const stripped = stripJpegOrPngMetadata(rawBytes)
+  if (!stripped) return { extension, base64: null }
+  checkSize(stripped.bytes.length, maxBytes)
+  return { extension: stripped.extension, base64: bytesToBase64(stripped.bytes) }
 }
 
 function object(value: unknown): Record<string, unknown> {

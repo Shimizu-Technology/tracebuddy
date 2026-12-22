@@ -40,7 +40,8 @@ internal object PhotoStorage {
         else -> return null
       }
       val bytes = runCatching { Base64.decode(source.substring(comma + 1), Base64.DEFAULT) }.getOrNull() ?: return null
-      return if (bytes.size.toLong() in 1L..MAX_BYTES) Picture(bytes, ext) else null
+      if (bytes.size.toLong() !in 1L..MAX_BYTES) return null
+      return ensureCleanPicture(bytes, ext)
     }
     val uri = Uri.parse(source)
     if (uri.scheme != ContentResolver.SCHEME_FILE) return null
@@ -56,7 +57,13 @@ internal object PhotoStorage {
       input.readFully(bytes)
       if (input.read() != -1) return null
     }
-    return Picture(bytes, extensionOf(file))
+    return ensureCleanPicture(bytes, extensionOf(file))
+  }
+
+  private fun ensureCleanPicture(bytes: ByteArray, ext: String): Picture? {
+    if (PhotoSanitizerMath.isCleanJpegOrPng(bytes)) return Picture(bytes, ext)
+    val clean = PhotoSanitizer.sanitize(bytes) ?: return null
+    return Picture(clean.bytes, clean.ext)
   }
 
   // Module executor only. Saved only once the media scanner says it indexed the file. No callback in time, a null

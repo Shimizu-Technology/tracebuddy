@@ -21,6 +21,7 @@ import { currentLocalWork } from './localClearAdmission'
 import {
   artFavoritePreference, backupStagingDirectory, previousWorkStorage, queueDrawingPreferencesOperation, readLocalSettingInQueue, writeLocalSettingInQueue,
 } from './nativeStorage'
+import { readCleanBackupPhoto } from './photoSanitizer'
 import { drawingImageUris } from './practiceImageCleanup'
 import { isUnreadableDrawingRecordError } from './previousWork'
 import { createPracticeSessionId, keepsakeImageFolder, practiceImageFolder, rebasePracticeImageUri } from './practiceSource'
@@ -79,6 +80,7 @@ async function writeMergedSettings(incoming: DrawingBackupSettings) {
 const backupImageFiles = {
   getInfo: (uri: string) => FileSystem.getInfoAsync(uri),
   readBase64: (uri: string) => FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 }),
+  readCleanImage: (uri: string, maxBytes: number) => readCleanBackupPhoto(uri, FileSystem.documentDirectory, maxBytes),
 }
 
 /** A saved photo's file. Null when there is nothing in it, or it is outside the photo folders, where some addresses throw. */

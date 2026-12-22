@@ -311,6 +311,57 @@ public final class TraceBuddyActionsModule: Module {
       }
     }.runOnQueue(.main)
 
+    // Re-encodes a local photo on the background prepareQueue, stripping all camera metadata and baking EXIF
+    // orientation into upright pixels. If destinationUri ends with ".auto", replaces it with ".jpg" or ".png".
+    AsyncFunction("sanitizeImage") { (sourceUri: String, destinationUri: String, maxSide: Int, quality: Double, promise: Promise) in
+      guard let source = URL(string: sourceUri), source.isFileURL,
+            let destination = URL(string: destinationUri), destination.isFileURL,
+            Self.isWritableDestination(destination) else {
+        promise.resolve(nil)
+        return
+      }
+      self.prepareQueue.async {
+        guard let raw = try? Data(contentsOf: source),
+              let clean = PhotoSanitizer.sanitize(raw, maxSide: maxSide, quality: quality) else {
+          promise.resolve(nil)
+          return
+        }
+        let target = destination.pathExtension.lowercased() == "auto"
+          ? destination.deletingPathExtension().appendingPathExtension(clean.ext)
+          : destination
+        guard Self.isWritableDestination(target), PhotoSanitizer.writeVerified(clean, to: target) else {
+          promise.resolve(nil)
+          return
+        }
+        promise.resolve([
+          "uri": target.absoluteString,
+          "width": clean.width,
+          "height": clean.height,
+          "ext": clean.ext,
+        ])
+      }
+    }
+
+    AsyncFunction("sanitizeImageToBase64") { (sourceUri: String, maxSide: Int, quality: Double, promise: Promise) in
+      guard let source = URL(string: sourceUri), source.isFileURL else {
+        promise.resolve(nil)
+        return
+      }
+      self.prepareQueue.async {
+        guard let raw = try? Data(contentsOf: source),
+              let clean = PhotoSanitizer.sanitize(raw, maxSide: maxSide, quality: quality) else {
+          promise.resolve(nil)
+          return
+        }
+        promise.resolve([
+          "base64": clean.data.base64EncodedString(),
+          "width": clean.width,
+          "height": clean.height,
+          "ext": clean.ext,
+        ])
+      }
+    }
+
     // Synchronous on the JavaScript thread: recorded before it returns, serialized with the final gate.
     Function("revoke") { (id: String) -> String in
       let (result, access): (String, Promise?) = self.locked {
@@ -437,16 +488,37 @@ public final class TraceBuddyActionsModule: Module {
     }
   }
 
+  private static func isWritableDestination(_ url: URL) -> Bool {
+    guard url.isFileURL else { return false }
+    let resolved = url.standardizedFileURL.resolvingSymlinksInPath().path
+    let manager = FileManager.default
+    let roots = [
+      manager.urls(for: .documentDirectory, in: .userDomainMask).first,
+      manager.urls(for: .cachesDirectory, in: .userDomainMask).first,
+      manager.temporaryDirectory,
+    ].compactMap { $0?.standardizedFileURL.resolvingSymlinksInPath().path }
+    return roots.contains { root in
+      let prefix = root.hasSuffix("/") ? root : root + "/"
+      return resolved.hasPrefix(prefix)
+    }
+  }
+
   private static func stageCopy(of source: URL) -> URL? {
     let manager = FileManager.default
-    let ext = source.pathExtension.isEmpty ? "png" : source.pathExtension.lowercased()
-    let target = stagingFolder.appendingPathComponent("\(UUID().uuidString).\(ext)")
     do {
       try manager.createDirectory(at: stagingFolder, withIntermediateDirectories: true)
-      try manager.copyItem(at: source, to: target)
+      let raw = try Data(contentsOf: source)
+      if PhotoSanitizer.isCleanImageData(raw) {
+        let ext = source.pathExtension.isEmpty ? "png" : source.pathExtension.lowercased()
+        let target = stagingFolder.appendingPathComponent("\(UUID().uuidString).\(ext)")
+        try raw.write(to: target, options: .atomic)
+        return target
+      }
+      guard let clean = PhotoSanitizer.sanitize(raw) else { return nil }
+      let target = stagingFolder.appendingPathComponent("\(UUID().uuidString).\(clean.ext)")
+      try clean.data.write(to: target, options: .atomic)
       return target
     } catch {
-      remove(target)
       return nil
     }
   }

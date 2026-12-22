@@ -83,7 +83,7 @@ export const backupStagingDirectory = FileSystem.cacheDirectory && `${FileSystem
 
 const recipientReadWindowSeconds = 60 * 60
 const backupHandoff = (name: string) => name.startsWith('drawing-backup-') && name !== 'drawing-backup-staging'
-const generatedCaches = new Set(['drawing-backup-staging', 'Print', 'ImagePicker', 'Camera', 'TraceBuddyCamera', 'DocumentPicker'])
+const generatedCaches = new Set(['drawing-backup-staging', 'clean-photo-export', 'Print', 'ImagePicker', 'Camera', 'TraceBuddyCamera', 'DocumentPicker'])
 
 async function cacheEntries(directory: string) {
   return (await FileSystem.getInfoAsync(directory)).exists ? FileSystem.readDirectoryAsync(directory) : []
