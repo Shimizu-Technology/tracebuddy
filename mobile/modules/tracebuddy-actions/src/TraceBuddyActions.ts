@@ -22,6 +22,8 @@ declare class TraceBuddyActionsModule extends NativeModule<{ onSurfaceInterrupte
   clearTemporaryFiles(): Promise<void>
   sanitizeImage(sourceUri: string, destinationUri: string, maxSide: number, quality: number): Promise<SanitizedPhotoFile | null>
   sanitizeImageToBase64(sourceUri: string, maxSide: number, quality: number): Promise<SanitizedPhotoBase64 | null>
+  isCleanImageFile(sourceUri: string): Promise<boolean>
+  replaceImageAtomically(tempUri: string, destinationUri: string): Promise<boolean>
   /** Android only: true once the window of view `view` has focus (a newer call answers an older one false). */
   whenFocused(view: number): Promise<boolean>
 }
@@ -42,6 +44,8 @@ export type SanitizedPhotoBase64 = { base64: string; width: number; height: numb
 export type NativePhotoSanitizer = {
   sanitizeImage: (sourceUri: string, destinationUri: string, maxSide: number, quality: number) => Promise<SanitizedPhotoFile | null>
   sanitizeImageToBase64: (sourceUri: string, maxSide: number, quality: number) => Promise<SanitizedPhotoBase64 | null>
+  isCleanImageFile?: (sourceUri: string) => Promise<boolean>
+  replaceImageAtomically?: (tempUri: string, destinationUri: string) => Promise<boolean>
 }
 
 /** Native pixel re-encoder that strips all camera metadata and bakes EXIF orientation into upright pixels. */
@@ -50,6 +54,12 @@ export const nativePhotoSanitizer: NativePhotoSanitizer | null = module
   ? {
       sanitizeImage: (sourceUri, destinationUri, maxSide, quality) => module.sanitizeImage(sourceUri, destinationUri, maxSide, quality),
       sanitizeImageToBase64: (sourceUri, maxSide, quality) => module.sanitizeImageToBase64(sourceUri, maxSide, quality),
+      ...(typeof module.isCleanImageFile === 'function'
+        ? { isCleanImageFile: (sourceUri: string) => module.isCleanImageFile(sourceUri) }
+        : {}),
+      ...(typeof module.replaceImageAtomically === 'function'
+        ? { replaceImageAtomically: (tempUri: string, destinationUri: string) => module.replaceImageAtomically(tempUri, destinationUri) }
+        : {}),
     }
   : null
 

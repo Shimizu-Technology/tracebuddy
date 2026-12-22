@@ -16,10 +16,13 @@ enum PhotoSanitizerChecks {
 
     let token = "UNAPPROVED-" + UUID().uuidString.prefix(12)
     try jpegWithMetadataAndOrientationIsCleanedAndBaked(token: token)
+    try isolatedComCommentIsDetectedAndStripped(token: token)
+    try truncatedJpegIsRejectedWithoutReplacingOriginal(root: root, token: token)
     try oversizedPhotoIsCappedWithoutUpscaling(token: token)
     try transparentPngKeepsAlphaAndLosesMetadata(token: token)
+    try opaquePngStaysLosslessPngWithoutMetadata(token: token)
     try sanitizeFileReplacesSafelyAndPreservesOriginalOnFailure(root: root, token: token)
-    print("Photo metadata native checks passed: GPS/EXIF/TIFF/IPTC/XMP/COM/marker stripped, orientation baked, size capped, atomic replace safe")
+    print("Photo metadata native checks passed: GPS/EXIF/TIFF/IPTC/XMP/COM/marker stripped, orientation baked, truncated rejected, opaque PNG preserved, size capped, atomic replace safe")
   }
 
   static func check(_ condition: @autoclosure () -> Bool, _ message: String) {
@@ -161,6 +164,81 @@ enum PhotoSanitizerChecks {
     let topLeft = pixelRGB(decoded, x: 20, y: 20)
     check(topRight.0 > 200 && topRight.1 < 60 && topRight.2 > 200, "top-right pixel is magenta after baking orientation 6, got \(topRight)")
     check(topLeft.0 > 200 && topLeft.1 > 200 && topLeft.2 > 200, "top-left pixel is paper white after baking orientation 6, got \(topLeft)")
+  }
+
+  static func isolatedComCommentIsDetectedAndStripped(token: String) throws {
+    let base = makeDirtyJpeg(width: 120, height: 90, orientation: 1, token: token)
+    guard let cleanBase = PhotoSanitizer.sanitize(base) else {
+      check(false, "could not build clean JPEG base for COM test")
+      return
+    }
+    check(PhotoSanitizer.isCleanImageData(cleanBase.data), "clean base JPEG starts clean")
+
+    // Inject ONLY a JPEG COM (0xFF 0xFE) segment carrying the marker into an otherwise clean JPEG.
+    let comPayload = Data("comment:\(token)".utf8)
+    let len = comPayload.count + 2
+    var comOnly = Data(cleanBase.data.prefix(2))
+    comOnly.append(contentsOf: [0xff, 0xfe, UInt8((len >> 8) & 0xff), UInt8(len & 0xff)])
+    comOnly.append(comPayload)
+    comOnly.append(cleanBase.data.dropFirst(2))
+
+    check(!PhotoSanitizer.isCleanImageData(comOnly), "COM-only JPEG must fail isCleanImageData")
+    guard let stripped = PhotoSanitizer.stripJpegMetadata(comOnly) else {
+      check(false, "stripJpegMetadata failed on COM-only JPEG")
+      return
+    }
+    assertZeroMetadata(stripped, token: token, label: "COM-only stripped JPEG")
+    guard let sanitized = PhotoSanitizer.sanitize(comOnly) else {
+      check(false, "sanitize failed on COM-only JPEG")
+      return
+    }
+    assertZeroMetadata(sanitized.data, token: token, label: "COM-only sanitized JPEG")
+  }
+
+  static func truncatedJpegIsRejectedWithoutReplacingOriginal(root: URL, token: String) throws {
+    let dirty = makeDirtyJpeg(width: 240, height: 180, orientation: 1, token: token)
+    // Cut off the tail of the entropy scan and EOI marker.
+    let truncated = dirty.prefix(dirty.count / 2)
+    check(!PhotoSanitizer.isStructurallyComplete([UInt8](truncated)), "truncated JPEG fails structural completeness")
+    check(PhotoSanitizer.sanitize(Data(truncated)) == nil, "truncated JPEG must return nil instead of grey-row re-encode")
+
+    let target = root.appendingPathComponent("truncated.jpg")
+    defer { try? FileManager.default.removeItem(at: target) }
+    try Data(truncated).write(to: target)
+    check(PhotoSanitizer.sanitizeFile(from: target, to: target) == nil, "sanitizeFile refuses truncated JPEG")
+    let after = try Data(contentsOf: target)
+    check(after == Data(truncated), "truncated original file left untouched")
+  }
+
+  static func opaquePngStaysLosslessPngWithoutMetadata(token: String) throws {
+    let img = makeCornerTestImage(width: 160, height: 120, transparentCorner: false)
+    let encoded = NSMutableData()
+    let dest = CGImageDestinationCreateWithData(encoded, UTType.png.identifier as CFString, 1, nil)!
+    CGImageDestinationAddImage(dest, img, [
+      kCGImagePropertyTIFFDictionary: [kCGImagePropertyTIFFMake: "TraceCam", kCGImagePropertyTIFFImageDescription: token],
+    ] as CFDictionary)
+    check(CGImageDestinationFinalize(dest), "dirty opaque PNG fixture finalized")
+
+    let raw = encoded as Data
+    let iendStart = raw.count - 12
+    var dirtyPng = Data(raw.prefix(iendStart))
+    let textBody = Data("Comment\0\(token)".utf8)
+    var len = UInt32(textBody.count).bigEndian
+    dirtyPng.append(Data(bytes: &len, count: 4))
+    dirtyPng.append(Data("tEXt".utf8))
+    dirtyPng.append(textBody)
+    dirtyPng.append(Data([0, 0, 0, 0]))
+    dirtyPng.append(raw.suffix(12))
+
+    check(!PhotoSanitizer.isCleanImageData(dirtyPng), "dirty opaque PNG detected")
+    guard let clean = PhotoSanitizer.sanitize(dirtyPng) else {
+      check(false, "opaque PNG sanitize failed")
+      return
+    }
+    check(clean.ext == "png", "opaque PNG must remain lossless png (not lossy jpg), got \(clean.ext)")
+    check(clean.width == 160 && clean.height == 120, "opaque PNG keeps dimensions")
+    assertZeroMetadata(clean.data, token: token, label: "opaque PNG")
+    check(PhotoSanitizer.detectedCleanExtension(clean.data) == "png", "detectedCleanExtension identifies clean PNG")
   }
 
   static func oversizedPhotoIsCappedWithoutUpscaling(token: String) throws {

@@ -22,6 +22,7 @@ import * as reefPostcardRecord from '../mobile/src/data/reefPostcardRecord'
 import * as reefSceneRecord from '../mobile/src/data/reefSceneRecord'
 import * as reefScenePersistence from '../mobile/src/data/reefScenePersistence'
 import * as storageKeys from '../mobile/src/data/storageKeys'
+import type { NativePhotoSanitizer } from '../mobile/modules/tracebuddy-actions/src/TraceBuddyActions'
 import type { SavedPracticeSession } from '../mobile/practiceStorageModel'
 import { deleteFile, modificationTime, moveFile, noteWrite } from './file-times'
 import { loadHookModule } from './paper-hook-harness'
@@ -40,7 +41,14 @@ type LessonStorage = typeof import('../mobile/src/features/learn/lessonStorage')
 
 /** Pass an earlier env's `kv` and `files` to model a relaunch on the same device. */
 export function nativeEnv(
-  device?: { kv: Map<string, string>; files: Map<string, string>; imageCleanup?: boolean; platform?: 'ios' | 'android'; sideFitEnabled?: boolean },
+  device?: {
+    kv: Map<string, string>
+    files: Map<string, string>
+    imageCleanup?: boolean
+    platform?: 'ios' | 'android'
+    sideFitEnabled?: boolean
+    nativePhotoSanitizer?: NativePhotoSanitizer | null
+  },
   createReefScenePersistence = reefScenePersistence.createReefScenePersistence,
 ) {
   const kv = device?.kv ?? new Map<string, string>()
@@ -100,8 +108,10 @@ export function nativeEnv(
   }
   /** Every photo read, with how many bytes it returned. */
   const photoReads: { uri: string; bytes: number }[] = []
-  // Photos are kept here as base64 text. Everything else is the text itself.
-  const isPhoto = (uri: string) => practiceSource.drawingImageFolders.some((folder) => uri.startsWith(`${docs}${folder}/`))
+  // Photos are kept here as base64 text. JSON state/recovery sidecars and everything else are UTF-8 text.
+  const isPhoto = (uri: string) =>
+    !uri.endsWith('.json') && !uri.endsWith('.json.pending')
+    && practiceSource.drawingImageFolders.some((folder) => uri.startsWith(`${docs}${folder}/`))
   /** Every AsyncStorage write and removal, in the order they landed. */
   const log: string[] = []
   const cacheCalls: ('image-disk' | 'image-memory' | 'native-temporary')[] = []
@@ -234,6 +244,7 @@ export function nativeEnv(
     } },
     'react-native': { AppState: appState, Platform: { OS: platform } },
     '../../modules/tracebuddy-actions/src/TraceBuddyActions': {
+      nativePhotoSanitizer: device?.nativePhotoSanitizer ?? null,
       async clearNativeTemporaryFiles() {
         cacheCalls.push('native-temporary')
         if (faults.nativeTemporaryClearFails) throw new Error('injected EIO clearing native temporary files')
@@ -284,6 +295,7 @@ export function nativeEnv(
     './libraryReplay': libraryReplay,
     './localClearAdmission': localClearAdmission,
     './localSettings': localSettings,
+    './photoMetadata': photoMetadata,
     './practiceSource': practiceSource,
     './previousWork': previousWork,
     './storageKeys': storageKeys,
@@ -317,9 +329,10 @@ export function nativeEnv(
   }
   const photoSanitizer = loadHookModule<typeof import('../mobile/src/data/photoSanitizer')>('mobile/src/data/photoSanitizer.ts', {
     'expo-file-system/legacy': fileSystem,
-    '../../modules/tracebuddy-actions/src/TraceBuddyActions': { nativePhotoSanitizer: null },
+    '../../modules/tracebuddy-actions/src/TraceBuddyActions': { nativePhotoSanitizer: device?.nativePhotoSanitizer ?? null },
     './drawingBackupModel': drawingBackupModel,
     './imageCompleteness': imageCompleteness,
+    './libraryReplay': libraryReplay,
     './localClearAdmission': localClearAdmission,
     './nativeStorage': native,
     './photoMetadata': photoMetadata,

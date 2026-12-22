@@ -362,6 +362,33 @@ public final class TraceBuddyActionsModule: Module {
       }
     }
 
+    AsyncFunction("isCleanImageFile") { (sourceUri: String, promise: Promise) in
+      guard let source = URL(string: sourceUri), source.isFileURL else {
+        promise.resolve(false)
+        return
+      }
+      self.prepareQueue.async {
+        guard let raw = try? Data(contentsOf: source) else {
+          promise.resolve(false)
+          return
+        }
+        promise.resolve(PhotoSanitizer.isCleanImageData(raw))
+      }
+    }
+
+    AsyncFunction("replaceImageAtomically") { (tempUri: String, destinationUri: String, promise: Promise) in
+      guard let temp = URL(string: tempUri), temp.isFileURL,
+            let destination = URL(string: destinationUri), destination.isFileURL,
+            Self.isWritableDestination(temp),
+            Self.isWritableDestination(destination) else {
+        promise.resolve(false)
+        return
+      }
+      self.prepareQueue.async {
+        promise.resolve(PhotoSanitizer.replaceVerifiedFile(from: temp, to: destination))
+      }
+    }
+
     // Synchronous on the JavaScript thread: recorded before it returns, serialized with the final gate.
     Function("revoke") { (id: String) -> String in
       let (result, access): (String, Promise?) = self.locked {
@@ -508,8 +535,7 @@ public final class TraceBuddyActionsModule: Module {
     do {
       try manager.createDirectory(at: stagingFolder, withIntermediateDirectories: true)
       let raw = try Data(contentsOf: source)
-      if PhotoSanitizer.isCleanImageData(raw) {
-        let ext = source.pathExtension.isEmpty ? "png" : source.pathExtension.lowercased()
+      if let ext = PhotoSanitizer.detectedCleanExtension(raw) {
         let target = stagingFolder.appendingPathComponent("\(UUID().uuidString).\(ext)")
         try raw.write(to: target, options: .atomic)
         return target

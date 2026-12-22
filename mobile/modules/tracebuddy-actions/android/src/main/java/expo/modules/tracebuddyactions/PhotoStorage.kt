@@ -33,15 +33,13 @@ internal object PhotoStorage {
     if (source.startsWith("data:image/")) {
       val comma = source.indexOf(',')
       if (comma < 0 || source.length > MAX_DATA_CHARS) return null
-      val ext = when (source.substring(5, comma)) {
-        "image/png;base64" -> "png"
-        "image/jpeg;base64" -> "jpg"
-        "image/webp;base64" -> "webp"
+      when (source.substring(5, comma)) {
+        "image/png;base64", "image/jpeg;base64", "image/webp;base64" -> Unit
         else -> return null
       }
       val bytes = runCatching { Base64.decode(source.substring(comma + 1), Base64.DEFAULT) }.getOrNull() ?: return null
       if (bytes.size.toLong() !in 1L..MAX_BYTES) return null
-      return ensureCleanPicture(bytes, ext)
+      return ensureCleanPicture(bytes)
     }
     val uri = Uri.parse(source)
     if (uri.scheme != ContentResolver.SCHEME_FILE) return null
@@ -57,11 +55,12 @@ internal object PhotoStorage {
       input.readFully(bytes)
       if (input.read() != -1) return null
     }
-    return ensureCleanPicture(bytes, extensionOf(file))
+    return ensureCleanPicture(bytes)
   }
 
-  private fun ensureCleanPicture(bytes: ByteArray, ext: String): Picture? {
-    if (PhotoSanitizerMath.isCleanJpegOrPng(bytes)) return Picture(bytes, ext)
+  private fun ensureCleanPicture(bytes: ByteArray): Picture? {
+    val cleanExt = PhotoSanitizerMath.detectedCleanExtension(bytes)
+    if (cleanExt != null) return Picture(bytes, cleanExt)
     val clean = PhotoSanitizer.sanitize(bytes) ?: return null
     return Picture(clean.bytes, clean.ext)
   }
@@ -95,11 +94,6 @@ internal object PhotoStorage {
     }
     cursor?.use { if (it.moveToFirst()) it.getInt(0) == 1 else null }
   }.getOrNull()
-
-  private fun extensionOf(file: File): String {
-    val ext = file.extension.lowercase()
-    return if (ext in setOf("png", "jpg", "jpeg", "heic", "webp")) ext else "png"
-  }
 
   // The journal folder, in internal storage that is never backed up.
   private fun journalFolder(context: Context) = File(context.noBackupFilesDir, JOURNAL_FOLDER)

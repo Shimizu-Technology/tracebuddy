@@ -12,9 +12,9 @@ TraceBuddy does not record, upload, or transmit camera video. Custom words/phras
 
 ### Uploaded images
 
-Parents can upload or select a local image from the device to trace or add as a practice sticker. The image is read by the browser or Expo app and stays on the device. Web saved-work image data is stored locally in IndexedDB; mobile selected photos are re-encoded on the device and stored in app-local file storage without location data or other camera metadata (EXIF, GPS, TIFF, maker notes, XMP, or IPTC), so Previous Work sessions do not depend on temporary picker URLs.
+Parents can upload or select a local image from the device to trace or add as a practice sticker. The image is read by the browser or Expo app and stays on the device. Web saved-work image data is stored locally in IndexedDB; photos picked from now on in the mobile app are re-encoded on the device and stored in app-local file storage without location data or other camera metadata (EXIF, GPS, TIFF, maker notes, XMP, or IPTC), so Previous Work sessions do not depend on temporary picker URLs.
 
-Optional cleanup modes in the web app also run locally in the browser using canvas processing. TraceBuddy can create a temporary transparent background or line-art version for the overlay, but it does not upload the image, save it to a server, or send it to an AI service. Mobile selected images remain local app files. Photos saved by earlier mobile builds are migrated safely in place and cleaned before leaving the device in a backup or Save to Photos copy.
+Optional cleanup modes in the web app also run locally in the browser using canvas processing. TraceBuddy can create a temporary transparent background or line-art version for the overlay, but it does not upload the image, save it to a server, or send it to an AI service. Mobile selected images remain local app files. Earlier mobile photos (including Recently Deleted photo recovery copies) are cleaned in place on the device in the background whenever they can be safely decoded, and photos restored from older backups or leaving the device in a backup or Save to Photos copy are cleaned first.
 
 ### Paper detection
 

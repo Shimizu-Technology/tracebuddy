@@ -12,12 +12,15 @@ import ts from 'typescript'
 
 import * as catalog from '../mobile/src/data/catalog'
 import * as drawingSession from '../mobile/src/data/drawingSession'
+import * as imageCompleteness from '../mobile/src/data/imageCompleteness'
+import * as libraryReplay from '../mobile/src/data/libraryReplay'
 import * as localClearAdmission from '../mobile/src/data/localClearAdmission'
 import * as paperCopyIdentity from '../mobile/src/data/paperCopyIdentity'
 import * as paperKeepsakeModel from '../mobile/src/data/paperKeepsakeModel'
 import * as photoMetadata from '../mobile/src/data/photoMetadata'
 import * as practiceSource from '../mobile/src/data/practiceSource'
 import * as previousWork from '../mobile/src/data/previousWork'
+import { undatedDrawingTime } from '../mobile/practiceStorageModel'
 import { buildWorksheetHtml, drawings as sharedDrawings } from '../shared'
 import * as captureUtils from '../mobile/captureUtils'
 import { documentCapture } from '../mobile/nativeSafetyModel'
@@ -186,8 +189,18 @@ function makeDirtyHeic(markerToken: string): Buffer {
   ])
 }
 
+function makeCmykApp14Jpeg(markerToken: string): Buffer {
+  // Valid baseline JPEG carrying an Adobe APP14 color transform marker (0xEE) and EXIF metadata.
+  const app14 = jpegSegment(0xee, Buffer.from([0x41, 0x64, 0x6f, 0x62, 0x65, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x02]))
+  const exif = jpegSegment(0xe1, buildExifPayload(markerToken, 1))
+  return Buffer.concat([cleanBaseJpeg.subarray(0, 2), app14, exif, cleanBaseJpeg.subarray(2)])
+}
+
 const dirtyJpeg = makeDirtyJpeg(token, 6)
 const dirtyJpegUpright = makeDirtyJpeg(token, 1)
+const dirtyCmykJpeg = makeCmykApp14Jpeg(token)
+const eoiPos = dirtyJpegUpright.indexOf(Buffer.from([0xff, 0xd9]))
+const truncatedJpeg = dirtyJpegUpright.subarray(0, eoiPos - 2)
 const dirtyPng = makeDirtyPng(token)
 const dirtyHeic = makeDirtyHeic(token)
 
@@ -219,48 +232,109 @@ function loadFromSource<T>(file: string, modules: Record<string, unknown>, globa
   return mod.exports
 }
 
-/** Native sanitizer test double that mirrors PhotoSanitizer.swift / PhotoSanitizer.kt: strips metadata and bakes orientation. */
-function makeNativeSanitizerDouble(env: ReturnType<typeof nativeEnv>) {
+/** Native sanitizer test double that mirrors PhotoSanitizer.swift / PhotoSanitizer.kt: strips metadata, bakes orientation, keeps PNG as PNG. */
+function makeNativeSanitizerDouble(
+  files: Map<string, string>,
+  hooks?: {
+    onSanitizeImage?: (sourceUri: string, destinationUri: string) => Promise<void> | void
+    onIsClean?: (sourceUri: string) => void
+  },
+) {
+  const counts = { sanitizeImage: 0, sanitizeImageToBase64: 0, isCleanImageFile: 0, replaceImageAtomically: 0 }
   const sanitizeBytes = (raw: Buffer) => {
+    const base64 = raw.toString('base64')
+    if (!imageCompleteness.isCompleteImage(base64)) return null
     const report = photoMetadata.inspectImageBytes(raw)
     if (report.format === 'heif') {
       return { bytes: cleanBaseJpeg, width: 300, height: 400, ext: 'jpg' as const }
     }
-    const stripped = photoMetadata.stripJpegOrPngMetadata(raw)
-    if (!stripped) return null
-    const turned = report.orientation !== null && report.orientation >= 5 && report.orientation <= 8
-    return {
-      bytes: Buffer.from(stripped.bytes),
-      width: turned ? 300 : 400,
-      height: turned ? 400 : 300,
-      ext: stripped.extension,
+    if (report.format === 'png') {
+      const stripped = photoMetadata.stripJpegOrPngMetadata(raw)
+      return { bytes: Buffer.from(stripped ? stripped.bytes : cleanBasePng), width: 400, height: 300, ext: 'png' as const }
     }
+    if (report.format === 'jpeg') {
+      const turned = report.orientation !== null && report.orientation >= 5 && report.orientation <= 8
+      const stripped = photoMetadata.stripJpegOrPngMetadata(raw)
+      return {
+        bytes: Buffer.from(stripped ? stripped.bytes : cleanBaseJpeg),
+        width: turned ? 300 : 400,
+        height: turned ? 400 : 300,
+        ext: 'jpg' as const,
+      }
+    }
+    return null
   }
   return {
+    counts,
     async sanitizeImage(sourceUri: string, destinationUri: string) {
-      const rawBase64 = env.files.get(sourceUri)
+      counts.sanitizeImage += 1
+      await hooks?.onSanitizeImage?.(sourceUri, destinationUri)
+      const rawBase64 = files.get(sourceUri)
       if (!rawBase64) return null
       const clean = sanitizeBytes(Buffer.from(rawBase64, 'base64'))
       if (!clean) return null
       const targetUri = destinationUri.endsWith('.auto')
         ? `${destinationUri.slice(0, -5)}.${clean.ext}`
         : destinationUri
-      env.files.set(targetUri, clean.bytes.toString('base64'))
+      files.set(targetUri, clean.bytes.toString('base64'))
       return { uri: targetUri, width: clean.width, height: clean.height, ext: clean.ext }
     },
     async sanitizeImageToBase64(sourceUri: string) {
-      const rawBase64 = env.files.get(sourceUri)
+      counts.sanitizeImageToBase64 += 1
+      const rawBase64 = files.get(sourceUri)
       if (!rawBase64) return null
       const clean = sanitizeBytes(Buffer.from(rawBase64, 'base64'))
       if (!clean) return null
       return { base64: clean.bytes.toString('base64'), width: clean.width, height: clean.height, ext: clean.ext }
+    },
+    async isCleanImageFile(sourceUri: string) {
+      counts.isCleanImageFile += 1
+      hooks?.onIsClean?.(sourceUri)
+      const rawBase64 = files.get(sourceUri)
+      if (!rawBase64) return false
+      return photoMetadata.isCleanPhotoBytes(Buffer.from(rawBase64, 'base64'))
+    },
+    async replaceImageAtomically(tempUri: string, destinationUri: string) {
+      counts.replaceImageAtomically += 1
+      const cleanBase64 = files.get(tempUri)
+      if (!cleanBase64 || !photoMetadata.isCleanPhotoBytes(Buffer.from(cleanBase64, 'base64'))) return false
+      files.set(destinationUri, cleanBase64)
+      files.delete(tempUri)
+      return true
+    },
+  }
+}
+
+/** Extends nativeEnv's fileSystem so base64 range reads & byte sizes also work for ImagePicker/Camera cache fixtures. */
+function makeBinaryAwareFs(env: ReturnType<typeof nativeEnv>) {
+  const isCachePhoto = (uri: string) =>
+    uri.startsWith(`${env.fileSystem.cacheDirectory}ImagePicker/`)
+    || uri.startsWith(`${env.fileSystem.cacheDirectory}Camera/`)
+    || uri.startsWith(`${env.fileSystem.cacheDirectory}clean-photo-export/`)
+  return {
+    ...env.fileSystem,
+    async getInfoAsync(uri: string) {
+      const info = await env.fileSystem.getInfoAsync(uri)
+      if (info.exists && !info.isDirectory && isCachePhoto(uri) && env.files.has(uri)) {
+        return { ...info, size: Buffer.byteLength(env.files.get(uri)!, 'base64') }
+      }
+      return info
+    },
+    async readAsStringAsync(uri: string, options: { encoding?: string; position?: number; length?: number } = {}) {
+      if (isCachePhoto(uri) && env.files.has(uri)) {
+        const all = Buffer.from(env.files.get(uri)!, 'base64')
+        const { position, length } = options
+        const bytes = position !== undefined && length !== undefined ? all.subarray(position, position + length) : all
+        return bytes.toString('base64')
+      }
+      return env.fileSystem.readAsStringAsync(uri, options)
     },
   }
 }
 
 function makePhotoSanitizerModule(env: ReturnType<typeof nativeEnv>, native: ReturnType<typeof makeNativeSanitizerDouble> | null) {
   return loadHookModule<typeof import('../mobile/src/data/photoSanitizer')>('mobile/src/data/photoSanitizer.ts', {
-    'expo-file-system/legacy': env.fileSystem,
+    'expo-file-system/legacy': makeBinaryAwareFs(env),
     '../../modules/tracebuddy-actions/src/TraceBuddyActions': { nativePhotoSanitizer: native },
     './drawingBackupModel': loadHookModule('mobile/src/data/drawingBackupModel.ts', {
       '../../../shared': { drawingById: () => undefined, normalizeLearningProgress: (v: unknown) => v },
@@ -279,7 +353,8 @@ function makePhotoSanitizerModule(env: ReturnType<typeof nativeEnv>, native: Ret
       './practiceSource': practiceSource,
       './previousWork': previousWork,
     }),
-    './imageCompleteness': { isCompleteImage: () => true },
+    './imageCompleteness': imageCompleteness,
+    './libraryReplay': libraryReplay,
     './localClearAdmission': localClearAdmission,
     './nativeStorage': env.native,
     './photoMetadata': photoMetadata,
@@ -333,7 +408,7 @@ await check('2.0 My photo import strips GPS, camera make/model, XMP, IPTC, COM, 
     const pickedPath = `${env.fileSystem.cacheDirectory}ImagePicker/picked-${useNative ? 'native' : 'fallback'}.jpg`
     const fixture = useNative ? dirtyJpeg : dirtyJpegUpright
     env.files.set(pickedPath, fixture.toString('base64'))
-    const native = useNative ? makeNativeSanitizerDouble(env) : null
+    const native = useNative ? makeNativeSanitizerDouble(env.files) : null
     const photoSanitizer = baseline ? undefined : makePhotoSanitizerModule(env, native)
     // Make fileSystem.readAsStringAsync read base64 from ImagePicker cache too (matching Expo FileSystem).
     const fs = {
@@ -380,7 +455,7 @@ await check('1.x persistUploadedImage strips metadata from picked local images a
   const env = nativeEnv()
   const source = `${env.fileSystem.cacheDirectory}ImagePicker/legacy-pick.jpg`
   env.files.set(source, dirtyJpeg.toString('base64'))
-  const native = makeNativeSanitizerDouble(env)
+  const native = makeNativeSanitizerDouble(env.files)
   const photoSanitizer = baseline ? undefined : makePhotoSanitizerModule(env, native)
   const appSource = readSource('mobile/App.tsx')
   const extract = (name: string) => {
@@ -423,7 +498,7 @@ await check('savePaperKeepsake strips camera metadata before saving paper photo'
   const env = nativeEnv()
   const shotUri = `${env.fileSystem.cacheDirectory}Camera/snap.jpg`
   env.files.set(shotUri, dirtyJpeg.toString('base64'))
-  const native = makeNativeSanitizerDouble(env)
+  const native = makeNativeSanitizerDouble(env.files)
   const photoSanitizer = baseline ? undefined : makePhotoSanitizerModule(env, native)
   const keepsakeMod = loadFromSource<typeof import('../mobile/src/data/paperKeepsake')>('mobile/src/data/paperKeepsake.ts', {
     'expo-file-system/legacy': env.fileSystem,
@@ -481,7 +556,7 @@ await check('backup export strips metadata from existing earlier-build photos (J
   await env.native.previousWorkStorage.savePreviousWorkSession(makeUploadSession('work-heic', uploadHeicUri), () => true)
   await env.native.previousWorkStorage.savePreviousWorkSession(keepsakeDrawing, () => true)
 
-  const native = makeNativeSanitizerDouble(env)
+  const native = makeNativeSanitizerDouble(env.files)
   const photoSanitizer = baseline ? undefined : makePhotoSanitizerModule(env, native)
   const backupModel = loadFromSource<typeof import('../mobile/src/data/drawingBackupModel')>('mobile/src/data/drawingBackupModel.ts', {
     '../../../shared': { drawingById: () => undefined, normalizeLearningProgress: (v: unknown) => v },
@@ -551,7 +626,7 @@ await check('Save to Photos cleans earlier-build paper keepsake before handoff a
   const env = nativeEnv()
   const keepsakeUri = `${docs}${practiceSource.keepsakeImageFolder}/old-keepsake.jpg`
   env.files.set(keepsakeUri, dirtyJpeg.toString('base64'))
-  const native = makeNativeSanitizerDouble(env)
+  const native = makeNativeSanitizerDouble(env.files)
   const photoSanitizer = baseline ? undefined : makePhotoSanitizerModule(env, native)
 
   const keepsake = paperKeepsakeModel.makePaperKeepsake(
@@ -601,13 +676,13 @@ await check('Save to Photos cleans earlier-build paper keepsake before handoff a
   assert.notEqual(handedOffUri, keepsakeUri, 'dirty keepsake was exported via a clean temporary copy')
   assert.equal(env.files.has(handedOffUri), false, 'temporary clean copy was removed after Photos handoff')
 
-  // Verify native Save to Photos gates also enforce sanitization directly.
+  // Verify native Save to Photos gates also enforce sanitization directly and derive format from bytes.
   const swiftActions = readSource('mobile/modules/tracebuddy-actions/ios/TraceBuddyActionsModule.swift')
   const ktStorage = readSource('mobile/modules/tracebuddy-actions/android/src/main/java/expo/modules/tracebuddyactions/PhotoStorage.kt')
-  assert.ok(swiftActions.includes('PhotoSanitizer.isCleanImageData') && swiftActions.includes('PhotoSanitizer.sanitize'),
-    'iOS TraceBuddyActionsModule.stageCopy enforces PhotoSanitizer')
-  assert.ok(ktStorage.includes('PhotoSanitizerMath.isCleanJpegOrPng') && ktStorage.includes('PhotoSanitizer.sanitize'),
-    'Android PhotoStorage.readSource enforces PhotoSanitizer')
+  assert.ok(swiftActions.includes('PhotoSanitizer.detectedCleanExtension') && swiftActions.includes('PhotoSanitizer.sanitize'),
+    'iOS TraceBuddyActionsModule.stageCopy enforces PhotoSanitizer and derives format from bytes')
+  assert.ok(ktStorage.includes('PhotoSanitizerMath.detectedCleanExtension') && ktStorage.includes('PhotoSanitizer.sanitize'),
+    'Android PhotoStorage.readSource enforces PhotoSanitizer and derives format from bytes')
 })
 
 // 6. Worksheet print & share never include user photo metadata
@@ -672,19 +747,34 @@ await check('safe in-place migration cleans earlier-build photos, skips clean on
   env.files.set(staleTempUri, 'stale')
   env.files.set(orphanedBackupUri, cleanBaseJpeg.toString('base64'))
 
-  const native = makeNativeSanitizerDouble(env)
+  const native = makeNativeSanitizerDouble(env.files)
   const photoSanitizer = makePhotoSanitizerModule(env, native)
   const result = await photoSanitizer.migrateStoredPhotoFiles(() => true)
   assert.equal(result.aborted, false)
   assert.equal(result.failed, 0)
   assert.equal(result.migrated, 2, 'migrated both dirty files')
-  assert.equal(result.skipped, 1, 'skipped already-clean file')
+  assert.equal(result.skipped, 2, 'skipped already-clean file and recovered clean file')
   assertCleanPhotoBuffer(Buffer.from(env.files.get(dirtyJpegUri)!, 'base64'), 'migrated JPEG')
   assertCleanPhotoBuffer(Buffer.from(env.files.get(dirtyPngUri)!, 'base64'), 'migrated PNG')
   assert.equal(env.files.get(alreadyCleanUri), cleanBaseJpeg.toString('base64'), 'clean file stayed untouched')
   assert.equal(env.files.has(staleTempUri), false, 'stale .clean-*.pending removed')
   assert.equal(env.files.has(orphanedBackupUri), false, 'orphaned .orig- backup moved back')
-  assert.equal(env.files.get(`${uploads}recovered.jpg`), cleanBaseJpeg.toString('base64'), 'orphaned original recovered')
+  assert.equal(env.files.get(`${uploads}recovered.jpg`), cleanBaseJpeg.toString('base64'), 'orphaned original recovered at exact referenced path')
+
+  // Simulate an interrupted non-atomic fallback where the dirty original was moved aside as .orig-<name>.pending.
+  const interruptedEnv = nativeEnv()
+  const interruptedTarget = `${uploads}interrupted-photo.jpg`
+  interruptedEnv.files.set(`${uploads}.orig-interrupted-photo.jpg.pending`, dirtyJpeg.toString('base64'))
+  interruptedEnv.files.set(`${uploads}.clean-halfway.pending`, 'partial')
+  const interruptedNative = makeNativeSanitizerDouble(interruptedEnv.files)
+  const interruptedSanitizer = makePhotoSanitizerModule(interruptedEnv, interruptedNative)
+  const interruptedResult = await interruptedSanitizer.migrateStoredPhotoFiles(() => true)
+  assert.equal(interruptedResult.aborted, false)
+  assert.equal(interruptedResult.failed, 0)
+  assert.ok(interruptedEnv.files.has(interruptedTarget), 'interrupted non-atomic fallback recovered exact referenced path')
+  assertCleanPhotoBuffer(Buffer.from(interruptedEnv.files.get(interruptedTarget)!, 'base64'), 'recovered interrupted photo cleaned')
+  assert.equal(interruptedEnv.files.has(`${uploads}.orig-interrupted-photo.jpg.pending`), false, 'backup removed after recovery')
+  assert.equal(interruptedEnv.files.has(`${uploads}.clean-halfway.pending`), false, 'stale temp removed after recovery')
 
   // Fault safety: disk-full write failure in fallback mode leaves original photo 100% intact and leaves zero temp files.
   const faultEnv = nativeEnv()
@@ -707,20 +797,240 @@ await check('safe in-place migration cleans earlier-build photos, skips clean on
   assert.equal(abortEnv.files.get(safeOriginalUri), originalBase64)
 })
 
-// 8. Old backups being restored keep working, and re-exporting them strips metadata
-await check('old backups containing EXIF/GPS photos still restore and re-export cleanly without metadata', async () => {
-  const env = nativeEnv()
+// 8. Non-blocking, resumable, per-file-queued background migration with clean-state marker & zero-read relaunch
+await check('background migration does not block drawing saves, is resumable, and skips clean files without reading them', async () => {
+  assert.equal(baseline, undefined, 'background photo migration does not exist on baseline')
+  const files = new Map<string, string>()
+  const kv = new Map<string, string>()
+  const uploads = `${docs}${practiceSource.practiceImageFolder}/`
+  const photo1 = `${uploads}photo-1.jpg`
+  const photo2 = `${uploads}photo-2.jpg`
+  const cleanPhoto = `${uploads}already-clean.jpg`
+  files.set(photo1, dirtyJpeg.toString('base64'))
+  files.set(photo2, dirtyJpeg.toString('base64'))
+  files.set(cleanPhoto, cleanBaseJpeg.toString('base64'))
+
+  let releaseSlowEncode!: () => void
+  let enteredSlowEncode!: () => void
+  const enteredPromise = new Promise<void>((resolve) => { enteredSlowEncode = resolve })
+  const slowGate = new Promise<void>((resolve) => { releaseSlowEncode = resolve })
+
+  const native = makeNativeSanitizerDouble(files, {
+    async onSanitizeImage(sourceUri) {
+      if (sourceUri === photo1) {
+        enteredSlowEncode()
+        await slowGate
+      }
+    },
+  })
+  const env = nativeEnv({ kv, files, nativePhotoSanitizer: native })
+  const photoSanitizer = makePhotoSanitizerModule(env, native)
+
+  // Start background migration. It pauses inside native sanitizeImage on photo1.
+  let migrationFinished = false
+  const migrationPromise = photoSanitizer.migrateStoredPhotoMetadata().finally(() => { migrationFinished = true })
+  await enteredPromise
+
+  // While migration is mid-re-encode, save a child's drawing on queuePreviousWorkWrite: it MUST complete immediately!
+  const childDrawing = {
+    ...drawingSession.newDrawing({
+      kind: 'drawing', drawingId: 'butterfly', drawingName: 'Butterfly', drawingTheme: 'Animals',
+      drawingSvg: '<svg viewBox="0 0 100 100"><path d="M0 0h10v10z"/></svg>',
+    }),
+    sessionId: 'child-save-during-migration',
+    strokes: [{ path: 'M 1 1 L 20 20', color: '#18243A', width: 8, opacity: 1, mode: 'draw' as const }],
+  }
+  await env.native.previousWorkStorage.savePreviousWorkSession(childDrawing, () => true)
+  assert.equal(migrationFinished, false, 'drawing save finished while migration was still mid-re-encode')
+
+  // Release migration and verify all files finish cleanly and clean-state marker is written.
+  releaseSlowEncode()
+  const firstRun = await migrationPromise
+  assert.equal(firstRun.aborted, false)
+  assert.equal(firstRun.migrated, 2)
+  assert.equal(firstRun.skipped, 1)
+  assert.ok(files.has(`${uploads}.clean-state.json`), 'clean-state marker persisted')
+
+  // Relaunch: second run MUST skip all 3 clean files with ZERO photo reads and ZERO native calls!
+  env.photoReads.length = 0
+  const callsBefore = { ...native.counts }
+  const secondRun = await photoSanitizer.migrateStoredPhotoFiles(() => true)
+  assert.equal(secondRun.migrated, 0)
+  assert.equal(secondRun.skipped, 3)
+  assert.equal(env.photoReads.length, 0, 'second launch performed zero photo file reads')
+  assert.equal(native.counts.isCleanImageFile, callsBefore.isCleanImageFile, 'second launch performed zero native clean checks')
+  assert.equal(native.counts.sanitizeImage, callsBefore.sanitizeImage, 'second launch performed zero native re-encodes')
+
+  // Resumability: abort after migrating file 1 of 2; next run skips file 1 with zero reads and finishes file 2.
+  const resumeFiles = new Map<string, string>()
+  const r1 = `${uploads}resume-1.jpg`
+  const r2 = `${uploads}resume-2.jpg`
+  resumeFiles.set(r1, dirtyJpeg.toString('base64'))
+  resumeFiles.set(r2, dirtyJpeg.toString('base64'))
+  let keepGoing = true
+  const resumeNative = makeNativeSanitizerDouble(resumeFiles, {
+    onSanitizeImage(sourceUri) {
+      if (sourceUri === r2) keepGoing = false
+    },
+  })
+  const resumeEnv = nativeEnv({ kv: new Map(), files: resumeFiles, nativePhotoSanitizer: resumeNative })
+  const resumeSanitizer = makePhotoSanitizerModule(resumeEnv, resumeNative)
+  const partial = await resumeSanitizer.migrateStoredPhotoFiles(() => keepGoing)
+  assert.equal(partial.aborted, true, 'partial run stopped when interrupted')
+  assert.equal(partial.migrated, 1, 'first file migrated and recorded before abort')
+  assertCleanPhotoBuffer(Buffer.from(resumeFiles.get(r1)!, 'base64'), 'resumable file 1 already clean')
+
+  resumeEnv.photoReads.length = 0
+  const checksBeforeResume = resumeNative.counts.isCleanImageFile
+  const resumed = await resumeSanitizer.migrateStoredPhotoFiles(() => true)
+  assert.equal(resumed.aborted, false)
+  assert.equal(resumed.skipped, 1, 'file 1 skipped via clean-state marker on resume')
+  assert.equal(resumed.migrated, 1, 'file 2 migrated on resume')
+  assert.equal(resumeNative.counts.isCleanImageFile, checksBeforeResume + 1, 'only remaining file checked natively on resume')
+  assertCleanPhotoBuffer(Buffer.from(resumeFiles.get(r2)!, 'base64'), 'resumable file 2 cleaned')
+})
+
+// 9. Truncated JPEGs left untouched + native timeout guard + fallback orientation/CMYK guards
+await check('truncated JPEGs are left untouched, stalled native calls time out, and fallback refuses orientation 2-8 and CMYK', async () => {
+  assert.equal(baseline, undefined, 'guards do not exist on baseline')
+  const uploads = `${docs}${practiceSource.practiceImageFolder}/`
+
+  // Truncated JPEG left untouched during migration and rejected on import.
+  const truncFiles = new Map<string, string>()
+  const truncUri = `${uploads}truncated.jpg`
+  const truncBase64 = truncatedJpeg.toString('base64')
+  truncFiles.set(truncUri, truncBase64)
+  const truncNative = makeNativeSanitizerDouble(truncFiles)
+  const truncEnv = nativeEnv({ kv: new Map(), files: truncFiles, nativePhotoSanitizer: truncNative })
+  const truncSanitizer = makePhotoSanitizerModule(truncEnv, truncNative)
+  const truncMig = await truncSanitizer.migrateStoredPhotoFiles(() => true)
+  assert.equal(truncMig.migrated, 0)
+  assert.equal(truncMig.failed, 1)
+  assert.equal(truncFiles.get(truncUri), truncBase64, 'truncated JPEG left untouched by migration')
+  assert.equal(truncNative.counts.sanitizeImage, 0, 'native sanitizeImage never called on truncated JPEG')
+  await assert.rejects(
+    () => truncSanitizer.sanitizeImportedPhotoToFile(truncUri, uploads, 'imported-trunc'),
+    /incomplete|re-encode/i,
+    'truncated JPEG rejected on import',
+  )
+
+  // Stalled native worker promise settles via nativeTimeoutMs instead of hanging forever.
+  const stallEnv = nativeEnv()
+  const stallSrc = `${stallEnv.fileSystem.cacheDirectory}stall.jpg`
+  stallEnv.files.set(stallSrc, dirtyJpegUpright.toString('base64'))
+  const stallNative = {
+    sanitizeImage: () => new Promise<null>(() => undefined),
+    sanitizeImageToBase64: () => new Promise<null>(() => undefined),
+  }
+  const stallSanitizer = makePhotoSanitizerModule(stallEnv, stallNative as ReturnType<typeof makeNativeSanitizerDouble>)
+  await assert.rejects(
+    () => stallSanitizer.sanitizeImportedPhotoToFile(stallSrc, uploads, 'stalled', undefined, {
+      documentDirectory: stallEnv.fileSystem.documentDirectory,
+      cacheDirectory: stallEnv.fileSystem.cacheDirectory,
+      getInfo: (uri) => stallEnv.fileSystem.getInfoAsync(uri),
+      list: (dir) => stallEnv.fileSystem.readDirectoryAsync(dir),
+      makeDirectory: (dir) => stallEnv.fileSystem.makeDirectoryAsync(dir),
+      readBase64: (uri) => stallEnv.fileSystem.readAsStringAsync(uri),
+      writeBase64: (uri, data) => stallEnv.fileSystem.writeAsStringAsync(uri, data),
+      move: (from, to) => stallEnv.fileSystem.moveAsync({ from, to }),
+      remove: (uri) => stallEnv.fileSystem.deleteAsync(uri),
+      native: stallNative,
+      nativeTimeoutMs: 25,
+    }),
+    /re-encode/i,
+    'stalled native sanitizeImage times out cleanly',
+  )
+
+  // Fallback (no native module) refuses orientation 6 and CMYK/APP14 JPEGs rather than rotating sideways or inverting colors.
+  assert.equal(photoMetadata.inspectImageBytes(dirtyCmykJpeg).hasCmykOrAdobeTransform, true, 'CMYK/APP14 detected')
+  assert.equal(photoMetadata.stripJpegOrPngMetadata(dirtyJpeg), null, 'fallback refuses orientation-6 JPEG')
+  assert.equal(photoMetadata.stripJpegOrPngMetadata(dirtyCmykJpeg), null, 'fallback refuses CMYK/APP14 JPEG')
+  assert.ok(photoMetadata.stripJpegOrPngMetadata(dirtyJpegUpright), 'fallback still strips safe orientation-1 RGB JPEG')
+  assert.ok(photoMetadata.stripJpegOrPngMetadata(dirtyPng), 'fallback still strips safe sRGB PNG')
+
+  const fbEnv = nativeEnv()
+  const orient6Uri = `${fbEnv.fileSystem.cacheDirectory}rot6.jpg`
+  const cmykUri = `${fbEnv.fileSystem.cacheDirectory}cmyk.jpg`
+  fbEnv.files.set(orient6Uri, dirtyJpeg.toString('base64'))
+  fbEnv.files.set(cmykUri, dirtyCmykJpeg.toString('base64'))
+  const fbSanitizer = makePhotoSanitizerModule(fbEnv, null)
+  await assert.rejects(() => fbSanitizer.sanitizeImportedPhotoToFile(orient6Uri, uploads, 'rot6'), /strip photo metadata/i)
+  await assert.rejects(() => fbSanitizer.sanitizeImportedPhotoToFile(cmykUri, uploads, 'cmyk'), /strip photo metadata/i)
+})
+
+// 10. Recently Deleted photo recovery copies are cleaned both on delete and by background migration
+await check('Recently Deleted photo copies are cleaned without breaking recovery', async () => {
+  assert.equal(baseline, undefined, 'Recently Deleted photo cleaning does not exist on baseline')
+  const files = new Map<string, string>()
+  const kv = new Map<string, string>()
+  const native = makeNativeSanitizerDouble(files)
+  const env = nativeEnv({ kv, files, nativePhotoSanitizer: native })
+  const uploads = `${docs}${practiceSource.practiceImageFolder}/`
+  const photoUri = `${uploads}rd-dirty.jpg`
+  files.set(photoUri, dirtyJpeg.toString('base64'))
+
+  // Seed a pre-existing dirty Recently Deleted photo copy (as an earlier build would have left in repair/).
+  const repairDir = `${docs}${libraryReplay.libraryReplayFolder}/repair/`
+  const legacyRdPhotoUri = `${repairDir}${libraryReplay.recentlyDeletedPhotoPrefix}legacy123.json`
+  files.set(legacyRdPhotoUri, JSON.stringify({
+    version: 1,
+    path: `${practiceSource.practiceImageFolder}/rd-dirty.jpg`,
+    base64: dirtyJpeg.toString('base64'),
+  }))
+
+  const photoSanitizer = makePhotoSanitizerModule(env, native)
+  const mig = await photoSanitizer.migrateStoredPhotoFiles(() => true)
+  assert.equal(mig.failed, 0)
+  assert.equal(mig.migrated, 2, 'cleaned both uploads photo and legacy Recently Deleted photo copy')
+  const cleanedRdRecord = JSON.parse(files.get(legacyRdPhotoUri)!) as { version: number; path: string; base64: string }
+  assertCleanPhotoBuffer(Buffer.from(cleanedRdRecord.base64, 'base64'), 'migrated Recently Deleted photo JSON copy')
+  // Confirm no stray .pending files were ever left in repair/.
+  const repairFiles = [...files.keys()].filter((uri) => uri.startsWith(repairDir))
+  assert.deepEqual(repairFiles, [legacyRdPhotoUri], 'no temp files left inside repair/')
+
+  // Also verify deleting a drawing with an un-migrated dirty photo writes a CLEAN copy into Recently Deleted.
+  const freshPhotoUri = `${uploads}fresh-dirty.jpg`
+  files.set(freshPhotoUri, dirtyJpeg.toString('base64'))
   const drawing = {
     ...drawingSession.newDrawing({
       kind: 'upload', drawingId: 'my-photo', drawingName: 'My photo', drawingTheme: 'Local image',
-      uploadedImage: { uri: `${docs}${practiceSource.practiceImageFolder}/old-origin.jpg`, name: 'My photo', width: 400, height: 300 },
+      uploadedImage: { uri: freshPhotoUri, name: 'My photo', width: 400, height: 300 },
     }),
-    sessionId: 'work-old-backup',
-    strokes: [{ path: 'M 0 0 L 100 100', color: '#18243A', width: 10, opacity: 1, mode: 'draw' as const }],
+    sessionId: 'work-rd-clean-on-delete',
+    strokes: [{ path: 'M 0 0 L 20 20', color: '#18243A', width: 10, opacity: 1, mode: 'draw' as const }],
+  }
+  await env.native.previousWorkStorage.savePreviousWorkSession(drawing, () => true)
+  assert.equal(await env.library.deleteDrawing(drawing.sessionId), true, 'drawing moved to Recently Deleted')
+  const rdPhotoFiles = [...files.keys()].filter((uri) => uri.startsWith(`${repairDir}${libraryReplay.recentlyDeletedPhotoPrefix}`))
+  assert.ok(rdPhotoFiles.length >= 1, 'Recently Deleted created a photo copy on delete')
+  assert.ok(rdPhotoFiles.some((uri) => uri !== legacyRdPhotoUri), 'Recently Deleted created a new photo copy for the deleted drawing')
+  for (const uri of rdPhotoFiles) {
+    const rec = JSON.parse(files.get(uri)!) as { base64: string }
+    assertCleanPhotoBuffer(Buffer.from(rec.base64, 'base64'), `Recently Deleted photo copy ${uri}`)
+  }
+})
+
+// 11. Old backups clean photos on restore, avoid duplicates after migration, and respect Recently Deleted hold
+await check('old backups clean on restore, match migrated photos without duplicates, and respect Recently Deleted hold', async () => {
+  const files = new Map<string, string>()
+  const kv = new Map<string, string>()
+  const native = makeNativeSanitizerDouble(files)
+  const env = nativeEnv({ kv, files, nativePhotoSanitizer: native })
+  const uploads = `${docs}${practiceSource.practiceImageFolder}/`
+  // Shared legacy ID with undated time and 0 strokes: restore identity relies on matching the photo bytes!
+  const sharedDrawing = {
+    ...drawingSession.newDrawing({
+      kind: 'upload', drawingId: 'my-photo', drawingName: 'My photo', drawingTheme: 'Local image',
+      uploadedImage: { uri: `${uploads}old-origin.jpg`, name: 'My photo', width: 400, height: 300 },
+    }),
+    sessionId: 'legacy-shared-photo-drawing',
+    createdAt: undatedDrawingTime,
+    updatedAt: undatedDrawingTime,
+    strokes: [],
   }
   // Construct an old backup carrying the raw dirty GPS + UNAPPROVED JPEG (as earlier builds produced).
   const oldBackupRaw = await backupJson(
-    { drawings: [drawing] },
+    { drawings: [sharedDrawing] },
     async () => ({ extension: 'jpg', base64: dirtyJpeg.toString('base64') }),
   )
   const oldBackupImageBytes = Buffer.from((JSON.parse(oldBackupRaw) as { images: { base64: string }[] }).images[0].base64, 'base64')
@@ -731,10 +1041,20 @@ await check('old backups containing EXIF/GPS photos still restore and re-export 
   assert.ok(restored && restored.added === 1 && restored.missingPhotos === 0, 'old backup restored cleanly')
   const loaded = await env.native.previousWorkStorage.loadPreviousWorkSessions()
   assert.equal(loaded.length, 1)
-  assert.ok(loaded[0].source.uploadedImage?.uri)
+  const restoredUri = loaded[0].source.uploadedImage?.uri
+  assert.ok(restoredUri, 'restored drawing has a photo URI')
 
-  // Re-export from the device: metadata MUST be stripped at export time even before migration runs!
   if (!baseline) {
+    // 1. Restore wrote CLEAN bytes directly to disk (no metadata-bearing photo written back).
+    assertCleanPhotoBuffer(Buffer.from(files.get(restoredUri)!, 'base64'), 'photo cleaned immediately on restore')
+
+    // 2. Restoring the SAME pre-PR dirty backup again must NOT create a duplicate drawing or photo!
+    const secondRestore = await env.backupModule(oldBackupRaw).pickAndRestoreDrawingBackup()
+    assert.ok(secondRestore && secondRestore.added === 0 && secondRestore.unchanged === 1,
+      `repeat restore after cleaning must not duplicate (got ${JSON.stringify(secondRestore)})`)
+    assert.equal((await env.native.previousWorkStorage.loadPreviousWorkSessions()).length, 1, 'still 1 drawing after repeat restore')
+
+    // 3. Re-export from the device: metadata MUST stay stripped.
     const reexported = await backups.prepareDrawingBackup({ width: 370, height: 564 })
     assert.equal(reexported.json.includes(token), false, 're-exported backup stripped UNAPPROVED marker')
     assert.equal(reexported.json.includes('TraceCam'), false, 're-exported backup stripped camera make')
@@ -742,6 +1062,32 @@ await check('old backups containing EXIF/GPS photos still restore and re-export 
     assert.equal(reParsed.images.length, 1)
     assert.ok(reParsed.images[0].base64)
     assertCleanPhotoBuffer(Buffer.from(reParsed.images[0].base64!, 'base64'), 're-exported restored old backup photo')
+
+    // 4. Pre-PR device photo migrated in place -> restoring pre-PR dirty backup matches it (0 duplicates)
+    //    AND if moved to Recently Deleted, the Recently Deleted hold STILL blocks restoring the pre-PR backup!
+    const migFiles = new Map<string, string>()
+    const migKv = new Map<string, string>()
+    const migNative = makeNativeSanitizerDouble(migFiles)
+    const migEnv = nativeEnv({ kv: migKv, files: migFiles, nativePhotoSanitizer: migNative })
+    const prePrUri = `${uploads}pre-pr-photo.jpg`
+    migFiles.set(prePrUri, dirtyJpeg.toString('base64'))
+    const prePrDrawing = { ...sharedDrawing, source: { ...sharedDrawing.source, uploadedImage: { uri: prePrUri, name: 'My photo', width: 400, height: 300 } } }
+    await migEnv.native.previousWorkStorage.savePreviousWorkSession(prePrDrawing, () => true)
+    const migSanitizer = makePhotoSanitizerModule(migEnv, migNative)
+    await migSanitizer.migrateStoredPhotoFiles(() => true)
+    assertCleanPhotoBuffer(Buffer.from(migFiles.get(prePrUri)!, 'base64'), 'pre-PR photo migrated in place')
+
+    const afterMigRestore = await migEnv.backupModule(oldBackupRaw).pickAndRestoreDrawingBackup()
+    assert.ok(afterMigRestore && afterMigRestore.added === 0 && afterMigRestore.unchanged === 1,
+      `restoring pre-PR backup after in-place migration must not duplicate (got ${JSON.stringify(afterMigRestore)})`)
+
+    // Delete the migrated drawing into Recently Deleted, then restore the pre-PR dirty backup: hold MUST still apply!
+    assert.equal(await migEnv.library.deleteDrawing(prePrDrawing.sessionId), true, 'migrated drawing moved to Recently Deleted')
+    assert.equal((await migEnv.native.previousWorkStorage.loadPreviousWorkSessions()).length, 0, 'drawing is in Recently Deleted')
+    const blockedByRd = await migEnv.backupModule(oldBackupRaw).pickAndRestoreDrawingBackup()
+    assert.ok(blockedByRd && blockedByRd.recentlyDeleted === 1 && blockedByRd.added === 0,
+      `Recently Deleted hold must still block pre-PR backup after migration (got ${JSON.stringify(blockedByRd)})`)
+    assert.equal((await migEnv.native.previousWorkStorage.loadPreviousWorkSessions()).length, 0, 'deleted drawing stayed out of My drawings')
   }
 })
 

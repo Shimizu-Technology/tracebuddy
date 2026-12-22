@@ -304,7 +304,10 @@ export function useDrawingLibrary({ showsNotices = false } = {}) {
         if (!incomplete && !orphanSweepStarted) {
           orphanSweepStarted = true
           void cleanupOrphanedDrawingImages()
-          void migrateStoredPhotoMetadata().catch(() => undefined)
+          // Defer metadata migration past first render so startup and saves are never blocked.
+          const startMigration = () => { void migrateStoredPhotoMetadata().catch(() => undefined) }
+          if (typeof setTimeout === 'function') setTimeout(startMigration, 0)
+          else startMigration()
         }
       } catch {
         if (!current) return

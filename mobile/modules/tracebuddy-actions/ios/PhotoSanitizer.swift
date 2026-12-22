@@ -52,11 +52,16 @@ public enum PhotoSanitizer {
   }
 
   /// Decodes any ImageIO-supported photo, bakes EXIF orientation into upright sRGB pixels, caps size,
-  /// and encodes a fresh JPEG (opaque) or PNG (transparent) with zero metadata segments or chunks.
+  /// and encodes a fresh JPEG (opaque photos) or lossless PNG (PNG inputs or transparent images) with
+  /// zero metadata segments or chunks. Truncated/incomplete inputs return nil so they are never damaged.
   public static func sanitize(_ data: Data, maxSide: Int = defaultMaxSide, quality: Double = defaultQuality) -> SanitizedPhoto? {
     guard !data.isEmpty, data.count <= maxInputBytes, maxSide > 0 else { return nil }
+    let inputBytes = [UInt8](data)
+    guard isStructurallyComplete(inputBytes) else { return nil }
+    let isPng = isPngSignature(inputBytes)
     let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
     guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary) else { return nil }
+    guard CGImageSourceGetStatus(source) == .statusComplete else { return nil }
     guard let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
           let rawWidth = props[kCGImagePropertyPixelWidth] as? Int,
           let rawHeight = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
@@ -121,7 +126,8 @@ public enum PhotoSanitizer {
       return SanitizedPhoto(data: stripped, width: target.width, height: target.height, ext: "png")
     }
 
-    // Opaque photo: composite onto white in a fresh RGB context and encode as JPEG.
+    // Opaque photo or PNG: composite onto white in a fresh sRGB RGB context. Keep PNG inputs lossless PNG;
+    // encode non-PNG opaque photos as JPEG.
     guard let opaqueCtx = CGContext(
       data: nil,
       width: target.width,
@@ -135,9 +141,17 @@ public enum PhotoSanitizer {
     opaqueCtx.setFillColor(red: 1, green: 1, blue: 1, alpha: 1)
     opaqueCtx.fill(CGRect(x: 0, y: 0, width: target.width, height: target.height))
     opaqueCtx.draw(cgImage, in: CGRect(x: 0, y: 0, width: target.width, height: target.height))
-    guard let freshJpegImage = opaqueCtx.makeImage(),
-          let encoded = encode(
-            image: freshJpegImage,
+    guard let freshOpaqueImage = opaqueCtx.makeImage() else { return nil }
+
+    if isPng {
+      guard let encoded = encode(image: freshOpaqueImage, type: UTType.png, options: nil),
+            let stripped = stripPngChunks(encoded),
+            isCleanImageData(stripped) else { return nil }
+      return SanitizedPhoto(data: stripped, width: target.width, height: target.height, ext: "png")
+    }
+
+    guard let encoded = encode(
+            image: freshOpaqueImage,
             type: UTType.jpeg,
             options: [kCGImageDestinationLossyCompressionQuality: clampedQuality]
           ),
@@ -189,6 +203,42 @@ public enum PhotoSanitizer {
       try? manager.removeItem(at: tempURL)
       return false
     }
+  }
+
+  /// Verifies an already-staged clean temp file and atomically replaces `destinationURL` with it.
+  public static func replaceVerifiedFile(from tempURL: URL, to destinationURL: URL) -> Bool {
+    guard tempURL.isFileURL, destinationURL.isFileURL else { return false }
+    let manager = FileManager.default
+    do {
+      let written = try Data(contentsOf: tempURL)
+      guard isCleanImageData(written),
+            let verifySource = CGImageSourceCreateWithURL(tempURL as CFURL, nil),
+            let verifyProps = CGImageSourceCopyPropertiesAtIndex(verifySource, 0, nil) as? [CFString: Any],
+            (verifyProps[kCGImagePropertyPixelWidth] as? Int ?? 0) > 0,
+            (verifyProps[kCGImagePropertyPixelHeight] as? Int ?? 0) > 0 else {
+        try? manager.removeItem(at: tempURL)
+        return false
+      }
+      try manager.createDirectory(at: destinationURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+      if manager.fileExists(atPath: destinationURL.path) {
+        _ = try manager.replaceItemAt(destinationURL, withItemAt: tempURL)
+      } else {
+        try manager.moveItem(at: tempURL, to: destinationURL)
+      }
+      return true
+    } catch {
+      try? manager.removeItem(at: tempURL)
+      return false
+    }
+  }
+
+  /// Returns `"jpg"` or `"png"` when `data` is a verified clean JPEG or PNG; nil otherwise.
+  public static func detectedCleanExtension(_ data: Data) -> String? {
+    guard isCleanImageData(data) else { return nil }
+    let bytes = [UInt8](data)
+    if isPngSignature(bytes) { return "png" }
+    if bytes.count >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff { return "jpg" }
+    return nil
   }
 
   /// True only when `data` is a complete JPEG or PNG with zero metadata segments/chunks and no ImageIO metadata dictionaries.
@@ -287,6 +337,102 @@ public enum PhotoSanitizer {
   }
 
   // MARK: - Byte-level JPEG and PNG allowlist stripping & validation
+
+  private static func isPngSignature(_ bytes: [UInt8]) -> Bool {
+    bytes.count >= 8 && bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4e && bytes[3] == 0x47
+      && bytes[4] == 0x0d && bytes[5] == 0x0a && bytes[6] == 0x1a && bytes[7] == 0x0a
+  }
+
+  public static func isStructurallyComplete(_ bytes: [UInt8]) -> Bool {
+    if bytes.count >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+      return isCompleteJpeg(bytes)
+    }
+    if isPngSignature(bytes) {
+      return isCompletePng(bytes)
+    }
+    if bytes.count >= 12, String(bytes: bytes[4..<8], encoding: .ascii) == "ftyp" {
+      return isCompleteIsoBmff(bytes)
+    }
+    if bytes.count >= 12,
+       String(bytes: bytes[0..<4], encoding: .ascii) == "RIFF",
+       String(bytes: bytes[8..<12], encoding: .ascii) == "WEBP" {
+      let riffSize = UInt64(bytes[4]) | (UInt64(bytes[5]) << 8) | (UInt64(bytes[6]) << 16) | (UInt64(bytes[7]) << 24)
+      return riffSize >= 4 && 8 + riffSize <= UInt64(bytes.count)
+    }
+    if bytes.count >= 6, String(bytes: bytes[0..<4], encoding: .ascii) == "GIF8" {
+      return bytes.count >= 14 && bytes[bytes.count - 1] == 0x3b
+    }
+    return true
+  }
+
+  private static func isCompleteJpeg(_ bytes: [UInt8]) -> Bool {
+    var i = 2
+    while i + 1 < bytes.count {
+      guard bytes[i] == 0xff else { return false }
+      var markerIdx = i + 1
+      while markerIdx < bytes.count && bytes[markerIdx] == 0xff { markerIdx += 1 }
+      guard markerIdx < bytes.count else { return false }
+      let marker = bytes[markerIdx]
+      if marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7) { i = markerIdx + 1; continue }
+      guard marker != 0xd9, markerIdx + 2 < bytes.count else { return false }
+      let length = (Int(bytes[markerIdx + 1]) << 8) | Int(bytes[markerIdx + 2])
+      let end = markerIdx + 1 + length
+      guard length >= 2, end <= bytes.count else { return false }
+      if marker == 0xda {
+        let (eoi, _) = findJpegEoi(bytes, scanStart: end)
+        return eoi >= end
+      }
+      i = end
+    }
+    return false
+  }
+
+  private static func isCompletePng(_ bytes: [UInt8]) -> Bool {
+    var i = 8
+    var sawIhdr = false
+    var sawIdat = false
+    while i + 12 <= bytes.count {
+      let length = (Int(bytes[i]) << 24) | (Int(bytes[i + 1]) << 16) | (Int(bytes[i + 2]) << 8) | Int(bytes[i + 3])
+      guard length >= 0, i + 12 + length <= bytes.count else { return false }
+      let type = String(bytes: bytes[(i + 4)..<(i + 8)], encoding: .ascii) ?? ""
+      if type == "IHDR" { sawIhdr = true }
+      if type == "IDAT" { sawIdat = true }
+      i += 12 + length
+      if type == "IEND" { return sawIhdr && sawIdat }
+    }
+    return false
+  }
+
+  private static func isCompleteIsoBmff(_ bytes: [UInt8]) -> Bool {
+    var offset: UInt64 = 0
+    let total = UInt64(bytes.count)
+    var sawMeta = false
+    var sawMdat = false
+    while offset + 8 <= total {
+      let pos = Int(offset)
+      let size32 = (UInt64(bytes[pos]) << 24) | (UInt64(bytes[pos + 1]) << 16) | (UInt64(bytes[pos + 2]) << 8) | UInt64(bytes[pos + 3])
+      let type = String(bytes: bytes[(pos + 4)..<(pos + 8)], encoding: .ascii) ?? ""
+      let boxSize: UInt64
+      if size32 == 0 {
+        boxSize = total - offset
+      } else if size32 == 1 {
+        guard offset + 16 <= total else { return false }
+        let hi = (UInt64(bytes[pos + 8]) << 24) | (UInt64(bytes[pos + 9]) << 16) | (UInt64(bytes[pos + 10]) << 8) | UInt64(bytes[pos + 11])
+        let lo = (UInt64(bytes[pos + 12]) << 24) | (UInt64(bytes[pos + 13]) << 16) | (UInt64(bytes[pos + 14]) << 8) | UInt64(bytes[pos + 15])
+        let size64 = (hi << 32) | lo
+        guard size64 >= 16 else { return false }
+        boxSize = size64
+      } else {
+        guard size32 >= 8 else { return false }
+        boxSize = size32
+      }
+      guard offset <= total - boxSize else { return false }
+      if type == "meta" { sawMeta = true }
+      if type == "mdat" { sawMdat = true }
+      offset += boxSize
+    }
+    return offset == total && sawMeta && sawMdat
+  }
 
   private static func isMinimalJfifApp0(_ bytes: [UInt8], payloadStart: Int, length: Int) -> Bool {
     guard length == 16, payloadStart + 14 <= bytes.count else { return false }

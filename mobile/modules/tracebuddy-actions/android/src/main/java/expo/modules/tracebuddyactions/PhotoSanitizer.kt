@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorSpace
 import android.graphics.ImageDecoder
 import android.graphics.Matrix
 import android.media.ExifInterface
@@ -29,28 +30,40 @@ internal object PhotoSanitizer {
 
   fun sanitize(bytes: ByteArray, maxSide: Int = PhotoSanitizerMath.DEFAULT_MAX_SIDE, quality: Double = PhotoSanitizerMath.DEFAULT_QUALITY): SanitizedPhoto? {
     if (bytes.isEmpty() || bytes.size.toLong() > MAX_INPUT_BYTES || maxSide <= 0) return null
+    if (!PhotoSanitizerMath.isStructurallyComplete(bytes)) return null
+    val isPng = PhotoSanitizerMath.isPngSignature(bytes)
     val decoded = decodeUpright(bytes, maxSide) ?: return null
     try {
       val width = decoded.width
       val height = decoded.height
       if (width <= 0 || height <= 0) return null
       val hasTransparency = hasTransparentPixel(decoded)
+      val keepPng = isPng || hasTransparency
       val out = ByteArrayOutputStream()
-      if (hasTransparency) {
-        if (!decoded.compress(Bitmap.CompressFormat.PNG, 100, out)) return null
+      // Always render into a fresh 8-bit sRGB bitmap before encoding so wide-gamut inputs (such as
+      // Display P3 PNGs) are converted to sRGB before iCCP/color chunks are stripped.
+      val surface = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888, hasTransparency, ColorSpace.get(ColorSpace.Named.SRGB))
+      } else {
+        Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+      }
+      try {
+        val canvas = Canvas(surface)
+        if (!hasTransparency) canvas.drawColor(Color.WHITE)
+        canvas.drawBitmap(decoded, 0f, 0f, null)
+        if (keepPng) {
+          if (!surface.compress(Bitmap.CompressFormat.PNG, 100, out)) return null
+        } else {
+          val jpegQuality = (quality.coerceIn(0.1, 1.0) * 100.0).roundToInt().coerceIn(10, 100)
+          if (!surface.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)) return null
+        }
+      } finally {
+        surface.recycle()
+      }
+      if (keepPng) {
         val cleaned = PhotoSanitizerMath.stripPngChunks(out.toByteArray()) ?: return null
         if (!PhotoSanitizerMath.isCleanJpegOrPng(cleaned)) return null
         return SanitizedPhoto(cleaned, width, height, "png")
-      }
-      val opaque = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-      try {
-        val canvas = Canvas(opaque)
-        canvas.drawColor(Color.WHITE)
-        canvas.drawBitmap(decoded, 0f, 0f, null)
-        val jpegQuality = (quality.coerceIn(0.1, 1.0) * 100.0).roundToInt().coerceIn(10, 100)
-        if (!opaque.compress(Bitmap.CompressFormat.JPEG, jpegQuality, out)) return null
-      } finally {
-        opaque.recycle()
       }
       val cleaned = PhotoSanitizerMath.stripJpegMetadata(out.toByteArray()) ?: return null
       if (!PhotoSanitizerMath.isCleanJpegOrPng(cleaned)) return null
@@ -101,12 +114,12 @@ internal object PhotoSanitizer {
     }
   }
 
-  fun readLocalUriBytes(context: Context, uriString: String): ByteArray? {
+  fun readLocalUriBytes(context: Context, uriString: String): ByteArray? = runCatching {
     val uri = Uri.parse(uriString)
-    return when (uri.scheme) {
+    when (uri.scheme) {
       ContentResolver.SCHEME_FILE -> {
-        val file = File(uri.path ?: return null).canonicalFile
-        if (!file.isFile || file.length() !in 1L..MAX_INPUT_BYTES) return null
+        val file = File(uri.path ?: return@runCatching null).canonicalFile
+        if (!file.isFile || file.length() !in 1L..MAX_INPUT_BYTES) return@runCatching null
         file.readBytes()
       }
       ContentResolver.SCHEME_CONTENT -> {
@@ -118,7 +131,7 @@ internal object PhotoSanitizer {
             val read = stream.read(buffer)
             if (read <= 0) break
             total += read
-            if (total > MAX_INPUT_BYTES) return null
+            if (total > MAX_INPUT_BYTES) return@runCatching null
             out.write(buffer, 0, read)
           }
           if (total <= 0L) null else out.toByteArray()
@@ -126,7 +139,7 @@ internal object PhotoSanitizer {
       }
       else -> null
     }
-  }
+  }.getOrNull()
 
   private fun resolveWritableDestination(context: Context, destinationUri: String): File? {
     val uri = Uri.parse(destinationUri)
@@ -134,6 +147,35 @@ internal object PhotoSanitizer {
     val file = File(uri.path ?: return null).canonicalFile
     val roots = listOfNotNull(context.filesDir, context.cacheDir).map { it.canonicalFile }
     return if (roots.any { root -> file.path.startsWith(root.path + File.separator) }) file else null
+  }
+
+  fun replaceVerifiedFile(context: Context, tempUri: String, destinationUri: String): Boolean {
+    val temp = resolveWritableDestination(context, tempUri) ?: return false
+    val destination = resolveWritableDestination(context, destinationUri) ?: return false
+    if (!temp.isFile) return false
+    return try {
+      val bytes = temp.readBytes()
+      if (!PhotoSanitizerMath.isCleanJpegOrPng(bytes)) {
+        temp.delete()
+        return false
+      }
+      val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+      BitmapFactory.decodeFile(temp.path, bounds)
+      if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
+        temp.delete()
+        return false
+      }
+      val parent = destination.parentFile ?: return false
+      if (!parent.isDirectory && !parent.mkdirs()) return false
+      if (!replaceAtomically(temp, destination)) {
+        temp.delete()
+        return false
+      }
+      true
+    } catch (_: Exception) {
+      temp.delete()
+      false
+    }
   }
 
   private fun replaceAtomically(temp: File, destination: File): Boolean {
@@ -150,7 +192,7 @@ internal object PhotoSanitizer {
     }
     if (temp.renameTo(destination)) return true
     if (!destination.exists()) return false
-    val backup = File(destination.parentFile, ".orig-${UUID.randomUUID()}.pending")
+    val backup = File(destination.parentFile, ".orig-${destination.name}.pending")
     if (!destination.renameTo(backup)) return false
     if (temp.renameTo(destination)) {
       backup.delete()
@@ -166,6 +208,7 @@ internal object PhotoSanitizer {
         val source = ImageDecoder.createSource(ByteBuffer.wrap(bytes))
         ImageDecoder.decodeBitmap(source) { decoder, info, _ ->
           decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+          decoder.setTargetColorSpace(ColorSpace.get(ColorSpace.Named.SRGB))
           val size = info.size
           val target = PhotoSanitizerMath.targetDimensions(size.width, size.height, 1, maxSide)
           if (target != null && (target.first != size.width || target.second != size.height)) {
@@ -189,7 +232,12 @@ internal object PhotoSanitizer {
     var sample = 1
     val longest = max(bounds.outWidth, bounds.outHeight)
     while (longest / (sample * 2) >= maxSide) sample *= 2
-    val options = BitmapFactory.Options().apply { inSampleSize = sample }
+    val options = BitmapFactory.Options().apply {
+      inSampleSize = sample
+      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        inPreferredColorSpace = ColorSpace.get(ColorSpace.Named.SRGB)
+      }
+    }
     val raw = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options) ?: return null
     val matrix = orientationMatrix(orientation)
     val upright = if (matrix.isIdentity) raw else {

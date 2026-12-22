@@ -67,4 +67,38 @@ internal fun photoSanitizerCases() {
     check(PhotoSanitizerMath.isCleanJpegOrPng(stripped), "stripped PNG passes allowlist")
     check(!String(stripped, Charsets.ISO_8859_1).contains(token), "UNAPPROVED marker removed from PNG")
   }
+
+  scenario("PhotoSanitizerMath catches isolated COM comment segment and rejects truncated images") {
+    val baseJpeg = Base64.getDecoder().decode(
+      "/9j/2wBDAAEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQH/" +
+        "wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q=="
+    )
+    val token = "UNAPPROVED-com-only"
+    val comOnly = ByteArrayOutputStream().apply {
+      write(baseJpeg, 0, 2)
+      val payload = "comment:$token".toByteArray(Charsets.UTF_8)
+      val len = payload.size + 2
+      write(0xff)
+      write(0xfe)
+      write((len ushr 8) and 0xff)
+      write(len and 0xff)
+      write(payload)
+      write(baseJpeg, 2, baseJpeg.size - 2)
+    }.toByteArray()
+    check(PhotoSanitizerMath.isStructurallyComplete(comOnly), "complete COM-only JPEG is structurally complete")
+    check(!PhotoSanitizerMath.isCleanJpegOrPng(comOnly), "isolated COM segment rejected by allowlist")
+    val cleaned = PhotoSanitizerMath.stripJpegMetadata(comOnly) ?: error("stripJpegMetadata failed on COM-only JPEG")
+    check(PhotoSanitizerMath.isCleanJpegOrPng(cleaned), "cleaned COM-only JPEG passes allowlist")
+    check(!String(cleaned, Charsets.ISO_8859_1).contains(token), "COM comment bytes removed")
+
+    val truncatedJpeg = baseJpeg.copyOf(baseJpeg.size - 4)
+    check(!PhotoSanitizerMath.isStructurallyComplete(truncatedJpeg), "truncated JPEG without EOI rejected")
+    check(!PhotoSanitizerMath.isCleanJpegOrPng(truncatedJpeg), "truncated JPEG not clean")
+
+    val cleanPng = Base64.getDecoder().decode(
+      "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+    )
+    check(PhotoSanitizerMath.isStructurallyComplete(cleanPng), "complete PNG is structurally complete")
+    check(!PhotoSanitizerMath.isStructurallyComplete(cleanPng.copyOf(cleanPng.size - 6)), "truncated PNG rejected")
+  }
 }

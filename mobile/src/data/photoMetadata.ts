@@ -13,8 +13,10 @@ export type ImageMetadataReport = {
   complete: boolean
   hasMetadata: boolean
   needsReencode: boolean
-  /** EXIF orientation tag (1-8) when present in a JPEG APP1 segment, otherwise null. */
+  /** EXIF orientation tag (1-8) when present in a JPEG APP1 or PNG eXIf segment, otherwise null. */
   orientation: number | null
+  /** True when a JPEG uses 4 channels (CMYK/YCCK) or carries an Adobe APP14 color transform. */
+  hasCmykOrAdobeTransform: boolean
   findings: string[]
 }
 
@@ -110,27 +112,31 @@ export function detectImageFormat(bytes: Uint8Array): ImageFormatKind {
   return 'unknown'
 }
 
-/** Reads TIFF IFD0 orientation tag (0x0112) from a JPEG APP1 Exif payload. */
-function parseExifOrientation(bytes: Uint8Array, payloadStart: number, payloadEnd: number): number | null {
-  // Expect "Exif\0\0" followed by a TIFF header ("II" or "MM", 0x002A, IFD0 offset).
-  if (payloadStart + 14 > payloadEnd || !startsWithAscii(bytes, payloadStart, 'Exif\0\0')) return null
-  const tiff = payloadStart + 6
+/** Reads TIFF IFD0 orientation tag (0x0112) starting directly at a TIFF header ("II" or "MM"). */
+function parseTiffOrientation(bytes: Uint8Array, tiff: number, end: number): number | null {
+  if (tiff + 8 > end) return null
   const endian = asciiAt(bytes, tiff, 2)
   const littleEndian = endian === 'II' ? true : endian === 'MM' ? false : null
   if (littleEndian === null || readU16(bytes, tiff + 2, littleEndian) !== 42) return null
   const ifdOffset = readU32(bytes, tiff + 4, littleEndian)
   const ifd = tiff + ifdOffset
-  if (ifd + 2 > payloadEnd) return null
+  if (ifd + 2 > end) return null
   const entries = readU16(bytes, ifd, littleEndian)
   for (let i = 0; i < entries; i += 1) {
     const entry = ifd + 2 + i * 12
-    if (entry + 12 > payloadEnd) break
+    if (entry + 12 > end) break
     if (readU16(bytes, entry, littleEndian) === 0x0112) {
       const value = readU16(bytes, entry + 8, littleEndian)
       return value >= 1 && value <= 8 ? value : null
     }
   }
   return null
+}
+
+/** Reads TIFF IFD0 orientation tag (0x0112) from a JPEG APP1 Exif payload. */
+function parseExifOrientation(bytes: Uint8Array, payloadStart: number, payloadEnd: number): number | null {
+  if (payloadStart + 14 > payloadEnd || !startsWithAscii(bytes, payloadStart, 'Exif\0\0')) return null
+  return parseTiffOrientation(bytes, payloadStart + 6, payloadEnd)
 }
 
 function isMinimalJfifApp0(bytes: Uint8Array, payloadStart: number, segmentLength: number) {
@@ -173,32 +179,45 @@ function findJpegEoi(bytes: Uint8Array, scanStart: number): { eoiOffset: number;
 
 type JpegSegment = { marker: number; start: number; end: number; keep: boolean; finding?: string; orientation?: number | null }
 
-function parseJpegSegments(bytes: Uint8Array): { complete: boolean; segments: JpegSegment[]; scanStart: number; eoiOffset: number; trailingBytes: number; interScanMetadata: boolean } {
+function parseJpegSegments(bytes: Uint8Array): {
+  complete: boolean
+  segments: JpegSegment[]
+  scanStart: number
+  eoiOffset: number
+  trailingBytes: number
+  interScanMetadata: boolean
+  hasCmykOrAdobeTransform: boolean
+} {
   const segments: JpegSegment[] = []
+  let hasCmykOrAdobeTransform = false
   let i = 2
   while (i + 1 < bytes.length) {
-    if (bytes[i] !== 0xff) return { complete: false, segments, scanStart: -1, eoiOffset: -1, trailingBytes: 0, interScanMetadata: false }
+    if (bytes[i] !== 0xff) return { complete: false, segments, scanStart: -1, eoiOffset: -1, trailingBytes: 0, interScanMetadata: false, hasCmykOrAdobeTransform }
     const start = i
     let markerIndex = i + 1
     while (markerIndex < bytes.length && bytes[markerIndex] === 0xff) markerIndex += 1
-    if (markerIndex >= bytes.length) return { complete: false, segments, scanStart: -1, eoiOffset: -1, trailingBytes: 0, interScanMetadata: false }
+    if (markerIndex >= bytes.length) return { complete: false, segments, scanStart: -1, eoiOffset: -1, trailingBytes: 0, interScanMetadata: false, hasCmykOrAdobeTransform }
     const marker = bytes[markerIndex]
     if (marker === 0xd9) {
-      return { complete: false, segments, scanStart: -1, eoiOffset: markerIndex - 1, trailingBytes: bytes.length - (markerIndex + 1), interScanMetadata: false }
+      return { complete: false, segments, scanStart: -1, eoiOffset: markerIndex - 1, trailingBytes: bytes.length - (markerIndex + 1), interScanMetadata: false, hasCmykOrAdobeTransform }
     }
     if (marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) {
       segments.push({ marker, start, end: markerIndex + 1, keep: true })
       i = markerIndex + 1
       continue
     }
-    if (markerIndex + 2 >= bytes.length) return { complete: false, segments, scanStart: -1, eoiOffset: -1, trailingBytes: 0, interScanMetadata: false }
+    if (markerIndex + 2 >= bytes.length) return { complete: false, segments, scanStart: -1, eoiOffset: -1, trailingBytes: 0, interScanMetadata: false, hasCmykOrAdobeTransform }
     const length = readU16BE(bytes, markerIndex + 1)
     const end = markerIndex + 1 + length
-    if (length < 2 || end > bytes.length) return { complete: false, segments, scanStart: -1, eoiOffset: -1, trailingBytes: 0, interScanMetadata: false }
+    if (length < 2 || end > bytes.length) return { complete: false, segments, scanStart: -1, eoiOffset: -1, trailingBytes: 0, interScanMetadata: false, hasCmykOrAdobeTransform }
     if (marker === 0xda) {
       const { eoiOffset, interScanMetadata } = findJpegEoi(bytes, end)
-      if (eoiOffset < 0) return { complete: false, segments, scanStart: start, eoiOffset: -1, trailingBytes: 0, interScanMetadata }
-      return { complete: true, segments, scanStart: start, eoiOffset, trailingBytes: bytes.length - (eoiOffset + 2), interScanMetadata }
+      if (eoiOffset < 0) return { complete: false, segments, scanStart: start, eoiOffset: -1, trailingBytes: 0, interScanMetadata, hasCmykOrAdobeTransform }
+      return { complete: true, segments, scanStart: start, eoiOffset, trailingBytes: bytes.length - (eoiOffset + 2), interScanMetadata, hasCmykOrAdobeTransform }
+    }
+    // SOF0..SOF3: 4 components indicates CMYK/YCCK, which requires color conversion rather than raw APP14 stripping.
+    if ((marker === 0xc0 || marker === 0xc1 || marker === 0xc2 || marker === 0xc3) && markerIndex + 8 < end && bytes[markerIndex + 8] === 4) {
+      hasCmykOrAdobeTransform = true
     }
     const payloadStart = markerIndex + 3
     if (marker === 0xe0) {
@@ -211,6 +230,7 @@ function parseJpegSegments(bytes: Uint8Array): { complete: boolean; segments: Jp
         : 'JPEG:APP1'
       segments.push({ marker, start, end, keep: false, finding: label, orientation })
     } else if (marker >= 0xe2 && marker <= 0xef) {
+      if (marker === 0xee) hasCmykOrAdobeTransform = true
       const label = marker === 0xed ? 'JPEG:IPTC' : `JPEG:APP${marker - 0xe0}`
       segments.push({ marker, start, end, keep: false, finding: label })
     } else if (marker === 0xfe) {
@@ -220,32 +240,35 @@ function parseJpegSegments(bytes: Uint8Array): { complete: boolean; segments: Jp
     }
     i = end
   }
-  return { complete: false, segments, scanStart: -1, eoiOffset: -1, trailingBytes: 0, interScanMetadata: false }
+  return { complete: false, segments, scanStart: -1, eoiOffset: -1, trailingBytes: 0, interScanMetadata: false, hasCmykOrAdobeTransform }
 }
 
 const allowedPngChunks = new Set(['IHDR', 'PLTE', 'tRNS', 'IDAT', 'IEND'])
 
-type PngChunk = { type: string; start: number; end: number; keep: boolean }
+type PngChunk = { type: string; start: number; end: number; keep: boolean; orientation?: number | null }
 
-function parsePngChunks(bytes: Uint8Array): { complete: boolean; chunks: PngChunk[]; trailingBytes: number } {
+function parsePngChunks(bytes: Uint8Array): { complete: boolean; chunks: PngChunk[]; trailingBytes: number; hasColorProfile: boolean } {
   const chunks: PngChunk[] = []
   let i = 8
   let sawIhdr = false
   let sawIdat = false
+  let hasColorProfile = false
   while (i + 12 <= bytes.length) {
     const length = readU32BE(bytes, i)
     const end = i + 12 + length
-    if (end > bytes.length || end < i + 12) return { complete: false, chunks, trailingBytes: 0 }
+    if (end > bytes.length || end < i + 12) return { complete: false, chunks, trailingBytes: 0, hasColorProfile }
     const type = asciiAt(bytes, i + 4, 4)
     if (type === 'IHDR') sawIhdr = true
     if (type === 'IDAT') sawIdat = true
-    chunks.push({ type, start: i, end, keep: allowedPngChunks.has(type) })
+    if (type === 'iCCP') hasColorProfile = true
+    const orientation = type === 'eXIf' ? parseTiffOrientation(bytes, i + 8, i + 8 + length) : null
+    chunks.push({ type, start: i, end, keep: allowedPngChunks.has(type), orientation })
     i = end
     if (type === 'IEND') {
-      return { complete: sawIhdr && sawIdat, chunks, trailingBytes: bytes.length - i }
+      return { complete: sawIhdr && sawIdat, chunks, trailingBytes: bytes.length - i, hasColorProfile }
     }
   }
-  return { complete: false, chunks, trailingBytes: 0 }
+  return { complete: false, chunks, trailingBytes: 0, hasColorProfile }
 }
 
 export function inspectImageBytes(bytes: Uint8Array): ImageMetadataReport {
@@ -267,20 +290,26 @@ export function inspectImageBytes(bytes: Uint8Array): ImageMetadataReport {
       hasMetadata,
       needsReencode: !parsed.complete || hasMetadata || (orientation !== null && orientation !== 1),
       orientation,
+      hasCmykOrAdobeTransform: parsed.hasCmykOrAdobeTransform,
       findings,
     }
   }
   if (format === 'png') {
     const parsed = parsePngChunks(bytes)
     const findings = parsed.chunks.filter((chunk) => !chunk.keep).map((chunk) => `PNG:${chunk.type}`)
+    let orientation: number | null = null
+    for (const chunk of parsed.chunks) {
+      if (chunk.orientation != null && orientation === null) orientation = chunk.orientation
+    }
     if (parsed.trailingBytes > 0) findings.push('PNG:trailing-bytes')
     const hasMetadata = findings.length > 0
     return {
       format,
       complete: parsed.complete,
       hasMetadata,
-      needsReencode: !parsed.complete || hasMetadata,
-      orientation: null,
+      needsReencode: !parsed.complete || hasMetadata || (orientation !== null && orientation !== 1),
+      orientation,
+      hasCmykOrAdobeTransform: parsed.hasColorProfile,
       findings,
     }
   }
@@ -291,8 +320,21 @@ export function inspectImageBytes(bytes: Uint8Array): ImageMetadataReport {
     hasMetadata,
     needsReencode: true,
     orientation: null,
+    hasCmykOrAdobeTransform: false,
     findings: format === 'unknown' ? ['unknown-format'] : [`container:${format}`],
   }
+}
+
+/**
+ * Whether metadata can be stripped at the byte level without pixel re-encoding:
+ * refuses non-1 EXIF orientations (which would display sideways) and CMYK/Adobe APP14 or ICC profiles
+ * (which would invert or shift colors if dropped without pixel color conversion).
+ */
+export function canStripSafelyWithoutReencode(report: ImageMetadataReport) {
+  return report.complete
+    && (report.format === 'jpeg' || report.format === 'png')
+    && (report.orientation === null || report.orientation === 1)
+    && !report.hasCmykOrAdobeTransform
 }
 
 function concatUint8Arrays(parts: readonly Uint8Array[]): Uint8Array {
@@ -309,12 +351,14 @@ function concatUint8Arrays(parts: readonly Uint8Array[]): Uint8Array {
 /**
  * Strips all non-pixel segments/chunks from a JPEG or PNG without decoding pixels.
  * Used as defense-in-depth after native pixel re-encoding and as a fallback when no native
- * pixel re-encoder is available (e.g. non-native environments). Returns null for other formats
- * or malformed files so unstripped metadata is never returned.
+ * pixel re-encoder is available (e.g. non-native environments). Returns null for other formats,
+ * non-1 EXIF orientations, CMYK/APP14/ICC profiles, or malformed files so photos are never damaged
+ * and unstripped metadata is never returned.
  */
 export function stripJpegOrPngMetadata(bytes: Uint8Array): { bytes: Uint8Array; extension: 'jpg' | 'png' } | null {
-  const format = detectImageFormat(bytes)
-  if (format === 'jpeg') {
+  const report = inspectImageBytes(bytes)
+  if (!canStripSafelyWithoutReencode(report)) return null
+  if (report.format === 'jpeg') {
     const parsed = parseJpegSegments(bytes)
     if (!parsed.complete || parsed.interScanMetadata || parsed.scanStart < 0 || parsed.eoiOffset < 0) return null
     const parts: Uint8Array[] = [bytes.subarray(0, 2)]
@@ -327,7 +371,7 @@ export function stripJpegOrPngMetadata(bytes: Uint8Array): { bytes: Uint8Array; 
     const verified = inspectImageBytes(cleaned)
     return verified.complete && !verified.hasMetadata ? { bytes: cleaned, extension: 'jpg' } : null
   }
-  if (format === 'png') {
+  if (report.format === 'png') {
     const parsed = parsePngChunks(bytes)
     if (!parsed.complete) return null
     const parts: Uint8Array[] = [bytes.subarray(0, 8)]

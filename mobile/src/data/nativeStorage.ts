@@ -5,7 +5,7 @@ import { AppState, Platform } from 'react-native'
 
 import type { PersistedRestoreReceipt } from '../../../shared/transferApproval'
 import { paperReviewModule } from '../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
-import { clearNativeTemporaryFiles } from '../../modules/tracebuddy-actions/src/TraceBuddyActions'
+import { clearNativeTemporaryFiles, nativePhotoSanitizer } from '../../modules/tracebuddy-actions/src/TraceBuddyActions'
 import { createOperationQueue, writeIfCurrent } from '../../practiceOperations'
 import type { OperationGuard } from '../../practiceOperations'
 import { sideFitEnabled } from '../devKit'
@@ -15,6 +15,10 @@ import { createArtFavoritePreference } from './favoritePreference'
 import { createLibraryReplayStore, LibraryReplayRepairError, libraryReplayFolder } from './libraryReplay'
 import { localWorkAllowed, notifyLocalClearDeleting } from './localClearAdmission'
 import { parsePendingRestoreReceipt, serializePendingRestoreReceipt } from './localSettings'
+import {
+  base64ToBytes, bytesToBase64, inspectImageBytes, isCleanPhotoBytes,
+  maxPhotoPixelSide, photoJpegQuality, stripJpegOrPngMetadata,
+} from './photoMetadata'
 import { createPracticeSessionId, drawingImageFolders, drawingImagePath, rebasePracticeImageUri } from './practiceSource'
 import { createPreviousWorkStorage } from './previousWork'
 import type { DeletedPhotoFiles } from './recentlyDeleted'
@@ -236,17 +240,37 @@ async function clearStoredImagesInQueue(kept: readonly string[]) {
 const stagedPhoto = replayDirectory && `${replayDirectory}staging/recently-deleted-photo/photo.pending`
 const base64 = { encoding: FileSystem.EncodingType.Base64 }
 
+async function cleanDeletedPhotoBytes(sourceUri: string, rawBase64: string): Promise<string> {
+  if (!rawBase64) return rawBase64
+  const rawBytes = base64ToBytes(rawBase64)
+  if (rawBytes.length === 0 || isCleanPhotoBytes(rawBytes)) return rawBase64
+  const report = inspectImageBytes(rawBytes)
+  if (!report.hasMetadata) return rawBase64
+  if (nativePhotoSanitizer) {
+    const clean = await nativePhotoSanitizer.sanitizeImageToBase64(sourceUri, maxPhotoPixelSide, photoJpegQuality).catch(() => null)
+    if (clean?.base64 && isCleanPhotoBytes(base64ToBytes(clean.base64))) return clean.base64
+  }
+  const stripped = stripJpegOrPngMetadata(rawBytes)
+  return stripped ? bytesToBase64(stripped.bytes) : rawBase64
+}
+
 /** Photos by their place under Documents. A restored one appears whole: it is read back before the move that publishes it. */
 const photoFiles: DeletedPhotoFiles | undefined = FileSystem.documentDirectory && stagedPhoto ? {
   path: (uri) => drawingImagePath(uri, FileSystem.documentDirectory),
   exists: async (path) => (await FileSystem.getInfoAsync(FileSystem.documentDirectory + path)).exists,
-  read: (path) => FileSystem.readAsStringAsync(FileSystem.documentDirectory + path, base64),
+  async read(path) {
+    const uri = FileSystem.documentDirectory + path
+    const raw = await FileSystem.readAsStringAsync(uri, base64)
+    return cleanDeletedPhotoBytes(uri, raw)
+  },
   async restore(path, bytes) {
     const uri = FileSystem.documentDirectory + path
     try {
       await FileSystem.makeDirectoryAsync(stagedPhoto.slice(0, stagedPhoto.lastIndexOf('/') + 1), { intermediates: true })
       await FileSystem.writeAsStringAsync(stagedPhoto, bytes, base64)
-      if (await FileSystem.readAsStringAsync(stagedPhoto, base64) !== bytes) throw new Error('A photo failed readback verification')
+      const cleanBytes = await cleanDeletedPhotoBytes(stagedPhoto, bytes)
+      if (cleanBytes !== bytes) await FileSystem.writeAsStringAsync(stagedPhoto, cleanBytes, base64)
+      if (await FileSystem.readAsStringAsync(stagedPhoto, base64) !== cleanBytes) throw new Error('A photo failed readback verification')
       await FileSystem.makeDirectoryAsync(uri.slice(0, uri.lastIndexOf('/') + 1), { intermediates: true })
       // A move can land and still report a failure. Only what is there counts.
       await FileSystem.moveAsync({ from: stagedPhoto, to: uri }).catch(() => undefined)
