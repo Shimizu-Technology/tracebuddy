@@ -13,5 +13,6 @@ sed 's/TraceBuddyPostcardFile/TraceBuddyLegacyPostcardFile/g' \
 xcrun swiftc -O -swift-version 6 -strict-concurrency=complete -warnings-as-errors -parse-as-library -o "$out/cutout-check" \
   "$ios/TraceBuddyPaperRequestLedger.swift" "$ios/TraceBuddyPaperReviewCore.swift" "$ios/TraceBuddyPaperPixels.swift" "$ios/TraceBuddyCutoutPixels.swift" \
   "$out/TraceBuddyLegacyPostcardFile.swift" "$ios/TraceBuddyPostcardPixels.swift" "$ios/TraceBuddyPostcardFile.swift" mobile/modules/tracebuddy-ar/tests/CutoutChecks.swift \
-  mobile/modules/tracebuddy-ar/tests/RealisticCutoutChecks.swift
+  mobile/modules/tracebuddy-ar/tests/RealisticCutoutChecks.swift \
+  mobile/modules/tracebuddy-ar/tests/RobustCutoutChecks.swift
 "$out/cutout-check"

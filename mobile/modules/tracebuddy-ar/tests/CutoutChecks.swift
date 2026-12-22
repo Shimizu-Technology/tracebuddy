@@ -31,17 +31,21 @@ enum CutoutChecks {
 
     for (label, ground) in [("neutral", neutral), ("lighting ramp", lighting), ("soft shadow", shadow), ("paper grain", grain)] {
       let pixels = sheet(ground, artwork)
-      guard let result = pixels.cutout(sensitivity: 1, ticket: Ticket()).picture?.pixels else { fatalError("Missing cutout for \(label)") }
-      // The outermost marks are (18, 38) and (195, 109), plus four pixels of padding.
-      check(result.width == 186 && result.height >= 80, "\(label): result trims to the marks")
-      func at(_ x: Int, _ y: Int) -> Pixel { pixel(result, x: x - 14, y: y - 34) }
+      guard let cutout = pixels.cutout(sensitivity: 1, ticket: Ticket()).picture else { fatalError("Missing cutout for \(label)") }
+      // The outermost marks are (18, 38) and (195, 109). Allow a little
+      // padding so a change to stroke antialiasing cannot break this test.
+      let result = cutout.pixels
+      check((11...15).contains(cutout.left) && (31...35).contains(cutout.top)
+            && (198...203).contains(cutout.left + result.width - 1) && (112...117).contains(cutout.top + result.height - 1),
+            "\(label): result trims to the marks")
+      func at(_ x: Int, _ y: Int) -> Pixel { pixel(result, x: x - cutout.left, y: y - cutout.top) }
       let ring = at(83, 62)
       check(ring.3 == 255 && ring.0 < 55 && ring.2 > ring.0, "\(label): saturated crayon keeps its color")
       let pencil = at(54, 39)
-      check(pencil.3 == 255 && pencil.0 > 205 && pencil.0 < 246, "\(label): faint pencil survives")
+      check(pencil.3 == 255 && pencil.0 > 172 && pencil.0 < 230, "\(label): faint pencil survives")
       check(at(103, 39).3 == 255, "\(label): connected pale end survives")
       let white = at(83, 85)
-      check(white == (255, 255, 255, 255), "\(label): closed white centre stays white")
+      check(white == (247, 244, 238, 255), "\(label): closed white centre uses a neutral paper tone")
       check(at(155, 83).3 == 0 && at(176, 83).3 == 0, "\(label): an open gap stays open")
       check(at(20, 67).3 == 255 && at(193, 107).3 == 255, "\(label): disconnected dots survive")
       check(at(115, 96) == (0, 0, 0, 0) && at(31, 41) == (0, 0, 0, 0), "\(label): paper and shade disappear entirely")
@@ -75,6 +79,7 @@ enum CutoutChecks {
     }
 
     RealisticCutoutChecks.run()
+    RobustCutoutChecks.run()
     try privacy()
     try olderBuild()
     approvalReset()

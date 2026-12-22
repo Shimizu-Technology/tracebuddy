@@ -43,7 +43,7 @@ const diskApis = [
 {
   const memoryOnly = [
     'TraceBuddyPaperReviewStore.swift', 'TraceBuddyPaperReviewCore.swift', 'TraceBuddyPaperRequestLedger.swift',
-    'TraceBuddyPaperPixels.swift', 'TraceBuddyPaperReviewView.swift', 'TraceBuddyPaperLayout.swift',
+    'TraceBuddyPaperPixels.swift', 'TraceBuddyCutoutPixels.swift', 'TraceBuddyPaperReviewView.swift', 'TraceBuddyPaperLayout.swift',
   ]
   for (const file of memoryOnly) {
     const source = code(ios + file)
@@ -64,19 +64,29 @@ const diskApis = [
   assert.doesNotMatch(encoder, /CGImageDestinationCreateWithURL|\.write\(to:/, 'the encoder never writes a file itself')
   assert.match(encoder, /case "IHDR", "PLTE", "IDAT": clean\.append/, 'only the PNG chunks that carry pixels are copied')
   const module = code(ios + 'TraceBuddyPaperReviewModule.swift')
-  const encode = body(module, 'AsyncFunction("encodePostcard")')
-  assert.match(encode, /return \["id": id, "checksum": prepared\.reference\.checksum\]/, 'JavaScript gets an id and a checksum, never the PNG')
-  assert.doesNotMatch(encode, /write|FileManager/, 'encoding keeps the PNG in memory until the grown-up\'s final hold publishes it')
-  assert.throws(() => readPostcard({ id: '0F8E2C9A-4D7B-4E1A-9C3F-1234567890AB', checksum: 'a'.repeat(64), png: 'iVBOR' }),
-    'a postcard reference carries nothing but its id and checksum')
-  title('only the approved page is encoded, in memory, and JavaScript only ever holds its id and checksum')
+  const postcard = body(module, 'AsyncFunction("encodePostcard")')
+  const cutout = body(module, 'AsyncFunction("encodeCutout")')
+  const encode = body(module, 'private func encode(')
+  assert.match(postcard, /self\?\.encode\(id, revision: revision, version: version, kind: nil\)\s*\}$/)
+  assert.match(cutout, /self\?\.encode\(id, revision: revision, version: version, kind: \.cutout\)\s*\}$/)
+  assert.match(encode, /var result = \["id": id, "checksum": prepared\.reference\.checksum\]\s+if let kind \{ result\["kind"\] = kind\.rawValue \}\s+return result\s*\}$/,
+    'JavaScript gets only the id, checksum and optional artwork kind')
+  for (const declaration of [postcard, cutout, encode]) {
+    for (const api of diskApis) assert.doesNotMatch(declaration, api, 'encoding keeps the PNG in memory until publication')
+  }
+  const reference = { id: '0F8E2C9A-4D7B-4E1A-9C3F-1234567890AB', checksum: 'a'.repeat(64) }
+  for (const value of [reference, { ...reference, kind: 'cutout' }]) {
+    assert.deepEqual(readPostcard(value), value)
+    assert.throws(() => readPostcard({ ...value, png: 'iVBOR' }), 'the artwork reference cannot carry the PNG')
+  }
+  title('only the approved artwork is encoded in memory and JavaScript receives its reference')
 }
 
 // 3. The postcard file writer stages in a folder excluded from device backups, and the startup sweep removes what an
 //    interrupted save left.
 {
   const files = code(ios + 'TraceBuddyPostcardFile.swift')
-  const write = body(files, 'isCurrent: () -> Bool = { true }) throws -> WriteResult {')
+  const write = body(files, 'throws -> WriteResult {')
   assert.match(write, /protection\.isExcludedFromBackup = true\s+try staging\.setResourceValues\(protection\)\s+guard try isExcludedFromBackup\(staging\)/,
     'the staging folder is excluded from backups, and checked, before anything is written into it')
   // Every write into staging comes after the folder is excluded and the exclusion is read back. Any `.write(` counts,
@@ -112,6 +122,7 @@ const diskApis = [
   const docs = 'file:///var/mobile/Containers/Data/Application/X/Documents/'
   const reef = [
     `${docs}tracebuddy-keepsakes/.reef/0F8E2C9A-4D7B-4E1A-9C3F-1234567890AB.png`,
+    `${docs}tracebuddy-keepsakes/.reef/0F8E2C9A-4D7B-4E1A-9C3F-1234567890AB.cutout.png`,
     `${docs}tracebuddy-keepsakes/.reef/scene.json`,
     `${docs}tracebuddy-keepsakes/.reef/scene.ready`,
     `${docs}tracebuddy-keepsakes/.reef/.staging/postcard.png`,

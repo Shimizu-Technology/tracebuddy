@@ -12,7 +12,7 @@ enum RealisticCutoutChecks {
     case dots, pencilDots, whiteCentre, openInside, notebook, pencilMedium
   }
 
-  private struct Noise {
+  struct Noise {
     var seed: UInt64 = 0x1234567
     mutating func next() -> Double {
       seed = seed &* 6364136223846793005 &+ 1442695040888963407
@@ -113,10 +113,10 @@ enum RealisticCutoutChecks {
                    bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue), provider: CGDataProvider(data: data)!,
                    decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
   }
-  private static func jpegRoundTrip(_ rgba: [UInt8]) -> [UInt8] {
+  static func jpegRoundTrip(_ rgba: [UInt8], quality: Double = 0.72) -> [UInt8] {
     let out = NSMutableData()
     let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil)!
-    CGImageDestinationAddImage(dest, cgImage(rgba), [kCGImageDestinationLossyCompressionQuality: 0.72] as CFDictionary)
+    CGImageDestinationAddImage(dest, cgImage(rgba), [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
     precondition(CGImageDestinationFinalize(dest))
     let src = CGImageSourceCreateWithData(out, nil)!
     let img = CGImageSourceCreateImageAtIndex(src, 0, nil)!
