@@ -288,7 +288,20 @@ final class TraceBuddyPaperPixels: TraceBuddyWipeable, @unchecked Sendable {
       context.fillEllipse(in: CGRect(x: 450, y: 730, width: 36, height: 36))
       context.setFillColor(CGColor(srgbRed: 0.95, green: 0.75, blue: 0.2, alpha: 1))
       context.fill(CGRect(x: 980, y: 1000, width: 260, height: 28))
+      // Privacy markers (#130), each a colour found nowhere else on the page, so a saved postcard can be searched for
+      // them: magenta wholly outside the page, cyan across the top edge, orange over part of the drawing.
+      for (color, rect) in syntheticMarkers {
+        context.setFillColor(CGColor(srgbRed: CGFloat(color.0) / 255, green: CGFloat(color.1) / 255, blue: CGFloat(color.2) / 255, alpha: 1))
+        context.fill(rect)
+      }
     }
   }
+
+  /// The test page's privacy markers (#130), in the page's own top-down pixels.
+  static let syntheticMarkers: [((Int, Int, Int), CGRect)] = [
+    ((255, 0, 255), CGRect(x: 20, y: 20, width: 90, height: 90)),
+    ((0, 255, 255), CGRect(x: 520, y: 90, width: 120, height: 150)),
+    ((255, 128, 0), CGRect(x: 600, y: 620, width: 110, height: 110)),
+  ]
   #endif
 }

@@ -1,0 +1,113 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
+import { drawingImagePath } from '../mobile/src/data/practiceSource.ts'
+import { readPostcard } from '../mobile/src/data/reefPostcardRecord.ts'
+
+// Paper privacy (#130): the boundaries that keep an unapproved paper photo off disk, out of device backups and out of
+// drawing backups and exports. The pixel checks (marker sheets, camera metadata) are in
+// mobile/modules/tracebuddy-ar/tests/PaperPrivacyChecks.swift; this checks the code around them. Each case fails if
+// someone adds the shortcut it names.
+
+const read = (file: string) => readFileSync(new URL(`../${file}`, import.meta.url), 'utf8')
+const title = (message: string) => console.log(`✓ ${message}`)
+const ios = 'mobile/modules/tracebuddy-ar/ios/'
+
+/** Swift source without comments, so a comment that names an API doesn't count as using it. */
+function code(file: string) {
+  return read(file).replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
+}
+
+/** One declaration's body, from its first line to the matching closing brace. */
+function body(source: string, start: string) {
+  const at = source.indexOf(start)
+  assert.ok(at >= 0, `found ${start}`)
+  let depth = 0
+  for (let i = source.indexOf('{', start.endsWith('{') ? at + start.length - 1 : at); i < source.length; i += 1) {
+    if (source[i] === '{') depth += 1
+    if (source[i] === '}' && --depth === 0) return source.slice(at, i + 1)
+  }
+  throw new Error(`unclosed ${start}`)
+}
+
+// Anything that could put the photo or a preview of it on disk, in a cache, the photo library or an encoded file.
+const diskApis = [
+  /FileManager/, /\.write\(to:/, /createFile/, /temporaryDirectory/, /NSTemporaryDirectory/, /cachesDirectory/,
+  /UserDefaults/, /fileDataRepresentation/, /jpegData/, /pngData/, /heicData/, /CGImageDestination/, /PHPhotoLibrary/,
+  /UIImageWriteToSavedPhotosAlbum/, /NSCache/, /URLCache/,
+]
+
+// 1. The photo and every unapproved preview stay in memory. With nothing on disk, nothing can reach a device backup
+//    during crop review, and nothing is left for the next launch to clean.
+{
+  const memoryOnly = [
+    'TraceBuddyPaperReviewStore.swift', 'TraceBuddyPaperReviewCore.swift', 'TraceBuddyPaperRequestLedger.swift',
+    'TraceBuddyPaperPixels.swift', 'TraceBuddyPaperReviewView.swift', 'TraceBuddyPaperLayout.swift',
+  ]
+  for (const file of memoryOnly) {
+    const source = code(ios + file)
+    for (const api of diskApis) assert.doesNotMatch(source, api, `${file} must not use ${api} (#130: the review is memory only)`)
+  }
+  const coordinator = code(ios + 'TraceBuddyCameraCoordinator.swift')
+  const still = body(coordinator, 'private final class TraceBuddyPaperPhotoCapture')
+  for (const api of diskApis) assert.doesNotMatch(still, api, `the paper still's capture must not use ${api}`)
+  assert.match(coordinator, /AVCapturePhotoSettings\(format: \[kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA\]\)/,
+    'the paper still is taken uncompressed, so no codec adds metadata or an embedded preview')
+  title('the paper photo, its crop and its previews are never written to disk, a cache or the photo library')
+}
+
+// 2. Only the approved postcard is ever encoded, into memory, and the only file write is the postcard store.
+{
+  const encoder = code(ios + 'TraceBuddyPostcardPixels.swift')
+  assert.match(encoder, /CGImageDestinationCreateWithData\(/, 'the postcard is encoded into memory')
+  assert.doesNotMatch(encoder, /CGImageDestinationCreateWithURL|\.write\(to:/, 'the encoder never writes a file itself')
+  assert.match(encoder, /case "IHDR", "PLTE", "IDAT": clean\.append/, 'only the PNG chunks that carry pixels are copied')
+  const module = code(ios + 'TraceBuddyPaperReviewModule.swift')
+  const encode = body(module, 'AsyncFunction("encodePostcard")')
+  assert.match(encode, /return \["id": id, "checksum": prepared\.reference\.checksum\]/, 'JavaScript gets an id and a checksum, never the PNG')
+  assert.doesNotMatch(encode, /write|FileManager/, 'encoding keeps the PNG in memory until the grown-up\'s final hold publishes it')
+  assert.throws(() => readPostcard({ id: '0F8E2C9A-4D7B-4E1A-9C3F-1234567890AB', checksum: 'a'.repeat(64), png: 'iVBOR' }),
+    'a postcard reference carries nothing but its id and checksum')
+  title('only the approved page is encoded, in memory, and JavaScript only ever holds its id and checksum')
+}
+
+// 3. The postcard file writer stages in a folder excluded from device backups, and the startup sweep removes what an
+//    interrupted save left.
+{
+  const files = code(ios + 'TraceBuddyPostcardFile.swift')
+  const write = body(files, 'isCurrent: () -> Bool = { true }) throws -> WriteResult {')
+  assert.match(write, /protection\.isExcludedFromBackup = true\s+try staging\.setResourceValues\(protection\)\s+guard try isExcludedFromBackup\(staging\)/,
+    'the staging folder is excluded from backups, and checked, before anything is written into it')
+  assert.ok(write.indexOf('setResourceValues(protection)') < write.indexOf('incoming.png.write'), 'the PNG is staged only after the exclusion')
+  const sweep = body(files, 'static func sweep(')
+  for (const left of ['scene.pending', 'postcard.pending', '.staging', 'scene.ready']) {
+    assert.ok(sweep.includes(`"${left}"`), `the startup sweep removes ${left}`)
+  }
+  const storage = read('mobile/src/data/nativeStorage.ts')
+  assert.match(storage, /async sweep\(\) \{\s+await paperReviewModule\?\.sweepPostcards\?\.\(\)/, 'the reef storage runs the postcard sweep')
+  title('a postcard being saved is excluded from device backups and swept at the next launch if the save was cut short')
+}
+
+// 4. Postcards never enter drawing backups or exports: a drawing can only name a file directly in its own folders, and
+//    the postcard store is a hidden subfolder.
+{
+  const docs = 'file:///var/mobile/Containers/Data/Application/X/Documents/'
+  for (const uri of [
+    `${docs}tracebuddy-keepsakes/.reef/0F8E2C9A-4D7B-4E1A-9C3F-1234567890AB.png`,
+    `${docs}tracebuddy-keepsakes/.reef/scene.json`,
+    `${docs}tracebuddy-keepsakes/.reef/.staging/postcard.png`,
+    `${docs}tracebuddy-keepsakes/.staging`,
+  ]) assert.equal(drawingImagePath(uri, docs), null, `${uri} is never a drawing's photo`)
+  assert.equal(drawingImagePath(`${docs}tracebuddy-keepsakes/photo-1.jpg`, docs), 'tracebuddy-keepsakes/photo-1.jpg', 'a kept photo still is')
+  const backup = read('mobile/src/data/drawingBackupModel.ts')
+  assert.doesNotMatch(backup, /\.reef|postcard/i, 'the drawing backup knows nothing of reef postcards')
+  title('reef postcards and their temporary files can never be part of a drawing backup or export')
+}
+
+// 5. Showing a postcard leaves no copy behind: no image disk cache.
+{
+  const artwork = read('mobile/src/features/reef/PostcardArtwork.tsx')
+  assert.match(artwork, /cachePolicy="none"/, 'postcards are drawn with no image cache')
+  assert.equal((artwork.match(/<Image\b/g) ?? []).length, 1, 'the postcard has one image, and it is uncached')
+  title('a postcard on screen is never copied into an image cache')
+}

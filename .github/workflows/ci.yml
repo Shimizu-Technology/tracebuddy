@@ -40,6 +40,9 @@ jobs:
       - name: Stored postcard Swift checks
         if: always()
         run: bash scripts/postcard-native-check.sh
+      - name: Paper privacy Swift checks
+        if: always()
+        run: bash scripts/paper-privacy-native-check.sh
       - name: Page finder Swift checks
         if: always()
         run: bash scripts/page-finder-check.sh
