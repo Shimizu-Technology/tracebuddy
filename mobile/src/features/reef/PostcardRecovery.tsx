@@ -20,12 +20,16 @@ import { usePostcardCleanup } from './usePostcardCleanup'
 const outsideReason: Record<PostcardOutsideReef['reason'], { note: string; detail: string }> = {
   deleted: { note: 'Its drawing is in Recently Deleted.', detail: 'This postcard will be gone from TraceBuddy. Its drawing stays in Recently Deleted.' },
   missing: { note: 'Its drawing is no longer on this device.', detail: 'This postcard will be gone from TraceBuddy.' },
+  unreadable: { note: 'Its drawing can’t be opened on this device.', detail: 'This postcard will be gone from TraceBuddy.' },
   'reef-off': { note: 'The reef isn’t in this version of TraceBuddy.', detail: 'This postcard will be gone from TraceBuddy.' },
 }
 
+const keptMessage = 'Reef postcards this version of TraceBuddy can’t open are still on this device. Clear all local work in Grown-ups removes them.'
+
 /**
  * Every postcard the reef can't offer, whatever this build's reef and paper flags (#248). `revision` changes whenever the
- * parent reloads, for example after a drawing is restored, so this reads the reef again.
+ * parent reloads, for example after a drawing is restored, so this reads the reef again. `onCount` is above zero whenever
+ * this shows anything, so the parent can hide its empty space.
  */
 export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: number) => void; revision?: number }) {
   const [loaded, setLoaded] = useState<{ attempt: number; revision: number; scene: Scene; outside: PostcardOutsideReef[] }>()
@@ -39,7 +43,8 @@ export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: n
   const fresh = loaded?.attempt === attempt && loaded.revision === revision ? loaded : undefined
   const scene = fresh?.scene
   const outside = fresh?.outside ?? []
-  const count = (scene?.paper?.recovery.length ?? 0) + outside.length + (cleanup === 'idle' ? 0 : 1)
+  // What this shows: one row per postcard, or one for a scene that can't open, plus a line for an error or cleanup.
+  const count = (scene?.unreadable ? 1 : (scene?.paper?.recovery.length ?? 0) + outside.length) + (error || cleanup !== 'idle' ? 1 : 0)
   useEffect(() => { if (scene) onCount(count) }, [count, onCount, scene])
 
   useFocusEffect(useCallback(() => {
@@ -70,18 +75,21 @@ export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: n
     setAttempt((value) => value + 1)
   }
 
+  // 'kept': without a reef pointer, a newer or damaged scene's folder stays. TraceBuddy won't remove it on its own (#248).
   const cleanupStatus = cleanup === 'removing' ? <Text accessibilityLiveRegion="polite">Removing…</Text>
-    : cleanup === 'pending' && <View style={styles.section}>
-      <Text accessibilityLiveRegion="polite">A postcard you removed is still on this device. TraceBuddy will try again.</Text>
+    : cleanup === 'pending' ? <View style={styles.section}>
+      <Text accessibilityLiveRegion="polite">A postcard is still on this device. TraceBuddy will try again.</Text>
       <Button label="Try again" target="adult" variant="secondary" disabled={busy} onPress={() => void retryCleanup()} />
     </View>
+    : cleanup === 'kept' ? <Text accessibilityLiveRegion="polite">{keptMessage}</Text>
+    : null
 
-  if (!scene) return cleanupStatus || null
+  if (!scene) return cleanupStatus
   if (scene.unreadable) return <View style={styles.section}>
     <Text accessibilityLiveRegion="polite">Reef postcards couldn’t open.</Text>
     <Button label="Try again" target="adult" variant="secondary" onPress={() => setAttempt((value) => value + 1)} />
   </View>
-  if (!scene.paper?.recovery.length && !outside.length && !error) return cleanupStatus || null
+  if (!scene.paper?.recovery.length && !outside.length && !error) return cleanupStatus
 
   return <View style={styles.section}>
     <Text variant="heading" accessibilityRole="header">Reef postcards</Text>

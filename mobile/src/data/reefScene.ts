@@ -1,6 +1,7 @@
 import type { OperationGuard } from '../../practiceOperations'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
-import { finishPostcardCleanupInQueue, previousWorkStorage, readLocalSetting, readLocalSettingInQueue, writeLocalSettingInQueue } from './nativeStorage'
+import { finishPostcardCleanupInQueue, postcardFilesLeftInQueue, previousWorkStorage, readLocalSetting, readLocalSettingInQueue, writeLocalSettingInQueue } from './nativeStorage'
+import type { PostcardCleanup } from './nativeStorage'
 import { drawingSignature, isRecordReadError } from './previousWork'
 import { emptySlots, matchesReefSource, parseScene, reefSlotIndexes, resolveReefArchive, sameReefDrawing, serializeReefScene, sourceForReefDrawing } from './reefSceneRecord'
 import type { ReefFriend, ReefSlot, ReefSlots, ReefSource, Scene } from './reefSceneRecord'
@@ -82,12 +83,12 @@ export function postcardSlotForSource(scene: Scene, source?: ReefSource) {
   })
 }
 
-export type PostcardOutsideReef = { slot: ReefSlot; card: ReefPostcard; reason: 'deleted' | 'missing' | 'reef-off' }
+export type PostcardOutsideReef = { slot: ReefSlot; card: ReefPostcard; reason: 'deleted' | 'missing' | 'unreadable' | 'reef-off' }
 
 /**
  * Every postcard the scene names that the reef can't show with a remove control (#248): Recently Deleted lists these as
  * placeholders. With the reef off, that is every postcard in a reef place. With it on, a drawing's postcard whose drawing is
- * in Recently Deleted or no longer on this device. A drawing that can't be read right now is not called missing.
+ * in Recently Deleted, no longer on this device, or can't be opened. The reef shows a postcard only beside its drawing.
  */
 export async function postcardsOutsideReef(scene: Scene, reefOn: boolean, readDrawing: (id: string) => Promise<SavedPracticeSession | null>) {
   if (scene.unreadable) return []
@@ -100,25 +101,30 @@ export async function postcardsOutsideReef(scene: Scene, reefOn: boolean, readDr
     if (friend.recoveryKey) found.push({ slot, card: friend.postcard, reason: 'deleted' })
     else if (!reefOn) found.push({ slot, card: friend.postcard, reason: 'reef-off' })
     else {
-      const drawing = await readReefFriend(friend, readDrawing).catch(() => 'ambiguous' as const)
+      const drawing = await readReefFriend(friend, readDrawing).catch(() => 'unreadable' as const)
       if (drawing === null) found.push({ slot, card: friend.postcard, reason: 'missing' })
+      // A damaged record or an archive TraceBuddy can't tell apart: the drawing can't be shown, so neither can its postcard.
+      else if (drawing === 'ambiguous' || drawing === 'unreadable') found.push({ slot, card: friend.postcard, reason: 'unreadable' })
     }
   }
   return found
 }
 
 /**
- * Whether this device holds reef postcards, whatever this build's flags (#248). A postcard scene that can't be read
- * counts as holding them. Grown-ups uses this for the backup note.
+ * Whether this device holds reef postcards, whatever this build's flags (#248). That is what's on disk: postcards the scene
+ * names, a newer scene, and any postcard file still in the folder, including one cleanup hasn't removed yet and one behind
+ * a scene that can't be read. Grown-ups uses this for the backup note.
  */
 export async function hasStoredPostcards() {
   const scene = await readReefScene()
-  if (scene.unreadable) return Boolean(scene.newer)
-  return [...scene.paper?.postcards ?? [], ...scene.paper?.recovery ?? [], ...scene.slots.map((friend) => friend?.postcard)].some(Boolean)
+  if (scene.newer) return true
+  if (!scene.unreadable && [...scene.paper?.postcards ?? [], ...scene.paper?.recovery ?? [],
+    ...scene.slots.map((friend) => friend?.postcard)].some(Boolean)) return true
+  return await previousWorkStorage.queuePreviousWorkWrite(postcardFilesLeftInQueue).catch(() => 'pending' as const) !== 'removed'
 }
 
 /** 'removed' only once no postcard file the scene stopped naming is left on the device (#248). */
-export function finishPostcardCleanup(): Promise<'removed' | 'pending'> {
+export function finishPostcardCleanup(): Promise<PostcardCleanup> {
   return previousWorkStorage.queuePreviousWorkWrite(finishPostcardCleanupInQueue).catch(() => 'pending' as const)
 }
 

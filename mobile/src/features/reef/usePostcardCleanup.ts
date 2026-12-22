@@ -3,7 +3,7 @@ import { AppState } from 'react-native'
 
 import { finishPostcardCleanup } from '../../data/reefScene'
 
-export type PostcardCleanupState = 'idle' | 'removing' | 'pending'
+export type PostcardCleanupState = 'idle' | 'removing' | 'pending' | 'kept'
 
 /**
  * What a removed postcard's file is doing, taken from storage, not from memory (#248). Each check asks
@@ -23,7 +23,7 @@ export function usePostcardCleanup() {
     // A failed removal still ends in a check, so the state never stays at Removing….
     const outcome = removal ? await removal().catch(() => undefined) : undefined
     const result = await finishPostcardCleanup()
-    if (mounted.current && latest.current === turn) setState(result === 'removed' ? 'idle' : 'pending')
+    if (mounted.current && latest.current === turn) setState(result === 'removed' ? 'idle' : result)
     return outcome
   }, [])
 

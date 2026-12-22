@@ -156,9 +156,10 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
       && privacyDoc.includes('so it applies from the first launch, including offline and after a device restore')
       && privacyDoc.includes('A grown-up can still remove that postcard for good from Recently Deleted')
       && privacyDoc.includes('stops saying so only once the file is gone')
-      && privacyDoc.includes('A postcard whose drawing is no longer on the device is listed there the same way.')
+      && privacyDoc.includes('A postcard whose drawing is no longer on the device, or can\'t be opened, is listed there the same way.')
       && privacyDoc.includes('Builds with the reef turned off, as production builds are, still list every stored postcard in Recently Deleted')
-      && privacyDoc.includes('Grown-ups still says stored postcards can be included in iCloud or computer backups.')
+      && privacyDoc.includes('Grown-ups still says stored postcards can be included in iCloud or computer backups. That note follows the files on the device')
+      && privacyDoc.includes('If the restored reef record is from a newer TraceBuddy or can\'t be read, the files are kept instead')
       && privacyDoc.includes('Removing such a postcard from the reef clears that drawing’s reef place and deletes the postcard without a Recently Deleted copy'),
       'misstates postcard removal with paper or the reef off, or the quarantine (#248)'],
     [privacyDoc.includes('Replacing or removing one moves it to Recently Deleted.')

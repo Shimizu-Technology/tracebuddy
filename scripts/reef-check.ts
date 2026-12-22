@@ -2842,14 +2842,14 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     assert.deepEqual((await scene.readReefScene()).paper?.recovery, [card(9)], 'the record no longer names it')
     assert.ok(device.files.has(postcardPath(card(8).id)), 'the injected failure left the PNG')
     assert.equal(await scene.finishPostcardCleanup(), 'pending', 'cleanup says so')
-    assert.ok(message(list, 'A postcard you removed is still on this device. TraceBuddy will try again.'), 'a retryable message, not silence')
+    assert.ok(message(list, 'A postcard is still on this device. TraceBuddy will try again.'), 'a retryable message, not silence')
     assert.ok(deleted.count() >= 2, 'Recently Deleted stays open while it’s pending')
     device.faults.removeFails = undefined
     tap(list, 'Try again')
     await deleted.load()
     list = await deleted.load()
     assert.equal(device.files.has(postcardPath(card(8).id)), false, 'Try again removes it')
-    assert.ok(!message(list, 'A postcard you removed is still on this device. TraceBuddy will try again.'), 'and the message goes')
+    assert.ok(!message(list, 'A postcard is still on this device. TraceBuddy will try again.'), 'and the message goes')
     deleted.unmount()
 
     // Both screens keep saying Removing… until cleanup answers, even after the record is saved.
@@ -2888,13 +2888,13 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     assert.ok(relaunched.device.files.has(postcardPath(card(9).id)), 'a launch whose sweep also fails keeps the durable record')
     const visit = mountScreen(relaunched)
     const pending = await visit.load()
-    assert.ok(message(pending, 'A postcard you removed is still on this device. TraceBuddy will try again.'), 'the reef visit retries and says it’s pending')
+    assert.ok(message(pending, 'A postcard is still on this device. TraceBuddy will try again.'), 'the reef visit retries and says it’s pending')
     relaunched.device.faults.removeFails = undefined
     tap(pending, 'Try again')
     await visit.load()
     const done = await visit.load()
     assert.equal(relaunched.device.files.has(postcardPath(card(9).id)), false, 'the retry on the reef deletes it')
-    assert.ok(!message(done, 'A postcard you removed is still on this device. TraceBuddy will try again.'))
+    assert.ok(!message(done, 'A postcard is still on this device. TraceBuddy will try again.'))
     visit.unmount()
     title('Remove for good confirms the PNG is gone, and a failed or interrupted deletion is retried at launch and on each visit')
   }
@@ -2931,13 +2931,13 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     assert.ok(restored.device.files.has(postcardPath(card(12).id)), 'setup: the launch could not delete the folder')
     const deleted = recovery(restored, false)
     let list = await deleted.load()
-    assert.ok(message(list, 'A postcard you removed is still on this device. TraceBuddy will try again.'), 'Recently Deleted says it is pending')
+    assert.ok(message(list, 'A postcard is still on this device. TraceBuddy will try again.'), 'Recently Deleted says it is pending')
     restored.device.faults.removeFails = undefined
     tap(list, 'Try again')
     await deleted.load()
     list = await deleted.load()
     assert.equal(restored.device.files.has(postcardPath(card(12).id)), false, 'Try again deletes a restored PNG with no pointer, as startup would')
-    assert.ok(!message(list, 'A postcard you removed is still on this device. TraceBuddy will try again.'), 'and the message goes')
+    assert.ok(!message(list, 'A postcard is still on this device. TraceBuddy will try again.'), 'and the message goes')
     assert.equal(await restored.scene.finishPostcardCleanup(), 'removed')
     deleted.unmount()
     title('Try again settles a restored reef folder with no pointer the same way startup does')
@@ -2947,7 +2947,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
   {
     const app = boot()
     const { scene, device } = app
-    const stuck = 'A postcard you removed is still on this device. TraceBuddy will try again.'
+    const stuck = 'A postcard is still on this device. TraceBuddy will try again.'
     function held() {
       let release = () => {}
       const gate = new Promise<void>((resolve) => { release = resolve })
@@ -3102,6 +3102,121 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     deleted.unmount()
     assert.equal((await scene.readReefScene()).slots[0]?.postcard?.id, card(20).id, 'the postcard is back with its drawing')
     title('Restoring a drawing reloads Recently Deleted’s postcard section')
+  }
+
+  // Review round 4 (#250). With no pointer, a scene this build can't read (newer or damaged) keeps its folder at startup and on
+  // every retry, and a postcard save won't replace it.
+  {
+    const kept = 'Reef postcards this version of TraceBuddy can’t open are still on this device. Clear all local work in Grown-ups removes them.'
+    const newer = JSON.stringify({ version: 8, slots: [null, null], paper: { postcards: [card(21), null], recovery: [] } })
+    for (const [kind, record] of [['newer', newer], ['damaged', '{"version":5,"slots":[nu']] as const) {
+      const cutout = postcardFolder + card(21).id + '.cutout.png'
+      const restoredFiles = () => new Map([[postcardFile, record], [postcardPath(card(21).id), postcardBytes(card(21).id)], [cutout, 'cutout']])
+      const app = boot(nativeEnv({ kv: new Map(), files: restoredFiles() }))
+      const { scene, device } = app
+      const intact = () => [postcardFile, postcardPath(card(21).id), cutout].every((uri) => device.files.has(uri))
+        && device.files.get(postcardFile) === record
+      await device.native.sweepExpiredHandoffsInQueue()
+      assert.ok(intact(), `${kind}: startup keeps the scene, its PNG and its sidecar`)
+      assert.equal(await scene.finishPostcardCleanup(), 'kept', `${kind}: Try again’s cleanup keeps them too`)
+      assert.ok(intact(), `${kind}: and leaves every file`)
+      assert.equal(await scene.hasStoredPostcards(), true, `${kind}: Grown-ups says postcards are on the device`)
+      const deleted = recovery(app, true)
+      const list = await deleted.load()
+      assert.ok(message(list, kept), `${kind}: Recently Deleted says they’re still here and how to remove them`)
+      assert.equal(findControl(list, 'Try again'), undefined, `${kind}: no Try again that would never remove them`)
+      assert.ok(deleted.count() > 0, `${kind}: and its count keeps the section open`)
+      deleted.unmount()
+      const reef = mountScreen(app, { paper: true })
+      assert.ok(!message(await reef.load(), 'A postcard is still on this device. TraceBuddy will try again.'), `${kind}: a reef visit doesn’t say it will retry`)
+      reef.unmount()
+      assert.ok(intact(), `${kind}: visits leave every file`)
+      const saveOver = await scene.changeReefPostcard(await scene.readReefScene(), 0, { kind: 'keep', postcard: card(22) }, current).catch(() => false)
+      assert.equal(saveOver, false, `${kind}: a postcard save refuses to replace the scene`)
+      assert.ok(intact(), `${kind}: and leaves every file`)
+      await device.native.sweepExpiredHandoffsInQueue()
+      assert.ok(intact(), `${kind}: the next launch keeps them`)
+      // Only a scene this build reads, or none, lets the folder go without a pointer. (The round 3 test covers a supported scene.)
+      const bare = boot(nativeEnv({ kv: new Map(), files: new Map([...restoredFiles()].filter(([uri]) => uri !== postcardFile)) }))
+      await bare.device.native.sweepExpiredHandoffsInQueue()
+      assert.deepEqual([...bare.device.files.keys()].filter((uri) => uri.startsWith(postcardFolder)), [], `${kind}: with no scene at all, startup removes the folder`)
+    }
+    // A reef that started over with a screen fish (a vector-only setting, no pointer) owns no postcard file either.
+    const vector = boot(nativeEnv({ kv: new Map([[reefSceneKey, '{"version":2,"slots":[null,null]}']]),
+      files: new Map([[postcardPath(card(21).id), postcardBytes(card(21).id)]]) }))
+    await vector.device.native.sweepExpiredHandoffsInQueue()
+    assert.equal(await vector.scene.finishPostcardCleanup(), 'kept', 'behind a vector-only setting, a leftover PNG is kept, not retried forever')
+    assert.ok(vector.device.files.has(postcardPath(card(21).id)), 'and stays')
+    assert.equal(await vector.scene.hasStoredPostcards(), true, 'and counts for the backup note')
+    title('Without a pointer, a newer or damaged scene keeps its folder at startup and on Try again, and a save won’t replace it')
+  }
+
+  // Review round 4 (#250). A postcard whose drawing record can't be opened is removable from Recently Deleted.
+  {
+    const app = boot()
+    const { scene, device } = app
+    assert.ok(await device.library.saveNewDrawing(saved), 'setup: save')
+    assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 0,
+      { kind: 'keep', postcard: card(23), source: scene.reefSource(saved) }, current), 'setup: keep')
+    device.files.set(recordRoot + drawingRecordFileName(saved.sessionId), '{torn')
+    await assert.rejects(device.library.readDrawing(saved.sessionId), 'setup: the drawing record can’t be read')
+    const reef = mountScreen(app, { paper: true })
+    const shownInReef = await reef.load()
+    reef.unmount()
+    assert.equal(findControl(shownInReef, 'Remove the first postcard'), undefined, 'setup: the reef can’t show it without its drawing')
+    const deleted = recovery(app, true)
+    const list = await deleted.load()
+    const shown = list.filter(({ type }) => type === 'PostcardArtwork')
+    assert.deepEqual(shown.map(({ props }) => [props.card, props.hidden]), [[card(23), true]], 'Recently Deleted lists it as a placeholder')
+    assert.ok(message(list, 'Its drawing can’t be opened on this device.'), 'and says why')
+    confirm(adultActions(list, 'Remove postcard for good')[0])
+    await deleted.load()
+    await deleted.load()
+    deleted.unmount()
+    const after = (await scene.readReefScene()).slots[0]
+    assert.equal(after?.postcard, undefined, 'the postcard is removed')
+    assert.equal(after?.sessionId, saved.sessionId, 'and only the postcard: the drawing keeps its reef place')
+    assert.equal(device.files.has(postcardPath(card(23).id)), false, 'its PNG is gone')
+    assert.equal(device.files.get(recordRoot + drawingRecordFileName(saved.sessionId)), '{torn', 'the drawing record is left as it was')
+    title('A postcard whose drawing record can’t be opened is listed in Recently Deleted and can be removed for good')
+  }
+
+  // Review round 4 (#250, CodeRabbit r5020230641). The backup note follows the files on disk, not only the scene.
+  {
+    const app = boot()
+    const { scene, device } = app
+    assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 0, { kind: 'keep', postcard: card(24) }, current), 'setup: keep')
+    assert.equal(await scene.hasStoredPostcards(), true, 'a postcard the scene names')
+    assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 0, { kind: 'remove', id: card(24).id }, current), 'setup: remove')
+    device.faults.removeFails = (uri) => uri === postcardPath(card(24).id)
+    assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 0, { kind: 'erase', id: card(24).id }, current), 'setup: erase the last one')
+    assert.deepEqual((await scene.readReefScene()).paper, { postcards: [null, null], recovery: [] }, 'setup: the scene names no postcard')
+    assert.ok(device.files.has(postcardPath(card(24).id)), 'setup: the injected failure left the PNG')
+    assert.equal(await scene.hasStoredPostcards(), true, 'a PNG waiting for cleanup still counts')
+    device.faults.removeFails = undefined
+    assert.equal(await scene.hasStoredPostcards(), true, 'asking only reads, even once deletion would work')
+    assert.ok(device.files.has(postcardPath(card(24).id)), 'and the file is still there')
+    assert.equal(await scene.finishPostcardCleanup(), 'removed', 'setup: cleanup finishes')
+    assert.equal(await scene.hasStoredPostcards(), false, 'then nothing counts')
+
+    assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 1, { kind: 'keep', postcard: card(25) }, current), 'setup: keep')
+    const sceneFile = device.files.get(postcardFile)!
+    device.files.set(postcardFile, '{"version":5,"slots":[nu')
+    assert.equal((await scene.readReefScene()).unreadable, true, 'setup: the scene can’t be read')
+    assert.equal(await scene.hasStoredPostcards(), true, 'an unreadable scene with its PNG still there counts')
+    device.files.delete(postcardPath(card(25).id))
+    assert.equal(await scene.hasStoredPostcards(), false, 'an unreadable scene with no postcard file left doesn’t')
+    const deleted = recovery(app, true)
+    assert.ok(message(await deleted.load(), 'Reef postcards couldn’t open.'), 'setup: Recently Deleted says the scene can’t open')
+    assert.ok(deleted.count() > 0, 'with no cleanup pending, it still counts the message, so Recently Deleted shows its header')
+    deleted.unmount()
+    device.files.set(postcardFile, sceneFile)
+    device.kv.set(reefSceneKey, JSON.stringify({ version: 8, paperFile: true }))
+    assert.equal((await scene.readReefScene()).newer, true, 'setup: a newer pointer')
+    assert.equal(await scene.hasStoredPostcards(), true, 'a newer scene counts')
+    for (const uri of [...device.files.keys()].filter((key) => key.startsWith(postcardFolder))) device.files.delete(uri)
+    assert.equal(await scene.hasStoredPostcards(), true, 'even with no postcard file this build recognizes')
+    title('Grown-ups’ backup note follows postcard files on disk: named, waiting for cleanup, behind an unreadable or newer scene')
   }
 
   // main at ad79984, the build before this one, over what this build wrote: no crash, no lost drawing or postcard.

@@ -380,7 +380,7 @@ export default function ReefScreen() {
               {postcardProblem && <Text accessibilityLiveRegion="polite">The reef changed or couldn’t save. Try again.</Text>}
               {postcardCleanup === 'removing' && <Text accessibilityLiveRegion="polite">Removing…</Text>}
               {postcardCleanup === 'pending' && <>
-                <Text accessibilityLiveRegion="polite">A postcard you removed is still on this device. TraceBuddy will try again.</Text>
+                <Text accessibilityLiveRegion="polite">A postcard is still on this device. TraceBuddy will try again.</Text>
                 <Button label="Try again" target="adult" variant="secondary" disabled={postcardBusy} onPress={() => void retryCleanup()} />
               </>}
               {proposal ? (

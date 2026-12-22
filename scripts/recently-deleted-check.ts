@@ -1455,6 +1455,7 @@ function mountRecentlyDeleted(env: Env, width = 390, height = 844, fontScale = 1
     data: RecentlyDeletedRow[]
     renderItem: (row: { item: RecentlyDeletedRow }) => unknown
     ListHeaderComponent: unknown
+    ListHeaderComponentStyle?: { display?: string }
     ListEmptyComponent: unknown
   }
   const sheet = () => tree().find(({ type }) => type === 'RemovalSheet')!.props as unknown as Parameters<typeof import('../mobile/src/features/drawings/RemovalSheet').RemovalSheet>[0]
@@ -1555,10 +1556,18 @@ await test('#248: the postcard section mounts whatever the reef flag, and reads 
   const section = () => flatten(list().ListHeaderComponent).find(({ type }) => type === 'PostcardRecovery')?.props
   const before = section()?.revision
   assert.equal(typeof before, 'number', 'Recently Deleted always mounts the postcard section, with a revision')
+  assert.equal(list().ListHeaderComponentStyle, undefined, 'the header shows while drawings are listed')
   const onPress = flatten(list().renderItem({ item: list().data[0] })).find(({ type }) => type === 'Button')!.props.onPress as () => void
   onPress()
   await turns(() => alerts.length > 0)
   assert.ok((section()?.revision as number) > (before as number), 'a restore reloads the list, and the postcard section with it')
+  await turns(() => list().data.length === 0)
+  // Round 4 (#250): with nothing in it, the header takes no space or gap, but the postcard section stays mounted to count.
+  assert.equal(list().ListHeaderComponentStyle?.display, 'none', 'an empty list hides the empty header')
+  assert.ok(section(), 'and keeps the postcard section mounted')
+  ;(section()!.onCount as (count: number) => void)(1)
+  await turns(() => list().ListHeaderComponentStyle === undefined)
+  assert.equal(list().ListHeaderComponentStyle, undefined, 'a postcard to show brings the header back')
 })
 
 await test('two quick taps on Restore for a lesson that started again make one picture, and the message says where it is', async () => {

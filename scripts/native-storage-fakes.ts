@@ -286,7 +286,7 @@ export function nativeEnv(
         }
       },
     } },
-    './reefScenePersistence': { createReefScenePersistence },
+    './reefScenePersistence': { ...reefScenePersistence, createReefScenePersistence },
     './reefSceneRecord': reefSceneRecord,
     './reefPostcardRecord': reefPostcardRecord,
     './drawingRecords': drawingRecords,

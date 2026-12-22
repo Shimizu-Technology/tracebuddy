@@ -146,6 +146,8 @@ export default function RecentlyDeletedScreen() {
         numColumns={columns}
         columnWrapperStyle={columns > 1 ? styles.row : undefined}
         contentContainerStyle={styles.grid}
+        // The postcard section stays mounted to report what it shows. With nothing in the header, it takes no space or gap.
+        ListHeaderComponentStyle={postcards > 0 || view.kind === 'ready' ? undefined : styles.hidden}
         ListHeaderComponent={(
           <View style={styles.header}>
             {/* Whatever the build's reef and paper flags, every stored postcard shows here as a placeholder a grown-up can remove (#248). */}
@@ -225,6 +227,7 @@ const styles = StyleSheet.create({
   grid: { padding: theme.space.lg, gap: theme.space.md, flexGrow: 1 },
   row: { gap: theme.space.md },
   header: { gap: theme.space.md },
+  hidden: { display: 'none' },
   tile: { borderRadius: theme.radius.tile, backgroundColor: theme.colors.surface, padding: theme.space.sm, gap: theme.space.sm, ...theme.floatingShadow },
   thumbnail: { alignItems: 'center' },
   caption: { flexGrow: 1, paddingHorizontal: theme.space.sm, gap: theme.space.xs },

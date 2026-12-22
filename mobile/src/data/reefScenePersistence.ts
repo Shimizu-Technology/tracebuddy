@@ -8,6 +8,8 @@ type Setting = {
 }
 
 type PostcardFile = {
+  /** The scene file as it is on disk, whatever its version, or null when there is none. */
+  existing?(): Promise<string | null>
   read(): Promise<string>
   sweep(): Promise<void>
   write(record: string, request: string | null): Promise<boolean>
@@ -67,6 +69,9 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
         if (snapshot) snapshot.setting = pointer
       }
       if (!isFilePointer(setting)) {
+        // A restore can bring back a newer or damaged scene file without its pointer (#248). It is never replaced.
+        const found = file.existing ? await file.existing() : null
+        if (found !== null && parseScene(found).unreadable) return false
         const legacy = removing ? serializeReefScene(parseScene(setting).slots, emptyReefPaper)
           : setting ?? '{"version":2,"slots":[null,null]}'
         if (!await file.write(legacy, null) || !isCurrent()) return false
