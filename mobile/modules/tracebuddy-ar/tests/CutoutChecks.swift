@@ -9,6 +9,10 @@ enum CutoutChecks {
 
   @MainActor
   static func main() throws {
+    try privacy()
+    try olderBuild()
+    approvalReset()
+
     let neutral = { (_: Int, _: Int) in 245 }
     let artwork = { (x: Int, y: Int) -> (Int, Int, Int) in
       let circle = hypot(Double(x - 83), Double(y - 85))
@@ -80,9 +84,7 @@ enum CutoutChecks {
 
     RealisticCutoutChecks.run()
     RobustCutoutChecks.run()
-    try privacy()
-    try olderBuild()
-    approvalReset()
+    CutoutPaperStructureChecks.run()
     print("Cutout pixels, metadata, backup staging and revocation checks passed")
   }
 

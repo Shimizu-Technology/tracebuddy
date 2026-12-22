@@ -31,6 +31,7 @@ extension TraceBuddyPaperPixels {
     var ink = candidate
     var rulePenalty = candidate
     var paperSample = candidate
+    var pencil = candidate
     defer {
       cutoutWipe(&rgb)
       cutoutWipe(&paper)
@@ -39,6 +40,7 @@ extension TraceBuddyPaperPixels {
       cutoutWipe(&ink)
       cutoutWipe(&rulePenalty)
       cutoutWipe(&paperSample)
+      cutoutWipe(&pencil)
     }
     for y in 0..<height {
       guard !ticket.isCancelled, withPixels({ source -> Void in
@@ -48,14 +50,15 @@ extension TraceBuddyPaperPixels {
       }) != nil else { return .unavailable(.failed) }
     }
     guard image.estimatePaper(rgb, into: &paper, samples: &paperSample, step: step, ticket: ticket) else { return .unavailable(.failed) }
-    guard image.correctBands(in: &rgb, paper: paper, step: step, uncertainty: &rulePenalty, ticket: ticket) else {
+    guard image.correctBands(rgb, paper: &paper, samples: paperSample, step: step, uncertainty: &rulePenalty, ticket: ticket),
+          image.correctFolds(rgb, paper: &paper, step: step, uncertainty: &rulePenalty, ticket: ticket) else {
       return .unavailable(.failed)
     }
     if ticket.isCancelled { return .unavailable(.failed) }
 
     var queue: [Int] = []
     guard let foreground = image.findInk(rgb, paper: paper, samples: paperSample, rulePenalty: rulePenalty, level: sensitivity, evidence: &evidence,
-                                         candidate: &candidate, ink: &ink, queue: &queue, ticket: ticket)
+                                         candidate: &candidate, ink: &ink, pencil: &pencil, queue: &queue, ticket: ticket)
     else { return .unavailable(.failed) }
     guard foreground > 0 else { return .unavailable(.empty) }
     guard foreground < count * 4 / 5 else { return .unavailable(.tooMuch) }
@@ -97,7 +100,14 @@ extension TraceBuddyPaperPixels {
           let i = y * width + x
           guard ink[i] != 0 else { continue }
           let target = out + (y - top) * row + (x - left) * 4
-          let color = ink[i] == 3 ? SIMD3<Float>(247, 244, 238) : cutoutTone(rgb[i], paper: paper[i])
+          let color: SIMD3<Float>
+          if ink[i] == 3 {
+            color = SIMD3(247, 244, 238)
+          } else if pencil[i] != 0 {
+            color = image.pencilColor(at: i, rgb: rgb, paper: paper, pencil: pencil, evidence: evidence)
+          } else {
+            color = image.fillColor(at: i, rgb: rgb, paper: paper, ink: ink)
+          }
           for c in 0..<3 { target[c] = UInt8(color[c].rounded()) }
           target[3] = 255
         }
@@ -111,12 +121,9 @@ extension TraceBuddyPaperPixels {
 private typealias CutoutTicket = TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>
 
 private func cutoutTone(_ rgb: SIMD3<Float>, paper: SIMD3<Float>) -> SIMD3<Float> {
-  let normalized = rgb / cutoutClamp(paper, 32, 255) * 255
-  let darkest = normalized.min()
-  // Estimate pigment against a neutral illuminant. Increase the density of
-  // lightly deposited ink while leaving saturated pigment at its normalized color.
-  let weight = min(1, max(0, (darkest - 110) / 58))
-  return cutoutClamp(normalized - cutoutClamp(255 - normalized, 0, 68) * (1.17 * weight), 0, 255)
+  // Fixed per-channel white balance is monotonic in the pigment value.
+  // Broad fills get their normalized colour without a contrast curve.
+  cutoutClamp(rgb / paper * 255, 0, 255)
 }
 
 private func cutoutClamp(_ value: SIMD3<Float>, _ low: Float, _ high: Float) -> SIMD3<Float> {
@@ -478,48 +485,72 @@ private struct CutoutGrid {
     }
   }
 
-  /// Axis-aligned rulings and folds span most of the crop. Estimate their
-  /// attenuation along each band so crossing marks keep their own contrast.
-  func correctBands(in rgb: inout [SIMD3<Float>], paper: [SIMD3<Float>], step: Int, uncertainty: inout [UInt8],
-                    ticket: CutoutTicket) -> Bool {
+  /// Ruling has the same normalized tint on both exposed ends of a line.
+  /// Those ends provide a provisional paper class. Sample the interior only
+  /// where it agrees with that class, so a wash occupying most of the line
+  /// cannot pull its estimate down. The photo itself stays intact.
+  func correctBands(_ rgb: [SIMD3<Float>], paper: inout [SIMD3<Float>], samples: [UInt8], step: Int,
+                    uncertainty: inout [UInt8], ticket: CutoutTicket) -> Bool {
     for vertical in [false, true] {
       let length = vertical ? height : width
       let lines = vertical ? width : height
+      let endWidth = max(1, length / 7)
       func pixel(_ line: Int, _ i: Int) -> Int { vertical ? i * width + line : line * width + i }
-      var gains = [SIMD3<Float>](repeating: .zero, count: lines)
-      var hist = [Int](repeating: 0, count: 512 * 3)
+      var gains = [SIMD3<Float>](repeating: SIMD3(repeating: 1), count: lines)
+      var valid = [UInt8](repeating: 0, count: lines)
+      var votes = [SIMD3<Float>]()
+      votes.reserveCapacity(length)
       defer {
         cutoutWipe(&gains)
-        cutoutWipe(&hist)
+        cutoutWipe(&valid)
+        cutoutWipe(&votes)
       }
       for line in 0..<lines {
         if ticket.isCancelled { return false }
-        hist.withUnsafeMutableBufferPointer { $0.update(repeating: 0) }
+        func edge(_ start: Int) -> SIMD3<Float>? {
+          cutoutWipe(&votes)
+          votes.removeAll(keepingCapacity: true)
+          for i in start..<(start + endWidth) {
+            let j = pixel(line, i)
+            let ratio = rgb[j] / paper[j]
+            if samples[j] != 0 && ratio.min() >= 0.44 && ratio.max() <= 1.18 { votes.append(ratio) }
+          }
+          guard votes.count * 2 >= endWidth else { return nil }
+          return bandMedian(&votes)
+        }
+        guard let near = edge(0), let far = edge(length - endWidth),
+              cutoutMagnitude(near - far) < 0.055
+        else { continue }
+        let reference = (near + far) / 2
+        if cutoutMagnitude(reference - 1) < 0.012 { valid[line] = 1; continue }
+        cutoutWipe(&votes)
+        votes.removeAll(keepingCapacity: true)
         for i in 0..<length {
           let j = pixel(line, i)
-          let ratio = rgb[j] / paper[j] * 256
-          for c in 0..<3 { hist[c * 512 + min(511, Int(ratio[c].rounded()))] += 1 }
+          let ratio = rgb[j] / paper[j]
+          if samples[j] != 0 && cutoutMagnitude(ratio - reference) < 0.047 { votes.append(ratio) }
         }
-        for c in 0..<3 {
-          gains[line][c] = Float(percentile(hist, offset: c * 512, size: 512, rank: length / 2)) / 256
-        }
+        guard votes.count * 3 >= length else { continue }
+        gains[line] = bandMedian(&votes)
+        valid[line] = 1
       }
 
       var start = 0, corrected = -1
       while start < lines {
-        if gains[start].min() >= 0.958 { start += 1; continue }
+        if gains[start].min() >= 0.975 { start += 1; continue }
         var end = start + 1
-        while end < lines && gains[end].min() < 0.958 { end += 1 }
-        if end - start <= max(3, step + step / 3) {
-          // Include nearby fringes from sharpening and JPEG compression.
+        while end < lines && gains[end].min() < 0.975 { end += 1 }
+        if end - start <= max(3, step * 3) {
+          // Include fringes from sharpening and JPEG compression only
+          // where paper samples also supported that part of the profile.
           let first = max(start - 3, corrected + 1)
           corrected = min(end + 2, lines - 1)
-          for line in first...corrected {
+          for line in first...corrected where valid[line] != 0 {
             let gain = cutoutClamp(gains[line], 0.45, 1.08)
             for i in 0..<length {
               let j = pixel(line, i)
-              rgb[j] = cutoutClamp(rgb[j] / gain, 0, 255)
-              let penalty = (line >= start && line < end) ? 7 : 2
+              paper[j] = cutoutClamp(paper[j] * gain, 30, 255)
+              let penalty = (line >= start && line < end) ? 5 : 1
               uncertainty[j] = max(uncertainty[j], UInt8(penalty))
             }
           }
@@ -528,6 +559,232 @@ private struct CutoutGrid {
       }
     }
     return true
+  }
+
+  private func bandMedian(_ values: inout [SIMD3<Float>]) -> SIMD3<Float> {
+    var result = SIMD3<Float>.zero
+    for c in 0..<3 {
+      values.sort { $0[c] < $1[c] }
+      result[c] = values[values.count / 2][c]
+    }
+    return result
+  }
+
+  private struct FoldEnd {
+    let point: SIMD2<Float>
+    let side: Int
+    let loss: Float
+  }
+
+  private struct FoldLine {
+    let start: SIMD2<Float>
+    let tangent: SIMD2<Float>
+    let normal: SIMD2<Float>
+    let length: Float
+
+    init(_ start: SIMD2<Float>, _ end: SIMD2<Float>) {
+      let delta = end - start
+      self.start = start
+      length = max(1, hypot(delta.x, delta.y))
+      tangent = delta / length
+      normal = SIMD2(-tangent.y, tangent.x)
+    }
+  }
+
+  /// A fold leaves a narrow, approximately achromatic exposure profile that
+  /// continues to both edges of the paper. Use the ends to propose arbitrary
+  /// orientations, then verify the profile in widely spaced paper samples.
+  func correctFolds(_ rgb: [SIMD3<Float>], paper: inout [SIMD3<Float>], step: Int,
+                    uncertainty: inout [UInt8], ticket: CutoutTicket) -> Bool {
+    var ends: [FoldEnd] = []
+    for side in 0..<4 {
+      let vertical = side >= 2
+      let length = vertical ? height : width
+      let high = side.isMultiple(of: 2) ? 0 : (vertical ? width - 1 : height - 1)
+      func point(_ i: Int, _ inset: Int) -> SIMD2<Float> {
+        let across = high == 0 ? inset : high - inset
+        return vertical ? SIMD2(Float(across), Float(i)) : SIMD2(Float(i), Float(across))
+      }
+      var losses = [Float](repeating: 0, count: length)
+      for i in 0..<length {
+        var total: Float = 0
+        for di in -1...1 {
+          for inset in 1...3 { total += neutralLoss(point(i + di, inset), rgb: rgb, paper: paper) }
+        }
+        losses[i] = total / 9
+      }
+      var i = 3
+      while i < length - 3 {
+        if losses[i] < 0.026 { i += 1; continue }
+        let begin = i
+        var peak = i
+        while i < length - 3 && losses[i] >= 0.026 {
+          if losses[i] > losses[peak] { peak = i }
+          i += 1
+        }
+        if losses[peak] >= 0.039 && i - begin <= step * 5 {
+          ends.append(FoldEnd(point: point(peak, 2), side: side, loss: losses[peak]))
+        }
+      }
+      cutoutWipe(&losses)
+    }
+
+    // One sheet can have several folds. Stronger proposals are fitted first;
+    // an already fitted fold loses its support in the residual.
+    ends.sort { $0.loss > $1.loss }
+    var fitted: [FoldLine] = []
+    for (i, a) in ends.enumerated() {
+      if ticket.isCancelled { return false }
+      for b in ends.dropFirst(i + 1) where a.side != b.side && abs(a.loss - b.loss) < 0.13 {
+        let line = FoldLine(a.point, b.point)
+        guard line.length >= Float(min(width, height)) * 0.68,
+              !fitted.contains(where: { cutoutNearLine(line, $0) }),
+              let refined = refineFold(line, rgb: rgb, paper: paper)
+        else { continue }
+        if applyFold(refined, rgb: rgb, paper: &paper, step: step, uncertainty: &uncertainty, ticket: ticket) {
+          fitted.append(refined)
+        }
+      }
+    }
+    return !ticket.isCancelled
+  }
+
+  private func neutralLoss(_ point: SIMD2<Float>, rgb: [SIMD3<Float>], paper: [SIMD3<Float>]) -> Float {
+    let i = index(Int(point.x.rounded()), Int(point.y.rounded()))
+    let ratio = rgb[i] / paper[i]
+    guard ratio.min() > 0.46, ratio.max() - ratio.min() < 0.08 else { return 0 }
+    return max(0, 1 - ratio.sum() / 3)
+  }
+
+  private func cutoutNearLine(_ a: FoldLine, _ b: FoldLine) -> Bool {
+    abs((a.tangent * b.tangent).sum()) > 0.998
+      && abs(((a.start - b.start) * b.normal).sum()) < 13
+  }
+
+  private func refineFold(_ line: FoldLine, rgb: [SIMD3<Float>], paper: [SIMD3<Float>]) -> FoldLine? {
+    var offsets = [SIMD2<Float>]()
+    defer { cutoutWipe(&offsets) }
+    var sectors: UInt8 = 0
+    for station in 1..<35 {
+      let t = Float(station) / 35
+      let center = line.start + line.tangent * (t * line.length)
+      var peak: Float = 0
+      var offset: Float = 0
+      for d in -6...6 {
+        let at = center + line.normal * Float(d)
+        let loss = (neutralLoss(at - line.normal, rgb: rgb, paper: paper)
+          + 2 * neutralLoss(at, rgb: rgb, paper: paper)
+          + neutralLoss(at + line.normal, rgb: rgb, paper: paper)) / 4
+        if loss > peak { peak = loss; offset = Float(d) }
+      }
+      if peak > 0.036 {
+        sectors |= 1 << (station / 7)
+        offsets.append(SIMD2(t, offset))
+      }
+    }
+    guard offsets.count >= 24, sectors.nonzeroBitCount == 5 else { return nil }
+    func lineFit() -> (Float, Float) {
+      let average = offsets.reduce(.zero, +) / Float(offsets.count)
+      var covariance: Float = 0, variance: Float = 0
+      for p in offsets {
+        let delta = p - average
+        covariance += delta.x * delta.y
+        variance += delta.x * delta.x
+      }
+      let slope = covariance / max(0.001, variance)
+      return (average.y - average.x * slope, slope)
+    }
+    let (a, b) = lineFit()
+    offsets.removeAll { abs($0.y - a - b * $0.x) > 3.2 }
+    guard offsets.count >= 20 else { return nil }
+    let (start, change) = lineFit()
+    let end = line.start + line.tangent * line.length
+    return FoldLine(line.start + line.normal * start, end + line.normal * (start + change))
+  }
+
+  private func applyFold(_ line: FoldLine, rgb: [SIMD3<Float>], paper: inout [SIMD3<Float>], step: Int,
+                         uncertainty: inout [UInt8], ticket: CutoutTicket) -> Bool {
+    // Accumulate actual raster samples at subpixel offsets. Rectifying by
+    // sampling a bilinear image would blur the narrow dark crease again.
+    let span = max(14, step * 3)
+    let bins = 4 * span + 1
+    let radius = 2 * span
+    var values = [[Float]](repeating: [], count: bins)
+    defer { for i in values.indices { cutoutWipe(&values[i]) } }
+    for y in 0..<height {
+      if ticket.isCancelled { return false }
+      withFoldRow(line, y: y, radius: Float(span)) { x, d in
+        let i = y * width + x
+        let ratio = rgb[i] / paper[i]
+        if ratio.min() > 0.46 && ratio.max() - ratio.min() < 0.075 {
+          values[min(bins - 1, max(0, Int((d * 2).rounded()) + radius))].append(ratio.sum() / 3)
+        }
+      }
+    }
+    var profile = [Float](repeating: 1, count: bins)
+    var observed = [UInt8](repeating: 0, count: bins)
+    defer {
+      cutoutWipe(&profile)
+      cutoutWipe(&observed)
+    }
+    let enough = max(9, Int(line.length) / 10)
+    for i in profile.indices where values[i].count >= enough {
+      values[i].sort()
+      // Exclude dark ink and keep the upper half of the paper population.
+      // A light crease remains coherent over more than half the chord.
+      let provisional = values[i][values[i].count / 2]
+      let low = values[i].firstIndex { $0 >= provisional - 0.028 } ?? 0
+      let high = values[i].firstIndex { $0 > provisional + 0.028 } ?? values[i].count
+      if high - low >= enough {
+        profile[i] = values[i][(low + high) / 2]
+        observed[i] = 1
+      }
+    }
+    // At some raster angles, notably a diagonal, no pixel centers land
+    // in alternate bins. Join only nearby observations across those gaps.
+    var previous: Int?
+    for i in observed.indices where observed[i] != 0 {
+      if let j = previous, i - j > 1, i - j <= 4 {
+        for k in (j + 1)..<i {
+          let weight = Float(k - j) / Float(i - j)
+          profile[k] = profile[j] * (1 - weight) + profile[i] * weight
+        }
+      }
+      previous = i
+    }
+    let central = profile[(radius - 8)...(radius + 8)].min() ?? 1
+    guard central < 0.966 else { return false }
+    let baseline = (profile[1] + profile[bins - 2]) / 2
+    for y in 0..<height {
+      if ticket.isCancelled { return false }
+      withFoldRow(line, y: y, radius: Float(span - 1)) { x, d in
+        let at = d * 2 + Float(radius)
+        let lower = Int(at)
+        let f = at - Float(lower)
+        let gain = (profile[lower] * (1 - f) + profile[lower + 1] * f) / max(0.94, baseline)
+        guard abs(gain - 1) > 0.013 else { return }
+        let i = y * width + x
+        paper[i] = cutoutClamp(paper[i] * min(1.06, max(0.45, gain)), 30, 255)
+        let penalty: UInt8 = gain < 0.96 ? (abs(d) <= 3 ? 8 : 5) : 2
+        uncertainty[i] = max(uncertainty[i], penalty)
+      }
+    }
+    return true
+  }
+
+  private func withFoldRow(_ line: FoldLine, y: Int, radius: Float, _ visit: (Int, Float) -> Void) {
+    let origin = (Float(y) - line.start.y) * line.normal.y - line.start.x * line.normal.x
+    if abs(line.normal.x) < 0.001 {
+      if abs(origin) <= radius { for x in 0..<width { visit(x, origin) } }
+    } else {
+      let a = (-radius - origin) / line.normal.x
+      let b = (radius - origin) / line.normal.x
+      let lower = max(0, Int(ceil(min(a, b))))
+      let upper = min(width - 1, Int(floor(max(a, b))))
+      if lower <= upper {
+        for x in lower...upper { visit(x, origin + Float(x) * line.normal.x) }
+      }
+    }
   }
 
   private struct Thresholds {
@@ -553,7 +810,8 @@ private struct CutoutGrid {
   /// turning uncorrelated noise into a positive paper residual.
   func findInk(_ rgb: [SIMD3<Float>], paper: [SIMD3<Float>], samples: [UInt8],
                rulePenalty: [UInt8], level: Int, evidence: inout [SIMD3<Float>],
-               candidate: inout [UInt8], ink: inout [UInt8], queue: inout [Int], ticket: CutoutTicket) -> Int? {
+               candidate: inout [UInt8], ink: inout [UInt8], pencil: inout [UInt8],
+               queue: inout [Int], ticket: CutoutTicket) -> Int? {
     for i in rgb.indices { evidence[i] = cutoutResidual(paper[i] - rgb[i]) }
     let detail = level
     let level = Thresholds.levels[level]
@@ -641,17 +899,34 @@ private struct CutoutGrid {
       cutoutWipe(&dotSize)
       cutoutWipe(&dotPixels)
     }
+    let cell = max(6, scale / 54)
+    let tiles = CutoutGrid(width: (width + cell - 1) / cell, height: (height + cell - 1) / cell)
+    func tile(_ pixel: Int) -> Int { (pixel / width / cell) * tiles.width + pixel % width / cell }
+    var anchors = [UInt8](repeating: 0, count: tiles.width * tiles.height)
+    var pale = anchors
+    defer {
+      cutoutWipe(&anchors)
+      cutoutWipe(&pale)
+    }
+    var fragments: [Int] = []
+    var fragmentSizes: [Int] = []
+    defer {
+      cutoutWipe(&fragments)
+      cutoutWipe(&fragmentSizes)
+    }
     var foreground = 0
     for i in candidate.indices where candidate[i] != 0 {
       let seeds = collect(from: i, mask: &candidate, queue: &queue, diagonal: true, ticket: ticket)
       if ticket.isCancelled { return nil }
       guard queue.count >= minArea, seeds >= max(2, minArea / 3), !borderSliver(queue) else { continue }
       let compact = queue.count <= max(12, minArea * 7) && compactDot(queue, scale: scale)
+      var solidDot = false
       if compact {
         // Measure the speck itself, excluding weak pixels in its halo.
         let floor = max(11, noise.x * 2.1)
         let core = queue.count(where: { (paper[$0] - rgb[$0]).max() >= floor })
         guard core >= max(3, minArea - 1) else { continue }
+        solidDot = core > minArea
         // Printed dot grids repeat dozens of matching compact marks. Keep
         // an isolated dot, even when several such dots belong to the art.
         let sum = queue.reduce(into: SIMD2<Int>.zero) { point, at in
@@ -664,10 +939,76 @@ private struct CutoutGrid {
       let paleStreak = !compact && queue.count >= max(8, scale / 42)
         && queue.count(where: { cutoutStrength(evidence[$0]) >= 48 }) * 7 < queue.count
       foreground += queue.count
-      for pixel in queue { ink[pixel] = paleStreak ? 2 : 1 }
+      var vivid = 0, coherent = 0, sustained = 0, band = 0
+      for pixel in queue {
+        ink[pixel] = paleStreak ? 2 : 1
+        if rulePenalty[pixel] >= 2 { band += 1 }
+        if cutoutStrength(box[pixel]) > max(8, cutoutMagnitude(boxNoise) * 3.9) { coherent += 1 }
+        if cutoutStrength(box[pixel]) > max(7, boxNoise.x * 2) { sustained += 1 }
+        if cutoutStrength(evidence[pixel]) >= 78 { vivid += 1 }
+      }
+      if paleStreak {
+        let radius = max(2, scale / 160)
+        let wide = queue.count { pixel in
+          let x = pixel % width, y = pixel / width
+          return ink[index(x - radius, y)] == 2 && ink[index(x + radius, y)] == 2
+            && ink[index(x, y - radius)] == 2 && ink[index(x, y + radius)] == 2
+        }
+        if wide * 5 < queue.count {
+          for pixel in queue { pencil[pixel] = 1 }
+        }
+      }
+      // A sizable, coherent mark can establish bounds on its own, including
+      // a pale pencil name. Keep little remote dots when they are visibly
+      // stronger than fibers and sensor noise.
+      let nearBand = band * 3 >= queue.count
+      let substantial = !compact && queue.count >= max(24, scale / 11)
+        && coherent * 2 >= queue.count && !nearBand
+      if substantial || vivid * 3 >= queue.count {
+        for pixel in queue { anchors[tile(pixel)] = 1 }
+      } else if !solidDot {
+        fragments.append(contentsOf: queue)
+        fragmentSizes.append(queue.count)
+        if !nearBand && queue.count >= max(5, scale / 105) && sustained * 4 >= queue.count {
+          for pixel in queue { pale[tile(pixel)] = 1 }
+        }
+      }
     }
 
     foreground -= clearPrintedDots(dots, sizes: dotSize, pixels: dotPixels, scale: scale, ink: &ink)
+    // Adjacent faint fragments can form a pencil name. Recognize their
+    // shared extent before pruning isolated fibers well outside the artwork.
+    for i in pale.indices where pale[i] != 0 {
+      _ = tiles.collect(from: i, mask: &pale, queue: &queue, diagonal: true, ticket: ticket)
+      if ticket.isCancelled { return nil }
+      let xs = queue.map { $0 % tiles.width }
+      let ys = queue.map { $0 / tiles.width }
+      let span = max((xs.max() ?? 0) - (xs.min() ?? 0), (ys.max() ?? 0) - (ys.min() ?? 0))
+      if queue.count >= 5 && span >= 4 {
+        for tile in queue { anchors[tile] = 1 }
+      }
+    }
+    if anchors.contains(1) {
+      var start = 0
+      for size in fragmentSizes {
+        let part = fragments[start..<(start + size)]
+        defer { start += size }
+        let nearArt = part.contains { pixel in
+          let i = tile(pixel)
+          let x = i % tiles.width, y = i / tiles.width
+          return (-1...1).contains { dy in
+            (-1...1).contains { dx in anchors[tiles.index(x + dx, y + dy)] != 0 }
+          }
+        }
+        if !nearArt {
+          for pixel in part where ink[pixel] != 0 {
+            ink[pixel] = 0
+            pencil[pixel] = 0
+            foreground -= 1
+          }
+        }
+      }
+    }
 
     // Recover short gaps and antialiasing only next to accepted strokes.
     for y in 0..<height {
@@ -691,14 +1032,58 @@ private struct CutoutGrid {
         }
         if surrounded || bridged || recoverEdge || (support[i] != 0 && close) {
           candidate[i] = 1
+          if (-1...1).contains(where: { dy in
+            (-1...1).contains { dx in pencil[index(x + dx, y + dy)] == 1 && ink[index(x + dx, y + dy)] != 0 }
+          }) {
+            pencil[i] = 2
+          }
         }
       }
     }
     for i in candidate.indices {
       if candidate[i] != 0 { foreground += 1 }
-      if ink[i] != 0 || candidate[i] != 0 { ink[i] = 1 }
+      if ink[i] != 0 || candidate[i] != 0 { ink[i] = 1 } else { pencil[i] = 0 }
     }
     return foreground
+  }
+
+  /// A small average inside a continuous fill suppresses sensor grain.
+  /// Differences across the mark boundary or between pigments stay intact.
+  func fillColor(at i: Int, rgb: [SIMD3<Float>], paper: [SIMD3<Float>], ink: [UInt8]) -> SIMD3<Float> {
+    let color = cutoutTone(rgb[i], paper: paper[i])
+    let x = i % width, y = i / width
+    var sum = SIMD3<Float>.zero
+    for (dx, dy) in Self.directions {
+      let j = index(x + dx, y + dy)
+      guard ink[j] == 1 else { return color }
+      let neighbor = cutoutTone(rgb[j], paper: paper[j])
+      guard cutoutMagnitude(neighbor - color) <= 18 else { return color }
+      sum += neighbor
+    }
+    return color * 0.45 + sum * 0.1375
+  }
+
+  /// A pencil fringe is a mixture of pigment and paper. Carry the pigment
+  /// from the adjacent stroke into the matte instead of showing white crumbs.
+  func pencilColor(at i: Int, rgb: [SIMD3<Float>], paper: [SIMD3<Float>], pencil: [UInt8],
+                   evidence: [SIMD3<Float>]) -> SIMD3<Float> {
+    let pixel = cutoutTone(rgb[i], paper: paper[i])
+    let x = i % width, y = i / width
+    let strength = cutoutStrength(evidence[i])
+    var core = pixel, weight: Float = 0
+    for dy in -2...2 {
+      for dx in -2...2 {
+        let j = index(x + dx, y + dy)
+        guard pencil[j] == 1 else { continue }
+        let w = max(0, cutoutStrength(evidence[j]) - strength) / Float(1 + dx * dx + dy * dy)
+        core += w * cutoutTone(rgb[j], paper: paper[j])
+        weight += w
+      }
+    }
+    let matte = pixel * 0.25 + core * (0.75 / (weight + 1))
+    // A constant gain for thin strokes preserves the ordering of tones and
+    // the balance between channels. Strong coloured fills bypass this matte.
+    return matte * 0.82
   }
 
   /// Median absolute deviations of the residuals measure both sensor grain
