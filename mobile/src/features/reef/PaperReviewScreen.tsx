@@ -12,7 +12,7 @@ import type { PaperReviewPart } from '../../../modules/tracebuddy-ar/src/TraceBu
 import type { GrownUpQuestion } from '../../../../shared/approvalItem'
 import { PostcardSpaceError, readPostcard, ReefSceneKeptError } from '../../data/reefPostcardRecord'
 import { currentLocalWork, onLocalClear } from '../../data/localClearAdmission'
-import { changeReefPostcard, openPostcardSlot, postcardSlotForSource, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
+import { changeReefPostcard, keptReef, openPostcardSlot, postcardSlotForSource, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
 import type { ReefSlot, ReefSource } from '../../data/reefScene'
 import type { Scene } from '../../data/reefSceneRecord'
 import { reefPaperEnabled } from '../../devKit'
@@ -394,13 +394,17 @@ export default function PaperReviewScreen() {
               onReviewState={report} />
           </View>
         )
-        if (state.step === 'approved' && (state.failed === 'newer-reef' || state.failed === 'unreadable-reef')) {
+        // A reef this build never writes over, found on saving (no pointer) or on reading it (#248).
+        const kept = state.step !== 'approved' ? undefined
+          : state.failed === 'newer-reef' || state.failed === 'unreadable-reef' ? state.failed
+            : scene && keptReef(scene) ? scene.newer ? 'newer-reef' : 'unreadable-reef' : undefined
+        if (kept) {
           // Trying again would meet the same reef (#248), so this offers one way out.
           return <>
             <Text variant="heading" accessibilityRole="header">The reef can’t take this postcard</Text>
-            <Text accessibilityLiveRegion="polite">{state.failed === 'newer-reef'
+            <Text accessibilityLiveRegion="polite">{kept === 'newer-reef'
               ? 'This device has reef pictures from a newer version of TraceBuddy. Update TraceBuddy to add this one to the reef.'
-              : 'This device has reef pictures TraceBuddy can’t open, so this one can’t join the reef. Clear all local work in Grown-ups removes them.'}</Text>
+              : 'The reef’s saved pictures can’t be read on this device. A grown-up can remove them with Clear all local work in Grown-ups.'}</Text>
             <Text tone="muted">{source.current ? 'Your drawing is still in My drawings.' : 'This photo won’t be kept.'}</Text>
             <Button label="Done" target="adult" onPress={() => flow?.cancel()} />
           </>

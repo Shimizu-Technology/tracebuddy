@@ -6,7 +6,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { blankPictureId } from '../../data/blankPage'
 import { readDrawing } from '../../data/drawingLibrary'
 import { isRecordReadError, libraryClearCount } from '../../data/previousWork'
-import { changeReefPostcard, matchesReefSource, readReefFriend, readReefScene, reefSlotIndexes, reefSource, sameReefFriend, sameReefPaper, sameReefSlots, saveReefNotices, saveReefSlot } from '../../data/reefScene'
+import { changeReefPostcard, matchesReefSource, readReefFriend, readReefScene, reefSlotIndexes, reefSource, sameReefFriend, sameReefPaper, sameReefSlots, saveReefNotices, saveReefSlot, slotPostcard } from '../../data/reefScene'
 import type { ReefFriend, ReefSlot, ReefSlots } from '../../data/reefScene'
 import type { ReefPaper, ReefPostcard } from '../../data/reefPostcardRecord'
 import type { Scene } from '../../data/reefSceneRecord'
@@ -159,6 +159,12 @@ export default function ReefScreen() {
         }
         const { drawing, unknown } = friends[slot]
         occupied[slot] = Boolean(drawing) || unknown
+        // A postcard whose drawing is gone or hidden keeps its place until a grown-up removes it (#248, invariant B): the place
+        // isn't free for a send, and nothing is noted.
+        if (!occupied[slot] && friend.postcard) {
+          occupied[slot] = true
+          continue
+        }
         if (!occupied[slot]) {
           if (friend.noticed !== 'deleted') {
             hydrated[slot] = { ...friend, noticed: 'deleted' }
@@ -253,7 +259,8 @@ export default function ReefScreen() {
       const consent = approval && approval.proposal.action.kind === action.kind
         && sameReefSlots(approval.proposal.expected, expected)
         && sameReefPaper(approval.proposal.paper, paper)
-        && (!paper?.postcards[approval.slot] || approval.adult?.())
+        // Replacing any postcard needs the grown-up's approval (#248, invariant B). An update keeps its drawing's own postcard.
+        && (action.kind === 'update' || !slotPostcard({ slots: expected, paper }, approval.slot) || approval.adult?.())
         && JSON.stringify(approval.proposal.appearance) === JSON.stringify(appearance)
         && (action.kind === 'swap' || approval.slot === action.slot)
       const target = consent ? approval.slot : action.kind === 'send' && !appearance.needsPreview && !approval ? action.slot : undefined
@@ -398,7 +405,7 @@ export default function ReefScreen() {
                     <ReefArtwork appearance={proposal.appearance} side={layout.artworkSide} />
                   </View>
                   {proposal.action.kind === 'swap' ? reefSlotIndexes.map((slot) => (
-                    proposal.paper?.postcards[slot] ? <ReefAdultAction key={slot}
+                    slotPostcard({ slots: proposal.expected, paper: proposal.paper }, slot) ? <ReefAdultAction key={slot}
                       label={slot === 0 ? 'Swap the first postcard' : 'Swap the second postcard'}
                       detail="The old postcard will go to Recently Deleted." onConfirm={(current) => approve(proposal, slot, current)} />
                     : <Button key={slot} label={swapLabels[slot]} variant="secondary" onPress={() => approve(proposal, slot)} />

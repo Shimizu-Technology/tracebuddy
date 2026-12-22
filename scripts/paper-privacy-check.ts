@@ -101,7 +101,12 @@ const diskApis = [
     assert.ok(sweep.includes(`"${left}"`), `the startup sweep removes ${left}`)
   }
   const storage = read('mobile/src/data/nativeStorage.ts')
-  assert.match(storage, /async sweep\(\) \{\s+await paperReviewModule\?\.sweepPostcards\?\.\(\)/, 'the reef storage runs the postcard sweep')
+  assert.match(storage, /sweep: sweepPostcardFiles,/, 'the reef storage runs the postcard sweep')
+  // #248 invariant C: JS validates the scene and hands native its exact bytes and the postcards to keep.
+  const sweepFiles = body(storage, 'async function sweepPostcardFiles(')
+  assert.match(sweepFiles, /if \(found\.state !== 'readable'\) return/, 'a scene JS can’t fully read is never swept')
+  assert.match(sweepFiles, /sweepPostcards\(found\.raw, referencedPostcards\(found\.scene\)/, 'native gets the validated bytes and the keep set')
+  assert.doesNotMatch(sweep, /references\(|load\(in:|JSONDecoder/, 'the native sweep never reads the scene to decide a deletion')
   title('a postcard being saved is excluded from device backups and swept at the next launch if the save was cut short')
 }
 

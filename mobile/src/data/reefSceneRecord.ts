@@ -2,7 +2,7 @@ import { savedTime } from '../../practiceStorageModel'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { lessonArchiveParts } from './lessonAttempts'
 import { digestReplayPayload } from './libraryReplay'
-import { postcardSceneVersion, PostcardSpaceError, readPostcard, readReefPaper } from './reefPostcardRecord'
+import { postcardSceneVersion, PostcardSpaceError, readPostcard, readReefPaper, releasePostcard } from './reefPostcardRecord'
 import type { ReefPaper, ReefPostcard } from './reefPostcardRecord'
 import { maxReefRecordLength, readReefSnapshot } from './reefSnapshot'
 import type { ReefSnapshot } from './reefSnapshot'
@@ -15,8 +15,20 @@ export type ReefSlots<T = ReefFriend> = readonly [T | null, T | null]
 export const reefSlotIndexes = [0, 1] as const
 export type ReefSlot = typeof reefSlotIndexes[number]
 
-/** `damagedRecovery`: recovery keys whose Recently Deleted copy can't be read (read only, never saved). */
-export type Scene = { slots: ReefSlots; unreadable?: true; newer?: true; paper?: ReefPaper; damagedRecovery?: readonly string[] }
+/**
+ * `newer`: from a later TraceBuddy. `damaged`: a postcard scene or pending removal this build can't read (#248). This build
+ * never replaces either. Read only, never saved: `damagedRecovery`, recovery keys whose Recently Deleted copy can't be read,
+ * and `orphanedRecovery`, keys of postcard-carrying friends whose drawing is gone from Recently Deleted and My drawings.
+ */
+export type Scene = {
+  slots: ReefSlots; unreadable?: true; newer?: true; damaged?: true; paper?: ReefPaper
+  damagedRecovery?: readonly string[]; orphanedRecovery?: readonly string[]
+}
+
+/** A scene this build must never write over: only Clear all removes it (#248). */
+export function keptReef(scene: Scene) {
+  return Boolean(scene.newer || scene.damaged)
+}
 export const emptySlots = [null, null] as const
 const snapshotVersion = 2
 const recoveryVersion = 3
@@ -110,9 +122,37 @@ export function parseScene(raw: string | null): Scene {
     }
     return { ...(paper && { paper }), slots: [first, first && second && !first.recoveryKey && !second.recoveryKey && sameReefDrawing(first, second) ? null : second] }
   } catch {
-    // A damaged postcard or pending removal record must never be replaced by an empty scene.
-    return { slots: emptySlots, unreadable: true, ...((version === postcardSceneVersion || version === removalVersion) && { newer: true }) }
+    // A damaged postcard or pending removal record must never be replaced by an empty scene. It isn't newer (#248).
+    return { slots: emptySlots, unreadable: true, ...((version === postcardSceneVersion || version === removalVersion) && { damaged: true }) }
   }
+}
+
+/** Every postcard a readable scene names: in a reef place, beside a drawing, or in Recently Deleted. */
+export function referencedPostcards(scene: Pick<Scene, 'slots' | 'paper'>) {
+  return [...scene.paper?.postcards ?? [], ...scene.slots.map((friend) => friend?.postcard ?? null), ...scene.paper?.recovery ?? []]
+    .flatMap((card) => card ? [card] : [])
+}
+
+/** The postcard a reef place holds, standalone or beside its drawing, shown or hidden (#248). */
+export function slotPostcard(scene: Pick<Scene, 'slots' | 'paper'>, slot: ReefSlot) {
+  return scene.paper?.postcards[slot] ?? scene.slots[slot]?.postcard ?? null
+}
+
+/**
+ * Invariant A (#248): a postcard leaves the scene only by a grown-up's removal or Clear all. A change that takes a drawing's
+ * place away keeps its postcard in Recently Deleted. Only finishing a tombstone (`removing`, a grown-up's removal for good
+ * recorded before its copy was unlinked) may take its postcard with it; a swap or restore never does.
+ */
+export function keepPostcards(previous: ReefSlots, next: ReefSlots, paper: ReefPaper | undefined, finishTombstones = true) {
+  const stays = new Set(next.flatMap((friend) => friend?.postcard ? [friend.postcard.id] : []))
+  let kept = paper
+  for (const friend of previous) {
+    const card = friend?.postcard
+    if (!card || (finishTombstones && friend.removing) || stays.has(card.id)) continue
+    if (!kept) throw new Error('A reef postcard would be lost')
+    kept = releasePostcard(kept, card)
+  }
+  return kept
 }
 
 /** Only damaged values from the old vector-only setting can be reset. */

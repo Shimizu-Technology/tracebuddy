@@ -22,9 +22,9 @@ import {
 import { createPracticeSessionId, drawingImageFolders, drawingImagePath, rebasePracticeImageUri } from './practiceSource'
 import { createPreviousWorkStorage } from './previousWork'
 import type { DeletedPhotoFiles } from './recentlyDeleted'
-import { PostcardSpaceError } from './reefPostcardRecord'
+import { postcardFileOwner, PostcardSpaceError } from './reefPostcardRecord'
 import { createReefScenePersistence, postcardRemovalPointer, postcardScenePointer } from './reefScenePersistence'
-import { isDamagedLegacyReef, parseScene } from './reefSceneRecord'
+import { isDamagedLegacyReef, parseScene, referencedPostcards } from './reefSceneRecord'
 import type { Scene } from './reefSceneRecord'
 import { localSettingKeys, pendingRestoreReceiptKey, reefSceneKey } from './storageKeys'
 import type { LocalSettingKey } from './storageKeys'
@@ -298,20 +298,28 @@ const reefSceneStorage = createReefScenePersistence(AsyncStorage, reefSceneKey, 
     if (result === 'full') throw new PostcardSpaceError()
     return result === 'saved'
   },
-  async sweep() {
-    await paperReviewModule?.sweepPostcards?.()
-  },
+  sweep: sweepPostcardFiles,
 })
 
-/** `<id>.png` and every `<id>.<anything>.png` (such as #245's `.cutout.png`) belong to postcard `<id>` (#248). */
-const postcardOwner = /^([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12})(?:\.[^/]+)?\.png$/
+/**
+ * Invariant C (#248): one validator decides. JS reads `scene.json` and validates it with parseScene, then tells native the
+ * exact bytes it validated and the postcards to keep. Native removes only files that match the strict postcard name of an ID
+ * outside that set, and nothing if the scene changed since. A scene this build can't fully read is never swept.
+ */
+async function sweepPostcardFiles() {
+  const found = await readPostcardSceneFile()
+  if (found.state !== 'readable') return
+  const native = paperReviewModule
+  if (!native?.sweepPostcards) throw new Error('Postcard storage is unavailable')
+  await native.sweepPostcards(found.raw, referencedPostcards(found.scene).map(({ id }) => id))
+}
 
 /**
  * What `scene.json` is, read raw (#248). 'kept': it was read and is newer than this build or damaged, so this build leaves
  * the folder to the TraceBuddy that wrote it (only Clear all removes it). 'unknown': the read itself failed, which a later
  * try can fix. Never writes.
  */
-async function readPostcardSceneFile(): Promise<{ state: 'absent' | 'kept' | 'unknown' } | { state: 'readable'; scene: Scene }> {
+async function readPostcardSceneFile(): Promise<{ state: 'absent' | 'kept' | 'unknown' } | { state: 'readable'; scene: Scene; raw: string }> {
   let raw: string | null
   try {
     raw = await existingPostcardScene()
@@ -320,7 +328,7 @@ async function readPostcardSceneFile(): Promise<{ state: 'absent' | 'kept' | 'un
   }
   if (raw === null) return { state: 'absent' }
   const scene = parseScene(raw)
-  return scene.unreadable ? { state: 'kept' } : { state: 'readable', scene }
+  return scene.unreadable ? { state: 'kept' } : { state: 'readable', scene, raw }
 }
 
 /**
@@ -360,11 +368,10 @@ async function postcardFilesLeft(folder: string, marker: string | null | undefin
     // A setting that isn't this build's pointer (a newer one, or a reef that started over without postcards) owns none of these.
     if (marker !== postcardScenePointer && marker !== postcardRemovalPointer) return 'kept'
     if (sceneFile.state !== 'readable') return 'kept'
-    const { slots, paper } = sceneFile.scene
-    const named = new Set([...paper?.postcards ?? [], ...paper?.recovery ?? [], ...slots.map((friend) => friend?.postcard)].map((card) => card?.id))
+    const named = new Set(referencedPostcards(sceneFile.scene).map(({ id }) => id))
     let unowned = false
     for (const name of pngs) {
-      const id = postcardOwner.exec(name)?.[1]
+      const id = postcardFileOwner(name)
       if (!id) unowned = true
       else if (!named.has(id)) return 'pending'
     }

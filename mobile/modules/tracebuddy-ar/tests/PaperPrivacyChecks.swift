@@ -75,7 +75,8 @@ enum PaperPrivacyChecks {
       // record names.
       let left = Set(try FileManager.default.contentsOfDirectory(atPath: folder.path))
       check(left.isDisjoint(with: [".staging", "scene.ready", "scene.pending", "postcard.pending"]), "\(name): no temporary file is left after the save")
-      try TraceBuddyPostcardFile.sweep(in: folder)
+      // As JS does (#248): the exact scene bytes it validated, and the postcard it names.
+      try TraceBuddyPostcardFile.sweep(in: folder, record: record, keeping: [card.reference.id])
       check(Set(try FileManager.default.contentsOfDirectory(atPath: folder.path)) == [card.reference.id + ".png", "scene.json"],
             "\(name): after the sweep the folder holds only this postcard and its record")
     }

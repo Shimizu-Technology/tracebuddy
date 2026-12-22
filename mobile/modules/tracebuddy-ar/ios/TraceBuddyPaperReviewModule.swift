@@ -91,8 +91,9 @@ public final class TraceBuddyPaperReviewModule: Module {
       return try TraceBuddyPostcardFile.postcardURL(reference, in: TraceBuddyPostcardFile.directory()).absoluteString
     }.runOnQueue(postcardQueue)
 
-    AsyncFunction("sweepPostcards") { () throws in
-      try TraceBuddyPostcardFile.sweep(in: TraceBuddyPostcardFile.directory())
+    // JS validates the scene and says what to keep (#248); native removes only what that leaves.
+    AsyncFunction("sweepPostcards") { (record: String, keep: [String]) throws in
+      try TraceBuddyPostcardFile.sweep(in: TraceBuddyPostcardFile.directory(), record: record, keeping: keep)
     }.runOnQueue(postcardQueue)
 
     AsyncFunction("writePostcardScene") { [weak self] (record: String, requestId: String?) throws -> String in

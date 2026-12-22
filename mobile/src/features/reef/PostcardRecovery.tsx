@@ -5,7 +5,7 @@ import { StyleSheet, View } from 'react-native'
 import { readDrawing } from '../../data/drawingLibrary'
 import { currentLocalWork, onLocalClear } from '../../data/localClearAdmission'
 import { postcardBlocked } from '../../data/paperQuarantine'
-import { changeReefPostcard, openPostcardSlot, postcardsOutsideReef, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
+import { changeReefPostcard, keptReef, openPostcardSlot, postcardsOutsideReef, readReefScene, reefSlotIndexes, reefSlotLabels, slotPostcard } from '../../data/reefScene'
 import type { PostcardOutsideReef } from '../../data/reefScene'
 import type { ReefSlot } from '../../data/reefScene'
 import type { Scene } from '../../data/reefSceneRecord'
@@ -86,7 +86,7 @@ export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: n
 
   if (!scene) return cleanupStatus
   // A newer or damaged scene, or files cleanup leaves alone: a retry can't change that, so only Clear all is offered (#248).
-  if (scene.newer || (scene.unreadable && cleanup === 'kept')) return <Text accessibilityLiveRegion="polite">{keptMessage}</Text>
+  if (keptReef(scene) || (scene.unreadable && cleanup === 'kept')) return <Text accessibilityLiveRegion="polite">{keptMessage}</Text>
   if (scene.unreadable) return <View style={styles.section}>
     <Text accessibilityLiveRegion="polite">Reef postcards couldn’t open.</Text>
     {/* One Try again: reading the reef again also checks cleanup again. */}
@@ -126,7 +126,7 @@ export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: n
             })}
           </>}
           {slot !== undefined && <ReefAdultAction key={slot} label="Restore postcard" disabled={busy}
-            detail={scene.paper?.postcards[slot] ? 'The old postcard will go to Recently Deleted.' : 'Bring this postcard back to the reef.'}
+            detail={slotPostcard(scene, slot) ? 'The old postcard will go to Recently Deleted.' : 'Bring this postcard back to the reef.'}
             onConfirm={(current) => void change(scene, slot, { kind: 'restore', id: card.id }, current)} />}
           <Button label="Cancel" target="adult" variant="quiet" onPress={() => select(undefined)} />
         </> : <>

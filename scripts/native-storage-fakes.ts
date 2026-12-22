@@ -106,6 +106,8 @@ export function nativeEnv(
     appState.currentState = next
     for (const listener of [...appStateListeners]) listener(next)
   }
+  /** Every native postcard sweep: the scene bytes JS validated and the IDs it kept (#248). */
+  const nativeSweeps: { record: string; keep: string[] }[] = []
   /** Every photo read, with how many bytes it returned. */
   const photoReads: { uri: string; bytes: number }[] = []
   // Photos are kept here as base64 text. JSON state/recovery sidecars and everything else are UTF-8 text.
@@ -273,19 +275,19 @@ export function nativeEnv(
         faults.beforeMutation?.(`published ${postcardFile}`)
         return 'saved'
       },
-      async sweepPostcards() {
+      // As TraceBuddyPostcardFile.sweep (#248, invariant C): it never reads the scene's contents. It removes only files named
+      // like a postcard's whose ID JS didn't keep, and nothing unless scene.json is exactly what JS validated.
+      async sweepPostcards(record: string, keep: string[]) {
+        nativeSweeps.push({ record, keep: [...keep] })
+        if (files.get(postcardFile) !== record || !keep.every((id) => reefPostcardRecord.postcardFileOwner(id + '.png') === id)) {
+          throw new Error('The postcard scene changed')
+        }
         await fileSystem.deleteAsync(postcardFolder + 'scene.pending', { idempotent: true })
         await fileSystem.deleteAsync(postcardFolder + 'postcard.pending', { idempotent: true })
-        const found = files.get(postcardFile)
-        if (!found) return
-        // As the native sweep: `<id>.png` and `<id>.<anything>.png` belong to `<id>`, kept only while the scene names it.
-        const named = postcardIds(found)
-        for (const uri of files.keys()) {
+        for (const uri of [...files.keys()]) {
           const name = uri.slice(postcardFolder.length)
-          const id = /^([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12})(?:\.|$)/.exec(name)?.[1]
-          if (uri.startsWith(postcardFolder) && !name.includes('/') && name.endsWith('.png') && id && !named.includes(id)) {
-            await fileSystem.deleteAsync(uri, { idempotent: true })
-          }
+          const id = uri.startsWith(postcardFolder) ? reefPostcardRecord.postcardFileOwner(name) : undefined
+          if (id && !keep.includes(id)) await fileSystem.deleteAsync(uri, { idempotent: true })
         }
       },
     } },
@@ -430,7 +432,7 @@ export function nativeEnv(
     return shown as SavedPracticeSession[]
   }
   const markers = () => [...files.keys()].filter((uri) => uri.startsWith(`${replayRoot}clear`))
-  return { kv, files, faults, log, cacheCalls, photoReads, native, nativeFileTransfers, backupModule, shared, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem, imageCleanup, drawingImageFiles, appState, setAppState }
+  return { kv, files, faults, log, cacheCalls, photoReads, nativeSweeps, native, nativeFileTransfers, backupModule, shared, lessons, library, galleryDrawings, markers, asyncStorage, fileSystem, imageCleanup, drawingImageFiles, appState, setAppState }
 }
 
 /** A valid v1 backup as the app writes it. */

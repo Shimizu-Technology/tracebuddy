@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 
 import { offerPaperEntry, takePaperEntry } from '../mobile/src/features/reef/paperEntry.ts'
 import * as postcardRecord from '../mobile/src/data/reefPostcardRecord.ts'
+import { keptReef } from '../mobile/src/data/reefSceneRecord.ts'
 import * as contract from '../mobile/src/features/reef/paperReviewContract.ts'
 import { PaperReviewFlow, defaultQuad, isDeliberate, paperEntryAllowed, paperHoldMs, returnsToPlay, validQuad } from '../mobile/src/features/reef/paperReviewModel.ts'
 import type {
@@ -812,8 +813,9 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
       paperReviewModule: { encodePostcard: async (id: string) => ({ id, checksum: 'a'.repeat(64) }) } },
     '../../data/reefPostcardRecord': postcardRecord,
     '../../data/localClearAdmission': { currentLocalWork: () => () => true, onLocalClear: () => () => undefined },
-    '../../data/reefScene': { readReefScene: async () => ({ slots: [null, null] }),
-      openPostcardSlot: () => 0, postcardSlotForSource: () => undefined,
+    // #248 round 6: at 1600 the reef reads back damaged through its pointer.
+    '../../data/reefScene': { readReefScene: async () => width === 1600 ? { slots: [null, null], unreadable: true, damaged: true } : { slots: [null, null] },
+      keptReef, openPostcardSlot: () => 0, postcardSlotForSource: () => undefined,
       changeReefPostcard: async (_expected, _slot, _action, current) => {
         if (width === 390) throw new postcardRecord.PostcardSpaceError()
         // #248 round 5: the reef holds a scene from a newer TraceBuddy, which no retry can change.
@@ -935,6 +937,23 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
   await answer(tree)
   await settle()
   tree = render()
+  if (width === 1600) {
+    // A damaged reef gets its own honest copy, not the newer-version one, with a single Done and no hold to keep it.
+    await settle()
+    tree = render()
+    assert.match(text(tree), /The reef’s saved pictures can’t be read on this device\. A grown-up can remove them with Clear all local work in Grown-ups\./,
+      'a damaged reef says so')
+    assert.doesNotMatch(text(tree), /newer version|Update TraceBuddy/, 'and doesn’t send the grown-up to update')
+    assert.deepEqual(find(tree, 'Button').map((button) => button.props.label), ['Done'], 'one way out, no Try again')
+    assert.equal(find(tree, 'PaperHold').length, 0)
+    assert.equal(kept, 0)
+    press(tree, 'Done')
+    await settle()
+    assert.equal(port.current, null, 'Done ends the request')
+    runtime.unmount()
+    title('a damaged reef refuses a postcard honestly, with Done')
+    continue
+  }
   assert.match(text(tree), /Page checked/, 'the right answer confirms')
   assert.equal(port.current?.confirmed, 1)
   assert.ok(find(tree, 'ScrollView').length === 1)

@@ -183,25 +183,42 @@ enum TraceBuddyPostcardFile {
     return .saved
   }
 
-  /// Run after the surrounding operation can no longer undo its scene write,
-  /// or at startup. A failed read leaves all possibly owned files alone.
-  static func sweep(in directory: URL) throws {
+  /// Run after the surrounding operation can no longer undo its scene write, or at startup (#248, invariant C). JS validated
+  /// `record` and names the postcards to keep; this never reads the scene's contents to decide anything. If `scene.json` isn't
+  /// byte-for-byte what JS validated, nothing is removed. Only files named like a postcard's (`owner(of:)`) whose ID isn't
+  /// kept are removed, so a file this build doesn't own is left for Clear all.
+  static func sweep(in directory: URL, record: String, keeping keep: [String]) throws {
+    let scene = directory.appendingPathComponent("scene.json")
+    guard try size(scene) <= maxSceneBytes, try Data(contentsOf: scene) == Data(record.utf8),
+          keep.allSatisfy({ owner(of: $0 + ".png") == $0 }) else { throw missing }
     try removeIfPresent(directory.appendingPathComponent("scene.pending"))
     try removeIfPresent(directory.appendingPathComponent("postcard.pending"))
     try removeIfPresent(directory.appendingPathComponent(".staging", isDirectory: true))
     try removeIfPresent(directory.appendingPathComponent("scene.ready"))
-    let (_, refs) = try load(in: directory)
-    let kept = Set(refs.map(\.id))
-    // `<id>.png` and every `<id>.<anything>.png` (such as a cutout sidecar) belong to postcard `<id>` (#248).
-    for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) where url.pathExtension == "png" {
-      if let id = owner(of: url.lastPathComponent), !kept.contains(id) { try removeIfPresent(url) }
+    let kept = Set(keep)
+    for name in try FileManager.default.contentsOfDirectory(atPath: directory.path) {
+      if let id = owner(of: name), !kept.contains(id) { try removeIfPresent(directory.appendingPathComponent(name)) }
     }
   }
 
-  /// The postcard ID a file name belongs to: the canonical UUID before its first dot, or nil.
+  /// The postcard a file name belongs to, or nil (#248). The same rule as postcardFileOwner in reefPostcardRecord.ts:
+  /// `^<UUID>(\.[a-z0-9-]+)*\.png$` over ASCII bytes, where `<UUID>` is upper case as this app writes it.
   static func owner(of name: String) -> String? {
-    let id = String(name.prefix { $0 != "." })
-    return UUID(uuidString: id)?.uuidString == id ? id : nil
+    let bytes = Array(name.utf8)
+    let suffix = Array(".png".utf8)
+    guard bytes.count >= 36 + suffix.count, Array(bytes.suffix(suffix.count)) == suffix else { return nil }
+    for (index, byte) in bytes.prefix(36).enumerated() {
+      let ok = [8, 13, 18, 23].contains(index) ? byte == 45 : (48...57).contains(byte) || (65...70).contains(byte)
+      guard ok else { return nil }
+    }
+    let middle = bytes[36..<(bytes.count - suffix.count)]
+    if !middle.isEmpty {
+      guard middle.first == 46 else { return nil }
+      for segment in middle.dropFirst().split(separator: 46, omittingEmptySubsequences: false) {
+        guard !segment.isEmpty, segment.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }) else { return nil }
+      }
+    }
+    return String(decoding: bytes.prefix(36), as: UTF8.self)
   }
 
   private static func publish(_ stage: URL, to target: URL) throws {
