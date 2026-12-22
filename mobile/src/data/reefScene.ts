@@ -1,6 +1,6 @@
 import type { OperationGuard } from '../../practiceOperations'
 import type { SavedPracticeSession } from '../../practiceStorageModel'
-import { finishPostcardCleanupInQueue, postcardFilesLeftInQueue, previousWorkStorage, readLocalSetting, readLocalSettingInQueue, writeLocalSettingInQueue } from './nativeStorage'
+import { finishPostcardCleanupInQueue, previousWorkStorage, reefFilesOnDevice, readLocalSetting, readLocalSettingInQueue, writeLocalSettingInQueue } from './nativeStorage'
 import type { PostcardCleanup } from './nativeStorage'
 import { drawingSignature, isRecordReadError } from './previousWork'
 import { emptySlots, matchesReefSource, parseScene, reefSlotIndexes, resolveReefArchive, sameReefDrawing, serializeReefScene, sourceForReefDrawing } from './reefSceneRecord'
@@ -33,8 +33,10 @@ export async function readReefScene(): Promise<Scene> {
     if (!scene.slots.some((friend) => friend?.recoveryKey)) return scene
     return await previousWorkStorage.queuePreviousWorkWrite(async () => {
       try {
-        await previousWorkStorage.reconcileReefInQueue()
-        return parseScene(await readLocalSettingInQueue(reefSceneKey))
+        const { damaged } = await previousWorkStorage.reconcileReefInQueue()
+        const reconciled = parseScene(await readLocalSettingInQueue(reefSceneKey))
+        // A damaged recovery copy makes only its own slot unknown, not the whole reef (#248).
+        return damaged.length ? { ...reconciled, damagedRecovery: damaged } : reconciled
       } catch {
         return { ...parseScene(await readLocalSettingInQueue(reefSceneKey)), unreadable: true }
       }
@@ -98,7 +100,7 @@ export async function postcardsOutsideReef(scene: Scene, reefOn: boolean, readDr
     if (placed && !reefOn) found.push({ slot, card: placed, reason: 'reef-off' })
     const friend = scene.slots[slot]
     if (!friend?.postcard || friend.removing) continue
-    if (friend.recoveryKey) found.push({ slot, card: friend.postcard, reason: 'deleted' })
+    if (friend.recoveryKey) found.push({ slot, card: friend.postcard, reason: scene.damagedRecovery?.includes(friend.recoveryKey) ? 'unreadable' : 'deleted' })
     else if (!reefOn) found.push({ slot, card: friend.postcard, reason: 'reef-off' })
     else {
       const drawing = await readReefFriend(friend, readDrawing).catch(() => 'unreadable' as const)
@@ -111,16 +113,11 @@ export async function postcardsOutsideReef(scene: Scene, reefOn: boolean, readDr
 }
 
 /**
- * Whether this device holds reef postcards, whatever this build's flags (#248). That is what's on disk: postcards the scene
- * names, a newer scene, and any postcard file still in the folder, including one cleanup hasn't removed yet and one behind
- * a scene that can't be read. Grown-ups uses this for the backup note.
+ * Whether this device holds reef postcards, whatever this build's flags (#248), for Grown-ups' backup note. It reads only
+ * the reef folder: any PNG, or a scene this build can't read. Opening Grown-ups never reconciles, sweeps or writes.
  */
-export async function hasStoredPostcards() {
-  const scene = await readReefScene()
-  if (scene.newer) return true
-  if (!scene.unreadable && [...scene.paper?.postcards ?? [], ...scene.paper?.recovery ?? [],
-    ...scene.slots.map((friend) => friend?.postcard)].some(Boolean)) return true
-  return await previousWorkStorage.queuePreviousWorkWrite(postcardFilesLeftInQueue).catch(() => 'pending' as const) !== 'removed'
+export function hasStoredPostcards() {
+  return reefFilesOnDevice()
 }
 
 /** 'removed' only once no postcard file the scene stopped naming is left on the device (#248). */

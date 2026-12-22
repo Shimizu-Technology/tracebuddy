@@ -737,10 +737,10 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
   return {
     settle, keepWhile, recover, permanentlyRemove,
     removalRevision: () => removalRevision,
+    /** The newest copy of each readable drawing, and the keys of copies that can't be read (#248: the reef keeps those slots). */
     async recoveryItems() {
       const { items, unreadableKeys } = await readItems()
-      if (unreadableKeys.length > 0) throw new Error('A recovery copy could not be read')
-      return byDrawing(items).map(newestOf).map(({ key, session, deletedAt }) => ({ key, session, deletedAt }))
+      return { items: byDrawing(items).map(newestOf).map(({ key, session, deletedAt }) => ({ key, session, deletedAt })), unreadableKeys }
     },
     /** The drawing IDs held in Recently Deleted, without reading or checking photos. Rejects on temporary read failures; corrupt files can't name or restore an ID. */
     async reservedIds() {

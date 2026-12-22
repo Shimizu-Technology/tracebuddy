@@ -137,8 +137,17 @@ enum PostcardChecks {
     try encoded.write(to: revokedPath)
     let unrelated = folder.appendingPathComponent("unrelated.png")
     try Data("other data".utf8).write(to: unrelated)
+    // #248: `<id>.<anything>.png` (such as #245's cutout sidecar) belongs to `<id>`.
+    let sidecar = folder.appendingPathComponent(ref.id + ".cutout.png")
+    let orphan = UUID().uuidString
+    let orphanFiles = [orphan + ".png", orphan + ".cutout.png", orphan + ".later.thumb.png"].map { folder.appendingPathComponent($0) }
+    for url in [sidecar] + orphanFiles { try Data("sidecar".utf8).write(to: url) }
     try TraceBuddyPostcardFile.sweep(in: folder)
     check(FileManager.default.fileExists(atPath: unrelated.path), "sweep owns only UUID-named PNGs")
+    check(FileManager.default.fileExists(atPath: sidecar.path), "sweep keeps a referenced postcard's sidecar")
+    check(!orphanFiles.contains { FileManager.default.fileExists(atPath: $0.path) }, "sweep removes an unreferenced postcard with its sidecars")
+    check(TraceBuddyPostcardFile.owner(of: ref.id + ".cutout.png") == ref.id && TraceBuddyPostcardFile.owner(of: "unrelated.png") == nil
+      && TraceBuddyPostcardFile.owner(of: ref.id.lowercased() + ".png") == nil, "only a canonical UUID before the first dot owns a file")
     check(![pending, imagePending, revokedPath, staging, ready].contains { FileManager.default.fileExists(atPath: $0.path) }, "sweep interrupted writes")
     check(try TraceBuddyPostcardFile.read(in: folder) == json, "startup sweep leaves committed scene intact")
 
@@ -175,9 +184,11 @@ enum PostcardChecks {
           "a new import can carry a previously missing reference forward")
     check(try TraceBuddyPostcardFile.read(in: folder) == besideMissing, "publishing new art does not remove the missing card")
     try encoded.write(to: path)
+    try Data("sidecar".utf8).write(to: sidecar)
     check(try TraceBuddyPostcardFile.write(scene(nil), in: folder) == .saved, "erase removes the reference first")
     try TraceBuddyPostcardFile.sweep(in: folder)
     check(!FileManager.default.fileExists(atPath: path.path), "permanent removal reclaims the PNG")
+    check(!FileManager.default.fileExists(atPath: sidecar.path), "and its sidecar")
 
     let vectorRemoval = """
     {"version":6,"slots":[{"recoveryKey":"kept.json","removing":true,"friend":{}},null]}

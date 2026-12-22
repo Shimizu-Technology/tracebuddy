@@ -85,8 +85,13 @@ export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: n
     : null
 
   if (!scene) return cleanupStatus
+  // A newer or damaged scene, or files cleanup leaves alone: a retry can't change that, so only Clear all is offered (#248).
+  if (scene.newer || (scene.unreadable && cleanup === 'kept')) return <Text accessibilityLiveRegion="polite">{keptMessage}</Text>
   if (scene.unreadable) return <View style={styles.section}>
     <Text accessibilityLiveRegion="polite">Reef postcards couldn’t open.</Text>
+    {/* One Try again: reading the reef again also checks cleanup again. */}
+    {cleanup === 'removing' && <Text accessibilityLiveRegion="polite">Removing…</Text>}
+    {cleanup === 'pending' && <Text accessibilityLiveRegion="polite">A postcard is still on this device.</Text>}
     <Button label="Try again" target="adult" variant="secondary" onPress={() => setAttempt((value) => value + 1)} />
   </View>
   if (!scene.paper?.recovery.length && !outside.length && !error) return cleanupStatus

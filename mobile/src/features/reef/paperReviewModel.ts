@@ -67,7 +67,7 @@ export type PaperReviewState =
   | (Photo & { step: 'review'; confirming: boolean; reports: readonly PaperViewReport[]; preview: string | null; failed: boolean; recheck: Recheck | null; armed: number })
   /** The crop is confirmed. #129 continues from here with the postcard or cutout and its own final confirmation. */
   | (Photo & { step: 'approved'; cropPreview: string; shown: boolean; armed: number; selected: boolean;
-      recheck: Recheck | null; saving: boolean; failed: false | 'failed' | 'full' })
+      recheck: Recheck | null; saving: boolean; failed: false | 'failed' | 'full' | KeptReef })
   | { step: 'ended'; reason: PaperEnd }
 
 export type PaperAccess = 'granted' | 'denied' | 'revoked'
@@ -121,7 +121,9 @@ export function validQuad(quad: readonly Point[]): quad is Quad {
   return area >= 0.04 && shortest >= 0.08
 }
 
-type KeepPostcard = (requestId: string, revision: number, preview: string, isCurrent: () => boolean) => Promise<boolean | 'full'>
+/** The reef holds a scene this build won't replace (#248): no retry can keep the postcard. */
+export type KeptReef = 'newer-reef' | 'unreadable-reef'
+type KeepPostcard = (requestId: string, revision: number, preview: string, isCurrent: () => boolean) => Promise<boolean | 'full' | KeptReef>
 
 export type PaperReviewDeps = {
   /** Null where there is no native review. */
@@ -444,7 +446,7 @@ export class PaperReviewFlow {
       if (operation !== this.operation || now.step !== 'approved') return
       if (kept === true) return this.end('done')
       this.keep = undefined
-      this.set({ ...now, selected: false, saving: false, failed: kept === 'full' ? 'full' : 'failed', armed: ++this.armings, approvals: { crop: crop.revision, result: null } })
+      this.set({ ...now, selected: false, saving: false, failed: kept === 'full' || kept === 'newer-reef' || kept === 'unreadable-reef' ? kept : 'failed', armed: ++this.armings, approvals: { crop: crop.revision, result: null } })
     })
   }
 

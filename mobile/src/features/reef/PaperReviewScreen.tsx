@@ -10,7 +10,7 @@ import TraceBuddyCameraView from '../../../modules/tracebuddy-ar/src/TraceBuddyC
 import { paperReviewModule, TraceBuddyPaperReviewView } from '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
 import type { PaperReviewPart } from '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
 import type { GrownUpQuestion } from '../../../../shared/approvalItem'
-import { PostcardSpaceError, readPostcard } from '../../data/reefPostcardRecord'
+import { PostcardSpaceError, readPostcard, ReefSceneKeptError } from '../../data/reefPostcardRecord'
 import { currentLocalWork, onLocalClear } from '../../data/localClearAdmission'
 import { changeReefPostcard, openPostcardSlot, postcardSlotForSource, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
 import type { ReefSlot, ReefSource } from '../../data/reefScene'
@@ -394,6 +394,17 @@ export default function PaperReviewScreen() {
               onReviewState={report} />
           </View>
         )
+        if (state.step === 'approved' && (state.failed === 'newer-reef' || state.failed === 'unreadable-reef')) {
+          // Trying again would meet the same reef (#248), so this offers one way out.
+          return <>
+            <Text variant="heading" accessibilityRole="header">The reef can’t take this postcard</Text>
+            <Text accessibilityLiveRegion="polite">{state.failed === 'newer-reef'
+              ? 'This device has reef pictures from a newer version of TraceBuddy. Update TraceBuddy to add this one to the reef.'
+              : 'This device has reef pictures TraceBuddy can’t open, so this one can’t join the reef. Clear all local work in Grown-ups removes them.'}</Text>
+            <Text tone="muted">{source.current ? 'Your drawing is still in My drawings.' : 'This photo won’t be kept.'}</Text>
+            <Button label="Done" target="adult" onPress={() => flow?.cancel()} />
+          </>
+        }
         if (state.step === 'approved') {
           const existing = scene && postcardSlotForSource(scene, source.current)
           const finalWidth = Math.min(contentWidth, roomHeight * 0.82 * aspect)
@@ -497,6 +508,7 @@ function selectDestination(flow: PaperReviewFlow, scene: Scene, slot: ReefSlot, 
       return await changeReefPostcard(scene, slot, { kind: 'keep', postcard, source }, () => current() && isLocal())
     } catch (error) {
       if (error instanceof PostcardSpaceError) return 'full'
+      if (error instanceof ReefSceneKeptError) return error.newer ? 'newer-reef' : 'unreadable-reef'
       throw error
     }
   })

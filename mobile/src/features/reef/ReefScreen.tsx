@@ -129,7 +129,7 @@ export default function ReefScreen() {
     }
 
     async function load() {
-      const { slots: stored, paper, unreadable } = await readReefScene()
+      const { slots: stored, paper, unreadable, damagedRecovery } = await readReefScene()
       if (!mayShowScene()) return
       if (unreadable) return setView({ kind: 'error' })
       const [first, second] = await Promise.all([readFriend(stored[0], isCurrent), readFriend(stored[1], isCurrent)])
@@ -149,6 +149,11 @@ export default function ReefScreen() {
         const friend = stored[slot]
         if (!friend) continue
         if (friend.removing) {
+          occupied[slot] = true
+          continue
+        }
+        // A hidden friend whose Recently Deleted copy can't be read keeps its place, hidden, with nothing noted (#248).
+        if (friend.recoveryKey && damagedRecovery?.includes(friend.recoveryKey)) {
           occupied[slot] = true
           continue
         }

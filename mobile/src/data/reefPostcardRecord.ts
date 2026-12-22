@@ -8,6 +8,16 @@ export class PostcardSpaceError extends Error {
   constructor() { super('Reef postcard storage is full') }
 }
 
+/** The reef folder holds a scene this build won't replace: newer, or damaged (#248). Trying again can't change that. */
+export class ReefSceneKeptError extends Error {
+  readonly newer: boolean
+  constructor(newer: boolean) {
+    super(newer ? 'The reef is from a newer TraceBuddy' : 'The reef record can’t be read')
+    this.name = 'ReefSceneKeptError'
+    this.newer = newer
+  }
+}
+
 // v1 postcard encoding: opaque, lossless PNG with only image chunks. See TraceBuddyPostcardPixels.swift.
 export function readPostcard(value: unknown): ReefPostcard {
   if (typeof value !== 'object' || !value || Object.keys(value).length !== 2) throw new Error('Invalid reef postcard')

@@ -15,7 +15,8 @@ export type ReefSlots<T = ReefFriend> = readonly [T | null, T | null]
 export const reefSlotIndexes = [0, 1] as const
 export type ReefSlot = typeof reefSlotIndexes[number]
 
-export type Scene = { slots: ReefSlots; unreadable?: true; newer?: true; paper?: ReefPaper }
+/** `damagedRecovery`: recovery keys whose Recently Deleted copy can't be read (read only, never saved). */
+export type Scene = { slots: ReefSlots; unreadable?: true; newer?: true; paper?: ReefPaper; damagedRecovery?: readonly string[] }
 export const emptySlots = [null, null] as const
 const snapshotVersion = 2
 const recoveryVersion = 3

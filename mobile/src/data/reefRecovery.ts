@@ -114,16 +114,27 @@ export function createReefRecovery(
       })
       await sweep()
     },
-    /** An older build leaves no evidence that a matching drawing came back through Restore. */
-    async reconcile(readRecoveryItems: () => Promise<RecoveryItem[]>, readDrawings: () => Promise<SavedPracticeSession[]>) {
-      let kept: RecoveryItem[] | undefined
+    /**
+     * An older build leaves no evidence that a matching drawing came back through Restore. A recovery copy that can't be read
+     * affects only its own slot (#248): that friend stays as it is and its key is returned in `damaged`. While any copy can't
+     * be read, it could belong to any hidden friend, so nothing is dropped.
+     */
+    async reconcile(readRecoveryItems: () => Promise<{ items: RecoveryItem[]; unreadableKeys: string[] }>, readDrawings: () => Promise<SavedPracticeSession[]>) {
+      let found: { items: RecoveryItem[]; unreadableKeys: string[] } | undefined
       let gallery: SavedPracticeSession[] | undefined
+      const damaged: string[] = []
       await changeSlot(await read(), async (friend) => {
         const key = friend.recoveryKey
         if (!key) return friend
-        kept ??= await readRecoveryItems()
+        found ??= await readRecoveryItems()
+        const { items: kept, unreadableKeys } = found
+        if (unreadableKeys.some((unreadable) => sameKey(unreadable, key))) {
+          damaged.push(key)
+          return friend
+        }
         if (kept.some((item) => sameKey(item.key, key)
           && (!friend.removing || friend.removing === true || friend.removing === item.deletedAt))) return friend
+        if (unreadableKeys.length) return friend
         if (friend.removing) return null
 
         const matchesDrawing = (drawing: SavedPracticeSession) => sameAttempt(friend, drawing)
@@ -133,6 +144,7 @@ export function createReefRecovery(
         return gallery.some(matchesDrawing) ? friend : null
       })
       await sweep()
+      return { damaged }
     },
     async prepareRemoval(
       snapshot: ReefSceneSnapshot, item: RecoveryItem | { key: string; session?: never; deletedAt?: never }, kept: RecoveryItem[],

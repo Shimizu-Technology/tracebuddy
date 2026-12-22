@@ -1,5 +1,5 @@
 import type { OperationGuard } from '../../practiceOperations'
-import { emptyReefPaper, postcardSceneVersion } from './reefPostcardRecord'
+import { emptyReefPaper, postcardSceneVersion, ReefSceneKeptError } from './reefPostcardRecord'
 import { parseScene, serializeReefScene } from './reefSceneRecord'
 
 type Setting = {
@@ -69,9 +69,15 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
         if (snapshot) snapshot.setting = pointer
       }
       if (!isFilePointer(setting)) {
-        // A restore can bring back a newer or damaged scene file without its pointer (#248). It is never replaced.
+        // A restore can bring back a newer or damaged scene file without its pointer (#248). It is never replaced. A read
+        // that fails throws, which a later try can fix. Clear all may have started while it ran.
         const found = file.existing ? await file.existing() : null
-        if (found !== null && parseScene(found).unreadable) return false
+        if (!isCurrent()) return false
+        const kept = found === null ? undefined : parseScene(found)
+        if (kept?.unreadable) {
+          if (request) throw new ReefSceneKeptError(Boolean(kept.newer))
+          return false
+        }
         const legacy = removing ? serializeReefScene(parseScene(setting).slots, emptyReefPaper)
           : setting ?? '{"version":2,"slots":[null,null]}'
         if (!await file.write(legacy, null) || !isCurrent()) return false

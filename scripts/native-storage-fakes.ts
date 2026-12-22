@@ -278,9 +278,12 @@ export function nativeEnv(
         await fileSystem.deleteAsync(postcardFolder + 'postcard.pending', { idempotent: true })
         const found = files.get(postcardFile)
         if (!found) return
-        const expected = postcardIds(found).map(postcardPath)
+        // As the native sweep: `<id>.png` and `<id>.<anything>.png` belong to `<id>`, kept only while the scene names it.
+        const named = postcardIds(found)
         for (const uri of files.keys()) {
-          if (uri.startsWith(postcardFolder) && uri.endsWith('.png') && !expected.includes(uri)) {
+          const name = uri.slice(postcardFolder.length)
+          const id = /^([0-9A-F]{8}(?:-[0-9A-F]{4}){3}-[0-9A-F]{12})(?:\.|$)/.exec(name)?.[1]
+          if (uri.startsWith(postcardFolder) && !name.includes('/') && name.endsWith('.png') && id && !named.includes(id)) {
             await fileSystem.deleteAsync(uri, { idempotent: true })
           }
         }

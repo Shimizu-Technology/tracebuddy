@@ -192,10 +192,16 @@ enum TraceBuddyPostcardFile {
     try removeIfPresent(directory.appendingPathComponent("scene.ready"))
     let (_, refs) = try load(in: directory)
     let kept = Set(refs.map(\.id))
+    // `<id>.png` and every `<id>.<anything>.png` (such as a cutout sidecar) belong to postcard `<id>` (#248).
     for url in try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil) where url.pathExtension == "png" {
-      let name = url.deletingPathExtension().lastPathComponent
-      if UUID(uuidString: name)?.uuidString == name && !kept.contains(name) { try removeIfPresent(url) }
+      if let id = owner(of: url.lastPathComponent), !kept.contains(id) { try removeIfPresent(url) }
     }
+  }
+
+  /// The postcard ID a file name belongs to: the canonical UUID before its first dot, or nil.
+  static func owner(of name: String) -> String? {
+    let id = String(name.prefix { $0 != "." })
+    return UUID(uuidString: id)?.uuidString == id ? id : nil
   }
 
   private static func publish(_ stage: URL, to target: URL) throws {

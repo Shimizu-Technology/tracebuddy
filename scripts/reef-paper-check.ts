@@ -816,6 +816,8 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
       openPostcardSlot: () => 0, postcardSlotForSource: () => undefined,
       changeReefPostcard: async (_expected, _slot, _action, current) => {
         if (width === 390) throw new postcardRecord.PostcardSpaceError()
+        // #248 round 5: the reef holds a scene from a newer TraceBuddy, which no retry can change.
+        if (width === 1280) throw new postcardRecord.ReefSceneKeptError(true)
         return Boolean(current() && ++kept)
       } },
     './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' },
@@ -956,6 +958,16 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
     assert.equal(kept, 0, 'a full store did not publish the postcard')
     assert.match(text(render()), /Postcard space is full.*Recently Deleted/, 'the grown-up gets a way to make room')
     assert.ok(port.current, 'full storage keeps the current review available')
+  } else if (width === 1280) {
+    const blocked = render()
+    assert.equal(kept, 0, 'a newer reef did not take the postcard')
+    assert.match(text(blocked), /reef pictures from a newer version of TraceBuddy\. Update TraceBuddy to add this one to the reef\./, 'it says why, honestly')
+    assert.match(text(blocked), /This photo won’t be kept\./, 'and what happens to the photo from the camera')
+    assert.deepEqual(find(blocked, 'Button').map((button) => button.props.label), ['Done'], 'a single Done: no Try again, no loop')
+    assert.equal(find(blocked, 'PaperHold').length, 0, 'and no hold to keep it again')
+    press(blocked, 'Done')
+    await settle()
+    assert.equal(port.current, null, 'Done ends the request')
   } else {
     assert.equal(kept, 1)
     assert.equal(port.current, null, 'keeping ends the request')
