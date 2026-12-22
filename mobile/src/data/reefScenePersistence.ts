@@ -1,6 +1,8 @@
 import type { OperationGuard } from '../../practiceOperations'
 import { emptyReefPaper, postcardSceneVersion, ReefSceneKeptError, releasePostcard } from './reefPostcardRecord'
+import type { ReefPostcard } from './reefPostcardRecord'
 import { parseScene, referencedPostcards, serializeReefScene } from './reefSceneRecord'
+import type { Scene } from './reefSceneRecord'
 
 type Setting = {
   getItem(key: string): Promise<string | null>
@@ -23,7 +25,14 @@ export const postcardRemovalPointer = JSON.stringify({ version: 7, paperFile: tr
  * never written. Every save refuses it, and only Clear all removes the folder.
  */
 export const damagedPostcardScene = JSON.stringify({ version: postcardSceneVersion })
-export type ReefSceneSnapshot = { record: string | null; setting: string | null }
+/**
+ * `dormant` is set when a scene file is there without a pointer and this build can't read it (#248): newer or damaged. The
+ * setting still shows, but every postcard write is refused, so no postcard control is offered.
+ */
+export type ReefSceneSnapshot = { record: string | null; setting: string | null; dormant?: 'newer' | 'damaged' }
+
+/** Every postcard a readable scene names: its places, beside drawings, and in Recently Deleted (#248). */
+const namedIn = (scene: Pick<Scene, 'slots' | 'paper'>) => new Set(referencedPostcards(scene).map(({ id }) => id))
 
 export const isFilePointer = (setting: string | null) => setting === postcardScenePointer || setting === postcardRemovalPointer
 
@@ -34,6 +43,11 @@ export const isFilePointer = (setting: string | null) => setting === postcardSce
  *
  * Nothing here deletes a reef file (#248). Only a grown-up's Remove postcard for good, Remove leftover files and Clear
  * all do, and each names the exact files.
+ *
+ * Invariant I1 (#248): a write never shrinks what the reef names. Every postcard a readable source names (the scene file in
+ * force, or the setting and a scene file without a pointer, recovery entries included) is named by every record this
+ * writes, the first record of a migration included, except the one postcard a grown-up's Remove postcard for good drops.
+ * A write that would name less is refused.
  */
 export function createReefScenePersistence(settings: Setting, key: string, file: PostcardFile) {
   /**
@@ -55,42 +69,73 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
     return scene.unreadable && !scene.newer && !scene.damaged ? damagedPostcardScene : raw
   }
 
-  /**
-   * Only reads (#248). A crash before recording or after resolving a removal can leave only its fence (the removal pointer);
-   * the next save clears it, never a read.
-   */
-  async function readSnapshot(): Promise<ReefSceneSnapshot> {
-    const setting = await settings.getItem(key)
-    if (!isFilePointer(setting)) return { record: setting, setting }
-    return { record: await readPointedScene(), setting }
+  /** The scene file as it is on disk, read strictly: undefined when there is none. A failed read throws. */
+  async function readSceneFile() {
+    const found = file.existing ? await file.existing() : null
+    return found === null ? undefined : parseScene(found, true)
   }
 
   /**
    * A restore can bring back a postcard scene file without its pointer (#248). Its postcards whose pictures are still there
-   * go to Recently Deleted in the first write, so a save never silently drops one. The rest of that file is replaced.
+   * and that `scene` doesn't name are adopted into Recently Deleted: every read shows them there, one by one, and every write
+   * carries them, so a save never drops one and a grown-up can remove each for good. The rest of that file is replaced.
    */
-  async function carriedPostcards(found: string | null, record: string) {
-    if (found === null) return []
-    const onDisk = parseScene(found, true)
-    const named = new Set(referencedPostcards(parseScene(record)).map(({ id }) => id))
+  async function dormantPostcards(onDisk: Scene, scene: Pick<Scene, 'slots' | 'paper'>, except: string | null = null) {
+    const named = namedIn(scene)
     const names = file.names ? new Set(await file.names()) : undefined
-    return referencedPostcards(onDisk).filter(({ id }) => !named.has(id) && (!names || names.has(id + '.png')))
+    return referencedPostcards(onDisk).filter(({ id }) => id !== except && !named.has(id) && (!names || names.has(id + '.png')))
   }
+
+  const adopted = (scene: Scene, carried: ReefPostcard[]) => carried.length
+    ? { ...scene, paper: carried.reduceRight(releasePostcard, scene.paper ?? emptyReefPaper) } : scene
+
+  /**
+   * Only reads (#248). A crash before recording or after resolving a removal can leave only its fence (the removal pointer);
+   * the next save clears it, never a read. Without a pointer, a readable scene file's postcards are adopted in memory.
+   */
+  async function readSnapshot(): Promise<ReefSceneSnapshot> {
+    const setting = await settings.getItem(key)
+    if (isFilePointer(setting)) return { record: await readPointedScene(), setting }
+    const onDisk = await readSceneFile()
+    if (!onDisk) return { record: setting, setting }
+    if (onDisk.unreadable) return { record: setting, setting, dormant: onDisk.newer ? 'newer' : 'damaged' }
+    const scene = parseScene(setting)
+    if (scene.unreadable) return { record: setting, setting }
+    const carried = await dormantPostcards(onDisk, scene)
+    return { record: carried.length ? serializeReefScene(scene.slots, adopted(scene, carried).paper) : setting, setting }
+  }
+
+  /** Invariant I1: `scene` still names every postcard in `required`, except the one being removed for good. */
+  const covers = (scene: Scene, required: Set<string>, dropping: string | null) => {
+    const named = namedIn(scene)
+    return [...required].every((id) => id === dropping || named.has(id))
+  }
+
+  /** A setting this build can't read: what it names is unknown, so nothing replaces it (I1). */
+  const keptPrior = (prior: Scene) => Boolean(prior.newer || prior.damaged)
 
   return {
     readSnapshot,
     read: async () => (await readSnapshot()).record,
-    async write(record: string, isCurrent: OperationGuard = () => true, request: string | null = null, snapshot?: ReefSceneSnapshot) {
+    /**
+     * `dropping` is the one postcard a grown-up's Remove postcard for good takes out of the reef. Every other postcard a
+     * readable source names must still be named, or nothing is written (I1).
+     */
+    async write(record: string, isCurrent: OperationGuard = () => true, request: string | null = null, snapshot?: ReefSceneSnapshot,
+      dropping: string | null = null) {
       if (!isCurrent()) return false
       // Drawing recovery reads this before its first write and keeps the library queue through publication.
       let setting = snapshot ? snapshot.setting : await settings.getItem(key)
       if (!isCurrent()) return false
+      let scene = parseScene(record)
       if (!isFilePointer(setting) && JSON.parse(record).version !== postcardSceneVersion) {
+        // Only the setting changes. A scene file without a pointer stays as it is, so only the setting's own postcards count.
+        const prior = parseScene(setting)
+        if (keptPrior(prior) || !covers(scene, namedIn(prior), dropping)) return false
         await settings.setItem(key, record)
         return true
       }
 
-      let scene = parseScene(record)
       const removing = scene.slots.some((friend) => friend?.removing)
       async function pointTo(pointer: string) {
         if (setting === pointer) return
@@ -101,28 +146,37 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
       if (!isFilePointer(setting)) {
         // A restore can bring back a newer or damaged scene file without its pointer (#248). It is never replaced. A read
         // that fails throws, which a later try can fix. Clear all may have started while it ran.
-        const found = file.existing ? await file.existing() : null
+        const onDisk = await readSceneFile()
         if (!isCurrent()) return false
-        const kept = found === null ? undefined : parseScene(found, true)
-        if (kept?.unreadable) {
-          if (request) throw new ReefSceneKeptError(Boolean(kept.newer))
+        if (onDisk?.unreadable) {
+          if (request) throw new ReefSceneKeptError(Boolean(onDisk.newer))
           return false
         }
-        const carried = await carriedPostcards(found, record)
+        // What the reef names now: the setting, and the scene file's postcards it adopts (I1).
+        const prior = parseScene(setting)
+        if (keptPrior(prior)) return false
+        const before = adopted(prior, onDisk ? await dormantPostcards(onDisk, prior) : [])
+        const carried = onDisk ? await dormantPostcards(onDisk, scene, dropping) : []
         if (!isCurrent()) return false
-        if (carried.length && scene.paper) {
-          scene = { ...scene, paper: carried.reduceRight(releasePostcard, scene.paper) }
+        if (carried.length) {
+          scene = adopted(scene, carried)
           record = serializeReefScene(scene.slots, scene.paper)
         }
-        const legacySlots = parseScene(setting).slots
-        const legacy = removing || carried.length
-          ? serializeReefScene(legacySlots, { ...emptyReefPaper, recovery: carried })
+        if (!covers(scene, namedIn(before), dropping)) return false
+        // The first record is the reef as it was, every postcard it names included, so an interruption before the second
+        // write leaves nothing a source named unnamed.
+        const legacy = removing || before !== prior
+          ? serializeReefScene(prior.slots, before.paper ?? emptyReefPaper)
           : setting ?? '{"version":2,"slots":[null,null]}'
         if (!await file.write(legacy, null) || !isCurrent()) return false
         await pointTo(removing ? postcardRemovalPointer : postcardScenePointer)
-      } else if (removing) {
+      } else {
+        // The scene file in force: what it names must still be named (I1). One this build can't read is never replaced.
+        const onDisk = await readSceneFile()
+        if (!isCurrent()) return false
+        if (onDisk?.unreadable || !covers(scene, onDisk ? namedIn(onDisk) : new Set(), dropping)) return false
         // Older builds refuse this setting without opening the file during drawing operations.
-        await pointTo(postcardRemovalPointer)
+        if (removing) await pointTo(postcardRemovalPointer)
       }
       if (!isCurrent() || !await file.write(record, request)) return false
       // On failure, leave the fence in place. The next read can clear it from the committed scene.

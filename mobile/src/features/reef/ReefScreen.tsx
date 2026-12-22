@@ -6,7 +6,7 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { blankPictureId } from '../../data/blankPage'
 import { readDrawing } from '../../data/drawingLibrary'
 import { isRecordReadError, libraryClearCount } from '../../data/previousWork'
-import { changeReefPostcard, keptReef, matchesReefSource, readReefFriend, readReefScene, reefSlotIndexes, reefSource, sameReefFriend, sameReefPaper, sameReefSlots, saveHeldReefNotices, saveReefNotices, saveReefSlot, slotPostcard } from '../../data/reefScene'
+import { changeReefPostcard, keptReef, matchesReefSource, postcardsLocked, readReefFriend, readReefScene, reefSlotIndexes, reefSource, sameReefFriend, sameReefPaper, sameReefSlots, saveHeldReefNotices, saveReefNotices, saveReefSlot, slotPostcard } from '../../data/reefScene'
 import type { ReefFriend, ReefSlot, ReefSlots } from '../../data/reefScene'
 import type { ReefPaper, ReefPostcard } from '../../data/reefPostcardRecord'
 import type { Scene } from '../../data/reefSceneRecord'
@@ -38,13 +38,17 @@ type Proposal = {
   action: { kind: 'send' | 'update'; slot: ReefSlot } | { kind: 'swap' }
 }
 type ReefView =
-  | { kind: 'loading' | 'error' }
+  | { kind: 'loading' }
+  // `unsent`: a send or swap that couldn't be saved (#248, I2). Nothing replays it: the child can choose Send again.
+  | { kind: 'error'; unsent?: boolean }
   // A scene this build never replaces (#248): from a newer TraceBuddy, or damaged. Trying again can't change it.
   | { kind: 'kept'; newer: boolean }
   | {
     kind: 'scene'; drawings: ReefSlots<ReefAppearance>; occupied: readonly [boolean, boolean]
     deleted?: boolean; edited?: boolean; updateFailed?: boolean; offerChanged?: boolean; tooLarge?: boolean
     entrance?: ReefSlot; proposal?: Proposal; cards?: ReefSlots<ReefPostcard>; expected?: Scene
+    // No postcard change can be saved (I3): a scene file without a pointer this build can't read.
+    locked?: boolean
   }
 type Approval = { proposal: Proposal; slot: ReefSlot; adult?: () => boolean }
 
@@ -82,6 +86,8 @@ export default function ReefScreen() {
   const [postcardBusy, setPostcardBusy] = useState(false)
   const [greet, setGreet] = useState(false)
   const request = useRef<{ offer: string; source: ReefVisitSource } | undefined>(undefined)
+  // A send that couldn't be saved (#248, I2). Try again only reads; the child's Send again brings it back.
+  const unsent = useRef<{ offer: string; source: ReefVisitSource } | undefined>(undefined)
   const announcedUpdate = useRef<string | undefined>(undefined)
 
   const cancelled = useRef(false)
@@ -105,7 +111,8 @@ export default function ReefScreen() {
     cancelled.current = false
     const source = takeReefOffer(offer)
     request.current = offer && source ? { offer, source } : undefined
-    return () => { request.current = undefined; pendingApproval.current = undefined }
+    unsent.current = undefined
+    return () => { request.current = undefined; unsent.current = undefined; pendingApproval.current = undefined }
   }, [offer]))
 
   useFocusEffect(useCallback(() => {
@@ -119,6 +126,15 @@ export default function ReefScreen() {
     setView({ kind: 'loading' })
     setGreet(false)
 
+    // Invariant I2 (#248): a failure never leaves a write waiting for Try again, which only reads. A send whose save failed is
+    // set aside for the child's own Send again; one that failed before saving (the reef couldn't be read) is dropped. The
+    // drawing stays in My drawings either way.
+    function failed(save = false) {
+      unsent.current = save ? request.current ?? incoming : undefined
+      request.current = undefined
+      setView({ kind: 'error', unsent: Boolean(unsent.current) })
+    }
+
     function mayShowScene() {
       if (!isFocused()) return false
       if (isCurrent()) return true
@@ -131,7 +147,13 @@ export default function ReefScreen() {
       const found = await readReefScene()
       const { slots: stored, paper, unreadable, damagedRecovery } = found
       if (!mayShowScene()) return
-      if (unreadable) return setView(keptReef(found) ? { kind: 'kept', newer: Boolean(found.newer) } : { kind: 'error' })
+      if (unreadable) {
+        if (keptReef(found)) {
+          request.current = undefined
+          return setView({ kind: 'kept', newer: Boolean(found.newer) })
+        }
+        return failed()
+      }
       const [first, second] = await Promise.all([readFriend(stored[0], isCurrent), readFriend(stored[1], isCurrent)])
       if (!mayShowScene()) return
       const friends = [first, second] as const
@@ -210,7 +232,8 @@ export default function ReefScreen() {
         if (held) expected = noticed(stored)
         else { deleted = false; edited = false; edit = undefined }
       }
-      const scene = { kind: 'scene', drawings, cards, occupied, deleted, edited, expected: { slots: expected, paper } } as const
+      const locked = postcardsLocked(found)
+      const scene = { kind: 'scene', drawings, cards, occupied, deleted, edited, locked, expected: { slots: expected, paper } } as const
       const source = incoming?.source ?? approval?.proposal.source ?? edit?.source
       if (!source || source.clearCount !== clearCount) return setView(scene)
 
@@ -278,7 +301,8 @@ export default function ReefScreen() {
         hydrated, paper, Boolean(adult)).catch(() => false)
       if (!mayShowScene() || !offerIsCurrent()) return
       if (!saved) {
-        setView(action.kind === 'update' ? { ...scene, updateFailed: true, proposal } : { kind: 'error' })
+        if (action.kind === 'update') setView({ ...scene, updateFailed: true, proposal })
+        else failed(true)
         return
       }
       request.current = undefined
@@ -292,7 +316,7 @@ export default function ReefScreen() {
       setView({ ...scene, expected: after.unreadable ? undefined : after, entrance: action.kind === 'update' ? undefined : target })
     }
 
-    void load().catch(() => { if (mayShowScene()) setView({ kind: 'error' }) })
+    void load().catch(() => { if (mayShowScene()) failed() })
     return () => { active = false }
   }, [attempt, navigation, offer]))
 
@@ -314,6 +338,18 @@ export default function ReefScreen() {
 
   const full = view.kind === 'scene' && view.occupied.every(Boolean)
   const retry = () => setAttempt(attempt + 1)
+  // Try again only reads the reef again (I2): nothing that failed is saved by it.
+  const readAgain = () => {
+    request.current = undefined
+    unsent.current = undefined
+    retry()
+  }
+  // The child's own choice to send the drawing that couldn't join.
+  const sendAgain = () => {
+    request.current = unsent.current
+    unsent.current = undefined
+    retry()
+  }
   const approve = (proposal: Proposal, slot: ReefSlot, adult?: () => boolean) => {
     if (adult && !adult()) return
     const clearAtApproval = libraryClearCount()
@@ -353,10 +389,17 @@ export default function ReefScreen() {
               <Text tone="muted" style={styles.center}>This version of TraceBuddy keeps it as it is. Clear all local work in Grown-ups removes it.</Text>
               <Button label="Go back" variant="quiet" onPress={leave} />
             </View>
+          ) : view.kind === 'error' && view.unsent ? (
+            <View style={styles.state}>
+              <Text variant="heading" accessibilityLiveRegion="polite" style={styles.center}>Your fish couldn’t join the reef</Text>
+              <Text tone="muted" style={styles.center}>Your drawing is safe in My drawings.</Text>
+              <Button label="Send again" onPress={sendAgain} />
+              <Button label="Go back" variant="quiet" onPress={leave} />
+            </View>
           ) : view.kind === 'error' ? (
             <View style={styles.state}>
               <Text variant="heading" accessibilityLiveRegion="polite" style={styles.center}>The reef couldn’t open</Text>
-              <Button label="Try again" onPress={retry} />
+              <Button label="Try again" onPress={readAgain} />
               <Button label="Go back" variant="quiet" onPress={leave} />
             </View>
           ) : view.kind === 'scene' && (
@@ -436,7 +479,11 @@ export default function ReefScreen() {
                   onPress={() => router.replace({ pathname: '/draw/[id]', params: { id: 'fish', level: 'simple' } })} />
               ) : (full || greet) && <Button label="Draw a friend" onPress={drawFriend} />}
               {full && !proposal && <Button label="Go back" variant="quiet" onPress={leave} />}
-              {!proposal && view.expected && reefSlotIndexes.map((slot) => {
+              {/* I3: no postcard control while no postcard change can be saved. */}
+              {!proposal && view.locked && view.cards?.some(Boolean) && <Text accessibilityLiveRegion="polite" style={styles.center}>
+                Some reef files can’t be read by this version of TraceBuddy. Clear all local work in Grown-ups removes them.
+              </Text>}
+              {!proposal && !view.locked && view.expected && reefSlotIndexes.map((slot) => {
                 const card = view.cards?.[slot]
                 const expected = view.expected!
                 return card && <ReefAdultAction key={card.id} disabled={postcardBusy}

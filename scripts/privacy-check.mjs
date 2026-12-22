@@ -180,7 +180,13 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
     [privacyDoc.includes('Replacing or removing one moves it to Recently Deleted.')
       && privacyDoc.includes('keeps any displaced standalone postcard in Recently Deleted.')
       && privacyDoc.includes('is also replaced only when a grown-up approves it, and that postcard goes to Recently Deleted too.'), 'omits visible postcard recovery'],
-    [privacyDoc.includes('TraceBuddy never deletes a reef file on its own: not at launch, on a visit to the reef or Recently Deleted, or on a retry. Only three grown-up actions do')
+    [privacyDoc.includes('TraceBuddy never deletes a reef file on its own: a launch, a visit to the reef or Recently Deleted, or a retry deletes nothing. The one exception is a Clear all a grown-up already confirmed: if the app closed before it finished, the next launch finishes it (see above). Only three grown-up actions delete reef files')
+      && !privacyDoc.includes('not at launch, on a visit')
+      && privacyDoc.includes('No save names fewer postcards than the reef records already name')
+      && privacyDoc.includes('It reports success only once no reef record names the postcard.')
+      && privacyDoc.includes('Recently Deleted lists each postcard the restored reef file names, in every build')
+      && privacyDoc.includes('a drawing that couldn\'t join the reef is never sent again unless the child chooses Send again')
+      && privacyDoc.includes('A control to remove or restore a postcard is shown only when that change can be saved')
       && !/next launch removes|first launch is designed to delete|retries at the next launch/.test(privacyDoc),
       'misstates who can delete a postcard (#248)'],
     [privacyDoc.includes('It also removes the drawing’s fish and its saved marks from the reef.'), 'omits permanent removal of the reef fish and its marks'],

@@ -153,7 +153,9 @@ const diskApis = [
   const scene = read('mobile/src/data/reefScene.ts')
   assert.equal((scene.match(/removePostcardFilesInQueue\(id\)/g) ?? []).length, 1, 'one call, inside removeForGood')
   assert.match(body(scene, 'const removeForGood = async (id: string, written: Promise<boolean>) =>'),
-    /if \(!await written\) return false\s+await removePostcardFilesInQueue\(id\)/, 'and only after the scene that drops it is saved')
+    /if \(!await written\) return false\s+return removePostcardFilesInQueue\(id\)/, 'and only after the scene that drops it is saved, reporting whether no source names it')
+  assert.match(body(storage, 'export async function removePostcardFilesInQueue('),
+    /if \(folder\.state !== 'readable' \|\| folder\.keep\.includes\(id\)\) return false/, 'Remove for good fails while any readable source still names it (I1)')
   assert.equal((scene.match(/removeForGood\(/g) ?? []).length, 3, 'reached from detach (either place) and erase only')
   const leftovers = read('mobile/src/features/reef/PostcardRecovery.tsx')
   assert.equal((leftovers.match(/removeReefLeftovers\(/g) ?? []).length, 1)

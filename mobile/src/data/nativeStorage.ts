@@ -321,10 +321,10 @@ export type ReefSources = { scene: string | null; setting: string | null }
  * - 'kept': a source this build can't read (a newer or damaged scene, a setting it can't read, or a pointer whose scene is
  *   gone), so TraceBuddy can't tell what the reef names. Nothing goes one by one; only Clear all removes the folder.
  * - 'readable': `keep` is every postcard any source names: the scene in force, the scene file even without a pointer, and an
- *   inline scene in the setting. `leftovers` is every entry none of them names that the strict name rules recognise (a postcard
- *   picture or sidecar, or what an interrupted scene write left), which Remove leftover files may delete. `kept` is every
- *   other entry: a name the rules don't recognise, or a picture only a scene file not in force names. Clear all removes those.
- *   `scene.json` itself is never listed.
+ *   inline scene in the setting. Recently Deleted lists each of them (a scene file's postcards without a pointer are adopted
+ *   there, round 9). `leftovers` is every entry none of them names that the strict name rules recognise (a postcard picture or
+ *   sidecar, or what an interrupted scene write left), which Remove leftover files may delete. `kept` is every other entry, a
+ *   name the rules don't recognise, which only Clear all removes. `scene.json` itself is never listed.
  */
 export type ReefFolder =
   | { state: 'unknown' }
@@ -351,16 +351,14 @@ export async function readReefFolderInQueue(): Promise<ReefFolder> {
     return entries.length || scene !== null ? { state: 'kept', kept: entries } : { state: 'readable', sources: { scene, setting }, keep: [], leftovers: [], kept: [] }
   }
   const ids = (found: Scene | undefined) => found ? referencedPostcards(found).map(({ id }) => id) : []
-  // What the screens show: the scene in force. The other source can still name a file, and then it isn't a leftover.
-  const shown = new Set(ids(pointer ? fileScene : settingScene))
+  // Every postcard a source names is listed in Recently Deleted or the reef, so its files are neither leftovers nor kept.
   const keep = new Set([...ids(fileScene), ...ids(settingScene)])
   const leftovers: string[] = []
   const kept: string[] = []
   for (const name of entries) {
     const owner = postcardFileOwner(name)
-    if (owner !== undefined && keep.has(owner)) {
-      if (!shown.has(owner)) kept.push(name)
-    } else if (reefFileKind(name)) leftovers.push(name)
+    if (owner !== undefined && keep.has(owner)) continue
+    if (reefFileKind(name)) leftovers.push(name)
     else kept.push(name)
   }
   return { state: 'readable', sources: { scene, setting }, keep: [...keep], leftovers, kept }
@@ -382,11 +380,15 @@ async function removeReefFiles(folder: Extract<ReefFolder, { state: 'readable' }
  * Remove postcard for good, after the scene that no longer names it is saved (#248): that postcard's picture and every
  * sidecar it owns (`<id>.png`, `<id>.<x>.png`, by the shared strict name table), nothing else. If a file stays, it shows as
  * a leftover with Remove leftover files. Nothing retries on its own. Run in the library queue.
+ *
+ * The removal has succeeded only once no readable source names the postcard any more (#248, I1): false while one still does,
+ * or while the sources can't be read.
  */
 export async function removePostcardFilesInQueue(id: string) {
   const folder = await readReefFolderInQueue()
-  if (folder.state !== 'readable') return
+  if (folder.state !== 'readable' || folder.keep.includes(id)) return false
   await removeReefFiles(folder, folder.leftovers.filter((name) => postcardFileOwner(name) === id)).catch(() => undefined)
+  return true
 }
 
 /**
@@ -467,6 +469,20 @@ export async function readLocalSettingInQueue(key: LocalSettingKey) {
   return key === reefSceneKey ? reefSceneStorage.read() : AsyncStorage.getItem(key)
 }
 
+/**
+ * The reef as stored, for callers that already hold a queue (#248): its record, with a scene file's postcards adopted when
+ * there is no pointer, and `dormant` when a scene file without a pointer can't be read.
+ */
+export async function readStoredReefInQueue() {
+  const held = await settingsHold()
+  if (held) throw held
+  return reefSceneStorage.readSnapshot()
+}
+
+export function readStoredReef() {
+  return queueSettingsOperation(readStoredReefInQueue)
+}
+
 export function readLocalSetting(key: LocalSettingKey) {
   return queueSettingsOperation(() => readLocalSettingInQueue(key))
 }
@@ -475,11 +491,12 @@ export function writeLocalSetting(key: LocalSettingKey, serialize: () => string,
   return queueSettingsOperation(async () => isCurrent() && writeLocalSettingInQueue(key, serialize(), isCurrent))
 }
 
-export async function writeLocalSettingInQueue(key: LocalSettingKey, value: string, isCurrent: OperationGuard = () => true, postcardRequest: string | null = null) {
+export async function writeLocalSettingInQueue(key: LocalSettingKey, value: string, isCurrent: OperationGuard = () => true, postcardRequest: string | null = null,
+  droppingPostcard: string | null = null) {
   const held = await settingsHold()
   if (held) throw held
   // The screen can close while the marker lookup is pending. Recheck just before handing off the value.
-  return key === reefSceneKey ? reefSceneStorage.write(value, isCurrent, postcardRequest)
+  return key === reefSceneKey ? reefSceneStorage.write(value, isCurrent, postcardRequest, undefined, droppingPostcard)
     : writeIfCurrent(isCurrent, () => AsyncStorage.setItem(key, value))
 }
 

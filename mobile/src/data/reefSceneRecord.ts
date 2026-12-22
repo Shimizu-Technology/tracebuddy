@@ -24,12 +24,22 @@ export type ReefSlot = typeof reefSlotIndexes[number]
  */
 export type Scene = {
   slots: ReefSlots; unreadable?: true; newer?: true; damaged?: true; paper?: ReefPaper
+  /** A scene file without a pointer this build can't read (#248): the reef shows, but no postcard change can be saved. */
+  dormant?: 'newer' | 'damaged'
   damagedRecovery?: readonly string[]; orphanedRecovery?: readonly string[]; unknownRecovery?: readonly string[]
 }
 
 /** A scene this build must never write over: only Clear all removes it (#248). */
 export function keptReef(scene: Scene) {
   return Boolean(scene.newer || scene.damaged)
+}
+
+/**
+ * Invariant I3 (#248): a postcard control is offered only when its write can pass. A kept scene, or a scene file without a
+ * pointer this build can't read, refuses every postcard write, so the screens show Clear all guidance instead.
+ */
+export function postcardsLocked(scene: Scene) {
+  return keptReef(scene) || Boolean(scene.dormant)
 }
 export const emptySlots = [null, null] as const
 const snapshotVersion = 2

@@ -5,7 +5,7 @@ import { StyleSheet, View } from 'react-native'
 import { readDrawing } from '../../data/drawingLibrary'
 import { currentLocalWork, onLocalClear } from '../../data/localClearAdmission'
 import { postcardBlocked } from '../../data/paperQuarantine'
-import { changeReefPostcard, isReefPicture, keptReef, openPostcardSlot, postcardsOutsideReef, readReefFolder, readReefScene, reefSlotIndexes, reefSlotLabels, removeReefLeftovers, slotPostcard } from '../../data/reefScene'
+import { changeReefPostcard, isReefPicture, keptReef, openPostcardSlot, postcardsLocked, postcardsOutsideReef, readReefFolder, readReefScene, reefSlotIndexes, reefSlotLabels, removeReefLeftovers, slotPostcard } from '../../data/reefScene'
 import type { PostcardOutsideReef, ReefFolder } from '../../data/reefScene'
 import type { ReefSlot } from '../../data/reefScene'
 import type { Scene } from '../../data/reefSceneRecord'
@@ -44,7 +44,7 @@ function leftoverMessage(names: readonly string[]) {
   return `${phrase} Remove ${them}?`
 }
 
-/** For entries no rule lets TraceBuddy remove one by one: a name it doesn't recognise, or a picture an unused scene file names. */
+/** For entries no rule lets TraceBuddy remove one by one: a name it doesn’t recognise. */
 function unlistedMessage(names: readonly string[]) {
   const { phrase, them } = counted(names)
   return `${phrase} Only Clear all local work in Grown-ups removes ${them}.`
@@ -71,6 +71,9 @@ export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: n
   const unlisted = folder?.state === 'readable' ? folder.kept : []
   // A source this build can't read: a newer or damaged scene, or a setting it doesn't own. Its files stay until Clear all.
   const kept = folder?.state === 'kept' || Boolean(scene && keptReef(scene))
+  // Invariant I3 (#248): every postcard change writes the reef, and no write passes while a source can't be read. Its postcards
+  // are still listed, with the Clear all guidance and no control that would always fail.
+  const locked = kept || Boolean(scene && postcardsLocked(scene))
   // What this shows: one row per postcard, or one for a scene that can't open, plus a line each for leftovers, entries only
   // Clear all removes, kept files or a failed read, and an error.
   const count = scene?.unreadable ? 1 : (scene?.paper?.recovery.length ?? 0) + outside.length
@@ -148,8 +151,8 @@ export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: n
     {outside.map(({ slot, card, reason }) => <View key={card.id} style={styles.row}>
       <PostcardArtwork card={card} side={112} hidden />
       <Text tone="muted">{outsideReason[reason].note}</Text>
-      <ReefAdultAction label="Remove postcard for good" detail={outsideReason[reason].detail} disabled={busy}
-        onConfirm={(current) => void change(scene, slot, { kind: 'detach', id: card.id }, current)} />
+      {!locked && <ReefAdultAction label="Remove postcard for good" detail={outsideReason[reason].detail} disabled={busy}
+        onConfirm={(current) => void change(scene, slot, { kind: 'detach', id: card.id }, current)} />}
     </View>)}
     {scene.paper?.recovery.map((card) => {
       const restoring = selected?.id === card.id
@@ -174,7 +177,7 @@ export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: n
             detail={slotPostcard(scene, slot) ? 'The old postcard will go to Recently Deleted.' : 'Bring this postcard back to the reef.'}
             onConfirm={(current) => void change(scene, slot, { kind: 'restore', id: card.id }, current)} />}
           <Button label="Cancel" target="adult" variant="quiet" onPress={() => select(undefined)} />
-        </> : <>
+        </> : !locked && <>
           {/* A blocked postcard (reef or paper off, or quarantined) can only be removed, never brought back into view (#248). */}
           {!postcardBlocked(card, reefPaperEnabled) && <Button label="Restore postcard" target="adult" variant="secondary" disabled={busy} onPress={() => {
             setError(false)
