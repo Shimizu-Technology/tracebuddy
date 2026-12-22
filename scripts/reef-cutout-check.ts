@@ -6,7 +6,7 @@ import * as record from '../mobile/src/data/reefSceneRecord.ts'
 import { createReefScenePersistence, postcardScenePointer } from '../mobile/src/data/reefScenePersistence.ts'
 import * as snapshot from '../mobile/src/data/reefSnapshot.ts'
 import * as keys from '../mobile/src/data/storageKeys.ts'
-import { previewParts, readViewState } from '../mobile/src/features/reef/paperReviewContract.ts'
+import { previewParts, readImageFrame, readViewState } from '../mobile/src/features/reef/paperReviewContract.ts'
 import { PaperReviewFlow, paperHoldMs } from '../mobile/src/features/reef/paperReviewModel.ts'
 import type { PaperReviewPort } from '../mobile/src/features/reef/paperReviewModel.ts'
 import { effectiveEnv, platforms, profileChain, readBuilds } from './eas-profiles.ts'
@@ -20,6 +20,16 @@ const hold = { kind: 'hold', heldMs: paperHoldMs } as const
 const activate = { kind: 'accessibility' } as const
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
 const title = (name: string) => console.log(`PASS: ${name}`)
+
+{
+  const frame = { requestId: id, x: 0, y: 0, width: 320, height: 400 }
+  const result = { requestId: id, revision: 1, part: 'cutout', resultRevision: 1, state: 'showing', preview: firstCutout }
+  assert.deepEqual(readImageFrame({ ...frame, target: 47 }), frame, 'Fabric view tag does not block crop handles')
+  assert.deepEqual(readViewState({ ...result, target: 48 }), result, 'Fabric view tag does not block result approval')
+  assert.equal(readImageFrame({ ...frame, target: 'file:///tmp/photo.png' }), null)
+  assert.equal(readViewState({ ...result, target: 48, pixels: 'untrusted' }), null)
+  title('Fabric metadata is accepted without widening the native data contract')
+}
 
 async function approved(cutoutEnabled = true) {
   const selections: unknown[][] = []

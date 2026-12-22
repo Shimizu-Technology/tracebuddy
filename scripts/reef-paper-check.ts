@@ -243,7 +243,7 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
   const devKit = read('mobile/src/devKit.ts')
   assert.match(devKit, /export const reefPaperEnabled = reefEnabled && process\.env\.EXPO_PUBLIC_REEF_PAPER === '1'/)
   const route = read('mobile/app/reef-paper.tsx')
-  assert.match(route, /reefPaperEnabled \? <PaperReviewScreen \/> : <Redirect href="\/" \/>/, 'the address leads Home without the flag')
+  assert.match(route, /reefPaperEnabled \? <SafeAreaProvider><PaperReviewScreen \/><\/SafeAreaProvider> : <Redirect href="\/" \/>/, 'the address leads Home without the flag')
   const layout = read('mobile/app/_layout.tsx')
   assert.match(layout, /<Stack\.Protected guard=\{traceBuddy2Enabled && reefPaperEnabled\}>\s*<Stack\.Screen name="reef-paper"/)
   const reef = read('mobile/src/features/reef/ReefScreen.tsx')
@@ -781,11 +781,13 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
 
 // 3h. The screen itself, in the hook harness with fake native views: copy, the reports reaching the flow, the hold
 //     waking and sleeping with them, and the VoiceOver question in place of the hold.
-for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280]]) {
+const reviewSizes = [[390, 844], [844, 390], [1280, 1600], [1280, 800]] as const
+const reviewCases = reviewSizes.flatMap(([width, height]) => [false, true].map((moving) => ({ width, height, moving })))
+for (const { width, height, moving } of reviewCases) {
   type Element = { type: unknown; props: Record<string, unknown> & { children?: unknown } }
   const runtime = createHookRuntime()
   const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
-  const port = new SyntheticPort()
+  const port = Object.assign(new SyntheticPort(), { selectResult: async () => true })
   const model = await import('../mobile/src/features/reef/paperReviewModel.ts')
   let kept = 0
   const noop = () => undefined
@@ -809,7 +811,11 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
     'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
     '../../../modules/tracebuddy-ar/src/TraceBuddyCameraView': { __esModule: true, default: 'CameraView' },
     '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { TraceBuddyPaperReviewView: 'PaperReviewView',
-      paperReviewModule: { encodePostcard: async (id: string) => ({ id, checksum: 'a'.repeat(64) }) } },
+      paperReviewModule: {
+        encodePostcard: async (id: string) => ({ id, checksum: 'a'.repeat(64) }),
+        encodeCutout: async (id: string) => ({ id, checksum: 'a'.repeat(64), kind: 'cutout' }),
+        selectPaperResult: noop, readCutoutURL: noop,
+      } },
     '../../data/reefPostcardRecord': postcardRecord,
     '../../data/localClearAdmission': { currentLocalWork: () => () => true, onLocalClear: () => () => undefined },
     '../../data/reefScene': { readReefScene: async () => ({ slots: [null, null] }),
@@ -820,7 +826,7 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
       } },
     './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' },
     './usePostcardSource': { usePostcardSource: () => ({ load: noop, cancel: noop }) },
-    '../../devKit': { reefPaperEnabled: true },
+    '../../devKit': { reefPaperEnabled: true, reefCutoutEnabled: moving },
     '../../ui/Button': { Button: 'Button' }, '../../ui/icons': { CheckIcon: 'CheckIcon', LockIcon: 'LockIcon' },
     '../../ui/PageHeader': { PageHeader: 'PageHeader' }, '../../ui/Text': { Text: 'Text' },
     '../../ui/theme': { theme: { space: { sm: 8, md: 12, lg: 16, xl: 24 }, target: { child: 64 }, colors: {}, layout: { stackedHeaderFontScale: 2 } } },
@@ -867,7 +873,11 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
   function report(tree: Element, state: contract.PaperViewState, parts?: readonly string[], preview?: string) {
     for (const view of views(tree)) {
       if (parts && !parts.includes(String(view.props.part))) continue
-      const event = { requestId: view.props.requestId, part: view.props.part, revision: view.props.revision, state, ...(state === 'showing' ? { preview } : {}) }
+      const event = {
+        target: 47, requestId: view.props.requestId, part: view.props.part, revision: view.props.revision, state,
+        ...(view.props.part === 'cutout' ? { resultRevision: view.props.resultRevision } : {}),
+        ...(state === 'showing' ? { preview } : {}),
+      }
       ;(view.props.onReviewState as (event: { nativeEvent: unknown }) => void)({ nativeEvent: event })
     }
   }
@@ -936,32 +946,47 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
   assert.match(text(tree), /Page checked/, 'the right answer confirms')
   assert.equal(port.current?.confirmed, 1)
   assert.ok(find(tree, 'ScrollView').length === 1)
-  assert.equal(find(tree, 'PaperReviewView').some((view) => view.props.part === 'postcard'), true)
+  const finalPart = moving ? 'cutout' : 'postcard'
+  if (moving) {
+    press(tree, 'Bring it to life')
+    tree = render()
+    report(tree, 'empty', ['cutout'])
+    tree = render()
+    assert.match(text(tree), /No clear drawing appeared/)
+    assert.equal(find(tree, 'Button', 'Use a still postcard').length, 1)
+    assert.equal(find(tree, 'Button', 'Retake').length, 1)
+    press(tree, 'More detail')
+    tree = render()
+    const frame = all(tree).find(({ props }) => props.accessibilityLabel === 'Cutout preview')!
+    assert.ok((frame.props.style as { width?: number }[]).some((style) => style?.width && style.width <= width))
+    assert.equal(find(tree, 'PageHeader')[0]?.props.stacked, true)
+  }
+  assert.equal(find(tree, 'PaperReviewView').some((view) => view.props.part === finalPart), true)
   await settle()
   tree = render()
-  const finish = () => find(tree, 'PaperHold', 'Keep this postcard')[0]!
+  const finish = () => find(tree, 'PaperHold', moving ? 'Let it swim' : 'Keep this postcard')[0]!
   assert.equal(finish().props.disabled, true)
-  report(tree, 'showing', ['postcard'], preview)
+  report(tree, 'showing', [finalPart], preview)
   await settle()
   tree = render()
   assert.equal(finish().props.disabled, false)
   ;(finish().props.onGesture as (gesture: PaperGesture) => void)(voiceOver)
   tree = render()
-  assert.match(text(tree), /Answer to keep this postcard/)
+  assert.match(text(tree), moving ? /Answer to keep this cutout/ : /Answer to keep this postcard/)
   await answer(tree, false)
   assert.equal(kept, 0)
   await answer(render())
   await settle()
   if (width === 390) {
     assert.equal(kept, 0, 'a full store did not publish the postcard')
-    assert.match(text(render()), /Postcard space is full.*Recently Deleted/, 'the grown-up gets a way to make room')
+    assert.match(text(render()), moving ? /Cutout space is full.*Recently Deleted/ : /Postcard space is full.*Recently Deleted/, 'the grown-up gets a way to make room')
     assert.ok(port.current, 'full storage keeps the current review available')
   } else {
     assert.equal(kept, 1)
     assert.equal(port.current, null, 'keeping ends the request')
   }
   runtime.unmount()
-  title('the screen hands every part’s report to the flow, keeps the hold asleep until all five agree, and asks VoiceOver users the question')
+  title(`${finalPart} screen at ${width} × ${height}, large text, and VoiceOver confirmation`)
 }
 
 // 3i. The port hands native code the preview version and revision, not the request ID in their place.
