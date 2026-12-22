@@ -3075,7 +3075,8 @@ for (const os of ['web', 'ios'] as const) {
     const shown = route.default()
     assert.deepEqual([shown.type, shown.props.href], enabled ? ['SideFitScreen', undefined] : ['Redirect', '/'], `flag ${enabled ? 'on' : 'off'}`)
   }
-  assert.match(read('src/features/home/HomeScreen.tsx'), /\{sideFitEnabled && \(/, 'Home shows the trial only with the flag')
+  // Placement under Just Draw, and the flag-off Home, are checked on a mounted Home in just-draw-check.
+  assert.match(read('src/features/home/HomeScreen.tsx'), /\{sideFitEnabled && !normalizedQuery && \(/, 'Home shows the trial only with the flag, and not in search results')
   assert.ok(!read('src/features/paper/PaperScreen.tsx').includes('findPage'), 'On paper never looks for the page')
 }
 

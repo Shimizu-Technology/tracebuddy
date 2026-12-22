@@ -50,8 +50,10 @@ export function HomeBar({ count, searching, onSearch, rail, wordmark }: Props) {
       {gallery}
     </View>
   )
+  // On a phone with no wordmark beside it, the three spread across the bar (Search left, My drawings in the
+  // middle, Grown-ups right) instead of bunching up on the right.
   const actions = (
-    <View style={[styles.actions, rail && styles.railActions]}>
+    <View style={[styles.actions, rail && styles.railActions, !rail && !wordmark && styles.spreadActions]}>
       {search}{gallery}{grownUps}
     </View>
   )
@@ -91,11 +93,14 @@ const styles = StyleSheet.create({
   rail: { flexShrink: 0 },
   railContent: { paddingHorizontal: theme.space.sm, paddingVertical: theme.space.sm },
   actions: { flexDirection: 'row', flexShrink: 1, gap: theme.space.sm, alignItems: 'center', justifyContent: 'flex-end' },
+  spreadActions: { flex: 1, justifyContent: 'space-between' },
   railActions: { flexDirection: 'column', alignItems: 'stretch', gap: theme.space.sm },
-  adultButton: { minWidth: theme.target.adult, minHeight: theme.target.adult },
+  // One height for the row: the round buttons match My drawings' child-sized pill so all three share a center line.
+  adultButton: { minWidth: theme.target.child, minHeight: theme.target.child },
   drawings: {
+    // alignContent centers the (usually single) wrapped line in the pill; the default puts it at the top.
     minHeight: theme.target.child, minWidth: theme.target.child, flexShrink: 1, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center',
-    justifyContent: 'center', gap: theme.space.sm, paddingVertical: theme.space.sm, paddingHorizontal: theme.space.lg,
+    alignContent: 'center', justifyContent: 'center', gap: theme.space.sm, paddingVertical: theme.space.sm, paddingHorizontal: theme.space.md,
     backgroundColor: theme.colors.surface, borderRadius: theme.radius.full,
   },
   railDrawings: { flexDirection: 'column', flexWrap: 'nowrap', gap: theme.space.xs, paddingHorizontal: theme.space.sm, borderRadius: theme.radius.tile },

@@ -1017,7 +1017,8 @@ await check('PictureSheet redirects blank page directly to /draw/blank in a moun
 })
 
 // 11. J1-7: Pressing the Home Just Draw card in a mounted render routes straight to /draw/blank (and guards double-taps).
-await check('HomeScreen Just Draw card navigates directly to /draw/blank when pressed in a mounted render (J1-7)', () => {
+// `sideFit` stands in for the private builds' EXPO_PUBLIC_SIDE_FIT flag.
+function mountHome(sideFit: boolean) {
   const React = createFakeReact()
   const homeSource = readFileSync(new URL('../mobile/src/features/home/HomeScreen.tsx', import.meta.url), 'utf8')
   const homeJs = ts.transpileModule(homeSource, {
@@ -1062,7 +1063,7 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
       if (name === '../../data/drawingPhotos') return { pickDrawingPhoto: async () => null }
       if (name === '../../data/pictureGroups') return { groupsForPictures: () => [] }
       if (name === '../../ui/Icon') return { Icon: { name: 'Icon' } }
-      if (name === '../../devKit') return { sideFitEnabled: false }
+      if (name === '../../devKit') return { sideFitEnabled: sideFit }
       if (name === '../../ui/icons') return { FishSimpleIcon: 'Fish', ImageIcon: 'Img', PencilLineIcon: 'PencilLine', TextAaIcon: 'Text' }
       if (name === '../../ui/PressTarget') return { PressTarget: { name: 'PressTarget' } }
       if (name === '../../ui/Text') return { Text: { name: 'Text' } }
@@ -1100,7 +1101,11 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
     },
   })
 
-  const nodes = collectElementNodes(homeExports.default!())
+  return { nodes: collectElementNodes(homeExports.default!()), pushed }
+}
+
+await check('HomeScreen Just Draw card navigates directly to /draw/blank when pressed in a mounted render (J1-7)', () => {
+  const { nodes, pushed } = mountHome(false)
   const justDrawButton = nodes.find((n) => n.type === 'PressTarget' && n.props.accessibilityLabel === 'Just Draw')
   assert.ok(justDrawButton, 'HomeScreen must render a PressTarget labeled "Just Draw"')
   assert.equal(typeof justDrawButton.props.onPress, 'function', 'Just Draw PressTarget must have an onPress handler')
@@ -1115,6 +1120,30 @@ await check('HomeScreen Just Draw card navigates directly to /draw/blank when pr
   // Double-tap before focus returns must not push a second blank screen.
   ;(justDrawButton.props.onPress as () => void)()
   assert.equal(pushed.length, 1, 'double-tapping Just Draw must not push twice')
+})
+
+// Fish from the side is the private builds' headline: a big card right under Just Draw, and nowhere else on Home.
+// Production (flag off) has no trace of it.
+await check('Fish from the side sits directly under Just Draw only when the side-fit flag is on', () => {
+  const isSideFit = (n: { props: Record<string, unknown> }) => typeof n.props.accessibilityLabel === 'string' && n.props.accessibilityLabel.startsWith('Fish from the side')
+  const text = (nodes: ReturnType<typeof collectElementNodes>) => JSON.stringify(nodes.map((n) => n.children))
+  {
+    const { nodes } = mountHome(false)
+    assert.equal(nodes.filter(isSideFit).length, 0, 'flag off: no side-fit entry')
+    assert.ok(!text(nodes).includes('Fish from the side'), 'flag off: Home never says Fish from the side')
+  }
+  const { nodes, pushed } = mountHome(true)
+  const targets = nodes.filter((n) => n.type === 'PressTarget')
+  assert.equal(targets.filter(isSideFit).length, 1, 'flag on: exactly one side-fit entry')
+  const justDraw = targets.findIndex((n) => n.props.accessibilityLabel === 'Just Draw')
+  assert.ok(justDraw >= 0 && isSideFit(targets[justDraw + 1]), 'the side-fit card is the next control after Just Draw')
+  const card = targets[justDraw + 1]
+  const flat = (style: unknown): unknown[] => Array.isArray(style) ? style.flatMap(flat) : [style]
+  const [justDrawShape] = flat(targets[justDraw].props.style)
+  assert.equal(flat(card.props.style)[0], justDrawShape, 'the side-fit card shares Just Draw\'s card shape')
+  assert.ok(text([card]).includes('Fish from the side'), 'its title stays "Fish from the side"')
+  ;(card.props.onPress as () => void)()
+  assert.deepEqual(pushed, ['/side-fit'], 'it opens the side-fit trial')
 })
 
 const plainStrokes = (strokes: PracticeStroke[] | undefined) => (
