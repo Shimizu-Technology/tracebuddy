@@ -4235,6 +4235,16 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
           assert.deepEqual((await relaunched.scene.readReefScene()).paper?.recovery.map(({ id }) => id), [B.id])
         }
       }
+      // The check is made against a fresh read, not the write's report: a write that reports success while its scene never lands
+      // leaves the postcard named, so the removal reports failure and deletes nothing.
+      const pointedLost = nativeEnv({ kv: new Map([[reefSceneKey, postcardScenePointer]]), files: new Map([
+        [postcardFile, dormant], [postcardPath(A.id), postcardBytes(A.id)], [postcardPath(B.id), postcardBytes(B.id)]]) })
+      const pointedApp = boot(pointedLost)
+      pointedLost.faults.postcardWriteLost = () => true
+      assert.equal(await pointedApp.scene.changeReefPostcard(await pointedApp.scene.readReefScene(), 0, { kind: 'erase', id: A.id }, current), false,
+        'a removal whose scene never landed doesn’t report success')
+      pointedLost.faults.postcardWriteLost = undefined
+      assert.ok(pointedLost.files.has(postcardPath(A.id)), 'and its picture stays, still named')
       title('Remove postcard for good succeeds only once no source names the postcard, and never brings it back (I1)')
     }
 
@@ -4260,6 +4270,11 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
         [postcardFile, record([B])], [postcardPath(A.id), postcardBytes(A.id)], [postcardPath(B.id), postcardBytes(B.id)]]) })
       assert.ok(await migrating.native.writeLocalSettingInQueue(reefSceneKey, record([A]), current), 'the scene file’s postcard is carried in')
       assert.deepEqual(reefSceneRecord.referencedPostcards(reefSceneRecord.parseScene(migrating.files.get(postcardFile)!)).map(({ id }) => id).sort(), [A.id, B.id].sort())
+      // A setting this build can't read: what it names is unknown, so no migration replaces it.
+      const damagedSetting = record([A]).replace('"recovery"', '"stray":1,"recovery"')
+      const unknownSetting = nativeEnv({ kv: new Map([[reefSceneKey, damagedSetting]]), files: new Map([[postcardPath(A.id), postcardBytes(A.id)]]) })
+      assert.equal(await unknownSetting.native.writeLocalSettingInQueue(reefSceneKey, record([A]), current), false, 'a damaged setting is never migrated over')
+      assert.ok(unknownSetting.kv.get(reefSceneKey) === damagedSetting && !unknownSetting.files.has(postcardFile))
       const leaving = nativeEnv({ kv: new Map([[reefSceneKey, record([A])]]), files: new Map([[postcardPath(A.id), postcardBytes(A.id)]]) })
       assert.equal(await leaving.native.writeLocalSettingInQueue(reefSceneKey, record([]), current), false, 'a migration that drops the setting’s postcard is refused')
       assert.equal(leaving.files.has(postcardFile), false, 'before anything is written')

@@ -99,6 +99,8 @@ export function nativeEnv(
     listFails?: (uri: string) => boolean
     /** The native scene write stops (a kill) at this step, leaving what it made so far: 'staged', 'ready' or 'image'. */
     postcardWriteStops?: (step: 'staged' | 'ready' | 'image') => boolean
+    /** A write that reports success while its scene never lands (a restore put the old file back, say): round 9, I1. */
+    postcardWriteLost?: () => boolean
   } = {}
   const appStateListeners = new Set<(state: string) => void>()
   const appState = {
@@ -306,6 +308,10 @@ export function nativeEnv(
         stop('ready')
         if (request && !hadImage) moveFile(files, staging + 'postcard.png', image!)
         stop('image')
+        if (faults.postcardWriteLost?.()) {
+          for (const key of [...files.keys()]) if (key === ready || key.startsWith(staging)) deleteFile(files, key)
+          return 'saved'
+        }
         moveFile(files, ready, postcardFile)
         published = true
       } catch (error) {
