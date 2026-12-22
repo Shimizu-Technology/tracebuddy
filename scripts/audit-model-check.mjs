@@ -106,4 +106,22 @@ try {
 } finally {
   rmSync(bin, { recursive: true, force: true })
 }
+// The domutils exceptions rely on two facts about our own code. Keep them true.
+const domutilsReport = structuredClone(clean)
+domutilsReport.metadata.vulnerabilities.high = domutilsReport.metadata.vulnerabilities.total = 1
+domutilsReport.vulnerabilities.domutils = {
+  name: 'domutils', severity: 'high', isDirect: false, range: '<=4.0.2', nodes: ['node_modules/domutils'],
+  via: [{ title: 'domutils removeSubsets CPU use', url: 'https://github.com/advisories/GHSA-42h4-gpjh-8xhf', severity: 'high' }],
+}
+for (const project of ['.', 'mobile']) {
+  const { problems, allowed } = evaluateAudit(domutilsReport, allowlist, { project, today: '2026-12-23' })
+  assert.deepEqual(problems, [], `domutils in ${project}`)
+  assert.match(allowed.join('\n'), project === '.' ? /svgo/ : /SvgCss/)
+}
+const repo = fileURLToPath(new URL('..', import.meta.url))
+const grep = (pattern, ...paths) => spawnSync('git', ['grep', '-lE', pattern, '--', ...paths], { cwd: repo, encoding: 'utf8' }).stdout.trim().split('\n').filter(Boolean)
+assert.deepEqual(grep('SvgCss|SvgCssUri|css-select|react-native-svg/css', 'mobile', ':!mobile/package-lock.json', ':!mobile/package.json'), [],
+  'The mobile domutils exception assumes the app never uses SvgCss or css-select; review scripts/audit-allowlist.json before changing that')
+assert.deepEqual(grep("from 'svgo'|require\\('svgo'\\)", 'src', 'shared', 'mobile', 'scripts', ':!scripts/audit-model-check.mjs'), ['scripts/optimize-line-art.ts'],
+  'The root domutils exception assumes only scripts/optimize-line-art.ts uses svgo; review scripts/audit-allowlist.json before changing that')
 console.log('Audit model and CLI checks passed: clean, vulnerable, expiry, schema, project/path/direct/range scope, malformed and service errors')
