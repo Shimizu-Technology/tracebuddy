@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import path from 'node:path'
 
 import * as postcard from '../mobile/src/data/reefPostcardRecord.ts'
 import * as record from '../mobile/src/data/reefSceneRecord.ts'
@@ -212,6 +214,35 @@ async function approved(cutoutEnabled = true) {
   assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'family-test', ...on }), [], 'the family build may turn them on')
   assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'production', ...off }), [])
   assert.deepEqual(blockedFlags({ ...on }), [], 'local development is not an EAS build')
+  // Metro keys its cache on the inlined EXPO_PUBLIC_ values, so a warm cache from the family build can't carry its flags
+  // into another profile's bundle (#258).
+  {
+    const require = createRequire(import.meta.url)
+    const metroPath = path.resolve('mobile/metro.config.js')
+    const saved = Object.fromEntries(familyOnlyFlags.map((flag) => [flag, process.env[flag]]))
+    const versionWith = (value: string) => {
+      for (const flag of familyOnlyFlags) process.env[flag] = value
+      delete require.cache[metroPath]
+      return (require(metroPath) as { cacheVersion: string }).cacheVersion
+    }
+    try {
+      const familyVersion = versionWith('1')
+      const storeVersion = versionWith('0')
+      assert.notEqual(familyVersion, storeVersion, 'a change of trial flags changes the Metro cache key')
+      for (const flag of familyOnlyFlags) assert.ok(familyVersion.includes(`${flag}=1`) && storeVersion.includes(`${flag}=0`), flag)
+    } finally {
+      for (const [flag, value] of Object.entries(saved)) {
+        if (value === undefined) delete process.env[flag]
+        else process.env[flag] = value
+      }
+      delete require.cache[metroPath]
+    }
+  }
+  // No Babel config may set the trial flags after the build hook has checked them.
+  for (const name of ['babel.config.js', 'babel.config.cjs', 'babel.config.mjs', 'babel.config.json', '.babelrc', '.babelrc.js']) {
+    const file = path.join('mobile', name)
+    if (existsSync(file)) for (const flag of familyOnlyFlags) assert.ok(!readFileSync(file, 'utf8').includes(flag), `${file} doesn't touch ${flag}`)
+  }
   // Every profile other than the family build pins all three to "0" in eas.json, so it passes the hook as written, and an
   // uploaded .env can't turn them on (a set variable wins over .env).
   for (const name of Object.keys(builds)) {
