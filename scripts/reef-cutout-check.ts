@@ -220,29 +220,39 @@ async function approved(cutoutEnabled = true) {
     const require = createRequire(import.meta.url)
     const metroPath = path.resolve('mobile/metro.config.js')
     const saved = Object.fromEntries(familyOnlyFlags.map((flag) => [flag, process.env[flag]]))
-    const versionWith = (value: string) => {
-      for (const flag of familyOnlyFlags) process.env[flag] = value
+    const probes = ['EXPO_PUBLIC_ZZ_A', 'EXPO_PUBLIC_ZZ_B']
+    const savedProbes = Object.fromEntries(probes.map((name) => [name, process.env[name]]))
+    const versionWith = (env: Record<string, string>) => {
+      for (const [name, value] of Object.entries(env)) process.env[name] = value
       delete require.cache[metroPath]
       return (require(metroPath) as { cacheVersion: string }).cacheVersion
     }
+    const flagsAt = (value: string) => Object.fromEntries(familyOnlyFlags.map((flag) => [flag, value]))
     try {
-      const familyVersion = versionWith('1')
-      const storeVersion = versionWith('0')
+      const familyVersion = versionWith({ ...flagsAt('1'), [probes[0]]: 'x', [probes[1]]: 'y' })
+      const storeVersion = versionWith({ ...flagsAt('0'), [probes[0]]: 'x', [probes[1]]: 'y' })
       assert.notEqual(familyVersion, storeVersion, 'a change of trial flags changes the Metro cache key')
-      for (const flag of familyOnlyFlags) assert.ok(familyVersion.includes(`${flag}=1`) && storeVersion.includes(`${flag}=0`), flag)
+      const entries = (version: string) => new Map(JSON.parse(JSON.parse(version)[1]) as [string, string][])
+      for (const flag of familyOnlyFlags) assert.deepEqual([entries(familyVersion).get(flag), entries(storeVersion).get(flag)], ['1', '0'], flag)
+      // Values that contain the separators of a naive join can't make two environments share a key (#258 round 4).
+      const joined = versionWith({ ...flagsAt('0'), [probes[0]]: 'x&EXPO_PUBLIC_ZZ_B=y', [probes[1]]: '' })
+      const split = versionWith({ ...flagsAt('0'), [probes[0]]: 'x', [probes[1]]: 'y' })
+      assert.notEqual(joined, split, 'two different environments never share a cache key')
     } finally {
-      for (const [flag, value] of Object.entries(saved)) {
-        if (value === undefined) delete process.env[flag]
-        else process.env[flag] = value
+      for (const [name, value] of Object.entries({ ...saved, ...savedProbes })) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
       }
       delete require.cache[metroPath]
     }
   }
-  // No Babel config may set the trial flags after the build hook has checked them.
-  for (const name of ['babel.config.js', 'babel.config.cjs', 'babel.config.mjs', 'babel.config.json', '.babelrc', '.babelrc.js']) {
-    const file = path.join('mobile', name)
-    if (existsSync(file)) for (const flag of familyOnlyFlags) assert.ok(!readFileSync(file, 'utf8').includes(flag), `${file} doesn't touch ${flag}`)
+  // The app has no Babel config of its own (babel-preset-expo's default), so nothing can rewrite or reload the trial flags
+  // after the build hook has checked them. Adding one means revisiting this check and the hook (#258).
+  for (const name of ['babel.config.js', 'babel.config.cjs', 'babel.config.mjs', 'babel.config.cts', 'babel.config.json',
+    '.babelrc', '.babelrc.js', '.babelrc.cjs', '.babelrc.mjs', '.babelrc.cts', '.babelrc.json']) {
+    assert.ok(!existsSync(path.join('mobile', name)), `mobile/${name}: no Babel config, so the trial flags stay as the hook checked them`)
   }
+  assert.equal(JSON.parse(readFileSync('mobile/package.json', 'utf8')).babel, undefined, 'and none in mobile/package.json')
   // Every profile other than the family build pins all three to "0" in eas.json, so it passes the hook as written, and an
   // uploaded .env can't turn them on (a set variable wins over .env).
   for (const name of Object.keys(builds)) {
