@@ -1914,12 +1914,15 @@ struct PageFollowCheck {
   /// period. Slower than that, no rate of 30 matched pairs a second is possible on that machine.
   static let stableLimitMs = 1000 / Limits.targetHz
   /// Anywhere else (a shared CI runner, a Mac busy with other work), the time is measured and reported, and fails only
-  /// above the age limit itself: slower than that, no pair could ever be shown, on any machine. A hard gate on time
-  /// needs a machine whose speed holds still (#119 review).
+  /// when the typical frame (the median) is over the age limit itself: that slow, no pair could ever be shown, on any
+  /// machine. A hard gate on time needs a machine whose speed holds still (#119 review). The p95 is reported but not
+  /// gated here: on a shared runner it measures the runner's stalls, not this code (one failed at 131 ms, #253). A
+  /// real slowdown slows every frame, so it moves the median; a stall moves only a few frames.
   static let sharedLimitMs = Limits.maxAgeMs
 
-  /// A busy machine can stall any one round, so the budget is measured up to three times and the best round's p95 is
-  /// the one gated. Every round must still follow the sheet within 2 mm.
+  /// A busy machine can stall any one round, so the budget is measured up to three times and the best round's gated
+  /// figure (the median when shared, the p95 when stable) is the one gated. Every round must still follow the sheet
+  /// within 2 mm.
   static let budgetRounds = 3
 
   static var shared: Bool { ProcessInfo.processInfo.environment["TRACEBUDDY_FOLLOW_BUDGET"] != "stable" }
@@ -1927,17 +1930,18 @@ struct PageFollowCheck {
   static func vision(device: MTLDevice?) {
     let rank = { (values: [Double], share: Double) in values.sorted()[max(0, Int((share * Double(values.count)).rounded(.up)) - 1)] }
     let limit = shared ? sharedLimitMs : stableLimitMs
+    let share = shared ? 0.5 : 0.95, gated = shared ? "median" : "p95"
     var best: (total: [Double], tracking: [Double], worst: Double)?
     for round in 1...budgetRounds {
       guard let measured = visionRound(device: device) else { return }
-      if best == nil || rank(measured.total, 0.95) < rank(best!.total, 0.95) { best = measured }
-      if rank(best!.total, 0.95) <= limit || round == budgetRounds {
+      if best == nil || rank(measured.total, share) < rank(best!.total, share) { best = measured }
+      if rank(best!.total, share) <= limit || round == budgetRounds {
         let (total, tracking, worst) = best!
-        let p95 = rank(total, 0.95)
-        print(String(format: "Per-frame budget: target %.1f ms on a device (tracking, judging and the two-target pass); measured here %.2f ms median, %.2f ms p95, %.2f ms worst (best of %d round%@); tracking alone %.2f ms p95; near and far within %.2f mm%@; gate %.1f ms p95 (%@)",
-                     deviceBudgetMs, rank(total, 0.5), p95, total.max() ?? 0, round, round == 1 ? "" : "s", rank(tracking, 0.95), worst,
-                     device == nil ? " (no Metal device: tracking only)" : "", limit, shared ? "the age limit; TRACEBUDDY_FOLLOW_BUDGET=stable for one 30 Hz period" : "a stable machine: one 30 Hz period"))
-        expect(p95 <= limit, "p95 \(p95) ms is over \(limit) ms")
+        let figure = rank(total, share)
+        print(String(format: "Per-frame budget: target %.1f ms on a device (tracking, judging and the two-target pass); measured here %.2f ms median, %.2f ms p95, %.2f ms worst (best of %d round%@); tracking alone %.2f ms p95; near and far within %.2f mm%@; gate %.1f ms %@ (%@)",
+                     deviceBudgetMs, rank(total, 0.5), rank(total, 0.95), total.max() ?? 0, round, round == 1 ? "" : "s", rank(tracking, 0.95), worst,
+                     device == nil ? " (no Metal device: tracking only)" : "", limit, gated, shared ? "the age limit; TRACEBUDDY_FOLLOW_BUDGET=stable for p95 within one 30 Hz period" : "a stable machine: one 30 Hz period"))
+        expect(figure <= limit, "\(gated) \(figure) ms is over \(limit) ms")
         return
       }
     }
@@ -2018,23 +2022,38 @@ struct PageFollowCheck {
 
   // MARK: Clocks
 
+  /// How far a converted time may sit outside the host times read just before and just after its stamp: rounding
+  /// between clock units, never scheduling. A stamp 1000 s off misses by a million times as much.
+  static let clockSlack = ms(1)
+
+  /// Whether `time` is host time between `before` (read just before its stamp) and `after` (read once it is converted
+  /// or delivered), within `clockSlack`. A busy machine can stall anywhere between the two and it still holds (#253).
+  static func between(_ time: UInt64?, _ before: UInt64, _ after: UInt64) -> Bool {
+    guard let time else { return false }
+    return time + clockSlack >= before && time <= after + clockSlack
+  }
+
   /// The capture session stamps frames on its own synchronization clock; following compares them with the screen's
   /// presentation times, on the host clock. A stamp is converted between the two, never read as host time (#119 review).
   static func clocks() {
     let host = CMClockGetHostTimeClock()
     let now = TraceBuddyUprightPipeline.hostNanos()
-    guard let onHost = TraceBuddyUprightPipeline.hostNanos(of: CMClockGetTime(host), on: host) else { return expect(false, "the host clock's own time") }
-    expect(onHost >= now && onHost - now < ms(5), "the host clock's own time is host time: \(Double(onHost) - Double(now)) ns")
+    let onHost = TraceBuddyUprightPipeline.hostNanos(of: CMClockGetTime(host), on: host)
+    let then = TraceBuddyUprightPipeline.hostNanos()
+    guard let onHost else { return expect(false, "the host clock's own time") }
+    expect(between(onHost, now, then), "the host clock's own time is host time: \(Double(onHost) - Double(now)) ns after the read before it, \(Double(then - now) / 1e6) ms between the reads")
     // A session clock 1000 seconds ahead of the host clock, as any other clock may be.
     var made: CMTimebase?
     expect(CMTimebaseCreateWithSourceClock(allocator: nil, sourceClock: host, timebaseOut: &made) == noErr, "a timebase")
     let session = made!
     CMTimebaseSetTime(session, time: CMTimeAdd(CMClockGetTime(host), CMTime(seconds: 1000, preferredTimescale: 1_000_000_000)))
     CMTimebaseSetRate(session, rate: 1)
-    let stamp = CMTimebaseGetTime(session)
     let before = TraceBuddyUprightPipeline.hostNanos()
-    guard let converted = TraceBuddyUprightPipeline.hostNanos(of: stamp, on: session) else { return expect(false, "a stamp on the session's clock") }
-    expect(abs(Double(converted) - Double(before)) < 5e6, "a stamp on a clock 1000 s ahead is now on the host clock: off by \(abs(Double(converted) - Double(before)) / 1e6) ms")
+    let stamp = CMTimebaseGetTime(session)
+    let converted = TraceBuddyUprightPipeline.hostNanos(of: stamp, on: session)
+    let after = TraceBuddyUprightPipeline.hostNanos()
+    guard let converted else { return expect(false, "a stamp on the session's clock") }
+    expect(between(converted, before, after), "a stamp on a clock 1000 s ahead is now on the host clock: \((Double(converted) - Double(before)) / 1e6) ms from the read before it, \(Double(after - before) / 1e6) ms between the reads")
     for (name, bad) in [("invalid", CMTime.invalid), ("indefinite", CMTime.indefinite), ("infinite", CMTime.positiveInfinity)] {
       expect(TraceBuddyUprightPipeline.hostNanos(of: bad, on: session) == nil, "an \(name) stamp has no time")
     }
@@ -2045,16 +2064,20 @@ struct PageFollowCheck {
     let buffer = frame(sheet)
     var format: CMVideoFormatDescription?
     expect(CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer, formatDescriptionOut: &format) == noErr, "a format")
-    for (name, time, timed) in [("stamped", CMTimebaseGetTime(session), true), ("unstamped", CMTime.invalid, false)] {
+    for (name, timed) in [("stamped", true), ("unstamped", false)] {
+      // The host time is read just before the stamp and again once the frame is delivered: the capture time must fall
+      // between, however long making the sample and offering it takes (#253).
+      let before = TraceBuddyUprightPipeline.hostNanos()
+      let time = timed ? CMTimebaseGetTime(session) : CMTime.invalid
       var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid)
       var sample: CMSampleBuffer?
       expect(CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: buffer, formatDescription: format!, sampleTiming: &timing, sampleBufferOut: &sample) == noErr,
              "a sample")
-      let offered = TraceBuddyUprightPipeline.hostNanos()
       feed.offer(sample!, turn: .portrait, clock: session)
       let captured = feed.nextFrame()?.captured
+      let after = TraceBuddyUprightPipeline.hostNanos()
       if timed {
-        expect(captured.map { abs(Double($0) - Double(offered)) < 5e6 } == true, "\(name): captured now on the host clock, not 1000 s ahead: \(captured.map(String.init) ?? "none")")
+        expect(between(captured, before, after), "\(name): captured now on the host clock, not 1000 s ahead: \(captured.map(String.init) ?? "none"), between \(before) and \(after)")
       } else {
         expect(captured == nil, "\(name): no capture time, never one made up from its arrival")
       }
