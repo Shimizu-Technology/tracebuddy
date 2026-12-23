@@ -20,6 +20,8 @@ const thinnest = 4
 const solidity = 0.24
 /** And it fills this share of the piece it is in: a pupil fills its eye, a stem does not fill its apple. */
 const share = 0.15
+/** The widest gap a sparkle leaves in a pupil's rim, as a share of the pupil's thickness. */
+const gap = 0.8
 
 /** `rgba`: the picture's line art, unpremultiplied, on a `pictureGrid` page. */
 export function pictureShape(rgba: Uint8Array): PictureShape {
@@ -53,7 +55,7 @@ export function pictureShape(rgba: Uint8Array): PictureShape {
     }
     if (right - left > widest || bottom - top > widest) continue
     // The soft edge just outside the part comes along, so an eye is as smooth as it was on the page.
-    for (const index of solidPart(piece, { left, top, width: right - left + 3, height: bottom - top + 3 })) {
+    for (const index of solidPart(piece, { left, top, width: right - left + 1, height: bottom - top + 1 })) {
       for (const near of [index, index - 1, index + 1, index - size, index + size]) if (near >= 0 && near < solids.length) solids[near] = rgba[near * 4 + 3]
     }
   }
@@ -63,23 +65,33 @@ export function pictureShape(rgba: Uint8Array): PictureShape {
 type Box = { left: number; top: number; width: number; height: number }
 
 /** The thick middle of a piece, such as the pupil without its eyelid and lashes. Nothing if the piece is only lines. */
-function solidPart(piece: number[], { left, top, width, height }: Box) {
-  // A box around the piece with one empty pixel on every side.
+function solidPart(piece: number[], box: Box) {
+  const thinSide = Math.min(box.width, box.height)
+  if (thinSide < thinnest * 2 - 1) return []
+  // Room around the piece, so nothing below meets the edge.
+  const room = Math.ceil(thinSide / 2) + 1
+  const [width, height] = [box.width + room * 2, box.height + room * 2]
   const ink = new Uint8Array(width * height)
-  for (const index of piece) ink[(Math.floor(index / pictureGrid) - top + 1) * width + index % pictureGrid - left + 1] = 1
+  for (const index of piece) ink[(Math.floor(index / pictureGrid) - box.top + room) * width + index % pictureGrid - box.left + room] = 1
   const depth = distanceFrom((index) => !ink[index], width, height)
   const middle = depth.reduce((deepest, value, index) => value > depth[deepest] ? index : deepest, 0)
-  const reach = depth[middle] / 2
-  if (reach * 2 < thinnest) return []
+  const thickness = depth[middle]
+  if (thickness < thinnest) return []
   // Shaved down to its middle and grown back, a line joined to the part is gone and the part is not.
-  const grown = distanceFrom((index) => depth[index] >= reach, width, height)
-  const part = spread(middle, (index) => ink[index] === 1 && grown[index] < reach, width, height)
+  const grown = distanceFrom((index) => depth[index] >= thickness / 2, width, height)
+  const part = spread(middle, (index) => ink[index] === 1 && grown[index] < thickness / 2, width, height)
   const inPart = new Uint8Array(width * height)
   for (const index of part) inPart[index] = 1
   const filled = (inside: Uint8Array) => width * height - spread(0, (index) => !inside[index], width, height).length
   const size = filled(inPart)
-  if (reach * 2 < solidity * Math.sqrt(size) || size < share * filled(ink)) return []
-  return part.map((index) => (Math.floor(index / width) + top - 1) * pictureGrid + index % width + left - 1)
+  if (thickness < solidity * Math.sqrt(size) || size < share * filled(ink)) return []
+  // The sparkle in an eye leaves a rim too thin to survive that. An eye that is nearly all pupil comes whole. In any other,
+  // close the gap the sparkle left and take the ink there back.
+  if (part.length > piece.length * 0.7) return piece
+  const beyond = distanceFrom((index) => inPart[index] === 1, width, height)
+  const open = distanceFrom((index) => beyond[index] > thickness * gap, width, height)
+  return Array.from(ink.keys()).filter((index) => ink[index] && (inPart[index] || open[index] > thickness * gap))
+    .map((index) => (Math.floor(index / width) + box.top - room) * pictureGrid + index % width + box.left - room)
 }
 
 /** How far each pixel is from the nearest one that `isHere`, to within a few percent. */

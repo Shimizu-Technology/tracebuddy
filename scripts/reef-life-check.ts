@@ -302,6 +302,9 @@ assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSv
   dab(334, 222, 12)
   // An eyelid joined to a second pupil, an apple with a thick stem, and a thick ring like a cookie's chip.
   dab(120, 60, 11)
+  // A pupil with a sparkle near its edge.
+  dab(250, 60, 14)
+  for (let y = 52; y <= 56; y += 1) art.fill(0, (y * size + 254) * 4, (y * size + 259) * 4)
   for (let x = 96; x < 146; x += 1) dab(x, 46, 2)
   for (let step = 0; step < 2000; step += 1) {
     const angle = step / 2000 * Math.PI * 2
@@ -316,6 +319,7 @@ assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSv
   assert.equal(at(330 + 24, 220), 0, 'its thin ring goes')
   assert.equal(at(120, 60), 255, 'a pupil joined to its eyelid stays')
   assert.equal(at(98, 46) + at(144, 46), 0, 'the eyelid goes')
+  assert.deepEqual([at(256, 54), at(259, 51)], [0, 255], 'a sparkle stays inside its rim')
   assert.equal(at(420, 50) + at(450, 80) + at(420, 110), 0, 'an apple is an outline, stem and all')
   assert.equal(at(60, 386) + at(74, 400) + at(60, 414), 0, 'and so is a ring drawn with a thick line')
   assert.equal(at(100, 250) + at(220, 250) + at(250, 150), 0, 'and so do the outline and the stripe')
