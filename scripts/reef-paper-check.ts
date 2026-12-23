@@ -12,7 +12,7 @@ import type {
 import ts from 'typescript'
 
 import { createHookRuntime, loadHookModule } from './paper-hook-harness.ts'
-import { effectiveEnv, platforms, profileChain, readBuilds } from './eas-profiles.ts'
+import { effectiveEnv, platforms, readBuilds } from './eas-profiles.ts'
 
 // The grown-up paper review (#128). The flow runs against an in-memory synthetic port in place of the camera and the
 // native store: it keeps a synthetic "photo" per request the way TraceBuddyPaperReviewStore does, zeroes it when the
@@ -261,17 +261,15 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
   // Production and the builds made from it keep it off.
   const builds = readBuilds()
   assert.equal(builds.production.env?.EXPO_PUBLIC_REEF_PAPER, '0')
-  // Every build made from production, however deep or per platform, keeps it off, except the private family-test
-  // build (TestFlight internal testers only, never submitted for review), which turns it on for a supervised grown-up
-  // check with test sheets.
+  // Every build profile, made from production or standing alone, however deep or per platform, keeps it off. The one
+  // exception is the private family-test build (TestFlight internal testers only, never submitted for review), which
+  // turns it on for a supervised grown-up check with test sheets. The EAS build hook (mobile/scripts/eas-flag-guard.mjs)
+  // repeats this on the build worker, after hosted EAS variables are applied (#258).
   for (const name of Object.keys(builds)) {
-    if (!profileChain(builds, name).includes('production')) continue
-    for (const platform of platforms) {
-      const value = effectiveEnv(builds, name, platform).EXPO_PUBLIC_REEF_PAPER
-      if (name === 'family-test') assert.equal(value, '1', `${name} (${platform}) turns paper photos on`)
-      else assert.notEqual(value, '1', `${name} (${platform})`)
-    }
+    if (name === 'family-test') continue
+    for (const platform of platforms) assert.notEqual(effectiveEnv(builds, name, platform).EXPO_PUBLIC_REEF_PAPER, '1', `${name} (${platform})`)
   }
+  for (const platform of platforms) assert.equal(effectiveEnv(builds, 'family-test', platform).EXPO_PUBLIC_REEF_PAPER, '1', `family-test (${platform}) turns paper photos on`)
   title('flag off: the model, route, stack, reef entry, links and production builds can’t reach paper import')
 }
 

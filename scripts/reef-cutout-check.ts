@@ -183,14 +183,34 @@ async function approved(cutoutEnabled = true) {
   assert.equal(builds.production.env?.EXPO_PUBLIC_REEF_CUTOUT, '0')
   assert.ok(builds['family-test'])
   // Only the private family-test build turns cutouts on (with paper photos and the reef, which it needs). Every other
-  // build made from production keeps them off.
+  // profile, made from production or standing alone, keeps them off.
   for (const name of Object.keys(builds)) {
-    if (!profileChain(builds, name).includes('production')) continue
+    if (name === 'family-test') continue
+    for (const platform of platforms) assert.notEqual(effectiveEnv(builds, name, platform).EXPO_PUBLIC_REEF_CUTOUT, '1', `${name} (${platform})`)
+    if (profileChain(builds, name).includes('production')) {
+      for (const platform of platforms) assert.equal(effectiveEnv(builds, name, platform).EXPO_PUBLIC_REEF_CUTOUT, '0', `${name} (${platform}) pins cutouts off`)
+    }
+  }
+  for (const platform of platforms) {
+    const env = effectiveEnv(builds, 'family-test', platform)
+    assert.deepEqual([env.EXPO_PUBLIC_REEF, env.EXPO_PUBLIC_REEF_PAPER, env.EXPO_PUBLIC_REEF_CUTOUT], ['1', '1', '1'], `family-test (${platform}) turns cutouts on`)
+  }
+  // The EAS build hook repeats this on the build worker, where hosted EAS variables and secrets can override eas.json.
+  const mobilePackage = JSON.parse(readFileSync('mobile/package.json', 'utf8'))
+  assert.equal(mobilePackage.scripts['eas-build-post-install'], 'node scripts/eas-flag-guard.mjs', 'the build hook runs on every EAS build')
+  const { blockedFlags, familyOnlyFlags } = await import('../mobile/scripts/eas-flag-guard.mjs')
+  assert.deepEqual(familyOnlyFlags, ['EXPO_PUBLIC_REEF_PAPER', 'EXPO_PUBLIC_REEF_CUTOUT', 'EXPO_PUBLIC_SIDE_FIT'])
+  const on = { EXPO_PUBLIC_REEF_PAPER: '1', EXPO_PUBLIC_REEF_CUTOUT: '1', EXPO_PUBLIC_SIDE_FIT: '1' }
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'production', ...on }), familyOnlyFlags, 'a hosted override on production stops the build')
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'testflight-2', EXPO_PUBLIC_REEF_PAPER: '1' }), ['EXPO_PUBLIC_REEF_PAPER'])
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'store-standalone', EXPO_PUBLIC_REEF_CUTOUT: '1' }), ['EXPO_PUBLIC_REEF_CUTOUT'])
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', ...on }), familyOnlyFlags, 'a build with no profile name is not the family build')
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'family-test', ...on }), [], 'the family build may turn them on')
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'production', EXPO_PUBLIC_REEF_PAPER: '0' }), [])
+  assert.deepEqual(blockedFlags({ ...on }), [], 'local development is not an EAS build')
+  for (const name of Object.keys(builds)) {
     for (const platform of platforms) {
-      const env = effectiveEnv(builds, name, platform)
-      if (name === 'family-test') {
-        assert.deepEqual([env.EXPO_PUBLIC_REEF, env.EXPO_PUBLIC_REEF_PAPER, env.EXPO_PUBLIC_REEF_CUTOUT], ['1', '1', '1'], `${name} (${platform}) turns cutouts on`)
-      } else assert.equal(env.EXPO_PUBLIC_REEF_CUTOUT, '0', `${name} (${platform})`)
+      assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: name, ...effectiveEnv(builds, name, platform) }), [], `${name} (${platform}) passes the build hook as written`)
     }
   }
   const review = readFileSync('mobile/src/features/reef/PaperReviewScreen.tsx', 'utf8')
