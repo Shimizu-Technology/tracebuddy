@@ -8,6 +8,7 @@ import { readDrawing } from '../../data/drawingLibrary'
 import { isRecordReadError, libraryClearCount } from '../../data/previousWork'
 import { changeReefPostcard, keptReef, matchesReefSource, postcardsLocked, readReefFriend, readReefScene, reefSlotIndexes, reefSource, reefWritesLocked, sameReefFriend, sameReefPaper, sameReefSlots, saveHeldReefNotices, saveReefNotices, saveReefSlot, slotPostcard } from '../../data/reefScene'
 import type { ReefFriend, ReefSlot, ReefSlots } from '../../data/reefScene'
+import { isReefRecordRefused } from '../../data/reefPostcardRecord'
 import type { ReefPaper, ReefPostcard } from '../../data/reefPostcardRecord'
 import type { Scene } from '../../data/reefSceneRecord'
 import { sameSnapshot } from '../../data/reefSnapshot'
@@ -314,9 +315,20 @@ export default function ReefScreen() {
       if (target === undefined) return setView({ ...scene, proposal })
 
       const adult = approval?.adult
+      let refused = false
       const saved = await saveReefSlot(target, expected, drawing, snapshot, () => offerIsCurrent() && (!adult || adult()),
-        hydrated, paper, Boolean(adult)).catch(() => false)
+        hydrated, paper, Boolean(adult)).catch((error: unknown) => {
+        refused = isReefRecordRefused(error)
+        return false
+      })
       if (!mayShowScene() || !offerIsCurrent()) return
+      // A record that wouldn't read back is refused before anything is written (#248, round 12). Sending again would build
+      // the same record, so the reef says so, as it does beside a locked file, and the drawing stays in My drawings.
+      if (refused) {
+        request.current = undefined
+        unsent.current = undefined
+        return setView({ ...scene, blocked: true })
+      }
       if (!saved) {
         if (action.kind === 'update') setView({ ...scene, updateFailed: true, proposal })
         else failed(true)

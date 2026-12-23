@@ -4,7 +4,7 @@ import { bundledAssetLine, bundledLineForSource } from '../../data/catalog'
 import { digestReplayPayload } from '../../data/libraryReplay'
 import type { PictureLine } from '../../data/pictureLineModel'
 import { practiceStickerShapes } from '../../data/practiceStickerShapes'
-import { readReefSnapshot, ReefSnapshotTooLargeError } from '../../data/reefSnapshot'
+import { newReefSnapshot, ReefSnapshotTooLargeError } from '../../data/reefSnapshot'
 import type { ReefSnapshot } from '../../data/reefSnapshot'
 import { theme } from '../../ui/theme'
 
@@ -48,7 +48,7 @@ export async function reefAppearance(drawing: SavedPracticeSession, hasCoverage:
 }
 
 export function snapshotForAppearance({ document, guideSvg, guideRef }: ReefAppearance) {
-  return readReefSnapshot({ document, guideSvg: guideRef ? undefined : guideSvg, guideRef })
+  return newReefSnapshot({ document, guideSvg: guideRef ? undefined : guideSvg, guideRef })
 }
 
 export type PreparedReefAppearance = { kind: 'ready'; appearance: ReefAppearance; snapshot: ReefSnapshot }

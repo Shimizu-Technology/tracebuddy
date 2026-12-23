@@ -103,6 +103,8 @@ export function nativeEnv(
     postcardWriteLost?: () => boolean
     /** As Swift's read-back of the staged record (#248, round 11): it doesn't read back as written, so nothing is published. */
     stagedReadBackDiffers?: () => boolean
+    /** Stands in for the JS gate's refusal (#248, round 12), so the screens' copy for it can be checked. */
+    refuseRecord?: () => boolean
   } = {}
   const appStateListeners = new Set<(state: string) => void>()
   const appState = {
@@ -276,6 +278,7 @@ export function nativeEnv(
     // As TraceBuddyPostcardFile.write (#248, round 8): each write stages under its own names (`.staging-<UUID>/`,
     // `scene.<UUID>.ready`), publishes by rename, and removes only what it created. Another write's staging stays.
     async writePostcardScene(record: string, request: string | null, carried: string | null = null) {
+      if (faults.refuseRecord?.()) throw new reefPostcardRecord.ReefRecordRefusedError()
       nativeWrites.push(record)
       nativeCarried.push(carried)
       if (request && faults.postcardFull) return 'full'

@@ -328,6 +328,15 @@ enum PostcardChecks {
       return try Data(contentsOf: url)
     }) == .saved, "a record that reads back as written is published")
     check(readBackOf.map { isReady($0.lastPathComponent) } == true, "and it was read under the write's own ready name, not scene.json")
+    // #248, round 12: the longest record the JS strict reader passes (`maxPostcardSceneLength` in reefSceneRecord.ts, pinned
+    // by reef-check), every unit a three-byte character, is never too big for native, so native is never the first to refuse.
+    let jsLimit = 663552
+    let prefix = #"{"version":5,"slots":[{"pad":""#
+    let suffix = #""},null],"paper":{"postcards":[null,null],"recovery":[]}}"#
+    let longest = prefix + String(repeating: "\u{20AC}", count: jsLimit - prefix.utf16.count - suffix.utf16.count) + suffix
+    check(longest.utf16.count == jsLimit && longest.utf8.count > 3 * jsLimit - 300, "setup: the longest record JS writes, in three-byte characters")
+    check(try TraceBuddyPostcardFile.write(longest, in: seed) == .saved, "native saves the longest record JS writes")
+    check(try TraceBuddyPostcardFile.read(in: seed) == longest, "and reads it back whole")
 
     var types: [String] = []
     var offset = 8

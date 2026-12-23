@@ -427,7 +427,7 @@ function mountScreen(booted = app, options: {
     'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 15, bottom: 15, left: 24, right: 24 }) },
     '../../data/blankPage': blankPage, '../../data/drawingLibrary': { readDrawing },
     '../../data/usePictureLine': { readOfflinePictureLine: readGuide }, '../../data/previousWork': previousWork,
-    '../../data/reefScene': booted.scene, '../../data/reefSnapshot': reefSnapshot,
+    '../../data/reefScene': booted.scene, '../../data/reefSnapshot': reefSnapshot, '../../data/reefPostcardRecord': reefPostcardRecord,
     './inkCoverage': { hasVisibleInk }, './reefModel': model, './reefVisit': booted.visit, './ReefIllustration': illustration,
     './ReefArtwork': { ReefArtwork: 'ReefArtwork', SwimmingDrawing: 'SwimmingDrawing' },
     // The private paper trial (#128) is off here; scripts/reef-paper-check.ts covers it.
@@ -4373,6 +4373,185 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       title('An older reef with a malformed screen-fish place takes its first postcard, and a record that doesn’t read back is never published')
     }
 
+    // Round 12 (#248, Codex P2): the reader fills defaults and clamps values, so a screen fish can read larger than it was
+    // stored. Every snapshot read from a record is written back exactly as stored, and every record is checked by the parse
+    // that reads it back before native sees it, so a reef that opens always takes its first postcard, and nothing locks.
+    const snapshotLimit = 256 * 1024
+    const fishSource = (sessionId: string) => ({ sessionId, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', revision: 'aaaaaaaaaaaaaaaa-1' })
+    /** A stored snapshot exactly `length` long whose second stroke leaves out its opacity, as Codex's legacy fixture does. */
+    const nearLimitSnapshot = (length: number, missingOpacity = true) => {
+      const stroke = () => ({ path: 'M 0 0 L 10 10', color: '#123456', width: 4, opacity: 0.8, mode: 'draw' }) as Record<string, unknown>
+      const second = stroke()
+      if (missingOpacity) delete second.opacity
+      const strokes = [stroke(), second]
+      const snapshot = { document: { strokes, stickers: [], guideOpacity: 0.5 } }
+      strokes[0].path += ' '.repeat(length - JSON.stringify(snapshot).length)
+      assert.equal(JSON.stringify(snapshot).length, length, 'setup: the stored snapshot’s length')
+      return snapshot
+    }
+    {
+      const stored = nearLimitSnapshot(262_140)
+      const setting = JSON.stringify({ version: 2, slots: [{ ...fishSource('big'), snapshot: stored }, null] })
+      const A = card(95)
+      const device = nativeEnv({ kv: new Map([[reefSceneKey, setting]]) })
+      const app = boot(device)
+      const shown = await app.scene.readReefScene()
+      const fish = shown.slots[0]
+      assert.ok(!shown.unreadable && fish?.snapshot, 'setup: the reef opens with the screen fish')
+      assert.equal(JSON.stringify(fish.snapshot).length, 262_154, 'setup: as read, its opacity filled in, it is past the 262,144 limit (Codex’s repro)')
+      assert.ok(await app.scene.changeReefPostcard(shown, 1, { kind: 'keep', postcard: A }, current), 'the first postcard save lands')
+      assert.equal(device.kv.get(reefSceneKey), postcardScenePointer, 'the pointer moved')
+      assert.equal(device.nativeWrites.length, 2, 'setup: the first record, then the record')
+      for (const [index, record] of device.nativeWrites.entries()) {
+        assert.ok(!reefSceneRecord.parseScene(record, true).unreadable, `write ${index + 1} reads strictly`)
+        assert.deepEqual(JSON.parse(record).slots[0].snapshot, stored, `write ${index + 1} holds the fish exactly as stored`)
+      }
+      const relaunched = boot(nativeEnv({ kv: new Map(device.kv), files: new Map(device.files) }))
+      const after = await relaunched.scene.readReefScene()
+      assert.ok(!after.unreadable && !relaunched.scene.postcardsLocked(after), 'after a relaunch nothing is locked')
+      assert.deepEqual(after.slots[0]?.snapshot, fish.snapshot, 'and the fish is the one the reef showed')
+      assert.equal(after.paper?.postcards[1]?.id, A.id)
+      assert.ok(await relaunched.scene.changeReefPostcard(after, 1, { kind: 'remove', id: A.id }, current), 'the next postcard save lands too')
+      assert.deepEqual(JSON.parse(relaunched.device.nativeWrites.at(-1)!).slots[0].snapshot, stored, 'still exactly as stored')
+      // A snapshot made from a drawing has no stored form, so it is checked at the size it is written.
+      assert.throws(() => reefSnapshot.newReefSnapshot(stored), reefSnapshot.ReefSnapshotTooLargeError, 'a new snapshot written past the limit is too large to join')
+      assert.ok(reefSnapshot.readReefSnapshot(stored), 'while the stored one still reads')
+      assert.ok(reefSnapshot.newReefSnapshot(nearLimitSnapshot(262_140, false)), 'and a new one that fits as written joins')
+      title('A screen fish that reads larger than it was stored keeps its place: the first postcard save writes it as stored (Codex’s repro)')
+    }
+
+    // The gate itself: a record that wouldn't pass the parse that reads it back is refused before anything is written, in
+    // each branch, and the next save isn't locked.
+    {
+      const oversize = JSON.stringify({ version: 5, slots: [{ ...fishSource('over'), snapshot: nearLimitSnapshot(snapshotLimit + 1, false) }, null],
+        paper: { postcards: [null, null], recovery: [] } })
+      const empty = JSON.stringify({ version: 5, slots: [null, null], paper: { postcards: [null, null], recovery: [] } })
+      const refused = async (device: ReturnType<typeof nativeEnv>, record: string, label: string) => {
+        const setting = device.kv.get(reefSceneKey)
+        const files = new Map(device.files)
+        await assert.rejects(device.native.writeLocalSettingInQueue(reefSceneKey, record, current), reefPostcardRecord.isReefRecordRefused, `${label}: it is refused`)
+        assert.equal(device.kv.get(reefSceneKey), setting, `${label}: the setting is unchanged`)
+        assert.deepEqual(device.nativeWrites, [], `${label}: native is never called`)
+        assert.deepEqual(device.files, files, `${label}: and nothing is on disk that wasn’t`)
+        const app = boot(device)
+        assert.ok(!app.scene.postcardsLocked(await app.scene.readReefScene()), `${label}: nothing is locked`)
+      }
+      const pointed = nativeEnv({ kv: new Map([[reefSceneKey, postcardScenePointer]]), files: new Map([[postcardFile, empty]]) })
+      await refused(pointed, oversize, 'the file in force')
+      assert.ok(await pointed.native.writeLocalSettingInQueue(reefSceneKey, empty, current), 'the file in force: the next save lands')
+      const migrating = nativeEnv({ kv: new Map([[reefSceneKey, '{"version":2,"slots":[null,null]}']]) })
+      await refused(migrating, oversize, 'a migration')
+      assert.ok(await migrating.native.writeLocalSettingInQueue(reefSceneKey, empty, current), 'a migration: the next save lands')
+      const setting = nativeEnv({ kv: new Map([[reefSceneKey, '{"version":2,"slots":[null,null]}']]) })
+      await refused(setting, '{"version":2,"slots":[null,null,null]}', 'the setting')
+      assert.ok(await setting.native.writeLocalSettingInQueue(reefSceneKey, '{"version":2,"slots":[null,null]}', current), 'the setting: the next save lands')
+      // The setting is read back by its own reader, which leaves a malformed older place empty, so putting an older setting
+      // back as it was (drawing recovery's cancel) still works.
+      const older = JSON.stringify({ version: 2, slots: [{ ...fishSource('kept'), revision: 'not-a-revision' }, null] })
+      assert.ok(await setting.native.writeLocalSettingInQueue(reefSceneKey, older, current), 'an older setting can be put back as it was')
+      assert.equal(setting.kv.get(reefSceneKey), older)
+      title('A record that wouldn’t pass the parse that reads it back is refused before anything is written, and nothing locks')
+    }
+
+    // A property check over generated older settings (version 1 to 3): missing and out-of-range stroke values, stickers whose
+    // id and label the reader replaces, stamps and guides it drops, malformed places, recovery entries, and snapshots stored
+    // within 40 characters of the limit. Every reef that opens takes its first postcard with every screen fish it showed, and
+    // every record written reads strictly; a save that didn't land would have to be refused before any write, unlocked.
+    {
+      let seed = 24812
+      const random = () => {
+        seed = (seed + 0x6D2B79F5) | 0
+        let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296
+      }
+      const pick = <T,>(items: readonly T[]) => items[Math.floor(random() * items.length)]
+      const maybe = (chance: number) => random() < chance
+      const word = (max: number) => 'x'.repeat(Math.floor(random() * (max + 1)))
+      const stroke = () => {
+        const value: Record<string, unknown> = { path: 'M 0 0 L 10 10' + ' L 20 5'.repeat(Math.floor(random() * 4)), width: pick([1e-300, 0.0001, 1, 4, 999]) }
+        if (maybe(0.8)) value.color = pick(['#123', '#123456', 'red', 'rgba(1,2,3,0.5)'])
+        if (maybe(0.7)) value.opacity = pick([0, 0.01, 0.5, 0.9, 1, 3, 'x'])
+        if (maybe(0.7)) value.mode = pick(['draw', 'erase', 'other'])
+        if (maybe(0.2)) value.kind = 'fill'
+        if (maybe(0.2)) value.blend = pick(['multiply', 'normal'])
+        if (maybe(0.2)) value.lessonStep = pick([0, 3, -1, 1.5])
+        if (maybe(0.2)) value.dasharray = pick([[1, 2], ['a'], []])
+        return value
+      }
+      const sticker = () => ({ kind: 'shape', svg: pick(practiceStickerShapes).svg, stickerId: word(30), label: word(30),
+        x: random() * 100, y: random() * 100, width: 40, height: 40, opacity: random(), rotation: pick([0, 45]) })
+      const snapshot = () => {
+        const strokes = Array.from({ length: 1 + Math.floor(random() * 4) }, stroke)
+        const value = { document: { strokes, stickers: Array.from({ length: Math.floor(random() * 3) }, sticker), guideOpacity: pick([0, 0.4, 1]),
+          ...(maybe(0.3) && { guideHidden: pick([true, false]) }), ...(maybe(0.3) && { stamp: pick(['star', 'nope']) }) } }
+        if (maybe(0.6)) {
+          const pad = snapshotLimit - Math.floor(random() * 40) - JSON.stringify(value).length
+          if (pad > 0) strokes[0].path += ' '.repeat(pad)
+        }
+        return value
+      }
+      const friend = (sessionId: string, version: number) => {
+        const source = { ...fishSource(sessionId), ...(maybe(0.1) && { revision: 'not-a-revision' }) }
+        if (version === 1) return source
+        const value = { ...source, ...(maybe(0.85) && { snapshot: snapshot() }), ...(maybe(0.2) && { noticed: pick(['deleted', 'bbbbbbbbbbbbbbbb-2', 'bad']) }) }
+        return version === 3 && maybe(0.3)
+          ? { recoveryKey: `${sessionId}.json`, ...(maybe(0.5) && { recoveryDate: '2026-01-02T00:00:00.000Z' }), friend: value } : value
+      }
+      const cases = 321
+      let landed = 0
+      let unopened = 0
+      let grown = 0
+      for (let index = 0; index < cases; index += 1) {
+        const version = pick([1, 2, 3])
+        const twin = maybe(0.05)
+        const setting = JSON.stringify({ version, slots: [0, 1].map((slot) => maybe(0.2) ? null : friend(twin ? `fuzz-${index}` : `fuzz-${index}-${slot}`, version)) })
+        const A = card(1000 + index)
+        const device = nativeEnv({ kv: new Map([[reefSceneKey, setting]]), files: new Map([[postcardPath(A.id), postcardBytes(A.id)]]) })
+        const app = boot(device)
+        const shown = await app.scene.readReefScene()
+        if (shown.unreadable) {
+          unopened += 1
+          continue
+        }
+        if (shown.slots.some((fish) => fish?.snapshot && JSON.stringify(fish.snapshot).length > snapshotLimit)) grown += 1
+        const record = reefSceneRecord.serializeReefScene(shown.slots, { postcards: [null, null], recovery: [A] })
+        const outcome = await device.native.writeLocalSettingInQueue(reefSceneKey, record, current).catch((error: unknown) => error)
+        const label = `case ${index} (version ${version}, ${setting.length} characters)`
+        const relaunched = boot(nativeEnv({ kv: new Map(device.kv), files: new Map(device.files) }))
+        const reread = await relaunched.scene.readReefScene()
+        assert.ok(!reread.unreadable && !relaunched.scene.postcardsLocked(reread), `${label}: nothing is locked`)
+        if (outcome === true) {
+          landed += 1
+          assert.equal(device.kv.get(reefSceneKey), postcardScenePointer, `${label}: the pointer moved`)
+          for (const written of device.nativeWrites) assert.ok(!reefSceneRecord.parseScene(written, true).unreadable, `${label}: every write reads strictly`)
+          assert.deepEqual(reread.slots, shown.slots, `${label}: every screen fish the reef showed is still there, as it showed`)
+          assert.deepEqual(reread.paper?.recovery.map(({ id }) => id), [A.id], `${label}: with the postcard`)
+        } else {
+          assert.ok(reefPostcardRecord.isReefRecordRefused(outcome), `${label}: a save that doesn’t land is refused (${String(outcome)})`)
+          assert.equal(device.kv.get(reefSceneKey), setting, `${label}: the setting stays`)
+          assert.deepEqual(device.nativeWrites, [], `${label}: before anything is written`)
+          assert.ok(!device.files.has(postcardFile), `${label}: and nothing new is on disk`)
+        }
+      }
+      assert.equal(landed, cases - unopened, `every reef that opens takes its first postcard (${landed} of ${cases - unopened}): the stored form keeps every screen fish`)
+      assert.ok(grown >= 20 && landed >= 200, `the cases reach the drift: ${grown} read past the limit as stored, ${landed} landed`)
+      title(`Every generated older reef that opens takes its first postcard with every screen fish, read back strictly (${cases} cases)`)
+    }
+
+    // Native's limit is never the first to refuse: the longest record the strict reader passes, three UTF-8 bytes for every
+    // UTF-16 unit (the most any unit takes), still fits native's scene limit. PostcardChecks.swift writes one that long.
+    {
+      const swift = read('mobile/modules/tracebuddy-ar/ios/TraceBuddyPostcardFile.swift')
+      const [, megabytes] = /private static let maxSceneBytes = (\d+) \* 1024 \* 1024\n/.exec(swift) ?? []
+      assert.ok(megabytes, 'setup: native’s scene limit')
+      assert.ok(3 * reefSceneRecord.maxPostcardSceneLength <= Number(megabytes) * 1024 * 1024,
+        `the strict reader’s ${reefSceneRecord.maxPostcardSceneLength} units fit native’s ${megabytes} MiB`)
+      const checks = read('mobile/modules/tracebuddy-ar/tests/PostcardChecks.swift')
+      assert.ok(checks.includes(`let jsLimit = ${reefSceneRecord.maxPostcardSceneLength}`), 'and the Swift check writes a record that long')
+      title('Native’s scene limit is above the longest record the strict reader passes')
+    }
+
     // Round 9, I1 (Codex P2-1b): both sources name A. Remove postcard for good reports success only once no source names it, and
     // never puts it back in Recently Deleted. Interrupted, it reports failure and A stays listed for another try.
     {
@@ -4524,6 +4703,32 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       assert.equal(swimmers(sent).length, 1, 'its fish joins')
       assert.equal(vectorOnly.files.get(postcardFile), torn, 'and the torn file is left as it is')
       title('A locked reef offers no send or swap and shows why up front; a reef without paper still takes a fish (I3)')
+    }
+
+    // Round 12: a record the gate refuses. Sending again would build the same record, so the reef says the drawing can't join
+    // right now, with no Send again, and the drawing stays in My drawings. Nothing locks: once the record can pass, it joins.
+    {
+      const paperScene = JSON.stringify({ version: 5, slots: [null, null], paper: { postcards: [null, null], recovery: [] } })
+      const device = nativeEnv({ kv: new Map([[reefSceneKey, postcardScenePointer]]), files: new Map([[postcardFile, paperScene]]) })
+      const app = boot(device)
+      assert.ok(await device.library.saveNewDrawing(saved), 'setup: save')
+      device.faults.refuseRecord = () => true
+      const reef = mountScreen(app, { offer: offerDrawing(app, saved) })
+      const tree = await reef.load()
+      reef.unmount()
+      device.faults.refuseRecord = undefined
+      assert.ok(message(tree, 'This drawing can’t join the reef right now. Your drawing is safe in My drawings.'), 'it says the drawing can’t join')
+      assert.equal(findControl(tree, 'Send again'), undefined, 'with no Send again, which would build the same record')
+      assert.ok(!message(tree, 'Your fish couldn’t join the reef'))
+      assert.equal(swimmers(tree).length, 0, 'no fish joined')
+      assert.equal(device.files.get(postcardFile), paperScene, 'the scene file is unchanged')
+      assert.ok(await device.library.readDrawing(saved.sessionId), 'the drawing is still in My drawings')
+      assert.ok(!app.scene.reefWritesLocked(await app.scene.readReefScene()), 'nothing is locked')
+      const again = mountScreen(app, { offer: offerDrawing(app, saved) })
+      const sent = await again.load()
+      again.unmount()
+      assert.equal(swimmers(sent).length, 1, 'offered again once the record can pass, it joins')
+      title('A send whose record the gate refuses says the drawing can’t join right now, with no Send again, and locks nothing')
     }
 
     // Round 7, CodeRabbit r5023253056: a postcard whose drawing's own copy is missing while another copy can't be read

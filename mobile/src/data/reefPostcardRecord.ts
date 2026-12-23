@@ -48,6 +48,20 @@ export class ReefSceneKeptError extends Error {
   }
 }
 
+/**
+ * A record this build wouldn't read back strictly (#248, round 12), refused before anything is written: no setting, no file,
+ * no staging. Trying again would build the same record, so the reef says the drawing can't join right now.
+ */
+export class ReefRecordRefusedError extends Error {
+  constructor() {
+    super('The reef record wouldn’t read back')
+    this.name = 'ReefRecordRefusedError'
+  }
+}
+
+/** By name, like `isRecordReadError`: the refusal crosses the native storage layer. */
+export const isReefRecordRefused = (error: unknown) => error instanceof Error && error.name === 'ReefRecordRefusedError'
+
 // v1 postcard encoding: opaque, lossless PNG with only image chunks. See TraceBuddyPostcardPixels.swift.
 export function readPostcard(value: unknown): ReefPostcard {
   if (typeof value !== 'object' || !value || Object.keys(value).length !== 2) throw new Error('Invalid reef postcard')

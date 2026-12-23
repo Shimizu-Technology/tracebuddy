@@ -74,6 +74,16 @@ export function readReefSnapshot(value: unknown): ReefSnapshot {
   }
 }
 
+/**
+ * A snapshot made from a drawing (#248, round 12). It is written as read here, with its defaults filled in, so its size is
+ * checked as written too: the strict reader checks that same form when the record is read back.
+ */
+export function newReefSnapshot(value: unknown): ReefSnapshot {
+  const snapshot = readReefSnapshot(value)
+  if (JSON.stringify(snapshot).length > maxSnapshotLength) throw new ReefSnapshotTooLargeError('Reef snapshot is too large')
+  return snapshot
+}
+
 export function sameSnapshot(left: ReefSnapshot, right: ReefSnapshot) {
   return left.guideSvg === right.guideSvg && JSON.stringify(left.document) === JSON.stringify(right.document)
 }

@@ -1650,6 +1650,15 @@ await test('VoiceOver’s standard double-tap opens every hold gate’s question
   assert.equal(saves, 1, 'Save to Photos starts its grown-up question')
   assert.equal(photoSaveHoldWhen(hold, false).onAccessibilityTap, undefined, 'not while busy or disabled')
 
+  // Round 12 (Codex P3): a hint says what VoiceOver's activation does. None asks for a hold that activation doesn't need.
+  const spoken = (hint: unknown, label: string) => {
+    assert.equal(typeof hint, 'string', `${label}: has a hint`)
+    assert.doesNotMatch(hint as string, /hold/i, `${label}: the hint asks for no hold`)
+  }
+  spoken((RemovalHold({ onOpen: () => undefined }) as unknown as Element).props.accessibilityHint, 'Delete and Clear drawing')
+  spoken(transferHold('Back up drawings', () => undefined).accessibilityHint, 'backup, restore, print and share')
+  spoken(hold.accessibilityHint, 'Save to Photos')
+
   const alerts: string[] = []
   const runtime = createHookRuntime()
   const { LockBadge } = loadHookModule<typeof import('../mobile/src/features/paper/LockBadge')>('mobile/src/features/paper/LockBadge.tsx', stubbedModules({
@@ -1680,6 +1689,9 @@ await test('VoiceOver’s standard double-tap opens every hold gate’s question
   // handler is run in native-practice-operations-check.
   const app = readFileSync('mobile/App.tsx', 'utf8')
   assert.match(app, /onAccessibilityTap=\{clearWithGrownUp\}/, 'the footer Clear local work')
+  assert.match(app, /accessibilityLabel="Clear all local TraceBuddy work and preferences" accessibilityHint="Opens a question for grown-ups\."/, 'the footer’s hint says what activation does')
+  assert.match(app, /accessibilityLabel="Clear all local Previous Work" accessibilityHint="Opens a question for grown-ups\."/, 'and My drawings’')
+  assert.doesNotMatch(app, /accessibilityHint="Grown-ups: touch and hold"/, 'no hint asks VoiceOver users to touch and hold')
   assert.match(app, /onAccessibilityTap=\{\(\) => \{ if \(!disabled\) onDeleteAll\(\) \}\}/, 'My drawings’ Clear local work')
   assert.match(readFileSync('mobile/src/ui/HoldButton.tsx', 'utf8'), /onAccessibilityTap=\{askToConfirm\}/)
 })

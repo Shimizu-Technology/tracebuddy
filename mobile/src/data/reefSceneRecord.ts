@@ -54,7 +54,8 @@ export const emptySlots = [null, null] as const
 const snapshotVersion = 2
 const recoveryVersion = 3
 const removalVersion = 6
-const maxPostcardSceneLength = maxReefRecordLength + 128 * 1024
+/** The longest postcard scene record, in UTF-16 code units: native's own byte limit is set above three bytes for each (#248). */
+export const maxPostcardSceneLength = maxReefRecordLength + 128 * 1024
 const revisionPattern = /^[a-f0-9]{16}-\d+$/
 
 export function sourceForReefDrawing(drawing: SavedPracticeSession, sessionId: string, signature: (drawing: SavedPracticeSession) => string): ReefSource {
@@ -142,6 +143,26 @@ function checkRecordShape(value: unknown, name: ReefShapeName | 'slot', shapes: 
   }
 }
 
+/**
+ * Each snapshot as the record it was read from stored it (#248, round 12). The reader fills defaults and clamps values, so a
+ * snapshot can come out larger than the stored form its size was checked on (Codex: a legacy stroke without an opacity grew
+ * a snapshot past 256 KiB). Written back that way, the strict reader would refuse it. So a snapshot read from a record is
+ * written back exactly as stored: the same value, at the same size, that was already accepted. Nothing is filled in,
+ * clamped or dropped. A snapshot made from a drawing has no stored form and is checked at its written size when it is made
+ * (`newReefSnapshot`). The map is shared by every copy of this module (a test harness can load two), so a snapshot keeps
+ * its stored form whichever copy read it.
+ */
+const storedSnapshots = ((globalThis as { [key: symbol]: unknown })[Symbol.for('tracebuddy.reefStoredSnapshots')] ??= new WeakMap()) as WeakMap<ReefSnapshot, unknown>
+
+function readStoredSnapshot(value: unknown) {
+  const snapshot = readReefSnapshot(value)
+  storedSnapshots.set(snapshot, value)
+  return snapshot
+}
+
+const asStored = (friend: ReefFriend) => friend.snapshot && storedSnapshots.has(friend.snapshot)
+  ? { ...friend, snapshot: storedSnapshots.get(friend.snapshot) } : friend
+
 function readSlot(value: unknown, version: number): ReefFriend | null {
   if (value === null) return null
   if (typeof value !== 'object' || !value || Array.isArray(value)) throw new Error('Invalid reef slot')
@@ -160,7 +181,7 @@ function readSlot(value: unknown, version: number): ReefFriend | null {
   return {
     ...source,
     ...(postcard !== undefined && { postcard: readPostcard(postcard) }),
-    ...(snapshot !== undefined && { snapshot: readReefSnapshot(snapshot) }),
+    ...(snapshot !== undefined && { snapshot: readStoredSnapshot(snapshot) }),
     ...(noticed !== undefined && { noticed }),
   }
 }
@@ -283,9 +304,9 @@ export function serializeReefScene(slots: ReefSlots, paper?: ReefPaper) {
   const version = paper ? postcardSceneVersion : slots.some((friend) => friend?.removing) ? removalVersion
     : slots.some((friend) => friend?.recoveryKey) ? recoveryVersion : snapshotVersion
   const record = JSON.stringify({ version, slots: slots.map((slot) => {
-    if (!slot?.recoveryKey) return slot
+    if (!slot?.recoveryKey) return slot && asStored(slot)
     const { recoveryKey, recoveryDate, removing, ...friend } = slot
-    return { recoveryKey, ...(recoveryDate && { recoveryDate }), ...(removing && { removing }), friend }
+    return { recoveryKey, ...(recoveryDate && { recoveryDate }), ...(removing && { removing }), friend: asStored(friend) }
   }), ...(paper && { paper }) })
   if (paper && record.length > maxPostcardSceneLength) throw new PostcardSpaceError()
   if (!paper && record.length > maxReefRecordLength) throw new Error('Reef scene is too large')

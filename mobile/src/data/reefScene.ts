@@ -8,7 +8,7 @@ import { emptySlots, keepPostcards, keptReef, matchesReefSource, parseScene, ree
 import type { ReefFriend, ReefSlot, ReefSlots, ReefSource, Scene } from './reefSceneRecord'
 import { emptyReefPaper, readPostcard, replacePostcard } from './reefPostcardRecord'
 import type { ReefPaper, ReefPostcard } from './reefPostcardRecord'
-import { readReefSnapshot } from './reefSnapshot'
+import { newReefSnapshot } from './reefSnapshot'
 import type { ReefSnapshot } from './reefSnapshot'
 import { reefSceneKey } from './storageKeys'
 
@@ -278,7 +278,7 @@ export function saveReefSlot(
     const old = slots[slot]
     const own = old?.postcard && !old.recoveryKey && !old.removing && sameReefDrawing(old, source) ? old.postcard : undefined
     if (keptReef(stored) || !sameReefPaper(paper, expectedPaper) || (slotPostcard(stored, slot) && !own && !adultSwap) || !sameReefSlots(slots, expected) || (other && !other.recoveryKey && sameReefDrawing(other, source))) return false
-    const friend = { ...source, snapshot: readReefSnapshot(snapshot), ...(own && { postcard: own }) }
+    const friend = { ...source, snapshot: newReefSnapshot(snapshot), ...(own && { postcard: own }) }
     const next = slot === 0 ? [friend, hydrated[1]] as const : [hydrated[0], friend] as const
     return writeScene(next, isCurrent, keepPostcards(slots, next, paper?.postcards[slot] ? replacePostcard(paper, slot, null) : paper))
   })

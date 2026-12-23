@@ -185,6 +185,7 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
       && privacyDoc.includes('A save that fails removes only what it created itself: its staging, and a new postcard picture it had just moved into place before the reef record that would name it was committed.')
       && privacyDoc.includes('the record is read back before it replaces the reef file, and again before TraceBuddy relies on it')
       && privacyDoc.includes('With VoiceOver, activating the button asks the grown-up question directly; the question is the check.')
+      && privacyDoc.includes('a record that wouldn\'t read back is refused with nothing written, so no save can lock the next one')
       && privacyDoc.includes('A postcard is listed and can be removed whichever of its files are still there, even none.')
       && privacyDoc.includes('when the save can\'t work, the reef or the paper review says so before anything is tried')
       && privacyDoc.includes('A quick second tap on a reef button does nothing.')

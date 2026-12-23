@@ -24,7 +24,7 @@ export function transferHold(label: string, start: (tag: number | null) => void,
 
   return {
     delayLongPress: photoSaveHoldMs,
-    accessibilityHint: 'Touch and hold, or activate, to ask a grown-up.',
+    accessibilityHint: 'Opens a question for grown-ups.',
     onPress: (event: GestureResponderEvent) => { if (Platform.OS === 'web') begin(event) },
     onLongPress: (event: GestureResponderEvent) => begin(event),
     accessibilityActions: [{ name: 'activate', label }],

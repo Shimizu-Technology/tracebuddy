@@ -782,7 +782,7 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
 
 // 3h. The screen itself, in the hook harness with fake native views: copy, the reports reaching the flow, the hold
 //     waking and sleeping with them, and the VoiceOver question in place of the hold.
-for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280], [1366, 1024], [1024, 1366]]) {
+for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280], [1366, 1024], [1024, 1366], [1180, 820]]) {
   type Element = { type: unknown; props: Record<string, unknown> & { children?: unknown } }
   const runtime = createHookRuntime()
   const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
@@ -823,6 +823,8 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
         if (width === 390) throw new postcardRecord.PostcardSpaceError()
         // #248 round 5: the reef holds a scene from a newer TraceBuddy, which no retry can change.
         if (width === 1280) throw new postcardRecord.ReefSceneKeptError(true)
+        // #248 round 12: a record the gate refuses before anything is written. Trying again would build the same record.
+        if (width === 1180) throw new postcardRecord.ReefRecordRefusedError()
         return Boolean(current() && ++kept)
       } },
     './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' },
@@ -987,6 +989,14 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
     assert.equal(kept, 0, 'a full store did not publish the postcard')
     assert.match(text(render()), /Postcard space is full.*Recently Deleted/, 'the grown-up gets a way to make room')
     assert.ok(port.current, 'full storage keeps the current review available')
+  } else if (width === 1180) {
+    const refused = render()
+    assert.equal(kept, 0, 'a refused record kept nothing')
+    assert.match(text(refused), /This drawing can’t join the reef right now\./, 'it says the drawing can’t join right now')
+    assert.match(text(refused), /This photo won’t be kept\./, 'and what happens to the photo from the camera')
+    assert.doesNotMatch(text(refused), /newer version|can’t be read|couldn’t be kept/, 'not another reason')
+    assert.deepEqual(find(refused, 'Button').map((button) => button.props.label), ['Done'], 'a single Done: no Try again, which would build the same record')
+    assert.equal(find(refused, 'PaperHold').length, 0, 'and no hold to keep it again')
   } else if (width === 1280) {
     const blocked = render()
     assert.equal(kept, 0, 'a newer reef did not take the postcard')

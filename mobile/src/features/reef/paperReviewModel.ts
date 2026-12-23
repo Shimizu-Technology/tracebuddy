@@ -122,7 +122,8 @@ export function validQuad(quad: readonly Point[]): quad is Quad {
 }
 
 /** The reef holds a scene this build won't replace (#248): no retry can keep the postcard. */
-export type KeptReef = 'newer-reef' | 'unreadable-reef'
+/** `refused-reef`: the reef record wouldn't read back with this postcard, so nothing was written (#248, round 12). */
+export type KeptReef = 'newer-reef' | 'unreadable-reef' | 'refused-reef'
 type KeepPostcard = (requestId: string, revision: number, preview: string, isCurrent: () => boolean) => Promise<boolean | 'full' | KeptReef>
 
 export type PaperReviewDeps = {
@@ -446,7 +447,7 @@ export class PaperReviewFlow {
       if (operation !== this.operation || now.step !== 'approved') return
       if (kept === true) return this.end('done')
       this.keep = undefined
-      this.set({ ...now, selected: false, saving: false, failed: kept === 'full' || kept === 'newer-reef' || kept === 'unreadable-reef' ? kept : 'failed', armed: ++this.armings, approvals: { crop: crop.revision, result: null } })
+      this.set({ ...now, selected: false, saving: false, failed: kept === 'full' || kept === 'newer-reef' || kept === 'unreadable-reef' || kept === 'refused-reef' ? kept : 'failed', armed: ++this.armings, approvals: { crop: crop.revision, result: null } })
     })
   }
 

@@ -1,5 +1,5 @@
 import type { OperationGuard } from '../../practiceOperations'
-import { emptyReefPaper, postcardSceneVersion, ReefSceneKeptError, releasePostcard } from './reefPostcardRecord'
+import { emptyReefPaper, postcardSceneVersion, ReefRecordRefusedError, ReefSceneKeptError, releasePostcard } from './reefPostcardRecord'
 import type { ReefPostcard } from './reefPostcardRecord'
 import { parseScene, referencedPostcards, serializeReefScene } from './reefSceneRecord'
 import type { Scene } from './reefSceneRecord'
@@ -125,6 +125,19 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
     return [...required].every((id) => id === dropping || named.has(id))
   }
 
+  /**
+   * Every record this hands to a writer already passes the parse that reads it back (#248, round 12): the same parser, on
+   * the same string, with the same limits. For the scene file that is the strict reader; for the setting, the setting's own
+   * reader. One that doesn't is refused before anything is written, so no write can leave a record that locks the next save.
+   * Native's own byte limit is above anything the strict reader passes (`maxPostcardSceneLength`).
+   */
+  const readsBack = (record: string, strict: boolean) => {
+    const scene = parseScene(record, strict)
+    if (scene.unreadable) throw new ReefRecordRefusedError()
+    return scene
+  }
+  const strictly = (record: string) => readsBack(record, true)
+
   /** A setting this build can't read: what it names is unknown, so nothing replaces it (I1). */
   const keptPrior = (prior: Scene) => Boolean(prior.newer || prior.damaged)
 
@@ -141,8 +154,9 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
       // Drawing recovery reads this before its first write and keeps the library queue through publication.
       let setting = snapshot ? snapshot.setting : await settings.getItem(key)
       if (!isCurrent()) return false
-      let scene = parseScene(record)
-      if (!isFilePointer(setting) && JSON.parse(record).version !== postcardSceneVersion) {
+      const toSetting = !isFilePointer(setting) && JSON.parse(record).version !== postcardSceneVersion
+      let scene = readsBack(record, !toSetting)
+      if (toSetting) {
         // Only the setting changes. A scene file without a pointer stays as it is, so only the setting's own postcards count.
         const prior = parseScene(setting)
         if (keptPrior(prior) || !covers(scene, namedIn(prior), dropping)) return false
@@ -175,6 +189,7 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
         if (carried.length) {
           scene = adopted(scene, carried)
           record = serializeReefScene(scene.slots, scene.paper)
+          strictly(record)
         }
         if (!covers(scene, namedIn(before), dropping)) return false
         // The first record is the reef as it was, every postcard it names included, so an interruption before the second
@@ -183,9 +198,10 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
         // that place empty, as main does. Copying it raw put a record in the file that the strict reader refuses, which then
         // locked every postcard save. Settings this tolerant can't hold a postcard (a postcard there makes the setting damaged,
         // which is never migrated), so no postcard is dropped or changed.
+        // Its snapshots are written as stored (round 12), and the record is checked as the strict reader will read it before
+        // native sees it. Native reads it back under its own name before it replaces scene.json; landed() reads it again.
         const legacy = serializeReefScene(prior.slots, before.paper ?? emptyReefPaper)
-        // Serialised from parsed values, it reads back strictly (the only strict difference is that malformed place), and
-        // native reads it back under its own name before it replaces scene.json; landed() below reads it again.
+        if (!covers(strictly(legacy), namedIn(before), null)) return false
         if (!await file.write(legacy, null, setting) || !isCurrent()) return false
         // Only a first record read back from disk, naming everything the reef names now, takes the pointer (round 10).
         if (!await landed(legacy, namedIn(before)) || !isCurrent()) return false

@@ -27,7 +27,7 @@ export function photoSaveHoldProps(start: () => void) {
     onLongPress: start as (() => void) | undefined,
     accessibilityHint: Platform.OS === 'web'
       ? 'Explains that saving to Photos isn’t available in the browser.'
-      : 'Touch and hold, or activate, to start. A grown-up answers a question before anything is saved.',
+      : 'Opens a question for grown-ups. Nothing is saved until it’s answered.',
     accessibilityActions: [{ name: 'activate' as const, label: 'Save to Photos' }] as { name: 'activate'; label: string }[],
     onAccessibilityAction: ({ nativeEvent }: AccessibilityActionEvent) => {
       if (nativeEvent.actionName === 'activate') start()

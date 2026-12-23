@@ -1670,7 +1670,7 @@ function TraceBuddyMobile() {
 
               <View style={styles.localDataFooter}>
                 <Text style={styles.localDataFooterText}>Favorites, progress, uploads, and drawings stay on this phone.</Text>
-                <Pressable style={styles.localDataFooterButton} disabled={drawingPreferencesClearInProgress} delayLongPress={grownUpHoldMs} onLongPress={clearWithGrownUp} onPress={() => explainGrownUpHold('Clear local work')} accessibilityRole="button" accessibilityLabel="Clear all local TraceBuddy work and preferences" accessibilityHint="Grown-ups: touch and hold" accessibilityActions={drawingPreferencesClearInProgress ? [] : [{ name: 'activate', label: 'Clear local work' }]} onAccessibilityAction={({ nativeEvent }) => { if (nativeEvent.actionName === 'activate') clearWithGrownUp() }} onAccessibilityTap={clearWithGrownUp}>
+                <Pressable style={styles.localDataFooterButton} disabled={drawingPreferencesClearInProgress} delayLongPress={grownUpHoldMs} onLongPress={clearWithGrownUp} onPress={() => explainGrownUpHold('Clear local work')} accessibilityRole="button" accessibilityLabel="Clear all local TraceBuddy work and preferences" accessibilityHint="Opens a question for grown-ups." accessibilityActions={drawingPreferencesClearInProgress ? [] : [{ name: 'activate', label: 'Clear local work' }]} onAccessibilityAction={({ nativeEvent }) => { if (nativeEvent.actionName === 'activate') clearWithGrownUp() }} onAccessibilityTap={clearWithGrownUp}>
                   <Text style={styles.localDataFooterButtonText}>{drawingPreferencesClearInProgress ? 'Clearing...' : 'Clear local work'}</Text>
                 </Pressable>
               </View>
@@ -2291,7 +2291,7 @@ function PreviousWorkSection({
           <Pressable style={[styles.previousWorkClear, disabled && styles.previousWorkActionDisabled]} disabled={disabled} onPress={onRecentlyDeleted} accessibilityRole="button" accessibilityState={{ disabled }}>
             <Text style={styles.previousWorkClearText}>Recently Deleted</Text>
           </Pressable>
-          <Pressable style={[styles.previousWorkClear, disabled && styles.previousWorkActionDisabled]} disabled={disabled} delayLongPress={grownUpHoldMs} onLongPress={onDeleteAll} onPress={() => explainGrownUpHold('Clear local work')} accessibilityRole="button" accessibilityState={{ disabled }} accessibilityLabel="Clear all local Previous Work" accessibilityHint="Grown-ups: touch and hold" accessibilityActions={disabled ? [] : [{ name: 'activate', label: 'Clear local work' }]} onAccessibilityAction={({ nativeEvent }) => { if (nativeEvent.actionName === 'activate') onDeleteAll() }} onAccessibilityTap={() => { if (!disabled) onDeleteAll() }}>
+          <Pressable style={[styles.previousWorkClear, disabled && styles.previousWorkActionDisabled]} disabled={disabled} delayLongPress={grownUpHoldMs} onLongPress={onDeleteAll} onPress={() => explainGrownUpHold('Clear local work')} accessibilityRole="button" accessibilityState={{ disabled }} accessibilityLabel="Clear all local Previous Work" accessibilityHint="Opens a question for grown-ups." accessibilityActions={disabled ? [] : [{ name: 'activate', label: 'Clear local work' }]} onAccessibilityAction={({ nativeEvent }) => { if (nativeEvent.actionName === 'activate') onDeleteAll() }} onAccessibilityTap={() => { if (!disabled) onDeleteAll() }}>
             <Text style={styles.previousWorkClearText}>{disabled ? 'Clearing...' : 'Clear local work'}</Text>
           </Pressable>
         </View>

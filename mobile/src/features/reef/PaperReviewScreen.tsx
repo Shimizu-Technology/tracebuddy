@@ -10,7 +10,7 @@ import TraceBuddyCameraView from '../../../modules/tracebuddy-ar/src/TraceBuddyC
 import { paperReviewModule, TraceBuddyPaperReviewView } from '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
 import type { PaperReviewPart } from '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
 import type { GrownUpQuestion } from '../../../../shared/approvalItem'
-import { PostcardSpaceError, readPostcard, ReefSceneKeptError } from '../../data/reefPostcardRecord'
+import { isReefRecordRefused, PostcardSpaceError, readPostcard, ReefSceneKeptError } from '../../data/reefPostcardRecord'
 import { currentLocalWork, onLocalClear } from '../../data/localClearAdmission'
 import { changeReefPostcard, openPostcardSlot, postcardsLocked, postcardSlotForSource, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
 import type { ReefSlot, ReefSource } from '../../data/reefScene'
@@ -397,7 +397,7 @@ export default function PaperReviewScreen() {
         // A reef this build never writes over, found on saving (no pointer) or on reading it (#248). Round 10 (I3): that
         // includes a scene file without a pointer this build can't read, so Keep this postcard is never offered beside it.
         const kept = state.step !== 'approved' ? undefined
-          : state.failed === 'newer-reef' || state.failed === 'unreadable-reef' ? state.failed
+          : state.failed === 'newer-reef' || state.failed === 'unreadable-reef' || state.failed === 'refused-reef' ? state.failed
             : scene && postcardsLocked(scene) ? scene.newer || scene.dormant === 'newer' ? 'newer-reef' : 'unreadable-reef' : undefined
         if (kept) {
           // Trying again would meet the same reef (#248), so this offers one way out.
@@ -405,7 +405,8 @@ export default function PaperReviewScreen() {
             <Text variant="heading" accessibilityRole="header">The reef can’t take this postcard</Text>
             <Text accessibilityLiveRegion="polite">{kept === 'newer-reef'
               ? 'This device has reef pictures from a newer version of TraceBuddy. Update TraceBuddy to add this one to the reef.'
-              : 'The reef’s saved pictures can’t be read on this device. A grown-up can remove them with Clear all local work in Grown-ups.'}</Text>
+              : kept === 'refused-reef' ? 'This drawing can’t join the reef right now.'
+                : 'The reef’s saved pictures can’t be read on this device. A grown-up can remove them with Clear all local work in Grown-ups.'}</Text>
             <Text tone="muted">{source.current ? 'Your drawing is still in My drawings.' : 'This photo won’t be kept.'}</Text>
             <Button label="Done" target="adult" onPress={() => flow?.cancel()} />
           </>
@@ -514,6 +515,7 @@ function selectDestination(flow: PaperReviewFlow, scene: Scene, slot: ReefSlot, 
     } catch (error) {
       if (error instanceof PostcardSpaceError) return 'full'
       if (error instanceof ReefSceneKeptError) return error.newer ? 'newer-reef' : 'unreadable-reef'
+      if (isReefRecordRefused(error)) return 'refused-reef'
       throw error
     }
   })
