@@ -79,13 +79,13 @@ Buttons that approve, save or remove are holds: touch and hold until it fills, a
 
 - [ ] **Grown-ups only.** In the reef, a quick tap on **Add a paper drawing** does nothing. Holding it asks a grown-up question. Good: the camera opens only after the right answer.
 - [ ] **Only the page.** On "Take a photo of the drawing", tap **Take photo** for sheet 1, drag the corners to the page (**Fit the corners to the page**), then tap **Check the page**. Good: the picture shows only the page, and only the part of the sticky note that sits on the page. Hold **Use this page**.
-- [ ] **Bring it to life.** On "Page checked", tap **Bring it to life**. Good: "Check the cutout" shows a preview of the cutout. Write down whether the paper is gone and whether the pencil name and the crayon sun are there. Try **Less detail**, **Balanced** and **More detail**: each one redraws the preview. Write down which level looked best and anything that went missing. If no level gives a usable cutout (it says no clear drawing appeared, or **Let it swim** stays greyed out), write that down, then tap **Retake** or **Use a still postcard**.
+- [ ] **Bring it to life.** On "Page checked", tap **Bring it to life**. Good: "Check the cutout" shows a preview of the cutout. Write down whether the paper is gone and whether the pencil name and the crayon sun are there. Try **Less detail**, **Balanced** and **More detail**: each one redraws the preview. Write down which level looked best and anything that went missing. If no level gives a usable cutout (it says no clear drawing appeared, or **Let it swim** stays greyed out), write that down. Then either tap **Retake**, or tap **Use a still postcard**, pick a reef place and hold **Keep this postcard**, and go on to sheet 2.
 - [ ] **Let it swim.** Under "Choose a reef place to swap.", tap **First reef place**, then hold **Let it swim**. Good: the reef opens with the cutout in it, moving like the other drawings. Relaunch the app: it's still there.
 - [ ] **A still postcard.** Do sheet 2, but tap **Use a still postcard**, pick **Second reef place**, then hold **Keep this postcard**. Good: a flat picture of the page joins the reef.
 - [ ] **Coloured and lined paper.** Do sheets 2 and 3 again with **Bring it to life**, swapping into either place. Good: when you pick a place that already holds paper art, the screen says the previous paper art will go to Recently Deleted. Write down what the cutout looked like at each level: any part of the drawing that went missing, any lines or coloured paper left behind it, or a message that no clear drawing appeared. That's the most useful thing to send back.
 - [ ] **Take one out.** In the reef, hold **Remove the first postcard** and answer the grown-up question. Good: it leaves the reef. Open **Grown-ups**, hold **Open grown-up settings** and answer the question, then tap **Open Recently Deleted**. Good: under **Reef postcards** it's listed, along with the paper art you swapped out earlier.
 - [ ] **Bring it back.** Tap **Restore postcard** under it. If the reef is full, pick a reef place. Then hold **Restore postcard** and answer the question. Good: it's back in the reef.
-- [ ] **Remove for good.** In Recently Deleted, hold **Remove postcard for good** under one of the swapped-out postcards and answer the question. Good: it's gone from the list, and the others are still there.
+- [ ] **Remove for good.** In Recently Deleted, hold **Remove postcard for good** under one of the swapped-out postcards and answer the question. Good: it's gone from the list, and the others are still there. If Recently Deleted then offers **Remove leftover files**, write that down, hold it and answer the question. Good: the offer goes away.
 - [ ] **Nothing extra.** Good: no paper drawing appears in **My drawings** or in the Photos app, and nothing asked to sign in or upload.
 
 ### Accessibility spot checks
@@ -149,7 +149,8 @@ Not in this build. Two things come first:
 
 This one erases everything in TraceBuddy on the device. Don't do it on either iPad.
 
-- [ ] **Back up first.** In **Grown-ups**, hold **Back up drawings**, answer the question, tap **Open share sheet** and save the file to Files. Or make an iCloud or computer backup.
+- [ ] **Restore anything you want to keep.** The **Back up drawings** file keeps the drawings in **My drawings**, not the ones in **Recently Deleted**, and Clear all removes those for good. Restore any you want from **Recently Deleted** first.
+- [ ] **Back up first.** In **Grown-ups**, hold **Back up drawings**, answer the question, tap **Open share sheet** and save the file to Files. Or make a fresh iCloud or computer backup.
 - [ ] **Reef postcards don't come back.** The **Back up drawings** file keeps your drawings, not the reef or its paper postcards. Clear all erases the test-sheet postcards for good, which is fine here because they're only test sheets. If you want to keep any of them, keep a photo of the sheet itself instead.
 - [ ] **Clear all local work.** In **Grown-ups**, tap **Clear all local work**, then **Continue to clear**, then **Clear all**. Good: **My drawings** and **Recently Deleted** are both empty.
 
