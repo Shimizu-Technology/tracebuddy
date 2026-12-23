@@ -291,7 +291,7 @@ const sceneWith = (card: postcard.ReefPostcard) => record.serializeReefScene(rec
     write: async (value) => { writes.push(value); return true },
   })
   const invalid = sceneWith(cutout).replace('"kind":"cutout"', '"kind":"cutout","uri":"file:///original.jpg"')
-  await assert.rejects(storage.write(invalid), postcard.ReefRecordRefusedError)
+  await assert.rejects(storage.write(invalid), { name: 'ReefRecordRefusedError' })
   const invalidRaw = sceneWith(cutout).replace('"version":8', '"version":5')
   const unsafe = createReefScenePersistence({ getItem: async () => postcardScenePointer, setItem: async () => {} }, keys.reefSceneKey, {
     existing: async () => invalidRaw,
@@ -299,7 +299,7 @@ const sceneWith = (card: postcard.ReefPostcard) => record.serializeReefScene(rec
     write: async () => true,
   })
   assert.ok(record.parseScene(await unsafe.read()).damaged, 'a valid enriched read cannot hide a malformed disk record')
-  await assert.rejects(storage.write(sceneWith(cutout).padEnd(record.maxPostcardSceneLength + 1)), postcard.ReefRecordRefusedError)
+  await assert.rejects(storage.write(sceneWith(cutout).padEnd(record.maxPostcardSceneLength + 1)), { name: 'ReefRecordRefusedError' })
   assert.equal(await storage.write(sceneWith(plain)), false, 'no write can drop a named cutout')
   assert.deepEqual(writes, [], 'the exact-readback and containment refusals happen before any write')
   title('invalid and oversized kind-bearing records and lost cutout references fail before publication')
