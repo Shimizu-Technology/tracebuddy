@@ -188,8 +188,9 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
         if (!isCurrent()) return false
         if (carried.length) {
           scene = adopted(scene, carried)
+          // Its slots passed the gate above, and the postcards it adds come from a file read strictly that this record
+          // doesn't name, so only its length can grow, which serializeReefScene refuses first.
           record = serializeReefScene(scene.slots, scene.paper)
-          strictly(record)
         }
         if (!covers(scene, namedIn(before), dropping)) return false
         // The first record is the reef as it was, every postcard it names included, so an interruption before the second

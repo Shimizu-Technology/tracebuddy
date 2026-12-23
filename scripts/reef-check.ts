@@ -4399,6 +4399,14 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       const fish = shown.slots[0]
       assert.ok(!shown.unreadable && fish?.snapshot, 'setup: the reef opens with the screen fish')
       assert.equal(JSON.stringify(fish.snapshot).length, 262_154, 'setup: as read, its opacity filled in, it is past the 262,144 limit (Codex’s repro)')
+      // The first record is checked too. A save whose own record leaves the fish out still writes the reef as it was first.
+      const replacing = nativeEnv({ kv: new Map([[reefSceneKey, setting]]), files: new Map([[postcardPath(A.id), postcardBytes(A.id)]]) })
+      const outcome = await replacing.native.writeLocalSettingInQueue(reefSceneKey,
+        JSON.stringify({ version: 5, slots: [null, null], paper: { postcards: [null, null], recovery: [A] } }), current).catch((error: unknown) => error)
+      const replaced = boot(nativeEnv({ kv: new Map(replacing.kv), files: new Map(replacing.files) }))
+      assert.ok(!replaced.scene.postcardsLocked(await replaced.scene.readReefScene()), 'a save that replaces the fish locks nothing')
+      assert.equal(outcome, true, 'and it lands')
+      assert.deepEqual(JSON.parse(replacing.nativeWrites[0]).slots[0].snapshot, stored, 'its first record holds the fish exactly as stored')
       assert.ok(await app.scene.changeReefPostcard(shown, 1, { kind: 'keep', postcard: A }, current), 'the first postcard save lands')
       assert.equal(device.kv.get(reefSceneKey), postcardScenePointer, 'the pointer moved')
       assert.equal(device.nativeWrites.length, 2, 'setup: the first record, then the record')
@@ -4413,14 +4421,6 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       assert.equal(after.paper?.postcards[1]?.id, A.id)
       assert.ok(await relaunched.scene.changeReefPostcard(after, 1, { kind: 'remove', id: A.id }, current), 'the next postcard save lands too')
       assert.deepEqual(JSON.parse(relaunched.device.nativeWrites.at(-1)!).slots[0].snapshot, stored, 'still exactly as stored')
-      // The first record is checked too. A save whose own record leaves the fish out still writes the reef as it was first.
-      const replacing = nativeEnv({ kv: new Map([[reefSceneKey, setting]]), files: new Map([[postcardPath(A.id), postcardBytes(A.id)]]) })
-      const outcome = await replacing.native.writeLocalSettingInQueue(reefSceneKey,
-        JSON.stringify({ version: 5, slots: [null, null], paper: { postcards: [null, null], recovery: [A] } }), current).catch((error: unknown) => error)
-      const replaced = boot(nativeEnv({ kv: new Map(replacing.kv), files: new Map(replacing.files) }))
-      assert.ok(!replaced.scene.postcardsLocked(await replaced.scene.readReefScene()), 'a save that replaces the fish locks nothing')
-      assert.equal(outcome, true, 'and it lands')
-      assert.deepEqual(JSON.parse(replacing.nativeWrites[0]).slots[0].snapshot, stored, 'its first record holds the fish exactly as stored')
       // A snapshot made from a drawing has no stored form, so it is checked at the size it is written.
       assert.throws(() => reefSnapshot.newReefSnapshot(stored), reefSnapshot.ReefSnapshotTooLargeError, 'a new snapshot written past the limit is too large to join')
       assert.ok(reefSnapshot.readReefSnapshot(stored), 'while the stored one still reads')
