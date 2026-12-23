@@ -843,7 +843,7 @@ for (const { width, height, moving } of reviewCases) {
     './usePostcardSource': { usePostcardSource: () => ({ load: noop, cancel: noop }) },
     '../../devKit': { reefPaperEnabled: true, reefCutoutEnabled: moving },
     '../../ui/Button': { Button: 'Button' }, '../../ui/icons': { CheckIcon: 'CheckIcon', LockIcon: 'LockIcon' },
-    '../../ui/PageHeader': { PageHeader: 'PageHeader' }, '../../ui/Text': { Text: 'Text' },
+    '../../ui/FullScreenPage': { FullScreenPage: 'FullScreenPage' }, '../../ui/PageHeader': { PageHeader: 'PageHeader' }, '../../ui/Text': { Text: 'Text' },
     '../../ui/theme': { theme: { space: { sm: 8, md: 12, lg: 16, xl: 24 }, target: { child: 64 }, colors: {}, layout: { stackedHeaderFontScale: 2 } } },
     '../paper/paperTheme': { paperTheme: { colors: {} } },
     '../sideFit/FitOverlay': { CornerHandles: 'CornerHandles', CornerMarks: 'CornerMarks', LoupeRim: 'LoupeRim' },

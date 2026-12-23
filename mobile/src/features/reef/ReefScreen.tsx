@@ -1,7 +1,7 @@
 import { router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AccessibilityInfo, ActivityIndicator, AppState, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
-import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
+import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { blankPictureId } from '../../data/blankPage'
 import { readDrawing } from '../../data/drawingLibrary'
@@ -17,6 +17,7 @@ import { readOfflinePictureLine } from '../../data/usePictureLine'
 import { reefCutoutEnabled, reefPaperEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
 import { LockIcon } from '../../ui/icons'
+import { FullScreenPage } from '../../ui/FullScreenPage'
 import { PageHeader } from '../../ui/PageHeader'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
@@ -427,7 +428,7 @@ export default function ReefScreen() {
   const drawFriend = () => router.replace({ pathname: '/draw/[id]', params: { id: blankPictureId } })
 
   return (
-    <SafeAreaView style={styles.page}>
+    <FullScreenPage>
       <ScrollView contentContainerStyle={styles.scroll}>
         <PageHeader title="The reef" stacked={layout.stackedHeader} onBack={leave} />
         <View style={[styles.content, { width: layout.contentWidth }]}>
@@ -543,12 +544,11 @@ export default function ReefScreen() {
           )}
         </View>
       </ScrollView>
-    </SafeAreaView>
+    </FullScreenPage>
   )
 }
 
 const styles = StyleSheet.create({
-  page: { flex: 1, backgroundColor: theme.colors.background },
   scroll: { flexGrow: 1, paddingBottom: theme.space.lg, gap: theme.space.sm },
   content: { alignSelf: 'center', gap: theme.space.md },
   scene: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', borderRadius: theme.radius.tile, backgroundColor: theme.pastels.sky },

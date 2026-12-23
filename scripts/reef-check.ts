@@ -209,7 +209,7 @@ const styles = { create: <T,>(value: T) => value, absoluteFill: {}, hairlineWidt
 const plain = { View: 'View', Pressable: 'Pressable', ScrollView: 'ScrollView', Text: 'Text', ActivityIndicator: 'ActivityIndicator', StyleSheet: styles }
 const ui = {
   '../../ui/Button': { Button: 'Button' },
-  '../../ui/PageHeader': { PageHeader: 'PageHeader' },
+  '../../ui/FullScreenPage': { FullScreenPage: 'FullScreenPage' }, '../../ui/PageHeader': { PageHeader: 'PageHeader' },
   '../../ui/PressTarget': { PressTarget: 'PressTarget' },
   '../../ui/Text': { Text: 'Text' },
   '../../ui/Tile': { Tile: 'Tile' },
