@@ -9,6 +9,7 @@ import * as reefPostcardRecord from '../mobile/src/data/reefPostcardRecord.ts'
 import { createReefScenePersistence, postcardRemovalPointer, postcardScenePointer } from '../mobile/src/data/reefScenePersistence.ts'
 import * as reefSceneRecord from '../mobile/src/data/reefSceneRecord.ts'
 import * as reefSnapshot from '../mobile/src/data/reefSnapshot.ts'
+import { withGuideOpacity } from '../mobile/src/features/draw/guideVisibility.ts'
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel.ts'
 import * as blankPage from '../mobile/src/data/blankPage.ts'
 import { blankPracticeSource, isUntouchedBlankDrawing } from '../mobile/src/data/blankPage.ts'
@@ -193,7 +194,10 @@ assert.equal((await model.reefAppearance(saved, hasVisibleInk, async () => undef
   const hidden = (await look({ strokes: drawn, guideHidden: true }))!
   assert.equal(shown.guideSvg, fishXml)
   assert.equal(hidden.guideSvg, undefined, 'a hidden outline can be under any drawing')
-  assert.ok(!reefSnapshot.sameSnapshot(shown, hidden), 'so sending it again offers the new look')
+  assert.deepEqual([shown.pictureId, hidden.pictureId], [saved.source.drawingId, undefined], 'and only what is cut to the fish swims like one')
+  const sent = await model.appearanceForSnapshot(model.snapshotForAppearance(hidden), readLine, saved.source.drawingId)
+  assert.equal(sent.pictureId, undefined, 'on later visits too')
+  assert.ok(reefSnapshot.sameSnapshot(shown, hidden) && reefSnapshot.sameSnapshot(hidden, shown), 'showing or hiding it is no change to ask about')
   assert.ok(reefSnapshot.sameSnapshot(shown, (await look({ strokes: drawn, guideOpacity: 0.9 }))!))
   const whole = (await look({ strokes: filled, guideHidden: true }))!
   assert.equal(whole.guideSvg, fishXml, 'a fish colored with Fill stays whole')
@@ -3203,7 +3207,33 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     assert.equal(fish.appearance?.guideSvg, fishXml, 'the fish is whole again')
     assert.ok(!tree.some((node) => /^Update/.test(String(node.props.label ?? node.props.children))), 'without a question')
     screen.unmount()
-    title('An older fish colored with Fill is whole again on the next visit')
+
+    // Moving Guide strength shows a hidden outline again. The marks are the same, so there is nothing to ask.
+    const traced = { ...colored, sessionId: 'traced-fish', strokes: [dot, scribble] }
+    assert.ok(await app.device.library.saveNewDrawing(traced), 'setup: save')
+    const penOnly = model.snapshotForAppearance((await sanitized(traced))!)
+    const { slots: before } = await app.scene.readReefScene()
+    assert.ok(await app.scene.saveReefSlot(1, before, traced, penOnly, current), 'setup: a pen drawing sent with its outline hidden')
+    for (const drawing of [colored, traced]) await editDrawing(app, withGuideOpacity(drawing, 0.6))
+    const stored = await app.scene.readReefScene()
+    for (const offer of [undefined, offerDrawing(app, withGuideOpacity(colored, 0.6)), offerDrawing(app, withGuideOpacity(traced, 0.6))]) {
+      const visit = mountScreen(app, { offer })
+      const seen = await visit.load()
+      const looks = (seen.find((node) => node.type === 'LivingReef')!.props as Reef).residents.map(({ appearance }) => appearance)
+      assert.deepEqual(looks.map((look) => [look?.guideSvg, look?.pictureId]), [[fishXml, colored.source.drawingId], [undefined, undefined]], 'each keeps its paper')
+      assert.ok(!findControl(seen, 'Update'), 'without a question')
+      visit.unmount()
+    }
+    assert.deepEqual(await app.scene.readReefScene(), stored, 'and nothing is written')
+
+    // New marks are still a change, and the approved ones stay until the child says so.
+    await editDrawing(app, { ...colored, strokes: [fill, shape] })
+    const asked = mountScreen(app)
+    const question = await asked.load()
+    assert.ok(findControl(question, 'Update'))
+    assert.deepEqual(swimmerStrokes(question), [fill])
+    asked.unmount()
+    title('An older fish colored with Fill is whole again on the next visit, and Guide strength never asks to update a fish')
   }
 
   // A cutout approved on the paper screen swims in like a sent drawing, once, and one that won't open is read out (#261).

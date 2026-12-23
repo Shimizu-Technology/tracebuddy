@@ -85,11 +85,13 @@ export function newReefSnapshot(value: unknown): ReefSnapshot {
 }
 
 /**
- * Whether two drawings look the same in the reef: the same marks, on paper cut to the same picture. The outline's lines never
- * show (#261), so fading them is not a change to offer a child. Words in a font give no shape.
+ * Whether two drawings are the same to a child: the same marks, not made on two different pictures. The outline's lines never
+ * show (#261), so fading, hiding or showing them is not a change to ask about: a drawing in the reef keeps the paper it was
+ * sent with. Words in a font give no shape.
  */
 export function sameSnapshot(left: ReefSnapshot, right: ReefSnapshot) {
-  const look = ({ document: { strokes, stickers, stamp }, guideSvg }: ReefSnapshot) =>
-    JSON.stringify([strokes, stickers, stamp, guideSvg && /<text\b/i.test(guideSvg) ? undefined : guideSvg])
-  return look(left) === look(right)
+  const marks = ({ document: { strokes, stickers, stamp } }: ReefSnapshot) => JSON.stringify([strokes, stickers, stamp])
+  const picture = ({ guideSvg }: ReefSnapshot) => guideSvg && !/<text\b/i.test(guideSvg) ? guideSvg : undefined
+  const [before, after] = [picture(left), picture(right)]
+  return marks(left) === marks(right) && (!before || !after || before === after)
 }

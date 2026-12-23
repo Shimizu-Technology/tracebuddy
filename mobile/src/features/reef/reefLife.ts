@@ -72,14 +72,16 @@ export function isBubbled(swimmer: Pick<Swimmer, 'mood'>) {
   return swimmer.mood === 'held' || swimmer.mood === 'arrive'
 }
 
-/** The swimming room: the drawing stays whole at the sides, below the surface and above the sand. */
+/** The swimming room: the drawing stays whole at the sides, below the surface and above the sand. A somersault needs more. */
 export function roomFor(world: World, swimmer: Swimmer) {
   'worklet'
   const { width, height } = world
   const { halfWidth, halfHeight } = swimmer
+  const reach = Math.abs(swimmer.spin) > 0.02 ? Math.hypot(halfWidth, halfHeight) : 0
+  const side = Math.max(halfWidth + 6, reach)
   return {
-    left: Math.min(halfWidth + 6, width / 2), right: Math.max(width - halfWidth - 6, width / 2),
-    top: Math.min(halfHeight + 10, height / 2), bottom: Math.max(height * 0.9 - halfHeight, height / 2),
+    left: Math.min(side, width / 2), right: Math.max(width - side, width / 2),
+    top: Math.min(Math.max(halfHeight + 10, reach), height / 2), bottom: Math.max(Math.min(height * 0.9 - halfHeight, height - reach), height / 2),
   }
 }
 
@@ -168,6 +170,16 @@ export function createWorld(width: number, height: number, swimmers: World['swim
 export function copyWorld(world: World): World {
   'worklet'
   return { ...world, swimmers: world.swimmers.map((swimmer) => swimmer && { ...swimmer }) }
+}
+
+/** The reef carries on from how it was left: the same moment, and the same last call with its ripple. `placeSwimmer` brings back who was there. */
+export function resumeWorld(world: World, last: World) {
+  'worklet'
+  world.time = last.time
+  world.nextPlay = last.nextPlay
+  world.callAt = last.callAt
+  world.callX = last.callX
+  world.callY = last.callY
 }
 
 /** The window changed: everything keeps its share of the scene. */
@@ -259,7 +271,7 @@ export function swimmerAt(world: World, x: number, y: number) {
   return found
 }
 
-/** A tapped drawing pops its bubble, or squeals: a somersault or a dash, with bubbles. */
+/** A tapped drawing pops its bubble, or squeals with bubbles: a somersault where there is room to turn, or a dash. */
 export function tickle(world: World, slot: number) {
   'worklet'
   const swimmer = world.swimmers[slot]
@@ -271,7 +283,9 @@ export function tickle(world: World, slot: number) {
   }
   burst(world, swimmer)
   swimmer.stretchSpeed = -7
-  if (random(world) < 0.5) {
+  const reach = Math.hypot(swimmer.halfWidth, swimmer.halfHeight)
+  const canTurn = Math.min(swimmer.x, world.width - swimmer.x, swimmer.y, world.height - swimmer.y) >= reach
+  if (random(world) < 0.5 && canTurn) {
     swimmer.spin = (swimmer.spin % (Math.PI * 2)) + Math.PI * 2 * swimmer.heading
     become(swimmer, 'rest', 1.1)
     return

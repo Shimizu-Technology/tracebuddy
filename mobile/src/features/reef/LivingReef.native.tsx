@@ -17,7 +17,7 @@ import { ReefArtwork } from './ReefArtwork'
 import { creatureFor } from './reefCreature'
 import type { Creature } from './reefCreature'
 import { turtleArt } from './ReefIllustration'
-import { callOver, copyWorld, createSwimmer, createWorld, isBubbled, placeSwimmer, resizeWorld, stepWorld, swimmerAt, tickle } from './reefLife'
+import { callOver, copyWorld, createSwimmer, createWorld, isBubbled, placeSwimmer, resizeWorld, resumeWorld, stepWorld, swimmerAt, tickle } from './reefLife'
 import type { Start, World } from './reefLife'
 import type { LivingReefProps, ReefResident } from './reefResident'
 import { bendShader, waterShader } from './reefShaders'
@@ -327,9 +327,7 @@ export function LivingReef({ width, height, side, residents, greet, preview = fa
       const last = lastWorld.get()
       if (last) world.modify((now) => {
         'worklet'
-        const reef = now as unknown as World
-        reef.time = last.time
-        reef.nextPlay = last.nextPlay
+        resumeWorld(now as unknown as World, last)
         return now
       })
     })

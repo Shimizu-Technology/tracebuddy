@@ -9,7 +9,7 @@ import { pageGrid, paperBody, paperBorder } from '../mobile/src/features/reef/pa
 import { pictureGrid, pictureShape } from '../mobile/src/features/reef/pictureShape.ts'
 import { creatureFor, hasFace } from '../mobile/src/features/reef/reefCreature.ts'
 import type { Creature } from '../mobile/src/features/reef/reefCreature.ts'
-import { arriveSeconds, callOver, copyWorld, createSwimmer, createWorld, isBubbled, placeSwimmer, resizeWorld, roomFor, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
+import { arriveSeconds, callOver, copyWorld, createSwimmer, createWorld, isBubbled, placeSwimmer, resizeWorld, resumeWorld, roomFor, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
 import type { Mood, Start, World } from '../mobile/src/features/reef/reefLife.ts'
 import { reefLayout } from '../mobile/src/features/reef/reefModel.ts'
 import { bendShader, waterShader } from '../mobile/src/features/reef/reefShaders.ts'
@@ -167,6 +167,25 @@ title('A drawing arrives in a bubble that pops, and the first swimmer comes over
     assert.ok(most > 30, 'and the drawing darts or somersaults')
     run(world, 3)
   }
+  // A tall drawing turning on its side needs room for it, so near an edge it dashes off instead.
+  const tall = reef([[drawing, 'roam']], { body: { width: 60, height: 260 } })
+  const [post] = tall.swimmers
+  let turned = 0
+  for (let tap = 0; tap < 60; tap += 1) {
+    const atEdge = tap % 2 === 0
+    if (atEdge) post!.x = roomFor(tall, post!).left
+    tickle(tall, 0)
+    const turning = Math.abs(post!.spin) > 1
+    if (turning) turned += 1
+    assert.ok(!atEdge || !turning, 'no somersault against the glass')
+    run(tall, 4, () => {
+      if (Math.abs(post!.spin) < 0.05) return
+      const across = Math.abs(Math.cos(post!.spin)) * post!.halfWidth + Math.abs(Math.sin(post!.spin)) * post!.halfHeight
+      assert.ok(post!.x - across >= -1 && post!.x + across <= tall.width + 1, 'a somersault stays in the scene')
+    })
+  }
+  assert.ok(turned > 5, 'and there are still somersaults')
+
   callOver(world, 600, 200)
   run(world, 3.2)
   assert.ok(first!.mood === 'called' && Math.abs(first!.y - 200) < 60 && Math.abs(first!.x - 600) < size.width * 1.4, 'a tap on the water calls them over')
@@ -214,6 +233,12 @@ title('Motion keeps its pace at any frame rate and picks up gently after a pause
   assert.ok(isBubbled(after.swimmers[0]!), 'a drawing sent in again arrives again')
   placeSwimmer(after, 0, null, true, before)
   assert.equal(after.swimmers[0], null, 'and an empty place is empty')
+
+  // Coming back in the middle of a call, everyone still faces the tap, and its ripple plays out.
+  callOver(before, 700, 100)
+  const back = reef([])
+  resumeWorld(back, before)
+  assert.deepEqual([back.time, back.nextPlay, back.callAt, back.callX, back.callY], [before.time, before.nextPlay, before.time, 700, 100])
 
   // The reef that was left and the one on screen never share a swimmer, so turning the iPad moves each one once.
   const left = copyWorld(before)
@@ -273,7 +298,8 @@ title('A drawing’s paper is a border around its own marks and what they close 
 {
   const look: ReefSnapshot = { document: { strokes: [], stickers: [], guideOpacity: 0.5, stamp: 'star' }, guideSvg: '<svg />' }
   assert.ok(sameSnapshot(look, { ...look, document: { ...look.document, guideOpacity: 1, guideHidden: true } }), 'fading or hiding the outline is not a new look')
-  assert.ok(!sameSnapshot(look, { document: look.document }), 'losing the picture it was cut to is')
+  assert.ok(sameSnapshot(look, { document: look.document }), 'nor is hiding it so the picture is left out')
+  assert.ok(!sameSnapshot(look, { ...look, guideSvg: '<svg width="1" />' }), 'the same marks on another picture are')
   assert.ok(sameSnapshot({ ...look, guideSvg: '<svg><text>Hello!</text></svg>' }, { document: look.document }), 'words in a font were never a shape')
   assert.ok(!sameSnapshot(look, { document: { ...look.document, stamp: 'heart' } }))
   for (const file of ['ReefArtwork.tsx', 'LivingReef.tsx', 'LivingReef.native.tsx']) {

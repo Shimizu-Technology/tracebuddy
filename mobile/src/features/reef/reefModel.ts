@@ -16,8 +16,8 @@ export function hasReefMarks(drawing: Pick<SavedPracticeSession, 'strokes'>, has
 
 /**
  * `guideSvg`: the line art the child drew over, read back only if it is still the same art. The paper is cut to its shape
- * (pictureShape.ts) and its lines are never shown. `pictureId`: which picture it is, which decides how the drawing moves; not
- * stored.
+ * (pictureShape.ts) and its lines are never shown. `pictureId`: which picture that is, which decides how the drawing moves. A
+ * drawing on paper of its own has none, since a child who hid the fish may have drawn an arrow. Not stored.
  */
 export type ReefAppearance = ReefSnapshot & { needsPreview: boolean; pictureId?: string }
 
@@ -47,7 +47,7 @@ export async function reefAppearance(drawing: SavedPracticeSession, hasCoverage:
   }
 
   return {
-    document: { strokes, stickers, guideOpacity, guideHidden, stamp }, guideSvg, guideRef, pictureId: source.drawingId,
+    document: { strokes, stickers, guideOpacity, guideHidden, stamp }, guideSvg, guideRef, pictureId: guideSvg ? source.drawingId : undefined,
     // The outline never shows in the reef (#261), so one that can't be read is no reason to ask first.
     needsPreview: source.kind === 'upload' || Boolean(paperPhoto) || stickers.length !== drawing.stickers.length,
   }
@@ -80,7 +80,7 @@ export async function appearanceForSnapshot(snapshot: ReefSnapshot, readLine: Re
     const local = line && await readLine(line).catch(() => undefined)
     if (local && digestReplayPayload(local) === guideRef.revision) guideSvg = local
   }
-  return { ...snapshot, guideSvg, pictureId, needsPreview: false }
+  return { ...snapshot, guideSvg, pictureId: guideSvg ? pictureId : undefined, needsPreview: false }
 }
 
 export function reefLayout(width: number, height: number, fontScale: number) {
