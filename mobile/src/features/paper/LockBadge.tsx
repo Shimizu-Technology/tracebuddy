@@ -96,6 +96,8 @@ export function LockBadge({ onUnlock, style, unlockLine = paperUnlockLine }: { o
         accessibilityHint="Double-tap to unlock the controls."
         accessibilityActions={[{ name: 'activate' }, { name: 'unlock', label: 'Unlock controls' }]}
         onAccessibilityAction={() => confirmUnlock(onUnlock, unlockLine)}
+        // VoiceOver's standard double-tap comes here on iOS (#248, round 11): the question, not the hold.
+        onAccessibilityTap={() => confirmUnlock(onUnlock, unlockLine)}
         onPressIn={startHold}
         onPressOut={endHold}
         onPress={press}

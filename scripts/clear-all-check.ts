@@ -1569,3 +1569,129 @@ await test('an older build’s Clear all invalidates a pre-clear pending restore
     unsubscribe()
   }
 })
+
+// #248, round 10: the 1.x screen's Clear local work erases everything, the reef included. It takes the same grown-up gate as
+// Clear all in Grown-ups: a hold, then the grown-up question, then its own confirmation. A tap only explains the hold.
+await test('legacy Clear local work asks the grown-up question after a hold, before its confirmation', () => {
+  type Button = { text: string; onPress?: () => void }
+  const alerts: Array<{ title: string; detail?: string; buttons?: Button[] }> = []
+  const Alert = { alert: (title: string, detail?: string, buttons?: Button[]) => { alerts.push({ title, detail, buttons }) } }
+  const { askGrownUp, explainGrownUpHold, grownUpHoldMs } = loadHookModule<typeof import('../mobile/src/ui/grownUpQuestion')>(
+    'mobile/src/ui/grownUpQuestion.ts', { 'react-native': { Alert, Platform: { OS: 'ios' } } })
+  let clears = 0
+  const clearInProgress = { current: false }
+  const clear = callback('clearWithGrownUp', {
+    askGrownUp, deleteAllPreviousWork: () => { clears += 1 },
+    drawingPreferencesClearInProgressRef: clearInProgress, grownUpClearOpenRef: { current: false },
+  }) as () => void
+  const answer = (text: string) => alerts.at(-1)!.buttons!.find((button) => button.text === text)!.onPress!()
+  clear()
+  assert.deepEqual(alerts.map(({ title, detail }) => [title, detail]), [['Grown-ups only', 'What is 4 + 5?']], 'the hold asks the grown-up question first')
+  clear()
+  assert.equal(alerts.length, 1, 'a second hold or activation while it is open asks nothing more')
+  answer('7')
+  assert.equal(clears, 0, 'a wrong answer clears nothing')
+  clear()
+  answer('11')
+  assert.equal(clears, 0)
+  clear()
+  answer('9')
+  assert.equal(clears, 1, 'only the right answer goes on, to Clear all’s own confirmation')
+  clearInProgress.current = true
+  clear()
+  assert.equal(alerts.length, 3, 'nothing is asked while a clear runs')
+  explainGrownUpHold('Clear local work')
+  assert.deepEqual(alerts.at(-1), { title: 'Grown-ups only', detail: 'Touch and hold Clear local work to continue.', buttons: undefined })
+  assert.equal(grownUpHoldMs, 2000, 'the same hold as Open grown-up settings')
+  // Both buttons on the 1.x screen: a hold reaches the gate, a tap only explains, and nothing calls the clear directly.
+  const app = readFileSync('mobile/App.tsx', 'utf8')
+  const pressables = app.split('\n').filter((line) => line.includes('<Pressable')
+    && /accessibilityLabel="Clear all local (?:TraceBuddy work and preferences|Previous Work)"/.test(line))
+  assert.equal(pressables.length, 2)
+  for (const pressable of pressables) {
+    assert.match(pressable, /delayLongPress=\{grownUpHoldMs\}/)
+    assert.match(pressable, /onLongPress=\{(?:clearWithGrownUp|onDeleteAll)\}/)
+    assert.match(pressable, /onPress=\{\(\) => explainGrownUpHold\('Clear local work'\)\}/)
+    assert.match(pressable, /actionName === 'activate'\) (?:clearWithGrownUp|onDeleteAll)\(\)/)
+  }
+  assert.match(app, /onDeleteAll=\{clearWithGrownUp\}/)
+  assert.doesNotMatch(app, /onPress=\{(?:deleteAllPreviousWork|onDeleteAll)\}/, 'no tap reaches the clear')
+  assert.match(readFileSync('mobile/src/ui/HoldButton.tsx', 'utf8'), /if \(parentGate\) \{\s+askGrownUp\(onConfirm/, 'Grown-ups asks the same question')
+})
+
+// #248, round 11: VoiceOver's standard double-tap reaches a Pressable's onAccessibilityTap (Fabric), not the rotor's activate
+// action. Every hold gate opens its question from it; the question is the gate, the hold only slows small fingers.
+await test('VoiceOver’s standard double-tap opens every hold gate’s question, and a disabled gate stays shut', async () => {
+  const jsx = { jsx: (type: unknown, props: Record<string, unknown>) => ({ type, props }), jsxs: (type: unknown, props: Record<string, unknown>) => ({ type, props }), Fragment: 'Fragment' }
+  type Element = { type: unknown; props: Record<string, unknown> }
+  const tapOf = (props: Record<string, unknown>) => props.onAccessibilityTap as (() => void) | undefined
+
+  const { RemovalHold } = loadHookModule<typeof import('../mobile/src/features/drawings/RemovalHold')>('mobile/src/features/drawings/RemovalHold.tsx',
+    { 'react-native': { Platform: { OS: 'ios' }, Pressable: 'Pressable' }, 'react/jsx-runtime': jsx })
+  let opened = 0
+  tapOf((RemovalHold({ onOpen: () => { opened += 1 } }) as unknown as Element).props)!()
+  assert.equal(opened, 1, 'Delete and Clear drawing on the 1.x screen open the grown-up check')
+  tapOf((RemovalHold({ onOpen: () => { opened += 1 }, disabled: true }) as unknown as Element).props)?.()
+  assert.equal(opened, 1, 'a disabled one does nothing')
+
+  const native = { 'react-native': { Platform: { OS: 'ios' }, AccessibilityInfo: {}, AppState: { currentState: 'active' }, findNodeHandle: () => 7 } }
+  const { transferHold } = loadHookModule<typeof import('../mobile/src/features/transfers/useNativeTransfer')>(
+    'mobile/src/features/transfers/useNativeTransfer.tsx', stubbedModules({ ...native, '../../../../shared/transferApproval': { TransferApproval } }))
+  const started: Array<number | null> = []
+  tapOf(transferHold('Back up drawings', (tag) => started.push(tag)))!()
+  assert.deepEqual(started, [null], 'backup, restore, print and share start their grown-up question')
+  assert.equal(transferHold('Back up drawings', (tag) => started.push(tag), false).onAccessibilityTap, undefined, 'not while disabled')
+
+  const { photoSaveHoldProps, photoSaveHoldWhen } = loadHookModule<typeof import('../mobile/src/features/photos/usePhotoSave')>(
+    'mobile/src/features/photos/usePhotoSave.tsx', stubbedModules(native))
+  let saves = 0
+  const hold = photoSaveHoldProps(() => { saves += 1 })
+  tapOf(hold)!()
+  assert.equal(saves, 1, 'Save to Photos starts its grown-up question')
+  assert.equal(photoSaveHoldWhen(hold, false).onAccessibilityTap, undefined, 'not while busy or disabled')
+
+  // Round 12 (Codex P3): a hint says what VoiceOver's activation does. None asks for a hold that activation doesn't need.
+  const spoken = (hint: unknown, label: string) => {
+    assert.equal(typeof hint, 'string', `${label}: has a hint`)
+    assert.doesNotMatch(hint as string, /hold/i, `${label}: the hint asks for no hold`)
+  }
+  spoken((RemovalHold({ onOpen: () => undefined }) as unknown as Element).props.accessibilityHint, 'Delete and Clear drawing')
+  spoken(transferHold('Back up drawings', () => undefined).accessibilityHint, 'backup, restore, print and share')
+  spoken(hold.accessibilityHint, 'Save to Photos')
+
+  const alerts: string[] = []
+  const runtime = createHookRuntime()
+  const { LockBadge } = loadHookModule<typeof import('../mobile/src/features/paper/LockBadge')>('mobile/src/features/paper/LockBadge.tsx', stubbedModules({
+    react: runtime.React, 'react/jsx-runtime': jsx,
+    'react-native-reanimated': { __esModule: true, default: { createAnimatedComponent: () => 'AnimatedCircle' }, useSharedValue: () => ({ set: () => undefined, get: () => 0 }),
+      useAnimatedProps: () => ({}), withTiming: () => 0, Easing: { linear: 0, out: () => 0, cubic: 0 } },
+    'react-native-svg': { __esModule: true, default: 'Svg', Circle: 'Circle' },
+    '../../ui/theme': { theme }, './paperTheme': await import('../mobile/src/features/paper/paperTheme.ts'),
+    'react-native': { Alert: { alert: (title: string) => { alerts.push(title) } }, Pressable: 'Pressable', View: 'View',
+      StyleSheet: { create: (styles: unknown) => styles }, AccessibilityInfo: { isScreenReaderEnabled: async () => false,
+        addEventListener: () => ({ remove: () => undefined }), announceForAccessibility: () => undefined } },
+  }))
+  const find = (node: unknown): Element | undefined => {
+    if (!node || typeof node !== 'object') return undefined
+    const element = node as Element
+    if (element.type === 'Pressable') return element
+    const children = element.props?.children
+    for (const child of Array.isArray(children) ? children : [children]) { const found = find(child); if (found) return found }
+    return undefined
+  }
+  const badge = find(runtime.render(LockBadge as (props: unknown) => unknown, { onUnlock: () => undefined }))
+  assert.ok(badge)
+  tapOf(badge.props)!()
+  assert.equal(alerts.length, 1, 'the paper Lock badge asks its unlock question')
+  runtime.unmount()
+
+  // The 1.x clear buttons, and HoldButton (Open grown-up settings and every 2.0 hold): pinned by source here, and HoldButton's
+  // handler is run in native-practice-operations-check.
+  const app = readFileSync('mobile/App.tsx', 'utf8')
+  assert.match(app, /onAccessibilityTap=\{clearWithGrownUp\}/, 'the footer Clear local work')
+  assert.match(app, /accessibilityLabel="Clear all local TraceBuddy work and preferences" accessibilityHint="Opens a question for grown-ups\."/, 'the footer’s hint says what activation does')
+  assert.match(app, /accessibilityLabel="Clear all local Previous Work" accessibilityHint="Opens a question for grown-ups\."/, 'and My drawings’')
+  assert.doesNotMatch(app, /accessibilityHint="Grown-ups: touch and hold"/, 'no hint asks VoiceOver users to touch and hold')
+  assert.match(app, /onAccessibilityTap=\{\(\) => \{ if \(!disabled\) onDeleteAll\(\) \}\}/, 'My drawings’ Clear local work')
+  assert.match(readFileSync('mobile/src/ui/HoldButton.tsx', 'utf8'), /onAccessibilityTap=\{askToConfirm\}/)
+})

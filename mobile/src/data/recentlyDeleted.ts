@@ -295,10 +295,15 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
   const restorePhotosLeft = (item: StoredItem) =>
     restorePhotos(item).catch((error: unknown) => { if (!(error instanceof LostPhotoError)) throw error })
 
-  /** The drawing is at `copy`, and `file` is the last of its files that goes. A photo that can't be put back for now stops this. */
-  async function finishCopy({ file, copy, drawing }: RecoveredCopy, reefRecord?: ReefSceneSnapshot) {
+  /**
+   * The drawing is at `copy`, and `file` is the last of its files that goes. A photo that can't be put back for now stops this.
+   * `reefRecord` comes only from a grown-up's own Restore, which brings its reef place back too. Finishing an interrupted
+   * restore on its own (at launch or before other library work) never writes the reef (#248): that place stays hidden, as
+   * after an older build's restore, until the drawing is sent again.
+   */
+  async function finishCopy({ file, copy, drawing }: RecoveredCopy, reefRecord: ReefSceneSnapshot | null) {
     await restorePhotosLeft(file)
-    await reef.restore(file, drawing, reefRecord)
+    if (reefRecord) await reef.restore(file, drawing, reefRecord)
     await remove(namesEndingWith(file))
     returned.set(nameOf(file.key), copy)
   }
@@ -381,8 +386,12 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     await prune()
   }
 
-  /** The drawing is in My drawings exactly as it was kept. Its photos and its lesson's step come back first, then the copy goes. */
-  async function finishReturn(item: StoredItem, keys: readonly string[] = namesFor(item.session), reefRecord?: ReefSceneSnapshot) {
+  /**
+   * The drawing is in My drawings exactly as it was kept. Its photos and its lesson's step come back first, then the copy goes.
+   * Its reef place comes back only with `reefRecord`, from a grown-up's own Restore; finishing on its own never writes the reef
+   * (#248, see finishCopy).
+   */
+  async function finishReturn(item: StoredItem, keys: readonly string[] = namesFor(item.session), reefRecord: ReefSceneSnapshot | null = null) {
     const { session, place } = item
     await restorePhotos(item)
     const lesson = lessonOf(session.sessionId)
@@ -392,7 +401,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
       const next = withRecoveredLesson(settleUnfinishedLesson(progress, lesson, session), lesson, session, place)
       if (next !== progress) await storage.setItem(learningProgressKey, JSON.stringify(next))
     }
-    await reef.restore(item, session, reefRecord)
+    if (reefRecord) await reef.restore(item, session, reefRecord)
     await remove(keys)
     returned.delete(nameOf(item.key))
   }
@@ -413,7 +422,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
     return undefined
   }
 
-  async function finishMarksReturn(item: StoredItem, session: SavedPracticeSession, reefRecord?: ReefSceneSnapshot) {
+  async function finishMarksReturn(item: StoredItem, session: SavedPracticeSession, reefRecord: ReefSceneSnapshot | null = null) {
     await finishReturn({ ...item, session }, namesEndingWith(item), reefRecord)
     for (const name of marksReturnNames(item)) await replay.removeRecentlyDeleted(name)
   }
@@ -489,7 +498,7 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
       // while it can't be read. The lesson doesn't.
       const { landed, unknown } = await findCopies(files)
       if (landed) {
-        await finishCopy(landed).catch((error: unknown) => report(error, landed.copy))
+        await finishCopy(landed, null).catch((error: unknown) => report(error, landed.copy))
         continue
       }
       if (unknown.length > 0) {
@@ -737,10 +746,10 @@ export function createRecentlyDeleted({ replay, storage, normalize, signature, r
   return {
     settle, keepWhile, recover, permanentlyRemove,
     removalRevision: () => removalRevision,
+    /** The newest copy of each readable drawing, and the keys of copies that can't be read (#248: the reef keeps those slots). */
     async recoveryItems() {
       const { items, unreadableKeys } = await readItems()
-      if (unreadableKeys.length > 0) throw new Error('A recovery copy could not be read')
-      return byDrawing(items).map(newestOf).map(({ key, session, deletedAt }) => ({ key, session, deletedAt }))
+      return { items: byDrawing(items).map(newestOf).map(({ key, session, deletedAt }) => ({ key, session, deletedAt })), unreadableKeys }
     },
     /** The drawing IDs held in Recently Deleted, without reading or checking photos. Rejects on temporary read failures; corrupt files can't name or restore an ID. */
     async reservedIds() {

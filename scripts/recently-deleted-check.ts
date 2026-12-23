@@ -1443,6 +1443,8 @@ function mountRecentlyDeleted(env: Env, width = 390, height = 844, fontScale = 1
     '../../ui/Button': { Button: 'Button' }, '../../ui/PageHeader': { PageHeader: 'PageHeader' }, '../../ui/Text': { Text: 'Text' }, '../../ui/theme': { theme },
     './DrawingThumbnail': { DrawingThumbnail: 'DrawingThumbnail' }, './drawingsModel': { drawingsGridLayout }, './recentlyDeletedModel': recentlyDeletedModel,
     './RemovalSheet': { RemovalSheet: 'RemovalSheet' }, './removalFlow': removalFlow, './useRemovalCheck': { useRemovalCheck },
+    // No reef or paper flag is provided: the postcard section can't depend on one (#248).
+    '../reef/PostcardRecovery': { PostcardRecovery: 'PostcardRecovery' },
   }))
   const turns = async (until: () => boolean) => {
     for (let turn = 0; turn < 2000 && !until(); turn += 1) await new Promise<void>((resolve) => setImmediate(resolve))
@@ -1453,6 +1455,7 @@ function mountRecentlyDeleted(env: Env, width = 390, height = 844, fontScale = 1
     data: RecentlyDeletedRow[]
     renderItem: (row: { item: RecentlyDeletedRow }) => unknown
     ListHeaderComponent: unknown
+    ListHeaderComponentStyle?: { display?: string }
     ListEmptyComponent: unknown
   }
   const sheet = () => tree().find(({ type }) => type === 'RemovalSheet')!.props as unknown as Parameters<typeof import('../mobile/src/features/drawings/RemovalSheet').RemovalSheet>[0]
@@ -1542,6 +1545,29 @@ await test('after a Restore that failed at its last step, the message says where
     else if (how === 'fails before the write') assert.ok(/^Couldn’t restore/.test(title) && /still in Recently Deleted/.test(detail), detail)
     else assert.ok(!/still in Recently Deleted/.test(detail) && /Look in My drawings/.test(detail), `${title}: ${detail}`)
   }
+})
+
+await test('#248: the postcard section mounts whatever the reef flag, and reads the reef again after a restore', async () => {
+  const env = nativeEnv()
+  await saveDrawing(env, picture([1], { sessionId: 'cat' }))
+  await env.library.deleteDrawing('cat')
+  const { list, turns, alerts } = mountRecentlyDeleted(env)
+  await turns(() => list().data.length === 1)
+  const section = () => flatten(list().ListHeaderComponent).find(({ type }) => type === 'PostcardRecovery')?.props
+  const before = section()?.revision
+  assert.equal(typeof before, 'number', 'Recently Deleted always mounts the postcard section, with a revision')
+  assert.equal(list().ListHeaderComponentStyle, undefined, 'the header shows while drawings are listed')
+  const onPress = flatten(list().renderItem({ item: list().data[0] })).find(({ type }) => type === 'Button')!.props.onPress as () => void
+  onPress()
+  await turns(() => alerts.length > 0)
+  assert.ok((section()?.revision as number) > (before as number), 'a restore reloads the list, and the postcard section with it')
+  await turns(() => list().data.length === 0)
+  // Round 4 (#250): with nothing in it, the header takes no space or gap, but the postcard section stays mounted to count.
+  assert.equal(list().ListHeaderComponentStyle?.display, 'none', 'an empty list hides the empty header')
+  assert.ok(section(), 'and keeps the postcard section mounted')
+  ;(section()!.onCount as (count: number) => void)(1)
+  await turns(() => list().ListHeaderComponentStyle === undefined)
+  assert.equal(list().ListHeaderComponentStyle, undefined, 'a postcard to show brings the header back')
 })
 
 await test('two quick taps on Restore for a lesson that started again make one picture, and the message says where it is', async () => {

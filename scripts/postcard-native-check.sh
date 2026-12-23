@@ -10,4 +10,4 @@ ios=mobile/modules/tracebuddy-ar/ios
 xcrun swiftc -O -parse-as-library -o "$out/postcard-check" \
   "$ios/TraceBuddyPaperRequestLedger.swift" "$ios/TraceBuddyPaperPixels.swift" "$ios/TraceBuddyPostcardPixels.swift" "$ios/TraceBuddyPostcardFile.swift" \
   mobile/modules/tracebuddy-ar/tests/PostcardChecks.swift
-"$out/postcard-check"
+"$out/postcard-check" mobile/modules/tracebuddy-ar/tests/postcard-file-names.json

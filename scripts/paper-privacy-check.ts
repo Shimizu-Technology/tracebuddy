@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 
 import { drawingImagePath } from '../mobile/src/data/practiceSource.ts'
 import { readPostcard } from '../mobile/src/data/reefPostcardRecord.ts'
@@ -72,8 +72,9 @@ const diskApis = [
   title('only the approved page is encoded, in memory, and JavaScript only ever holds its id and checksum')
 }
 
-// 3. The postcard file writer stages in a folder excluded from device backups, and the startup sweep removes what an
-//    interrupted save left.
+// 3. The postcard file writer stages in a folder excluded from device backups. Nothing deletes a reef file on its own
+//    (#248, round 7): only a grown-up's Remove postcard for good, Remove leftover files and Clear all do. Native removes
+//    exactly the names it is given, after checking the exact bytes of every source JS read (round 8).
 {
   const files = code(ios + 'TraceBuddyPostcardFile.swift')
   const write = body(files, 'isCurrent: () -> Bool = { true }) throws -> WriteResult {')
@@ -96,13 +97,70 @@ const diskApis = [
   const early = write.replace('protection.isExcludedFromBackup = true', 'try bytes.write(to: sceneStage, options: .atomic)\n    protection.isExcludedFromBackup = true')
   assert.notEqual(early, write, 'the regression case can be built from the writer')
   assert.throws(() => stagesAfterExclusion(early), 'an early write with options is caught')
-  const sweep = body(files, 'static func sweep(')
-  for (const left of ['scene.pending', 'postcard.pending', '.staging', 'scene.ready']) {
-    assert.ok(sweep.includes(`"${left}"`), `the startup sweep removes ${left}`)
-  }
+  // Round 8 (#248): each write names its own staging folder and finished scene, and removes only what it created in that
+  // write. A `.staging` or `scene.ready` already there is never removed or replaced.
+  assert.match(write, /let token = UUID\(\)\.uuidString\s+var staging = directory\.appendingPathComponent\("\.staging-" \+ token, isDirectory: true\)/,
+    'a staging folder of its own')
+  assert.match(write, /let readyScene = directory\.appendingPathComponent\("scene\." \+ token \+ "\.ready"\)/, 'and a finished scene of its own')
+  assert.doesNotMatch(write, /"\.staging"|"scene\.ready"/, 'it never names another write’s staging')
+  assert.match(write, /defer \{\s+for url in created \{ try\? removeIfPresent\(url\) \}\s+if let unpublishedImage \{ try\? removeIfPresent\(unpublishedImage\) \}\s+\}/,
+    'it cleans up only what it created')
+  assert.equal((write.match(/removeIfPresent\(/g) ?? []).length, 2, 'and removes nothing else')
+  assert.match(write, /try FileManager\.default\.createDirectory\(at: staging, withIntermediateDirectories: false\)\s+created\.append\(staging\)/,
+    'creating its staging folder fails rather than reuse one')
+  assert.match(write, /guard !FileManager\.default\.fileExists\(atPath: readyScene\.path\) else \{ throw CocoaError\(\.fileWriteFileExists\) \}\s+created\.append\(readyScene\)/,
+    'and it never replaces a finished scene it did not write')
+  assert.doesNotMatch(files, /static func sweep\(|contentsOfDirectory|enumerator\(at:/, 'native never lists the reef folder to decide a deletion')
+  const removal = body(files, 'init(_ json: String) throws {')
+  assert.match(removal, /Set\(object\.keys\) == \["scene", "setting", "keep", "names"\]/, 'every source and the keep set must be sent, with nothing else')
+  const remove = body(files, 'static func remove(_ removal: Removal, in directory: URL) throws {')
+  assert.match(remove, /guard onDisk == removal\.scene\.map\(\{ Data\(\$0\.utf8\) \}\) else \{ throw missing \}/,
+    'the scene file must still be the bytes JS read, and absent when JS read none')
+  assert.match(remove, /if pointers\.contains\(setting\) \{\s+guard removal\.scene != nil else \{ throw missing \}/, 'a pointer needs its scene')
+  assert.equal((remove.match(/named\.formUnion\(try references\(bytes\)\.map\(\\\.id\)\)/g) ?? []).length, 2,
+    'native validates the scene and an inline setting, and collects what each names')
+  assert.equal((remove.match(/mentioned\.formUnion\(try uuids\(in: bytes\)\)/g) ?? []).length, 2, 'and every postcard either mentions at any depth')
+  assert.match(remove, /guard named\.isSubset\(of: removal\.keep\) else \{ throw missing \}/, 'the keep set must cover both')
+  assert.match(remove, /guard plainEntry\(name\), kind\(of: name\) != nil else \{ return false \}\s+guard let id = owner\(of: name\) else \{ return true \}\s+return !removal\.keep\.contains\(id\) && !mentioned\.contains\(id\)/,
+    'every name is a recognised entry no source names')
+  assert.match(remove, /guard allowed else \{ throw missing \}\s+for name in removal\.names \{ try removeIfPresent\(directory\.appendingPathComponent\(name\)\) \}\s*\}$/,
+    'every name is checked before any is removed, and only those names are removed')
+  assert.match(body(files, 'static func plainEntry('), /name != "scene\.json" && !name\.utf8\.contains\(47\) && !name\.utf8\.contains\(0\)/)
+  const module = code(ios + 'TraceBuddyPaperReviewModule.swift')
+  assert.equal((module.match(/TraceBuddyPostcardFile\.remove\(/g) ?? []).length, 1, 'one native removal')
+  assert.match(module, /AsyncFunction\("removeReefFiles"\) \{ \(request: String\) throws in\s+try TraceBuddyPostcardFile\.remove\(TraceBuddyPostcardFile\.Removal\(request\), in: TraceBuddyPostcardFile\.directory\(\)\)\s*\}\.runOnQueue\(postcardQueue\)/)
+  assert.doesNotMatch(module, /sweep/i, 'and no sweep')
+
+  // JavaScript: the one call into native removal is reached only from the two grown-up removals; startup only reads.
   const storage = read('mobile/src/data/nativeStorage.ts')
-  assert.match(storage, /async sweep\(\) \{\s+await paperReviewModule\?\.sweepPostcards\?\.\(\)/, 'the reef storage runs the postcard sweep')
-  title('a postcard being saved is excluded from device backups and swept at the next launch if the save was cut short')
+  assert.equal((storage.match(/native\.removeReefFiles\(/g) ?? []).length, 1)
+  assert.match(body(storage, "async function removeReefFiles(folder: Extract<ReefFolder, { state: 'readable' }>, names: string[]) {"), /await native\.removeReefFiles\(JSON\.stringify\(\{ \.\.\.folder\.sources, keep: folder\.keep, names \}\)\)/,
+    'native always gets the exact bytes of every source and the keep set')
+  assert.equal((storage.match(/\bremoveReefFiles\(/g) ?? []).length, 4, 'declared, called natively, and used by the two removals')
+  assert.match(body(storage, 'export async function removePostcardFilesInQueue('), /folder\.leftovers\.filter\(\(name\) => postcardFileOwner\(name\) === id\)/,
+    'Remove postcard for good removes only files of that postcard the saved scene no longer names')
+  assert.match(body(storage, 'export async function removeReefLeftoversInQueue('),
+    /if \(listed\.length !== now\.size \|\| listed\.some\(\(name\) => !now\.has\(name\)\)\) return false\s+if \(!isCurrent\(\)\) return false\s+await removeReefFiles\(folder, \[\.\.\.listed\]\)/,
+    'Remove leftover files removes exactly what the grown-up was shown, nothing if that changed, and nothing once the approval ended')
+  assert.doesNotMatch(body(storage, 'export async function sweepExpiredHandoffsInQueue(').replace(/\/\/.*$/gm, ''), /postcard|reef/i, 'launch never touches the reef folder')
+  assert.doesNotMatch(body(storage, 'export async function reefFilesOnDevice('), /remove|write|setItem/i, 'the Grown-ups check only reads')
+  const sources = readdirSync(new URL('../mobile/src', import.meta.url), { recursive: true, encoding: 'utf8' })
+    .filter((file) => /\.tsx?$/.test(file)).map((file) => 'mobile/src/' + file.split('\\').join('/'))
+  const callers = (name: string) => sources.filter((file) => new RegExp(`\\b${name}\\(`).test(read(file)))
+  assert.deepEqual(callers('removePostcardFilesInQueue'), ['mobile/src/data/nativeStorage.ts', 'mobile/src/data/reefScene.ts'])
+  assert.deepEqual(callers('removeReefLeftoversInQueue'), ['mobile/src/data/nativeStorage.ts', 'mobile/src/data/reefScene.ts'])
+  assert.deepEqual(callers('removeReefLeftovers'), ['mobile/src/data/reefScene.ts', 'mobile/src/features/reef/PostcardRecovery.tsx'])
+  const scene = read('mobile/src/data/reefScene.ts')
+  assert.equal((scene.match(/removePostcardFilesInQueue\(id\)/g) ?? []).length, 1, 'one call, inside removeForGood')
+  assert.match(body(scene, 'const removeForGood = async (id: string, written: Promise<boolean>) =>'),
+    /if \(!await written\) return false\s+return removePostcardFilesInQueue\(id\)/, 'and only after the scene that drops it is saved, reporting whether no source names it')
+  assert.match(body(storage, 'export async function removePostcardFilesInQueue('),
+    /if \(folder\.state !== 'readable' \|\| folder\.keep\.includes\(id\)\) return false/, 'Remove for good fails while any readable source still names it (I1)')
+  assert.equal((scene.match(/removeForGood\(/g) ?? []).length, 3, 'reached from detach (either place) and erase only')
+  const leftovers = read('mobile/src/features/reef/PostcardRecovery.tsx')
+  assert.equal((leftovers.match(/removeReefLeftovers\(/g) ?? []).length, 1)
+  assert.match(leftovers, /label="Remove leftover files"/, 'behind the grown-up hold')
+  title('a postcard being saved is excluded from device backups, and no reef file is deleted except by a grown-up’s removal')
 }
 
 // 4. Postcards never enter drawing backups or exports. The export reads every image through readDrawingBackupImage
@@ -146,4 +204,16 @@ const diskApis = [
   assert.match(artwork, /cachePolicy="none"/, 'postcards are drawn with no image cache')
   assert.equal((artwork.match(/<Image\b/g) ?? []).length, 1, 'the postcard has one image, and it is uncached')
   title('a postcard on screen is never copied into an image cache')
+}
+
+// 6. Paper off and the quarantine list (#248) are checked where the file is opened, so no screen can skip them.
+{
+  const sources = readdirSync(new URL('../mobile/src', import.meta.url), { recursive: true, encoding: 'utf8' })
+    .filter((file) => /\.tsx?$/.test(file)).map((file) => 'mobile/src/' + file.split('\\').join('/'))
+  const openers = sources.filter((file) => read(file).includes('readPostcardURL'))
+  assert.deepEqual(openers, ['mobile/src/features/reef/PostcardArtwork.tsx'], 'only PostcardArtwork opens a postcard file')
+  const artwork = read('mobile/src/features/reef/PostcardArtwork.tsx')
+  assert.match(artwork, /const blocked = hidden \|\| postcardBlocked\(card, reefPaperEnabled\)/)
+  assert.match(artwork, /useEffect\(\(\) => \{\n\s+if \(blocked\) return\n/, 'a blocked postcard is never read')
+  title('only one component opens postcard files, and it checks paper off and the quarantine first')
 }

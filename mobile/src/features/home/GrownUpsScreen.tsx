@@ -8,6 +8,7 @@ import { readArtistLevel, writeArtistLevel } from '../../data/artistLevel'
 import type { ArtLevel } from '../../data/catalog'
 import { pickDrawingBackup } from '../../data/drawingBackup'
 import { localClearState, runLocalClear, subscribeLocalClear } from '../../data/localClear'
+import { hasStoredPostcards } from '../../data/reefScene'
 import { backupContents, backupProblem, backupTransfer, drawingCount, restoreTransfer } from '../transfers/backupTransfer'
 import type { PickedDrawingBackup } from '../transfers/backupTransfer'
 import { drawingBackupApproval, transferHold, useNativeTransfer } from '../transfers/useNativeTransfer'
@@ -27,6 +28,8 @@ import { useClearConfirmation } from './useClearConfirmation'
 
 export default function GrownUpsScreen() {
   const [level, setLevel] = useState<ArtLevel | null>(null)
+  // Postcards an earlier build stored, which can be in device backups even with the reef off (#248).
+  const [postcards, setPostcards] = useState<false | 'pictures' | 'files'>(false)
   const [unlocked, setUnlocked] = useState(false)
   const [fileChoice, setFileChoice] = useState<'choosing' | 'settling' | null>(null)
   const [selection, setSelection] = useState<PickedDrawingBackup | null>(null)
@@ -54,6 +57,7 @@ export default function GrownUpsScreen() {
   useFocusEffect(useCallback(() => {
     let active = true
     void readArtistLevel().then((value) => { if (active) setLevel(value) }).catch(() => undefined)
+    void hasStoredPostcards().then((value) => { if (active) setPostcards(value) }).catch(() => undefined)
     return () => {
       active = false
       pickSequence.current += 1
@@ -143,7 +147,7 @@ export default function GrownUpsScreen() {
           {Platform.OS !== 'web' && (
             <View style={styles.section}>
               <Text variant="heading" accessibilityRole="header">{privacyNotesHeading}</Text>
-              {grownUpPrivacyNotes({ reef: reefEnabled, paper: reefPaperEnabled && paperReviewAvailable() }).map((note) => <Text key={note} tone="muted">{note}</Text>)}
+              {grownUpPrivacyNotes({ reef: reefEnabled, paper: reefPaperEnabled && paperReviewAvailable(), postcards }).map((note) => <Text key={note} tone="muted">{note}</Text>)}
             </View>
           )}
           <View style={styles.section}>

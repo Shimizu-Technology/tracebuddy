@@ -434,7 +434,9 @@ const expectedPrivacyNotes = [
   'A backup can hold your child’s drawings and the photos in them, and it isn’t encrypted. Once a backup, a copy saved to Photos, or anything you share or print leaves TraceBuddy, removing a drawing or using Clear all doesn’t change it. Restoring an older backup can bring back a drawing you removed.',
   'Clear all removes TraceBuddy’s drawings, photos, settings and Recently Deleted on this device, with two limits. If the device won’t erase some repair files (the files TraceBuddy uses to bring drawings back and finish interrupted changes), TraceBuddy moves them out of reach, tells you, and tries again each time it opens. If some photo previews can’t be cleared, TraceBuddy tells you; deleting the app removes them.',
 ]
-const expectedReefNote = 'The reef stays on this device. Clear all empties it too.'
+const expectedReefNote = 'The reef stays on this device. Approved paper pictures in the reef can be included in iCloud or computer backups. Clear all empties the reef too.'
+const expectedStoredPostcardsNote = 'Paper pictures from the reef are still on this device, and they can be included in iCloud or computer backups. A grown-up can find them in Recently Deleted, and Clear all removes them.'
+const expectedStoredReefFilesNote = 'Reef files, which can include paper pictures, are still on this device, and they can be included in iCloud or computer backups. A grown-up can find them in Recently Deleted, and Clear all removes them.'
 const expectedPaperNote = 'The reef keeps just the page a grown-up approves. Postcards made in the reef go to Recently Deleted when removed. Drawing backups leave reef postcards out.'
 
 /** The texts in Grown-ups' privacy section as rendered, or null when the section isn't on screen. */
@@ -443,7 +445,7 @@ function renderedPrivacyNotes(tree: unknown) {
   const section = all.find(({ props }) => Array.isArray(props.children)
     && (props.children as unknown[]).some((child) => (child as Element | null)?.props?.children === 'Where drawings are kept'))
   if (!section) {
-    const notes = [...expectedPrivacyNotes, expectedReefNote, expectedPaperNote]
+    const notes = [...expectedPrivacyNotes, expectedReefNote, expectedStoredPostcardsNote, expectedStoredReefFilesNote, expectedPaperNote]
     assert.equal(all.some(({ props }) => typeof props.children === 'string' && notes.includes(props.children)), false,
       'a privacy note renders outside its section')
     return null
@@ -475,8 +477,14 @@ await round2('paper review is available only with both the iOS review module and
 })
 
 await round2('Grown-ups shows exactly the privacy notes this build can back, only after the grown-up check', async () => {
-  const cases: { reef: boolean; paper: boolean; native: PaperNative; extra: string[] }[] = [
+  const cases: { reef: boolean; paper: boolean; native: PaperNative; extra: string[]; postcards?: false | 'pictures' | 'files' }[] = [
     { reef: false, paper: false, native: 'both', extra: [] },
+    // Production pins the reef off, but postcards from an earlier reef build can still be on the device (#248).
+    { reef: false, paper: false, native: 'both', postcards: 'pictures', extra: [expectedStoredPostcardsNote] },
+    // Anything besides PNGs there (a staging folder, a file it doesn't recognise, a scene it can't read): "reef files".
+    { reef: false, paper: false, native: 'both', postcards: 'files', extra: [expectedStoredReefFilesNote] },
+    { reef: true, paper: false, native: 'both', postcards: 'pictures', extra: [expectedReefNote] },
+    { reef: true, paper: false, native: 'both', postcards: 'files', extra: [expectedReefNote] },
     { reef: false, paper: true, native: 'both', extra: [] },
     { reef: true, paper: false, native: 'both', extra: [expectedReefNote] },
     { reef: true, paper: true, native: 'both', extra: [expectedReefNote, expectedPaperNote] },
@@ -484,8 +492,8 @@ await round2('Grown-ups shows exactly the privacy notes this build can back, onl
     { reef: true, paper: true, native: 'no review module', extra: [expectedReefNote] },
     { reef: true, paper: true, native: 'no camera coordinator', extra: [expectedReefNote] },
   ]
-  for (const { reef, paper, native, extra } of cases) {
-    const label = `reef ${reef}, paper ${paper}, ${native}`
+  for (const { reef, paper, native, extra, postcards = false } of cases) {
+    const label = `reef ${reef}, paper ${paper}, ${native}, stored postcards ${postcards}`
     const runtime = createHookRuntime()
     let transfer = { finishing: false, restoring: false, sheet: null }
     let clearPhase: 'ready' | 'clearing' = 'ready'
@@ -506,6 +514,7 @@ await round2('Grown-ups shows exactly the privacy notes this build can back, onl
       '../../devKit': { reefEnabled: reef, reefPaperEnabled: reef && paper },
       '../reef/LegacyReefRepair': { LegacyReefRepair: 'LegacyReefRepair' },
       '../reef/paperReviewNative': loadPaperReviewNative(native),
+      '../../data/reefScene': { hasStoredPostcards: async () => postcards },
       './useClearConfirmation': { useClearConfirmation },
       '../transfers/useNativeTransfer': { useNativeTransfer: () => transfer, transferHold: () => ({}) },
       '../../ui/theme': { theme: { colors: {}, space: {}, sample: {} } },
@@ -516,6 +525,7 @@ await round2('Grown-ups shows exactly the privacy notes this build can back, onl
       const unlock = elements(runtime.render(GrownUpsScreen)).find(({ props }) => props.label === 'Open grown-up settings')
       assert.ok(unlock, label)
       ;(unlock.props.onConfirm as () => void)()
+      for (let turn = 0; turn < 20; turn += 1) await Promise.resolve()
       assert.deepEqual(renderedPrivacyNotes(runtime.render(GrownUpsScreen)), [...expectedPrivacyNotes, ...extra], label)
       assert.equal(elements(runtime.render(GrownUpsScreen)).some(({ type }) => type === 'LegacyReefRepair'), reef,
         'only an unlocked, reef-enabled grown-up can access the repair')
@@ -1839,6 +1849,7 @@ await round2('Clear all ends the receipt write wait at once and clears its timer
     '../../devKit': { reefEnabled: false, reefPaperEnabled: false },
     '../reef/LegacyReefRepair': { LegacyReefRepair: 'LegacyReefRepair' },
     '../reef/paperReviewNative': { paperReviewAvailable: () => false },
+    '../../data/reefScene': { hasStoredPostcards: async () => false },
     './useClearConfirmation': { useClearConfirmation },
     '../../data/drawingBackup': { pickDrawingBackup: async (isCurrent: () => boolean) => {
       opened += 1

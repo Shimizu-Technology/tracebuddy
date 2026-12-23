@@ -10,9 +10,9 @@ import TraceBuddyCameraView from '../../../modules/tracebuddy-ar/src/TraceBuddyC
 import { paperReviewModule, TraceBuddyPaperReviewView } from '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
 import type { PaperReviewPart } from '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview'
 import type { GrownUpQuestion } from '../../../../shared/approvalItem'
-import { PostcardSpaceError, readPostcard } from '../../data/reefPostcardRecord'
+import { isReefRecordRefused, PostcardSpaceError, readPostcard, ReefSceneKeptError } from '../../data/reefPostcardRecord'
 import { currentLocalWork, onLocalClear } from '../../data/localClearAdmission'
-import { changeReefPostcard, openPostcardSlot, postcardSlotForSource, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
+import { changeReefPostcard, openPostcardSlot, postcardsLocked, postcardSlotForSource, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
 import type { ReefSlot, ReefSource } from '../../data/reefScene'
 import type { Scene } from '../../data/reefSceneRecord'
 import { reefPaperEnabled } from '../../devKit'
@@ -394,6 +394,23 @@ export default function PaperReviewScreen() {
               onReviewState={report} />
           </View>
         )
+        // A reef this build never writes over, found on saving (no pointer) or on reading it (#248). Round 10 (I3): that
+        // includes a scene file without a pointer this build can't read, so Keep this postcard is never offered beside it.
+        const kept = state.step !== 'approved' ? undefined
+          : state.failed === 'newer-reef' || state.failed === 'unreadable-reef' || state.failed === 'refused-reef' ? state.failed
+            : scene && postcardsLocked(scene) ? scene.newer || scene.dormant === 'newer' ? 'newer-reef' : 'unreadable-reef' : undefined
+        if (kept) {
+          // Trying again would meet the same reef (#248), so this offers one way out.
+          return <>
+            <Text variant="heading" accessibilityRole="header">The reef can’t take this postcard</Text>
+            <Text accessibilityLiveRegion="polite">{kept === 'newer-reef'
+              ? 'This device has reef pictures from a newer version of TraceBuddy. Update TraceBuddy to add this one to the reef.'
+              : kept === 'refused-reef' ? 'This drawing can’t join the reef right now.'
+                : 'The reef’s saved pictures can’t be read on this device. A grown-up can remove them with Clear all local work in Grown-ups.'}</Text>
+            <Text tone="muted">{source.current ? 'Your drawing is still in My drawings.' : 'This photo won’t be kept.'}</Text>
+            <Button label="Done" target="adult" onPress={() => flow?.cancel()} />
+          </>
+        }
         if (state.step === 'approved') {
           const existing = scene && postcardSlotForSource(scene, source.current)
           const finalWidth = Math.min(contentWidth, roomHeight * 0.82 * aspect)
@@ -497,6 +514,8 @@ function selectDestination(flow: PaperReviewFlow, scene: Scene, slot: ReefSlot, 
       return await changeReefPostcard(scene, slot, { kind: 'keep', postcard, source }, () => current() && isLocal())
     } catch (error) {
       if (error instanceof PostcardSpaceError) return 'full'
+      if (error instanceof ReefSceneKeptError) return error.newer ? 'newer-reef' : 'unreadable-reef'
+      if (isReefRecordRefused(error)) return 'refused-reef'
       throw error
     }
   })
