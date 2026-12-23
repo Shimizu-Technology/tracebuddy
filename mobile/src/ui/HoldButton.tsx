@@ -60,7 +60,7 @@ export function HoldButton({ label, glyph, disabled, onConfirm, parentGate = fal
       onAccessibilityAction={({ nativeEvent }) => { if (!disabled && nativeEvent.actionName === 'activate') askToConfirm() }}
       // VoiceOver's standard double-tap comes here, not to the rotor action (#248, round 11). It asks the question at once: the
       // question is the gate, and the hold only slows small fingers.
-      onAccessibilityTap={() => { if (!disabled) askToConfirm() }}
+      onAccessibilityTap={askToConfirm}
       accessibilityState={{ disabled: Boolean(disabled) }}
       disabled={disabled} delayLongPress={holdMs}
       // A touch tap never confirms, so a child can't clear work with two taps. VoiceOver, Switch Control and

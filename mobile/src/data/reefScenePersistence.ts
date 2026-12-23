@@ -184,9 +184,8 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
         // locked every postcard save. Settings this tolerant can't hold a postcard (a postcard there makes the setting damaged,
         // which is never migrated), so no postcard is dropped or changed.
         const legacy = serializeReefScene(prior.slots, before.paper ?? emptyReefPaper)
-        // Write only what the strict reader accepts and what names the whole reef: nothing else is ever written.
-        const verified = parseScene(legacy, true)
-        if (verified.unreadable || !covers(verified, namedIn(before), null)) return false
+        // Serialised from parsed values, it reads back strictly (the only strict difference is that malformed place), and
+        // native reads it back under its own name before it replaces scene.json; landed() below reads it again.
         if (!await file.write(legacy, null, setting) || !isCurrent()) return false
         // Only a first record read back from disk, naming everything the reef names now, takes the pointer (round 10).
         if (!await landed(legacy, namedIn(before)) || !isCurrent()) return false

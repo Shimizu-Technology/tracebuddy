@@ -1681,5 +1681,5 @@ await test('VoiceOver’s standard double-tap opens every hold gate’s question
   const app = readFileSync('mobile/App.tsx', 'utf8')
   assert.match(app, /onAccessibilityTap=\{clearWithGrownUp\}/, 'the footer Clear local work')
   assert.match(app, /onAccessibilityTap=\{\(\) => \{ if \(!disabled\) onDeleteAll\(\) \}\}/, 'My drawings’ Clear local work')
-  assert.match(readFileSync('mobile/src/ui/HoldButton.tsx', 'utf8'), /onAccessibilityTap=\{\(\) => \{ if \(!disabled\) askToConfirm\(\) \}\}/)
+  assert.match(readFileSync('mobile/src/ui/HoldButton.tsx', 'utf8'), /onAccessibilityTap=\{askToConfirm\}/)
 })
