@@ -1,6 +1,6 @@
 /**
- * The paper a drawing is lifted off with. It comes only from the child's own marks: a narrow border around every mark, and
- * whatever those marks close in. Nothing here knows about the tracing outline, so it can't show through as a shape.
+ * The paper a drawing is lifted off with: a narrow border around every mark, and whatever those marks close in. The picture a
+ * child colored counts as marks here (pictureShape.ts), so a fish is one whole fish even when only parts of it are colored.
  */
 export const pageGrid = 200
 /** Border width in grid cells. It also closes a gap of twice this in an outline that doesn't quite meet. */

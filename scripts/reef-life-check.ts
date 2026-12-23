@@ -6,7 +6,8 @@ import { catalogPictures } from '../mobile/src/data/catalog.ts'
 import { sameSnapshot } from '../mobile/src/data/reefSnapshot.ts'
 import type { ReefSnapshot } from '../mobile/src/data/reefSnapshot.ts'
 import { pageGrid, paperBody, paperBorder } from '../mobile/src/features/reef/paperBody.ts'
-import { creatureFor } from '../mobile/src/features/reef/reefCreature.ts'
+import { pictureGrid, pictureShape } from '../mobile/src/features/reef/pictureShape.ts'
+import { creatureFor, hasFace } from '../mobile/src/features/reef/reefCreature.ts'
 import type { Creature } from '../mobile/src/features/reef/reefCreature.ts'
 import { arriveSeconds, callOver, createSwimmer, createWorld, isBubbled, placeSwimmer, resizeWorld, roomFor, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
 import type { Mood, Start, World } from '../mobile/src/features/reef/reefLife.ts'
@@ -42,6 +43,8 @@ for (const level of ['simple', 'detailed'] as const) {
     if (['letters', 'guam', 'shapes', 'food', 'people', 'patterns'].includes(category)) assert.equal(motion, 'float', `${id} never turns around`)
   }
 }
+assert.ok(hasFace('tb2-simple-fish') && hasFace('tb2-detailed-fire-truck'))
+for (const id of [undefined, 'my-name', 'blank', 'tb2-simple-guam-island']) assert.ok(!hasFace(id), `${id} has no eyes to keep`)
 title('Animals turn to face where they swim; letters, names, maps and unknown drawings are never mirrored')
 
 // 2. Hundreds of seconds of swimming stay in the water and stay sane, in every layout.
@@ -261,13 +264,62 @@ title('A drawing’s paper is a border around its own marks and what they close 
   const look: ReefSnapshot = { document: { strokes: [], stickers: [], guideOpacity: 0.5, stamp: 'star' }, guideSvg: '<svg />' }
   assert.ok(sameSnapshot(look, { document: { ...look.document, guideOpacity: 1, guideHidden: true } }), 'fading or hiding the outline is not a new look')
   assert.ok(!sameSnapshot(look, { document: { ...look.document, stamp: 'heart' } }))
-  for (const file of ['ReefArtwork.tsx', 'LivingReef.tsx', 'LivingReef.native.tsx', 'creatureSprite.native.ts']) {
+  for (const file of ['ReefArtwork.tsx', 'LivingReef.tsx', 'LivingReef.native.tsx']) {
     assert.doesNotMatch(readFileSync(new URL(`../mobile/src/features/reef/${file}`, import.meta.url), 'utf8'), /guideSvg|guideOpacity/, `${file} never reads the outline`)
   }
 }
+// The one place that reads the outline takes its shape and solid parts, and paints neither the outline nor its picture.
+const spriteSource = readFileSync(new URL('../mobile/src/features/reef/creatureSprite.native.ts', import.meta.url), 'utf8')
+assert.equal(spriteSource.match(/guideSvg\)/g)?.length, 2, 'the outline is only parsed in readShape')
+assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSvg\(svg, page, page\), pictureGrid, AlphaType\.Unpremul\)\)/)
+{
+  // A fish like the app's: a thick outline, one stripe joined to it, an eye with a ring, and a faint handwriting rule.
+  const size = pictureGrid
+  const art = new Uint8Array(size * size * 4)
+  const dab = (x: number, y: number, reach: number, alpha = 255) => {
+    for (let dy = -reach; dy <= reach; dy += 1) for (let dx = -reach; dx <= reach; dx += 1) {
+      if (dx * dx + dy * dy <= reach * reach) art.set([23, 32, 51, alpha], ((y + dy) * size + x + dx) * 4)
+    }
+  }
+  for (let step = 0; step < 2000; step += 1) {
+    const angle = step / 2000 * Math.PI * 2
+    dab(Math.round(250 + 150 * Math.cos(angle)), Math.round(250 + 100 * Math.sin(angle)), 4)
+    dab(Math.round(330 + 24 * Math.cos(angle)), Math.round(220 + 24 * Math.sin(angle)), 2)
+  }
+  for (let y = 152; y < 348; y += 1) dab(220, y, 3)
+  dab(334, 222, 12)
+  for (let x = 20; x < 480; x += 1) dab(x, 450, 2, 77)
+  const { grid, solids } = pictureShape(art)
+  const at = (x: number, y: number) => solids[y * size + x]
+  assert.equal(at(334, 222), 255, 'the pupil stays')
+  assert.equal(at(330 + 24, 220), 0, 'its thin ring goes')
+  assert.equal(at(100, 250) + at(220, 250) + at(250, 150), 0, 'and so do the outline and the stripe')
+  assert.equal(solids.reduce((most, _, index) => solids[index] && Math.floor(index / size) > 400 ? index : most, 0), 0, 'a faint rule is not part of the picture')
+  // A child who only colored the tail end still has a whole fish.
+  const whole = paperBody(grid)!
+  assert.equal(whole.cover[Math.floor(250 * pageGrid / size) * pageGrid + Math.floor(300 * pageGrid / size)], 255, 'the paper covers the whole picture')
+  assert.equal(whole.cover[Math.floor(60 * pageGrid / size) * pageGrid + Math.floor(60 * pageGrid / size)], 0, 'and only the picture')
+}
+title('A colored picture is cut out whole, with its eyes and without its lines')
+
 const scene = readFileSync(new URL('../mobile/src/features/reef/LivingReef.native.tsx', import.meta.url), 'utf8')
 assert.doesNotMatch(scene, /usePathValue\(|onPressIn/, 'a path that listens to itself never pauses, and a scroll is not a tap')
 title('The reef never draws the tracing outline, and changing it never asks to update a fish')
+
+// A UI-thread function is made with what is above it. Anything below it is still undefined, and only a device would tell.
+{
+  const source = readFileSync(new URL('../mobile/src/features/reef/reefLife.ts', import.meta.url), 'utf8')
+  const functions = [...source.matchAll(/^(?:export )?function (\w+)/gm)].map((match) => ({ name: match[1], at: match.index }))
+  assert.ok(functions.length > 15)
+  functions.forEach(({ name, at }, index) => {
+    const body = source.slice(at, functions[index + 1]?.at)
+    if (!body.includes("'worklet'")) return
+    for (const later of functions.slice(index + 1)) {
+      assert.doesNotMatch(body.slice(body.indexOf('{')), new RegExp(`\\b${later.name}\\(`), `${name} calls ${later.name}, which is written below it`)
+    }
+  })
+}
+title('Every UI-thread function only calls functions written above it')
 
 // 10. The shaders compile in Skia, so a typo can't close the reef on a device.
 {

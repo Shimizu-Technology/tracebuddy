@@ -2,7 +2,7 @@ import type { Creature, CreatureMotion } from './reefCreature'
 
 /**
  * The reef's life, as plain numbers. Every function here runs on the UI thread once a frame and changes the world in place,
- * so a frame allocates nothing. Distances are points in the scene, times are seconds, angles are radians.
+ * so a frame allocates nothing. A UI-thread function only knows the functions above it. Distances are points in the scene, times are seconds, angles are radians.
  */
 export type Mood =
   | 'held' // waiting in its bubble, in the preview
@@ -65,6 +65,11 @@ function clamp(value: number, low: number, high: number) {
 function ease(from: number, to: number, rate: number, dt: number) {
   'worklet'
   return to + (from - to) * Math.exp(-rate * dt)
+}
+
+export function isBubbled(swimmer: Pick<Swimmer, 'mood'>) {
+  'worklet'
+  return swimmer.mood === 'held' || swimmer.mood === 'arrive'
 }
 
 /** The swimming room: the drawing stays whole at the sides, below the surface and above the sand. */
@@ -205,11 +210,6 @@ export function placeSwimmer(world: World, slot: number, next: Swimmer | null, a
     }
   }
   world.swimmers[slot] = same ?? next
-}
-
-export function isBubbled(swimmer: Pick<Swimmer, 'mood'>) {
-  'worklet'
-  return swimmer.mood === 'held' || swimmer.mood === 'arrive'
 }
 
 function turns(swimmer: Swimmer) {

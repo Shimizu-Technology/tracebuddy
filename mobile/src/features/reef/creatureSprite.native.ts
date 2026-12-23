@@ -1,10 +1,13 @@
 import { AlphaType, BlendMode, ColorType, FilterMode, MipmapMode, Skia, TileMode } from '@shopify/react-native-skia'
 import type { SkCanvas, SkImage } from '@shopify/react-native-skia'
 
-import type { ReefSnapshot } from '../../data/reefSnapshot'
 import { theme } from '../../ui/theme'
+import { supportsFill } from '../draw/fillGuide'
 import { recordInk } from '../draw/recordInk'
 import { pageGrid, paperBody } from './paperBody'
+import { pictureGrid, pictureShape } from './pictureShape'
+import { hasFace } from './reefCreature'
+import type { ReefAppearance } from './reefModel'
 
 /** One drawing, lifted off the page: its marks on their own paper, cut to size with room around it to bend. */
 export type CreatureSprite = {
@@ -35,15 +38,21 @@ function withSurface<T>(width: number, height: number, draw: (canvas: SkCanvas, 
   }
 }
 
-/** The cover as a picture whose edge is smooth at any size: a soft small mask, blown up and then cut at a level. */
-function drawPaper(canvas: SkCanvas, cover: Uint8Array, color: string, level: number) {
-  const pixels = new Uint8Array(cover.length * 4)
-  for (let index = 0; index < cover.length; index += 1) pixels.fill(cover[index], index * 4, index * 4 + 4)
+/** One value for every cell of the page, as a white picture of that solidness. */
+function maskImage(cells: Uint8Array, size: number) {
+  const pixels = new Uint8Array(cells.length * 4)
+  for (let index = 0; index < cells.length; index += 1) if (cells[index]) pixels.fill(cells[index], index * 4, index * 4 + 4)
   const mask = Skia.Image.MakeImage(
-    { width: pageGrid, height: pageGrid, alphaType: AlphaType.Premul, colorType: ColorType.RGBA_8888 },
-    Skia.Data.fromBytes(pixels), pageGrid * 4,
+    { width: size, height: size, alphaType: AlphaType.Premul, colorType: ColorType.RGBA_8888 },
+    Skia.Data.fromBytes(pixels), size * 4,
   )
   if (!mask) throw new Error('Could not read a reef mask')
+  return mask
+}
+
+/** The cover as a picture whose edge is smooth at any size: a soft small mask, blown up and then cut at a level. */
+function drawPaper(canvas: SkCanvas, cover: Uint8Array, color: string, level: number) {
+  const mask = maskImage(cover, pageGrid)
   const { [0]: red, [1]: green, [2]: blue } = Skia.Color(color)
   const paint = Skia.Paint()
   const soft = Skia.ImageFilter.MakeBlur(page / pageGrid * 1.1, page / pageGrid * 1.1, TileMode.Decal, null)
@@ -56,19 +65,25 @@ function drawPaper(canvas: SkCanvas, cover: Uint8Array, color: string, level: nu
   mask.dispose()
 }
 
-/** How solid the page is in each cell of a square grid. */
-function readAlpha(drawMarks: (canvas: SkCanvas) => void, size: number) {
+/** The page's pixels, row by row, on a square of this size. */
+function readPage(drawMarks: (canvas: SkCanvas) => void, size: number, alphaType: AlphaType) {
   return withSurface(size, size, (canvas, snapshot) => {
     canvas.scale(size / page, size / page)
     drawMarks(canvas)
     const image = snapshot()
-    const pixels = image.readPixels(0, 0, { width: size, height: size, alphaType: AlphaType.Premul, colorType: ColorType.RGBA_8888 })
+    const pixels = image.readPixels(0, 0, { width: size, height: size, alphaType, colorType: ColorType.RGBA_8888 })
     image.dispose()
     if (!(pixels instanceof Uint8Array)) throw new Error('Could not read a reef drawing')
-    const alpha = new Uint8Array(size * size)
-    for (let index = 0; index < alpha.length; index += 1) alpha[index] = pixels[index * 4 + 3]
-    return alpha
+    return pixels
   })
+}
+
+/** How solid the page is in each cell of a square grid. */
+function readAlpha(drawMarks: (canvas: SkCanvas) => void, size: number) {
+  const pixels = readPage(drawMarks, size, AlphaType.Premul)
+  const alpha = new Uint8Array(size * size)
+  for (let index = 0; index < alpha.length; index += 1) alpha[index] = pixels[index * 4 + 3]
+  return alpha
 }
 
 /** Every cell with any mark in it at all, however small or faint. */
@@ -81,10 +96,11 @@ function readFaintAlpha(drawMarks: (canvas: SkCanvas) => void) {
   return cells
 }
 
-/** `drawMarks` paints on a 1000-unit page. Null when it leaves nothing to see. */
-function makeSprite(drawMarks: (canvas: SkCanvas) => void): CreatureSprite | null {
+/** `drawMarks` paints on a 1000-unit page. Null when it leaves nothing to see. `shape`: more of the page that is paper. */
+function makeSprite(drawMarks: (canvas: SkCanvas) => void, shape?: Uint8Array): CreatureSprite | null {
+  const marks = readAlpha(drawMarks, pageGrid)
   // The faint edge an eraser leaves gets no paper, unless faint marks are all there is.
-  const body = paperBody(readAlpha(drawMarks, pageGrid)) ?? paperBody(readFaintAlpha(drawMarks))
+  const body = paperBody(shape ? marks.map((alpha, index) => Math.max(alpha, shape[index])) : marks) ?? paperBody(readFaintAlpha(drawMarks))
   if (!body) return null
 
   const unit = page / pageGrid
@@ -109,9 +125,28 @@ function makeSprite(drawMarks: (canvas: SkCanvas) => void): CreatureSprite | nul
   return { image, width, height, roomX: outerWidth / width, roomY: outerHeight / height }
 }
 
-/** A saved drawing's own marks and shapes. The tracing outline in the snapshot is never read (#261). */
-export function drawingSprite({ strokes, stickers }: Pick<ReefSnapshot['document'], 'strokes' | 'stickers'>) {
+/** The shape of the picture under a drawing, unless the child hid it. A picture that can't be read just isn't there. */
+function readShape(guideSvg: string | undefined) {
+  if (!guideSvg || !supportsFill(guideSvg, false)) return null
+  const svg = Skia.SVG.MakeFromString(guideSvg)
+  if (!svg) return null
+  try {
+    return pictureShape(readPage((canvas) => canvas.drawSvg(svg, page, page), pictureGrid, AlphaType.Unpremul))
+  } catch {
+    return null
+  } finally {
+    svg.dispose()
+  }
+}
+
+/**
+ * A saved drawing's own marks and shapes, on paper cut to the picture the child colored. The picture's lines are never drawn
+ * (#261): only its shape, and solid parts such as eyes.
+ */
+export function drawingSprite({ document: { strokes, stickers }, guideSvg, pictureId }: Pick<ReefAppearance, 'document' | 'guideSvg' | 'pictureId'>) {
   const ink = recordInk(strokes)
+  const shape = readShape(guideSvg)
+  const eyes = shape && hasFace(pictureId) ? maskImage(shape.solids, pictureGrid) : null
   try {
     return makeSprite((canvas) => {
       for (const { svg, x, y, width, height, opacity, rotation } of stickers) {
@@ -134,8 +169,15 @@ export function drawingSprite({ strokes, stickers }: Pick<ReefSnapshot['document
       canvas.saveLayer(layer)
       canvas.drawPicture(ink)
       canvas.restore()
-    })
+      if (eyes) {
+        const paint = Skia.Paint()
+        paint.setColorFilter(Skia.ColorFilter.MakeBlend(Skia.Color(theme.colors.ink), BlendMode.SrcIn))
+        canvas.drawImageRectOptions(eyes, Skia.XYWHRect(0, 0, pictureGrid, pictureGrid), Skia.XYWHRect(0, 0, page, page),
+          FilterMode.Linear, MipmapMode.None, paint)
+      }
+    }, shape?.grid)
   } finally {
+    eyes?.dispose()
     ink.dispose()
   }
 }

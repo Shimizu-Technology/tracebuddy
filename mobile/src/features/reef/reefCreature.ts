@@ -10,6 +10,9 @@ export type CreatureMotion = 'swim' | 'paddle' | 'float' | 'pulse'
 /** `facing`: which side of the picture the head is on, 1 for right and -1 for left. */
 export type Creature = { motion: CreatureMotion; facing: 1 | -1 }
 
+/** Pictures of someone, or something, whose solid parts are eyes, noses and buttons. In letters, shapes and maps they are lines. */
+const faceless = new Set<PictureCategory>(['letters', 'shapes', 'patterns', 'guam'])
+
 const swimmers = new Set(['clownfish', 'dolphin', 'fish', 'mermaid', 'narwhal', 'pufferfish', 'sea-turtle', 'seal', 'shark', 'shrimp', 'stingray', 'whale'])
 const pulsers = new Set(['jellyfish', 'octopus'])
 const paddleCategories = new Set<PictureCategory>(['animals', 'bugs', 'ocean', 'dinosaurs', 'go'])
@@ -20,13 +23,23 @@ const facesLeft = new Set(['whale'])
 
 const unknown: Creature = { motion: 'float', facing: 1 }
 
+function categoryOf(drawingId: string | undefined) {
+  const id = /^tb2-(?:simple|detailed)-(.+)$/.exec(drawingId ?? '')?.[1]
+  const category = id && (catalogPictures('simple').find((picture) => picture.id === id)
+    ?? catalogPictures('detailed').find((picture) => picture.id === id))?.category
+  return category ? { id, category } : undefined
+}
+
+export function hasFace(drawingId: string | undefined) {
+  const picture = categoryOf(drawingId)
+  return Boolean(picture && !faceless.has(picture.category))
+}
+
 /** `drawingId`: the saved picture the child drew over, such as `tb2-simple-fish`. */
 export function creatureFor(drawingId: string | undefined): Creature {
-  const id = /^tb2-(?:simple|detailed)-(.+)$/.exec(drawingId ?? '')?.[1]
-  if (!id) return unknown
-  const category = (catalogPictures('simple').find((picture) => picture.id === id)
-    ?? catalogPictures('detailed').find((picture) => picture.id === id))?.category
-  if (!category || floaters.has(id)) return unknown
+  const picture = categoryOf(drawingId)
+  if (!picture || floaters.has(picture.id)) return unknown
+  const { id, category } = picture
   const motion = swimmers.has(id) ? 'swim' : pulsers.has(id) ? 'pulse'
     : paddlers.has(id) || paddleCategories.has(category) ? 'paddle' : 'float'
   return { motion, facing: facesLeft.has(id) ? -1 : 1 }
