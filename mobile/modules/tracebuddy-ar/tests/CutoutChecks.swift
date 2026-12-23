@@ -9,6 +9,21 @@ enum CutoutChecks {
 
   @MainActor
   static func main() throws {
+    switch CommandLine.arguments.dropFirst().first {
+    case "paper":
+      try checkPaper()
+    case "captures":
+      checkCaptures()
+    case nil:
+      try checkPaper()
+      checkCaptures()
+    default:
+      check(false, "expected the paper or captures suite")
+    }
+  }
+
+  @MainActor
+  private static func checkPaper() throws {
     try privacy()
     try olderBuild()
     approvalReset()
@@ -86,10 +101,15 @@ enum CutoutChecks {
     RobustCutoutChecks.run()
     CutoutPaperStructureChecks.run()
     CutoutPaperColorChecks.run()
+    print("Cutout pixels, metadata, backup staging and revocation checks passed")
+  }
+
+  private static func checkCaptures() {
     CutoutEdgePaperChecks.run()
     CutoutIlluminationChecks.run()
     CutoutSafetyChecks.run()
-    print("Cutout pixels, metadata, backup staging and revocation checks passed")
+    CutoutWarmStockChecks.run()
+    print("Cutout lighting, ruling, warm stocks and input-safety checks passed")
   }
 
   static func sheet(_ ground: (Int, Int) -> Int, _ ink: (Int, Int) -> (Int, Int, Int)) -> TraceBuddyPaperPixels {

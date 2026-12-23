@@ -255,7 +255,10 @@ enum RobustCutoutChecks {
     }
 
     let photo = jpeg ? RealisticCutoutChecks.jpegRoundTrip(rgba, quality: 0.83) : rgba
-    for level in 0...2 {
+    // The detailed checks in this grain sweep use Balanced. The shadowed
+    // JPEG and unshadowed raw controls still check every detail on each stock.
+    let details = sigma == 4 && jpeg == withShadow ? [0, 1, 2] : [1]
+    for level in details {
       var kept = [Int](repeating: 0, count: labelsCount)
       var pencilLight = 0.0
       measure(photo, level: level, name: name) { x, y, rgb in

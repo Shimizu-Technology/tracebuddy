@@ -66,7 +66,7 @@ extension TraceBuddyPaperPixels {
       rgb[i] = rgb[i] / paper[i] * white
       paper[i] = white
     }
-    guard image.correctBands(rgb, paper: &paper, samples: paperSample, step: step, uncertainty: &rulePenalty, ticket: ticket),
+    guard image.correctBands(rgb, paper: &paper, illumination: illumination, samples: paperSample, step: step, uncertainty: &rulePenalty, ticket: ticket),
           image.correctFolds(rgb, paper: &paper, step: step, uncertainty: &rulePenalty, ticket: ticket) else {
       return .unavailable(.failed)
     }
@@ -165,6 +165,14 @@ private func cutoutMagnitude(_ value: SIMD3<Float>) -> Float {
 
 private func cutoutWipe<T>(_ values: inout [T]) {
   values.withUnsafeMutableBytes { if let base = $0.baseAddress { traceBuddyZero(base, $0.count) } }
+}
+
+/// Score rule ridges at the signal level recorded by the camera. Channels
+/// with little paper signal can show a large relative swing from codec noise.
+func cutoutRuleContrast(_ ridge: SIMD3<Float>, paper: SIMD3<Float>) -> Float {
+  var deficit = ridge * (paper / 235)
+  deficit.replace(with: Float.zero, where: paper .< 80)
+  return deficit.sum() / 3
 }
 
 private struct CutoutGrid {
@@ -483,7 +491,7 @@ private struct CutoutGrid {
   }
 
   private func patchGain(_ id: Int, labels: [Int], tiles: [SIMD3<Float>], reference: [SIMD3<Float>]) -> SIMD3<Float> {
-    var ratios = labels.indices.compactMap { labels[$0] == id ? tiles[$0] / cutoutClamp(reference[$0], 32, 255) : nil }
+    var ratios = labels.indices.compactMap { labels[$0] == id ? tiles[$0] / cutoutClamp(reference[$0], 1, 255) : nil }
     defer { cutoutWipe(&ratios) }
     return bandMedian(&ratios)
   }
@@ -496,6 +504,8 @@ private struct CutoutGrid {
   private func illuminationField(_ rgb: [SIMD3<Float>], tiles: [SIMD3<Float>], grid: CutoutGrid, anchors: [UInt8],
                                  reference: [SIMD3<Float>], uncertainty: Float, step: Int,
                                  into paper: inout [SIMD3<Float>], samples: inout [UInt8], ticket: CutoutTicket) -> Bool {
+    // The paper's dim channels still need an unbiased estimate. Lifting them
+    // before normalization adds a color deficit across unmarked paper.
     let coarseX = axisWeights(size: width, tiles: grid.width), coarseY = axisWeights(size: height, tiles: grid.height)
     func tile(_ x: Int, _ y: Int) -> Int {
       let (l, r, wx) = coarseX[x], (a, b, wy) = coarseY[y]
@@ -509,7 +519,7 @@ private struct CutoutGrid {
         let upper = reference[a * grid.width + l] * (1 - wx) + reference[a * grid.width + r] * wx
         let lower = reference[b * grid.width + l] * (1 - wx) + reference[b * grid.width + r] * wx
         let i = y * width + x
-        paper[i] = cutoutClamp(upper * (1 - wy) + lower * wy, 30, 255)
+        paper[i] = cutoutClamp(upper * (1 - wy) + lower * wy, 1, 255)
         samples[i] = anchors[tile(x, y)]
       }
     }
@@ -607,7 +617,7 @@ private struct CutoutGrid {
         let upper = field[a * cols + l] * (1 - wx) + field[a * cols + r] * wx
         let lower = field[b * cols + l] * (1 - wx) + field[b * cols + r] * wx
         let i = y * width + x
-        paper[i] = cutoutClamp(upper * (1 - wy) + lower * wy, 30, 255)
+        paper[i] = cutoutClamp(upper * (1 - wy) + lower * wy, 1, 255)
         samples[i] = observed[(wy < 0.5 ? a : b) * cols + (wx < 0.5 ? l : r)]
       }
     }
@@ -674,7 +684,7 @@ private struct CutoutGrid {
         let upper = gains[a * cols + l] * (1 - wx) + gains[a * cols + r] * wx
         let lower = gains[b * cols + l] * (1 - wx) + gains[b * cols + r] * wx
         let i = y * width + x
-        paper[i] = cutoutClamp(paper[i] * (upper * (1 - wy) + lower * wy), 30, 255)
+        paper[i] = cutoutClamp(paper[i] * (upper * (1 - wy) + lower * wy), 1, 255)
       }
     }
     return true
@@ -718,7 +728,7 @@ private struct CutoutGrid {
   /// Follow the same repeated line families across the sheet. A short strip
   /// provides samples at nearly the same angle even on a bowed rule. Fit
   /// phase and spacing in each strip, so the same model can follow keystone.
-  private func ruleTracks(_ rgb: [SIMD3<Float>], samples: [UInt8], vertical: Bool) -> [RuleTrack]? {
+  private func ruleTracks(_ rgb: [SIMD3<Float>], illumination: [SIMD3<Float>], samples: [UInt8], vertical: Bool) -> [RuleTrack]? {
     let length = vertical ? height : width, lines = vertical ? width : height
     guard min(length, lines) >= 64 else { return nil }
     let count = max(5, (length + 39) / 40)
@@ -739,7 +749,7 @@ private struct CutoutGrid {
           let a = pixel(line - 4, along), b = pixel(line + 4, along), i = pixel(line, along)
           guard samples[a] != 0, samples[b] != 0,
                 cutoutMagnitude(rgb[a] - 235) < 24, cutoutMagnitude(rgb[b] - 235) < 24 else { continue }
-          let ridge = ((rgb[a] + rgb[b]) / 2 - rgb[i]).sum() / 3
+          let ridge = cutoutRuleContrast((rgb[a] + rgb[b]) / 2 - rgb[i], paper: illumination[i])
           if ridge <= 65 { sum += max(0, ridge) }
           votes += 1
         }
@@ -881,10 +891,10 @@ private struct CutoutGrid {
     }
   }
 
-  private func curvedRules(_ rgb: [SIMD3<Float>], samples: [UInt8], vertical: Bool,
+  private func curvedRules(_ rgb: [SIMD3<Float>], illumination: [SIMD3<Float>], samples: [UInt8], vertical: Bool,
                            tracks supplied: [RuleTrack]? = nil) -> CurvedRules? {
     let length = vertical ? height : width
-    guard let tracks = supplied ?? ruleTracks(rgb, samples: samples, vertical: vertical),
+    guard let tracks = supplied ?? ruleTracks(rgb, illumination: illumination, samples: samples, vertical: vertical),
           tracks.count == length,
           tracks.allSatisfy({ $0.phase.isFinite && $0.pitch.isFinite && $0.pitch >= 8 })
     else { return nil }
@@ -1019,16 +1029,16 @@ private struct CutoutGrid {
   /// Estimate each axis from exposed paper, and use the repeating profile
   /// where a line is too occluded to estimate on its own. The intersection
   /// of two rules has the product of their gains.
-  func correctBands(_ rgb: [SIMD3<Float>], paper: inout [SIMD3<Float>], samples: [UInt8], step: Int,
+  func correctBands(_ rgb: [SIMD3<Float>], paper: inout [SIMD3<Float>], illumination: [SIMD3<Float>], samples: [UInt8], step: Int,
                     uncertainty: inout [UInt8], ticket: CutoutTicket) -> Bool {
-    var tiltedRows = curvedRules(rgb, samples: samples, vertical: false)
-    var tiltedColumns = curvedRules(rgb, samples: samples, vertical: true)
+    var tiltedRows = curvedRules(rgb, illumination: illumination, samples: samples, vertical: false)
+    var tiltedColumns = curvedRules(rgb, illumination: illumination, samples: samples, vertical: true)
     if let tiltedRows, tiltedColumns == nil,
        let margin = marginTrack(rgb, samples: samples, vertical: true, crossing: tiltedRows) {
-      tiltedColumns = curvedRules(rgb, samples: samples, vertical: true, tracks: margin)
+      tiltedColumns = curvedRules(rgb, illumination: illumination, samples: samples, vertical: true, tracks: margin)
     } else if let tiltedColumns, tiltedRows == nil,
               let margin = marginTrack(rgb, samples: samples, vertical: false, crossing: tiltedColumns) {
-      tiltedRows = curvedRules(rgb, samples: samples, vertical: false, tracks: margin)
+      tiltedRows = curvedRules(rgb, illumination: illumination, samples: samples, vertical: false, tracks: margin)
     }
     defer {
       if tiltedRows != nil {
@@ -1695,10 +1705,9 @@ private struct CutoutGrid {
       let paleStreak = !compact && queue.count >= max(8, scale / 42)
         && queue.count(where: { cutoutStrength(evidence[$0]) >= 48 }) * 7 < queue.count
       foreground += queue.count
-      var vivid = 0, coherent = 0, sustained = 0, band = 0
+      var vivid = 0, coherent = 0, sustained = 0
       for pixel in queue {
         ink[pixel] = paleStreak ? 2 : 1
-        if rulePenalty[pixel] >= 2 { band += 1 }
         if cutoutStrength(box[pixel]) > max(8, cutoutMagnitude(boxNoise) * 3.9) { coherent += 1 }
         if cutoutStrength(box[pixel]) > max(7, boxNoise.x * 2) { sustained += 1 }
         if cutoutStrength(evidence[pixel]) >= 78 { vivid += 1 }
@@ -1727,16 +1736,17 @@ private struct CutoutGrid {
       }
       // A sizable, coherent mark can establish bounds on its own, including
       // a pale pencil name. Keep little remote dots when they are visibly
-      // stronger than fibers and sensor noise.
-      let nearBand = band * 3 >= queue.count
+      // stronger than fibers and sensor noise. Ruling is corrected pixel by
+      // pixel at its fitted phase. A stroke crossing that phase can anchor
+      // on the same evidence as a stroke on the rest of the page.
       let substantial = !compact && queue.count >= max(24, scale / 11)
-        && coherent * 2 >= queue.count && !nearBand
+        && coherent * 2 >= queue.count
       if substantial || vivid * 3 >= queue.count {
         for pixel in queue { anchors[tile(pixel)] = 1 }
       } else if !solidDot {
         fragments.append(contentsOf: queue)
         fragmentSizes.append(queue.count)
-        if !nearBand && queue.count >= max(5, scale / 105) && sustained * 4 >= queue.count {
+        if queue.count >= max(5, scale / 105) && sustained * 4 >= queue.count {
           for pixel in queue { pale[tile(pixel)] = 1 }
         }
       }

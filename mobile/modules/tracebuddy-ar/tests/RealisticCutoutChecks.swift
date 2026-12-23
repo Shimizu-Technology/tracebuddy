@@ -123,8 +123,12 @@ enum RealisticCutoutChecks {
                    decode: nil, shouldInterpolate: false, intent: .defaultIntent)!
   }
   static func jpegRoundTrip(_ rgba: [UInt8], width: Int = W, height: Int = H, quality: Double = 0.72) -> [UInt8] {
+    codecRoundTrip(rgba, width: width, height: height, codec: .jpeg, quality: quality)
+  }
+
+  static func codecRoundTrip(_ rgba: [UInt8], width: Int, height: Int, codec: UTType, quality: Double) -> [UInt8] {
     let out = NSMutableData()
-    let dest = CGImageDestinationCreateWithData(out, UTType.jpeg.identifier as CFString, 1, nil)!
+    let dest = CGImageDestinationCreateWithData(out, codec.identifier as CFString, 1, nil)!
     CGImageDestinationAddImage(dest, cgImage(rgba, width: width, height: height), [kCGImageDestinationLossyCompressionQuality: quality] as CFDictionary)
     precondition(CGImageDestinationFinalize(dest))
     let src = CGImageSourceCreateWithData(out, nil)!
