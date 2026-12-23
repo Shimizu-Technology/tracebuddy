@@ -30,7 +30,10 @@ extension TraceBuddyPaperPixels {
     let ratios = tiles.map { tile -> Float in
       let gains = channels.map { tile[$0] / reference[$0] }
       let low = gains.min() ?? 0, high = gains.max() ?? 0
-      return high - low < 0.15 ? gains.reduce(0, +) / Float(gains.count) : 1
+      let gain = gains.reduce(0, +) / Float(gains.count)
+      // A very dark fill (such as a painted night sky) can have a long,
+      // neutral boundary. Typical household shadows leave more paper signal.
+      return high - low < 0.15 && gain >= 0.52 ? gain : 1
     }
     func at(_ x: Int, _ y: Int) -> Float { ratios[y * side + x] }
     var dim = 0, transition = 0, deep = 0, gradual = 0

@@ -28,7 +28,7 @@ enum CutoutTouchUpChecks {
       SIMD3(246, 243, 238), SIMD3(233, 218, 173), SIMD3(210, 76, 55),
       SIMD3(86, 157, 192), SIMD3(161, 185, 117),
     ]
-    let scenes = ["plain", "ruled", "marker", "wash", "clipped-grey", "mild-light",
+    let scenes = ["plain", "ruled", "marker", "wash", "clipped-grey", "mild-light", "night sky",
                   "arm", "fingers", "phone", "head", "lamp", "finger island"]
     func ramp(_ x: Double) -> Double { min(1, max(0, x)) }
     var prompts: [String: Int] = [:]
@@ -70,6 +70,7 @@ enum CutoutTouchUpChecks {
                   color *= SIMD3(1 - pigment, 1 - pigment, 1 - pigment)
                 }
                 if scene == "clipped-grey" && hypot((u - 0.96) / 0.35, (v - 0.50) / 0.20) < 1 { color *= 0.67 }
+                if scene == "night sky" && v < 0.23 { color *= 0.27 }
                 let noise = (Double((x &* 71 ^ y &* 113 ^ index &* 17) % 23) / 11 - 1) * sigma
                 for c in 0..<3 { out[y * row + x * 4 + c] = UInt8(min(255, max(0, color[c] + noise))) }
                 out[y * row + x * 4 + 3] = 255
@@ -81,12 +82,12 @@ enum CutoutTouchUpChecks {
         }
       }
     }
-    let positives = scenes[6...].reduce(0) { $0 + prompts[$1, default: 0] }
-    let falsePositives = scenes[..<6].reduce(0) { $0 + prompts[$1, default: 0] }
+    let positives = scenes[7...].reduce(0) { $0 + prompts[$1, default: 0] }
+    let falsePositives = scenes[..<7].reduce(0) { $0 + prompts[$1, default: 0] }
     print("Shadow prompts by scene (15 each): \(scenes.map { "\($0) \(prompts[$0, default: 0])" }.joined(separator: ", "))")
-    print("Shadow detection: \(positives)/90 true positives, \(falsePositives)/90 false positives")
+    print("Shadow detection: \(positives)/90 true positives, \(falsePositives)/105 false positives")
     CutoutChecks.check(positives >= 80 && falsePositives <= 4, "detect home shadows without repeated prompts for art")
-    for scene in scenes[6...] {
+    for scene in scenes[7...] {
       CutoutChecks.check(prompts[scene, default: 0] >= 11, "detect the \(scene) shadow")
     }
   }
