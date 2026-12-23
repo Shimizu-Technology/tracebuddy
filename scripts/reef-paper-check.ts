@@ -935,7 +935,8 @@ for (const { width, height, moving } of reviewCases) {
   if (shadowProbe) {
     await settle()
     tree = render()
-    assert.match(text(tree), /There's a shadow on the paper. Move your hand or the light and take it again./)
+    assert.match(text(tree), /There’s a shadow on the paper\. Move your hand or the light and take it again\./)
+    assert.match(text(tree), /If that’s part of the drawing, tap Use it anyway\./)
     assert.equal(find(tree, 'Button', 'Retake').length, 1)
     assert.equal(holdOf(tree)!.props.disabled, true)
     press(tree, 'Use it anyway')

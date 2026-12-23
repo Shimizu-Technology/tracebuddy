@@ -13,6 +13,7 @@ enum CutoutChecks {
     case "touchup":
       CutoutTouchUpChecks.fragmentClusters()
       CutoutTouchUpChecks.connectedPaper()
+      CutoutTouchUpChecks.shadeSafetyAndRuling()
       CutoutTouchUpChecks.shadows()
       CutoutTouchUpChecks.edits()
     case "paper":
@@ -47,6 +48,7 @@ enum CutoutChecks {
     try privacy()
     CutoutTouchUpChecks.fragmentClusters()
     CutoutTouchUpChecks.connectedPaper()
+    CutoutTouchUpChecks.shadeSafetyAndRuling()
     CutoutTouchUpChecks.shadows()
     CutoutTouchUpChecks.edits()
     try olderBuild()

@@ -508,7 +508,7 @@ export default function PaperReviewScreen() {
           {part('page', 'The page, cropped', page)}
           {state.shadow?.status === 'prompt' && <>
             <Text accessibilityRole="alert" accessibilityLiveRegion="polite">
-              There's a shadow on the paper. Move your hand or the light and take it again.
+              There’s a shadow on the paper. Move your hand or the light and take it again. If that’s part of the drawing, tap Use it anyway.
             </Text>
             {retakeButton}
             <Button label="Use it anyway" target="adult" variant="secondary" onPress={() => flow?.useShadowedPage()} />

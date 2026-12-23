@@ -73,6 +73,33 @@ extension TraceBuddyPaperPixels {
       func at(_ a: Int, _ b: Int) -> SIMD3<Float> {
         horizontal ? samples.at(a, b) : samples.at(b, a)
       }
+      func hasPenumbra(_ a: Int, _ b: Int, darkSide: Int) -> Bool {
+        let length = horizontal ? width : height
+        let across = horizontal ? height : width
+        let along = (2 * a + 1) * length / (2 * side)
+        let position = (b + 1) * across / side
+        let radius = max(4, across / side * 3 / 2)
+        return withPixels { source in
+          func value(_ offset: Int) -> Float {
+            let t = min(across - 1, max(0, position + offset * darkSide))
+            var sum: Float = 0
+            for station in max(0, along - 2)...min(length - 1, along + 2) {
+              let i = horizontal ? t * width + station : station * width + t
+              sum += Float(source[i * 4 + dominant])
+            }
+            return sum / Float(min(length - 1, along + 2) - max(0, along - 2) + 1)
+          }
+          let loss = value(-radius) - value(radius)
+          guard loss >= 17 else { return false }
+          var last = value(-radius), largestJump: Float = 0
+          for i in (-radius + 1)...radius {
+            let next = value(i)
+            largestJump = max(largestJump, last - next)
+            last = next
+          }
+          return largestJump <= loss * 0.54
+        } ?? false
+      }
       var steps = [Int8](repeating: 0, count: side * side)
       defer { wipePaperSamples(&steps) }
       for a in 0..<side {
@@ -122,7 +149,15 @@ extension TraceBuddyPaperPixels {
                 if steps[offset - 1...offset + 1].contains(Int8(direction)) { parallel[distance] += 1 }
               }
             }
-            if border >= 16 || parallel.contains(where: { $0 >= 15 }) { return true }
+            if border >= 16 || parallel.contains(where: { $0 >= 15 }) {
+              var penumbra = 0
+              for d in stride(from: 0, through: 22, by: 2) {
+                let x = b + Int((slope * Double(d)).rounded())
+                let match = (x - 1...x + 1).first { steps[(a + d) * side + $0] == Int8(-direction) }
+                if let match, hasPenumbra(a + d, match, darkSide: direction) { penumbra += 1 }
+              }
+              if penumbra >= 8 { return true }
+            }
           }
         }
       }
@@ -150,7 +185,7 @@ extension TraceBuddyPaperPixels {
               if shoulder < 0.045 || shoulder > 0.13 || centerVariation > 0.023 * center[dominant]
                 || min(left[dominant], right[dominant]) < 0.84 * reference[dominant] { continue }
             }
-            if loss >= 0.15 && mismatch < 0.07,
+            if loss >= 0.15 && loss <= 0.33 && mismatch < 0.07,
                max(drop(at(a, b - 1), (left + right) / 2), drop(at(a, b + 1), (left + right) / 2)) >= 0.09 {
               ridges[a * side + b] = 1
               break

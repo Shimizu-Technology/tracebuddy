@@ -123,7 +123,7 @@ export function CutoutTouchUpPreview({ state, flow, width, height, onReviewState
         <Button label="Remove region" target="adult" variant="secondary" disabled={region === null || touchUp.pending} onPress={() => adjust(2)} />
       </View>
       <Button label="Remove paper shade" target="adult" variant="secondary" disabled={region === null || touchUp.pending}
-        accessibilityHint="Follows the paper shade from this area and leaves nearby strokes."
+        accessibilityHint="Lifts paper shade in and around this area where it can be separated from the drawing."
         onPress={() => adjust(4)} />
       <Button label="Keep photo pixels" target="adult" variant="quiet" disabled={region === null || touchUp.pending}
         accessibilityHint="Keeps this square of the photo, including any paper behind the mark."

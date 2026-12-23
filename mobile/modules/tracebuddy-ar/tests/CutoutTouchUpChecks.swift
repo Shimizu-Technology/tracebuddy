@@ -109,7 +109,11 @@ enum CutoutTouchUpChecks {
     func swatch(_ x: Int, _ y: Int) -> (Int, Int, Int) {
       if (80..<225).contains(x), (140..<145).contains(y) { return (98, 100, 101) }
       if (121..<145).contains(x), (150..<185).contains(y) { return (100, 166, 177) }
-      if (57..<300).contains(x), (85..<265).contains(y) { return (175, 176, 174) }
+      let inside = min(x - 57, 299 - x, y - 85, 264 - y)
+      if inside >= 0 {
+        let value = 242 - min(67, 13 * (inside + 1))
+        return (value, value + 1, value - 1)
+      }
       return (242, 243, 242)
     }
     func image(base: Bool) -> TraceBuddyPaperPixels {
@@ -149,6 +153,81 @@ enum CutoutTouchUpChecks {
     let refined = TraceBuddyCutoutTouchUp.render(job, edits: edits).picture!
     CutoutChecks.check(alpha(refined, 205, 142) == 0 && alpha(refined, 215, 142) == 255,
       "a fine edit changes only its one-third square")
+  }
+
+  static func shadeSafetyAndRuling() {
+    let w = 420, h = 540
+    let grid = CutoutGrid(width: w, height: h)
+    func painted(_ x: Int, _ y: Int) -> Bool {
+      let px = Float(x - 278), py = Float(y - 220)
+      return (px * px / (65 * 65) + py * py / (48 * 48)) < 1
+    }
+    func graphite(_ x: Int, _ y: Int) -> Bool {
+      (101..<246).contains(x) && abs(y - 283 - (x % 25) / 3) <= 1
+    }
+    func wash(_ x: Int, _ y: Int) -> Bool {
+      let px = Float(x - 109), py = Float(y - 336)
+      return (px * px / (64 * 64) + py * py / (32 * 32)) < 1
+    }
+    for graph in [false, true] {
+      for shadow in [false, true] {
+        let stock: SIMD3<Float> = graph ? SIMD3(235, 238, 238) : SIMD3(228, 210, 180)
+        func image(base: Bool) -> TraceBuddyPaperPixels {
+          TraceBuddyPaperPixels(width: w, height: h) { out, row in
+            for y in 0..<h {
+              for x in 0..<w {
+                let shade = shadow && (76..<260).contains(x) && (116..<410).contains(y)
+                let ink = painted(x, y), pencil = graphite(x, y), blue = wash(x, y)
+                if base && !shade && !ink && !pencil && !blue { continue }
+                var rgb = stock
+                if ink { rgb = SIMD3(151, 153, 155) }
+                if blue { rgb = rgb * 0.82 + SIMD3(123, 157, 198) * 0.18 }
+                if pencil { rgb *= 0.76 }
+                if shade {
+                  let inside = min(x - 76, 259 - x, y - 116, 409 - y)
+                  rgb *= 1 - min(0.28, 0.055 * Float(inside + 1))
+                }
+                if graph && (y % 11 <= 1 || x % 11 <= 1) { rgb *= SIMD3(0.84, 0.87, 0.92) }
+                let at = y * row + x * 4
+                for c in 0..<3 { out[at + c] = UInt8(rgb[c].rounded()) }
+                out[at + 3] = 255
+              }
+            }
+            return true
+          }!
+        }
+        let page = image(base: false), base = image(base: true)
+        let job = TraceBuddyCutoutEditJob(page: page, base: base, origin: .zero, recovery: page, ticket: Ticket())
+        var field = TraceBuddyCutoutTouchUp.paperShade(job, base: base)!
+        defer { field.wipe() }
+        var picks = [Edit](repeating: .automatic, count: TraceBuddyCutoutTouchUp.editCount)
+        for index in 0..<TraceBuddyCutoutTouchUp.count {
+          picks[index] = .paper
+          let mask = field.mask(for: picks)
+          for y in 0..<h {
+            for x in 0..<w where mask[grid.index(x, y)] != 0 {
+              CutoutChecks.check(!painted(x, y) && !graphite(x, y) && !wash(x, y),
+                "a shade pick preserves the grey fill, graphite and wash")
+            }
+          }
+          picks[index] = .automatic
+        }
+        if shadow {
+          picks[5 * 12 + 4] = .paper
+          let mask = field.mask(for: picks)
+          CutoutChecks.check(mask[grid.index(113, 253)] == 1 && mask[grid.index(216, 264)] == 1,
+            "shade crosses the paper and printed tracks with one pick")
+          if graph {
+            CutoutChecks.check(mask[grid.index(110, 253)] == 1, "a printed intersection belongs to the same shade")
+          }
+          picks[5 * 12 + 4] = .automatic
+          picks[TraceBuddyCutoutTouchUp.count + 16 * 36 + 13] = .paper
+          let fine = field.mask(for: picks)
+          CutoutChecks.check(fine[grid.index(160, 243)] == 1 && fine[grid.index(216, 351)] == 0,
+            "a fine shade pick stays in its local neighbourhood")
+        }
+      }
+    }
   }
 
   @MainActor

@@ -734,7 +734,7 @@ struct CutoutGrid {
     }
   }
 
-  private struct RuleTrack {
+  struct RuleTrack {
     let phase: Float
     let pitch: Float
 
@@ -749,6 +749,23 @@ struct CutoutGrid {
   /// provides samples at nearly the same angle even on a bowed rule. Fit
   /// phase and spacing in each strip, so the same model can follow keystone.
   private func ruleTracks(_ rgb: [SIMD3<Float>], illumination: [SIMD3<Float>], samples: [UInt8], vertical: Bool) -> [RuleTrack]? {
+    ruleTracks(vertical: vertical, allowStraight: false) { a, i, b in
+      guard samples[a] != 0, samples[b] != 0,
+            cutoutMagnitude(rgb[a] - 235) < 24, cutoutMagnitude(rgb[b] - 235) < 24 else { return nil }
+      return cutoutRuleContrast((rgb[a] + rgb[b]) / 2 - rgb[i], paper: illumination[i])
+    }
+  }
+
+  // Touch-up uses the same track fit on the original image. A vote only
+  // needs two similar flanks here, so tracks remain visible in shade.
+  func touchUpRuleTracks(_ light: [Float], vertical: Bool) -> [RuleTrack]? {
+    ruleTracks(vertical: vertical, allowStraight: true) { a, i, b in
+      guard min(light[a], light[b]) > 90, abs(light[a] - light[b]) < 9 else { return nil }
+      return (light[a] + light[b]) / 2 - light[i]
+    }
+  }
+
+  private func ruleTracks(vertical: Bool, allowStraight: Bool, ridge: (Int, Int, Int) -> Float?) -> [RuleTrack]? {
     let length = vertical ? height : width, lines = vertical ? width : height
     guard min(length, lines) >= 64 else { return nil }
     let count = max(5, (length + 39) / 40)
@@ -767,10 +784,8 @@ struct CutoutGrid {
         var sum: Float = 0, votes = 0
         for along in stride(from: max(0, center - half), to: min(length, center + half + 1), by: 2) {
           let a = pixel(line - 4, along), b = pixel(line + 4, along), i = pixel(line, along)
-          guard samples[a] != 0, samples[b] != 0,
-                cutoutMagnitude(rgb[a] - 235) < 24, cutoutMagnitude(rgb[b] - 235) < 24 else { continue }
-          let ridge = cutoutRuleContrast((rgb[a] + rgb[b]) / 2 - rgb[i], paper: illumination[i])
-          if ridge <= 65 { sum += max(0, ridge) }
+          guard let contrast = ridge(a, i, b) else { continue }
+          if contrast <= 65 { sum += max(0, contrast) }
           votes += 1
         }
         if votes >= 4 { profile[line] = sum / Float(votes) }
@@ -885,7 +900,7 @@ struct CutoutGrid {
       }
     }
     let center = evaluate(0)
-    guard fitted.contains(where: {
+    guard allowStraight || fitted.contains(where: {
       let projected = evaluate(coordinate($0.0)) - center
       return abs(projected.x) + middle / center.y * abs(projected.y) > 0.42
     }) else { return nil }
