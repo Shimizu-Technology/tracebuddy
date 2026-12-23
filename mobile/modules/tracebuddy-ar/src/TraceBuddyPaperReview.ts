@@ -22,8 +22,10 @@ declare class TraceBuddyPaperReviewModule extends NativeModule<{ onPaperReviewEn
   readPostcardScene(): Promise<string>;
   readPostcardURL(id: string, checksum: string): Promise<string>;
   readCutoutURL?(id: string, checksum: string): Promise<string>;
-  sweepPostcards(): Promise<void>;
-  writePostcardScene(record: string, requestId: string | null): Promise<'saved' | 'revoked' | 'full'>;
+  /** For a grown-up's removal only. The request names the exact sources and files to remove. */
+  removeReefFiles(request: string): Promise<void>;
+  /** The setting a migration carries into the file, including postcards that may be missing their picture. */
+  writePostcardScene(record: string, requestId: string | null, carried: string | null): Promise<'saved' | 'revoked' | 'full'>;
   loadSynthetic(requestId: string): Promise<unknown>;
   setCrop(requestId: string, revision: number, quad: number[]): Promise<unknown>;
   /** Only for the preview version that the page and all four edges are drawing now. */

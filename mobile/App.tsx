@@ -87,6 +87,7 @@ import { usePreviewReadiness } from './src/features/photos/usePreviewReadiness'
 import { photoSaveHoldWhen, usePhotoSave } from './src/features/photos/usePhotoSave'
 import { nativeWorksheetTransfer } from './src/features/transfers/nativeWorksheetTransfer'
 import { transferHold, useNativeTransfer } from './src/features/transfers/useNativeTransfer'
+import { askGrownUp, explainGrownUpHold, grownUpHoldMs } from './src/ui/grownUpQuestion'
 import { theme } from './src/ui/theme'
 
 import {
@@ -1293,6 +1294,15 @@ function TraceBuddyMobile() {
     ])
   }, [refreshPreviousWork])
 
+  // Clear local work erases everything, the reef included, so it takes the same grown-up gate as Clear all in Grown-ups
+  // (#248, round 10): a hold, then the grown-up question, then its own confirmation. A tap never confirms.
+  const grownUpClearOpenRef = useRef(false)
+  const clearWithGrownUp = useCallback(() => {
+    if (drawingPreferencesClearInProgressRef.current || grownUpClearOpenRef.current) return
+    grownUpClearOpenRef.current = true
+    askGrownUp(deleteAllPreviousWork, () => { grownUpClearOpenRef.current = false })
+  }, [deleteAllPreviousWork])
+
   const handlePracticeSessionSaved = useCallback((session: SavedPracticeSession, operationGeneration: number) => {
     const isCurrent = () => isWorkOperationCurrent(operationGeneration)
     if (!isCurrent()) return
@@ -1424,7 +1434,7 @@ function TraceBuddyMobile() {
       <Pressable style={styles.familyPrimaryAction} disabled={drawingPreferencesClearInProgress} onPress={refreshPreviousWork} accessibilityRole="button"><Text style={styles.familyPrimaryActionText}>Try again</Text></Pressable>
     </View>}
     {orderedSessions.length === 0 && !previousWorkProblem && !drawingPreferencesClearInProgress && <View style={{ padding: 16, gap: 12 }}><Text style={styles.previousWorkEmpty}>Your drawings will appear here</Text><Pressable style={styles.familyPrimaryAction} onPress={() => setMode('picker')} accessibilityRole="button"><Text style={styles.familyPrimaryActionText}>Pictures</Text></Pressable></View>}
-    <PreviousWorkSection grid sessions={orderedSessions} disabled={drawingPreferencesClearInProgress} onResume={openPreviousWorkSession} onStartFresh={startFreshFromPreviousWork} onDuplicate={duplicatePreviousWorkSession} onDelete={deletePreviousWork} onDeleteAll={deleteAllPreviousWork} onRecentlyDeleted={openRecentlyDeleted} />
+    <PreviousWorkSection grid sessions={orderedSessions} disabled={drawingPreferencesClearInProgress} onResume={openPreviousWorkSession} onStartFresh={startFreshFromPreviousWork} onDuplicate={duplicatePreviousWorkSession} onDelete={deletePreviousWork} onDeleteAll={clearWithGrownUp} onRecentlyDeleted={openRecentlyDeleted} />
     <RemovalSheet check={removal} action="delete" />
   </View>
 
@@ -1660,7 +1670,7 @@ function TraceBuddyMobile() {
 
               <View style={styles.localDataFooter}>
                 <Text style={styles.localDataFooterText}>Favorites, progress, uploads, and drawings stay on this phone.</Text>
-                <Pressable style={styles.localDataFooterButton} disabled={drawingPreferencesClearInProgress} onPress={deleteAllPreviousWork} accessibilityRole="button" accessibilityLabel="Clear all local TraceBuddy work and preferences">
+                <Pressable style={styles.localDataFooterButton} disabled={drawingPreferencesClearInProgress} delayLongPress={grownUpHoldMs} onLongPress={clearWithGrownUp} onPress={() => explainGrownUpHold('Clear local work')} accessibilityRole="button" accessibilityLabel="Clear all local TraceBuddy work and preferences" accessibilityHint="Opens a question for grown-ups." accessibilityActions={drawingPreferencesClearInProgress ? [] : [{ name: 'activate', label: 'Clear local work' }]} onAccessibilityAction={({ nativeEvent }) => { if (nativeEvent.actionName === 'activate') clearWithGrownUp() }} onAccessibilityTap={clearWithGrownUp}>
                   <Text style={styles.localDataFooterButtonText}>{drawingPreferencesClearInProgress ? 'Clearing...' : 'Clear local work'}</Text>
                 </Pressable>
               </View>
@@ -2281,7 +2291,7 @@ function PreviousWorkSection({
           <Pressable style={[styles.previousWorkClear, disabled && styles.previousWorkActionDisabled]} disabled={disabled} onPress={onRecentlyDeleted} accessibilityRole="button" accessibilityState={{ disabled }}>
             <Text style={styles.previousWorkClearText}>Recently Deleted</Text>
           </Pressable>
-          <Pressable style={[styles.previousWorkClear, disabled && styles.previousWorkActionDisabled]} disabled={disabled} onPress={onDeleteAll} accessibilityRole="button" accessibilityState={{ disabled }} accessibilityLabel="Clear all local Previous Work">
+          <Pressable style={[styles.previousWorkClear, disabled && styles.previousWorkActionDisabled]} disabled={disabled} delayLongPress={grownUpHoldMs} onLongPress={onDeleteAll} onPress={() => explainGrownUpHold('Clear local work')} accessibilityRole="button" accessibilityState={{ disabled }} accessibilityLabel="Clear all local Previous Work" accessibilityHint="Opens a question for grown-ups." accessibilityActions={disabled ? [] : [{ name: 'activate', label: 'Clear local work' }]} onAccessibilityAction={({ nativeEvent }) => { if (nativeEvent.actionName === 'activate') onDeleteAll() }} onAccessibilityTap={() => { if (!disabled) onDeleteAll() }}>
             <Text style={styles.previousWorkClearText}>{disabled ? 'Clearing...' : 'Clear local work'}</Text>
           </Pressable>
         </View>

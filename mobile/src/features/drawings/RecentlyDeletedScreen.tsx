@@ -6,7 +6,6 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { isLibraryReplayRepairError, permanentlyRemoveDeleted, readRecentlyDeleted, restoreDeletedDrawing } from '../../data/drawingLibrary'
 import type { RecentlyDeletedItem, RemoveDeletedTarget } from '../../data/drawingLibrary'
-import { reefPaperEnabled } from '../../devKit'
 import { PostcardRecovery } from '../reef/PostcardRecovery'
 import { Button } from '../../ui/Button'
 import { PageHeader } from '../../ui/PageHeader'
@@ -28,6 +27,8 @@ function leave() {
 
 export default function RecentlyDeletedScreen() {
   const [postcards, setPostcards] = useState(0)
+  // Each reload, including after a drawing is restored, has the postcard section read the reef again.
+  const [revision, setRevision] = useState(0)
   const [load, setLoad] = useState<RecentlyDeletedLoad>({ unreadable: 0 })
   const [refreshing, setRefreshing] = useState(false)
   const [restoring, setRestoring] = useState<string | null>(null)
@@ -60,7 +61,10 @@ export default function RecentlyDeletedScreen() {
       setLoad((earlier) => ({ ...earlier, failed: { reason } }))
       return undefined
     } finally {
-      if (current === request.current) setRefreshing(false)
+      if (current === request.current) {
+        setRefreshing(false)
+        setRevision((value) => value + 1)
+      }
     }
   }, [])
   useFocusEffect(useCallback(() => {
@@ -142,9 +146,12 @@ export default function RecentlyDeletedScreen() {
         numColumns={columns}
         columnWrapperStyle={columns > 1 ? styles.row : undefined}
         contentContainerStyle={styles.grid}
-        ListHeaderComponent={view.kind === 'ready' || reefPaperEnabled ? (
+        // The postcard section stays mounted to report what it shows. With nothing in the header, it takes no space or gap.
+        ListHeaderComponentStyle={postcards > 0 || view.kind === 'ready' ? undefined : styles.hidden}
+        ListHeaderComponent={(
           <View style={styles.header}>
-            {reefPaperEnabled && <PostcardRecovery onCount={setPostcards} />}
+            {/* Whatever the build's reef and paper flags, every stored postcard shows here as a placeholder a grown-up can remove (#248). */}
+            <PostcardRecovery onCount={setPostcards} revision={revision} />
             {view.kind === 'ready' && <Text tone="muted">Bring drawings back from here or ask a grown-up to remove them for good. New backups leave these drawings out.</Text>}
             {view.kind === 'ready' && view.notice && <View style={styles.notice}>
               <Text style={styles.label} accessibilityLiveRegion="polite">{view.notice.title}</Text>
@@ -152,7 +159,7 @@ export default function RecentlyDeletedScreen() {
               <View style={styles.actions}>{tryAgain}{view.notice.unreadable && removeUnreadable}</View>
             </View>}
           </View>
-        ) : null}
+        )}
         ListEmptyComponent={view.kind === 'failed' ? (
           <View style={styles.empty}>
             <Text variant="heading" style={styles.center} accessibilityLiveRegion="polite">{view.title}</Text>
@@ -220,6 +227,7 @@ const styles = StyleSheet.create({
   grid: { padding: theme.space.lg, gap: theme.space.md, flexGrow: 1 },
   row: { gap: theme.space.md },
   header: { gap: theme.space.md },
+  hidden: { display: 'none' },
   tile: { borderRadius: theme.radius.tile, backgroundColor: theme.colors.surface, padding: theme.space.sm, gap: theme.space.sm, ...theme.floatingShadow },
   thumbnail: { alignItems: 'center' },
   caption: { flexGrow: 1, paddingHorizontal: theme.space.sm, gap: theme.space.xs },

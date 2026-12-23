@@ -6,8 +6,10 @@ import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 import { blankPictureId } from '../../data/blankPage'
 import { readDrawing } from '../../data/drawingLibrary'
 import { isRecordReadError, libraryClearCount } from '../../data/previousWork'
-import { changeReefPostcard, matchesReefSource, readReefFriend, readReefScene, reefSlotIndexes, reefSource, sameReefFriend, sameReefPaper, sameReefSlots, saveReefNotices, saveReefSlot } from '../../data/reefScene'
+import { changeReefPostcard, keptReef, matchesReefSource, postcardsLocked, readReefFriend, readReefScene, reefSlotIndexes, reefSource, reefWritesLocked, sameReefFriend, sameReefPaper, sameReefSlots, saveHeldReefNotices, saveReefNotices, saveReefSlot, slotPostcard } from '../../data/reefScene'
 import type { ReefFriend, ReefSlot, ReefSlots } from '../../data/reefScene'
+import { postcardBlocked } from '../../data/paperQuarantine'
+import { isReefRecordRefused } from '../../data/reefPostcardRecord'
 import type { ReefPaper, ReefPostcard } from '../../data/reefPostcardRecord'
 import type { Scene } from '../../data/reefSceneRecord'
 import { sameSnapshot } from '../../data/reefSnapshot'
@@ -38,11 +40,21 @@ type Proposal = {
   action: { kind: 'send' | 'update'; slot: ReefSlot } | { kind: 'swap' }
 }
 type ReefView =
-  | { kind: 'loading' | 'error' }
+  | { kind: 'loading' }
+  // `unsent`: a send or swap that couldn't be saved (#248, I2). Nothing replays it: the child can choose Send again.
+  | { kind: 'error'; unsent?: boolean }
+  // A scene this build never replaces (#248): from a newer TraceBuddy, or damaged. Trying again can't change it.
+  | { kind: 'kept'; newer: boolean }
   | {
     kind: 'scene'; drawings: ReefSlots<ReefAppearance>; occupied: readonly [boolean, boolean]
     deleted?: boolean; edited?: boolean; updateFailed?: boolean; offerChanged?: boolean; tooLarge?: boolean
     entrance?: ReefSlot; proposal?: Proposal; cards?: ReefSlots<ReefPostcard>; expected?: Scene
+    // No postcard change can be saved (I3): a scene file without a pointer this build can't read.
+    locked?: boolean
+    // No send, swap, update or Keep can be saved either (round 10): the scene has paper, so it saves through that file.
+    writesLocked?: boolean
+    // A send or swap the lock stopped before anything was tried. The drawing stays in My drawings.
+    blocked?: boolean
   }
 type Approval = { proposal: Proposal; slot: ReefSlot; adult?: () => boolean }
 
@@ -80,6 +92,13 @@ export default function ReefScreen() {
   const [postcardBusy, setPostcardBusy] = useState(false)
   const [greet, setGreet] = useState(false)
   const request = useRef<{ offer: string; source: ReefVisitSource } | undefined>(undefined)
+  // A send that couldn't be saved (#248, I2). Try again only reads; the child's Send again brings it back. It is kept until a
+  // send saves (round 10), so nothing but a successful write or leaving the reef lets it go.
+  const unsent = useRef<{ offer: string; source: ReefVisitSource } | undefined>(undefined)
+  // Kids double-tap (#248, round 10): each action button acts once per view. The guard opens again when the reef shows its
+  // next view, so a second tap before that does nothing.
+  const acted = useRef<ReefView | undefined>(undefined)
+  const [actedOn, setActedOn] = useState<ReefView>()
   const announcedUpdate = useRef<string | undefined>(undefined)
 
   const cancelled = useRef(false)
@@ -103,7 +122,8 @@ export default function ReefScreen() {
     cancelled.current = false
     const source = takeReefOffer(offer)
     request.current = offer && source ? { offer, source } : undefined
-    return () => { request.current = undefined; pendingApproval.current = undefined }
+    unsent.current = undefined
+    return () => { request.current = undefined; unsent.current = undefined; pendingApproval.current = undefined }
   }, [offer]))
 
   useFocusEffect(useCallback(() => {
@@ -117,6 +137,15 @@ export default function ReefScreen() {
     setView({ kind: 'loading' })
     setGreet(false)
 
+    // Invariant I2 (#248): a failure never leaves a write waiting for Try again, which only reads. A send whose save failed is
+    // set aside for the child's own Send again; one that failed before saving (the reef couldn't be read) is dropped. The
+    // drawing stays in My drawings either way.
+    function failed(save = false) {
+      unsent.current = save ? request.current ?? incoming : undefined
+      request.current = undefined
+      setView({ kind: 'error', unsent: Boolean(unsent.current) })
+    }
+
     function mayShowScene() {
       if (!isFocused()) return false
       if (isCurrent()) return true
@@ -126,19 +155,32 @@ export default function ReefScreen() {
     }
 
     async function load() {
-      const { slots: stored, paper, unreadable } = await readReefScene()
+      const found = await readReefScene()
+      const { slots: stored, paper, unreadable, damagedRecovery } = found
       if (!mayShowScene()) return
-      if (unreadable) return setView({ kind: 'error' })
+      if (unreadable) {
+        if (keptReef(found)) {
+          request.current = undefined
+          return setView({ kind: 'kept', newer: Boolean(found.newer) })
+        }
+        return failed()
+      }
       const [first, second] = await Promise.all([readFriend(stored[0], isCurrent), readFriend(stored[1], isCurrent)])
       if (!mayShowScene()) return
       const friends = [first, second] as const
       const hydrated: [ReefFriend | null, ReefFriend | null] = [...stored]
-      const cards: [ReefPostcard | null, ReefPostcard | null] = reefPaperEnabled && paper ? [...paper.postcards] : [null, null]
+      // Postcards keep their places and removal with paper off or quarantined; PostcardArtwork then shows a placeholder (#248).
+      const cards: [ReefPostcard | null, ReefPostcard | null] = paper ? [...paper.postcards] : [null, null]
       const drawings: [ReefAppearance | null, ReefAppearance | null] = [null, null]
       const occupied: [boolean, boolean] = [Boolean(paper?.postcards[0]), Boolean(paper?.postcards[1])]
       let deleted = false
       let edited = false
-      let noticesChanged = false
+      // What this visit notes, per place. A visit never writes the scene (#248): saveReefNotices holds them for this run.
+      const notices: [string | undefined, string | undefined] = [undefined, undefined]
+      const noticed = (slots: ReefSlots): ReefSlots => [
+        slots[0] && notices[0] !== undefined ? { ...slots[0], noticed: notices[0] } : slots[0],
+        slots[1] && notices[1] !== undefined ? { ...slots[1], noticed: notices[1] } : slots[1],
+      ]
       let edit: { source: ReefVisitSource; prepared: PreparedReefAppearance } | undefined
 
       for (const slot of reefSlotIndexes) {
@@ -148,12 +190,24 @@ export default function ReefScreen() {
           occupied[slot] = true
           continue
         }
+        // A hidden friend whose Recently Deleted copy can't be read keeps its place, hidden, with nothing noted (#248).
+        if (friend.recoveryKey && damagedRecovery?.includes(friend.recoveryKey)) {
+          occupied[slot] = true
+          continue
+        }
         const { drawing, unknown } = friends[slot]
         occupied[slot] = Boolean(drawing) || unknown
+        // A postcard whose drawing is gone or hidden keeps its place until a grown-up removes it (#248, invariant B): the place
+        // isn't free for a send, and nothing is noted.
+        if (!occupied[slot] && friend.postcard) {
+          occupied[slot] = true
+          continue
+        }
         if (!occupied[slot]) {
           if (friend.noticed !== 'deleted') {
             hydrated[slot] = { ...friend, noticed: 'deleted' }
-            noticesChanged = deleted = true
+            notices[slot] = 'deleted'
+            deleted = true
           }
           continue
         }
@@ -169,7 +223,7 @@ export default function ReefScreen() {
             hydrated[slot] = { ...friend, snapshot: prepared.snapshot }
           }
         }
-        if (friend.postcard && reefPaperEnabled && drawing) cards[slot] = friend.postcard
+        if (friend.postcard && drawing) cards[slot] = friend.postcard
         if (friend.postcard || !drawing || unchanged || !revision || friend.noticed === revision.revision || incoming || approval || edit) continue
         const prepared = await appearanceOf(drawing)
         const displayed = drawings[slot]
@@ -177,21 +231,30 @@ export default function ReefScreen() {
         if (prepared.kind === 'ready') edit = { source: { ...reefSource(drawing), clearCount }, prepared }
         else edited = true
         hydrated[slot] = { ...hydrated[slot]!, noticed: revision.revision }
-        noticesChanged = true
+        notices[slot] = revision.revision
       }
 
       if (!mayShowScene()) return
       let expected = stored
-      if (noticesChanged) {
-        // If settings are unavailable, keep the reef usable and try the notice on the next visit.
-        const noticed = await saveReefNotices(stored, hydrated, isCurrent).catch(() => false)
+      if (notices.some((notice) => notice !== undefined)) {
+        // If the reef changed meanwhile, keep it usable and try the notice on the next visit.
+        const held = await saveReefNotices(stored, noticed(stored), isCurrent).catch(() => false)
         if (!mayShowScene()) return
-        if (noticed) expected = hydrated
+        if (held) expected = noticed(stored)
         else { deleted = false; edited = false; edit = undefined }
       }
-      const scene = { kind: 'scene', drawings, cards, occupied, deleted, edited, expected: { slots: expected, paper } } as const
+      const locked = postcardsLocked(found)
+      const writesLocked = reefWritesLocked(found)
+      const scene = { kind: 'scene', drawings, cards, occupied, deleted, edited, locked, writesLocked, expected: { slots: expected, paper } } as const
       const source = incoming?.source ?? approval?.proposal.source ?? edit?.source
       if (!source || source.clearCount !== clearCount) return setView(scene)
+      // I3 (round 10): a locked reef takes no send, swap or update. Nothing is tried, so there is no failure to send again; the
+      // guidance shows up front, and the drawing stays in My drawings.
+      if (writesLocked) {
+        request.current = undefined
+        unsent.current = undefined
+        return setView({ ...scene, blocked: Boolean(incoming || approval) })
+      }
 
       const offerIsCurrent = () => isCurrent() && (!incoming || request.current === incoming)
       const drawing = await readDrawing(source.sessionId).catch((error: unknown) => {
@@ -235,37 +298,56 @@ export default function ReefScreen() {
         const revision = reefSource(drawing, friend.sessionId).revision
         if (expected[action.slot]?.noticed !== revision) {
           hydrated[action.slot] = { ...hydrated[action.slot]!, noticed: revision }
-          const noticed = await saveReefNotices(expected, hydrated, offerIsCurrent).catch(() => false)
+          notices[action.slot] = revision
+          const held = await saveReefNotices(expected, noticed(stored), offerIsCurrent).catch(() => false)
           if (!mayShowScene() || !offerIsCurrent()) return
-          if (noticed) expected = hydrated
+          if (held) expected = noticed(stored)
         }
       }
       const proposal = { source, appearance, expected, paper, action }
       const consent = approval && approval.proposal.action.kind === action.kind
         && sameReefSlots(approval.proposal.expected, expected)
         && sameReefPaper(approval.proposal.paper, paper)
-        && (!paper?.postcards[approval.slot] || approval.adult?.())
+        // Replacing any postcard needs the grown-up's approval (#248, invariant B). An update keeps its drawing's own postcard.
+        && (action.kind === 'update' || !slotPostcard({ slots: expected, paper }, approval.slot) || approval.adult?.())
         && JSON.stringify(approval.proposal.appearance) === JSON.stringify(appearance)
         && (action.kind === 'swap' || approval.slot === action.slot)
       const target = consent ? approval.slot : action.kind === 'send' && !appearance.needsPreview && !approval ? action.slot : undefined
       if (target === undefined) return setView({ ...scene, proposal })
 
       const adult = approval?.adult
+      let refused = false
       const saved = await saveReefSlot(target, expected, drawing, snapshot, () => offerIsCurrent() && (!adult || adult()),
-        hydrated, paper, Boolean(adult)).catch(() => false)
+        hydrated, paper, Boolean(adult)).catch((error: unknown) => {
+        refused = isReefRecordRefused(error)
+        return false
+      })
       if (!mayShowScene() || !offerIsCurrent()) return
+      // A record that wouldn't read back is refused before anything is written (#248, round 12). Sending again would build
+      // the same record, so the reef says so, as it does beside a locked file, and the drawing stays in My drawings.
+      if (refused) {
+        request.current = undefined
+        unsent.current = undefined
+        return setView({ ...scene, blocked: true })
+      }
       if (!saved) {
-        setView(action.kind === 'update' ? { ...scene, updateFailed: true, proposal } : { kind: 'error' })
+        if (action.kind === 'update') setView({ ...scene, updateFailed: true, proposal })
+        else failed(true)
         return
       }
       request.current = undefined
-      cards[target] = null
+      unsent.current = undefined
       drawings[target] = appearance
       occupied[target] = true
-      setView({ ...scene, entrance: action.kind === 'update' ? undefined : target })
+      // Read back what was saved, so a postcard removal right after this send expects the current scene (#252), and the
+      // place shows what it now holds: an update keeps its drawing's own postcard (#248).
+      const after = await readReefScene()
+      if (!mayShowScene()) return
+      cards[target] = after.unreadable ? null : after.slots[target]?.postcard ?? null
+      setView({ ...scene, expected: after.unreadable ? undefined : after, entrance: action.kind === 'update' ? undefined : target })
     }
 
-    void load().catch(() => { if (mayShowScene()) setView({ kind: 'error' }) })
+    void load().catch(() => { if (mayShowScene()) failed() })
     return () => { active = false }
   }, [attempt, navigation, offer]))
 
@@ -287,6 +369,24 @@ export default function ReefScreen() {
 
   const full = view.kind === 'scene' && view.occupied.every(Boolean)
   const retry = () => setAttempt(attempt + 1)
+  const acting = actedOn === view
+  const once = (run: () => void) => {
+    if (acted.current === view) return
+    acted.current = view
+    setActedOn(view)
+    run()
+  }
+  // Try again only reads the reef again (I2): nothing that failed is saved by it.
+  const readAgain = () => {
+    request.current = undefined
+    unsent.current = undefined
+    retry()
+  }
+  // The child's own choice to send the drawing that couldn't join. It stays set aside until the send saves (round 10).
+  const sendAgain = () => {
+    request.current = unsent.current
+    retry()
+  }
   const approve = (proposal: Proposal, slot: ReefSlot, adult?: () => boolean) => {
     if (adult && !adult()) return
     const clearAtApproval = libraryClearCount()
@@ -298,6 +398,7 @@ export default function ReefScreen() {
   }
   async function removePostcard(expected: Scene, slot: ReefSlot, id: string, current: () => boolean) {
     setPostcardBusy(true)
+    // The postcard goes to Recently Deleted. Nothing is deleted here (#248).
     const removed = await changeReefPostcard(expected, slot, { kind: 'remove', id }, current).catch(() => false)
     setPostcardBusy(false)
     if (!navigation.isFocused()) return
@@ -316,10 +417,26 @@ export default function ReefScreen() {
               <ActivityIndicator color={theme.colors.ink} />
               <Text tone="muted">Opening the reef…</Text>
             </View>
+          ) : view.kind === 'kept' ? (
+            <View style={styles.state}>
+              <Text variant="heading" accessibilityLiveRegion="polite" style={styles.center}>
+                {view.newer ? 'The reef is from a newer TraceBuddy' : 'The reef record can’t be read'}
+              </Text>
+              {/* The same guidance as Recently Deleted: trying again can't change a kept scene (#248). */}
+              <Text tone="muted" style={styles.center}>This version of TraceBuddy keeps it as it is. Clear all local work in Grown-ups removes it.</Text>
+              <Button label="Go back" variant="quiet" onPress={leave} />
+            </View>
+          ) : view.kind === 'error' && view.unsent ? (
+            <View style={styles.state}>
+              <Text variant="heading" accessibilityLiveRegion="polite" style={styles.center}>Your fish couldn’t join the reef</Text>
+              <Text tone="muted" style={styles.center}>Your drawing is safe in My drawings.</Text>
+              <Button label="Send again" disabled={acting} onPress={() => once(sendAgain)} />
+              <Button label="Go back" variant="quiet" onPress={leave} />
+            </View>
           ) : view.kind === 'error' ? (
             <View style={styles.state}>
               <Text variant="heading" accessibilityLiveRegion="polite" style={styles.center}>The reef couldn’t open</Text>
-              <Button label="Try again" onPress={retry} />
+              <Button label="Try again" onPress={readAgain} />
               <Button label="Go back" variant="quiet" onPress={leave} />
             </View>
           ) : view.kind === 'scene' && (
@@ -343,7 +460,7 @@ export default function ReefScreen() {
                           <ReefRock />
                         </View>
                       )}
-                      {card?.kind === 'cutout' && reefCutoutEnabled ? (
+                      {card?.kind === 'cutout' && reefCutoutEnabled && !postcardBlocked(card, reefPaperEnabled) ? (
                         <SwimmingArtwork side={layout.friendSide} distance={layout.greetDistance} entrance={view.entrance === slot}
                           onRock={onRock} greet={!view.proposal && greet && !view.occupied[1 - slot]} wobble>
                           <PostcardArtwork card={card} side={layout.friendSide} />
@@ -383,18 +500,21 @@ export default function ReefScreen() {
                     <ReefArtwork appearance={proposal.appearance} side={layout.artworkSide} />
                   </View>
                   {proposal.action.kind === 'swap' ? reefSlotIndexes.map((slot) => (
-                    proposal.paper?.postcards[slot] ? reefPaperEnabled && <ReefAdultAction key={slot}
-                      label={`Swap the ${slot === 0 ? 'first' : 'second'} ${proposal.paper.postcards[slot]?.kind ?? 'postcard'}`}
-                      detail="The previous paper art will go to Recently Deleted." onConfirm={(current) => approve(proposal, slot, current)} />
-                    : <Button key={slot} label={swapLabels[slot]} variant="secondary" onPress={() => approve(proposal, slot)} />
+                    slotPostcard({ slots: proposal.expected, paper: proposal.paper }, slot) ? <ReefAdultAction key={slot}
+                      label={slot === 0 ? 'Swap the first postcard' : 'Swap the second postcard'}
+                      detail="The old postcard will go to Recently Deleted." onConfirm={(current) => approve(proposal, slot, current)} />
+                    : <Button key={slot} label={swapLabels[slot]} variant="secondary" disabled={acting}
+                      onPress={() => once(() => approve(proposal, slot))} />
                   )) : (
-                    <Button label={proposal.action.kind === 'update' ? 'Update' : 'Send to the reef'}
-                      onPress={() => { if (proposal.action.kind !== 'swap') approve(proposal, proposal.action.slot) }} />
+                    <Button label={proposal.action.kind === 'update' ? 'Update' : 'Send to the reef'} disabled={acting}
+                      onPress={() => once(() => { if (proposal.action.kind !== 'swap') approve(proposal, proposal.action.slot) })} />
                   )}
-                  {proposal.action.kind === 'update' && <Button label="Keep the old one" variant="secondary" onPress={() => {
+                  {proposal.action.kind === 'update' && <Button label="Keep the old one" variant="secondary" disabled={acting} onPress={() => once(() => {
                     request.current = undefined
                     setView({ ...view, proposal: undefined })
-                  }} />}
+                    // The child's choice: its notice is saved now, so the change isn't offered again after a relaunch (#248).
+                    void saveHeldReefNotices({ slots: proposal.expected, paper: proposal.paper }, () => navigation.isFocused())
+                  })} />}
                   <Button label="Cancel" variant="quiet" onPress={leave} />
                 </>
               ) : !hasDrawing && !full ? (
@@ -402,12 +522,19 @@ export default function ReefScreen() {
                   onPress={() => router.replace({ pathname: '/draw/[id]', params: { id: 'fish', level: 'simple' } })} />
               ) : (full || greet) && <Button label="Draw a friend" onPress={drawFriend} />}
               {full && !proposal && <Button label="Go back" variant="quiet" onPress={leave} />}
-              {reefPaperEnabled && !proposal && view.expected && reefSlotIndexes.map((slot) => {
+              {/* I3: no postcard control while no postcard change can be saved, and no send while none can be (round 10). */}
+              {view.blocked && <Text accessibilityLiveRegion="polite" style={styles.center}>
+                This drawing can’t join the reef right now. Your drawing is safe in My drawings.
+              </Text>}
+              {!proposal && view.locked && (view.writesLocked || view.cards?.some(Boolean)) && <Text accessibilityLiveRegion="polite" style={styles.center}>
+                Some reef files can’t be read by this version of TraceBuddy. Clear all local work in Grown-ups removes them.
+              </Text>}
+              {!proposal && !view.locked && view.expected && reefSlotIndexes.map((slot) => {
                 const card = view.cards?.[slot]
                 const expected = view.expected!
                 return card && <ReefAdultAction key={card.id} disabled={postcardBusy}
-                  label={`Remove the ${slot === 0 ? 'first' : 'second'} ${card.kind ?? 'postcard'}`}
-                  detail={expected.paper?.postcards[slot] ? `This ${card.kind ?? 'postcard'} will go to Recently Deleted.` : 'Your drawing stays in My drawings.'}
+                  label={slot === 0 ? 'Remove the first postcard' : 'Remove the second postcard'}
+                  detail={expected.paper?.postcards[slot] ? 'This postcard will go to Recently Deleted.' : 'This postcard will go to Recently Deleted. Your drawing stays in My drawings.'}
                   onConfirm={(current) => void removePostcard(expected, slot, card.id, current)} />
               })}
               {reefPaperEnabled && !proposal && <PaperHold label="Add a paper drawing" glyph={LockIcon} onGesture={openPaper} />}

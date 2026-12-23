@@ -3,6 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 
 import { offerPaperEntry, takePaperEntry } from '../mobile/src/features/reef/paperEntry.ts'
 import * as postcardRecord from '../mobile/src/data/reefPostcardRecord.ts'
+import { keptReef, postcardsLocked } from '../mobile/src/data/reefSceneRecord.ts'
 import * as contract from '../mobile/src/features/reef/paperReviewContract.ts'
 import { PaperReviewFlow, defaultQuad, isDeliberate, paperEntryAllowed, paperHoldMs, returnsToPlay, validQuad } from '../mobile/src/features/reef/paperReviewModel.ts'
 import type {
@@ -781,7 +782,8 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
 
 // 3h. The screen itself, in the hook harness with fake native views: copy, the reports reaching the flow, the hold
 //     waking and sleeping with them, and the VoiceOver question in place of the hold.
-const reviewSizes = [[390, 844], [844, 390], [1280, 1600], [1280, 800]] as const
+const reviewSizes = [[390, 844], [844, 390], [1280, 1600], [1280, 800], [1600, 1280],
+  [1366, 1024], [1024, 1366], [1180, 820]] as const
 const reviewCases = reviewSizes.flatMap(([width, height]) => [false, true].map((moving) => ({ width, height, moving })))
 for (const { width, height, moving } of reviewCases) {
   type Element = { type: unknown; props: Record<string, unknown> & { children?: unknown } }
@@ -818,10 +820,19 @@ for (const { width, height, moving } of reviewCases) {
       } },
     '../../data/reefPostcardRecord': postcardRecord,
     '../../data/localClearAdmission': { currentLocalWork: () => () => true, onLocalClear: () => () => undefined },
-    '../../data/reefScene': { readReefScene: async () => ({ slots: [null, null] }),
-      openPostcardSlot: () => 0, postcardSlotForSource: () => undefined,
+    // #248 round 6: at 1600 the reef reads back damaged through its pointer. Round 10 (I3): at 1366 and 1024 the setting reads,
+    // but a scene file without a pointer is there that this build can't read (damaged, then newer), so no postcard can be kept.
+    '../../data/reefScene': { readReefScene: async () => width === 1600 ? { slots: [null, null], unreadable: true, damaged: true }
+      : width === 1366 || width === 1024 ? { slots: [null, null], paper: { postcards: [null, null], recovery: [] }, dormant: width === 1366 ? 'damaged' : 'newer' }
+        : { slots: [null, null] },
+      keptReef, postcardsLocked, openPostcardSlot: () => 0, postcardSlotForSource: () => undefined,
       changeReefPostcard: async (_expected, _slot, _action, current) => {
         if (width === 390) throw new postcardRecord.PostcardSpaceError()
+        if (width === 844 && moving) throw new Error('could not publish staged cutout')
+        // #248 round 5: the reef holds a scene from a newer TraceBuddy, which no retry can change.
+        if (width === 1280) throw new postcardRecord.ReefSceneKeptError(true)
+        // #248 round 12: a record the gate refuses before anything is written. Trying again would build the same record.
+        if (width === 1180) throw new postcardRecord.ReefRecordRefusedError()
         return Boolean(current() && ++kept)
       } },
     './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' },
@@ -943,6 +954,30 @@ for (const { width, height, moving } of reviewCases) {
   await answer(tree)
   await settle()
   tree = render()
+  if (width === 1600 || width === 1366 || width === 1024) {
+    // A damaged reef gets its own honest copy, not the newer-version one, with a single Done and no hold to keep it. Round 10:
+    // so does a dormant scene file, up front, before any save is tried.
+    await settle()
+    tree = render()
+    if (width === 1024) {
+      assert.match(text(tree), /This device has reef pictures from a newer version of TraceBuddy\. Update TraceBuddy to add this one to the reef\./,
+        'a newer dormant scene file says so')
+    } else {
+      assert.match(text(tree), /The reef’s saved pictures can’t be read on this device\. A grown-up can remove them with Clear all local work in Grown-ups\./,
+        'a damaged reef says so')
+      assert.doesNotMatch(text(tree), /newer version|Update TraceBuddy/, 'and doesn’t send the grown-up to update')
+    }
+    assert.deepEqual(find(tree, 'Button').map((button) => button.props.label), ['Done'], 'one way out, no Try again')
+    assert.equal(find(tree, 'PaperHold').length, 0)
+    assert.equal(kept, 0)
+    press(tree, 'Done')
+    await settle()
+    assert.equal(port.current, null, 'Done ends the request')
+    runtime.unmount()
+    title(width === 1600 ? 'a damaged reef refuses a postcard honestly, with Done'
+      : `a scene file this build can’t read (${width === 1366 ? 'damaged' : 'newer'}) shows its guidance up front, with Done and no hold (I3)`)
+    continue
+  }
   assert.match(text(tree), /Page checked/, 'the right answer confirms')
   assert.equal(port.current?.confirmed, 1)
   assert.ok(find(tree, 'ScrollView').length === 1)
@@ -988,6 +1023,31 @@ for (const { width, height, moving } of reviewCases) {
       press(render(), 'Use a still postcard')
       assert.equal(find(render(), 'Button', 'Try again').length, 1, 'switching formats leaves the storage retry visible')
     }
+  } else if (width === 844 && moving) {
+    assert.equal(kept, 0, 'the rename failure kept nothing')
+    assert.ok(port.current, 'a current capture survives a non-quota cutout save failure')
+    assert.equal(find(render(), 'Button', 'Try again').length, 1)
+    press(render(), 'Use a still postcard')
+    assert.ok(port.current, 'a still can use the same approved capture')
+    assert.equal(find(render(), 'Button', 'Try again').length, 1)
+  } else if (width === 1180) {
+    const refused = render()
+    assert.equal(kept, 0, 'a refused record kept nothing')
+    assert.match(text(refused), /This drawing can’t join the reef right now\./, 'it says the drawing can’t join right now')
+    assert.match(text(refused), /This photo won’t be kept\./, 'and what happens to the photo from the camera')
+    assert.doesNotMatch(text(refused), /newer version|can’t be read|couldn’t be kept/, 'not another reason')
+    assert.deepEqual(find(refused, 'Button').map((button) => button.props.label), ['Done'], 'a single Done: no Try again, which would build the same record')
+    assert.equal(find(refused, 'PaperHold').length, 0, 'and no hold to keep it again')
+  } else if (width === 1280) {
+    const blocked = render()
+    assert.equal(kept, 0, 'a newer reef did not take the postcard')
+    assert.match(text(blocked), /reef pictures from a newer version of TraceBuddy\. Update TraceBuddy to add this one to the reef\./, 'it says why, honestly')
+    assert.match(text(blocked), /This photo won’t be kept\./, 'and what happens to the photo from the camera')
+    assert.deepEqual(find(blocked, 'Button').map((button) => button.props.label), ['Done'], 'a single Done: no Try again, no loop')
+    assert.equal(find(blocked, 'PaperHold').length, 0, 'and no hold to keep it again')
+    press(blocked, 'Done')
+    await settle()
+    assert.equal(port.current, null, 'Done ends the request')
   } else {
     assert.equal(kept, 1)
     assert.equal(port.current, null, 'keeping ends the request')
@@ -1337,7 +1397,7 @@ for (const { width, height, moving } of reviewCases) {
     assert.doesNotMatch(reviewOnly, forbidden, name)
   }
   const module = read(`${ios}TraceBuddyPaperReviewModule.swift`)
-  for (const name of ['encodePostcard', 'encodeCutout', 'readPostcardScene', 'readPostcardURL', 'readCutoutURL', 'writePostcardScene', 'sweepPostcards']) {
+  for (const name of ['encodePostcard', 'encodeCutout', 'readPostcardScene', 'readPostcardURL', 'readCutoutURL', 'writePostcardScene', 'removeReefFiles']) {
     const block = module.slice(module.indexOf(`AsyncFunction("${name}")`)).split('    AsyncFunction(')[0]
     assert.match(block, /\.runOnQueue\(postcardQueue\)/, `${name} must run off the main thread`)
   }

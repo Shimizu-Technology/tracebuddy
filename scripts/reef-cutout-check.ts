@@ -189,7 +189,8 @@ async function approved(cutoutEnabled = true) {
   const review = readFileSync('mobile/src/features/reef/PaperReviewScreen.tsx', 'utf8')
   const art = readFileSync('mobile/src/features/reef/PostcardArtwork.tsx', 'utf8')
   assert.match(review, /cutoutAvailable = Boolean\(reefCutoutEnabled && paperReviewModule\?\.selectPaperResult/)
-  assert.match(art, /const request = hidden \? undefined /, 'rollback flag prevents a cutout image lookup')
+  assert.match(art, /kind === 'cutout' && !reefCutoutEnabled/, 'the cutout flag controls lookup')
+  assert.match(art, /if \(blocked\) return[\s\S]+?api\?\.readCutoutURL/, 'blocked artwork never reaches native')
   title('flag dependencies and effective release profiles')
 }
 
@@ -214,24 +215,39 @@ const sceneWith = (card: postcard.ReefPostcard) => record.serializeReefScene(rec
 
 {
   let setting: string | null = null
-  let stored = ''
+  let stored: string | null = null
   const publications: (string | null)[] = []
   const settings = {
     getItem: async () => setting,
     setItem: async (_key: string, value: string) => { setting = value },
   }
   const file = {
-    read: async () => stored,
-    sweep: async () => {},
-    write: async (value: string, request: string | null) => { stored = value; publications.push(request); return true },
+    existing: async () => stored,
+    read: async () => {
+      const scene = record.parseScene(stored, true)
+      const attach = (ref: postcard.ReefPostcard | null) => ref?.id === id ? cutout : ref
+      if (!scene.paper) return stored ?? ''
+      const [first, second] = scene.paper.postcards
+      return record.serializeReefScene(scene.slots, { postcards: [attach(first), attach(second)],
+        recovery: scene.paper.recovery.map((ref) => attach(ref) ?? ref) })
+    },
+    write: async (value: string, request: string | null) => {
+      assert.equal(record.parseScene(value, true).unreadable, undefined)
+      assert.equal(JSON.parse(value).version, 5, 'native receives rollback-readable v5 bytes')
+      stored = value
+      publications.push(request)
+      return true
+    },
   }
   const storage = createReefScenePersistence(settings, keys.reefSceneKey, file)
   const reef = loadHookModule<typeof import('../mobile/src/data/reefScene')>('mobile/src/data/reefScene.ts', {
     './nativeStorage': {
       previousWorkStorage: { queuePreviousWorkWrite: <T>(fn: () => Promise<T>) => fn() },
-      readLocalSetting: storage.read,
-      readLocalSettingInQueue: storage.read,
-      writeLocalSettingInQueue: (_key: string, value: string, current: () => boolean, request: string) => storage.write(value, current, request),
+      readStoredReef: storage.readSnapshot,
+      readStoredReefInQueue: storage.readSnapshot,
+      writeLocalSettingInQueue: (_key: string, value: string, current: () => boolean, request: string, dropping: string) =>
+        storage.write(value, current, request, undefined, dropping),
+      removePostcardFilesInQueue: async () => true,
     },
     './previousWork': {},
     './reefSceneRecord': record,
@@ -258,6 +274,33 @@ const sceneWith = (card: postcard.ReefPostcard) => record.serializeReefScene(rec
   assert.deepEqual((await read()).paper?.recovery, [cutout])
   assert.equal(await reef.changeReefPostcard(beforeErase, 0, { kind: 'erase', id }, current), true)
   assert.deepEqual((await read()).paper?.recovery, [])
-  assert.equal(JSON.parse(stored).version, 5)
+  assert.equal(JSON.parse(stored ?? "").version, 5)
   title('cutout removal, restore, permanent removal, and bridge version after erasure')
+}
+
+{
+  let setting = postcardScenePointer
+  const prior = record.serializeReefScene(record.emptySlots, { postcards: [cutout, null], recovery: [] }, true)
+  const writes: string[] = []
+  const storage = createReefScenePersistence({
+    getItem: async () => setting,
+    setItem: async (_key, value) => { setting = value; writes.push(value) },
+  }, keys.reefSceneKey, {
+    existing: async () => prior,
+    read: async () => sceneWith(cutout),
+    write: async (value) => { writes.push(value); return true },
+  })
+  const invalid = sceneWith(cutout).replace('"kind":"cutout"', '"kind":"cutout","uri":"file:///original.jpg"')
+  await assert.rejects(storage.write(invalid), postcard.ReefRecordRefusedError)
+  const invalidRaw = sceneWith(cutout).replace('"version":8', '"version":5')
+  const unsafe = createReefScenePersistence({ getItem: async () => postcardScenePointer, setItem: async () => {} }, keys.reefSceneKey, {
+    existing: async () => invalidRaw,
+    read: async () => sceneWith(cutout),
+    write: async () => true,
+  })
+  assert.ok(record.parseScene(await unsafe.read()).damaged, 'a valid enriched read cannot hide a malformed disk record')
+  await assert.rejects(storage.write(sceneWith(cutout).padEnd(record.maxPostcardSceneLength + 1)), postcard.ReefRecordRefusedError)
+  assert.equal(await storage.write(sceneWith(plain)), false, 'no write can drop a named cutout')
+  assert.deepEqual(writes, [], 'the exact-readback and containment refusals happen before any write')
+  title('invalid and oversized kind-bearing records and lost cutout references fail before publication')
 }

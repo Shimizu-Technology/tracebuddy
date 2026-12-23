@@ -1,0 +1,280 @@
+{
+  "comment": "Shared by scripts/reef-check.ts (postcardFileOwner, reefFileKind) and PostcardChecks.swift (owner(of:), kind(of:)): one strict, ASCII-only rule for the reef folder entries a grown-up's Remove leftover files may delete (#248). `kind`: picture (a postcard's own file), temporary (what an interrupted scene write left), or null (never removed one by one).",
+  "names": [
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.png",
+      "owner": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E",
+      "kind": "picture"
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.cutout.png",
+      "owner": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E",
+      "kind": "picture"
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.cutout-kind",
+      "owner": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E",
+      "kind": "picture"
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3a3.cutout-kind",
+      "owner": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E",
+      "kind": "picture"
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.AaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAa.cutout-kind",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.extra.cutout-kind",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.cutout-kind.tmp",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6d1e9a7c-3b2f-4e8a-9c1d-2f4b5a6c7d8e.cutout-kind",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.later.thumb.png",
+      "owner": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E",
+      "kind": "picture"
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.v2-crop.png",
+      "owner": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E",
+      "kind": "picture"
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.png.png",
+      "owner": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E",
+      "kind": "picture"
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.-.png",
+      "owner": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E",
+      "kind": "picture"
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E..png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.Cutout.png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.cuto\u0301ut.png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.\u0301.png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E\u0301.png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6d1e9a7c-3b2f-4e8a-9c1d-2f4b5a6c7d8e.png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.png.tmp",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.PNG",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.png\n",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.png ",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": " 6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": ".6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C3B2F4E8A9C1D2F4B5A6C7D8E.png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "{6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E}.png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E-.png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8G.png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.cut out.png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.cut_out.png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.\uff43utout.png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "notes.png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "scene.json",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": ".png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": ".staging",
+      "owner": null,
+      "kind": "temporary"
+    },
+    {
+      "name": "scene.ready",
+      "owner": null,
+      "kind": "temporary"
+    },
+    {
+      "name": ".staging-6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E",
+      "owner": null,
+      "kind": "temporary"
+    },
+    {
+      "name": "scene.6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.ready",
+      "owner": null,
+      "kind": "temporary"
+    },
+    {
+      "name": ".staging-6d1e9a7c-3b2f-4e8a-9c1d-2f4b5a6c7d8e",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "scene.6d1e9a7c-3b2f-4e8a-9c1d-2f4b5a6c7d8e.ready",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": ".staging-",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": ".staging-6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8Ex",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": ".staging.old",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "staging",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "scene.ready.json",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "scene..ready",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "scene.6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8E.ready.png",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "scene.pending",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "postcard.pending",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "notes.txt",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": ".Staging",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": "Scene.ready",
+      "owner": null,
+      "kind": null
+    },
+    {
+      "name": ".staging-6D1E9A7C-3B2F-4E8A-9C1D-2F4B5A6C7D8",
+      "owner": null,
+      "kind": null
+    }
+  ]
+}

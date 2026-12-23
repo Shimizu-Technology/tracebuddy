@@ -103,11 +103,12 @@ public final class TraceBuddyPaperReviewModule: Module {
       return try TraceBuddyPostcardFile.artworkURL(reference, in: TraceBuddyPostcardFile.directory()).absoluteString
     }.runOnQueue(postcardQueue)
 
-    AsyncFunction("sweepPostcards") { () throws in
-      try TraceBuddyPostcardFile.sweep(in: TraceBuddyPostcardFile.directory())
+    // Only a grown-up's removal deletes reef files, and only the exact entries it names, after every check (#248).
+    AsyncFunction("removeReefFiles") { (request: String) throws in
+      try TraceBuddyPostcardFile.remove(TraceBuddyPostcardFile.Removal(request), in: TraceBuddyPostcardFile.directory())
     }.runOnQueue(postcardQueue)
 
-    AsyncFunction("writePostcardScene") { [weak self] (record: String, requestId: String?) throws -> String in
+    AsyncFunction("writePostcardScene") { [weak self] (record: String, requestId: String?, carried: String?) throws -> String in
       let prepared: TraceBuddyPostcardFile.Prepared?
       if let requestId {
         guard let incoming = self?.preparedPostcard, incoming.reference.id == requestId else { return "revoked" }
@@ -116,7 +117,7 @@ public final class TraceBuddyPaperReviewModule: Module {
       } else {
         prepared = nil
       }
-      let outcome = try TraceBuddyPostcardFile.write(record, in: TraceBuddyPostcardFile.directory(), incoming: prepared, isCurrent: {
+      let outcome = try TraceBuddyPostcardFile.write(record, in: TraceBuddyPostcardFile.directory(), incoming: prepared, carried: carried, isCurrent: {
         guard let prepared else { return true }
         return DispatchQueue.main.sync {
           MainActor.assumeIsolated { TraceBuddyPaperReviewStore.shared.canPublishPostcard(prepared.reference) }

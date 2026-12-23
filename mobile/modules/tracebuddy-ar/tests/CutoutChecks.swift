@@ -177,15 +177,16 @@ enum CutoutChecks {
     let incoming = TraceBuddyPostcardFile.Prepared(id: id, png: png, kind: .cutout)
     let ref = incoming.reference
     let record = """
-      {"version":8,"slots":[null,null],"paper":{"postcards":[{"id":"\(id)","checksum":"\(ref.checksum)","kind":"cutout"},null],"recovery":[]}}
+      {"version":5,"slots":[null,null],"paper":{"postcards":[{"id":"\(id)","checksum":"\(ref.checksum)"},null],"recovery":[]}}
       """
     let oldRecord = "{\"version\":2,\"slots\":[null,null]}"
     check(try TraceBuddyPostcardFile.write(oldRecord, in: folder) == .saved, "prior reef")
-    let stage = folder.appendingPathComponent(".staging", isDirectory: true)
-    check(try TraceBuddyPostcardFile.write(record, in: folder, incoming: incoming, isCurrent: {
-      check((try? stage.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup) == true,
+    check(try TraceBuddyPostcardFile.write(record, in: folder, incoming: incoming, readBack: { ready in
+      let entries = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
+      let stage = entries.first { $0.lastPathComponent.hasPrefix(".staging-") }
+      check((try stage?.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup) == true,
             "staging excluded before the file can leave the directory")
-      return true
+      return try Data(contentsOf: ready)
     }, commit: { _ in
       _ = vault.end(id)
       return false
@@ -198,11 +199,31 @@ enum CutoutChecks {
     check(try Data(contentsOf: stored) == png, "saved PNG is exactly the preview")
     let mislabeled = TraceBuddyPostcardFile.Reference(id: id, checksum: ref.checksum)
     check((try? TraceBuddyPostcardFile.artworkURL(mislabeled, in: folder)) == nil, "cutout won't resolve as a postcard")
-    check((try? TraceBuddyPostcardFile.write(record.replacingOccurrences(of: "\"version\":8", with: "\"version\":5"), in: folder)) == nil,
-          "a v5 file can't carry a cutout reference")
-    check(try TraceBuddyPostcardFile.write(oldRecord, in: folder) == .saved, "erase owned reference")
-    try TraceBuddyPostcardFile.sweep(in: folder)
-    check(!FileManager.default.fileExists(atPath: stored.path), "permanent removal deletes the cutout file")
+    let exact = try String(contentsOf: folder.appendingPathComponent("scene.json"), encoding: .utf8)
+    check(exact == record, "the exact accepted v5 record lands on disk")
+    let marker = folder.appendingPathComponent(id + ".cutout-kind")
+    let orphan = UUID().uuidString
+    let strayImage = folder.appendingPathComponent(orphan + ".cutout.png")
+    let strayMarker = folder.appendingPathComponent(orphan + ".cutout-kind")
+    try png.write(to: strayImage)
+    try Data(ref.checksum.utf8).write(to: strayMarker)
+    let names = [stored.lastPathComponent, marker.lastPathComponent]
+    func removal(_ scene: String, keep: [String], names: [String]) throws -> TraceBuddyPostcardFile.Removal {
+      let json = try JSONSerialization.data(withJSONObject: ["scene": scene, "setting": NSNull(), "keep": keep, "names": names])
+      return try TraceBuddyPostcardFile.Removal(String(decoding: json, as: UTF8.self))
+    }
+    let listed = try removal(exact, keep: [id], names: names)
+    check((try? TraceBuddyPostcardFile.remove(listed, in: folder)) == nil, "native refuses named cutout files")
+    check(try TraceBuddyPostcardFile.write(oldRecord, in: folder) == .saved, "explicit removal publishes the reference change")
+    _ = try TraceBuddyPostcardFile.read(in: folder)
+    let manager = FileManager.default
+    check([stored, marker, strayImage, strayMarker].allSatisfy { manager.fileExists(atPath: $0.path) },
+          "publication and reads never sweep owned or orphan cutout files")
+    try TraceBuddyPostcardFile.remove(removal(oldRecord, keep: [], names: names), in: folder)
+    check([stored, marker].allSatisfy { !manager.fileExists(atPath: $0.path) }, "permanent removal deletes both files")
+    check([strayImage, strayMarker].allSatisfy { manager.fileExists(atPath: $0.path) }, "permanent removal leaves other cutout orphans")
+    try TraceBuddyPostcardFile.remove(removal(oldRecord, keep: [], names: [strayImage.lastPathComponent, strayMarker.lastPathComponent]), in: folder)
+    check([strayImage, strayMarker].allSatisfy { !manager.fileExists(atPath: $0.path) }, "explicit leftover removal needs both names")
   }
 
   /// An older build can read, edit, and sweep the scene while it owns both an
@@ -213,11 +234,17 @@ enum CutoutChecks {
     let bytes = Data("approved test pixels".utf8)
     let first = TraceBuddyPostcardFile.Prepared(id: UUID().uuidString, png: bytes, kind: .cutout)
     let second = TraceBuddyPostcardFile.Prepared(id: UUID().uuidString, png: bytes, kind: .cutout)
-    func ref(_ prepared: TraceBuddyPostcardFile.Prepared) -> String {
-      "{\"id\":\"\(prepared.reference.id)\",\"checksum\":\"\(prepared.reference.checksum)\",\"kind\":\"cutout\"}"
+    func ref(_ prepared: TraceBuddyPostcardFile.Prepared, kind: Bool = false) -> String {
+      let mark = kind ? #","kind":"cutout""# : ""
+      return "{\"id\":\"\(prepared.reference.id)\",\"checksum\":\"\(prepared.reference.checksum)\"\(mark)}"
     }
-    let firstScene = "{\"version\":8,\"slots\":[null,null],\"paper\":{\"postcards\":[\(ref(first)),null],\"recovery\":[]}}"
-    let both = "{\"version\":8,\"slots\":[null,null],\"paper\":{\"postcards\":[\(ref(second)),null],\"recovery\":[\(ref(first))]}}"
+    func containing(_ active: TraceBuddyPostcardFile.Prepared, _ recovery: TraceBuddyPostcardFile.Prepared? = nil, version: Int = 5) -> String {
+      let card = ref(active, kind: version == 8)
+      let deleted = recovery.map { ref($0, kind: version == 8) } ?? ""
+      return "{\"version\":\(version),\"slots\":[null,null],\"paper\":{\"postcards\":[\(card),null],\"recovery\":[\(deleted)]}}"
+    }
+    let firstScene = containing(first)
+    let both = containing(second, first)
     check(try TraceBuddyPostcardFile.write(firstScene, in: folder, incoming: first) == .saved, "first cutout is published")
     check(try TraceBuddyPostcardFile.write(both, in: folder, incoming: second) == .saved, "scene owns active and recovered cutouts")
     let onRollback = try TraceBuddyLegacyPostcardFile.read(in: folder)
@@ -238,26 +265,31 @@ enum CutoutChecks {
     let active = try TraceBuddyPostcardFile.artworkURL(second.reference, in: folder)
     let oldLocation = folder.appendingPathComponent(second.reference.id + ".png")
     try FileManager.default.moveItem(at: active, to: oldLocation)
-    try Data(both.utf8).write(to: folder.appendingPathComponent("scene.json"))
-    check((try? TraceBuddyLegacyPostcardFile.read(in: folder)) == nil, "the real main reader rejects the original v8 record")
-    check(try TraceBuddyPostcardFile.read(in: folder).contains("cutout"), "new build migrates an existing v8 scene")
-    check((try? TraceBuddyLegacyPostcardFile.read(in: folder)) != nil, "main can open the migrated scene")
-    check(!FileManager.default.fileExists(atPath: oldLocation.path), "the migration removes the old cutout name")
-    check(try Data(contentsOf: TraceBuddyPostcardFile.artworkURL(second.reference, in: folder)) == bytes, "the migrated cutout is intact")
-
-    // An interrupted development build can leave the scene but no pixels.
     let image = try TraceBuddyPostcardFile.artworkURL(first.reference, in: folder)
     try FileManager.default.removeItem(at: image)
-    try Data(both.utf8).write(to: folder.appendingPathComponent("scene.json"))
-    _ = try TraceBuddyPostcardFile.read(in: folder)
+    for prepared in [first, second] {
+      try FileManager.default.removeItem(at: folder.appendingPathComponent(prepared.reference.id + ".cutout-kind"))
+    }
+    let legacy = containing(second, first, version: 8)
+    let sceneURL = folder.appendingPathComponent("scene.json")
+    try Data(legacy.utf8).write(to: sceneURL)
+    let namesBefore = try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted()
+    check((try? TraceBuddyLegacyPostcardFile.read(in: folder)) == nil, "the real main reader rejects the original v8 record")
+    check(try TraceBuddyPostcardFile.read(in: folder) == legacy, "legacy v8 can open with the cutout kind")
+    check(try TraceBuddyPostcardFile.artworkURL(second.reference, in: folder).path == oldLocation.path, "legacy artwork can open at its old name")
+    check(try Data(contentsOf: sceneURL) == Data(legacy.utf8), "opening never migrates scene bytes")
+    check(try FileManager.default.contentsOfDirectory(atPath: folder.path).sorted() == namesBefore, "opening never moves, writes or deletes legacy files")
+    check(try TraceBuddyPostcardFile.write(both, in: folder) == .saved, "an explicit save puts legacy references in v5")
+    check(FileManager.default.fileExists(atPath: oldLocation.path), "an explicit save leaves the original PNG in place")
     let reopenedByMain = try TraceBuddyLegacyPostcardFile.read(in: folder)
-    check(try TraceBuddyLegacyPostcardFile.write(reopenedByMain, in: folder) == .saved, "main can edit a migrated scene with missing art")
+    check(try TraceBuddyLegacyPostcardFile.write(reopenedByMain, in: folder) == .saved, "main can edit a saved scene with missing art")
     let reopened = try TraceBuddyPostcardFile.read(in: folder)
     let record = try JSONSerialization.jsonObject(with: Data(reopened.utf8)) as! [String: Any]
     let paper = record["paper"] as? [String: Any]
     let recovery = paper?["recovery"] as? [[String: Any]]
     check(recovery?.first?["kind"] as? String == "cutout", "the missing image keeps its cutout kind across reopen and an older write")
     check((try? TraceBuddyPostcardFile.artworkURL(first.reference, in: folder)) == nil, "the kind marker never resolves as artwork")
+
   }
 
   @MainActor

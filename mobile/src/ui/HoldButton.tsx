@@ -2,6 +2,7 @@ import { useRef } from 'react'
 import { Alert, Platform, Pressable, StyleSheet, View } from 'react-native'
 import Animated, { cancelAnimation, Easing, ReduceMotion, useAnimatedStyle, useSharedValue, withTiming } from 'react-native-reanimated'
 
+import { askGrownUp, grownUpHoldMs } from './grownUpQuestion'
 import { Icon } from './Icon'
 import type { IconGlyph } from './Icon'
 import { Text } from './Text'
@@ -17,7 +18,7 @@ export function HoldButton({ label, glyph, disabled, onConfirm, parentGate = fal
   /** The hold only opens the grown-up question (RemovalSheet), which asks for the decision itself. */
   opensCheck?: boolean
 }) {
-  const holdMs = parentGate ? 2000 : 1500
+  const holdMs = parentGate ? grownUpHoldMs : 1500
   const progress = useSharedValue(0)
   const reduceMotion = useReduceMotion()
   const fill = useAnimatedStyle(() => ({ width: `${progress.get() * 100}%` }))
@@ -39,14 +40,7 @@ export function HoldButton({ label, glyph, disabled, onConfirm, parentGate = fal
     }
     dialogOpen.current = true
     if (parentGate) {
-      Alert.alert('Grown-ups only', 'What is 4 + 5?', [
-        { text: '7', onPress: () => { dialogOpen.current = false } },
-        { text: '9', onPress: () => {
-          dialogOpen.current = false
-          onConfirm()
-        } },
-        { text: '11', onPress: () => { dialogOpen.current = false } },
-      ], { cancelable: false })
+      askGrownUp(onConfirm, () => { dialogOpen.current = false })
       return
     }
     Alert.alert(`${label}?`, undefined, [
@@ -64,6 +58,9 @@ export function HoldButton({ label, glyph, disabled, onConfirm, parentGate = fal
       accessibilityHint={opensCheck ? 'Opens a question for grown-ups.' : 'Opens a confirmation.'}
       accessibilityActions={disabled ? [] : [{ name: 'activate', label: opensCheck ? label : `Confirm ${label}` }]}
       onAccessibilityAction={({ nativeEvent }) => { if (!disabled && nativeEvent.actionName === 'activate') askToConfirm() }}
+      // VoiceOver's standard double-tap comes here, not to the rotor action (#248, round 11). It asks the question at once: the
+      // question is the gate, and the hold only slows small fingers.
+      onAccessibilityTap={askToConfirm}
       accessibilityState={{ disabled: Boolean(disabled) }}
       disabled={disabled} delayLongPress={holdMs}
       // A touch tap never confirms, so a child can't clear work with two taps. VoiceOver, Switch Control and

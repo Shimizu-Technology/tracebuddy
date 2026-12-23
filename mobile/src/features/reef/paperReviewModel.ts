@@ -72,7 +72,7 @@ export type PaperReviewState =
   | (Photo & { step: 'approved'; cropPreview: string; shown: boolean; armed: number; selected: boolean;
       result: PaperResult | null; resultRevision: number; resultPreview: string | null; sensitivity: CutoutSensitivity;
       resultIssue: 'empty' | 'failed' | 'excessive' | null;
-      recheck: Recheck | null; saving: boolean; failed: false | 'failed' | 'full' })
+      recheck: Recheck | null; saving: boolean; failed: false | 'failed' | 'full' | KeptReef })
   | { step: 'ended'; reason: PaperEnd }
 
 export type PaperAccess = 'granted' | 'denied' | 'revoked'
@@ -127,7 +127,9 @@ export function validQuad(quad: readonly Point[]): quad is Quad {
   return area >= 0.04 && shortest >= 0.08
 }
 
-type KeepPaper = (requestId: string, revision: number, preview: string, isCurrent: () => boolean, result: PaperResult) => Promise<boolean | 'full'>
+/** The reef holds a scene this build won't replace, or the new record would fail readback. */
+export type KeptReef = 'newer-reef' | 'unreadable-reef' | 'refused-reef'
+type KeepPaper = (requestId: string, revision: number, preview: string, isCurrent: () => boolean, result: PaperResult) => Promise<boolean | 'full' | KeptReef>
 
 export type PaperReviewDeps = {
   /** Null where there is no native review. */
@@ -479,9 +481,8 @@ export class PaperReviewFlow {
       const now = this.current
       if (operation !== this.operation || now.step !== 'approved') return
       if (kept === true) return this.end('done')
-      if (result === 'cutout' && kept !== 'full') return this.end('failed')
       this.keep = undefined
-      this.set({ ...now, selected: false, saving: false, failed: kept === 'full' ? 'full' : 'failed', armed: ++this.armings, approvals: { crop: crop.revision, result: null } })
+      this.set({ ...now, selected: false, saving: false, failed: kept === 'full' || kept === 'newer-reef' || kept === 'unreadable-reef' || kept === 'refused-reef' ? kept : 'failed', armed: ++this.armings, approvals: { crop: crop.revision, result: null } })
     })
   }
 

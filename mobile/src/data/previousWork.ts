@@ -133,7 +133,7 @@ export type PreviousWorkOptions = {
   clearImagesInQueue?: (kept: readonly string[]) => Promise<boolean>
   /** The stored photos, so Recently Deleted can keep a copy of each one it needs. */
   photoFiles?: DeletedPhotoFiles
-  reefSceneStorage?: Pick<ReturnType<typeof createReefScenePersistence>, 'readSnapshot' | 'write' | 'sweep'>
+  reefSceneStorage?: Pick<ReturnType<typeof createReefScenePersistence>, 'readSnapshot' | 'write'>
 }
 
 /** In-memory callback cause for a single record whose stored bytes are unreadable (distinct from I/O errors). */
@@ -279,9 +279,8 @@ export function createPreviousWorkStorage(
   const reefRecovery = createReefRecovery(reefStorage ? {
     read: () => reefStorage.readSnapshot(),
     async write(value, snapshot) {
-      if (!await reefStorage.write(value, undefined, null, true, snapshot)) throw new Error('Could not save reef recovery')
+      if (!await reefStorage.write(value, undefined, null, snapshot)) throw new Error('Could not save reef recovery')
     },
-    sweep: () => reefStorage.sweep().catch(() => undefined),
   } : {
     async read() {
       const setting = await storage.getItem(reefSceneKey)
@@ -1101,17 +1100,28 @@ export function createPreviousWorkStorage(
     finishPendingClearInQueue,
     /** Finishes a confirmed Delete all and replays what it can. Blocked work stays held for its own admission. */
     settleLibraryInQueue: async () => { await settleInQueue() },
-    async reconcileReefInQueue() {
+    /**
+     * The reef as it should be shown, worked out in memory from the record `read` returns after unfinished library work is
+     * admitted (#248). Nothing is written: a visit, launch or reconciliation never saves the scene.
+     */
+    async reconcileReefInQueue(read: () => Promise<string | null>) {
       await admitLibraryInQueue()
       if (!recentlyDeleted) throw new Error('Recently Deleted is unavailable')
-      return reefRecovery.reconcile(recentlyDeleted.recoveryItems, async () => {
+      const record = await read()
+      return { record, ...await reefRecovery.reconcile(record, recentlyDeleted.recoveryItems, async () => {
+        // One drawing that can't be read marks only itself (#248). The reef and its other places stay readable.
         const drawings: SavedPracticeSession[] = []
+        let unreadable = false
         for (const id of await listSessionIdsInQueue()) {
-          const drawing = await readRecordRawInQueue(id, true)
+          const drawing = await readRecordRawInQueue(id, true).catch((error: unknown) => {
+            if (!isRecordReadError(error)) throw error
+            unreadable = true
+            return null
+          })
           if (drawing) drawings.push(drawing)
         }
-        return drawings
-      })
+        return { drawings, unreadable }
+      }) }
     },
     admitLibraryInQueue,
     /** Throws while unfinished library work may still change this drawing. In-queue only. */

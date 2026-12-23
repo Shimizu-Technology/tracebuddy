@@ -7,7 +7,7 @@ import Animated, { ReduceMotion, useAnimatedStyle, useSharedValue, withTiming } 
 import { theme } from './theme'
 import { useReduceMotion } from './useReduceMotion'
 
-export type PressTargetProps = Pick<PressableProps, 'accessibilityLabel' | 'accessibilityHint' | 'disabled' | 'onPress' | 'onLongPress' | 'delayLongPress' | 'onAccessibilityAction' | 'accessibilityActions' | 'testID'> & {
+export type PressTargetProps = Pick<PressableProps, 'accessibilityLabel' | 'accessibilityHint' | 'disabled' | 'onPress' | 'onLongPress' | 'delayLongPress' | 'onAccessibilityAction' | 'onAccessibilityTap' | 'accessibilityActions' | 'testID'> & {
   children: ReactNode
   haptic?: boolean
   selected?: boolean
