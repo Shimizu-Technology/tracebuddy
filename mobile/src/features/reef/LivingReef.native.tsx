@@ -25,7 +25,7 @@ import { usePostcardPixels } from './usePostcardPixels'
 
 const water = Skia.RuntimeEffect.Make(waterShader)!
 const bending = Skia.RuntimeEffect.Make(bendShader)!
-const smooth = { filter: FilterMode.Linear, mipmap: MipmapMode.Linear }
+const smooth = { filter: FilterMode.Linear, mipmap: MipmapMode.None }
 /** A small drawing grows to be seen, but a dot stays a dot. */
 const mostGrowth = 2.2
 
