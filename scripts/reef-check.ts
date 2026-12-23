@@ -4413,6 +4413,14 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       assert.equal(after.paper?.postcards[1]?.id, A.id)
       assert.ok(await relaunched.scene.changeReefPostcard(after, 1, { kind: 'remove', id: A.id }, current), 'the next postcard save lands too')
       assert.deepEqual(JSON.parse(relaunched.device.nativeWrites.at(-1)!).slots[0].snapshot, stored, 'still exactly as stored')
+      // The first record is checked too. A save whose own record leaves the fish out still writes the reef as it was first.
+      const replacing = nativeEnv({ kv: new Map([[reefSceneKey, setting]]), files: new Map([[postcardPath(A.id), postcardBytes(A.id)]]) })
+      const outcome = await replacing.native.writeLocalSettingInQueue(reefSceneKey,
+        JSON.stringify({ version: 5, slots: [null, null], paper: { postcards: [null, null], recovery: [A] } }), current).catch((error: unknown) => error)
+      const replaced = boot(nativeEnv({ kv: new Map(replacing.kv), files: new Map(replacing.files) }))
+      assert.ok(!replaced.scene.postcardsLocked(await replaced.scene.readReefScene()), 'a save that replaces the fish locks nothing')
+      assert.equal(outcome, true, 'and it lands')
+      assert.deepEqual(JSON.parse(replacing.nativeWrites[0]).slots[0].snapshot, stored, 'its first record holds the fish exactly as stored')
       // A snapshot made from a drawing has no stored form, so it is checked at the size it is written.
       assert.throws(() => reefSnapshot.newReefSnapshot(stored), reefSnapshot.ReefSnapshotTooLargeError, 'a new snapshot written past the limit is too large to join')
       assert.ok(reefSnapshot.readReefSnapshot(stored), 'while the stored one still reads')
@@ -4438,6 +4446,9 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       }
       const pointed = nativeEnv({ kv: new Map([[reefSceneKey, postcardScenePointer]]), files: new Map([[postcardFile, empty]]) })
       await refused(pointed, oversize, 'the file in force')
+      // A vector-only record bound for the file is read back strictly there, so a place its setting reader would leave empty
+      // is refused, not published.
+      await refused(pointed, JSON.stringify({ version: 2, slots: [{ ...fishSource('kept'), revision: 'not-a-revision' }, null] }), 'the file in force, a vector-only record')
       assert.ok(await pointed.native.writeLocalSettingInQueue(reefSceneKey, empty, current), 'the file in force: the next save lands')
       const migrating = nativeEnv({ kv: new Map([[reefSceneKey, '{"version":2,"slots":[null,null]}']]) })
       await refused(migrating, oversize, 'a migration')
