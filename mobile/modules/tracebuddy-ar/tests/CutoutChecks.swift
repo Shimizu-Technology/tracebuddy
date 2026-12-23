@@ -16,13 +16,23 @@ enum CutoutChecks {
       CutoutTouchUpChecks.edits()
     case "paper":
       try checkPaper()
+    case "lighting":
+      checkLighting()
+    case "art":
+      CutoutIlluminationChecks.artPreservation()
+    case "stocks":
+      checkStocks()
     case "captures":
-      checkCaptures()
+      checkLighting()
+      CutoutIlluminationChecks.artPreservation()
+      checkStocks()
     case nil:
       try checkPaper()
-      checkCaptures()
+      checkLighting()
+      CutoutIlluminationChecks.artPreservation()
+      checkStocks()
     default:
-      check(false, "expected the paper or captures suite")
+      check(false, "expected paper, lighting, art, stocks, or captures")
     }
   }
 
@@ -111,12 +121,16 @@ enum CutoutChecks {
     print("Cutout pixels, metadata, backup staging and revocation checks passed")
   }
 
-  private static func checkCaptures() {
+  private static func checkLighting() {
     CutoutEdgePaperChecks.run()
     CutoutIlluminationChecks.run()
+    print("Cutout lighting and ruling checks passed")
+  }
+
+  private static func checkStocks() {
     CutoutSafetyChecks.run()
     CutoutWarmStockChecks.run()
-    print("Cutout lighting, ruling, warm stocks and input-safety checks passed")
+    print("Cutout warm stocks and input-safety checks passed")
   }
 
   static func sheet(_ ground: (Int, Int) -> Int, _ ink: (Int, Int) -> (Int, Int, Int)) -> TraceBuddyPaperPixels {
