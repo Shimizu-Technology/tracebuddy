@@ -14,7 +14,8 @@ export function hasReefMarks(drawing: Pick<SavedPracticeSession, 'strokes'>, has
   return hasChildInk(drawing.strokes) && hasCoverage(drawing.strokes)
 }
 
-export type ReefAppearance = ReefSnapshot & { needsPreview: boolean }
+/** `pictureId`: the saved picture under the drawing. It only decides how the drawing moves, and is never shown or stored. */
+export type ReefAppearance = ReefSnapshot & { needsPreview: boolean; pictureId?: string }
 
 type ReadLine = (line: PictureLine) => Promise<string | undefined>
 
@@ -41,9 +42,9 @@ export async function reefAppearance(drawing: SavedPracticeSession, hasCoverage:
 
   return {
     document: { strokes, stickers, guideOpacity, guideHidden, stamp },
-    guideSvg, guideRef,
-    needsPreview: source.kind === 'upload' || Boolean(paperPhoto) || stickers.length !== drawing.stickers.length
-      || (showsGuide && Boolean(source.drawingSvg) && guideSvg === undefined),
+    guideSvg, guideRef, pictureId: source.drawingId,
+    // The outline never shows in the reef (#261), so one that can't be read is no reason to ask first.
+    needsPreview: source.kind === 'upload' || Boolean(paperPhoto) || stickers.length !== drawing.stickers.length,
   }
 }
 
@@ -78,14 +79,15 @@ export async function appearanceForSnapshot(snapshot: ReefSnapshot, readLine: Re
 }
 
 export function reefLayout(width: number, height: number, fontScale: number) {
-  const contentWidth = Math.max(1, Math.min(760, width - 2 * theme.space.lg))
-  const sceneHeight = Math.min(contentWidth * 0.86, 460, Math.max(150, height * 0.62))
+  const contentWidth = Math.max(1, Math.min(960, width - 2 * theme.space.lg))
+  const sceneHeight = Math.min(contentWidth * 0.95, 640, Math.max(150, height * 0.62))
   return {
     contentWidth,
     sceneHeight,
-    artworkSide: Math.min(sceneHeight * 0.92, contentWidth * 0.68),
+    /** The longest side of a drawing while it swims, and while it waits in its bubble. */
+    swimmerSide: Math.min(sceneHeight * 0.4, contentWidth * 0.34),
+    previewSide: Math.min(sceneHeight * 0.66, contentWidth * 0.6),
     friendSide: Math.min(sceneHeight * 0.71, contentWidth * 0.39),
-    greetDistance: Math.min(contentWidth * 0.10, sceneHeight * 0.26),
     stackedHeader: fontScale >= theme.layout.stackedHeaderFontScale,
   }
 }

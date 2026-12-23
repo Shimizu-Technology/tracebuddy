@@ -84,6 +84,10 @@ export function newReefSnapshot(value: unknown): ReefSnapshot {
   return snapshot
 }
 
-export function sameSnapshot(left: ReefSnapshot, right: ReefSnapshot) {
-  return left.guideSvg === right.guideSvg && JSON.stringify(left.document) === JSON.stringify(right.document)
+/**
+ * Whether two snapshots look the same in the reef. The outline is stored but never shown (#261), so hiding or fading it is
+ * not a change to offer a child.
+ */
+export function sameSnapshot({ document: left }: ReefSnapshot, { document: right }: ReefSnapshot) {
+  return JSON.stringify([left.strokes, left.stickers, left.stamp]) === JSON.stringify([right.strokes, right.stickers, right.stamp])
 }

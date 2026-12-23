@@ -1,4 +1,4 @@
-import Svg, { Circle, Ellipse, G, Path, Rect } from 'react-native-svg'
+import Svg, { Circle, Ellipse, G, Path, Rect, SvgXml } from 'react-native-svg'
 
 import { theme } from '../../ui/theme'
 
@@ -25,22 +25,17 @@ export function ReefWater() {
   )
 }
 
+/** Drawn once: the gallery tile shows it still, and it swims in the reef itself (#261). */
+export const turtleArt = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 84"><g stroke="${ink}" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">`
+  + `<path d="M25 48q-12 3-18-5 3 13 18 12m34-6q15 5 20 17 6 10-3 9-11 0-22-14" fill="${mint}"/>`
+  + `<path d="M77 38q1-18 15-19c15-2 23 10 20 20-2 8-9 13-21 13l-17 1" fill="${mint}"/>`
+  + `<path d="M21 50q2-23 28-26 24-3 34 20 5 17-29 22-31 4-33-16Z" fill="${butter}"/>`
+  + `<path d="M22 48q16 2 25-23m-10 19q11 12 31 16M57 25q-1 17 16 27" fill="none" opacity="0.53"/>`
+  + `<path d="M40 57q-10 10-5 22c3 7 13-1 17-12l3-6" fill="${mint}"/><path d="M104 40q4 1 7-2" fill="none"/></g>`
+  + `<circle cx="101" cy="31" r="2.4" fill="${ink}"/><circle cx="97" cy="39" r="3" fill="${coral}" opacity="0.62"/></svg>`
+
 export function ReefTurtle({ width, height }: { width: number; height: number }) {
-  return (
-    <Svg width={width} height={height} viewBox="0 0 120 84">
-      <G stroke={ink} strokeWidth={2.5} strokeLinecap="round" strokeLinejoin="round">
-        <Path d="M25 48q-12 3-18-5 3 13 18 12m34-6q15 5 20 17 6 10-3 9-11 0-22-14"
-          fill={mint} />
-        <Path d="M77 38q1-18 15-19c15-2 23 10 20 20-2 8-9 13-21 13l-17 1" fill={mint} />
-        <Path d="M21 50q2-23 28-26 24-3 34 20 5 17-29 22-31 4-33-16Z" fill={butter} />
-        <Path d="M22 48q16 2 25-23m-10 19q11 12 31 16M57 25q-1 17 16 27" fill="none" opacity={0.53} />
-        <Path d="M40 57q-10 10-5 22c3 7 13-1 17-12l3-6" fill={mint} />
-        <Path d="M104 40q4 1 7-2" fill="none" />
-      </G>
-      <Circle cx={101} cy={31} r={2.4} fill={ink} />
-      <Circle cx={97} cy={39} r={3} fill={coral} opacity={0.62} />
-    </Svg>
-  )
+  return <SvgXml xml={turtleArt} width={width} height={height} />
 }
 
 export function ReefFishPrompt() {

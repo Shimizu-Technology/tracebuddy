@@ -1,5 +1,5 @@
 import { router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AccessibilityInfo, ActivityIndicator, AppState, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
 
@@ -27,10 +27,11 @@ import type { PaperGesture } from './paperReviewModel'
 import { PostcardArtwork } from './PostcardArtwork'
 import { ReefAdultAction } from './ReefAdultAction'
 import { PaperHold } from './PaperHold'
-import { ReefArtwork, SwimmingArtwork, SwimmingDrawing } from './ReefArtwork'
-import { ReefFishPrompt, ReefRipple, ReefRock, ReefTurtle, ReefWater } from './ReefIllustration'
+import { LivingReef } from './LivingReef'
+import { ReefFishPrompt, ReefRipple } from './ReefIllustration'
 import { appearanceForSnapshot, prepareReefAppearance, reefLayout } from './reefModel'
 import type { PreparedReefAppearance, ReefAppearance } from './reefModel'
+import type { ReefResident } from './reefResident'
 import { takeReefOffer } from './reefVisit'
 import type { ReefVisitSource } from './reefVisit'
 
@@ -215,7 +216,7 @@ export default function ReefScreen() {
         const revision = drawing && reefSource(drawing, friend.sessionId)
         const unchanged = revision && matchesReefSource(friend, revision)
         if (friend.snapshot) {
-          drawings[slot] = await appearanceForSnapshot(friend.snapshot, readOfflinePictureLine)
+          drawings[slot] = { ...await appearanceForSnapshot(friend.snapshot, readOfflinePictureLine), pictureId: drawing?.source.drawingId }
         } else if (drawing && unchanged) {
           const prepared = await appearanceOf(drawing)
           if (prepared.kind === 'ready') {
@@ -368,6 +369,15 @@ export default function ReefScreen() {
   }, [navigation, proposal])
 
   const full = view.kind === 'scene' && view.occupied.every(Boolean)
+  // Screen drawings and approved cutouts swim. A still postcard is a page, so it stays where it is.
+  const residents = useMemo(() => view.kind !== 'scene' ? [] : reefSlotIndexes.flatMap((slot): ReefResident[] => {
+    const card = view.cards?.[slot]
+    const appearance = view.drawings[slot]
+    const entrance = view.entrance === slot
+    if (card) return card.kind === 'cutout' && reefCutoutEnabled && !postcardBlocked(card, reefPaperEnabled) ? [{ kind: 'cutout', slot, card, entrance }] : []
+    return appearance ? [{ kind: 'drawing', slot, appearance, entrance }] : []
+  }), [view])
+  const proposed = useMemo((): ReefResident[] => proposal ? [{ kind: 'drawing', slot: 0, appearance: proposal.appearance, entrance: false }] : [], [proposal])
   const retry = () => setAttempt(attempt + 1)
   const acting = actedOn === view
   const once = (run: () => void) => {
@@ -443,37 +453,19 @@ export default function ReefScreen() {
             <>
               <View style={[styles.scene, { height: layout.sceneHeight }]}
                 accessible={!hasDrawing} accessibilityLabel={hasDrawing ? undefined : 'A turtle in the reef'}>
-                <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={StyleSheet.absoluteFill}>
-                  <ReefWater />
-                  <View style={hasDrawing ? styles.turtleCorner : styles.turtleEmpty}>
-                    {hasDrawing ? <ReefTurtle width={78} height={55} /> : <ReefTurtle width={154} height={108} />}
-                  </View>
+                <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={StyleSheet.absoluteFill}>
+                  <LivingReef width={layout.contentWidth} height={layout.sceneHeight} side={layout.swimmerSide} residents={residents}
+                    greet={greet && !proposal ? reefSlotIndexes.find((slot) => !view.occupied[slot]) : undefined} />
                 </View>
                 {hasDrawing && reefSlotIndexes.map((slot) => {
-                  const appearance = view.drawings[slot]
                   const card = view.cards?.[slot]
-                  const onRock = slot === 1
+                  const swims = residents.some((resident) => resident.slot === slot)
                   return (
-                    <View key={slot} style={[styles.slot, onRock && styles.rockSlot]}>
-                      {onRock && (
-                        <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={styles.rock}>
-                          <ReefRock />
-                        </View>
-                      )}
-                      {card?.kind === 'cutout' && reefCutoutEnabled && !postcardBlocked(card, reefPaperEnabled) ? (
-                        <SwimmingArtwork side={layout.friendSide} distance={layout.greetDistance} entrance={view.entrance === slot}
-                          onRock={onRock} greet={!view.proposal && greet && !view.occupied[1 - slot]} wobble>
-                          <PostcardArtwork card={card} side={layout.friendSide} />
-                        </SwimmingArtwork>
-                      ) : card ? <PostcardArtwork card={card} side={layout.friendSide} /> : appearance ? (
-                        <View accessible accessibilityLabel={artworkLabels[slot]}>
-                          <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-                            <SwimmingDrawing appearance={appearance} side={layout.friendSide} distance={layout.greetDistance}
-                              entrance={view.entrance === slot} onRock={onRock}
-                              greet={!view.proposal && ((greet && !view.occupied[1 - slot]) || (!onRock && view.entrance === 1))} />
-                          </View>
-                        </View>
-                      ) : !view.proposal && (
+                    <View key={slot} pointerEvents="box-none" style={styles.slot}>
+                      {swims ? (
+                        <View pointerEvents="none" style={styles.swimmer} accessible accessibilityRole="image"
+                          accessibilityLabel={card ? 'Paper drawing cutout' : artworkLabels[slot]} />
+                      ) : card ? <PostcardArtwork card={card} side={layout.friendSide} /> : !proposal && (
                         <Pressable accessibilityRole="button" accessibilityLabel="Tap the ripple"
                           accessibilityHint="Shows the Draw a friend button" accessibilityState={{ expanded: greet }}
                           style={styles.ripple} onPress={() => setGreet(true)}>
@@ -497,7 +489,7 @@ export default function ReefScreen() {
                       : proposal.action.kind === 'update' ? updateQuestion : 'See what will swim'}
                   </Text>
                   <View style={[styles.scene, { height: layout.sceneHeight }]} accessible accessibilityLabel="Preview of your drawing">
-                    <ReefArtwork appearance={proposal.appearance} side={layout.artworkSide} />
+                    <LivingReef width={layout.contentWidth} height={layout.sceneHeight} side={layout.previewSide} residents={proposed} preview />
                   </View>
                   {proposal.action.kind === 'swap' ? reefSlotIndexes.map((slot) => (
                     slotPostcard({ slots: proposal.expected, paper: proposal.paper }, slot) ? <ReefAdultAction key={slot}
@@ -552,11 +544,9 @@ const styles = StyleSheet.create({
   content: { alignSelf: 'center', gap: theme.space.md },
   scene: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', borderRadius: theme.radius.tile, backgroundColor: theme.pastels.sky },
   slot: { flex: 1, height: '100%', alignItems: 'center', justifyContent: 'center' },
-  rockSlot: { justifyContent: 'flex-end', paddingBottom: 24 },
-  rock: { position: 'absolute', width: '82%', bottom: 4 },
+  // Where VoiceOver finds a drawing that swims all over.
+  swimmer: { width: '80%', height: '70%' },
   ripple: { minHeight: theme.target.child, minWidth: theme.target.child, alignItems: 'center', justifyContent: 'center' },
-  turtleEmpty: { position: 'absolute', left: '50%', top: '50%', transform: [{ translateX: -77 }, { translateY: -54 }] },
-  turtleCorner: { position: 'absolute', left: theme.space.md, bottom: theme.space.md },
   state: { gap: theme.space.md, alignItems: 'center', padding: theme.space.lg },
   center: { textAlign: 'center' },
 })

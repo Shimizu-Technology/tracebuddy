@@ -1,0 +1,33 @@
+import { catalogPictures } from '../../data/catalog'
+import type { PictureCategory } from '../../data/catalog'
+
+/**
+ * How a drawing moves. `swim` bends hard from the tail, `paddle` bends a little and bobs, and both turn to face where they
+ * go. `float` never turns around, so a name, a letter, a map or a drawing we know nothing about is never shown mirrored.
+ * `pulse` is a float that pushes itself up like a jellyfish.
+ */
+export type CreatureMotion = 'swim' | 'paddle' | 'float' | 'pulse'
+/** `facing`: which side of the picture the head is on, 1 for right and -1 for left. */
+export type Creature = { motion: CreatureMotion; facing: 1 | -1 }
+
+const swimmers = new Set(['clownfish', 'dolphin', 'fish', 'mermaid', 'narwhal', 'pufferfish', 'sea-turtle', 'seal', 'shark', 'shrimp', 'stingray', 'whale'])
+const pulsers = new Set(['jellyfish', 'octopus'])
+const paddleCategories = new Set<PictureCategory>(['animals', 'bugs', 'ocean', 'dinosaurs', 'go'])
+const paddlers = new Set(['dragon', 'fairy', 'pegasus', 'phoenix', 'unicorn', 'reindeer'])
+// Pictures in those categories with words, lights or no front, which look wrong or odd turned around.
+const floaters = new Set(['ambulance', 'fire-truck', 'hot-air-balloon', 'police-car', 'sea-star', 'seashell'])
+const facesLeft = new Set(['whale'])
+
+const unknown: Creature = { motion: 'float', facing: 1 }
+
+/** `drawingId`: the saved picture the child drew over, such as `tb2-simple-fish`. */
+export function creatureFor(drawingId: string | undefined): Creature {
+  const id = /^tb2-(?:simple|detailed)-(.+)$/.exec(drawingId ?? '')?.[1]
+  if (!id) return unknown
+  const category = (catalogPictures('simple').find((picture) => picture.id === id)
+    ?? catalogPictures('detailed').find((picture) => picture.id === id))?.category
+  if (!category || floaters.has(id)) return unknown
+  const motion = swimmers.has(id) ? 'swim' : pulsers.has(id) ? 'pulse'
+    : paddlers.has(id) || paddleCategories.has(category) ? 'paddle' : 'float'
+  return { motion, facing: facesLeft.has(id) ? -1 : 1 }
+}
