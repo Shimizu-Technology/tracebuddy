@@ -1446,7 +1446,7 @@ for (const { width, height, moving } of reviewCases) {
   assert.equal((view.match(/on(ReviewState|ImageFrame)\(/g) ?? []).length, 2)
   assert.match(view, /override func didMoveToWindow\(\) \{\s*super\.didMoveToWindow\(\)\s*refresh\(\)/, 'leaving the window reports and hides its part')
   assert.match(view, /func setRevision\(_ value: Int\) \{ guard revision != value else \{ return \}; revision = value; refresh\(\) \}/)
-  assert.match(read(`${ios}TraceBuddyPaperRequestLedger.swift`), /TraceBuddyPaperBridge\.viewState\(id: id, part: name, revision: revision, state: state, preview: preview,\s*result: name == "cutout" \? result : nil\)/)
+  assert.match(read(`${ios}TraceBuddyPaperRequestLedger.swift`), /TraceBuddyPaperBridge\.viewState\(id: id, part: name, revision: revision, state: state, preview: preview,\s*result: name == "cutout" \? result : nil, editable: editable\)/)
   assert.match(read(`${ios}TraceBuddyPaperReviewStore.swift`), /core\.present\(ObjectIdentifier\(view\), id: id, part: part, revision: revision, result: result, visible: visible\)/)
   // The still: uncompressed, copied into an owned bitmap and zeroed, never encoded or handed to Snap's file writer.
   const coordinator = read(`${ios}TraceBuddyCameraCoordinator.swift`)

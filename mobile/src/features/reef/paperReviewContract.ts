@@ -74,22 +74,26 @@ const viewParts: readonly PaperViewPart[] = ['frame', 'page', 'top', 'right', 'b
  * One review part's state for one crop revision. `preview` names the preview version it drew, present only (and
  * then required) while a page or edge is drawn.
  */
-export type PaperViewReport = { requestId: string; part: PaperViewPart; revision: number; state: PaperViewState; preview?: string; resultRevision?: number }
+export type PaperViewReport = { requestId: string; part: PaperViewPart; revision: number; state: PaperViewState; preview?: string; resultRevision?: number; editable?: boolean }
 
 export function readViewState(event: unknown): PaperViewReport | null {
   const value = viewEvent(event)
   const showsPreview = typeof value === 'object' && value !== null && 'preview' in value
   const isCutout = typeof value === 'object' && value !== null && 'part' in value && value.part === 'cutout'
+  const hasEditable = typeof value === 'object' && value !== null && 'editable' in value
   if (!exactKeys(value, ['requestId', 'part', 'revision', 'state', ...(showsPreview ? ['preview'] : []),
-    ...(isCutout ? ['resultRevision'] : [])])) return null
+    ...(isCutout ? ['resultRevision'] : []), ...(hasEditable ? ['editable'] : [])])) return null
   const requestId = readRequestId(value.requestId)
   const part = viewParts.includes(value.part as PaperViewPart) ? value.part as PaperViewPart : null
   const state = viewStates.includes(value.state as PaperViewState) ? value.state as PaperViewState : null
-  const { revision, resultRevision } = value
+  const { revision, resultRevision, editable } = value
   if (!requestId || !part || !state || !finite(revision) || !Number.isInteger(revision) || revision < 0
     || (isCutout && (!finite(resultRevision) || !Number.isSafeInteger(resultRevision) || resultRevision < 0))
+    || (hasEditable && (!isCutout || typeof editable !== 'boolean'
+      || (state !== 'showing' && state !== 'empty' && state !== 'failed' && state !== 'excessive')))
     || ((state === 'empty' || state === 'excessive') && !isCutout)) return null
-  const report = { requestId, part, revision, state, ...(isCutout && { resultRevision: resultRevision as number }) }
+  const report = { requestId, part, revision, state, ...(isCutout && { resultRevision: resultRevision as number }),
+    ...(typeof editable === 'boolean' && { editable }) }
   if (!showsPreview) return part !== 'frame' && state === 'showing' ? null : report
   const preview = readRequestId(value.preview)
   return preview && state === 'showing' && part !== 'frame' ? { ...report, preview } : null

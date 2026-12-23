@@ -134,7 +134,7 @@ export function CutoutTouchUpPreview({ state, flow, width, height, onReviewState
         <Button label="Done touching up" target="adult" disabled={touchUp.pending || state.resultIssue === 'failed'} onPress={() => flow?.finishTouchUp()} />
       </View>
       <Button label="Cancel touch-up" target="adult" variant="quiet" disabled={touchUp.pending} onPress={() => flow?.finishTouchUp(true)} />
-    </> : (state.resultPreview || state.resultIssue === 'empty') && !touchUp.pending && (
+    </> : state.resultEditable && (state.resultPreview || state.resultIssue === 'empty') && !touchUp.pending && (
       <Button label="Touch up cutout" target="adult" variant="secondary" disabled={state.saving} onPress={() => {
         setOriginal(false)
         setRegion(0)

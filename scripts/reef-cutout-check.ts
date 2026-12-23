@@ -30,6 +30,9 @@ const title = (name: string) => console.log(`PASS: ${name}`)
   const result = { requestId: id, revision: 1, part: 'cutout', resultRevision: 1, state: 'showing', preview: firstCutout }
   assert.deepEqual(readImageFrame({ ...frame, target: 47 }), frame, 'Fabric view tag does not block crop handles')
   assert.deepEqual(readViewState({ ...result, target: 48 }), result, 'Fabric view tag does not block result approval')
+  assert.deepEqual(readViewState({ ...result, editable: false }), { ...result, editable: false })
+  assert.equal(readViewState({ ...result, editable: 'false' }), null, 'editability must be a boolean')
+  assert.equal(readViewState({ requestId: id, revision: 1, part: 'page', state: 'showing', preview: page, editable: true }), null)
   assert.equal(readImageFrame({ ...frame, target: 'file:///tmp/photo.png' }), null)
   assert.equal(readViewState({ ...result, target: 48, pixels: 'untrusted' }), null)
   title('Fabric metadata is accepted without widening the native data contract')
@@ -193,7 +196,7 @@ async function approved(cutoutEnabled = true, options: Partial<PaperReviewPort> 
   assert.equal(inspected, 1, 'flag off does not check the lighting')
   assert.equal(off.flow.openTouchUp(), false)
   const shown = (resultRevision: number, preview = secondCutout) => flow.previewReport({
-    requestId: id, revision: 1, part: 'cutout', resultRevision, state: 'showing', preview,
+    requestId: id, revision: 1, part: 'cutout', resultRevision, state: 'showing', preview, editable: true,
   })
   const draft = () => {
     const state = flow.state
@@ -266,7 +269,7 @@ async function approved(cutoutEnabled = true, options: Partial<PaperReviewPort> 
   for (const action of ['retake', 'cancel'] as const) {
     const run = await approved(true, port)
     run.flow.chooseResult('cutout')
-    run.flow.previewReport({ requestId: id, revision: 1, part: 'cutout', resultRevision: 1, state: 'empty' })
+    run.flow.previewReport({ requestId: id, revision: 1, part: 'cutout', resultRevision: 1, state: 'empty', editable: true })
     assert.equal(run.flow.openTouchUp(), true, 'stray marks can be recovered from an empty extraction')
     assert.equal(run.flow.editCutoutRegion(40, 1), true)
     run.flow[action]()
@@ -285,7 +288,7 @@ async function approved(cutoutEnabled = true, options: Partial<PaperReviewPort> 
     editCutout: async (_id, _crop, _prev, _next, edits) => { requests.push(edits); return !refuse },
   })
   const report = (resultRevision: number, state: 'showing' | 'failed' = 'showing') => flow.previewReport({
-    requestId: id, revision: 1, part: 'cutout', resultRevision, state,
+    requestId: id, revision: 1, part: 'cutout', resultRevision, state, editable: true,
     ...(state === 'showing' && { preview: firstCutout }),
   })
   const draft = () => {
@@ -327,9 +330,39 @@ async function approved(cutoutEnabled = true, options: Partial<PaperReviewPort> 
 }
 
 {
+  for (const editable of [false, true]) {
+    let edits = 0
+    let saved: string | undefined
+    const { flow } = await approved(true, { editCutout: async () => { edits += 1; return false } })
+    flow.chooseDestination(async (_id, _revision, preview) => { saved = preview; return true })
+    flow.chooseResult('cutout')
+    flow.previewReport({ requestId: id, revision: 1, part: 'cutout', resultRevision: 1, state: 'showing', preview: firstCutout, editable })
+    assert.equal(flow.openTouchUp(), editable, 'a cutout is editable only when native says it has the matte')
+    if (editable) {
+      assert.equal(flow.editCutoutRegion(0, 1), true)
+      await tick()
+      assert.equal(flow.state.step === 'approved' && flow.state.resultPreview, firstCutout, 'a refusal preserves the drawn version')
+      assert.equal(flow.finishTouchUp(true), true, 'Cancel closes over the unchanged preview')
+    } else {
+      assert.equal(flow.editCutoutRegion(0, 1), false)
+    }
+    assert.equal(edits, Number(editable), 'Cancel sends no replacement for an unchanged draft')
+    assert.equal(flow.confirmResult(activate), true)
+    const state = flow.state
+    assert.equal(state.step, 'approved')
+    const question = state.recheck!.question
+    flow.answerRecheck(question.id, question.answer)
+    await tick()
+    assert.equal(saved, firstCutout, 'the original cutout remains available for exact-preview approval')
+  }
+  title('a no-matte cutout and a refused edit keep the original preview usable')
+}
+
+{
   const { flow } = await approved(true, { editCutout: async () => true })
   flow.chooseResult('cutout')
-  flow.previewReport({ requestId: id, revision: 1, part: 'cutout', resultRevision: 1, state: 'showing', preview: firstCutout })
+  const drawable = { requestId: id, revision: 1, part: 'cutout', resultRevision: 1, state: 'showing', preview: firstCutout } as const
+  flow.previewReport({ ...drawable, editable: false })
   const runtime = createHookRuntime()
   const jsx = (type: string, props: Record<string, unknown>) => ({ type, props })
   const { CutoutTouchUpPreview } = loadHookModule<typeof import('../mobile/src/features/reef/CutoutTouchUpPreview.tsx')>(
@@ -365,20 +398,22 @@ async function approved(cutoutEnabled = true, options: Partial<PaperReviewPort> 
     assert.equal(field.props.accessibilityRole, 'adjustable')
     ;(field.props.onAccessibilityAction as (event: unknown) => void)({ nativeEvent: { actionName: 'increment' } })
   }
+  assert.equal(control('Touch up cutout'), undefined, 'a drawable cutout without a matte has no touch-up button')
+  flow.previewReport({ ...drawable, editable: true })
   press('Touch up cutout')
   adjust('Region row, top to bottom')
   assert.deepEqual(control('Region row, top to bottom')?.props.accessibilityValue, { text: 'Row 2 of 12' })
   adjust('Region column, left to right')
   press('Keep region')
   assert.equal(flow.state.step === 'approved' && flow.state.touchUp.regions[13], 1)
-  flow.previewReport({ requestId: id, revision: 1, part: 'cutout', resultRevision: 2, state: 'showing', preview: secondCutout })
+  flow.previewReport({ requestId: id, revision: 1, part: 'cutout', resultRevision: 2, state: 'showing', preview: secondCutout, editable: true })
   const view = find(render(), ({ type }) => type === 'PaperReviewView')!
   ;(view.props.onImageFrame as (event: unknown) => void)({ nativeEvent: { requestId: id, x: 45, y: 0, width: 240, height: 350, target: 1 } })
   const tap = find(render(), ({ type }) => type === 'Pressable')!
   ;(tap.props.onPress as (event: unknown) => void)({ nativeEvent: { locationX: 239, locationY: 349 } })
   press('Remove region')
   assert.equal(flow.state.step === 'approved' && flow.state.touchUp.regions[143], 2)
-  flow.previewReport({ requestId: id, revision: 1, part: 'cutout', resultRevision: 3, state: 'showing', preview: secondCutout })
+  flow.previewReport({ requestId: id, revision: 1, part: 'cutout', resultRevision: 3, state: 'showing', preview: secondCutout, editable: true })
   press('Smaller area')
   assert.match(String((control('Region row, top to bottom')?.props.accessibilityValue as { text: string }).text), /of 36$/)
   const zoomedTap = find(render(), ({ type }) => type === 'Pressable')!

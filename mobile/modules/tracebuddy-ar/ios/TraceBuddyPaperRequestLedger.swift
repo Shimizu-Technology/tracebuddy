@@ -424,9 +424,9 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
   /// size; it says nothing about scrolling or clipping by the views around it. A page or edge of a revision with no preview yet
   /// starts its crop (returned in `crop`) and waits.
   mutating func present(_ viewer: ObjectIdentifier, id: String, part name: String, revision: Int, result: Int = 0, visible: Bool) -> TraceBuddyPaperPresentation<Frame> {
-    func shown(_ state: String, _ pixels: Frame? = nil, preview: String? = nil, crop: TraceBuddyPaperCropJob<Frame>? = nil, cutoutOrigin: CGPoint? = nil, cutoutPage: Frame? = nil) -> TraceBuddyPaperPresentation<Frame> {
+    func shown(_ state: String, _ pixels: Frame? = nil, preview: String? = nil, crop: TraceBuddyPaperCropJob<Frame>? = nil, cutoutOrigin: CGPoint? = nil, cutoutPage: Frame? = nil, editable: Bool? = nil) -> TraceBuddyPaperPresentation<Frame> {
       let report = id.isEmpty ? nil : TraceBuddyPaperBridge.viewState(id: id, part: name, revision: revision, state: state, preview: preview,
-                                                                   result: name == "cutout" ? result : nil)
+                                                                   result: name == "cutout" ? result : nil, editable: editable)
       return TraceBuddyPaperPresentation(pixels: pixels, state: state, preview: preview, report: report, crop: crop, cutoutOrigin: cutoutOrigin, cutoutPage: cutoutPage)
     }
     guard let part = TraceBuddyPaperPart(rawValue: name) else {
@@ -444,9 +444,10 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
       hide(viewer)
       guard confirmed(id) == revision, result == resultRevision, let cutout else { return shown("waiting") }
       guard let version = cutout.version else { return shown("waiting") }
-      guard let pixels = cutout.pixels else { return shown(cutout.issue.rawValue, cutoutPage: preview?.pixels) }
+      let editable = cutout.recovery != nil && cutout.issue != .tooMuch
+      guard let pixels = cutout.pixels else { return shown(cutout.issue.rawValue, cutoutPage: preview?.pixels, editable: editable) }
       self.cutout?.viewer = viewer
-      return shown("showing", pixels, preview: version, cutoutOrigin: cutout.origin, cutoutPage: preview?.pixels)
+      return shown("showing", pixels, preview: version, cutoutOrigin: cutout.origin, cutoutPage: preview?.pixels, editable: editable)
     }
     if part == .postcard && (confirmed(id) != revision || cutout != nil) { hide(viewer); return shown("missing") }
     if let current = preview, current.id == id, current.revision == revision {
@@ -532,7 +533,7 @@ struct TraceBuddyPaperVault<Frame: TraceBuddyWipeable> {
 
   mutating func editCutout(_ id: String, revision: Int, previous: Int, result: Int) -> TraceBuddyCutoutEditJob<Frame>? {
     guard appActive, confirmed(id) == revision, let page = preview?.pixels, let current = cutout,
-          let recovery = current.recovery, current.version != nil, previous == resultRevision,
+          let recovery = current.recovery, current.issue != .tooMuch, current.version != nil, previous == resultRevision,
           result > previous else { return nil }
     let ticket = TraceBuddyPaperCropTicket<Frame>()
     current.ticket.cancel()
@@ -640,10 +641,11 @@ enum TraceBuddyPaperBridge {
   }
 
   /// A part's state for one crop revision. `preview` names the preview version it drew, only while showing.
-  static func viewState(id: String, part: String, revision: Int, state: String, preview: String?, result: Int? = nil) -> [String: Any] {
+  static func viewState(id: String, part: String, revision: Int, state: String, preview: String?, result: Int? = nil, editable: Bool? = nil) -> [String: Any] {
     var payload: [String: Any] = ["requestId": id, "part": part, "revision": revision, "state": state]
     if let preview { payload["preview"] = preview }
     if let result { payload["resultRevision"] = result }
+    if let editable { payload["editable"] = editable }
     return payload
   }
 

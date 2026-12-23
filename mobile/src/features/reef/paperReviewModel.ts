@@ -74,7 +74,7 @@ export type PaperReviewState =
   /** The crop is confirmed. #129 continues from here with the postcard or cutout and its own final confirmation. */
   | (Photo & { step: 'approved'; cropPreview: string; shown: boolean; armed: number; selected: boolean;
       result: PaperResult | null; resultRevision: number; resultPreview: string | null; sensitivity: CutoutSensitivity;
-      resultIssue: 'empty' | 'failed' | 'excessive' | null; touchUp: CutoutTouchUp;
+      resultIssue: 'empty' | 'failed' | 'excessive' | null; resultEditable: boolean; touchUp: CutoutTouchUp;
       recheck: Recheck | null; saving: boolean; failed: false | 'failed' | 'full' | KeptReef })
   | { step: 'ended'; reason: PaperEnd }
 
@@ -341,8 +341,9 @@ export class PaperReviewFlow {
         ? report.preview ?? null : null
       const issue = report.state === 'empty' || report.state === 'failed' || report.state === 'excessive' ? report.state : preview ? null : state.resultIssue
       const finished = preview !== null || report.state === 'empty' || report.state === 'failed' || report.state === 'excessive'
+      const resultEditable = finished ? report.editable === true && issue !== 'excessive' : state.resultEditable
       const pending = state.touchUp.pending && !finished
-      if (preview !== state.resultPreview || issue !== state.resultIssue || pending !== state.touchUp.pending) {
+      if (preview !== state.resultPreview || issue !== state.resultIssue || resultEditable !== state.resultEditable || pending !== state.touchUp.pending) {
         const draft = state.touchUp
         // Keep the checkpoint until native has actually drawn the restored
         // preview (or reported an empty one). A failed restore can be retried.
@@ -350,7 +351,7 @@ export class PaperReviewFlow {
         const touchUp = restored
           ? { ...restored, checkpoint: null, pending: false, restoring: false }
           : { ...draft, pending, restoring: pending && draft.restoring }
-        this.set({ ...state, shown: preview !== null, resultPreview: preview, resultIssue: issue,
+        this.set({ ...state, shown: preview !== null, resultPreview: preview, resultIssue: issue, resultEditable,
           touchUp, recheck: null, armed: ++this.armings })
       }
       return
@@ -450,7 +451,8 @@ export class PaperReviewFlow {
       if (!confirmed) return this.end('failed')
       if (now.preview !== preview) return this.end('failed')
       this.set({ ...photoFields(now), step: 'approved', approvals: { crop: crop.revision, result: null }, cropPreview: preview,
-        result: this.deps.cutoutEnabled ? null : 'postcard', resultRevision: 0, resultPreview: null, sensitivity: 1, resultIssue: null, touchUp: freshCutoutTouchUp(),
+        result: this.deps.cutoutEnabled ? null : 'postcard', resultRevision: 0, resultPreview: null, sensitivity: 1,
+        resultIssue: null, resultEditable: false, touchUp: freshCutoutTouchUp(),
         shown: false, armed: ++this.armings, selected: false, recheck: null, saving: false, failed: false })
     }, () => { if (operation === this.operation) this.end('failed') })
   }
@@ -472,7 +474,7 @@ export class PaperReviewFlow {
     const operation = ++this.operation
     const resultRevision = state.resultRevision + 1
     this.set({ ...state, result, resultRevision, sensitivity: level, resultPreview: null, shown: false,
-      resultIssue: null, touchUp: freshCutoutTouchUp(), recheck: null, armed: ++this.armings, failed: state.selected ? false : state.failed, approvals: { crop: state.crop.revision, result: null } })
+      resultIssue: null, resultEditable: false, touchUp: freshCutoutTouchUp(), recheck: null, armed: ++this.armings, failed: state.selected ? false : state.failed, approvals: { crop: state.crop.revision, result: null } })
     void select(state.requestId, state.crop.revision, state.cropPreview, resultRevision, result === 'cutout' ? level : null)
       .then((accepted) => { if (!accepted && this.operation === operation) this.end('failed') },
         () => { if (this.operation === operation) this.end('failed') })
@@ -482,7 +484,7 @@ export class PaperReviewFlow {
   openTouchUp() {
     const state = this.current
     if (!this.deps.cutoutEnabled || !this.deps.port?.editCutout || state.step !== 'approved'
-      || state.result !== 'cutout' || state.saving || state.touchUp.checkpoint || state.touchUp.pending
+      || state.result !== 'cutout' || !state.resultEditable || state.saving || state.touchUp.checkpoint || state.touchUp.pending
       || (!state.resultPreview && state.resultIssue !== 'empty')) return false
     const { regions, undo } = state.touchUp
     this.set({ ...state, touchUp: { ...state.touchUp, checkpoint: { regions, undo } },
@@ -516,7 +518,8 @@ export class PaperReviewFlow {
   private renderTouchUp(state: PaperReviewState & { step: 'approved' }, next: CutoutTouchUp | null,
                         target = next?.regions) {
     const edit = this.deps.port?.editCutout
-    if (!next || !target || !edit || state.result !== 'cutout' || state.saving || state.touchUp.pending || !state.touchUp.checkpoint) return false
+    if (!next || !target || !edit || state.result !== 'cutout' || !state.resultEditable
+      || state.saving || state.touchUp.pending || !state.touchUp.checkpoint) return false
     const operation = ++this.operation
     const resultRevision = state.resultRevision + 1
     this.set({ ...state, resultRevision, resultPreview: null, shown: false, resultIssue: null,
@@ -525,9 +528,9 @@ export class PaperReviewFlow {
     const failed = () => {
       const now = this.current
       if (operation !== this.operation || now.step !== 'approved' || !now.touchUp.pending) return
-      // A declined command never advanced the vault's revision. Restore the
-      // submitted draft only after acknowledgement, so no failed edit leaks in.
-      this.set({ ...now, resultRevision: state.resultRevision, resultIssue: 'failed',
+      // A refused command never changed the native bitmap or its revision.
+      this.set({ ...now, resultRevision: state.resultRevision, resultIssue: state.resultIssue,
+        resultPreview: state.resultPreview, shown: state.shown,
         touchUp: { ...state.touchUp, pending: false, restoring: false } })
     }
     void edit(state.requestId, state.crop.revision, state.resultRevision, resultRevision, target)

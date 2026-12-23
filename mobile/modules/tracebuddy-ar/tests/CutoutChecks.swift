@@ -14,6 +14,7 @@ enum CutoutChecks {
       CutoutTouchUpChecks.fragmentClusters()
       CutoutTouchUpChecks.connectedPaper()
       CutoutTouchUpChecks.shadeSafetyAndRuling()
+      CutoutTouchUpChecks.flatGreyShapes()
       CutoutTouchUpChecks.shadows()
       CutoutTouchUpChecks.edits()
     case "paper":
@@ -49,6 +50,7 @@ enum CutoutChecks {
     CutoutTouchUpChecks.fragmentClusters()
     CutoutTouchUpChecks.connectedPaper()
     CutoutTouchUpChecks.shadeSafetyAndRuling()
+    CutoutTouchUpChecks.flatGreyShapes()
     CutoutTouchUpChecks.shadows()
     CutoutTouchUpChecks.edits()
     try olderBuild()
@@ -223,6 +225,7 @@ enum CutoutChecks {
     let shown = vault.present(view, id: id, part: "cutout", revision: 1, result: 3, visible: true)
     let approved = vault.cutoutPixels(id, revision: 1, version: "touchup")!
     check(approved === shown.pixels && approved === touched.pixels, "the encoder receives the touched-up preview itself")
+    check(shown.report?["editable"] as? Bool == true, "a drawn cutout with a matte reports editability")
     check(approved.withPixels { bytes in
       (0..<(approved.width * approved.height)).allSatisfy { bytes[$0 * 4 + 3] == 0 || bytes[$0 * 4] <= bytes[$0 * 4 + 2] }
     } == true, "outside-crop target cannot appear")
@@ -234,6 +237,18 @@ enum CutoutChecks {
     }
     let image = CGImageSourceCreateImageAtIndex(native, 0, nil)!
     check(image.width == approved.width && image.height == approved.height && image.alphaInfo != .none, "PNG keeps the trimmed alpha image")
+
+    check(vault.selectResult(id, revision: 1, cropVersion: "approved-page", result: 4, moving: true), "retry extraction")
+    let drawOnly = vault.cutoutJob()!
+    let plain = drawOnly.page.cutout(sensitivity: 1, ticket: drawOnly.ticket).picture!
+    drawOnly.ticket.deliver(plain.pixels)
+    check(vault.extracted(drawOnly, version: "draw-only", origin: CGPoint(x: plain.left, y: plain.top)), "a missing matte does not reject the result")
+    let drawOnlyView = vault.present(view, id: id, part: "cutout", revision: 1, result: 4, visible: true)
+    check(drawOnlyView.pixels === plain.pixels && drawOnlyView.report?["editable"] as? Bool == false,
+      "the view reports a drawable cutout without a recovery matte")
+    check(vault.editCutout(id, revision: 1, previous: 4, result: 5) == nil, "a no-matte edit is refused")
+    check(vault.cutoutPixels(id, revision: 1, version: "draw-only") === plain.pixels,
+      "a refused edit leaves the automatic preview available to approve")
 
     let incoming = TraceBuddyPostcardFile.Prepared(id: id, png: png, kind: .cutout)
     let ref = incoming.reference

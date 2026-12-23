@@ -153,6 +153,58 @@ enum CutoutTouchUpChecks {
     let refined = TraceBuddyCutoutTouchUp.render(job, edits: edits).picture!
     CutoutChecks.check(alpha(refined, 205, 142) == 0 && alpha(refined, 215, 142) == 255,
       "a fine edit changes only its one-third square")
+    edits = [Edit](repeating: .automatic, count: TraceBuddyCutoutTouchUp.editCount)
+    edits[6 * 12 + 6] = .photo
+    edits[TraceBuddyCutoutTouchUp.count + 19 * 36 + 19] = .paper
+    edits[TraceBuddyCutoutTouchUp.count + 19 * 36 + 20] = .photo
+    let mixed = TraceBuddyCutoutTouchUp.render(job, edits: edits).picture!
+    CutoutChecks.check(alpha(mixed, 195, 195) == 0 && alpha(mixed, 205, 195) == 255,
+      "fine shade clears coarse photo pixels and respects fine photo restoration")
+  }
+
+  static func flatGreyShapes() {
+    let width = 420, height = 540
+    for shape in 0..<3 {
+      func painted(_ x: Int, _ y: Int) -> Bool {
+        switch shape {
+        case 0: return (48..<203).contains(x) && (68..<215).contains(y)
+        case 1: return (68..<238).contains(y) && abs(x - 127) * 2 < y - 68
+        default: return x < 232 && (134..<224).contains(y)
+        }
+      }
+      func image(base: Bool) -> TraceBuddyPaperPixels {
+        TraceBuddyPaperPixels(width: width, height: height) { out, row in
+          for y in 0..<height {
+            for x in 0..<width {
+              let phone = min(64, max(0, (x + y / 11 - 303) * 9))
+              let ink = painted(x, y)
+              if base && !ink && phone == 0 { continue }
+              let value = UInt8(ink ? 178 : 242 - phone)
+              let at = y * row + x * 4
+              out[at] = value
+              out[at + 1] = value
+              out[at + 2] = value
+              out[at + 3] = 255
+            }
+          }
+          return true
+        }!
+      }
+      let page = image(base: false), base = image(base: true)
+      CutoutChecks.check(page.hasPaperShadow() == true, "the phone on the other side triggers a prompt")
+      let job = TraceBuddyCutoutEditJob(page: page, base: base, origin: .zero, recovery: page, ticket: Ticket())
+      var shade = TraceBuddyCutoutTouchUp.paperShade(job, base: base)!
+      defer { shade.wipe() }
+      var picks = [Edit](repeating: .automatic, count: TraceBuddyCutoutTouchUp.count)
+      picks[4 * 12 + 3] = .paper
+      CutoutChecks.check(!shade.mask(for: picks).contains(1), "a flat grey rectangle, triangle or band supplies no local shade boundary")
+      picks[4 * 12 + 3] = .automatic
+      picks[4 * 12 + 10] = .paper
+      let phone = shade.mask(for: picks)
+      CutoutChecks.check(phone[190 * width + 364] == 1, "a shade pick still clears the actual phone shadow")
+      CutoutChecks.check(!phone.indices.contains(where: { phone[$0] != 0 && painted($0 % width, $0 / width) }),
+        "removing the shadow does not remove the separate grey artwork")
+    }
   }
 
   static func shadeSafetyAndRuling() {

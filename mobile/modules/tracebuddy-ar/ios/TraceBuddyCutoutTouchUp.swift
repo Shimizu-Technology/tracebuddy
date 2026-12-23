@@ -209,8 +209,9 @@ enum TraceBuddyCutoutTouchUp {
         }
       }
     }
-    // Keep the antialiasing skirt of a stroke or colour boundary.
-    let skirt = saturated ? 9 : 5
+    // Keep the antialiasing skirt of a stroke or colour boundary, including
+    // a faint pencil tip beyond the part that still has a visible ridge.
+    let skirt = saturated ? 9 : 7
     for y in 0..<height {
       for x in 0..<width {
         if (-skirt...skirt).contains(where: { protected[grid.index(x + $0, y)] != 0 }) { spread[y * width + x] = 1 }
@@ -229,9 +230,9 @@ enum TraceBuddyCutoutTouchUp {
     var labels = [Int32](repeating: 0, count: empty.count)
     var labelCount: Int32 = 0
     var delivered = false
-    let castEdge = job.page.hasPaperShadow() == true
     defer { if !delivered { wipe(&labels) } }
     for i in candidates.indices where candidates[i] == 1 {
+      wipe(&queue)
       queue.removeAll(keepingCapacity: true)
       queue.append(i)
       candidates[i] = 2
@@ -252,7 +253,7 @@ enum TraceBuddyCutoutTouchUp {
       let matchedRules = queue.count(where: { ruleEvidence[$0] != 0 })
       let ruledSurface = matchedRules >= 48 && matchedRules * 32 >= queue.count
       guard shadeSurface(queue, light: light, rawLight: rawLight, grid: grid,
-                         white: white, castEdge: castEdge, ruledSurface: ruledSurface) else { continue }
+                         white: white, ruledSurface: ruledSurface) else { continue }
       labelCount += 1
       for pixel in queue where opaque[pixel] != 0 { labels[pixel] = labelCount }
     }
@@ -265,8 +266,8 @@ enum TraceBuddyCutoutTouchUp {
       for x in 0..<width {
         let i = y * width + x
         guard !bandRows[y], opaque[i] != 0, labels[i] == 0, protected[i] == 0 else { continue }
-        if (-4...4).contains(where: { dy in
-          (-4...4).contains(where: { dx in protected[grid.index(x + dx, y + dy)] != 0 })
+        if (-skirt...skirt).contains(where: { dy in
+          spread[grid.index(x, y + dy)] != 0
         }) { continue }
         for (dx, dy) in directions {
           for radius in [3, 5, 7] {
@@ -301,19 +302,23 @@ enum TraceBuddyCutoutTouchUp {
   /// A neutral component is ambiguous until it has the shape of a cast
   /// surface. Isolated, irregular paint and outlined rectangles stay put.
   private static func shadeSurface(_ pixels: [Int], light: [Float], rawLight: [Float],
-                                   grid: CutoutGrid, white: Float, castEdge: Bool, ruledSurface: Bool) -> Bool {
+                                   grid: CutoutGrid, white: Float, ruledSurface: Bool) -> Bool {
     let width = grid.width, height = grid.height
     guard pixels.count >= max(35, width * height / 760) else { return false }
     var starts = [Int](repeating: width, count: height)
     var ends = [Int](repeating: -1, count: height)
+    var tops = [Int](repeating: height, count: width)
+    var bottoms = [Int](repeating: -1, count: width)
     var low = white, high: Float = 0
     var leftmost = width, rightmost = 0, topmost = height, bottommost = 0
     var edges = SIMD4<Int32>(repeating: 0)
-    defer { wipe(&starts); wipe(&ends) }
+    defer { wipe(&starts); wipe(&ends); wipe(&tops); wipe(&bottoms) }
     for i in pixels {
       let y = i / width, x = i % width
       starts[y] = min(starts[y], x)
       ends[y] = max(ends[y], x)
+      tops[x] = min(tops[x], y)
+      bottoms[x] = max(bottoms[x], y)
       leftmost = min(leftmost, x)
       rightmost = max(rightmost, x)
       topmost = min(topmost, y)
@@ -332,10 +337,52 @@ enum TraceBuddyCutoutTouchUp {
     let spansDown = topmost <= height / 20 && bottommost >= height * 19 / 20
     let spansPage = (spansAcross && max(edges.x, edges.y) < width / 10)
       || (spansDown && max(edges.z, edges.w) < height / 10)
-    if entersEdge && !spansPage && high - low > white * 0.09 { return true }
-    // A rectangle with no trace of a cast edge is ambiguous, for example
-    // a tower drawn with a grey marker. Leave that area to explicit edits.
-    if spansPage || (!castEdge && !ruledSurface) || pixels.count < width * height / 100 { return false }
+    if spansPage || pixels.count < width * height / 100 { return false }
+    // Look for a penumbra on this component's own boundary. A cast shadow
+    // elsewhere on the page says nothing about a solid grey shape here.
+    func hasLocalTransition(_ edge: [Int], across: Int, direction: Int, vertical: Bool) -> Bool {
+      let reach = min(28, max(12, across / 24))
+      var matches = 0
+      for along in stride(from: 4, to: edge.count - 4, by: 4) {
+        let start = edge[along]
+        guard (0..<across).contains(start) else { continue }
+        func tone(_ position: Int) -> Float {
+          var total: Float = 0
+          for offset in -2...2 {
+            let parallel = along + offset
+            total += rawLight[vertical ? grid.index(parallel, position) : grid.index(position, parallel)]
+          }
+          return total / 5
+        }
+        for distance in -2...reach {
+          let a = start + direction * distance
+          let b = a + direction * 5
+          guard (0..<across).contains(a), (0..<across).contains(b) else { continue }
+          let dark = tone(a), lit = tone(b), rise = lit - dark
+          guard rise > white * 0.065, lit > white * 0.75 else { continue }
+          var gradual = 0
+          var previous = dark
+          var sharp = false
+          for step in 1...5 {
+            let value = tone(a + direction * step)
+            let diff = value - previous
+            if diff > rise * 0.11 { gradual += 1 }
+            if diff > rise * 0.53 || diff < -rise * 0.16 { sharp = true; break }
+            previous = value
+          }
+          if !sharp && gradual >= 3 { matches += 1; break }
+        }
+        if matches >= 5 { return true }
+      }
+      return false
+    }
+    let localShade = hasLocalTransition(starts, across: width, direction: -1, vertical: false)
+      || hasLocalTransition(ends, across: width, direction: 1, vertical: false)
+      || hasLocalTransition(tops, across: height, direction: -1, vertical: true)
+      || hasLocalTransition(bottoms, across: height, direction: 1, vertical: true)
+    let diffuse = entersEdge && high - low > white * 0.09
+    guard localShade || (diffuse && ruledSurface) else { return false }
+    if entersEdge { return true }
 
     var outline: [SIMD2<Int32>] = []
     var darkLeft = 0, darkRight = 0
@@ -363,6 +410,7 @@ enum TraceBuddyCutoutTouchUp {
           let a = edge[edge.count - 2], b = edge[edge.count - 1]
           let ab = b &- a, an = next &- a
           if ab.x * an.y - ab.y * an.x > 0 { break }
+          edge[edge.count - 1] = .zero
           edge.removeLast()
         }
         edge.append(next)
@@ -408,11 +456,11 @@ enum TraceBuddyCutoutTouchUp {
 
     mutating func wipe() { TraceBuddyCutoutTouchUp.wipe(&labels) }
 
-    func mask(for edits: [Edit]) -> [UInt8] {
+    func mask(for edits: [Edit], regions: Range<Int>? = nil, ticket: CutoutTicket? = nil) -> [UInt8] {
       var removed = [UInt8](repeating: 0, count: labels.count)
       guard !labels.isEmpty else { return removed }
       var counts: [Int32: Int] = [:]
-      for index in edits.indices where edits[index] == .paper {
+      for index in (regions ?? edits.indices) where edits[index] == .paper {
         let size = index < count ? side : fineSide
         let cell = index < count ? index : index - count
         let col = cell % size, row = cell / size
@@ -422,6 +470,7 @@ enum TraceBuddyCutoutTouchUp {
         }
         counts.removeAll(keepingCapacity: true)
         for y in bounds(row, length: height, padding: 0) {
+          if ticket?.isCancelled == true { TraceBuddyCutoutTouchUp.wipe(&removed); return [] }
           for x in bounds(col, length: width, padding: 0) {
             let label = labels[y * width + x]
             if label != 0 { counts[label, default: 0] += 1 }
@@ -436,6 +485,7 @@ enum TraceBuddyCutoutTouchUp {
         // less certain identification inside the area explicitly picked.
         let margin = canExtend ? (size == side ? 5 : 2) : 0
         for y in bounds(row, length: height, padding: margin) {
+          if ticket?.isCancelled == true { TraceBuddyCutoutTouchUp.wipe(&removed); return [] }
           for x in bounds(col, length: width, padding: margin) where labels[y * width + x] == winner {
             removed[y * width + x] = 1
           }
@@ -482,11 +532,13 @@ enum TraceBuddyCutoutTouchUp {
     guard edits.count == count || edits.count == editCount, !job.ticket.isCancelled else { return .unavailable(.failed) }
     let width = job.page.width, height = job.page.height
     let left = Int(job.origin.x), top = Int(job.origin.y)
-    var removed: [UInt8] = []
-    defer { wipe(&removed) }
+    var coarsePaper: [UInt8] = [], finePaper: [UInt8] = []
+    defer { wipe(&coarsePaper); wipe(&finePaper) }
     if edits.contains(.paper), let base = job.base {
       guard var shade = paperShade(job, base: base) else { return .unavailable(.failed) }
-      removed = shade.mask(for: edits)
+      let coarse = 0..<count, fine = count..<edits.count
+      if edits[coarse].contains(.paper) { coarsePaper = shade.mask(for: edits, regions: coarse, ticket: job.ticket) }
+      if edits[fine].contains(.paper) { finePaper = shade.mask(for: edits, regions: fine, ticket: job.ticket) }
       shade.wipe()
     }
     var minX = width, minY = height, maxX = -1, maxY = -1
@@ -500,13 +552,13 @@ enum TraceBuddyCutoutTouchUp {
             (dest + left * 4).update(from: source + baseY * base.width * 4, count: base.width * 4)
           }) != nil else { return false }
         }
-        if !removed.isEmpty {
-          for x in 0..<width where removed[y * width + x] != 0 {
-            traceBuddyZero(dest + x * 4, 4)
-          }
-        }
         // Locks are held for at most one row, and never nested.
-        func applyRow(side: Int, offset: Int) -> Bool {
+        func applyRow(side: Int, offset: Int, paper: [UInt8]) -> Bool {
+          if !paper.isEmpty {
+            for x in 0..<width where paper[y * width + x] != 0 {
+              traceBuddyZero(dest + x * 4, 4)
+            }
+          }
           let rowStart = offset + y * side / height * side
           let edit = edits[rowStart..<(rowStart + side)]
           for (column, action) in edit.enumerated() where action != .automatic && action != .paper {
@@ -529,8 +581,8 @@ enum TraceBuddyCutoutTouchUp {
           }
           return true
         }
-        guard applyRow(side: side, offset: 0),
-              edits.count == count || applyRow(side: fineSide, offset: count) else { return false }
+        guard applyRow(side: side, offset: 0, paper: coarsePaper),
+              edits.count == count || applyRow(side: fineSide, offset: count, paper: finePaper) else { return false }
         for x in 0..<width where dest[x * 4 + 3] != 0 {
           minX = min(minX, x)
           maxX = max(maxX, x)
