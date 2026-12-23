@@ -27,6 +27,7 @@ import { paperTheme } from '../paper/paperTheme'
 import { CornerHandles, CornerMarks, LoupeRim } from '../sideFit/FitOverlay'
 import { frameToView, insideFrame, loupe, loupeCenter, viewToFrame } from '../sideFit/sideFitGeometry'
 import type { Rect } from '../sideFit/sideFitGeometry'
+import { announceNewCard } from './newCard'
 import { takePaperEntry } from './paperEntry'
 import { readImageFrame, readViewState } from './paperReviewContract'
 import { PaperReviewFlow, returnsToPlay } from './paperReviewModel'
@@ -550,7 +551,9 @@ function selectDestination(flow: PaperReviewFlow, scene: Scene, slot: ReefSlot, 
       if (!ref || !current() || !isLocal()) return false
       const postcard = readPostcard(ref)
       if (postcard.id !== id || (postcard.kind ?? 'postcard') !== result) return false
-      return await changeReefPostcard(scene, slot, { kind: 'keep', postcard, source }, () => current() && isLocal())
+      const kept = await changeReefPostcard(scene, slot, { kind: 'keep', postcard, source }, () => current() && isLocal())
+      if (kept) announceNewCard(postcard.id)
+      return kept
     } catch (error) {
       if (error instanceof PostcardSpaceError) return 'full'
       if (error instanceof ReefSceneKeptError) return error.newer ? 'newer-reef' : 'unreadable-reef'

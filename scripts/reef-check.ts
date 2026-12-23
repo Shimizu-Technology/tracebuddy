@@ -28,6 +28,7 @@ import * as previousWork from '../mobile/src/data/previousWork.ts'
 import * as storageKeys from '../mobile/src/data/storageKeys.ts'
 import { strokePath } from '../mobile/src/features/draw/strokeGeometry.ts'
 import * as drawingsModel from '../mobile/src/features/drawings/drawingsModel.ts'
+import * as newCard from '../mobile/src/features/reef/newCard.ts'
 import * as model from '../mobile/src/features/reef/reefModel.ts'
 import { theme } from '../mobile/src/ui/theme.ts'
 import { deferred, settle } from './native-draw-save-fixtures.ts'
@@ -433,7 +434,7 @@ function mountScreen(booted = app, options: {
     // The private paper trial (#128) is off here; scripts/reef-paper-check.ts covers it.
     '../../devKit': { reefPaperEnabled: options.paper ?? false, reefCutoutEnabled: options.cutout ?? false }, './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' },
     './ReefAdultAction': { ReefAdultAction: 'ReefAdultAction' }, '../../ui/icons': { LockIcon: 'LockIcon' },
-    './paperEntry': { offerPaperEntry: () => undefined }, './PaperHold': { PaperHold: 'PaperHold' },
+    './paperEntry': { offerPaperEntry: () => undefined }, './newCard': newCard, './PaperHold': { PaperHold: 'PaperHold' },
   }, { fetch: () => { throw new Error('The reef requested the network') } })
   const render = () => nodes(harness.render(Screen))
   const load = async () => { render(); await settle(); return render() }
@@ -3199,6 +3200,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     assert.deepEqual(entrances(await screen.load()), [['cutout', 0, false]], 'a cutout that was here before just swims')
     screen.focus(false)
     assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 1, { kind: 'keep', postcard: joins }, current), 'setup: approve')
+    newCard.announceNewCard(joins.id)
     screen.focus(true)
     let tree = await screen.load()
     assert.deepEqual(entrances(tree), [['cutout', 0, false], ['cutout', 1, true]], 'the new one arrives')
@@ -3212,6 +3214,11 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     screen.focus(true)
     assert.deepEqual(entrances(await screen.load()), [['cutout', 0, false], ['cutout', 1, false]], 'the next visit tries again, without another arrival')
     screen.unmount()
+    // The paper screen can also open from a saved drawing, before the reef has been seen.
+    newCard.announceNewCard(home.id)
+    const first = mountScreen(app, { paper: true, cutout: true })
+    assert.deepEqual(entrances(await first.load()), [['cutout', 0, true], ['cutout', 1, false]], 'a cutout arrives on the first visit too')
+    first.unmount()
     title('A newly approved cutout arrives once, and one that won’t open is shown where VoiceOver reads it')
   }
 

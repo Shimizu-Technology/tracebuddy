@@ -796,6 +796,7 @@ for (const { width, height, moving } of reviewCases) {
   const port = Object.assign(new SyntheticPort(), { selectResult: async () => true })
   const model = await import('../mobile/src/features/reef/paperReviewModel.ts')
   let kept = 0
+  const announced: string[] = []
   const noop = () => undefined
   const geometry = {
     frameToView: (point: { x: number; y: number }) => point, viewToFrame: (point: { x: number; y: number }) => point,
@@ -849,6 +850,7 @@ for (const { width, height, moving } of reviewCases) {
     '../sideFit/FitOverlay': { CornerHandles: 'CornerHandles', CornerMarks: 'CornerMarks', LoupeRim: 'LoupeRim' },
     '../sideFit/sideFitGeometry': geometry,
     './paperEntry': { takePaperEntry: (entry: string | undefined) => (entry === 'from-the-reef' ? { gesture: hold } : undefined) },
+    './newCard': { announceNewCard: (id: string) => announced.push(id) },
     './paperReviewContract': contract,
     './paperReviewModel': model,
     './paperReviewNative': { createPaperReviewPort: () => port, onPaperReviewEnded: () => () => undefined, paperSyntheticAllowed: true },
@@ -1056,6 +1058,7 @@ for (const { width, height, moving } of reviewCases) {
     assert.equal(kept, 1)
     assert.equal(port.current, null, 'keeping ends the request')
   }
+  assert.equal(announced.length, kept, 'the reef hears about a new card only once it is saved')
   runtime.unmount()
   title(`${finalPart} screen at ${width} × ${height}, large text, and VoiceOver confirmation`)
 }

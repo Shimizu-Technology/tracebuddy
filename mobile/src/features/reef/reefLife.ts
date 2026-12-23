@@ -164,6 +164,12 @@ export function createWorld(width: number, height: number, swimmers: World['swim
   return { time: 0, width, height, seed: 1 + Math.floor(Math.abs(seed)) % 2147483645, swimmers, callAt: never, callX: 0, callY: 0, nextPlay: 11 }
 }
 
+/** The reef as it is now, with swimmers of its own. */
+export function copyWorld(world: World): World {
+  'worklet'
+  return { ...world, swimmers: world.swimmers.map((swimmer) => swimmer && { ...swimmer }) }
+}
+
 /** The window changed: everything keeps its share of the scene. */
 export function resizeWorld(world: World, width: number, height: number) {
   'worklet'
@@ -196,7 +202,7 @@ export function placeSwimmer(world: World, slot: number, next: Swimmer | null, a
   const here = world.swimmers[slot]
   const left = before ? before.swimmers[slot] : null
   const same = !next ? null : again && here && here.who === next.who ? here
-    : next.mood === 'roam' && left && left.who === next.who ? left : null
+    : next.mood === 'roam' && left && left.who === next.who ? { ...left } : null
   if (next && same) {
     same.motion = next.motion
     same.facing = next.facing

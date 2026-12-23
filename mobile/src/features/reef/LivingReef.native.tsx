@@ -17,7 +17,7 @@ import { ReefArtwork } from './ReefArtwork'
 import { creatureFor } from './reefCreature'
 import type { Creature } from './reefCreature'
 import { turtleArt } from './ReefIllustration'
-import { callOver, createSwimmer, createWorld, isBubbled, placeSwimmer, resizeWorld, stepWorld, swimmerAt, tickle } from './reefLife'
+import { callOver, copyWorld, createSwimmer, createWorld, isBubbled, placeSwimmer, resizeWorld, stepWorld, swimmerAt, tickle } from './reefLife'
 import type { Start, World } from './reefLife'
 import type { LivingReefProps, ReefResident } from './reefResident'
 import { bendShader, waterShader } from './reefShaders'
@@ -33,10 +33,11 @@ const mostGrowth = 2.2
 const lastWorld = makeMutable<World | null>(null)
 
 /** A path drawn from the world. Skia's own usePathValue also listens to its result, so it never stops drawing. */
-function useScenePath(draw: (path: SkPathBuilder) => void) {
+function useScenePath(world: SharedValue<World>, draw: (path: SkPathBuilder, now: World) => void) {
   return useDerivedValue(() => {
     const path = Skia.PathBuilder.Make()
-    draw(path)
+    // Read here, not in `draw`: a derived value only follows shared values it names itself.
+    draw(path, world.get())
     return path.detach()
   })
 }
@@ -152,9 +153,8 @@ function Swimming({ world, slot, cast, side }: { world: SharedValue<World>; slot
       { scaleX: 1 + 0.025 * Math.sin(now.time * 4.1) }, { scaleY: 1 - 0.025 * Math.sin(now.time * 4.1) }]
   })
 
-  const drops = useScenePath((path: SkPathBuilder) => {
+  const drops = useScenePath(world, (path, now) => {
     'worklet'
-    const now = world.get()
     const swimmer = now.swimmers[slot]
     const age = swimmer ? now.time - swimmer.burstAt : 9
     if (!swimmer || age > 1.3) return
@@ -220,9 +220,8 @@ function Swimming({ world, slot, cast, side }: { world: SharedValue<World>; slot
 
 /** A clump of plants that leans with the water. Drawn twice, dark then light, for the same inked edge as the other art. */
 function Plants({ world, at, blades, tall, color }: { world: SharedValue<World>; at: number; blades: number; tall: number; color: string }) {
-  const path = useScenePath((builder: SkPathBuilder) => {
+  const path = useScenePath(world, (builder, { time, width, height }) => {
     'worklet'
-    const { time, width, height } = world.get()
     const base = height * 0.965
     for (let blade = 0; blade < blades; blade += 1) {
       const x = width * at + (blade - (blades - 1) / 2) * 15
@@ -334,13 +333,17 @@ export function LivingReef({ width, height, side, residents, greet, preview = fa
         return now
       })
     })
+  }, [preview, world])
+  // Kept when this reef stops being the one in front, by leaving or by closing. One that is behind another changes nothing.
+  useEffect(() => {
+    if (preview || !focused) return
     return () => {
       scheduleOnUI(() => {
         'worklet'
-        lastWorld.set(world.get())
+        lastWorld.set(copyWorld(world.get()))
       })
     }
-  }, [preview, world])
+  }, [focused, preview, world])
   const startOf = (slot: number): Start => preview ? 'held' : here[slot]?.entrance && !reduceMotion ? 'arrive' : 'roam'
   useSwimmer(world, 0, here[0]?.id, first.cast, side, startOf(0), reduceMotion, width, height)
   useSwimmer(world, 1, here[1]?.id, second.cast, side, startOf(1), reduceMotion, width, height)
@@ -374,9 +377,8 @@ export function LivingReef({ width, height, side, residents, greet, preview = fa
   }, [greet, reduceMotion, world])
 
   const uniforms = useDerivedValue(() => ({ size: [width, height], t: world.get().time + 7 }))
-  const calls = useScenePath((path: SkPathBuilder) => {
+  const calls = useScenePath(world, (path, { time, callAt, callX, callY }) => {
     'worklet'
-    const { time, callAt, callX, callY } = world.get()
     for (let index = 0; index < 3; index += 1) {
       const age = time - callAt - index * 0.16
       if (age <= 0 || age > 0.9) continue

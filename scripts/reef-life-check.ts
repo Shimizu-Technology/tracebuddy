@@ -9,7 +9,7 @@ import { pageGrid, paperBody, paperBorder } from '../mobile/src/features/reef/pa
 import { pictureGrid, pictureShape } from '../mobile/src/features/reef/pictureShape.ts'
 import { creatureFor, hasFace } from '../mobile/src/features/reef/reefCreature.ts'
 import type { Creature } from '../mobile/src/features/reef/reefCreature.ts'
-import { arriveSeconds, callOver, createSwimmer, createWorld, isBubbled, placeSwimmer, resizeWorld, roomFor, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
+import { arriveSeconds, callOver, copyWorld, createSwimmer, createWorld, isBubbled, placeSwimmer, resizeWorld, roomFor, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
 import type { Mood, Start, World } from '../mobile/src/features/reef/reefLife.ts'
 import { reefLayout } from '../mobile/src/features/reef/reefModel.ts'
 import { bendShader, waterShader } from '../mobile/src/features/reef/reefShaders.ts'
@@ -215,6 +215,16 @@ title('Motion keeps its pace at any frame rate and picks up gently after a pause
   placeSwimmer(after, 0, null, true, before)
   assert.equal(after.swimmers[0], null, 'and an empty place is empty')
 
+  // The reef that was left and the one on screen never share a swimmer, so turning the iPad moves each one once.
+  const left = copyWorld(before)
+  assert.notEqual(left.swimmers[0], before.swimmers[0])
+  const next = reef([])
+  place(next, 0, 'friend-0', 'roam', false, left)
+  const share = next.swimmers[0]!.x / next.width
+  resizeWorld(next, 1000, 500)
+  resizeWorld(left, 1000, 500)
+  assert.ok(Math.abs(next.swimmers[0]!.x / 1000 - share) < 0.001 && Math.abs(left.swimmers[0]!.x / 1000 - share) < 0.001)
+
   for (const [width, height] of [[300, 285], [1000, 400], [120, 150]]) {
     const world = reef([[fish, 'roam'], [drawing, 'roam']])
     run(world, 33)
@@ -305,6 +315,10 @@ title('A colored picture is cut out whole, with its eyes and without its lines')
 
 const scene = readFileSync(new URL('../mobile/src/features/reef/LivingReef.native.tsx', import.meta.url), 'utf8')
 assert.doesNotMatch(scene, /usePathValue\(|onPressIn/, 'a path that listens to itself never pauses, and a scroll is not a tap')
+// A derived value only follows the shared values it names itself. One that reads them inside a helper draws once and stops.
+const derived = scene.split('useDerivedValue(() => ').slice(1)
+assert.ok(derived.length > 12)
+for (const body of derived) assert.match(body.split(/\n {2}\}\)|\n {2}const /)[0], /\b(world|floor|share)\.get\(\)/, body.slice(0, 80))
 title('The reef never draws the tracing outline, and changing it never asks to update a fish')
 
 // A UI-thread function is made with what is above it. Anything below it is still undefined, and only a device would tell.
