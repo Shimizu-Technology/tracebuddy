@@ -9,7 +9,8 @@
     "ios": "expo start --ios",
     "web": "expo start --web",
     "typecheck": "tsc --noEmit",
-    "doctor": "expo-doctor"
+    "doctor": "expo-doctor",
+    "eas-build-post-install": "node scripts/eas-flag-guard.mjs"
   },
   "dependencies": {
     "@expo-google-fonts/nunito": "^0.4.2",

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import path from 'node:path'
 
 import * as postcard from '../mobile/src/data/reefPostcardRecord.ts'
 import * as record from '../mobile/src/data/reefSceneRecord.ts'
@@ -182,9 +184,86 @@ async function approved(cutoutEnabled = true) {
   const builds = readBuilds()
   assert.equal(builds.production.env?.EXPO_PUBLIC_REEF_CUTOUT, '0')
   assert.ok(builds['family-test'])
+  // Only the private family-test build turns cutouts on (with paper photos and the reef, which it needs). Every other
+  // profile, made from production or standing alone, keeps them off.
   for (const name of Object.keys(builds)) {
-    if (!profileChain(builds, name).includes('production')) continue
-    for (const platform of platforms) assert.equal(effectiveEnv(builds, name, platform).EXPO_PUBLIC_REEF_CUTOUT, '0', `${name} (${platform})`)
+    if (name === 'family-test') continue
+    for (const platform of platforms) assert.notEqual(effectiveEnv(builds, name, platform).EXPO_PUBLIC_REEF_CUTOUT, '1', `${name} (${platform})`)
+    if (profileChain(builds, name).includes('production')) {
+      for (const platform of platforms) assert.equal(effectiveEnv(builds, name, platform).EXPO_PUBLIC_REEF_CUTOUT, '0', `${name} (${platform}) pins cutouts off`)
+    }
+  }
+  for (const platform of platforms) {
+    const env = effectiveEnv(builds, 'family-test', platform)
+    assert.deepEqual([env.EXPO_PUBLIC_REEF, env.EXPO_PUBLIC_REEF_PAPER, env.EXPO_PUBLIC_REEF_CUTOUT], ['1', '1', '1'], `family-test (${platform}) turns cutouts on`)
+  }
+  // The EAS build hook repeats this on the build worker, where hosted EAS variables and secrets can override eas.json.
+  const mobilePackage = JSON.parse(readFileSync('mobile/package.json', 'utf8'))
+  assert.equal(mobilePackage.scripts['eas-build-post-install'], 'node scripts/eas-flag-guard.mjs', 'the build hook runs on every EAS build')
+  const { blockedFlags, familyOnlyFlags } = await import('../mobile/scripts/eas-flag-guard.mjs')
+  assert.deepEqual(familyOnlyFlags, ['EXPO_PUBLIC_REEF_PAPER', 'EXPO_PUBLIC_REEF_CUTOUT', 'EXPO_PUBLIC_SIDE_FIT'])
+  const on = { EXPO_PUBLIC_REEF_PAPER: '1', EXPO_PUBLIC_REEF_CUTOUT: '1', EXPO_PUBLIC_SIDE_FIT: '1' }
+  const off = { EXPO_PUBLIC_REEF_PAPER: '0', EXPO_PUBLIC_REEF_CUTOUT: '0', EXPO_PUBLIC_SIDE_FIT: '0' }
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'production', ...on }), familyOnlyFlags, 'a hosted override on production stops the build')
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'testflight-2', ...off, EXPO_PUBLIC_REEF_PAPER: '1' }), ['EXPO_PUBLIC_REEF_PAPER'])
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'store-standalone', ...off, EXPO_PUBLIC_REEF_CUTOUT: '1' }), ['EXPO_PUBLIC_REEF_CUTOUT'])
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', ...on }), familyOnlyFlags, 'a build with no profile name is not the family build')
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'preview' }), familyOnlyFlags, 'an unpinned flag stops the build: an uploaded .env could turn it on')
+  assert.deepEqual(blockedFlags({ EAS_BUILD: '1', EAS_BUILD_PROFILE: 'development', ...off, EXPO_PUBLIC_SIDE_FIT: '' }), ['EXPO_PUBLIC_SIDE_FIT'], 'a local EAS build is checked too')
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'preview', ...off }), [], 'a pinned build passes')
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'family-test', ...on }), [], 'the family build may turn them on')
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'production', ...off }), [])
+  assert.deepEqual(blockedFlags({ ...on }), [], 'local development is not an EAS build')
+  // Metro keys its cache on the inlined EXPO_PUBLIC_ values, so a warm cache from the family build can't carry its flags
+  // into another profile's bundle (#258).
+  {
+    const require = createRequire(import.meta.url)
+    const metroPath = path.resolve('mobile/metro.config.js')
+    const saved = Object.fromEntries(familyOnlyFlags.map((flag) => [flag, process.env[flag]]))
+    const probes = ['EXPO_PUBLIC_ZZ_A', 'EXPO_PUBLIC_ZZ_B']
+    const savedProbes = Object.fromEntries(probes.map((name) => [name, process.env[name]]))
+    const versionWith = (env: Record<string, string>) => {
+      for (const [name, value] of Object.entries(env)) process.env[name] = value
+      delete require.cache[metroPath]
+      return (require(metroPath) as { cacheVersion: string }).cacheVersion
+    }
+    const flagsAt = (value: string) => Object.fromEntries(familyOnlyFlags.map((flag) => [flag, value]))
+    try {
+      const familyVersion = versionWith({ ...flagsAt('1'), [probes[0]]: 'x', [probes[1]]: 'y' })
+      const storeVersion = versionWith({ ...flagsAt('0'), [probes[0]]: 'x', [probes[1]]: 'y' })
+      assert.notEqual(familyVersion, storeVersion, 'a change of trial flags changes the Metro cache key')
+      const entries = (version: string) => new Map(JSON.parse(JSON.parse(version)[1]) as [string, string][])
+      for (const flag of familyOnlyFlags) assert.deepEqual([entries(familyVersion).get(flag), entries(storeVersion).get(flag)], ['1', '0'], flag)
+      // Values that contain the separators of a naive join can't make two environments share a key (#258 round 4).
+      const withJoin = { ...flagsAt('0'), [probes[0]]: 'x&EXPO_PUBLIC_ZZ_B=y' }
+      delete process.env[probes[1]]
+      const joined = versionWith(withJoin)
+      const split = versionWith({ ...flagsAt('0'), [probes[0]]: 'x', [probes[1]]: 'y' })
+      assert.notEqual(joined, split, 'two different environments never share a cache key')
+    } finally {
+      for (const [name, value] of Object.entries({ ...saved, ...savedProbes })) {
+        if (value === undefined) delete process.env[name]
+        else process.env[name] = value
+      }
+      delete require.cache[metroPath]
+    }
+  }
+  // The app has no Babel config of its own (babel-preset-expo's default), so nothing can rewrite or reload the trial flags
+  // after the build hook has checked them. Adding one means revisiting this check and the hook (#258).
+  for (const name of ['babel.config.js', 'babel.config.cjs', 'babel.config.mjs', 'babel.config.ts', 'babel.config.cts', 'babel.config.mts',
+    'babel.config.json', '.babelrc', '.babelrc.js', '.babelrc.cjs', '.babelrc.mjs', '.babelrc.ts', '.babelrc.cts', '.babelrc.mts',
+    '.babelrc.json']) {
+    assert.ok(!existsSync(path.join('mobile', name)), `mobile/${name}: no Babel config, so the trial flags stay as the hook checked them`)
+  }
+  assert.equal(JSON.parse(readFileSync('mobile/package.json', 'utf8')).babel, undefined, 'and none in mobile/package.json')
+  // Every profile other than the family build pins all three to "0" in eas.json, so it passes the hook as written, and an
+  // uploaded .env can't turn them on (a set variable wins over .env).
+  for (const name of Object.keys(builds)) {
+    for (const platform of platforms) {
+      const env = effectiveEnv(builds, name, platform)
+      if (name !== 'family-test') assert.deepEqual(familyOnlyFlags.map((flag) => env[flag]), ['0', '0', '0'], `${name} (${platform}) pins the trial flags off`)
+      assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: name, ...env }), [], `${name} (${platform}) passes the build hook as written`)
+    }
   }
   const review = readFileSync('mobile/src/features/reef/PaperReviewScreen.tsx', 'utf8')
   const art = readFileSync('mobile/src/features/reef/PostcardArtwork.tsx', 'utf8')

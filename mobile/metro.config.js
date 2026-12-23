@@ -21,4 +21,13 @@ config.resolver.resolveRequest = (context, moduleName, platform) => {
   return context.resolveRequest(context, moduleName, platform)
 }
 
+// Metro's transform cache doesn't key on the EXPO_PUBLIC_ values babel-preset-expo inlines, and Expo keeps the cache
+// in CI. A bundle built after another profile on the same machine could then keep that profile's flags (#258: the
+// family-test trials reaching a production bundle). Keying the cache on every EXPO_PUBLIC_ value, after Expo has loaded
+// .env, makes a change of flags a cache miss.
+// JSON keeps names and values apart, so two different environments can't serialize to the same key.
+const publicEnv = JSON.stringify(Object.keys(process.env).filter((name) => name.startsWith('EXPO_PUBLIC_')).sort()
+  .map((name) => [name, process.env[name]]))
+config.cacheVersion = JSON.stringify([config.cacheVersion ?? '', publicEnv])
+
 module.exports = config

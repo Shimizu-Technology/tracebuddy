@@ -6,10 +6,20 @@
   "build": {
     "development": {
       "developmentClient": true,
-      "distribution": "internal"
+      "distribution": "internal",
+      "env": {
+        "EXPO_PUBLIC_REEF_PAPER": "0",
+        "EXPO_PUBLIC_REEF_CUTOUT": "0",
+        "EXPO_PUBLIC_SIDE_FIT": "0"
+      }
     },
     "preview": {
-      "distribution": "internal"
+      "distribution": "internal",
+      "env": {
+        "EXPO_PUBLIC_REEF_PAPER": "0",
+        "EXPO_PUBLIC_REEF_CUTOUT": "0",
+        "EXPO_PUBLIC_SIDE_FIT": "0"
+      }
     },
     "production": {
       "autoIncrement": true,
@@ -34,8 +44,8 @@
       "env": {
         "EXPO_PUBLIC_PAPER_LOCK": "0",
         "EXPO_PUBLIC_REEF": "1",
-        "EXPO_PUBLIC_REEF_PAPER": "0",
-        "EXPO_PUBLIC_REEF_CUTOUT": "0",
+        "EXPO_PUBLIC_REEF_PAPER": "1",
+        "EXPO_PUBLIC_REEF_CUTOUT": "1",
         "EXPO_PUBLIC_SIDE_FIT": "1"
       }
     }
