@@ -221,7 +221,7 @@ export default function ReefScreen() {
         const revision = drawing && reefSource(drawing, friend.sessionId)
         const unchanged = revision && matchesReefSource(friend, revision)
         if (friend.snapshot) {
-          drawings[slot] = { ...await appearanceForSnapshot(friend.snapshot, readOfflinePictureLine), pictureId: drawing?.source.drawingId }
+          drawings[slot] = await appearanceForSnapshot(friend.snapshot, readOfflinePictureLine, drawing?.source.drawingId)
         } else if (drawing && unchanged) {
           const prepared = await appearanceOf(drawing)
           if (prepared.kind === 'ready') {

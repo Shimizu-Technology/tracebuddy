@@ -265,12 +265,13 @@ title('A drawing’s paper is a border around its own marks and what they close 
   assert.ok(sameSnapshot(look, { document: { ...look.document, guideOpacity: 1, guideHidden: true } }), 'fading or hiding the outline is not a new look')
   assert.ok(!sameSnapshot(look, { document: { ...look.document, stamp: 'heart' } }))
   for (const file of ['ReefArtwork.tsx', 'LivingReef.tsx', 'LivingReef.native.tsx']) {
-    assert.doesNotMatch(readFileSync(new URL(`../mobile/src/features/reef/${file}`, import.meta.url), 'utf8'), /guideSvg|guideOpacity/, `${file} never reads the outline`)
+    assert.doesNotMatch(readFileSync(new URL(`../mobile/src/features/reef/${file}`, import.meta.url), 'utf8'), /guideSvg|guideOpacity|shapeSvg/, `${file} never reads the outline`)
   }
 }
 // The one place that reads the outline takes its shape and solid parts, and paints neither the outline nor its picture.
 const spriteSource = readFileSync(new URL('../mobile/src/features/reef/creatureSprite.native.ts', import.meta.url), 'utf8')
-assert.equal(spriteSource.match(/guideSvg\)/g)?.length, 2, 'the outline is only parsed in readShape')
+assert.equal(spriteSource.match(/shapeSvg\)/g)?.length, 2, 'the outline is only parsed in readShape')
+assert.doesNotMatch(spriteSource, /guideSvg/)
 assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSvg\(svg, page, page\), pictureGrid, AlphaType\.Unpremul\)\)/)
 {
   // A fish like the app's: a thick outline, one stripe joined to it, an eye with a ring, and a faint handwriting rule.

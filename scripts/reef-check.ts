@@ -184,6 +184,21 @@ assert.equal((await sanitized({ ...saved, guideHidden: true }))?.guideSvg, undef
 assert.equal((await sanitized({ ...saved, source: { ...saved.source, drawingSvg: detailedXml } }))?.guideSvg, undefined)
 assert.equal((await sanitized({ ...saved, source: { ...saved.source, drawingId: 'tb2-detailed-pretend' } }))?.guideSvg, undefined)
 assert.equal((await model.reefAppearance(saved, hasVisibleInk, async () => undefined))?.guideSvg, undefined, 'an absent local asset never substitutes a subject')
+{
+  // The picture's shape cuts the paper (#261). It never joins the record, and a hidden outline gives one only to Fill's colors.
+  const look = (changes: Partial<SavedPracticeSession>) => model.reefAppearance({ ...saved, ...changes }, hasVisibleInk, readLine)
+  const drawn = saved.strokes.map((stroke) => ({ ...stroke, kind: undefined }))
+  const filled = drawn.map((stroke) => ({ ...stroke, kind: 'fill' as const }))
+  assert.equal((await look({ strokes: drawn, guideHidden: undefined }))?.shapeSvg, fishXml)
+  assert.equal((await look({ strokes: drawn, guideHidden: true }))?.shapeSvg, undefined, 'a hidden outline can be under any drawing')
+  const hidden = (await look({ strokes: filled, guideHidden: true }))!
+  assert.equal(hidden.guideSvg, undefined)
+  assert.equal(hidden.shapeSvg, fishXml, 'a fish colored with Fill stays whole')
+  const stored = model.snapshotForAppearance(hidden)
+  assert.ok(!('shapeSvg' in stored) && !stored.guideSvg && !stored.guideRef, 'and none of it is stored')
+  assert.equal((await model.appearanceForSnapshot(stored, readLine, saved.source.drawingId)).shapeSvg, fishXml, 'the next visit looks the same')
+  assert.equal((await model.appearanceForSnapshot(stored, async () => { throw new Error('unreadable') }, saved.source.drawingId)).shapeSvg, undefined)
+}
 assert.equal(await sanitized({ ...saved, strokes: [] }), null, 'stock outline and decorations never create an occupant')
 
 const projected = await sanitized(mixed)

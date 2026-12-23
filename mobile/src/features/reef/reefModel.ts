@@ -14,10 +14,23 @@ export function hasReefMarks(drawing: Pick<SavedPracticeSession, 'strokes'>, has
   return hasChildInk(drawing.strokes) && hasCoverage(drawing.strokes)
 }
 
-/** `pictureId`: the saved picture under the drawing. It only decides how the drawing moves, and is never shown or stored. */
-export type ReefAppearance = ReefSnapshot & { needsPreview: boolean; pictureId?: string }
+/**
+ * `pictureId`: the saved picture under the drawing, which decides how the drawing moves. `shapeSvg`: that picture's line art,
+ * for cutting the paper to its shape (pictureShape.ts). Neither is stored, and the lines are never shown.
+ */
+export type ReefAppearance = ReefSnapshot & { needsPreview: boolean; pictureId?: string; shapeSvg?: string }
 
 type ReadLine = (line: PictureLine) => Promise<string | undefined>
+
+/**
+ * A hidden outline can mean the child drew something else, so it gives no shape. Unless they used Fill: those colors are the
+ * picture's own parts, and would be loose patches without it.
+ */
+async function shapeUnder({ document, guideSvg }: ReefSnapshot, pictureId: string | undefined, readLine: ReadLine) {
+  if (guideSvg || !document.strokes.some(({ kind }) => kind === 'fill')) return guideSvg
+  const line = pictureId && bundledAssetLine(pictureId)
+  return line ? readLine(line).catch(() => undefined) : undefined
+}
 
 export async function reefAppearance(drawing: SavedPracticeSession, hasCoverage: InkCoverage, readLine: ReadLine): Promise<ReefAppearance | null> {
   if (!hasReefMarks(drawing, hasCoverage)) return null
@@ -40,9 +53,10 @@ export async function reefAppearance(drawing: SavedPracticeSession, hasCoverage:
     }
   }
 
+  const document = { strokes, stickers, guideOpacity, guideHidden, stamp }
+  const pictureId = source.drawingId
   return {
-    document: { strokes, stickers, guideOpacity, guideHidden, stamp },
-    guideSvg, guideRef, pictureId: source.drawingId,
+    document, guideSvg, guideRef, pictureId, shapeSvg: paperPhoto ? undefined : await shapeUnder({ document, guideSvg }, pictureId, readLine),
     // The outline never shows in the reef (#261), so one that can't be read is no reason to ask first.
     needsPreview: source.kind === 'upload' || Boolean(paperPhoto) || stickers.length !== drawing.stickers.length,
   }
@@ -67,7 +81,7 @@ export async function prepareReefAppearance(
   }
 }
 
-export async function appearanceForSnapshot(snapshot: ReefSnapshot, readLine: ReadLine): Promise<ReefAppearance> {
+export async function appearanceForSnapshot(snapshot: ReefSnapshot, readLine: ReadLine, pictureId = snapshot.guideRef?.drawingId): Promise<ReefAppearance> {
   const { guideRef } = snapshot
   let { guideSvg } = snapshot
   if (guideRef) {
@@ -75,7 +89,7 @@ export async function appearanceForSnapshot(snapshot: ReefSnapshot, readLine: Re
     const local = line && await readLine(line).catch(() => undefined)
     if (local && digestReplayPayload(local) === guideRef.revision) guideSvg = local
   }
-  return { ...snapshot, guideSvg, needsPreview: false }
+  return { ...snapshot, guideSvg, pictureId, shapeSvg: await shapeUnder({ ...snapshot, guideSvg }, pictureId, readLine), needsPreview: false }
 }
 
 export function reefLayout(width: number, height: number, fontScale: number) {

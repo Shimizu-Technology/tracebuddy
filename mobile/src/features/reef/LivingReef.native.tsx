@@ -59,10 +59,9 @@ function useCast(resident: ReefResident | undefined): { cast: Cast | null; faile
   const appearance = resident?.kind === 'drawing' ? resident.appearance : undefined
   const drawn = useMemo<Cast | null>(() => {
     if (!appearance) return null
-    const pictureId = appearance.pictureId ?? appearance.guideRef?.drawingId
-    const sprite = paint(() => drawingSprite({ ...appearance, pictureId }))
+    const sprite = paint(() => drawingSprite(appearance))
     return sprite ? {
-      sprite, creature: creatureFor(pictureId),
+      sprite, creature: creatureFor(appearance.pictureId),
       stamp: keepsakeStamps.find(({ id }) => id === appearance.document.stamp)?.path,
     } : null
   }, [appearance])
