@@ -15,13 +15,13 @@ export type PictureShape = {
 export const pictureGrid = fillResolution
 /** A solid part is separate and no wider than this share of the page. */
 const widest = pictureGrid * 0.22
-/** From its edge to its middle it is at least this many pixels, and this share of its size: a pupil is, a ring or an apple's outline is not. */
+/** From edge to middle, its thickest spot is at least this many pixels. */
 const thinnest = 4
+/** That spot is this much of its own size, and this much of the whole piece. A pupil is; a ring, or the stem on an apple's outline, is not. */
 const solidity = 0.24
-/** And it fills this share of the piece it is in: a pupil fills its eye, a stem does not fill its apple. */
 const share = 0.15
-/** The widest gap a sparkle leaves in a pupil's rim, as a share of the pupil's thickness. */
-const gap = 0.8
+/** And the piece is round, from edge to middle over the root of its area. A circle is 0.56 and a smile about 0.25. */
+const roundness = 0.39
 
 /** `rgba`: the picture's line art, unpremultiplied, on a `pictureGrid` page. */
 export function pictureShape(rgba: Uint8Array): PictureShape {
@@ -53,9 +53,9 @@ export function pictureShape(rgba: Uint8Array): PictureShape {
         }
       }
     }
-    if (right - left > widest || bottom - top > widest) continue
+    if (right - left > widest || bottom - top > widest || !isSolid(piece, { left, top, width: right - left + 1, height: bottom - top + 1 })) continue
     // The soft edge just outside the part comes along, so an eye is as smooth as it was on the page.
-    for (const index of solidPart(piece, { left, top, width: right - left + 1, height: bottom - top + 1 })) {
+    for (const index of piece) {
       for (const near of [index, index - 1, index + 1, index - size, index + size]) if (near >= 0 && near < solids.length) solids[near] = rgba[near * 4 + 3]
     }
   }
@@ -64,34 +64,31 @@ export function pictureShape(rgba: Uint8Array): PictureShape {
 
 type Box = { left: number; top: number; width: number; height: number }
 
-/** The thick middle of a piece, such as the pupil without its eyelid and lashes. Nothing if the piece is only lines. */
-function solidPart(piece: number[], box: Box) {
-  const thinSide = Math.min(box.width, box.height)
-  if (thinSide < thinnest * 2 - 1) return []
-  // Room around the piece, so nothing below meets the edge.
-  const room = Math.ceil(thinSide / 2) + 1
-  const [width, height] = [box.width + room * 2, box.height + room * 2]
+/** Whether a piece is an eye, a nose or a dot, and not lines. An eye counts whole, with its rim and sparkle. */
+function isSolid(piece: number[], box: Box) {
+  if (Math.min(box.width, box.height) < thinnest * 2 - 1) return false
+  // One empty pixel on every side.
+  const [width, height] = [box.width + 2, box.height + 2]
   const ink = new Uint8Array(width * height)
-  for (const index of piece) ink[(Math.floor(index / pictureGrid) - box.top + room) * width + index % pictureGrid - box.left + room] = 1
+  for (const index of piece) ink[(Math.floor(index / pictureGrid) - box.top + 1) * width + index % pictureGrid - box.left + 1] = 1
+  /** The same shape without its holes. */
+  const fill = (shape: Uint8Array) => {
+    const filled = new Uint8Array(width * height).fill(1)
+    for (const index of spread(0, (index) => !shape[index], width, height)) filled[index] = 0
+    return { filled, area: filled.reduce((sum, value) => sum + value, 0) }
+  }
   const depth = distanceFrom((index) => !ink[index], width, height)
   const middle = depth.reduce((deepest, value, index) => value > depth[deepest] ? index : deepest, 0)
-  const thickness = depth[middle]
-  if (thickness < thinnest) return []
-  // Shaved down to its middle and grown back, a line joined to the part is gone and the part is not.
-  const grown = distanceFrom((index) => depth[index] >= thickness / 2, width, height)
-  const part = spread(middle, (index) => ink[index] === 1 && grown[index] < thickness / 2, width, height)
-  const inPart = new Uint8Array(width * height)
-  for (const index of part) inPart[index] = 1
-  const filled = (inside: Uint8Array) => width * height - spread(0, (index) => !inside[index], width, height).length
-  const size = filled(inPart)
-  if (thickness < solidity * Math.sqrt(size) || size < share * filled(ink)) return []
-  // The sparkle in an eye leaves a rim too thin to survive that. An eye that is nearly all pupil comes whole. In any other,
-  // close the gap the sparkle left and take the ink there back.
-  if (part.length > piece.length * 0.7) return piece
-  const beyond = distanceFrom((index) => inPart[index] === 1, width, height)
-  const open = distanceFrom((index) => beyond[index] > thickness * gap, width, height)
-  return Array.from(ink.keys()).filter((index) => ink[index] && (inPart[index] || open[index] > thickness * gap))
-    .map((index) => (Math.floor(index / width) + box.top - room) * pictureGrid + index % width + box.left - room)
+  if (depth[middle] < thinnest) return false
+  const whole = fill(ink)
+  const wholeDepth = distanceFrom((index) => !whole.filled[index], width, height).reduce((deepest, value) => Math.max(deepest, value), 0)
+  if (wholeDepth < roundness * Math.sqrt(whole.area)) return false
+  // The thickest spot, shaved down to its middle and grown back so no line joined to it counts.
+  const grown = distanceFrom((index) => depth[index] >= depth[middle] / 2, width, height)
+  const spot = new Uint8Array(width * height)
+  for (const index of spread(middle, (index) => ink[index] === 1 && grown[index] < depth[middle] / 2, width, height)) spot[index] = 1
+  const { area } = fill(spot)
+  return depth[middle] >= solidity * Math.sqrt(area) && area >= share * whole.area
 }
 
 /** How far each pixel is from the nearest one that `isHere`, to within a few percent. */

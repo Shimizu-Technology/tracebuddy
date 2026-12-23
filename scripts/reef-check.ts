@@ -3190,6 +3190,22 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     title('Flag-off cutouts have distinct labels; only named files go with either grown-up removal')
   }
 
+  // Records from before #261 left out the picture when its outline was hidden. The drawing that made one puts it back.
+  {
+    const app = boot()
+    const colored = { ...saved, sessionId: 'colored-fish', strokes: [fill], guideHidden: true }
+    assert.ok(await app.device.library.saveNewDrawing(colored), 'setup: save')
+    const { guideRef, ...older } = model.snapshotForAppearance((await sanitized(colored))!)
+    assert.ok(guideRef && await app.scene.saveReefSlot(0, [null, null], colored, older, current), 'setup: an older record')
+    const screen = mountScreen(app)
+    const tree = await screen.load()
+    const [fish] = (tree.find((node) => node.type === 'LivingReef')!.props as Reef).residents
+    assert.equal(fish.appearance?.guideSvg, fishXml, 'the fish is whole again')
+    assert.ok(!tree.some((node) => /^Update/.test(String(node.props.label ?? node.props.children))), 'without a question')
+    screen.unmount()
+    title('An older fish colored with Fill is whole again on the next visit')
+  }
+
   // A cutout approved on the paper screen swims in like a sent drawing, once, and one that won't open is read out (#261).
   {
     const app = boot()

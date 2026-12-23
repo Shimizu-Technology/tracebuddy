@@ -10,8 +10,12 @@ export type CreatureMotion = 'swim' | 'paddle' | 'float' | 'pulse'
 /** `facing`: which side of the picture the head is on, 1 for right and -1 for left. */
 export type Creature = { motion: CreatureMotion; facing: 1 | -1 }
 
-/** Pictures of someone, or something, whose solid parts are eyes, noses and buttons. In letters, shapes and maps they are lines. */
-const faceless = new Set<PictureCategory>(['letters', 'shapes', 'patterns', 'guam'])
+/** Pictures of someone, whose solid parts are eyes and noses. In a kite or a letter they would be pieces of its lines. */
+const faceCategories = new Set<PictureCategory>(['animals', 'bugs', 'dinosaurs', 'ocean', 'people'])
+const faces = new Set(['alien', 'astronaut', 'cactus', 'carabao', 'coconut-crab', 'dragon', 'easter-bunny', 'fairy', 'gingerbread', 'gnome', 'knight',
+  'koko-bird', 'mermaid', 'pegasus', 'phoenix', 'princess', 'reindeer', 'rubber-duck', 'santa', 'snowman', 'sun', 'sunflower', 'teddy-bear', 'turkey',
+  'unicorn', 'wizard'])
+const faceless = new Set(['seashell'])
 
 const swimmers = new Set(['clownfish', 'dolphin', 'fish', 'mermaid', 'narwhal', 'pufferfish', 'sea-turtle', 'seal', 'shark', 'shrimp', 'stingray', 'whale'])
 const pulsers = new Set(['jellyfish', 'octopus'])
@@ -32,7 +36,7 @@ function categoryOf(drawingId: string | undefined) {
 
 export function hasFace(drawingId: string | undefined) {
   const picture = categoryOf(drawingId)
-  return Boolean(picture && !faceless.has(picture.category))
+  return Boolean(picture && !faceless.has(picture.id) && (faceCategories.has(picture.category) || faces.has(picture.id)))
 }
 
 /** `drawingId`: the saved picture the child drew over, such as `tb2-simple-fish`. */

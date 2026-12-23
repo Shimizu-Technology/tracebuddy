@@ -43,8 +43,8 @@ for (const level of ['simple', 'detailed'] as const) {
     if (['letters', 'guam', 'shapes', 'food', 'people', 'patterns'].includes(category)) assert.equal(motion, 'float', `${id} never turns around`)
   }
 }
-assert.ok(hasFace('tb2-simple-fish') && hasFace('tb2-detailed-fire-truck'))
-for (const id of [undefined, 'my-name', 'blank', 'tb2-simple-guam-island']) assert.ok(!hasFace(id), `${id} has no eyes to keep`)
+assert.ok(hasFace('tb2-simple-fish') && hasFace('tb2-detailed-firefighter') && hasFace('tb2-simple-sun'))
+for (const id of [undefined, 'my-name', 'blank', 'tb2-simple-guam-island', 'tb2-simple-moon-stars', 'tb2-detailed-kite', 'tb2-simple-apple-tree', 'tb2-simple-seashell']) assert.ok(!hasFace(id), `${id} has no eyes to keep`)
 title('Animals turn to face where they swim; letters, names, maps and unknown drawings are never mirrored')
 
 // 2. Hundreds of seconds of swimming stay in the water and stay sane, in every layout.
@@ -274,6 +274,7 @@ title('A drawing’s paper is a border around its own marks and what they close 
   const look: ReefSnapshot = { document: { strokes: [], stickers: [], guideOpacity: 0.5, stamp: 'star' }, guideSvg: '<svg />' }
   assert.ok(sameSnapshot(look, { ...look, document: { ...look.document, guideOpacity: 1, guideHidden: true } }), 'fading or hiding the outline is not a new look')
   assert.ok(!sameSnapshot(look, { document: look.document }), 'losing the picture it was cut to is')
+  assert.ok(sameSnapshot({ ...look, guideSvg: '<svg><text>Hello!</text></svg>' }, { document: look.document }), 'words in a font were never a shape')
   assert.ok(!sameSnapshot(look, { document: { ...look.document, stamp: 'heart' } }))
   for (const file of ['ReefArtwork.tsx', 'LivingReef.tsx', 'LivingReef.native.tsx']) {
     assert.doesNotMatch(readFileSync(new URL(`../mobile/src/features/reef/${file}`, import.meta.url), 'utf8'), /guideSvg|guideOpacity/, `${file} never reads the outline`)
@@ -300,16 +301,17 @@ assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSv
   }
   for (let y = 152; y < 348; y += 1) dab(220, y, 3)
   dab(334, 222, 12)
-  // An eyelid joined to a second pupil, an apple with a thick stem, and a thick ring like a cookie's chip.
+  // A smile, an eye with its rim, an apple with a thick stem, and a thick ring like a cookie's chip.
+  for (let step = 0; step < 500; step += 1) dab(Math.round(320 + 26 * Math.cos(step / 500 * Math.PI)), Math.round(280 + 20 * Math.sin(step / 500 * Math.PI)), 5)
   dab(120, 60, 11)
   // A pupil with a sparkle near its edge.
   dab(250, 60, 14)
   for (let y = 52; y <= 56; y += 1) art.fill(0, (y * size + 254) * 4, (y * size + 259) * 4)
-  for (let x = 96; x < 146; x += 1) dab(x, 46, 2)
   for (let step = 0; step < 2000; step += 1) {
     const angle = step / 2000 * Math.PI * 2
     dab(Math.round(420 + 30 * Math.cos(angle)), Math.round(80 + 30 * Math.sin(angle)), 2)
     dab(Math.round(60 + 14 * Math.cos(angle)), Math.round(400 + 14 * Math.sin(angle)), 5)
+    dab(Math.round(116 + 18 * Math.cos(angle)), Math.round(60 + 18 * Math.sin(angle)), 2)
   }
   dab(420, 50, 6)
   for (let x = 20; x < 480; x += 1) dab(x, 450, 2, 77)
@@ -317,8 +319,8 @@ assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSv
   const at = (x: number, y: number) => solids[y * size + x]
   assert.equal(at(334, 222), 255, 'the pupil stays')
   assert.equal(at(330 + 24, 220), 0, 'its thin ring goes')
-  assert.equal(at(120, 60), 255, 'a pupil joined to its eyelid stays')
-  assert.equal(at(98, 46) + at(144, 46), 0, 'the eyelid goes')
+  assert.deepEqual([at(120, 60), at(98, 60), at(103, 60)], [255, 255, 0], 'an eye keeps its rim, and its white')
+  assert.equal(at(320, 300) + at(294, 281), 0, 'a smile is a line')
   assert.deepEqual([at(256, 54), at(259, 51)], [0, 255], 'a sparkle stays inside its rim')
   assert.equal(at(420, 50) + at(450, 80) + at(420, 110), 0, 'an apple is an outline, stem and all')
   assert.equal(at(60, 386) + at(74, 400) + at(60, 414), 0, 'and so is a ring drawn with a thick line')

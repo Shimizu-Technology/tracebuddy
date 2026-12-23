@@ -220,11 +220,13 @@ export default function ReefScreen() {
 
         const revision = drawing && reefSource(drawing, friend.sessionId)
         const unchanged = revision && matchesReefSource(friend, revision)
-        if (friend.snapshot) {
-          drawings[slot] = await appearanceForSnapshot(friend.snapshot, readOfflinePictureLine, drawing?.source.drawingId)
-        } else if (drawing && unchanged) {
+        const kept = friend.snapshot
+        if (kept) drawings[slot] = await appearanceForSnapshot(kept, readOfflinePictureLine, drawing?.source.drawingId)
+        // Records from before #261 left out the picture when its outline was hidden, so Fill's colors would be loose patches.
+        const lostPicture = kept && !kept.guideRef && !kept.guideSvg && kept.document.strokes.some(({ kind }) => kind === 'fill')
+        if (drawing && unchanged && (!kept || lostPicture)) {
           const prepared = await appearanceOf(drawing)
-          if (prepared.kind === 'ready') {
+          if (prepared.kind === 'ready' && (!kept || prepared.appearance.guideSvg)) {
             drawings[slot] = { ...prepared.appearance, needsPreview: false }
             hydrated[slot] = { ...friend, snapshot: prepared.snapshot }
           }
