@@ -2,6 +2,8 @@ import { createGrownUpQuestion } from '../../../../shared/approvalItem'
 import type { GrownUpQuestion } from '../../../../shared/approvalItem'
 import { previewFailed, shownPreview } from './paperReviewContract'
 import type { PaperViewReport } from './paperReviewContract'
+import { changeCutoutRegion, freshCutoutTouchUp, undoCutoutRegion } from './cutoutTouchUpModel'
+import type { CutoutEdit, CutoutTouchUp } from './cutoutTouchUpModel'
 
 // A grown-up photographs a paper drawing and checks a page-only crop before anything of it can reach the reef (#128).
 // A private trial behind EXPO_PUBLIC_REEF_PAPER. This file has no React Native imports so the scripts can drive it.
@@ -47,6 +49,7 @@ export type CutoutSensitivity = 0 | 1 | 2
 
 type Request = { requestId: string; source: PaperSource }
 export type Recheck = { question: GrownUpQuestion; wrong: boolean; revision: number; preview: string }
+type ShadowReview = { preview: string; status: 'checking' | 'clear' | 'prompt' | 'used' }
 type Photo = Request & { frame: PaperFrame; crop: PaperCrop; approvals: PaperApprovals }
 
 export type PaperReviewState =
@@ -67,11 +70,11 @@ export type PaperReviewState =
    * an accessible activation asked, bound to the crop revision and preview version it was asked for. `armed`: a new
    * number each time `preview` becomes available, so a hold that spans a moment without it can't confirm.
    */
-  | (Photo & { step: 'review'; confirming: boolean; reports: readonly PaperViewReport[]; preview: string | null; failed: boolean; recheck: Recheck | null; armed: number })
+  | (Photo & { step: 'review'; confirming: boolean; reports: readonly PaperViewReport[]; preview: string | null; failed: boolean; recheck: Recheck | null; armed: number; shadow: ShadowReview | null })
   /** The crop is confirmed. #129 continues from here with the postcard or cutout and its own final confirmation. */
   | (Photo & { step: 'approved'; cropPreview: string; shown: boolean; armed: number; selected: boolean;
       result: PaperResult | null; resultRevision: number; resultPreview: string | null; sensitivity: CutoutSensitivity;
-      resultIssue: 'empty' | 'failed' | 'excessive' | null;
+      resultIssue: 'empty' | 'failed' | 'excessive' | null; resultEditable: boolean; touchUp: CutoutTouchUp;
       recheck: Recheck | null; saving: boolean; failed: false | 'failed' | 'full' | KeptReef })
   | { step: 'ended'; reason: PaperEnd }
 
@@ -94,6 +97,8 @@ export type PaperReviewPort = {
    * preview version that the page and all four edges draw.
    */
   confirmCrop(requestId: string, revision: number, quad: Quad, preview: string): Promise<boolean>
+  editCutout?(requestId: string, revision: number, previous: number, result: number, edits: readonly CutoutEdit[]): Promise<boolean>
+  inspectShadow?(requestId: string, revision: number, preview: string): Promise<boolean>
   selectResult?(requestId: string, revision: number, cropPreview: string, resultRevision: number, sensitivity: CutoutSensitivity | null): Promise<boolean>
 }
 
@@ -320,7 +325,7 @@ export class PaperReviewFlow {
   checkPage() {
     const state = this.current
     if (state.step !== 'crop' || !validQuad(state.crop.quad)) return
-    this.set({ ...photoFields(state), step: 'review', confirming: false, reports: [], preview: null, failed: false, recheck: null, armed: 0 })
+    this.set({ ...photoFields(state), step: 'review', confirming: false, reports: [], preview: null, failed: false, recheck: null, armed: 0, shadow: null })
   }
 
   /**
@@ -335,8 +340,19 @@ export class PaperReviewFlow {
       const preview = report.state === 'showing' && (report.part === 'cutout' || report.preview === state.cropPreview)
         ? report.preview ?? null : null
       const issue = report.state === 'empty' || report.state === 'failed' || report.state === 'excessive' ? report.state : preview ? null : state.resultIssue
-      if (preview !== state.resultPreview || issue !== state.resultIssue) {
-        this.set({ ...state, shown: preview !== null, resultPreview: preview, resultIssue: issue, recheck: null, armed: ++this.armings })
+      const finished = preview !== null || report.state === 'empty' || report.state === 'failed' || report.state === 'excessive'
+      const resultEditable = finished ? report.editable === true && issue !== 'excessive' : state.resultEditable
+      const pending = state.touchUp.pending && !finished
+      if (preview !== state.resultPreview || issue !== state.resultIssue || resultEditable !== state.resultEditable || pending !== state.touchUp.pending) {
+        const draft = state.touchUp
+        // Keep the checkpoint until native has actually drawn the restored
+        // preview (or reported an empty one). A failed restore can be retried.
+        const restored = draft.restoring && (preview !== null || report.state === 'empty') ? draft.checkpoint : null
+        const touchUp = restored
+          ? { ...restored, checkpoint: null, pending: false, restoring: false }
+          : { ...draft, pending, restoring: pending && draft.restoring }
+        this.set({ ...state, shown: preview !== null, resultPreview: preview, resultIssue: issue, resultEditable,
+          touchUp, recheck: null, armed: ++this.armings })
       }
       return
     }
@@ -348,7 +364,26 @@ export class PaperReviewFlow {
     const recheck = state.recheck && state.recheck.preview === preview ? state.recheck : null
     // Whenever the hold wakes again, it is a new session: a hold already under way doesn't carry over.
     const armed = preview && preview !== state.preview ? ++this.armings : state.armed
-    this.set({ ...state, reports, preview, failed: previewFailed(reports, state.requestId, state.crop.revision), recheck, armed })
+    const inspect = this.deps.cutoutEnabled && state.source !== 'existing' ? this.deps.port?.inspectShadow : undefined
+    const startInspection = preview && inspect && state.shadow?.preview !== preview
+    const shadow = startInspection ? { preview, status: 'checking' as const } : state.shadow
+    this.set({ ...state, reports, preview, failed: previewFailed(reports, state.requestId, state.crop.revision), recheck, armed, shadow })
+    if (startInspection && preview && inspect) {
+      const operation = this.operation
+      const complete = (found: boolean) => {
+        const now = this.current
+        if (operation !== this.operation || now.step !== 'review' || now.shadow?.preview !== preview
+          || now.shadow.status !== 'checking') return
+        this.set({ ...now, shadow: { preview, status: found ? 'prompt' : 'clear' }, armed: ++this.armings })
+      }
+      void inspect(state.requestId, state.crop.revision, preview).then(complete, () => complete(false))
+    }
+  }
+
+  useShadowedPage() {
+    const state = this.current
+    if (state.step !== 'review' || state.shadow?.status !== 'prompt' || state.shadow.preview !== state.preview) return
+    this.set({ ...state, shadow: { ...state.shadow, status: 'used' }, armed: ++this.armings })
   }
 
   /** Back to the corners without changing them. */
@@ -372,7 +407,8 @@ export class PaperReviewFlow {
    */
   confirmCrop(gesture: PaperGesture) {
     const state = this.current
-    if (state.step !== 'review' || state.confirming || state.recheck || !state.preview || !this.deps.port) return false
+    if (state.step !== 'review' || state.confirming || state.recheck || !state.preview || !this.deps.port
+      || state.shadow?.status === 'checking' || state.shadow?.status === 'prompt') return false
     if (gesture.kind === 'accessibility') {
       this.questions += 1
       const question = createGrownUpQuestion(this.questions, this.deps.random)
@@ -415,7 +451,8 @@ export class PaperReviewFlow {
       if (!confirmed) return this.end('failed')
       if (now.preview !== preview) return this.end('failed')
       this.set({ ...photoFields(now), step: 'approved', approvals: { crop: crop.revision, result: null }, cropPreview: preview,
-        result: this.deps.cutoutEnabled ? null : 'postcard', resultRevision: 0, resultPreview: null, sensitivity: 1, resultIssue: null,
+        result: this.deps.cutoutEnabled ? null : 'postcard', resultRevision: 0, resultPreview: null, sensitivity: 1,
+        resultIssue: null, resultEditable: false, touchUp: freshCutoutTouchUp(),
         shown: false, armed: ++this.armings, selected: false, recheck: null, saving: false, failed: false })
     }, () => { if (operation === this.operation) this.end('failed') })
   }
@@ -433,20 +470,77 @@ export class PaperReviewFlow {
     const select = this.deps.port?.selectResult
     if (state.step !== 'approved' || state.saving || !this.deps.cutoutEnabled || !select) return false
     const level = sensitivity ?? state.sensitivity
-    if (result === state.result && (result === 'postcard' || level === state.sensitivity)) return false
+    if (result === state.result && (result === 'postcard' || (level === state.sensitivity && state.resultIssue !== 'failed'))) return false
     const operation = ++this.operation
     const resultRevision = state.resultRevision + 1
     this.set({ ...state, result, resultRevision, sensitivity: level, resultPreview: null, shown: false,
-      resultIssue: null, recheck: null, armed: ++this.armings, failed: state.selected ? false : state.failed, approvals: { crop: state.crop.revision, result: null } })
+      resultIssue: null, resultEditable: false, touchUp: freshCutoutTouchUp(), recheck: null, armed: ++this.armings, failed: state.selected ? false : state.failed, approvals: { crop: state.crop.revision, result: null } })
     void select(state.requestId, state.crop.revision, state.cropPreview, resultRevision, result === 'cutout' ? level : null)
       .then((accepted) => { if (!accepted && this.operation === operation) this.end('failed') },
         () => { if (this.operation === operation) this.end('failed') })
     return true
   }
 
+  openTouchUp() {
+    const state = this.current
+    if (!this.deps.cutoutEnabled || !this.deps.port?.editCutout || state.step !== 'approved'
+      || state.result !== 'cutout' || !state.resultEditable || state.saving || state.touchUp.checkpoint || state.touchUp.pending
+      || (!state.resultPreview && state.resultIssue !== 'empty')) return false
+    const { regions, undo } = state.touchUp
+    this.set({ ...state, touchUp: { ...state.touchUp, checkpoint: { regions, undo } },
+      recheck: null, armed: ++this.armings })
+    return true
+  }
+
+  finishTouchUp(cancel = false) {
+    const state = this.current
+    if (state.step !== 'approved' || !state.touchUp.checkpoint || state.touchUp.pending) return false
+    const draft = state.touchUp
+    const checkpoint = state.touchUp.checkpoint
+    if (cancel && (draft.regions !== checkpoint.regions || state.resultIssue === 'failed')) {
+      return this.renderTouchUp(state, { ...draft, restoring: true }, checkpoint.regions)
+    }
+    if (!cancel && state.resultIssue === 'failed') return false
+    this.set({ ...state, touchUp: { ...draft, checkpoint: null }, armed: ++this.armings })
+    return true
+  }
+
+  editCutoutRegion(region: number, edit: CutoutEdit) {
+    const state = this.current
+    return state.step === 'approved' && this.renderTouchUp(state, changeCutoutRegion(state.touchUp, region, edit))
+  }
+
+  undoTouchUp() {
+    const state = this.current
+    return state.step === 'approved' && this.renderTouchUp(state, undoCutoutRegion(state.touchUp))
+  }
+
+  private renderTouchUp(state: PaperReviewState & { step: 'approved' }, next: CutoutTouchUp | null,
+                        target = next?.regions) {
+    const edit = this.deps.port?.editCutout
+    if (!next || !target || !edit || state.result !== 'cutout' || !state.resultEditable
+      || state.saving || state.touchUp.pending || !state.touchUp.checkpoint) return false
+    const operation = ++this.operation
+    const resultRevision = state.resultRevision + 1
+    this.set({ ...state, resultRevision, resultPreview: null, shown: false, resultIssue: null,
+      touchUp: { ...next, pending: true }, recheck: null, armed: ++this.armings,
+      approvals: { crop: state.crop.revision, result: null } })
+    const failed = () => {
+      const now = this.current
+      if (operation !== this.operation || now.step !== 'approved' || !now.touchUp.pending) return
+      // A refused command never changed the native bitmap or its revision.
+      this.set({ ...now, resultRevision: state.resultRevision, resultIssue: state.resultIssue,
+        resultPreview: state.resultPreview, shown: state.shown,
+        touchUp: { ...state.touchUp, pending: false, restoring: false } })
+    }
+    void edit(state.requestId, state.crop.revision, state.resultRevision, resultRevision, target)
+      .then((accepted) => { if (!accepted) failed() }, failed)
+    return true
+  }
+
   confirmResult(gesture: PaperGesture) {
     const state = this.current
-    if (state.step !== 'approved' || !state.selected || !state.resultPreview || state.saving || state.recheck || !this.keep) return false
+    if (state.step !== 'approved' || !state.selected || !state.resultPreview || state.saving || state.recheck || !this.keep || state.touchUp.checkpoint || state.touchUp.pending) return false
     if (gesture.kind === 'accessibility') {
       const question = createGrownUpQuestion(++this.questions, this.deps.random)
       this.set({ ...state, recheck: { question, wrong: false, revision: state.crop.revision, preview: state.resultPreview } })

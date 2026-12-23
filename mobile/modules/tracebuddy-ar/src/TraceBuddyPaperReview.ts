@@ -15,6 +15,8 @@ declare class TraceBuddyPaperReviewModule extends NativeModule<{ onPaperReviewEn
   end(requestId: string): Promise<void>;
   requestAccess(requestId: string): Promise<unknown>;
   loadExisting(requestId: string, uri: string | null, viewTag: number | null): Promise<unknown>;
+  editPaperCutout?(requestId: string, revision: number, previous: number, result: number, edits: readonly number[]): Promise<unknown>;
+  inspectPaperShadow?(requestId: string, revision: number, preview: string): Promise<unknown>;
   selectPaperResult?(requestId: string, revision: number, cropPreview: string, resultRevision: number, sensitivity: number | null): Promise<unknown>;
   encodeCutout?(requestId: string, revision: number, preview: string): Promise<unknown>;
   discardPaperResult?(requestId: string): Promise<void>;
@@ -46,6 +48,7 @@ export type TraceBuddyPaperReviewViewProps = {
   /** For the page and its edges: the crop revision to show. Any other revision shows nothing. */
   revision?: number;
   resultRevision?: number;
+  alignToPage?: boolean;
   /** For the frame: the magnifier while a corner moves. */
   loupe?: NativeLoupe | null;
   onReviewState?: (event: { nativeEvent: unknown }) => void;
