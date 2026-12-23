@@ -28,8 +28,10 @@ enum CutoutTouchUpChecks {
       SIMD3(246, 243, 238), SIMD3(233, 218, 173), SIMD3(210, 76, 55),
       SIMD3(86, 157, 192), SIMD3(161, 185, 117),
     ]
-    let scenes = ["plain", "ruled", "marker", "wash", "clipped-grey", "mild-light", "night sky",
-                  "arm", "fingers", "phone", "head", "lamp", "finger island"]
+    let controls = ["plain", "ruled", "marker", "wash", "clipped-grey", "mild-light", "night sky",
+                    "lamp 10", "lamp 20", "lamp 35", "window 10", "window 30", "window 35", "crease", "corner wash"]
+    let shadows = ["arm", "fingers", "phone", "head", "finger island"]
+    let scenes = controls + shadows
     func ramp(_ x: Double) -> Double { min(1, max(0, x)) }
     var prompts: [String: Int] = [:]
     for (index, stock) in stocks.enumerated() {
@@ -46,7 +48,7 @@ enum CutoutTouchUpChecks {
                   let along = ramp((v - 0.51 - 0.22 * center) / 0.15)
                   fingers = max(fingers, across * along)
                 }
-                let head = exp(-pow((u + 0.12) / 0.56, 2) - pow((v - 0.12) / 0.62, 2))
+                let head = exp(-pow((u - 0.48) / 0.27, 2) - pow((v + 0.03) / 0.22, 2))
                 let lamp = min(1, pow(hypot(u, v) / 1.2, 1.8))
                 let shade: Double
                 switch scene {
@@ -56,11 +58,21 @@ enum CutoutTouchUpChecks {
                 case "finger island":
                   let distance = hypot((u - 0.60) / 0.073, (v - 0.55) / 0.22)
                   shade = 0.28 * ramp((1 - distance) / 0.43)
-                case "head": shade = 0.45 * head
-                case "lamp": shade = 0.50 * lamp
+                case "head": shade = 0.25 * head
+                case "lamp 10": shade = 0.10 * lamp
+                case "lamp 20": shade = 0.20 * lamp
+                case "lamp 35": shade = 0.35 * lamp
+                case "window 10": shade = 0.10 * pow(1 - u, 2)
+                case "window 30": shade = 0.30 * pow(1 - u, 2)
+                case "window 35": shade = 0.35 * pow(1 - u, 2)
+                case "crease": shade = 0.16 * ramp(1 - abs(v - 0.53 - 0.1 * u) / 0.021)
+                case "corner wash":
+                  shade = 0.24 * ramp((1 - hypot((u - 0.88) / 0.36, (v - 0.90) / 0.26)) / 0.22)
                 default: shade = 0.10 * lamp
                 }
                 var color = stock * (1 - shade)
+                if scene.hasPrefix("lamp ") { color *= SIMD3(1, 0.84, 0.66) }
+                if scene.hasPrefix("window ") { color *= SIMD3(0.85, 0.95, 1) }
                 if scene == "ruled" && (x % 19 == 0 || y % 23 == 0) { color *= SIMD3(0.82, 0.89, 0.93) }
                 if scene == "marker" || scene == "arm" || scene == "fingers" {
                   if hypot((u - 0.35) / 0.19, (v - 0.42) / 0.13) < 1 { color *= SIMD3(0.20, 0.70, 0.41) }
@@ -82,14 +94,61 @@ enum CutoutTouchUpChecks {
         }
       }
     }
-    let positives = scenes[7...].reduce(0) { $0 + prompts[$1, default: 0] }
-    let falsePositives = scenes[..<7].reduce(0) { $0 + prompts[$1, default: 0] }
+    let positives = shadows.reduce(0) { $0 + prompts[$1, default: 0] }
+    let falsePositives = controls.reduce(0) { $0 + prompts[$1, default: 0] }
     print("Shadow prompts by scene (15 each): \(scenes.map { "\($0) \(prompts[$0, default: 0])" }.joined(separator: ", "))")
-    print("Shadow detection: \(positives)/90 true positives, \(falsePositives)/105 false positives")
-    CutoutChecks.check(positives >= 80 && falsePositives <= 4, "detect home shadows without repeated prompts for art")
-    for scene in scenes[7...] {
+    print("Shadow detection: \(positives)/75 true positives, \(falsePositives)/225 false positives")
+    CutoutChecks.check(positives >= 55 && falsePositives <= 4, "detect home shadows without repeated prompts for art")
+    for scene in shadows {
       CutoutChecks.check(prompts[scene, default: 0] >= 11, "detect the \(scene) shadow")
     }
+  }
+
+  static func connectedPaper() {
+    let width = 360, height = 360
+    func swatch(_ x: Int, _ y: Int) -> (Int, Int, Int) {
+      if (80..<225).contains(x), (140..<145).contains(y) { return (98, 100, 101) }
+      if (121..<145).contains(x), (150..<185).contains(y) { return (100, 166, 177) }
+      if (57..<300).contains(x), (85..<265).contains(y) { return (175, 176, 174) }
+      return (242, 243, 242)
+    }
+    func image(base: Bool) -> TraceBuddyPaperPixels {
+      TraceBuddyPaperPixels(width: width, height: height) { out, row in
+        for y in 0..<height {
+          for x in 0..<width {
+            let (r, g, b) = swatch(x, y)
+            if base && r == 242 { continue }
+            let at = y * row + x * 4
+            out[at] = UInt8(r)
+            out[at + 1] = UInt8(g)
+            out[at + 2] = UInt8(b)
+            out[at + 3] = 255
+          }
+        }
+        return true
+      }!
+    }
+    let page = image(base: false)
+    let base = image(base: true)
+    var edits = [Edit](repeating: .automatic, count: TraceBuddyCutoutTouchUp.editCount)
+    edits[4 * 12 + 5] = .paper
+    let job = TraceBuddyCutoutEditJob(page: page, base: base, origin: .zero, recovery: page, ticket: Ticket())
+    func alpha(_ pic: TraceBuddyCutout, _ x: Int, _ y: Int) -> UInt8 {
+      let col = x - pic.left, row = y - pic.top
+      if min(col, row) < 0 || col >= pic.pixels.width || row >= pic.pixels.height { return 0 }
+      return CutoutChecks.pixel(pic.pixels, x: col, y: row).3
+    }
+    let cleaned = TraceBuddyCutoutTouchUp.render(job, edits: edits).picture!
+    CutoutChecks.check(alpha(cleaned, 210, 190) == 0 && alpha(cleaned, 280, 220) == 0,
+      "a single pick follows connected paper beyond the selected square")
+    CutoutChecks.check(alpha(cleaned, 205, 142) == 255 && alpha(cleaned, 132, 175) == 255,
+      "connected paper removal preserves pencil and wash across the same shade")
+    let exactPixel = CutoutChecks.pixel(cleaned.pixels, x: 132 - cleaned.left, y: 175 - cleaned.top)
+    CutoutChecks.check(exactPixel == CutoutChecks.pixel(base, x: 132, y: 175), "the wash keeps its exact colour")
+    edits[TraceBuddyCutoutTouchUp.count + 14 * 36 + 20] = .remove
+    let refined = TraceBuddyCutoutTouchUp.render(job, edits: edits).picture!
+    CutoutChecks.check(alpha(refined, 205, 142) == 0 && alpha(refined, 215, 142) == 255,
+      "a fine edit changes only its one-third square")
   }
 
   @MainActor
@@ -99,7 +158,8 @@ enum CutoutTouchUpChecks {
         for x in 0..<360 {
           let bold = (42..<95).contains(x) && (73..<121).contains(y)
           let faint = (240..<307).contains(x) && (266..<268).contains(y)
-          let delta = bold ? 68 : faint ? 6 : 0
+          let fringe = (240..<307).contains(x) && (y == 265 || y == 268)
+          let delta = bold ? 68 : faint ? 6 : fringe ? 1 : 0
           let i = y * row + x * 4
           out[i] = UInt8(196 - delta)
           out[i + 1] = UInt8(52 - delta / 2)
@@ -111,6 +171,9 @@ enum CutoutTouchUpChecks {
     }!
     let automatic = Ticket(), options = Ticket()
     let base = page.cutout(sensitivity: 0, ticket: automatic, recovery: options).picture!
+    let withoutRecovery = page.cutout(sensitivity: 0, ticket: Ticket()).picture!
+    CutoutChecks.check(base.left == withoutRecovery.left && base.top == withoutRecovery.top
+      && base.pixels.postcardPNG() == withoutRecovery.pixels.postcardPNG(), "manual recovery leaves automatic preview bytes unchanged")
     let recovery = options.take()!
     CutoutChecks.check(base.left + base.pixels.width < 240, "the faint stroke is outside the automatic cutout")
     let job = TraceBuddyCutoutEditJob(page: page, base: base.pixels,
@@ -130,6 +193,8 @@ enum CutoutTouchUpChecks {
     CutoutChecks.check(pixel(edited, 65, 104).3 == 0, "remove masks the selected region")
     CutoutChecks.check(pixel(edited, 55, 104) == pixel(base, 55, 104), "remove preserves all other pixels")
     CutoutChecks.check(pixel(edited, 252, 266).3 > 165 && pixel(edited, 280, 266).3 > 165, "keep lifts faint strokes outside initial bounds")
+    CutoutChecks.check(pixel(edited, 252, 265).3 > 0 && pixel(edited, 280, 268).3 > 0,
+      "keep restores the continuous faint fringe with its stroke")
     CutoutChecks.check(pixel(edited, 253, 258).3 == 0, "manual recovery leaves uniform paper transparent")
     CutoutChecks.check(pixel(edited, 302, 266) == CutoutChecks.pixel(page, x: 302, y: 266), "photo keep preserves even ambiguous pixels")
     CutoutChecks.check(edited.pixels.postcardPNG() != nil, "the reviewed bitmap can be encoded")

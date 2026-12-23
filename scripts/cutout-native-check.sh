@@ -24,7 +24,7 @@ xcrun swiftc -O -whole-module-optimization -swift-version 6 -strict-concurrency=
   mobile/modules/tracebuddy-ar/tests/CutoutWarmStockChecks.swift
 # Compile once, then balance the independent fixture groups. Keep their logs
 # separate so a fast group cannot hide a failure in a slower one.
-suites=(paper lighting art stocks)
+suites=(paper captures-paper lighting art stocks)
 pids=()
 for suite in "${suites[@]}"; do
   "$out/cutout-check" "$suite" > "$out/$suite.log" 2>&1 &

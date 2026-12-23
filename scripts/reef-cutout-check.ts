@@ -279,6 +279,54 @@ async function approved(cutoutEnabled = true, options: Partial<PaperReviewPort> 
 }
 
 {
+  let refuse = false
+  const requests: (readonly number[])[] = []
+  const { flow } = await approved(true, {
+    editCutout: async (_id, _crop, _prev, _next, edits) => { requests.push(edits); return !refuse },
+  })
+  const report = (resultRevision: number, state: 'showing' | 'failed' = 'showing') => flow.previewReport({
+    requestId: id, revision: 1, part: 'cutout', resultRevision, state,
+    ...(state === 'showing' && { preview: firstCutout }),
+  })
+  const draft = () => {
+    const state = flow.state
+    assert.equal(state.step, 'approved')
+    return state.touchUp
+  }
+  flow.chooseResult('cutout')
+  report(1)
+  flow.openTouchUp()
+  flow.editCutoutRegion(34, 4)
+  report(2)
+  flow.finishTouchUp()
+  flow.openTouchUp()
+  flow.editCutoutRegion(80, 1)
+  report(3)
+  refuse = true
+  assert.equal(flow.finishTouchUp(true), true)
+  await tick()
+  assert.ok(draft().checkpoint, 'a declined restore keeps the earlier draft')
+  assert.equal(draft().pending, false)
+  refuse = false
+  assert.equal(flow.finishTouchUp(true), true)
+  report(4, 'failed')
+  assert.ok(draft().checkpoint, 'a failed native replacement keeps the checkpoint')
+  assert.equal(draft().regions[80], 1)
+  assert.equal(flow.finishTouchUp(), false, 'an undrawn draft cannot be accepted')
+  assert.equal(flow.confirmResult(activate), false)
+  assert.equal(flow.finishTouchUp(true), true)
+  assert.equal(requests.at(-1)?.[34], 4)
+  assert.equal(requests.at(-1)?.[80], 0)
+  report(4)
+  assert.equal(draft().pending, true, 'an old acknowledgement cannot finish this restore')
+  report(5)
+  assert.equal(draft().checkpoint, null, 'the editor closes once the rollback is drawn')
+  assert.equal(draft().regions[34], 4)
+  assert.equal(draft().regions[80], 0)
+  title('cancel retries a declined or failed restore and closes on its native acknowledgement')
+}
+
+{
   const { flow } = await approved(true, { editCutout: async () => true })
   flow.chooseResult('cutout')
   flow.previewReport({ requestId: id, revision: 1, part: 'cutout', resultRevision: 1, state: 'showing', preview: firstCutout })
@@ -319,6 +367,7 @@ async function approved(cutoutEnabled = true, options: Partial<PaperReviewPort> 
   }
   press('Touch up cutout')
   adjust('Region row, top to bottom')
+  assert.deepEqual(control('Region row, top to bottom')?.props.accessibilityValue, { text: 'Row 2 of 12' })
   adjust('Region column, left to right')
   press('Keep region')
   assert.equal(flow.state.step === 'approved' && flow.state.touchUp.regions[13], 1)
@@ -329,6 +378,14 @@ async function approved(cutoutEnabled = true, options: Partial<PaperReviewPort> 
   ;(tap.props.onPress as (event: unknown) => void)({ nativeEvent: { locationX: 239, locationY: 349 } })
   press('Remove region')
   assert.equal(flow.state.step === 'approved' && flow.state.touchUp.regions[143], 2)
+  flow.previewReport({ requestId: id, revision: 1, part: 'cutout', resultRevision: 3, state: 'showing', preview: secondCutout })
+  press('Smaller area')
+  assert.match(String((control('Region row, top to bottom')?.props.accessibilityValue as { text: string }).text), /of 36$/)
+  const zoomedTap = find(render(), ({ type }) => type === 'Pressable')!
+  assert.ok(Number((zoomedTap.props.style as { width: number }).width) / 36 >= 44, 'zoomed squares meet the adult target')
+  press('Remove region')
+  assert.equal(flow.state.step === 'approved' && flow.state.touchUp.regions.slice(144).filter((edit) => edit === 2).length, 1,
+    'a finer edit only addresses the selected smaller square')
   assert.equal(regions.cutoutRegionAt(-0.01, 0.20), null)
   assert.equal(regions.cutoutRegionAt(1, 1), 143)
   title('labelled VoiceOver adjusters and actual preview taps select the same page regions')

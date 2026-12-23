@@ -12,10 +12,14 @@ enum CutoutChecks {
     switch CommandLine.arguments.dropFirst().first {
     case "touchup":
       CutoutTouchUpChecks.fragmentClusters()
+      CutoutTouchUpChecks.connectedPaper()
       CutoutTouchUpChecks.shadows()
       CutoutTouchUpChecks.edits()
     case "paper":
       try checkPaper()
+    case "captures-paper":
+      RealisticCutoutChecks.run()
+      RobustCutoutChecks.run()
     case "lighting":
       checkLighting()
     case "art":
@@ -28,11 +32,13 @@ enum CutoutChecks {
       checkStocks()
     case nil:
       try checkPaper()
+      RealisticCutoutChecks.run()
+      RobustCutoutChecks.run()
       checkLighting()
       CutoutIlluminationChecks.artPreservation()
       checkStocks()
     default:
-      check(false, "expected paper, lighting, art, stocks, or captures")
+      check(false, "expected paper, captures-paper, lighting, art, stocks, or captures")
     }
   }
 
@@ -40,6 +46,7 @@ enum CutoutChecks {
   private static func checkPaper() throws {
     try privacy()
     CutoutTouchUpChecks.fragmentClusters()
+    CutoutTouchUpChecks.connectedPaper()
     CutoutTouchUpChecks.shadows()
     CutoutTouchUpChecks.edits()
     try olderBuild()
@@ -114,8 +121,6 @@ enum CutoutChecks {
       check(false, "a paper-sized filled region reports over-detection")
     }
 
-    RealisticCutoutChecks.run()
-    RobustCutoutChecks.run()
     CutoutPaperStructureChecks.run()
     CutoutPaperColorChecks.run()
     print("Cutout pixels, metadata, backup staging and revocation checks passed")

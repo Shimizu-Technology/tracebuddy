@@ -80,7 +80,23 @@ extension TraceBuddyPaperPixels {
     else { return .unavailable(.failed) }
     guard foreground < count * 4 / 5 else { return .unavailable(.tooMuch) }
     if let recovery {
-      recovery.deliver(image.recoveryPixels(rgb, paper: paper, illumination: illumination, ticket: ticket))
+      // Keep can use the most permissive classification without changing
+      // the chosen detail of the rest of the page. Reuse the fitted paper.
+      var detailInk = [UInt8](repeating: 0, count: count)
+      var detailPencil = detailInk
+      defer {
+        cutoutWipe(&detailInk)
+        cutoutWipe(&detailPencil)
+      }
+      if sensitivity < 2 {
+        for i in candidate.indices { candidate[i] = 0 }
+        guard image.findInk(rgb, paper: paper, illumination: illumination, samples: paperSample,
+                            rulePenalty: rulePenalty, level: 2, evidence: &evidence, candidate: &candidate,
+                            ink: &detailInk, pencil: &detailPencil, queue: &queue, ticket: ticket) != nil
+        else { return .unavailable(.failed) }
+      }
+      recovery.deliver(image.recoveryPixels(rgb, paper: paper, illumination: illumination,
+                                           detail: sensitivity < 2 ? detailInk : ink, ticket: ticket))
     }
     guard foreground > 0 else { return .unavailable(.empty) }
 
@@ -1550,8 +1566,21 @@ struct CutoutGrid {
   /// An isolated pixel needs more contrast than a pixel on a thin stroke
   /// or inside a wash. It never changes the automatic cutout.
   func recoveryPixels(_ rgb: [SIMD3<Float>], paper: [SIMD3<Float>], illumination: [SIMD3<Float>],
-                      ticket: CutoutTicket) -> TraceBuddyPaperPixels? {
-    TraceBuddyPaperPixels(width: width, height: height) { out, row in
+                      detail: [UInt8], ticket: CutoutTicket) -> TraceBuddyPaperPixels? {
+    let directions = [(1, 0), (0, 1), (1, 1), (1, -1)]
+    var lifted = [UInt8](repeating: 0, count: rgb.count)
+    defer { cutoutWipe(&lifted) }
+    return TraceBuddyPaperPixels(width: width, height: height) { out, row in
+      func fillRecoveryPixel(_ i: Int, at pixel: UnsafeMutablePointer<UInt8>) {
+        let stock = illumination[i]
+        let weight = cutoutClamp((stock - SIMD3(repeating: 35)) / 130, 0, 1)
+        let neutral = max(0, ((paper[i] - rgb[i]) * weight).max())
+        let normalized = cutoutTone(rgb[i], paper: paper[i])
+        let dark = min(118, neutral * 2.8)
+        let color = cutoutClamp(normalized * 0.55 + SIMD3(repeating: (255 - dark) * 0.45), 0, 255)
+        for c in 0..<3 { pixel[c] = UInt8(color[c].rounded()) }
+        pixel[3] = 255
+      }
       for y in 0..<height {
         if ticket.isCancelled { return false }
         for x in 0..<width {
@@ -1561,22 +1590,34 @@ struct CutoutGrid {
           let signal = light * weight / 235
           let center = (paper[i] - rgb[i]) * signal
           var support = SIMD3<Float>.zero
-          for (dx, dy) in [(1, 0), (0, 1), (1, 1), (1, -1)] {
+          var bridged = 0
+          for (dx, dy) in directions {
+            if (1...3).contains(where: { detail[index(x - $0 * dx, y - $0 * dy)] != 0 }),
+               (1...3).contains(where: { detail[index(x + $0 * dx, y + $0 * dy)] != 0 }) { bridged += 1 }
             let a = index(x - dx, y - dy)
             let b = index(x + dx, y + dy)
             let mean = ((paper[a] - rgb[a] + paper[b] - rgb[b]) * signal + center) / 3
             for c in 0..<3 { support[c] = max(support[c], mean[c]) }
           }
           let strength = min(center.max(), max(support.max() * 1.4, center.max() * 0.45))
-          guard strength >= 3.1 else { continue }
-          let neutral = max(0, ((paper[i] - rgb[i]) * weight).max())
-          let normalized = cutoutTone(rgb[i], paper: paper[i])
-          // Lift faint graphite on paper with a single strong channel.
-          let dark = min(118, neutral * 2.8)
-          let color = cutoutClamp(normalized * 0.55 + SIMD3(repeating: (255 - dark) * 0.45), 0, 255)
-          let pixel = out + y * row + x * 4
-          for c in 0..<3 { pixel[c] = UInt8(color[c].rounded()) }
-          pixel[3] = 255
+          guard detail[i] != 0 || bridged >= 2 || strength >= 2.8
+            || (center.max() >= 1.15 && support.max() >= 2.3) else { continue }
+          lifted[i] = detail[i] != 0 || support.max() >= 3.1 ? 2 : 1
+          fillRecoveryPixel(i, at: out + y * row + x * 4)
+        }
+      }
+      // Keep the fringe of supported strokes, including faint pixels that
+      // crossed the noise floor individually. Grow from the frozen matte.
+      for y in 0..<height {
+        if ticket.isCancelled { return false }
+        for x in 0..<width where lifted[y * width + x] == 0 {
+          var neighbours = 0, supported = 0
+          for (dx, dy) in directions {
+            let a = lifted[index(x - dx, y - dy)], b = lifted[index(x + dx, y + dy)]
+            neighbours += Int(a > 0 ? 1 : 0) + Int(b > 0 ? 1 : 0)
+            supported += Int(a == 2 ? 1 : 0) + Int(b == 2 ? 1 : 0)
+          }
+          if neighbours >= 2 && supported >= 1 { fillRecoveryPixel(y * width + x, at: out + y * row + x * 4) }
         }
       }
       return true

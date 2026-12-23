@@ -153,7 +153,7 @@ final class TraceBuddyPaperReviewStore {
   }
 
   func editCutout(_ id: String, revision: Int, previous: Int, result: Int, values: [Int]) -> Bool {
-    guard values.count == TraceBuddyCutoutTouchUp.count else { return false }
+    guard values.count == TraceBuddyCutoutTouchUp.editCount else { return false }
     let edits = values.compactMap(TraceBuddyCutoutTouchUp.Edit.init(rawValue:))
     guard edits.count == values.count,
           let job = core.editCutout(id, revision: revision, previous: previous, result: result) else { return false }
