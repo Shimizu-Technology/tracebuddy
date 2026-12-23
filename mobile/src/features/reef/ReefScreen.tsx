@@ -1,7 +1,7 @@
 import { router, useFocusEffect, useLocalSearchParams, useNavigation } from 'expo-router'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AccessibilityInfo, ActivityIndicator, AppState, Pressable, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
-import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
+import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import { blankPictureId } from '../../data/blankPage'
 import { readDrawing } from '../../data/drawingLibrary'
@@ -17,20 +17,23 @@ import { readOfflinePictureLine } from '../../data/usePictureLine'
 import { reefCutoutEnabled, reefPaperEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
 import { LockIcon } from '../../ui/icons'
+import { FullScreenPage } from '../../ui/FullScreenPage'
 import { PageHeader } from '../../ui/PageHeader'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { Tile } from '../../ui/Tile'
 import { hasVisibleInk } from './inkCoverage'
+import { takeNewCard } from './newCard'
 import { offerPaperEntry } from './paperEntry'
 import type { PaperGesture } from './paperReviewModel'
 import { PostcardArtwork } from './PostcardArtwork'
 import { ReefAdultAction } from './ReefAdultAction'
 import { PaperHold } from './PaperHold'
-import { ReefArtwork, SwimmingArtwork, SwimmingDrawing } from './ReefArtwork'
-import { ReefFishPrompt, ReefRipple, ReefRock, ReefTurtle, ReefWater } from './ReefIllustration'
+import { LivingReef } from './LivingReef'
+import { ReefFishPrompt, ReefRipple } from './ReefIllustration'
 import { appearanceForSnapshot, prepareReefAppearance, reefLayout } from './reefModel'
 import type { PreparedReefAppearance, ReefAppearance } from './reefModel'
+import type { ReefResident } from './reefResident'
 import { takeReefOffer } from './reefVisit'
 import type { ReefVisitSource } from './reefVisit'
 
@@ -87,6 +90,9 @@ export default function ReefScreen() {
   const layout = reefLayout(window.width - insets.left - insets.right, window.height - insets.top - insets.bottom, window.fontScale)
   const [view, setView] = useState<ReefView>({ kind: 'loading' })
   const [attempt, setAttempt] = useState(0)
+  /** Cutouts that couldn't open in this view. */
+  const [unopened, setUnopened] = useState<{ view: ReefView; ids: readonly string[] }>()
+  if (unopened && unopened.view !== view) setUnopened(undefined)
   const pendingApproval = useRef<{ attempt: number; approval: Approval } | undefined>(undefined)
   const [postcardProblem, setPostcardProblem] = useState(false)
   const [postcardBusy, setPostcardBusy] = useState(false)
@@ -214,11 +220,14 @@ export default function ReefScreen() {
 
         const revision = drawing && reefSource(drawing, friend.sessionId)
         const unchanged = revision && matchesReefSource(friend, revision)
-        if (friend.snapshot) {
-          drawings[slot] = await appearanceForSnapshot(friend.snapshot, readOfflinePictureLine)
-        } else if (drawing && unchanged) {
-          const prepared = await appearanceOf(drawing)
-          if (prepared.kind === 'ready') {
+        const kept = friend.snapshot
+        if (kept) drawings[slot] = await appearanceForSnapshot(kept, readOfflinePictureLine, drawing?.source.drawingId)
+        // Records from before #261 left out the picture when its outline was hidden, so Fill's colors would be loose patches. The
+        // marks the child sent get their picture back, whatever the drawing has had added since.
+        const lostPicture = kept && !kept.guideRef && !kept.guideSvg && kept.document.strokes.some(({ kind }) => kind === 'fill')
+        if (drawing && (kept ? lostPicture : unchanged)) {
+          const prepared = await appearanceOf(kept ? { ...drawing, ...kept.document } : drawing)
+          if (prepared.kind === 'ready' && (!kept || prepared.appearance.guideSvg)) {
             drawings[slot] = { ...prepared.appearance, needsPreview: false }
             hydrated[slot] = { ...friend, snapshot: prepared.snapshot }
           }
@@ -245,7 +254,9 @@ export default function ReefScreen() {
       }
       const locked = postcardsLocked(found)
       const writesLocked = reefWritesLocked(found)
-      const scene = { kind: 'scene', drawings, cards, occupied, deleted, edited, locked, writesLocked, expected: { slots: expected, paper } } as const
+      const newCard = takeNewCard()
+      const entrance = reefSlotIndexes.find((slot) => newCard !== undefined && cards[slot]?.id === newCard)
+      const scene = { kind: 'scene', drawings, cards, occupied, entrance, deleted, edited, locked, writesLocked, expected: { slots: expected, paper } } as const
       const source = incoming?.source ?? approval?.proposal.source ?? edit?.source
       if (!source || source.clearCount !== clearCount) return setView(scene)
       // I3 (round 10): a locked reef takes no send, swap or update. Nothing is tried, so there is no failure to send again; the
@@ -368,6 +379,17 @@ export default function ReefScreen() {
   }, [navigation, proposal])
 
   const full = view.kind === 'scene' && view.occupied.every(Boolean)
+  // Screen drawings and approved cutouts swim. A still postcard is a page, so it stays where it is.
+  const residents = useMemo(() => view.kind !== 'scene' ? [] : reefSlotIndexes.flatMap((slot): ReefResident[] => {
+    const card = view.cards?.[slot]
+    if (card && unopened?.view === view && unopened.ids.includes(card.id)) return []
+    const appearance = view.drawings[slot]
+    const entrance = view.entrance === slot
+    if (card) return card.kind === 'cutout' && reefCutoutEnabled && !postcardBlocked(card, reefPaperEnabled) ? [{ kind: 'cutout', id: card.id, slot, card, entrance }] : []
+    return appearance ? [{ kind: 'drawing', id: view.expected?.slots[slot]?.sessionId ?? `place-${slot}`, slot, appearance, entrance }] : []
+  }), [unopened, view])
+  const cutoutFailed = useCallback((id: string) => setUnopened((last) => ({ view, ids: [...last?.view === view ? last.ids : [], id] })), [view])
+  const proposed = useMemo((): ReefResident[] => proposal ? [{ kind: 'drawing', id: proposal.source.sessionId, slot: 0, appearance: proposal.appearance, entrance: false }] : [], [proposal])
   const retry = () => setAttempt(attempt + 1)
   const acting = actedOn === view
   const once = (run: () => void) => {
@@ -408,7 +430,7 @@ export default function ReefScreen() {
   const drawFriend = () => router.replace({ pathname: '/draw/[id]', params: { id: blankPictureId } })
 
   return (
-    <SafeAreaView style={styles.page}>
+    <FullScreenPage>
       <ScrollView contentContainerStyle={styles.scroll}>
         <PageHeader title="The reef" stacked={layout.stackedHeader} onBack={leave} />
         <View style={[styles.content, { width: layout.contentWidth }]}>
@@ -443,37 +465,19 @@ export default function ReefScreen() {
             <>
               <View style={[styles.scene, { height: layout.sceneHeight }]}
                 accessible={!hasDrawing} accessibilityLabel={hasDrawing ? undefined : 'A turtle in the reef'}>
-                <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={StyleSheet.absoluteFill}>
-                  <ReefWater />
-                  <View style={hasDrawing ? styles.turtleCorner : styles.turtleEmpty}>
-                    {hasDrawing ? <ReefTurtle width={78} height={55} /> : <ReefTurtle width={154} height={108} />}
-                  </View>
+                <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={StyleSheet.absoluteFill}>
+                  <LivingReef width={layout.contentWidth} height={layout.sceneHeight} side={layout.swimmerSide} residents={residents} onCutoutFailed={cutoutFailed}
+                    greet={greet && !proposal ? reefSlotIndexes.find((slot) => !view.occupied[slot]) : undefined} />
                 </View>
                 {hasDrawing && reefSlotIndexes.map((slot) => {
-                  const appearance = view.drawings[slot]
                   const card = view.cards?.[slot]
-                  const onRock = slot === 1
+                  const swims = residents.some((resident) => resident.slot === slot)
                   return (
-                    <View key={slot} style={[styles.slot, onRock && styles.rockSlot]}>
-                      {onRock && (
-                        <View pointerEvents="none" accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={styles.rock}>
-                          <ReefRock />
-                        </View>
-                      )}
-                      {card?.kind === 'cutout' && reefCutoutEnabled && !postcardBlocked(card, reefPaperEnabled) ? (
-                        <SwimmingArtwork side={layout.friendSide} distance={layout.greetDistance} entrance={view.entrance === slot}
-                          onRock={onRock} greet={!view.proposal && greet && !view.occupied[1 - slot]} wobble>
-                          <PostcardArtwork card={card} side={layout.friendSide} />
-                        </SwimmingArtwork>
-                      ) : card ? <PostcardArtwork card={card} side={layout.friendSide} /> : appearance ? (
-                        <View accessible accessibilityLabel={artworkLabels[slot]}>
-                          <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
-                            <SwimmingDrawing appearance={appearance} side={layout.friendSide} distance={layout.greetDistance}
-                              entrance={view.entrance === slot} onRock={onRock}
-                              greet={!view.proposal && ((greet && !view.occupied[1 - slot]) || (!onRock && view.entrance === 1))} />
-                          </View>
-                        </View>
-                      ) : !view.proposal && (
+                    <View key={slot} pointerEvents="box-none" style={styles.slot}>
+                      {swims ? (
+                        <View pointerEvents="none" style={styles.swimmer} accessible accessibilityRole="image"
+                          accessibilityLabel={card ? 'Paper drawing cutout' : artworkLabels[slot]} />
+                      ) : card ? <PostcardArtwork card={card} side={layout.friendSide} /> : !proposal && (
                         <Pressable accessibilityRole="button" accessibilityLabel="Tap the ripple"
                           accessibilityHint="Shows the Draw a friend button" accessibilityState={{ expanded: greet }}
                           style={styles.ripple} onPress={() => setGreet(true)}>
@@ -497,7 +501,7 @@ export default function ReefScreen() {
                       : proposal.action.kind === 'update' ? updateQuestion : 'See what will swim'}
                   </Text>
                   <View style={[styles.scene, { height: layout.sceneHeight }]} accessible accessibilityLabel="Preview of your drawing">
-                    <ReefArtwork appearance={proposal.appearance} side={layout.artworkSide} />
+                    <LivingReef width={layout.contentWidth} height={layout.sceneHeight} side={layout.previewSide} residents={proposed} preview />
                   </View>
                   {proposal.action.kind === 'swap' ? reefSlotIndexes.map((slot) => (
                     slotPostcard({ slots: proposal.expected, paper: proposal.paper }, slot) ? <ReefAdultAction key={slot}
@@ -542,21 +546,18 @@ export default function ReefScreen() {
           )}
         </View>
       </ScrollView>
-    </SafeAreaView>
+    </FullScreenPage>
   )
 }
 
 const styles = StyleSheet.create({
-  page: { flex: 1, backgroundColor: theme.colors.background },
   scroll: { flexGrow: 1, paddingBottom: theme.space.lg, gap: theme.space.sm },
   content: { alignSelf: 'center', gap: theme.space.md },
   scene: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', borderRadius: theme.radius.tile, backgroundColor: theme.pastels.sky },
   slot: { flex: 1, height: '100%', alignItems: 'center', justifyContent: 'center' },
-  rockSlot: { justifyContent: 'flex-end', paddingBottom: 24 },
-  rock: { position: 'absolute', width: '82%', bottom: 4 },
+  // Where VoiceOver finds a drawing that swims all over.
+  swimmer: { width: '80%', height: '70%' },
   ripple: { minHeight: theme.target.child, minWidth: theme.target.child, alignItems: 'center', justifyContent: 'center' },
-  turtleEmpty: { position: 'absolute', left: '50%', top: '50%', transform: [{ translateX: -77 }, { translateY: -54 }] },
-  turtleCorner: { position: 'absolute', left: theme.space.md, bottom: theme.space.md },
   state: { gap: theme.space.md, alignItems: 'center', padding: theme.space.lg },
   center: { textAlign: 'center' },
 })

@@ -800,6 +800,8 @@ for (const { width, height, moving } of reviewCases) {
   })
   const model = await import('../mobile/src/features/reef/paperReviewModel.ts')
   let kept = 0
+  const announced: string[] = []
+  const keptIds: string[] = []
   const noop = () => undefined
   const geometry = {
     frameToView: (point: { x: number; y: number }) => point, viewToFrame: (point: { x: number; y: number }) => point,
@@ -834,25 +836,29 @@ for (const { width, height, moving } of reviewCases) {
       : width === 1366 || width === 1024 ? { slots: [null, null], paper: { postcards: [null, null], recovery: [] }, dormant: width === 1366 ? 'damaged' : 'newer' }
         : { slots: [null, null] },
       keptReef, postcardsLocked, openPostcardSlot: () => 0, postcardSlotForSource: () => undefined,
-      changeReefPostcard: async (_expected, _slot, _action, current) => {
+      changeReefPostcard: async (_expected, _slot, action, current) => {
         if (width === 390) throw new postcardRecord.PostcardSpaceError()
         if (width === 844 && moving) throw new Error('could not publish staged cutout')
         // #248 round 5: the reef holds a scene from a newer TraceBuddy, which no retry can change.
         if (width === 1280) throw new postcardRecord.ReefSceneKeptError(true)
         // #248 round 12: a record the gate refuses before anything is written. Trying again would build the same record.
         if (width === 1180) throw new postcardRecord.ReefRecordRefusedError()
+        await settle()
+        assert.equal(announced.length, 0, 'nothing is announced while the save is under way')
+        if (current() && action.kind === 'keep') keptIds.push(action.postcard.id)
         return Boolean(current() && ++kept)
       } },
     './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' },
     './usePostcardSource': { usePostcardSource: () => ({ load: noop, cancel: noop }) },
     '../../devKit': { reefPaperEnabled: true, reefCutoutEnabled: moving },
     '../../ui/Button': { Button: 'Button' }, '../../ui/icons': { CheckIcon: 'CheckIcon', LockIcon: 'LockIcon' },
-    '../../ui/PageHeader': { PageHeader: 'PageHeader' }, '../../ui/Text': { Text: 'Text' },
+    '../../ui/FullScreenPage': { FullScreenPage: 'FullScreenPage' }, '../../ui/PageHeader': { PageHeader: 'PageHeader' }, '../../ui/Text': { Text: 'Text' },
     '../../ui/theme': { theme: { space: { sm: 8, md: 12, lg: 16, xl: 24 }, target: { child: 64 }, colors: {}, layout: { stackedHeaderFontScale: 2 } } },
     '../paper/paperTheme': { paperTheme: { colors: {} } },
     '../sideFit/FitOverlay': { CornerHandles: 'CornerHandles', CornerMarks: 'CornerMarks', LoupeRim: 'LoupeRim' },
     '../sideFit/sideFitGeometry': geometry,
     './paperEntry': { takePaperEntry: (entry: string | undefined) => (entry === 'from-the-reef' ? { gesture: hold } : undefined) },
+    './newCard': { announceNewCard: (id: string) => announced.push(id) },
     './paperReviewContract': contract,
     './paperReviewModel': model,
     './paperReviewNative': { createPaperReviewPort: () => port, onPaperReviewEnded: () => () => undefined, paperSyntheticAllowed: true },
@@ -1081,6 +1087,7 @@ for (const { width, height, moving } of reviewCases) {
     assert.equal(kept, 1)
     assert.equal(port.current, null, 'keeping ends the request')
   }
+  assert.deepEqual(announced, keptIds, 'the reef hears about exactly the new card')
   runtime.unmount()
   title(`${finalPart} screen at ${width} × ${height}, large text, and VoiceOver confirmation`)
 }

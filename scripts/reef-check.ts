@@ -9,6 +9,7 @@ import * as reefPostcardRecord from '../mobile/src/data/reefPostcardRecord.ts'
 import { createReefScenePersistence, postcardRemovalPointer, postcardScenePointer } from '../mobile/src/data/reefScenePersistence.ts'
 import * as reefSceneRecord from '../mobile/src/data/reefSceneRecord.ts'
 import * as reefSnapshot from '../mobile/src/data/reefSnapshot.ts'
+import { withGuideOpacity } from '../mobile/src/features/draw/guideVisibility.ts'
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel.ts'
 import * as blankPage from '../mobile/src/data/blankPage.ts'
 import { blankPracticeSource, isUntouchedBlankDrawing } from '../mobile/src/data/blankPage.ts'
@@ -28,6 +29,7 @@ import * as previousWork from '../mobile/src/data/previousWork.ts'
 import * as storageKeys from '../mobile/src/data/storageKeys.ts'
 import { strokePath } from '../mobile/src/features/draw/strokeGeometry.ts'
 import * as drawingsModel from '../mobile/src/features/drawings/drawingsModel.ts'
+import * as newCard from '../mobile/src/features/reef/newCard.ts'
 import * as model from '../mobile/src/features/reef/reefModel.ts'
 import { theme } from '../mobile/src/ui/theme.ts'
 import { deferred, settle } from './native-draw-save-fixtures.ts'
@@ -180,10 +182,36 @@ assert.equal(model.snapshotForAppearance(typedAppearance!).guideSvg, word.line.x
 const oldWords = fixture({ text: 'Hello!', legacy: '1' }, legacyWord.line.xml)
 assert.equal((await sanitized({ ...oldWords, strokes: [dot] }))?.guideSvg, legacyWord.line.xml)
 assert.equal((await sanitized({ ...lesson, strokes: [dot] }))?.guideSvg, fishXml, 'lesson uses its saved gallery outline')
-assert.equal((await sanitized({ ...saved, guideHidden: true }))?.guideSvg, undefined)
 assert.equal((await sanitized({ ...saved, source: { ...saved.source, drawingSvg: detailedXml } }))?.guideSvg, undefined)
 assert.equal((await sanitized({ ...saved, source: { ...saved.source, drawingId: 'tb2-detailed-pretend' } }))?.guideSvg, undefined)
 assert.equal((await model.reefAppearance(saved, hasVisibleInk, async () => undefined))?.guideSvg, undefined, 'an absent local asset never substitutes a subject')
+{
+  // The picture's shape cuts the paper (#261). A hidden outline gives one only to Fill's colors.
+  const look = (changes: Partial<SavedPracticeSession>, read = readLine) => model.reefAppearance({ ...saved, ...changes }, hasVisibleInk, read)
+  const drawn = saved.strokes.map((stroke) => ({ ...stroke, kind: undefined }))
+  const filled = drawn.map((stroke) => ({ ...stroke, kind: 'fill' as const }))
+  const shown = (await look({ strokes: drawn }))!
+  const hidden = (await look({ strokes: drawn, guideHidden: true }))!
+  assert.equal(shown.guideSvg, fishXml)
+  assert.equal(hidden.guideSvg, undefined, 'a hidden outline can be under any drawing')
+  assert.deepEqual([shown.pictureId, hidden.pictureId], [saved.source.drawingId, undefined], 'and only what is cut to the fish swims like one')
+  const sent = await model.appearanceForSnapshot(model.snapshotForAppearance(hidden), readLine, saved.source.drawingId)
+  assert.equal(sent.pictureId, undefined, 'on later visits too')
+  assert.ok(reefSnapshot.sameSnapshot(shown, hidden) && reefSnapshot.sameSnapshot(hidden, shown), 'showing or hiding it is no change to ask about')
+  assert.ok(reefSnapshot.sameSnapshot(shown, (await look({ strokes: drawn, guideOpacity: 0.9 }))!))
+  const whole = (await look({ strokes: filled, guideHidden: true }))!
+  assert.equal(whole.guideSvg, fishXml, 'a fish colored with Fill stays whole')
+  assert.ok(reefSnapshot.sameSnapshot(whole, (await look({ strokes: filled }))!), 'whether its outline is hidden or not')
+  const stored = model.snapshotForAppearance(whole)
+  assert.ok(!stored.guideSvg && stored.guideRef, 'only which picture it was is stored')
+  assert.equal((await model.appearanceForSnapshot(stored, readLine)).guideSvg, fishXml, 'the next visit looks the same, even without the drawing')
+  assert.equal((await model.appearanceForSnapshot(stored, async () => detailedXml, saved.source.drawingId)).guideSvg, undefined,
+    'a picture redrawn in an app update is not the one the child colored')
+  assert.equal((await model.appearanceForSnapshot(stored, async () => { throw new Error('unreadable') }, saved.source.drawingId)).guideSvg, undefined)
+  const page = { ...newDrawing(sourceForPicture(letter, letterXml)), strokes: filled, guideHidden: true }
+  const colored = (await sanitized(page))!
+  assert.equal((await model.appearanceForSnapshot(model.snapshotForAppearance(colored), readLine)).guideSvg, letterXml, 'a letter colored with Fill stays whole too')
+}
 assert.equal(await sanitized({ ...saved, strokes: [] }), null, 'stock outline and decorations never create an occupant')
 
 const projected = await sanitized(mixed)
@@ -209,7 +237,7 @@ const styles = { create: <T,>(value: T) => value, absoluteFill: {}, hairlineWidt
 const plain = { View: 'View', Pressable: 'Pressable', ScrollView: 'ScrollView', Text: 'Text', ActivityIndicator: 'ActivityIndicator', StyleSheet: styles }
 const ui = {
   '../../ui/Button': { Button: 'Button' },
-  '../../ui/PageHeader': { PageHeader: 'PageHeader' },
+  '../../ui/FullScreenPage': { FullScreenPage: 'FullScreenPage' }, '../../ui/PageHeader': { PageHeader: 'PageHeader' },
   '../../ui/PressTarget': { PressTarget: 'PressTarget' },
   '../../ui/Text': { Text: 'Text' },
   '../../ui/Tile': { Tile: 'Tile' },
@@ -224,27 +252,8 @@ const { DrawingDocument } = loadHookModule<typeof import('../mobile/src/features
   '../../data/paperCopyIdentity': { isPaperCopy },
   '../../ui/theme': { theme }, './PracticeInk': { PracticeInk: 'PracticeInk' },
 })
-let reduceMotion = true
-let repeats = 0
-let cancellations = 0
-let bubbleDelays = 0
-const timedTravel: number[] = []
-const motion = createHookRuntime()
-const { ReefArtwork, SwimmingArtwork } = loadHookModule<typeof import('../mobile/src/features/reef/ReefArtwork')>('mobile/src/features/reef/ReefArtwork.tsx', {
-  react: motion.React, 'react/jsx-runtime': jsxRuntime, 'react-native': plain,
-  'react-native-reanimated': {
-    __esModule: true, default: { View: 'AnimatedView' },
-    useSharedValue: (initial: number) => {
-      const ref = motion.React.useRef({ get: () => initial, set: () => undefined })
-      return ref.current
-    },
-    useAnimatedStyle: () => ({}),
-    withDelay: (_duration: number, value: number) => { bubbleDelays += 1; return value },
-    withTiming: (value: number) => { timedTravel.push(value); return value },
-    withRepeat: (value: number) => { repeats += 1; return value }, cancelAnimation: () => { cancellations += 1 },
-    Easing: { inOut: (value: unknown) => value, sin: 'sin' }, ReduceMotion: { System: 'system' },
-  },
-  '../../ui/theme': { theme }, '../../ui/useReduceMotion': { useReduceMotion: () => reduceMotion },
+const { ReefArtwork } = loadHookModule<typeof import('../mobile/src/features/reef/ReefArtwork')>('mobile/src/features/reef/ReefArtwork.tsx', {
+  'react/jsx-runtime': jsxRuntime,
   '../draw/DrawingDocument': { DrawingDocument },
 })
 const renderDocument = DrawingDocument as unknown as (props: Record<string, unknown>) => Node
@@ -258,11 +267,12 @@ assert.equal(nodes(document).filter((node) => node.type === 'Image').length, 0)
 assert.doesNotMatch(JSON.stringify(document.props.style), /backgroundColor/, 'ReefArtwork must omit the page background')
 assert.equal(nodes(document).find((node) => node.type === 'PracticeInk')?.props.strokes, projected.document.strokes)
 const withGuide = renderReefArtwork(appearance)
-assert.deepEqual(nodes(withGuide).filter((node) => node.type === 'SvgXml').map((node) => node.props.xml), [fishXml, star.svg, fishXml])
+assert.deepEqual(nodes(withGuide).filter((node) => node.type === 'SvgXml').map((node) => node.props.xml), [star.svg],
+  'the tracing outline is stored but never drawn (#261)')
 assert.deepEqual(nodes(withGuide).filter((node) => node.type === 'View').flatMap((node) => [node.props.style].flat() as { opacity?: number }[])
   .map((style) => style?.opacity).filter(Boolean),
-  [0.31, star.opacity, 0.62])
-title('The actual document tree has transparent paper, saved guide fade and no photo nodes')
+  [star.opacity])
+title('The actual document tree has transparent paper, no tracing outline and no photo nodes')
 
 const runtime = createHookRuntime()
 const remote = 'https://example.invalid/metro-asset.svg'
@@ -405,7 +415,7 @@ title('The empty gallery has a quiet reef tile and the button, tile and route di
 const reefFile = 'mobile/src/features/reef/ReefScreen.tsx'
 
 function mountScreen(booted = app, options: {
-  paper?: boolean; offer?: string; width?: number; height?: number; fontScale?: number
+  paper?: boolean; cutout?: boolean; offer?: string; width?: number; height?: number; fontScale?: number
   readGuide?: typeof readLine
   /** Another build's reef screen, such as a fixture of main. */
   file?: string
@@ -429,12 +439,14 @@ function mountScreen(booted = app, options: {
     '../../data/usePictureLine': { readOfflinePictureLine: readGuide }, '../../data/previousWork': previousWork,
     '../../data/reefScene': booted.scene, '../../data/reefSnapshot': reefSnapshot, '../../data/reefPostcardRecord': reefPostcardRecord,
     './inkCoverage': { hasVisibleInk }, './reefModel': model, './reefVisit': booted.visit, './ReefIllustration': illustration,
+    './LivingReef': { LivingReef: 'LivingReef' },
+    // The build before #261, in scripts/fixtures.
     './ReefArtwork': { ReefArtwork: 'ReefArtwork', SwimmingArtwork: 'SwimmingArtwork', SwimmingDrawing: 'SwimmingDrawing' },
     '../../data/paperQuarantine': paperQuarantine,
     // The private paper trial (#128) is off here; scripts/reef-paper-check.ts covers it.
-    '../../devKit': { reefPaperEnabled: options.paper ?? false, reefCutoutEnabled: false }, './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' },
+    '../../devKit': { reefPaperEnabled: options.paper ?? false, reefCutoutEnabled: options.cutout ?? false }, './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' },
     './ReefAdultAction': { ReefAdultAction: 'ReefAdultAction' }, '../../ui/icons': { LockIcon: 'LockIcon' },
-    './paperEntry': { offerPaperEntry: () => undefined }, './PaperHold': { PaperHold: 'PaperHold' },
+    './paperEntry': { offerPaperEntry: () => undefined }, './newCard': newCard, './PaperHold': { PaperHold: 'PaperHold' },
   }, { fetch: () => { throw new Error('The reef requested the network') } })
   const render = () => nodes(harness.render(Screen))
   const load = async () => { render(); await settle(); return render() }
@@ -448,7 +460,18 @@ const tap = (tree: Node[], label: string) => {
   ;(button.props.onPress as () => void)()
 }
 const message = (tree: Node[], text: string) => tree.some((node) => node.props.children === text)
-const swimmers = (tree: Node[]) => tree.filter((node) => node.type === 'SwimmingDrawing')
+type Reef = { residents: { id: string; kind: string; slot: number; entrance: boolean; appearance?: model.ReefAppearance }[]; greet?: number; preview?: boolean }
+/** The screen drawings that swim. A fixture of an older build has one node each; the living reef takes them all at once. */
+const swimmers = (tree: Node[]) => tree.flatMap((node): Node[] => {
+  if (node.type === 'SwimmingDrawing') return [node]
+  if (node.type !== 'LivingReef' || node.props.preview) return []
+  const { residents, greet } = node.props as Reef
+  return residents.filter(({ kind }) => kind === 'drawing').map(({ slot, entrance, appearance }) => ({
+    type: 'resident', props: { slot, entrance, appearance, onRock: slot === 1, greet },
+  }))
+})
+/** What a preview shows before a send: the one drawing in its bubble. */
+const previewed = (tree: Node[]) => (tree.find((node) => node.type === 'LivingReef' && node.props.preview)?.props as Reef | undefined)?.residents[0].appearance
 const drawFishHref = { pathname: '/draw/[id]', params: { id: 'fish', level: 'simple' } }
 const drawFriendHref = { pathname: '/draw/[id]', params: { id: 'blank' } }
 const offerDrawing = (booted: ReturnType<typeof boot>, drawing: SavedPracticeSession) =>
@@ -456,6 +479,13 @@ const offerDrawing = (booted: ReturnType<typeof boot>, drawing: SavedPracticeSes
 const { reefSceneKey } = storageKeys
 // Checks that aren't about the quarantine pass an empty list, so adding an entry to the compiled list (the runbook) doesn't break them.
 const unquarantined = { postcardBlocked: (card: reefPostcardRecord.ReefPostcard, enabled: boolean) => paperQuarantine.postcardBlocked(card, enabled, []) }
+/** The real reader behind every postcard and cutout on screen, over a native module the check provides. */
+function postcardPixels(React: ReturnType<typeof createHookRuntime>['React'], reefPaperEnabled: boolean, quarantine: unknown, paperReviewModule: unknown) {
+  return loadHookModule<typeof import('../mobile/src/features/reef/usePostcardPixels')>('mobile/src/features/reef/usePostcardPixels.ts', {
+    react: React, '../../devKit': { reefPaperEnabled }, '../../data/paperQuarantine': quarantine,
+    '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { paperReviewModule },
+  })
+}
 const slots = async (booted = app) => (await booted.scene.readReefScene()).slots
 const sources = async (booted = app) => (await slots(booted)).map((friend) => {
   if (!friend) return null
@@ -514,7 +544,7 @@ assert.equal(ripple?.props.accessibilityRole, 'button')
 assert.ok(Number((ripple?.props.style as { minHeight: number }).minHeight) >= theme.target.child)
 appNav.push('/drawings', '/reef')
 tap(oneTree, 'Tap the ripple')
-assert.equal(swimmers(one.render())[0].props.greet, true, 'the first drawing swims to the ripple')
+assert.equal(swimmers(one.render())[0].props.greet, 1, 'the first drawing swims to the ripple in the open place')
 tap(one.render(), 'Draw a friend')
 assert.deepEqual(appNav, ['/drawings', drawFriendHref], 'a friend opens a fresh page without stacking another reef')
 appNav.length = 0
@@ -523,7 +553,7 @@ one.unmount()
 assert.ok(await app.device.library.saveNewDrawing(mixed))
 const preview = mountScreen(app, { offer: offerDrawing(app, mixed) })
 const previewTree = await preview.load()
-assert.ok(previewTree.some((node) => node.type === 'ReefArtwork'))
+assert.ok(previewed(previewTree))
 assert.equal(swimmers(previewTree).length, 1, 'the first fish stays visible during the safe preview')
 tap(previewTree, 'Cancel')
 assert.equal(appNav.pop(), 'back')
@@ -531,7 +561,7 @@ preview.focus(false)
 preview.focus(true)
 const revisited = await preview.load()
 assert.equal(swimmers(revisited).length, 1)
-assert.ok(!revisited.some((node) => node.type === 'ReefArtwork'), 'a cancelled preview cannot revive on focus')
+assert.ok(!previewed(revisited), 'a cancelled preview cannot revive on focus')
 assert.deepEqual(await sources(), [app.scene.reefSource(saved), null])
 preview.unmount()
 
@@ -545,11 +575,9 @@ const acceptedFish = swimmers(await accepted.load())
 app.device.faults.setFails = undefined
 assert.equal(acceptedWrites, 1, 'a double-tapped Send to the reef saves once (round 10)')
 assert.equal(acceptedFish.length, 2, 'adding a friend keeps both drawings visible')
-assert.equal(acceptedFish[0].props.greet, true, 'the swimmer greets the new friend')
 assert.equal(acceptedFish[0].props.entrance, false)
 assert.equal(acceptedFish[1].props.entrance, true, 'the friend enters in its own bubble')
 assert.equal(acceptedFish[1].props.onRock, true)
-assert.ok(accepted.render().some((node) => node.type === 'ReefRock'))
 assert.deepEqual(await sources(), [app.scene.reefSource(saved), app.scene.reefSource(mixed)])
 assert.equal(JSON.parse(app.device.kv.get(reefSceneKey)!).version, 2)
 assert.doesNotMatch(app.device.kv.get(reefSceneKey)!, /file:|data:image|paperPhoto|uploadedImage|kept-/)
@@ -567,7 +595,7 @@ function checkFriends(fish: Node[]) {
 }
 checkFriends(acceptedFish)
 accepted.unmount()
-title('The ripple greets a friend on the rock, and both appearances keep their own ink without photos, page color or unapproved stickers')
+title('The ripple calls the swimmer, a friend joins, and both appearances keep their own ink without photos, page color or unapproved stickers')
 
 const relaunched = boot(nativeEnv(app.device))
 const reopen = mountScreen(relaunched)
@@ -594,8 +622,10 @@ for (const [width, height] of [[390, 844], [844, 390], [1024, 1280], [1280, 1024
     const tree = await screen.load()
     const layout = model.reefLayout(width - 48, height - 30, fontScale)
     assert.ok(layout.contentWidth + 2 * theme.space.lg <= width - 48)
-    assert.ok(layout.friendSide + layout.greetDistance <= layout.contentWidth / 2, 'friends have room to greet without crossing the other drawing')
-    assert.ok(layout.friendSide + 24 <= layout.sceneHeight, 'the friend fits above the rock')
+    assert.ok(layout.friendSide <= layout.contentWidth / 2 && layout.friendSide <= layout.sceneHeight, 'a still postcard fits its place')
+    assert.ok(2 * layout.swimmerSide <= layout.contentWidth, 'two friends fit side by side')
+    assert.ok(layout.swimmerSide * 2 <= layout.sceneHeight, 'and have room to swim up and down')
+    assert.ok(layout.previewSide < Math.min(layout.sceneHeight, layout.contentWidth), 'the preview fits its scene')
     assert.equal(tree.find((node) => node.type === 'PageHeader')?.props.stacked, fontScale >= 2)
     assert.equal(tree[1].type, 'ScrollView', 'Back, the scene and controls share a scroll view')
     assert.equal(swimmers(tree).length, 2)
@@ -614,7 +644,7 @@ const replacementTree = await replacement.load()
 assert.ok(findControl(replacementTree, 'Swap the swimmer') && findControl(replacementTree, 'Swap the rock friend'))
 assert.ok(findControl(replacementTree, 'Cancel') && message(replacementTree, 'Which friend should swap?'))
 assert.equal(swimmers(replacementTree).length, 2, 'the originals remain visible while deciding')
-const paperPreview = replacementTree.find((node) => node.type === 'ReefArtwork')?.props.appearance as model.ReefAppearance
+const paperPreview = previewed(replacementTree)
 assert.ok(paperPreview, 'a paper copy must go through the safe-marks preview')
 assert.equal(Object.hasOwn(paperPreview.document, 'source'), false)
 assert.ok(!nodes(renderReefArtwork(paperPreview)).some((node) => node.type === 'Image'))
@@ -792,7 +822,7 @@ guideAvailable = true
 tap(oldPreview, 'Send to the reef')
 const newPreview = await guard.load()
 assert.equal(guardApp.device.kv.has(reefSceneKey), false, 'approval for one preview cannot add an appearance that has changed')
-assert.equal((newPreview.find((node) => node.type === 'ReefArtwork')?.props.appearance as model.ReefAppearance).guideSvg, fishXml)
+assert.equal(previewed(newPreview)?.guideSvg, fishXml)
 tap(newPreview, 'Send to the reef')
 assert.equal(swimmers(await guard.load()).length, 1)
 guard.unmount()
@@ -2608,16 +2638,15 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
   const display = createHookRuntime()
   const { PostcardArtwork } = loadHookModule<typeof import('../mobile/src/features/reef/PostcardArtwork')>(
     'mobile/src/features/reef/PostcardArtwork.tsx', {
-      ...ui, react: display.React, 'react/jsx-runtime': jsxRuntime, 'react-native': plain,
-      'expo-image': { Image: 'Image' },
-      '../../devKit': { reefPaperEnabled: true }, '../../data/paperQuarantine': unquarantined,
-      '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { paperReviewModule: {
+      './usePostcardPixels': postcardPixels(display.React, true, unquarantined, {
         async readPostcardURL(id: string) {
           const path = postcardPath(id)
           if (!device.files.has(path)) throw new Error('The PNG is missing')
           return path
         },
-      } },
+      }),
+      ...ui, react: display.React, 'react/jsx-runtime': jsxRuntime, 'react-native': plain,
+      'expo-image': { Image: 'Image' },
     },
   )
   const painted = () => nodes(display.render(PostcardArtwork, { card: live, side: 112 }))
@@ -2805,12 +2834,11 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     const { PostcardArtwork } = loadHookModule<typeof import('../mobile/src/features/reef/PostcardArtwork')>(
       'mobile/src/features/reef/PostcardArtwork.tsx', {
         ...ui, react: display.React, 'react/jsx-runtime': jsxRuntime, 'react-native': plain, 'expo-image': { Image: 'Image' },
-        '../../devKit': { reefPaperEnabled: paperEnabled },
-        '../../data/paperQuarantine': { postcardBlocked: (shown: Card, enabled: boolean) => quarantine.postcardBlocked(shown, enabled, list) },
-        '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { paperReviewModule: {
-          async readPostcardURL(id: string) { reads.push(id); return postcardPath(id) },
-          async readCutoutURL(id: string) { reads.push(id); return postcardFolder + id + '.cutout.png' },
-        } },
+        './usePostcardPixels': postcardPixels(display.React, paperEnabled,
+          { postcardBlocked: (shown: Card, enabled: boolean) => quarantine.postcardBlocked(shown, enabled, list) }, {
+            async readPostcardURL(id: string) { reads.push(id); return postcardPath(id) },
+            async readCutoutURL(id: string) { reads.push(id); return postcardFolder + id + '.cutout.png' },
+          }),
       },
     )
     async function paint(props: Record<string, unknown>) {
@@ -3164,6 +3192,97 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     for (const name of kept) assert.ok(device.files.has(postcardFolder + name))
     deleted.unmount()
     title('Flag-off cutouts have distinct labels; only named files go with either grown-up removal')
+  }
+
+  // Records from before #261 left out the picture when its outline was hidden. The drawing that made one puts it back.
+  {
+    const app = boot()
+    const colored = { ...saved, sessionId: 'colored-fish', strokes: [fill], guideHidden: true }
+    assert.ok(await app.device.library.saveNewDrawing(colored), 'setup: save')
+    const { guideRef, ...older } = model.snapshotForAppearance((await sanitized(colored))!)
+    assert.ok(guideRef && await app.scene.saveReefSlot(0, [null, null], colored, older, current), 'setup: an older record')
+    const screen = mountScreen(app)
+    const tree = await screen.load()
+    const [fish] = (tree.find((node) => node.type === 'LivingReef')!.props as Reef).residents
+    assert.equal(fish.appearance?.guideSvg, fishXml, 'the fish is whole again')
+    assert.ok(!tree.some((node) => /^Update/.test(String(node.props.label ?? node.props.children))), 'without a question')
+    screen.unmount()
+
+    // Moving Guide strength shows a hidden outline again. The marks are the same, so there is nothing to ask.
+    const traced = { ...colored, sessionId: 'traced-fish', strokes: [dot, scribble] }
+    assert.ok(await app.device.library.saveNewDrawing(traced), 'setup: save')
+    const penOnly = model.snapshotForAppearance((await sanitized(traced))!)
+    const { slots: before } = await app.scene.readReefScene()
+    assert.ok(await app.scene.saveReefSlot(1, before, traced, penOnly, current), 'setup: a pen drawing sent with its outline hidden')
+    for (const drawing of [colored, traced]) await editDrawing(app, withGuideOpacity(drawing, 0.6))
+    const stored = await app.scene.readReefScene()
+    for (const offer of [undefined, offerDrawing(app, withGuideOpacity(colored, 0.6)), offerDrawing(app, withGuideOpacity(traced, 0.6))]) {
+      const visit = mountScreen(app, { offer })
+      const seen = await visit.load()
+      const looks = (seen.find((node) => node.type === 'LivingReef')!.props as Reef).residents.map(({ appearance }) => appearance)
+      assert.deepEqual(looks.map((look) => [look?.guideSvg, look?.pictureId]), [[fishXml, colored.source.drawingId], [undefined, undefined]], 'each keeps its paper')
+      assert.ok(!findControl(seen, 'Update'), 'without a question')
+      visit.unmount()
+    }
+    assert.deepEqual(await app.scene.readReefScene(), stored, 'and nothing is written')
+
+    // New marks are still a change, and the approved ones stay until the child says so.
+    await editDrawing(app, { ...colored, strokes: [fill, shape] })
+    const asked = mountScreen(app)
+    const question = await asked.load()
+    assert.ok(findControl(question, 'Update'))
+    assert.deepEqual(swimmerStrokes(question), [fill])
+    const wholeFish = (tree: Node[]) => (tree.find((node) => node.type === 'LivingReef')!.props as Reef).residents[0].appearance?.guideSvg
+    assert.equal(wholeFish(question), fishXml, 'whole while they decide')
+    tap(question, 'Keep the old one')
+    await settle()
+    asked.unmount()
+    const later = mountScreen(boot(nativeEnv(app.device)))
+    const decided = await later.load()
+    assert.ok(!findControl(decided, 'Update'))
+    assert.deepEqual([swimmerStrokes(decided), wholeFish(decided)], [[fill], fishXml], 'and after keeping the old one and opening the app again')
+    later.unmount()
+    title('An older fish colored with Fill is whole again on the next visit, and Guide strength never asks to update a fish')
+  }
+
+  // A cutout approved on the paper screen swims in like a sent drawing, once, and one that won't open is read out (#261).
+  {
+    const app = boot()
+    const { scene, device } = app
+    const [home, joins] = [{ ...card(93), kind: 'cutout' as const }, { ...card(94), kind: 'cutout' as const }]
+    // Native writes these beside a cutout's scene entry (#132).
+    for (const { id, checksum } of [home, joins]) {
+      device.files.set(postcardFolder + id + '.cutout.png', 'cutout pixels')
+      device.files.set(postcardFolder + id + '.cutout-kind', checksum)
+    }
+    assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 0, { kind: 'keep', postcard: home }, current), 'setup: keep')
+    assert.ok(await device.library.saveNewDrawing(other), 'setup: save')
+    const screen = mountScreen(app, { paper: true, cutout: true })
+    const living = (tree: Node[]) => tree.find((node) => node.type === 'LivingReef')!.props as Reef & { onCutoutFailed(id: string): void }
+    const entrances = (tree: Node[]) => living(tree).residents.map(({ kind, slot, entrance }) => [kind, slot, entrance])
+    assert.deepEqual(entrances(await screen.load()), [['cutout', 0, false]], 'a cutout that was here before just swims')
+    screen.focus(false)
+    assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 1, { kind: 'keep', postcard: joins }, current), 'setup: approve')
+    newCard.announceNewCard(joins.id)
+    screen.focus(true)
+    let tree = await screen.load()
+    assert.deepEqual(entrances(tree), [['cutout', 0, false], ['cutout', 1, true]], 'the new one arrives')
+    const stills = (nodes: Node[]) => nodes.filter((node) => node.type === 'PostcardArtwork').map((node) => (node.props.card as { id: string }).id)
+    assert.deepEqual(stills(tree), [])
+    living(tree).onCutoutFailed(joins.id)
+    tree = screen.render()
+    assert.deepEqual(living(tree).residents.map(({ slot }) => slot), [0])
+    assert.deepEqual(stills(tree), [joins.id], 'its place says so where VoiceOver can read it')
+    screen.focus(false)
+    screen.focus(true)
+    assert.deepEqual(entrances(await screen.load()), [['cutout', 0, false], ['cutout', 1, false]], 'the next visit tries again, without another arrival')
+    screen.unmount()
+    // The paper screen can also open from a saved drawing, before the reef has been seen.
+    newCard.announceNewCard(home.id)
+    const first = mountScreen(app, { paper: true, cutout: true })
+    assert.deepEqual(entrances(await first.load()), [['cutout', 0, true], ['cutout', 1, false]], 'a cutout arrives on the first visit too')
+    first.unmount()
+    title('A newly approved cutout arrives once, and one that won’t open is shown where VoiceOver reads it')
   }
 
   // Removing a postcard right after sending a screen fish works on the first try (#252).
@@ -5032,27 +5151,3 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
   }
 }
 
-const swim = (onRock = false, greet = false, wobble = false) => motion.render(SwimmingArtwork, {
-  children: renderReefArtwork(appearance), side: 220, distance: 45, entrance: true, onRock, greet, wobble,
-}) as unknown as Node
-assert.notEqual(swim().type, 'AnimatedView')
-assert.equal(repeats, 0)
-assert.equal(bubbleDelays, 0)
-assert.equal(timedTravel.length, 0)
-reduceMotion = false
-assert.equal(swim().type, 'AnimatedView')
-assert.equal(repeats, 1)
-assert.equal(bubbleDelays, 1)
-assert.equal(swim(false, true).type, 'AnimatedView')
-assert.equal(timedTravel.at(-1), 1, 'a ripple asks the swimmer to approach')
-assert.equal(swim(true).type, 'AnimatedView')
-assert.equal(timedTravel.at(-1), 0, 'the rock friend settles into place')
-assert.equal(swim(true, false, true).type, 'AnimatedView')
-assert.equal(repeats, 2, 'a cutout can swim in the second place')
-reduceMotion = true
-const timingCount = timedTravel.length
-assert.notEqual(swim(true, false, true).type, 'AnimatedView')
-assert.equal(timedTravel.length, timingCount)
-assert.ok(cancellations >= 2)
-motion.unmount()
-title('Reduce Motion keeps the ripple and friend path but skips all motion and bubble animation')

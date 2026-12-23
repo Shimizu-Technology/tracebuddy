@@ -3,7 +3,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react
 import type { ReactNode } from 'react'
 import { AccessibilityInfo, ActivityIndicator, AppState, ScrollView, StyleSheet, View, useWindowDimensions } from 'react-native'
 import type { GestureResponderEvent, LayoutChangeEvent, ViewStyle } from 'react-native'
-import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context'
+import { useSafeAreaInsets } from 'react-native-safe-area-context'
 
 import type { NativeCameraEvent, TraceBuddyCameraHandle } from '../../../modules/tracebuddy-ar/src/TraceBuddyCamera.types'
 import TraceBuddyCameraView from '../../../modules/tracebuddy-ar/src/TraceBuddyCameraView'
@@ -18,6 +18,7 @@ import type { Scene } from '../../data/reefSceneRecord'
 import { reefCutoutEnabled, reefPaperEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
 import { CheckIcon, LockIcon } from '../../ui/icons'
+import { FullScreenPage } from '../../ui/FullScreenPage'
 import { PageHeader } from '../../ui/PageHeader'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
@@ -26,6 +27,7 @@ import { paperTheme } from '../paper/paperTheme'
 import { CornerHandles, CornerMarks, LoupeRim } from '../sideFit/FitOverlay'
 import { frameToView, insideFrame, loupe, loupeCenter, viewToFrame } from '../sideFit/sideFitGeometry'
 import type { Rect } from '../sideFit/sideFitGeometry'
+import { announceNewCard } from './newCard'
 import { takePaperEntry } from './paperEntry'
 import { readImageFrame, readViewState } from './paperReviewContract'
 import { PaperReviewFlow, returnsToPlay } from './paperReviewModel'
@@ -543,14 +545,14 @@ export default function PaperReviewScreen() {
   }
 
   return (
-    <SafeAreaView style={styles.page}>
+    <FullScreenPage>
       {art}
       <ScrollView ref={scroll} contentContainerStyle={styles.scroll} scrollEnabled={!drag}>
         <PageHeader title="A paper drawing" stacked={window.fontScale >= theme.layout.stackedHeaderFontScale}
           onBack={() => { if (state.step === 'closed' || state.step === 'ended') leave(); else flow?.cancel() }} />
         <View style={[styles.content, { width: contentWidth }]}>{body()}</View>
       </ScrollView>
-    </SafeAreaView>
+    </FullScreenPage>
   )
 }
 
@@ -564,7 +566,9 @@ function selectDestination(flow: PaperReviewFlow, scene: Scene, slot: ReefSlot, 
       if (!ref || !current() || !isLocal()) return false
       const postcard = readPostcard(ref)
       if (postcard.id !== id || (postcard.kind ?? 'postcard') !== result) return false
-      return await changeReefPostcard(scene, slot, { kind: 'keep', postcard, source }, () => current() && isLocal())
+      const kept = await changeReefPostcard(scene, slot, { kind: 'keep', postcard, source }, () => current() && isLocal())
+      if (kept) announceNewCard(postcard.id)
+      return kept
     } catch (error) {
       if (error instanceof PostcardSpaceError) return 'full'
       if (error instanceof ReefSceneKeptError) return error.newer ? 'newer-reef' : 'unreadable-reef'
@@ -577,7 +581,6 @@ function selectDestination(flow: PaperReviewFlow, scene: Scene, slot: ReefSlot, 
 }
 
 const styles = StyleSheet.create({
-  page: { flex: 1, backgroundColor: theme.colors.background },
   scroll: { flexGrow: 1, paddingBottom: theme.space.xl, gap: theme.space.sm },
   content: { alignSelf: 'center', gap: theme.space.md },
   frame: { alignSelf: 'center', overflow: 'hidden', borderRadius: theme.space.md, backgroundColor: paperTheme.colors.backdrop },

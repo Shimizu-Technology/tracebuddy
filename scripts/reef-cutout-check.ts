@@ -526,10 +526,10 @@ async function approved(cutoutEnabled = true, options: Partial<PaperReviewPort> 
     }
   }
   const review = readFileSync('mobile/src/features/reef/PaperReviewScreen.tsx', 'utf8')
-  const art = readFileSync('mobile/src/features/reef/PostcardArtwork.tsx', 'utf8')
+  const art = readFileSync('mobile/src/features/reef/usePostcardPixels.ts', 'utf8')
   assert.match(review, /cutoutAvailable = Boolean\(reefCutoutEnabled && paperReviewModule\?\.selectPaperResult/)
   assert.match(art, /kind === 'cutout' && !reefCutoutEnabled/, 'the cutout flag controls lookup')
-  assert.match(art, /if \(blocked\) return[\s\S]+?api\?\.readCutoutURL/, 'blocked artwork never reaches native')
+  assert.match(art, /if \(blocked [^\n]*\) return[\s\S]+?api\?\.readCutoutURL/, 'blocked artwork never reaches native')
   title('flag dependencies and effective release profiles')
 }
 

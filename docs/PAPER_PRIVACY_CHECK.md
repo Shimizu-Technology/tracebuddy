@@ -76,7 +76,7 @@ These are two separate questions, and the answers differ.
 
 Added in #248. This is how to stop affected postcards from showing when a crop or encoding defect becomes known.
 
-**What it does.** `mobile/src/data/paperQuarantine.ts` holds `quarantinedPaperArt`, a list of `{ kind, version }` entries compiled into the build. It ships empty. `PostcardArtwork` is the only code that opens a postcard file (`scripts/paper-privacy-check.ts` check 6 enforces that). Before it opens anything, it checks two things: is paper on in this build, and is the postcard's version on the list. If paper is off or the version is listed, it shows an "A paper drawing" tile and never reads the file. Because the list is part of the app and not saved with the reef, it applies on the first launch after an update, offline, after a device restore, and after a rollback to a build that carries the same entry.
+**What it does.** `mobile/src/data/paperQuarantine.ts` holds `quarantinedPaperArt`, a list of `{ kind, version }` entries compiled into the build. It ships empty. `usePostcardPixels`, which `PostcardArtwork` and the swimming cutouts use, is the only code that opens a postcard file (`scripts/paper-privacy-check.ts` check 6 enforces that). Before it opens anything, it checks two things: is paper on in this build, and is the postcard's version on the list. If paper is off or the version is listed, it shows an "A paper drawing" tile and never reads the file. Because the list is part of the app and not saved with the reef, it applies on the first launch after an update, offline, after a device restore, and after a rollback to a build that carries the same entry.
 
 A blocked postcard:
 

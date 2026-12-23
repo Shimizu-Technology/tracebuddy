@@ -61,8 +61,10 @@ The iPhone and the iPad behave differently here. The iPhone (held upright, Lette
 
 ### The reef
 
-- [ ] **Send a fish.** Draw a fish with **Just Draw**, tap **Done**, then **Send to the reef**. Good: the reef opens and your drawing swims in.
-- [ ] **Draw a friend.** In the reef, tap the ripple in the empty spot (VoiceOver: "Tap the ripple"). Good: your fish swims over and **Draw a friend** appears. Tap it, draw something, tap **Done**, then **Send to the reef**. Good: both drawings are in the reef. Relaunch the app: **The reef** at the top of **My drawings** opens it again with both.
+- [ ] **Send a fish.** Draw a fish with **Just Draw**, tap **Done**, then **Send to the reef**. Good: the reef opens, your drawing rises in a bubble, the bubble pops and it swims off, bending as it goes.
+- [ ] **Draw a friend.** In the reef, tap the ripple in the empty spot (VoiceOver: "Tap the ripple"). Good: your fish comes over and **Draw a friend** appears. Tap it, draw something, tap **Done**, then **Send to the reef**. Good: the friend arrives in its own bubble and your fish swims over to say hello. Relaunch the app: **The reef** at the top of **My drawings** opens it again with both.
+- [ ] **No tracing lines.** Pick **Fish** and colour only its head and tail with **Fill**. Tap **Done**, then **Send to the reef**. Good: one whole paper fish with your colours and its eye, and no tracing lines. Parts you left alone are white paper. The fish always faces the way it swims.
+- [ ] **Play.** Tap a drawing, then tap open water. Good: the drawing darts or does a somersault with bubbles, then everyone comes to where you tapped. Write your name with **Just Draw** and send it: it floats and never turns backwards.
 - [ ] **Reduce Motion.** Turn on Settings, Accessibility, Motion, Reduce Motion and open the reef. Good: the fish stay still, and the buttons all work. Turn it off again.
 
 ### Paper drawings in the reef (you only, test sheets, about 15 minutes)
