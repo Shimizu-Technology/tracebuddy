@@ -3,7 +3,8 @@ import type { ReefSlot } from '../../data/reefSceneRecord'
 import type { ReefAppearance } from './reefModel'
 
 /** Someone who lives in the reef: a screen drawing, or an approved paper cutout. Still postcards are not residents. */
-export type ReefResident = { slot: ReefSlot; entrance: boolean } & (
+/** `id` stays the same while the same drawing keeps its place, so it carries on swimming from where it was. */
+export type ReefResident = { id: string; slot: ReefSlot; entrance: boolean } & (
   | { kind: 'drawing'; appearance: ReefAppearance }
   | { kind: 'cutout'; card: ReefPostcard }
 )
@@ -17,4 +18,6 @@ export type LivingReefProps = {
   greet?: ReefSlot
   /** Shows the one resident waiting in its bubble: what will swim, before it is sent. */
   preview?: boolean
+  /** A cutout couldn't open. The screen then shows it still, where VoiceOver can read what happened. */
+  onCutoutFailed?: (id: string) => void
 }

@@ -11,6 +11,8 @@ export type Mood =
   | 'roam' | 'rest' | 'dart' | 'called' | 'visit'
 
 export type Swimmer = {
+  /** Which drawing this is, so it can carry on where it was. */
+  who: string
   motion: CreatureMotion
   facing: number
   /** Half the drawing's size on screen. */
@@ -139,20 +141,70 @@ function visit(world: World) {
   become(second, 'visit', visitSeconds)
 }
 
-export function createSwimmer(creature: Creature, size: { width: number; height: number }, slot: number,
-  world: Pick<World, 'width' | 'height'>, mood: 'held' | 'arrive' | 'roam', seed: number): Swimmer {
+export type Start = 'held' | 'arrive' | 'roam'
+
+export function createSwimmer(who: string, creature: Creature, size: { width: number; height: number }, slot: number,
+  world: Pick<World, 'width' | 'height'>, mood: Start): Swimmer {
   const x = mood === 'held' ? world.width / 2 : world.width * (slot === 0 ? 0.3 : 0.7)
   const y = mood === 'held' ? world.height * 0.5 : mood === 'arrive' ? world.height + size.height : world.height * (slot === 0 ? 0.4 : 0.54)
   return {
-    motion: creature.motion, facing: creature.facing, halfWidth: size.width / 2, halfHeight: size.height / 2,
+    who, motion: creature.motion, facing: creature.facing, halfWidth: size.width / 2, halfHeight: size.height / 2,
     x, y, vx: 0, vy: 0, targetX: x, targetY: y, heading: creature.facing, flip: 1, tilt: 0, spin: 0, stretch: 0, stretchSpeed: 0,
     beat: slot * 2, bend: 0, mood, moodFor: 0, moodLength: mood === 'arrive' ? arriveSeconds : mood === 'roam' ? 0.6 + slot * 0.8 : Infinity,
-    burstAt: never, burstX: x, burstY: y, tagX: x, tagY: y, seed,
+    burstAt: never, burstX: x, burstY: y, tagX: x, tagY: y, seed: slot * 2.4 + 1,
   }
 }
 
 export function createWorld(width: number, height: number, swimmers: World['swimmers'], seed: number): World {
   return { time: 0, width, height, seed: 1 + Math.floor(Math.abs(seed)) % 2147483645, swimmers, callAt: never, callX: 0, callY: 0, nextPlay: 11 }
+}
+
+/** The window changed: everything keeps its share of the scene. */
+export function resizeWorld(world: World, width: number, height: number) {
+  'worklet'
+  const across = width / world.width
+  const down = height / world.height
+  world.width = width
+  world.height = height
+  world.callX *= across
+  world.callY *= down
+  for (let slot = 0; slot < world.swimmers.length; slot += 1) {
+    const swimmer = world.swimmers[slot]
+    if (!swimmer) continue
+    swimmer.x *= across
+    swimmer.targetX *= across
+    swimmer.burstX *= across
+    swimmer.tagX *= across
+    swimmer.y *= down
+    swimmer.targetY *= down
+    swimmer.burstY *= down
+    swimmer.tagY *= down
+  }
+}
+
+/**
+ * Puts a drawing in its place. The same drawing carries on from where it was: `again` when it is already in this world at the
+ * same start, and `before` for the reef as it was left. Anyone else starts fresh.
+ */
+export function placeSwimmer(world: World, slot: number, next: Swimmer | null, again: boolean, before: World | null) {
+  'worklet'
+  const here = world.swimmers[slot]
+  const left = before ? before.swimmers[slot] : null
+  const same = !next ? null : again && here && here.who === next.who ? here
+    : next.mood === 'roam' && left && left.who === next.who ? left : null
+  if (next && same) {
+    same.motion = next.motion
+    same.facing = next.facing
+    same.halfWidth = next.halfWidth
+    same.halfHeight = next.halfHeight
+    if (!isBubbled(same)) {
+      const room = roomFor(world, same)
+      same.x = clamp(same.x, room.left, room.right)
+      same.y = clamp(same.y, room.top, room.bottom)
+      aim(world, same, same.targetX, same.targetY)
+    }
+  }
+  world.swimmers[slot] = same ?? next
 }
 
 export function isBubbled(swimmer: Pick<Swimmer, 'mood'>) {
@@ -228,8 +280,8 @@ function nextMood(world: World, swimmer: Swimmer, slot: number) {
   'worklet'
   if (swimmer.mood === 'arrive') return pop(world, swimmer)
   if (swimmer.mood === 'wake') {
-    const first = world.swimmers[0]
-    if (slot === 1 && first && !isBubbled(first)) return visit(world)
+    const friend = world.swimmers[1 - slot]
+    if (friend && !isBubbled(friend)) return visit(world)
     return wander(world, swimmer, slot)
   }
   if (swimmer.mood === 'visit') burst(world, swimmer)

@@ -8,8 +8,8 @@ import type { ReefSnapshot } from '../mobile/src/data/reefSnapshot.ts'
 import { pageGrid, paperBody, paperBorder } from '../mobile/src/features/reef/paperBody.ts'
 import { creatureFor } from '../mobile/src/features/reef/reefCreature.ts'
 import type { Creature } from '../mobile/src/features/reef/reefCreature.ts'
-import { arriveSeconds, callOver, createSwimmer, createWorld, isBubbled, roomFor, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
-import type { Mood, World } from '../mobile/src/features/reef/reefLife.ts'
+import { arriveSeconds, callOver, createSwimmer, createWorld, isBubbled, placeSwimmer, resizeWorld, roomFor, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
+import type { Mood, Start, World } from '../mobile/src/features/reef/reefLife.ts'
 import { reefLayout } from '../mobile/src/features/reef/reefModel.ts'
 import { bendShader, waterShader } from '../mobile/src/features/reef/reefShaders.ts'
 
@@ -18,8 +18,8 @@ const fish = creatureFor('tb2-simple-fish')
 const drawing = creatureFor(undefined)
 const size = { width: 200, height: 130 }
 
-function reef(cast: [Creature, 'held' | 'arrive' | 'roam'][], { width = 712, height = 640, seed = 7, body = size } = {}) {
-  return createWorld(width, height, [0, 1].map((slot) => cast[slot] ? createSwimmer(cast[slot][0], body, slot, { width, height }, cast[slot][1], slot * 2.4 + 1) : null), seed)
+function reef(cast: [Creature, Start][], { width = 712, height = 640, seed = 7, body = size } = {}) {
+  return createWorld(width, height, [0, 1].map((slot) => cast[slot] ? createSwimmer(`friend-${slot}`, cast[slot][0], body, slot, { width, height }, cast[slot][1]) : null), seed)
 }
 function run(world: World, seconds: number, each?: (world: World) => void, fps = 60) {
   for (let frame = 0; frame < seconds * fps; frame += 1) {
@@ -124,6 +124,12 @@ title('A fish crosses the reef, turns to face where it is going and keeps clear 
   run(world, 4)
   assert.notEqual(second.mood, 'visit', 'then both swim on')
 
+  // A swap can bring a new friend to the first place too.
+  const swapped = reef([[drawing, 'arrive'], [fish, 'roam']])
+  let greeted = false
+  run(swapped, arriveSeconds + 3, ({ swimmers: [, host] }) => { greeted ||= host!.mood === 'visit' })
+  assert.ok(greeted, 'whoever is home greets whoever arrives')
+
   const impatient = reef([[fish, 'arrive']])
   tickle(impatient, 0)
   assert.ok(isBubbled(impatient.swimmers[0]!), 'a bubble nobody can see yet does not pop')
@@ -181,7 +187,47 @@ title('A tapped drawing darts or somersaults, and a tap on the water calls the s
 }
 title('Motion keeps its pace at any frame rate and picks up gently after a pause')
 
-// 7. The paper body comes only from the child's marks.
+// 7. The reef reloads after every send, and windows change size.
+{
+  const place = (world: World, slot: number, who: string, start: Start, again: boolean, before: World | null) =>
+    placeSwimmer(world, slot, createSwimmer(who, fish, size, slot, world, start), again, before)
+  const before = reef([[fish, 'roam']])
+  run(before, 21)
+  const { x, y, vx, flip, mood } = before.swimmers[0]!
+  const after = reef([])
+  after.time = before.time
+  place(after, 0, 'friend-0', 'roam', false, before)
+  place(after, 1, 'friend-1', 'arrive', false, before)
+  const [first, second] = after.swimmers
+  assert.deepEqual({ x: first!.x, y: first!.y, vx: first!.vx, flip: first!.flip, mood: first!.mood }, { x, y, vx, flip, mood }, 'a friend joining never restarts the first swimmer')
+  assert.ok(isBubbled(second!), 'and the friend still arrives')
+  run(after, 1)
+  const rising = second!.y
+  place(after, 1, 'friend-1', 'arrive', true, before)
+  assert.equal(after.swimmers[1]!.y, rising, 'an arrival is not started over')
+  place(after, 0, 'someone-else', 'roam', true, before)
+  assert.notEqual(after.swimmers[0], first, 'a different drawing starts fresh')
+  place(after, 0, 'friend-0', 'arrive', false, before)
+  assert.ok(isBubbled(after.swimmers[0]!), 'a drawing sent in again arrives again')
+  placeSwimmer(after, 0, null, true, before)
+  assert.equal(after.swimmers[0], null, 'and an empty place is empty')
+
+  for (const [width, height] of [[300, 285], [1000, 400], [120, 150]]) {
+    const world = reef([[fish, 'roam'], [drawing, 'roam']])
+    run(world, 33)
+    const share = world.swimmers[0]!.targetX / world.width
+    resizeWorld(world, width, height)
+    assert.ok(Math.abs(world.swimmers[0]!.targetX / width - share) < 0.001, 'a resize keeps each share of the scene')
+    for (const slot of [0, 1]) place(world, slot, `friend-${slot}`, 'roam', true, null)
+    for (const swimmer of world.swimmers) {
+      const room = roomFor(world, swimmer!)
+      assert.ok(swimmer!.x >= room.left && swimmer!.x <= room.right && swimmer!.y >= room.top && swimmer!.y <= room.bottom, 'nobody is left outside a smaller window, even before the next frame')
+    }
+  }
+}
+title('Swimmers carry on where they were when a friend joins, and stay in view when the window changes')
+
+// 8. The paper body comes only from the child's marks.
 {
   const grid = () => new Uint8Array(pageGrid * pageGrid)
   const mark = (alpha: Uint8Array, x: number, y: number) => { alpha[y * pageGrid + x] = 255 }
@@ -210,7 +256,7 @@ title('Motion keeps its pace at any frame rate and picks up gently after a pause
 }
 title('A drawing’s paper is a border around its own marks and what they close in')
 
-// 8. No tracing outline (#261), and no question about one.
+// 9. No tracing outline (#261), and no question about one.
 {
   const look: ReefSnapshot = { document: { strokes: [], stickers: [], guideOpacity: 0.5, stamp: 'star' }, guideSvg: '<svg />' }
   assert.ok(sameSnapshot(look, { document: { ...look.document, guideOpacity: 1, guideHidden: true } }), 'fading or hiding the outline is not a new look')
@@ -219,9 +265,11 @@ title('A drawing’s paper is a border around its own marks and what they close 
     assert.doesNotMatch(readFileSync(new URL(`../mobile/src/features/reef/${file}`, import.meta.url), 'utf8'), /guideSvg|guideOpacity/, `${file} never reads the outline`)
   }
 }
+const scene = readFileSync(new URL('../mobile/src/features/reef/LivingReef.native.tsx', import.meta.url), 'utf8')
+assert.doesNotMatch(scene, /usePathValue\(|onPressIn/, 'a path that listens to itself never pauses, and a scroll is not a tap')
 title('The reef never draws the tracing outline, and changing it never asks to update a fish')
 
-// 9. The shaders compile in Skia, so a typo can't close the reef on a device.
+// 10. The shaders compile in Skia, so a typo can't close the reef on a device.
 {
   const require = createRequire(new URL('../mobile/package.json', import.meta.url))
   const canvasKit = await require('canvaskit-wasm/bin/full/canvaskit.js')({ locateFile: (file: string) => require.resolve('canvaskit-wasm/bin/full/' + file) })

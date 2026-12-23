@@ -387,7 +387,7 @@ title('The empty gallery has a quiet reef tile and the button, tile and route di
 const reefFile = 'mobile/src/features/reef/ReefScreen.tsx'
 
 function mountScreen(booted = app, options: {
-  paper?: boolean; offer?: string; width?: number; height?: number; fontScale?: number
+  paper?: boolean; cutout?: boolean; offer?: string; width?: number; height?: number; fontScale?: number
   readGuide?: typeof readLine
   /** Another build's reef screen, such as a fixture of main. */
   file?: string
@@ -416,7 +416,7 @@ function mountScreen(booted = app, options: {
     './ReefArtwork': { ReefArtwork: 'ReefArtwork', SwimmingArtwork: 'SwimmingArtwork', SwimmingDrawing: 'SwimmingDrawing' },
     '../../data/paperQuarantine': paperQuarantine,
     // The private paper trial (#128) is off here; scripts/reef-paper-check.ts covers it.
-    '../../devKit': { reefPaperEnabled: options.paper ?? false, reefCutoutEnabled: false }, './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' },
+    '../../devKit': { reefPaperEnabled: options.paper ?? false, reefCutoutEnabled: options.cutout ?? false }, './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' },
     './ReefAdultAction': { ReefAdultAction: 'ReefAdultAction' }, '../../ui/icons': { LockIcon: 'LockIcon' },
     './paperEntry': { offerPaperEntry: () => undefined }, './PaperHold': { PaperHold: 'PaperHold' },
   }, { fetch: () => { throw new Error('The reef requested the network') } })
@@ -432,7 +432,7 @@ const tap = (tree: Node[], label: string) => {
   ;(button.props.onPress as () => void)()
 }
 const message = (tree: Node[], text: string) => tree.some((node) => node.props.children === text)
-type Reef = { residents: { kind: string; slot: number; entrance: boolean; appearance?: model.ReefAppearance }[]; greet?: number; preview?: boolean }
+type Reef = { residents: { id: string; kind: string; slot: number; entrance: boolean; appearance?: model.ReefAppearance }[]; greet?: number; preview?: boolean }
 /** The screen drawings that swim. A fixture of an older build has one node each; the living reef takes them all at once. */
 const swimmers = (tree: Node[]) => tree.flatMap((node): Node[] => {
   if (node.type === 'SwimmingDrawing') return [node]
@@ -3164,6 +3164,40 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     for (const name of kept) assert.ok(device.files.has(postcardFolder + name))
     deleted.unmount()
     title('Flag-off cutouts have distinct labels; only named files go with either grown-up removal')
+  }
+
+  // A cutout approved on the paper screen swims in like a sent drawing, once, and one that won't open is read out (#261).
+  {
+    const app = boot()
+    const { scene, device } = app
+    const [home, joins] = [{ ...card(93), kind: 'cutout' as const }, { ...card(94), kind: 'cutout' as const }]
+    // Native writes these beside a cutout's scene entry (#132).
+    for (const { id, checksum } of [home, joins]) {
+      device.files.set(postcardFolder + id + '.cutout.png', 'cutout pixels')
+      device.files.set(postcardFolder + id + '.cutout-kind', checksum)
+    }
+    assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 0, { kind: 'keep', postcard: home }, current), 'setup: keep')
+    assert.ok(await device.library.saveNewDrawing(other), 'setup: save')
+    const screen = mountScreen(app, { paper: true, cutout: true })
+    const living = (tree: Node[]) => tree.find((node) => node.type === 'LivingReef')!.props as Reef & { onCutoutFailed(id: string): void }
+    const entrances = (tree: Node[]) => living(tree).residents.map(({ kind, slot, entrance }) => [kind, slot, entrance])
+    assert.deepEqual(entrances(await screen.load()), [['cutout', 0, false]], 'a cutout that was here before just swims')
+    screen.focus(false)
+    assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 1, { kind: 'keep', postcard: joins }, current), 'setup: approve')
+    screen.focus(true)
+    let tree = await screen.load()
+    assert.deepEqual(entrances(tree), [['cutout', 0, false], ['cutout', 1, true]], 'the new one arrives')
+    const stills = (nodes: Node[]) => nodes.filter((node) => node.type === 'PostcardArtwork').map((node) => (node.props.card as { id: string }).id)
+    assert.deepEqual(stills(tree), [])
+    living(tree).onCutoutFailed(joins.id)
+    tree = screen.render()
+    assert.deepEqual(living(tree).residents.map(({ slot }) => slot), [0])
+    assert.deepEqual(stills(tree), [joins.id], 'its place says so where VoiceOver can read it')
+    screen.focus(false)
+    screen.focus(true)
+    assert.deepEqual(entrances(await screen.load()), [['cutout', 0, false], ['cutout', 1, false]], 'the next visit tries again, without another arrival')
+    screen.unmount()
+    title('A newly approved cutout arrives once, and one that won’t open is shown where VoiceOver reads it')
   }
 
   // Removing a postcard right after sending a screen fish works on the first try (#252).

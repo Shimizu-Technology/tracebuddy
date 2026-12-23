@@ -62,6 +62,8 @@ type Approval = { proposal: Proposal; slot: ReefSlot; adult?: () => boolean }
 const swapLabels = ['Swap the swimmer', 'Swap the rock friend'] as const
 // Same words as the swap buttons, so VoiceOver users can match them.
 const artworkLabels = ['The swimmer, your drawing', 'The rock friend, your drawing'] as const
+/** The postcards the reef had when it last opened. One it hasn't shown yet makes an entrance. */
+let shownCards: ReadonlySet<string> | undefined
 const emptyScene = { kind: 'scene', drawings: [null, null], occupied: [false, false] } as const
 const updateQuestion = 'Your drawing changed. Update your fish?'
 
@@ -88,6 +90,8 @@ export default function ReefScreen() {
   const layout = reefLayout(window.width - insets.left - insets.right, window.height - insets.top - insets.bottom, window.fontScale)
   const [view, setView] = useState<ReefView>({ kind: 'loading' })
   const [attempt, setAttempt] = useState(0)
+  /** Cutouts that couldn't open in this view. */
+  const [unopened, setUnopened] = useState<{ view: ReefView; id: string }[]>([])
   const pendingApproval = useRef<{ attempt: number; approval: Approval } | undefined>(undefined)
   const [postcardProblem, setPostcardProblem] = useState(false)
   const [postcardBusy, setPostcardBusy] = useState(false)
@@ -246,7 +250,10 @@ export default function ReefScreen() {
       }
       const locked = postcardsLocked(found)
       const writesLocked = reefWritesLocked(found)
-      const scene = { kind: 'scene', drawings, cards, occupied, deleted, edited, locked, writesLocked, expected: { slots: expected, paper } } as const
+      const known = shownCards
+      const entrance = known && reefSlotIndexes.find((slot) => { const card = cards[slot]; return card && !known.has(card.id) })
+      shownCards = new Set(cards.flatMap((card) => card ? [card.id] : []))
+      const scene = { kind: 'scene', drawings, cards, occupied, entrance, deleted, edited, locked, writesLocked, expected: { slots: expected, paper } } as const
       const source = incoming?.source ?? approval?.proposal.source ?? edit?.source
       if (!source || source.clearCount !== clearCount) return setView(scene)
       // I3 (round 10): a locked reef takes no send, swap or update. Nothing is tried, so there is no failure to send again; the
@@ -372,12 +379,14 @@ export default function ReefScreen() {
   // Screen drawings and approved cutouts swim. A still postcard is a page, so it stays where it is.
   const residents = useMemo(() => view.kind !== 'scene' ? [] : reefSlotIndexes.flatMap((slot): ReefResident[] => {
     const card = view.cards?.[slot]
+    if (card && unopened.some((entry) => entry.view === view && entry.id === card.id)) return []
     const appearance = view.drawings[slot]
     const entrance = view.entrance === slot
-    if (card) return card.kind === 'cutout' && reefCutoutEnabled && !postcardBlocked(card, reefPaperEnabled) ? [{ kind: 'cutout', slot, card, entrance }] : []
-    return appearance ? [{ kind: 'drawing', slot, appearance, entrance }] : []
-  }), [view])
-  const proposed = useMemo((): ReefResident[] => proposal ? [{ kind: 'drawing', slot: 0, appearance: proposal.appearance, entrance: false }] : [], [proposal])
+    if (card) return card.kind === 'cutout' && reefCutoutEnabled && !postcardBlocked(card, reefPaperEnabled) ? [{ kind: 'cutout', id: card.id, slot, card, entrance }] : []
+    return appearance ? [{ kind: 'drawing', id: view.expected?.slots[slot]?.sessionId ?? `place-${slot}`, slot, appearance, entrance }] : []
+  }), [unopened, view])
+  const cutoutFailed = useCallback((id: string) => setUnopened((entries) => [...entries, { view, id }]), [view])
+  const proposed = useMemo((): ReefResident[] => proposal ? [{ kind: 'drawing', id: proposal.source.sessionId, slot: 0, appearance: proposal.appearance, entrance: false }] : [], [proposal])
   const retry = () => setAttempt(attempt + 1)
   const acting = actedOn === view
   const once = (run: () => void) => {
@@ -454,7 +463,7 @@ export default function ReefScreen() {
               <View style={[styles.scene, { height: layout.sceneHeight }]}
                 accessible={!hasDrawing} accessibilityLabel={hasDrawing ? undefined : 'A turtle in the reef'}>
                 <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={StyleSheet.absoluteFill}>
-                  <LivingReef width={layout.contentWidth} height={layout.sceneHeight} side={layout.swimmerSide} residents={residents}
+                  <LivingReef width={layout.contentWidth} height={layout.sceneHeight} side={layout.swimmerSide} residents={residents} onCutoutFailed={cutoutFailed}
                     greet={greet && !proposal ? reefSlotIndexes.find((slot) => !view.occupied[slot]) : undefined} />
                 </View>
                 {hasDrawing && reefSlotIndexes.map((slot) => {

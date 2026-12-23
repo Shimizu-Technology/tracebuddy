@@ -56,18 +56,35 @@ function drawPaper(canvas: SkCanvas, cover: Uint8Array, color: string, level: nu
   mask.dispose()
 }
 
-/** `drawMarks` paints on a 1000-unit page. Null when it leaves nothing to see. */
-function makeSprite(drawMarks: (canvas: SkCanvas) => void): CreatureSprite | null {
-  const alpha = withSurface(pageGrid, pageGrid, (canvas, snapshot) => {
-    canvas.scale(pageGrid / page, pageGrid / page)
+/** How solid the page is in each cell of a square grid. */
+function readAlpha(drawMarks: (canvas: SkCanvas) => void, size: number) {
+  return withSurface(size, size, (canvas, snapshot) => {
+    canvas.scale(size / page, size / page)
     drawMarks(canvas)
     const image = snapshot()
-    const pixels = image.readPixels(0, 0, { width: pageGrid, height: pageGrid, alphaType: AlphaType.Premul, colorType: ColorType.RGBA_8888 })
+    const pixels = image.readPixels(0, 0, { width: size, height: size, alphaType: AlphaType.Premul, colorType: ColorType.RGBA_8888 })
     image.dispose()
     if (!(pixels instanceof Uint8Array)) throw new Error('Could not read a reef drawing')
-    return pixels.filter((_, index) => index % 4 === 3)
+    const alpha = new Uint8Array(size * size)
+    for (let index = 0; index < alpha.length; index += 1) alpha[index] = pixels[index * 4 + 3]
+    return alpha
   })
-  const body = paperBody(alpha)
+}
+
+/** Every cell with any mark in it at all, however small or faint. */
+function readFaintAlpha(drawMarks: (canvas: SkCanvas) => void) {
+  const cells = new Uint8Array(pageGrid * pageGrid)
+  const cell = page / pageGrid
+  readAlpha(drawMarks, page).forEach((alpha, index) => {
+    if (alpha) cells[Math.floor(index / page / cell) * pageGrid + Math.floor(index % page / cell)] = 255
+  })
+  return cells
+}
+
+/** `drawMarks` paints on a 1000-unit page. Null when it leaves nothing to see. */
+function makeSprite(drawMarks: (canvas: SkCanvas) => void): CreatureSprite | null {
+  // The faint edge an eraser leaves gets no paper, unless faint marks are all there is.
+  const body = paperBody(readAlpha(drawMarks, pageGrid)) ?? paperBody(readFaintAlpha(drawMarks))
   if (!body) return null
 
   const unit = page / pageGrid

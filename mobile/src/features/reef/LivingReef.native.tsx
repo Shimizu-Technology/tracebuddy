@@ -1,10 +1,10 @@
-import { Canvas, Circle, Fill, FilterMode, Group, ImageShader, MipmapMode, Oval, Path, RadialGradient, Rect, Shader, Skia, usePathValue, vec } from '@shopify/react-native-skia'
+import { Canvas, Circle, Fill, FilterMode, Group, ImageShader, MipmapMode, Oval, Path, RadialGradient, Rect, Shader, Skia, vec } from '@shopify/react-native-skia'
 import type { SkPathBuilder } from '@shopify/react-native-skia'
 import { useIsFocused } from 'expo-router'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { AppState, Pressable, StyleSheet, View } from 'react-native'
 import type { GestureResponderEvent } from 'react-native'
-import { useDerivedValue, useFrameCallback, useSharedValue } from 'react-native-reanimated'
+import { makeMutable, useDerivedValue, useFrameCallback, useSharedValue } from 'react-native-reanimated'
 import type { FrameInfo, SharedValue } from 'react-native-reanimated'
 import { scheduleOnUI } from 'react-native-worklets'
 
@@ -13,12 +13,12 @@ import { theme } from '../../ui/theme'
 import { useReduceMotion } from '../../ui/useReduceMotion'
 import { artSprite, cutoutSprite, drawingSprite } from './creatureSprite.native'
 import type { CreatureSprite } from './creatureSprite.native'
-import { PostcardArtwork } from './PostcardArtwork'
+import { ReefArtwork } from './ReefArtwork'
 import { creatureFor } from './reefCreature'
 import type { Creature } from './reefCreature'
 import { turtleArt } from './ReefIllustration'
-import { callOver, createSwimmer, createWorld, isBubbled, stepWorld, swimmerAt, tickle } from './reefLife'
-import type { World } from './reefLife'
+import { callOver, createSwimmer, createWorld, isBubbled, placeSwimmer, resizeWorld, stepWorld, swimmerAt, tickle } from './reefLife'
+import type { Start, World } from './reefLife'
 import type { LivingReefProps, ReefResident } from './reefResident'
 import { bendShader, waterShader } from './reefShaders'
 import { usePostcardPixels } from './usePostcardPixels'
@@ -28,6 +28,18 @@ const bending = Skia.RuntimeEffect.Make(bendShader)!
 const smooth = { filter: FilterMode.Linear, mipmap: MipmapMode.None }
 /** A small drawing grows to be seen, but a dot stays a dot. */
 const mostGrowth = 2.2
+
+/** The reef as it was last left. The screen reloads after every send, and the swimmers carry on from here. */
+const lastWorld = makeMutable<World | null>(null)
+
+/** A path drawn from the world. Skia's own usePathValue also listens to its result, so it never stops drawing. */
+function useScenePath(draw: (path: SkPathBuilder) => void) {
+  return useDerivedValue(() => {
+    const path = Skia.PathBuilder.Make()
+    draw(path)
+    return path.detach()
+  })
+}
 
 type Cast = { sprite: CreatureSprite; creature: Creature; stamp?: string }
 
@@ -73,31 +85,23 @@ function useCast(resident: ReefResident | undefined): { cast: Cast | null; faile
   return { cast: current?.cast ?? null, failed: Boolean(card) && (uri === null || current?.cast === null) }
 }
 
-/**
- * Puts one drawing in its place in the world. A friend joining, or the window changing size, leaves someone who is already
- * swimming where they are.
- */
-function useSwimmer(world: SharedValue<World>, slot: number, cast: Cast | null, side: number, start: 'held' | 'arrive' | 'roam', width: number, height: number) {
-  const placed = useRef<{ cast: Cast | null; start: string }>(undefined)
+/** Puts one drawing in its place in the world. With Reduce Motion (`still`) that is always its home place. */
+function useSwimmer(world: SharedValue<World>, slot: number, who: string | undefined, cast: Cast | null, side: number, start: Start, still: boolean,
+  width: number, height: number) {
+  const placed = useRef<Start>(undefined)
   useEffect(() => {
-    const size = cast && sizeOf(cast.sprite, side)
-    const stays = placed.current?.cast === cast && placed.current.start === start
-    placed.current = { cast, start }
-    const next = cast && size && createSwimmer(cast.creature, size, slot, { width, height }, start, slot * 2.4 + 1)
+    const next = who !== undefined && cast ? createSwimmer(who, cast.creature, sizeOf(cast.sprite, side), slot, { width, height }, start) : null
+    const again = !still && placed.current === start
+    placed.current = next && !still ? start : undefined
     scheduleOnUI(() => {
       'worklet'
       world.modify((now) => {
         'worklet'
-        const reef = now as unknown as World
-        const swimmer = reef.swimmers[slot]
-        if (stays && swimmer && next) {
-          swimmer.halfWidth = next.halfWidth
-          swimmer.halfHeight = next.halfHeight
-        } else reef.swimmers[slot] = next
+        placeSwimmer(now as unknown as World, slot, next, again, still ? null : lastWorld.get())
         return now
       })
     })
-  }, [cast, height, side, slot, start, width, world])
+  }, [cast, height, side, slot, start, still, who, width, world])
 }
 
 /** One bending drawing. `slot` picks its place in the world. */
@@ -147,7 +151,7 @@ function Swimming({ world, slot, cast, side }: { world: SharedValue<World>; slot
       { scaleX: 1 + 0.025 * Math.sin(now.time * 4.1) }, { scaleY: 1 - 0.025 * Math.sin(now.time * 4.1) }]
   })
 
-  const drops = usePathValue((path: SkPathBuilder) => {
+  const drops = useScenePath((path: SkPathBuilder) => {
     'worklet'
     const now = world.get()
     const swimmer = now.swimmers[slot]
@@ -215,7 +219,7 @@ function Swimming({ world, slot, cast, side }: { world: SharedValue<World>; slot
 
 /** A clump of plants that leans with the water. Drawn twice, dark then light, for the same inked edge as the other art. */
 function Plants({ world, at, blades, tall, color }: { world: SharedValue<World>; at: number; blades: number; tall: number; color: string }) {
-  const path = usePathValue((builder: SkPathBuilder) => {
+  const path = useScenePath((builder: SkPathBuilder) => {
     'worklet'
     const { time, width, height } = world.get()
     const base = height * 0.965
@@ -284,7 +288,7 @@ function Turtle({ world, sprite, alone }: { world: SharedValue<World>; sprite: C
   )
 }
 
-export function LivingReef({ width, height, side, residents, greet, preview = false }: LivingReefProps) {
+export function LivingReef({ width, height, side, residents, greet, preview = false, onCutoutFailed }: LivingReefProps) {
   const reduceMotion = useReduceMotion(true)
   const focused = useIsFocused()
   const [awake, setAwake] = useState(AppState.currentState !== 'background')
@@ -293,10 +297,12 @@ export function LivingReef({ width, height, side, residents, greet, preview = fa
     return () => subscription.remove()
   }, [])
 
-  const first = useCast(residents.find(({ slot }) => slot === 0))
-  const second = useCast(residents.find(({ slot }) => slot === 1))
+  const here = [0, 1].map((slot) => residents.find((resident) => resident.slot === slot))
+  const first = useCast(here[0])
+  const second = useCast(here[1])
   const casts = [first, second]
-  const enters = (slot: number) => residents.some((resident) => resident.slot === slot && resident.entrance)
+  const unopened = here.find((resident, slot) => resident?.kind === 'cutout' && casts[slot].failed)?.id
+  useEffect(() => { if (unopened !== undefined) onCutoutFailed?.(unopened) }, [onCutoutFailed, unopened])
   const turtle = useMemo(() => preview ? null : paint(() => artSprite(turtleArt, 120, 84)), [preview])
   const [seed] = useState(() => Date.now() % 100000 + 1)
   const world = useSharedValue<World>(createWorld(width, height, [null, null], seed))
@@ -307,16 +313,36 @@ export function LivingReef({ width, height, side, residents, greet, preview = fa
       'worklet'
       world.modify((now) => {
         'worklet'
-        const reef = now as unknown as World
-        reef.width = width
-        reef.height = height
+        resizeWorld(now as unknown as World, width, height)
+        const last = lastWorld.get()
+        if (last && !preview) resizeWorld(last, width, height)
         return now
       })
     })
-  }, [height, width, world])
-  const start = preview ? 'held' : 'roam'
-  useSwimmer(world, 0, first.cast, side, enters(0) && !reduceMotion ? 'arrive' : start, width, height)
-  useSwimmer(world, 1, second.cast, side, enters(1) && !reduceMotion ? 'arrive' : start, width, height)
+  }, [height, preview, width, world])
+  useEffect(() => {
+    if (preview) return
+    scheduleOnUI(() => {
+      'worklet'
+      const last = lastWorld.get()
+      if (last) world.modify((now) => {
+        'worklet'
+        const reef = now as unknown as World
+        reef.time = last.time
+        reef.nextPlay = last.nextPlay
+        return now
+      })
+    })
+    return () => {
+      scheduleOnUI(() => {
+        'worklet'
+        lastWorld.set(world.get())
+      })
+    }
+  }, [preview, world])
+  const startOf = (slot: number): Start => preview ? 'held' : here[slot]?.entrance && !reduceMotion ? 'arrive' : 'roam'
+  useSwimmer(world, 0, here[0]?.id, first.cast, side, startOf(0), reduceMotion, width, height)
+  useSwimmer(world, 1, here[1]?.id, second.cast, side, startOf(1), reduceMotion, width, height)
 
   const onFrame = useCallback((frame: FrameInfo) => {
     'worklet'
@@ -347,7 +373,7 @@ export function LivingReef({ width, height, side, residents, greet, preview = fa
   }, [greet, reduceMotion, world])
 
   const uniforms = useDerivedValue(() => ({ size: [width, height], t: world.get().time + 7 }))
-  const calls = usePathValue((path: SkPathBuilder) => {
+  const calls = useScenePath((path: SkPathBuilder) => {
     'worklet'
     const { time, callAt, callX, callY } = world.get()
     for (let index = 0; index < 3; index += 1) {
@@ -380,7 +406,7 @@ export function LivingReef({ width, height, side, residents, greet, preview = fa
 
   return (
     // VoiceOver reads each drawing's own label, which the screen lays over this. Play by touch needs no words.
-    <Pressable accessible={false} disabled={preview} onPressIn={touch} style={{ width, height }}>
+    <Pressable accessible={false} disabled={preview} onPress={touch} style={{ width, height }}>
       <Canvas pointerEvents="none" style={StyleSheet.absoluteFill}>
         <Fill><Shader source={water} uniforms={uniforms} /></Fill>
         {turtle && <Turtle world={world} sprite={turtle} alone={!residents.length} />}
@@ -391,9 +417,12 @@ export function LivingReef({ width, height, side, residents, greet, preview = fa
         <Path path={calls} opacity={callOpacity} color="#FFFFFF" style="stroke" strokeWidth={2.5} />
         <Plants world={world} at={0.985} blades={3} tall={0.17} color="#4FB08A" />
       </Canvas>
-      {residents.map((resident) => resident.kind === 'cutout' && casts[resident.slot].failed && (
-        <View key={resident.slot} pointerEvents="none" style={{ position: 'absolute', top: (height - side) / 2, left: width * (resident.slot === 0 ? 0.28 : 0.72) - side / 2 }}>
-          <PostcardArtwork card={resident.card} side={side} />
+      {/* A drawing that can't be lifted off its page is still here, just not swimming. */}
+      {residents.map((resident) => resident.kind === 'drawing' && casts[resident.slot].failed && (
+        <View key={resident.slot} pointerEvents="none" style={{
+          position: 'absolute', top: (height - side) / 2, left: width * (preview ? 0.5 : resident.slot === 0 ? 0.28 : 0.72) - side / 2,
+        }}>
+          <ReefArtwork appearance={resident.appearance} side={side} />
         </View>
       ))}
     </Pressable>
