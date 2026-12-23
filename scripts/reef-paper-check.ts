@@ -261,10 +261,16 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
   // Production and the builds made from it keep it off.
   const builds = readBuilds()
   assert.equal(builds.production.env?.EXPO_PUBLIC_REEF_PAPER, '0')
-  // Every build made from production, however deep or per platform, keeps it off.
+  // Every build made from production, however deep or per platform, keeps it off, except the private family-test
+  // build (TestFlight internal testers only, never submitted for review), which turns it on for a supervised grown-up
+  // check with test sheets.
   for (const name of Object.keys(builds)) {
     if (!profileChain(builds, name).includes('production')) continue
-    for (const platform of platforms) assert.notEqual(effectiveEnv(builds, name, platform).EXPO_PUBLIC_REEF_PAPER, '1', `${name} (${platform})`)
+    for (const platform of platforms) {
+      const value = effectiveEnv(builds, name, platform).EXPO_PUBLIC_REEF_PAPER
+      if (name === 'family-test') assert.equal(value, '1', `${name} (${platform}) turns paper photos on`)
+      else assert.notEqual(value, '1', `${name} (${platform})`)
+    }
   }
   title('flag off: the model, route, stack, reef entry, links and production builds can’t reach paper import')
 }

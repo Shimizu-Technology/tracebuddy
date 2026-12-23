@@ -182,9 +182,16 @@ async function approved(cutoutEnabled = true) {
   const builds = readBuilds()
   assert.equal(builds.production.env?.EXPO_PUBLIC_REEF_CUTOUT, '0')
   assert.ok(builds['family-test'])
+  // Only the private family-test build turns cutouts on (with paper photos and the reef, which it needs). Every other
+  // build made from production keeps them off.
   for (const name of Object.keys(builds)) {
     if (!profileChain(builds, name).includes('production')) continue
-    for (const platform of platforms) assert.equal(effectiveEnv(builds, name, platform).EXPO_PUBLIC_REEF_CUTOUT, '0', `${name} (${platform})`)
+    for (const platform of platforms) {
+      const env = effectiveEnv(builds, name, platform)
+      if (name === 'family-test') {
+        assert.deepEqual([env.EXPO_PUBLIC_REEF, env.EXPO_PUBLIC_REEF_PAPER, env.EXPO_PUBLIC_REEF_CUTOUT], ['1', '1', '1'], `${name} (${platform}) turns cutouts on`)
+      } else assert.equal(env.EXPO_PUBLIC_REEF_CUTOUT, '0', `${name} (${platform})`)
+    }
   }
   const review = readFileSync('mobile/src/features/reef/PaperReviewScreen.tsx', 'utf8')
   const art = readFileSync('mobile/src/features/reef/PostcardArtwork.tsx', 'utf8')

@@ -1070,7 +1070,7 @@ for (const hand of ['right', 'left'] as const) {
   assert.deepEqual([standHeight.phone.words, standHeight.tablet.words], ['12 inches (30 cm)', '14 inches (35 cm)'])
   assert.match(read('src/devKit.ts'), /sideFitEnabled = process\.env\.EXPO_PUBLIC_SIDE_FIT === '1'/)
   // Only the private family test build turns the trial on, by inheritance or per platform. Production and the builds
-  // the store sees keep it off, and the family build keeps Stick to paper and paper photos off whatever production does.
+  // the store sees keep it off, and the family build keeps Stick to paper off whatever production does, and turns paper photos on.
   const builds = readBuilds()
   for (const name of Object.keys(builds)) {
     for (const platform of platforms) {
@@ -1086,7 +1086,7 @@ for (const hand of ['right', 'left'] as const) {
   }
   for (const platform of platforms) {
     const family = effectiveEnv(builds, 'family-test', platform)
-    assert.deepEqual([family.EXPO_PUBLIC_TB2, family.EXPO_PUBLIC_REEF, family.EXPO_PUBLIC_PAPER_LOCK, family.EXPO_PUBLIC_REEF_PAPER], ['1', '1', '0', '0'], `family-test (${platform})`)
+    assert.deepEqual([family.EXPO_PUBLIC_TB2, family.EXPO_PUBLIC_REEF, family.EXPO_PUBLIC_PAPER_LOCK, family.EXPO_PUBLIC_REEF_PAPER], ['1', '1', '0', '1'], `family-test (${platform})`)
   }
   assert.equal(builds['family-test'].env?.EXPO_PUBLIC_PAPER_LOCK, '0', 'the family build pins Stick to paper off itself, so turning it on in production does not reach it')
   // The resolver follows EAS: a parent's platform env beats a child's top-level env, so a top-level pin alone can't
@@ -1097,7 +1097,7 @@ for (const hand of ['right', 'left'] as const) {
   }
   assert.equal(effectiveEnv(inherited, 'family-test', 'ios').EXPO_PUBLIC_PAPER_LOCK, '1', 'an inherited ios.env wins over a top-level pin')
   assert.equal(effectiveEnv(inherited, 'family-test', 'android').EXPO_PUBLIC_PAPER_LOCK, '0', 'and only on that platform')
-  assert.equal(builds['family-test'].env?.EXPO_PUBLIC_REEF_PAPER, '0', 'and pins paper photos in the reef off')
+  assert.equal(builds['family-test'].env?.EXPO_PUBLIC_REEF_PAPER, '1', 'and pins paper photos in the reef on for the supervised grown-up check')
   assert.doesNotMatch(read('src/features/paper/PaperScreen.tsx'), /sideFit={/, 'On paper passes no side-fit props to the camera')
   const native = read('modules/tracebuddy-ar/ios/TraceBuddyCameraView.swift')
   assert.match(native, /previewLayer\.videoGravity = \.resizeAspectFill\n/, 'a preview fills its view unless asked')

@@ -6,7 +6,7 @@ This kit covers the private TestFlight build for three family devices: your iPho
 2. about 15 minutes watching each child use the app;
 3. one last step on your iPhone after both sessions.
 
-This private build is the App Store app plus two extras: **The reef** and **Fish from the side**. Stick to paper and paper photos in the reef stay off. Words in **bold** are what the app shows on screen. Where a button is only an icon, the kit describes the icon and gives the name VoiceOver reads.
+This private build is the App Store app plus three extras: **The reef**, **Fish from the side**, and paper drawings in the reef (a grown-up photographs a drawing on paper and it swims in the reef). Paper drawings are for your own test sheets only in this build, not the kids' drawings (see "Before the kids use paper drawings"). Stick to paper stays off. Words in **bold** are what the app shows on screen. Where a button is only an icon, the kit describes the icon and gives the name VoiceOver reads.
 
 ## Before you start (about 5 minutes)
 
@@ -65,6 +65,26 @@ The iPhone and the iPad behave differently here. The iPhone (held upright, Lette
 - [ ] **Draw a friend.** In the reef, tap the ripple in the empty spot (VoiceOver: "Tap the ripple"). Good: your fish swims over and **Draw a friend** appears. Tap it, draw something, tap **Done**, then **Send to the reef**. Good: both drawings are in the reef. Relaunch the app: **The reef** at the top of **My drawings** opens it again with both.
 - [ ] **Reduce Motion.** Turn on Settings, Accessibility, Motion, Reduce Motion and open the reef. Good: the fish stay still, and the buttons all work. Turn it off again.
 
+### Paper drawings in the reef (you only, test sheets, about 15 minutes)
+
+Use your iPhone. Make three test sheets yourself, not the kids' drawings:
+
+1. **White printer paper:** a marker fish, a crayon sun, and a short name in ordinary pencil.
+2. **Coloured construction paper** (orange or red if you have it): the same three things.
+3. **Lined notebook paper:** a grey or light marker shape and a pencil name across the lines.
+
+Put a sticky note half on and half off the edge of sheet 1. Photograph each sheet flat on a table, in normal room light, with no hand or face on the page.
+
+- [ ] **Grown-ups only.** In the reef, a quick tap on **Add a paper drawing** does nothing. Holding it asks a grown-up question. Good: the camera opens only after the right answer.
+- [ ] **Only the page.** Take the photo of sheet 1 (**Take a photo of the drawing**), drag the corners to the page (**Fit the corners to the page**), then tap **Check the page**. Good: the picture shows only the page, and only the part of the sticky note that sits on the page. Tap **Use this page**.
+- [ ] **Bring it to life.** On "Page checked", tap **Bring it to life**. Good: "Check the cutout" shows your drawing on its own, with the paper gone. Look for the pencil name and the crayon sun. Try **Less detail**, **Balanced** and **More detail**: each one redraws the preview. Write down which level looked best and anything that went missing.
+- [ ] **Let it swim.** Hold **Let it swim**. Good: the reef opens and the cutout swims in. Relaunch the app: it's still there.
+- [ ] **A still postcard.** Do sheet 2, but tap **Use a still postcard**, then hold **Keep this postcard**. Good: a flat picture of the page joins the reef.
+- [ ] **Coloured and lined paper.** Do sheets 2 and 3 again with **Bring it to life**. Good: the drawing comes out without lines or a coloured sheet behind it. Write down any part of the drawing that went missing at every level. That's the most useful thing to send back.
+- [ ] **A full reef.** With two paper drawings in, add a third. Good: "Choose a reef place to swap." appears, and it says the previous paper art will go to Recently Deleted.
+- [ ] **Take one out.** In the reef, use **Remove the first postcard** and answer the grown-up question. Then open **Grown-ups**, then **Open Recently Deleted**. Good: under **Reef postcards** the postcard is there with **Restore postcard** and **Remove postcard for good**. Tap **Restore postcard**: it's back in the reef. Remove it again, then hold **Remove postcard for good**: it's gone from Recently Deleted.
+- [ ] **Nothing extra.** Good: no paper drawing appears in **My drawings** or in the Photos app, and nothing asked to sign in or upload.
+
 ### Accessibility spot checks
 
 - [ ] **VoiceOver.** Turn it on (Settings, Accessibility, VoiceOver) and swipe through Home, a drawing, **My drawings** and the "You did it!" screen. Good: every button is read with a sensible name. You can reach **Done** while drawing, and **Draw another** on "You did it!" takes you back to Home. Turn VoiceOver off.
@@ -98,7 +118,7 @@ Say each one as written, then wait.
 1. **"Draw anything you like."** (Start on Home. Watch whether they find **Just Draw**.)
 2. **"Find the drawing you just made."** (After **Done**. Do they find **My drawings**?)
 3. **"Pick the Fish and color it."**
-4. **"Send your fish to the reef."** (The Fish they just colored, from the "You did it!" screen. Drawings traced on paper can't go to the reef in this build.)
+4. **"Send your fish to the reef."** (The Fish they just colored, from the "You did it!" screen. Don't use **Add a paper drawing** with the kids yet.)
 5. **"Trace the Fish on paper. The iPad stands to the side."** (You set up **Fish from the side** and the stand first. Then hand it over.)
 6. **Later the same day:** **"Can you find your fish?"** (Let them open the app themselves.)
 
@@ -114,6 +134,13 @@ Child (A or B): ___ Date: ___
 | 4. Send to the reef | | | | |
 | 5. Trace on paper | | | | |
 | 6. Find it later | | | | |
+
+## Before the kids use paper drawings
+
+Not in this build. Two things come first:
+
+1. **A backup and restore test on a real device.** Back up a device that has paper drawings in the reef, restore it, and check that the postcards come back or are listed in Recently Deleted. This erases the device it restores onto, so it needs a spare device. It's a separate session; we'll plan it together.
+2. **A retake prompt and a touch-up step** ([#255](https://github.com/Shimizu-Technology/tracebuddy/issues/255)). The app will warn about shadows, and a grown-up will be able to tap a part of the drawing to keep it if the cutout dropped it.
 
 ## Last step, after both kids' sessions (your iPhone only)
 
