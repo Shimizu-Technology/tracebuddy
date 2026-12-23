@@ -235,7 +235,9 @@ async function approved(cutoutEnabled = true) {
       const entries = (version: string) => new Map(JSON.parse(JSON.parse(version)[1]) as [string, string][])
       for (const flag of familyOnlyFlags) assert.deepEqual([entries(familyVersion).get(flag), entries(storeVersion).get(flag)], ['1', '0'], flag)
       // Values that contain the separators of a naive join can't make two environments share a key (#258 round 4).
-      const joined = versionWith({ ...flagsAt('0'), [probes[0]]: 'x&EXPO_PUBLIC_ZZ_B=y', [probes[1]]: '' })
+      const withJoin = { ...flagsAt('0'), [probes[0]]: 'x&EXPO_PUBLIC_ZZ_B=y' }
+      delete process.env[probes[1]]
+      const joined = versionWith(withJoin)
       const split = versionWith({ ...flagsAt('0'), [probes[0]]: 'x', [probes[1]]: 'y' })
       assert.notEqual(joined, split, 'two different environments never share a cache key')
     } finally {
@@ -248,8 +250,9 @@ async function approved(cutoutEnabled = true) {
   }
   // The app has no Babel config of its own (babel-preset-expo's default), so nothing can rewrite or reload the trial flags
   // after the build hook has checked them. Adding one means revisiting this check and the hook (#258).
-  for (const name of ['babel.config.js', 'babel.config.cjs', 'babel.config.mjs', 'babel.config.cts', 'babel.config.json',
-    '.babelrc', '.babelrc.js', '.babelrc.cjs', '.babelrc.mjs', '.babelrc.cts', '.babelrc.json']) {
+  for (const name of ['babel.config.js', 'babel.config.cjs', 'babel.config.mjs', 'babel.config.ts', 'babel.config.cts', 'babel.config.mts',
+    'babel.config.json', '.babelrc', '.babelrc.js', '.babelrc.cjs', '.babelrc.mjs', '.babelrc.ts', '.babelrc.cts', '.babelrc.mts',
+    '.babelrc.json']) {
     assert.ok(!existsSync(path.join('mobile', name)), `mobile/${name}: no Babel config, so the trial flags stay as the hook checked them`)
   }
   assert.equal(JSON.parse(readFileSync('mobile/package.json', 'utf8')).babel, undefined, 'and none in mobile/package.json')
