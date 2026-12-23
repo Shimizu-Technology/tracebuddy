@@ -15,22 +15,13 @@ export function hasReefMarks(drawing: Pick<SavedPracticeSession, 'strokes'>, has
 }
 
 /**
- * `pictureId`: the saved picture under the drawing, which decides how the drawing moves. `shapeSvg`: that picture's line art,
- * for cutting the paper to its shape (pictureShape.ts). Neither is stored, and the lines are never shown.
+ * `guideSvg`: the line art the child drew over, read back only if it is still the same art. The paper is cut to its shape
+ * (pictureShape.ts) and its lines are never shown. `pictureId`: which picture it is, which decides how the drawing moves; not
+ * stored.
  */
-export type ReefAppearance = ReefSnapshot & { needsPreview: boolean; pictureId?: string; shapeSvg?: string }
+export type ReefAppearance = ReefSnapshot & { needsPreview: boolean; pictureId?: string }
 
 type ReadLine = (line: PictureLine) => Promise<string | undefined>
-
-/**
- * A hidden outline can mean the child drew something else, so it gives no shape. Unless they used Fill: those colors are the
- * picture's own parts, and would be loose patches without it.
- */
-async function shapeUnder({ document, guideSvg }: ReefSnapshot, pictureId: string | undefined, readLine: ReadLine) {
-  if (guideSvg || !document.strokes.some(({ kind }) => kind === 'fill')) return guideSvg
-  const line = pictureId && bundledAssetLine(pictureId)
-  return line ? readLine(line).catch(() => undefined) : undefined
-}
 
 export async function reefAppearance(drawing: SavedPracticeSession, hasCoverage: InkCoverage, readLine: ReadLine): Promise<ReefAppearance | null> {
   if (!hasReefMarks(drawing, hasCoverage)) return null
@@ -41,10 +32,12 @@ export async function reefAppearance(drawing: SavedPracticeSession, hasCoverage:
     return known ? [{ stickerId, kind: 'shape' as const, label, svg: known.svg, x, y, width, height, opacity, rotation }] : []
   })
 
-  const showsGuide = !guideHidden && guideOpacity > 0 && !paperPhoto
+  // A hidden outline can mean the child drew something else, so the picture is left out. Unless they used Fill: those colors
+  // are the picture's own parts, and would be loose patches without it.
+  const isOnPicture = !paperPhoto && ((!guideHidden && guideOpacity > 0) || strokes.some(({ kind }) => kind === 'fill'))
   let guideSvg: string | undefined
   let guideRef: ReefSnapshot['guideRef']
-  if (showsGuide) {
+  if (isOnPicture) {
     const line = bundledLineForSource(source)
     const local = line && await readLine(line)
     if (source.drawingSvg === undefined || local === source.drawingSvg) {
@@ -53,10 +46,8 @@ export async function reefAppearance(drawing: SavedPracticeSession, hasCoverage:
     }
   }
 
-  const document = { strokes, stickers, guideOpacity, guideHidden, stamp }
-  const pictureId = source.drawingId
   return {
-    document, guideSvg, guideRef, pictureId, shapeSvg: paperPhoto ? undefined : await shapeUnder({ document, guideSvg }, pictureId, readLine),
+    document: { strokes, stickers, guideOpacity, guideHidden, stamp }, guideSvg, guideRef, pictureId: source.drawingId,
     // The outline never shows in the reef (#261), so one that can't be read is no reason to ask first.
     needsPreview: source.kind === 'upload' || Boolean(paperPhoto) || stickers.length !== drawing.stickers.length,
   }
@@ -89,7 +80,7 @@ export async function appearanceForSnapshot(snapshot: ReefSnapshot, readLine: Re
     const local = line && await readLine(line).catch(() => undefined)
     if (local && digestReplayPayload(local) === guideRef.revision) guideSvg = local
   }
-  return { ...snapshot, guideSvg, pictureId, shapeSvg: await shapeUnder({ ...snapshot, guideSvg }, pictureId, readLine), needsPreview: false }
+  return { ...snapshot, guideSvg, pictureId, needsPreview: false }
 }
 
 export function reefLayout(width: number, height: number, fontScale: number) {

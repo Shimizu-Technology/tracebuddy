@@ -181,24 +181,32 @@ assert.equal(model.snapshotForAppearance(typedAppearance!).guideSvg, word.line.x
 const oldWords = fixture({ text: 'Hello!', legacy: '1' }, legacyWord.line.xml)
 assert.equal((await sanitized({ ...oldWords, strokes: [dot] }))?.guideSvg, legacyWord.line.xml)
 assert.equal((await sanitized({ ...lesson, strokes: [dot] }))?.guideSvg, fishXml, 'lesson uses its saved gallery outline')
-assert.equal((await sanitized({ ...saved, guideHidden: true }))?.guideSvg, undefined)
 assert.equal((await sanitized({ ...saved, source: { ...saved.source, drawingSvg: detailedXml } }))?.guideSvg, undefined)
 assert.equal((await sanitized({ ...saved, source: { ...saved.source, drawingId: 'tb2-detailed-pretend' } }))?.guideSvg, undefined)
 assert.equal((await model.reefAppearance(saved, hasVisibleInk, async () => undefined))?.guideSvg, undefined, 'an absent local asset never substitutes a subject')
 {
-  // The picture's shape cuts the paper (#261). It never joins the record, and a hidden outline gives one only to Fill's colors.
-  const look = (changes: Partial<SavedPracticeSession>) => model.reefAppearance({ ...saved, ...changes }, hasVisibleInk, readLine)
+  // The picture's shape cuts the paper (#261). A hidden outline gives one only to Fill's colors.
+  const look = (changes: Partial<SavedPracticeSession>, read = readLine) => model.reefAppearance({ ...saved, ...changes }, hasVisibleInk, read)
   const drawn = saved.strokes.map((stroke) => ({ ...stroke, kind: undefined }))
   const filled = drawn.map((stroke) => ({ ...stroke, kind: 'fill' as const }))
-  assert.equal((await look({ strokes: drawn, guideHidden: undefined }))?.shapeSvg, fishXml)
-  assert.equal((await look({ strokes: drawn, guideHidden: true }))?.shapeSvg, undefined, 'a hidden outline can be under any drawing')
-  const hidden = (await look({ strokes: filled, guideHidden: true }))!
-  assert.equal(hidden.guideSvg, undefined)
-  assert.equal(hidden.shapeSvg, fishXml, 'a fish colored with Fill stays whole')
-  const stored = model.snapshotForAppearance(hidden)
-  assert.ok(!('shapeSvg' in stored) && !stored.guideSvg && !stored.guideRef, 'and none of it is stored')
-  assert.equal((await model.appearanceForSnapshot(stored, readLine, saved.source.drawingId)).shapeSvg, fishXml, 'the next visit looks the same')
-  assert.equal((await model.appearanceForSnapshot(stored, async () => { throw new Error('unreadable') }, saved.source.drawingId)).shapeSvg, undefined)
+  const shown = (await look({ strokes: drawn }))!
+  const hidden = (await look({ strokes: drawn, guideHidden: true }))!
+  assert.equal(shown.guideSvg, fishXml)
+  assert.equal(hidden.guideSvg, undefined, 'a hidden outline can be under any drawing')
+  assert.ok(!reefSnapshot.sameSnapshot(shown, hidden), 'so sending it again offers the new look')
+  assert.ok(reefSnapshot.sameSnapshot(shown, (await look({ strokes: drawn, guideOpacity: 0.9 }))!))
+  const whole = (await look({ strokes: filled, guideHidden: true }))!
+  assert.equal(whole.guideSvg, fishXml, 'a fish colored with Fill stays whole')
+  assert.ok(reefSnapshot.sameSnapshot(whole, (await look({ strokes: filled }))!), 'whether its outline is hidden or not')
+  const stored = model.snapshotForAppearance(whole)
+  assert.ok(!stored.guideSvg && stored.guideRef, 'only which picture it was is stored')
+  assert.equal((await model.appearanceForSnapshot(stored, readLine)).guideSvg, fishXml, 'the next visit looks the same, even without the drawing')
+  assert.equal((await model.appearanceForSnapshot(stored, async () => detailedXml, saved.source.drawingId)).guideSvg, undefined,
+    'a picture redrawn in an app update is not the one the child colored')
+  assert.equal((await model.appearanceForSnapshot(stored, async () => { throw new Error('unreadable') }, saved.source.drawingId)).guideSvg, undefined)
+  const page = { ...newDrawing(sourceForPicture(letter, letterXml)), strokes: filled, guideHidden: true }
+  const colored = (await sanitized(page))!
+  assert.equal((await model.appearanceForSnapshot(model.snapshotForAppearance(colored), readLine)).guideSvg, letterXml, 'a letter colored with Fill stays whole too')
 }
 assert.equal(await sanitized({ ...saved, strokes: [] }), null, 'stock outline and decorations never create an occupant')
 

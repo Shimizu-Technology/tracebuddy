@@ -272,16 +272,17 @@ title('A drawing’s paper is a border around its own marks and what they close 
 // 9. No tracing outline (#261), and no question about one.
 {
   const look: ReefSnapshot = { document: { strokes: [], stickers: [], guideOpacity: 0.5, stamp: 'star' }, guideSvg: '<svg />' }
-  assert.ok(sameSnapshot(look, { document: { ...look.document, guideOpacity: 1, guideHidden: true } }), 'fading or hiding the outline is not a new look')
+  assert.ok(sameSnapshot(look, { ...look, document: { ...look.document, guideOpacity: 1, guideHidden: true } }), 'fading or hiding the outline is not a new look')
+  assert.ok(!sameSnapshot(look, { document: look.document }), 'losing the picture it was cut to is')
   assert.ok(!sameSnapshot(look, { document: { ...look.document, stamp: 'heart' } }))
   for (const file of ['ReefArtwork.tsx', 'LivingReef.tsx', 'LivingReef.native.tsx']) {
-    assert.doesNotMatch(readFileSync(new URL(`../mobile/src/features/reef/${file}`, import.meta.url), 'utf8'), /guideSvg|guideOpacity|shapeSvg/, `${file} never reads the outline`)
+    assert.doesNotMatch(readFileSync(new URL(`../mobile/src/features/reef/${file}`, import.meta.url), 'utf8'), /guideSvg|guideOpacity/, `${file} never reads the outline`)
   }
 }
 // The one place that reads the outline takes its shape and solid parts, and paints neither the outline nor its picture.
 const spriteSource = readFileSync(new URL('../mobile/src/features/reef/creatureSprite.native.ts', import.meta.url), 'utf8')
-assert.equal(spriteSource.match(/shapeSvg\)/g)?.length, 2, 'the outline is only parsed in readShape')
-assert.doesNotMatch(spriteSource, /guideSvg/)
+assert.equal(spriteSource.match(/guideSvg\)/g)?.length, 2, 'the outline is only parsed in readShape')
+assert.equal(spriteSource.match(/guideSvg/g)?.length, 7, 'and used nowhere else')
 assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSvg\(svg, page, page\), pictureGrid, AlphaType\.Unpremul\)\)/)
 {
   // A fish like the app's: a thick outline, one stripe joined to it, an eye with a ring, and a faint handwriting rule.
@@ -299,11 +300,24 @@ assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSv
   }
   for (let y = 152; y < 348; y += 1) dab(220, y, 3)
   dab(334, 222, 12)
+  // An eyelid joined to a second pupil, an apple with a thick stem, and a thick ring like a cookie's chip.
+  dab(120, 60, 11)
+  for (let x = 96; x < 146; x += 1) dab(x, 46, 2)
+  for (let step = 0; step < 2000; step += 1) {
+    const angle = step / 2000 * Math.PI * 2
+    dab(Math.round(420 + 30 * Math.cos(angle)), Math.round(80 + 30 * Math.sin(angle)), 2)
+    dab(Math.round(60 + 14 * Math.cos(angle)), Math.round(400 + 14 * Math.sin(angle)), 5)
+  }
+  dab(420, 50, 6)
   for (let x = 20; x < 480; x += 1) dab(x, 450, 2, 77)
   const { grid, solids } = pictureShape(art)
   const at = (x: number, y: number) => solids[y * size + x]
   assert.equal(at(334, 222), 255, 'the pupil stays')
   assert.equal(at(330 + 24, 220), 0, 'its thin ring goes')
+  assert.equal(at(120, 60), 255, 'a pupil joined to its eyelid stays')
+  assert.equal(at(98, 46) + at(144, 46), 0, 'the eyelid goes')
+  assert.equal(at(420, 50) + at(450, 80) + at(420, 110), 0, 'an apple is an outline, stem and all')
+  assert.equal(at(60, 386) + at(74, 400) + at(60, 414), 0, 'and so is a ring drawn with a thick line')
   assert.equal(at(100, 250) + at(220, 250) + at(250, 150), 0, 'and so do the outline and the stripe')
   assert.equal(solids.reduce((most, _, index) => solids[index] && Math.floor(index / size) > 400 ? index : most, 0), 0, 'a faint rule is not part of the picture')
   // A child who only colored the tail end still has a whole fish.

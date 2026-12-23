@@ -85,9 +85,10 @@ export function newReefSnapshot(value: unknown): ReefSnapshot {
 }
 
 /**
- * Whether two snapshots look the same in the reef. The outline is stored but never shown (#261), so hiding or fading it is
- * not a change to offer a child.
+ * Whether two drawings look the same in the reef: the same marks, on paper cut to the same picture. The outline's lines never
+ * show (#261), so fading them is not a change to offer a child.
  */
-export function sameSnapshot({ document: left }: ReefSnapshot, { document: right }: ReefSnapshot) {
-  return JSON.stringify([left.strokes, left.stickers, left.stamp]) === JSON.stringify([right.strokes, right.stickers, right.stamp])
+export function sameSnapshot(left: ReefSnapshot, right: ReefSnapshot) {
+  const look = ({ document: { strokes, stickers, stamp }, guideSvg }: ReefSnapshot) => JSON.stringify([strokes, stickers, stamp, guideSvg])
+  return look(left) === look(right)
 }

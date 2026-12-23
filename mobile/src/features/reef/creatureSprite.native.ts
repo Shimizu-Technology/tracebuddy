@@ -126,9 +126,9 @@ function makeSprite(drawMarks: (canvas: SkCanvas) => void, shape?: Uint8Array): 
 }
 
 /** The shape of the picture under a drawing. A picture that can't be read just isn't there. */
-function readShape(shapeSvg: string | undefined) {
-  if (!shapeSvg || !supportsFill(shapeSvg, false)) return null
-  const svg = Skia.SVG.MakeFromString(shapeSvg)
+function readShape(guideSvg: string | undefined) {
+  if (!guideSvg || !supportsFill(guideSvg, false)) return null
+  const svg = Skia.SVG.MakeFromString(guideSvg)
   if (!svg) return null
   try {
     return pictureShape(readPage((canvas) => canvas.drawSvg(svg, page, page), pictureGrid, AlphaType.Unpremul))
@@ -143,9 +143,9 @@ function readShape(shapeSvg: string | undefined) {
  * A saved drawing's own marks and shapes, on paper cut to the picture the child colored. The picture's lines are never drawn
  * (#261): only its shape, and solid parts such as eyes.
  */
-export function drawingSprite({ document: { strokes, stickers }, shapeSvg, pictureId }: Pick<ReefAppearance, 'document' | 'shapeSvg' | 'pictureId'>) {
+export function drawingSprite({ document: { strokes, stickers }, guideSvg, pictureId }: Pick<ReefAppearance, 'document' | 'guideSvg' | 'pictureId'>) {
   const ink = recordInk(strokes)
-  const shape = readShape(shapeSvg)
+  const shape = readShape(guideSvg)
   const eyes = shape && hasFace(pictureId) ? maskImage(shape.solids, pictureGrid) : null
   try {
     return makeSprite((canvas) => {

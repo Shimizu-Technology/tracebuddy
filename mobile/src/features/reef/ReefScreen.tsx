@@ -92,6 +92,7 @@ export default function ReefScreen() {
   const [attempt, setAttempt] = useState(0)
   /** Cutouts that couldn't open in this view. */
   const [unopened, setUnopened] = useState<{ view: ReefView; ids: readonly string[] }>()
+  if (unopened && unopened.view !== view) setUnopened(undefined)
   const pendingApproval = useRef<{ attempt: number; approval: Approval } | undefined>(undefined)
   const [postcardProblem, setPostcardProblem] = useState(false)
   const [postcardBusy, setPostcardBusy] = useState(false)
