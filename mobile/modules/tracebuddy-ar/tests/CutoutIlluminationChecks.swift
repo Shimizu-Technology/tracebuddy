@@ -10,10 +10,10 @@ enum CutoutIlluminationChecks {
     case pencilName, pencilHatch, clippedMidGrey, clippedLightGrey, clippedWash, clippedHatch
   }
   private enum Shade { case side, arm, diffuse, hand }
-  private enum Label: Int, CaseIterable { case other, paperInShade, rule, ink, litInk, shadeInk, pencil }
+  private enum Label: Int, CaseIterable { case other, paperInShade, rule, shadedRule, ink, litInk, shadeInk, pencil }
 
   private enum ShadowExpectation {
-    case clean, keepAmbiguous, bestEffort
+    case keepAmbiguous, bestEffort
   }
 
   private struct Scene {
@@ -23,6 +23,7 @@ enum CutoutIlluminationChecks {
     var mark: Mark = .block
     var shadeFrom: Edge = .left
     var shade: Shade = .side
+    var armCenter: Double = 260
     var textured = false
     var depth: Double = 0
     var shadowWidth: Double = 14
@@ -36,7 +37,7 @@ enum CutoutIlluminationChecks {
     var ruled = false
     var jpeg = false
     var marginPosition: Double?
-    var shadowExpectation: ShadowExpectation = .clean
+    var shadowExpectation: ShadowExpectation = .bestEffort
   }
 
   static func run() {
@@ -77,7 +78,7 @@ enum CutoutIlluminationChecks {
           verify(.init(name: "\(paper) \(edge) \(pattern) phone", seed: UInt64(201_989 + side * 39 + paper.count * 51),
                        stock: stock, shadeFrom: edge, textured: true, depth: 0.16 + 0.038 * Double(side),
                        shadowWidth: spread, jpeg: side.isMultiple(of: 2),
-                       shadowExpectation: pattern == "sharp" ? .keepAmbiguous : .clean))
+                       shadowExpectation: .keepAmbiguous))
         }
       }
     }
@@ -87,7 +88,8 @@ enum CutoutIlluminationChecks {
       Scene(name: "curve of diffuse top shade across ochre marker", seed: 679_391, stock: RGB(247, 238, 220), shadeFrom: .top,
             shade: .diffuse, textured: true, depth: 0.23, shadowWidth: 69),
       Scene(name: "slanted graph across sharp shade", seed: 397_941, stock: RGB(238, 231, 223), shadeFrom: .left,
-            textured: true, depth: 0.23, shadowWidth: 0.8, tilt: 0.5, graph: true, ruled: true, jpeg: true),
+            textured: true, depth: 0.23, shadowWidth: 0.8, tilt: 0.5, graph: true, ruled: true, jpeg: true,
+            shadowExpectation: .keepAmbiguous),
       Scene(name: "interior grey stroke under side shade", seed: 617_861, stock: RGB(177, 211, 231), mark: .road,
             shadeFrom: .right, textured: true, depth: 0.22, shadowWidth: 26, jpeg: true),
       Scene(name: "medium grey band with pigment texture", seed: 482_351, stock: RGB(238, 242, 241),
@@ -122,6 +124,9 @@ enum CutoutIlluminationChecks {
                      textured: true, depth: penumbra == 0 ? 0 : 0.27,
                      shadowWidth: penumbra / 2, jpeg: i == 0, shadowExpectation: .bestEffort))
       }
+      verify(.init(name: "\(name), 8 px cross-page arm", seed: UInt64(690_133 + i * 653),
+                   stock: RGB(239, 239, 232), mark: mark, shade: .arm, armCenter: 320,
+                   textured: true, depth: 0.24, shadowWidth: 4, ruled: i == 1, jpeg: true))
     }
   }
 
@@ -245,7 +250,7 @@ enum CutoutIlluminationChecks {
         case .side:
           let along = Double(scene.shadeFrom == .left || scene.shadeFrom == .right ? height : width)
           distance = scene.textured ? max(p - edge, abs(q - 0.53 * along) - 0.34 * along) : p - edge
-        case .arm: distance = abs(fy - 260 - 0.11 * fx) - 59
+        case .arm: distance = abs(fy - scene.armCenter - 0.11 * fx) - 59
         case .diffuse: distance = (hypot((fx - 343) / 386, (fy + 98) / 435) - 1) * 386
         case .hand:
           var nearest = max(p - 139 + 0.13 * (q - 392), abs(q - 390) - 180)
@@ -273,7 +278,7 @@ enum CutoutIlluminationChecks {
         let line = scene.graph ? min(row, column) : row
         if (scene.ruled || scene.graph) && line < 1.9 {
           color *= one - RGB(0.15, 0.10, 0.045) * smooth((1.9 - line) / 0.95)
-          if line < 0.95 { labels[i] = .rule }
+          if line < 0.95 { labels[i] = shade > 0.15 ? .shadedRule : .rule }
         }
 
         let (pigment, opacity) = pigments(scene, x: fx, y: fy)
@@ -339,11 +344,8 @@ enum CutoutIlluminationChecks {
         print(String(format: "pencil %@ level %d: %.2f%%", scene.name, level, percent(.pencil)))
         CutoutChecks.check(percent(.pencil) >= 98, "\(scene.name): keep pencil through the hand shadow")
       }
-      if scene.shadowExpectation == .clean {
-        CutoutChecks.check(percent(.paperInShade) <= 4, "\(scene.name): remove corroborated shadowed paper")
-        CutoutChecks.check(delta <= 5, "\(scene.name): lit and shaded pigment must agree in colour")
-      } else if scene.shadowExpectation == .keepAmbiguous {
-        CutoutChecks.check(percent(.paperInShade) >= 90, "\(scene.name): keep a sharp patch without independent paper evidence")
+      if scene.shadowExpectation == .keepAmbiguous {
+        CutoutChecks.check(percent(.paperInShade) >= 90, "\(scene.name): keep a patch without independent paper evidence")
       }
       CutoutChecks.check(percent(.rule) <= 5, "\(scene.name): follow the warped rule")
     }

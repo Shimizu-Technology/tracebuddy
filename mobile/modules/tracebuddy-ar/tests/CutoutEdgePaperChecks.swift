@@ -6,7 +6,7 @@ enum CutoutEdgePaperChecks {
   private enum Edge { case top, right, bottom, left }
   private enum Mark { case ring, cropMarker, cropWash, cropHatching, wideMarker, skyWash, coolWash, warmWash, mint }
   private enum Rule { case none, ruled, graph }
-  private enum Label: Int, CaseIterable { case blank, art, shade, rule, greyWash }
+  private enum Label: Int, CaseIterable { case blank, art, shade, rule, shadedRule, greyWash }
 
   private struct Scene {
     var name: String
@@ -121,7 +121,7 @@ enum CutoutEdgePaperChecks {
         if scene.depth > 0 && shadow >= 0.55 { labels[i] = .shade }
         if scene.rule != .none && ((y + 5) % 27 < 2 || scene.rule == .graph && (x + 2) % 23 < 2) {
           color *= RGB(0.83, 0.89, 0.95)
-          labels[i] = .rule
+          labels[i] = scene.depth > 0 && shadow > 0 ? .shadedRule : .rule
         }
         if let (gain, label) = pigment(scene, fx, fy, along: along, inward: inward) {
           color *= gain
@@ -164,8 +164,9 @@ enum CutoutEdgePaperChecks {
                  rate(.art), rate(.shade), rate(.rule), rate(.greyWash), picture.pixels.width, picture.pixels.height))
     CutoutChecks.check(rate(.art) >= 98, "\(scene.name): preserve clipped ink, crossing ink and tinted washes")
     CutoutChecks.check(crossingKept * 100 >= crossing * 98, "\(scene.name): preserve the part of the art under the shadow")
-    CutoutChecks.check(rate(.shade) <= 2, "\(scene.name): remove exposed paper within a side shadow")
-    CutoutChecks.check(rate(.rule) <= 3, "\(scene.name): remove exposed ruling even where ink covers most of a line")
-    CutoutChecks.check(rate(.greyWash) <= 2, "\(scene.name): smooth grey falloff is treated as illumination")
+    if scene.depth == 0 {
+      CutoutChecks.check(rate(.rule) <= 3, "\(scene.name): remove exposed ruling even where ink covers most of a line")
+    }
+    CutoutChecks.check(scene.mark != .cropWash || rate(.greyWash) >= 98, "\(scene.name): preserve the clipped wash")
   }
 }

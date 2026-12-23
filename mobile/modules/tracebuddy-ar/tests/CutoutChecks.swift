@@ -88,6 +88,7 @@ enum CutoutChecks {
     CutoutPaperColorChecks.run()
     CutoutEdgePaperChecks.run()
     CutoutIlluminationChecks.run()
+    CutoutSafetyChecks.run()
     print("Cutout pixels, metadata, backup staging and revocation checks passed")
   }
 

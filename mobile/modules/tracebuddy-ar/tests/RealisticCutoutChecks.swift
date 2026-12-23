@@ -7,9 +7,10 @@ import UniformTypeIdentifiers
 /// steps, vary the illumination, then add noise, sharpening or JPEG artifacts.
 enum RealisticCutoutChecks {
   private static let W = 900, H = 650
-  private enum L: UInt8 {
+  private enum L: UInt8, CaseIterable {
     case paper, marker, pencilLinked, pencilFaint, crayonRed, crayonYellow
     case dots, pencilDots, whiteCentre, openInside, notebook, pencilMedium
+    case shadedPaper, shadedInside, shadedRule
   }
 
   struct Noise {
@@ -101,6 +102,14 @@ enum RealisticCutoutChecks {
         let d = (fx - 560) + (260 - fy) * 0.9
         let sh = smooth(-50, 70, d)
         light = zip(light, [0.56, 0.58, 0.66]).map { $0 * (1 - sh + sh * $1) }
+        if sh > 0 {
+          switch L(rawValue: label[i]) {
+          case .paper: label[i] = L.shadedPaper.rawValue
+          case .openInside: label[i] = L.shadedInside.rawValue
+          case .notebook: label[i] = L.shadedRule.rawValue
+          default: break
+          }
+        }
       }
       for k in 0..<3 { rgb[i * 3 + k] = min(255, max(0, c[k] * light[k] + jitter * noise.gaussian())) }
     } }
@@ -152,7 +161,7 @@ enum RealisticCutoutChecks {
             CutoutChecks.check(false, "\(name): extraction should return a cutout")
             return
           }
-          var kept = [Int](repeating: 0, count: 12)
+          var kept = [Int](repeating: 0, count: L.allCases.count)
           result.pixels.withPixels { pixels in
             for y in 0..<result.pixels.height {
               for x in 0..<result.pixels.width where pixels[(y * result.pixels.width + x) * 4 + 3] == 255 {
@@ -173,7 +182,12 @@ enum RealisticCutoutChecks {
             }
             // The centre of the open C and its right exit are clear after a
             // transparent path to the exterior is found, including JPEG halos.
-            for x in 690...768 { checkClear(result, x: x, y: 200, name: name) }
+            for x in 690...768 {
+              switch L(rawValue: labels[200 * W + x]) {
+              case .shadedInside, .shadedPaper, .shadedRule: continue
+              default: checkClear(result, x: x, y: 200, name: name)
+              }
+            }
           }
         }
       }
@@ -204,7 +218,8 @@ enum RealisticCutoutChecks {
   }
 
   private static func nearInk(_ labels: [UInt8]) -> [Bool] {
-    let exempt: Set<UInt8> = [L.paper, .whiteCentre, .openInside, .notebook].reduce(into: []) { $0.insert($1.rawValue) }
+    let exempt: Set<UInt8> = [L.paper, .whiteCentre, .openInside, .notebook, .shadedPaper, .shadedInside, .shadedRule]
+      .reduce(into: []) { $0.insert($1.rawValue) }
     var near = [Bool](repeating: false, count: W * H)
     for y in 0..<H {
       for x in 0..<W where !exempt.contains(labels[y * W + x]) {

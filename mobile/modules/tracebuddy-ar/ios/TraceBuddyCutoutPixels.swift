@@ -21,6 +21,9 @@ extension TraceBuddyPaperPixels {
   /// while spatial support separates ink from isolated sensor and JPEG noise.
   func cutout(sensitivity: Int, ticket: TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>) -> TraceBuddyCutoutExtraction {
     guard (0...2).contains(sensitivity), !ticket.isCancelled else { return .unavailable(.failed) }
+    // A crop without enough samples for two dimensions has no reliable
+    // paper estimate. Production review crops have a 900 px long side.
+    guard min(width, height) >= 8, max(width, height) <= 1200 else { return .unavailable(.tooMuch) }
     let count = width * height
     let image = CutoutGrid(width: width, height: height)
     let step = max(6, min(width, height) / 48)
@@ -31,7 +34,6 @@ extension TraceBuddyPaperPixels {
     var ink = candidate
     var rulePenalty = candidate
     var paperSample = candidate
-    var dimming = candidate
     var pencil = candidate
     defer {
       cutoutWipe(&rgb)
@@ -41,17 +43,21 @@ extension TraceBuddyPaperPixels {
       cutoutWipe(&ink)
       cutoutWipe(&rulePenalty)
       cutoutWipe(&paperSample)
-      cutoutWipe(&dimming)
       cutoutWipe(&pencil)
     }
+    var veryDark = 0
     for y in 0..<height {
       guard !ticket.isCancelled, withPixels({ source -> Void in
         for i in (y * width)..<((y + 1) * width) {
           rgb[i] = SIMD3(Float(source[i * 4]), Float(source[i * 4 + 1]), Float(source[i * 4 + 2]))
+          if rgb[i].max() < 128 { veryDark += 1 }
         }
       }) != nil else { return .unavailable(.failed) }
     }
-    guard image.estimatePaper(rgb, into: &paper, samples: &paperSample, dimming: &dimming, step: step, ticket: ticket) else { return .unavailable(.failed) }
+    // If almost the entire crop is dark, a bright motif alone is not a
+    // safe cutout. The approved postcard preserves the complete page.
+    guard veryDark * 5 < count * 4 else { return .unavailable(.tooMuch) }
+    guard image.estimatePaper(rgb, into: &paper, samples: &paperSample, step: step, ticket: ticket) else { return .unavailable(.failed) }
     // Apply the same illumination to every pixel, even inside artwork.
     let white = SIMD3<Float>(repeating: 235)
     var illumination = paper
@@ -67,7 +73,7 @@ extension TraceBuddyPaperPixels {
     if ticket.isCancelled { return .unavailable(.failed) }
 
     var queue: [Int] = []
-    guard let foreground = image.findInk(rgb, paper: paper, illumination: illumination, samples: paperSample, dimming: dimming,
+    guard let foreground = image.findInk(rgb, paper: paper, illumination: illumination, samples: paperSample,
                                          rulePenalty: rulePenalty, level: sensitivity, evidence: &evidence,
                                          candidate: &candidate, ink: &ink, pencil: &pencil, queue: &queue, ticket: ticket)
     else { return .unavailable(.failed) }
@@ -99,6 +105,7 @@ extension TraceBuddyPaperPixels {
       area += 1
     }
     guard area < count * 4 / 5 else { return .unavailable(.tooMuch) }
+    guard left <= right, top <= bottom else { return .unavailable(.empty) }
     let pad = max(3, max(right - left, bottom - top) / 40)
     left = max(0, left - pad)
     top = max(0, top - pad)
@@ -119,7 +126,10 @@ extension TraceBuddyPaperPixels {
           } else {
             color = image.fillColor(at: i, rgb: rgb, paper: paper, ink: ink)
           }
-          for c in 0..<3 { target[c] = UInt8(color[c].rounded()) }
+          for c in 0..<3 {
+            let channel = color[c]
+            target[c] = channel.isFinite ? UInt8(min(255, max(0, channel)).rounded()) : 0
+          }
           target[3] = 255
         }
       }
@@ -165,10 +175,10 @@ private struct CutoutGrid {
     min(height - 1, max(0, y)) * width + min(width - 1, max(0, x))
   }
 
-  /// Fit illumination over the exposed sheet. Normalized colour supplies
-  /// independent evidence of paper, even where a wash has a feathered edge.
-  /// Neutral, smoothly varying shading belongs to the illumination model.
-  func estimatePaper(_ rgb: [SIMD3<Float>], into paper: inout [SIMD3<Float>], samples: inout [UInt8], dimming: inout [UInt8], step: Int,
+  /// Fit illumination over exposed paper. A separate dim region might
+  /// be pigment, even when its edges are soft and ruling shows through.
+  /// Only samples consistent with the exposed sheet train the field.
+  func estimatePaper(_ rgb: [SIMD3<Float>], into paper: inout [SIMD3<Float>], samples: inout [UInt8], step: Int,
                      ticket: CutoutTicket) -> Bool {
     let grid = CutoutGrid(width: max(2, (width + step / 2) / step), height: max(2, (height + step / 2) / step))
     let cols = grid.width, rows = grid.height
@@ -222,101 +232,31 @@ private struct CutoutGrid {
     }
     var reference = grid.fitPaper(tiles, anchors: anchors)
     defer { cutoutWipe(&reference) }
-
-    // Mark exposed paper even when art divides the page. The resulting
-    // observations feed one illumination field and need no path to an edge.
-    var dimmed: [(Region, SIMD3<Float>)] = []
     for region in candidates {
       if ticket.isCancelled { return false }
       let gain = patchGain(region.id, labels: labels, tiles: tiles, reference: reference)
       if cutoutMagnitude(gain - 1) <= 0.065 || gain.sum() >= 3 {
         for i in labels.indices where labels[i] == region.id { anchors[i] = 1 }
-      } else if gain.min() >= 0.45 && gain.sum() < 3 && gain.max() - gain.min() < 0.20 {
-        dimmed.append((region, gain))
       }
     }
-    var dim = [UInt8](repeating: 0, count: tiles.count)
-    var extended = dim
-    defer {
-      cutoutWipe(&dim)
-      cutoutWipe(&extended)
-    }
-    func observe(_ proposals: [(Region, SIMD3<Float>)], using fit: [SIMD3<Float>], paperAnchors: [UInt8],
-                 base: inout [UInt8], extended: inout [UInt8]) {
-      var projection = extended
-      defer { cutoutWipe(&projection) }
-      for (region, gain) in proposals {
-        if ticket.isCancelled { return }
-        guard let penumbra = paperTransition(region.id, gain: gain,
-                                             grid: grid, labels: labels, anchors: paperAnchors, rgb: rgb,
-                                             uncertainty: sheet.uncertainty) else { continue }
-        for i in labels.indices where labels[i] == region.id { base[i] = penumbra >= 6 ? 2 : 1 }
-        projection.withUnsafeMutableBufferPointer { $0.update(repeating: 0) }
-        grid.extendDimming(region.id, gain: gain, softness: penumbra, labels: labels, tiles: tiles,
-                           reference: fit, anchors: paperAnchors, dim: &projection, uncertainty: sheet.uncertainty)
-        if grid.crossesSheet(projection) {
-          for i in projection.indices where projection[i] != 0 { extended[i] = projection[i] }
-        }
+    // Feathering can make a neutral wash share the same connected region
+    // as paper. Check anchors against a broad fit before fitting local
+    // variations. Only the broad fit sees the unfiltered anchors.
+    if min(width, height) >= 300 {
+      var envelope = grid.fitPaper(tiles, anchors: anchors, degree: 2, exposed: true)
+      defer { cutoutWipe(&envelope) }
+      let shaded = tiles.indices.filter { i in
+        anchors[i] != 0 && (envelope[i] - tiles[i]).sum() > max(15, envelope[i].sum() * 0.022)
       }
-      if grid.crossesSheet(extended) {
-        for i in base.indices where base[i] != 0 && extended[i] == 0 { extended[i] = base[i] }
+      if !shaded.isEmpty, shaded.count * 2 < anchors.count(where: { $0 != 0 }) {
+        for i in shaded { anchors[i] = 0 }
+        cutoutWipe(&reference)
+        reference = grid.fitPaper(tiles, anchors: anchors)
       }
     }
-    observe(dimmed, using: reference, paperAnchors: anchors, base: &dim, extended: &extended)
-    if grid.crossesSheet(extended) {
-      swap(&dim, &extended)
-    } else {
-      // A band of shade can separate two lit portions of the sheet and
-      // make extrapolation from just one side unreliable. Try both lit
-      // portions as guides, but adopt the new fit only with independently
-      // observed shade of the same gain on opposite sides.
-      let exposurePerTile = exposure[primary.id] / Float(primary.area)
-      var alternative = labels.map { $0 == primary.id ? UInt8(1) : 0 }
-      var otherShade = [UInt8](repeating: 0, count: tiles.count)
-      var alternateField: [SIMD3<Float>] = []
-      defer {
-        cutoutWipe(&alternative)
-        cutoutWipe(&otherShade)
-        cutoutWipe(&alternateField)
-      }
-      let otherRegions = groups.filter { $0.paper && $0.area >= 4 && $0.id != primary.id }
-      var pending = otherRegions
-      while let matching = pending.firstIndex(where: {
-        let ratio = exposure[$0.id] / (Float($0.area) * max(1, exposurePerTile))
-        return abs(ratio - 1) <= 0.065 && grid.sharesPaper($0.id, labels: labels, tiles: tiles, anchors: alternative)
-      }) {
-        let region = pending.remove(at: matching)
-        for i in labels.indices where labels[i] == region.id { alternative[i] = 1 }
-      }
-      alternateField = grid.fitPaper(tiles, anchors: alternative)
-      grid.boundExposure(&alternateField, using: tiles, anchors: alternative)
-      pending.removeAll { region in
-        let gain = patchGain(region.id, labels: labels, tiles: tiles, reference: alternateField)
-        guard cutoutMagnitude(gain - 1) <= 0.065 || gain.sum() >= 3 else { return false }
-        for i in labels.indices where labels[i] == region.id { alternative[i] = 1 }
-        return true
-      }
-      if alternative != anchors {
-        cutoutWipe(&alternateField)
-        alternateField = grid.fitPaper(tiles, anchors: alternative)
-        grid.boundExposure(&alternateField, using: tiles, anchors: alternative)
-        let proposals = pending.compactMap { region -> (Region, SIMD3<Float>)? in
-          let gain = patchGain(region.id, labels: labels, tiles: tiles, reference: alternateField)
-          guard gain.min() >= 0.45 && gain.sum() < 3 && gain.max() - gain.min() < 0.20 else { return nil }
-          return (region, gain)
-        }
-        cutoutWipe(&extended)
-        observe(proposals, using: alternateField, paperAnchors: alternative, base: &otherShade, extended: &extended)
-        if grid.crossesSheet(extended) {
-          swap(&anchors, &alternative)
-          swap(&reference, &alternateField)
-          swap(&dim, &extended)
-        }
-      }
-    }
-    return illuminationField(rgb, tiles: tiles, grid: grid, anchors: anchors, dim: dim, reference: reference,
+    return illuminationField(rgb, tiles: tiles, grid: grid, anchors: anchors, reference: reference,
                              uncertainty: sheet.uncertainty, step: step, into: &paper, samples: &samples,
-                             dimming: &dimming, ticket: ticket)
+                             ticket: ticket)
   }
 
   private typealias Region = (id: Int, area: Int, border: Int, paper: Bool)
@@ -460,8 +400,8 @@ private struct CutoutGrid {
 
   /// A regularized quartic predicts through large gaps. Only paper anchors
   /// contribute, and robust weights limit any mixed tiles along ink edges.
-  private func fitPaper(_ tiles: [SIMD3<Float>], anchors: [UInt8]) -> [SIMD3<Float>] {
-    let powers = (0...4).flatMap { x in (0...(4 - x)).map { (x, $0) } }
+  private func fitPaper(_ tiles: [SIMD3<Float>], anchors: [UInt8], degree: Int = 4, exposed: Bool = false) -> [SIMD3<Float>] {
+    let powers = (0...degree).flatMap { x in (0...(degree - x)).map { (x, $0) } }
     let terms = powers.count
     let basis = tiles.indices.flatMap { i -> [Float] in
       let x = 2 * Float(i % width) / Float(width - 1) - 1
@@ -480,7 +420,7 @@ private struct CutoutGrid {
       cutoutWipe(&normal)
     }
     let damping: [Float] = [0.0001, 0.015, 0.04, 0.24, 0.8]
-    for _ in 0..<4 {
+    for _ in 0..<(exposed ? 7 : 4) {
       normal.withUnsafeMutableBufferPointer { $0.update(repeating: 0) }
       rhs.withUnsafeMutableBufferPointer { $0.update(repeating: .zero) }
       for i in tiles.indices where anchors[i] != 0 {
@@ -508,11 +448,17 @@ private struct CutoutGrid {
         var predicted = SIMD3<Float>.zero
         for a in 0..<terms { predicted += rhs[a] * basis[i * terms + a] }
         fit[i] = predicted
-        let error = cutoutMagnitude(predicted - tiles[i])
-        weights[i] = min(1, 64 / max(1, error * error))
+        if exposed {
+          let deficit = max(0, (predicted - tiles[i]).sum() / 3 - 2)
+          weights[i] = 1 / (1 + deficit * deficit / 9)
+        } else {
+          let error = cutoutMagnitude(predicted - tiles[i])
+          weights[i] = min(1, 64 / max(1, error * error))
+        }
       }
     }
 
+    if exposed { return fit }
     // Restore soft local lighting variations from the same paper-only
     // samples. The fit alone spans gaps with no neighboring samples.
     var corrected = fit
@@ -536,224 +482,20 @@ private struct CutoutGrid {
     return corrected
   }
 
-  private func crossesSheet(_ dim: [UInt8]) -> Bool {
-    func edgeHasShade(_ vertical: Bool, _ end: Bool) -> Bool {
-      let limit = vertical ? height : width
-      let total = vertical ? width : height
-      let edge = end ? limit - 1 : 0
-      return (0..<total).count { dim[vertical ? edge * width + $0 : $0 * width + edge] == 2 } >= 3
-    }
-    return (edgeHasShade(false, false) && edgeHasShade(false, true))
-      || (edgeHasShade(true, false) && edgeHasShade(true, true))
-  }
-
-  private func boundExposure(_ field: inout [SIMD3<Float>], using tiles: [SIMD3<Float>], anchors: [UInt8]) {
-    var luminance = tiles.indices.compactMap { anchors[$0] == 0 ? nil : tiles[$0].sum() }.sorted()
-    defer { cutoutWipe(&luminance) }
-    guard !luminance.isEmpty else { return }
-    let inset = luminance.count / 32
-    let low = luminance[inset] * 0.97
-    let high = luminance[luminance.count - 1 - inset] * 1.03
-    for i in field.indices {
-      let brightness = max(1, field[i].sum())
-      field[i] *= min(high, max(low, brightness)) / brightness
-    }
-  }
-
-  /// A confirmed illuminant can continue across the boundary between two
-  /// coarse colour groups. Follow the measured spectral gain on contiguous
-  /// paper rather than requiring the entire shadow to share a tile label.
-  private func extendDimming(_ id: Int, gain: SIMD3<Float>, softness: Int, labels: [Int],
-                             tiles: [SIMD3<Float>], reference: [SIMD3<Float>], anchors: [UInt8],
-                             dim: inout [UInt8], uncertainty: Float) {
-    let loss = 1 - gain
-    let strength = (loss * loss).sum()
-    let kind: UInt8 = softness >= 6 ? 2 : 1
-    // Find coherent paper observations at the same spectral gain, even
-    // when a stroke blocks the path from one exposed part to another.
-    for i in labels.indices where labels[i] == id { dim[i] = kind }
-    guard kind == 2 else { return }
-    var matches = [UInt8](repeating: 0, count: dim.count)
-    defer { cutoutWipe(&matches) }
-    for i in labels.indices {
-      let change = 1 - tiles[i] / cutoutClamp(reference[i], 32, 255)
-      let fraction = (change * loss).sum() / strength
-      if (0.64...1.20).contains(fraction), cutoutMagnitude(change - loss * fraction) <= 1.5 * uncertainty {
-        matches[i] = kind
-      }
-    }
-    // A large shadow can meet primary paper at a margin. Its local fit
-    // may have already absorbed the shade there, so compare its colour
-    // directly with nearby, independently anchored lit paper.
-    for i in tiles.indices where matches[i] == 0 {
-      let x = i % width, y = i / width
-      guard x <= 1 || y <= 1 || x >= width - 2 || y >= height - 2 else { continue }
-      let hasLitFlank = Self.directions.contains { dx, dy in
-        (2...9).contains { distance in
-          let j = index(x + dx * distance, y + dy * distance)
-          guard anchors[j] != 0 else { return false }
-          return cutoutMagnitude(tiles[i] / cutoutClamp(tiles[j], 32, 255) - gain) <= 1.5 * uncertainty
-        }
-      }
-      if hasLitFlank { matches[i] = kind }
-    }
-    for i in labels.indices where matches[i] != 0 && dim[i] == 0 {
-      let neighbors = Self.directions.count {
-        let j = index(i % width + $0.0, i / width + $0.1)
-        return matches[j] != 0 && cutoutMagnitude(tiles[i] - tiles[j]) <= 15
-      }
-      if neighbors >= 2 { dim[i] = kind }
-    }
-  }
-
   private func patchGain(_ id: Int, labels: [Int], tiles: [SIMD3<Float>], reference: [SIMD3<Float>]) -> SIMD3<Float> {
     var ratios = labels.indices.compactMap { labels[$0] == id ? tiles[$0] / cutoutClamp(reference[$0], 32, 255) : nil }
     defer { cutoutWipe(&ratios) }
     return bandMedian(&ratios)
   }
 
-  /// A dim patch supplies paper evidence only when independent exposed
-  /// paper shows the same spectral gain and a resolved transition.
-  /// A region clipped by a corner can still be artwork.
-  private func paperTransition(_ id: Int, gain: SIMD3<Float>, grid: CutoutGrid, labels: [Int],
-                               anchors: [UInt8], rgb: [SIMD3<Float>], uncertainty: Float) -> Int? {
-    let loss = 1 - gain
-    let power = (loss * loss).sum()
-    // A dark, narrow strip cannot certify its own paper texture.
-    let interior = labels.indices.count { i in
-      labels[i] == id && Self.directions.allSatisfy {
-        labels[grid.index(i % grid.width + $0.0, i / grid.width + $0.1)] == id
-      }
-    }
-    guard interior >= 4 else { return nil }
-    var widths: [Int] = []
-    var pairs: [SIMD4<Int32>] = []
-    defer {
-      cutoutWipe(&widths)
-      cutoutWipe(&pairs)
-    }
-    for i in labels.indices where labels[i] == id {
-      let tx = i % grid.width, ty = i / grid.width
-      for (dx, dy) in Self.directions {
-        guard labels[grid.index(tx + dx, ty + dy)] != id,
-              let reach = (1...4).first(where: { anchors[grid.index(tx + dx * $0, ty + dy * $0)] != 0 })
-        else { continue }
-        let spacing = max(1, dx == 0 ? height / grid.height : width / grid.width)
-        let cx = (2 * tx + 1) * width / (2 * grid.width)
-        let cy = (2 * ty + 1) * height / (2 * grid.height)
-        let side = max(1, (dx == 0 ? width / grid.width : height / grid.height) / 4)
-        for offset in [-side, 0, side] {
-          func at(_ t: Int) -> SIMD3<Float> { rgb[index(cx + t * dx + offset * dy, cy + t * dy + offset * dx)] }
-          func mean(_ t: Int) -> SIMD3<Float> { (at(t - 1) + at(t) + at(t + 1)) / 3 }
-          let first = -spacing, last = (reach + 1) * spacing
-          let lit = cutoutClamp(mean(last), 32, 255)
-          let measured = 1 - mean(first) / lit
-          let ratio = (measured * loss).sum() / power
-          guard (0.30...1.65).contains(ratio),
-                cutoutMagnitude(measured - ratio * loss) <= 3 * uncertainty else { continue }
-          var run = 0, widest = 0
-          for t in (first + 1)..<last {
-            let fraction = ((1 - at(t) / lit) * loss).sum() / (power * ratio)
-            run = (0.10...0.90).contains(fraction) ? run + 1 : 0
-            widest = max(widest, run)
-          }
-          widths.append(widest)
-          let fromX = cx + first * dx + offset * dy, fromY = cy + first * dy + offset * dx
-          let toX = cx + last * dx + offset * dy, toY = cy + last * dy + offset * dx
-          pairs.append(SIMD4(Int32(fromX), Int32(fromY), Int32(toX), Int32(toY)))
-        }
-      }
-    }
-    guard !widths.isEmpty else { return nil }
-    widths.sort()
-    let median = widths[(widths.count - 1) / 2]
-    if median >= 5 { return median }
-    // Grain can show through translucent marker. A short transition
-    // needs evidence of the same printed pattern on both sides.
-    return continuousRuling(pairs, rgb: rgb, gain: gain.sum() / 3) ? max(1, median) : nil
-  }
-
-  /// Ruling can continue through a sharp shadow even when compression
-  /// obscures the paper grain. Require several shared, periodic ridges.
-  private func continuousRuling(_ pairs: [SIMD4<Int32>], rgb: [SIMD3<Float>], gain: Float) -> Bool {
-    guard pairs.count >= 12, min(width, height) >= 40 else { return false }
-    for vertical in [false, true] {
-      let length = vertical ? width : height
-      var support = [Int](repeating: 0, count: length)
-      defer { cutoutWipe(&support) }
-      // Average in the direction of the rule before comparing its narrow
-      // centre to the paper on both flanks.
-      func ridge(_ x: Int, _ y: Int) -> Float {
-        let dx = vertical ? 1 : 0, dy = vertical ? 0 : 1
-        var sum: Float = 0
-        for along in -2...2 {
-          let u = x + along * dy, v = y + along * dx
-          let flanks = (rgb[index(u - 3 * dx, v - 3 * dy)] + rgb[index(u + 3 * dx, v + 3 * dy)]) / 2
-          sum += (flanks - rgb[index(u, v)]).sum() / 3
-        }
-        return sum / 5
-      }
-      for pair in pairs where vertical ? pair.x == pair.z : pair.y == pair.w {
-        let phase = Int(vertical ? pair.z : pair.w)
-        let dx = vertical ? 1 : 0, dy = vertical ? 0 : 1
-        let x = Int(pair.x), y = Int(pair.y), u = Int(pair.z), v = Int(pair.w)
-        for shift in -8...8 where (3..<(length - 3)).contains(phase + shift) {
-          let unshaded = ridge(u + shift * dx, v + shift * dy)
-          guard unshaded >= 6 else { continue }
-          var shadowed: Float = 0
-          for offset in -2...2 {
-            let location = shift + offset
-            shadowed = max(shadowed, ridge(x + location * dx, y + location * dy))
-          }
-          if shadowed >= 5 && (0.62...1.45).contains(shadowed / (gain * unshaded)) {
-            support[phase + shift] += 1
-          }
-        }
-      }
-      var peaks: [Int] = []
-      defer { cutoutWipe(&peaks) }
-      for i in 3..<(length - 3) where support[i] >= 3 && support[i] > support[i - 1] && support[i] >= support[i + 1] {
-        if let last = peaks.last, i - last < 5 {
-          if support[i] > support[last] { peaks[peaks.count - 1] = i }
-        } else {
-          peaks.append(i)
-        }
-      }
-      let spacings = zip(peaks.dropFirst(), peaks).map { $0 - $1 }
-      if (8...max(8, min(75, length / 4))).contains(where: { pitch in
-        spacings.count { abs($0 - pitch) <= 1 } >= 4
-      }) { return true }
-    }
-    return false
-  }
-
-  /// A narrow line rises on both flanks. A shadow's penumbra generally
-  /// rises on just one. Do not train the exposure field from the line.
-  private func hasDarkRidge(_ rgb: [SIMD3<Float>], x: Int, y: Int, contrast: Float) -> Bool {
-    func light(_ u: Int, _ v: Int) -> Float { rgb[index(u, v)].sum() / 3 }
-    let center = light(x, y)
-    for (dx, dy) in [(1, 0), (0, 1), (1, 1), (1, -1)] {
-      func flank(_ distance: Int) -> Float {
-        let u = x + distance * dx, v = y + distance * dy
-        return (light(u - dy, v + dx) + light(u, v) + light(u + dy, v - dx)) / 3
-      }
-      let along = min(light(x - dy, y + dx), light(x + dy, y - dx))
-      for distance in [3, 5] {
-        if min(flank(-distance), flank(distance)) - max(center, along) >= contrast { return true }
-      }
-    }
-    return false
-  }
-
   private typealias Axis = [(Int, Int, Float)]
 
-  /// All observations feed one RGB field. Extend through occlusions along
-  /// directions in which exposed paper agrees, before bilinear resampling.
-  /// The artwork is never a sample, regardless of how much shade it contains.
+  /// Continue the fitted exposure under gaps using neighboring exposed
+  /// paper. A chord between agreeing samples is preferable to crossing
+  /// an abrupt change or extrapolating from a single side.
   private func illuminationField(_ rgb: [SIMD3<Float>], tiles: [SIMD3<Float>], grid: CutoutGrid, anchors: [UInt8],
-                                 dim: [UInt8], reference: [SIMD3<Float>], uncertainty: Float, step: Int,
-                                 into paper: inout [SIMD3<Float>], samples: inout [UInt8],
-                                 dimming: inout [UInt8], ticket: CutoutTicket) -> Bool {
+                                 reference: [SIMD3<Float>], uncertainty: Float, step: Int,
+                                 into paper: inout [SIMD3<Float>], samples: inout [UInt8], ticket: CutoutTicket) -> Bool {
     let coarseX = axisWeights(size: width, tiles: grid.width), coarseY = axisWeights(size: height, tiles: grid.height)
     func tile(_ x: Int, _ y: Int) -> Int {
       let (l, r, wx) = coarseX[x], (a, b, wy) = coarseY[y]
@@ -774,184 +516,85 @@ private struct CutoutGrid {
     guard refineExposure(rgb, paper: &paper, samples: samples, step: step, colorUncertainty: uncertainty, ticket: ticket)
     else { return false }
 
-    // Collect gain observations wherever the raster agrees with exposed
-    // material. The coarse support supplies an illuminant direction, while
-    // the raster locates a penumbra at its own resolution.
     let spacing = max(3, step / 4)
     let cols = max(2, (width + spacing - 1) / spacing)
     let rows = max(2, (height + spacing - 1) / spacing)
-    var losses = [SIMD3<Float>](repeating: .zero, count: tiles.count)
     var values = [SIMD3<Float>](repeating: .zero, count: cols * rows)
     var observed = [UInt8](repeating: 0, count: values.count)
     var field = values
     var votes: [SIMD3<Float>] = []
-    var fractions: [Float] = []
-    fractions.reserveCapacity(9)
     defer {
-      cutoutWipe(&losses)
       cutoutWipe(&values)
       cutoutWipe(&observed)
       cutoutWipe(&field)
       cutoutWipe(&votes)
-      cutoutWipe(&fractions)
     }
-    let dimCore = dim.indices.map { i in
-      dim[i] != 0 && Self.directions.allSatisfy {
-        dim[grid.index(i % grid.width + $0.0, i / grid.width + $0.1)] != 0
-      }
-    }
-    let spansSheet = grid.crossesSheet(dim)
-    func lossAt(_ x: Int, _ y: Int) -> SIMD3<Float> {
-      let (l, r, wx) = coarseX[x], (a, b, wy) = coarseY[y]
-      let upper = losses[a * grid.width + l] * (1 - wx) + losses[a * grid.width + r] * wx
-      let lower = losses[b * grid.width + l] * (1 - wx) + losses[b * grid.width + r] * wx
-      return upper * (1 - wy) + lower * wy
-    }
-    var lit = paper
-    var stroke = [UInt8](repeating: 0, count: rgb.count)
-    defer {
-      cutoutWipe(&lit)
-      cutoutWipe(&stroke)
-    }
-    func isStroke(_ x: Int, _ y: Int) -> Bool {
-      let i = index(x, y)
-      if stroke[i] != 0 { return stroke[i] == 2 }
-      let found = hasDarkRidge(rgb, x: i % width, y: i / width, contrast: max(5, 1.5 * uncertainty * 235))
-      stroke[i] = found ? 2 : 1
-      return found
-    }
-    func measuredFraction(_ x: Int, _ y: Int, loss: SIMD3<Float>) -> Float? {
-      let power = (loss * loss).sum()
-      guard power > uncertainty * uncertainty, loss.sum() > 0, !isStroke(x, y) else { return nil }
-      cutoutWipe(&fractions)
-      fractions.removeAll(keepingCapacity: true)
-      for dy in -1...1 {
-        for dx in -1...1 {
-          let k = index(x + dx, y + dy)
-          let change = 1 - rgb[k] / lit[k]
-          let f = (change * loss).sum() / power
-          if cutoutMagnitude(change - loss * f) <= 2 * uncertainty, !isStroke(x + dx, y + dy) {
-            fractions.append(f)
-          }
-        }
-      }
-      guard fractions.count >= 5 else { return nil }
-      fractions.sort()
-      let f = fractions[fractions.count / 2]
-      let nearest = tile(x, y)
-      let ceiling: Float = spansSheet && dimCore[nearest] && dim[nearest] == 2 ? 1.15 : 1
-      return (-0.25...1.3).contains(f) ? min(ceiling, max(0, f)) : nil
-    }
-    for i in tiles.indices {
-      var sum = SIMD3<Float>.zero, weight: Float = 0
-      for dy in -3...3 {
-        for dx in -3...3 {
-          let j = grid.index(i % grid.width + dx, i / grid.width + dy)
-          guard dimCore[j] || dim[j] == 2 else { continue }
-          let w: Float = (dimCore[j] ? 1 : 0.4) / Float(1 + dx * dx + dy * dy)
-          sum += (1 - tiles[j] / cutoutClamp(reference[j], 32, 255)) * w
-          weight += w
-        }
-      }
-      if weight > 0 { losses[i] = sum / weight }
-    }
+    let aperture = max(4, spacing)
     for row in 0..<rows {
       guard !ticket.isCancelled else { return false }
       let y = min(height - 1, (2 * row + 1) * height / (2 * rows))
       for col in 0..<cols {
         let x = min(width - 1, (2 * col + 1) * width / (2 * cols))
-        let i = row * cols + col, nearest = tile(x, y), base = paper[y * width + x]
+        let i = row * cols + col, nearest = tile(x, y)
+        let base = paper[y * width + x]
         values[i] = base
         field[i] = base
-        let loss = lossAt(x, y)
-        let power = (loss * loss).sum()
-        if power <= uncertainty * uncertainty || loss.sum() <= 0 {
-          guard anchors[nearest] != 0 else { continue }
-          cutoutWipe(&votes)
-          votes.removeAll(keepingCapacity: true)
-          let aperture = max(4, spacing)
-          for dy in -1...1 {
-            for dx in -1...1 {
-              let j = index(x + aperture * dx, y + aperture * dy)
-              if samples[j] != 0 { votes.append(rgb[j]) }
-            }
+        guard anchors[nearest] != 0 else { continue }
+        cutoutWipe(&votes)
+        votes.removeAll(keepingCapacity: true)
+        for dy in -1...1 {
+          for dx in -1...1 {
+            let j = index(x + aperture * dx, y + aperture * dy)
+            if samples[j] != 0 { votes.append(rgb[j]) }
           }
-          // Estimate the endpoint for interpolation with a robust local
-          // sample. The fitted field remains less noisy on exposed paper.
-          if votes.count >= 5 {
-            let measured = bandMedian(&votes)
-            if cutoutMagnitude(chromaticity(measured) - chromaticity(tiles[nearest])) <= 0.035 {
-              values[i] = measured
-            }
+        }
+        if votes.count >= 5 {
+          let measured = bandMedian(&votes)
+          if cutoutMagnitude(chromaticity(measured) - chromaticity(tiles[nearest])) <= 0.035 {
+            values[i] = measured
           }
-          observed[i] = 1
-          continue
         }
-        if let f = measuredFraction(x, y, loss: loss) {
-          field[i] = base * (1 - loss * f)
-          values[i] = field[i]
-          observed[i] = spansSheet && dim[nearest] == 2 && f >= 0.45 ? 2 : 1
-        } else if dimCore[nearest] {
-          field[i] = base * (1 - loss)
-          values[i] = field[i]
-          observed[i] = spansSheet ? dim[nearest] : 1
-        }
+        observed[i] = 1
       }
     }
-    var directions: [SIMD2<Float>] = [SIMD2(1, 0), SIMD2(3, 1), SIMD2(2, 1), SIMD2(1, 1), SIMD2(1, 2), SIMD2(1, 3), SIMD2(0, 1),
+
+    let directions: [SIMD2<Float>] = [SIMD2(1, 0), SIMD2(3, 1), SIMD2(2, 1), SIMD2(1, 1), SIMD2(1, 2), SIMD2(1, 3), SIMD2(0, 1),
                                       SIMD2(-3, 1), SIMD2(-2, 1), SIMD2(-1, 1), SIMD2(-1, 2), SIMD2(-1, 3)]
-    if spansSheet {
-      // Shallow chords measure the same illumination on both sides of
-      // a long oblique shadow, even if most of that shadow crosses artwork.
-      directions += [SIMD2(8, 1), SIMD2(5, 1), SIMD2(1, 5), SIMD2(1, 8),
-                     SIMD2(-8, 1), SIMD2(-5, 1), SIMD2(-1, 5), SIMD2(-1, 8)]
-    }
     for row in 0..<rows {
       guard !ticket.isCancelled else { return false }
       for col in 0..<cols {
         let i = row * cols + col
         guard observed[i] == 0 else { continue }
-        var sum = SIMD3<Float>.zero, shade = SIMD3<Float>.zero
-        var total: Float = 0, shadeWeight: Float = 0
-        var nearest: (SIMD3<Float>, Float)?
-        func endpoint(_ path: SIMD2<Float>) -> (value: SIMD3<Float>, distance: Float, shaded: Bool)? {
+        var sum = SIMD3<Float>.zero
+        var total: Float = 0
+        var nearest: (value: SIMD3<Float>, distance: Float)?
+        func endpoint(_ path: SIMD2<Float>) -> (value: SIMD3<Float>, distance: Float)? {
           var t: Float = 1
           while true {
             let x = col + Int((path.x * t).rounded()), y = row + Int((path.y * t).rounded())
             guard (0..<cols).contains(x), (0..<rows).contains(y) else { return nil }
             let j = y * cols + x
-            if observed[j] != 0 { return (values[j], t * hypot(path.x, path.y), observed[j] == 2) }
+            if observed[j] != 0 { return (values[j], t * hypot(path.x, path.y)) }
             t += 1
           }
         }
         for path in directions {
           let a = endpoint(path), b = endpoint(-path)
-          for end in [a, b].compactMap({ $0 }) where end.distance < (nearest?.1 ?? .infinity) {
-            nearest = (end.value, end.distance)
+          for end in [a, b].compactMap({ $0 }) where end.distance < (nearest?.distance ?? .infinity) {
+            nearest = end
           }
           guard let a, let b else { continue }
           let span = a.distance + b.distance
           let difference = cutoutMagnitude(a.value - b.value)
           let weight = 1 / (span * (4 + difference * difference))
-          let value = (a.value * b.distance + b.value * a.distance) / span
-          sum += value * weight
+          sum += (a.value * b.distance + b.value * a.distance) / span * weight
           total += weight
-          // A matched pair continues an observed shadow through an
-          // occlusion. Other chord endpoints can agree because they are
-          // on opposite lit flanks of that shadow.
-          if (a.shaded || b.shaded), difference <= 235 * max(2 * uncertainty, 0.065),
-             (1 - max(a.value.sum(), b.value.sum()) / values[i].sum()) > 4 * uncertainty {
-            shade += value * weight
-            shadeWeight += weight
-          }
         }
-        if shadeWeight > 0 {
-          field[i] = shade / shadeWeight
-        } else if total > 0 {
+        if total > 0 {
           field[i] = sum / total
-        } else if let (value, distance) = nearest {
-          let influence = 1 / (1 + distance * Float(spacing) / Float(step * 3))
-          field[i] = value * influence + values[i] * (1 - influence)
+        } else if let nearest {
+          let influence = 1 / (1 + nearest.distance * Float(spacing) / Float(step * 3))
+          field[i] = nearest.value * influence + values[i] * (1 - influence)
         }
       }
     }
@@ -964,23 +607,8 @@ private struct CutoutGrid {
         let upper = field[a * cols + l] * (1 - wx) + field[a * cols + r] * wx
         let lower = field[b * cols + l] * (1 - wx) + field[b * cols + r] * wx
         let i = y * width + x
-        var value = upper * (1 - wy) + lower * wy
-        let nearest = tile(x, y)
-        let loss = lossAt(x, y)
-        let support = observed[(wy < 0.5 ? a : b) * cols + (wx < 0.5 ? l : r)]
-        // Use raster evidence to resolve a sharp penumbra between field
-        // nodes. Under pigment use the interpolated illumination alone.
-        let variation = max(cutoutMagnitude(field[a * cols + l] - field[a * cols + r]),
-                            cutoutMagnitude(field[a * cols + l] - field[b * cols + l]))
-        if variation > uncertainty * 235, support != 0, let fraction = measuredFraction(x, y, loss: loss) {
-          let measured = lit[i] * (1 - loss * fraction)
-          if anchors[nearest] != 0 || dim[nearest] != 0 || cutoutMagnitude(measured / value - 1) <= 0.08 {
-            value = measured
-          }
-        }
-        paper[i] = cutoutClamp(value, 30, 255)
-        samples[i] = support
-        dimming[i] = cutoutMagnitude(loss) > uncertainty ? 1 : 0
+        paper[i] = cutoutClamp(upper * (1 - wy) + lower * wy, 30, 255)
+        samples[i] = observed[(wy < 0.5 ? a : b) * cols + (wx < 0.5 ? l : r)]
       }
     }
     return true
@@ -1255,10 +883,15 @@ private struct CutoutGrid {
 
   private func curvedRules(_ rgb: [SIMD3<Float>], samples: [UInt8], vertical: Bool,
                            tracks supplied: [RuleTrack]? = nil) -> CurvedRules? {
-    guard let tracks = supplied ?? ruleTracks(rgb, samples: samples, vertical: vertical) else { return nil }
+    let length = vertical ? height : width
+    guard let tracks = supplied ?? ruleTracks(rgb, samples: samples, vertical: vertical),
+          tracks.count == length,
+          tracks.allSatisfy({ $0.phase.isFinite && $0.pitch.isFinite && $0.pitch >= 8 })
+    else { return nil }
     let lines = vertical ? width : height
-    let first = tracks.map { $0.line(0) }.min()!
-    let last = tracks.map { $0.line(lines - 1) }.max()!
+    guard let first = tracks.map({ $0.line(0) }).min(),
+          let last = tracks.map({ $0.line(lines - 1) }).max(), first <= last
+    else { return nil }
     var observations = [[SIMD3<Float>]](repeating: [], count: 17)
     var lineObservations = [[SIMD3<Float>]](repeating: [], count: 17 * (last - first + 1))
     defer {
@@ -1276,8 +909,10 @@ private struct CutoutGrid {
         let ratio = rgb[i] / ((rgb[a] + rgb[b]) / 2)
         if ratio.min() > 0.68 && ratio.max() < 1.18 {
           let bin = Int((2 * d).rounded()) + 8
+          let slot = 17 * (tracks[along].line(line) - first) + bin
+          guard observations.indices.contains(bin), lineObservations.indices.contains(slot) else { continue }
           observations[bin].append(ratio)
-          lineObservations[17 * (tracks[along].line(line) - first) + bin].append(ratio)
+          lineObservations[slot].append(ratio)
         }
       }
     }
@@ -1310,8 +945,9 @@ private struct CutoutGrid {
     let middle = Float(length - 1) / 2
     let step = max(4, length / 64)
     let rows = Array(stride(from: step / 2, to: length, by: step))
-    guard rows.count >= 12 else { return nil }
-    let drift = (crossing.tracks.last!.phase - crossing.tracks[0].phase) / Float(max(1, crossing.tracks.count - 1))
+    guard lines >= 15, rows.count >= 12, let first = crossing.tracks.first,
+          let last = crossing.tracks.last else { return nil }
+    let drift = (last.phase - first.phase) / Float(max(1, crossing.tracks.count - 1))
     func pixel(_ line: Int, _ along: Int) -> Int { vertical ? along * width + line : line * width + along }
     var match: (score: Float, phase: Float, slope: Float)?
     let angularResolution = 1 / Float(length)
@@ -1551,7 +1187,7 @@ private struct CutoutGrid {
         bands.append(start..<end)
         let first = max(start - 3, corrected + 1)
         corrected = min(end + 2, lines - 1)
-        for line in first...corrected where valid[line] == 2 {
+        for line in stride(from: first, through: corrected, by: 1) where valid[line] == 2 {
           fit.gains[line] = cutoutClamp(gains[line], 0.45, 1.08)
           fit.penalties[line] = (start..<end).contains(line) ? 5 : 1
         }
@@ -1722,7 +1358,8 @@ private struct CutoutGrid {
         let line = FoldLine(a.point, b.point)
         guard line.length >= Float(min(width, height)) * 0.68,
               !fitted.contains(where: { cutoutNearLine(line, $0) }),
-              let refined = refineFold(line, rgb: rgb, paper: paper)
+              let refined = refineFold(line, rgb: rgb, paper: paper),
+              hasCreaseProfile(refined, rgb: rgb, paper: paper)
         else { continue }
         if applyFold(refined, rgb: rgb, paper: &paper, step: step, uncertainty: &uncertainty, ticket: ticket) {
           fitted.append(refined)
@@ -1742,6 +1379,30 @@ private struct CutoutGrid {
   private func cutoutNearLine(_ a: FoldLine, _ b: FoldLine) -> Bool {
     abs((a.tangent * b.tangent).sum()) > 0.998
       && abs(((a.start - b.start) * b.normal).sum()) < 13
+  }
+
+  /// Both flanks must recover to exposed paper. A one-sided step can be
+  /// a shadow or an ink edge. Check separated stations along the chord
+  /// so a single dark feature crossing it cannot establish a fold.
+  private func hasCreaseProfile(_ line: FoldLine, rgb: [SIMD3<Float>], paper: [SIMD3<Float>]) -> Bool {
+    func ratio(_ point: SIMD2<Float>) -> SIMD3<Float> {
+      let i = index(Int(point.x.rounded()), Int(point.y.rounded()))
+      return rgb[i] / paper[i]
+    }
+    var sectors: UInt8 = 0
+    var stations = 0
+    for station in 1..<35 {
+      let at = line.start + line.tangent * (Float(station) / 35 * line.length)
+      let left = ratio(at - line.normal * 22)
+      let right = ratio(at + line.normal * 22)
+      guard cutoutMagnitude(left - 1) <= 0.055, cutoutMagnitude(right - 1) <= 0.055 else { continue }
+      let center = (ratio(at - line.normal) + 2 * ratio(at) + ratio(at + line.normal)) / 4
+      guard center.max() - center.min() <= 0.045,
+            min(left.sum(), right.sum()) - center.sum() >= 0.105 else { continue }
+      stations += 1
+      sectors |= 1 << (station / 7)
+    }
+    return stations >= 21 && sectors.nonzeroBitCount == 5
   }
 
   private func refineFold(_ line: FoldLine, rgb: [SIMD3<Float>], paper: [SIMD3<Float>]) -> FoldLine? {
@@ -1842,6 +1503,7 @@ private struct CutoutGrid {
       if ticket.isCancelled { return false }
       withFoldRow(line, y: y, radius: Float(span - 1)) { x, d in
         let at = d * 2 + Float(radius)
+        guard at >= 0, at < Float(profile.count - 1) else { return }
         let lower = Int(at)
         let f = at - Float(lower)
         let gain = (profile[lower] * (1 - f) + profile[lower + 1] * f) / max(0.94, baseline)
@@ -1891,7 +1553,7 @@ private struct CutoutGrid {
   /// Use separate luminance and opponent-color evidence. Taking a channel
   /// maximum *after* averaging preserves thin colored strokes without
   /// turning uncorrelated noise into a positive paper residual.
-  func findInk(_ rgb: [SIMD3<Float>], paper: [SIMD3<Float>], illumination: [SIMD3<Float>], samples: [UInt8], dimming: [UInt8],
+  func findInk(_ rgb: [SIMD3<Float>], paper: [SIMD3<Float>], illumination: [SIMD3<Float>], samples: [UInt8],
                rulePenalty: [UInt8], level: Int, evidence: inout [SIMD3<Float>],
                candidate: inout [UInt8], ink: inout [UInt8], pencil: inout [UInt8],
                queue: inout [Int], ticket: CutoutTicket) -> Int? {
@@ -1909,9 +1571,11 @@ private struct CutoutGrid {
     let ridgeStrongSigma: Float = [6, 4.1, 3.6][detail]
     var box = [SIMD3<Float>](repeating: .zero, count: rgb.count)
     var support = [UInt8](repeating: 0, count: rgb.count)
+    var softEdge = [UInt8](repeating: 0, count: rgb.count)
     defer {
       cutoutWipe(&box)
       cutoutWipe(&support)
+      cutoutWipe(&softEdge)
     }
     for y in 0..<height {
       if ticket.isCancelled { return nil }
@@ -1952,20 +1616,18 @@ private struct CutoutGrid {
           + cameraPaper(index(x, y - 6)) + cameraPaper(index(x, y + 6))) / 4
         let drift = slope - cameraPaper(i)
         let local = cutoutStrength(box[i])
-        // A real illumination step raises luminance uncertainty more than
-        // chroma uncertainty. Do not relax confidence around printed lines.
-        let colorLed = local > box[i].x && rulePenalty[i] == 0 && dimming[i] != 0
-        let opponentDrift = cutoutResidual(drift)
-        let spread = colorLed ? max(abs(opponentDrift.y), abs(opponentDrift.z)) : cutoutMagnitude(drift)
-        let uncertainty = min(10, spread * 0.72) + Float(rulePenalty[i])
+        let uncertainty = min(10, cutoutMagnitude(drift) * 0.72) + Float(rulePenalty[i])
         let localZ = cutoutStrength(box[i] / boxNoise)
         var straight: Float = 0, straightZ: Float = 0, ridge: Float = 0
         for (dx, dy) in directions {
           let line = (evidence[index(x - dx, y - dy)] + evidence[i] + evidence[index(x + dx, y + dy)]) / 3
-          let left = box[index(x - 3 * dy, y + 3 * dx)].x
-          let right = box[index(x + 3 * dy, y - 3 * dx)].x
-          let center = (box[i].x + line.x) / 2
-          ridge = max(ridge, center - max(left, right))
+          let left = box[index(x - 3 * dy, y + 3 * dx)]
+          let right = box[index(x + 3 * dy, y - 3 * dx)]
+          // For a one-pixel stroke, cutting across both flanks in the box
+          // averages pigment with paper. An aligned center and line vote
+          // preserves that ridge without boosting a broad neutral step.
+          let center = max((box[i].x + line.x) / 2, min(evidence[i].x, line.x))
+          ridge = max(ridge, center - max(left.x, right.x))
           straight = max(straight, cutoutStrength(line))
           straightZ = max(straightZ, cutoutStrength(line / lineNoise))
         }
@@ -2052,6 +1714,17 @@ private struct CutoutGrid {
           for pixel in queue { pencil[pixel] = 1 }
         }
       }
+      if queue.count >= cell * cell * 5, queue.contains(where: { atCropEdge($0) }) {
+        // Seed the matte from broad, pale pigment. Thin ruling attached
+        // to the component must not change whether a wash gets a matte.
+        for pixel in queue where cutoutStrength(evidence[pixel]) <= 48 {
+          let x = pixel % width, y = pixel / width
+          if ink[index(x - 3, y)] != 0 && ink[index(x + 3, y)] != 0
+            && ink[index(x, y - 3)] != 0 && ink[index(x, y + 3)] != 0 {
+            softEdge[pixel] = 1
+          }
+        }
+      }
       // A sizable, coherent mark can establish bounds on its own, including
       // a pale pencil name. Keep little remote dots when they are visibly
       // stronger than fibers and sensor noise.
@@ -2121,8 +1794,11 @@ private struct CutoutGrid {
           (1...3).contains { a in ink[index(x - a * dx, y - a * dy)] == 2 }
             && (1...3).contains { b in ink[index(x + b * dx, y + b * dy)] == 2 }
         }
-        let recoverEdge = detail > 0 && close && evidence[i].x > -3 && (-1...1).contains { dy in
-          (-1...1).contains { dx in ink[index(x + dx, y + dy)] == 2 }
+        let recoverEdge = close && evidence[i].x > -3 && (-1...1).contains { dy in
+          (-1...1).contains { dx in
+            let j = index(x + dx, y + dy)
+            return ink[j] == 2 && (detail > 0 || pencil[j] == 1)
+          }
         }
         if surrounded || bridged || recoverEdge || (support[i] != 0 && close) {
           candidate[i] = 1
@@ -2134,11 +1810,53 @@ private struct CutoutGrid {
         }
       }
     }
+    if softEdge.contains(1) {
+      extendSoftMatte(&softEdge, radius: max(2, scale / 90) + 3)
+    }
     for i in candidate.indices {
+      if ink[i] == 0 && softEdge[i] != 0 { candidate[i] = 1 }
       if candidate[i] != 0 { foreground += 1 }
       if ink[i] != 0 || candidate[i] != 0 { ink[i] = 1 } else { pencil[i] = 0 }
     }
     return foreground
+  }
+
+  private func atCropEdge(_ i: Int) -> Bool {
+    let x = i % width, y = i / width
+    return x == 0 || y == 0 || x == width - 1 || y == height - 1
+  }
+
+  private func extendSoftMatte(_ mask: inout [UInt8], radius: Int) {
+    // Separable distance passes keep the work linear in the crop size.
+    for y in 0..<height {
+      let start = y * width
+      var distance = radius + 1
+      for x in 0..<width {
+        let i = start + x
+        if mask[i] == 1 { distance = 0 }
+        else if distance < radius { distance += 1; mask[i] = 2 }
+      }
+      distance = radius + 1
+      for x in (0..<width).reversed() {
+        let i = start + x
+        if mask[i] == 1 { distance = 0 }
+        else if distance < radius { distance += 1; mask[i] = 2 }
+      }
+    }
+    for x in 0..<width {
+      var distance = radius + 1
+      for y in 0..<height {
+        let i = y * width + x
+        if mask[i] == 1 || mask[i] == 2 { distance = 0 }
+        else if distance < radius { distance += 1; mask[i] = 3 }
+      }
+      distance = radius + 1
+      for y in (0..<height).reversed() {
+        let i = y * width + x
+        if mask[i] == 1 || mask[i] == 2 { distance = 0 }
+        else if distance < radius { distance += 1; mask[i] = 3 }
+      }
+    }
   }
 
   /// A small average inside a continuous fill suppresses sensor grain.
@@ -2193,7 +1911,8 @@ private struct CutoutGrid {
         guard samples[i] != 0 else { continue }
         let sample = value(x, y, i)
         for c in 0..<3 {
-          let bin = min(512, max(0, 256 + Int((sample[c] * 2).rounded())))
+          let measured = sample[c]
+          let bin = measured.isFinite ? Int(min(512, max(0, 256 + (measured * 2).rounded()))) : 256
           hist[c * 513 + bin] += 1
         }
         count += 1

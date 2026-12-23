@@ -6,7 +6,7 @@ enum CutoutPaperColorChecks {
   private typealias RGB = SIMD3<Double>
 
   private enum Ruling { case none, ruled, graph }
-  private enum Label: Int, CaseIterable { case paper, wash, washFringe, shade, rule, marker, greyWash }
+  private enum Label: Int, CaseIterable { case paper, wash, washFringe, shade, rule, shadedRule, marker, greyWash }
 
   private struct Scene {
     var name: String
@@ -72,7 +72,7 @@ enum CutoutPaperColorChecks {
 
         if scene.ruling != .none && ((y + 4) % 23 == 0 || scene.ruling == .graph && (x + 9) % 19 == 0) {
           color *= RGB(0.84, 0.90, 0.96)
-          labels[i] = .rule
+          labels[i] = labels[i] == .shade ? .shadedRule : .rule
         }
         let center = scene.washCenter ?? (scene.depth == 0 ? SIMD2(345, 257) : SIMD2(610, 272))
         let dx = fx - center.x, dy = fy - center.y - 0.19 * dx
@@ -126,10 +126,10 @@ enum CutoutPaperColorChecks {
                  scene.name, percent(.wash), percent(.shade), percent(.rule), percent(.greyWash), percent(.marker),
                  result.pixels.width, result.pixels.height))
     CutoutChecks.check(scene.opacity == 0 || percent(.wash) >= 98, "\(scene.name): wash must stay in the drawing")
-    if scene.penumbra > 3 || scene.ruling != .none {
-      CutoutChecks.check(percent(.shade) <= 2, "\(scene.name): remove the supported shade")
-    }
+    // A local neutral exposure change can be pigment. Keep the artwork
+    // and evaluate ruling only on independently exposed paper.
     CutoutChecks.check(percent(.rule) <= 3, "\(scene.name): remove exposed ruling")
-    CutoutChecks.check(percent(.greyWash) <= 2 && percent(.marker) >= 98, "\(scene.name): keep sharp grey ink and remove smooth grey illumination")
+    CutoutChecks.check(!scene.greyWash || percent(.greyWash) >= 85, "\(scene.name): preserve the wash under a soft edge")
+    CutoutChecks.check(percent(.marker) >= 98, "\(scene.name): keep the marker")
   }
 }
