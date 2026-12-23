@@ -1914,14 +1914,15 @@ struct PageFollowCheck {
   /// period. Slower than that, no rate of 30 matched pairs a second is possible on that machine.
   static let stableLimitMs = 1000 / Limits.targetHz
   /// Anywhere else (a shared CI runner, a Mac busy with other work), the time is measured and reported, and fails only
-  /// when the typical frame (the median) is over the age limit itself: that slow, no pair could ever be shown, on any
-  /// machine. A hard gate on time needs a machine whose speed holds still (#119 review). The p95 is reported but not
-  /// gated here: on a shared runner it measures the runner's stalls, not this code (one failed at 131 ms, #253). A
-  /// real slowdown slows every frame, so it moves the median; a stall moves only a few frames.
+  /// when the 75th percentile is over the age limit itself: past that, a quarter of the pairs could never be shown, on
+  /// any machine. A hard gate on time needs a machine whose speed holds still (#119 review). The p95 is reported but
+  /// not gated here: on a shared runner it measures the runner's stalls, not this code (one failed at 131 ms, #253).
+  /// The p75 leaves room for about ten stalled frames a round, and still fails a slowdown that recurs, such as 110 ms
+  /// more every fourth frame, which the median let through (#260 review).
   static let sharedLimitMs = Limits.maxAgeMs
 
   /// A busy machine can stall any one round, so the budget is measured up to three times and the best round's gated
-  /// figure (the median when shared, the p95 when stable) is the one gated. Every round must still follow the sheet
+  /// figure (the p75 when shared, the p95 when stable) is the one gated. Every round must still follow the sheet
   /// within 2 mm.
   static let budgetRounds = 3
 
@@ -1930,7 +1931,7 @@ struct PageFollowCheck {
   static func vision(device: MTLDevice?) {
     let rank = { (values: [Double], share: Double) in values.sorted()[max(0, Int((share * Double(values.count)).rounded(.up)) - 1)] }
     let limit = shared ? sharedLimitMs : stableLimitMs
-    let share = shared ? 0.5 : 0.95, gated = shared ? "median" : "p95"
+    let share = shared ? 0.75 : 0.95, gated = shared ? "p75" : "p95"
     var best: (total: [Double], tracking: [Double], worst: Double)?
     for round in 1...budgetRounds {
       guard let measured = visionRound(device: device) else { return }
@@ -1938,8 +1939,8 @@ struct PageFollowCheck {
       if rank(best!.total, share) <= limit || round == budgetRounds {
         let (total, tracking, worst) = best!
         let figure = rank(total, share)
-        print(String(format: "Per-frame budget: target %.1f ms on a device (tracking, judging and the two-target pass); measured here %.2f ms median, %.2f ms p95, %.2f ms worst (best of %d round%@); tracking alone %.2f ms p95; near and far within %.2f mm%@; gate %.1f ms %@ (%@)",
-                     deviceBudgetMs, rank(total, 0.5), rank(total, 0.95), total.max() ?? 0, round, round == 1 ? "" : "s", rank(tracking, 0.95), worst,
+        print(String(format: "Per-frame budget: target %.1f ms on a device (tracking, judging and the two-target pass); measured here %.2f ms median, %.2f ms p75, %.2f ms p95, %.2f ms worst (best of %d round%@); tracking alone %.2f ms p95; near and far within %.2f mm%@; gate %.1f ms %@ (%@)",
+                     deviceBudgetMs, rank(total, 0.5), rank(total, 0.75), rank(total, 0.95), total.max() ?? 0, round, round == 1 ? "" : "s", rank(tracking, 0.95), worst,
                      device == nil ? " (no Metal device: tracking only)" : "", limit, gated, shared ? "the age limit; TRACEBUDDY_FOLLOW_BUDGET=stable for p95 within one 30 Hz period" : "a stable machine: one 30 Hz period"))
         expect(figure <= limit, "\(gated) \(figure) ms is over \(limit) ms")
         return
@@ -2025,6 +2026,14 @@ struct PageFollowCheck {
   /// How far a converted time may sit outside the host times read just before and just after its stamp: rounding
   /// between clock units, never scheduling. A stamp 1000 s off misses by a million times as much.
   static let clockSlack = ms(1)
+  /// How far a stamp on the anchored session clock may convert from its known host time: rounding through the host's
+  /// ticks (about 42 ns each on Apple silicon), so a dropped offset of a millisecond or more always shows.
+  static let exactSlack: UInt64 = 1_000
+
+  static func exact(_ time: UInt64?, _ expected: UInt64) -> Bool {
+    guard let time else { return false }
+    return max(time, expected) - min(time, expected) <= exactSlack
+  }
 
   /// Whether `time` is host time between `before` (read just before its stamp) and `after` (read once it is converted
   /// or delivered), within `clockSlack`. A busy machine can stall anywhere between the two and it still holds (#253).
@@ -2042,12 +2051,27 @@ struct PageFollowCheck {
     let then = TraceBuddyUprightPipeline.hostNanos()
     guard let onHost else { return expect(false, "the host clock's own time") }
     expect(between(onHost, now, then), "the host clock's own time is host time: \(Double(onHost) - Double(now)) ns after the read before it, \(Double(then - now) / 1e6) ms between the reads")
-    // A session clock 1000 seconds ahead of the host clock, as any other clock may be.
+    // A session clock exactly 1000 seconds ahead of the host clock, as any other clock may be. It is anchored to a known
+    // host time, so every stamp on it has one exact host time, however late the stamp is converted: the brackets below
+    // are only a sanity bound, and a busy machine that widens them can't hide a few dropped milliseconds (#260 review).
     var made: CMTimebase?
     expect(CMTimebaseCreateWithSourceClock(allocator: nil, sourceClock: host, timebaseOut: &made) == noErr, "a timebase")
     let session = made!
-    CMTimebaseSetTime(session, time: CMTimeAdd(CMClockGetTime(host), CMTime(seconds: 1000, preferredTimescale: 1_000_000_000)))
-    CMTimebaseSetRate(session, rate: 1)
+    let anchor = TraceBuddyUprightPipeline.hostNanos()
+    let hostAnchor = CMTime(value: CMTimeValue(anchor), timescale: 1_000_000_000)
+    let sessionAnchor = CMTimeAdd(hostAnchor, CMTime(seconds: 1000, preferredTimescale: 1_000_000_000))
+    expect(CMTimebaseSetRateAndAnchorTime(session, rate: 1, anchorTime: sessionAnchor, immediateSourceTime: hostAnchor) == noErr,
+           "the session clock anchored 1000 s ahead of a known host time")
+    /// The session's stamp `offset` ms after the anchor, and the host time it is.
+    func stamped(_ offset: Double) -> (stamp: CMTime, host: UInt64) {
+      (CMTimeAdd(sessionAnchor, CMTime(value: CMTimeValue(ms(offset)), timescale: 1_000_000_000)), anchor + ms(offset))
+    }
+    for offset in [0, 6, 37.5] {
+      let (stamp, expected) = stamped(offset)
+      let converted = TraceBuddyUprightPipeline.hostNanos(of: stamp, on: session)
+      let off = converted.map { String((Double($0) - Double(expected)) / 1e6) } ?? "none"
+      expect(exact(converted, expected), "a stamp \(offset) ms after the anchor on a clock 1000 s ahead is exactly that host time: off by \(off) ms")
+    }
     let before = TraceBuddyUprightPipeline.hostNanos()
     let stamp = CMTimebaseGetTime(session)
     let converted = TraceBuddyUprightPipeline.hostNanos(of: stamp, on: session)
@@ -2065,10 +2089,10 @@ struct PageFollowCheck {
     var format: CMVideoFormatDescription?
     expect(CMVideoFormatDescriptionCreateForImageBuffer(allocator: nil, imageBuffer: buffer, formatDescriptionOut: &format) == noErr, "a format")
     for (name, timed) in [("stamped", true), ("unstamped", false)] {
-      // The host time is read just before the stamp and again once the frame is delivered: the capture time must fall
-      // between, however long making the sample and offering it takes (#253).
-      let before = TraceBuddyUprightPipeline.hostNanos()
-      let time = timed ? CMTimebaseGetTime(session) : CMTime.invalid
+      // The stamp is the anchor's own, so its capture time is known exactly. As a sanity bound it must also fall between
+      // the anchor and the host time read once the frame is delivered, however long making the sample and offering it
+      // takes (#253).
+      let (time, expected): (CMTime, UInt64) = timed ? stamped(0) : (CMTime.invalid, 0)
       var timing = CMSampleTimingInfo(duration: .invalid, presentationTimeStamp: time, decodeTimeStamp: .invalid)
       var sample: CMSampleBuffer?
       expect(CMSampleBufferCreateReadyWithImageBuffer(allocator: nil, imageBuffer: buffer, formatDescription: format!, sampleTiming: &timing, sampleBufferOut: &sample) == noErr,
@@ -2077,7 +2101,8 @@ struct PageFollowCheck {
       let captured = feed.nextFrame()?.captured
       let after = TraceBuddyUprightPipeline.hostNanos()
       if timed {
-        expect(between(captured, before, after), "\(name): captured now on the host clock, not 1000 s ahead: \(captured.map(String.init) ?? "none"), between \(before) and \(after)")
+        expect(exact(captured, expected) && between(captured, anchor, after),
+               "\(name): captured at the stamp's own host time, not 1000 s ahead: \(captured.map(String.init) ?? "none"), expected \(expected), between \(anchor) and \(after)")
       } else {
         expect(captured == nil, "\(name): no capture time, never one made up from its arrival")
       }
