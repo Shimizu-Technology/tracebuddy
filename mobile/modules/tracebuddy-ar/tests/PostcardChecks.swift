@@ -317,13 +317,19 @@ enum PostcardChecks {
 
     // Round 11 (#248): the record is read back under the write's own name before it becomes scene.json.
     let before = try TraceBuddyPostcardFile.read(in: seed)
+    let replacement = #"{"version":2,"slots":[null,null]}"#
+    var triedReadBack = false
     expectFailure("a record that doesn't read back as written is never published") {
-      try TraceBuddyPostcardFile.write(scene(nil, recovered: true), in: seed, readBack: { _ in Data("{}".utf8) })
+      try TraceBuddyPostcardFile.write(replacement, in: seed, readBack: { _ in
+        triedReadBack = true
+        return Data("{}".utf8)
+      })
     }
+    check(triedReadBack, "the replacement reached the staged readback")
     check(try TraceBuddyPostcardFile.read(in: seed) == before, "scene.json is untouched")
     check(entry(seed, isReady) == nil && entry(seed, isStaging) == nil, "and the failed write leaves none of its own staging")
     var readBackOf: URL?
-    check(try TraceBuddyPostcardFile.write(#"{"version":2,"slots":[null,null]}"#, in: seed, readBack: { url in
+    check(try TraceBuddyPostcardFile.write(replacement, in: seed, readBack: { url in
       readBackOf = url
       return try Data(contentsOf: url)
     }) == .saved, "a record that reads back as written is published")
@@ -337,6 +343,19 @@ enum PostcardChecks {
     check(longest.utf16.count == jsLimit && longest.utf8.count > 3 * jsLimit - 300, "setup: the longest record JS writes, in three-byte characters")
     check(try TraceBuddyPostcardFile.write(longest, in: seed) == .saved, "native saves the longest record JS writes")
     check(try TraceBuddyPostcardFile.read(in: seed) == longest, "and reads it back whole")
+
+    let fillsBudget = TraceBuddyPostcardFile.Prepared(id: UUID().uuidString,
+      png: Data(repeating: 77, count: TraceBuddyPostcardFile.maxPostcardBytes), kind: .cutout)
+    let still = TraceBuddyPostcardFile.Prepared(id: UUID().uuidString, png: encoded)
+    let opaqueCutout = TraceBuddyPostcardFile.Reference(id: fillsBudget.reference.id, checksum: fillsBudget.reference.checksum)
+    check(try TraceBuddyPostcardFile.write(scene(opaqueCutout), in: seed, incoming: fillsBudget) == .saved,
+          "a cutout can fill the same budget as a still postcard")
+    check(try TraceBuddyPostcardFile.write(scene(opaqueCutout, other: still.reference), in: seed, incoming: still) == .full,
+          "an existing cutout's sidecar counts against the shared budget")
+
+    let sidecarWithoutPixels = seed.appendingPathComponent(fillsBudget.reference.id + ".cutout.png")
+    try FileManager.default.removeItem(at: sidecarWithoutPixels)
+    check(try TraceBuddyPostcardFile.read(in: seed).contains(#""kind":"cutout""#), "cutout kind persists without its pixels")
 
     var types: [String] = []
     var offset = 8

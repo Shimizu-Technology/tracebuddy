@@ -9,12 +9,15 @@ import { changeReefPostcard, isReefPicture, keptReef, openPostcardSlot, postcard
 import type { PostcardOutsideReef, ReefFolder } from '../../data/reefScene'
 import type { ReefSlot } from '../../data/reefScene'
 import type { Scene } from '../../data/reefSceneRecord'
-import { reefEnabled, reefPaperEnabled, traceBuddy2Enabled } from '../../devKit'
+import type { ReefPostcard } from '../../data/reefPostcardRecord'
+import { reefCutoutEnabled, reefEnabled, reefPaperEnabled, traceBuddy2Enabled } from '../../devKit'
 import { Button } from '../../ui/Button'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
 import { PostcardArtwork } from './PostcardArtwork'
 import { ReefAdultAction } from './ReefAdultAction'
+
+const cutoutHidden = (card: ReefPostcard) => card.kind === 'cutout' && !reefCutoutEnabled
 
 const outsideReason: Record<PostcardOutsideReef['reason'], { note: string; detail: string }> = {
   deleted: { note: 'Its drawing is in Recently Deleted.', detail: 'This postcard will be gone from TraceBuddy. Its drawing stays in Recently Deleted.' },
@@ -161,18 +164,20 @@ export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: n
     <Text variant="heading" accessibilityRole="header">Reef postcards</Text>
     {error && <Text accessibilityLiveRegion="polite">The reef changed or couldn’t save. Try again.</Text>}
     {files}
-    {outside.map(({ slot, card, reason }) => <View key={card.id} style={styles.row}>
-      <PostcardArtwork card={card} side={112} hidden />
+    {outside.map(({ slot, card, reason }, index) => <View key={card.id} style={styles.row}>
+      <PostcardArtwork card={card} side={112} hidden
+        placeholder={cutoutHidden(card) ? `Paper drawing cutout ${index + 1}` : undefined} />
       <Text tone="muted">{outsideReason[reason].note}</Text>
       {!locked && <ReefAdultAction label="Remove postcard for good" detail={outsideReason[reason].detail} disabled={busy}
         onConfirm={(current) => void change(scene, slot, { kind: 'detach', id: card.id }, current)} />}
     </View>)}
-    {scene.paper?.recovery.map((card) => {
+    {scene.paper?.recovery.map((card, index) => {
       const restoring = selected?.id === card.id
       const slot = restoring ? selected.slot : undefined
       const full = openPostcardSlot(scene) === undefined
+      const label = cutoutHidden(card) ? `Paper drawing cutout ${outside.length + index + 1}` : undefined
       return <View key={card.id} style={styles.row}>
-        <PostcardArtwork card={card} side={112} />
+        <PostcardArtwork card={card} side={112} placeholder={label} />
         {restoring ? <>
           {full && <>
             <Text>Choose a reef place to swap.</Text>
@@ -192,11 +197,11 @@ export function PostcardRecovery({ onCount, revision = 0 }: { onCount: (count: n
           <Button label="Cancel" target="adult" variant="quiet" onPress={() => select(undefined)} />
         </> : !locked && <>
           {/* A blocked postcard (reef or paper off, or quarantined) can only be removed, never brought back into view (#248). */}
-          {!postcardBlocked(card, reefPaperEnabled) && <Button label="Restore postcard" target="adult" variant="secondary" disabled={busy} onPress={() => {
+          {!cutoutHidden(card) && !postcardBlocked(card, reefPaperEnabled) && <Button label="Restore postcard" target="adult" variant="secondary" disabled={busy} onPress={() => {
             setError(false)
             select({ id: card.id, slot: openPostcardSlot(scene) })
           }} />}
-          <ReefAdultAction label="Remove postcard for good" detail="This postcard will be gone from TraceBuddy." disabled={busy}
+          <ReefAdultAction label="Remove postcard for good" detail={label ? `${label} will be gone from TraceBuddy.` : 'This postcard will be gone from TraceBuddy.'} disabled={busy}
             onConfirm={(current) => void change(scene, 0, { kind: 'erase', id: card.id }, current)} />
         </>}
       </View>

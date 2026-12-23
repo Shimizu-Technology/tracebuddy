@@ -101,7 +101,7 @@ export function sameReefSlots(left: ReefSlots, right: ReefSlots) {
     const b = right[slot]
     return a && b ? matchesReefSource(a, b) && a.noticed === b.noticed && a.recoveryKey === b.recoveryKey
       && a.recoveryDate === b.recoveryDate && a.removing === b.removing
-      && a.postcard?.id === b.postcard?.id && a.postcard?.checksum === b.postcard?.checksum
+      && a.postcard?.id === b.postcard?.id && a.postcard?.checksum === b.postcard?.checksum && a.postcard?.kind === b.postcard?.kind
       && JSON.stringify(a.snapshot) === JSON.stringify(b.snapshot) : a === b
   })
 }
@@ -117,7 +117,7 @@ function writeScene(slots: ReefSlots, isCurrent: OperationGuard, paper?: ReefPap
 
 export function sameReefPaper(a?: ReefPaper, b?: ReefPaper) {
   if (!a || !b) return a === b
-  const sameCard = (left: ReefPostcard | null, right: ReefPostcard | null) => left?.id === right?.id && left?.checksum === right?.checksum
+  const sameCard = (left: ReefPostcard | null, right: ReefPostcard | null) => left?.id === right?.id && left?.checksum === right?.checksum && left?.kind === right?.kind
   return a.recovery.length === b.recovery.length && reefSlotIndexes.every((slot) => sameCard(a.postcards[slot], b.postcards[slot]))
     && a.recovery.every((card, index) => sameCard(card, b.recovery[index]))
 }

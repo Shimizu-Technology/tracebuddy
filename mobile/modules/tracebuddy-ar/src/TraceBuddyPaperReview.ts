@@ -15,15 +15,16 @@ declare class TraceBuddyPaperReviewModule extends NativeModule<{ onPaperReviewEn
   end(requestId: string): Promise<void>;
   requestAccess(requestId: string): Promise<unknown>;
   loadExisting(requestId: string, uri: string | null, viewTag: number | null): Promise<unknown>;
+  selectPaperResult?(requestId: string, revision: number, cropPreview: string, resultRevision: number, sensitivity: number | null): Promise<unknown>;
+  encodeCutout?(requestId: string, revision: number, preview: string): Promise<unknown>;
+  discardPaperResult?(requestId: string): Promise<void>;
   encodePostcard(requestId: string, revision: number, preview: string): Promise<unknown>;
   readPostcardScene(): Promise<string>;
   readPostcardURL(id: string, checksum: string): Promise<string>;
-  /**
-   * Removes exactly `names` from the reef folder, for a grown-up's removal only (#248). `request` is JSON
-   * `{ scene, setting, keep, names }`: see removeReefFiles in nativeStorage.ts.
-   */
+  readCutoutURL?(id: string, checksum: string): Promise<string>;
+  /** For a grown-up's removal only. The request names the exact sources and files to remove. */
   removeReefFiles(request: string): Promise<void>;
-  /** `carried`: the reef setting a migration moves into the file, whose postcards may already miss their picture (#248). */
+  /** The setting a migration carries into the file, including postcards that may be missing their picture. */
   writePostcardScene(record: string, requestId: string | null, carried: string | null): Promise<'saved' | 'revoked' | 'full'>;
   loadSynthetic(requestId: string): Promise<unknown>;
   setCrop(requestId: string, revision: number, quad: number[]): Promise<unknown>;
@@ -37,13 +38,14 @@ const module = Platform.OS === 'ios' ? requireOptionalNativeModule<TraceBuddyPap
 export const paperReviewModule = module && typeof module.isAvailable === 'function' && module.isAvailable() ? module : null;
 
 /** Which part of the review to draw. The edges fill their views, so a view larger than the page magnifies its edge. */
-export type PaperReviewPart = 'frame' | 'page' | 'top' | 'right' | 'bottom' | 'left' | 'postcard';
+export type PaperReviewPart = 'frame' | 'page' | 'top' | 'right' | 'bottom' | 'left' | 'postcard' | 'cutout';
 
 export type TraceBuddyPaperReviewViewProps = {
   requestId: string;
   part: PaperReviewPart;
   /** For the page and its edges: the crop revision to show. Any other revision shows nothing. */
   revision?: number;
+  resultRevision?: number;
   /** For the frame: the magnifier while a corner moves. */
   loupe?: NativeLoupe | null;
   onReviewState?: (event: { nativeEvent: unknown }) => void;

@@ -68,18 +68,25 @@ public final class TraceBuddyPaperReviewModule: Module {
       }
     }.runOnQueue(.main)
 
+    AsyncFunction("selectPaperResult") { [weak self] (id: String, revision: Int, cropVersion: String, result: Int, sensitivity: Int?) -> Bool in
+      let selected = MainActor.assumeIsolated {
+        TraceBuddyPaperReviewStore.shared.selectResult(id, revision: revision, cropVersion: cropVersion, result: result, sensitivity: sensitivity)
+      }
+      if selected { self?.dropPrepared(id) }
+      return selected
+    }.runOnQueue(.main)
+
     AsyncFunction("encodePostcard") { [weak self] (id: String, revision: Int, version: String) -> [String: String]? in
-      guard let self, let page = DispatchQueue.main.sync(execute: {
-        MainActor.assumeIsolated { TraceBuddyPaperReviewStore.shared.postcardPixels(id, revision: revision, version: version) }
-      }), let png = page.postcardPNG() else { return nil }
-      let prepared = TraceBuddyPostcardFile.Prepared(id: id, png: png)
-      guard DispatchQueue.main.sync(execute: {
-        MainActor.assumeIsolated {
-          TraceBuddyPaperReviewStore.shared.approvePostcard(prepared.reference, revision: revision, version: version)
-        }
-      }) else { return nil }
-      self.preparedPostcard = prepared
-      return ["id": id, "checksum": prepared.reference.checksum]
+      self?.encode(id, revision: revision, version: version, kind: nil)
+    }.runOnQueue(postcardQueue)
+
+    AsyncFunction("encodeCutout") { [weak self] (id: String, revision: Int, version: String) -> [String: String]? in
+      self?.encode(id, revision: revision, version: version, kind: .cutout)
+    }.runOnQueue(postcardQueue)
+
+    AsyncFunction("discardPaperResult") { [weak self] (id: String) in
+      guard self?.preparedPostcard?.reference.id == id else { return }
+      self?.preparedPostcard = nil
     }.runOnQueue(postcardQueue)
 
     AsyncFunction("readPostcardScene") { () throws -> String in
@@ -88,7 +95,12 @@ public final class TraceBuddyPaperReviewModule: Module {
 
     AsyncFunction("readPostcardURL") { (id: String, checksum: String) throws -> String in
       let reference = TraceBuddyPostcardFile.Reference(id: id, checksum: checksum)
-      return try TraceBuddyPostcardFile.postcardURL(reference, in: TraceBuddyPostcardFile.directory()).absoluteString
+      return try TraceBuddyPostcardFile.artworkURL(reference, in: TraceBuddyPostcardFile.directory()).absoluteString
+    }.runOnQueue(postcardQueue)
+
+    AsyncFunction("readCutoutURL") { (id: String, checksum: String) throws -> String in
+      let reference = TraceBuddyPostcardFile.Reference(id: id, checksum: checksum, kind: .cutout)
+      return try TraceBuddyPostcardFile.artworkURL(reference, in: TraceBuddyPostcardFile.directory()).absoluteString
     }.runOnQueue(postcardQueue)
 
     // Only a grown-up's removal deletes reef files, and only the exact entries it names, after every check (#248).
@@ -101,6 +113,7 @@ public final class TraceBuddyPaperReviewModule: Module {
       if let requestId {
         guard let incoming = self?.preparedPostcard, incoming.reference.id == requestId else { return "revoked" }
         prepared = incoming
+        self?.preparedPostcard = nil
       } else {
         prepared = nil
       }
@@ -109,8 +122,17 @@ public final class TraceBuddyPaperReviewModule: Module {
         return DispatchQueue.main.sync {
           MainActor.assumeIsolated { TraceBuddyPaperReviewStore.shared.canPublishPostcard(prepared.reference) }
         }
+      }, commit: { publish in
+        guard let prepared else { try publish(); return true }
+        // Revocation and the final rename are ordered on the same executor.
+        return try DispatchQueue.main.sync {
+          try MainActor.assumeIsolated {
+            guard TraceBuddyPaperReviewStore.shared.canPublishPostcard(prepared.reference) else { return false }
+            try publish()
+            return true
+          }
+        }
       })
-      if requestId != nil && outcome == .saved { self?.preparedPostcard = nil }
       return outcome.rawValue
     }.runOnQueue(postcardQueue)
 
@@ -130,7 +152,29 @@ public final class TraceBuddyPaperReviewModule: Module {
       Prop("requestId") { (view, id: String?) in view.setRequestId(id ?? "") }
       Prop("part") { (view, part: String?) in view.setPart(part ?? "frame") }
       Prop("revision") { (view, revision: Int?) in view.setRevision(revision ?? 0) }
+      Prop("resultRevision") { (view, value: Int?) in view.setResultRevision(value ?? 0) }
       Prop("loupe") { (view, loupe: [String: Double]?) in view.setLoupe(TraceBuddyLoupeSpot(loupe)) }
     }
   }
+
+  // The lossless encoding is made only after the final gesture, from the
+  // matching visible preview. The queue keeps it out of JavaScript and off disk.
+  private func encode(_ id: String, revision: Int, version: String, kind: TraceBuddyPostcardFile.Kind?) -> [String: String]? {
+    guard let page = DispatchQueue.main.sync(execute: {
+      MainActor.assumeIsolated {
+        TraceBuddyPaperReviewStore.shared.resultPixels(id, revision: revision, version: version, moving: kind == .cutout)
+      }
+    }), let png = page.postcardPNG() else { return nil }
+    let prepared = TraceBuddyPostcardFile.Prepared(id: id, png: png, kind: kind)
+    guard DispatchQueue.main.sync(execute: {
+      MainActor.assumeIsolated {
+        TraceBuddyPaperReviewStore.shared.approvePostcard(prepared.reference, revision: revision, version: version)
+      }
+    }) else { return nil }
+    preparedPostcard = prepared
+    var result = ["id": id, "checksum": prepared.reference.checksum]
+    if let kind { result["kind"] = kind.rawValue }
+    return result
+  }
+
 }

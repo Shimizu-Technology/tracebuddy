@@ -6,7 +6,7 @@ import type { ReefPostcard } from './reefPostcardRecord'
 // keeps working. How to use it: docs/PAPER_PRIVACY_CHECK.md, "Quarantine".
 
 /** Kinds of approved paper art the reef can hold. Cutouts (#132) join here with their own versions. */
-export type PaperArtKind = 'postcard'
+export type PaperArtKind = 'postcard' | 'cutout'
 export type PaperArtVersion = { kind: PaperArtKind; version: number }
 
 /** Ship this empty. Add an entry only for a known crop or encoding defect, and turn EXPO_PUBLIC_REEF_PAPER off too. */
@@ -20,8 +20,7 @@ export const quarantinedPaperArt: readonly PaperArtVersion[] = []
 export const postcardArtVersion = 1
 
 export function postcardVersion(card: ReefPostcard): PaperArtVersion {
-  void card
-  return { kind: 'postcard', version: postcardArtVersion }
+  return card.kind === 'cutout' ? { kind: 'cutout', version: 1 } : { kind: 'postcard', version: postcardArtVersion }
 }
 
 export function isQuarantined(art: PaperArtVersion, list: readonly PaperArtVersion[] = quarantinedPaperArt) {

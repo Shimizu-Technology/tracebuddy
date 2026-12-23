@@ -15,7 +15,7 @@ import { currentLocalWork, onLocalClear } from '../../data/localClearAdmission'
 import { changeReefPostcard, openPostcardSlot, postcardsLocked, postcardSlotForSource, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
 import type { ReefSlot, ReefSource } from '../../data/reefScene'
 import type { Scene } from '../../data/reefSceneRecord'
-import { reefPaperEnabled } from '../../devKit'
+import { reefCutoutEnabled, reefPaperEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
 import { CheckIcon, LockIcon } from '../../ui/icons'
 import { PageHeader } from '../../ui/PageHeader'
@@ -29,7 +29,7 @@ import type { Rect } from '../sideFit/sideFitGeometry'
 import { takePaperEntry } from './paperEntry'
 import { readImageFrame, readViewState } from './paperReviewContract'
 import { PaperReviewFlow, returnsToPlay } from './paperReviewModel'
-import type { CameraEvent, PaperEnd, PaperGesture, PaperReviewState, Point } from './paperReviewModel'
+import type { CameraEvent, CutoutSensitivity, PaperEnd, PaperGesture, PaperReviewState, Point } from './paperReviewModel'
 import { createPaperReviewPort, onPaperReviewEnded, paperSyntheticAllowed } from './paperReviewNative'
 import { PostcardArtwork } from './PostcardArtwork'
 import { usePostcardSource } from './usePostcardSource'
@@ -53,6 +53,18 @@ const edges = [
 
 const cameraEvents = new Set<CameraEvent>(['live', 'none', 'failed', 'blocked', 'interrupted', 'denied'])
 const edgeDepth = 96
+const cutoutMessages = {
+  empty: 'No clear drawing appeared. Try another detail setting, retake the photo or keep a still postcard.',
+  excessive: 'Too much of the page was picked up. Try Less detail or move the corners.',
+  failed: 'The cutout couldn’t open. Try a still postcard or retake the photo.',
+}
+const cutoutAvailable = Boolean(reefCutoutEnabled && paperReviewModule?.selectPaperResult
+  && paperReviewModule?.encodeCutout && paperReviewModule?.readCutoutURL)
+const sensitivityOptions = [
+  [0, 'Less detail'],
+  [1, 'Balanced'],
+  [2, 'More detail'],
+] as const satisfies readonly (readonly [CutoutSensitivity, string])[]
 
 /**
  * The grown-up paper review (#128): question, camera, corners, then the page-only crop with its edges enlarged. The
@@ -94,6 +106,7 @@ export default function PaperReviewScreen() {
     const next = new PaperReviewFlow({
       port,
       enabled: reefPaperEnabled,
+      cutoutEnabled: cutoutAvailable,
       onChange: (changed) => {
         setState(changed)
         if (changed.step !== 'approved') {
@@ -388,9 +401,9 @@ export default function PaperReviewScreen() {
         const page = { width: pageWidth, height: pageWidth / aspect }
         const strip = { width: Math.min(contentWidth, pageWidth * 2.5), height: edgeDepth }
         const column = { width: edgeDepth, height: page.height * 2 }
-        const part = (name: PaperReviewPart, label: string, style: ViewStyle) => (
-          <View key={name} style={[styles.frame, style]} accessible accessibilityRole="image" accessibilityLabel={label}>
-            <TraceBuddyPaperReviewView requestId={state.requestId} part={name} revision={crop.revision} style={StyleSheet.absoluteFill}
+        const part = (name: PaperReviewPart, label: string, style: ViewStyle, resultRevision?: number) => (
+          <View key={name} style={[styles.frame, name === 'cutout' && styles.cutout, style]} accessible accessibilityRole="image" accessibilityLabel={label}>
+            <TraceBuddyPaperReviewView requestId={state.requestId} part={name} revision={crop.revision} resultRevision={resultRevision} style={StyleSheet.absoluteFill}
               onReviewState={report} />
           </View>
         )
@@ -414,22 +427,47 @@ export default function PaperReviewScreen() {
         if (state.step === 'approved') {
           const existing = scene && postcardSlotForSource(scene, source.current)
           const finalWidth = Math.min(contentWidth, roomHeight * 0.82 * aspect)
+          const moving = state.result === 'cutout'
+          const artName = moving ? 'cutout' : 'postcard'
           return <>
-            <Text variant="heading" accessibilityRole="header" accessibilityLiveRegion="polite">Page checked</Text>
-            <Text tone="muted">Only this page will go in the reef.</Text>
-            {part('postcard', 'Postcard preview', { width: finalWidth, height: finalWidth / aspect })}
+            <Text variant="heading" accessibilityRole="header" accessibilityLiveRegion="polite">
+              {moving ? 'Check the cutout' : state.result && cutoutAvailable ? 'Check the postcard' : 'Page checked'}
+            </Text>
+            {moving ? <>
+              <Text tone="muted">Check that the drawing kept its pale marks, gaps and white details.</Text>
+              {part('cutout', 'Cutout preview', { width: contentWidth, height: roomHeight * 0.68 }, state.resultRevision)}
+              {!state.resultPreview && <Text accessibilityLiveRegion="polite">
+                {state.resultIssue ? cutoutMessages[state.resultIssue] : 'Getting the cutout ready…'}
+              </Text>}
+              <Text accessibilityRole="header">Adjust cutout detail</Text>
+              <View style={styles.detailOptions}>
+                {sensitivityOptions.map(([value, label]) => (
+                  <Button key={value} label={label} target="adult" disabled={state.saving}
+                    accessibilityLabel={state.sensitivity === value ? label + ', selected' : label}
+                    variant={state.sensitivity === value ? 'primary' : 'secondary'}
+                    onPress={() => flow?.chooseResult('cutout', value)} />
+                ))}
+              </View>
+            </> : <>
+              <Text tone="muted">Only this page will go in the reef.</Text>
+              {part(state.result ? 'postcard' : 'page', state.result ? 'Postcard preview' : 'Approved page', { width: finalWidth, height: finalWidth / aspect })}
+              {cutoutAvailable && <Button label="Bring it to life" target="adult" disabled={state.saving}
+                onPress={() => flow?.chooseResult('cutout')} />}
+            </>}
+            {cutoutAvailable && state.result !== 'postcard' && <Button label="Use a still postcard" target="adult" variant="secondary"
+              disabled={state.saving} onPress={() => flow?.chooseResult('postcard')} />}
             {!scene && <Text tone="muted" accessibilityLiveRegion="polite">Opening the reef…</Text>}
             {scene?.unreadable && <Text accessibilityLiveRegion="polite">The reef couldn’t open.</Text>}
             {state.failed && <Text accessibilityLiveRegion="polite">{state.failed === 'full'
-              ? 'Postcard space is full. Remove an old postcard for good in Recently Deleted, then try again.'
-              : 'The postcard couldn’t be kept. Check the reef and try again.'}</Text>}
+              ? (moving ? 'Cutout space is full.' : 'Postcard space is full.') + ' Remove older paper art for good in Recently Deleted, then try again.'
+              : `The ${artName} couldn’t be kept. Check the reef and try again.`}</Text>}
             {(state.failed || scene?.unreadable) && <Button label="Try again" target="adult" onPress={() => {
-              flow?.choosePostcard()
+              flow?.chooseDestination()
               setScene(undefined)
               setSlot(undefined)
               setSceneAttempt((count) => count + 1)
             }} />}
-            {scene && !scene.unreadable && !state.failed && <>
+            {state.result && scene && !scene.unreadable && !state.failed && <>
               {openPostcardSlot(scene) === undefined && existing === undefined && <>
                 <Text>Choose a reef place to swap.</Text>
                 {reefSlotIndexes.map((index) => {
@@ -445,10 +483,10 @@ export default function PaperReviewScreen() {
                   </View>
                 })}
               </>}
-              {slot !== undefined && scene.paper?.postcards[slot] && <Text>The old postcard will go to Recently Deleted.</Text>}
-              {state.recheck ? question(state.recheck, 'Answer to keep this postcard.', (id, choice) => flow?.answerRecheck(id, choice),
+              {slot !== undefined && scene.paper?.postcards[slot] && <Text>The previous paper art will go to Recently Deleted.</Text>}
+              {state.recheck ? question(state.recheck, `Answer to keep this ${artName}.`, (id, choice) => flow?.answerRecheck(id, choice),
                 <Button label="Not now" target="adult" variant="quiet" onPress={() => flow?.cancelRecheck()} />) : (
-                <PaperHold label={state.saving ? 'Keeping the postcard…' : 'Keep this postcard'} glyph={CheckIcon}
+                <PaperHold label={state.saving ? `Keeping the ${artName}…` : moving ? 'Let it swim' : 'Keep this postcard'} glyph={CheckIcon}
                   disabled={!state.shown || !state.selected || state.saving} session={state.armed} onGesture={(gesture) => flow?.confirmResult(gesture)} />
               )}
             </>}
@@ -503,20 +541,22 @@ export default function PaperReviewScreen() {
 
 function selectDestination(flow: PaperReviewFlow, scene: Scene, slot: ReefSlot, source?: ReefSource) {
   const isLocal = currentLocalWork()
-  flow.choosePostcard(async (id, revision, preview, current) => {
+  flow.chooseDestination(async (id, revision, preview, current, result) => {
     const native = paperReviewModule
     if (!native?.encodePostcard || !isLocal() || !current()) return false
-    const ref = await native.encodePostcard(id, revision, preview)
-    if (!ref || !current() || !isLocal()) return false
     try {
+      const ref = result === 'cutout' ? await native.encodeCutout?.(id, revision, preview) : await native.encodePostcard(id, revision, preview)
+      if (!ref || !current() || !isLocal()) return false
       const postcard = readPostcard(ref)
-      if (postcard.id !== id) return false
+      if (postcard.id !== id || (postcard.kind ?? 'postcard') !== result) return false
       return await changeReefPostcard(scene, slot, { kind: 'keep', postcard, source }, () => current() && isLocal())
     } catch (error) {
       if (error instanceof PostcardSpaceError) return 'full'
       if (error instanceof ReefSceneKeptError) return error.newer ? 'newer-reef' : 'unreadable-reef'
       if (isReefRecordRefused(error)) return 'refused-reef'
       throw error
+    } finally {
+      await native.discardPaperResult?.(id).catch(() => undefined)
     }
   })
 }
@@ -526,6 +566,8 @@ const styles = StyleSheet.create({
   scroll: { flexGrow: 1, paddingBottom: theme.space.xl, gap: theme.space.sm },
   content: { alignSelf: 'center', gap: theme.space.md },
   frame: { alignSelf: 'center', overflow: 'hidden', borderRadius: theme.space.md, backgroundColor: paperTheme.colors.backdrop },
+  cutout: { backgroundColor: '#CDECF2' },
+  detailOptions: { flexDirection: 'row', flexWrap: 'wrap', gap: theme.space.sm },
   centered: { alignItems: 'center', justifyContent: 'center', gap: theme.space.sm },
   onDark: { color: theme.colors.surface },
   columns: { flexDirection: 'row', justifyContent: 'center', gap: theme.space.md },

@@ -20,7 +20,7 @@ enum TraceBuddyPaperLayout {
     guard page.width > 0, page.height > 0, bounds.width > 0, bounds.height > 0 else { return (whole, .zero) }
     let contents: CGRect
     switch part {
-    case .page, .postcard:
+    case .page, .postcard, .cutout:
       return (whole, fit(page, in: bounds))
     case .top, .bottom:
       let depth = min(0.5, (bounds.height / bounds.width) * (page.width / page.height))

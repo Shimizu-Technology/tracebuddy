@@ -42,6 +42,9 @@ export type PaperApprovals = { crop: number | null; result: string | null }
 export type CameraProblem = 'none' | 'failed'
 export type CameraEvent = 'starting' | 'live' | 'none' | 'failed' | 'blocked' | 'interrupted' | 'denied'
 
+export type PaperResult = 'postcard' | 'cutout'
+export type CutoutSensitivity = 0 | 1 | 2
+
 type Request = { requestId: string; source: PaperSource }
 export type Recheck = { question: GrownUpQuestion; wrong: boolean; revision: number; preview: string }
 type Photo = Request & { frame: PaperFrame; crop: PaperCrop; approvals: PaperApprovals }
@@ -67,6 +70,8 @@ export type PaperReviewState =
   | (Photo & { step: 'review'; confirming: boolean; reports: readonly PaperViewReport[]; preview: string | null; failed: boolean; recheck: Recheck | null; armed: number })
   /** The crop is confirmed. #129 continues from here with the postcard or cutout and its own final confirmation. */
   | (Photo & { step: 'approved'; cropPreview: string; shown: boolean; armed: number; selected: boolean;
+      result: PaperResult | null; resultRevision: number; resultPreview: string | null; sensitivity: CutoutSensitivity;
+      resultIssue: 'empty' | 'failed' | 'excessive' | null;
       recheck: Recheck | null; saving: boolean; failed: false | 'failed' | 'full' | KeptReef })
   | { step: 'ended'; reason: PaperEnd }
 
@@ -89,6 +94,7 @@ export type PaperReviewPort = {
    * preview version that the page and all four edges draw.
    */
   confirmCrop(requestId: string, revision: number, quad: Quad, preview: string): Promise<boolean>
+  selectResult?(requestId: string, revision: number, cropPreview: string, resultRevision: number, sensitivity: CutoutSensitivity | null): Promise<boolean>
 }
 
 export const paperHoldMs = 1500
@@ -121,15 +127,15 @@ export function validQuad(quad: readonly Point[]): quad is Quad {
   return area >= 0.04 && shortest >= 0.08
 }
 
-/** The reef holds a scene this build won't replace (#248): no retry can keep the postcard. */
-/** `refused-reef`: the reef record wouldn't read back with this postcard, so nothing was written (#248, round 12). */
+/** The reef holds a scene this build won't replace, or the new record would fail readback. */
 export type KeptReef = 'newer-reef' | 'unreadable-reef' | 'refused-reef'
-type KeepPostcard = (requestId: string, revision: number, preview: string, isCurrent: () => boolean) => Promise<boolean | 'full' | KeptReef>
+type KeepPaper = (requestId: string, revision: number, preview: string, isCurrent: () => boolean, result: PaperResult) => Promise<boolean | 'full' | KeptReef>
 
 export type PaperReviewDeps = {
   /** Null where there is no native review. */
   port: PaperReviewPort | null
   enabled: boolean
+  cutoutEnabled?: boolean
   onChange: (state: PaperReviewState) => void
   random?: () => number
   holdMs?: number
@@ -157,7 +163,7 @@ export class PaperReviewFlow {
   private questions = 0
   private armings = 0
   private disposed = false
-  private keep?: KeepPostcard
+  private keep?: KeepPaper
 
   constructor(private readonly deps: PaperReviewDeps) {}
 
@@ -323,12 +329,19 @@ export class PaperReviewFlow {
    */
   previewReport(report: PaperViewReport) {
     const state = this.current
-    if (state.step === 'approved' && report.part === 'postcard' && report.requestId === state.requestId && report.revision === state.crop.revision) {
-      const shown = report.state === 'showing' && report.preview === state.cropPreview
-      if (shown !== state.shown) this.set({ ...state, shown, recheck: null, armed: ++this.armings })
+    if (state.step === 'approved') {
+      if (report.part !== state.result || report.requestId !== state.requestId || report.revision !== state.crop.revision
+        || (report.part === 'cutout' && report.resultRevision !== state.resultRevision)) return
+      const preview = report.state === 'showing' && (report.part === 'cutout' || report.preview === state.cropPreview)
+        ? report.preview ?? null : null
+      const issue = report.state === 'empty' || report.state === 'failed' || report.state === 'excessive' ? report.state : preview ? null : state.resultIssue
+      if (preview !== state.resultPreview || issue !== state.resultIssue) {
+        this.set({ ...state, shown: preview !== null, resultPreview: preview, resultIssue: issue, recheck: null, armed: ++this.armings })
+      }
       return
     }
-    if (state.step !== 'review' || report.part === 'postcard' || report.requestId !== state.requestId || report.revision !== state.crop.revision) return
+    if (state.step !== 'review' || report.part === 'postcard' || report.part === 'cutout'
+      || report.requestId !== state.requestId || report.revision !== state.crop.revision) return
     const reports = [...state.reports.filter((other) => other.part !== report.part), report]
     const preview = shownPreview(reports, state.requestId, state.crop.revision)
     // A question asked for another preview (or none) no longer stands.
@@ -343,6 +356,10 @@ export class PaperReviewFlow {
     const state = this.current
     if ((state.step !== 'review' && state.step !== 'approved')
       || (state.step === 'review' ? state.confirming : state.saving)) return
+    if (state.step === 'approved') {
+      this.setPhoto(state, state.crop.revision + 1, state.crop.quad)
+      return
+    }
     this.operation += 1
     this.keep = undefined
     this.set({ ...photoFields(state), step: 'crop', approvals: { crop: null, result: null } })
@@ -398,51 +415,69 @@ export class PaperReviewFlow {
       if (!confirmed) return this.end('failed')
       if (now.preview !== preview) return this.end('failed')
       this.set({ ...photoFields(now), step: 'approved', approvals: { crop: crop.revision, result: null }, cropPreview: preview,
+        result: this.deps.cutoutEnabled ? null : 'postcard', resultRevision: 0, resultPreview: null, sensitivity: 1, resultIssue: null,
         shown: false, armed: ++this.armings, selected: false, recheck: null, saving: false, failed: false })
     }, () => { if (operation === this.operation) this.end('failed') })
   }
 
   /** Changing the reef destination revokes holds, questions and the previous selection. */
-  choosePostcard(keep?: KeepPostcard) {
+  chooseDestination(keep?: KeepPaper) {
     const state = this.current
     if (state.step !== 'approved' || state.saving) return
     this.keep = keep
     this.set({ ...state, selected: Boolean(keep), recheck: null, armed: ++this.armings, failed: false })
   }
 
+  chooseResult(result: PaperResult, sensitivity?: CutoutSensitivity) {
+    const state = this.current
+    const select = this.deps.port?.selectResult
+    if (state.step !== 'approved' || state.saving || !this.deps.cutoutEnabled || !select) return false
+    const level = sensitivity ?? state.sensitivity
+    if (result === state.result && (result === 'postcard' || level === state.sensitivity)) return false
+    const operation = ++this.operation
+    const resultRevision = state.resultRevision + 1
+    this.set({ ...state, result, resultRevision, sensitivity: level, resultPreview: null, shown: false,
+      resultIssue: null, recheck: null, armed: ++this.armings, failed: state.selected ? false : state.failed, approvals: { crop: state.crop.revision, result: null } })
+    void select(state.requestId, state.crop.revision, state.cropPreview, resultRevision, result === 'cutout' ? level : null)
+      .then((accepted) => { if (!accepted && this.operation === operation) this.end('failed') },
+        () => { if (this.operation === operation) this.end('failed') })
+    return true
+  }
+
   confirmResult(gesture: PaperGesture) {
     const state = this.current
-    if (state.step !== 'approved' || !state.selected || !state.shown || state.saving || state.recheck || !this.keep) return false
+    if (state.step !== 'approved' || !state.selected || !state.resultPreview || state.saving || state.recheck || !this.keep) return false
     if (gesture.kind === 'accessibility') {
       const question = createGrownUpQuestion(++this.questions, this.deps.random)
-      this.set({ ...state, recheck: { question, wrong: false, revision: state.crop.revision, preview: state.cropPreview } })
+      this.set({ ...state, recheck: { question, wrong: false, revision: state.crop.revision, preview: state.resultPreview } })
       return true
     }
     if (gesture.kind !== 'hold' || gesture.session !== state.armed || !isDeliberate(gesture, this.deps.holdMs)) return false
-    this.savePostcard()
+    this.saveResult()
     return true
   }
 
   private answerResult(questionId: number, choice: number) {
     const state = this.current
-    if (state.step !== 'approved' || !state.shown || !state.selected || !state.recheck || state.recheck.question.id !== questionId) return
+    if (state.step !== 'approved' || !state.resultPreview || !state.selected || !state.recheck
+      || state.recheck.question.id !== questionId || state.recheck.preview !== state.resultPreview) return
     if (choice !== state.recheck.question.answer) {
       this.set({ ...state, recheck: { ...state.recheck, question: createGrownUpQuestion(++this.questions, this.deps.random), wrong: true } })
       return
     }
-    this.savePostcard()
+    this.saveResult()
   }
 
-  private savePostcard() {
+  private saveResult() {
     const state = this.current
     const keep = this.keep
-    if (state.step !== 'approved' || !keep) return
+    if (state.step !== 'approved' || !keep || !state.result || !state.resultPreview) return
     const operation = ++this.operation
-    const { requestId, crop, cropPreview, armed } = state
+    const { requestId, crop, result, resultPreview, armed } = state
     const isCurrent = () => this.operation === operation && this.current.step === 'approved'
-      && this.current.shown && this.current.armed === armed
-    this.set({ ...state, recheck: null, saving: true, failed: false, approvals: { crop: crop.revision, result: cropPreview } })
-    void keep(requestId, crop.revision, cropPreview, isCurrent).catch(() => false).then((kept) => {
+      && this.current.resultPreview === resultPreview && this.current.armed === armed
+    this.set({ ...state, recheck: null, saving: true, failed: false, approvals: { crop: crop.revision, result: resultPreview } })
+    void keep(requestId, crop.revision, resultPreview, isCurrent, result).catch(() => false).then((kept) => {
       const now = this.current
       if (operation !== this.operation || now.step !== 'approved') return
       if (kept === true) return this.end('done')

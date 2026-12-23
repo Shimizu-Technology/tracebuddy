@@ -10,6 +10,7 @@ final class TraceBuddyPaperReviewCore<Frame: TraceBuddyWipeable> {
   /// Makes the page off the main thread and hands it to the job's ticket, then calls back on the main thread.
   private let crop: (TraceBuddyPaperCropJob<Frame>, @escaping @MainActor () -> Void) -> Void
   private let newID: () -> String
+  private var approvedPostcard: (reference: TraceBuddyPostcardFile.Reference, revision: Int, version: String)?
   /// Every review view redraws from the vault.
   var refresh: @MainActor () -> Void = {}
   /// A request ended without JavaScript asking: replaced, interrupted or backgrounded.
@@ -31,6 +32,38 @@ final class TraceBuddyPaperReviewCore<Frame: TraceBuddyWipeable> {
     vault.postcard(id, revision: revision, version: version)
   }
 
+  func selectResult(_ id: String, revision: Int, cropVersion: String, result: Int, moving: Bool) -> Bool {
+    guard vault.selectResult(id, revision: revision, cropVersion: cropVersion, result: result, moving: moving) else { return false }
+    approvedPostcard = nil
+    refresh()
+    return true
+  }
+
+  func cutoutJob() -> TraceBuddyCutoutJob<Frame>? { vault.cutoutJob() }
+
+  func extracted(_ job: TraceBuddyCutoutJob<Frame>, issue: TraceBuddyCutoutIssue) {
+    if vault.extracted(job, version: newID(), issue: issue) { refresh() }
+  }
+
+  func cutoutPixels(_ id: String, revision: Int, version: String) -> Frame? {
+    vault.cutoutPixels(id, revision: revision, version: version)
+  }
+
+  func resultPixels(_ id: String, revision: Int, version: String, moving: Bool) -> Frame? {
+    moving ? cutoutPixels(id, revision: revision, version: version) : postcard(id, revision: revision, version: version)
+  }
+
+  func approvePostcard(_ reference: TraceBuddyPostcardFile.Reference, revision: Int, version: String) -> Bool {
+    guard resultPixels(reference.id, revision: revision, version: version, moving: reference.kind == .cutout) != nil else { return false }
+    approvedPostcard = (reference, revision, version)
+    return true
+  }
+
+  func canPublishPostcard(_ reference: TraceBuddyPostcardFile.Reference) -> Bool {
+    guard let result = approvedPostcard, result.reference == reference else { return false }
+    return resultPixels(reference.id, revision: result.revision, version: result.version, moving: reference.kind == .cutout) != nil
+  }
+
   /// A new request, or nil while the app isn't active.
   func begin(_ source: TraceBuddyPaperSource) -> String? {
     let (id, ended) = vault.begin(id: newID(), source: source)
@@ -40,6 +73,7 @@ final class TraceBuddyPaperReviewCore<Frame: TraceBuddyWipeable> {
 
   /// Cancel, retake, source change, Finish and failure all end here: the photo and preview are zeroed.
   func end(_ id: String) {
+    if approvedPostcard?.reference.id == id { approvedPostcard = nil }
     if vault.end(id) { refresh() }
   }
 
@@ -75,8 +109,8 @@ final class TraceBuddyPaperReviewCore<Frame: TraceBuddyWipeable> {
   func promptAnswered(_ id: String) -> Bool { vault.promptAnswered(id) }
 
   /// What one view draws and reports now. A page that isn't made yet is started off the main thread.
-  func present(_ viewer: ObjectIdentifier, id: String, part: String, revision: Int, visible: Bool) -> TraceBuddyPaperPresentation<Frame> {
-    let shown = vault.present(viewer, id: id, part: part, revision: revision, visible: visible)
+  func present(_ viewer: ObjectIdentifier, id: String, part: String, revision: Int, result: Int = 0, visible: Bool) -> TraceBuddyPaperPresentation<Frame> {
+    let shown = vault.present(viewer, id: id, part: part, revision: revision, result: result, visible: visible)
     if let job = shown.crop {
       crop(job) { [weak self] in
         guard let self else { return job.ticket.cancel() }

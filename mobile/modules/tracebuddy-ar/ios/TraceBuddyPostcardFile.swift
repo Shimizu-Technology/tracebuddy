@@ -2,9 +2,18 @@ import CryptoKit
 import Foundation
 
 enum TraceBuddyPostcardFile {
+  enum Kind: String, Decodable { case cutout }
+
   struct Reference: Decodable, Equatable {
     let id: String
     let checksum: String
+    let kind: Kind?
+
+    init(id: String, checksum: String, kind: Kind? = nil) {
+      self.id = id
+      self.checksum = checksum
+      self.kind = kind
+    }
 
     var valid: Bool {
       UUID(uuidString: id)?.uuidString == id && checksum.utf8.count == 64
@@ -16,8 +25,8 @@ enum TraceBuddyPostcardFile {
     let reference: Reference
     let png: Data
 
-    init(id: String, png: Data) {
-      self.reference = Reference(id: id, checksum: Self.checksum(png))
+    init(id: String, png: Data, kind: Kind? = nil) {
+      self.reference = Reference(id: id, checksum: Self.checksum(png), kind: kind)
       self.png = png
     }
 
@@ -47,6 +56,7 @@ enum TraceBuddyPostcardFile {
   // cleanup and backup skip it. Files are addressed by validated local IDs.
   static let folder = "tracebuddy-keepsakes/.reef"
   static let sceneVersion = 5
+  static let cutoutSceneVersion = 8
   private static let vectorRemovalVersion = 6
   static let maxPostcardBytes = 10 * 1024 * 1024
   private static let maxSceneBytes = 2 * 1024 * 1024
@@ -61,7 +71,7 @@ enum TraceBuddyPostcardFile {
     let decoder = JSONDecoder()
     let version = try decoder.decode(Version.self, from: record).version
     if (1...3).contains(version) { return [] }
-    guard version == sceneVersion || version == vectorRemovalVersion else { throw missing }
+    guard version == sceneVersion || version == vectorRemovalVersion || version == cutoutSceneVersion else { throw missing }
     let scene = try decoder.decode(Scene.self, from: record)
     let slotRefs = scene.slots.compactMap { $0?.friend?.postcard ?? $0?.postcard }
     guard scene.slots.count == 2 else { throw missing }
@@ -71,6 +81,7 @@ enum TraceBuddyPostcardFile {
     }
     guard let paper = scene.paper, paper.postcards.count == 2 else { throw missing }
     let kept = paper.postcards.compactMap { $0 } + paper.recovery + slotRefs
+    guard version == cutoutSceneVersion || kept.allSatisfy({ $0.kind == nil }) else { throw missing }
     guard kept.allSatisfy(\.valid), Set(kept.map(\.id)).count == kept.count else { throw missing }
     return kept
   }
@@ -81,28 +92,90 @@ enum TraceBuddyPostcardFile {
     return size
   }
 
-  private static func file(_ id: String, in directory: URL) -> URL {
-    directory.appendingPathComponent(id + ".png")
+  private static func file(_ ref: Reference, in directory: URL) -> URL {
+    directory.appendingPathComponent(ref.id + (ref.kind == .cutout ? ".cutout.png" : ".png"))
+  }
+
+  private static func cutoutKindMarker(_ ref: Reference, in directory: URL) -> URL {
+    directory.appendingPathComponent(ref.id + ".cutout-kind")
+  }
+
+  private static func hasCutoutKind(_ ref: Reference, in directory: URL) -> Bool {
+    let legacy = directory.appendingPathComponent(ref.id + "." + ref.checksum + ".cutout-kind")
+    if FileManager.default.fileExists(atPath: legacy.path) { return true }
+    let marker = cutoutKindMarker(ref, in: directory)
+    return (try? size(marker)) == 64 && (try? Data(contentsOf: marker)) == Data(ref.checksum.utf8)
+  }
+
+  /// Kind is added only to the view of the v5 scene sent to JS. The original bytes stay on disk.
+  private static func bridgeScene(_ record: Data, cutouts: Set<String>) throws -> Data {
+    guard var scene = try JSONSerialization.jsonObject(with: record) as? [String: Any],
+          let slots = scene["slots"] as? [Any], var paper = scene["paper"] as? [String: Any],
+          let cards = paper["postcards"] as? [Any], let recovery = paper["recovery"] as? [Any] else { throw missing }
+
+    func paperRef(_ value: Any) -> Any {
+      guard var ref = value as? [String: Any], let id = ref["id"] as? String else { return value }
+      ref["kind"] = cutouts.contains(id) ? Kind.cutout.rawValue : nil
+      return ref
+    }
+    func friendWithRef(_ object: [String: Any]) -> [String: Any] {
+      var friend = object
+      if let card = friend["postcard"] { friend["postcard"] = paperRef(card) }
+      return friend
+    }
+
+    scene["version"] = cutoutSceneVersion
+    scene["slots"] = slots.map { slot -> Any in
+      guard var object = slot as? [String: Any] else { return slot }
+      if let friend = object["friend"] as? [String: Any] {
+        object["friend"] = friendWithRef(friend)
+        return object
+      }
+      return friendWithRef(object)
+    }
+    paper["postcards"] = cards.map(paperRef)
+    paper["recovery"] = recovery.map(paperRef)
+    scene["paper"] = paper
+    return try JSONSerialization.data(withJSONObject: scene, options: [.withoutEscapingSlashes])
   }
 
   private static func load(in directory: URL) throws -> (Data, [Reference]) {
     let url = directory.appendingPathComponent("scene.json")
     guard try size(url) <= maxSceneBytes else { throw missing }
     let record = try Data(contentsOf: url)
-    // The scene owns references even when a PNG is missing. The image reader
-    // handles unavailable bytes without blocking other drawing operations.
-    return (record, try references(record))
+    let refs = try references(record)
+
+    let classified = refs.map { ref in
+      let cutout = Reference(id: ref.id, checksum: ref.checksum, kind: .cutout)
+      if ref.kind == .cutout || hasCutoutKind(ref, in: directory) { return cutout }
+      let path = file(cutout, in: directory).path
+      return FileManager.default.fileExists(atPath: path) && (try? postcardURL(cutout, in: directory)) != nil ? cutout : ref
+    }
+    return (record, classified)
   }
 
   static func read(in directory: URL) throws -> String {
-    let (record, _) = try load(in: directory)
-    guard let value = String(data: record, encoding: .utf8) else { throw missing }
+    let (record, refs) = try load(in: directory)
+    let cutouts = Set(refs.filter { $0.kind == .cutout }.map(\.id))
+    let version = try JSONDecoder().decode(Version.self, from: record).version
+    let bridgeRecord = cutouts.isEmpty || version == cutoutSceneVersion ? record : try bridgeScene(record, cutouts: cutouts)
+    guard let value = String(data: bridgeRecord, encoding: .utf8) else { throw missing }
     return value
+  }
+
+  static func artworkURL(_ ref: Reference, in directory: URL) throws -> URL {
+    guard try load(in: directory).1.contains(ref) else { throw missing }
+    let target = file(ref, in: directory)
+    // Development v8 scenes used the original PNG name. An explicit save can preserve their kind without moving that file.
+    if ref.kind == .cutout && !FileManager.default.fileExists(atPath: target.path) {
+      return try postcardURL(Reference(id: ref.id, checksum: ref.checksum), in: directory)
+    }
+    return try postcardURL(ref, in: directory)
   }
 
   static func postcardURL(_ ref: Reference, in directory: URL) throws -> URL {
     guard ref.valid else { throw missing }
-    let url = file(ref.id, in: directory)
+    let url = file(ref, in: directory)
     guard try size(url) <= maxPostcardBytes,
           Prepared.checksum(try Data(contentsOf: url)) == ref.checksum else { throw missing }
     return url
@@ -116,28 +189,43 @@ enum TraceBuddyPostcardFile {
   static func write(_ record: String, in directory: URL, incoming: Prepared? = nil, carried: String? = nil,
                     verifyBackup: (URL) throws -> Void = requireBackupEligibility,
                     readBack: (URL) throws -> Data = { try Data(contentsOf: $0) },
-                    isCurrent: () -> Bool = { true }) throws -> WriteResult {
+                    isCurrent: () -> Bool = { true },
+                    commit: ((@Sendable () throws -> Void) throws -> Bool)? = nil) throws -> WriteResult {
     let bytes = Data(record.utf8)
     guard bytes.count <= maxSceneBytes else { return .full }
     let refs = try references(bytes)
-    // An edit may carry a missing reference forward, from the scene file or the setting it migrates, but cannot introduce one.
-    if let incoming, !refs.contains(incoming.reference) { throw missing }
+    // New paper scenes are written as the exact, rollback-readable v5 record checked by JS.
+    guard try JSONDecoder().decode(Version.self, from: bytes).version != cutoutSceneVersion else { throw missing }
+    func samePicture(_ lhs: Reference, _ rhs: Reference) -> Bool {
+      lhs.id == rhs.id && lhs.checksum == rhs.checksum
+    }
+    if let incoming, !refs.contains(where: { samePicture($0, incoming.reference) }) { throw missing }
+    let sceneURL = directory.appendingPathComponent("scene.json")
+    let previous = FileManager.default.fileExists(atPath: sceneURL.path) ? try load(in: directory).1 : []
+    var known = previous
+    if let carried {
+      let setting = Data(carried.utf8)
+      guard setting.count <= maxSceneBytes else { throw missing }
+      known.append(contentsOf: try references(setting))
+    }
+    let byID = Dictionary(known.map { ($0.id, $0) }, uniquingKeysWith: { disk, _ in disk })
     var total = incoming?.png.count ?? 0
-    var previous: [Reference]?
-    for ref in refs where ref != incoming?.reference {
-      do {
-        total += try size(file(ref.id, in: directory))
-      } catch {
-        if previous == nil {
-          let sceneURL = directory.appendingPathComponent("scene.json")
-          previous = FileManager.default.fileExists(atPath: sceneURL.path) ? try load(in: directory).1 : []
-          if let carried {
-            let setting = Data(carried.utf8)
-            guard setting.count <= maxSceneBytes else { throw missing }
-            previous?.append(contentsOf: try references(setting))
-          }
-        }
-        guard previous?.contains(ref) == true else { throw error }
+    var kindsToWrite: [Reference] = []
+    for ref in refs {
+      if let incoming, samePicture(ref, incoming.reference) {
+        if incoming.reference.kind == .cutout { kindsToWrite.append(incoming.reference) }
+        continue
+      }
+      let prior = byID[ref.id].flatMap { samePicture($0, ref) ? $0 : nil }
+      let cutout = Reference(id: ref.id, checksum: ref.checksum, kind: .cutout)
+      let hasSidecar = FileManager.default.fileExists(atPath: file(cutout, in: directory).path)
+      // Count owned bytes under both established names, including any development-era PNG that still exists.
+      let ordinary = try? size(file(ref, in: directory))
+      let separate = try? size(file(cutout, in: directory))
+      guard ordinary != nil || prior != nil else { throw missing }
+      total += (ordinary ?? 0) + (separate ?? 0)
+      if prior?.kind == .cutout && !hasSidecar && !hasCutoutKind(cutout, in: directory) {
+        kindsToWrite.append(cutout)
       }
     }
     if incoming != nil, total > maxPostcardBytes { return .full }
@@ -153,10 +241,10 @@ enum TraceBuddyPostcardFile {
     let readyScene = directory.appendingPathComponent("scene." + token + ".ready")
     let scene = directory.appendingPathComponent("scene.json")
     var created: [URL] = []
-    var unpublishedImage: URL?
+    var unpublished: [URL] = []
     defer {
       for url in created { try? removeIfPresent(url) }
-      if let unpublishedImage { try? removeIfPresent(unpublishedImage) }
+      for url in unpublished { try? removeIfPresent(url) }
     }
     // Fails if the name is somehow taken: nothing already here is ever replaced.
     try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
@@ -169,7 +257,7 @@ enum TraceBuddyPostcardFile {
 
     // Exclude the staging directory, not its files. Clearing a file's
     // exclusion can return before macOS clears the on-disk attribute.
-    let target = incoming.map { file($0.reference.id, in: directory) }
+    let target = incoming.map { file($0.reference, in: directory) }
     var hadImage = false
     var stageImage = false
     if let incoming, let target {
@@ -194,13 +282,27 @@ enum TraceBuddyPostcardFile {
     if let target {
       if stageImage {
         try publish(imageStage, to: target)
-        if !hadImage { unpublishedImage = target }
+        if !hadImage { unpublished.append(target) }
       }
       try verifyBackup(target)
     }
-    guard isCurrent() else { return .revoked }
-    try publish(readyScene, to: scene)
-    unpublishedImage = nil
+    for ref in kindsToWrite {
+      if hasCutoutKind(ref, in: directory) { continue }
+      let marker = cutoutKindMarker(ref, in: directory)
+      guard !FileManager.default.fileExists(atPath: marker.path) else { throw CocoaError(.fileWriteFileExists) }
+      let kindStage = staging.appendingPathComponent(marker.lastPathComponent)
+      try Data(ref.checksum.utf8).write(to: kindStage)
+      try publish(kindStage, to: marker)
+      unpublished.append(marker)
+      try verifyBackup(marker)
+    }
+    if let commit {
+      guard try commit({ try publish(readyScene, to: scene) }) else { return .revoked }
+    } else {
+      guard isCurrent() else { return .revoked }
+      try publish(readyScene, to: scene)
+    }
+    unpublished.removeAll()
     return .saved
   }
 
@@ -317,17 +419,22 @@ enum TraceBuddyPostcardFile {
   }
 
   /// The postcard a file name belongs to, or nil (#248). The same rule as postcardFileOwner in reefPostcardRecord.ts:
-  /// `^<UUID>(\.[a-z0-9-]+)*\.png$` over ASCII bytes, where `<UUID>` is upper case as this app writes it.
+  /// Upper-case UUID plus PNG suffixes, or a cutout kind marker with an optional legacy checksum.
   static func owner(of name: String) -> String? {
     let bytes = Array(name.utf8)
-    let suffix = Array(".png".utf8)
-    guard bytes.count >= 36 + suffix.count, Array(bytes.suffix(suffix.count)) == suffix else { return nil }
+    let marker = Array(".cutout-kind".utf8)
+    let isMarker = bytes.suffix(marker.count).elementsEqual(marker)
+    let suffix = isMarker ? marker : Array(".png".utf8)
+    guard bytes.count >= 36 + suffix.count, bytes.suffix(suffix.count).elementsEqual(suffix) else { return nil }
     for (index, byte) in bytes.prefix(36).enumerated() {
       let ok = [8, 13, 18, 23].contains(index) ? byte == 45 : (48...57).contains(byte) || (65...70).contains(byte)
       guard ok else { return nil }
     }
     let middle = bytes[36..<(bytes.count - suffix.count)]
-    if !middle.isEmpty {
+    if isMarker {
+      guard middle.isEmpty || (middle.count == 65 && middle.first == 46
+        && middle.dropFirst().allSatisfy({ (48...57).contains($0) || (97...102).contains($0) })) else { return nil }
+    } else if !middle.isEmpty {
       guard middle.first == 46 else { return nil }
       for segment in middle.dropFirst().split(separator: 46, omittingEmptySubsequences: false) {
         guard !segment.isEmpty, segment.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }) else { return nil }

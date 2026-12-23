@@ -1,5 +1,5 @@
 import type { OperationGuard } from '../../practiceOperations'
-import { emptyReefPaper, postcardSceneVersion, ReefRecordRefusedError, ReefSceneKeptError, releasePostcard } from './reefPostcardRecord'
+import { emptyReefPaper, isPaperSceneVersion, postcardSceneVersion, ReefRecordRefusedError, ReefSceneKeptError, releasePostcard } from './reefPostcardRecord'
 import type { ReefPostcard } from './reefPostcardRecord'
 import { parseScene, referencedPostcards, serializeReefScene } from './reefSceneRecord'
 import type { Scene } from './reefSceneRecord'
@@ -57,13 +57,18 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
    * validator refuses), the scene is damaged, not a failed read: a later try can't fix it (#248). A failed look at the
    * file itself is a real read error, which a later try can.
    */
-  async function readPointedScene() {
+  async function readPointedScene(stored?: string) {
+    const exact = stored ?? (file.existing ? await file.existing() : null)
+    if (exact !== null) {
+      const scene = parseScene(exact, true)
+      if (scene.unreadable) return scene.newer || scene.damaged ? exact : damagedPostcardScene
+    }
     let raw: string | null
     try {
       raw = await file.read()
     } catch (error) {
       if (!file.existing) throw error
-      raw = await file.existing()
+      raw = exact
     }
     if (raw === null) return damagedPostcardScene
     // Read strictly: a record this build can't fully read is damaged, never stripped down to what it can.
@@ -72,9 +77,13 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
   }
 
   /** The scene file as it is on disk, read strictly: undefined when there is none. A failed read throws. */
-  async function readSceneFile() {
+  async function readSceneFile(withKinds = false) {
     const found = file.existing ? await file.existing() : null
-    return found === null ? undefined : parseScene(found, true)
+    if (found === null) return undefined
+    const scene = parseScene(found, true)
+    // Check the raw record before enriching it. Never make an unreadable source writable by re-encoding it.
+    if (!withKinds || scene.unreadable || !referencedPostcards(scene).length) return scene
+    return parseScene(await readPointedScene(found), true)
   }
 
   /**
@@ -110,7 +119,7 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
   async function readSnapshot(): Promise<ReefSceneSnapshot> {
     const setting = await settings.getItem(key)
     if (isFilePointer(setting)) return { record: await readPointedScene(), setting }
-    const onDisk = await readSceneFile()
+    const onDisk = await readSceneFile(true)
     if (!onDisk) return { record: setting, setting }
     if (onDisk.unreadable) return { record: setting, setting, dormant: onDisk.newer ? 'newer' : 'damaged' }
     const scene = parseScene(setting)
@@ -154,7 +163,7 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
       // Drawing recovery reads this before its first write and keeps the library queue through publication.
       let setting = snapshot ? snapshot.setting : await settings.getItem(key)
       if (!isCurrent()) return false
-      const toSetting = !isFilePointer(setting) && JSON.parse(record).version !== postcardSceneVersion
+      const toSetting = !isFilePointer(setting) && !isPaperSceneVersion(JSON.parse(record).version)
       let scene = readsBack(record, !toSetting)
       if (toSetting) {
         // Only the setting changes. A scene file without a pointer stays as it is, so only the setting's own postcards count.
@@ -164,6 +173,14 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
         return true
       }
 
+      function diskRecord(source: string, parsed: Scene) {
+        // Validate both the kind-bearing record and the exact v5 string handed to native.
+        const exact = JSON.parse(source).version === postcardSceneVersion || !parsed.paper ? source
+          : serializeReefScene(parsed.slots, parsed.paper, true)
+        strictly(exact)
+        return exact
+      }
+      let written = diskRecord(record, scene)
       const removing = scene.slots.some((friend) => friend?.removing)
       async function pointTo(pointer: string) {
         if (setting === pointer) return
@@ -174,7 +191,7 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
       if (!isFilePointer(setting)) {
         // A restore can bring back a newer or damaged scene file without its pointer (#248). It is never replaced. A read
         // that fails throws, which a later try can fix. Clear all may have started while it ran.
-        const onDisk = await readSceneFile()
+        const onDisk = await readSceneFile(true)
         if (!isCurrent()) return false
         if (onDisk?.unreadable) {
           if (request) throw new ReefSceneKeptError(Boolean(onDisk.newer))
@@ -190,7 +207,9 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
           scene = adopted(scene, carried)
           // Its slots passed the gate above, and the postcards it adds come from a file read strictly that this record
           // doesn't name, so only its length can grow, which serializeReefScene refuses first.
-          record = serializeReefScene(scene.slots, scene.paper)
+          const adoptedRecord = serializeReefScene(scene.slots, scene.paper)
+          scene = strictly(adoptedRecord)
+          written = diskRecord(adoptedRecord, scene)
         }
         if (!covers(scene, namedIn(before), dropping)) return false
         // The first record is the reef as it was, every postcard it names included, so an interruption before the second
@@ -201,7 +220,8 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
         // which is never migrated), so no postcard is dropped or changed.
         // Its snapshots are written as stored (round 12), and the record is checked as the strict reader will read it before
         // native sees it. Native reads it back under its own name before it replaces scene.json; landed() reads it again.
-        const legacy = serializeReefScene(prior.slots, before.paper ?? emptyReefPaper)
+        const legacyForRead = serializeReefScene(prior.slots, before.paper ?? emptyReefPaper)
+        const legacy = diskRecord(legacyForRead, strictly(legacyForRead))
         if (!covers(strictly(legacy), namedIn(before), null)) return false
         if (!await file.write(legacy, null, setting) || !isCurrent()) return false
         // Only a first record read back from disk, naming everything the reef names now, takes the pointer (round 10).
@@ -215,8 +235,8 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
         // Older builds refuse this setting without opening the file during drawing operations.
         if (removing) await pointTo(postcardRemovalPointer)
       }
-      if (!isCurrent() || !await file.write(record, request)) return false
-      // On failure, leave the fence in place. The next read can clear it from the committed scene.
+      if (!isCurrent() || !await file.write(written, request)) return false
+      // On failure, leave the fence in place. The next save can clear it from the committed scene.
       if (setting === postcardRemovalPointer && !removing && !scene.unreadable) {
         await pointTo(postcardScenePointer).catch(() => undefined)
       }

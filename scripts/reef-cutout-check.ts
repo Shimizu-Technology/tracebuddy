@@ -1,0 +1,306 @@
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+
+import * as postcard from '../mobile/src/data/reefPostcardRecord.ts'
+import * as record from '../mobile/src/data/reefSceneRecord.ts'
+import { createReefScenePersistence, postcardScenePointer } from '../mobile/src/data/reefScenePersistence.ts'
+import * as snapshot from '../mobile/src/data/reefSnapshot.ts'
+import * as keys from '../mobile/src/data/storageKeys.ts'
+import { previewParts, readImageFrame, readViewState } from '../mobile/src/features/reef/paperReviewContract.ts'
+import { PaperReviewFlow, paperHoldMs } from '../mobile/src/features/reef/paperReviewModel.ts'
+import type { PaperReviewPort } from '../mobile/src/features/reef/paperReviewModel.ts'
+import { effectiveEnv, platforms, profileChain, readBuilds } from './eas-profiles.ts'
+import { loadHookModule } from './paper-hook-harness.ts'
+
+const id = 'AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA'
+const page = 'BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB'
+const firstCutout = 'CCCCCCCC-CCCC-CCCC-CCCC-CCCCCCCCCCCC'
+const secondCutout = 'DDDDDDDD-DDDD-DDDD-DDDD-DDDDDDDDDDDD'
+const hold = { kind: 'hold', heldMs: paperHoldMs } as const
+const activate = { kind: 'accessibility' } as const
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve))
+const title = (name: string) => console.log(`PASS: ${name}`)
+
+{
+  const frame = { requestId: id, x: 0, y: 0, width: 320, height: 400 }
+  const result = { requestId: id, revision: 1, part: 'cutout', resultRevision: 1, state: 'showing', preview: firstCutout }
+  assert.deepEqual(readImageFrame({ ...frame, target: 47 }), frame, 'Fabric view tag does not block crop handles')
+  assert.deepEqual(readViewState({ ...result, target: 48 }), result, 'Fabric view tag does not block result approval')
+  assert.equal(readImageFrame({ ...frame, target: 'file:///tmp/photo.png' }), null)
+  assert.equal(readViewState({ ...result, target: 48, pixels: 'untrusted' }), null)
+  title('Fabric metadata is accepted without widening the native data contract')
+}
+
+async function approved(cutoutEnabled = true) {
+  const selections: unknown[][] = []
+  const ended: string[] = []
+  const port: PaperReviewPort = {
+    begin: async () => id,
+    capture: async () => ({ requestId: id, width: 220, height: 166 }),
+    end: (request) => { ended.push(request) },
+    requestAccess: async () => 'granted',
+    setCrop: async () => true,
+    confirmCrop: async () => true,
+    selectResult: async (...args) => { selections.push(args); return true },
+  }
+  const flow = new PaperReviewFlow({ port, enabled: true, cutoutEnabled, onChange() {} })
+  function answerEntry() {
+    const state = flow.state
+    assert.ok(state.step === 'check')
+    flow.answer(state.question.id, state.question.answer)
+  }
+  assert.equal(flow.open(hold, 'synthetic'), true)
+  answerEntry()
+  await tick()
+  assert.equal(flow.chooseResult('cutout'), false, 'camera cannot trigger extraction')
+  flow.capture()
+  await tick()
+  flow.checkPage()
+  assert.equal(flow.chooseResult('cutout'), false, 'unconfirmed checks cannot trigger extraction')
+  for (const part of previewParts) flow.previewReport({ requestId: id, part, revision: 1, state: 'showing', preview: page })
+  assert.ok(flow.state.step === 'review')
+  assert.equal(flow.confirmCrop({ ...hold, session: flow.state.armed }), true)
+  await tick()
+  assert.ok(flow.state.step === 'approved')
+  return { flow, selections, ended }
+}
+
+{
+  const { flow, selections, ended } = await approved()
+  const shown = (resultRevision: number, preview: string) => {
+    const report = readViewState({ requestId: id, revision: 1, part: 'cutout', resultRevision, state: 'showing', preview })
+    assert.ok(report)
+    flow.previewReport(report)
+  }
+  let saved: unknown
+  flow.chooseDestination(async (requestId, revision, preview, current, kind) => {
+    saved = { requestId, revision, preview, current: current(), kind }
+    return true
+  })
+  assert.equal(flow.confirmResult(activate), false, 'no result is chosen automatically')
+  assert.equal(flow.chooseResult('cutout'), true)
+  assert.deepEqual(selections[0], [id, 1, page, 1, 1])
+  assert.equal(flow.confirmResult(activate), false, 'a pending preview cannot be accepted')
+  shown(1, firstCutout)
+  assert.ok(flow.state.step === 'approved')
+  const staleHold = { ...hold, session: flow.state.armed }
+  assert.equal(flow.confirmResult({ kind: 'tap' }), false)
+  assert.equal(flow.confirmResult(activate), true)
+  assert.ok(flow.state.recheck)
+  const staleQuestion = flow.state.recheck.question
+  assert.equal(flow.chooseResult('cutout', 2), true)
+  assert.deepEqual(selections[1], [id, 1, page, 2, 2])
+  shown(1, firstCutout)
+  flow.answerRecheck(staleQuestion.id, staleQuestion.answer)
+  assert.equal(flow.confirmResult(staleHold), false)
+  assert.equal(flow.confirmResult(activate), false, 'late preview did not arm the new result')
+  const excessive = readViewState({ requestId: id, revision: 1, part: 'cutout', resultRevision: 2, state: 'excessive' })
+  assert.ok(excessive)
+  flow.previewReport(excessive)
+  assert.equal(flow.state.resultIssue, 'excessive')
+  assert.equal(flow.confirmResult(activate), false)
+  assert.equal(readViewState({ requestId: id, revision: 1, part: 'page', state: 'excessive' }), null)
+  const empty = readViewState({ requestId: id, revision: 1, part: 'cutout', resultRevision: 2, state: 'empty' })
+  assert.ok(empty)
+  flow.previewReport(empty)
+  assert.equal(flow.state.resultIssue, 'empty')
+  shown(2, secondCutout)
+  assert.equal(flow.confirmResult(staleHold), false, 'an old hold cannot accept a new preview')
+  assert.equal(flow.confirmResult(activate), true)
+  const fresh = flow.state.recheck!.question
+  flow.answerRecheck(fresh.id, fresh.answer)
+  await tick()
+  assert.deepEqual(saved, { requestId: id, revision: 1, preview: secondCutout, current: true, kind: 'cutout' })
+  assert.deepEqual(flow.state, { step: 'ended', reason: 'done' })
+  assert.deepEqual(ended, [id])
+  title('approved crop, stale preview and old confirmation checks')
+}
+
+{
+  const { flow, selections, ended } = await approved()
+  let finalWrites = 0
+  flow.chooseDestination(async () => { finalWrites += 1; return true })
+  flow.chooseResult('cutout')
+  flow.previewReport({ requestId: id, revision: 1, part: 'cutout', resultRevision: 1, state: 'showing', preview: firstCutout })
+  assert.ok(flow.state.step === 'approved')
+  const cutoutHold = { ...hold, session: flow.state.armed }
+  flow.chooseResult('postcard')
+  assert.deepEqual(selections.at(-1), [id, 1, page, 2, null])
+  assert.equal(flow.confirmResult(cutoutHold), false)
+  flow.previewReport({ requestId: id, revision: 1, part: 'postcard', state: 'showing', preview: page })
+  assert.equal(flow.confirmResult(cutoutHold), false, 'still needs its own approval')
+  flow.cancel()
+  assert.deepEqual(ended, [id])
+  flow.previewReport({ requestId: id, revision: 1, part: 'postcard', state: 'showing', preview: page })
+  assert.equal(flow.confirmResult(activate), false)
+  assert.equal(finalWrites, 0)
+
+  const disabled = await approved(false)
+  assert.equal(disabled.flow.chooseResult('cutout'), false)
+  assert.deepEqual(disabled.selections, [])
+  title('separate postcard approval, cancel, and cutout-disabled flow')
+}
+
+{
+  const { flow } = await approved()
+  flow.chooseDestination(async () => 'full')
+  flow.chooseResult('postcard')
+  flow.previewReport({ requestId: id, revision: 1, part: 'postcard', state: 'showing', preview: page })
+  assert.ok(flow.state.step === 'approved')
+  assert.equal(flow.confirmResult({ ...hold, session: flow.state.armed }), true)
+  await tick()
+  assert.equal(flow.state.failed, 'full')
+  assert.equal(flow.state.selected, false)
+  flow.chooseResult('cutout')
+  assert.equal(flow.state.failed, 'full', 'switching formats must leave the retry available')
+  flow.chooseResult('cutout', 2)
+  assert.equal(flow.state.failed, 'full', 'detail changes must also leave the retry available')
+  flow.chooseDestination(async () => true)
+  assert.equal(flow.state.failed, false)
+  flow.previewReport({ requestId: id, revision: 1, part: 'cutout', state: 'showing', resultRevision: 3, preview: secondCutout })
+  assert.equal(flow.confirmResult({ ...hold, session: flow.state.armed }), true)
+  await tick()
+  assert.deepEqual(flow.state, { step: 'ended', reason: 'done' })
+  title('storage-full retry survives a result switch and saves without confirming the corners again')
+}
+
+{
+  for (const [os, reef, paper, cutout, allowed] of [
+    ['ios', '1', '1', '1', true],
+    ['ios', '1', '0', '1', false],
+    ['ios', '0', '1', '1', false],
+    ['ios', '1', '1', '0', false],
+    ['web', '1', '1', '1', false],
+  ] as const) {
+    const kit = loadHookModule<typeof import('../mobile/src/devKit')>('mobile/src/devKit.ts',
+      { 'react-native': { Platform: { OS: os } } }, {
+        __DEV__: false,
+        process: { env: { EXPO_PUBLIC_REEF: reef, EXPO_PUBLIC_REEF_PAPER: paper, EXPO_PUBLIC_REEF_CUTOUT: cutout } },
+      })
+    assert.equal(kit.reefCutoutEnabled, allowed, `flag combination ${[os, reef, paper, cutout]}`)
+  }
+  const builds = readBuilds()
+  assert.equal(builds.production.env?.EXPO_PUBLIC_REEF_CUTOUT, '0')
+  assert.ok(builds['family-test'])
+  for (const name of Object.keys(builds)) {
+    if (!profileChain(builds, name).includes('production')) continue
+    for (const platform of platforms) assert.equal(effectiveEnv(builds, name, platform).EXPO_PUBLIC_REEF_CUTOUT, '0', `${name} (${platform})`)
+  }
+  const review = readFileSync('mobile/src/features/reef/PaperReviewScreen.tsx', 'utf8')
+  const art = readFileSync('mobile/src/features/reef/PostcardArtwork.tsx', 'utf8')
+  assert.match(review, /cutoutAvailable = Boolean\(reefCutoutEnabled && paperReviewModule\?\.selectPaperResult/)
+  assert.match(art, /kind === 'cutout' && !reefCutoutEnabled/, 'the cutout flag controls lookup')
+  assert.match(art, /if \(blocked\) return[\s\S]+?api\?\.readCutoutURL/, 'blocked artwork never reaches native')
+  title('flag dependencies and effective release profiles')
+}
+
+const cutout = { id, checksum: 'c'.repeat(64), kind: 'cutout' } as const
+const plain = { id: page, checksum: 'a'.repeat(64) }
+const broken = { ...cutout, kind: 'rawCameraPhoto' }
+const sceneWith = (card: postcard.ReefPostcard) => record.serializeReefScene(record.emptySlots, { postcards: [card, null], recovery: [] })
+
+{
+  assert.deepEqual(postcard.readPostcard(cutout), cutout)
+  assert.throws(() => postcard.readPostcard(broken))
+  assert.throws(() => postcard.readPostcard({ ...cutout, uri: 'file:///private/photo.jpg' }))
+  assert.equal(JSON.parse(sceneWith(cutout)).version, 8)
+  assert.equal(JSON.parse(sceneWith(plain)).version, 5)
+  assert.deepEqual(record.parseScene(sceneWith(cutout)).paper?.postcards, [cutout, null])
+  assert.equal(record.parseScene(sceneWith(cutout).replace('"version":8', '"version":5')).unreadable, true)
+  assert.equal(record.parseScene(sceneWith(cutout).replace('cutout', broken.kind)).unreadable, true)
+  assert.equal(record.parseScene(sceneWith(cutout).replace('"version":8', '"version":99')).newer, true)
+  assert.equal(record.isDamagedLegacyReef(sceneWith(cutout)), false)
+  title('versioned cutout references and unknown records fail closed')
+}
+
+{
+  let setting: string | null = null
+  let stored: string | null = null
+  const publications: (string | null)[] = []
+  const settings = {
+    getItem: async () => setting,
+    setItem: async (_key: string, value: string) => { setting = value },
+  }
+  const file = {
+    existing: async () => stored,
+    read: async () => {
+      const scene = record.parseScene(stored, true)
+      const attach = (ref: postcard.ReefPostcard | null) => ref?.id === id ? cutout : ref
+      if (!scene.paper) return stored ?? ''
+      const [first, second] = scene.paper.postcards
+      return record.serializeReefScene(scene.slots, { postcards: [attach(first), attach(second)],
+        recovery: scene.paper.recovery.map((ref) => attach(ref) ?? ref) })
+    },
+    write: async (value: string, request: string | null) => {
+      assert.equal(record.parseScene(value, true).unreadable, undefined)
+      assert.equal(JSON.parse(value).version, 5, 'native receives rollback-readable v5 bytes')
+      stored = value
+      publications.push(request)
+      return true
+    },
+  }
+  const storage = createReefScenePersistence(settings, keys.reefSceneKey, file)
+  const reef = loadHookModule<typeof import('../mobile/src/data/reefScene')>('mobile/src/data/reefScene.ts', {
+    './nativeStorage': {
+      previousWorkStorage: { queuePreviousWorkWrite: <T>(fn: () => Promise<T>) => fn() },
+      readStoredReef: storage.readSnapshot,
+      readStoredReefInQueue: storage.readSnapshot,
+      writeLocalSettingInQueue: (_key: string, value: string, current: () => boolean, request: string, dropping: string) =>
+        storage.write(value, current, request, undefined, dropping),
+      removePostcardFilesInQueue: async () => true,
+    },
+    './previousWork': {},
+    './reefSceneRecord': record,
+    './reefPostcardRecord': postcard,
+    './reefSnapshot': snapshot,
+    './storageKeys': keys,
+  })
+  const current = () => true
+  const read = reef.readReefScene
+  assert.equal(await reef.changeReefPostcard(await read(), 0, { kind: 'keep', postcard: cutout }, current), true)
+  assert.equal(setting, postcardScenePointer)
+  assert.deepEqual(publications, [null, id])
+  assert.deepEqual((await read()).paper?.postcards, [cutout, null])
+
+  assert.equal(await reef.changeReefPostcard(await read(), 0, { kind: 'remove', id }, current), true)
+  assert.deepEqual((await read()).paper?.recovery, [cutout])
+  assert.deepEqual((await read()).paper?.postcards, [null, null])
+  assert.equal(await reef.changeReefPostcard(await read(), 1, { kind: 'restore', id }, current), true)
+  assert.deepEqual((await read()).paper?.recovery, [])
+  assert.deepEqual((await read()).paper?.postcards, [null, cutout])
+  assert.equal(await reef.changeReefPostcard(await read(), 1, { kind: 'remove', id }, current), true)
+  const beforeErase = await read()
+  assert.equal(await reef.changeReefPostcard(beforeErase, 0, { kind: 'erase', id }, () => false), false)
+  assert.deepEqual((await read()).paper?.recovery, [cutout])
+  assert.equal(await reef.changeReefPostcard(beforeErase, 0, { kind: 'erase', id }, current), true)
+  assert.deepEqual((await read()).paper?.recovery, [])
+  assert.equal(JSON.parse(stored ?? "").version, 5)
+  title('cutout removal, restore, permanent removal, and bridge version after erasure')
+}
+
+{
+  let setting = postcardScenePointer
+  const prior = record.serializeReefScene(record.emptySlots, { postcards: [cutout, null], recovery: [] }, true)
+  const writes: string[] = []
+  const storage = createReefScenePersistence({
+    getItem: async () => setting,
+    setItem: async (_key, value) => { setting = value; writes.push(value) },
+  }, keys.reefSceneKey, {
+    existing: async () => prior,
+    read: async () => sceneWith(cutout),
+    write: async (value) => { writes.push(value); return true },
+  })
+  const invalid = sceneWith(cutout).replace('"kind":"cutout"', '"kind":"cutout","uri":"file:///original.jpg"')
+  await assert.rejects(storage.write(invalid), { name: 'ReefRecordRefusedError' })
+  const invalidRaw = sceneWith(cutout).replace('"version":8', '"version":5')
+  const unsafe = createReefScenePersistence({ getItem: async () => postcardScenePointer, setItem: async () => {} }, keys.reefSceneKey, {
+    existing: async () => invalidRaw,
+    read: async () => sceneWith(cutout),
+    write: async () => true,
+  })
+  assert.ok(record.parseScene(await unsafe.read()).damaged, 'a valid enriched read cannot hide a malformed disk record')
+  await assert.rejects(storage.write(sceneWith(cutout).padEnd(record.maxPostcardSceneLength + 1)), { name: 'ReefRecordRefusedError' })
+  assert.equal(await storage.write(sceneWith(plain)), false, 'no write can drop a named cutout')
+  assert.deepEqual(writes, [], 'the exact-readback and containment refusals happen before any write')
+  title('invalid and oversized kind-bearing records and lost cutout references fail before publication')
+}

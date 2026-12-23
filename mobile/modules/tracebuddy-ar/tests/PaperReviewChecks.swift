@@ -688,7 +688,7 @@ struct PaperReviewChecks {
           let drawn = (place.contents.width * page.width) / (place.contents.height * page.height)
           expect(abs(place.frame.width / place.frame.height - drawn) < drawn * 1e-6, "\(part) of \(page) in \(view.size) keeps its proportions")
           expect(view.insetBy(dx: -0.01, dy: -0.01).contains(place.frame), "\(part) of \(page) stays in \(view.size)")
-          expect(place.contents.width <= 1 && place.contents.height <= 1 && (part == .page || part == .postcard || min(place.contents.width, place.contents.height) <= 0.5),
+          expect(place.contents.width <= 1 && place.contents.height <= 1 && (part == .page || part == .postcard || part == .cutout || min(place.contents.width, place.contents.height) <= 0.5),
                  "\(part) of \(page) shows at most half the page")
         }
       }

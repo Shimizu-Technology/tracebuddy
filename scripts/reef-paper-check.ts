@@ -244,7 +244,7 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
   const devKit = read('mobile/src/devKit.ts')
   assert.match(devKit, /export const reefPaperEnabled = reefEnabled && process\.env\.EXPO_PUBLIC_REEF_PAPER === '1'/)
   const route = read('mobile/app/reef-paper.tsx')
-  assert.match(route, /reefPaperEnabled \? <PaperReviewScreen \/> : <Redirect href="\/" \/>/, 'the address leads Home without the flag')
+  assert.match(route, /reefPaperEnabled \? <SafeAreaProvider><PaperReviewScreen \/><\/SafeAreaProvider> : <Redirect href="\/" \/>/, 'the address leads Home without the flag')
   const layout = read('mobile/app/_layout.tsx')
   assert.match(layout, /<Stack\.Protected guard=\{traceBuddy2Enabled && reefPaperEnabled\}>\s*<Stack\.Screen name="reef-paper"/)
   const reef = read('mobile/src/features/reef/ReefScreen.tsx')
@@ -322,7 +322,7 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
 {
   const { flow, port } = setup()
   await toApproved(flow)
-  flow.choosePostcard(async () => true)
+  flow.chooseDestination(async () => true)
   showPostcard(flow)
   const beforeMove = holdOn(flow)
   assert.ok(flow.confirmResult(voiceOver))
@@ -473,7 +473,7 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
   await toApproved(flow)
   const id = flow.requestId!
   let keeps = 0
-  flow.choosePostcard(async (request, revision, preview, isCurrent) => {
+  flow.chooseDestination(async (request, revision, preview, isCurrent) => {
     assert.equal(request, id)
     assert.equal(revision, 1)
     assert.ok(preview)
@@ -486,7 +486,7 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
   assert.equal(flow.confirmResult(holdOn(flow)), false, 'a changed still cannot be kept')
   showPostcard(flow)
   const beforeSwap = holdOn(flow)
-  flow.choosePostcard(async () => { keeps += 1; return true })
+  flow.chooseDestination(async () => { keeps += 1; return true })
   assert.equal(flow.confirmResult(beforeSwap), false, 'a hold cannot survive a destination change')
   assert.equal(flow.confirmResult(tap), false)
   assert.ok(flow.confirmResult(voiceOver))
@@ -517,7 +517,7 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
   await settle()
   const write = deferred()
   let kept = false
-  flow.choosePostcard(async (_id, _revision, _preview, current) => {
+  flow.chooseDestination(async (_id, _revision, _preview, current) => {
     await write.promise
     kept = current()
     return kept
@@ -782,11 +782,14 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
 
 // 3h. The screen itself, in the hook harness with fake native views: copy, the reports reaching the flow, the hold
 //     waking and sleeping with them, and the VoiceOver question in place of the hold.
-for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280], [1366, 1024], [1024, 1366], [1180, 820]]) {
+const reviewSizes = [[390, 844], [844, 390], [1280, 1600], [1280, 800], [1600, 1280],
+  [1366, 1024], [1024, 1366], [1180, 820]] as const
+const reviewCases = reviewSizes.flatMap(([width, height]) => [false, true].map((moving) => ({ width, height, moving })))
+for (const { width, height, moving } of reviewCases) {
   type Element = { type: unknown; props: Record<string, unknown> & { children?: unknown } }
   const runtime = createHookRuntime()
   const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
-  const port = new SyntheticPort()
+  const port = Object.assign(new SyntheticPort(), { selectResult: async () => true })
   const model = await import('../mobile/src/features/reef/paperReviewModel.ts')
   let kept = 0
   const noop = () => undefined
@@ -810,7 +813,11 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
     'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }) },
     '../../../modules/tracebuddy-ar/src/TraceBuddyCameraView': { __esModule: true, default: 'CameraView' },
     '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { TraceBuddyPaperReviewView: 'PaperReviewView',
-      paperReviewModule: { encodePostcard: async (id: string) => ({ id, checksum: 'a'.repeat(64) }) } },
+      paperReviewModule: {
+        encodePostcard: async (id: string) => ({ id, checksum: 'a'.repeat(64) }),
+        encodeCutout: async (id: string) => ({ id, checksum: 'a'.repeat(64), kind: 'cutout' }),
+        selectPaperResult: noop, readCutoutURL: noop,
+      } },
     '../../data/reefPostcardRecord': postcardRecord,
     '../../data/localClearAdmission': { currentLocalWork: () => () => true, onLocalClear: () => () => undefined },
     // #248 round 6: at 1600 the reef reads back damaged through its pointer. Round 10 (I3): at 1366 and 1024 the setting reads,
@@ -821,6 +828,7 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
       keptReef, postcardsLocked, openPostcardSlot: () => 0, postcardSlotForSource: () => undefined,
       changeReefPostcard: async (_expected, _slot, _action, current) => {
         if (width === 390) throw new postcardRecord.PostcardSpaceError()
+        if (width === 844 && moving) throw new Error('could not publish staged cutout')
         // #248 round 5: the reef holds a scene from a newer TraceBuddy, which no retry can change.
         if (width === 1280) throw new postcardRecord.ReefSceneKeptError(true)
         // #248 round 12: a record the gate refuses before anything is written. Trying again would build the same record.
@@ -829,7 +837,7 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
       } },
     './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' },
     './usePostcardSource': { usePostcardSource: () => ({ load: noop, cancel: noop }) },
-    '../../devKit': { reefPaperEnabled: true },
+    '../../devKit': { reefPaperEnabled: true, reefCutoutEnabled: moving },
     '../../ui/Button': { Button: 'Button' }, '../../ui/icons': { CheckIcon: 'CheckIcon', LockIcon: 'LockIcon' },
     '../../ui/PageHeader': { PageHeader: 'PageHeader' }, '../../ui/Text': { Text: 'Text' },
     '../../ui/theme': { theme: { space: { sm: 8, md: 12, lg: 16, xl: 24 }, target: { child: 64 }, colors: {}, layout: { stackedHeaderFontScale: 2 } } },
@@ -876,7 +884,11 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
   function report(tree: Element, state: contract.PaperViewState, parts?: readonly string[], preview?: string) {
     for (const view of views(tree)) {
       if (parts && !parts.includes(String(view.props.part))) continue
-      const event = { requestId: view.props.requestId, part: view.props.part, revision: view.props.revision, state, ...(state === 'showing' ? { preview } : {}) }
+      const event = {
+        target: 47, requestId: view.props.requestId, part: view.props.part, revision: view.props.revision, state,
+        ...(view.props.part === 'cutout' ? { resultRevision: view.props.resultRevision } : {}),
+        ...(state === 'showing' ? { preview } : {}),
+      }
       ;(view.props.onReviewState as (event: { nativeEvent: unknown }) => void)({ nativeEvent: event })
     }
   }
@@ -969,26 +981,55 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
   assert.match(text(tree), /Page checked/, 'the right answer confirms')
   assert.equal(port.current?.confirmed, 1)
   assert.ok(find(tree, 'ScrollView').length === 1)
-  assert.equal(find(tree, 'PaperReviewView').some((view) => view.props.part === 'postcard'), true)
+  const finalPart = moving ? 'cutout' : 'postcard'
+  if (moving) {
+    press(tree, 'Bring it to life')
+    tree = render()
+    report(tree, 'excessive', ['cutout'])
+    tree = render()
+    assert.match(text(tree), /Too much of the page was picked up.*Less detail or move the corners/)
+    report(tree, 'empty', ['cutout'])
+    tree = render()
+    assert.match(text(tree), /No clear drawing appeared/)
+    assert.equal(find(tree, 'Button', 'Use a still postcard').length, 1)
+    assert.equal(find(tree, 'Button', 'Retake').length, 1)
+    press(tree, 'More detail')
+    tree = render()
+    const frame = all(tree).find(({ props }) => props.accessibilityLabel === 'Cutout preview')!
+    assert.ok((frame.props.style as { width?: number }[]).some((style) => style?.width && style.width <= width))
+    assert.equal(find(tree, 'PageHeader')[0]?.props.stacked, true)
+  }
+  assert.equal(find(tree, 'PaperReviewView').some((view) => view.props.part === finalPart), true)
   await settle()
   tree = render()
-  const finish = () => find(tree, 'PaperHold', 'Keep this postcard')[0]!
+  const finish = () => find(tree, 'PaperHold', moving ? 'Let it swim' : 'Keep this postcard')[0]!
   assert.equal(finish().props.disabled, true)
-  report(tree, 'showing', ['postcard'], preview)
+  report(tree, 'showing', [finalPart], preview)
   await settle()
   tree = render()
   assert.equal(finish().props.disabled, false)
   ;(finish().props.onGesture as (gesture: PaperGesture) => void)(voiceOver)
   tree = render()
-  assert.match(text(tree), /Answer to keep this postcard/)
+  assert.match(text(tree), moving ? /Answer to keep this cutout/ : /Answer to keep this postcard/)
   await answer(tree, false)
   assert.equal(kept, 0)
   await answer(render())
   await settle()
   if (width === 390) {
     assert.equal(kept, 0, 'a full store did not publish the postcard')
-    assert.match(text(render()), /Postcard space is full.*Recently Deleted/, 'the grown-up gets a way to make room')
+    assert.match(text(render()), moving ? /Cutout space is full.*Recently Deleted/ : /Postcard space is full.*Recently Deleted/, 'the grown-up gets a way to make room')
     assert.ok(port.current, 'full storage keeps the current review available')
+    if (moving) {
+      press(render(), 'Use a still postcard')
+      assert.equal(find(render(), 'Button', 'Try again').length, 1, 'switching formats leaves the storage retry visible')
+    }
+  } else if (width === 844 && moving) {
+    assert.equal(kept, 0, 'the rename failure kept nothing')
+    assert.ok(port.current, 'a current capture survives a non-quota cutout save failure')
+    assert.equal(find(render(), 'Button', 'Try again').length, 1)
+    press(render(), 'Use a still postcard')
+    assert.ok(port.current, 'a still can use the same approved capture')
+    assert.equal(find(render(), 'Button', 'Try again').length, 1)
   } else if (width === 1180) {
     const refused = render()
     assert.equal(kept, 0, 'a refused record kept nothing')
@@ -1012,7 +1053,7 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
     assert.equal(port.current, null, 'keeping ends the request')
   }
   runtime.unmount()
-  title('the screen hands every part’s report to the flow, keeps the hold asleep until all five agree, and asks VoiceOver users the question')
+  title(`${finalPart} screen at ${width} × ${height}, large text, and VoiceOver confirmation`)
 }
 
 // 3i. The port hands native code the preview version and revision, not the request ID in their place.
@@ -1342,8 +1383,8 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
   // The Swift side: the paper files never write a file, use a cache, the photo library or an image view, and every
   // payload is built by TraceBuddyPaperBridge (tests/PaperReviewChecks.swift checks those payloads natively).
   const ios = 'mobile/modules/tracebuddy-ar/ios/'
-  const paperFiles = readdirSync(new URL(`../${ios}`, import.meta.url)).filter((name) => /^TraceBuddyPaper.*\.swift$/.test(name))
-  assert.deepEqual(paperFiles.sort(), ['TraceBuddyPaperLayout.swift', 'TraceBuddyPaperPixels.swift', 'TraceBuddyPaperRequestLedger.swift', 'TraceBuddyPaperReviewCore.swift',
+  const paperFiles = readdirSync(new URL(`../${ios}`, import.meta.url)).filter((name) => /^TraceBuddy(Paper.*|CutoutPixels)\.swift$/.test(name))
+  assert.deepEqual(paperFiles.sort(), ['TraceBuddyCutoutPixels.swift', 'TraceBuddyPaperLayout.swift', 'TraceBuddyPaperPixels.swift', 'TraceBuddyPaperRequestLedger.swift', 'TraceBuddyPaperReviewCore.swift',
     'TraceBuddyPaperReviewModule.swift', 'TraceBuddyPaperReviewStore.swift', 'TraceBuddyPaperReviewView.swift'])
   // Memory about to be freed or handed back is zeroed with memset_s, which the optimiser keeps (Codex review 2, 6).
   for (const name of paperFiles) assert.doesNotMatch(read(ios + name), /\bmemset\(|\bbzero\(/, `${name}: no plain memset`)
@@ -1352,11 +1393,11 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
     const implementation = read(ios + name)
     // One existing local photo can be read, and only a drawn, crop-confirmed postcard can be encoded.
     const reviewOnly = implementation.replace('URL(string: uri)', '')
-      .replace('try TraceBuddyPostcardFile.postcardURL(reference, in: TraceBuddyPostcardFile.directory()).absoluteString', '')
+      .replaceAll('try TraceBuddyPostcardFile.artworkURL(reference, in: TraceBuddyPostcardFile.directory()).absoluteString', '')
     assert.doesNotMatch(reviewOnly, forbidden, name)
   }
   const module = read(`${ios}TraceBuddyPaperReviewModule.swift`)
-  for (const name of ['encodePostcard', 'readPostcardScene', 'readPostcardURL', 'writePostcardScene', 'removeReefFiles']) {
+  for (const name of ['encodePostcard', 'encodeCutout', 'readPostcardScene', 'readPostcardURL', 'readCutoutURL', 'writePostcardScene', 'removeReefFiles']) {
     const block = module.slice(module.indexOf(`AsyncFunction("${name}")`)).split('    AsyncFunction(')[0]
     assert.match(block, /\.runOnQueue\(postcardQueue\)/, `${name} must run off the main thread`)
   }
@@ -1367,7 +1408,7 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
   // The view draws and reports what the vault decides (tests/PaperReviewChecks.swift drives TraceBuddyPaperVault.present
   // and TraceBuddyPaperReviewCore with the same arguments): its own props, its identity and whether it is mounted
   // in a window at a non-zero size (not whether it is scrolled into view).
-  assert.match(view, /let visible = window != nil && bounds\.width > 0 && bounds\.height > 0\s*let shown = store\.present\(self, id: requestId, part: part\.rawValue, revision: revision, visible: visible\)/)
+  assert.match(view, /let visible = window != nil && bounds\.width > 0 && bounds\.height > 0\s*let shown = store\.present\(self, id: requestId, part: part\.rawValue, revision: revision, result: resultRevision, visible: visible\)/)
   assert.match(view, /if let report = shown\.report, shown\.key != lastState \{\s*lastState = shown\.key\s*onReviewState\(report\)/)
   assert.match(view, /onImageFrame\(TraceBuddyPaperBridge\.imageFrame\(/)
   // Where the page and edges go is TraceBuddyPaperLayout's, which tests/PaperReviewChecks.swift checks (#203).
@@ -1376,8 +1417,8 @@ for (const [width, height] of [[390, 844], [844, 390], [1280, 1600], [1600, 1280
   assert.equal((view.match(/on(ReviewState|ImageFrame)\(/g) ?? []).length, 2)
   assert.match(view, /override func didMoveToWindow\(\) \{\s*super\.didMoveToWindow\(\)\s*refresh\(\)/, 'leaving the window reports and hides its part')
   assert.match(view, /func setRevision\(_ value: Int\) \{ guard revision != value else \{ return \}; revision = value; refresh\(\) \}/)
-  assert.match(read(`${ios}TraceBuddyPaperRequestLedger.swift`), /TraceBuddyPaperBridge\.viewState\(id: id, part: name, revision: revision, state: state, preview: preview\)/)
-  assert.match(read(`${ios}TraceBuddyPaperReviewStore.swift`), /core\.present\(ObjectIdentifier\(view\), id: id, part: part, revision: revision, visible: visible\)/)
+  assert.match(read(`${ios}TraceBuddyPaperRequestLedger.swift`), /TraceBuddyPaperBridge\.viewState\(id: id, part: name, revision: revision, state: state, preview: preview,\s*result: name == "cutout" \? result : nil\)/)
+  assert.match(read(`${ios}TraceBuddyPaperReviewStore.swift`), /core\.present\(ObjectIdentifier\(view\), id: id, part: part, revision: revision, result: result, visible: visible\)/)
   // The still: uncompressed, copied into an owned bitmap and zeroed, never encoded or handed to Snap's file writer.
   const coordinator = read(`${ios}TraceBuddyCameraCoordinator.swift`)
   const captureFrame = coordinator.slice(coordinator.indexOf('func captureFrame('), coordinator.indexOf('static func discard('))

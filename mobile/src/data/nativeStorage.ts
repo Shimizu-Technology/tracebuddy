@@ -377,7 +377,7 @@ async function removeReefFiles(folder: Extract<ReefFolder, { state: 'readable' }
 
 /**
  * Remove postcard for good, after the scene that no longer names it is saved (#248): that postcard's picture and every
- * sidecar it owns (`<id>.png`, `<id>.<x>.png`, by the shared strict name table), nothing else. If a file stays, it shows as
+ * sidecar or kind marker it owns, by the shared strict name table, nothing else. If a file stays, it shows as
  * a leftover with Remove leftover files. Nothing retries on its own. Run in the library queue.
  *
  * The removal has succeeded only once no readable source names the postcard any more (#248, I1): false while one still does,

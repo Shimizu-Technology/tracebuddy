@@ -240,14 +240,14 @@ export function nativeEnv(
     const parsed = JSON.parse(record)
     const version = parsed?.version
     if ([1, 2, 3].includes(version)) return []
-    if (version !== 5 && version !== 6) fail()
+    if (version !== 5 && version !== 6 && version !== 8) fail()
     const { slots, paper } = parsed
     if (!Array.isArray(slots) || slots.length !== 2) fail()
     type Ref = { id: unknown; checksum: unknown }
     const ref = (value: unknown): Ref | null => {
       if (value === undefined || value === null) return null
-      const { id, checksum } = value as Ref
-      if (typeof id !== 'string' || typeof checksum !== 'string') fail()
+      const { id, checksum, kind } = value as Ref & { kind?: unknown }
+      if (typeof id !== 'string' || typeof checksum !== 'string' || (kind !== undefined && (version !== 8 || kind !== 'cutout'))) fail()
       return { id, checksum }
     }
     const slotRefs = slots.flatMap((slot: { friend?: { postcard?: unknown }; postcard?: unknown } | null) => {
@@ -272,8 +272,22 @@ export function nativeEnv(
       if (faults.readFails?.(postcardFile)) throw new Error('injected EIO reading the postcard scene')
       const found = files.get(postcardFile)
       if (!found) throw new Error('The postcard scene is missing')
-      nativeReferences(found)
-      return found
+      const ids = nativeReferences(found)
+      if (!ids.length || JSON.parse(found).version !== 5) return found
+      const scene = JSON.parse(found)
+      let cutouts = false
+      const attach = (ref: { id: string; checksum: string; kind?: string } | null | undefined) => {
+        if (!ref) return
+        const base = postcardFolder + ref.id
+        if ((files.has(base + '.cutout.png') && !files.has(base + '.png')) || files.get(base + '.cutout-kind') === ref.checksum
+          || files.has(base + '.' + ref.checksum + '.cutout-kind')) {
+          ref.kind = 'cutout'
+          cutouts = true
+        }
+      }
+      for (const slot of scene.slots) attach(slot?.friend?.postcard ?? slot?.postcard)
+      for (const ref of [...scene.paper.postcards, ...scene.paper.recovery]) attach(ref)
+      return cutouts ? JSON.stringify({ ...scene, version: 8 }) : found
     },
     // As TraceBuddyPostcardFile.write (#248, round 8): each write stages under its own names (`.staging-<UUID>/`,
     // `scene.<UUID>.ready`), publishes by rename, and removes only what it created. Another write's staging stays.
@@ -283,6 +297,7 @@ export function nativeEnv(
       nativeCarried.push(carried)
       if (request && faults.postcardFull) return 'full'
       const ids = nativeReferences(record)
+      if (JSON.parse(record).version === 8) throw new Error('The scene file must be readable on rollback')
       if (faults.writeFails?.(postcardFile)) throw new Error('Injected postcard write failure')
       if (request && !ids.includes(request)) throw new Error('The new file needs a reference')
       // As Swift (#248, round 10), for every write: a reference whose picture is missing must already be named by the scene

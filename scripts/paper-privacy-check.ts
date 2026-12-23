@@ -33,7 +33,9 @@ function body(source: string, start: string) {
 
 // Anything that could put the photo or a preview of it on disk, in a cache, the photo library or an encoded file.
 const diskApis = [
-  /FileManager/, /\.write\(to:/, /createFile/, /temporaryDirectory/, /NSTemporaryDirectory/, /cachesDirectory/,
+  /\b(?:FileManager|FileHandle|OutputStream|createFile|fopen|fwrite)\b/, /\.write\s*\(\s*to(?:File)?\s*:/,
+  /(?<![\w.])(?:Darwin\s*\.\s*)?(?:open|openat|write|pwrite|pwritev|creat|mkstemp|mkstemps|fdopen|freopen|fputs|fprintf|fputc|putc|fwrite_unlocked)\s*\(/, /\bPROT_WRITE\b/,
+  /temporaryDirectory/, /NSTemporaryDirectory/, /cachesDirectory/,
   /UserDefaults/, /fileDataRepresentation/, /jpegData/, /pngData/, /heicData/, /CGImageDestination/, /PHPhotoLibrary/,
   /UIImageWriteToSavedPhotosAlbum/, /NSCache/, /URLCache/,
 ]
@@ -43,11 +45,43 @@ const diskApis = [
 {
   const memoryOnly = [
     'TraceBuddyPaperReviewStore.swift', 'TraceBuddyPaperReviewCore.swift', 'TraceBuddyPaperRequestLedger.swift',
-    'TraceBuddyPaperPixels.swift', 'TraceBuddyPaperReviewView.swift', 'TraceBuddyPaperLayout.swift',
+    'TraceBuddyPaperPixels.swift', 'TraceBuddyCutoutPixels.swift', 'TraceBuddyPaperReviewView.swift', 'TraceBuddyPaperLayout.swift',
   ]
-  for (const file of memoryOnly) {
-    const source = code(ios + file)
+  const assertMemoryOnly = (file: string, source: string) => {
     for (const api of diskApis) assert.doesNotMatch(source, api, `${file} must not use ${api} (#130: the review is memory only)`)
+  }
+  for (const file of memoryOnly) assertMemoryOnly(file, code(ios + file))
+
+  const extractor = 'TraceBuddyCutoutPixels.swift'
+  const source = code(ios + extractor)
+  // Isolate each API so a second banned token can't hide a missing rule.
+  for (const statement of [
+    '_ = imageBytes.write(toFile: path, atomically: false)',
+    '_ = fopen(path, "wb")',
+    '_ = fwrite(bytes, 1, count, file)',
+    'try FileHandle(forWritingTo: path).write(contentsOf: imageBytes)',
+    'let stream = OutputStream(toFileAtPath: path, append: false)',
+    '_ = manager.createFile(atPath: path, contents: imageBytes)',
+    'let manager = FileManager.default',
+    '_ = Darwin.open(path, O_WRONLY)',
+    '_ = write(fd, bytes, count)',
+    '_ = creat(path, mode)',
+    '_ = freopen(path, "wb", file)',
+    '_ = fputs(bytes, file)',
+    '_ = fprintf(file, "%s", bytes)',
+    '_ = Darwin.openat(directory, path, flags)',
+    '_ = pwrite(fd, bytes, count, offset)',
+    '_ = pwritev(fd, vectors, count, offset)',
+    '_ = mkstemp(pathTemplate)',
+    '_ = mkstemps(pathTemplate, suffixLength)',
+    '_ = fdopen(fd, "wb")',
+    '_ = fputc(byte, file)',
+    '_ = putc(byte, file)',
+    '_ = fwrite_unlocked(bytes, 1, count, file)',
+    '_ = mmap(nil, count, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)',
+  ]) {
+    assert.throws(() => assertMemoryOnly(extractor, source + '\n' + statement), /TraceBuddyCutoutPixels.swift must not use/,
+      `the extractor check rejects ${statement}`)
   }
   const coordinator = code(ios + 'TraceBuddyCameraCoordinator.swift')
   const still = body(coordinator, 'private final class TraceBuddyPaperPhotoCapture')
@@ -64,12 +98,22 @@ const diskApis = [
   assert.doesNotMatch(encoder, /CGImageDestinationCreateWithURL|\.write\(to:/, 'the encoder never writes a file itself')
   assert.match(encoder, /case "IHDR", "PLTE", "IDAT": clean\.append/, 'only the PNG chunks that carry pixels are copied')
   const module = code(ios + 'TraceBuddyPaperReviewModule.swift')
-  const encode = body(module, 'AsyncFunction("encodePostcard")')
-  assert.match(encode, /return \["id": id, "checksum": prepared\.reference\.checksum\]/, 'JavaScript gets an id and a checksum, never the PNG')
-  assert.doesNotMatch(encode, /write|FileManager/, 'encoding keeps the PNG in memory until the grown-up\'s final hold publishes it')
-  assert.throws(() => readPostcard({ id: '0F8E2C9A-4D7B-4E1A-9C3F-1234567890AB', checksum: 'a'.repeat(64), png: 'iVBOR' }),
-    'a postcard reference carries nothing but its id and checksum')
-  title('only the approved page is encoded, in memory, and JavaScript only ever holds its id and checksum')
+  const postcard = body(module, 'AsyncFunction("encodePostcard")')
+  const cutout = body(module, 'AsyncFunction("encodeCutout")')
+  const encode = body(module, 'private func encode(')
+  assert.match(postcard, /self\?\.encode\(id, revision: revision, version: version, kind: nil\)\s*\}$/)
+  assert.match(cutout, /self\?\.encode\(id, revision: revision, version: version, kind: \.cutout\)\s*\}$/)
+  assert.match(encode, /var result = \["id": id, "checksum": prepared\.reference\.checksum\]\s+if let kind \{ result\["kind"\] = kind\.rawValue \}\s+return result\s*\}$/,
+    'JavaScript gets only the id, checksum and optional artwork kind')
+  for (const declaration of [postcard, cutout, encode]) {
+    for (const api of diskApis) assert.doesNotMatch(declaration, api, 'encoding keeps the PNG in memory until publication')
+  }
+  const reference = { id: '0F8E2C9A-4D7B-4E1A-9C3F-1234567890AB', checksum: 'a'.repeat(64) }
+  for (const value of [reference, { ...reference, kind: 'cutout' }]) {
+    assert.deepEqual(readPostcard(value), value)
+    assert.throws(() => readPostcard({ ...value, png: 'iVBOR' }), 'the artwork reference cannot carry the PNG')
+  }
+  title('only the approved artwork is encoded in memory and JavaScript receives its reference')
 }
 
 // 3. The postcard file writer stages in a folder excluded from device backups. Nothing deletes a reef file on its own
@@ -77,7 +121,7 @@ const diskApis = [
 //    exactly the names it is given, after checking the exact bytes of every source JS read (round 8).
 {
   const files = code(ios + 'TraceBuddyPostcardFile.swift')
-  const write = body(files, 'isCurrent: () -> Bool = { true }) throws -> WriteResult {')
+  const write = body(files, 'throws -> WriteResult {')
   assert.match(write, /protection\.isExcludedFromBackup = true\s+try staging\.setResourceValues\(protection\)\s+guard try isExcludedFromBackup\(staging\)/,
     'the staging folder is excluded from backups, and checked, before anything is written into it')
   // Every write into staging comes after the folder is excluded and the exclusion is read back. Any `.write(` counts,
@@ -103,7 +147,7 @@ const diskApis = [
     'a staging folder of its own')
   assert.match(write, /let readyScene = directory\.appendingPathComponent\("scene\." \+ token \+ "\.ready"\)/, 'and a finished scene of its own')
   assert.doesNotMatch(write, /"\.staging"|"scene\.ready"/, 'it never names another write’s staging')
-  assert.match(write, /defer \{\s+for url in created \{ try\? removeIfPresent\(url\) \}\s+if let unpublishedImage \{ try\? removeIfPresent\(unpublishedImage\) \}\s+\}/,
+  assert.match(write, /defer \{\s+for url in created \{ try\? removeIfPresent\(url\) \}\s+for url in unpublished \{ try\? removeIfPresent\(url\) \}\s+\}/,
     'it cleans up only what it created')
   assert.equal((write.match(/removeIfPresent\(/g) ?? []).length, 2, 'and removes nothing else')
   assert.match(write, /try FileManager\.default\.createDirectory\(at: staging, withIntermediateDirectories: false\)\s+created\.append\(staging\)/,
@@ -111,6 +155,12 @@ const diskApis = [
   assert.match(write, /guard !FileManager\.default\.fileExists\(atPath: readyScene\.path\) else \{ throw CocoaError\(\.fileWriteFileExists\) \}\s+created\.append\(readyScene\)/,
     'and it never replaces a finished scene it did not write')
   assert.doesNotMatch(files, /static func sweep\(|contentsOfDirectory|enumerator\(at:/, 'native never lists the reef folder to decide a deletion')
+  const readOnlyHelpers = ['static func load(', 'static func read(', 'static func artworkURL(', 'static func postcardURL(',
+    'static func hasCutoutKind(', 'static func bridgeScene(']
+  for (const helper of readOnlyHelpers) {
+    assert.doesNotMatch(body(files, helper), /\.write\s*\(|\b(?:publish|removeIfPresent|sweep|rename|unlink)\s*\(|\.(?:copyItem|moveItem|removeItem|createFile|createDirectory)\s*\(/,
+      `${helper} never writes or deletes a reef file`)
+  }
   const removal = body(files, 'init(_ json: String) throws {')
   assert.match(removal, /Set\(object\.keys\) == \["scene", "setting", "keep", "names"\]/, 'every source and the keep set must be sent, with nothing else')
   const remove = body(files, 'static func remove(_ removal: Removal, in directory: URL) throws {')
@@ -170,6 +220,7 @@ const diskApis = [
   const docs = 'file:///var/mobile/Containers/Data/Application/X/Documents/'
   const reef = [
     `${docs}tracebuddy-keepsakes/.reef/0F8E2C9A-4D7B-4E1A-9C3F-1234567890AB.png`,
+    `${docs}tracebuddy-keepsakes/.reef/0F8E2C9A-4D7B-4E1A-9C3F-1234567890AB.cutout.png`,
     `${docs}tracebuddy-keepsakes/.reef/scene.json`,
     `${docs}tracebuddy-keepsakes/.reef/scene.ready`,
     `${docs}tracebuddy-keepsakes/.reef/.staging/postcard.png`,
@@ -210,10 +261,10 @@ const diskApis = [
 {
   const sources = readdirSync(new URL('../mobile/src', import.meta.url), { recursive: true, encoding: 'utf8' })
     .filter((file) => /\.tsx?$/.test(file)).map((file) => 'mobile/src/' + file.split('\\').join('/'))
-  const openers = sources.filter((file) => read(file).includes('readPostcardURL'))
+  const openers = sources.filter((file) => /\bread(?:Postcard|Cutout)URL\s*(?:\?\.)?\(/.test(read(file)))
   assert.deepEqual(openers, ['mobile/src/features/reef/PostcardArtwork.tsx'], 'only PostcardArtwork opens a postcard file')
   const artwork = read('mobile/src/features/reef/PostcardArtwork.tsx')
-  assert.match(artwork, /const blocked = hidden \|\| postcardBlocked\(card, reefPaperEnabled\)/)
+  assert.match(artwork, /const blocked = hidden \|\| \(kind === 'cutout' && !reefCutoutEnabled\) \|\| postcardBlocked\(card, reefPaperEnabled\)/)
   assert.match(artwork, /useEffect\(\(\) => \{\n\s+if \(blocked\) return\n/, 'a blocked postcard is never read')
   title('only one component opens postcard files, and it checks paper off and the quarantine first')
 }

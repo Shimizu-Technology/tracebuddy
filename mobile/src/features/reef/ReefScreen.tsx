@@ -8,12 +8,13 @@ import { readDrawing } from '../../data/drawingLibrary'
 import { isRecordReadError, libraryClearCount } from '../../data/previousWork'
 import { changeReefPostcard, keptReef, matchesReefSource, postcardsLocked, readReefFriend, readReefScene, reefSlotIndexes, reefSource, reefWritesLocked, sameReefFriend, sameReefPaper, sameReefSlots, saveHeldReefNotices, saveReefNotices, saveReefSlot, slotPostcard } from '../../data/reefScene'
 import type { ReefFriend, ReefSlot, ReefSlots } from '../../data/reefScene'
+import { postcardBlocked } from '../../data/paperQuarantine'
 import { isReefRecordRefused } from '../../data/reefPostcardRecord'
 import type { ReefPaper, ReefPostcard } from '../../data/reefPostcardRecord'
 import type { Scene } from '../../data/reefSceneRecord'
 import { sameSnapshot } from '../../data/reefSnapshot'
 import { readOfflinePictureLine } from '../../data/usePictureLine'
-import { reefPaperEnabled } from '../../devKit'
+import { reefCutoutEnabled, reefPaperEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
 import { LockIcon } from '../../ui/icons'
 import { PageHeader } from '../../ui/PageHeader'
@@ -26,7 +27,7 @@ import type { PaperGesture } from './paperReviewModel'
 import { PostcardArtwork } from './PostcardArtwork'
 import { ReefAdultAction } from './ReefAdultAction'
 import { PaperHold } from './PaperHold'
-import { ReefArtwork, SwimmingDrawing } from './ReefArtwork'
+import { ReefArtwork, SwimmingArtwork, SwimmingDrawing } from './ReefArtwork'
 import { ReefFishPrompt, ReefRipple, ReefRock, ReefTurtle, ReefWater } from './ReefIllustration'
 import { appearanceForSnapshot, prepareReefAppearance, reefLayout } from './reefModel'
 import type { PreparedReefAppearance, ReefAppearance } from './reefModel'
@@ -459,7 +460,12 @@ export default function ReefScreen() {
                           <ReefRock />
                         </View>
                       )}
-                      {card ? <PostcardArtwork card={card} side={layout.friendSide} /> : appearance ? (
+                      {card?.kind === 'cutout' && reefCutoutEnabled && !postcardBlocked(card, reefPaperEnabled) ? (
+                        <SwimmingArtwork side={layout.friendSide} distance={layout.greetDistance} entrance={view.entrance === slot}
+                          onRock={onRock} greet={!view.proposal && greet && !view.occupied[1 - slot]} wobble>
+                          <PostcardArtwork card={card} side={layout.friendSide} />
+                        </SwimmingArtwork>
+                      ) : card ? <PostcardArtwork card={card} side={layout.friendSide} /> : appearance ? (
                         <View accessible accessibilityLabel={artworkLabels[slot]}>
                           <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants">
                             <SwimmingDrawing appearance={appearance} side={layout.friendSide} distance={layout.greetDistance}
