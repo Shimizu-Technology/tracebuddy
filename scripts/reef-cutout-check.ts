@@ -201,16 +201,24 @@ async function approved(cutoutEnabled = true) {
   const { blockedFlags, familyOnlyFlags } = await import('../mobile/scripts/eas-flag-guard.mjs')
   assert.deepEqual(familyOnlyFlags, ['EXPO_PUBLIC_REEF_PAPER', 'EXPO_PUBLIC_REEF_CUTOUT', 'EXPO_PUBLIC_SIDE_FIT'])
   const on = { EXPO_PUBLIC_REEF_PAPER: '1', EXPO_PUBLIC_REEF_CUTOUT: '1', EXPO_PUBLIC_SIDE_FIT: '1' }
+  const off = { EXPO_PUBLIC_REEF_PAPER: '0', EXPO_PUBLIC_REEF_CUTOUT: '0', EXPO_PUBLIC_SIDE_FIT: '0' }
   assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'production', ...on }), familyOnlyFlags, 'a hosted override on production stops the build')
-  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'testflight-2', EXPO_PUBLIC_REEF_PAPER: '1' }), ['EXPO_PUBLIC_REEF_PAPER'])
-  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'store-standalone', EXPO_PUBLIC_REEF_CUTOUT: '1' }), ['EXPO_PUBLIC_REEF_CUTOUT'])
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'testflight-2', ...off, EXPO_PUBLIC_REEF_PAPER: '1' }), ['EXPO_PUBLIC_REEF_PAPER'])
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'store-standalone', ...off, EXPO_PUBLIC_REEF_CUTOUT: '1' }), ['EXPO_PUBLIC_REEF_CUTOUT'])
   assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', ...on }), familyOnlyFlags, 'a build with no profile name is not the family build')
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'preview' }), familyOnlyFlags, 'an unpinned flag stops the build: an uploaded .env could turn it on')
+  assert.deepEqual(blockedFlags({ EAS_BUILD: '1', EAS_BUILD_PROFILE: 'development', ...off, EXPO_PUBLIC_SIDE_FIT: '' }), ['EXPO_PUBLIC_SIDE_FIT'], 'a local EAS build is checked too')
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'preview', ...off }), [], 'a pinned build passes')
   assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'family-test', ...on }), [], 'the family build may turn them on')
-  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'production', EXPO_PUBLIC_REEF_PAPER: '0' }), [])
+  assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: 'production', ...off }), [])
   assert.deepEqual(blockedFlags({ ...on }), [], 'local development is not an EAS build')
+  // Every profile other than the family build pins all three to "0" in eas.json, so it passes the hook as written, and an
+  // uploaded .env can't turn them on (a set variable wins over .env).
   for (const name of Object.keys(builds)) {
     for (const platform of platforms) {
-      assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: name, ...effectiveEnv(builds, name, platform) }), [], `${name} (${platform}) passes the build hook as written`)
+      const env = effectiveEnv(builds, name, platform)
+      if (name !== 'family-test') assert.deepEqual(familyOnlyFlags.map((flag) => env[flag]), ['0', '0', '0'], `${name} (${platform}) pins the trial flags off`)
+      assert.deepEqual(blockedFlags({ EAS_BUILD: 'true', EAS_BUILD_PROFILE: name, ...env }), [], `${name} (${platform}) passes the build hook as written`)
     }
   }
   const review = readFileSync('mobile/src/features/reef/PaperReviewScreen.tsx', 'utf8')
