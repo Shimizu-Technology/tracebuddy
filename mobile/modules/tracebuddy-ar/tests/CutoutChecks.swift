@@ -10,21 +10,49 @@ enum CutoutChecks {
   @MainActor
   static func main() throws {
     switch CommandLine.arguments.dropFirst().first {
+    case "touchup":
+      CutoutTouchUpChecks.fragmentClusters()
+      CutoutTouchUpChecks.connectedPaper()
+      CutoutTouchUpChecks.shadeSafetyAndRuling()
+      CutoutTouchUpChecks.flatGreyShapes()
+      CutoutTouchUpChecks.shadows()
+      CutoutTouchUpChecks.edits()
     case "paper":
       try checkPaper()
+    case "captures-paper":
+      RealisticCutoutChecks.run()
+      RobustCutoutChecks.run()
+    case "lighting":
+      checkLighting()
+    case "art":
+      CutoutIlluminationChecks.artPreservation()
+    case "stocks":
+      checkStocks()
     case "captures":
-      checkCaptures()
+      checkLighting()
+      CutoutIlluminationChecks.artPreservation()
+      checkStocks()
     case nil:
       try checkPaper()
-      checkCaptures()
+      RealisticCutoutChecks.run()
+      RobustCutoutChecks.run()
+      checkLighting()
+      CutoutIlluminationChecks.artPreservation()
+      checkStocks()
     default:
-      check(false, "expected the paper or captures suite")
+      check(false, "expected paper, captures-paper, lighting, art, stocks, or captures")
     }
   }
 
   @MainActor
   private static func checkPaper() throws {
     try privacy()
+    CutoutTouchUpChecks.fragmentClusters()
+    CutoutTouchUpChecks.connectedPaper()
+    CutoutTouchUpChecks.shadeSafetyAndRuling()
+    CutoutTouchUpChecks.flatGreyShapes()
+    CutoutTouchUpChecks.shadows()
+    CutoutTouchUpChecks.edits()
     try olderBuild()
     approvalReset()
 
@@ -97,19 +125,21 @@ enum CutoutChecks {
       check(false, "a paper-sized filled region reports over-detection")
     }
 
-    RealisticCutoutChecks.run()
-    RobustCutoutChecks.run()
     CutoutPaperStructureChecks.run()
     CutoutPaperColorChecks.run()
     print("Cutout pixels, metadata, backup staging and revocation checks passed")
   }
 
-  private static func checkCaptures() {
+  private static func checkLighting() {
     CutoutEdgePaperChecks.run()
     CutoutIlluminationChecks.run()
+    print("Cutout lighting and ruling checks passed")
+  }
+
+  private static func checkStocks() {
     CutoutSafetyChecks.run()
     CutoutWarmStockChecks.run()
-    print("Cutout lighting, ruling, warm stocks and input-safety checks passed")
+    print("Cutout warm stocks and input-safety checks passed")
   }
 
   static func sheet(_ ground: (Int, Int) -> Int, _ ink: (Int, Int) -> (Int, Int, Int)) -> TraceBuddyPaperPixels {
@@ -172,16 +202,30 @@ enum CutoutChecks {
     check(vault.selectResult(id, revision: 1, cropVersion: "approved-page", result: 2, moving: true), "adjust result")
     check(first.ticket.isCancelled && discarded.wiped && !vault.extracted(first, version: "stale"), "the old result is wiped even before main accepts it")
     let second = vault.cutoutJob()!
-    let cutout = second.page.cutout(sensitivity: 2, ticket: second.ticket).picture!.pixels
+    let extracted = second.page.cutout(sensitivity: 2, ticket: second.ticket, recovery: second.recovery).picture!
+    let cutout = extracted.pixels
     second.ticket.deliver(cutout)
-    check(vault.extracted(second, version: "cutout"), "replacement result ready")
+    check(vault.extracted(second, version: "cutout", origin: CGPoint(x: extracted.left, y: extracted.top)), "replacement result ready")
     check(vault.cutoutPixels(id, revision: 1, version: "cutout") == nil, "ready pixels need a drawn preview")
     check(vault.present(view, id: id, part: "cutout", revision: 1, result: 1, visible: true).pixels == nil, "stale view generation is blank")
     check(vault.present(view, id: id, part: "cutout", revision: 1, result: 2, visible: true).pixels === cutout, "show exact result")
     check(vault.cutoutPixels(id, revision: 1, version: "stale") == nil, "stale approval can't read pixels")
     check(vault.postcard(id, revision: 1, version: "approved-page") == nil, "no postcard while cutout is selected")
 
-    let approved = vault.cutoutPixels(id, revision: 1, version: "cutout")!
+    check(vault.editCutout(id, revision: 1, previous: 1, result: 3) == nil, "no edit from a stale generation")
+    let edit = vault.editCutout(id, revision: 1, previous: 2, result: 3)!
+    check(vault.cutoutPixels(id, revision: 1, version: "cutout") == nil, "an edit immediately revokes the earlier save")
+    var edits = [TraceBuddyCutoutTouchUp.Edit](repeating: .automatic, count: TraceBuddyCutoutTouchUp.count)
+    edits[0] = .photo
+    let touched = TraceBuddyCutoutTouchUp.render(edit, edits: edits).picture!
+    edit.ticket.deliver(touched.pixels)
+    check(vault.edited(edit, version: "touchup", issue: .empty,
+      origin: CGPoint(x: touched.left, y: touched.top), useBase: false), "edited image belongs to this request")
+    check(vault.cutoutPixels(id, revision: 1, version: "touchup") == nil, "the edited image has to draw before it can be kept")
+    let shown = vault.present(view, id: id, part: "cutout", revision: 1, result: 3, visible: true)
+    let approved = vault.cutoutPixels(id, revision: 1, version: "touchup")!
+    check(approved === shown.pixels && approved === touched.pixels, "the encoder receives the touched-up preview itself")
+    check(shown.report?["editable"] as? Bool == true, "a drawn cutout with a matte reports editability")
     check(approved.withPixels { bytes in
       (0..<(approved.width * approved.height)).allSatisfy { bytes[$0 * 4 + 3] == 0 || bytes[$0 * 4] <= bytes[$0 * 4 + 2] }
     } == true, "outside-crop target cannot appear")
@@ -193,6 +237,18 @@ enum CutoutChecks {
     }
     let image = CGImageSourceCreateImageAtIndex(native, 0, nil)!
     check(image.width == approved.width && image.height == approved.height && image.alphaInfo != .none, "PNG keeps the trimmed alpha image")
+
+    check(vault.selectResult(id, revision: 1, cropVersion: "approved-page", result: 4, moving: true), "retry extraction")
+    let drawOnly = vault.cutoutJob()!
+    let plain = drawOnly.page.cutout(sensitivity: 1, ticket: drawOnly.ticket).picture!
+    drawOnly.ticket.deliver(plain.pixels)
+    check(vault.extracted(drawOnly, version: "draw-only", origin: CGPoint(x: plain.left, y: plain.top)), "a missing matte does not reject the result")
+    let drawOnlyView = vault.present(view, id: id, part: "cutout", revision: 1, result: 4, visible: true)
+    check(drawOnlyView.pixels === plain.pixels && drawOnlyView.report?["editable"] as? Bool == false,
+      "the view reports a drawable cutout without a recovery matte")
+    check(vault.editCutout(id, revision: 1, previous: 4, result: 5) == nil, "a no-matte edit is refused")
+    check(vault.cutoutPixels(id, revision: 1, version: "draw-only") === plain.pixels,
+      "a refused edit leaves the automatic preview available to approve")
 
     let incoming = TraceBuddyPostcardFile.Prepared(id: id, png: png, kind: .cutout)
     let ref = incoming.reference
@@ -211,7 +267,7 @@ enum CutoutChecks {
       _ = vault.end(id)
       return false
     }) == .revoked, "cancel at publication revokes result")
-    check(approved.wiped && page.wiped && full.wiped, "cancel wipes the cutout, crop and raw frame")
+    check(approved.wiped && cutout.wiped && edit.recovery.wiped && page.wiped && full.wiped, "cancel wipes both cutouts, the recovery matte, crop and raw frame")
     check(try TraceBuddyPostcardFile.read(in: folder) == oldRecord, "cancellation leaves previous reef")
     check(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["scene.json"], "cancel leaves no temporary file or unpublished PNG")
     check(try TraceBuddyPostcardFile.write(record, in: folder, incoming: incoming) == .saved, "authorized fixture persists")

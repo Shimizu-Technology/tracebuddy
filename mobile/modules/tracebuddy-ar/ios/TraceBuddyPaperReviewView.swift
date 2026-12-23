@@ -21,6 +21,7 @@ final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
   private var part = Part.frame
   private var revision = 0
   private var resultRevision = 0
+  private var alignToPage = false
   private var spot: TraceBuddyLoupeSpot?
   private var lastState = ""
   private var lastFrame: [String: AnyHashable] = [:]
@@ -53,6 +54,7 @@ final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
   }
   func setRevision(_ value: Int) { guard revision != value else { return }; revision = value; refresh() }
   func setResultRevision(_ value: Int) { guard resultRevision != value else { return }; resultRevision = value; refresh() }
+  func setAlignToPage(_ value: Bool) { guard alignToPage != value else { return }; alignToPage = value; refresh() }
   func setLoupe(_ value: TraceBuddyLoupeSpot?) { guard spot != value else { return }; spot = value; refresh() }
 
   override func layoutSubviews() {
@@ -75,7 +77,17 @@ final class TraceBuddyPaperReviewView: ExpoView, @unchecked Sendable {
     // hears willResignActive before applicationState changes.
     let visible = window != nil && bounds.width > 0 && bounds.height > 0
     let shown = store.present(self, id: requestId, part: part.rawValue, revision: revision, result: resultRevision, visible: visible)
-    if let pixels = shown.pixels {
+    if part == .cutout, alignToPage, let page = shown.cutoutPage {
+      let rect = TraceBuddyPaperLayout.fit(CGSize(width: page.width, height: page.height), in: bounds)
+      emitFrame(rect)
+      picture.contents = shown.pixels?.image
+      picture.contentsRect = CGRect(x: 0, y: 0, width: 1, height: 1)
+      if let origin = shown.cutoutOrigin, let pixels = shown.pixels {
+        let scale = rect.width / CGFloat(page.width)
+        picture.frame = CGRect(x: rect.minX + origin.x * scale, y: rect.minY + origin.y * scale,
+                               width: CGFloat(pixels.width) * scale, height: CGFloat(pixels.height) * scale)
+      }
+    } else if let pixels = shown.pixels {
       let size = CGSize(width: pixels.width, height: pixels.height)
       picture.contents = pixels.image
       if part == .frame {

@@ -95,10 +95,9 @@ enum CutoutIlluminationChecks {
       Scene(name: "medium grey band with pigment texture", seed: 482_351, stock: RGB(238, 242, 241),
             mark: .lightGrey, textured: true, clipped: true, blur: 0.8),
     ] { verify(scene) }
-    artPreservation()
   }
 
-  private static func artPreservation() {
+  static func artPreservation() {
     let locations: [(String, Edge, Double)] = [
       ("left", .left, 0.53), ("right", .right, 0.51), ("top", .top, 0.47), ("bottom", .bottom, 0.56),
       ("top left", .left, 0.04), ("top right", .right, 0.04),

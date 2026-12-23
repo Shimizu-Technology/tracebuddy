@@ -34,6 +34,7 @@ import { createPaperReviewPort, onPaperReviewEnded, paperSyntheticAllowed } from
 import { PostcardArtwork } from './PostcardArtwork'
 import { usePostcardSource } from './usePostcardSource'
 import { PaperHold } from './PaperHold'
+import { CutoutTouchUpPreview } from './CutoutTouchUpPreview'
 
 type Drag = { index: number; grab: Point; at: Point; finger: Point }
 
@@ -55,10 +56,11 @@ const cameraEvents = new Set<CameraEvent>(['live', 'none', 'failed', 'blocked', 
 const edgeDepth = 96
 const cutoutMessages = {
   empty: 'No clear drawing appeared. Try another detail setting, retake the photo or keep a still postcard.',
-  excessive: 'Too much of the page was picked up. Try Less detail or move the corners.',
+  excessive: 'The drawing couldn’t be separated from this page. Keep a still postcard or retake the photo.',
   failed: 'The cutout couldn’t open. Try a still postcard or retake the photo.',
 }
 const cutoutAvailable = Boolean(reefCutoutEnabled && paperReviewModule?.selectPaperResult
+  && paperReviewModule?.inspectPaperShadow && paperReviewModule?.editPaperCutout
   && paperReviewModule?.encodeCutout && paperReviewModule?.readCutoutURL)
 const sensitivityOptions = [
   [0, 'Less detail'],
@@ -402,7 +404,7 @@ export default function PaperReviewScreen() {
         const strip = { width: Math.min(contentWidth, pageWidth * 2.5), height: edgeDepth }
         const column = { width: edgeDepth, height: page.height * 2 }
         const part = (name: PaperReviewPart, label: string, style: ViewStyle, resultRevision?: number) => (
-          <View key={name} style={[styles.frame, name === 'cutout' && styles.cutout, style]} accessible accessibilityRole="image" accessibilityLabel={label}>
+          <View key={name} style={[styles.frame, style]} accessible accessibilityRole="image" accessibilityLabel={label}>
             <TraceBuddyPaperReviewView requestId={state.requestId} part={name} revision={crop.revision} resultRevision={resultRevision} style={StyleSheet.absoluteFill}
               onReviewState={report} />
           </View>
@@ -434,27 +436,32 @@ export default function PaperReviewScreen() {
               {moving ? 'Check the cutout' : state.result && cutoutAvailable ? 'Check the postcard' : 'Page checked'}
             </Text>
             {moving ? <>
-              <Text tone="muted">Check that the drawing kept its pale marks, gaps and white details.</Text>
-              {part('cutout', 'Cutout preview', { width: contentWidth, height: roomHeight * 0.68 }, state.resultRevision)}
-              {!state.resultPreview && <Text accessibilityLiveRegion="polite">
+              {!state.touchUp.checkpoint && <Text tone="muted">Check that the drawing kept its pale marks, gaps and white details.</Text>}
+              <CutoutTouchUpPreview key={state.crop.revision} state={state} flow={flow} width={contentWidth}
+                height={roomHeight * 0.68} onReviewState={report} />
+              {!state.touchUp.checkpoint && !state.resultPreview && <Text accessibilityLiveRegion="polite">
                 {state.resultIssue ? cutoutMessages[state.resultIssue] : 'Getting the cutout ready…'}
               </Text>}
-              <Text accessibilityRole="header">Adjust cutout detail</Text>
-              <View style={styles.detailOptions}>
-                {sensitivityOptions.map(([value, label]) => (
-                  <Button key={value} label={label} target="adult" disabled={state.saving}
-                    accessibilityLabel={state.sensitivity === value ? label + ', selected' : label}
-                    variant={state.sensitivity === value ? 'primary' : 'secondary'}
-                    onPress={() => flow?.chooseResult('cutout', value)} />
-                ))}
-              </View>
+              {!state.touchUp.checkpoint && <>
+                <Text accessibilityRole="header">Adjust cutout detail</Text>
+                <Text tone="muted">Less detail trims pale washes, even on a page without shadows.</Text>
+                {state.touchUp.regions.some((region) => region !== 0) && <Text tone="muted">Changing detail clears touch-ups.</Text>}
+                <View style={styles.detailOptions}>
+                  {sensitivityOptions.map(([value, label]) => (
+                    <Button key={value} label={label} target="adult" disabled={state.saving}
+                      accessibilityLabel={state.sensitivity === value ? label + ', selected' : label}
+                      variant={state.sensitivity === value ? 'primary' : 'secondary'}
+                      onPress={() => flow?.chooseResult('cutout', value)} />
+                  ))}
+                </View>
+              </>}
             </> : <>
               <Text tone="muted">Only this page will go in the reef.</Text>
               {part(state.result ? 'postcard' : 'page', state.result ? 'Postcard preview' : 'Approved page', { width: finalWidth, height: finalWidth / aspect })}
               {cutoutAvailable && <Button label="Bring it to life" target="adult" disabled={state.saving}
                 onPress={() => flow?.chooseResult('cutout')} />}
             </>}
-            {cutoutAvailable && state.result !== 'postcard' && <Button label="Use a still postcard" target="adult" variant="secondary"
+            {!state.touchUp.checkpoint && cutoutAvailable && state.result !== 'postcard' && <Button label="Use a still postcard" target="adult" variant="secondary"
               disabled={state.saving} onPress={() => flow?.chooseResult('postcard')} />}
             {!scene && <Text tone="muted" accessibilityLiveRegion="polite">Opening the reef…</Text>}
             {scene?.unreadable && <Text accessibilityLiveRegion="polite">The reef couldn’t open.</Text>}
@@ -467,7 +474,7 @@ export default function PaperReviewScreen() {
               setSlot(undefined)
               setSceneAttempt((count) => count + 1)
             }} />}
-            {state.result && scene && !scene.unreadable && !state.failed && <>
+            {!state.touchUp.checkpoint && state.result && scene && !scene.unreadable && !state.failed && <>
               {openPostcardSlot(scene) === undefined && existing === undefined && <>
                 <Text>Choose a reef place to swap.</Text>
                 {reefSlotIndexes.map((index) => {
@@ -487,7 +494,7 @@ export default function PaperReviewScreen() {
               {state.recheck ? question(state.recheck, `Answer to keep this ${artName}.`, (id, choice) => flow?.answerRecheck(id, choice),
                 <Button label="Not now" target="adult" variant="quiet" onPress={() => flow?.cancelRecheck()} />) : (
                 <PaperHold label={state.saving ? `Keeping the ${artName}…` : moving ? 'Let it swim' : 'Keep this postcard'} glyph={CheckIcon}
-                  disabled={!state.shown || !state.selected || state.saving} session={state.armed} onGesture={(gesture) => flow?.confirmResult(gesture)} />
+                  disabled={!state.shown || !state.selected || state.saving || state.touchUp.pending} session={state.armed} onGesture={(gesture) => flow?.confirmResult(gesture)} />
               )}
             </>}
             <Button label="Move the corners" target="adult" variant="secondary" disabled={state.saving} onPress={() => flow?.adjust()} />
@@ -499,6 +506,14 @@ export default function PaperReviewScreen() {
           <Text variant="heading" accessibilityRole="header">Check the page</Text>
           <Text tone="muted">Look along every edge. If a hand, a face or anything else is on the page, retake the photo.</Text>
           {part('page', 'The page, cropped', page)}
+          {state.shadow?.status === 'prompt' && <>
+            <Text accessibilityRole="alert" accessibilityLiveRegion="polite">
+              There’s a shadow on the paper. Move your hand or the light and take it again. If that’s part of the drawing, tap Use it anyway.
+            </Text>
+            {retakeButton}
+            <Button label="Use it anyway" target="adult" variant="secondary" onPress={() => flow?.useShadowedPage()} />
+          </>}
+          {state.shadow?.status === 'checking' && <Text accessibilityLiveRegion="polite">Checking the light on the page…</Text>}
           {state.failed && <Text accessibilityLiveRegion="polite">The page couldn’t be shown. Move the corners or retake the photo.</Text>}
           {part(edges[0].part, edges[0].label, strip)}
           {part(edges[1].part, edges[1].label, strip)}
@@ -510,11 +525,11 @@ export default function PaperReviewScreen() {
           {state.recheck ? question(state.recheck, 'Answer to use this page.',
             (questionId, choice) => flow?.answerRecheck(questionId, choice),
             <Button label="Not now" target="adult" variant="quiet" onPress={() => flow?.cancelRecheck()} />) : (
-            <PaperHold label="Use this page" glyph={CheckIcon} disabled={state.confirming || state.failed || !state.preview} session={state.armed}
+            <PaperHold label="Use this page" glyph={CheckIcon} disabled={state.confirming || state.failed || !state.preview || state.shadow?.status === 'checking' || state.shadow?.status === 'prompt'} session={state.armed}
               onGesture={confirm} />
           )}
           <Button label="Move the corners" target="adult" variant="secondary" disabled={state.confirming} onPress={() => flow?.adjust()} />
-          {retakeButton}
+          {state.shadow?.status !== 'prompt' && retakeButton}
           {cancelButton}
         </>
       }
@@ -566,7 +581,6 @@ const styles = StyleSheet.create({
   scroll: { flexGrow: 1, paddingBottom: theme.space.xl, gap: theme.space.sm },
   content: { alignSelf: 'center', gap: theme.space.md },
   frame: { alignSelf: 'center', overflow: 'hidden', borderRadius: theme.space.md, backgroundColor: paperTheme.colors.backdrop },
-  cutout: { backgroundColor: '#CDECF2' },
   detailOptions: { flexDirection: 'row', flexWrap: 'wrap', gap: theme.space.sm },
   centered: { alignItems: 'center', justifyContent: 'center', gap: theme.space.sm },
   onDark: { color: theme.colors.surface },
