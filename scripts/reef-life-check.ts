@@ -9,7 +9,7 @@ import { pageGrid, paperBody, paperBorder } from '../mobile/src/features/reef/pa
 import { pictureGrid, pictureShape } from '../mobile/src/features/reef/pictureShape.ts'
 import { creatureFor, hasFace } from '../mobile/src/features/reef/reefCreature.ts'
 import type { Creature } from '../mobile/src/features/reef/reefCreature.ts'
-import { arriveSeconds, callOver, copyWorld, createSwimmer, createWorld, isBubbled, placeSwimmer, resizeWorld, resumeWorld, roomFor, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
+import { arriveSeconds, callOver, copyWorld, createSwimmer, createWorld, isBubbled, placeSwimmer, resizeWorld, resumeWorld, roomFor, shapeOf, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
 import type { Mood, Start, World } from '../mobile/src/features/reef/reefLife.ts'
 import { reefLayout } from '../mobile/src/features/reef/reefModel.ts'
 import { bendShader, waterShader } from '../mobile/src/features/reef/reefShaders.ts'
@@ -168,20 +168,25 @@ title('A drawing arrives in a bubble that pops, and the first swimmer comes over
     run(world, 3)
   }
   // A tall drawing turning on its side needs room for it, so near an edge it dashes off instead.
-  const tall = reef([[drawing, 'roam']], { body: { width: 60, height: 260 } })
+  const tall = reef([[drawing, 'roam']], { width: 960, body: { width: 74, height: 254 } })
   const [post] = tall.swimmers
   let turned = 0
   for (let tap = 0; tap < 60; tap += 1) {
-    const atEdge = tap % 2 === 0
+    const atEdge = tap % 3 === 0
     if (atEdge) post!.x = roomFor(tall, post!).left
+    // Just about room for a drawing that keeps its size, which this one does not.
+    if (tap % 3 === 1) post!.x = 133
     tickle(tall, 0)
     const turning = Math.abs(post!.spin) > 1
     if (turning) turned += 1
     assert.ok(!atEdge || !turning, 'no somersault against the glass')
     run(tall, 4, () => {
       if (Math.abs(post!.spin) < 0.05) return
-      const across = Math.abs(Math.cos(post!.spin)) * post!.halfWidth + Math.abs(Math.sin(post!.spin)) * post!.halfHeight
-      assert.ok(post!.x - across >= -1 && post!.x + across <= tall.width + 1, 'a somersault stays in the scene')
+      const angle = post!.tilt + post!.spin
+      const [wide, high] = [post!.halfWidth * shapeOf(post!).across, post!.halfHeight * shapeOf(post!).down]
+      const across = Math.abs(Math.cos(angle)) * wide + Math.abs(Math.sin(angle)) * high
+      const down = Math.abs(Math.sin(angle)) * wide + Math.abs(Math.cos(angle)) * high
+      assert.ok(post!.x >= across && post!.x + across <= tall.width && post!.y >= down && post!.y + down <= tall.height, 'a somersault stays in the scene')
     })
   }
   assert.ok(turned > 5, 'and there are still somersaults')

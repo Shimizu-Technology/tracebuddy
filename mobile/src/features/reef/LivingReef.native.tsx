@@ -17,7 +17,7 @@ import { ReefArtwork } from './ReefArtwork'
 import { creatureFor } from './reefCreature'
 import type { Creature } from './reefCreature'
 import { turtleArt } from './ReefIllustration'
-import { callOver, copyWorld, createSwimmer, createWorld, isBubbled, placeSwimmer, resizeWorld, resumeWorld, stepWorld, swimmerAt, tickle } from './reefLife'
+import { callOver, copyWorld, createSwimmer, createWorld, isBubbled, placeSwimmer, resizeWorld, resumeWorld, shapeOf, stepWorld, swimmerAt, tickle } from './reefLife'
 import type { Start, World } from './reefLife'
 import type { LivingReefProps, ReefResident } from './reefResident'
 import { bendShader, waterShader } from './reefShaders'
@@ -119,9 +119,10 @@ function Swimming({ world, slot, cast, side }: { world: SharedValue<World>; slot
     // Edge-on, a drawing is as thin as paper. It is never nothing at all.
     const flip = Math.abs(swimmer.flip) < 0.07 ? (swimmer.flip < 0 ? -0.07 : 0.07) : swimmer.flip
     const bubbled = isBubbled(swimmer) ? 0.8 : 1
+    const shape = shapeOf(swimmer)
     return [
       { translateX: swimmer.x }, { translateY: swimmer.y }, { rotate: swimmer.tilt + swimmer.spin },
-      { scaleX: flip * bubbled * (1 + swimmer.stretch) }, { scaleY: bubbled * (1 - swimmer.stretch * 0.8) },
+      { scaleX: flip * bubbled * shape.across }, { scaleY: bubbled * shape.down },
       { translateX: -outerWidth / 2 }, { translateY: -outerHeight / 2 },
     ]
   })

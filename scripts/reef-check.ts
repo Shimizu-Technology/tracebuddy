@@ -3232,7 +3232,16 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     const question = await asked.load()
     assert.ok(findControl(question, 'Update'))
     assert.deepEqual(swimmerStrokes(question), [fill])
+    const wholeFish = (tree: Node[]) => (tree.find((node) => node.type === 'LivingReef')!.props as Reef).residents[0].appearance?.guideSvg
+    assert.equal(wholeFish(question), fishXml, 'whole while they decide')
+    tap(question, 'Keep the old one')
+    await settle()
     asked.unmount()
+    const later = mountScreen(boot(nativeEnv(app.device)))
+    const decided = await later.load()
+    assert.ok(!findControl(decided, 'Update'))
+    assert.deepEqual([swimmerStrokes(decided), wholeFish(decided)], [[fill], fishXml], 'and after keeping the old one and opening the app again')
+    later.unmount()
     title('An older fish colored with Fill is whole again on the next visit, and Guide strength never asks to update a fish')
   }
 

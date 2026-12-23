@@ -49,6 +49,9 @@ export const arriveSeconds = 2.4
 const wakeSeconds = 0.7
 const visitSeconds = 4.2
 const calledSeconds = 3.6
+/** The most a drawing squashes and stretches. */
+const shortest = -0.3
+const longest = 0.34
 
 function random(world: World) {
   'worklet'
@@ -72,12 +75,24 @@ export function isBubbled(swimmer: Pick<Swimmer, 'mood'>) {
   return swimmer.mood === 'held' || swimmer.mood === 'arrive'
 }
 
+/** How far a stretched or squashed drawing is from its natural size, across and down, as LivingReef draws it. */
+export function shapeOf(swimmer: Pick<Swimmer, 'stretch'>) {
+  'worklet'
+  return { across: 1 + swimmer.stretch, down: 1 - swimmer.stretch * 0.8 }
+}
+
+/** How far a drawing can reach from its middle in the squash and stretch of a somersault. */
+function turningReach(swimmer: Swimmer) {
+  'worklet'
+  return Math.hypot(swimmer.halfWidth * shapeOf({ stretch: longest }).across, swimmer.halfHeight * shapeOf({ stretch: shortest }).down)
+}
+
 /** The swimming room: the drawing stays whole at the sides, below the surface and above the sand. A somersault needs more. */
 export function roomFor(world: World, swimmer: Swimmer) {
   'worklet'
   const { width, height } = world
   const { halfWidth, halfHeight } = swimmer
-  const reach = Math.abs(swimmer.spin) > 0.02 ? Math.hypot(halfWidth, halfHeight) : 0
+  const reach = Math.abs(swimmer.spin) > 0.02 ? turningReach(swimmer) : 0
   const side = Math.max(halfWidth + 6, reach)
   return {
     left: Math.min(side, width / 2), right: Math.max(width - side, width / 2),
@@ -283,7 +298,7 @@ export function tickle(world: World, slot: number) {
   }
   burst(world, swimmer)
   swimmer.stretchSpeed = -7
-  const reach = Math.hypot(swimmer.halfWidth, swimmer.halfHeight)
+  const reach = turningReach(swimmer)
   const canTurn = Math.min(swimmer.x, world.width - swimmer.x, swimmer.y, world.height - swimmer.y) >= reach
   if (random(world) < 0.5 && canTurn) {
     swimmer.spin = (swimmer.spin % (Math.PI * 2)) + Math.PI * 2 * swimmer.heading
@@ -399,7 +414,7 @@ function stepSwimmer(world: World, slot: number, dt: number) {
 
   swimmer.stretchSpeed += (-150 * swimmer.stretch - 8.5 * swimmer.stretchSpeed) * dt
   if (swimmer.motion === 'pulse') swimmer.stretchSpeed += Math.sin(time * 3.4 + swimmer.seed) * 9 * dt
-  swimmer.stretch = clamp(swimmer.stretch + swimmer.stretchSpeed * dt, -0.3, 0.34)
+  swimmer.stretch = clamp(swimmer.stretch + swimmer.stretchSpeed * dt, shortest, longest)
 
   swimmer.beat += dt * (2.6 + 5.4 * pace)
   swimmer.bend = ease(swimmer.bend, 0.4 + 0.6 * Math.min(1.7, pace), 5, dt)
