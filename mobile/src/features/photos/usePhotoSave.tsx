@@ -32,6 +32,8 @@ export function photoSaveHoldProps(start: () => void) {
     onAccessibilityAction: ({ nativeEvent }: AccessibilityActionEvent) => {
       if (nativeEvent.actionName === 'activate') start()
     },
+    // VoiceOver's standard double-tap comes here, not to the rotor action (#248, round 11).
+    onAccessibilityTap: start as (() => void) | undefined,
   }
 }
 
@@ -48,6 +50,7 @@ export function photoSaveHoldWhen(hold: ReturnType<typeof photoSaveHoldProps>, e
     accessibilityHint: 'Not available right now.',
     accessibilityActions: [],
     onAccessibilityAction: () => undefined,
+    onAccessibilityTap: undefined,
   }
 }
 

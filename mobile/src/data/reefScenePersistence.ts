@@ -178,10 +178,15 @@ export function createReefScenePersistence(settings: Setting, key: string, file:
         }
         if (!covers(scene, namedIn(before), dropping)) return false
         // The first record is the reef as it was, every postcard it names included, so an interruption before the second
-        // write leaves nothing a source named unnamed.
-        const legacy = removing || before !== prior
-          ? serializeReefScene(prior.slots, before.paper ?? emptyReefPaper)
-          : setting ?? '{"version":2,"slots":[null,null]}'
+        // write leaves nothing a source named unnamed. It is built from the parsed setting, never copied raw (#248, round 11;
+        // CodeRabbit r5025713836): an older setting with a malformed screen-fish place still opens, because its reader leaves
+        // that place empty, as main does. Copying it raw put a record in the file that the strict reader refuses, which then
+        // locked every postcard save. Settings this tolerant can't hold a postcard (a postcard there makes the setting damaged,
+        // which is never migrated), so no postcard is dropped or changed.
+        const legacy = serializeReefScene(prior.slots, before.paper ?? emptyReefPaper)
+        // Write only what the strict reader accepts and what names the whole reef: nothing else is ever written.
+        const verified = parseScene(legacy, true)
+        if (verified.unreadable || !covers(verified, namedIn(before), null)) return false
         if (!await file.write(legacy, null, setting) || !isCurrent()) return false
         // Only a first record read back from disk, naming everything the reef names now, takes the pointer (round 10).
         if (!await landed(legacy, namedIn(before)) || !isCurrent()) return false

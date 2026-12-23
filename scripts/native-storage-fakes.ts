@@ -101,6 +101,8 @@ export function nativeEnv(
     postcardWriteStops?: (step: 'staged' | 'ready' | 'image') => boolean
     /** A write that reports success while its scene never lands (a restore put the old file back, say): round 9, I1. */
     postcardWriteLost?: () => boolean
+    /** As Swift's read-back of the staged record (#248, round 11): it doesn't read back as written, so nothing is published. */
+    stagedReadBackDiffers?: () => boolean
   } = {}
   const appStateListeners = new Set<(state: string) => void>()
   const appState = {
@@ -307,6 +309,7 @@ export function nativeEnv(
         if (request && !hadImage) files.set(staging + 'postcard.png', postcardBytes(request))
         stop('staged')
         moveFile(files, staging + 'scene.json', ready)
+        if (faults.stagedReadBackDiffers?.()) throw new Error('The staged record didn’t read back as written')
         stop('ready')
         if (request && !hadImage) moveFile(files, staging + 'postcard.png', image!)
         stop('image')

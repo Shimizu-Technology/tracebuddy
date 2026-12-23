@@ -2765,13 +2765,13 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
   /** The real Recently Deleted postcard section. */
   /** The real Recently Deleted postcard section. `reload` is the parent reloading (its revision changes). */
   function recovery(booted: Pick<ReturnType<typeof boot>, 'device' | 'scene'>, paperEnabled: boolean, list: Art = [],
-    file = 'mobile/src/features/reef/PostcardRecovery.tsx', reefOn = true) {
+    file = 'mobile/src/features/reef/PostcardRecovery.tsx', reefOn = true, traceBuddy2 = true) {
     const runtime = createHookRuntime()
     const { PostcardRecovery } = loadHookModule<typeof import('../mobile/src/features/reef/PostcardRecovery')>(file, {
       ...ui, react: runtime.React, 'react/jsx-runtime': jsxRuntime,
       'expo-router': { useFocusEffect: (effect: () => void | (() => void)) => runtime.React.useEffect(effect, [effect]) },
       'react-native': plain, '../../data/localClearAdmission': localClearAdmission, '../../data/reefScene': booted.scene,
-      '../../devKit': { reefPaperEnabled: reefOn && paperEnabled, reefEnabled: reefOn },
+      '../../devKit': { reefPaperEnabled: reefOn && paperEnabled, reefEnabled: reefOn, traceBuddy2Enabled: traceBuddy2 },
       '../../data/paperQuarantine': { postcardBlocked: (shown: Card, enabled: boolean) => quarantine.postcardBlocked(shown, enabled, list) },
       '../../data/drawingLibrary': { readDrawing: booted.device.library.readDrawing },
       './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' }, './ReefAdultAction': { ReefAdultAction: 'ReefAdultAction' },
@@ -3184,6 +3184,36 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     assert.deepEqual((await scene.readReefScene()).paper, { postcards: [card(91), null], recovery: [] }, 'the postcard is back')
     deleted.unmount()
     title('A double-confirmed Remove leftover files or Restore postcard acts once')
+  }
+
+  // Round 11 (#248, Codex): the 1.x screen opens Recently Deleted too, but has no Grown-ups (app/_layout.tsx guards it). Each
+  // build names its own clear button, by its exact label: Clear all local work in Grown-ups (2.0), Clear local work on the home
+  // screen (1.x, as App.tsx labels it).
+  {
+    const app = readFileSync('mobile/App.tsx', 'utf8')
+    assert.equal((app.match(/\? 'Clearing\.\.\.' : 'Clear local work'\}/g) ?? []).length, 2, 'setup: both 1.x buttons are labelled Clear local work')
+    for (const traceBuddy2 of [true, false]) {
+      const place = traceBuddy2 ? 'Clear all local work in Grown-ups' : 'Clear local work on the home screen'
+      const other = traceBuddy2 ? 'Clear local work on the home screen' : 'in Grown-ups'
+      const lines = (tree: Node[]) => tree.flatMap(({ props }) => typeof props.children === 'string' ? [props.children] : [])
+      // A scene file this build can't read, behind the pointer: the whole folder is kept for the clear.
+      const keptDevice = nativeEnv({ kv: new Map([[reefSceneKey, postcardScenePointer]]), files: new Map([[postcardFile, '{"version":5,"slots":[null,'],
+        [postcardPath(card(95).id), postcardBytes(card(95).id)]]) })
+      const keptList = recovery(boot(keptDevice), false, [], undefined, false, traceBuddy2)
+      const keptLines = lines(await keptList.load())
+      keptList.unmount()
+      assert.ok(keptLines.includes(`Reef postcards this version of TraceBuddy can’t open are still on this device. ${place} removes them.`),
+        `${traceBuddy2 ? '2.0' : '1.x'}: the kept folder names ${place}`)
+      // A name the rules don't recognise, beside a readable reef: only the clear removes it.
+      const unlistedDevice = nativeEnv({ files: new Map([[postcardFolder + 'notes.png', 'notes']]) })
+      const unlistedList = recovery(boot(unlistedDevice), false, [], undefined, false, traceBuddy2)
+      const unlistedLines = lines(await unlistedList.load())
+      unlistedList.unmount()
+      assert.ok(unlistedLines.includes(`1 picture from the reef is still on this device. Only ${place} removes it.`),
+        `${traceBuddy2 ? '2.0' : '1.x'}: a name only the clear removes names ${place}`)
+      assert.ok(![...keptLines, ...unlistedLines].some((line) => line.includes(other)), `${traceBuddy2 ? '2.0' : '1.x'}: never the other build’s button`)
+    }
+    title('Recently Deleted names the clear button each build has: Grown-ups in 2.0, Clear local work on the 1.x home screen')
   }
 
   // Review round 3 (#250). A postcard whose drawing record is gone (a restore without it) can still be removed, with paper off.
@@ -4305,6 +4335,42 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       assert.deepEqual(reefSceneRecord.referencedPostcards(reefSceneRecord.parseScene(device.nativeWrites[0])).map(({ id }) => id).sort(),
         [A.id, B.id].sort(), 'the first record of the migration is the reef as it was, both postcards named')
       title('A migration interrupted at any step leaves every postcard named and listed (I1)')
+    }
+
+    // Round 11 (#248, Codex P2-1; CodeRabbit r5025713836): an older reef with a malformed screen-fish place still opens, because
+    // its reader leaves that place empty, as main does. The first postcard save writes the reef as it reads, never the raw
+    // setting, so the strict read-back accepts it and postcard saves never lock. A record that doesn't read back as written is
+    // never published at scene.json, and the next attempt starts clean.
+    {
+      const source = { sessionId: 'gone', createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z', revision: 'aaaaaaaaaaaaaaaa-1' }
+      const malformed = JSON.stringify({ version: 2, slots: [{ ...source, revision: 'not-a-revision' }, { ...source, sessionId: 'kept' }] })
+      const device = nativeEnv({ kv: new Map([[reefSceneKey, malformed]]) })
+      const app = boot(device)
+      const shown = await app.scene.readReefScene()
+      assert.ok(!shown.unreadable && shown.slots[0] === null && shown.slots[1]?.sessionId === 'kept', 'setup: it opens, the malformed place empty')
+      assert.ok(await app.scene.changeReefPostcard(shown, 0, { kind: 'keep', postcard: card(93) }, current), 'the first postcard save lands')
+      assert.equal(device.kv.get(reefSceneKey), postcardScenePointer, 'the pointer moved')
+      assert.ok(!reefSceneRecord.parseScene(device.files.get(postcardFile)!, true).unreadable, 'to a file that reads strictly')
+      assert.ok(!device.nativeWrites.some((record) => record.includes('not-a-revision')), 'the malformed place was never written')
+      const after = await app.scene.readReefScene()
+      assert.ok(!app.scene.postcardsLocked(after) && after.paper?.postcards[0]?.id === card(93).id && after.slots[1]?.sessionId === 'kept',
+        'the postcard is in the reef beside the other fish, and nothing is locked')
+      assert.ok(await app.scene.changeReefPostcard(after, 0, { kind: 'remove', id: card(93).id }, current), 'the next postcard save lands too')
+
+      const failing = nativeEnv({ kv: new Map([[reefSceneKey, malformed]]) })
+      const second = boot(failing)
+      failing.faults.stagedReadBackDiffers = () => failing.nativeWrites.length === 1
+      assert.equal(await second.scene.changeReefPostcard(await second.scene.readReefScene(), 0, { kind: 'keep', postcard: card(94) }, current)
+        .catch(() => false), false, 'a first record that doesn’t read back as written is refused')
+      failing.faults.stagedReadBackDiffers = undefined
+      assert.equal(failing.kv.get(reefSceneKey), malformed, 'the setting stays in force')
+      assert.ok(!failing.files.has(postcardFile), 'nothing was published at scene.json')
+      assert.ok(![...failing.files.keys()].some((uri) => uri.startsWith(postcardFolder) && /\.ready$|\.staging-/.test(uri)), 'and the write left none of its own staging')
+      const reread = await second.scene.readReefScene()
+      assert.ok(!second.scene.postcardsLocked(reread) && !reread.dormant, 'postcard saves aren’t locked')
+      assert.ok(await second.scene.changeReefPostcard(reread, 0, { kind: 'keep', postcard: card(94) }, current), 'and the next attempt lands')
+      assert.equal(failing.kv.get(reefSceneKey), postcardScenePointer)
+      title('An older reef with a malformed screen-fish place takes its first postcard, and a record that doesn’t read back is never published')
     }
 
     // Round 9, I1 (Codex P2-1b): both sources name A. Remove postcard for good reports success only once no source names it, and

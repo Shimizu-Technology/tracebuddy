@@ -183,7 +183,8 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
     [privacyDoc.includes('Apart from a failed save removing its own uncommitted files, TraceBuddy never deletes a reef file on its own: a launch, a visit to the reef or Recently Deleted, or a retry deletes nothing. The one exception is a Clear all a grown-up already confirmed: if the app closed before it finished, the next launch finishes it (see above). Only three grown-up actions delete reef files')
       // Round 10 (#248): a failed native save can unlink the picture it just moved into place; the text says so, no more.
       && privacyDoc.includes('A save that fails removes only what it created itself: its staging, and a new postcard picture it had just moved into place before the reef record that would name it was committed.')
-      && privacyDoc.includes('the record is read back from the file before TraceBuddy relies on it')
+      && privacyDoc.includes('the record is read back before it replaces the reef file, and again before TraceBuddy relies on it')
+      && privacyDoc.includes('With VoiceOver, activating the button asks the grown-up question directly; the question is the check.')
       && privacyDoc.includes('A postcard is listed and can be removed whichever of its files are still there, even none.')
       && privacyDoc.includes('when the save can\'t work, the reef or the paper review says so before anything is tried')
       && privacyDoc.includes('A quick second tap on a reef button does nothing.')

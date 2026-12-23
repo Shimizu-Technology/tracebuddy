@@ -115,6 +115,7 @@ enum TraceBuddyPostcardFile {
   /// turn, since native can't open it. A postcard can lose its picture and keep its name (a restore, or a sidecar left alone).
   static func write(_ record: String, in directory: URL, incoming: Prepared? = nil, carried: String? = nil,
                     verifyBackup: (URL) throws -> Void = requireBackupEligibility,
+                    readBack: (URL) throws -> Data = { try Data(contentsOf: $0) },
                     isCurrent: () -> Bool = { true }) throws -> WriteResult {
     let bytes = Data(record.utf8)
     guard bytes.count <= maxSceneBytes else { return .full }
@@ -186,6 +187,9 @@ enum TraceBuddyPostcardFile {
     guard !FileManager.default.fileExists(atPath: readyScene.path) else { throw CocoaError(.fileWriteFileExists) }
     created.append(readyScene)
     try publish(sceneStage, to: readyScene)
+    // Never publish an unverified record at the final name (#248, round 11): read it back under this write's own name first.
+    // If the bytes differ, nothing is published, and only this write's own staging was ever there (removed below).
+    guard try readBack(readyScene) == bytes else { throw CocoaError(.fileWriteUnknown) }
     try verifyBackup(readyScene)
     if let target {
       if stageImage {

@@ -16,7 +16,7 @@ import { NativeTransferSheet } from './NativeTransferSheet'
 
 export function transferHold(label: string, start: (tag: number | null) => void, enabled = true) {
   if (!enabled) return {
-    accessibilityActions: [], onAccessibilityAction: undefined, onLongPress: undefined, onPress: undefined,
+    accessibilityActions: [], onAccessibilityAction: undefined, onAccessibilityTap: undefined, onLongPress: undefined, onPress: undefined,
   }
   // The event's currentTarget is the host Pressable. RN's findNodeHandle type omits that host-instance type.
   const begin = (event: GestureResponderEvent | AccessibilityActionEvent) =>
@@ -31,6 +31,9 @@ export function transferHold(label: string, start: (tag: number | null) => void,
     onAccessibilityAction: (event: AccessibilityActionEvent) => {
       if (event.nativeEvent.actionName === 'activate') begin(event)
     },
+    // VoiceOver's standard double-tap comes here, not to the rotor action (#248, round 11). It has no event to find the
+    // button by, so focus returns by the sheet's own rule.
+    onAccessibilityTap: () => start(null),
   }
 }
 

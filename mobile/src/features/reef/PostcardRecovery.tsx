@@ -9,7 +9,7 @@ import { changeReefPostcard, isReefPicture, keptReef, openPostcardSlot, postcard
 import type { PostcardOutsideReef, ReefFolder } from '../../data/reefScene'
 import type { ReefSlot } from '../../data/reefScene'
 import type { Scene } from '../../data/reefSceneRecord'
-import { reefEnabled, reefPaperEnabled } from '../../devKit'
+import { reefEnabled, reefPaperEnabled, traceBuddy2Enabled } from '../../devKit'
 import { Button } from '../../ui/Button'
 import { Text } from '../../ui/Text'
 import { theme } from '../../ui/theme'
@@ -25,7 +25,12 @@ const outsideReason: Record<PostcardOutsideReef['reason'], { note: string; detai
   'reef-off': { note: 'The reef isn’t in this version of TraceBuddy.', detail: 'This postcard will be gone from TraceBuddy.' },
 }
 
-const keptMessage = 'Reef postcards this version of TraceBuddy can’t open are still on this device. Clear all local work in Grown-ups removes them.'
+/**
+ * Where a grown-up clears everything in this build (#248, round 11). The 1.x screen opens this list too, but has no Grown-ups:
+ * there the button is Clear local work on the home screen. Each says the exact button label.
+ */
+const clearAllPlace = traceBuddy2Enabled ? 'Clear all local work in Grown-ups' : 'Clear local work on the home screen'
+const keptMessage = `Reef postcards this version of TraceBuddy can’t open are still on this device. ${clearAllPlace} removes them.`
 
 /** A PNG counts as a picture, and anything else (a staging folder, a temporary scene, any other file) as a file (#248). */
 function counted(names: readonly string[]) {
@@ -47,7 +52,7 @@ function leftoverMessage(names: readonly string[]) {
 /** For entries no rule lets TraceBuddy remove one by one: a name it doesn’t recognise. */
 function unlistedMessage(names: readonly string[]) {
   const { phrase, them } = counted(names)
-  return `${phrase} Only Clear all local work in Grown-ups removes ${them}.`
+  return `${phrase} Only ${clearAllPlace} removes ${them}.`
 }
 
 /**

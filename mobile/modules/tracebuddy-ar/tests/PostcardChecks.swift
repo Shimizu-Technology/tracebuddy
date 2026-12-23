@@ -315,6 +315,20 @@ enum PostcardChecks {
     }
     check(try TraceBuddyPostcardFile.write(scene(nil), in: seed) == .saved, "removal drops the name with no picture to remove")
 
+    // Round 11 (#248): the record is read back under the write's own name before it becomes scene.json.
+    let before = try TraceBuddyPostcardFile.read(in: seed)
+    expectFailure("a record that doesn't read back as written is never published") {
+      try TraceBuddyPostcardFile.write(scene(nil, recovered: true), in: seed, readBack: { _ in Data("{}".utf8) })
+    }
+    check(try TraceBuddyPostcardFile.read(in: seed) == before, "scene.json is untouched")
+    check(entry(seed, isReady) == nil && entry(seed, isStaging) == nil, "and the failed write leaves none of its own staging")
+    var readBackOf: URL?
+    check(try TraceBuddyPostcardFile.write(#"{"version":2,"slots":[null,null]}"#, in: seed, readBack: { url in
+      readBackOf = url
+      return try Data(contentsOf: url)
+    }) == .saved, "a record that reads back as written is published")
+    check(readBackOf.map { isReady($0.lastPathComponent) } == true, "and it was read under the write's own ready name, not scene.json")
+
     var types: [String] = []
     var offset = 8
     while offset < stored.count {

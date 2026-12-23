@@ -552,15 +552,19 @@ function findHoldHandlers(node: ts.Node) {
 findHoldHandlers(holdButtonAst)
 assert.ok(confirmBody)
 type AlertButton = { text: string; style: string; onPress: () => void }
-function holdButtonHarness(os: 'ios' | 'web', browserConfirm = true, disabled = false) {
+function holdButtonHarness(os: 'ios' | 'web', browserConfirm = true, disabled = false, parentGate = false) {
   const alerts: AlertButton[][] = []
   const state = { destructiveCalls: 0, browserPrompts: 0 }
   const bindings: Record<string, unknown> = {
-    disabled, parentGate: false, opensCheck: false, label: 'Delete', held: { current: false }, dialogOpen: { current: false },
+    disabled, parentGate, opensCheck: false, label: 'Delete', held: { current: false }, dialogOpen: { current: false },
     Platform: { OS: os },
     confirm: () => { state.browserPrompts += 1; return browserConfirm },
     Alert: { alert: (_title: string, _message: string | undefined, buttons: AlertButton[]) => { alerts.push(buttons) } },
     onConfirm: () => { state.destructiveCalls += 1 },
+    // The shared grown-up question (grownUpQuestion.ts): recorded here as one more alert whose last button is the right answer.
+    askGrownUp: (confirm: () => void, close: () => void) => {
+      alerts.push([{ text: '7', style: 'default', onPress: close }, { text: '9', style: 'default', onPress: () => { close(); confirm() } }])
+    },
   }
   bindings.globalThis = bindings
   bindings.askToConfirm = evaluateDrawCallback(confirmBody!, bindings)
@@ -570,6 +574,7 @@ function holdButtonHarness(os: 'ios' | 'web', browserConfirm = true, disabled = 
     activate: evaluateDrawCallback(holdHandlers.get('onAccessibilityAction')!, bindings),
     press: evaluateDrawCallback(holdHandlers.get('onPress')!, bindings),
     longPress: evaluateDrawCallback(holdHandlers.get('onLongPress')!, bindings),
+    accessibilityTap: evaluateDrawCallback(holdHandlers.get('onAccessibilityTap')!, bindings),
   }
 }
 
@@ -599,6 +604,23 @@ const disabledHold = holdButtonHarness('ios', true, true)
 disabledHold.activate({ nativeEvent: { actionName: 'activate' } })
 disabledHold.longPress()
 assert.deepEqual([disabledHold.actions.length, disabledHold.alerts.length, disabledHold.state.destructiveCalls], [0, 0, 0], 'A disabled HoldButton offers and takes no activate action')
+
+// #248, round 11: VoiceOver's standard double-tap (onAccessibilityTap on Fabric) asks at once, like the rotor's activate.
+const voiceOver = holdButtonHarness('ios')
+voiceOver.accessibilityTap()
+voiceOver.accessibilityTap()
+assert.equal(voiceOver.alerts.length, 1, 'VoiceOver’s double-tap opens the confirmation once, with no hold')
+voiceOver.alerts[0][1].onPress()
+assert.equal(voiceOver.state.destructiveCalls, 1)
+const gate = holdButtonHarness('ios', true, false, true)
+gate.accessibilityTap()
+assert.equal(gate.alerts.length, 1, 'Open grown-up settings asks the grown-up question from VoiceOver’s double-tap')
+assert.equal(gate.state.destructiveCalls, 0, 'and only the answer opens it')
+gate.alerts[0][1].onPress()
+assert.equal(gate.state.destructiveCalls, 1)
+const shut = holdButtonHarness('ios', true, true, true)
+shut.accessibilityTap()
+assert.deepEqual([shut.alerts.length, shut.state.destructiveCalls], [0, 0], 'a disabled gate stays shut')
 
 const web = holdButtonHarness('web')
 web.press()

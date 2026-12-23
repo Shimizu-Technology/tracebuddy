@@ -22,7 +22,7 @@ type Props = {
   children?: ReactNode
   style?: StyleProp<ViewStyle>
   /** Press props for a deliberate hold (see photoSaveHoldProps). */
-  hold?: Pick<PressTargetProps, 'onLongPress' | 'delayLongPress' | 'accessibilityHint' | 'accessibilityActions' | 'onAccessibilityAction'>
+  hold?: Pick<PressTargetProps, 'onLongPress' | 'delayLongPress' | 'accessibilityHint' | 'accessibilityActions' | 'onAccessibilityAction' | 'onAccessibilityTap'>
   /** A short second line under the label, stacked as on HoldButton (for example “Hold to save”). */
   subLabel?: string
   /** Keeps the second line's space but hides it (for example while busy), so the label doesn't jump. */
