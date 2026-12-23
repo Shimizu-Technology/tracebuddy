@@ -121,23 +121,62 @@ final class TraceBuddyPaperReviewStore {
     return (pixels.width, pixels.height)
   }
 
+  func inspectShadow(_ id: String, revision: Int, version: String, done: @escaping @Sendable (Bool?) -> Void) {
+    guard let page = core.pageForInspection(id, revision: revision, version: version) else { return done(nil) }
+    Self.cutoutQueue.async { done(page.hasPaperShadow()) }
+  }
+
   func selectResult(_ id: String, revision: Int, cropVersion: String, result: Int, sensitivity: Int?) -> Bool {
     if let sensitivity, !(0...2).contains(sensitivity) { return false }
     guard core.selectResult(id, revision: revision, cropVersion: cropVersion, result: result, moving: sensitivity != nil) else { return false }
     if let sensitivity, let job = core.cutoutJob() {
       Self.cutoutQueue.async {
-        let extraction = job.page.cutout(sensitivity: sensitivity, ticket: job.ticket)
+        let extraction = job.page.cutout(sensitivity: sensitivity, ticket: job.ticket, recovery: job.recovery)
         let issue: TraceBuddyCutoutIssue
+        let origin: CGPoint
         switch extraction {
         case .ready(let picture):
           job.ticket.deliver(picture.pixels)
           issue = .empty
+          origin = CGPoint(x: picture.left, y: picture.top)
         case .unavailable(let reason):
           job.ticket.deliver(nil)
           issue = reason
+          origin = .zero
         }
         DispatchQueue.main.async {
-          MainActor.assumeIsolated { TraceBuddyPaperReviewStore.shared.core.extracted(job, issue: issue) }
+          MainActor.assumeIsolated { TraceBuddyPaperReviewStore.shared.core.extracted(job, issue: issue, origin: origin) }
+        }
+      }
+    }
+    return true
+  }
+
+  func editCutout(_ id: String, revision: Int, previous: Int, result: Int, values: [Int]) -> Bool {
+    guard values.count == TraceBuddyCutoutTouchUp.count else { return false }
+    let edits = values.compactMap(TraceBuddyCutoutTouchUp.Edit.init(rawValue:))
+    guard edits.count == values.count,
+          let job = core.editCutout(id, revision: revision, previous: previous, result: result) else { return false }
+    if edits.allSatisfy({ $0 == .automatic }) {
+      core.edited(job, issue: .empty, origin: job.origin, useBase: true)
+      return true
+    }
+    Self.cutoutQueue.async {
+      let issue: TraceBuddyCutoutIssue
+      let origin: CGPoint
+      switch TraceBuddyCutoutTouchUp.render(job, edits: edits) {
+      case .ready(let picture):
+        job.ticket.deliver(picture.pixels)
+        origin = CGPoint(x: picture.left, y: picture.top)
+        issue = .empty
+      case .unavailable(let reason):
+        job.ticket.deliver(nil)
+        origin = .zero
+        issue = reason
+      }
+      DispatchQueue.main.async {
+        MainActor.assumeIsolated {
+          TraceBuddyPaperReviewStore.shared.core.edited(job, issue: issue, origin: origin, useBase: false)
         }
       }
     }

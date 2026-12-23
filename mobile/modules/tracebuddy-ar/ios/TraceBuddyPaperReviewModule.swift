@@ -68,12 +68,28 @@ public final class TraceBuddyPaperReviewModule: Module {
       }
     }.runOnQueue(.main)
 
+    AsyncFunction("inspectPaperShadow") { (id: String, revision: Int, version: String, promise: Promise) in
+      MainActor.assumeIsolated {
+        TraceBuddyPaperReviewStore.shared.inspectShadow(id, revision: revision, version: version) { shadow in
+          DispatchQueue.main.async { promise.resolve(shadow) }
+        }
+      }
+    }.runOnQueue(.main)
+
     AsyncFunction("selectPaperResult") { [weak self] (id: String, revision: Int, cropVersion: String, result: Int, sensitivity: Int?) -> Bool in
       let selected = MainActor.assumeIsolated {
         TraceBuddyPaperReviewStore.shared.selectResult(id, revision: revision, cropVersion: cropVersion, result: result, sensitivity: sensitivity)
       }
       if selected { self?.dropPrepared(id) }
       return selected
+    }.runOnQueue(.main)
+
+    AsyncFunction("editPaperCutout") { [weak self] (id: String, revision: Int, previous: Int, result: Int, edits: [Int]) -> Bool in
+      let accepted = MainActor.assumeIsolated {
+        TraceBuddyPaperReviewStore.shared.editCutout(id, revision: revision, previous: previous, result: result, values: edits)
+      }
+      if accepted { self?.dropPrepared(id) }
+      return accepted
     }.runOnQueue(.main)
 
     AsyncFunction("encodePostcard") { [weak self] (id: String, revision: Int, version: String) -> [String: String]? in
@@ -153,6 +169,7 @@ public final class TraceBuddyPaperReviewModule: Module {
       Prop("part") { (view, part: String?) in view.setPart(part ?? "frame") }
       Prop("revision") { (view, revision: Int?) in view.setRevision(revision ?? 0) }
       Prop("resultRevision") { (view, value: Int?) in view.setResultRevision(value ?? 0) }
+      Prop("alignToPage") { (view, value: Bool?) in view.setAlignToPage(value ?? false) }
       Prop("loupe") { (view, loupe: [String: Double]?) in view.setLoupe(TraceBuddyLoupeSpot(loupe)) }
     }
   }

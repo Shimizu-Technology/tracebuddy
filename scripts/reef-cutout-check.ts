@@ -12,7 +12,9 @@ import { previewParts, readImageFrame, readViewState } from '../mobile/src/featu
 import { PaperReviewFlow, paperHoldMs } from '../mobile/src/features/reef/paperReviewModel.ts'
 import type { PaperReviewPort } from '../mobile/src/features/reef/paperReviewModel.ts'
 import { effectiveEnv, platforms, profileChain, readBuilds } from './eas-profiles.ts'
-import { loadHookModule } from './paper-hook-harness.ts'
+import { createHookRuntime, loadHookModule } from './paper-hook-harness.ts'
+import * as regions from '../mobile/src/features/reef/cutoutTouchUpModel.ts'
+import * as reviewContract from '../mobile/src/features/reef/paperReviewContract.ts'
 
 const id = 'AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA'
 const page = 'BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB'
@@ -33,7 +35,7 @@ const title = (name: string) => console.log(`PASS: ${name}`)
   title('Fabric metadata is accepted without widening the native data contract')
 }
 
-async function approved(cutoutEnabled = true) {
+async function approved(cutoutEnabled = true, options: Partial<PaperReviewPort> = {}) {
   const selections: unknown[][] = []
   const ended: string[] = []
   const port: PaperReviewPort = {
@@ -44,6 +46,7 @@ async function approved(cutoutEnabled = true) {
     setCrop: async () => true,
     confirmCrop: async () => true,
     selectResult: async (...args) => { selections.push(args); return true },
+    ...options,
   }
   const flow = new PaperReviewFlow({ port, enabled: true, cutoutEnabled, onChange() {} })
   function answerEntry() {
@@ -61,6 +64,13 @@ async function approved(cutoutEnabled = true) {
   assert.equal(flow.chooseResult('cutout'), false, 'unconfirmed checks cannot trigger extraction')
   for (const part of previewParts) flow.previewReport({ requestId: id, part, revision: 1, state: 'showing', preview: page })
   assert.ok(flow.state.step === 'review')
+  if (options.inspectShadow && cutoutEnabled) {
+    assert.equal(flow.confirmCrop(activate), false, 'inspection must finish before approval')
+    await tick()
+    assert.equal(flow.state.shadow?.status, 'prompt')
+    assert.equal(flow.confirmCrop(activate), false, 'Use it anyway is separate from approving the page')
+    flow.useShadowedPage()
+  }
   assert.equal(flow.confirmCrop({ ...hold, session: flow.state.armed }), true)
   await tick()
   assert.ok(flow.state.step === 'approved')
@@ -164,6 +174,164 @@ async function approved(cutoutEnabled = true) {
   await tick()
   assert.deepEqual(flow.state, { step: 'ended', reason: 'done' })
   title('storage-full retry survives a result switch and saves without confirming the corners again')
+}
+
+{
+  const edits: unknown[][] = []
+  let inspected = 0
+  const port: Partial<PaperReviewPort> = {
+    inspectShadow: async (...args) => {
+      assert.deepEqual(args, [id, 1, page])
+      inspected += 1
+      return true
+    },
+    editCutout: async (...args) => { edits.push(args); return true },
+  }
+  const { flow, ended } = await approved(true, port)
+  assert.equal(inspected, 1)
+  const off = await approved(false, port)
+  assert.equal(inspected, 1, 'flag off does not check the lighting')
+  assert.equal(off.flow.openTouchUp(), false)
+  const shown = (resultRevision: number, preview = secondCutout) => flow.previewReport({
+    requestId: id, revision: 1, part: 'cutout', resultRevision, state: 'showing', preview,
+  })
+  const draft = () => {
+    const state = flow.state
+    assert.equal(state.step, 'approved')
+    return state.touchUp
+  }
+  const held = () => {
+    const state = flow.state
+    assert.equal(state.step, 'approved')
+    return { ...hold, session: state.armed }
+  }
+  let saved: string | undefined
+  flow.chooseDestination(async (_id, _revision, preview, isCurrent) => {
+    assert.ok(isCurrent())
+    saved = preview
+    return true
+  })
+  assert.equal(flow.chooseResult('cutout'), true)
+  shown(1, firstCutout)
+  const oldHold = held()
+  assert.equal(flow.confirmResult(activate), true)
+  const oldQuestion = flow.state.step === 'approved' ? flow.state.recheck!.question : null
+  assert.ok(oldQuestion)
+  assert.equal(flow.openTouchUp(), true)
+  flow.answerRecheck(oldQuestion.id, oldQuestion.answer)
+  assert.equal(flow.confirmResult(oldHold), false)
+  assert.equal(flow.editCutoutRegion(-1, 1), false)
+  assert.equal(flow.editCutoutRegion(143, 1), true)
+  assert.equal(draft().regions[143], 1)
+  assert.deepEqual(edits.at(-1)?.slice(0, 4), [id, 1, 1, 2])
+  assert.equal(flow.editCutoutRegion(13, 2), false, 'edits are serialized')
+  shown(1, firstCutout)
+  assert.equal(draft().pending, true, 'late reports cannot finish an edit')
+  shown(2)
+  assert.equal(flow.confirmResult(activate), false, 'editing never saves')
+  assert.equal(flow.editCutoutRegion(13, 2), true)
+  shown(3)
+  assert.equal(draft().regions[13], 2)
+  assert.equal(flow.undoTouchUp(), true)
+  shown(4)
+  assert.equal(draft().regions[13], 0)
+  assert.equal(draft().regions[143], 1)
+  assert.equal(flow.finishTouchUp(true), true)
+  assert.equal(flow.confirmResult(activate), false, 'cancel waits for the rolled-back preview')
+  shown(5, firstCutout)
+  assert.ok(draft().regions.every((value) => value === 0))
+  assert.equal(flow.openTouchUp(), true)
+  assert.equal(flow.editCutoutRegion(2, 3), true)
+  shown(6)
+  assert.equal(flow.finishTouchUp(), true)
+  assert.equal(flow.chooseResult('cutout', 2), true)
+  assert.ok(draft().regions.every((value) => value === 0), 'changing detail clears manual edits')
+  shown(7, firstCutout)
+  assert.equal(flow.openTouchUp(), true)
+  assert.equal(flow.editCutoutRegion(11, 1), true)
+  shown(8)
+  assert.equal(flow.finishTouchUp(), true)
+  assert.equal(flow.confirmResult({ kind: 'tap' }), false)
+  assert.equal(flow.confirmResult(activate), true)
+  assert.equal(saved, undefined, 'VoiceOver opens the grown-up question')
+  const state = flow.state
+  assert.equal(state.step, 'approved')
+  const check = state.recheck!.question
+  flow.answerRecheck(check.id, check.answer)
+  await tick()
+  assert.equal(saved, secondCutout, 'save the exact touched-up view version')
+  assert.deepEqual(ended, [id])
+  title('shadow bypass and touch-up keep, remove, undo, cancel, re-extract and VoiceOver confirmation')
+
+  for (const action of ['retake', 'cancel'] as const) {
+    const run = await approved(true, port)
+    run.flow.chooseResult('cutout')
+    run.flow.previewReport({ requestId: id, revision: 1, part: 'cutout', resultRevision: 1, state: 'empty' })
+    assert.equal(run.flow.openTouchUp(), true, 'stray marks can be recovered from an empty extraction')
+    assert.equal(run.flow.editCutoutRegion(40, 1), true)
+    run.flow[action]()
+    run.flow.previewReport({ requestId: id, revision: 1, part: 'cutout', resultRevision: 2, state: 'showing', preview: secondCutout })
+    assert.equal(run.flow.state.step, action === 'retake' ? 'check' : 'ended')
+    assert.equal(run.flow.confirmResult(activate), false)
+    assert.deepEqual(run.ended, [id])
+  }
+  title('retake and cancel revoke pending touch-up')
+}
+
+{
+  const { flow } = await approved(true, { editCutout: async () => true })
+  flow.chooseResult('cutout')
+  flow.previewReport({ requestId: id, revision: 1, part: 'cutout', resultRevision: 1, state: 'showing', preview: firstCutout })
+  const runtime = createHookRuntime()
+  const jsx = (type: string, props: Record<string, unknown>) => ({ type, props })
+  const { CutoutTouchUpPreview } = loadHookModule<typeof import('../mobile/src/features/reef/CutoutTouchUpPreview.tsx')>(
+    'mobile/src/features/reef/CutoutTouchUpPreview.tsx', {
+      'react': runtime.React, 'react/jsx-runtime': { jsx, jsxs: jsx, Fragment: 'Fragment' },
+      'react-native': { Pressable: 'Pressable', View: 'View', StyleSheet: { create: (styles: unknown) => styles, absoluteFill: {} } },
+      '../../../modules/tracebuddy-ar/src/TraceBuddyPaperReview': { TraceBuddyPaperReviewView: 'PaperReviewView' },
+      '../../ui/Button': { Button: 'Button' }, '../../ui/Text': { Text: 'Text' },
+      './cutoutTouchUpModel': regions, './paperReviewContract': reviewContract,
+    },
+  )
+  type Element = ReturnType<typeof jsx>
+  function render() {
+    const state = flow.state
+    assert.equal(state.step, 'approved')
+    return runtime.render(CutoutTouchUpPreview, { state, flow, width: 330, height: 350, onReviewState() {} })
+  }
+  function find(node: unknown, predicate: (node: Element) => boolean): Element | undefined {
+    if (Array.isArray(node)) {
+      for (const child of node) {
+        const item = find(child, predicate)
+        if (item) return item
+      }
+    } else if (typeof node === 'object' && node !== null && 'props' in node) {
+      const item = node as Element
+      return predicate(item) ? item : find(item.props.children, predicate)
+    }
+  }
+  const control = (label: string) => find(render(), ({ props }) => props.label === label || props.accessibilityLabel === label)
+  const press = (label: string) => (control(label)!.props.onPress as () => void)()
+  const adjust = (label: string) => {
+    const field = control(label)!
+    assert.equal(field.props.accessibilityRole, 'adjustable')
+    ;(field.props.onAccessibilityAction as (event: unknown) => void)({ nativeEvent: { actionName: 'increment' } })
+  }
+  press('Touch up cutout')
+  adjust('Region row, top to bottom')
+  adjust('Region column, left to right')
+  press('Keep region')
+  assert.equal(flow.state.step === 'approved' && flow.state.touchUp.regions[13], 1)
+  flow.previewReport({ requestId: id, revision: 1, part: 'cutout', resultRevision: 2, state: 'showing', preview: secondCutout })
+  const view = find(render(), ({ type }) => type === 'PaperReviewView')!
+  ;(view.props.onImageFrame as (event: unknown) => void)({ nativeEvent: { requestId: id, x: 45, y: 0, width: 240, height: 350, target: 1 } })
+  const tap = find(render(), ({ type }) => type === 'Pressable')!
+  ;(tap.props.onPress as (event: unknown) => void)({ nativeEvent: { locationX: 239, locationY: 349 } })
+  press('Remove region')
+  assert.equal(flow.state.step === 'approved' && flow.state.touchUp.regions[143], 2)
+  assert.equal(regions.cutoutRegionAt(-0.01, 0.20), null)
+  assert.equal(regions.cutoutRegionAt(1, 1), 143)
+  title('labelled VoiceOver adjusters and actual preview taps select the same page regions')
 }
 
 {

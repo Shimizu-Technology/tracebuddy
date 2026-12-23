@@ -46,6 +46,7 @@ const diskApis = [
   const memoryOnly = [
     'TraceBuddyPaperReviewStore.swift', 'TraceBuddyPaperReviewCore.swift', 'TraceBuddyPaperRequestLedger.swift',
     'TraceBuddyPaperPixels.swift', 'TraceBuddyCutoutPixels.swift', 'TraceBuddyPaperReviewView.swift', 'TraceBuddyPaperLayout.swift',
+    'TraceBuddyPaperShadow.swift', 'TraceBuddyCutoutTouchUp.swift',
   ]
   const assertMemoryOnly = (file: string, source: string) => {
     for (const api of diskApis) assert.doesNotMatch(source, api, `${file} must not use ${api} (#130: the review is memory only)`)

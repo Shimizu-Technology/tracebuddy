@@ -793,7 +793,11 @@ for (const { width, height, moving } of reviewCases) {
   type Element = { type: unknown; props: Record<string, unknown> & { children?: unknown } }
   const runtime = createHookRuntime()
   const jsx = (type: unknown, props: Record<string, unknown>) => ({ type, props })
-  const port = Object.assign(new SyntheticPort(), { selectResult: async () => true })
+  const shadowProbe = width === 390 && moving
+  const port = Object.assign(new SyntheticPort(), {
+    selectResult: async () => true,
+    ...(shadowProbe && { inspectShadow: async () => true }),
+  })
   const model = await import('../mobile/src/features/reef/paperReviewModel.ts')
   let kept = 0
   const noop = () => undefined
@@ -820,7 +824,7 @@ for (const { width, height, moving } of reviewCases) {
       paperReviewModule: {
         encodePostcard: async (id: string) => ({ id, checksum: 'a'.repeat(64) }),
         encodeCutout: async (id: string) => ({ id, checksum: 'a'.repeat(64), kind: 'cutout' }),
-        selectPaperResult: noop, readCutoutURL: noop,
+        selectPaperResult: noop, readCutoutURL: noop, inspectPaperShadow: noop, editPaperCutout: noop,
       } },
     '../../data/reefPostcardRecord': postcardRecord,
     '../../data/localClearAdmission': { currentLocalWork: () => () => true, onLocalClear: () => () => undefined },
@@ -853,6 +857,7 @@ for (const { width, height, moving } of reviewCases) {
     './paperReviewModel': model,
     './paperReviewNative': { createPaperReviewPort: () => port, onPaperReviewEnded: () => () => undefined, paperSyntheticAllowed: true },
     './PaperHold': { PaperHold: 'PaperHold' },
+    './CutoutTouchUpPreview': { CutoutTouchUpPreview: 'CutoutTouchUpPreview' },
   })
   const render = () => runtime.render(PaperReviewScreen) as unknown as Element
   function all(node: unknown, found: Element[] = []): Element[] {
@@ -884,7 +889,14 @@ for (const { width, height, moving } of reviewCases) {
     await settle()
   }
   const holdOf = (tree: Element) => find(tree, 'PaperHold', 'Use this page')[0]
-  const views = (tree: Element) => find(tree, 'PaperReviewView').filter((view) => view.props.part !== 'frame')
+  const views = (tree: Element) => [
+    ...find(tree, 'PaperReviewView').filter((view) => view.props.part !== 'frame'),
+    ...find(tree, 'CutoutTouchUpPreview').map(({ props }) => {
+      const state = props.state as { requestId: string; crop: { revision: number }; resultRevision: number }
+      return { type: 'PaperReviewView', props: { part: 'cutout', requestId: state.requestId, revision: state.crop.revision,
+        resultRevision: state.resultRevision, onReviewState: props.onReviewState } }
+    }),
+  ]
   function report(tree: Element, state: contract.PaperViewState, parts?: readonly string[], preview?: string) {
     for (const view of views(tree)) {
       if (parts && !parts.includes(String(view.props.part))) continue
@@ -920,6 +932,14 @@ for (const { width, height, moving } of reviewCases) {
   tree = render()
   assert.equal(holdOf(tree)!.props.disabled, true, 'asleep with four of five')
   report(tree, 'showing', ['left'], preview)
+  if (shadowProbe) {
+    await settle()
+    tree = render()
+    assert.match(text(tree), /There's a shadow on the paper. Move your hand or the light and take it again./)
+    assert.equal(find(tree, 'Button', 'Retake').length, 1)
+    assert.equal(holdOf(tree)!.props.disabled, true)
+    press(tree, 'Use it anyway')
+  }
   tree = render()
   assert.equal(holdOf(tree)!.props.disabled, false, 'awake once all five report one version')
   const awake = holdOf(tree)!.props.session
@@ -942,6 +962,10 @@ for (const { width, height, moving } of reviewCases) {
   tree = render()
   assert.equal(holdOf(tree)!.props.disabled, true, 'reopened: asleep')
   report(tree, 'showing', undefined, preview)
+  if (shadowProbe) {
+    await settle()
+    press(render(), 'Use it anyway')
+  }
   tree = render()
   assert.equal(holdOf(tree)!.props.disabled, false)
   // VoiceOver's double-tap: the question in place of the hold, never an approval by itself.
@@ -991,7 +1015,7 @@ for (const { width, height, moving } of reviewCases) {
     tree = render()
     report(tree, 'excessive', ['cutout'])
     tree = render()
-    assert.match(text(tree), /Too much of the page was picked up.*Less detail or move the corners/)
+    assert.match(text(tree), /The drawing couldn’t be separated from this page.*still postcard or retake/)
     report(tree, 'empty', ['cutout'])
     tree = render()
     assert.match(text(tree), /No clear drawing appeared/)
@@ -999,11 +1023,11 @@ for (const { width, height, moving } of reviewCases) {
     assert.equal(find(tree, 'Button', 'Retake').length, 1)
     press(tree, 'More detail')
     tree = render()
-    const frame = all(tree).find(({ props }) => props.accessibilityLabel === 'Cutout preview')!
-    assert.ok((frame.props.style as { width?: number }[]).some((style) => style?.width && style.width <= width))
+    const frame = find(tree, 'CutoutTouchUpPreview')[0]!
+    assert.ok(Number(frame.props.width) > 0 && Number(frame.props.width) <= width)
     assert.equal(find(tree, 'PageHeader')[0]?.props.stacked, true)
   }
-  assert.equal(find(tree, 'PaperReviewView').some((view) => view.props.part === finalPart), true)
+  assert.equal(views(tree).some((view) => view.props.part === finalPart), true)
   await settle()
   tree = render()
   const finish = () => find(tree, 'PaperHold', moving ? 'Let it swim' : 'Keep this postcard')[0]!
@@ -1380,16 +1404,16 @@ for (const { width, height, moving } of reviewCases) {
   assert.doesNotMatch(types.slice(0, types.indexOf('  readPostcardScene')), /Promise<(string|boolean|\{)/, 'review answers are typed unknown')
   assert.match(read('mobile/modules/tracebuddy-ar/src/TraceBuddyCamera.types.ts'), /capturePaper\?\(requestId: string\): Promise<unknown>/)
   // No image component, URI or cache anywhere on the JavaScript side of the review.
-  for (const file of ['PaperReviewScreen.tsx', 'paperReviewNative.ts', 'paperReviewModel.ts']) {
+  for (const file of ['PaperReviewScreen.tsx', 'paperReviewNative.ts', 'paperReviewModel.ts', 'CutoutTouchUpPreview.tsx', 'cutoutTouchUpModel.ts']) {
     assert.doesNotMatch(read(`mobile/src/features/reef/${file}`), /\bImage\b|expo-image|\buri\b|base64|data:/, file)
   }
 
   // The Swift side: the paper files never write a file, use a cache, the photo library or an image view, and every
   // payload is built by TraceBuddyPaperBridge (tests/PaperReviewChecks.swift checks those payloads natively).
   const ios = 'mobile/modules/tracebuddy-ar/ios/'
-  const paperFiles = readdirSync(new URL(`../${ios}`, import.meta.url)).filter((name) => /^TraceBuddy(Paper.*|CutoutPixels)\.swift$/.test(name))
-  assert.deepEqual(paperFiles.sort(), ['TraceBuddyCutoutPixels.swift', 'TraceBuddyPaperLayout.swift', 'TraceBuddyPaperPixels.swift', 'TraceBuddyPaperRequestLedger.swift', 'TraceBuddyPaperReviewCore.swift',
-    'TraceBuddyPaperReviewModule.swift', 'TraceBuddyPaperReviewStore.swift', 'TraceBuddyPaperReviewView.swift'])
+  const paperFiles = readdirSync(new URL(`../${ios}`, import.meta.url)).filter((name) => /^TraceBuddy(Paper.*|Cutout.*)\.swift$/.test(name))
+  assert.deepEqual(paperFiles.sort(), ['TraceBuddyCutoutPixels.swift', 'TraceBuddyCutoutTouchUp.swift', 'TraceBuddyPaperLayout.swift', 'TraceBuddyPaperPixels.swift', 'TraceBuddyPaperRequestLedger.swift', 'TraceBuddyPaperReviewCore.swift',
+    'TraceBuddyPaperReviewModule.swift', 'TraceBuddyPaperReviewStore.swift', 'TraceBuddyPaperReviewView.swift', 'TraceBuddyPaperShadow.swift'])
   // Memory about to be freed or handed back is zeroed with memset_s, which the optimiser keeps (Codex review 2, 6).
   for (const name of paperFiles) assert.doesNotMatch(read(ios + name), /\bmemset\(|\bbzero\(/, `${name}: no plain memset`)
   const forbidden = /FileManager|\.write\(to|writeToFile|absoluteString|base64EncodedString|URLCache|NSCache|UIImageView|UIImageWriteToSavedPhotosAlbum|PHPhotoLibrary|PHAsset|UIPasteboard|temporaryDirectory|cachesDirectory|CGImageDestination|jpegData|pngData|NSURL|URL\(/

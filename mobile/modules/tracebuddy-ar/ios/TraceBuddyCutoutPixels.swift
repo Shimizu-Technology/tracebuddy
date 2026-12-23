@@ -19,7 +19,8 @@ enum TraceBuddyCutoutExtraction {
 extension TraceBuddyPaperPixels {
   /// Classify only the approved crop. A local paper estimate follows lighting,
   /// while spatial support separates ink from isolated sensor and JPEG noise.
-  func cutout(sensitivity: Int, ticket: TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>) -> TraceBuddyCutoutExtraction {
+  func cutout(sensitivity: Int, ticket: TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>,
+              recovery: TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>? = nil) -> TraceBuddyCutoutExtraction {
     guard (0...2).contains(sensitivity), !ticket.isCancelled else { return .unavailable(.failed) }
     // A crop without enough samples for two dimensions has no reliable
     // paper estimate. Production review crops have a 900 px long side.
@@ -77,8 +78,11 @@ extension TraceBuddyPaperPixels {
                                          rulePenalty: rulePenalty, level: sensitivity, evidence: &evidence,
                                          candidate: &candidate, ink: &ink, pencil: &pencil, queue: &queue, ticket: ticket)
     else { return .unavailable(.failed) }
-    guard foreground > 0 else { return .unavailable(.empty) }
     guard foreground < count * 4 / 5 else { return .unavailable(.tooMuch) }
+    if let recovery {
+      recovery.deliver(image.recoveryPixels(rgb, paper: paper, illumination: illumination, ticket: ticket))
+    }
+    guard foreground > 0 else { return .unavailable(.empty) }
 
     // Small gaps in textured crayon stay with the crayon. Larger paper regions
     // must have a continuous high-contrast boundary to count as white details.
@@ -139,7 +143,7 @@ extension TraceBuddyPaperPixels {
   }
 }
 
-private typealias CutoutTicket = TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>
+typealias CutoutTicket = TraceBuddyPaperCropTicket<TraceBuddyPaperPixels>
 
 private func cutoutTone(_ rgb: SIMD3<Float>, paper: SIMD3<Float>) -> SIMD3<Float> {
   // Fixed per-channel white balance is monotonic in the pigment value.
@@ -175,7 +179,7 @@ func cutoutRuleContrast(_ ridge: SIMD3<Float>, paper: SIMD3<Float>) -> Float {
   return deficit.sum() / 3
 }
 
-private struct CutoutGrid {
+struct CutoutGrid {
   let width: Int
   let height: Int
 
@@ -1542,6 +1546,67 @@ private struct CutoutGrid {
     }
   }
 
+  /// A permissive matte for regions explicitly selected by a grown-up.
+  /// An isolated pixel needs more contrast than a pixel on a thin stroke
+  /// or inside a wash. It never changes the automatic cutout.
+  func recoveryPixels(_ rgb: [SIMD3<Float>], paper: [SIMD3<Float>], illumination: [SIMD3<Float>],
+                      ticket: CutoutTicket) -> TraceBuddyPaperPixels? {
+    TraceBuddyPaperPixels(width: width, height: height) { out, row in
+      for y in 0..<height {
+        if ticket.isCancelled { return false }
+        for x in 0..<width {
+          let i = y * width + x
+          let light = illumination[i]
+          let weight = cutoutClamp((light - 16) / 40, 0, 1)
+          let signal = light * weight / 235
+          let center = (paper[i] - rgb[i]) * signal
+          var support = SIMD3<Float>.zero
+          for (dx, dy) in [(1, 0), (0, 1), (1, 1), (1, -1)] {
+            let a = index(x - dx, y - dy)
+            let b = index(x + dx, y + dy)
+            let mean = ((paper[a] - rgb[a] + paper[b] - rgb[b]) * signal + center) / 3
+            for c in 0..<3 { support[c] = max(support[c], mean[c]) }
+          }
+          let strength = min(center.max(), max(support.max() * 1.4, center.max() * 0.45))
+          guard strength >= 3.1 else { continue }
+          let neutral = max(0, ((paper[i] - rgb[i]) * weight).max())
+          let normalized = cutoutTone(rgb[i], paper: paper[i])
+          // Lift faint graphite on paper with a single strong channel.
+          let dark = min(118, neutral * 2.8)
+          let color = cutoutClamp(normalized * 0.55 + SIMD3(repeating: (255 - dark) * 0.45), 0, 255)
+          let pixel = out + y * row + x * 4
+          for c in 0..<3 { pixel[c] = UInt8(color[c].rounded()) }
+          pixel[3] = 255
+        }
+      }
+      return true
+    }
+  }
+
+  func anchorFragmentClusters(_ mass: [Int], minimumTileMass: Int, minimumMass: Int,
+                              anchors: inout [UInt8], queue: inout [Int], ticket: CutoutTicket) -> Bool {
+    var occupied = mass.map { UInt8($0 >= minimumTileMass ? 1 : 0) }
+    defer { cutoutWipe(&occupied) }
+    for i in occupied.indices where occupied[i] != 0 {
+      _ = collect(from: i, mask: &occupied, queue: &queue, diagonal: true, ticket: ticket)
+      if ticket.isCancelled { return false }
+      guard queue.count >= 5 else { continue }
+      var minX = width, minY = height, maxX = 0, maxY = 0, total = 0
+      for tile in queue {
+        let x = tile % width, y = tile / width
+        minX = min(minX, x)
+        minY = min(minY, y)
+        maxX = max(maxX, x)
+        maxY = max(maxY, y)
+        total += mass[tile]
+      }
+      if max(maxX - minX, maxY - minY) >= 4 && total >= minimumMass {
+        for tile in queue { anchors[tile] = 1 }
+      }
+    }
+    return true
+  }
+
   private struct Thresholds {
     let weak: Float
     let strong: Float
@@ -1670,9 +1735,11 @@ private struct CutoutGrid {
     func tile(_ pixel: Int) -> Int { (pixel / width / cell) * tiles.width + pixel % width / cell }
     var anchors = [UInt8](repeating: 0, count: tiles.width * tiles.height)
     var pale = anchors
+    var fragmentMass = [Int](repeating: 0, count: anchors.count)
     defer {
       cutoutWipe(&anchors)
       cutoutWipe(&pale)
+      cutoutWipe(&fragmentMass)
     }
     var fragments: [Int] = []
     var fragmentSizes: [Int] = []
@@ -1746,6 +1813,9 @@ private struct CutoutGrid {
       } else if !solidDot {
         fragments.append(contentsOf: queue)
         fragmentSizes.append(queue.count)
+        if detail > 0 && !compact {
+          for pixel in queue { fragmentMass[tile(pixel)] += 1 }
+        }
         if queue.count >= max(5, scale / 105) && sustained * 4 >= queue.count {
           for pixel in queue { pale[tile(pixel)] = 1 }
         }
@@ -1765,6 +1835,13 @@ private struct CutoutGrid {
         for tile in queue { anchors[tile] = 1 }
       }
     }
+    // Grain can break a crayon fill into fragments even when no fragment is
+    // coherent enough to anchor on its own. Require dense, connected tiles
+    // so isolated paper fibres still cannot enlarge the cutout.
+    if detail > 0 && !tiles.anchorFragmentClusters(
+      fragmentMass, minimumTileMass: max(5, cell * cell / 12), minimumMass: max(120, scale / 2),
+      anchors: &anchors, queue: &queue, ticket: ticket
+    ) { return nil }
     if anchors.contains(1) {
       var start = 0
       for size in fragmentSizes {

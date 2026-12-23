@@ -10,6 +10,10 @@ enum CutoutChecks {
   @MainActor
   static func main() throws {
     switch CommandLine.arguments.dropFirst().first {
+    case "touchup":
+      CutoutTouchUpChecks.fragmentClusters()
+      CutoutTouchUpChecks.shadows()
+      CutoutTouchUpChecks.edits()
     case "paper":
       try checkPaper()
     case "captures":
@@ -25,6 +29,9 @@ enum CutoutChecks {
   @MainActor
   private static func checkPaper() throws {
     try privacy()
+    CutoutTouchUpChecks.fragmentClusters()
+    CutoutTouchUpChecks.shadows()
+    CutoutTouchUpChecks.edits()
     try olderBuild()
     approvalReset()
 
@@ -172,16 +179,29 @@ enum CutoutChecks {
     check(vault.selectResult(id, revision: 1, cropVersion: "approved-page", result: 2, moving: true), "adjust result")
     check(first.ticket.isCancelled && discarded.wiped && !vault.extracted(first, version: "stale"), "the old result is wiped even before main accepts it")
     let second = vault.cutoutJob()!
-    let cutout = second.page.cutout(sensitivity: 2, ticket: second.ticket).picture!.pixels
+    let extracted = second.page.cutout(sensitivity: 2, ticket: second.ticket, recovery: second.recovery).picture!
+    let cutout = extracted.pixels
     second.ticket.deliver(cutout)
-    check(vault.extracted(second, version: "cutout"), "replacement result ready")
+    check(vault.extracted(second, version: "cutout", origin: CGPoint(x: extracted.left, y: extracted.top)), "replacement result ready")
     check(vault.cutoutPixels(id, revision: 1, version: "cutout") == nil, "ready pixels need a drawn preview")
     check(vault.present(view, id: id, part: "cutout", revision: 1, result: 1, visible: true).pixels == nil, "stale view generation is blank")
     check(vault.present(view, id: id, part: "cutout", revision: 1, result: 2, visible: true).pixels === cutout, "show exact result")
     check(vault.cutoutPixels(id, revision: 1, version: "stale") == nil, "stale approval can't read pixels")
     check(vault.postcard(id, revision: 1, version: "approved-page") == nil, "no postcard while cutout is selected")
 
-    let approved = vault.cutoutPixels(id, revision: 1, version: "cutout")!
+    check(vault.editCutout(id, revision: 1, previous: 1, result: 3) == nil, "no edit from a stale generation")
+    let edit = vault.editCutout(id, revision: 1, previous: 2, result: 3)!
+    check(vault.cutoutPixels(id, revision: 1, version: "cutout") == nil, "an edit immediately revokes the earlier save")
+    var edits = [TraceBuddyCutoutTouchUp.Edit](repeating: .automatic, count: TraceBuddyCutoutTouchUp.count)
+    edits[0] = .photo
+    let touched = TraceBuddyCutoutTouchUp.render(edit, edits: edits).picture!
+    edit.ticket.deliver(touched.pixels)
+    check(vault.edited(edit, version: "touchup", issue: .empty,
+      origin: CGPoint(x: touched.left, y: touched.top), useBase: false), "edited image belongs to this request")
+    check(vault.cutoutPixels(id, revision: 1, version: "touchup") == nil, "the edited image has to draw before it can be kept")
+    let shown = vault.present(view, id: id, part: "cutout", revision: 1, result: 3, visible: true)
+    let approved = vault.cutoutPixels(id, revision: 1, version: "touchup")!
+    check(approved === shown.pixels && approved === touched.pixels, "the encoder receives the touched-up preview itself")
     check(approved.withPixels { bytes in
       (0..<(approved.width * approved.height)).allSatisfy { bytes[$0 * 4 + 3] == 0 || bytes[$0 * 4] <= bytes[$0 * 4 + 2] }
     } == true, "outside-crop target cannot appear")
@@ -211,7 +231,7 @@ enum CutoutChecks {
       _ = vault.end(id)
       return false
     }) == .revoked, "cancel at publication revokes result")
-    check(approved.wiped && page.wiped && full.wiped, "cancel wipes the cutout, crop and raw frame")
+    check(approved.wiped && cutout.wiped && edit.recovery.wiped && page.wiped && full.wiped, "cancel wipes both cutouts, the recovery matte, crop and raw frame")
     check(try TraceBuddyPostcardFile.read(in: folder) == oldRecord, "cancellation leaves previous reef")
     check(try FileManager.default.contentsOfDirectory(atPath: folder.path) == ["scene.json"], "cancel leaves no temporary file or unpublished PNG")
     check(try TraceBuddyPostcardFile.write(record, in: folder, incoming: incoming) == .saved, "authorized fixture persists")

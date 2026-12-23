@@ -39,10 +39,27 @@ final class TraceBuddyPaperReviewCore<Frame: TraceBuddyWipeable> {
     return true
   }
 
+  func pageForInspection(_ id: String, revision: Int, version: String) -> Frame? {
+    guard vault.appActive, let page = vault.preview, page.id == id, page.revision == revision,
+          page.version == version, page.shown[.page] != nil else { return nil }
+    return page.pixels
+  }
+
   func cutoutJob() -> TraceBuddyCutoutJob<Frame>? { vault.cutoutJob() }
 
-  func extracted(_ job: TraceBuddyCutoutJob<Frame>, issue: TraceBuddyCutoutIssue) {
-    if vault.extracted(job, version: newID(), issue: issue) { refresh() }
+  func extracted(_ job: TraceBuddyCutoutJob<Frame>, issue: TraceBuddyCutoutIssue, origin: CGPoint = .zero) {
+    if vault.extracted(job, version: newID(), issue: issue, origin: origin) { refresh() }
+  }
+
+  func editCutout(_ id: String, revision: Int, previous: Int, result: Int) -> TraceBuddyCutoutEditJob<Frame>? {
+    guard let job = vault.editCutout(id, revision: revision, previous: previous, result: result) else { return nil }
+    approvedPostcard = nil
+    refresh()
+    return job
+  }
+
+  func edited(_ job: TraceBuddyCutoutEditJob<Frame>, issue: TraceBuddyCutoutIssue, origin: CGPoint, useBase: Bool) {
+    if vault.edited(job, version: newID(), issue: issue, origin: origin, useBase: useBase) { refresh() }
   }
 
   func cutoutPixels(_ id: String, revision: Int, version: String) -> Frame? {
