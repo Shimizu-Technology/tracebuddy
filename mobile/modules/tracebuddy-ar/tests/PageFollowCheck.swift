@@ -1917,8 +1917,9 @@ struct PageFollowCheck {
   /// when the 75th percentile is over the age limit itself: past that, a quarter of the pairs could never be shown, on
   /// any machine. A hard gate on time needs a machine whose speed holds still (#119 review). The p95 is reported but
   /// not gated here: on a shared runner it measures the runner's stalls, not this code (one failed at 131 ms, #253).
-  /// The p75 leaves room for about ten stalled frames a round, and still fails a slowdown that recurs, such as 110 ms
-  /// more every fourth frame, which the median let through (#260 review).
+  /// The p75 leaves room for ten stalled frames of the 43 measured a round, and fails at eleven or more. A slowdown
+  /// that recurs, such as 110 ms more every fourth frame, fails in the phases that stall eleven frames; the median
+  /// let it through (#260 review).
   static let sharedLimitMs = Limits.maxAgeMs
 
   /// A busy machine can stall any one round, so the budget is measured up to three times and the best round's gated
