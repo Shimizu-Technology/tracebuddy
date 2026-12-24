@@ -16,7 +16,8 @@ import { sameSnapshot } from '../../data/reefSnapshot'
 import { readOfflinePictureLine } from '../../data/usePictureLine'
 import { reefCutoutEnabled, reefPaperEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
-import { LockIcon } from '../../ui/icons'
+import { CanvasButton } from '../../ui/CanvasButton'
+import { CaretLeftIcon, CaretRightIcon, LockIcon } from '../../ui/icons'
 import { FullScreenPage } from '../../ui/FullScreenPage'
 import { PageHeader } from '../../ui/PageHeader'
 import { Text } from '../../ui/Text'
@@ -36,6 +37,7 @@ import type { PreparedReefAppearance, ReefAppearance } from './reefModel'
 import type { ReefResident } from './reefResident'
 import { takeReefOffer } from './reefVisit'
 import type { ReefVisitSource } from './reefVisit'
+import { homePlace, places } from './reefWorld'
 
 type Proposal = {
   source: ReefVisitSource; appearance: ReefAppearance; expected: ReefSlots
@@ -67,6 +69,8 @@ const artworkLabels = ['The swimmer, your drawing', 'The rock friend, your drawi
 const emptyScene = { kind: 'scene', drawings: [null, null], occupied: [false, false] } as const
 const updateQuestion = 'Your drawing changed. Update your fish?'
 
+const sayPlace = (place: number) => AccessibilityInfo.announceForAccessibility(places[place].name)
+
 function appearanceOf(drawing: Parameters<typeof prepareReefAppearance>[0]) {
   return prepareReefAppearance(drawing, hasVisibleInk, readOfflinePictureLine)
 }
@@ -97,6 +101,9 @@ export default function ReefScreen() {
   const [postcardProblem, setPostcardProblem] = useState(false)
   const [postcardBusy, setPostcardBusy] = useState(false)
   const [greet, setGreet] = useState(false)
+  /** Which part of the sea the window is in, and the last arrow pressed. */
+  const [place, setPlace] = useState(homePlace)
+  const [go, setGo] = useState<{ direction: 1 | -1 }>()
   const request = useRef<{ offer: string; source: ReefVisitSource } | undefined>(undefined)
   // A send that couldn't be saved (#248, I2). Try again only reads; the child's Send again brings it back. It is kept until a
   // send saves (round 10), so nothing but a successful write or leaving the reef lets it go.
@@ -142,6 +149,7 @@ export default function ReefScreen() {
     const isCurrent = () => isFocused() && clearCount === libraryClearCount()
     setView({ kind: 'loading' })
     setGreet(false)
+    setGo(undefined)
 
     // Invariant I2 (#248): a failure never leaves a write waiting for Try again, which only reads. A send whose save failed is
     // set aside for the child's own Send again; one that failed before saving (the reef couldn't be read) is dropped. The
@@ -429,6 +437,81 @@ export default function ReefScreen() {
   }
   const drawFriend = () => router.replace({ pathname: '/draw/[id]', params: { id: blankPictureId } })
 
+  /** The sea and who is in it. `side`: how big a drawing is, and a still postcard. */
+  const sea = (scene: Extract<ReefView, { kind: 'scene' }>, width: number, height: number, side: number, friendSide: number, onPage: boolean) => (
+    <>
+      <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={StyleSheet.absoluteFill}>
+        <LivingReef width={width} height={height} side={side} residents={residents} onCutoutFailed={cutoutFailed} onPage={onPage} go={go} onPlace={setPlace} onGo={sayPlace}
+          greet={greet && !proposal ? reefSlotIndexes.find((slot) => !scene.occupied[slot]) : undefined} />
+      </View>
+      {hasDrawing && reefSlotIndexes.map((slot) => {
+        const card = scene.cards?.[slot]
+        const swims = residents.some((resident) => resident.slot === slot)
+        return (
+          <View key={slot} pointerEvents="box-none" style={styles.slot}>
+            {swims ? (
+              <View pointerEvents="none" style={styles.swimmer} accessible accessibilityRole="image"
+                accessibilityLabel={card ? 'Paper drawing cutout' : artworkLabels[slot]} />
+            ) : card ? <PostcardArtwork card={card} side={friendSide} /> : !proposal && (
+              <Pressable accessibilityRole="button" accessibilityLabel="Tap the ripple"
+                accessibilityHint="Shows the Draw a friend button" accessibilityState={{ expanded: greet }}
+                style={styles.ripple} onPress={() => setGreet(true)}>
+                <ReefRipple />
+              </Pressable>
+            )}
+          </View>
+        )
+      })}
+    </>
+  )
+
+  // The reef fills the screen, and everything else floats over it. A question about a drawing is a page of its own, below.
+  if (view.kind === 'scene' && !proposal) {
+    const room = { top: insets.top, bottom: insets.bottom + theme.space.sm, left: insets.left, right: insets.right }
+    return (
+      <View style={styles.world}>
+        <View style={styles.sea} accessible={!hasDrawing} accessibilityLabel={hasDrawing ? undefined : 'A turtle in the reef'}>
+          {sea(view, window.width, window.height, layout.roamSide, Math.min(layout.friendSide, layout.roamSide * 1.4), false)}
+        </View>
+        <View pointerEvents="box-none" style={[styles.over, { paddingTop: room.top, paddingLeft: room.left, paddingRight: room.right, paddingBottom: room.bottom }]}>
+          <PageHeader title={places[place].name} floating stacked={layout.stackedHeader} onBack={leave} />
+          <View pointerEvents="box-none" style={styles.arrows}>
+            {place > 0 ? <CanvasButton glyph={CaretLeftIcon} label="Swim left" accessibilityHint={places[place - 1].name} onPress={() => setGo({ direction: -1 })} /> : <View />}
+            {place < places.length - 1 && <CanvasButton glyph={CaretRightIcon} label="Swim right" accessibilityHint={places[place + 1].name} onPress={() => setGo({ direction: 1 })} />}
+          </View>
+          <ScrollView pointerEvents="box-none" style={[styles.panel, { maxHeight: window.height * 0.45, width: Math.min(440, layout.contentWidth) }]} contentContainerStyle={styles.panelContent}>
+            {view.deleted && <Text accessibilityLiveRegion="polite" style={styles.note}>Your fish swam away.</Text>}
+            {view.edited && <Text accessibilityLiveRegion="polite" style={styles.note}>Your drawing changed. Your fish kept its old look.</Text>}
+            {view.updateFailed && <Text accessibilityLiveRegion="polite" style={styles.note}>Your fish couldn’t change. Its old look is safe.</Text>}
+            {view.tooLarge && <Text accessibilityLiveRegion="polite" style={styles.note}>This drawing is too big to join the reef.</Text>}
+            {view.offerChanged && <Text accessibilityLiveRegion="polite" style={styles.note}>This drawing couldn’t join the reef.</Text>}
+            {postcardProblem && <Text accessibilityLiveRegion="polite" style={styles.note}>The reef changed or couldn’t save. Try again.</Text>}
+            {!hasDrawing && !full ? (
+              <Tile label="Draw a fish" image={<ReefFishPrompt />} pastel="butter"
+                onPress={() => router.replace({ pathname: '/draw/[id]', params: { id: 'fish', level: 'simple' } })} />
+            ) : (full || greet) && <Button label="Draw a friend" onPress={drawFriend} />}
+            {/* I3: no postcard control while no postcard change can be saved, and no send while none can be (round 10). */}
+            {view.blocked && <Text accessibilityLiveRegion="polite" style={styles.note}>
+              This drawing can’t join the reef right now. Your drawing is safe in My drawings.
+            </Text>}
+            {view.locked && (view.writesLocked || view.cards?.some(Boolean)) && <Text accessibilityLiveRegion="polite" style={styles.note}>
+              Some reef files can’t be read by this version of TraceBuddy. Clear all local work in Grown-ups removes them.
+            </Text>}
+            {!view.locked && view.expected && reefSlotIndexes.map((slot) => {
+              const card = view.cards?.[slot]
+              const expected = view.expected!
+              return card && <ReefAdultAction key={card.id} disabled={postcardBusy}
+                label={slot === 0 ? 'Remove the first postcard' : 'Remove the second postcard'}
+                detail={expected.paper?.postcards[slot] ? 'This postcard will go to Recently Deleted.' : 'This postcard will go to Recently Deleted. Your drawing stays in My drawings.'}
+                onConfirm={(current) => void removePostcard(expected, slot, card.id, current)} />
+            })}
+            {reefPaperEnabled && !proposal && <PaperHold label="Add a paper drawing" glyph={LockIcon} onGesture={openPaper} />}
+          </ScrollView>
+        </View>
+      </View>
+    )
+  }
+
   return (
     <FullScreenPage>
       <ScrollView contentContainerStyle={styles.scroll}>
@@ -461,87 +544,40 @@ export default function ReefScreen() {
               <Button label="Try again" onPress={readAgain} />
               <Button label="Go back" variant="quiet" onPress={leave} />
             </View>
-          ) : view.kind === 'scene' && (
+          ) : proposal && (
             <>
               <View style={[styles.scene, { height: layout.sceneHeight }]}
                 accessible={!hasDrawing} accessibilityLabel={hasDrawing ? undefined : 'A turtle in the reef'}>
-                <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={StyleSheet.absoluteFill}>
-                  <LivingReef width={layout.contentWidth} height={layout.sceneHeight} side={layout.swimmerSide} residents={residents} onCutoutFailed={cutoutFailed}
-                    greet={greet && !proposal ? reefSlotIndexes.find((slot) => !view.occupied[slot]) : undefined} />
-                </View>
-                {hasDrawing && reefSlotIndexes.map((slot) => {
-                  const card = view.cards?.[slot]
-                  const swims = residents.some((resident) => resident.slot === slot)
-                  return (
-                    <View key={slot} pointerEvents="box-none" style={styles.slot}>
-                      {swims ? (
-                        <View pointerEvents="none" style={styles.swimmer} accessible accessibilityRole="image"
-                          accessibilityLabel={card ? 'Paper drawing cutout' : artworkLabels[slot]} />
-                      ) : card ? <PostcardArtwork card={card} side={layout.friendSide} /> : !proposal && (
-                        <Pressable accessibilityRole="button" accessibilityLabel="Tap the ripple"
-                          accessibilityHint="Shows the Draw a friend button" accessibilityState={{ expanded: greet }}
-                          style={styles.ripple} onPress={() => setGreet(true)}>
-                          <ReefRipple />
-                        </Pressable>
-                      )}
-                    </View>
-                  )
-                })}
+                {sea(view, layout.contentWidth, layout.sceneHeight, layout.swimmerSide, layout.friendSide, true)}
               </View>
               {view.deleted && <Text accessibilityLiveRegion="polite" style={styles.center}>Your fish swam away.</Text>}
               {view.edited && <Text accessibilityLiveRegion="polite" style={styles.center}>Your drawing changed. Your fish kept its old look.</Text>}
-              {view.tooLarge && <Text accessibilityLiveRegion="polite" style={styles.center}>This drawing is too big to join the reef.</Text>}
-              {view.offerChanged && <Text accessibilityLiveRegion="polite" style={styles.center}>This drawing couldn’t join the reef.</Text>}
               {view.updateFailed && <Text accessibilityLiveRegion="polite" style={styles.center}>Your fish couldn’t change. Its old look is safe.</Text>}
               {postcardProblem && <Text accessibilityLiveRegion="polite">The reef changed or couldn’t save. Try again.</Text>}
-              {proposal ? (
-                <>
-                  <Text variant="heading" accessibilityRole="header" style={styles.center}>
-                    {proposal.action.kind === 'swap' ? 'Which friend should swap?'
-                      : proposal.action.kind === 'update' ? updateQuestion : 'See what will swim'}
-                  </Text>
-                  <View style={[styles.scene, { height: layout.sceneHeight }]} accessible accessibilityLabel="Preview of your drawing">
-                    <LivingReef width={layout.contentWidth} height={layout.sceneHeight} side={layout.previewSide} residents={proposed} preview />
-                  </View>
-                  {proposal.action.kind === 'swap' ? reefSlotIndexes.map((slot) => (
-                    slotPostcard({ slots: proposal.expected, paper: proposal.paper }, slot) ? <ReefAdultAction key={slot}
-                      label={slot === 0 ? 'Swap the first postcard' : 'Swap the second postcard'}
-                      detail="The old postcard will go to Recently Deleted." onConfirm={(current) => approve(proposal, slot, current)} />
-                    : <Button key={slot} label={swapLabels[slot]} variant="secondary" disabled={acting}
-                      onPress={() => once(() => approve(proposal, slot))} />
-                  )) : (
-                    <Button label={proposal.action.kind === 'update' ? 'Update' : 'Send to the reef'} disabled={acting}
-                      onPress={() => once(() => { if (proposal.action.kind !== 'swap') approve(proposal, proposal.action.slot) })} />
-                  )}
-                  {proposal.action.kind === 'update' && <Button label="Keep the old one" variant="secondary" disabled={acting} onPress={() => once(() => {
-                    request.current = undefined
-                    setView({ ...view, proposal: undefined })
-                    // The child's choice: its notice is saved now, so the change isn't offered again after a relaunch (#248).
-                    void saveHeldReefNotices({ slots: proposal.expected, paper: proposal.paper }, () => navigation.isFocused())
-                  })} />}
-                  <Button label="Cancel" variant="quiet" onPress={leave} />
-                </>
-              ) : !hasDrawing && !full ? (
-                <Tile label="Draw a fish" image={<ReefFishPrompt />} pastel="butter"
-                  onPress={() => router.replace({ pathname: '/draw/[id]', params: { id: 'fish', level: 'simple' } })} />
-              ) : (full || greet) && <Button label="Draw a friend" onPress={drawFriend} />}
-              {full && !proposal && <Button label="Go back" variant="quiet" onPress={leave} />}
-              {/* I3: no postcard control while no postcard change can be saved, and no send while none can be (round 10). */}
-              {view.blocked && <Text accessibilityLiveRegion="polite" style={styles.center}>
-                This drawing can’t join the reef right now. Your drawing is safe in My drawings.
-              </Text>}
-              {!proposal && view.locked && (view.writesLocked || view.cards?.some(Boolean)) && <Text accessibilityLiveRegion="polite" style={styles.center}>
-                Some reef files can’t be read by this version of TraceBuddy. Clear all local work in Grown-ups removes them.
-              </Text>}
-              {!proposal && !view.locked && view.expected && reefSlotIndexes.map((slot) => {
-                const card = view.cards?.[slot]
-                const expected = view.expected!
-                return card && <ReefAdultAction key={card.id} disabled={postcardBusy}
-                  label={slot === 0 ? 'Remove the first postcard' : 'Remove the second postcard'}
-                  detail={expected.paper?.postcards[slot] ? 'This postcard will go to Recently Deleted.' : 'This postcard will go to Recently Deleted. Your drawing stays in My drawings.'}
-                  onConfirm={(current) => void removePostcard(expected, slot, card.id, current)} />
-              })}
-              {reefPaperEnabled && !proposal && <PaperHold label="Add a paper drawing" glyph={LockIcon} onGesture={openPaper} />}
+              <Text variant="heading" accessibilityRole="header" style={styles.center}>
+                {proposal.action.kind === 'swap' ? 'Which friend should swap?'
+                  : proposal.action.kind === 'update' ? updateQuestion : 'See what will swim'}
+              </Text>
+              <View style={[styles.scene, { height: layout.sceneHeight }]} accessible accessibilityLabel="Preview of your drawing">
+                <LivingReef width={layout.contentWidth} height={layout.sceneHeight} side={layout.previewSide} residents={proposed} preview />
+              </View>
+              {proposal.action.kind === 'swap' ? reefSlotIndexes.map((slot) => (
+                slotPostcard({ slots: proposal.expected, paper: proposal.paper }, slot) ? <ReefAdultAction key={slot}
+                  label={slot === 0 ? 'Swap the first postcard' : 'Swap the second postcard'}
+                  detail="The old postcard will go to Recently Deleted." onConfirm={(current) => approve(proposal, slot, current)} />
+                : <Button key={slot} label={swapLabels[slot]} variant="secondary" disabled={acting}
+                  onPress={() => once(() => approve(proposal, slot))} />
+              )) : (
+                <Button label={proposal.action.kind === 'update' ? 'Update' : 'Send to the reef'} disabled={acting}
+                  onPress={() => once(() => { if (proposal.action.kind !== 'swap') approve(proposal, proposal.action.slot) })} />
+              )}
+              {proposal.action.kind === 'update' && <Button label="Keep the old one" variant="secondary" disabled={acting} onPress={() => once(() => {
+                request.current = undefined
+                setView({ ...view, proposal: undefined })
+                // The child's choice: its notice is saved now, so the change isn't offered again after a relaunch (#248).
+                void saveHeldReefNotices({ slots: proposal.expected, paper: proposal.paper }, () => navigation.isFocused())
+              })} />}
+              <Button label="Cancel" variant="quiet" onPress={leave} />
             </>
           )}
         </View>
@@ -551,6 +587,17 @@ export default function ReefScreen() {
 }
 
 const styles = StyleSheet.create({
+  world: { flex: 1, backgroundColor: theme.pastels.sky },
+  sea: { ...StyleSheet.absoluteFill, flexDirection: 'row', alignItems: 'center', overflow: 'hidden' },
+  over: { flex: 1 },
+  arrows: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: theme.space.sm },
+  panel: { flexGrow: 0, alignSelf: 'center' },
+  // The water beside a button is still water.
+  panelContent: { gap: theme.space.sm, alignItems: 'center', pointerEvents: 'box-none' },
+  note: {
+    textAlign: 'center', paddingHorizontal: theme.space.lg, paddingVertical: theme.space.sm,
+    borderRadius: theme.radius.tile, overflow: 'hidden', backgroundColor: theme.colors.surface,
+  },
   scroll: { flexGrow: 1, paddingBottom: theme.space.lg, gap: theme.space.sm },
   content: { alignSelf: 'center', gap: theme.space.md },
   scene: { flexDirection: 'row', alignItems: 'center', justifyContent: 'center', overflow: 'hidden', borderRadius: theme.radius.tile, backgroundColor: theme.pastels.sky },

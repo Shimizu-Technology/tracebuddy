@@ -31,6 +31,7 @@ import { strokePath } from '../mobile/src/features/draw/strokeGeometry.ts'
 import * as drawingsModel from '../mobile/src/features/drawings/drawingsModel.ts'
 import * as newCard from '../mobile/src/features/reef/newCard.ts'
 import * as model from '../mobile/src/features/reef/reefModel.ts'
+import * as reefWorld from '../mobile/src/features/reef/reefWorld.ts'
 import { theme } from '../mobile/src/ui/theme.ts'
 import { deferred, settle } from './native-draw-save-fixtures.ts'
 import { nativeEnv, postcardBytes, postcardFile, postcardFolder, postcardPath, recordRoot, replayRoot, withinTurns } from './native-storage-fakes.ts'
@@ -445,7 +446,9 @@ function mountScreen(booted = app, options: {
     '../../data/paperQuarantine': paperQuarantine,
     // The private paper trial (#128) is off here; scripts/reef-paper-check.ts covers it.
     '../../devKit': { reefPaperEnabled: options.paper ?? false, reefCutoutEnabled: options.cutout ?? false }, './PostcardArtwork': { PostcardArtwork: 'PostcardArtwork' },
-    './ReefAdultAction': { ReefAdultAction: 'ReefAdultAction' }, '../../ui/icons': { LockIcon: 'LockIcon' },
+    './ReefAdultAction': { ReefAdultAction: 'ReefAdultAction' },
+    '../../ui/icons': { LockIcon: 'LockIcon', CaretLeftIcon: 'CaretLeftIcon', CaretRightIcon: 'CaretRightIcon' },
+    '../../ui/CanvasButton': { CanvasButton: 'CanvasButton' }, './reefWorld': reefWorld,
     './paperEntry': { offerPaperEntry: () => undefined }, './newCard': newCard, './PaperHold': { PaperHold: 'PaperHold' },
   }, { fetch: () => { throw new Error('The reef requested the network') } })
   const render = () => nodes(harness.render(Screen))
@@ -603,7 +606,7 @@ const reopened = swimmers(await reopen.load())
 assert.equal(reopened.length, 2)
 assert.ok(reopened.every(({ props }) => props.entrance === false))
 checkFriends(reopened)
-assert.ok(findControl(await reopen.load(), 'Go back'), 'a full reef offers a quiet exit')
+assert.ok(findControl(await reopen.load(), 'Draw a friend'), 'a full reef still offers to draw')
 appNav.push('/drawings', '/reef')
 tap(reopen.render(), 'Draw a friend')
 assert.deepEqual(appNav.splice(0), ['/drawings', drawFriendHref], 'a full reef offers another turn with a gallery return path')
@@ -627,7 +630,20 @@ for (const [width, height] of [[390, 844], [844, 390], [1024, 1280], [1280, 1024
     assert.ok(layout.swimmerSide * 2 <= layout.sceneHeight, 'and have room to swim up and down')
     assert.ok(layout.previewSide < Math.min(layout.sceneHeight, layout.contentWidth), 'the preview fits its scene')
     assert.equal(tree.find((node) => node.type === 'PageHeader')?.props.stacked, fontScale >= 2)
-    assert.equal(tree[1].type, 'ScrollView', 'Back, the scene and controls share a scroll view')
+    const sea = tree.find((node) => node.type === 'LivingReef')!.props as { width: number; height: number; onPage: boolean }
+    assert.deepEqual([sea.width, sea.height, sea.onPage], [width, height, false], 'the reef fills the screen')
+    const panel = tree.find((node) => node.type === 'ScrollView')!.props as { pointerEvents: string; contentContainerStyle: { pointerEvents?: string } }
+    assert.deepEqual([panel.pointerEvents, panel.contentContainerStyle.pointerEvents], ['box-none', 'box-none'], 'its controls scroll, and the water around and between them can still be touched')
+    assert.ok(findControl(tree, 'Swim left') && findControl(tree, 'Swim right'), 'every place can be reached without a drag')
+    assert.equal(tree.find(({ props }) => props.label === 'Swim right')?.props.accessibilityHint, 'Kelp forest', 'an arrow says where it goes')
+    // VoiceOver hears where the sea is really going, which only the sea knows.
+    ;(tree.find((node) => node.type === 'LivingReef')!.props as { onGo(place: number): void }).onGo(3)
+    assert.equal(screen.announcements.at(-1), 'Sunken ship')
+    // Past the last place there is nothing to swim to.
+    ;(tree.find((node) => node.type === 'LivingReef')!.props as { onPlace(place: number): void }).onPlace(reefWorld.places.length - 1)
+    const end = screen.render()
+    assert.ok(findControl(end, 'Swim left') && !findControl(end, 'Swim right'))
+    assert.equal(end.find((node) => node.type === 'PageHeader')?.props.title, 'Glowing deep', 'the title says where the child is')
     assert.equal(swimmers(tree).length, 2)
     assert.ok(findControl(tree, 'The swimmer, your drawing') && findControl(tree, 'The rock friend, your drawing'))
     screen.unmount()
@@ -760,6 +776,8 @@ tap(updateTree, 'Update')
 originalMark(await failUpdate.load())
 assert.ok(message(failUpdate.render(), 'Your fish couldn’t change. Its old look is safe.'))
 assert.equal(app.device.kv.get(reefSceneKey), beforeFailure)
+tap(failUpdate.render(), 'Keep the old one')
+assert.ok(message(await failUpdate.load(), 'Your fish couldn’t change. Its old look is safe.'), 'the reef still says so once the question is gone')
 app.device.faults.setFails = undefined
 failUpdate.unmount()
 
