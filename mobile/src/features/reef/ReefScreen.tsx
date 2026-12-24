@@ -482,6 +482,7 @@ export default function ReefScreen() {
           <ScrollView pointerEvents="box-none" style={[styles.panel, { maxHeight: window.height * 0.45, width: Math.min(440, layout.contentWidth) }]} contentContainerStyle={styles.panelContent}>
             {view.deleted && <Text accessibilityLiveRegion="polite" style={styles.note}>Your fish swam away.</Text>}
             {view.edited && <Text accessibilityLiveRegion="polite" style={styles.note}>Your drawing changed. Your fish kept its old look.</Text>}
+            {view.updateFailed && <Text accessibilityLiveRegion="polite" style={styles.note}>Your fish couldn’t change. Its old look is safe.</Text>}
             {view.tooLarge && <Text accessibilityLiveRegion="polite" style={styles.note}>This drawing is too big to join the reef.</Text>}
             {view.offerChanged && <Text accessibilityLiveRegion="polite" style={styles.note}>This drawing couldn’t join the reef.</Text>}
             {postcardProblem && <Text accessibilityLiveRegion="polite" style={styles.note}>The reef changed or couldn’t save. Try again.</Text>}
@@ -591,7 +592,8 @@ const styles = StyleSheet.create({
   over: { flex: 1 },
   arrows: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: theme.space.sm },
   panel: { flexGrow: 0, alignSelf: 'center' },
-  panelContent: { gap: theme.space.sm, alignItems: 'center' },
+  // The water beside a button is still water.
+  panelContent: { gap: theme.space.sm, alignItems: 'center', pointerEvents: 'box-none' },
   note: {
     textAlign: 'center', paddingHorizontal: theme.space.lg, paddingVertical: theme.space.sm,
     borderRadius: theme.radius.tile, overflow: 'hidden', backgroundColor: theme.colors.surface,

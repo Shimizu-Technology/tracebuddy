@@ -632,8 +632,12 @@ for (const [width, height] of [[390, 844], [844, 390], [1024, 1280], [1280, 1024
     assert.equal(tree.find((node) => node.type === 'PageHeader')?.props.stacked, fontScale >= 2)
     const sea = tree.find((node) => node.type === 'LivingReef')!.props as { width: number; height: number; onPage: boolean }
     assert.deepEqual([sea.width, sea.height, sea.onPage], [width, height, false], 'the reef fills the screen')
-    assert.ok(tree.some((node) => node.type === 'ScrollView' && node.props.pointerEvents === 'box-none'), 'its controls scroll, and the water around them can still be touched')
+    const panel = tree.find((node) => node.type === 'ScrollView')!.props as { pointerEvents: string; contentContainerStyle: { pointerEvents?: string } }
+    assert.deepEqual([panel.pointerEvents, panel.contentContainerStyle.pointerEvents], ['box-none', 'box-none'], 'its controls scroll, and the water around and between them can still be touched')
     assert.ok(findControl(tree, 'Swim left') && findControl(tree, 'Swim right'), 'every place can be reached without a drag')
+    // VoiceOver hears where the sea is really going, which only the sea knows.
+    ;(tree.find((node) => node.type === 'LivingReef')!.props as { onGo(place: number): void }).onGo(3)
+    assert.equal(screen.announcements.at(-1), 'Sunken ship')
     // Past the last place there is nothing to swim to.
     ;(tree.find((node) => node.type === 'LivingReef')!.props as { onPlace(place: number): void }).onPlace(reefWorld.places.length - 1)
     const end = screen.render()
@@ -771,6 +775,8 @@ tap(updateTree, 'Update')
 originalMark(await failUpdate.load())
 assert.ok(message(failUpdate.render(), 'Your fish couldn’t change. Its old look is safe.'))
 assert.equal(app.device.kv.get(reefSceneKey), beforeFailure)
+tap(failUpdate.render(), 'Keep the old one')
+assert.ok(message(await failUpdate.load(), 'Your fish couldn’t change. Its old look is safe.'), 'the reef still says so once the question is gone')
 app.device.faults.setFails = undefined
 failUpdate.unmount()
 

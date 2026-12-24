@@ -15,7 +15,7 @@ import type { CreatureSprite } from './creatureSprite.native'
 import { ReefArtwork } from './ReefArtwork'
 import { creatureFor } from './reefCreature'
 import type { Creature } from './reefCreature'
-import { callOver, copyWorld, createSwimmer, createWorld, gather, isBubbled, placeSwimmer, poke, resizeWorld, resumeWorld, shapeOf, stepWorld, swimmerAt, tickle } from './reefLife'
+import { bubbleRadius, callOver, copyWorld, createSwimmer, createWorld, gather, grownBy, isBubbled, placeSwimmer, poke, resizeWorld, resumeWorld, shapeOf, stepWorld, swimmerAt, tickle } from './reefLife'
 import type { Start, World } from './reefLife'
 import type { LivingReefProps, ReefResident } from './reefResident'
 import { bendShader, waterShader } from './reefShaders'
@@ -108,7 +108,7 @@ function Swimming({ world, slot, cast, side }: { world: SharedValue<World>; slot
     if (!swimmer) return [{ translateX: -9999 }]
     // Edge-on, a drawing is as thin as paper. It is never nothing at all.
     const flip = Math.abs(swimmer.flip) < 0.07 ? (swimmer.flip < 0 ? -0.07 : 0.07) : swimmer.flip
-    const bubbled = isBubbled(swimmer) ? 0.8 : 1
+    const bubbled = isBubbled(swimmer) ? 0.8 * grownBy(swimmer) : 1
     const shape = shapeOf(swimmer)
     return [
       { translateX: swimmer.x }, { translateY: swimmer.y }, { rotate: swimmer.tilt + swimmer.spin },
@@ -128,7 +128,7 @@ function Swimming({ world, slot, cast, side }: { world: SharedValue<World>; slot
     const swimmer = world.get().swimmers[slot]
     if (!swimmer) return { x: 0, y: 0, width: 0, height: 0 }
     const floor = groundAt(swimmer.x) + 20
-    const half = width * 0.42 * (0.7 + 0.3 * Math.max(0, 1 - (floor - swimmer.y) / 700)) * Math.max(0.35, Math.abs(swimmer.flip))
+    const half = width * 0.42 * grownBy(swimmer) * (0.7 + 0.3 * Math.max(0, 1 - (floor - swimmer.y) / 700)) * Math.max(0.35, Math.abs(swimmer.flip))
     return { x: swimmer.x - half, y: floor - 6, width: half * 2, height: 12 }
   })
   const shadowOpacity = useDerivedValue(() => {
@@ -136,13 +136,14 @@ function Swimming({ world, slot, cast, side }: { world: SharedValue<World>; slot
     return swimmer ? 0.26 * Math.max(0, 1 - (groundAt(swimmer.x) - swimmer.y) / 620) : 0
   })
 
-  const radius = Math.hypot(width, height) * 0.8 / 2 + 12
+  const radius = bubbleRadius({ halfWidth: width / 2, halfHeight: height / 2 })
   const bubble = useDerivedValue(() => {
     const now = world.get()
     const swimmer = now.swimmers[slot]
     if (!swimmer || !isBubbled(swimmer)) return [{ translateX: -9999 }]
+    const grown = grownBy(swimmer)
     return [{ translateX: swimmer.x }, { translateY: swimmer.y },
-      { scaleX: 1 + 0.025 * Math.sin(now.time * 4.1) }, { scaleY: 1 - 0.025 * Math.sin(now.time * 4.1) }]
+      { scaleX: grown * (1 + 0.025 * Math.sin(now.time * 4.1)) }, { scaleY: grown * (1 - 0.025 * Math.sin(now.time * 4.1)) }]
   })
 
   const drops = useScenePath(world, (path, now) => {
@@ -375,7 +376,8 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
         const flick = moved && !reduceMotion ? 1 / unit : 0
         releaseWindow(reef, reef.time, velocityX * flick, velocityY * flick)
       }))
-    const touch = Gesture.Tap().maxDuration(400).enabled(!preview && moving)
+    // A quick swipe is not a tap. A child's tap may still slip a little.
+    const touch = Gesture.Tap().maxDuration(400).maxDistance(12).enabled(!preview && moving)
       .onEnd(({ x, y }) => change((reef) => {
         'worklet'
         const [atX, atY] = [reef.left + x / unit, reef.top + y / unit]

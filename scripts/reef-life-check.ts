@@ -9,7 +9,7 @@ import { pageGrid, paperBody, paperBorder } from '../mobile/src/features/reef/pa
 import { pictureGrid, pictureShape } from '../mobile/src/features/reef/pictureShape.ts'
 import { creatureFor, hasFace } from '../mobile/src/features/reef/reefCreature.ts'
 import type { Creature } from '../mobile/src/features/reef/reefCreature.ts'
-import { arriveSeconds, callOver, copyWorld, createSwimmer, createWorld, gather, isBubbled, placeSwimmer, resizeWorld, poke, resumeWorld, roomFor, shapeOf, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
+import { arriveSeconds, callOver, bubbleRadius, copyWorld, createSwimmer, createWorld, gather, grownBy, isBubbled, placeSwimmer, resizeWorld, poke, resumeWorld, roomFor, shapeOf, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
 import type { Mood, Start, World } from '../mobile/src/features/reef/reefLife.ts'
 import { reefLayout } from '../mobile/src/features/reef/reefModel.ts'
 import { critterAt, critters, critterUnder, dragWindow, goToward, groundAt, headedFor, holdWindow, jumpToward, placeIn, places, releaseWindow, seaScale, seaWidth, surfaceAt, tourAfter } from '../mobile/src/features/reef/reefWorld.ts'
@@ -418,15 +418,21 @@ title('Every UI-thread function only calls functions written above it')
 title('Every reef shader compiles')
 
 // 11. The sea is a place to explore, and the drawings come along.
-const windows = [[390, 844], [844, 390], [1180, 820], [820, 1180], [1366, 1024], [320, 1180]] as const
+const windows = [[390, 844], [844, 390], [1180, 820], [820, 1180], [1366, 1024], [320, 1180], [320, 568], [375, 667]] as const
 const inSea = (width: number, height: number) => {
   const unit = seaScale(width, height)
   return { width: width / unit, height: height / unit, side: reefLayout(width, height, 1).roamSide / unit }
 }
-const inView = (world: World, slot: number) => {
-  const { x, halfWidth } = world.swimmers[slot]!
-  return x + halfWidth * 0.5 > world.left && x - halfWidth * 0.5 < world.left + world.width
+/** How much of a drawing the window shows. */
+const shown = (world: World, slot: number) => {
+  const { x, y, halfWidth, halfHeight } = world.swimmers[slot]!
+  const across = Math.min(x + halfWidth, world.left + world.width) - Math.max(x - halfWidth, world.left)
+  const down = Math.min(y + halfHeight, world.top + world.height) - Math.max(y - halfHeight, world.top)
+  return Math.max(0, across) * Math.max(0, down) / (halfWidth * halfHeight * 4)
 }
+const inView = (world: World, slot: number) => shown(world, slot) > 0.4
+const shapes = [[1, 1], [1, 0.65], [0.5, 1]]
+const allGround = (x: number, half: number) => Math.min(groundAt(x - half), groundAt(x), groundAt(x + half))
 for (const [across, down] of windows) {
   const { width, height, side } = inSea(across, down)
   const sea = () => reef([[fish, 'roam'], [drawing, 'roam']], { width, height, body: { width: side, height: side * 0.65 } })
@@ -472,7 +478,74 @@ for (const [across, down] of windows) {
   assert.equal(goToward(quick, 0, 1), 3)
   assert.equal(headedFor(quick), 3, `${name}: and VoiceOver hears where the window is really going`)
 
-  // With Reduce Motion everything is still, and where the child looks.
+  // However fast the window goes, both drawings are in it the whole time: arrows, quick presses, flicks and drags.
+  for (const [wide, tall] of shapes) {
+    const swept = reef([[fish, 'roam'], [drawing, 'roam']], { width, height, body: { width: side * wide, height: side * tall } })
+    const follows = (what: string) => (now: World) => {
+      for (const slot of [0, 1]) assert.ok(inView(now, slot), `${name}: number ${slot} is still there ${what} (${shown(now, slot).toFixed(2)}, ${wide}x${tall}, t ${now.time.toFixed(2)})`)
+    }
+    for (const direction of [1, 1, 1, 1, -1, -1, -1, -1]) {
+      goToward(swept, swept.time, direction)
+      run(swept, 1.7, follows('after an arrow'))
+    }
+    for (let press = 0; press < 4; press += 1) goToward(swept, swept.time, 1)
+    run(swept, 5, follows('after four quick presses'))
+    for (const [vx, vy] of [[5200, 0], [5200, 900], [-5200, 0], [-5200, -900], [0, 3000], [0, -3000], [-5200, 3000]]) {
+      holdWindow(swept)
+      releaseWindow(swept, swept.time, vx, vy)
+      run(swept, 2.2, follows('after a flick'))
+    }
+    for (let frame = 0; frame < 200; frame += 1) {
+      holdWindow(swept)
+      dragWindow(swept, Math.sin(frame / 14) * 60, Math.cos(frame / 9) * 20)
+      run(swept, 1 / 60, follows('in a drag'))
+    }
+  }
+
+  // A new friend's bubble comes out of the sand, wherever the window is. It never shows in front of the ground.
+  for (let place = 0; place < places.length; place += 1) for (const [wide, tall] of shapes) for (const slot of [0, 1]) for (const level of [0, 0.94, 1]) {
+    const cast: [Creature, Start][] = [[fish, 'roam'], [fish, 'roam']]
+    const met = reef(cast, { width, height, body: { width: side * wide, height: side * tall } })
+    for (let press = 0; press < places.length; press += 1) jumpToward(met, 0, -1)
+    for (let press = 0; press < place; press += 1) jumpToward(met, 0, 1)
+    met.level = level
+    dragWindow(met, 0, 0)
+    placeSwimmer(met, slot, createSwimmer('new', fish, { width: side * wide, height: side * tall }, slot, { width, height }, 'arrive'), false, null)
+    const guest = met.swimmers[slot]!
+    assert.ok(grownBy(guest) < 0.01, 'it starts as nothing')
+    run(met, arriveSeconds - 0.05, () => {
+      const bottom = guest.y + bubbleRadius(guest) * grownBy(guest)
+      const room = roomFor(met, guest)
+      // In water too shallow for a whole bubble, the drawing itself still fits.
+      if (room.bottom - room.top > bubbleRadius(guest) * 2) {
+        assert.ok(bottom <= allGround(guest.x, guest.halfWidth) + 24, `${name}: a bubble is above the sand, not ${Math.round(bottom - allGround(guest.x, guest.halfWidth))} into it (${places[place].name}, ${wide}x${tall}, level ${level}, ${guest.moodFor.toFixed(2)} s)`)
+      }
+    })
+    assert.ok(grownBy(guest) === 1 && inView(met, slot), `${name}: it is whole and in view before it pops`)
+  }
+
+  // Turning the device on the way to a place still gets there, and the tour goes on after.
+  const turned = sea()
+  goToward(turned, 0, -1)
+  run(turned, 0.3)
+  const other = inSea(down, across)
+  resizeWorld(turned, other.width, other.height)
+  run(turned, 5)
+  assert.equal(turned.going, 'nowhere', `${name}: turning on the way doesn't leave the window waiting`)
+  assert.equal(placeIn(turned), 0)
+
+  // With Reduce Motion everything is still, and where the child looks. Two drawings never lie on each other.
+  for (const [wide, tall] of shapes) for (let left = 0; left <= seaWidth; left += 90) {
+    const looked = reef([[fish, 'roam'], [drawing, 'roam']], { width, height, body: { width: side * wide, height: side * tall } })
+    looked.left = left
+    dragWindow(looked, 0, 0)
+    gather(looked)
+    const [first, second] = looked.swimmers
+    const [apartX, apartY] = [Math.abs(first!.x - second!.x) / (side * wide), Math.abs(first!.y - second!.y) / (side * tall)]
+    // The smallest phone has room for a little less.
+    assert.ok(Math.max(apartX, apartY) > (across === 320 && down === 568 ? 0.65 : 0.8), `${name}: they are side by side at ${looked.left} (${apartX.toFixed(2)}, ${apartY.toFixed(2)}, ${wide}x${tall})`)
+    assert.ok(shown(looked, 0) > 0.95 && shown(looked, 1) > 0.95, `${name}: and whole`)
+  }
   for (let place = 0; place < places.length; place += 1) {
     const still = sea()
     for (let press = 0; press < places.length; press += 1) jumpToward(still, 0, -1)
@@ -510,12 +583,12 @@ title('The window tours, glides, drags and jumps through all five places, and th
 {
   const placeOf = [0, 1, 1, 2, 3, 3, 4, 4, 4, 4]
   assert.equal(placeOf.length, critters.length)
-  for (let time = 0; time < 200; time += 1.7) {
+  for (let time = 0; time < 600; time += 0.75) {
     critters.forEach((name, index) => {
       const { x, y } = critterAt(index, time, -100)
       assert.equal(placeIn({ left: x, width: 0 }), placeOf[index], `the ${name} stays in its place`)
       assert.ok(y > surfaceAt && y < groundAt(x) + 10, `the ${name} is in the water`)
-      assert.equal(critterUnder(critters.map(() => -100), time, x, y) >= 0, true, `the ${name} can be tapped`)
+      assert.equal(critters[critterUnder(critters.map(() => -100), time, x, y)], name, 'a tap in the middle of an animal is for that one')
     })
   }
   assert.equal(critterUnder(critters.map(() => -100), 0, 1600, 400), -1)

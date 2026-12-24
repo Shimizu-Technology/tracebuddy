@@ -9,7 +9,7 @@ import type { Window } from './reefWorld'
  */
 export type Mood =
   | 'held' // waiting in its bubble, in the preview
-  | 'arrive' // rising in its bubble
+  | 'arrive' // rising from the sand in a growing bubble
   | 'wake' // the bubble just popped
   | 'roam' | 'rest' | 'dart' | 'called' | 'visit'
 
@@ -80,6 +80,20 @@ function ease(from: number, to: number, rate: number, dt: number) {
 export function isBubbled(swimmer: Pick<Swimmer, 'mood'>) {
   'worklet'
   return swimmer.mood === 'held' || swimmer.mood === 'arrive'
+}
+
+/** How far a drawing's bubble reaches from its middle. */
+export function bubbleRadius(swimmer: Pick<Swimmer, 'halfWidth' | 'halfHeight'>) {
+  'worklet'
+  return Math.hypot(swimmer.halfWidth, swimmer.halfHeight) * 0.8 + 12
+}
+
+/** A new friend's bubble starts as nothing on the sand, and grows as it rises. 1 is full size. */
+export function grownBy(swimmer: Pick<Swimmer, 'mood' | 'moodFor'>) {
+  'worklet'
+  if (swimmer.mood !== 'arrive') return 1
+  const share = clamp(swimmer.moodFor / 1.1, 0.001, 1)
+  return share * share * (3 - 2 * share)
 }
 
 /** How far a stretched or squashed drawing is from its natural size, across and down, as LivingReef draws it. */
@@ -318,6 +332,19 @@ export function placeSwimmer(world: World, slot: number, next: Swimmer | null, a
   hangTag(next)
 }
 
+/** Two drawings that would lie on each other go to either side of the room they have. */
+function spread(world: World) {
+  'worklet'
+  const [first, second] = world.swimmers
+  if (!first || !second) return
+  if (Math.abs(first.x - second.x) >= first.halfWidth + second.halfWidth || Math.abs(first.y - second.y) >= first.halfHeight + second.halfHeight) return
+  first.x = roomFor(world, first).left
+  second.x = roomFor(world, second).right
+  const [here, there] = [roomFor(world, first), roomFor(world, second)]
+  first.y = clamp(first.y, here.top, here.bottom)
+  second.y = clamp(second.y, there.top, there.bottom)
+}
+
 /** With Reduce Motion nobody swims after the window. Everyone is simply where the child looks. */
 export function gather(world: World) {
   'worklet'
@@ -328,6 +355,10 @@ export function gather(world: World) {
     const room = roomFor(world, swimmer, x)
     swimmer.x = clamp(x, room.left, room.right)
     swimmer.y = clamp(world.top + world.height * (slot === 0 ? 0.4 : 0.54), room.top, room.bottom)
+  }
+  spread(world)
+  for (const swimmer of world.swimmers) {
+    if (!swimmer) continue
     swimmer.targetX = swimmer.x
     swimmer.targetY = swimmer.y
     hangTag(swimmer)
@@ -396,7 +427,7 @@ export function tickle(world: World, slot: number) {
   if (!swimmer || swimmer.mood === 'held' || swimmer.mood === 'wake') return
   if (swimmer.mood === 'arrive') {
     // Not before the child can see it.
-    if (swimmer.y < world.top + world.height * 0.8) pop(world, swimmer)
+    if (grownBy(swimmer) === 1 && swimmer.y < world.top + world.height * 0.8) pop(world, swimmer)
     return
   }
   burst(world, swimmer)
@@ -439,16 +470,21 @@ function stepSwimmer(world: World, slot: number, dt: number) {
     const sway = Math.sin(time * 1.5 + slot) * 9
     let middleX = world.left + (swimmer.mood === 'held' ? width / 2 : width * (slot === 0 ? 0.36 : 0.66))
     let middleY = world.top + height * (swimmer.mood === 'held' ? 0.5 : 0.46)
+    let start = middleY
     if (swimmer.mood === 'arrive') {
       const room = roomFor(world, swimmer, middleX)
       // It sways a little, and still pops inside the room.
       middleX = clamp(middleX, room.left + 10, room.right - 10)
       const here = roomFor(world, swimmer, middleX + sway)
-      middleY = clamp(middleY, here.top + 5, here.bottom - 5)
+      const radius = bubbleRadius(swimmer)
+      const ground = groundUnder(middleX + sway, swimmer.halfWidth) + 14
+      middleY = clamp(middleY, here.top + 5, Math.min(here.bottom - 5, ground - radius))
+      // Out of the sand, or from below when the window doesn't show the sand, and growing slower than it rises, so it never shows through the sand.
+      start = Math.min(ground, world.top + height + radius)
     }
     const rise = swimmer.mood === 'held' ? 1 : 1 - Math.pow(1 - clamp(swimmer.moodFor / 1.7, 0, 1), 3)
     swimmer.x = middleX + sway
-    swimmer.y = middleY + (1 - rise) * (height * 0.54 + swimmer.halfHeight * 1.5) + Math.sin(time * 2.1) * 4
+    swimmer.y = middleY + (1 - rise) * (start - middleY) + Math.sin(time * 2.1) * 4
     swimmer.vx = 0
     swimmer.vy = 0
     swimmer.tilt = Math.sin(time * 1.9) * 0.09
@@ -518,10 +554,16 @@ function stepSwimmer(world: World, slot: number, dt: number) {
     }
   }
   if (behind > 0.5) {
-    // Outside the window only the sea itself is in the way.
+    // Outside its room only the sea itself is in the way. But however fast the window goes, most of the drawing stays in it.
     const reachUp = surfaceAt + swimmer.halfHeight + 18
-    swimmer.x = clamp(swimmer.x + swimmer.vx * dt, swimmer.shore, seaWidth - swimmer.halfWidth)
-    swimmer.y = clamp(swimmer.y + swimmer.vy * dt, reachUp, Math.max(reachUp, groundUnder(swimmer.x, swimmer.halfWidth) + 14 - swimmer.halfHeight))
+    const swumX = clamp(swimmer.x + swimmer.vx * dt, swimmer.shore, seaWidth - swimmer.halfWidth)
+    const x = clamp(swumX, before.left - swimmer.halfWidth * 0.7, before.right + swimmer.halfWidth * 0.7)
+    // Swept along, it swims that way.
+    if (x !== swumX && dt > 0) swimmer.vx = clamp((x - swimmer.x) / dt, -cruise * 4, cruise * 4)
+    swimmer.x = x
+    const room = roomFor(world, swimmer)
+    const swumY = clamp(swimmer.y + swimmer.vy * dt, reachUp, Math.max(reachUp, groundUnder(x, swimmer.halfWidth) + 14 - swimmer.halfHeight))
+    swimmer.y = clamp(swumY, room.top - swimmer.halfHeight * 0.7, room.bottom + swimmer.halfHeight * 0.7)
   } else {
     swimmer.x = clamp(swimmer.x + swimmer.vx * dt, before.left, before.right)
     const room = roomFor(world, swimmer)

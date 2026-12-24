@@ -40,6 +40,7 @@ export type Window = {
   held: boolean
   /** Where the window is going by itself: a place someone asked for, or the next stop of the slow tour. */
   going: 'nowhere' | 'asked' | 'touring'
+  /** The middle it is going to, before the ends of the sea are allowed for. */
   goalX: number; goalLevel: number
   /** The tour waits until this time. */
   tourAt: number; tourStep: number
@@ -81,10 +82,22 @@ function lowestTop(left: number, width: number, height: number) {
   return Math.max(0, deepest + sandBelow - height)
 }
 
+/** A narrow window stops where the water meets the beach, so it always shows water enough for two drawings. */
+function firstLeft(width: number) {
+  'worklet'
+  return between(760 - width, 0, 190)
+}
+
+/** The window's left edge once its middle is as near `middle` as the ends of the sea allow. */
+function leftFor(middle: number, width: number) {
+  'worklet'
+  return between(middle - width / 2, firstLeft(width), seaWidth - width)
+}
+
 /** Keeps the window in the sea and at its level. */
 export function settleWindow(view: Window) {
   'worklet'
-  view.left = between(view.left, 0, seaWidth - view.width)
+  view.left = between(view.left, firstLeft(view.width), seaWidth - view.width)
   view.level = between(view.level, 0, 1)
   view.top = view.level * lowestTop(view.left, view.width, view.height)
 }
@@ -114,7 +127,7 @@ export function dragWindow(view: Window, dx: number, dy: number) {
   view.slide = 0
   view.lift = 0
   view.left -= dx
-  view.level -= dy / Math.max(120, lowestTop(between(view.left, 0, seaWidth - view.width), view.width, view.height))
+  view.level -= dy / Math.max(120, lowestTop(between(view.left, firstLeft(view.width), seaWidth - view.width), view.width, view.height))
   settleWindow(view)
 }
 
@@ -138,7 +151,7 @@ export function releaseWindow(view: Window, time: number, vx: number, vy: number
 /** The place an arrow is taking the window to, or else the one it is in. */
 export function headedFor(view: Pick<Window, 'left' | 'width' | 'going' | 'goalX'>) {
   'worklet'
-  return placeIn(view.going === 'asked' ? { left: view.goalX - view.width / 2, width: view.width } : view)
+  return placeIn(view.going === 'asked' ? { left: view.goalX, width: 0 } : view)
 }
 
 /** Goes to the next place that way. It returns the place, which is the same one at either end of the sea. */
@@ -146,7 +159,7 @@ export function goToward(view: Window, time: number, direction: number) {
   'worklet'
   const place = between(headedFor(view) + direction, 0, placeCount - 1)
   view.going = 'asked'
-  view.goalX = between(placeAt[place], view.width / 2, seaWidth - view.width / 2)
+  view.goalX = placeAt[place]
   view.goalLevel = restingLevel
   view.slide = 0
   view.lift = 0
@@ -159,7 +172,7 @@ export function jumpToward(view: Window, time: number, direction: number) {
   'worklet'
   const place = goToward(view, time, direction)
   view.going = 'nowhere'
-  view.left = view.goalX - view.width / 2
+  view.left = leftFor(view.goalX, view.width)
   view.level = view.goalLevel
   settleWindow(view)
   return place
@@ -175,14 +188,15 @@ export function stepWindow(view: Window, time: number, dt: number) {
     // The slow tour runs from place to place, and turns around at either end.
     const next = placeIn(view) + view.tourStep
     if (next < 0 || next >= placeCount) view.tourStep = -view.tourStep
-    view.goalX = between(placeAt[between(placeIn(view) + view.tourStep, 0, placeCount - 1)], view.width / 2, seaWidth - view.width / 2)
+    view.goalX = placeAt[between(placeIn(view) + view.tourStep, 0, placeCount - 1)]
     view.goalLevel = restingLevel
     view.going = 'touring'
     view.slide = 0
   }
   if (view.going !== 'nowhere') {
     const asked = view.going === 'asked'
-    const away = view.goalX - (view.left + view.width / 2)
+    // Worked out each time, because turning the device changes how far the window can go.
+    const away = leftFor(view.goalX, view.width) - view.left
     // A glide starts and ends gently, and a long way takes little longer than a short one.
     const want = asked ? away * 2.4 : between(away * 0.6, -tourSpeed, tourSpeed)
     view.slide = want + (view.slide - want) * Math.exp(-(asked ? 9 : 0.9) * dt)
@@ -227,12 +241,17 @@ export function critterAt(index: number, time: number, poked: number) {
   }
 }
 
-/** The critter under a tap, or -1. */
+/** The critter under a tap, or -1. Where two meet, the one whose middle is nearer for its size. */
 export function critterUnder(pokes: number[], time: number, x: number, y: number) {
   'worklet'
+  let found = -1
+  let nearest = 1
   for (let index = 0; index < critterCount; index += 1) {
     const { x: atX, y: atY, reach } = critterAt(index, time, pokes[index])
-    if (Math.hypot(x - atX, y - atY) <= reach) return index
+    const distance = Math.hypot(x - atX, y - atY) / reach
+    if (distance > nearest) continue
+    nearest = distance
+    found = index
   }
-  return -1
+  return found
 }
