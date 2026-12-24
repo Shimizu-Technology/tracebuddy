@@ -12,19 +12,8 @@ const reachesOnPicture = [...reaches, 11, 14]
  * water between two of them or under a seahorse's chin, is not.
  */
 const wideness = 3
-/** A drawing this big next to the picture it was made on stands by itself. */
-const standsAlone = 0.65
-/** So does one whose lines meet around this much of it, stripes and all. */
-const closesIn = 0.33
-/**
- * And so does a smaller one, from this much of it on, when its lines close in nearly as much of their own box as the picture's
- * do. A whole tracing does at any size, and so does one whole wing. Half a fish stays open where it stops.
- */
-const smallest = 0.2
-const asFull = 0.8
-/** So does one with a gap that has this much of its inside well away from any mark. */
-const opensUp = 0.12
-const wellInside = 8
+/** Marks that hold together over this much of the picture are the child's own drawing. A few loose lines or one small fin are less. */
+const ownFrom = 0.15
 
 /** `cover`: 255 where there is paper. The rest is the box around it. */
 export type PaperBody = { cover: Uint8Array; left: number; top: number; right: number; bottom: number }
@@ -100,11 +89,23 @@ function paperAround(far: Float32Array, helping: readonly number[] = [], within?
   return cover
 }
 
-/** How many cells have paper. `beyond`: only those further than this from a mark. */
-function area(cover: Uint8Array, far?: Float32Array, beyond = 0) {
+/** How many cells have paper. `without`: not those that have it here too. */
+function area(cover: Uint8Array, without?: Uint8Array) {
   let count = 0
-  for (let index = 0; index < cells; index += 1) if (cover[index] && (!far || far[index] > beyond)) count += 1
+  for (let index = 0; index < cells; index += 1) if (cover[index] && !without?.[index]) count += 1
   return count
+}
+
+/** The size of the biggest piece of paper. A stray dash beside a drawing is a piece of its own. */
+function biggestPiece(cover: Uint8Array) {
+  const open = cover.slice()
+  let biggest = 0
+  for (let start = 0; start < cells; start += 1) {
+    if (open[start] !== 1) continue
+    open[start] = 2
+    biggest = Math.max(biggest, flood(open, [start]).length)
+  }
+  return biggest
 }
 
 /** The most that marks could cover: their box and its border. */
@@ -119,27 +120,6 @@ function boxArea(far: Float32Array) {
     bottom = y + 1
   }
   return Math.max(0, right - left) * Math.max(0, bottom - top)
-}
-
-/** How much the marks close in, with the lines between and around it. A line that stops short closes in nothing. */
-function closedArea(far: Float32Array) {
-  const open = new Uint8Array(cells)
-  for (let index = 0; index < cells; index += 1) if (far[index] > 1) open[index] = 1
-  floodFromEdge(open)
-  const toClosed = distanceFrom((index) => open[index] === 1, pageGrid, pageGrid)
-  let closed = 0
-  for (let index = 0; index < cells; index += 1) if (toClosed[index] <= paperBorder) closed += 1
-  return closed
-}
-
-/** The picture's own paper, how much its lines close in, and how much of their box that is. */
-type Whole = { cover: Uint8Array; size: number; closed: number; fullness: number }
-
-/** Whether the child's own marks are a drawing of their own, and not loose marks on the picture. */
-function isOwnDrawing(drawn: Uint8Array, far: Float32Array, { size, closed: wholeClosed, fullness }: Whole) {
-  if (area(drawn) >= standsAlone * size || area(drawn, far, wellInside) >= opensUp * size) return true
-  const closed = closedArea(far)
-  return closed >= closesIn * size || (closed >= smallest * wholeClosed && closed >= asFull * fullness * boxArea(far))
 }
 
 function boxed(cover: Uint8Array): PaperBody | null {
@@ -157,42 +137,41 @@ function boxed(cover: Uint8Array): PaperBody | null {
 
 /**
  * The picture a drawing was made on, in the same cells. `lines`: its line art. `byHand`: what the child drew, without Fill and
- * shapes, and the very same array when there are none.
+ * shapes, and the very same array when there are none. `filled`: only the Fill, if there is any.
  */
-export type PictureUnder = { lines: Uint8Array; byHand: Uint8Array }
+export type PictureUnder = { lines: Uint8Array; byHand: Uint8Array; filled?: Uint8Array | null }
 
 const toMarks = (alpha: Uint8Array) => distanceFrom((index) => alpha[index] >= 24, pageGrid, pageGrid)
 /** Many drawings are made on the same picture. */
-const wholes = new WeakMap<Uint8Array, Whole>()
+const wholes = new WeakMap<Uint8Array, { cover: Uint8Array; size: number }>()
 
 function wholeOf(lines: Uint8Array) {
   const known = wholes.get(lines)
   if (known) return known
-  const far = toMarks(lines)
-  const cover = paperAround(far)
-  const closed = closedArea(far)
-  const whole = { cover, size: area(cover), closed, fullness: closed / Math.max(1, boxArea(far)) }
+  const cover = paperAround(toMarks(lines))
+  const whole = { cover, size: area(cover) }
   wholes.set(lines, whole)
   return whole
 }
 
 /**
  * `marks`: how solid the drawing is in each cell of the page, row by row. Null when there is nothing in it. A child who drew
- * the fish gets the fish they drew, at its own size and place. The picture's own shape only holds loose marks and Fill's colors
- * together, so those are still one fish (#267).
+ * the fish gets the fish they drew, at its own size and place, finished or not. The picture's own shape only holds together a few
+ * loose marks, and the colors of a child who tapped Fill on the picture itself (#267).
  */
 export function paperBody(marks: Uint8Array, picture?: PictureUnder): PaperBody | null {
   const far = toMarks(marks)
   if (far[0] === Infinity) return null
   if (!picture) return boxed(paperAround(far, reaches))
-  const { lines, byHand } = picture
+  const { lines, byHand, filled } = picture
   const whole = wholeOf(lines)
+  const least = ownFrom * whole.size
   const farByHand = byHand === marks ? far : toMarks(byHand)
-  // A few small marks can't be a drawing of their own.
-  if (boxArea(farByHand) >= opensUp * whole.size) {
+  if (boxArea(farByHand) >= least) {
     const drawn = paperAround(farByHand, reachesOnPicture, whole.cover)
+    const isOnPicture = filled && area(paperAround(toMarks(filled)), drawn) >= least
     // Its Fill and shapes come along whole, also where they go over its lines: a child's color is never cut off.
-    if (isOwnDrawing(drawn, farByHand, whole)) return boxed(byHand === marks ? drawn : paperAround(far, reachesOnPicture, whole.cover))
+    if (biggestPiece(drawn) >= least && !isOnPicture) return boxed(byHand === marks ? drawn : paperAround(far, reachesOnPicture, whole.cover))
   }
   return boxed(paperAround(toMarks(marks.map((value, index) => Math.max(value, lines[index])))))
 }

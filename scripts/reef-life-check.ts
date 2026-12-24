@@ -335,14 +335,16 @@ title('Swimmers carry on where they were when a friend joins, and stay in view w
   const striped = onPicture(add(arc(0, 1, 34, 88), stripes))
   assert.deepEqual([at(striped, 88), at(striped, 140), at(striped, 150)], [255, 0, 0], 'a small tracing with stripes is its own')
   assert.equal(at(onPicture(stripes), 148), 255, 'the stripes alone are loose marks')
-  assert.equal(at(onPicture(arc(0, 1, 17, 80)), 148), 255, 'and so is one traced fin')
-  // Half the size, with stripes, it closes in only a quarter of the picture. But that is as much of its own box as the picture's.
-  const bands = grid()
-  for (let y = 60; y < 140; y += 8) for (let x = 50; x < 112; x += 1) if (Math.hypot(x - 80, y - 100) < 26) mark(bands, x, y)
-  const tiny = add(arc(0, 1, 26, 80), bands)
-  assert.deepEqual([at(onPicture(tiny), 80), at(onPicture(tiny), 148)], [255, 0], 'a whole tracing is its own at half the size')
-  assert.equal(at(onPicture(add(tiny, arc(-0.1, 0.1))), 120), 255, 'one part and some loose lines get the whole picture')
-  assert.equal(at(onPicture(arc(0.25, 0.75)), 148), 255, 'half an outline stays open, and gets the whole picture')
+  assert.equal(at(onPicture(arc(0, 1, 17, 80)), 148), 255, 'one traced fin is too small, and gets the whole picture')
+  // At half the size, also with a gap, a stray dash or loose lines beside it.
+  const tiny = arc(0, 1, 25, 80)
+  for (const [what, marks] of Object.entries({ whole: tiny, 'with a gap': arc(0.06, 1, 25, 80), 'with a dash': add(tiny, arc(0.48, 0.52, 75)), 'with loose lines': add(tiny, arc(-0.1, 0.1)) })) {
+    const body = onPicture(marks)
+    assert.deepEqual([at(body, 80), at(body, 120)], [255, 0], `a small tracing ${what} is its own`)
+  }
+  // Half a tracing is what the child drew: that half.
+  const halved = onPicture(add(arc(0.25, 0.75), arc(0.25, 0.75, 42), arc(0.25, 0.75, 34)))
+  assert.deepEqual([at(halved, 55), at(halved, 148)], [255, 0], 'half a tracing is cut to that half')
   const faraway = onPicture(arc(0.03, 1, 38, 45))
   assert.deepEqual([at(faraway, 45), at(faraway, 130), at(faraway, 150)], [255, 0, 0], 'nor is one beside it, with a gap')
   const wonky = onPicture(arc(0, 1, 44, 92))
@@ -352,7 +354,7 @@ title('Swimmers carry on where they were when a friend joins, and stay in view w
   const wide = onPicture(arc(0.075, 1, 44, 92))
   assert.equal(at(wide, 92), 255, 'even a wide gap')
   const half = add(...Array.from({ length: 16 }, (_, step) => arc(0, 1, step * 2 + 1, 85)))
-  assert.equal(at(onPicture(half), 148), 255, 'coloring in part of the picture keeps the whole picture')
+  assert.deepEqual([at(onPicture(half), 85), at(onPicture(half), 148)], [255, 0], 'coloring in part of the picture by hand is cut to the color')
   assert.deepEqual([at(onPicture(add(half, arc(0, 1, 44, 92))), 92), at(onPicture(add(half, arc(0, 1, 44, 92))), 142)], [255, 0], 'but not inside a tracing')
   const dotted = grid()
   mark(dotted, 100, 100)
@@ -364,6 +366,13 @@ title('Swimmers carry on where they were when a friend joins, and stay in view w
   assert.equal(at(onPicture(patch, grid()), 148), 255, 'so do patches of Fill')
   const both = onPicture(add(patch, arc(0, 1, 44, 92)), arc(0, 1, 44, 92))
   assert.deepEqual([at(both, 92), at(both, 142)], [255, 0], 'Fill inside a tracing is cut to the tracing')
+  // Fill tapped on the picture itself says this is the picture, whatever else is drawn on it.
+  const withFill = (marks: Uint8Array, filled: Uint8Array) => paperBody(add(marks, filled), { lines: picture, byHand: marks, filled })!
+  const corner = add(...Array.from({ length: 12 }, (_, step) => arc(0, 1, step * 2 + 1, 70)))
+  const colored = add(...Array.from({ length: 30 }, (_, step) => arc(0, 1, step + 1, 112)))
+  assert.equal(at(withFill(corner, grid()), 148), 0)
+  assert.equal(at(withFill(corner, colored), 148), 255, 'Fill on the picture and some coloring keep the whole picture')
+  assert.equal(at(withFill(arc(0, 1, 44, 92), patch), 142), 0, 'Fill inside a tracing doesn’t')
   // A hook outside the picture is not filled in, though its ends nearly meet. A free drawing of the same ring is.
   const hooked = onPicture(add(picture, arc(0.09, 0.91, 20, 170)))
   assert.deepEqual([at(hooked, 100), at(hooked, 170)], [255, 0], 'water outside the picture stays water')
@@ -458,7 +467,9 @@ assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSv
   // Neither does a shape under Fill, unless the Fill was erased again. The eraser and lines take no shape away.
   const eraser = { ...stroke, mode: 'erase' as const }
   assert.deepEqual(coveringFill([stroke, { ...stroke, kind: 'fill' }, eraser]).map(({ kind, mode }) => [kind, mode]), [['fill', 'draw'], [undefined, 'erase']])
-  assert.match(spriteSource, /coveringFill\(strokes\)\)\), BlendMode\.DstOut\)/, 'Fill takes the shapes under it away')
+  assert.match(spriteSource, /const fill = [^\n]*coveringFill\(strokes\)/)
+  assert.match(spriteSource, /drawFill: fill && drawInk\(fill\),/, 'the paper knows what is Fill')
+  assert.match(spriteSource, /const covering = drawInk\(fill, BlendMode\.DstOut\)/, 'Fill takes the shapes under it away')
   assert.match(spriteSource, /drawStickers\(canvas\)\n\s+covering\(canvas\)\n\s+uncovered\(canvas\)/, 'and then come the lines')
   assert.match(spriteSource, /readPage\(seen, /, 'the eyes are looked for in what still shows')
   assert.match(spriteSource, /drawByHand: inkByHand === ink && !stickers\.length \? null : inkByHand/, 'and shapes are never taken for a tracing')

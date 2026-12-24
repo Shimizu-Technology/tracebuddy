@@ -109,11 +109,12 @@ function readFaintAlpha(drawMarks: (canvas: SkCanvas) => void) {
 
 /**
  * The paper for what `drawMarks` paints on a 1000-unit page. Null when it leaves nothing to see. `picture`: the lines under it,
- * and how to paint only what the child drew if there is more.
+ * and how to paint only what the child drew, and only the Fill, if there is more.
  */
-function cutPaper(drawMarks: DrawMarks, picture?: { lines: Uint8Array; drawByHand: DrawMarks | null }) {
+function cutPaper(drawMarks: DrawMarks, picture?: { lines: Uint8Array; drawByHand: DrawMarks | null; drawFill: DrawMarks | null }) {
   const cut = (marks: Uint8Array) => paperBody(marks, picture && {
     lines: picture.lines, byHand: picture.drawByHand ? readAlpha(picture.drawByHand, pageGrid) : marks,
+    filled: picture.drawFill && readAlpha(picture.drawFill, pageGrid),
   })
   // The faint edge an eraser leaves gets no paper, unless faint marks are all there is.
   return cut(readAlpha(drawMarks, pageGrid)) ?? cut(readFaintAlpha(drawMarks))
@@ -216,14 +217,17 @@ export function drawingSprite({ document: { strokes, stickers }, guideSvg, pictu
     }
     const draw = withStickers(ink)
     const shape = readShape(guideSvg)
-    const body = cutPaper(draw, shape ? { lines: shape.grid, drawByHand: inkByHand === ink && !stickers.length ? null : inkByHand } : undefined)
+    const fill = inkByHand === ink ? null : keep(recordInk(coveringFill(strokes)))
+    const body = cutPaper(draw, shape ? {
+      lines: shape.grid, drawByHand: inkByHand === ink && !stickers.length ? null : inkByHand, drawFill: fill && drawInk(fill),
+    } : undefined)
     if (!body) return null
     let eyes: SkImage | null = null
     if (shape && hasFace(pictureId) && shape.solids.some(Boolean)) {
       let seen = draw
-      if (inkByHand !== ink) {
+      if (fill) {
         // Neither a line nor a shape under Fill can be the child's eye.
-        const covering = drawInk(keep(recordInk(coveringFill(strokes))), BlendMode.DstOut)
+        const covering = drawInk(fill, BlendMode.DstOut)
         const uncovered = drawInk(keep(recordInk(withoutCovered(strokes))))
         seen = (canvas) => {
           drawStickers(canvas)
