@@ -3,7 +3,7 @@ import { useDerivedValue } from 'react-native-reanimated'
 import type { SharedValue } from 'react-native-reanimated'
 
 import { theme } from '../../ui/theme'
-import { grownBy, isBubbled, shapeOf } from './reefLife'
+import { grownBy, isBubbled, isInSight, shapeOf } from './reefLife'
 import type { World } from './reefLife'
 import { bendShader } from './reefShaders'
 import { groundAt } from './reefWorld'
@@ -38,7 +38,7 @@ export function Swimmers({ world, art }: { world: SharedValue<World>; art: Reado
       if (!look) continue
       const { x, y } = swimmer
       const reach = Math.max(look.outerWidth, look.outerHeight, look.radius * 2)
-      if (x < left - reach || x > left + width + reach || y > top + height + reach) continue
+      if (!isInSight(now, swimmer, reach)) continue
       const grown = grownBy(swimmer)
       const bubbled = isBubbled(swimmer)
 

@@ -6,6 +6,8 @@ import { keepsakeStamps } from '../../../../shared/finishFind'
 import { digestReplayPayload } from '../../data/libraryReplay'
 import { cutoutSprite, drawingSprite } from './creatureSprite.native'
 import type { CreatureSprite } from './creatureSprite.native'
+import { forgetGone, readyToSwim } from './cutOuts'
+import type { CutOut } from './cutOuts'
 import { creatureFor } from './reefCreature'
 import type { Creature } from './reefCreature'
 import type { ReefAppearance } from './reefModel'
@@ -15,11 +17,10 @@ import { usePostcardPixels } from './usePostcardPixels'
 /** A resident whose drawing is ready to swim. */
 export type CastMember = { who: string; entrance: boolean; sprite: CreatureSprite; creature: Creature; stamp?: string }
 
-/**
- * Drawings that are already cut out, by who they are, so coming back to the reef doesn't cut them all out again. `look` tells a
- * drawing that changed since. Null for one that can't be cut out.
- */
-const cutOut = new Map<string, { look: string; sprite: CreatureSprite | null }>()
+/** Drawings that are already cut out, by who they are, so coming back to the reef doesn't cut them all out again. */
+const cutOuts = new Map<string, CutOut<CreatureSprite>>()
+/** Each time more drawings join, everyone in the sea is looked at again. So after the first one they join a few at a time. */
+const joinEvery = 300
 
 /** A drawing that can't be painted stays out of the water instead of closing the reef. */
 function paint(make: () => CreatureSprite | null) {
@@ -46,6 +47,8 @@ const nextTurn = () => new Promise<void>((resolve) => setTimeout(resolve, 0))
 
 type Cutout = Extract<ReefResident, { kind: 'cutout' }>
 
+const idsOf = (residents: readonly ReefResident[]) => residents.map(({ id }) => id)
+
 function useCutout(resident: Cutout | undefined) {
   const uri = usePostcardPixels(resident?.card)?.uri
   const [made, setMade] = useState<{ uri: string; sprite: CreatureSprite | null }>()
@@ -70,41 +73,42 @@ function useCutout(resident: Cutout | undefined) {
  * pixels a drawing needs on this screen. `failed`: the paper cutouts that couldn't open.
  */
 export function useReefCast(residents: readonly ReefResident[], longestSide: number) {
-  const [, setCount] = useState(0)
+  const [drawn, setDrawn] = useState<ReadonlyMap<string, CreatureSprite>>(() => readyToSwim(idsOf(residents), cutOuts, new Map()))
   useEffect(() => {
     let active = true
+    const here = idsOf(residents)
+    const join = () => setDrawn((before) => readyToSwim(here, cutOuts, before))
     async function cutAll() {
+      let joined = 0
       for (const resident of [...residents].reverse()) {
         if (resident.kind !== 'drawing') continue
         const look = lookOf(resident.appearance, longestSide)
-        if (cutOut.get(resident.id)?.look === look) continue
-        const sprite = paint(() => drawingSprite(resident.appearance, longestSide))
-        cutOut.set(resident.id, { look, sprite })
-        setCount((count) => count + 1)
+        if (cutOuts.get(resident.id)?.look === look) continue
+        cutOuts.set(resident.id, { look, sprite: paint(() => drawingSprite(resident.appearance, longestSide)) })
+        if (Date.now() - joined >= joinEvery) {
+          join()
+          joined = Date.now()
+        }
         await nextTurn()
         if (!active) return
       }
+      join()
     }
     void cutAll()
-    // Whoever has left is forgotten, but not while the list is still being read.
-    const forget = setTimeout(() => {
-      const here = new Set(residents.map(({ id }) => id))
-      for (const who of cutOut.keys()) if (!here.has(who)) cutOut.delete(who)
-    }, 8000)
+    // Not while the list is still being read.
+    const forget = setTimeout(() => forgetGone(cutOuts, here), 8000)
+    const subscription = AppState.addEventListener('memoryWarning', () => forgetGone(cutOuts, here))
     return () => {
       active = false
       clearTimeout(forget)
+      subscription.remove()
     }
   }, [longestSide, residents])
-  useEffect(() => {
-    const subscription = AppState.addEventListener('memoryWarning', () => cutOut.clear())
-    return () => subscription.remove()
-  }, [])
 
   const cutouts = residents.filter((resident) => resident.kind === 'cutout')
   const first = useCutout(cutouts[0])
   const second = useCutout(cutouts[1])
-  const ready = residents.map((resident) => resident.kind === 'drawing' ? cutOut.get(resident.id)?.sprite
+  const ready = residents.map((resident) => resident.kind === 'drawing' ? drawn.get(resident.id)
     : [first, second].find(({ id }) => id === resident.id)?.sprite)
   const cast = residents.flatMap((resident, index): CastMember[] => {
     const sprite = ready[index]

@@ -6,14 +6,15 @@ import { catalogPictures } from '../mobile/src/data/catalog.ts'
 import { sameSnapshot } from '../mobile/src/data/reefSnapshot.ts'
 import type { ReefSnapshot } from '../mobile/src/data/reefSnapshot.ts'
 import { pageGrid, paperBody, paperBorder } from '../mobile/src/features/reef/paperBody.ts'
-import { missingSolids, pictureGrid, pictureShape, stillSeen } from '../mobile/src/features/reef/pictureShape.ts'
+import { missingSolids, pictureGrid, pictureShape } from '../mobile/src/features/reef/pictureShape.ts'
 import { creatureFor, hasFace } from '../mobile/src/features/reef/reefCreature.ts'
 import type { Creature } from '../mobile/src/features/reef/reefCreature.ts'
-import { arriveSeconds, callOver, bubbleRadius, castWorld, companyFor, copyWorld, createSwimmer, createWorld, gather, grownBy, isBubbled, resizeWorld, poke, resumeWorld, roomFor, shapeOf, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
+import { arriveSeconds, callOver, bubbleRadius, castWorld, companyFor, copyWorld, createSwimmer, createWorld, gather, grownBy, isBubbled, isInSight, resizeWorld, poke, resumeWorld, roomFor, shapeOf, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
 import type { Mood, Start, World } from '../mobile/src/features/reef/reefLife.ts'
-import { reefLayout } from '../mobile/src/features/reef/reefModel.ts'
+import { forgetGone, readyToSwim } from '../mobile/src/features/reef/cutOuts.ts'
+import { reefLayout, withoutCovered } from '../mobile/src/features/reef/reefModel.ts'
 import { pixelsFor } from '../mobile/src/features/reef/reefResident.ts'
-import { critterAt, critters, critterUnder, dragWindow, farthestFor, goToward, groundAt, headedFor, holdWindow, isFar, jumpToward, lookFrom, placeIn, places, placeToward, releaseWindow, zoomWindow, seaScale, seaWidth, surfaceAt, tourAfter } from '../mobile/src/features/reef/reefWorld.ts'
+import { critterAt, critters, critterUnder, dragWindow, farthestFor, goToward, groundAt, headedFor, holdWindow, isFar, jumpToward, lookFrom, pinchWindow, placeIn, places, placeToward, releaseWindow, zoomWindow, seaScale, seaWidth, surfaceAt, tourAfter } from '../mobile/src/features/reef/reefWorld.ts'
 import { artHeight, movers, placePictures, skyPicture } from '../mobile/src/features/reef/seaArt.ts'
 import { bendShader, sandShader, waterShader } from '../mobile/src/features/reef/reefShaders.ts'
 
@@ -333,6 +334,13 @@ title('Swimmers carry on where they were when a friend joins, and stay in view w
   // The same tracing much smaller, far off, or with a gap is still the child's own (#270 review).
   const small = onPicture(arc(0, 1, 34, 88))
   assert.deepEqual([at(small, 88), at(small, 140), at(small, 150)], [255, 0, 0], 'a small tracing is not grown to the picture')
+  // Stripes inside it, as on the app's fish, don't make it loose marks.
+  const stripes = grid()
+  for (let y = 60; y < 140; y += 12) for (let x = 55; x < 122; x += 1) if (Math.hypot(x - 88, y - 100) < 34) mark(stripes, x, y)
+  const striped = onPicture(add(arc(0, 1, 34, 88), stripes))
+  assert.deepEqual([at(striped, 88), at(striped, 140), at(striped, 150)], [255, 0, 0], 'a small tracing with stripes is its own')
+  assert.equal(at(onPicture(stripes), 148), 255, 'the stripes alone are loose marks')
+  assert.equal(at(onPicture(arc(0, 1, 17, 80)), 148), 255, 'and so is one traced fin')
   const faraway = onPicture(arc(0.03, 1, 38, 45))
   assert.deepEqual([at(faraway, 45), at(faraway, 130), at(faraway, 150)], [255, 0, 0], 'nor is one beside it, with a gap')
   const wonky = onPicture(arc(0, 1, 44, 92))
@@ -358,6 +366,7 @@ title('Swimmers carry on where they were when a friend joins, and stay in view w
   const hooked = onPicture(add(picture, arc(0.09, 0.91, 20, 170)))
   assert.deepEqual([at(hooked, 100), at(hooked, 170)], [255, 0], 'water outside the picture stays water')
   assert.equal(at(paperBody(arc(0.04, 1))!, 100), 255, 'a free ring with a gap gets its paper')
+  assert.equal(at(paperBody(arc(0.07, 1, 17))!, 100), 255, 'so does a small one')
   const letters = add(arc(0.05, 0.95, 14, 40), arc(0.05, 0.95, 14, 100), arc(0.05, 0.95, 14, 160))
   assert.deepEqual([40, 70, 100, 130, 160].map((x) => at(paperBody(letters)!, x)), [0, 0, 0, 0, 0], 'a word of open letters doesn’t, inside or between')
 }
@@ -442,9 +451,10 @@ assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSv
   assert.equal(eyeAfter(paint([330, 230, 100, orange], [345, 230, 10, navy])), 0, 'on top of color too')
   assert.equal(eyeAfter(paint(), whole.cover.map(() => 0)), 0, 'no eye floats off the paper')
   // An eye the child drew and then filled over is gone, so the picture lends its own.
-  const own = paint([345, 230, 10, navy])
-  assert.equal(eyeAfter(stillSeen(own, own)), 0)
-  assert.equal(eyeAfter(stillSeen(own, paint([345, 230, 10, navy], [330, 230, 100, orange]))), 255, 'an eye under Fill is not an eye')
+  const stroke = { path: 'M 0 0', color: '#18243A', opacity: 1, width: 4, mode: 'draw' as const }
+  assert.deepEqual(withoutCovered([stroke, { ...stroke, kind: 'fill' }]).map(({ mode }) => mode), ['draw', 'erase'], 'Fill takes away what it covers')
+  assert.match(spriteSource, /readPage\(withStickers\(seen\)/, 'the eyes are looked for in what still shows')
+  assert.match(spriteSource, /drawByHand: inkByHand === ink && !stickers\.length \? null : inkByHand/, 'and shapes are never taken for a tracing')
 }
 title('A colored picture is cut out whole, with its eyes and without its lines')
 
@@ -456,6 +466,31 @@ const swimmers = readFileSync(new URL('../mobile/src/features/reef/Swimmers.nati
 const derived = [scene, life, swimmers].flatMap((source) => source.split('useDerivedValue(() => ').slice(1))
 assert.ok(derived.length > 20, `${derived.length} derived values`)
 for (const body of derived) assert.match(body.split(/\n {2}\}\)|\n {2}const /)[0], /\b(world|pose)\.get\(\)/, body.slice(0, 80))
+// The controls reach the sea, and every drawing in sight is painted, whether it lives there or comes along.
+const screen = readFileSync(new URL('../mobile/src/features/reef/ReefScreen.tsx', import.meta.url), 'utf8')
+const castSource = readFileSync(new URL('../mobile/src/features/reef/useReefCast.native.ts', import.meta.url), 'utf8')
+assert.match(screen, /onPress=\{\(\) => setZoom\(\{ far: !look\.far \}\)\}/, 'the glass asks for the other view')
+assert.match(screen, /go=\{go\} zoom=\{zoom\}/, 'and the sea hears it')
+assert.match(scene, /const \{ far \} = zoom\n[^}]*?lookFrom\(reef, reef\.time, far, reduceMotion\)/, 'and goes there')
+assert.match(scene, /Gesture\.Pinch\(\)\.enabled\(!onPage\)/, 'two fingers work on the reef')
+assert.match(scene, /pinchWindow\(reef, zoomTo, focalX \/ across, focalY \/ down\)/, 'around the spot between them')
+assert.match(scene, /Gesture\.Simultaneous\(look, pinch, touch\)/)
+assert.deepEqual(swimmers.match(/if \(.*\) continue/g), ['if (!look) continue', 'if (!isInSight(now, swimmer, reach)) continue', 'if (age < 0 || age > 1.3) continue'], 'only a drawing out of sight is left out')
+assert.match(castSource, /addEventListener\('memoryWarning', \(\) => forgetGone\(cutOuts, here\)\)/, 'when memory runs low, the drawings that left are forgotten')
+
+// Whoever swims keeps swimming: when memory runs low, when another reef forgets it, and until a changed drawing is cut out again.
+{
+  const cutOuts = new Map([['here', { look: '1', sprite: 'a' }], ['gone', { look: '1', sprite: 'b' }], ['broken', { look: '1', sprite: null }]])
+  forgetGone(cutOuts, ['here', 'broken'])
+  assert.deepEqual([...cutOuts.keys()], ['here', 'broken'])
+  const swims = readyToSwim(['here', 'new', 'broken'], cutOuts, new Map())
+  assert.deepEqual([...swims], [['here', 'a']])
+  forgetGone(cutOuts, ['new'])
+  assert.deepEqual([...readyToSwim(['here', 'new'], cutOuts, swims)], [['here', 'a']], 'it stays in the water')
+  assert.deepEqual([...readyToSwim(['new'], cutOuts, swims)], [], 'until it leaves the reef')
+  cutOuts.set('here', { look: '2', sprite: null })
+  assert.deepEqual([...readyToSwim(['here'], cutOuts, swims)], [], 'or can no longer be painted')
+}
 title('The reef never draws the tracing outline, and changing it never asks to update a fish')
 
 // A UI-thread function is made with what is above it. Anything below it is still undefined, and only a device would tell.
@@ -750,6 +785,98 @@ for (const [across, down] of windows) {
   for (let zoom = 1; zoom < 1.35; zoom += 0.02) zoomWindow(pinched, zoom, 0.3, 0.6)
   assert.ok(Math.abs(pinched.left + pinched.width * 0.3 - atX) < 1, `${name}: a pinch is around the fingers`)
   if (isDeep && pinched.floor > 0 && pinched.level > 0 && pinched.level < 1) assert.ok(Math.abs(pinched.top + pinched.height * 0.6 - atY) < 1)
+  // Also up and down, in a window taller than the sea. It eases back to the middle once the fingers let go, with all the water in it.
+  for (const shareY of [0.25, 0.75]) for (const level of [0, 1]) {
+    const held = sea(3)
+    held.level = level
+    dragWindow(held, 0, 0)
+    holdWindow(held)
+    let was = held.top
+    for (let zoom = 1; zoom < farthest; zoom += 0.02) {
+      const at = held.top + held.height * shareY
+      pinchWindow(held, zoom, 0.5, shareY)
+      const lowest = held.floor > 0 ? held.floor : held.floor * 2
+      const wants = at - held.height * shareY
+      const top = Math.min(Math.max(wants, Math.min(0, lowest)), Math.max(0, lowest))
+      assert.ok(Math.abs(held.top - top) < 1, `${name}: the sea stays under the fingers, not ${Math.round(held.top - top)} away (zoom ${zoom.toFixed(2)})`)
+      assert.ok(Math.abs(held.top - was) < 60, `${name}: and never jumps`)
+      was = held.top
+    }
+    releaseWindow(held, 0, 0, 0)
+    run(held, 3, (now) => {
+      assert.ok(Math.abs(now.top - was) < 60, `${name}: it settles softly`)
+      was = now.top
+    })
+    if (held.floor < 0) assert.ok(Math.abs(held.top - held.floor) < 2, `${name}: back in the middle`)
+  }
+
+  // An arrow pressed while the window is still on its way out names the place it ends up in.
+  for (let place = 0; place < places.length; place += 1) for (const direction of [1, -1]) {
+    const quick = sea(3)
+    for (let press = 0; press < places.length; press += 1) jumpToward(quick, 0, -1)
+    for (let press = 0; press < place; press += 1) jumpToward(quick, 0, 1)
+    lookFrom(quick, 0, true, false)
+    run(quick, 0.1)
+    goToward(quick, quick.time, direction)
+    const said = headedFor(quick)
+    run(quick, 6)
+    assert.equal(placeIn(quick), said, `${name}: it goes where it said, from the ${places[place].name}`)
+  }
+
+  // Two that arrive at once come up on either side.
+  for (const count of [0, 1, 2, 3, 6]) {
+    const both = sea(count)
+    const arriving = (who: string) => createSwimmer(who, fish, { width: side, height: side * 0.65 }, 'arrive')
+    castWorld(both, [...both.swimmers, arriving('first')], both.swimmers.map(() => true), null)
+    run(both, 1.2)
+    castWorld(both, [...both.swimmers, arriving('second')], both.swimmers.map(() => true), null)
+    const [one, two] = both.swimmers.slice(-2)
+    assert.notEqual(one!.seat, two!.seat, `${name}: two bubbles, ${count} others`)
+  }
+
+  // One that was edited while it is out of sight has another size, and is still in the water.
+  const resized = sea(30)
+  run(resized, 5)
+  for (const tall of [1.6, 0.4]) {
+    const now = resized.swimmers.map(({ who }) => createSwimmer(who, fish, { width: side, height: side * tall }, 'roam'))
+    castWorld(resized, now, now.map(() => true), null)
+    for (const { x, y, halfHeight } of resized.swimmers) {
+      assert.ok(y - halfHeight >= surfaceAt && y + halfHeight <= groundAt(x) + 40, `${name}: a drawing that grew is still in the water`)
+    }
+  }
+
+  // Everyone in the window is painted, at home there or not.
+  lookFrom(resized, resized.time, true, true)
+  resized.swimmers.forEach((swimmer, slot) => {
+    if (inView(resized, slot)) assert.ok(isInSight(resized, swimmer, swimmer.halfWidth))
+    assert.ok(!isInSight(resized, { x: resized.left - side * 2, y: swimmer.y }, side) && !isInSight(resized, { x: resized.left + resized.width + side * 2, y: swimmer.y }, side))
+  })
+
+  // Reduce Motion can be turned on at any moment. Nothing is left halfway: no bubble, somersault or glide.
+  for (const wait of [0.3, 1.2, 2.6]) {
+    const caught = sea(4)
+    run(caught, 2)
+    tickle(caught, 0)
+    castWorld(caught, [...caught.swimmers, createSwimmer('new', fish, { width: side, height: side * 0.65 }, 'arrive')], caught.swimmers.map(() => true), null)
+    run(caught, wait)
+    lookFrom(caught, caught.time, true, false)
+    goToward(caught, caught.time, 1)
+    run(caught, 0.1)
+    const goal = headedFor(caught)
+    const reopened = sea(0)
+    resumeWorld(reopened, caught)
+    castWorld(reopened, caught.swimmers.map(({ who }) => createSwimmer(who, fish, { width: side, height: side * 0.65 }, 'roam')), caught.swimmers.map(() => false), caught)
+    for (const still of [reopened, caught]) {
+      gather(still)
+      for (const swimmer of still.swimmers) {
+        assert.ok(!isBubbled(swimmer) && swimmer.spin === 0 && swimmer.tilt === 0 && swimmer.stretch === 0 && Math.abs(swimmer.flip) === 1 && still.time - swimmer.burstAt > 2, `${name}: ${swimmer.who} is still and whole`)
+        assert.ok(swimmer.y + swimmer.halfHeight <= groundAt(swimmer.x) + 40)
+      }
+      assert.ok(still.zoom === farthest && still.zoomTo === 0 && still.going === 'nowhere', `${name}: the window is where it was going`)
+    }
+    assert.equal(placeIn(caught), goal)
+  }
+
   zoomWindow(pinched, 99, 0.5, 0.5)
   assert.equal(pinched.zoom, farthest)
   zoomWindow(pinched, 0.01, 0.5, 0.5)
@@ -843,6 +970,13 @@ for (const [across, down] of windows) {
     gather(still)
     assert.ok(seen(still) >= Math.min(count, 2), `${name}: someone is here at ${still.left}, ${count} drawings, far ${from}`)
   }
+}
+// No window is wider than the sea.
+for (const [across, down] of [[2000, 320], [3000, 300]]) {
+  const { width, height } = inSea(across, down)
+  const wide = createWorld(width, height, 3)
+  lookFrom(wide, 0, true, true)
+  assert.ok(wide.left >= 0 && wide.left + wide.width <= seaWidth + 0.01 && isFar(wide), `${across}x${down}: ${Math.round(wide.width)} wide`)
 }
 title('Any number of drawings live all over the sea, and a child sees it close or from afar')
 

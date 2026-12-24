@@ -1,5 +1,5 @@
 import type { Creature, CreatureMotion } from './reefCreature'
-import { createWindow, critterAt, critters, farthestFor, groundAt, seaWidth, settleWindow, stepWindow, surfaceAt, tourAfter } from './reefWorld'
+import { createWindow, critterAt, critters, farthestFor, groundAt, seaWidth, settleWindow, stepWindow, stopWindow, surfaceAt, tourAfter } from './reefWorld'
 import type { Window } from './reefWorld'
 
 /**
@@ -333,6 +333,7 @@ export function resumeWorld(world: World, last: World) {
   world.zoomTo = last.zoomTo
   world.left = last.left + (last.width - world.nearWidth * last.zoom) / 2
   world.level = last.level
+  world.lean = last.lean
   world.tourAt = Math.max(last.tourAt, last.time + 5)
   world.tourStep = last.tourStep
   world.pokes = [...last.pokes]
@@ -377,7 +378,7 @@ function hangTag(swimmer: Swimmer) {
 }
 
 /** How many drawings come along with the window: two up close, and more to fill a wide sea. */
-export function companyFor(world: Pick<World, 'zoom' | 'zoomTo' | 'nearHeight'>) {
+export function companyFor(world: Pick<World, 'zoom' | 'zoomTo' | 'nearWidth' | 'nearHeight'>) {
   'worklet'
   return Math.round(2 + 3 * ((world.zoomTo || world.zoom) - 1) / (farthestFor(world) - 1))
 }
@@ -468,7 +469,8 @@ export function castWorld(world: World, cast: Swimmer[], again: boolean[], befor
     if (swimmer.mood === 'arrive') {
       // Everyone stays to meet the new friend, up close.
       swimmer.fondAt = world.time
-      swimmer.seat = company % 2
+      const taken = settled.filter((other) => other !== swimmer && isBubbled(other))
+      swimmer.seat = taken.length ? 1 - taken[taken.length - 1].seat : company % 2
       swimmer.x = world.left + world.nearWidth / 2
       swimmer.y = 99999
       world.going = 'nowhere'
@@ -487,7 +489,12 @@ export function castWorld(world: World, cast: Swimmer[], again: boolean[], befor
     const swimmer = next[slot]
     if (swimmer.mood === 'visit' && swimmer.friend < 0) become(swimmer, 'roam', 2)
     if (swimmer.mood !== 'visit') swimmer.friend = nearestTo(world, slot)
-    if (isBubbled(swimmer) || (swimmer.along && !swimmer.inside)) continue
+    if (isBubbled(swimmer)) continue
+    // One that has another size now still fits between the surface and the sand.
+    const { halfWidth, halfHeight } = swimmer
+    swimmer.x = clamp(swimmer.x, swimmer.shore, seaWidth - halfWidth)
+    swimmer.y = clamp(swimmer.y, surfaceAt + halfHeight + 18, groundUnder(swimmer.x, halfWidth) + 14 - halfHeight)
+    if (swimmer.along && !swimmer.inside) continue
     const room = roomFor(world, swimmer)
     if (swimmer.along) {
       swimmer.x = clamp(swimmer.x, room.left, room.right)
@@ -541,17 +548,29 @@ export function choose(world: World) {
 
 /**
  * With Reduce Motion nobody swims after the window. Everyone is still at home, and when too few live where the child looks, the
- * nearest are simply there.
+ * nearest are simply there. Nothing stops halfway: no bubble, somersault or ripple is left standing.
  */
 export function gather(world: World) {
   'worklet'
   const { swimmers } = world
+  stopWindow(world)
+  world.callAt = never
+  for (let index = 0; index < world.pokes.length; index += 1) world.pokes[index] = never
   const want = Math.min(companyFor(world), swimmers.length)
   const isAll = swimmers.length <= want
   let company = 0
   for (const swimmer of swimmers) {
     swimmer.along = false
     swimmer.inside = false
+    if (swimmer.mood !== 'roam') become(swimmer, 'roam', 2)
+    swimmer.burstAt = never
+    swimmer.vx = 0
+    swimmer.vy = 0
+    swimmer.tilt = 0
+    swimmer.spin = 0
+    swimmer.stretch = 0
+    swimmer.stretchSpeed = 0
+    swimmer.flip = swimmer.flip < 0 ? -1 : 1
     settleAt(world, swimmer, swimmer.homeX, swimmer.homeY)
     // Whole in the window, or it doesn't count.
     if (!isAll && swimmer.x - swimmer.halfWidth >= world.left && swimmer.x + swimmer.halfWidth <= world.left + world.width
@@ -629,6 +648,12 @@ export function poke(world: World, index: number) {
   callOver(world, x, y, reach)
   // The ripple is for open water.
   world.callAt = never
+}
+
+/** Whether any of a drawing can be seen, or of its shadow on the sand below it. `reach`: how far it is painted around its middle. */
+export function isInSight(world: Pick<World, 'left' | 'top' | 'width' | 'height'>, { x, y }: Pick<Swimmer, 'x' | 'y'>, reach: number) {
+  'worklet'
+  return x >= world.left - reach && x <= world.left + world.width + reach && y <= world.top + world.height + reach
 }
 
 /** Which drawing is under a tap, the nearest one first. -1 for open water. */

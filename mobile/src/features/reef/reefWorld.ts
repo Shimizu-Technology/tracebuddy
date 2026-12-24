@@ -37,6 +37,8 @@ export type Window = {
   nearWidth: number; nearHeight: number; zoom: number
   /** The zoom a button asked for, or 0 for none. */
   zoomTo: number
+  /** How far a pinch has pulled a window taller than the sea from its resting height, so the sea stays under the fingers. */
+  lean: number
   /** Where the window's top is when it rests on the ground. The hills far away stand on this. */
   floor: number
   /** How deep the window looks: 0 is up at the sky, 1 is resting on the ground. It stays the same as the ground slopes. */
@@ -68,11 +70,11 @@ function between(value: number, low: number, high: number) {
 
 /**
  * How far the window goes. A tall window stops sooner, because it fills with sky and sand before it shows much more water. From
- * the farthest a child's drawing is still about as big as a button.
+ * the farthest a child's drawing is still about as big as a button. No window is wider than the sea.
  */
-export function farthestFor({ nearHeight }: { nearHeight: number }) {
+export function farthestFor({ nearWidth, nearHeight }: Pick<Window, 'nearWidth' | 'nearHeight'>) {
   'worklet'
-  return between(2600 / nearHeight, 2.3, 2.8)
+  return Math.min(between(2600 / nearHeight, 2.3, 2.8), Math.max(1, seaWidth / nearWidth))
 }
 
 /** Points on the screen for one sea unit. */
@@ -124,20 +126,22 @@ export function settleWindow(view: Window) {
   view.level = between(view.level, 0, 1)
   const lowest = lowestTop(view.left, view.width, view.height)
   view.floor = lowest > 0 ? lowest : lowest / 2
-  view.top = lowest > 0 ? view.level * lowest : view.floor
+  // However it leans, all the water stays in the window.
+  view.lean = lowest > 0 ? 0 : between(view.lean, lowest / 2, -lowest / 2)
+  view.top = lowest > 0 ? view.level * lowest : view.floor + view.lean
 }
 
 /** `width` and `height`: the window's size up close. */
 export function createWindow(width: number, height: number): Window {
   const view: Window = {
-    left: placeAt[homePlace] - width / 2, top: 0, width, height, nearWidth: width, nearHeight: height, zoom: 1, zoomTo: 0, floor: 0,
+    left: placeAt[homePlace] - width / 2, top: 0, width, height, nearWidth: width, nearHeight: height, zoom: 1, zoomTo: 0, lean: 0, floor: 0,
     level: restingLevel, slide: 0, lift: 0, held: false, going: 'nowhere', goalX: 0, goalLevel: restingLevel, tourAt: tourAfter, tourStep: 1,
   }
   settleWindow(view)
   return view
 }
 
-/** Shows `zoom` times as much as up close. What is at `shareX, shareY` of the window stays there, as under two fingers. */
+/** Shows `zoom` times as much as up close. What is at `shareX, shareY` of the window stays there. */
 export function zoomWindow(view: Window, zoom: number, shareX: number, shareY: number) {
   'worklet'
   const x = view.left + view.width * shareX
@@ -148,6 +152,16 @@ export function zoomWindow(view: Window, zoom: number, shareX: number, shareY: n
   view.left = between(x - view.width * shareX, firstLeft(view.width), seaWidth - view.width)
   const lowest = lowestTop(view.left, view.width, view.height)
   if (lowest > 0) view.level = (y - view.height * shareY) / lowest
+  settleWindow(view)
+}
+
+/** Two fingers bring the sea closer or send it away. What is between them stays there, and once they let go the window settles. */
+export function pinchWindow(view: Window, zoom: number, shareX: number, shareY: number) {
+  'worklet'
+  const y = view.top + view.height * shareY
+  view.zoomTo = 0
+  zoomWindow(view, zoom, shareX, shareY)
+  view.lean = y - view.height * shareY - view.floor
   settleWindow(view)
 }
 
@@ -166,6 +180,13 @@ export function lookFrom(view: Window, time: number, far: boolean, atOnce: boole
   view.tourAt = time + tourAfter
   if (atOnce) zoomWindow(view, zoom, 0.5, 0.5)
   view.zoomTo = atOnce ? 0 : zoom
+}
+
+/** What the window shows once it is as far as a button asked for. */
+function lookingAt(view: Pick<Window, 'left' | 'width' | 'nearWidth' | 'zoom' | 'zoomTo' | 'going' | 'goalX'>) {
+  'worklet'
+  const width = view.nearWidth * (view.zoomTo || view.zoom)
+  return { left: leftFor(view.going === 'asked' ? view.goalX : view.left + view.width / 2, width), width }
 }
 
 /** Which place the middle of the window is in. */
@@ -208,17 +229,17 @@ export function releaseWindow(view: Window, time: number, vx: number, vy: number
 }
 
 /** The place an arrow is taking the window to, or else the one it is in. */
-export function headedFor(view: Pick<Window, 'left' | 'width' | 'going' | 'goalX'>) {
+export function headedFor(view: Parameters<typeof lookingAt>[0]) {
   'worklet'
-  return placeIn(view.going === 'asked' ? { left: leftFor(view.goalX, view.width), width: view.width } : view)
+  return placeIn(lookingAt(view))
 }
 
 /** The next place that way the window can still move toward, or -1 at that end of the sea. From afar one stop shows two places. */
-export function placeToward(view: Pick<Window, 'left' | 'width' | 'going' | 'goalX'>, direction: number) {
+export function placeToward(view: Parameters<typeof lookingAt>[0], direction: number) {
   'worklet'
-  const from = view.going === 'asked' ? leftFor(view.goalX, view.width) : view.left
-  let place = headedFor(view) + direction
-  while (place >= 0 && place < placeCount && (leftFor(placeAt[place], view.width) - from) * direction < 40) place += direction
+  const { left, width } = lookingAt(view)
+  let place = placeIn({ left, width }) + direction
+  while (place >= 0 && place < placeCount && (leftFor(placeAt[place], width) - left) * direction < 40) place += direction
   return place >= 0 && place < placeCount ? place : -1
 }
 
@@ -246,12 +267,29 @@ export function jumpToward(view: Window, time: number, direction: number) {
   return place
 }
 
+/** Ends what the window was in the middle of, at once: for Reduce Motion. */
+export function stopWindow(view: Window) {
+  'worklet'
+  if (view.zoomTo) zoomWindow(view, view.zoomTo, 0.5, 0.5)
+  if (view.going === 'asked') {
+    view.left = leftFor(view.goalX, view.width)
+    view.level = view.goalLevel
+  }
+  view.zoomTo = 0
+  view.going = 'nowhere'
+  view.slide = 0
+  view.lift = 0
+  view.lean = 0
+  settleWindow(view)
+}
+
 export function stepWindow(view: Window, time: number, dt: number) {
   'worklet'
   if (view.held) {
     view.tourAt = time + tourAfter
     return
   }
+  view.lean *= Math.exp(-3.4 * dt)
   if (view.zoomTo) {
     // The same share each second, so it looks as fast far away as it does up close.
     const zoom = view.zoomTo * Math.pow(view.zoom / view.zoomTo, Math.exp(-3.4 * dt))
