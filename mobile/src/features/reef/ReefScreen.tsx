@@ -476,8 +476,8 @@ export default function ReefScreen() {
         <View pointerEvents="box-none" style={[styles.over, { paddingTop: room.top, paddingLeft: room.left, paddingRight: room.right, paddingBottom: room.bottom }]}>
           <PageHeader title={places[place].name} floating stacked={layout.stackedHeader} onBack={leave} />
           <View pointerEvents="box-none" style={styles.arrows}>
-            {place > 0 ? <CanvasButton glyph={CaretLeftIcon} label="Swim left" onPress={() => setGo({ direction: -1 })} /> : <View />}
-            {place < places.length - 1 && <CanvasButton glyph={CaretRightIcon} label="Swim right" onPress={() => setGo({ direction: 1 })} />}
+            {place > 0 ? <CanvasButton glyph={CaretLeftIcon} label="Swim left" accessibilityHint={places[place - 1].name} onPress={() => setGo({ direction: -1 })} /> : <View />}
+            {place < places.length - 1 && <CanvasButton glyph={CaretRightIcon} label="Swim right" accessibilityHint={places[place + 1].name} onPress={() => setGo({ direction: 1 })} />}
           </View>
           <ScrollView pointerEvents="box-none" style={[styles.panel, { maxHeight: window.height * 0.45, width: Math.min(440, layout.contentWidth) }]} contentContainerStyle={styles.panelContent}>
             {view.deleted && <Text accessibilityLiveRegion="polite" style={styles.note}>Your fish swam away.</Text>}

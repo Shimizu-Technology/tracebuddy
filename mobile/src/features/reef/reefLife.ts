@@ -316,6 +316,8 @@ export function placeSwimmer(world: World, slot: number, next: Swimmer | null, a
   if (next.mood === 'arrive') {
     // Everyone stays to meet the new friend.
     world.going = 'nowhere'
+    world.slide = 0
+    world.lift = 0
     world.tourAt = Math.max(world.tourAt, world.time + tourAfter)
   }
   next.x += world.left

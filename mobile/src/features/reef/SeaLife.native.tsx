@@ -274,7 +274,8 @@ function School({ world, at, count, size, color, glow = false }: InWorld & {
       const near = Math.hypot(dx, dy) + 1
       const push = Math.max(0, 1 - near / 330) * 210 * (since < 0.25 ? since * 4 : Math.exp(-(since - 0.25) * 1.5))
       x += dx / near * push
-      y += dy / near * push
+      // Not into the sky, and not into the sand.
+      y = Math.max(surfaceAt + size * 1.5, Math.min(groundAt(x) - size, y + dy / near * push))
     }
     return { x, y, flip: Math.max(-1, Math.min(1, Math.cos(around) * 4)), wag: Math.sin(time * 9 + index * 1.7) }
   }

@@ -524,6 +524,15 @@ for (const [across, down] of windows) {
     assert.ok(grownBy(guest) === 1 && inView(met, slot), `${name}: it is whole and in view before it pops`)
   }
 
+  // The window stops for a new friend, even in the middle of a glide.
+  const stopped = sea()
+  goToward(stopped, 0, 1)
+  run(stopped, 0.4)
+  placeSwimmer(stopped, 1, createSwimmer('new', fish, { width: side, height: side * 0.65 }, 1, { width, height }, 'arrive'), false, null)
+  const stoppedAt = stopped.left
+  run(stopped, arriveSeconds)
+  assert.equal(stopped.left, stoppedAt, `${name}: the window stays to meet a new friend`)
+
   // Turning the device on the way to a place still gets there, and the tour goes on after.
   const turned = sea()
   goToward(turned, 0, -1)
