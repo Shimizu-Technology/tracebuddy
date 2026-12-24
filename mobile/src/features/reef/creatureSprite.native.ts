@@ -6,7 +6,8 @@ import { supportsFill } from '../draw/fillGuide'
 import { recordInk } from '../draw/recordInk'
 import { pageGrid, paperBody } from './paperBody'
 import type { PaperBody } from './paperBody'
-import { missingSolids, pictureGrid, pictureShape } from './pictureShape'
+import { missingSolids, pictureGrid, pictureShape, stillSeen } from './pictureShape'
+import type { PictureShape } from './pictureShape'
 import { hasFace } from './reefCreature'
 import type { ReefAppearance } from './reefModel'
 
@@ -55,7 +56,6 @@ function maskImage(cells: Uint8Array, size: number) {
 
 /** The cover as a picture whose edge is smooth at any size: a soft small mask, blown up and then cut at a level. */
 function drawPaper(canvas: SkCanvas, cover: Uint8Array, color: string, level: number) {
-  const mask = maskImage(cover, pageGrid)
   const { [0]: red, [1]: green, [2]: blue } = Skia.Color(color)
   const paint = Skia.Paint()
   const soft = Skia.ImageFilter.MakeBlur(page / pageGrid * 1.1, page / pageGrid * 1.1, TileMode.Decal, null)
@@ -63,9 +63,13 @@ function drawPaper(canvas: SkCanvas, cover: Uint8Array, color: string, level: nu
     0, 0, 0, 0, red, 0, 0, 0, 0, green, 0, 0, 0, 0, blue, 0, 0, 0, 14, -14 * level,
   ])
   paint.setImageFilter(Skia.ImageFilter.MakeColorFilter(cut, soft))
-  canvas.drawImageRectOptions(mask, Skia.XYWHRect(0, 0, pageGrid, pageGrid), Skia.XYWHRect(0, 0, page, page),
-    FilterMode.Linear, MipmapMode.None, paint)
-  mask.dispose()
+  const mask = maskImage(cover, pageGrid)
+  try {
+    canvas.drawImageRectOptions(mask, Skia.XYWHRect(0, 0, pageGrid, pageGrid), Skia.XYWHRect(0, 0, page, page),
+      FilterMode.Linear, MipmapMode.None, paint)
+  } finally {
+    mask.dispose()
+  }
 }
 
 /** The page's pixels, row by row, on a square of this size. */
@@ -74,10 +78,13 @@ function readPage(drawMarks: (canvas: SkCanvas) => void, size: number, alphaType
     canvas.scale(size / page, size / page)
     drawMarks(canvas)
     const image = snapshot()
-    const pixels = image.readPixels(0, 0, { width: size, height: size, alphaType, colorType: ColorType.RGBA_8888 })
-    image.dispose()
-    if (!(pixels instanceof Uint8Array)) throw new Error('Could not read a reef drawing')
-    return pixels
+    try {
+      const pixels = image.readPixels(0, 0, { width: size, height: size, alphaType, colorType: ColorType.RGBA_8888 })
+      if (!(pixels instanceof Uint8Array)) throw new Error('Could not read a reef drawing')
+      return pixels
+    } finally {
+      image.dispose()
+    }
   })
 }
 
@@ -101,7 +108,7 @@ function readFaintAlpha(drawMarks: (canvas: SkCanvas) => void) {
 
 /**
  * The paper for what `drawMarks` paints on a 1000-unit page. Null when it leaves nothing to see. `picture`: the lines under it,
- * and how to paint the marks without Fill if it has any.
+ * and how to paint only what the child drew if there is more.
  */
 function cutPaper(drawMarks: DrawMarks, picture?: { lines: Uint8Array; drawByHand: DrawMarks | null }) {
   const cut = (marks: Uint8Array) => paperBody(marks, picture && {
@@ -126,21 +133,33 @@ function makeSprite(drawMarks: DrawMarks, body: PaperBody): CreatureSprite {
     canvas.clipRect(Skia.XYWHRect(0, 0, page, page), 1, true)
     drawMarks(canvas)
     const texture = snapshot()
-    const raster = texture.makeNonTextureImage()
-    if (!raster) return texture
-    if (raster !== texture) texture.dispose()
-    return raster
+    try {
+      const raster = texture.makeNonTextureImage()
+      if (raster && raster !== texture) texture.dispose()
+      return raster ?? texture
+    } catch {
+      return texture
+    }
   })
   return { image, width, height, roomX: outerWidth / width, roomY: outerHeight / height }
 }
 
+/** The last few pictures' shapes, since many drawings are made on the same one. */
+const shapes = new Map<string, PictureShape>()
+const mostShapes = 6
+
 /** The shape of the picture under a drawing. A picture that can't be read just isn't there. */
 function readShape(guideSvg: string | undefined) {
   if (!guideSvg || !supportsFill(guideSvg, false)) return null
+  const known = shapes.get(guideSvg)
+  if (known) return known
   const svg = Skia.SVG.MakeFromString(guideSvg)
   if (!svg) return null
   try {
-    return pictureShape(readPage((canvas) => canvas.drawSvg(svg, page, page), pictureGrid, AlphaType.Unpremul))
+    const shape = pictureShape(readPage((canvas) => canvas.drawSvg(svg, page, page), pictureGrid, AlphaType.Unpremul))
+    shapes.set(guideSvg, shape)
+    for (const oldest of shapes.keys()) if (shapes.size > mostShapes) shapes.delete(oldest)
+    return shape
   } catch {
     return null
   } finally {
@@ -153,41 +172,59 @@ function readShape(guideSvg: string | undefined) {
  * only holds loose colors together, and lends an eye to a drawing without one.
  */
 export function drawingSprite({ document: { strokes, stickers }, guideSvg, pictureId }: Pick<ReefAppearance, 'document' | 'guideSvg' | 'pictureId'>) {
-  const ink = recordInk(strokes)
-  const byHand = strokes.filter(({ kind }) => kind !== 'fill')
-  const inkByHand = byHand.length < strokes.length ? recordInk(byHand) : null
-  const draw = (drawing: SkPicture): DrawMarks => (canvas) => {
+  const drawStickers: DrawMarks = (canvas) => {
     for (const { svg, x, y, width, height, opacity, rotation } of stickers) {
       const shape = Skia.SVG.MakeFromString(svg)
       if (!shape) continue
-      const paint = Skia.Paint()
-      paint.setAlphaf(opacity)
-      canvas.save()
-      canvas.translate(x + width / 2, y + height / 2)
-      canvas.rotate(rotation, 0, 0)
-      canvas.translate(-width / 2, -height / 2)
-      canvas.saveLayer(paint)
-      canvas.drawSvg(shape, width, height)
-      canvas.restore()
-      canvas.restore()
+      try {
+        const paint = Skia.Paint()
+        paint.setAlphaf(opacity)
+        canvas.save()
+        canvas.translate(x + width / 2, y + height / 2)
+        canvas.rotate(rotation, 0, 0)
+        canvas.translate(-width / 2, -height / 2)
+        canvas.saveLayer(paint)
+        canvas.drawSvg(shape, width, height)
+        canvas.restore()
+        canvas.restore()
+      } finally {
+        shape.dispose()
+      }
     }
+  }
+  const drawInk = (ink: SkPicture): DrawMarks => (canvas) => {
     // The eraser only removes ink, never a shape or the paper.
     const layer = Skia.Paint()
     layer.setBlendMode(BlendMode.SrcOver)
     canvas.saveLayer(layer)
-    canvas.drawPicture(drawing)
+    canvas.drawPicture(ink)
     canvas.restore()
   }
-  let eyes: SkImage | null = null
+  const byHand = strokes.filter(({ kind }) => kind !== 'fill')
+  const made: { dispose: () => void }[] = []
+  const keep = <T extends { dispose: () => void }>(one: T) => {
+    made.push(one)
+    return one
+  }
   try {
+    const ink = drawInk(keep(recordInk(strokes)))
+    const inkByHand = byHand.length < strokes.length ? drawInk(keep(recordInk(byHand))) : ink
+    const withStickers = (drawing: DrawMarks): DrawMarks => (canvas) => {
+      drawStickers(canvas)
+      drawing(canvas)
+    }
+    const draw = withStickers(ink)
     const shape = readShape(guideSvg)
-    const body = cutPaper(draw(ink), shape ? { lines: shape.grid, drawByHand: inkByHand && draw(inkByHand) } : undefined)
+    const body = cutPaper(draw, shape ? { lines: shape.grid, drawByHand: inkByHand === ink && !stickers.length ? null : inkByHand } : undefined)
     if (!body) return null
-    if (shape && hasFace(pictureId)) {
-      eyes = maskImage(missingSolids(shape.solids, readPage(draw(inkByHand ?? ink), pictureGrid, AlphaType.Premul), body.cover), pictureGrid)
+    let eyes: SkImage | null = null
+    if (shape && hasFace(pictureId) && shape.solids.some(Boolean)) {
+      const marks = readPage(withStickers(inkByHand), pictureGrid, AlphaType.Premul)
+      const seen = inkByHand === ink ? marks : stillSeen(marks, readPage(draw, pictureGrid, AlphaType.Premul))
+      eyes = keep(maskImage(missingSolids(shape.solids, seen, body.cover), pictureGrid))
     }
     return makeSprite((canvas) => {
-      draw(ink)(canvas)
+      draw(canvas)
       if (!eyes) return
       const paint = Skia.Paint()
       paint.setColorFilter(Skia.ColorFilter.MakeBlend(Skia.Color(theme.colors.ink), BlendMode.SrcIn))
@@ -195,9 +232,7 @@ export function drawingSprite({ document: { strokes, stickers }, guideSvg, pictu
         FilterMode.Linear, MipmapMode.None, paint)
     }, body)
   } finally {
-    eyes?.dispose()
-    inkByHand?.dispose()
-    ink.dispose()
+    for (const one of made) one.dispose()
   }
 }
 

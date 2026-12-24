@@ -57,7 +57,10 @@ export function pictureShape(rgba: Uint8Array): PictureShape {
     if (right - left > widest || bottom - top > widest || !isSolid(piece, { left, top, width: right - left + 1, height: bottom - top + 1 })) continue
     // The soft edge just outside the part comes along, so an eye is as smooth as it was on the page.
     for (const index of piece) {
-      for (const near of [index, index - 1, index + 1, index - size, index + size]) if (near >= 0 && near < solids.length) solids[near] = rgba[near * 4 + 3]
+      const x = index % size
+      for (const near of [index, x > 0 ? index - 1 : -1, x < size - 1 ? index + 1 : -1, index - size, index + size]) {
+        if (near >= 0 && near < solids.length) solids[near] = rgba[near * 4 + 3]
+      }
     }
   }
   return { grid, solids }
@@ -113,6 +116,18 @@ export function missingSolids(solids: Uint8Array, marks: Uint8Array, cover: Uint
   return kept
 }
 
+/** The child's marks that Fill hasn't covered since. Both are premultiplied pixels of the same page. */
+export function stillSeen(byHand: Uint8Array, all: Uint8Array) {
+  const seen = byHand.slice()
+  for (let pixel = 0; pixel < seen.length; pixel += 4) {
+    if (!seen[pixel + 3]) continue
+    let change = 0
+    for (let offset = 0; offset < 3; offset += 1) change += Math.abs(all[pixel + offset] - byHand[pixel + offset])
+    if (change >= otherColor / 2) seen.fill(0, pixel, pixel + 4)
+  }
+  return seen
+}
+
 /** Whether the child put a mark of its own around here: one that starts and ends near this part, and isn't coloring in. */
 function hasOwnMark(part: number[], marks: Uint8Array) {
   const [xs, ys] = [part.map((index) => index % pictureGrid), part.map((index) => Math.floor(index / pictureGrid))]
@@ -138,7 +153,9 @@ function hasOwnMark(part: number[], marks: Uint8Array) {
     for (const index of mark) {
       seen[index] = 1
       const [x, y] = [index % width, Math.floor(index / width)]
-      leaves ||= x === 0 || y === 0 || x === width - 1 || y === height - 1
+      // At the edge of the page a mark ends.
+      leaves ||= (x === 0 && left > 0) || (y === 0 && top > 0)
+        || (x === width - 1 && right < pictureGrid - 1) || (y === height - 1 && bottom < pictureGrid - 1)
       // A soft edge between two colors is only a pixel or two.
       isThick ||= [1, 2, width, width + 1, width + 2, 2 * width, 2 * width + 1, 2 * width + 2].every((step) => mark.has(index + step))
     }
