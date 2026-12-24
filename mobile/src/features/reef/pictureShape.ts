@@ -12,10 +12,12 @@ export type PictureShape = {
   /** How solid each eye, nose or button is, on a `pictureGrid` page. Everything else is 0. */
   solids: Uint8Array
   /** Where its separate round parts are: eyes, and also spots and buttons. */
-  dots: Box[]
+  dots: Dot[]
 }
 
 type Box = { left: number; top: number; width: number; height: number }
+/** `isRing`: it has a hole. */
+type Dot = Box & { isRing: boolean }
 
 export const pictureGrid = fillResolution
 /** A solid part is separate and no wider than this share of the page. */
@@ -34,7 +36,7 @@ export function pictureShape(rgba: Uint8Array): PictureShape {
   const size = pictureGrid
   const grid = new Uint8Array(pageGrid * pageGrid)
   const solids = new Uint8Array(size * size)
-  const dots: Box[] = []
+  const dots: Dot[] = []
   const seen = new Uint8Array(size * size)
   for (let start = 0; start < ink.length; start += 1) {
     if (!ink[start] || seen[start]) continue
@@ -60,8 +62,10 @@ export function pictureShape(rgba: Uint8Array): PictureShape {
       }
     }
     const box = { left, top, width: right - left + 1, height: bottom - top + 1 }
-    if (right - left > widest || bottom - top > widest || !isRound(piece, box)) continue
-    dots.push(box)
+    if (right - left > widest || bottom - top > widest) continue
+    const dot = roundDot(piece, box)
+    if (!dot) continue
+    dots.push(dot)
     if (!isSolid(piece, box)) continue
     // The soft edge just outside the part comes along, so an eye is as smooth as it was on the page.
     for (const index of piece) {
@@ -74,8 +78,12 @@ export function pictureShape(rgba: Uint8Array): PictureShape {
   return { grid, solids, dots }
 }
 
-/** Whether a piece is round when its holes are filled, like a dot or a ring. */
-const isRound = (piece: number[], box: Box) => roundPiece(piece, box) !== null
+/** A piece that is round when its holes are filled. Less than this much ink makes it a ring. */
+const ringInk = 0.75
+function roundDot(piece: number[], box: Box): Dot | null {
+  const round = roundPiece(piece, box)
+  return round && { ...box, isRing: piece.length < ringInk * round.whole.area }
+}
 
 function roundPiece(piece: number[], box: Box) {
   if (Math.min(box.width, box.height) < thinnest * 2 - 1) return null
@@ -119,18 +127,22 @@ const otherColor = 180
  * a drawing on its own paper, those marks without shapes, and the picture's `dots`. Its eye is where the child put it, not where
  * the picture has one.
  */
-export function missingSolids(solids: Uint8Array, marks: Uint8Array, cover: Uint8Array, own?: { marks: Uint8Array; dots: Box[] } | null) {
+export function missingSolids(solids: Uint8Array, marks: Uint8Array, cover: Uint8Array, own?: { marks: Uint8Array; dots: Dot[] } | null) {
   const kept = solids.slice()
   const seen = new Uint8Array(solids.length)
-  const dots = own ? roundMarks(own.marks) : []
+  const parts: number[][] = []
   const onPaper = (index: number) =>
     cover[Math.floor(Math.floor(index / pictureGrid) * pageGrid / pictureGrid) * pageGrid + Math.floor(index % pictureGrid * pageGrid / pictureGrid)] > 0
   for (let start = 0; start < solids.length; start += 1) {
     if (!solids[start] || seen[start]) continue
     const part = spread(start, (index) => solids[index] > 0, pictureGrid, pictureGrid)
     for (const index of part) seen[index] = 1
-    if (!part.every(onPaper) || hasOwnMark(part, marks) || hasOwnEye(part, dots, own?.dots)) for (const index of part) kept[index] = 0
+    parts.push(part)
   }
+  const replaced = own ? withOwnEye(parts, roundMarks(own.marks), own.dots) : null
+  parts.forEach((part, number) => {
+    if (!part.every(onPaper) || hasOwnMark(part, marks) || replaced?.has(number)) for (const index of part) kept[index] = 0
+  })
   return kept
 }
 
@@ -146,14 +158,34 @@ const apart = (one: Box, other: Box) => Math.hypot(
 )
 const sizeOf = ({ width, height }: Box) => Math.max(width, height)
 
-/** Whether one of the child's round marks is about as big as this part, near enough to be the same eye, and not another part traced. */
-function hasOwnEye(part: number[], marks: Box[], parts: Box[] = []) {
-  if (!marks.length) return false
-  const eye = boxOf(part)
-  // A ring around it is another part.
-  const others = parts.filter((other) => apart(other, eye) > 3 || Math.abs(sizeOf(other) - sizeOf(eye)) > 4)
-  return marks.some((mark) => sizeOf(mark) <= sizeOf(eye) * eyeGrowth + pictureGrid * 0.02 && apart(mark, eye) <= eyeReach
-    && !others.some((other) => apart(other, mark) <= traceReach && sizeOf(mark) <= 2 * sizeOf(other) && sizeOf(other) <= 2 * sizeOf(mark)))
+const middleOf = ({ left, top, width, height }: Box) => [left + width / 2, top + height / 2]
+const holds = (box: Box, [x, y]: number[]) => x > box.left && x < box.left + box.width && y > box.top && y < box.top + box.height
+
+/**
+ * Which parts have an eye of the child's own instead: a round mark about as big, near enough, and not another part traced. Each
+ * mark is one eye, and goes to the nearest part.
+ */
+function withOwnEye(parts: number[][], marks: Dot[], dots: Dot[]) {
+  // A pupil is no second eye inside its ring.
+  const eyes = marks.filter((mark) => !marks.some((other) => sizeOf(other) > sizeOf(mark) && holds(other, middleOf(mark))))
+  const pairs = parts.flatMap((part, number) => {
+    const box = boxOf(part)
+    const isItself = (dot: Dot) => apart(dot, box) <= 3 && Math.abs(sizeOf(dot) - sizeOf(box)) <= 4
+    // A ring around this part is only traced by a ring. A dot in it is the eye.
+    const isTraced = (mark: Dot) => dots.some((dot) => !isItself(dot) && apart(dot, mark) <= traceReach
+      && sizeOf(mark) <= 2 * sizeOf(dot) && sizeOf(dot) <= 2 * sizeOf(mark) && (mark.isRing || !holds(dot, middleOf(box))))
+    return eyes.flatMap((mark) => {
+      const away = apart(mark, box)
+      return sizeOf(mark) <= sizeOf(box) * eyeGrowth + pictureGrid * 0.02 && away <= eyeReach && !isTraced(mark) ? [{ number, mark, away }] : []
+    })
+  }).sort((one, other) => one.away - other.away)
+  const [found, used] = [new Set<number>(), new Set<Dot>()]
+  for (const { number, mark } of pairs) {
+    if (found.has(number) || used.has(mark)) continue
+    found.add(number)
+    used.add(mark)
+  }
+  return found
 }
 
 function boxOf(piece: number[]): Box {
@@ -169,10 +201,10 @@ function boxOf(piece: number[]): Box {
 }
 
 /** Every separate round mark of one color on a page, no wider than a picture's solid part can be. */
-function roundMarks(marks: Uint8Array) {
+function roundMarks(marks: Uint8Array): Dot[] {
   const seen = new Uint8Array(pictureGrid * pictureGrid)
   const channel = (index: number, offset: number) => marks[index * 4 + offset] + 255 - marks[index * 4 + 3]
-  const dots: Box[] = []
+  const dots: Dot[] = []
   for (let start = 0; start < seen.length; start += 1) {
     if (seen[start] || marks[start * 4 + 3] < 24) continue
     const [red, green, blue] = [channel(start, 0), channel(start, 1), channel(start, 2)]
@@ -189,7 +221,8 @@ function roundMarks(marks: Uint8Array) {
       }
     }
     const box = boxOf(piece)
-    if (Math.max(box.width, box.height) <= widest && isRound(piece, box)) dots.push(box)
+    const dot = Math.max(box.width, box.height) <= widest ? roundDot(piece, box) : null
+    if (dot) dots.push(dot)
   }
   return dots
 }
