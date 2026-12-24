@@ -68,30 +68,33 @@ function piecesOf(cover: Uint8Array) {
 
 const biggest = (pieces: number[][]) => pieces.reduce((most, { length }) => Math.max(most, length), 0)
 
-/** How far each cell is from the stray dashes beside a drawing. Null when there are none. */
-function farFromStrays(far: Float32Array, cover: Uint8Array) {
+/** How far each cell is from the drawing without its stray dashes. Null when there are none. */
+function farFromDrawing(far: Float32Array, cover: Uint8Array) {
   const pieces = piecesOf(cover)
   const least = stray * biggest(pieces)
   const strays = pieces.filter(({ length }) => length < least)
   if (!strays.length) return null
   const isStray = new Uint8Array(cells)
   for (const piece of strays) for (const index of piece) isStray[index] = 1
-  return distanceFrom((index) => far[index] === 0 && isStray[index] === 1, pageGrid, pageGrid)
+  return distanceFrom((index) => far[index] === 0 && !isStray[index], pageGrid, pageGrid)
 }
 
 /**
  * A border around every mark, and all that the marks close in, also when they stop short of each other by twice a reach.
- * `farFromMarks`: how far each cell is from a mark. `within`: here a pocket may be narrow, since the picture says it is part of the drawing.
+ * `far`: how far each cell is from a mark. `within`: here a pocket may be narrow, since the picture says it is part of the drawing.
  */
 function paperAround(far: Float32Array, helping: readonly number[] = [], within?: Uint8Array) {
   const cover = new Uint8Array(cells)
   for (let index = 0; index < cells; index += 1) if (far[index] <= paperBorder) cover[index] = 1
   fillHoles(cover)
-  const toStray = helping.length ? farFromStrays(far, cover) : null
+  const farFromMain = helping.length ? farFromDrawing(far, cover) : null
   for (const reach of helping) {
     const open = new Uint8Array(cells)
     for (let index = 0; index < cells; index += 1) if (far[index] > reach) open[index] = 1
     floodFromEdge(open)
+    // What stays open to the edge of the page when the strays are not there.
+    const openToMain = farFromMain && Uint8Array.from(farFromMain, (away) => away > reach ? 1 : 0)
+    if (openToMain) floodFromEdge(openToMain)
     const pocket = new Uint8Array(cells)
     let hasPocket = false
     for (let start = 0; start < cells; start += 1) {
@@ -99,14 +102,14 @@ function paperAround(far: Float32Array, helping: readonly number[] = [], within?
       if (open[start] !== 1 || cover[start]) continue
       open[start] = 2
       const found = flood(open, [start])
-      let [widest, inside, isByStray] = [0, 0, false]
+      let [widest, inside, needsStray] = [0, 0, false]
       for (const index of found) {
         widest = Math.max(widest, far[index])
         if (within?.[index]) inside += 1
-        isByStray ||= toStray !== null && toStray[index] <= reach + 2
+        needsStray ||= openToMain?.[index] === 2
       }
       // Short strokes can close a body. The narrow water between a drawing and a stray dash is not one, wherever the picture is.
-      if (widest < wideness * reach && (isByStray || inside * 2 < found.length)) continue
+      if (widest < wideness * reach && (needsStray || inside * 2 < found.length)) continue
       hasPocket = true
       for (const index of found) pocket[index] = 1
     }
