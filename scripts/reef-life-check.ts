@@ -6,7 +6,7 @@ import { catalogPictures } from '../mobile/src/data/catalog.ts'
 import { sameSnapshot } from '../mobile/src/data/reefSnapshot.ts'
 import type { ReefSnapshot } from '../mobile/src/data/reefSnapshot.ts'
 import { pageGrid, paperBody, paperBorder } from '../mobile/src/features/reef/paperBody.ts'
-import { pictureGrid, pictureShape } from '../mobile/src/features/reef/pictureShape.ts'
+import { missingSolids, pictureGrid, pictureShape } from '../mobile/src/features/reef/pictureShape.ts'
 import { creatureFor, hasFace } from '../mobile/src/features/reef/reefCreature.ts'
 import type { Creature } from '../mobile/src/features/reef/reefCreature.ts'
 import { arriveSeconds, callOver, bubbleRadius, copyWorld, createSwimmer, createWorld, gather, grownBy, isBubbled, placeSwimmer, resizeWorld, poke, resumeWorld, roomFor, shapeOf, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
@@ -313,8 +313,37 @@ title('Swimmers carry on where they were when a friend joins, and stay in view w
   mark(edge, pageGrid - 1, pageGrid - 1)
   const edgeBody = paperBody(edge)!
   assert.deepEqual([edgeBody.left, edgeBody.top, edgeBody.right, edgeBody.bottom], [0, 0, pageGrid, pageGrid])
+  // A ring standing in for a picture, 50 cells wide, and what a child might do on it (#267).
+  const arc = (from: number, to: number, radius = 50, x = 100) => {
+    const alpha = grid()
+    for (let step = 0; step < 900; step += 1) {
+      const angle = (from + (to - from) * step / 900) * Math.PI * 2
+      mark(alpha, Math.round(x + radius * Math.cos(angle)), Math.round(100 + radius * Math.sin(angle)))
+    }
+    return alpha
+  }
+  const add = (...layers: Uint8Array[]) => layers.reduce((sum, layer) => sum.map((value, index) => Math.max(value, layer[index])))
+  const picture = arc(0, 1)
+  const at = (body: { cover: Uint8Array }, x: number, y = 100) => body.cover[y * pageGrid + x]
+  const onPicture = (marks: Uint8Array, byHand = marks) => paperBody(marks, { lines: picture, byHand })!
+  const wonky = onPicture(arc(0, 1, 44, 92))
+  assert.deepEqual([at(wonky, 92), at(wonky, 136), at(wonky, 142)], [255, 255, 0], 'a traced picture is cut to the tracing, not to the picture')
+  const gapped = onPicture(arc(0.08, 1, 44, 92))
+  assert.deepEqual([at(gapped, 92), at(gapped, 125), at(gapped, 145)], [255, 255, 0], 'also when the ends don’t meet')
+  const loose = onPicture(arc(0, 0.2))
+  assert.deepEqual([at(loose, 100), at(loose, 50)], [255, 255], 'a few loose marks keep the whole picture')
+  const patch = add(...Array.from({ length: 30 }, (_, step) => arc(0, 1, step + 1, 85)))
+  assert.equal(at(onPicture(patch, grid()), 148), 255, 'so do patches of Fill')
+  const both = onPicture(add(patch, arc(0, 1, 44, 92)), arc(0, 1, 44, 92))
+  assert.deepEqual([at(both, 92), at(both, 142)], [255, 0], 'Fill inside a tracing is cut to the tracing')
+  // A hook outside the picture is not filled in, though its ends nearly meet. A free drawing of the same ring is.
+  const hooked = onPicture(add(picture, arc(0.09, 0.91, 20, 170)))
+  assert.deepEqual([at(hooked, 100), at(hooked, 170)], [255, 0], 'water outside the picture stays water')
+  assert.equal(at(paperBody(arc(0.04, 1))!, 100), 255, 'a free ring with a gap gets its paper')
+  const letters = add(arc(0.05, 0.95, 14, 40), arc(0.05, 0.95, 14, 100), arc(0.05, 0.95, 14, 160))
+  assert.equal(at(paperBody(letters)!, 100), 0, 'a word of open letters doesn’t')
 }
-title('A drawing’s paper is a border around its own marks and what they close in')
+title('A drawing’s paper is cut to what the child drew, and to the picture only for loose marks and Fill')
 
 // 9. No tracing outline (#261), and no question about one.
 {
@@ -378,6 +407,22 @@ assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSv
   const whole = paperBody(grid)!
   assert.equal(whole.cover[Math.floor(250 * pageGrid / size) * pageGrid + Math.floor(300 * pageGrid / size)], 255, 'the paper covers the whole picture')
   assert.equal(whole.cover[Math.floor(60 * pageGrid / size) * pageGrid + Math.floor(60 * pageGrid / size)], 0, 'and only the picture')
+  // Which eyes a drawing still needs.
+  const paint = (...dabs: [x: number, y: number, reach: number, color: number[]][]) => {
+    const marks = new Uint8Array(size * size * 4)
+    for (const [x, y, reach, color] of dabs) for (let dy = -reach; dy <= reach; dy += 1) for (let dx = -reach; dx <= reach; dx += 1) {
+      if (dx * dx + dy * dy <= reach * reach) marks.set(color, ((y + dy) * size + x + dx) * 4)
+    }
+    return marks
+  }
+  const [navy, orange, faded, crossed] = [[24, 36, 58, 255], [240, 150, 40, 255], [120, 75, 20, 128], [180, 112, 30, 191]]
+  const eyeAfter = (marks: Uint8Array, cover = whole.cover) => missingSolids(solids, marks, cover)[222 * size + 334]
+  assert.equal(eyeAfter(paint()), 255, 'a fish without an eye gets one')
+  assert.equal(eyeAfter(paint([330, 230, 100, orange])), 255, 'also under a scribble')
+  assert.equal(eyeAfter(paint([330, 230, 100, faded], [340, 226, 9, crossed])), 255, 'and where two strokes of a marker cross')
+  assert.equal(eyeAfter(paint([345, 230, 10, navy])), 0, 'a child’s own eye is the only one')
+  assert.equal(eyeAfter(paint([330, 230, 100, orange], [345, 230, 10, navy])), 0, 'on top of color too')
+  assert.equal(eyeAfter(paint(), whole.cover.map(() => 0)), 0, 'no eye floats off the paper')
 }
 title('A colored picture is cut out whole, with its eyes and without its lines')
 

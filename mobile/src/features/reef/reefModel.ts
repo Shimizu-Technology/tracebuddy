@@ -15,8 +15,8 @@ export function hasReefMarks(drawing: Pick<SavedPracticeSession, 'strokes'>, has
 }
 
 /**
- * `guideSvg`: the line art the child drew over, read back only if it is still the same art. The paper is cut to its shape
- * (pictureShape.ts) and its lines are never shown. `pictureId`: which picture that is, which decides how the drawing moves. A
+ * `guideSvg`: the line art the child drew over, read back only if it is still the same art. Its lines are never shown.
+ * Its shape holds loose marks and Fill together (paperBody.ts). `pictureId`: which picture that is, which decides how the drawing moves. A
  * drawing on paper of its own has none, since a child who hid the fish may have drawn an arrow. Not stored.
  */
 export type ReefAppearance = ReefSnapshot & { needsPreview: boolean; pictureId?: string }

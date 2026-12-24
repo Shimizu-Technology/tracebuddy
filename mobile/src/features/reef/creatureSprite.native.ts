@@ -1,11 +1,12 @@
 import { AlphaType, BlendMode, ColorType, FilterMode, MipmapMode, Skia, TileMode } from '@shopify/react-native-skia'
-import type { SkCanvas, SkImage } from '@shopify/react-native-skia'
+import type { SkCanvas, SkImage, SkPicture } from '@shopify/react-native-skia'
 
 import { theme } from '../../ui/theme'
 import { supportsFill } from '../draw/fillGuide'
 import { recordInk } from '../draw/recordInk'
 import { pageGrid, paperBody } from './paperBody'
-import { pictureGrid, pictureShape } from './pictureShape'
+import type { PaperBody } from './paperBody'
+import { missingSolids, pictureGrid, pictureShape } from './pictureShape'
 import { hasFace } from './reefCreature'
 import type { ReefAppearance } from './reefModel'
 
@@ -17,6 +18,8 @@ export type CreatureSprite = {
   /** The image's size as a share of the drawing's, so 1.3 has 15% room on each side. */
   roomX: number; roomY: number
 }
+
+type DrawMarks = (canvas: SkCanvas) => void
 
 const page = 1000
 const longestSide = 720
@@ -96,13 +99,19 @@ function readFaintAlpha(drawMarks: (canvas: SkCanvas) => void) {
   return cells
 }
 
-/** `drawMarks` paints on a 1000-unit page. Null when it leaves nothing to see. `shape`: more of the page that is paper. */
-function makeSprite(drawMarks: (canvas: SkCanvas) => void, shape?: Uint8Array): CreatureSprite | null {
-  const marks = readAlpha(drawMarks, pageGrid)
+/**
+ * The paper for what `drawMarks` paints on a 1000-unit page. Null when it leaves nothing to see. `picture`: the lines under it,
+ * and how to paint the marks without Fill if it has any.
+ */
+function cutPaper(drawMarks: DrawMarks, picture?: { lines: Uint8Array; drawByHand: DrawMarks | null }) {
+  const cut = (marks: Uint8Array) => paperBody(marks, picture && {
+    lines: picture.lines, byHand: picture.drawByHand ? readAlpha(picture.drawByHand, pageGrid) : marks,
+  })
   // The faint edge an eraser leaves gets no paper, unless faint marks are all there is.
-  const body = paperBody(shape ? marks.map((alpha, index) => Math.max(alpha, shape[index])) : marks) ?? paperBody(readFaintAlpha(drawMarks))
-  if (!body) return null
+  return cut(readAlpha(drawMarks, pageGrid)) ?? cut(readFaintAlpha(drawMarks))
+}
 
+function makeSprite(drawMarks: DrawMarks, body: PaperBody): CreatureSprite {
   const unit = page / pageGrid
   const [left, top] = [body.left * unit, body.top * unit]
   const [width, height] = [(body.right - body.left) * unit, (body.bottom - body.top) * unit]
@@ -140,44 +149,54 @@ function readShape(guideSvg: string | undefined) {
 }
 
 /**
- * A saved drawing's own marks and shapes, on paper cut to the picture the child colored. The picture's lines are never drawn
- * (#261): only its shape, and solid parts such as eyes.
+ * A saved drawing's own marks and shapes, on paper cut to what the child drew. The picture under it is never drawn (#261). It
+ * only holds loose colors together, and lends an eye to a drawing without one.
  */
 export function drawingSprite({ document: { strokes, stickers }, guideSvg, pictureId }: Pick<ReefAppearance, 'document' | 'guideSvg' | 'pictureId'>) {
   const ink = recordInk(strokes)
-  const shape = readShape(guideSvg)
-  const eyes = shape && hasFace(pictureId) ? maskImage(shape.solids, pictureGrid) : null
-  try {
-    return makeSprite((canvas) => {
-      for (const { svg, x, y, width, height, opacity, rotation } of stickers) {
-        const shape = Skia.SVG.MakeFromString(svg)
-        if (!shape) continue
-        const paint = Skia.Paint()
-        paint.setAlphaf(opacity)
-        canvas.save()
-        canvas.translate(x + width / 2, y + height / 2)
-        canvas.rotate(rotation, 0, 0)
-        canvas.translate(-width / 2, -height / 2)
-        canvas.saveLayer(paint)
-        canvas.drawSvg(shape, width, height)
-        canvas.restore()
-        canvas.restore()
-      }
-      // The eraser only removes ink, never a shape or the paper.
-      const layer = Skia.Paint()
-      layer.setBlendMode(BlendMode.SrcOver)
-      canvas.saveLayer(layer)
-      canvas.drawPicture(ink)
+  const byHand = strokes.filter(({ kind }) => kind !== 'fill')
+  const inkByHand = byHand.length < strokes.length ? recordInk(byHand) : null
+  const draw = (drawing: SkPicture): DrawMarks => (canvas) => {
+    for (const { svg, x, y, width, height, opacity, rotation } of stickers) {
+      const shape = Skia.SVG.MakeFromString(svg)
+      if (!shape) continue
+      const paint = Skia.Paint()
+      paint.setAlphaf(opacity)
+      canvas.save()
+      canvas.translate(x + width / 2, y + height / 2)
+      canvas.rotate(rotation, 0, 0)
+      canvas.translate(-width / 2, -height / 2)
+      canvas.saveLayer(paint)
+      canvas.drawSvg(shape, width, height)
       canvas.restore()
-      if (eyes) {
-        const paint = Skia.Paint()
-        paint.setColorFilter(Skia.ColorFilter.MakeBlend(Skia.Color(theme.colors.ink), BlendMode.SrcIn))
-        canvas.drawImageRectOptions(eyes, Skia.XYWHRect(0, 0, pictureGrid, pictureGrid), Skia.XYWHRect(0, 0, page, page),
-          FilterMode.Linear, MipmapMode.None, paint)
-      }
-    }, shape?.grid)
+      canvas.restore()
+    }
+    // The eraser only removes ink, never a shape or the paper.
+    const layer = Skia.Paint()
+    layer.setBlendMode(BlendMode.SrcOver)
+    canvas.saveLayer(layer)
+    canvas.drawPicture(drawing)
+    canvas.restore()
+  }
+  let eyes: SkImage | null = null
+  try {
+    const shape = readShape(guideSvg)
+    const body = cutPaper(draw(ink), shape ? { lines: shape.grid, drawByHand: inkByHand && draw(inkByHand) } : undefined)
+    if (!body) return null
+    if (shape && hasFace(pictureId)) {
+      eyes = maskImage(missingSolids(shape.solids, readPage(draw(inkByHand ?? ink), pictureGrid, AlphaType.Premul), body.cover), pictureGrid)
+    }
+    return makeSprite((canvas) => {
+      draw(ink)(canvas)
+      if (!eyes) return
+      const paint = Skia.Paint()
+      paint.setColorFilter(Skia.ColorFilter.MakeBlend(Skia.Color(theme.colors.ink), BlendMode.SrcIn))
+      canvas.drawImageRectOptions(eyes, Skia.XYWHRect(0, 0, pictureGrid, pictureGrid), Skia.XYWHRect(0, 0, page, page),
+        FilterMode.Linear, MipmapMode.None, paint)
+    }, body)
   } finally {
     eyes?.dispose()
+    inkByHand?.dispose()
     ink.dispose()
   }
 }
@@ -187,8 +206,10 @@ export function cutoutSprite(image: SkImage) {
   const [imageWidth, imageHeight] = [image.width(), image.height()]
   const scale = (page * 0.9) / Math.max(imageWidth, imageHeight)
   const [width, height] = [imageWidth * scale, imageHeight * scale]
-  return makeSprite((canvas) => canvas.drawImageRectOptions(image, Skia.XYWHRect(0, 0, imageWidth, imageHeight),
-    Skia.XYWHRect((page - width) / 2, (page - height) / 2, width, height), FilterMode.Linear, MipmapMode.Linear))
+  const draw = (canvas: SkCanvas) => canvas.drawImageRectOptions(image, Skia.XYWHRect(0, 0, imageWidth, imageHeight),
+    Skia.XYWHRect((page - width) / 2, (page - height) / 2, width, height), FilterMode.Linear, MipmapMode.Linear)
+  const body = cutPaper(draw)
+  return body && makeSprite(draw, body)
 }
 
 export function artSprite(svg: string, width: number, height: number) {

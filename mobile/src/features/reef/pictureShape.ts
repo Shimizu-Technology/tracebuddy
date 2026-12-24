@@ -1,9 +1,10 @@
 import { fillResolution, guideBarriers } from '../draw/floodFill'
+import { distanceFrom } from './distance'
 import { pageGrid } from './paperBody'
 
 /**
- * What the reef takes from the picture a child colored: its shape, for cutting the paper, and its solid parts, such as eyes
- * and noses. Its lines are never drawn (#261). Without this, a picture colored with Fill is a few loose patches.
+ * What the reef takes from the picture under a drawing: its shape, which holds a picture colored with Fill together, and its
+ * solid parts, such as eyes and noses. Its lines are never drawn (#261).
  */
 export type PictureShape = {
   /** Where the picture is, in paperBody's grid. */
@@ -91,25 +92,59 @@ function isSolid(piece: number[], box: Box) {
   return depth[middle] >= solidity * Math.sqrt(area) && area >= share * whole.area
 }
 
-/** How far each pixel is from the nearest one that `isHere`, to within a few percent. */
-function distanceFrom(isHere: (index: number) => boolean, width: number, height: number) {
-  const far = new Float32Array(width * height)
-  for (let index = 0; index < far.length; index += 1) far[index] = isHere(index) ? 0 : Infinity
-  const pass = (index: number, step: number) => {
-    const x = index % width
-    const row = index - step * width
-    let near = far[index]
-    if (step > 0 ? x > 0 : x < width - 1) near = Math.min(near, far[index - step] + 1)
-    if (row >= 0 && row < far.length) {
-      near = Math.min(near, far[row] + 1)
-      if (x > 0) near = Math.min(near, far[row - 1] + Math.SQRT2)
-      if (x < width - 1) near = Math.min(near, far[row + 1] + Math.SQRT2)
-    }
-    far[index] = near
+/** Two colors this far apart, over red, green and blue together, are different marks. A crossing in one marker is not. */
+const otherColor = 180
+
+/**
+ * The picture's eyes that a drawing still needs: none off its paper, and none where the child drew their own. `marks`: the
+ * child's marks without Fill, premultiplied, on a `pictureGrid` page. `cover`: the paper, in paperBody's grid.
+ */
+export function missingSolids(solids: Uint8Array, marks: Uint8Array, cover: Uint8Array) {
+  const kept = solids.slice()
+  const seen = new Uint8Array(solids.length)
+  const onPaper = (index: number) =>
+    cover[Math.floor(Math.floor(index / pictureGrid) * pageGrid / pictureGrid) * pageGrid + Math.floor(index % pictureGrid * pageGrid / pictureGrid)] > 0
+  for (let start = 0; start < solids.length; start += 1) {
+    if (!solids[start] || seen[start]) continue
+    const part = spread(start, (index) => solids[index] > 0, pictureGrid, pictureGrid)
+    for (const index of part) seen[index] = 1
+    if (!part.every(onPaper) || hasOwnMark(part, marks)) for (const index of part) kept[index] = 0
   }
-  for (let index = 0; index < far.length; index += 1) pass(index, 1)
-  for (let index = far.length - 1; index >= 0; index -= 1) pass(index, -1)
-  return far
+  return kept
+}
+
+/** Whether the child put a mark of its own around here: one that starts and ends near this part, and isn't coloring in. */
+function hasOwnMark(part: number[], marks: Uint8Array) {
+  const [xs, ys] = [part.map((index) => index % pictureGrid), part.map((index) => Math.floor(index / pictureGrid))]
+  const extent = (values: number[]) => {
+    const [from, to] = values.reduce(([low, high], value) => [Math.min(low, value), Math.max(high, value)], [pictureGrid, 0])
+    const around = Math.max(14, (to - from) * 0.6)
+    return [Math.max(0, Math.floor(from - around)), Math.min(pictureGrid - 1, Math.ceil(to + around))]
+  }
+  const [[left, right], [top, bottom]] = [extent(xs), extent(ys)]
+  const [width, height] = [right - left + 1, bottom - top + 1]
+  const at = (index: number) => ((top + Math.floor(index / width)) * pictureGrid + left + index % width) * 4
+  /** On white paper, since a see-through marker is lighter there. */
+  const channel = (pixel: number, offset: number) => marks[pixel + offset] + 255 - marks[pixel + 3]
+  const isMark = (index: number) => marks[at(index) + 3] >= 24
+  const seen = new Uint8Array(width * height)
+  for (let start = 0; start < seen.length; start += 1) {
+    if (seen[start] || !isMark(start)) continue
+    const color = at(start)
+    const isSame = (index: number) => isMark(index)
+      && [0, 1, 2].reduce((sum, offset) => sum + Math.abs(channel(at(index), offset) - channel(color, offset)), 0) < otherColor
+    const mark = new Set(spread(start, isSame, width, height))
+    let [leaves, isThick] = [false, false]
+    for (const index of mark) {
+      seen[index] = 1
+      const [x, y] = [index % width, Math.floor(index / width)]
+      leaves ||= x === 0 || y === 0 || x === width - 1 || y === height - 1
+      // A soft edge between two colors is only a pixel or two.
+      isThick ||= [1, 2, width, width + 1, width + 2, 2 * width, 2 * width + 1, 2 * width + 2].every((step) => mark.has(index + step))
+    }
+    if (isThick && !leaves) return true
+  }
+  return false
 }
 
 /** Every pixel reached from `start`, side to side and up and down, without leaving what `isOpen`. */
