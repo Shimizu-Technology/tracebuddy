@@ -9,7 +9,7 @@ import type { PaperBody } from './paperBody'
 import { missingSolids, pictureGrid, pictureShape } from './pictureShape'
 import type { PictureShape } from './pictureShape'
 import { hasFace } from './reefCreature'
-import { withoutCovered } from './reefModel'
+import { coveringFill, withoutCovered } from './reefModel'
 import type { ReefAppearance } from './reefModel'
 
 /** One drawing, lifted off the page: its marks on their own paper, cut to size with room around it to bend. */
@@ -193,10 +193,10 @@ export function drawingSprite({ document: { strokes, stickers }, guideSvg, pictu
       }
     }
   }
-  const drawInk = (ink: SkPicture): DrawMarks => (canvas) => {
+  const drawInk = (ink: SkPicture, blend = BlendMode.SrcOver): DrawMarks => (canvas) => {
     // The eraser only removes ink, never a shape or the paper.
     const layer = Skia.Paint()
-    layer.setBlendMode(BlendMode.SrcOver)
+    layer.setBlendMode(blend)
     canvas.saveLayer(layer)
     canvas.drawPicture(ink)
     canvas.restore()
@@ -220,8 +220,18 @@ export function drawingSprite({ document: { strokes, stickers }, guideSvg, pictu
     if (!body) return null
     let eyes: SkImage | null = null
     if (shape && hasFace(pictureId) && shape.solids.some(Boolean)) {
-      const seen = inkByHand === ink ? ink : drawInk(keep(recordInk(withoutCovered(strokes))))
-      eyes = keep(maskImage(missingSolids(shape.solids, readPage(withStickers(seen), pictureGrid, AlphaType.Premul), body.cover), pictureGrid))
+      let seen = draw
+      if (inkByHand !== ink) {
+        // Neither a line nor a shape under Fill can be the child's eye.
+        const covering = drawInk(keep(recordInk(coveringFill(strokes))), BlendMode.DstOut)
+        const uncovered = drawInk(keep(recordInk(withoutCovered(strokes))))
+        seen = (canvas) => {
+          drawStickers(canvas)
+          covering(canvas)
+          uncovered(canvas)
+        }
+      }
+      eyes = keep(maskImage(missingSolids(shape.solids, readPage(seen, pictureGrid, AlphaType.Premul), body.cover), pictureGrid))
     }
     return makeSprite((canvas) => {
       draw(canvas)
