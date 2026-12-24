@@ -1,5 +1,5 @@
 import { Skia } from '@shopify/react-native-skia'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { AppState } from 'react-native'
 
 import { keepsakeStamps } from '../../../../shared/finishFind'
@@ -74,25 +74,33 @@ function useCutout(resident: Cutout | undefined) {
  */
 export function useReefCast(residents: readonly ReefResident[], longestSide: number) {
   const [drawn, setDrawn] = useState<ReadonlyMap<string, CreatureSprite>>(() => readyToSwim(idsOf(residents), cutOuts, new Map()))
+  const joinedAt = useRef(0)
   useEffect(() => {
     let active = true
+    let waiting: ReturnType<typeof setTimeout> | undefined
     const here = idsOf(residents)
-    const join = () => setDrawn((before) => readyToSwim(here, cutOuts, before))
+    const join = () => {
+      joinedAt.current = Date.now()
+      setDrawn((before) => readyToSwim(here, cutOuts, before))
+    }
+    // The list grows while it is being read, and that starts this anew. The time since the last ones joined still counts.
+    const joinSoon = () => {
+      clearTimeout(waiting)
+      const wait = joinedAt.current + joinEvery - Date.now()
+      if (wait > 0) waiting = setTimeout(join, wait)
+      else join()
+    }
     async function cutAll() {
-      let joined = 0
       for (const resident of [...residents].reverse()) {
         if (resident.kind !== 'drawing') continue
         const look = lookOf(resident.appearance, longestSide)
         if (cutOuts.get(resident.id)?.look === look) continue
         cutOuts.set(resident.id, { look, sprite: paint(() => drawingSprite(resident.appearance, longestSide)) })
-        if (Date.now() - joined >= joinEvery) {
-          join()
-          joined = Date.now()
-        }
+        joinSoon()
         await nextTurn()
         if (!active) return
       }
-      join()
+      joinSoon()
     }
     void cutAll()
     // Not while the list is still being read.
@@ -100,6 +108,7 @@ export function useReefCast(residents: readonly ReefResident[], longestSide: num
     const subscription = AppState.addEventListener('memoryWarning', () => forgetGone(cutOuts, here))
     return () => {
       active = false
+      clearTimeout(waiting)
       clearTimeout(forget)
       subscription.remove()
     }

@@ -17,6 +17,9 @@ import { pixelsFor } from '../mobile/src/features/reef/reefResident.ts'
 import { critterAt, critters, critterUnder, dragWindow, farthestFor, goToward, groundAt, headedFor, holdWindow, isFar, jumpToward, lookFrom, pinchWindow, placeIn, places, placeToward, releaseWindow, zoomWindow, seaScale, seaWidth, surfaceAt, tourAfter } from '../mobile/src/features/reef/reefWorld.ts'
 import { artHeight, movers, placePictures, skyPicture } from '../mobile/src/features/reef/seaArt.ts'
 import { bendShader, sandShader, waterShader } from '../mobile/src/features/reef/reefShaders.ts'
+import type * as ReefCast from '../mobile/src/features/reef/useReefCast.native'
+import type { ReefResident } from '../mobile/src/features/reef/reefResident.ts'
+import { createFakeTimers, createHookRuntime, loadHookModule } from './paper-hook-harness.ts'
 
 const title = (text: string) => console.log('✓ ' + text)
 const fish = creatureFor('tb2-simple-fish')
@@ -503,6 +506,66 @@ assert.match(castSource, /addEventListener\('memoryWarning', \(\) => forgetGone\
   cutOuts.set('here', { look: '2', sprite: null })
   assert.deepEqual([...readyToSwim(['here'], cutOuts, swims)], [], 'or can no longer be painted')
 }
+// The hook itself, with twelve drawings that are read one after the other.
+{
+  const timers = createFakeTimers()
+  let [now, painted, broken] = [1000, 0, '']
+  const pass = async (ms: number) => {
+    for (let step = 0; step < ms; step += 1) {
+      now += 1
+      timers.advance(1)
+      for (let turn = 0; turn < 4; turn += 1) await Promise.resolve()
+    }
+  }
+  const warnings = new Set<() => void>()
+  let runtime = createHookRuntime()
+  const react = { useEffect: (...args: Parameters<typeof runtime.React.useEffect>) => runtime.React.useEffect(...args), useRef: (first: unknown) => runtime.React.useRef(first), useState: (first: unknown) => runtime.React.useState(first) }
+  const { useReefCast } = loadHookModule<typeof ReefCast>('mobile/src/features/reef/useReefCast.native.ts', {
+    react, '@shopify/react-native-skia': {}, './reefCreature': { creatureFor }, './cutOuts': { forgetGone, readyToSwim },
+    'react-native': { AppState: { addEventListener: (_: string, heard: () => void) => { warnings.add(heard); return { remove: () => warnings.delete(heard) } } } },
+    '../../../../shared/finishFind': { keepsakeStamps: [] }, '../../data/libraryReplay': { digestReplayPayload: (text: string) => text },
+    './creatureSprite.native': { drawingSprite: ({ pictureId }: { pictureId: string }) => { painted += 1; return pictureId === broken ? null : { pictureId } } },
+    './usePostcardPixels': { usePostcardPixels: () => undefined },
+  }, { setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout, Date: { now: () => now } })
+  const all = Array.from({ length: 12 }, (_, index) => ({ id: `d${index}`, entrance: false, kind: 'drawing', appearance: { document: { strokes: [], stickers: [] }, pictureId: `p${index}` } }) as unknown as ReefResident)
+  let casts = new Set<unknown>()
+  const look = (residents: readonly ReefResident[]) => {
+    const { cast } = runtime.render(useReefCast, residents, 400)
+    casts.add(cast)
+    return cast.map(({ who }) => who)
+  }
+  const read = all.map((_, index) => all.slice(0, index + 1))
+  for (const residents of read) {
+    look(residents)
+    await pass(12)
+    look(residents)
+  }
+  const [everyone] = read.slice(-1)
+  assert.ok(casts.size <= 3, `they join a few at a time, not in ${casts.size} goes`)
+  await pass(400)
+  assert.deepEqual(look(everyone), all.map(({ id }) => id), 'and soon all are there')
+  assert.equal(painted, 12, 'each one is cut out once')
+  // Low memory: whoever swims keeps swimming, whatever is drawn anew.
+  warnings.forEach((warn) => warn())
+  assert.equal(look(everyone).length, 12, 'nobody vanishes when memory runs low')
+  await pass(400)
+  assert.equal(look([...everyone]).length, 12)
+  await pass(9000)
+  assert.equal(look(everyone).length, 12)
+  // One that couldn't be painted is left out, and gets another try at the next visit.
+  runtime.unmount()
+  assert.equal(warnings.size, 0)
+  for (const works of [false, true]) {
+    broken = works ? '' : 'p12'
+    runtime = createHookRuntime()
+    casts = new Set()
+    const more = [...everyone, { ...all[0], id: 'd12', appearance: { document: { strokes: [], stickers: [] }, pictureId: 'p12' } } as unknown as ReefResident]
+    assert.equal(look(more).slice(0, 12).length, 12, 'who was here before is there at once')
+    await pass(400)
+    assert.equal(look(more).length, works ? 13 : 12)
+    runtime.unmount()
+  }
+}
 title('The reef never draws the tracing outline, and changing it never asks to update a fish')
 
 // A UI-thread function is made with what is above it. Anything below it is still undefined, and only a device would tell.
@@ -814,6 +877,13 @@ for (const [across, down] of windows) {
       assert.ok(Math.abs(held.top - was) < 60, `${name}: and never jumps`)
       was = held.top
     }
+    // With Reduce Motion nothing settles by itself: it stays as the fingers left it, until a button moves the window.
+    const still = copyWorld(held)
+    const [stillTop, stillZoom] = [still.top, still.zoom]
+    gather(still)
+    assert.deepEqual([still.top, still.zoom], [stillTop, stillZoom], `${name}: a pinch holds with Reduce Motion too`)
+    lookFrom(still, 0, true, true)
+    if (still.floor < 0) assert.equal(still.top, still.floor)
     releaseWindow(held, 0, 0, 0)
     run(held, 3, (now) => {
       assert.ok(Math.abs(now.top - was) < 60, `${name}: it settles softly`)
@@ -844,6 +914,16 @@ for (const [across, down] of windows) {
     castWorld(both, [...both.swimmers, arriving('second')], both.swimmers.map(() => true), null)
     const [one, two] = both.swimmers.slice(-2)
     assert.notEqual(one!.seat, two!.seat, `${name}: two bubbles, ${count} others`)
+    // Also when the reef opens again and the second one is ready before the first.
+    const left = sea(count)
+    castWorld(left, [...left.swimmers, arriving('first')], left.swimmers.map(() => true), null)
+    run(left, 1.2)
+    const again = sea(0)
+    resumeWorld(again, left)
+    castWorld(again, [arriving('second')], [false], left)
+    run(again, 0.1)
+    castWorld(again, [createSwimmer('first', fish, { width: side, height: side * 0.65 }, 'roam'), again.swimmers[0]!], [false, true], left)
+    assert.ok(again.swimmers.every(isBubbled) && again.swimmers[0]!.seat !== again.swimmers[1]!.seat, `${name}: whichever is ready first, ${count} others`)
   }
 
   // One that was edited while it is out of sight has another size, and is still in the water.
@@ -901,6 +981,19 @@ for (const [across, down] of windows) {
     jumpToward(met, 0, -1)
     gather(met)
     assert.ok(shown(met, count) > 0.95, `${name}: and in the next place`)
+    // The one after that takes over, though the clock stands still. It can be ready before the others.
+    const later = sea(0)
+    resumeWorld(later, met)
+    const newer = createSwimmer('newer', fish, { width: side, height: side * 0.65 }, 'arrive')
+    castWorld(later, [newer], [false], met)
+    gather(later)
+    castWorld(later, [...met.swimmers.map(({ who }) => createSwimmer(who, fish, { width: side, height: side * 0.65 }, 'roam')), newer], [...met.swimmers.map(() => false), true], met)
+    gather(later)
+    for (const direction of [-1, 1, 1]) {
+      assert.ok(shown(later, count + 1) > 0.95, `${name}: the newest one stays in sight, ${count} others`)
+      jumpToward(later, 0, direction)
+      gather(later)
+    }
   }
 
   // Also when everyone lives right below what the window shows.

@@ -452,10 +452,16 @@ export function castWorld(world: World, cast: Swimmer[], again: boolean[], befor
     same.halfWidth = now.halfWidth
     same.halfHeight = now.halfHeight
     same.shore = now.shore
+    // It comes back in its bubble while another one is already here: to the other side.
+    const met = !isHere && isBubbled(same) ? here.find((other) => isBubbled(other)) : undefined
+    if (met) same.seat = 1 - met.seat
     next.push(same)
     if (same.along) company += 1
   }
   const settled = next.filter((swimmer) => !fresh.includes(swimmer))
+  // Later than any before it, also when Reduce Motion holds the clock.
+  let newest = world.time
+  for (const { fondAt } of before ? [...next, ...before.swimmers] : next) newest = Math.max(newest, fondAt + 0.001)
   // The newest are the last ones, and they get to be in the window.
   for (let index = fresh.length - 1; index >= 0; index -= 1) {
     const swimmer = fresh[index]
@@ -468,7 +474,7 @@ export function castWorld(world: World, cast: Swimmer[], again: boolean[], befor
     swimmer.inside = swimmer.along
     if (swimmer.mood === 'arrive') {
       // Everyone stays to meet the new friend, up close.
-      swimmer.fondAt = world.time
+      swimmer.fondAt = newest
       const taken = settled.filter((other) => other !== swimmer && isBubbled(other))
       swimmer.seat = taken.length ? 1 - taken[taken.length - 1].seat : company % 2
       swimmer.x = world.left + world.nearWidth / 2

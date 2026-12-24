@@ -155,7 +155,10 @@ export function zoomWindow(view: Window, zoom: number, shareX: number, shareY: n
   settleWindow(view)
 }
 
-/** Two fingers bring the sea closer or send it away. What is between them stays there, and once they let go the window settles. */
+/**
+ * Two fingers bring the sea closer or send it away. What is between them stays there. Once they let go the window settles, or with
+ * Reduce Motion it stays as they left it.
+ */
 export function pinchWindow(view: Window, zoom: number, shareX: number, shareY: number) {
   'worklet'
   const y = view.top + view.height * shareY
@@ -178,7 +181,10 @@ export function lookFrom(view: Window, time: number, far: boolean, atOnce: boole
   view.slide = 0
   view.lift = 0
   view.tourAt = time + tourAfter
-  if (atOnce) zoomWindow(view, zoom, 0.5, 0.5)
+  if (atOnce) {
+    view.lean = 0
+    zoomWindow(view, zoom, 0.5, 0.5)
+  }
   view.zoomTo = atOnce ? 0 : zoom
 }
 
@@ -263,6 +269,7 @@ export function jumpToward(view: Window, time: number, direction: number) {
   view.going = 'nowhere'
   view.left = leftFor(view.goalX, view.width)
   view.level = view.goalLevel
+  view.lean = 0
   settleWindow(view)
   return place
 }
@@ -279,7 +286,6 @@ export function stopWindow(view: Window) {
   view.going = 'nowhere'
   view.slide = 0
   view.lift = 0
-  view.lean = 0
   settleWindow(view)
 }
 

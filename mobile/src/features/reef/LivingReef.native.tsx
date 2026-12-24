@@ -14,7 +14,7 @@ import type { World } from './reefLife'
 import { pixelsFor } from './reefResident'
 import type { LivingReefProps } from './reefResident'
 import { waterShader } from './reefShaders'
-import { critterUnder, dragWindow, goToward, headedFor, holdWindow, isFar, jumpToward, lookFrom, pinchWindow, placeIn, placeToward, releaseWindow, seaScale, zoomWindow } from './reefWorld'
+import { critterUnder, dragWindow, goToward, headedFor, holdWindow, isFar, jumpToward, lookFrom, pinchWindow, placeIn, placeToward, releaseWindow, seaScale } from './reefWorld'
 import { Critters, FarSea, Kelp, Sand, SceneryBehind, SceneryInFront, Schools, Turtle } from './SeaLife.native'
 import { sizeOf, swimmerArt } from './swimmerArt.native'
 import { Swimmers } from './Swimmers.native'
@@ -216,10 +216,8 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
         const zoomTo = pinchFrom.get() / Math.max(0.05, scale)
         change((reef) => {
           'worklet'
-          if (reduceMotion) {
-            zoomWindow(reef, zoomTo, focalX / across, focalY / down)
-            gather(reef)
-          } else pinchWindow(reef, zoomTo, focalX / across, focalY / down)
+          pinchWindow(reef, zoomTo, focalX / across, focalY / down)
+          if (reduceMotion) gather(reef)
         })
       })
     const touch = Gesture.Tap().maxDuration(400).maxDistance(slip).enabled(moving)
