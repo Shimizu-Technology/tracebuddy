@@ -867,6 +867,7 @@ for (const [across, down] of windows) {
     resumeWorld(reopened, caught)
     castWorld(reopened, caught.swimmers.map(({ who }) => createSwimmer(who, fish, { width: side, height: side * 0.65 }, 'roam')), caught.swimmers.map(() => false), caught)
     for (const still of [reopened, caught]) {
+      still.swimmers[0].spin = 2
       gather(still)
       for (const swimmer of still.swimmers) {
         assert.ok(!isBubbled(swimmer) && swimmer.spin === 0 && swimmer.tilt === 0 && swimmer.stretch === 0 && Math.abs(swimmer.flip) === 1 && still.time - swimmer.burstAt > 2, `${name}: ${swimmer.who} is still and whole`)
