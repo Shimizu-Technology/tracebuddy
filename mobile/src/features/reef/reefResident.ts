@@ -16,6 +16,8 @@ export type LivingReefProps = {
   /** The longest side of a drawing in the water. */
   side: number
   residents: readonly ReefResident[]
+  /** How many there will be once they have all opened. */
+  crowd?: number
   /** On a page that scrolls, a drag belongs to the page. */
   onPage?: boolean
   /** Looks at the sea from far away, or comes back close. Each new object is a new press. */

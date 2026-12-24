@@ -26,7 +26,7 @@ const water = Skia.RuntimeEffect.Make(waterShader)!
 /** The reef as it was last left. The screen reloads after every send, and the swimmers carry on from here. */
 const lastWorld = makeMutable<World | null>(null)
 
-export function LivingReef({ width: across, height: down, side: sideOnScreen, residents, go, zoom, onPage = false, onCutoutFailed, onLook, onGo }: LivingReefProps) {
+export function LivingReef({ width: across, height: down, side: sideOnScreen, residents, crowd = residents.length, go, zoom, onPage = false, onCutoutFailed, onLook, onGo }: LivingReefProps) {
   // Everything below is in sea units, and the camera turns them into points on the screen. `unit` is for the window up close.
   const unit = seaScale(across, down)
   const [width, height, side] = [across / unit, down / unit, sideOnScreen / unit]
@@ -38,7 +38,7 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
     return () => subscription.remove()
   }, [])
 
-  const { cast, failed } = useReefCast(residents, pixelsFor(residents.length, sideOnScreen * PixelRatio.get() * (1 + 2 * room)))
+  const { cast, failed } = useReefCast(residents, pixelsFor(crowd, sideOnScreen * PixelRatio.get() * (1 + 2 * room)))
   const unopened = failed[0]
   useEffect(() => { if (unopened !== undefined) onCutoutFailed?.(unopened) }, [onCutoutFailed, unopened])
   const art = useMemo(() => Object.fromEntries(cast.map((member) => [member.who, swimmerArt(member, side)])), [cast, side])

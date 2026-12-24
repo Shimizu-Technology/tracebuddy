@@ -6,7 +6,7 @@ import { catalogPictures } from '../mobile/src/data/catalog.ts'
 import { sameSnapshot } from '../mobile/src/data/reefSnapshot.ts'
 import type { ReefSnapshot } from '../mobile/src/data/reefSnapshot.ts'
 import { pageGrid, paperBody, paperBorder } from '../mobile/src/features/reef/paperBody.ts'
-import { missingSolids, pictureGrid, pictureShape } from '../mobile/src/features/reef/pictureShape.ts'
+import { missingSolids, pictureGrid, pictureShape, stillSeen } from '../mobile/src/features/reef/pictureShape.ts'
 import { creatureFor, hasFace } from '../mobile/src/features/reef/reefCreature.ts'
 import type { Creature } from '../mobile/src/features/reef/reefCreature.ts'
 import { arriveSeconds, callOver, bubbleRadius, castWorld, companyFor, copyWorld, createSwimmer, createWorld, gather, grownBy, isBubbled, resizeWorld, poke, resumeWorld, roomFor, shapeOf, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
@@ -330,10 +330,24 @@ title('Swimmers carry on where they were when a friend joins, and stay in view w
   const picture = arc(0, 1)
   const at = (body: { cover: Uint8Array }, x: number, y = 100) => body.cover[y * pageGrid + x]
   const onPicture = (marks: Uint8Array, byHand = marks) => paperBody(marks, { lines: picture, byHand })!
+  // The same tracing much smaller, far off, or with a gap is still the child's own (#270 review).
+  const small = onPicture(arc(0, 1, 34, 88))
+  assert.deepEqual([at(small, 88), at(small, 140), at(small, 150)], [255, 0, 0], 'a small tracing is not grown to the picture')
+  const faraway = onPicture(arc(0.03, 1, 38, 45))
+  assert.deepEqual([at(faraway, 45), at(faraway, 130), at(faraway, 150)], [255, 0, 0], 'nor is one beside it, with a gap')
   const wonky = onPicture(arc(0, 1, 44, 92))
   assert.deepEqual([at(wonky, 92), at(wonky, 136), at(wonky, 142)], [255, 255, 0], 'a traced picture is cut to the tracing, not to the picture')
   const gapped = onPicture(arc(0.08, 1, 44, 92))
   assert.deepEqual([at(gapped, 92), at(gapped, 125), at(gapped, 145)], [255, 255, 0], 'also when the ends don’t meet')
+  const wide = onPicture(arc(0.075, 1, 44, 92))
+  assert.equal(at(wide, 92), 255, 'even a wide gap')
+  const half = add(...Array.from({ length: 16 }, (_, step) => arc(0, 1, step * 2 + 1, 85)))
+  assert.equal(at(onPicture(half), 148), 255, 'coloring in part of the picture keeps the whole picture')
+  assert.deepEqual([at(onPicture(add(half, arc(0, 1, 44, 92))), 92), at(onPicture(add(half, arc(0, 1, 44, 92))), 142)], [255, 0], 'but not inside a tracing')
+  const dotted = grid()
+  mark(dotted, 100, 100)
+  const sticker = add(...Array.from({ length: 48 }, (_, step) => arc(0, 1, step + 1)))
+  assert.equal(at(onPicture(add(sticker, dotted), dotted), 50), 255, 'a big shape beside a dot is not a tracing')
   const loose = onPicture(arc(0, 0.2))
   assert.deepEqual([at(loose, 100), at(loose, 50)], [255, 255], 'a few loose marks keep the whole picture')
   const patch = add(...Array.from({ length: 30 }, (_, step) => arc(0, 1, step + 1, 85)))
@@ -345,7 +359,7 @@ title('Swimmers carry on where they were when a friend joins, and stay in view w
   assert.deepEqual([at(hooked, 100), at(hooked, 170)], [255, 0], 'water outside the picture stays water')
   assert.equal(at(paperBody(arc(0.04, 1))!, 100), 255, 'a free ring with a gap gets its paper')
   const letters = add(arc(0.05, 0.95, 14, 40), arc(0.05, 0.95, 14, 100), arc(0.05, 0.95, 14, 160))
-  assert.equal(at(paperBody(letters)!, 100), 0, 'a word of open letters doesn’t')
+  assert.deepEqual([40, 70, 100, 130, 160].map((x) => at(paperBody(letters)!, x)), [0, 0, 0, 0, 0], 'a word of open letters doesn’t, inside or between')
 }
 title('A drawing’s paper is cut to what the child drew, and to the picture only for loose marks and Fill')
 
@@ -363,8 +377,8 @@ title('A drawing’s paper is cut to what the child drew, and to the picture onl
 }
 // The one place that reads the outline takes its shape and solid parts, and paints neither the outline nor its picture.
 const spriteSource = readFileSync(new URL('../mobile/src/features/reef/creatureSprite.native.ts', import.meta.url), 'utf8')
-assert.equal(spriteSource.match(/guideSvg\)/g)?.length, 2, 'the outline is only parsed in readShape')
-assert.equal(spriteSource.match(/guideSvg/g)?.length, 7, 'and used nowhere else')
+assert.equal(spriteSource.match(/MakeFromString\(guideSvg\)/g)?.length, 1, 'the outline is only parsed in readShape')
+assert.equal(spriteSource.slice(spriteSource.indexOf('export function drawingSprite')).match(/guideSvg/g)?.length, 3, 'and only its shape reaches a drawing')
 assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSvg\(svg, page, page\), pictureGrid, AlphaType\.Unpremul\)\)/)
 {
   // A fish like the app's: a thick outline, one stripe joined to it, an eye with a ring, and a faint handwriting rule.
@@ -427,6 +441,10 @@ assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSv
   assert.equal(eyeAfter(paint([345, 230, 10, navy])), 0, 'a child’s own eye is the only one')
   assert.equal(eyeAfter(paint([330, 230, 100, orange], [345, 230, 10, navy])), 0, 'on top of color too')
   assert.equal(eyeAfter(paint(), whole.cover.map(() => 0)), 0, 'no eye floats off the paper')
+  // An eye the child drew and then filled over is gone, so the picture lends its own.
+  const own = paint([345, 230, 10, navy])
+  assert.equal(eyeAfter(stillSeen(own, own)), 0)
+  assert.equal(eyeAfter(stillSeen(own, paint([345, 230, 10, navy], [330, 230, 100, orange]))), 255, 'an eye under Fill is not an eye')
 }
 title('A colored picture is cut out whole, with its eyes and without its lines')
 

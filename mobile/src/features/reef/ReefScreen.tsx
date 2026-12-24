@@ -201,7 +201,7 @@ export default function ReefScreen() {
         <View style={styles.sea} accessible={!hasDrawing && !view.loadingDrawings}
           accessibilityLabel={!hasDrawing && !view.loadingDrawings ? 'A turtle in the reef' : undefined}>
           <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={StyleSheet.absoluteFill}>
-            <LivingReef width={window.width} height={window.height} side={layout.roamSide} residents={residents}
+            <LivingReef width={window.width} height={window.height} side={layout.roamSide} residents={residents} crowd={view.members.length + reefSlotIndexes.length}
               onCutoutFailed={cutoutFailed} go={go} zoom={zoom} onLook={setLook} onGo={sayPlace} />
           </View>
           {view.drawings.size > 0 && <View pointerEvents="none" style={StyleSheet.absoluteFill} accessible accessibilityRole="image"

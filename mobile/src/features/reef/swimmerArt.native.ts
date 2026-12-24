@@ -34,7 +34,20 @@ function pictureShader(image: SkImage, width: number, height: number) {
     Skia.Matrix().scale(width / image.width(), height / image.height()))
 }
 
-export function swimmerArt({ sprite, creature, stamp }: { sprite: CreatureSprite; creature: Creature; stamp?: string }, side: number): SwimmerArt {
+type Drawing = { sprite: CreatureSprite; creature: Creature; stamp?: string }
+
+/** Kept by picture, so one more drawing in the sea is only one more to make. */
+const made = new WeakMap<CreatureSprite, { side: number; stamp?: string; art: SwimmerArt }>()
+
+export function swimmerArt(drawing: Drawing, side: number) {
+  const known = made.get(drawing.sprite)
+  if (known?.side === side && known.stamp === drawing.stamp) return known.art
+  const art = makeArt(drawing, side)
+  made.set(drawing.sprite, { side, stamp: drawing.stamp, art })
+  return art
+}
+
+function makeArt({ sprite, creature, stamp }: Drawing, side: number): SwimmerArt {
   const { width, height } = sizeOf(sprite, side)
   const [outerWidth, outerHeight] = [width * sprite.roomX, height * sprite.roomY]
   const radius = bubbleRadius({ halfWidth: width / 2, halfHeight: height / 2 })
