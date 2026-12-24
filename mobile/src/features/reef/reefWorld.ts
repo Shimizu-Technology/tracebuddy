@@ -9,15 +9,15 @@ export const surfaceAt = 210
 export const sandBelow = 120
 
 /** Where the ground is, from the beach down to the deep. Smooth in between. */
-const groundX = [0, 250, 430, 690, 1000, 1350, 1900, 2250, 2800, 3200, 3500, 4250, 4620, 5050, 5500, 6000]
+const groundX = [0, 165, 320, 620, 1000, 1350, 1900, 2250, 2800, 3200, 3500, 4250, 4620, 5050, 5500, 6000]
 const groundY = [140, 158, 500, 700, 800, 905, 900, 1010, 1040, 1020, 1120, 1130, 1330, 1470, 1490, 1440]
 
 /** The places, from the shore out. `at` is what the window rests on, and `from` is where the place begins. */
 export const places = [
-  { name: 'Lagoon', from: 0, at: 560 },
+  { name: 'Lagoon', from: 0, at: 620 },
   { name: 'Coral garden', from: 1040, at: 1560 },
   { name: 'Kelp forest', from: 2120, at: 2690 },
-  { name: 'Sunken ship', from: 3260, at: 3880 },
+  { name: 'Sunken ship', from: 3260, at: 3930 },
   { name: 'Glowing deep', from: 4560, at: 5290 },
 ] as const
 /** A new reef opens in the coral garden. */
@@ -59,7 +59,7 @@ function between(value: number, low: number, high: number) {
 /** Points on the screen for one sea unit. */
 export function seaScale(width: number, height: number) {
   'worklet'
-  return Math.max(Math.sqrt(Math.max(1, width * height)) / 900, height / 1000)
+  return Math.max(Math.sqrt(Math.max(1, width * height)) / 900, height / 1120)
 }
 
 export function groundAt(x: number) {
@@ -180,10 +180,11 @@ export function stepWindow(view: Window, time: number, dt: number) {
     const away = view.goalX - (view.left + view.width / 2)
     // A glide starts and ends gently, and a long way takes little longer than a short one.
     const want = asked ? away * 2.4 : between(away * 0.6, -tourSpeed, tourSpeed)
-    view.slide = want + (view.slide - want) * Math.exp(-(asked ? 5 : 0.9) * dt)
+    view.slide = want + (view.slide - want) * Math.exp(-(asked ? 9 : 0.9) * dt)
     view.level = view.goalLevel + (view.level - view.goalLevel) * Math.exp(-(asked ? 1.6 : 0.12) * dt)
     view.left += view.slide * dt
-    if (Math.abs(away) < 3) {
+    if (Math.abs(away) < 3 && Math.abs(view.slide) < 12) {
+      view.slide = 0
       view.going = 'nowhere'
       view.tourAt = Math.max(view.tourAt, time + tourStay)
     }

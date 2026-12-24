@@ -114,11 +114,11 @@ const behindSand: string[] = [
   ...[[420, 60, 0.9], [980, 84, 0.6], [1660, 50, 1], [2200, 92, 0.6], [2960, 62, 0.95], [3560, 90, 0.65], [4280, 56, 1], [4980, 84, 0.7], [5560, 56, 0.95]].map(([x, y, scale]) => at(cloud(), x, y, scale)),
   at(canoe(), 1900, surfaceAt - 2, 0.62), at(canoe(), 4060, surfaceAt - 2, -0.62),
   // Lagoon
-  place([palm(), 66, 1]), place([palm(), 152, -0.72]), 
-  place([rock(tealStone), 905, 0.95]), place([branch(orange), 830, 0.8]), place([tubes(butter), 985, 0.8]), place([boulder(stone), 470, 0.62]),
+  place([palm(), 46, 1]), place([palm(), 108, -0.72]), 
+  place([rock(tealStone), 905, 0.95]), place([branch(orange), 830, 0.8]), place([tubes(butter), 985, 0.8]), place([boulder(stone), 452, 0.62]),
   place([fingers(pink), 725, 0.7]), 
   // Coral garden
-  place([arch(stone), 1585, 1.06, 22]), place([fan(pink), 1085, 1.1]), place([table(orange), 1150, 1.05]), place([brain(butter), 1345, 0.95]), place([branch(coral), 1400, 1.25]),
+  place([arch('#9DB4E0'), 1585, 1, 22]), place([fan(pink), 1085, 1.1]), place([table(orange), 1150, 1.05]), place([brain(butter), 1345, 0.95]), place([branch(coral), 1400, 1.25]),
   place([tubes('#B79CEB'), 1470, 0.95]), place([fingers(mint), 1700, 0.9]), place([branch(pink), 1772, 1.15]), place([rock(lilacStone), 1985, 1.15]), place([fan('#B79CEB'), 1932, 1]),
   place([brain(coral), 2062, 0.85]), 
   // Kelp forest
@@ -134,7 +134,7 @@ const behindSand: string[] = [
 
 /** What lies on the sand. */
 const onSand: string[] = [
-  place([castle(), 214, 0.6, 12]), place([shell('#FFD9E6'), 470, 0.7, 30]), place([pebbles('#E9D9C2'), 585, 1, 40]), place([star(coral), 735, 0.8, 52]), place([shell(butter), 905, 0.7, 60]),
+  place([castle(), 150, 0.55, 12]), place([shell('#FFD9E6'), 400, 0.7, 40]), place([pebbles('#E9D9C2'), 585, 1, 40]), place([star(coral), 735, 0.8, 52]), place([shell(butter), 905, 0.7, 60]),
   place([star(orange), 1530, 0.8, 52]), place([pebbles('#CFE9E3'), 1660, 1, 40]), place([shell('#FFD9E6'), 1240, 0.75, 56]), place([pebbles('#E9D9C2'), 2010, 0.9, 62]),
   place([star(pink), 2985, 0.8, 50]), place([shell(butter), 2330, 0.8, 44]), place([urchin(), 2620, 0.95, 26]), place([urchin(), 3150, 0.75, 34]), place([pebbles('#BFE0D8'), 2800, 1, 54]),
   place([barrel(), 3478, 0.95, 30]), place([star(butter), 3740, 0.8, 58]), place([pebbles('#C9C6E6'), 4010, 1, 46]), place([shell('#E5D4FF'), 4350, 0.8, 50]),

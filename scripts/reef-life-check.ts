@@ -239,6 +239,12 @@ title('Motion keeps its pace at any frame rate and picks up gently after a pause
   const [first, second] = after.swimmers
   assert.deepEqual({ x: first!.x, y: first!.y, vx: first!.vx, flip: first!.flip, mood: first!.mood }, { x, y, vx, flip, mood }, 'a friend joining never restarts the first swimmer')
   assert.ok(isBubbled(second!), 'and the friend still arrives')
+  const meeting = reef([])
+  resumeWorld(meeting, { ...before, tourAt: before.time - 1 })
+  place(meeting, 0, 'friend-0', 'arrive', false, null)
+  const stayed = meeting.left
+  run(meeting, tourAfter - 1)
+  assert.equal(meeting.left, stayed, 'and the window stays to watch')
   run(after, 1)
   const rising = second!.y
   place(after, 1, 'friend-1', 'arrive', true, before)
@@ -425,7 +431,7 @@ for (const [across, down] of windows) {
   const { width, height, side } = inSea(across, down)
   const sea = () => reef([[fish, 'roam'], [drawing, 'roam']], { width, height, body: { width: side, height: side * 0.65 } })
   const name = `${across}x${down}`
-  assert.ok(width < seaWidth / 3 && height <= 1000.01, `${name} shows only part of the sea`)
+  assert.ok(width < seaWidth / 3 && height <= 1120.01, `${name} shows only part of the sea`)
 
   // Left alone it visits every place, slowly, and nobody is left behind.
   const alone = sea()
@@ -451,6 +457,8 @@ for (const [across, down] of windows) {
     assert.equal(goToward(led, led.time, 1), place)
     run(led, 3.4)
     assert.equal(placeIn(led), place, `${name}: an arrow goes to the ${places[place].name}`)
+    const middle = Math.min(seaWidth - width / 2, Math.max(width / 2, places[place].at))
+    assert.ok(Math.abs(led.left + width / 2 - middle) < 12, `${name}: and stops in the middle of the ${places[place].name}, not ${Math.round(led.left + width / 2 - middle)} past it`)
     run(led, 1)
     assert.ok(inView(led, 0) && inView(led, 1), `${name}: the drawings are there too`)
     for (const [slot, swimmer] of led.swimmers.entries()) {

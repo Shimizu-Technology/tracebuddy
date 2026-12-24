@@ -1,5 +1,5 @@
 import type { Creature, CreatureMotion } from './reefCreature'
-import { createWindow, critterAt, critters, groundAt, seaWidth, settleWindow, stepWindow, surfaceAt } from './reefWorld'
+import { createWindow, critterAt, critters, groundAt, seaWidth, settleWindow, stepWindow, surfaceAt, tourAfter } from './reefWorld'
 import type { Window } from './reefWorld'
 
 /**
@@ -233,7 +233,7 @@ export function resumeWorld(world: World, last: World) {
   world.callY = last.callY
   world.left = last.left + (last.width - world.width) / 2
   world.level = last.level
-  world.tourAt = last.tourAt
+  world.tourAt = Math.max(last.tourAt, last.time + 5)
   world.tourStep = last.tourStep
   world.pokes = [...last.pokes]
   settleWindow(world)
@@ -267,6 +267,13 @@ export function resizeWorld(world: World, width: number, height: number) {
   }
 }
 
+/** The finish stamp's place, just behind its drawing. */
+function hangTag(swimmer: Swimmer) {
+  'worklet'
+  swimmer.tagX = swimmer.x - swimmer.heading * (swimmer.halfWidth + 16)
+  swimmer.tagY = swimmer.y + swimmer.halfHeight * 0.3
+}
+
 /**
  * Puts a drawing in its place. The same drawing carries on from where it was: `again` when it is already in this world at the
  * same start, and `before` for the reef as it was left. Anyone else starts fresh.
@@ -292,6 +299,11 @@ export function placeSwimmer(world: World, slot: number, next: Swimmer | null, a
   }
   world.swimmers[slot] = same ?? next
   if (!next || same) return
+  if (next.mood === 'arrive') {
+    // Everyone stays to meet the new friend.
+    world.going = 'nowhere'
+    world.tourAt = Math.max(world.tourAt, world.time + tourAfter)
+  }
   next.x += world.left
   next.y += world.top
   if (!isBubbled(next)) {
@@ -303,8 +315,7 @@ export function placeSwimmer(world: World, slot: number, next: Swimmer | null, a
   next.targetY = next.y
   next.burstX = next.x
   next.burstY = next.y
-  next.tagX = next.x
-  next.tagY = next.y
+  hangTag(next)
 }
 
 /** With Reduce Motion nobody swims after the window. Everyone is simply where the child looks. */
@@ -319,8 +330,7 @@ export function gather(world: World) {
     swimmer.y = clamp(world.top + world.height * (slot === 0 ? 0.4 : 0.54), room.top, room.bottom)
     swimmer.targetX = swimmer.x
     swimmer.targetY = swimmer.y
-    swimmer.tagX = swimmer.x
-    swimmer.tagY = swimmer.y
+    hangTag(swimmer)
   }
 }
 
@@ -329,8 +339,8 @@ function turns(swimmer: Swimmer) {
   return swimmer.motion === 'swim' || swimmer.motion === 'paddle'
 }
 
-/** Calls everyone who is swimming to `x, y`. They stop beside it, not on it, so nobody hides what was tapped. */
-export function callOver(world: World, x: number, y: number) {
+/** Calls everyone who is swimming to `x, y`. They stop beside it, not on it, so nobody hides what was tapped. `reach`: how big it is. */
+export function callOver(world: World, x: number, y: number, reach = 0) {
   'worklet'
   world.callAt = world.time
   world.callX = x
@@ -340,7 +350,11 @@ export function callOver(world: World, x: number, y: number) {
     if (!swimmer || isBubbled(swimmer) || swimmer.mood === 'wake') continue
     const other = world.swimmers[1 - slot]
     const side = other ? (swimmer.x < other.x || (swimmer.x === other.x && slot === 0) ? -1 : 1) : swimmer.x < x ? -1 : 1
-    aim(world, swimmer, x + side * swimmer.halfWidth * 0.95, y)
+    aim(world, swimmer, x + side * (reach + swimmer.halfWidth * 0.95), y - reach * 0.6)
+    if (reach && Math.abs(swimmer.targetX - x) < reach * 0.6 + swimmer.halfWidth) {
+      // No room on that side: look from above.
+      aim(world, swimmer, x - side * swimmer.halfWidth * 0.4, y - reach * 1.2 - swimmer.halfHeight * (other ? 1 + slot * 2 : 1))
+    }
     become(swimmer, 'called', calledSeconds + slot * 0.4)
   }
 }
@@ -349,8 +363,8 @@ export function callOver(world: World, x: number, y: number) {
 export function poke(world: World, index: number) {
   'worklet'
   world.pokes[index] = world.time
-  const { x, y } = critterAt(index, world.time, world.time)
-  callOver(world, x, y)
+  const { x, y, reach } = critterAt(index, world.time, world.time)
+  callOver(world, x, y, reach)
   // The ripple is for open water.
   world.callAt = never
 }

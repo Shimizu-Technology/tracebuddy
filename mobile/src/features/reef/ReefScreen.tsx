@@ -482,7 +482,7 @@ export default function ReefScreen() {
             {place > 0 ? <CanvasButton glyph={CaretLeftIcon} label="Swim left" onPress={() => swim(-1)} /> : <View />}
             {place < places.length - 1 && <CanvasButton glyph={CaretRightIcon} label="Swim right" onPress={() => swim(1)} />}
           </View>
-          <ScrollView pointerEvents="box-none" style={[styles.panel, { maxHeight: window.height * 0.45, maxWidth: layout.contentWidth }]} contentContainerStyle={styles.panelContent}>
+          <ScrollView pointerEvents="box-none" style={[styles.panel, { maxHeight: window.height * 0.45, width: Math.min(440, layout.contentWidth) }]} contentContainerStyle={styles.panelContent}>
             {view.deleted && <Text accessibilityLiveRegion="polite" style={styles.note}>Your fish swam away.</Text>}
             {view.edited && <Text accessibilityLiveRegion="polite" style={styles.note}>Your drawing changed. Your fish kept its old look.</Text>}
             {view.tooLarge && <Text accessibilityLiveRegion="polite" style={styles.note}>This drawing is too big to join the reef.</Text>}
@@ -594,7 +594,7 @@ const styles = StyleSheet.create({
   over: { flex: 1 },
   arrows: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: theme.space.sm },
   panel: { flexGrow: 0, alignSelf: 'center' },
-  panelContent: { gap: theme.space.sm, alignItems: 'center', paddingHorizontal: theme.space.lg },
+  panelContent: { gap: theme.space.sm, alignItems: 'center' },
   note: {
     textAlign: 'center', paddingHorizontal: theme.space.lg, paddingVertical: theme.space.sm,
     borderRadius: theme.radius.tile, overflow: 'hidden', backgroundColor: theme.colors.surface,
