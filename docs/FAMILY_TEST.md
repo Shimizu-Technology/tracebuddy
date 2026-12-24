@@ -61,7 +61,7 @@ The iPhone and the iPad behave differently here. The iPhone (held upright, Lette
 
 ### The reef
 
-The full reef view (#269) is needed to see more than two swimmers at once. The crew screen can show every drawing in a build that has #268 by itself.
+The reef holds as many drawings as you like. Up close a couple of them come along with you, and the rest live all over the sea.
 
 - [ ] **Send a fish.** Draw a fish with **Just Draw**, tap **Done**, then **Send to the reef**. Good: the reef opens, your drawing rises in a bubble, the bubble pops and it swims off, bending as it goes.
 - [ ] **Draw a friend.** Tap **Draw a friend**, draw something, tap **Done**, then **Send to the reef**. Good: the friend arrives in its own bubble. Draw another friend and send it. Sending a drawing that already swims opens the reef with one of that drawing.
@@ -70,6 +70,8 @@ The full reef view (#269) is needed to see more than two swimmers at once. The c
 - [ ] **No tracing lines.** Pick **Fish** and colour only its head and tail with **Fill**. Tap **Done**, then **Send to the reef**. Good: one whole paper fish with your colours and its eye, and no tracing lines. Parts you left alone are white paper. The fish always faces the way it swims.
 - [ ] **Play.** Tap a drawing, then tap open water. Good: the drawing darts or does a somersault with bubbles, then everyone comes to where you tapped. Write your name with **Just Draw** and send it: it floats and never turns backwards.
 - [ ] **Explore the sea.** In the reef, drag the water, flick it, and tap the arrows at the sides. Good: the reef fills the screen, and you travel from the **Lagoon** through the **Coral garden**, **Kelp forest** and **Sunken ship** to the **Glowing deep**. Your drawings swim along and turn up a moment after you do. Drag down to see the sky.
+- [ ] **See more of the sea.** Tap the magnifying glass at the top right, or pinch with two fingers. Good: the sea gets smaller and you see more of it, with more of your drawings swimming in it. The arrows, dragging and tapping a drawing still work. Tap the glass again to come back close.
+- [ ] **Lots of drawings.** Switch on ten or more in **Who’s swimming?** and look from afar. Good: they swim in different parts of the sea, say hello to each other, and everything still moves smoothly. The first time, they appear one after another.
 - [ ] **Touch things.** Tap the crab, the big shell, the pink anemone, the seahorse, the pot, the treasure chest and the jellyfish. Good: each does something, and your drawings come to look. Tap near little fish: they scatter.
 - [ ] **Leave it alone.** Put the iPad down for a minute. Good: after about 12 seconds the view drifts slowly to the next place, and touching the water stops it. Write down whether it's smooth, and whether the iPad gets warm.
 - [ ] **Reduce Motion.** Turn on Settings, Accessibility, Motion, Reduce Motion and open the reef. Good: everything stays still, dragging and the arrows still move you around with your drawings in view, and the buttons all work. Turn it off again.

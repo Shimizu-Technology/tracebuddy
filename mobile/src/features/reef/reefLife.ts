@@ -1,5 +1,5 @@
 import type { Creature, CreatureMotion } from './reefCreature'
-import { createWindow, critterAt, critters, groundAt, seaWidth, settleWindow, stepWindow, surfaceAt, tourAfter } from './reefWorld'
+import { createWindow, critterAt, critters, farthestFor, groundAt, seaWidth, settleWindow, stepWindow, stopWindow, surfaceAt, tourAfter } from './reefWorld'
 import type { Window } from './reefWorld'
 
 /**
@@ -8,7 +8,6 @@ import type { Window } from './reefWorld'
  * times are seconds and angles are radians.
  */
 export type Mood =
-  | 'held' // waiting in its bubble, in the preview
   | 'arrive' // rising from the sand in a growing bubble
   | 'wake' // the bubble just popped
   | 'roam' | 'rest' | 'dart' | 'called' | 'visit'
@@ -34,19 +33,36 @@ export type Swimmer = {
   mood: Mood; moodFor: number; moodLength: number
   /** When it last let out bubbles, and where. */
   burstAt: number; burstX: number; burstY: number
+  /** Where in the sea it lives. It goes about there by itself. */
+  homeX: number; homeY: number
+  /** It goes wherever the window goes, so there is always someone to see. `inside`: it has caught up, and stays in the window. */
+  along: boolean; inside: boolean
+  /** When the child last sent or tapped it. The last ones come along first. */
+  fondAt: number
+  /** The nearest other drawing, or the one it is saying hello to. -1 for nobody. */
+  friend: number
+  /** Of two saying hello, the one that swims over. */
+  goes: boolean
+  /** Which side of the window its bubble comes up on: 0 left, 1 right. */
+  seat: number
+  /** Time it has not moved for yet. Out of sight, a drawing moves every few frames. */
+  owed: number
   /** The finish stamp trails behind in its own bubble. */
   tagX: number; tagY: number
   seed: number
 }
 
-/** The sea, and the window a child sees it through. The drawings go wherever the window goes. */
+/** The sea, all the drawings that live in it, and the window a child sees it through. */
 export type World = Window & {
   time: number
   seed: number
-  swimmers: (Swimmer | null)[]
+  swimmers: Swimmer[]
   /** The last tap on open water. */
   callAt: number; callX: number; callY: number
   nextPlay: number
+  /** When to see again who comes along with the window. */
+  nextLook: number
+  frame: number
   /** When each critter was last tapped. */
   pokes: number[]
 }
@@ -59,6 +75,13 @@ const calledSeconds = 3.6
 /** The most a drawing squashes and stretches. */
 const shortest = -0.3
 const longest = 0.34
+/** How far from home a drawing goes by itself. */
+const roaming = 700
+/** Where those who come along with the window start, as shares of it. */
+const spotX = [0.3, 0.7, 0.5, 0.18, 0.84]
+const spotY = [0.4, 0.54, 0.24, 0.66, 0.3]
+/** At most this many come to a tap. */
+const mostCalled = 6
 
 function random(world: World) {
   'worklet'
@@ -79,7 +102,7 @@ function ease(from: number, to: number, rate: number, dt: number) {
 
 export function isBubbled(swimmer: Pick<Swimmer, 'mood'>) {
   'worklet'
-  return swimmer.mood === 'held' || swimmer.mood === 'arrive'
+  return swimmer.mood === 'arrive'
 }
 
 /** How far a drawing's bubble reaches from its middle. */
@@ -133,23 +156,33 @@ function shoreFor(halfWidth: number, halfHeight: number) {
   return x
 }
 
+/** The pace of a drawing that is in no hurry. It is the same in the sea however far away the window looks from. */
+function cruiseIn(world: World) {
+  'worklet'
+  return Math.max(34, world.nearWidth * 0.125)
+}
+
 /**
- * The swimming room for a drawing at `x`: whole inside the window, below the surface and above the sand. A somersault needs
- * more. Where the window shows only shallow water, it is the nearest water deep enough.
+ * The swimming room for a drawing at `x`: below the surface and above the sand, and whole inside the window if it comes along
+ * with it, or else around its home. A somersault needs more. Where that is only shallow water, it is the nearest water deep enough.
  */
 export function roomFor(world: World, swimmer: Swimmer, x = swimmer.x) {
   'worklet'
-  const { halfWidth, halfHeight } = swimmer
+  const { halfWidth, halfHeight, along } = swimmer
+  const from = along ? world.left : clamp(swimmer.homeX - roaming, 0, seaWidth - 2 * roaming)
+  const width = along ? world.width : 2 * roaming
+  const above = along ? world.top : 0
+  const height = along ? world.height : 9999
   const reach = Math.abs(swimmer.spin) > 0.02 ? turningReach(swimmer) : 0
-  const side = Math.min(Math.max(halfWidth + 6, reach), world.width / 2)
-  let left = Math.max(world.left + side, swimmer.shore)
-  const right = Math.max(world.left + world.width - side, left)
+  const side = Math.min(Math.max(halfWidth + 6, reach), width / 2)
+  let left = Math.max(from + side, swimmer.shore)
+  const right = Math.max(from + width - side, left)
   const tall = Math.max(halfHeight + 10, reach)
   // On a slope, only where the window shows enough water above the sand.
-  while (left < right && groundUnder(left, halfWidth) - Math.max(world.top, surfaceAt) < tall * 2 + 34) left = Math.min(left + 24, right)
+  while (left < right && groundUnder(left, halfWidth) - Math.max(above, surfaceAt) < tall * 2 + 34) left = Math.min(left + 24, right)
   const under = groundUnder(clamp(x, left, right), halfWidth)
-  const top = Math.max(world.top + Math.min(tall, world.height / 2), surfaceAt + tall + 8)
-  const bottom = Math.min(world.top + world.height - Math.min(tall, world.height / 2), under + 14 - Math.max(halfHeight, reach))
+  const top = Math.max(above + Math.min(tall, height / 2), surfaceAt + tall + 8)
+  const bottom = Math.min(above + height - Math.min(tall, height / 2), under + 14 - Math.max(halfHeight, reach))
   // Looking up at the sky, the drawings wait just under the surface.
   return { left, right, top: Math.min(top, Math.max(bottom, surfaceAt + tall + 8)), bottom: Math.max(bottom, Math.min(top, surfaceAt + tall + 8)) }
 }
@@ -168,21 +201,24 @@ function become(swimmer: Swimmer, mood: Mood, length: number) {
   swimmer.moodLength = length
 }
 
-function wander(world: World, swimmer: Swimmer, slot: number) {
+function wander(world: World, swimmer: Swimmer) {
   'worklet'
   const { left, right, top, bottom } = roomFor(world, swimmer)
   // Mostly long crossings, so there is time to watch it swim, with a different depth each time.
   const across = (swimmer.x - left) / Math.max(1, right - left)
-  const other = world.swimmers[1 - slot]
   let bestX = swimmer.x
   let bestY = swimmer.y
   let best = -1
-  // Of a few places to go, the one with the most open water around it.
-  for (let attempt = 0; attempt < 4; attempt += 1) {
+  // Of a few places to go, the one with the most open water around it, now and where the others are going.
+  for (let attempt = 0; attempt < 6; attempt += 1) {
     const share = random(world) * 0.42
     const x = left + (right - left) * (across > 0.5 ? share : 1 - share)
     const y = top + (bottom - top) * random(world)
-    const open = other ? Math.min(Math.hypot(x - other.x, (y - other.y) * 1.6), Math.hypot(x - other.targetX, (y - other.targetY) * 1.6)) : random(world)
+    let open = 9999 + random(world)
+    for (const other of world.swimmers) {
+      if (other === swimmer) continue
+      open = Math.min(open, Math.hypot(x - other.x, (y - other.y) * 1.6), Math.hypot(x - other.targetX, (y - other.targetY) * 1.6))
+    }
     if (open > best) {
       best = open
       bestX = x
@@ -207,48 +243,85 @@ function pop(world: World, swimmer: Swimmer) {
   become(swimmer, 'wake', wakeSeconds)
 }
 
-/** The first swims over to say hello to the second. The next hello is a while away. */
-function visit(world: World) {
+/** The nearest other drawing, or -1. */
+function nearestTo(world: World, slot: number) {
   'worklet'
-  const [first, second] = world.swimmers
-  if (!first || !second) return
-  world.nextPlay = world.time + 15 + random(world) * 9
-  become(first, 'visit', visitSeconds)
-  become(second, 'visit', visitSeconds)
+  const { x, y } = world.swimmers[slot]
+  let found = -1
+  let nearest = Infinity
+  for (let index = 0; index < world.swimmers.length; index += 1) {
+    if (index === slot) continue
+    const other = world.swimmers[index]
+    const distance = Math.hypot(other.x - x, (other.y - y) * 1.6)
+    if (distance >= nearest) continue
+    nearest = distance
+    found = index
+  }
+  return found
 }
 
-export type Start = 'held' | 'arrive' | 'roam'
+/** One swims over to say hello to another. */
+function visit(goer: Swimmer, host: Swimmer, goerSlot: number, hostSlot: number) {
+  'worklet'
+  goer.friend = hostSlot
+  goer.goes = true
+  host.friend = goerSlot
+  host.goes = false
+  become(goer, 'visit', visitSeconds)
+  become(host, 'visit', visitSeconds)
+}
 
-export function createSwimmer(who: string, creature: Creature, size: { width: number; height: number }, slot: number,
-  world: Pick<World, 'width' | 'height'>, mood: Start): Swimmer {
-  // In the window for now: `placeSwimmer` puts it in the sea, because only the UI thread knows where the window is.
-  const x = mood === 'held' ? world.width / 2 : world.width * (slot === 0 ? 0.3 : 0.7)
-  const y = mood === 'held' ? world.height * 0.5 : mood === 'arrive' ? world.height + size.height : world.height * (slot === 0 ? 0.4 : 0.54)
+/** Now and then two that are near each other say hello, one of them in the window if there is one. */
+function play(world: World) {
+  'worklet'
+  const count = world.swimmers.length
+  const start = Math.floor(random(world) * count)
+  for (let seen = 1; seen >= 0; seen -= 1) for (let step = 0; step < count; step += 1) {
+    const slot = (start + step) % count
+    const host = world.swimmers[slot]
+    if (host.mood !== 'roam' || host.friend < 0) continue
+    if (seen && (host.x < world.left || host.x > world.left + world.width)) continue
+    const goer = world.swimmers[host.friend]
+    if (goer.mood !== 'roam') continue
+    const room = roomFor(world, goer)
+    if (host.x < room.left - goer.halfWidth || host.x > room.right + goer.halfWidth) continue
+    // The more there are, the sooner the next hello.
+    world.nextPlay = world.time + (15 + random(world) * 9) / Math.max(1, Math.sqrt(count / 3))
+    visit(goer, host, host.friend, slot)
+    return
+  }
+  world.nextPlay = world.time + 1
+}
+
+export type Start = 'arrive' | 'roam'
+
+/** A drawing that isn't in the sea yet. `castWorld` finds its place, because only the UI thread knows where the window is. */
+export function createSwimmer(who: string, creature: Creature, size: { width: number; height: number }, mood: Start): Swimmer {
   return {
     who, motion: creature.motion, facing: creature.facing, halfWidth: size.width / 2, halfHeight: size.height / 2,
     shore: shoreFor(size.width / 2, size.height / 2),
-    x, y, vx: 0, vy: 0, targetX: x, targetY: y, heading: creature.facing, flip: 1, tilt: 0, spin: 0, stretch: 0, stretchSpeed: 0,
-    beat: slot * 2, bend: 0, mood, moodFor: 0, moodLength: mood === 'arrive' ? arriveSeconds : mood === 'roam' ? 0.6 + slot * 0.8 : Infinity,
-    burstAt: never, burstX: x, burstY: y, tagX: x, tagY: y, seed: slot * 2.4 + 1,
+    x: 0, y: 0, vx: 0, vy: 0, targetX: 0, targetY: 0, heading: creature.facing, flip: 1, tilt: 0, spin: 0, stretch: 0, stretchSpeed: 0,
+    beat: 0, bend: 0, mood, moodFor: 0, moodLength: mood === 'arrive' ? arriveSeconds : 0.6,
+    burstAt: never, burstX: 0, burstY: 0, homeX: 0, homeY: 0, along: false, inside: false, fondAt: never, friend: -1, goes: false, seat: 0, owed: 0,
+    tagX: 0, tagY: 0, seed: 1,
   }
 }
 
-export function createWorld(width: number, height: number, swimmers: World['swimmers'], seed: number): World {
-  const world: World = {
-    ...createWindow(width, height), time: 0, seed: 1 + Math.floor(Math.abs(seed)) % 2147483645, swimmers: [null, null],
-    callAt: never, callX: 0, callY: 0, nextPlay: 11, pokes: critters.map(() => never),
+/** `width` and `height`: the window's size up close. */
+export function createWorld(width: number, height: number, seed: number): World {
+  return {
+    ...createWindow(width, height), time: 0, seed: 1 + Math.floor(Math.abs(seed)) % 2147483645, swimmers: [],
+    callAt: never, callX: 0, callY: 0, nextPlay: 11, nextLook: 0, frame: 0, pokes: critters.map(() => never),
   }
-  swimmers.forEach((swimmer, slot) => placeSwimmer(world, slot, swimmer, false, null))
-  return world
 }
 
 /** The reef as it is now, with swimmers of its own. */
 export function copyWorld(world: World): World {
   'worklet'
-  return { ...world, pokes: [...world.pokes], swimmers: world.swimmers.map((swimmer) => swimmer && { ...swimmer }) }
+  return { ...world, pokes: [...world.pokes], swimmers: world.swimmers.map((swimmer) => ({ ...swimmer })) }
 }
 
-/** The reef carries on from how it was left: the same moment, the same part of the sea, and the same last call with its ripple. `placeSwimmer` brings back who was there. */
+/** The reef carries on from how it was left: the same moment, the same part of the sea, and the same last call with its ripple. `castWorld` brings back who was there. */
 export function resumeWorld(world: World, last: World) {
   'worklet'
   world.time = last.time
@@ -256,31 +329,36 @@ export function resumeWorld(world: World, last: World) {
   world.callAt = last.callAt
   world.callX = last.callX
   world.callY = last.callY
-  world.left = last.left + (last.width - world.width) / 2
+  world.zoom = last.zoom
+  world.zoomTo = last.zoomTo
+  world.left = last.left + (last.width - world.nearWidth * last.zoom) / 2
   world.level = last.level
+  world.lean = last.lean
   world.tourAt = Math.max(last.tourAt, last.time + 5)
   world.tourStep = last.tourStep
   world.pokes = [...last.pokes]
   settleWindow(world)
 }
 
-/** The window changed size: it still looks at the same part of the sea, and every drawing keeps its share of the window. */
-export function resizeWorld(world: World, width: number, height: number) {
+/**
+ * The window has another size up close: it still looks at the same part of the sea, from as far. Those who come along keep their
+ * share of the window, and everyone else stays where they are.
+ */
+export function resizeWorld(world: World, nearWidth: number, nearHeight: number) {
   'worklet'
-  const { left, top } = world
-  const across = width / world.width
-  const down = height / world.height
-  world.left += (world.width - width) / 2
-  world.width = width
-  world.height = height
+  const { left, top, width, height } = world
+  world.nearWidth = nearWidth
+  world.nearHeight = nearHeight
+  world.left += (width - nearWidth * world.zoom) / 2
   settleWindow(world)
+  const across = world.width / width
+  const down = world.height / height
   const acrossTo = (x: number) => world.left + (x - left) * across
   const downTo = (y: number) => world.top + (y - top) * down
   world.callX = acrossTo(world.callX)
   world.callY = downTo(world.callY)
-  for (let slot = 0; slot < world.swimmers.length; slot += 1) {
-    const swimmer = world.swimmers[slot]
-    if (!swimmer) continue
+  for (const swimmer of world.swimmers) {
+    if (!swimmer.along || !swimmer.inside) continue
     swimmer.x = acrossTo(swimmer.x)
     swimmer.targetX = acrossTo(swimmer.targetX)
     swimmer.burstX = acrossTo(swimmer.burstX)
@@ -299,57 +377,142 @@ function hangTag(swimmer: Swimmer) {
   swimmer.tagY = swimmer.y + swimmer.halfHeight * 0.3
 }
 
-/**
- * Puts a drawing in its place. The same drawing carries on from where it was: `again` when it is already in this world at the
- * same start, and `before` for the reef as it was left. Anyone else starts fresh.
- */
-export function placeSwimmer(world: World, slot: number, next: Swimmer | null, again: boolean, before: World | null) {
+/** How many drawings come along with the window: two up close, and more to fill a wide sea. */
+export function companyFor(world: Pick<World, 'zoom' | 'zoomTo' | 'nearWidth' | 'nearHeight'>) {
   'worklet'
-  const here = world.swimmers[slot]
-  const left = before ? before.swimmers[slot] : null
-  const same = !next ? null : again && here && here.who === next.who ? here
-    : next.mood === 'roam' && left && left.who === next.who ? { ...left } : null
-  if (next && same) {
-    same.motion = next.motion
-    same.facing = next.facing
-    same.halfWidth = next.halfWidth
-    same.halfHeight = next.halfHeight
-    same.shore = next.shore
-    if (!isBubbled(same)) {
-      const room = roomFor(world, same)
-      same.x = clamp(same.x, room.left, room.right)
-      same.y = clamp(same.y, room.top, room.bottom)
-      aim(world, same, same.targetX, same.targetY)
+  return Math.round(2 + 3 * ((world.zoomTo || world.zoom) - 1) / (farthestFor(world) - 1))
+}
+
+/** The home with the most open water around it, among everyone's homes so far. */
+function findHome(world: World, swimmer: Swimmer, others: readonly Swimmer[]) {
+  'worklet'
+  const middle = world.left + world.width / 2
+  let best = Infinity
+  for (let step = 0; step < 14; step += 1) {
+    const x = clamp(560 + step * 380 + (random(world) - 0.5) * 380, swimmer.shore, seaWidth - swimmer.halfWidth - 20)
+    // The nearer to where the child looks, a little better.
+    let crowd = Math.abs(x - middle) / 60000
+    for (const other of others) crowd += 1 / (1 + Math.pow((other.homeX - x) / 420, 2))
+    if (crowd >= best) continue
+    best = crowd
+    swimmer.homeX = x
+  }
+  const { top, bottom } = roomFor(world, swimmer, swimmer.homeX)
+  let open = -1
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const y = top + (bottom - top) * random(world)
+    let near = Infinity
+    for (const other of others) near = Math.min(near, Math.hypot(other.homeX - swimmer.homeX, other.homeY - y))
+    if (near <= open) continue
+    open = near
+    swimmer.homeY = y
+  }
+}
+
+function settleAt(world: World, swimmer: Swimmer, x: number, y: number) {
+  'worklet'
+  const room = roomFor(world, swimmer, x)
+  swimmer.x = clamp(x, room.left, room.right)
+  const { top, bottom } = roomFor(world, swimmer)
+  swimmer.y = clamp(y, top, bottom)
+  swimmer.targetX = swimmer.x
+  swimmer.targetY = swimmer.y
+  swimmer.burstX = swimmer.x
+  swimmer.burstY = swimmer.y
+  hangTag(swimmer)
+}
+
+/**
+ * Puts everyone in the sea. The same drawing carries on from where it was: `again` when it is already in this world at the same
+ * start, and `before` for the reef as it was left. Anyone else starts fresh: a new friend in a bubble in front of the child,
+ * the first few in the window, and the rest at home.
+ */
+export function castWorld(world: World, cast: Swimmer[], again: boolean[], before: World | null) {
+  'worklet'
+  const here = world.swimmers
+  const next: Swimmer[] = []
+  const fresh: Swimmer[] = []
+  let company = 0
+  for (let slot = 0; slot < cast.length; slot += 1) {
+    const now = cast[slot]
+    const known = (again[slot] && here.find(({ who }) => who === now.who))
+      || (now.mood === 'roam' && before && before.swimmers.find(({ who }) => who === now.who)) || null
+    if (!known) {
+      next.push(now)
+      fresh.push(now)
+      continue
     }
+    const isHere = again[slot] && here.includes(known)
+    const same = isHere ? known : { ...known }
+    // Two in the middle of a hello go on with it, if both are still here.
+    const friend = same.mood === 'visit' ? (isHere ? here : before!.swimmers)[same.friend]?.who : undefined
+    same.friend = friend === undefined ? -1 : cast.findIndex(({ who }) => who === friend)
+    same.motion = now.motion
+    same.facing = now.facing
+    same.halfWidth = now.halfWidth
+    same.halfHeight = now.halfHeight
+    same.shore = now.shore
+    // It comes back in its bubble while another one is already here: to the other side.
+    const met = !isHere && isBubbled(same) ? here.find((other) => isBubbled(other)) : undefined
+    if (met) same.seat = 1 - met.seat
+    next.push(same)
+    if (same.along) company += 1
   }
-  world.swimmers[slot] = same ?? next
-  if (!next || same) return
-  if (next.mood === 'arrive') {
-    // Everyone stays to meet the new friend.
-    world.going = 'nowhere'
-    world.slide = 0
-    world.lift = 0
-    world.tourAt = Math.max(world.tourAt, world.time + tourAfter)
+  const settled = next.filter((swimmer) => !fresh.includes(swimmer))
+  // Later than any before it, also when Reduce Motion holds the clock.
+  let newest = world.time
+  for (const { fondAt } of before ? [...next, ...before.swimmers] : next) newest = Math.max(newest, fondAt + 0.001)
+  // The newest are the last ones, and they get to be in the window.
+  for (let index = fresh.length - 1; index >= 0; index -= 1) {
+    const swimmer = fresh[index]
+    findHome(world, swimmer, settled)
+    settled.push(swimmer)
+    swimmer.seed = (settled.length % 7) * 2.4 + 1
+    swimmer.beat = settled.length * 2
+    swimmer.moodLength += swimmer.mood === 'roam' ? (settled.length % 5) * 0.8 : 0
+    swimmer.along = swimmer.mood === 'arrive' || company < companyFor(world)
+    swimmer.inside = swimmer.along
+    if (swimmer.mood === 'arrive') {
+      // Everyone stays to meet the new friend, up close.
+      swimmer.fondAt = newest
+      const taken = settled.filter((other) => other !== swimmer && isBubbled(other))
+      swimmer.seat = taken.length ? 1 - taken[taken.length - 1].seat : company % 2
+      swimmer.x = world.left + world.nearWidth / 2
+      swimmer.y = 99999
+      world.going = 'nowhere'
+      world.slide = 0
+      world.lift = 0
+      world.zoomTo = world.zoom > 1 ? 1 : 0
+      world.tourAt = Math.max(world.tourAt, world.time + tourAfter)
+    } else if (swimmer.along) {
+      const spot = company % spotX.length
+      settleAt(world, swimmer, world.left + world.width * spotX[spot], world.top + world.height * spotY[spot])
+    } else settleAt(world, swimmer, swimmer.homeX, swimmer.homeY)
+    if (swimmer.along) company += 1
   }
-  next.x += world.left
-  next.y += world.top
-  if (!isBubbled(next)) {
-    const room = roomFor(world, next)
-    next.x = clamp(next.x, room.left, room.right)
-    next.y = clamp(next.y, roomFor(world, next).top, roomFor(world, next).bottom)
+  world.swimmers = next
+  for (let slot = 0; slot < next.length; slot += 1) {
+    const swimmer = next[slot]
+    if (swimmer.mood === 'visit' && swimmer.friend < 0) become(swimmer, 'roam', 2)
+    if (swimmer.mood !== 'visit') swimmer.friend = nearestTo(world, slot)
+    if (isBubbled(swimmer)) continue
+    // One that has another size now still fits between the surface and the sand.
+    const { halfWidth, halfHeight } = swimmer
+    swimmer.x = clamp(swimmer.x, swimmer.shore, seaWidth - halfWidth)
+    swimmer.y = clamp(swimmer.y, surfaceAt + halfHeight + 18, groundUnder(swimmer.x, halfWidth) + 14 - halfHeight)
+    if (swimmer.along && !swimmer.inside) continue
+    const room = roomFor(world, swimmer)
+    if (swimmer.along) {
+      swimmer.x = clamp(swimmer.x, room.left, room.right)
+      swimmer.y = clamp(swimmer.y, room.top, room.bottom)
+    }
+    aim(world, swimmer, swimmer.targetX, swimmer.targetY)
   }
-  next.targetX = next.x
-  next.targetY = next.y
-  next.burstX = next.x
-  next.burstY = next.y
-  hangTag(next)
 }
 
 /** Two drawings that would lie on each other go to either side of the room they have. */
-function spread(world: World) {
+function spread(world: World, first: Swimmer, second: Swimmer) {
   'worklet'
-  const [first, second] = world.swimmers
-  if (!first || !second) return
   if (Math.abs(first.x - second.x) >= first.halfWidth + second.halfWidth || Math.abs(first.y - second.y) >= first.halfHeight + second.halfHeight) return
   first.x = roomFor(world, first).left
   second.x = roomFor(world, second).right
@@ -358,23 +521,102 @@ function spread(world: World) {
   second.y = clamp(second.y, there.top, there.bottom)
 }
 
-/** With Reduce Motion nobody swims after the window. Everyone is simply where the child looks. */
+/** How far the middle of the window is. */
+function fromWindow(world: World, swimmer: Swimmer) {
+  'worklet'
+  return Math.abs(swimmer.x - world.left - world.width / 2)
+}
+
+/**
+ * Sees who comes along with the window: enough drawings that it is never empty, the ones the child touched last and then the
+ * nearest. The others go back to their own part of the sea. Nobody jumps: whoever joins swims in from the side.
+ */
+export function choose(world: World) {
+  'worklet'
+  const want = Math.min(companyFor(world), world.swimmers.length)
+  let company = 0
+  for (const swimmer of world.swimmers) if (swimmer.along) company += 1
+  while (company !== want) {
+    const joins = company < want
+    let pick: Swimmer | null = null
+    for (const swimmer of world.swimmers) {
+      if (swimmer.along === joins || isBubbled(swimmer)) continue
+      if (!pick) pick = swimmer
+      else if (joins ? fromWindow(world, swimmer) < fromWindow(world, pick)
+        : swimmer.fondAt < pick.fondAt || (swimmer.fondAt === pick.fondAt && fromWindow(world, swimmer) > fromWindow(world, pick))) pick = swimmer
+    }
+    if (!pick) return
+    pick.along = joins
+    pick.inside = false
+    company += joins ? 1 : -1
+  }
+}
+
+/** Whether all of a drawing is in the window. */
+function isWhole(world: World, { x, y, halfWidth, halfHeight }: Swimmer) {
+  'worklet'
+  return x - halfWidth >= world.left && x + halfWidth <= world.left + world.width
+    && y - halfHeight >= world.top && y + halfHeight <= world.top + world.height
+}
+
+/**
+ * With Reduce Motion nobody swims after the window. Everyone is still at home, and when too few live where the child looks, the
+ * nearest are simply there. So is the one the child sent or tapped last. Nothing stops halfway: no bubble, somersault or ripple is left standing.
+ */
 export function gather(world: World) {
   'worklet'
-  for (let slot = 0; slot < world.swimmers.length; slot += 1) {
-    const swimmer = world.swimmers[slot]
-    if (!swimmer) continue
-    const x = world.left + world.width * (slot === 0 ? 0.3 : 0.7)
-    const room = roomFor(world, swimmer, x)
-    swimmer.x = clamp(x, room.left, room.right)
-    swimmer.y = clamp(world.top + world.height * (slot === 0 ? 0.4 : 0.54), room.top, room.bottom)
+  const { swimmers } = world
+  stopWindow(world)
+  world.callAt = never
+  for (let index = 0; index < world.pokes.length; index += 1) world.pokes[index] = never
+  const want = Math.min(companyFor(world), swimmers.length)
+  const isAll = swimmers.length <= want
+  let company = 0
+  let dearest: Swimmer | null = null
+  for (const swimmer of swimmers) {
+    if (swimmer.fondAt > never && (!dearest || swimmer.fondAt > dearest.fondAt)) dearest = swimmer
+    swimmer.along = false
+    swimmer.inside = false
+    if (swimmer.mood !== 'roam') become(swimmer, 'roam', 2)
+    swimmer.burstAt = never
+    swimmer.vx = 0
+    swimmer.vy = 0
+    swimmer.tilt = 0
+    swimmer.spin = 0
+    swimmer.stretch = 0
+    swimmer.stretchSpeed = 0
+    swimmer.flip = swimmer.flip < 0 ? -1 : 1
+    settleAt(world, swimmer, swimmer.homeX, swimmer.homeY)
+    // Whole in the window, or it doesn't count.
+    if (!isAll && isWhole(world, swimmer)) company += 1
   }
-  spread(world)
-  for (const swimmer of world.swimmers) {
-    if (!swimmer) continue
-    swimmer.targetX = swimmer.x
-    swimmer.targetY = swimmer.y
-    hangTag(swimmer)
+  const natives = company
+  const isMissed = dearest && !isAll && !isWhole(world, dearest)
+  while (company < want || (isMissed && dearest && !dearest.along)) {
+    let pick: Swimmer | null = isMissed && dearest && !dearest.along ? dearest : null
+    if (!pick) for (const swimmer of swimmers) {
+      if (swimmer.along || (!isAll && isWhole(world, swimmer))) continue
+      if (!pick || (!isAll && fromWindow(world, swimmer) < fromWindow(world, pick))) pick = swimmer
+    }
+    if (!pick) break
+    pick.along = true
+    pick.inside = true
+    // The spot with the most room between it and whoever is there.
+    let [best, open] = [company, -1]
+    if (!isAll) for (let spot = 0; spot < spotX.length; spot += 1) {
+      const [x, y] = [world.left + world.width * spotX[spot], world.top + world.height * spotY[spot]]
+      let near = Infinity
+      for (const other of swimmers) if (other !== pick) near = Math.min(near, Math.hypot(other.x - x, other.y - y))
+      if (near > open) [best, open] = [spot, near]
+    }
+    settleAt(world, pick, world.left + world.width * spotX[best], world.top + world.height * spotY[best])
+    company += 1
+  }
+  if (natives === 0 && company === 2) {
+    const [first, second] = swimmers.filter(({ along }) => along)
+    spread(world, first, second)
+    settleAt(world, first, first.x, first.y)
+    settleAt(world, second, second.x, second.y)
   }
 }
 
@@ -383,23 +625,32 @@ function turns(swimmer: Swimmer) {
   return swimmer.motion === 'swim' || swimmer.motion === 'paddle'
 }
 
-/** Calls everyone who is swimming to `x, y`. They stop beside it, not on it, so nobody hides what was tapped. `reach`: how big it is. */
+/**
+ * Calls the nearest drawings the child can see to `x, y`. They stop beside it, not on it, so nobody hides what was tapped.
+ * `reach`: how big it is.
+ */
 export function callOver(world: World, x: number, y: number, reach = 0) {
   'worklet'
   world.callAt = world.time
   world.callX = x
   world.callY = y
-  for (let slot = 0; slot < world.swimmers.length; slot += 1) {
-    const swimmer = world.swimmers[slot]
-    if (!swimmer || isBubbled(swimmer) || swimmer.mood === 'wake') continue
-    const other = world.swimmers[1 - slot]
-    const side = other ? (swimmer.x < other.x || (swimmer.x === other.x && slot === 0) ? -1 : 1) : swimmer.x < x ? -1 : 1
-    aim(world, swimmer, x + side * (reach + swimmer.halfWidth * 0.95), y - reach * 0.6)
+  const called = world.swimmers.filter((swimmer) => !isBubbled(swimmer) && swimmer.mood !== 'wake'
+    && (swimmer.inside || fromWindow(world, swimmer) < world.width / 2))
+    .sort((first, second) => Math.hypot(first.x - x, first.y - y) - Math.hypot(second.x - x, second.y - y)).slice(0, mostCalled)
+    .sort((first, second) => first.x - second.x)
+  for (let index = 0; index < called.length; index += 1) {
+    const swimmer = called[index]
+    // Half of them on either side, in the order they come from.
+    const middle = (called.length - 1) / 2
+    const side = index < middle ? -1 : index > middle ? 1 : swimmer.x < x ? -1 : 1
+    const rank = Math.max(0, Math.ceil(Math.abs(index - middle)) - 1)
+    const lift = rank === 0 ? 0 : (rank % 2 === 0 ? 1 : -1) * swimmer.halfHeight * 1.3
+    aim(world, swimmer, x + side * (reach + swimmer.halfWidth * (0.95 + rank * 1.3)), y - reach * 0.6 + lift)
     if (reach && Math.abs(swimmer.targetX - x) < reach * 0.6 + swimmer.halfWidth) {
       // No room on that side: look from above.
-      aim(world, swimmer, x - side * swimmer.halfWidth * 0.4, y - reach * 1.2 - swimmer.halfHeight * (other ? 1 + slot * 2 : 1))
+      aim(world, swimmer, x - side * swimmer.halfWidth * 0.4, y - reach * 1.2 - swimmer.halfHeight * (called.length > 1 ? 1 + index * 2 : 1))
     }
-    become(swimmer, 'called', calledSeconds + slot * 0.4)
+    become(swimmer, 'called', calledSeconds + index * 0.4)
   }
 }
 
@@ -413,19 +664,24 @@ export function poke(world: World, index: number) {
   world.callAt = never
 }
 
+/** Whether any of a drawing can be seen, or of its shadow on the sand below it. `reach`: how far it is painted around its middle. */
+export function isInSight(world: Pick<World, 'left' | 'top' | 'width' | 'height'>, { x, y }: Pick<Swimmer, 'x' | 'y'>, reach: number) {
+  'worklet'
+  return x >= world.left - reach && x <= world.left + world.width + reach && y <= world.top + world.height + reach
+}
+
 /** Which drawing is under a tap, the nearest one first. -1 for open water. */
 export function swimmerAt(world: World, x: number, y: number) {
   'worklet'
   let found = -1
   let nearest = Infinity
+  // A small drawing still has a child-sized target, also from afar.
+  const least = 36 * world.zoom
   for (let slot = 0; slot < world.swimmers.length; slot += 1) {
     const swimmer = world.swimmers[slot]
     // A bubble that is still growing can't be popped yet, so a tap there is for what is behind it.
-    if (!swimmer || grownBy(swimmer) < 1) continue
-    // A small drawing still has a child-sized target.
-    const across = (x - swimmer.x) / Math.max(36, swimmer.halfWidth)
-    const down = (y - swimmer.y) / Math.max(36, swimmer.halfHeight)
-    const distance = Math.max(Math.abs(across), Math.abs(down))
+    if (grownBy(swimmer) < 1) continue
+    const distance = Math.max(Math.abs(x - swimmer.x) / Math.max(least, swimmer.halfWidth), Math.abs(y - swimmer.y) / Math.max(least, swimmer.halfHeight))
     if (distance <= 1.05 && distance < nearest) {
       nearest = distance
       found = slot
@@ -438,7 +694,7 @@ export function swimmerAt(world: World, x: number, y: number) {
 export function tickle(world: World, slot: number) {
   'worklet'
   const swimmer = world.swimmers[slot]
-  if (!swimmer || swimmer.mood === 'held' || swimmer.mood === 'wake') return
+  if (!swimmer || swimmer.mood === 'wake') return
   if (swimmer.mood === 'arrive') {
     // Not before the child can see it.
     if (grownBy(swimmer) === 1 && swimmer.y < world.top + world.height * 0.8) pop(world, swimmer)
@@ -446,6 +702,12 @@ export function tickle(world: World, slot: number) {
   }
   burst(world, swimmer)
   swimmer.stretchSpeed = -7
+  // The child likes this one, so it comes along from now on.
+  swimmer.fondAt = world.time
+  if (!swimmer.along) {
+    swimmer.along = true
+    swimmer.inside = false
+  }
   const turning = roomFor(world, { ...swimmer, spin: 1 })
   const canTurn = swimmer.x >= turning.left && swimmer.x <= turning.right && swimmer.y >= turning.top && swimmer.y <= turning.bottom
   if (random(world) < 0.5 && canTurn) {
@@ -463,41 +725,39 @@ function nextMood(world: World, swimmer: Swimmer, slot: number) {
   'worklet'
   if (swimmer.mood === 'arrive') return pop(world, swimmer)
   if (swimmer.mood === 'wake') {
-    const friend = world.swimmers[1 - slot]
-    if (friend && !isBubbled(friend)) return visit(world)
-    return wander(world, swimmer, slot)
+    // The nearest one comes over to say hello.
+    const near = nearestTo(world, slot)
+    const friend = near < 0 ? null : world.swimmers[near]
+    if (friend && !isBubbled(friend) && friend.mood !== 'wake' && Math.abs(friend.x - swimmer.x) < world.width) {
+      world.nextPlay = world.time + 15 + random(world) * 9
+      return visit(friend, swimmer, near, slot)
+    }
+    return wander(world, swimmer)
   }
   if (swimmer.mood === 'visit') burst(world, swimmer)
   if (swimmer.mood === 'roam' && random(world) < 0.3) return become(swimmer, 'rest', 1 + random(world) * 1.4)
-  wander(world, swimmer, slot)
+  wander(world, swimmer)
 }
 
 function stepSwimmer(world: World, slot: number, dt: number) {
   'worklet'
   const swimmer = world.swimmers[slot]
-  if (!swimmer) return
   const { time, width, height } = world
-  const cruise = Math.max(34, width * 0.125)
+  const cruise = cruiseIn(world)
   swimmer.moodFor += dt
 
   if (isBubbled(swimmer)) {
-    const sway = Math.sin(time * 1.5 + slot) * 9
-    let middleX = world.left + (swimmer.mood === 'held' ? width / 2 : width * (slot === 0 ? 0.36 : 0.66))
-    let middleY = world.top + height * (swimmer.mood === 'held' ? 0.5 : 0.46)
-    let start = middleY
-    let lowest = Infinity
-    if (swimmer.mood === 'arrive') {
-      const room = roomFor(world, swimmer, middleX)
-      // It sways a little, and still pops inside the room.
-      middleX = clamp(middleX, room.left + 10, room.right - 10)
-      const radius = bubbleRadius(swimmer)
-      const here = roomFor(world, swimmer, middleX + sway)
-      middleY = clamp(middleY, here.top + 5, Math.min(here.bottom - 5, bubbleRest(middleX + sway, radius)))
-      // Out of the sand, or from below when the window doesn't show the sand. It rests on the sand until it rises, and never shows through it.
-      start = Math.min(groundAt(middleX + sway), world.top + height + radius)
-      lowest = Math.max(here.top + 5, bubbleRest(middleX + sway, radius * grownBy(swimmer)) + 4)
-    }
-    const rise = swimmer.mood === 'held' ? 1 : 1 - Math.pow(1 - clamp(swimmer.moodFor / 1.7, 0, 1), 3)
+    const sway = Math.sin(time * 1.5 + swimmer.seat) * 9
+    // It sways a little, and still pops inside the room.
+    const room = roomFor(world, swimmer, world.left + width * (swimmer.seat === 0 ? 0.36 : 0.66))
+    const middleX = clamp(world.left + width * (swimmer.seat === 0 ? 0.36 : 0.66), room.left + 10, room.right - 10)
+    const radius = bubbleRadius(swimmer)
+    const here = roomFor(world, swimmer, middleX + sway)
+    const middleY = clamp(world.top + height * 0.46, here.top + 5, Math.min(here.bottom - 5, bubbleRest(middleX + sway, radius)))
+    // Out of the sand, or from below when the window doesn't show the sand. It rests on the sand until it rises, and never shows through it.
+    const start = Math.min(groundAt(middleX + sway), world.top + height + radius)
+    const lowest = Math.max(here.top + 5, bubbleRest(middleX + sway, radius * grownBy(swimmer)) + 4)
+    const rise = 1 - Math.pow(1 - clamp(swimmer.moodFor / 1.7, 0, 1), 3)
     swimmer.x = middleX + sway
     swimmer.y = Math.min(middleY + (1 - rise) * (start - middleY) + Math.sin(time * 2.1) * 4, lowest)
     swimmer.vx = 0
@@ -511,14 +771,14 @@ function stepSwimmer(world: World, slot: number, dt: number) {
     return
   }
 
+  const other = swimmer.friend < 0 ? null : world.swimmers[swimmer.friend]
   let speed = 0
   let look = 0
   const dx = swimmer.targetX - swimmer.x
   const dy = swimmer.targetY - swimmer.y
   if (swimmer.mood === 'visit') {
-    const other = world.swimmers[1 - slot]
     if (other) {
-      if (slot === 0) {
+      if (swimmer.goes) {
         const side = swimmer.x < other.x ? -1 : 1
         aim(world, swimmer, other.x + side * (other.halfWidth + swimmer.halfWidth) * 0.86, other.y)
         speed = cruise * 2
@@ -526,45 +786,49 @@ function stepSwimmer(world: World, slot: number, dt: number) {
       look = other.x > swimmer.x ? 1 : -1
       // A nod each, one after the other.
       if (Math.abs(other.x - swimmer.x) < (other.halfWidth + swimmer.halfWidth) * 1.15) {
-        swimmer.stretchSpeed += Math.sin(time * 7 + slot * Math.PI) * 16 * dt
+        swimmer.stretchSpeed += Math.sin(time * 7 + (swimmer.goes ? 0 : Math.PI)) * 16 * dt
       }
     }
   } else if (swimmer.mood === 'roam') {
     // Kick and glide, instead of one steady speed.
     speed = cruise * (0.6 + 0.75 * Math.max(0, Math.sin(time * 1.25 + swimmer.seed)))
   } else if (swimmer.mood === 'called') {
-    speed = cruise * 2.1
+    // From afar a call reaches further.
+    speed = cruise * 2.1 * Math.sqrt(world.zoom)
     if (Math.hypot(dx, dy) < 26) look = world.callX > swimmer.x ? 1 : -1
   } else if (swimmer.mood === 'dart') {
     speed = cruise * 4.2 * Math.max(0.2, 1 - swimmer.moodFor / swimmer.moodLength)
   }
 
-  // The window moved on: the drawings swim after it, faster the further behind they are.
+  // The window moved on: those who come along swim after it, faster the further behind they are. Anyone else swims home in peace.
   const before = roomFor(world, swimmer)
   const behind = Math.max(before.left - swimmer.x, swimmer.x - before.right, before.top - swimmer.y, swimmer.y - before.bottom)
+  if (swimmer.along && behind <= 0.5) swimmer.inside = true
   if (behind > 0.5) {
     if (swimmer.mood !== 'roam' && swimmer.mood !== 'visit') become(swimmer, 'roam', 4)
     look = 0
-    aim(world, swimmer, clamp(swimmer.x, before.left + (before.right - before.left) * 0.35, before.right - (before.right - before.left) * 0.35), swimmer.y)
-    speed = cruise * 1.1 + behind * 3.4
+    // Each has its own way in, so they don't all end up in the middle.
+    const inward = (0.2 + 0.6 * ((swimmer.seed * 0.618) % 1)) * (before.right - before.left)
+    aim(world, swimmer, swimmer.x < before.left ? before.left + inward : swimmer.x > before.right ? before.right - inward : swimmer.x, swimmer.y)
+    speed = cruise * 1.1 + (swimmer.inside ? behind * 3.4 : swimmer.along ? Math.min(behind * 2.2, 5200) : 0)
   }
 
   const distance = Math.hypot(swimmer.targetX - swimmer.x, swimmer.targetY - swimmer.y)
   const arriving = Math.min(1, distance / (cruise * 0.7))
   const wantX = distance > 1 ? (swimmer.targetX - swimmer.x) / distance * speed * arriving : 0
   const wantY = distance > 1 ? (swimmer.targetY - swimmer.y) / distance * speed * arriving : 0
-  const grip = swimmer.mood === 'dart' || behind > 60 ? 7 : 2.2
+  const grip = swimmer.mood === 'dart' || (swimmer.along && behind > 60) ? 7 : 2.2
   swimmer.vx = ease(swimmer.vx, wantX, grip, dt)
   swimmer.vy = ease(swimmer.vy, wantY, grip, dt)
 
   // Friends give each other, and a bubble coming in, room. Not when saying hello.
-  const other = world.swimmers[1 - slot]
   if (other && swimmer.mood !== 'visit' && swimmer.mood !== 'dart') {
     const apartX = swimmer.x - other.x
     const apartY = swimmer.y - other.y
-    const overlap = 1 - Math.max(Math.abs(apartX) / (swimmer.halfWidth + other.halfWidth), Math.abs(apartY) / (swimmer.halfHeight + other.halfHeight))
+    // Before they touch, so a crowd spreads out.
+    const overlap = 1.4 - Math.max(Math.abs(apartX) / (swimmer.halfWidth + other.halfWidth), Math.abs(apartY) / (swimmer.halfHeight + other.halfHeight))
     if (overlap > 0) {
-      swimmer.vy += (apartY > 0 || (apartY === 0 && slot === 1) ? 1 : -1) * overlap * cruise * 9 * dt
+      swimmer.vy += (apartY > 0 || (apartY === 0 && slot > swimmer.friend) ? 1 : -1) * overlap * cruise * 9 * dt
       swimmer.vx += (apartX > 0 ? 1 : -1) * overlap * cruise * 4 * dt
     }
   }
@@ -575,12 +839,13 @@ function stepSwimmer(world: World, slot: number, dt: number) {
     const [sideX, sideY] = [Math.min(halfWidth + 6, width / 2) - slackX, Math.min(halfHeight + 10, height / 2) - slackY]
     const swumX = clamp(swimmer.x + swimmer.vx * dt, swimmer.shore, seaWidth - halfWidth)
     // Held to the window, not to its room: that can end far away all at once, where the window sinks past a shelf.
-    const x = clamp(swumX, world.left + sideX, world.left + width - sideX)
+    const x = swimmer.inside ? clamp(swumX, world.left + sideX, world.left + width - sideX) : swumX
     // Swept along, it swims that way.
     if (x !== swumX && dt > 0) swimmer.vx = clamp((x - swimmer.x) / dt, -cruise * 4, cruise * 4)
     swimmer.x = x
     const reachUp = surfaceAt + halfHeight + 18
-    const y = clamp(swimmer.y + swimmer.vy * dt, world.top + sideY, world.top + height - sideY)
+    const swumY = swimmer.y + swimmer.vy * dt
+    const y = swimmer.inside ? clamp(swumY, world.top + sideY, world.top + height - sideY) : swumY
     swimmer.y = clamp(y, reachUp, Math.max(reachUp, groundUnder(x, halfWidth) + 14 - halfHeight))
   } else {
     swimmer.x = clamp(swimmer.x + swimmer.vx * dt, before.left, before.right)
@@ -590,7 +855,11 @@ function stepSwimmer(world: World, slot: number, dt: number) {
 
   const pace = Math.min(2.4, Math.hypot(swimmer.vx, swimmer.vy) / cruise)
   if (look !== 0) swimmer.heading = look
-  else if (Math.abs(swimmer.vx) > cruise * 0.16) swimmer.heading = swimmer.vx > 0 ? 1 : -1
+  else {
+    // It faces where it wants to go, so a nudge from a friend never turns it around. Swept along, it faces that way.
+    const toward = behind > 0.5 ? swimmer.vx : wantX
+    if (Math.abs(toward) > cruise * 0.16) swimmer.heading = toward > 0 ? 1 : -1
+  }
   swimmer.flip = turns(swimmer) ? ease(swimmer.flip, swimmer.heading * swimmer.facing, 6.5, dt) : 1
 
   const climb = Math.atan2(swimmer.vy, Math.abs(swimmer.vx) + cruise * 0.35)
@@ -619,8 +888,21 @@ export function stepWorld(world: World, elapsed: number) {
   // Coming back from a pause is one short step, not a jump.
   const dt = clamp(elapsed, 0, 1 / 20)
   world.time += dt
+  world.frame += 1
   stepWindow(world, world.time, dt)
-  const [first, second] = world.swimmers
-  if (first && second && world.time > world.nextPlay && first.mood === 'roam' && second.mood === 'roam') visit(world)
-  for (let slot = 0; slot < world.swimmers.length; slot += 1) stepSwimmer(world, slot, dt)
+  if (world.time >= world.nextLook) {
+    choose(world)
+    world.nextLook = world.time + 0.4
+  }
+  if (world.time > world.nextPlay && world.swimmers.length > 1) play(world)
+  for (let slot = 0; slot < world.swimmers.length; slot += 1) {
+    const swimmer = world.swimmers[slot]
+    // Looking for the nearest friend takes longer the more there are, so they take turns.
+    if (swimmer.mood !== 'visit' && (world.frame + slot) % 10 === 0) swimmer.friend = nearestTo(world, slot)
+    swimmer.owed += dt
+    const isSeen = swimmer.along || fromWindow(world, swimmer) < world.width / 2 + swimmer.halfWidth + 160
+    if (!isSeen && (world.frame + slot) % 4 !== 0) continue
+    stepSwimmer(world, slot, Math.min(swimmer.owed, 0.1))
+    swimmer.owed = 0
+  }
 }

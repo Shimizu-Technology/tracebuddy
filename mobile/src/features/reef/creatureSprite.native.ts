@@ -26,7 +26,7 @@ type DrawMarks = (canvas: SkCanvas) => void
 const page = 1000
 const longestSide = 720
 /** Room to bend, as a share of the longest side. */
-const room = 0.16
+export const room = 0.16
 
 function withSurface<T>(width: number, height: number, draw: (canvas: SkCanvas, snapshot: () => SkImage) => T): T {
   const surface = Skia.Surface.Make(width, height)
@@ -120,12 +120,12 @@ function cutPaper(drawMarks: DrawMarks, picture?: { lines: Uint8Array; drawByHan
   return cut(readAlpha(drawMarks, pageGrid)) ?? cut(readFaintAlpha(drawMarks))
 }
 
-function makeSprite(drawMarks: DrawMarks, body: PaperBody): CreatureSprite {
+function makeSprite(drawMarks: DrawMarks, body: PaperBody, longest = longestSide): CreatureSprite {
   const unit = page / pageGrid
   const [left, top] = [body.left * unit, body.top * unit]
   const [width, height] = [(body.right - body.left) * unit, (body.bottom - body.top) * unit]
   const margin = Math.max(width, height) * room
-  const scale = longestSide / (Math.max(width, height) + 2 * margin)
+  const scale = longest / (Math.max(width, height) + 2 * margin)
   const [outerWidth, outerHeight] = [width + 2 * margin, height + 2 * margin]
   const image = withSurface(Math.ceil(outerWidth * scale), Math.ceil(outerHeight * scale), (canvas, snapshot) => {
     canvas.scale(scale, scale)
@@ -171,9 +171,9 @@ function readShape(guideSvg: string | undefined) {
 
 /**
  * A saved drawing's own marks and shapes, on paper cut to what the child drew. The picture under it is never drawn (#261). It
- * only holds loose colors together, and lends an eye to a drawing without one.
+ * only holds loose colors together, and lends an eye to a drawing without one. `longest`: the picture's longest side in pixels.
  */
-export function drawingSprite({ document: { strokes, stickers }, guideSvg, pictureId }: Pick<ReefAppearance, 'document' | 'guideSvg' | 'pictureId'>) {
+export function drawingSprite({ document: { strokes, stickers }, guideSvg, pictureId }: Pick<ReefAppearance, 'document' | 'guideSvg' | 'pictureId'>, longest = longestSide) {
   const drawStickers: DrawMarks = (canvas) => {
     for (const { svg, x, y, width, height, opacity, rotation } of stickers) {
       const shape = Skia.SVG.MakeFromString(svg)
@@ -249,7 +249,7 @@ export function drawingSprite({ document: { strokes, stickers }, guideSvg, pictu
       paint.setColorFilter(Skia.ColorFilter.MakeBlend(Skia.Color(theme.colors.ink), BlendMode.SrcIn))
       canvas.drawImageRectOptions(eyes, Skia.XYWHRect(0, 0, pictureGrid, pictureGrid), Skia.XYWHRect(0, 0, page, page),
         FilterMode.Linear, MipmapMode.None, paint)
-    }, body)
+    }, body, longest)
   } finally {
     for (const one of made) one.dispose()
   }

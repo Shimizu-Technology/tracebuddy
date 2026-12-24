@@ -1,6 +1,5 @@
 import { Circle, FilterMode, Group, ImageShader, MipmapMode, Path, Picture, RadialGradient, Rect, Shader, Skia, vec } from '@shopify/react-native-skia'
 import type { SkPicture } from '@shopify/react-native-skia'
-import { useMemo } from 'react'
 import { useDerivedValue } from 'react-native-reanimated'
 import type { SharedValue } from 'react-native-reanimated'
 
@@ -10,14 +9,14 @@ import type { CreatureSprite } from './creatureSprite.native'
 import { turtleArt } from './ReefIllustration'
 import type { World } from './reefLife'
 import { bendShader, sandShader } from './reefShaders'
-import { critterAt, critters, groundAt, sandBelow, seaWidth, surfaceAt } from './reefWorld'
-import { artHeight, movers, placePictures } from './seaArt'
+import { critterAt, critters, groundAt, seaWidth, surfaceAt } from './reefWorld'
+import { artHeight, movers, placePictures, skyHeight, skyPicture } from './seaArt'
 import { useScenePath } from './useScenePath.native'
 
 /** Everything in the sea that isn't a child's drawing. All of it is in sea units, and it all moves with `world.time` alone, so it stops when that does. */
 const bending = Skia.RuntimeEffect.Make(bendShader)!
 const sandy = Skia.RuntimeEffect.Make(sandShader)!
-const smooth = { filter: FilterMode.Linear, mipmap: MipmapMode.None }
+const smooth = { filter: FilterMode.Linear, mipmap: MipmapMode.Linear }
 const away = [{ translateX: -99999 }]
 const { ink } = theme.colors
 type InWorld = { world: SharedValue<World> }
@@ -49,12 +48,13 @@ function pieceOf(art: string) {
 const scenery = once(() => placePictures.map(({ left, width, behind, front }) => ({
   behind: pictureOf(behind, width, artHeight, left), front: pictureOf(front, width, artHeight, left),
 })))
+const sky = once(() => pictureOf(skyPicture, seaWidth, skyHeight + surfaceAt, 0, -skyHeight))
 const ground = once(() => {
   const shape = (down: number) => {
     const path = Skia.PathBuilder.Make()
-    path.moveTo(-40, artHeight + 200)
+    path.moveTo(-40, artHeight + 1400)
     for (let x = -40; x <= seaWidth + 40; x += 20) path.lineTo(x, groundAt(x) + down + (down ? Math.sin(x * 0.011) * 16 : 0))
-    path.lineTo(seaWidth + 40, artHeight + 200)
+    path.lineTo(seaWidth + 40, artHeight + 1400)
     path.close()
     return path.detach()
   }
@@ -62,7 +62,13 @@ const ground = once(() => {
 })
 
 export function SceneryBehind() {
-  return scenery()?.map(({ behind }, index) => behind && <Picture key={index} picture={behind} />)
+  const above = sky()
+  return (
+    <>
+      {above && <Picture picture={above} />}
+      {scenery()?.map(({ behind }, index) => behind && <Picture key={index} picture={behind} />)}
+    </>
+  )
 }
 
 export function Sand({ world }: InWorld) {
@@ -77,41 +83,50 @@ export function Sand({ world }: InWorld) {
   )
 }
 
-/** Hills far away in the blue. They pass more slowly than the sea in front of them. */
-export function FarSea({ world, unit, width, height }: InWorld & { unit: number; width: number; height: number }) {
-  const hills = useMemo(() => [0.32, 0.6].map((pace, layer) => {
-    const path = Skia.PathBuilder.Make()
-    const end = seaWidth * pace + width
-    path.moveTo(-40, 4000)
-    for (let x = -40; x <= end; x += 18) {
-      // Where the ground is when this hill is in the middle of the window.
-      const under = groundAt((x - width / 2) / pace + width / 2)
-      const rise = layer === 0 ? 250 + 70 * Math.sin(x * 0.0052 + 1) + 34 * Math.sin(x * 0.0171) : 118 + 60 * Math.sin(x * 0.0063 + 4) + 26 * Math.sin(x * 0.0222 + 1)
-      const y = height - sandBelow + pace * Math.max(0, under + sandBelow - height) - rise
-      path.lineTo(x, Math.max(y, surfaceAt + 150))
-    }
-    path.lineTo(end, 4000)
-    path.close()
-    return path.detach()
-  }), [height, width])
+/** How fast the far hills and the nearer ones pass. */
+const hillPaces = [0.32, 0.6]
+/** Hills far away in the blue. They pass more slowly than the sea in front of them, and stand on the same ground. */
+const hills = once(() => hillPaces.map((pace, layer) => {
+  const path = Skia.PathBuilder.Make()
+  // Wide enough for the widest window at either end of the sea.
+  const [start, end] = [-2400, seaWidth * pace + 2400]
+  path.moveTo(start, 6000)
+  for (let x = start; x <= end; x += 18) {
+    const rise = layer === 0 ? 250 + 70 * Math.sin(x * 0.0052 + 1) + 34 * Math.sin(x * 0.0171) : 118 + 60 * Math.sin(x * 0.0063 + 4) + 26 * Math.sin(x * 0.0222 + 1)
+    path.lineTo(x, Math.max(groundAt(x / pace) - rise, surfaceAt + 150))
+  }
+  path.lineTo(end, 6000)
+  path.close()
+  return path.detach()
+}))
+
+/** A layer that moves at `pace`: the middle of the window is over the same ground in every layer. */
+function layerAt({ left, top, width, floor }: World, pace: number, unit: number) {
+  'worklet'
+  return [{ scale: unit }, { translateX: width / 2 - (left + width / 2) * pace }, { translateY: -floor - (top - floor) * pace }]
+}
+
+/** `across`: the window's width on the screen. */
+export function FarSea({ world, across }: InWorld & { across: number }) {
   const far = useDerivedValue(() => {
-    const { left, top } = world.get()
-    return [{ scale: unit }, { translateX: -left * 0.32 }, { translateY: -top * 0.32 }]
+    const now = world.get()
+    return layerAt(now, hillPaces[0], across / now.width)
   })
   const near = useDerivedValue(() => {
-    const { left, top } = world.get()
-    return [{ scale: unit }, { translateX: -left * 0.6 }, { translateY: -top * 0.6 }]
+    const now = world.get()
+    return layerAt(now, hillPaces[1], across / now.width)
   })
   const whale = useDerivedValue(() => {
     // Now and then a whale goes by, out where the sea is deep.
     const { time } = world.get()
     return { x: 3600 - (time * 26 + 500) % 3300, y: 560 + 40 * Math.sin(time * 0.3), flip: -1, tilt: 0.05 * Math.sin(time * 0.3 + 1), size: 1, beat: time * 1.5 }
   })
+  const shapes = hills()
   return (
     <>
-      <Group transform={far}><Path path={hills[0]} color="#17608C" opacity={0.2} /></Group>
+      {shapes && <Group transform={far}><Path path={shapes[0]} color="#17608C" opacity={0.2} /></Group>}
       <Group transform={near} opacity={0.5}><Bending sprite={art.whale()} width={430} pose={whale} along /></Group>
-      <Group transform={near}><Path path={hills[1]} color="#134F7C" opacity={0.27} /></Group>
+      {shapes && <Group transform={near}><Path path={shapes[1]} color="#134F7C" opacity={0.27} /></Group>}
     </>
   )
 }

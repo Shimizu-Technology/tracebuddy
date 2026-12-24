@@ -9,12 +9,17 @@ import { pageGrid, paperBody, paperBorder } from '../mobile/src/features/reef/pa
 import { missingSolids, pictureGrid, pictureShape } from '../mobile/src/features/reef/pictureShape.ts'
 import { creatureFor, hasFace } from '../mobile/src/features/reef/reefCreature.ts'
 import type { Creature } from '../mobile/src/features/reef/reefCreature.ts'
-import { arriveSeconds, callOver, bubbleRadius, copyWorld, createSwimmer, createWorld, gather, grownBy, isBubbled, placeSwimmer, resizeWorld, poke, resumeWorld, roomFor, shapeOf, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
+import { arriveSeconds, callOver, bubbleRadius, castWorld, companyFor, copyWorld, createSwimmer, createWorld, gather, grownBy, isBubbled, isInSight, resizeWorld, poke, resumeWorld, roomFor, shapeOf, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
 import type { Mood, Start, World } from '../mobile/src/features/reef/reefLife.ts'
+import { forgetGone, readyToSwim } from '../mobile/src/features/reef/cutOuts.ts'
 import { coveringFill, reefLayout, withoutCovered } from '../mobile/src/features/reef/reefModel.ts'
-import { critterAt, critters, critterUnder, dragWindow, goToward, groundAt, headedFor, holdWindow, jumpToward, placeIn, places, releaseWindow, seaScale, seaWidth, surfaceAt, tourAfter } from '../mobile/src/features/reef/reefWorld.ts'
-import { artHeight, movers, placePictures } from '../mobile/src/features/reef/seaArt.ts'
+import { pixelsFor } from '../mobile/src/features/reef/reefResident.ts'
+import { critterAt, critters, critterUnder, dragWindow, farthestFor, goToward, groundAt, headedFor, holdWindow, isFar, jumpToward, lookFrom, pinchWindow, placeIn, places, placeToward, releaseWindow, zoomWindow, seaScale, seaWidth, surfaceAt, tourAfter } from '../mobile/src/features/reef/reefWorld.ts'
+import { artHeight, movers, placePictures, skyPicture } from '../mobile/src/features/reef/seaArt.ts'
 import { bendShader, sandShader, waterShader } from '../mobile/src/features/reef/reefShaders.ts'
+import type * as ReefCast from '../mobile/src/features/reef/useReefCast.native'
+import type { ReefResident } from '../mobile/src/features/reef/reefResident.ts'
+import { createFakeTimers, createHookRuntime, loadHookModule } from './paper-hook-harness.ts'
 
 const title = (text: string) => console.log('✓ ' + text)
 const fish = creatureFor('tb2-simple-fish')
@@ -22,7 +27,8 @@ const drawing = creatureFor(undefined)
 const size = { width: 200, height: 130 }
 
 function reef(cast: [Creature, Start][], { width = 712, height = 640, seed = 7, body = size } = {}) {
-  const world = createWorld(width, height, [0, 1].map((slot) => cast[slot] ? createSwimmer(`friend-${slot}`, cast[slot][0], body, slot, { width, height }, cast[slot][1]) : null), seed)
+  const world = createWorld(width, height, seed)
+  castWorld(world, cast.map(([creature, start], slot) => createSwimmer(`friend-${slot}`, creature, body, start)), cast.map(() => false), null)
   // The window stays where it is. Section 11 moves it.
   world.tourAt = Infinity
   return world
@@ -120,6 +126,7 @@ title('A fish crosses the reef, turns to face where it is going and keeps clear 
   const world = reef([[fish, 'roam'], [drawing, 'arrive']])
   const second = world.swimmers[1]!
   assert.ok(second.y - second.halfHeight >= world.top + world.height, 'a new friend starts out of sight')
+  assert.ok(grownBy(second) < 0.01)
   const moods = new Set<Mood>()
   run(world, arriveSeconds - 0.1)
   assert.ok(isBubbled(second) && second.y < world.top + world.height * 0.7, 'it rises in its bubble')
@@ -148,12 +155,6 @@ title('A fish crosses the reef, turns to face where it is going and keeps clear 
   run(impatient, 1.2)
   tickle(impatient, 0)
   assert.ok(!isBubbled(impatient.swimmers[0]!), 'a tap pops a bubble early')
-
-  const preview = reef([[fish, 'held']])
-  run(preview, 60)
-  tickle(preview, 0)
-  callOver(preview, preview.left + 10, preview.top + 10)
-  assert.ok(isBubbled(preview.swimmers[0]!), 'the preview waits in its bubble until the child sends it')
 }
 title('A drawing arrives in a bubble that pops, and the first swimmer comes over to say hello')
 
@@ -227,34 +228,41 @@ title('Motion keeps its pace at any frame rate and picks up gently after a pause
 
 // 7. The reef reloads after every send, and windows change size.
 {
-  const place = (world: World, slot: number, who: string, start: Start, again: boolean, before: World | null) =>
-    placeSwimmer(world, slot, createSwimmer(who, fish, size, slot, world, start), again, before)
+  const cast = (world: World, who: [string, Start][], again: string[], before: World | null) =>
+    castWorld(world, who.map(([name, start]) => createSwimmer(name, fish, size, start)), who.map(([name]) => again.includes(name)), before)
   const before = reef([[fish, 'roam']])
   run(before, 21)
-  const { x, y, vx, flip, mood } = before.swimmers[0]!
+  const { x, y, vx, flip, mood } = before.swimmers[0]
   const after = reef([])
   after.time = before.time
-  place(after, 0, 'friend-0', 'roam', false, before)
-  place(after, 1, 'friend-1', 'arrive', false, before)
+  cast(after, [['friend-0', 'roam'], ['friend-1', 'arrive']], [], before)
   const [first, second] = after.swimmers
-  assert.deepEqual({ x: first!.x, y: first!.y, vx: first!.vx, flip: first!.flip, mood: first!.mood }, { x, y, vx, flip, mood }, 'a friend joining never restarts the first swimmer')
-  assert.ok(isBubbled(second!), 'and the friend still arrives')
+  assert.deepEqual({ x: first.x, y: first.y, vx: first.vx, flip: first.flip, mood: first.mood }, { x, y, vx, flip, mood }, 'a friend joining never restarts the first swimmer')
+  assert.ok(isBubbled(second), 'and the friend still arrives')
   const meeting = reef([])
   resumeWorld(meeting, { ...before, tourAt: before.time - 1 })
-  place(meeting, 0, 'friend-0', 'arrive', false, null)
+  cast(meeting, [['friend-0', 'arrive']], [], null)
   const stayed = meeting.left
   run(meeting, tourAfter - 1)
   assert.equal(meeting.left, stayed, 'and the window stays to watch')
   run(after, 1)
-  const rising = second!.y
-  place(after, 1, 'friend-1', 'arrive', true, before)
-  assert.equal(after.swimmers[1]!.y, rising, 'an arrival is not started over')
-  place(after, 0, 'someone-else', 'roam', true, before)
-  assert.notEqual(after.swimmers[0], first, 'a different drawing starts fresh')
-  place(after, 0, 'friend-0', 'arrive', false, before)
-  assert.ok(isBubbled(after.swimmers[0]!), 'a drawing sent in again arrives again')
-  placeSwimmer(after, 0, null, true, before)
-  assert.equal(after.swimmers[0], null, 'and an empty place is empty')
+  const rising = second.y
+  cast(after, [['friend-0', 'roam'], ['friend-1', 'arrive']], ['friend-0', 'friend-1'], before)
+  assert.equal(after.swimmers[1].y, rising, 'an arrival is not started over')
+  cast(after, [['friend-1', 'arrive'], ['someone-else', 'roam']], ['friend-1'], before)
+  assert.deepEqual([after.swimmers[0], after.swimmers[1].who], [second, 'someone-else'], 'whoever leaves the list leaves the water, and nobody else notices')
+  cast(after, [['friend-1', 'roam'], ['friend-0', 'arrive']], [], before)
+  assert.ok(isBubbled(after.swimmers[1]), 'a drawing sent in again arrives again')
+  cast(after, [], [], before)
+  assert.equal(after.swimmers.length, 0, 'and an empty reef is empty')
+
+  // Two in the middle of a hello go on with it when a third joins, wherever they are in the list.
+  const hello = reef([[fish, 'roam'], [fish, 'roam']])
+  for (let step = 0; step < 900 && hello.swimmers[0].mood !== 'visit'; step += 1) run(hello, 0.1)
+  cast(hello, [['new', 'roam'], ['friend-0', 'roam'], ['friend-1', 'roam']], ['friend-0', 'friend-1'], null)
+  assert.deepEqual(hello.swimmers.slice(1).map((swimmer) => [swimmer.mood, hello.swimmers[swimmer.friend].who]), [['visit', 'friend-1'], ['visit', 'friend-0']])
+  cast(hello, [['friend-0', 'roam']], ['friend-0'], null)
+  assert.equal(hello.swimmers[0].mood, 'roam', 'and nobody says hello to someone who left')
 
   // Coming back in the middle of a call, everyone still faces the tap, and its ripple plays out.
   callOver(before, 700, 100)
@@ -266,7 +274,7 @@ title('Motion keeps its pace at any frame rate and picks up gently after a pause
   const left = copyWorld(before)
   assert.notEqual(left.swimmers[0], before.swimmers[0])
   const next = reef([])
-  place(next, 0, 'friend-0', 'roam', false, left)
+  cast(next, [['friend-0', 'roam']], [], left)
   const share = (next.swimmers[0]!.x - next.left) / next.width
   resizeWorld(next, 1000, 500)
   resizeWorld(left, 1000, 500)
@@ -278,7 +286,7 @@ title('Motion keeps its pace at any frame rate and picks up gently after a pause
     const share = (world.swimmers[0]!.targetX - world.left) / world.width
     resizeWorld(world, width, height)
     assert.ok(Math.abs((world.swimmers[0]!.targetX - world.left) / width - share) < 0.001, 'a resize keeps each share of the scene')
-    for (const slot of [0, 1]) place(world, slot, `friend-${slot}`, 'roam', true, null)
+    cast(world, [['friend-0', 'roam'], ['friend-1', 'roam']], ['friend-0', 'friend-1'], null)
     for (const swimmer of world.swimmers) {
       const room = roomFor(world, swimmer!)
       assert.ok(swimmer!.x >= room.left && swimmer!.x <= room.right && swimmer!.y >= room.top && swimmer!.y <= room.bottom, 'nobody is left outside a smaller window, even before the next frame')
@@ -545,9 +553,95 @@ const scene = readFileSync(new URL('../mobile/src/features/reef/LivingReef.nativ
 assert.doesNotMatch(scene, /usePathValue\(|onPressIn/, 'a path that listens to itself never pauses, and a scroll is not a tap')
 // A derived value only follows the shared values it names itself. One that reads them inside a helper draws once and stops.
 const life = readFileSync(new URL('../mobile/src/features/reef/SeaLife.native.tsx', import.meta.url), 'utf8')
-const derived = [scene, life].flatMap((source) => source.split('useDerivedValue(() => ').slice(1))
-assert.ok(derived.length > 30)
+const swimmers = readFileSync(new URL('../mobile/src/features/reef/Swimmers.native.tsx', import.meta.url), 'utf8')
+const derived = [scene, life, swimmers].flatMap((source) => source.split('useDerivedValue(() => ').slice(1))
+assert.ok(derived.length > 20, `${derived.length} derived values`)
 for (const body of derived) assert.match(body.split(/\n {2}\}\)|\n {2}const /)[0], /\b(world|pose)\.get\(\)/, body.slice(0, 80))
+// The controls reach the sea, and every drawing in sight is painted, whether it lives there or comes along.
+const screen = readFileSync(new URL('../mobile/src/features/reef/ReefScreen.tsx', import.meta.url), 'utf8')
+const castSource = readFileSync(new URL('../mobile/src/features/reef/useReefCast.native.ts', import.meta.url), 'utf8')
+assert.match(screen, /onPress=\{\(\) => setZoom\(\{ far: !look\.far \}\)\}/, 'the glass asks for the other view')
+assert.match(screen, /go=\{go\} zoom=\{zoom\}/, 'and the sea hears it')
+assert.match(scene, /const \{ far \} = zoom\n[^}]*?lookFrom\(reef, reef\.time, far, reduceMotion\)/, 'and goes there')
+assert.match(scene, /Gesture\.Pinch\(\)\.enabled\(!onPage\)/, 'two fingers work on the reef')
+assert.match(scene, /pinchWindow\(reef, zoomTo, focalX \/ across, focalY \/ down\)/, 'around the spot between them')
+assert.match(scene, /Gesture\.Simultaneous\(look, pinch, touch\)/)
+assert.deepEqual(swimmers.match(/if \(.*\) continue/g), ['if (!look) continue', 'if (!isInSight(now, swimmer, reach)) continue', 'if (age < 0 || age > 1.3) continue'], 'only a drawing out of sight is left out')
+assert.match(castSource, /addEventListener\('memoryWarning', \(\) => forgetGone\(cutOuts, here\)\)/, 'when memory runs low, the drawings that left are forgotten')
+
+// Whoever swims keeps swimming: when memory runs low, when another reef forgets it, and until a changed drawing is cut out again.
+{
+  const cutOuts = new Map([['here', { look: '1', sprite: 'a' }], ['gone', { look: '1', sprite: 'b' }], ['broken', { look: '1', sprite: null }]])
+  forgetGone(cutOuts, ['here', 'broken'])
+  assert.deepEqual([...cutOuts.keys()], ['here', 'broken'])
+  const swims = readyToSwim(['here', 'new', 'broken'], cutOuts, new Map())
+  assert.deepEqual([...swims], [['here', 'a']])
+  forgetGone(cutOuts, ['new'])
+  assert.deepEqual([...readyToSwim(['here', 'new'], cutOuts, swims)], [['here', 'a']], 'it stays in the water')
+  assert.deepEqual([...readyToSwim(['new'], cutOuts, swims)], [], 'until it leaves the reef')
+  cutOuts.set('here', { look: '2', sprite: null })
+  assert.deepEqual([...readyToSwim(['here'], cutOuts, swims)], [], 'or can no longer be painted')
+}
+// The hook itself, with twelve drawings that are read one after the other.
+{
+  const timers = createFakeTimers()
+  let [now, painted, broken] = [1000, 0, '']
+  const pass = async (ms: number) => {
+    for (let step = 0; step < ms; step += 1) {
+      now += 1
+      timers.advance(1)
+      for (let turn = 0; turn < 4; turn += 1) await Promise.resolve()
+    }
+  }
+  const warnings = new Set<() => void>()
+  let runtime = createHookRuntime()
+  const react = { useEffect: (...args: Parameters<typeof runtime.React.useEffect>) => runtime.React.useEffect(...args), useRef: (first: unknown) => runtime.React.useRef(first), useState: (first: unknown) => runtime.React.useState(first) }
+  const { useReefCast } = loadHookModule<typeof ReefCast>('mobile/src/features/reef/useReefCast.native.ts', {
+    react, '@shopify/react-native-skia': {}, './reefCreature': { creatureFor }, './cutOuts': { forgetGone, readyToSwim },
+    'react-native': { AppState: { addEventListener: (_: string, heard: () => void) => { warnings.add(heard); return { remove: () => warnings.delete(heard) } } } },
+    '../../../../shared/finishFind': { keepsakeStamps: [] }, '../../data/libraryReplay': { digestReplayPayload: (text: string) => text },
+    './creatureSprite.native': { drawingSprite: ({ pictureId }: { pictureId: string }) => { painted += 1; return pictureId === broken ? null : { pictureId } } },
+    './usePostcardPixels': { usePostcardPixels: () => undefined },
+  }, { setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout, Date: { now: () => now } })
+  const all = Array.from({ length: 12 }, (_, index) => ({ id: `d${index}`, entrance: false, kind: 'drawing', appearance: { document: { strokes: [], stickers: [] }, pictureId: `p${index}` } }) as unknown as ReefResident)
+  let casts = new Set<unknown>()
+  const look = (residents: readonly ReefResident[]) => {
+    const { cast } = runtime.render(useReefCast, residents, 400)
+    casts.add(cast)
+    return cast.map(({ who }) => who)
+  }
+  const read = all.map((_, index) => all.slice(0, index + 1))
+  for (const residents of read) {
+    look(residents)
+    await pass(12)
+    look(residents)
+  }
+  const [everyone] = read.slice(-1)
+  assert.ok(casts.size <= 3, `they join a few at a time, not in ${casts.size} goes`)
+  await pass(400)
+  assert.deepEqual(look(everyone), all.map(({ id }) => id), 'and soon all are there')
+  assert.equal(painted, 12, 'each one is cut out once')
+  // Low memory: whoever swims keeps swimming, whatever is drawn anew.
+  warnings.forEach((warn) => warn())
+  assert.equal(look(everyone).length, 12, 'nobody vanishes when memory runs low')
+  await pass(400)
+  assert.equal(look([...everyone]).length, 12)
+  await pass(9000)
+  assert.equal(look(everyone).length, 12)
+  // One that couldn't be painted is left out, and gets another try at the next visit.
+  runtime.unmount()
+  assert.equal(warnings.size, 0)
+  for (const works of [false, true]) {
+    broken = works ? '' : 'p12'
+    runtime = createHookRuntime()
+    casts = new Set()
+    const more = [...everyone, { ...all[0], id: 'd12', appearance: { document: { strokes: [], stickers: [] }, pictureId: 'p12' } } as unknown as ReefResident]
+    assert.equal(look(more).slice(0, 12).length, 12, 'who was here before is there at once')
+    await pass(400)
+    assert.equal(look(more).length, works ? 13 : 12)
+    runtime.unmount()
+  }
+}
 title('The reef never draws the tracing outline, and changing it never asks to update a fish')
 
 // A UI-thread function is made with what is above it. Anything below it is still undefined, and only a device would tell.
@@ -608,7 +702,7 @@ for (const [across, down] of windows) {
     assert.ok(Math.abs(now.left - before) <= 1.6, 'the tour never rushes')
     before = now.left
     if (!inView(now, 0) || !inView(now, 1)) unseen += 1
-    assert.ok(now.left >= 0 && now.left + now.width <= seaWidth + 0.01 && now.top >= 0)
+    assert.ok(now.left >= 0 && now.left + now.width <= seaWidth + 0.01 && now.top >= Math.min(0, now.floor) - 0.01, `${name}: the window stays in the sea`)
   })
   assert.equal(visited.size, places.length, `${name}: the tour goes everywhere`)
   assert.equal(unseen, 0, `${name}: both drawings stay in view on the tour`)
@@ -685,14 +779,14 @@ for (const [across, down] of windows) {
 
   // A new friend's bubble comes out of the sand, wherever the window is. It never shows in front of the ground.
   for (let place = 0; place < places.length; place += 1) for (const [wide, tall] of shapes) for (const slot of [0, 1]) for (const level of [0, 0.94, 1]) {
-    const cast: [Creature, Start][] = [[fish, 'roam'], [fish, 'roam']]
-    const met = reef(cast, { width, height, body: { width: side * wide, height: side * tall } })
+    const met = reef([[fish, 'roam'], ...(slot ? [[fish, 'roam'] as [Creature, Start]] : [])], { width, height, body: { width: side * wide, height: side * tall } })
     for (let press = 0; press < places.length; press += 1) jumpToward(met, 0, -1)
     for (let press = 0; press < place; press += 1) jumpToward(met, 0, 1)
     met.level = level
     dragWindow(met, 0, 0)
-    placeSwimmer(met, slot, createSwimmer('new', fish, { width: side * wide, height: side * tall }, slot, { width, height }, 'arrive'), false, null)
-    const guest = met.swimmers[slot]!
+    castWorld(met, [...met.swimmers, createSwimmer('new', fish, { width: side * wide, height: side * tall }, 'arrive')], met.swimmers.map(() => true), null)
+    const guest = met.swimmers.at(-1)!
+    assert.equal(guest.seat, slot ? 0 : 1, 'it comes up on either side')
     assert.ok(grownBy(guest) < 0.01, 'it starts as nothing')
     run(met, arriveSeconds - 0.05, () => {
       const radius = bubbleRadius(guest) * grownBy(guest)
@@ -701,14 +795,14 @@ for (const [across, down] of windows) {
         assert.ok(deep <= 10, `${name}: a bubble is above the sand, not ${Math.round(deep)} into it (${places[place].name}, slot ${slot}, ${wide}x${tall}, level ${level}, ${guest.moodFor.toFixed(2)} s)`)
       }
     })
-    assert.ok(grownBy(guest) === 1 && inView(met, slot), `${name}: it is whole and in view before it pops`)
+    assert.ok(grownBy(guest) === 1 && inView(met, met.swimmers.length - 1), `${name}: it is whole and in view before it pops`)
   }
 
   // The window stops for a new friend, even in the middle of a glide.
   const stopped = sea()
   goToward(stopped, 0, 1)
   run(stopped, 0.4)
-  placeSwimmer(stopped, 1, createSwimmer('new', fish, { width: side, height: side * 0.65 }, 1, { width, height }, 'arrive'), false, null)
+  castWorld(stopped, [...stopped.swimmers, createSwimmer('new', fish, { width: side, height: side * 0.65 }, 'arrive')], [true, true], null)
   const stoppedAt = stopped.left
   run(stopped, arriveSeconds)
   assert.equal(stopped.left, stoppedAt, `${name}: the window stays to meet a new friend`)
@@ -757,7 +851,7 @@ for (const [across, down] of windows) {
   run(dragged, 4)
   assert.ok(dragged.left > left - 100 + 150 && dragged.slide === 0, 'a flick glides on, then stops')
   dragWindow(dragged, -99999, 99999)
-  assert.ok(Math.abs(dragged.left + dragged.width - seaWidth) < 0.01 && dragged.top === 0, 'the sea has ends')
+  assert.ok(Math.abs(dragged.left + dragged.width - seaWidth) < 0.01 && dragged.top <= 0, 'the sea has ends')
   dragWindow(dragged, 0, -99999)
   assert.ok(dragged.top + dragged.height >= Math.min(groundAt(5500), dragged.height), 'and a ground')
 
@@ -768,7 +862,329 @@ for (const [across, down] of windows) {
 }
 title('The window tours, glides, drags and jumps through all five places, and the drawings always come along')
 
-// 12. The sea's own animals.
+// 12. A sea with many drawings, seen close and from afar.
+for (const [across, down] of windows) {
+  const { width, height, side } = inSea(across, down)
+  const name = `${across}x${down}`
+  const sea = (count: number, seed = 7) => reef(Array.from({ length: count }, (_, index): [Creature, Start] => [index % 3 ? fish : drawing, 'roam']), { width, height, seed, body: { width: side, height: side * 0.65 } })
+  const seen = (world: World) => world.swimmers.filter((_, slot) => inView(world, slot)).length
+
+  // From afar the window is `farthest` times as wide, never past the ends of the sea, and full of water.
+  const far = sea(12)
+  const farthest = farthestFor(far)
+  const middle = far.left + far.width / 2
+  lookFrom(far, 0, true, false)
+  assert.ok(isFar(far), 'the button changes at once')
+  let was = far.zoom
+  run(far, 3, (now) => {
+    assert.ok(now.zoom >= was && now.zoom / was < 1.08, `${name}: it moves away smoothly`)
+    was = now.zoom
+    assert.ok(now.left >= -0.01 && now.left + now.width <= seaWidth + 0.01, `${name}: never past the ends of the sea`)
+  })
+  assert.ok(far.zoom === farthest && far.zoomTo === 0 && Math.abs(far.width - width * farthest) < 0.01)
+  assert.ok(Math.abs(far.left + far.width / 2 - Math.min(seaWidth - far.width / 2, Math.max(far.width / 2, middle))) < 1, `${name}: around the same middle`)
+  assert.ok(seen(far) >= 5, `${name}: a dozen drawings, and ${seen(far)} to see from afar`)
+  const ground = Math.max(...Array.from({ length: 21 }, (_, step) => groundAt(far.left + far.width * step / 20)))
+  assert.ok(far.top <= Math.max(0, surfaceAt) && far.top + far.height >= ground + 50, `${name}: from the sky to the sand`)
+  if (far.floor < 0) assert.ok(far.top < -80 && far.top + far.height > ground + 200, `${name}: a tall window shows as much more sky as sand`)
+
+  // From afar a small drawing is still easy to tap, and coming back later looks from as far.
+  const [tapped] = far.swimmers
+  far.swimmers.slice(1).forEach((other) => { other.x = -9999 })
+  assert.equal(swimmerAt(far, tapped.x + 30 * far.zoom, tapped.y), 0, `${name}: a tap beside a drawing seen from afar is for it`)
+  const later = sea(12)
+  resumeWorld(later, copyWorld(far))
+  assert.ok(later.zoom === farthest && Math.abs(later.left - far.left) < 0.01, `${name}: the same view as before`)
+  // A new drawing brings the window close, so the child sees it arrive.
+  castWorld(later, [...later.swimmers, createSwimmer('new', fish, { width: side, height: side * 0.65 }, 'arrive')], later.swimmers.map(() => true), null)
+  run(later, 3)
+  assert.ok(later.zoom === 1 && inView(later, 12), `${name}: everyone comes close to meet a new drawing`)
+  lookFrom(far, far.time, false, false)
+  run(far, 4)
+  assert.ok(far.zoom === 1 && !isFar(far) && Math.abs(far.width - width) < 0.01)
+  assert.ok(seen(far) >= 2, `${name}: and someone is there up close`)
+
+  // The arrows still go all the way, to a stop that shows something new, and are gone at either end.
+  for (const direction of [1, -1]) {
+    let stops = 0
+    lookFrom(far, far.time, true, true)
+    while (placeToward(far, direction) >= 0) {
+      const left = far.left
+      goToward(far, far.time, direction)
+      run(far, 3)
+      assert.ok((far.left - left) * direction > 30, `${name}: an arrow always moves the sea`)
+      stops += 1
+      assert.ok(stops < places.length)
+    }
+    assert.ok(direction > 0 ? far.left + far.width > seaWidth - 400 : far.left < 300, `${name}: to the end of the sea`)
+  }
+
+  // Turning the device far away, or on the way there, still ends far away, and no further than the new shape goes.
+  for (const wait of [0.1, 4]) {
+    const turned = sea(3)
+    lookFrom(turned, 0, true, false)
+    run(turned, wait)
+    resizeWorld(turned, height, width)
+    run(turned, 4)
+    assert.ok(isFar(turned) && turned.zoom <= farthestFor(turned) && turned.zoomTo === 0, `${name}: far away after a turn (${turned.zoom})`)
+  }
+
+  // What is between two fingers stays there, as long as the sea goes on that way.
+  const pinched = sea(3)
+  const isDeep = pinched.floor > 0
+  const [atX, atY] = [pinched.left + pinched.width * 0.3, pinched.top + pinched.height * 0.6]
+  for (let zoom = 1; zoom < 1.35; zoom += 0.02) zoomWindow(pinched, zoom, 0.3, 0.6)
+  assert.ok(Math.abs(pinched.left + pinched.width * 0.3 - atX) < 1, `${name}: a pinch is around the fingers`)
+  if (isDeep && pinched.floor > 0 && pinched.level > 0 && pinched.level < 1) assert.ok(Math.abs(pinched.top + pinched.height * 0.6 - atY) < 1)
+  // Also up and down, in a window taller than the sea. It eases back to the middle once the fingers let go, with all the water in it.
+  for (const shareY of [0.25, 0.75]) for (const level of [0, 1]) {
+    const held = sea(3)
+    held.level = level
+    dragWindow(held, 0, 0)
+    holdWindow(held)
+    let was = held.top
+    for (let zoom = 1; zoom < farthest; zoom += 0.02) {
+      const at = held.top + held.height * shareY
+      pinchWindow(held, zoom, 0.5, shareY)
+      const lowest = held.floor > 0 ? held.floor : held.floor * 2
+      const wants = at - held.height * shareY
+      const top = Math.min(Math.max(wants, Math.min(0, lowest)), Math.max(0, lowest))
+      assert.ok(Math.abs(held.top - top) < 1, `${name}: the sea stays under the fingers, not ${Math.round(held.top - top)} away (zoom ${zoom.toFixed(2)})`)
+      assert.ok(Math.abs(held.top - was) < 60, `${name}: and never jumps`)
+      was = held.top
+    }
+    // With Reduce Motion nothing settles by itself: it stays as the fingers left it, until a button moves the window.
+    const still = copyWorld(held)
+    const [stillTop, stillZoom] = [still.top, still.zoom]
+    gather(still)
+    assert.deepEqual([still.top, still.zoom], [stillTop, stillZoom], `${name}: a pinch holds with Reduce Motion too`)
+    lookFrom(still, 0, true, true)
+    if (still.floor < 0) assert.equal(still.top, still.floor)
+    releaseWindow(held, 0, 0, 0)
+    run(held, 3, (now) => {
+      assert.ok(Math.abs(now.top - was) < 60, `${name}: it settles softly`)
+      was = now.top
+    })
+    if (held.floor < 0) assert.ok(Math.abs(held.top - held.floor) < 2, `${name}: back in the middle`)
+  }
+
+  // An arrow pressed while the window is still on its way out names the place it ends up in.
+  for (let place = 0; place < places.length; place += 1) for (const direction of [1, -1]) {
+    const quick = sea(3)
+    for (let press = 0; press < places.length; press += 1) jumpToward(quick, 0, -1)
+    for (let press = 0; press < place; press += 1) jumpToward(quick, 0, 1)
+    lookFrom(quick, 0, true, false)
+    run(quick, 0.1)
+    goToward(quick, quick.time, direction)
+    const said = headedFor(quick)
+    run(quick, 6)
+    assert.equal(placeIn(quick), said, `${name}: it goes where it said, from the ${places[place].name}`)
+  }
+
+  // Two that arrive at once come up on either side.
+  for (const count of [0, 1, 2, 3, 6]) {
+    const both = sea(count)
+    const arriving = (who: string) => createSwimmer(who, fish, { width: side, height: side * 0.65 }, 'arrive')
+    castWorld(both, [...both.swimmers, arriving('first')], both.swimmers.map(() => true), null)
+    run(both, 1.2)
+    castWorld(both, [...both.swimmers, arriving('second')], both.swimmers.map(() => true), null)
+    const [one, two] = both.swimmers.slice(-2)
+    assert.notEqual(one!.seat, two!.seat, `${name}: two bubbles, ${count} others`)
+    // Also when the reef opens again and the second one is ready before the first.
+    const left = sea(count)
+    castWorld(left, [...left.swimmers, arriving('first')], left.swimmers.map(() => true), null)
+    run(left, 1.2)
+    const again = sea(0)
+    resumeWorld(again, left)
+    castWorld(again, [arriving('second')], [false], left)
+    run(again, 0.1)
+    castWorld(again, [createSwimmer('first', fish, { width: side, height: side * 0.65 }, 'roam'), again.swimmers[0]!], [false, true], left)
+    assert.ok(again.swimmers.every(isBubbled) && again.swimmers[0]!.seat !== again.swimmers[1]!.seat, `${name}: whichever is ready first, ${count} others`)
+  }
+
+  // One that was edited while it is out of sight has another size, and is still in the water.
+  const resized = sea(30)
+  run(resized, 5)
+  for (const tall of [1.6, 0.4]) {
+    const now = resized.swimmers.map(({ who }) => createSwimmer(who, fish, { width: side, height: side * tall }, 'roam'))
+    castWorld(resized, now, now.map(() => true), null)
+    for (const { x, y, halfHeight } of resized.swimmers) {
+      assert.ok(y - halfHeight >= surfaceAt && y + halfHeight <= groundAt(x) + 40, `${name}: a drawing that grew is still in the water`)
+    }
+  }
+
+  // Everyone in the window is painted, at home there or not.
+  lookFrom(resized, resized.time, true, true)
+  resized.swimmers.forEach((swimmer, slot) => {
+    if (inView(resized, slot)) assert.ok(isInSight(resized, swimmer, swimmer.halfWidth))
+    assert.ok(!isInSight(resized, { x: resized.left - side * 2, y: swimmer.y }, side) && !isInSight(resized, { x: resized.left + resized.width + side * 2, y: swimmer.y }, side))
+  })
+
+  // Reduce Motion can be turned on at any moment. Nothing is left halfway: no bubble, somersault or glide.
+  for (const wait of [0.3, 1.2, 2.6]) {
+    const caught = sea(4)
+    run(caught, 2)
+    tickle(caught, 0)
+    castWorld(caught, [...caught.swimmers, createSwimmer('new', fish, { width: side, height: side * 0.65 }, 'arrive')], caught.swimmers.map(() => true), null)
+    run(caught, wait)
+    lookFrom(caught, caught.time, true, false)
+    goToward(caught, caught.time, 1)
+    run(caught, 0.1)
+    const goal = headedFor(caught)
+    const reopened = sea(0)
+    resumeWorld(reopened, caught)
+    castWorld(reopened, caught.swimmers.map(({ who }) => createSwimmer(who, fish, { width: side, height: side * 0.65 }, 'roam')), caught.swimmers.map(() => false), caught)
+    for (const still of [reopened, caught]) {
+      still.swimmers[0].spin = 2
+      gather(still)
+      for (const swimmer of still.swimmers) {
+        assert.ok(!isBubbled(swimmer) && swimmer.spin === 0 && swimmer.tilt === 0 && swimmer.stretch === 0 && Math.abs(swimmer.flip) === 1 && still.time - swimmer.burstAt > 2, `${name}: ${swimmer.who} is still and whole`)
+        assert.ok(swimmer.y + swimmer.halfHeight <= groundAt(swimmer.x) + 40)
+      }
+      assert.ok(still.zoom === farthest && still.zoomTo === 0 && still.going === 'nowhere', `${name}: the window is where it was going`)
+    }
+    assert.equal(placeIn(caught), goal)
+  }
+
+  // With Reduce Motion a new drawing skips its bubble. It is there at once, up close and whole, and stays with the child.
+  for (const count of [0, 1, 2, 12]) for (const seed of [3, 7, 11]) {
+    const met = sea(count, seed)
+    lookFrom(met, 0, true, true)
+    gather(met)
+    castWorld(met, [...met.swimmers, createSwimmer('new', fish, { width: side, height: side * 0.65 }, 'arrive')], met.swimmers.map(() => true), null)
+    gather(met)
+    assert.ok(met.zoom === 1 && !isBubbled(met.swimmers[count]!) && shown(met, count) > 0.95, `${name}: a new drawing is there at once, ${count} others`)
+    jumpToward(met, 0, -1)
+    gather(met)
+    assert.ok(shown(met, count) > 0.95, `${name}: and in the next place`)
+    // The one after that takes over, though the clock stands still. It can be ready before the others.
+    const later = sea(0)
+    resumeWorld(later, met)
+    const newer = createSwimmer('newer', fish, { width: side, height: side * 0.65 }, 'arrive')
+    castWorld(later, [newer], [false], met)
+    gather(later)
+    castWorld(later, [...met.swimmers.map(({ who }) => createSwimmer(who, fish, { width: side, height: side * 0.65 }, 'roam')), newer], [...met.swimmers.map(() => false), true], met)
+    gather(later)
+    for (const direction of [-1, 1, 1]) {
+      assert.ok(shown(later, count + 1) > 0.95, `${name}: the newest one stays in sight, ${count} others`)
+      jumpToward(later, 0, direction)
+      gather(later)
+    }
+  }
+
+  // Also when everyone lives right below what the window shows.
+  const under = sea(9)
+  for (let press = 0; press < places.length; press += 1) jumpToward(under, 0, 1)
+  under.level = 0
+  for (const swimmer of under.swimmers) [swimmer.homeX, swimmer.homeY] = [places[4].at, 1380]
+  gather(under)
+  assert.ok(seen(under) >= 2, `${name}: someone comes up, ${seen(under)} are here`)
+
+  zoomWindow(pinched, 99, 0.5, 0.5)
+  assert.equal(pinched.zoom, farthest)
+  zoomWindow(pinched, 0.01, 0.5, 0.5)
+  assert.equal(pinched.zoom, 1)
+
+  // A sea with a few drawings: whoever comes along swims in from its home, and never pops up at the side.
+  const few = sea(7, 5)
+  let past = copyWorld(few)
+  run(few, 60, (now) => {
+    // Each look from afar needs more of them.
+    if (now.frame % 300 === 0) lookFrom(now, now.time, !isFar(now), false)
+    if (now.frame % 420 === 0) goToward(now, now.time, now.frame % 1680 < 840 ? 1 : -1)
+    now.swimmers.forEach((swimmer, slot) => {
+      const before = past.swimmers[slot]
+      if (!before.along && swimmer.along && inView(now, slot)) assert.ok(Math.hypot(swimmer.x - before.x, swimmer.y - before.y) < 60, `${name}: a drawing swims over, it doesn’t jump`)
+    })
+    past = copyWorld(now)
+  }, 30)
+
+  // They keep apart, also when many are in the window.
+  const apart = sea(40, 3)
+  lookFrom(apart, 0, true, true)
+  let [counted, touching] = [0, 0]
+  const turned = apart.swimmers.map(({ heading }) => ({ heading, at: -9 }))
+  let dizzy = 0
+  run(apart, 60, (now) => {
+    now.swimmers.forEach(({ heading }, slot) => {
+      if (heading === turned[slot].heading) return
+      if (now.time - turned[slot].at < 1.5) dizzy += 1
+      turned[slot] = { heading, at: now.time }
+    })
+    if (now.frame % 30 || now.frame < 120) return
+    const here = now.swimmers.filter((_, slot) => inView(now, slot))
+    counted += here.length
+    here.forEach((one, index) => here.slice(index + 1).forEach((other) => {
+      if (Math.abs(one.x - other.x) < (one.halfWidth + other.halfWidth) * 0.8 && Math.abs(one.y - other.y) < (one.halfHeight + other.halfHeight) * 0.8) touching += 1
+    }))
+  })
+  assert.ok(touching / counted < 0.12, `${name}: a crowd spreads out (${(touching / counted).toFixed(3)})`)
+  assert.ok(dizzy < 40 * 2, `${name}: and a nudge turns nobody around (${dizzy} quick turns)`)
+
+  // Fifty drawings live all over the sea, whole and in the water. The window is never empty for long, and nobody jumps in sight.
+  const crowd = sea(50, 99)
+  const lived = new Set(crowd.swimmers.map(({ x }) => placeIn({ left: x, width: 0 })))
+  assert.equal(lived.size, places.length, 'they live in every place')
+  let [empty, longest] = [0, 0]
+  let last = copyWorld(crowd)
+  const moods = new Set<Mood>()
+  crowd.tourAt = 0
+  run(crowd, 100, (now) => {
+    empty = seen(now) >= 1 ? 0 : empty + 1
+    longest = Math.max(longest, empty)
+    now.swimmers.forEach((swimmer, slot) => {
+      const before = last.swimmers[slot]
+      moods.add(swimmer.mood)
+      for (const [key, value] of Object.entries(swimmer)) if (typeof value === 'number') assert.ok(Number.isFinite(value), key)
+      assert.ok(swimmer.x - swimmer.halfWidth >= -1 && swimmer.x + swimmer.halfWidth <= seaWidth + 1, `${name}: in the sea`)
+      assert.ok(swimmer.y - swimmer.halfHeight >= surfaceAt - 1 && swimmer.y + swimmer.halfHeight <= groundAt(swimmer.x) + 40, `${name}: in the water`)
+      if (inView(now, slot) || inView(last, slot)) assert.ok(Math.hypot(swimmer.x - before.x, swimmer.y - before.y) < 130, `${name}: nobody jumps (${Math.round(Math.hypot(swimmer.x - before.x, swimmer.y - before.y))})`)
+    })
+    last = copyWorld(now)
+    if (now.frame % 900 === 0) lookFrom(now, now.time, !isFar(now), false)
+  }, 30)
+  assert.ok(longest < 15, `${name}: the window is never empty for long (${longest} frames)`)
+  assert.ok(moods.has('visit'), 'they say hello to each other')
+  assert.equal(crowd.swimmers.filter(({ along }) => along).length, companyFor(crowd), 'as many come along as the window needs')
+
+  // A tap brings a few, not fifty, and the one that was tapped comes along from then on.
+  lookFrom(crowd, crowd.time, true, true)
+  callOver(crowd, crowd.left + crowd.width / 2, crowd.top + crowd.height / 2)
+  assert.ok(crowd.swimmers.filter(({ mood }) => mood === 'called').length <= 6)
+  const loner = crowd.swimmers.findIndex(({ along, mood }) => !along && mood !== 'arrive')
+  tickle(crowd, loner)
+  lookFrom(crowd, crowd.time, false, false)
+  run(crowd, 5)
+  assert.ok(crowd.swimmers[loner].along && inView(crowd, loner), `${name}: the one a child tapped stays with them`)
+
+  // However many there are, their pictures fit in the same memory, and no picture is ever too small to know.
+  for (const count of [0, 1, 32, 33, 64, 200, 900]) {
+    const pixels = pixelsFor(count, 660)
+    assert.ok(pixels <= 660 && pixels >= 120 && count * pixels ** 2 <= 32 * 662 ** 2, `${count} drawings of ${pixels} pixels`)
+  }
+  assert.equal(pixelsFor(32, 660), 660)
+
+  // With Reduce Motion everyone is still, and there is always someone to see.
+  for (const from of [false, true]) for (let left = 0; left <= seaWidth; left += 400) for (const count of [1, 3, 9]) for (const level of [0, 0.94]) {
+    const still = sea(count)
+    lookFrom(still, 0, from, true)
+    still.left = left
+    still.level = level
+    dragWindow(still, 0, 0)
+    gather(still)
+    assert.ok(seen(still) >= Math.min(count, 2), `${name}: someone is here at ${still.left}, ${count} drawings, far ${from}, level ${level}`)
+  }
+}
+// No window is wider than the sea.
+for (const [across, down] of [[2000, 320], [3000, 300]]) {
+  const { width, height } = inSea(across, down)
+  const wide = createWorld(width, height, 3)
+  lookFrom(wide, 0, true, true)
+  assert.ok(wide.left >= 0 && wide.left + wide.width <= seaWidth + 0.01 && isFar(wide), `${across}x${down}: ${Math.round(wide.width)} wide`)
+}
+title('Any number of drawings live all over the sea, and a child sees it close or from afar')
+
+// 13. The sea's own animals.
 {
   const placeOf = [0, 1, 1, 2, 3, 3, 4, 4, 4, 4]
   assert.equal(placeOf.length, critters.length)
@@ -791,7 +1207,7 @@ title('The window tours, glides, drags and jumps through all five places, and th
   assert.notEqual(kept.pokes[2], world.pokes[2], 'the reef that was left keeps its own taps')
 }
 // The art is plain shapes the app's SVG reader knows, with no words, pictures or links in it.
-for (const svg of [...placePictures.flatMap(({ behind, front }) => [behind, front]), ...Object.values(movers).map((art) => typeof art === 'function' ? art('#fff', '#fff') : art)]) {
+for (const svg of [...placePictures.flatMap(({ behind, front }) => [behind, front]), skyPicture, ...Object.values(movers).map((art) => typeof art === 'function' ? art('#fff', '#fff') : art)]) {
   assert.doesNotMatch(svg, /NaN|undefined|<text|<image|<use|href|url\(|<style|filter/)
   assert.equal((svg.match(/<g[ >]/g) ?? []).length, (svg.match(/<\/g>/g) ?? []).length, 'every group is closed')
 }

@@ -18,7 +18,7 @@ import { readOfflinePictureLine } from '../../data/usePictureLine'
 import { reefCutoutEnabled, reefPaperEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
 import { CanvasButton } from '../../ui/CanvasButton'
-import { CaretLeftIcon, CaretRightIcon, LockIcon } from '../../ui/icons'
+import { CaretLeftIcon, CaretRightIcon, LockIcon, MagnifyingGlassMinusIcon, MagnifyingGlassPlusIcon } from '../../ui/icons'
 import { FullScreenPage } from '../../ui/FullScreenPage'
 import { PageHeader } from '../../ui/PageHeader'
 import { Text } from '../../ui/Text'
@@ -34,7 +34,7 @@ import { PaperHold } from './PaperHold'
 import { LivingReef } from './LivingReef'
 import { ReefFishPrompt } from './ReefIllustration'
 import { hasReefMarks, reefAppearance, reefLayout } from './reefModel'
-import type { ReefResident } from './reefResident'
+import type { ReefLook, ReefResident } from './reefResident'
 import { takeReefOffer } from './reefVisit'
 import type { ReefVisitSource } from './reefVisit'
 import { homePlace, places } from './reefWorld'
@@ -64,8 +64,9 @@ export default function ReefScreen() {
   const [unopened, setUnopened] = useState<ReadonlySet<string>>(() => new Set())
   const [postcardProblem, setPostcardProblem] = useState(false)
   const [postcardBusy, setPostcardBusy] = useState(false)
-  const [place, setPlace] = useState(homePlace)
+  const [look, setLook] = useState<ReefLook>({ place: homePlace, left: homePlace - 1, right: homePlace + 1, far: false })
   const [go, setGo] = useState<{ direction: 1 | -1 }>()
+  const [zoom, setZoom] = useState<{ far: boolean }>()
   const unsent = useRef<ReefVisitSource | undefined>(undefined)
   const cancelled = useRef(false)
 
@@ -89,6 +90,7 @@ export default function ReefScreen() {
     setView({ kind: 'loading' })
     setUnopened(new Set())
     setGo(undefined)
+    setZoom(undefined)
 
     function updateScene(update: (scene: Extract<ReefView, { kind: 'scene' }>) => ReefView) {
       if (isCurrent()) setView((scene) => scene.kind === 'scene' ? update(scene) : scene)
@@ -199,8 +201,8 @@ export default function ReefScreen() {
         <View style={styles.sea} accessible={!hasDrawing && !view.loadingDrawings}
           accessibilityLabel={!hasDrawing && !view.loadingDrawings ? 'A turtle in the reef' : undefined}>
           <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={StyleSheet.absoluteFill}>
-            <LivingReef width={window.width} height={window.height} side={layout.roamSide} residents={residents}
-              onCutoutFailed={cutoutFailed} go={go} onPlace={setPlace} onGo={sayPlace} />
+            <LivingReef width={window.width} height={window.height} side={layout.roamSide} residents={residents} crowd={view.members.length + reefSlotIndexes.length}
+              onCutoutFailed={cutoutFailed} go={go} zoom={zoom} onLook={setLook} onGo={sayPlace} />
           </View>
           {view.drawings.size > 0 && <View pointerEvents="none" style={StyleSheet.absoluteFill} accessible accessibilityRole="image"
             accessibilityLabel={view.drawings.size === 1 ? 'Your drawing swims in the reef' : `${view.drawings.size} drawings swim in the reef`} />}
@@ -216,10 +218,13 @@ export default function ReefScreen() {
           })}
         </View>
         <View pointerEvents="box-none" style={[styles.over, { paddingTop: insets.top, paddingLeft: insets.left, paddingRight: insets.right, paddingBottom: insets.bottom + theme.space.sm }]}>
-          <PageHeader title={places[place].name} floating stacked={layout.stackedHeader} onBack={leave} />
+          <PageHeader title={places[look.place].name} floating stacked={layout.stackedHeader} onBack={leave} trailing={(
+            <CanvasButton glyph={look.far ? MagnifyingGlassPlusIcon : MagnifyingGlassMinusIcon} label={look.far ? 'Come closer' : 'See more of the sea'}
+              onPress={() => setZoom({ far: !look.far })} style={!layout.stackedHeader && styles.glass} />
+          )} />
           <View pointerEvents="box-none" style={styles.arrows}>
-            {place > 0 ? <CanvasButton glyph={CaretLeftIcon} label="Swim left" accessibilityHint={places[place - 1].name} onPress={() => setGo({ direction: -1 })} /> : <View />}
-            {place < places.length - 1 && <CanvasButton glyph={CaretRightIcon} label="Swim right" accessibilityHint={places[place + 1].name} onPress={() => setGo({ direction: 1 })} />}
+            {look.left >= 0 ? <CanvasButton glyph={CaretLeftIcon} label="Swim left" accessibilityHint={places[look.left].name} onPress={() => setGo({ direction: -1 })} /> : <View />}
+            {look.right >= 0 && <CanvasButton glyph={CaretRightIcon} label="Swim right" accessibilityHint={places[look.right].name} onPress={() => setGo({ direction: 1 })} />}
           </View>
           <ScrollView pointerEvents="box-none" style={[styles.panel, { maxHeight: window.height * 0.45, width: Math.min(440, layout.contentWidth) }]} contentContainerStyle={styles.panelContent}>
             {view.crewReadFailed && <Text accessibilityLiveRegion="polite" style={styles.note}>The drawings couldn’t open.</Text>}
@@ -289,6 +294,7 @@ const styles = StyleSheet.create({
   world: { flex: 1, backgroundColor: theme.pastels.sky },
   sea: { ...StyleSheet.absoluteFill, flexDirection: 'row', alignItems: 'center', overflow: 'hidden' },
   over: { flex: 1 },
+  glass: { marginLeft: 'auto' },
   arrows: { flex: 1, flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', paddingHorizontal: theme.space.sm },
   panel: { flexGrow: 0, alignSelf: 'center' },
   panelContent: { gap: theme.space.sm, alignItems: 'center', pointerEvents: 'box-none' },

@@ -56,6 +56,7 @@ export const MagnifyingGlassIcon: Icon = require('phosphor-react-native/src/icon
 export const HeartIcon: Icon = require('phosphor-react-native/src/icons/Heart').HeartIcon
 export const ArrowClockwiseIcon: Icon = require('phosphor-react-native/src/icons/ArrowClockwise').ArrowClockwiseIcon
 export const MagnifyingGlassMinusIcon: Icon = require('phosphor-react-native/src/icons/MagnifyingGlassMinus').MagnifyingGlassMinusIcon
+export const MagnifyingGlassPlusIcon: Icon = require('phosphor-react-native/src/icons/MagnifyingGlassPlus').MagnifyingGlassPlusIcon
 export const BugIcon: Icon = require('phosphor-react-native/src/icons/Bug').BugIcon
 export const PlanetIcon: Icon = require('phosphor-react-native/src/icons/Planet').PlanetIcon
 export const IceCreamIcon: Icon = require('phosphor-react-native/src/icons/IceCream').IceCreamIcon
