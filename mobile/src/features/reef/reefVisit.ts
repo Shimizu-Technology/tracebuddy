@@ -1,15 +1,15 @@
 import { libraryClearCount } from '../../data/previousWork'
-import type { ReefSource } from '../../data/reefScene'
+import type { ReefCrewMember } from '../../data/reefCrew'
 
-export type ReefVisitSource = ReefSource & { clearCount: number }
+export type ReefVisitSource = ReefCrewMember & { clearCount: number }
 
-// Offers only live long enough to hand a saved revision to the next reef visit.
+// Offers only live long enough to hand a saved drawing to the next reef visit.
 let pending: { token: string; source: ReefVisitSource } | undefined
 let nextToken = 0
 
-export function offerReefDrawing(source: ReefSource) {
+export function offerReefDrawing({ sessionId, createdAt }: ReefCrewMember) {
   const token = String(++nextToken)
-  pending = { token, source: { ...source, clearCount: libraryClearCount() } }
+  pending = { token, source: { sessionId, createdAt, clearCount: libraryClearCount() } }
   return token
 }
 
