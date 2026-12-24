@@ -1,6 +1,6 @@
 /**
  * The shape of the sea, and the window a child looks through. Distances are sea units, the same on every device: a window
- * shows about 900 of them. Every function here can run on the UI thread, and only knows the functions above it.
+ * shows about 900 of them up close, and up to `farthest` times as many. Every function here can run on the UI thread, and only knows the functions above it.
  */
 export const seaWidth = 6000
 /** Above this is sky. */
@@ -33,6 +33,12 @@ const critterCount = critters.length
 export type Window = {
   /** The window's corner in the sea, and its size there. */
   left: number; top: number; width: number; height: number
+  /** The size up close, and how many times that the window shows now. */
+  nearWidth: number; nearHeight: number; zoom: number
+  /** The zoom a button asked for, or 0 for none. */
+  zoomTo: number
+  /** Where the window's top is when it rests on the ground. The hills far away stand on this. */
+  floor: number
   /** How deep the window looks: 0 is up at the sky, 1 is resting on the ground. It stays the same as the ground slopes. */
   level: number
   /** What is left of a flick. */
@@ -45,6 +51,11 @@ export type Window = {
   /** The tour waits until this time. */
   tourAt: number; tourStep: number
 }
+
+/** From this far a child's drawing is still about as big as a button. */
+export const farthest = 2.6
+/** Past here the window looks at the sea from afar, and the button offers to come close. */
+const farFrom = 1.6
 
 /** Seconds of peace after a touch before the window drifts on by itself, and how long it stays at each stop. */
 export const tourAfter = 12
@@ -74,12 +85,12 @@ export function groundAt(x: number) {
   return groundY[index] + (groundY[index + 1] - groundY[index]) * share * share * (3 - 2 * share) + Math.sin(x * 0.021) * 5
 }
 
-/** The lowest the window goes: resting on the deepest ground it can see. */
+/** The lowest the window goes: resting on the deepest ground it can see. Below 0 when it is taller than the sea there. */
 function lowestTop(left: number, width: number, height: number) {
   'worklet'
   let deepest = 0
-  for (let step = 0; step <= 8; step += 1) deepest = Math.max(deepest, groundAt(left + width * step / 8))
-  return Math.max(0, deepest + sandBelow - height)
+  for (let step = 0; step <= 12; step += 1) deepest = Math.max(deepest, groundAt(left + width * step / 12))
+  return deepest + sandBelow - height
 }
 
 /** A narrow window stops where the water meets the beach, so it always shows water enough for two drawings. */
@@ -94,21 +105,57 @@ function leftFor(middle: number, width: number) {
   return between(middle - width / 2, firstLeft(width), seaWidth - width)
 }
 
-/** Keeps the window in the sea and at its level. */
+/** Keeps the window in the sea and at its level. A window taller than the sea shows as much more sky as it shows sand. */
 export function settleWindow(view: Window) {
   'worklet'
+  view.width = view.nearWidth * view.zoom
+  view.height = view.nearHeight * view.zoom
   view.left = between(view.left, firstLeft(view.width), seaWidth - view.width)
   view.level = between(view.level, 0, 1)
-  view.top = view.level * lowestTop(view.left, view.width, view.height)
+  const lowest = lowestTop(view.left, view.width, view.height)
+  view.floor = lowest > 0 ? lowest : lowest / 2
+  view.top = lowest > 0 ? view.level * lowest : view.floor
 }
 
+/** `width` and `height`: the window's size up close. */
 export function createWindow(width: number, height: number): Window {
   const view: Window = {
-    left: placeAt[homePlace] - width / 2, top: 0, width, height, level: restingLevel, slide: 0, lift: 0, held: false,
-    going: 'nowhere', goalX: 0, goalLevel: restingLevel, tourAt: tourAfter, tourStep: 1,
+    left: placeAt[homePlace] - width / 2, top: 0, width, height, nearWidth: width, nearHeight: height, zoom: 1, zoomTo: 0, floor: 0,
+    level: restingLevel, slide: 0, lift: 0, held: false, going: 'nowhere', goalX: 0, goalLevel: restingLevel, tourAt: tourAfter, tourStep: 1,
   }
   settleWindow(view)
   return view
+}
+
+/** Shows `zoom` times as much as up close. What is at `shareX, shareY` of the window stays there, as under two fingers. */
+export function zoomWindow(view: Window, zoom: number, shareX: number, shareY: number) {
+  'worklet'
+  const x = view.left + view.width * shareX
+  const y = view.top + view.height * shareY
+  view.zoom = between(zoom, 1, farthest)
+  view.width = view.nearWidth * view.zoom
+  view.height = view.nearHeight * view.zoom
+  view.left = between(x - view.width * shareX, firstLeft(view.width), seaWidth - view.width)
+  const lowest = lowestTop(view.left, view.width, view.height)
+  if (lowest > 0) view.level = (y - view.height * shareY) / lowest
+  settleWindow(view)
+}
+
+/** Whether the window shows the sea from afar, or is on its way there. */
+export function isFar(view: Pick<Window, 'zoom' | 'zoomTo'>) {
+  'worklet'
+  return (view.zoomTo || view.zoom) > farFrom
+}
+
+/** Goes far away or comes close, slowly, or `atOnce` for Reduce Motion. */
+export function lookFrom(view: Window, time: number, far: boolean, atOnce: boolean) {
+  'worklet'
+  const zoom = far ? farthest : 1
+  view.slide = 0
+  view.lift = 0
+  view.tourAt = time + tourAfter
+  if (atOnce) zoomWindow(view, zoom, 0.5, 0.5)
+  view.zoomTo = atOnce ? 0 : zoom
 }
 
 /** Which place the middle of the window is in. */
@@ -126,8 +173,9 @@ export function dragWindow(view: Window, dx: number, dy: number) {
   view.going = 'nowhere'
   view.slide = 0
   view.lift = 0
-  view.left -= dx
-  view.level -= dy / Math.max(120, lowestTop(between(view.left, firstLeft(view.width), seaWidth - view.width), view.width, view.height))
+  view.left = between(view.left - dx, firstLeft(view.width), seaWidth - view.width)
+  const lowest = lowestTop(view.left, view.width, view.height)
+  if (lowest > 0) view.level -= dy / Math.max(120, lowest)
   settleWindow(view)
 }
 
@@ -144,27 +192,37 @@ export function releaseWindow(view: Window, time: number, vx: number, vy: number
   'worklet'
   view.held = false
   view.slide = between(-vx, -5200, 5200)
-  view.lift = between(-vy / Math.max(120, lowestTop(view.left, view.width, view.height)), -4, 4)
+  const lowest = lowestTop(view.left, view.width, view.height)
+  view.lift = lowest > 0 ? between(-vy / Math.max(120, lowest), -4, 4) : 0
   view.tourAt = time + tourAfter
 }
 
 /** The place an arrow is taking the window to, or else the one it is in. */
 export function headedFor(view: Pick<Window, 'left' | 'width' | 'going' | 'goalX'>) {
   'worklet'
-  return placeIn(view.going === 'asked' ? { left: view.goalX, width: 0 } : view)
+  return placeIn(view.going === 'asked' ? { left: leftFor(view.goalX, view.width), width: view.width } : view)
 }
 
-/** Goes to the next place that way. It returns the place, which is the same one at either end of the sea. */
+/** The next place that way the window can still move toward, or -1 at that end of the sea. From afar one stop shows two places. */
+export function placeToward(view: Pick<Window, 'left' | 'width' | 'going' | 'goalX'>, direction: number) {
+  'worklet'
+  const from = view.going === 'asked' ? leftFor(view.goalX, view.width) : view.left
+  let place = headedFor(view) + direction
+  while (place >= 0 && place < placeCount && (leftFor(placeAt[place], view.width) - from) * direction < 40) place += direction
+  return place >= 0 && place < placeCount ? place : -1
+}
+
+/** Goes to the next place that way, and stays in this one at either end of the sea. It returns where the window will be. */
 export function goToward(view: Window, time: number, direction: number) {
   'worklet'
-  const place = between(headedFor(view) + direction, 0, placeCount - 1)
+  const next = placeToward(view, direction)
+  view.goalX = placeAt[next < 0 ? headedFor(view) : next]
   view.going = 'asked'
-  view.goalX = placeAt[place]
   view.goalLevel = restingLevel
   view.slide = 0
   view.lift = 0
   view.tourAt = time + tourAfter
-  return place
+  return headedFor(view)
 }
 
 /** The same, at once: for Reduce Motion. */
@@ -184,11 +242,18 @@ export function stepWindow(view: Window, time: number, dt: number) {
     view.tourAt = time + tourAfter
     return
   }
+  if (view.zoomTo) {
+    // The same share each second, so it looks as fast far away as it does up close.
+    const zoom = view.zoomTo * Math.pow(view.zoom / view.zoomTo, Math.exp(-3.4 * dt))
+    const isThere = Math.abs(zoom / view.zoomTo - 1) < 0.002
+    zoomWindow(view, isThere ? view.zoomTo : zoom, 0.5, 0.5)
+    if (isThere) view.zoomTo = 0
+  }
   if (view.going === 'nowhere' && time >= view.tourAt) {
     // The slow tour runs from place to place, and turns around at either end.
-    const next = placeIn(view) + view.tourStep
-    if (next < 0 || next >= placeCount) view.tourStep = -view.tourStep
-    view.goalX = placeAt[between(placeIn(view) + view.tourStep, 0, placeCount - 1)]
+    if (placeToward(view, view.tourStep) < 0) view.tourStep = -view.tourStep
+    const next = placeToward(view, view.tourStep)
+    view.goalX = placeAt[next < 0 ? placeIn(view) : next]
     view.goalLevel = restingLevel
     view.going = 'touring'
     view.slide = 0
@@ -241,14 +306,14 @@ export function critterAt(index: number, time: number, poked: number) {
   }
 }
 
-/** The critter under a tap, or -1. Where two meet, the one whose middle is nearer for its size. */
-export function critterUnder(pokes: number[], time: number, x: number, y: number) {
+/** The critter under a tap, or -1. Where two meet, the one whose middle is nearer for its size. `least`: how far any of them reaches. */
+export function critterUnder(pokes: number[], time: number, x: number, y: number, least = 0) {
   'worklet'
   let found = -1
   let nearest = 1
   for (let index = 0; index < critterCount; index += 1) {
     const { x: atX, y: atY, reach } = critterAt(index, time, pokes[index])
-    const distance = Math.hypot(x - atX, y - atY) / reach
+    const distance = Math.hypot(x - atX, y - atY) / Math.max(reach, least)
     if (distance > nearest) continue
     nearest = distance
     found = index

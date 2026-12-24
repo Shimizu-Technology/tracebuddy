@@ -16,6 +16,7 @@ half4 main(float2 p) {
   float2 sea = corner + p / unit;
   float wave = surfaceAt + 5.0 * sin(sea.x * 0.013 + t * 0.9) + 3.0 * sin(sea.x * 0.031 - t * 1.3);
   float3 sky = mix(float3(0.80, 0.93, 1.0), float3(0.97, 0.99, 1.0), clamp(sea.y / surfaceAt, 0.0, 1.0));
+  sky = mix(sky, float3(0.53, 0.79, 0.97), smoothstep(0.0, 1100.0, -sea.y));
   float d = max(0.0, sea.y - surfaceAt);
 
   float3 color = mix(float3(0.76, 0.95, 0.96), float3(0.40, 0.78, 0.88), smoothstep(0.0, 330.0, d));

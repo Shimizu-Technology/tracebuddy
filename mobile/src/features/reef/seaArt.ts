@@ -141,6 +141,20 @@ const onSand: string[] = [
   place([pebbles('#7F83C6'), 5110, 1.1, 50]), place([star('#B9A6FF'), 5470, 0.85, 54]), place([shell('#9FD8E8'), 4760, 0.8, 58]), place([pebbles('#7F83C6'), 5740, 1, 52]),
 ]
 
+const sun = `<circle r="150" fill="#FFF6C9" opacity="0.45"/><circle r="104" fill="#FFF0A8" opacity="0.6"/><circle r="72" fill="${butter}" ${line}/>`
+  + `<circle cx="-22" cy="-8" r="6" fill="${ink}"/><circle cx="22" cy="-8" r="6" fill="${ink}"/><path d="M-20 14q20 20 40 0" ${line} fill="none"/>`
+const rainbow = [[coral, 0], [orange, 22], [butter, 44], [mint, 66], ['#6FB7F0', 88]].map(([color, inside]) =>
+  `<path d="M${-420 + Number(inside)} 0A${420 - Number(inside)} ${420 - Number(inside)} 0 0 1 ${420 - Number(inside)} 0" fill="none" stroke="${color}" stroke-width="23" opacity="0.55"/>`).join('')
+const gull = `<path d="M-34 0Q-18-20 0 0 18-20 34 0" fill="none" ${line}/>`
+
+/** The sky above, which only shows from afar. */
+export const skyHeight = 1100
+export const skyPicture = `<svg xmlns="http://www.w3.org/2000/svg" width="${seaWidth}" height="${skyHeight}" viewBox="0 ${-skyHeight} ${seaWidth} ${skyHeight}">${[
+  at(rainbow, 2560, -30, 1.15), at(sun, 860, -420), at(sun, 4720, -430, 0.8),
+  ...[[260, -160, 1.7], [1420, -250, 2.1], [1990, -560, 1.5], [3240, -190, 1.9], [3760, -470, 2.2], [4320, -200, 1.5], [5240, -300, 2.2], [5760, -620, 1.6], [700, -760, 1.8], [2700, -780, 2]].map(([x, y, scale]) => at(cloud(), x, y, scale)),
+  ...[[1130, -120], [1210, -160], [1050, -170], [3500, -120], [3590, -90], [5010, -140]].map(([x, y]) => at(gull, x, y)),
+].join('')}</svg>`
+
 /** Deep enough for the lowest piece. */
 export const artHeight = 1700
 /** One picture for each place, `margin` wider than the place on both sides so nothing is cut where two places meet. */
