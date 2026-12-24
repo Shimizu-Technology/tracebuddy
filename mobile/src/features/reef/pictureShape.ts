@@ -78,11 +78,11 @@ export function pictureShape(rgba: Uint8Array): PictureShape {
   return { grid, solids, dots }
 }
 
-/** A piece that is round when its holes are filled. Less than this much ink makes it a ring. */
-const ringInk = 0.75
+/** A piece that is round when its holes are filled. With more of a hole than this share it is a ring, and not a dot with a sparkle. */
+const ringHole = 0.1
 function roundDot(piece: number[], box: Box): Dot | null {
   const round = roundPiece(piece, box)
-  return round && { ...box, isRing: piece.length < ringInk * round.whole.area }
+  return round && { ...box, isRing: piece.length < (1 - ringHole) * round.whole.area }
 }
 
 function roundPiece(piece: number[], box: Box) {
@@ -124,8 +124,8 @@ const otherColor = 180
 /**
  * The picture's eyes that a drawing still needs: none off its paper, and none where the child drew their own. `marks`: the
  * child's marks that no Fill covers, premultiplied, on a `pictureGrid` page. `cover`: the paper, in paperBody's grid. `own`: for
- * a drawing on its own paper, those marks without shapes, and the picture's `dots`. Its eye is where the child put it, not where
- * the picture has one.
+ * a drawing on its own paper, those marks without shapes, and the picture's `dots`. Once a child draws an
+ * eye of their own, all its eyes are theirs, wherever they are.
  */
 export function missingSolids(solids: Uint8Array, marks: Uint8Array, cover: Uint8Array, own?: { marks: Uint8Array; dots: Dot[] } | null) {
   const kept = solids.slice()
@@ -139,9 +139,9 @@ export function missingSolids(solids: Uint8Array, marks: Uint8Array, cover: Uint
     for (const index of part) seen[index] = 1
     parts.push(part)
   }
-  const replaced = own ? withOwnEye(parts, roundMarks(own.marks), own.dots) : null
+  const isReplaced = own && ownEyes(parts.map(boxOf), roundMarks(own.marks), own.dots)
   parts.forEach((part, number) => {
-    if (!part.every(onPaper) || hasOwnMark(part, marks) || replaced?.has(number)) for (const index of part) kept[index] = 0
+    if (!part.every(onPaper) || hasOwnMark(part, marks) || isReplaced?.[number]) for (const index of part) kept[index] = 0
   })
   return kept
 }
@@ -158,34 +158,30 @@ const apart = (one: Box, other: Box) => Math.hypot(
 )
 const sizeOf = ({ width, height }: Box) => Math.max(width, height)
 
-const middleOf = ({ left, top, width, height }: Box) => [left + width / 2, top + height / 2]
-const holds = (box: Box, [x, y]: number[]) => x > box.left && x < box.left + box.width && y > box.top && y < box.top + box.height
+const holdsMiddle = (box: Box, { left, top, width, height }: Box) => {
+  const [x, y] = [left + width / 2, top + height / 2]
+  return x > box.left && x < box.left + box.width && y > box.top && y < box.top + box.height
+}
 
 /**
- * Which parts have an eye of the child's own instead: a round mark about as big, near enough, and not another part traced. Each
- * mark is one eye, and goes to the nearest part.
+ * Which of the picture's eyes the child's round marks take the place of. A mark most like one of them is that eye. One most like another
+ * round part of the picture is that part, traced. Any other of about an eye's size, near one, is an eye of the child's own.
  */
-function withOwnEye(parts: number[][], marks: Dot[], dots: Dot[]) {
-  // A pupil is no second eye inside its ring.
-  const eyes = marks.filter((mark) => !marks.some((other) => sizeOf(other) > sizeOf(mark) && holds(other, middleOf(mark))))
-  const pairs = parts.flatMap((part, number) => {
-    const box = boxOf(part)
-    const isItself = (dot: Dot) => apart(dot, box) <= 3 && Math.abs(sizeOf(dot) - sizeOf(box)) <= 4
-    // A ring around this part is only traced by a ring. A dot in it is the eye.
-    const isTraced = (mark: Dot) => dots.some((dot) => !isItself(dot) && apart(dot, mark) <= traceReach
-      && sizeOf(mark) <= 2 * sizeOf(dot) && sizeOf(dot) <= 2 * sizeOf(mark) && (mark.isRing || !holds(dot, middleOf(box))))
-    return eyes.flatMap((mark) => {
-      const away = apart(mark, box)
-      return sizeOf(mark) <= sizeOf(box) * eyeGrowth + pictureGrid * 0.02 && away <= eyeReach && !isTraced(mark) ? [{ number, mark, away }] : []
-    })
-  }).sort((one, other) => one.away - other.away)
-  const [found, used] = [new Set<number>(), new Set<Dot>()]
-  for (const { number, mark } of pairs) {
-    if (found.has(number) || used.has(mark)) continue
-    found.add(number)
-    used.add(mark)
+function ownEyes(eyes: Box[], marks: Dot[], dots: Dot[]) {
+  const isReplaced = eyes.map(() => false)
+  for (const mark of marks) {
+    const unlike = (dot: Dot) => apart(dot, mark) + Math.abs(sizeOf(dot) - sizeOf(mark))
+    const [over] = dots
+      .filter((dot) => apart(dot, mark) <= traceReach && sizeOf(mark) <= 2 * sizeOf(dot) && sizeOf(dot) <= 2 * sizeOf(mark))
+      .sort((one, other) => unlike(one) - unlike(other))
+    const isEye = (eye: Box) => apart(over, eye) <= 3 && Math.abs(sizeOf(over) - sizeOf(eye)) <= 4
+    // In the ring around an eye, only a ring is traced. A dot is the eye.
+    const isOver = (eye: Box) => over !== undefined && (isEye(eye) || (!mark.isRing && holdsMiddle(over, eye)))
+    const isOwn = !over
+      && eyes.some((eye) => sizeOf(mark) <= sizeOf(eye) * eyeGrowth + pictureGrid * 0.02 && apart(mark, eye) <= eyeReach)
+    eyes.forEach((eye, number) => { isReplaced[number] ||= isOwn || isOver(eye) })
   }
-  return found
+  return isReplaced
 }
 
 function boxOf(piece: number[]): Box {
