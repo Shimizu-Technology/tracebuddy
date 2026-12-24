@@ -225,17 +225,22 @@ export function drawingSprite({ document: { strokes, stickers }, guideSvg, pictu
     let eyes: SkImage | null = null
     if (shape && hasFace(pictureId) && shape.solids.some(Boolean)) {
       let seen = draw
+      let lines = ink
       if (fill) {
         // Neither a line nor a shape under Fill can be the child's eye.
         const covering = drawInk(fill, BlendMode.DstOut)
         const uncovered = drawInk(keep(recordInk(withoutCovered(strokes))))
+        lines = uncovered
         seen = (canvas) => {
           drawStickers(canvas)
           covering(canvas)
           uncovered(canvas)
         }
       }
-      eyes = keep(maskImage(missingSolids(shape.solids, readPage(seen, pictureGrid, AlphaType.Premul), body.cover), pictureGrid))
+      const read = (marks: DrawMarks) => readPage(marks, pictureGrid, AlphaType.Premul)
+      const marks = read(seen)
+      const own = body.isOwn ? { marks: stickers.length ? read(lines) : marks, dots: shape.dots } : null
+      eyes = keep(maskImage(missingSolids(shape.solids, marks, body.cover, own), pictureGrid))
     }
     return makeSprite((canvas) => {
       draw(canvas)
