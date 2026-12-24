@@ -135,11 +135,16 @@ export function releaseWindow(view: Window, time: number, vx: number, vy: number
   view.tourAt = time + tourAfter
 }
 
+/** The place an arrow is taking the window to, or else the one it is in. */
+export function headedFor(view: Pick<Window, 'left' | 'width' | 'going' | 'goalX'>) {
+  'worklet'
+  return placeIn(view.going === 'asked' ? { left: view.goalX - view.width / 2, width: view.width } : view)
+}
+
 /** Goes to the next place that way. It returns the place, which is the same one at either end of the sea. */
 export function goToward(view: Window, time: number, direction: number) {
   'worklet'
-  const from = view.going === 'asked' ? placeIn({ left: view.goalX - view.width / 2, width: view.width }) : placeIn(view)
-  const place = between(from + direction, 0, placeCount - 1)
+  const place = between(headedFor(view) + direction, 0, placeCount - 1)
   view.going = 'asked'
   view.goalX = between(placeAt[place], view.width / 2, seaWidth - view.width / 2)
   view.goalLevel = restingLevel

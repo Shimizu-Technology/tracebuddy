@@ -12,7 +12,7 @@ import type { Creature } from '../mobile/src/features/reef/reefCreature.ts'
 import { arriveSeconds, callOver, copyWorld, createSwimmer, createWorld, gather, isBubbled, placeSwimmer, resizeWorld, poke, resumeWorld, roomFor, shapeOf, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
 import type { Mood, Start, World } from '../mobile/src/features/reef/reefLife.ts'
 import { reefLayout } from '../mobile/src/features/reef/reefModel.ts'
-import { critterAt, critters, critterUnder, dragWindow, goToward, groundAt, holdWindow, jumpToward, placeIn, places, releaseWindow, seaScale, seaWidth, surfaceAt, tourAfter } from '../mobile/src/features/reef/reefWorld.ts'
+import { critterAt, critters, critterUnder, dragWindow, goToward, groundAt, headedFor, holdWindow, jumpToward, placeIn, places, releaseWindow, seaScale, seaWidth, surfaceAt, tourAfter } from '../mobile/src/features/reef/reefWorld.ts'
 import { artHeight, movers, placePictures } from '../mobile/src/features/reef/seaArt.ts'
 import { bendShader, sandShader, waterShader } from '../mobile/src/features/reef/reefShaders.ts'
 
@@ -470,6 +470,7 @@ for (const [across, down] of windows) {
   const quick = sea()
   goToward(quick, 0, 1)
   assert.equal(goToward(quick, 0, 1), 3)
+  assert.equal(headedFor(quick), 3, `${name}: and VoiceOver hears where the window is really going`)
 
   // With Reduce Motion everything is still, and where the child looks.
   for (let place = 0; place < places.length; place += 1) {
@@ -478,6 +479,7 @@ for (const [across, down] of windows) {
     for (let press = 0; press < place; press += 1) jumpToward(still, 0, 1)
     gather(still)
     assert.equal(placeIn(still), place)
+    assert.equal(headedFor(still), place)
     assert.ok(inView(still, 0) && inView(still, 1), `${name}: both are in the ${places[place].name} at once`)
   }
 

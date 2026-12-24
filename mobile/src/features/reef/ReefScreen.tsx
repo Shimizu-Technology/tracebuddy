@@ -69,6 +69,8 @@ const artworkLabels = ['The swimmer, your drawing', 'The rock friend, your drawi
 const emptyScene = { kind: 'scene', drawings: [null, null], occupied: [false, false] } as const
 const updateQuestion = 'Your drawing changed. Update your fish?'
 
+const sayPlace = (place: number) => AccessibilityInfo.announceForAccessibility(places[place].name)
+
 function appearanceOf(drawing: Parameters<typeof prepareReefAppearance>[0]) {
   return prepareReefAppearance(drawing, hasVisibleInk, readOfflinePictureLine)
 }
@@ -101,7 +103,7 @@ export default function ReefScreen() {
   const [greet, setGreet] = useState(false)
   /** Which part of the sea the window is in, and the last arrow pressed. */
   const [place, setPlace] = useState(homePlace)
-  const [go, setGo] = useState<{ direction: 1 | -1; count: number }>()
+  const [go, setGo] = useState<{ direction: 1 | -1 }>()
   const request = useRef<{ offer: string; source: ReefVisitSource } | undefined>(undefined)
   // A send that couldn't be saved (#248, I2). Try again only reads; the child's Send again brings it back. It is kept until a
   // send saves (round 10), so nothing but a successful write or leaving the reef lets it go.
@@ -435,16 +437,11 @@ export default function ReefScreen() {
   }
   const drawFriend = () => router.replace({ pathname: '/draw/[id]', params: { id: blankPictureId } })
 
-  const swim = (direction: 1 | -1) => {
-    setGo({ direction, count: (go?.count ?? 0) + 1 })
-    AccessibilityInfo.announceForAccessibility(places[Math.min(places.length - 1, Math.max(0, place + direction))].name)
-  }
-
   /** The sea and who is in it. `side`: how big a drawing is, and a still postcard. */
   const sea = (scene: Extract<ReefView, { kind: 'scene' }>, width: number, height: number, side: number, friendSide: number, onPage: boolean) => (
     <>
       <View accessibilityElementsHidden importantForAccessibility="no-hide-descendants" style={StyleSheet.absoluteFill}>
-        <LivingReef width={width} height={height} side={side} residents={residents} onCutoutFailed={cutoutFailed} onPage={onPage} go={go} onPlace={setPlace}
+        <LivingReef width={width} height={height} side={side} residents={residents} onCutoutFailed={cutoutFailed} onPage={onPage} go={go} onPlace={setPlace} onGo={sayPlace}
           greet={greet && !proposal ? reefSlotIndexes.find((slot) => !scene.occupied[slot]) : undefined} />
       </View>
       {hasDrawing && reefSlotIndexes.map((slot) => {
@@ -479,8 +476,8 @@ export default function ReefScreen() {
         <View pointerEvents="box-none" style={[styles.over, { paddingTop: room.top, paddingLeft: room.left, paddingRight: room.right, paddingBottom: room.bottom }]}>
           <PageHeader title={places[place].name} floating stacked={layout.stackedHeader} onBack={leave} />
           <View pointerEvents="box-none" style={styles.arrows}>
-            {place > 0 ? <CanvasButton glyph={CaretLeftIcon} label="Swim left" onPress={() => swim(-1)} /> : <View />}
-            {place < places.length - 1 && <CanvasButton glyph={CaretRightIcon} label="Swim right" onPress={() => swim(1)} />}
+            {place > 0 ? <CanvasButton glyph={CaretLeftIcon} label="Swim left" onPress={() => setGo({ direction: -1 })} /> : <View />}
+            {place < places.length - 1 && <CanvasButton glyph={CaretRightIcon} label="Swim right" onPress={() => setGo({ direction: 1 })} />}
           </View>
           <ScrollView pointerEvents="box-none" style={[styles.panel, { maxHeight: window.height * 0.45, width: Math.min(440, layout.contentWidth) }]} contentContainerStyle={styles.panelContent}>
             {view.deleted && <Text accessibilityLiveRegion="polite" style={styles.note}>Your fish swam away.</Text>}

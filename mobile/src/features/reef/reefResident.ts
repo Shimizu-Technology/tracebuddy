@@ -18,8 +18,10 @@ export type LivingReefProps = {
   greet?: ReefSlot
   /** On a page that scrolls, a drag belongs to the page. */
   onPage?: boolean
-  /** Swims to the next place that way. A new `count` is a new request. */
-  go?: { direction: 1 | -1; count: number }
+  /** Swims to the next place that way. Each new object is a new press. */
+  go?: { direction: 1 | -1 }
+  /** The place a press is taking the window to. Quick presses add up, so it can be further on than the next one. */
+  onGo?: (place: number) => void
   /** The window is now in this place. */
   onPlace?: (place: number) => void
   /** Shows the one resident waiting in its bubble: what will swim, before it is sent. */

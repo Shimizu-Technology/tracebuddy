@@ -19,7 +19,7 @@ import { callOver, copyWorld, createSwimmer, createWorld, gather, isBubbled, pla
 import type { Start, World } from './reefLife'
 import type { LivingReefProps, ReefResident } from './reefResident'
 import { bendShader, waterShader } from './reefShaders'
-import { critterUnder, dragWindow, goToward, groundAt, holdWindow, jumpToward, placeIn, releaseWindow, seaScale } from './reefWorld'
+import { critterUnder, dragWindow, goToward, groundAt, headedFor, holdWindow, jumpToward, placeIn, releaseWindow, seaScale } from './reefWorld'
 import { Critters, FarSea, Kelp, Sand, SceneryBehind, SceneryInFront, Schools, Turtle } from './SeaLife.native'
 import { useScenePath } from './useScenePath.native'
 import { usePostcardPixels } from './usePostcardPixels'
@@ -210,7 +210,7 @@ function Swimming({ world, slot, cast, side }: { world: SharedValue<World>; slot
   )
 }
 
-export function LivingReef({ width: across, height: down, side: sideOnScreen, residents, greet, go, onPage = false, preview = false, onCutoutFailed, onPlace }: LivingReefProps) {
+export function LivingReef({ width: across, height: down, side: sideOnScreen, residents, greet, go, onPage = false, preview = false, onCutoutFailed, onPlace, onGo }: LivingReefProps) {
   // Everything below is in sea units, and the camera turns them into points on the screen.
   const unit = seaScale(across, down)
   const [width, height, side] = [across / unit, down / unit, sideOnScreen / unit]
@@ -304,10 +304,12 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
   }, [greet, reduceMotion, world])
 
   // A press on one of the arrows.
-  const direction = go?.direction
-  const asked = go?.count
+  // Each press counts once: not again when Reduce Motion changes, nor when the reef is drawn anew.
+  const answered = useRef(go)
   useEffect(() => {
-    if (direction === undefined) return
+    if (!go || go === answered.current) return
+    answered.current = go
+    const { direction } = go
     scheduleOnUI(() => {
       'worklet'
       world.modify((now) => {
@@ -319,8 +321,9 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
         } else goToward(reef, reef.time, direction)
         return now
       })
+      if (onGo) scheduleOnRN(onGo, headedFor(world.get()))
     })
-  }, [asked, direction, reduceMotion, world])
+  }, [go, onGo, reduceMotion, world])
   useAnimatedReaction(() => placeIn(world.get()), (place, before) => {
     if (onPlace && place !== before) scheduleOnRN(onPlace, place)
   }, [onPlace])
