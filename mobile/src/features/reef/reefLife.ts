@@ -816,7 +816,11 @@ function stepSwimmer(world: World, slot: number, dt: number) {
 
   const pace = Math.min(2.4, Math.hypot(swimmer.vx, swimmer.vy) / cruise)
   if (look !== 0) swimmer.heading = look
-  else if (Math.abs(swimmer.vx) > cruise * 0.16) swimmer.heading = swimmer.vx > 0 ? 1 : -1
+  else {
+    // It faces where it wants to go, so a nudge from a friend never turns it around. Swept along, it faces that way.
+    const toward = behind > 0.5 ? swimmer.vx : wantX
+    if (Math.abs(toward) > cruise * 0.16) swimmer.heading = toward > 0 ? 1 : -1
+  }
   swimmer.flip = turns(swimmer) ? ease(swimmer.flip, swimmer.heading * swimmer.facing, 6.5, dt) : 1
 
   const climb = Math.atan2(swimmer.vy, Math.abs(swimmer.vx) + cruise * 0.35)

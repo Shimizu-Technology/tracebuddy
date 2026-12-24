@@ -773,7 +773,14 @@ for (const [across, down] of windows) {
   const apart = sea(40, 3)
   lookFrom(apart, 0, true, true)
   let [shown, touching] = [0, 0]
+  const turned = apart.swimmers.map(({ heading }) => ({ heading, at: -9 }))
+  let dizzy = 0
   run(apart, 60, (now) => {
+    now.swimmers.forEach(({ heading }, slot) => {
+      if (heading === turned[slot].heading) return
+      if (now.time - turned[slot].at < 1.5) dizzy += 1
+      turned[slot] = { heading, at: now.time }
+    })
     if (now.frame % 30 || now.frame < 120) return
     const here = now.swimmers.filter((_, slot) => inView(now, slot))
     shown += here.length
@@ -782,6 +789,7 @@ for (const [across, down] of windows) {
     }))
   })
   assert.ok(touching / shown < 0.12, `${name}: a crowd spreads out (${(touching / shown).toFixed(3)})`)
+  assert.ok(dizzy < 40 * 2, `${name}: and a nudge turns nobody around (${dizzy} quick turns)`)
 
   // Fifty drawings live all over the sea, whole and in the water. The window is never empty for long, and nobody jumps in sight.
   const crowd = sea(50, 99)
