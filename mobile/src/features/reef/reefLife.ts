@@ -206,16 +206,19 @@ function wander(world: World, swimmer: Swimmer) {
   const { left, right, top, bottom } = roomFor(world, swimmer)
   // Mostly long crossings, so there is time to watch it swim, with a different depth each time.
   const across = (swimmer.x - left) / Math.max(1, right - left)
-  const other = swimmer.friend < 0 ? null : world.swimmers[swimmer.friend]
   let bestX = swimmer.x
   let bestY = swimmer.y
   let best = -1
-  // Of a few places to go, the one with the most open water around it.
-  for (let attempt = 0; attempt < 4; attempt += 1) {
+  // Of a few places to go, the one with the most open water around it, now and where the others are going.
+  for (let attempt = 0; attempt < 6; attempt += 1) {
     const share = random(world) * 0.42
     const x = left + (right - left) * (across > 0.5 ? share : 1 - share)
     const y = top + (bottom - top) * random(world)
-    const open = other ? Math.min(Math.hypot(x - other.x, (y - other.y) * 1.6), Math.hypot(x - other.targetX, (y - other.targetY) * 1.6)) : random(world)
+    let open = 9999 + random(world)
+    for (const other of world.swimmers) {
+      if (other === swimmer) continue
+      open = Math.min(open, Math.hypot(x - other.x, (y - other.y) * 1.6), Math.hypot(x - other.targetX, (y - other.targetY) * 1.6))
+    }
     if (open > best) {
       best = open
       bestX = x
@@ -385,7 +388,7 @@ function findHome(world: World, swimmer: Swimmer, others: readonly Swimmer[]) {
   const middle = world.left + world.width / 2
   let best = Infinity
   for (let step = 0; step < 14; step += 1) {
-    const x = clamp(560 + step * 380 + (random(world) - 0.5) * 240, swimmer.shore, seaWidth - swimmer.halfWidth - 20)
+    const x = clamp(560 + step * 380 + (random(world) - 0.5) * 380, swimmer.shore, seaWidth - swimmer.halfWidth - 20)
     // The nearer to where the child looks, a little better.
     let crowd = Math.abs(x - middle) / 60000
     for (const other of others) crowd += 1 / (1 + Math.pow((other.homeX - x) / 420, 2))
@@ -395,7 +398,7 @@ function findHome(world: World, swimmer: Swimmer, others: readonly Swimmer[]) {
   }
   const { top, bottom } = roomFor(world, swimmer, swimmer.homeX)
   let open = -1
-  for (let attempt = 0; attempt < 5; attempt += 1) {
+  for (let attempt = 0; attempt < 8; attempt += 1) {
     const y = top + (bottom - top) * random(world)
     let near = Infinity
     for (const other of others) near = Math.min(near, Math.hypot(other.homeX - swimmer.homeX, other.homeY - y))
@@ -765,7 +768,9 @@ function stepSwimmer(world: World, slot: number, dt: number) {
   if (behind > 0.5) {
     if (swimmer.mood !== 'roam' && swimmer.mood !== 'visit') become(swimmer, 'roam', 4)
     look = 0
-    aim(world, swimmer, clamp(swimmer.x, before.left + (before.right - before.left) * 0.35, before.right - (before.right - before.left) * 0.35), swimmer.y)
+    // Each has its own way in, so they don't all end up in the middle.
+    const inward = (0.2 + 0.6 * ((swimmer.seed * 0.618) % 1)) * (before.right - before.left)
+    aim(world, swimmer, swimmer.x < before.left ? before.left + inward : swimmer.x > before.right ? before.right - inward : swimmer.x, swimmer.y)
     speed = cruise * 1.1 + (swimmer.inside ? behind * 3.4 : swimmer.along ? Math.min(behind * 2.2, 5200) : 0)
   }
 
@@ -781,7 +786,8 @@ function stepSwimmer(world: World, slot: number, dt: number) {
   if (other && swimmer.mood !== 'visit' && swimmer.mood !== 'dart') {
     const apartX = swimmer.x - other.x
     const apartY = swimmer.y - other.y
-    const overlap = 1 - Math.max(Math.abs(apartX) / (swimmer.halfWidth + other.halfWidth), Math.abs(apartY) / (swimmer.halfHeight + other.halfHeight))
+    // Before they touch, so a crowd spreads out.
+    const overlap = 1.4 - Math.max(Math.abs(apartX) / (swimmer.halfWidth + other.halfWidth), Math.abs(apartY) / (swimmer.halfHeight + other.halfHeight))
     if (overlap > 0) {
       swimmer.vy += (apartY > 0 || (apartY === 0 && slot > swimmer.friend) ? 1 : -1) * overlap * cruise * 9 * dt
       swimmer.vx += (apartX > 0 ? 1 : -1) * overlap * cruise * 4 * dt

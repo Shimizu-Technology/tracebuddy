@@ -700,6 +700,19 @@ for (const [across, down] of windows) {
   assert.ok(seen(far) >= 5, `${name}: a dozen drawings, and ${seen(far)} to see from afar`)
   const ground = Math.max(...Array.from({ length: 21 }, (_, step) => groundAt(far.left + far.width * step / 20)))
   assert.ok(far.top <= Math.max(0, surfaceAt) && far.top + far.height >= ground + 50, `${name}: from the sky to the sand`)
+  if (far.floor < 0) assert.ok(far.top < -80 && far.top + far.height > ground + 200, `${name}: a tall window shows as much more sky as sand`)
+
+  // From afar a small drawing is still easy to tap, and coming back later looks from as far.
+  const [tapped] = far.swimmers
+  far.swimmers.slice(1).forEach((other) => { other.x = -9999 })
+  assert.equal(swimmerAt(far, tapped.x + 30 * far.zoom, tapped.y), 0, `${name}: a tap beside a drawing seen from afar is for it`)
+  const later = sea(12)
+  resumeWorld(later, copyWorld(far))
+  assert.ok(later.zoom === farthest && Math.abs(later.left - far.left) < 0.01, `${name}: the same view as before`)
+  // A new drawing brings the window close, so the child sees it arrive.
+  castWorld(later, [...later.swimmers, createSwimmer('new', fish, { width: side, height: side * 0.65 }, 'arrive')], later.swimmers.map(() => true), null)
+  run(later, 3)
+  assert.ok(later.zoom === 1 && inView(later, 12), `${name}: everyone comes close to meet a new drawing`)
   lookFrom(far, far.time, false, false)
   run(far, 4)
   assert.ok(far.zoom === 1 && !isFar(far) && Math.abs(far.width - width) < 0.01)
@@ -731,6 +744,32 @@ for (const [across, down] of windows) {
   assert.equal(pinched.zoom, farthest)
   zoomWindow(pinched, 0.01, 0.5, 0.5)
   assert.equal(pinched.zoom, 1)
+
+  // A sea with a few drawings: whoever comes along swims in from its home, and never pops up at the side.
+  const few = sea(7, 5)
+  let past = copyWorld(few)
+  run(few, 60, (now) => {
+    if (now.frame % 420 === 0) goToward(now, now.time, now.frame % 1680 < 840 ? 1 : -1)
+    now.swimmers.forEach((swimmer, slot) => {
+      const before = past.swimmers[slot]
+      if (!before.along && swimmer.along) assert.ok(Math.hypot(swimmer.x - before.x, swimmer.y - before.y) < 60, `${name}: a drawing swims over, it doesn’t jump`)
+    })
+    past = copyWorld(now)
+  }, 30)
+
+  // They keep apart, also when many are in the window.
+  const apart = sea(40, 3)
+  lookFrom(apart, 0, true, true)
+  let [shown, touching] = [0, 0]
+  run(apart, 60, (now) => {
+    if (now.frame % 30 || now.frame < 120) return
+    const here = now.swimmers.filter((_, slot) => inView(now, slot))
+    shown += here.length
+    here.forEach((one, index) => here.slice(index + 1).forEach((other) => {
+      if (Math.abs(one.x - other.x) < (one.halfWidth + other.halfWidth) * 0.8 && Math.abs(one.y - other.y) < (one.halfHeight + other.halfHeight) * 0.8) touching += 1
+    }))
+  })
+  assert.ok(touching / shown < 0.12, `${name}: a crowd spreads out (${(touching / shown).toFixed(3)})`)
 
   // Fifty drawings live all over the sea, whole and in the water. The window is never empty for long, and nobody jumps in sight.
   const crowd = sea(50, 99)
