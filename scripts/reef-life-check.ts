@@ -497,18 +497,20 @@ assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSv
   assert.equal(eyeOnOwn(paint([270, 222, 12, navy])), 0, 'but it is the eye of a child’s own fish')
   assert.equal(eyeOnOwn(paint([330, 230, 100, orange], [270, 222, 12, navy])), 0, 'on top of color too')
   assert.equal(eyeOnOwn(paint([270, 222, 14, navy], [270, 222, 9, [0, 0, 0, 0]])), 0, 'and so is a ring')
-  const spots = [...dots, { left: 262, top: 206, width: 22, height: 22, isRing: true }]
+  const spots = [...dots, { left: 262, top: 206, width: 22, height: 22 }]
   const eyeBySpot = (x: number, reach: number) => missingSolids(solids, paint(), whole.cover, { marks: paint([x, 222, reach, navy]), dots: spots })[222 * size + 334]
   assert.deepEqual([eyeBySpot(270, 12), eyeBySpot(276, 20)], [255, 255], 'a spot of the picture that the child traced is no eye')
   assert.equal(eyeBySpot(300, 12), 0, 'but a dot beside it is')
-  const spot = (x: number, reach: number, isRing = true) => ({ left: x - reach, top: 222 - reach, width: reach * 2 + 1, height: reach * 2 + 1, isRing })
+  const spot = (x: number, reach: number) => ({ left: x - reach, top: 222 - reach, width: reach * 2 + 1, height: reach * 2 + 1 })
   const eyeWith = (parts: ReturnType<typeof spot>[], ...dabs: Parameters<typeof paint>) =>
-    missingSolids(solids, paint(), whole.cover, { marks: paint(...dabs), dots: [spot(334, 12, false), ...parts] })[222 * size + 334]
+    missingSolids(solids, paint(), whole.cover, { marks: paint(...dabs), dots: [spot(334, 12), ...parts] })[222 * size + 334]
   assert.equal(eyeWith([spot(334, 30)], [334, 222, 30, navy], [334, 222, 27, [0, 0, 0, 0]]), 255, 'a traced ring around the picture’s eye still needs the eye')
   assert.equal(eyeWith([spot(341, 24)], [341, 222, 24, navy], [341, 222, 21, [0, 0, 0, 0]]), 255, 'a small ring too')
   assert.equal(eyeWith([spot(334, 30)], [334, 222, 30, navy], [334, 222, 11, [0, 0, 0, 0]]), 255, 'also one traced with a thick marker')
   assert.equal(eyeWith([spot(334, 30)], [321, 222, 26, navy]), 0, 'a solid dot there is the child’s eye')
   assert.equal(eyeWith([spot(334, 30)], [321, 222, 26, navy], [315, 214, 4, [0, 0, 0, 0]]), 0, 'also with a sparkle')
+  assert.equal(eyeWith([spot(334, 30)], [318, 222, 22, navy], [318, 222, 10, [0, 0, 0, 0]]), 0, 'and so is a ring the picture’s eye would run into')
+  assert.equal(eyeWith([spot(328, 28)], [310, 222, 22, navy], [310, 222, 14, [0, 0, 0, 0]]), 0, 'or stand beside')
   assert.equal(eyeWith([], [350, 222, 12, navy]), 0, 'an eye drawn a little beside the picture’s is the child’s')
   assert.equal(eyeWith([], [352, 222, 14, navy], [352, 222, 10, [0, 0, 0, 0]]), 0, 'also when it is a ring')
   assert.equal(eyeWith([spot(273, 30)], [273, 222, 10, navy]), 0, 'and so is one inside a big spot')
@@ -518,13 +520,14 @@ assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSv
   for (const x of [220, 290]) for (let dy = -12; dy <= 12; dy += 1) for (let dx = -12; dx <= 12; dx += 1) pair[(222 + dy) * size + x + dx] = 255
   const everywhere = new Uint8Array(pageGrid * pageGrid).fill(255)
   const pairWith = (...dabs: Parameters<typeof paint>) => {
-    const eyes = [220, 290].map((x) => ({ left: x - 12, top: 210, width: 25, height: 25, isRing: false }))
+    const eyes = [220, 290].map((x) => ({ left: x - 12, top: 210, width: 25, height: 25 }))
     const kept = missingSolids(pair, paint(), everywhere, { marks: paint(...dabs), dots: eyes })
     return [kept[222 * size + 220], kept[222 * size + 290]]
   }
   assert.deepEqual(pairWith([430, 222, 12, navy]), [255, 255], 'a dot far off is no eye')
   assert.deepEqual(pairWith([190, 260, 12, navy]), [0, 0], 'a child who drew an eye drew all of them')
   assert.deepEqual(pairWith([205, 235, 20, navy]), [0, 255], 'and one who traced one eye gets the other')
+  assert.deepEqual(pairWith([216, 218, 5, navy]), [0, 255], 'also with a small dab')
   assert.equal(eyeOnOwn(paint([330, 230, 100, orange])), 255, 'coloring in is no eye')
   assert.equal(eyeOnOwn(paint([270, 222, 45, navy])), 255, 'nor is a big spot')
   assert.equal(eyeOnOwn(paint([150, 222, 12, navy])), 255, 'nor a dot on the tail')
