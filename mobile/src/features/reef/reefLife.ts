@@ -114,6 +114,17 @@ function groundUnder(x: number, halfWidth: number) {
   return Math.min(groundAt(x - halfWidth), groundAt(x), groundAt(x + halfWidth))
 }
 
+/** How deep the middle of a bubble can be at `x` before its round side touches the sand, on a slope too. */
+export function bubbleRest(x: number, radius: number) {
+  'worklet'
+  let lowest = Infinity
+  for (let step = -6; step <= 6; step += 1) {
+    const share = step / 6
+    lowest = Math.min(lowest, groundAt(x + share * radius) - Math.sqrt(1 - share * share) * radius)
+  }
+  return lowest
+}
+
 /** Up to here the water is too shallow for a drawing this tall. */
 function shoreFor(halfWidth: number, halfHeight: number) {
   'worklet'
@@ -409,7 +420,8 @@ export function swimmerAt(world: World, x: number, y: number) {
   let nearest = Infinity
   for (let slot = 0; slot < world.swimmers.length; slot += 1) {
     const swimmer = world.swimmers[slot]
-    if (!swimmer) continue
+    // A bubble that is still growing can't be popped yet, so a tap there is for what is behind it.
+    if (!swimmer || grownBy(swimmer) < 1) continue
     // A small drawing still has a child-sized target.
     const across = (x - swimmer.x) / Math.max(36, swimmer.halfWidth)
     const down = (y - swimmer.y) / Math.max(36, swimmer.halfHeight)
@@ -473,20 +485,21 @@ function stepSwimmer(world: World, slot: number, dt: number) {
     let middleX = world.left + (swimmer.mood === 'held' ? width / 2 : width * (slot === 0 ? 0.36 : 0.66))
     let middleY = world.top + height * (swimmer.mood === 'held' ? 0.5 : 0.46)
     let start = middleY
+    let lowest = Infinity
     if (swimmer.mood === 'arrive') {
       const room = roomFor(world, swimmer, middleX)
       // It sways a little, and still pops inside the room.
       middleX = clamp(middleX, room.left + 10, room.right - 10)
-      const here = roomFor(world, swimmer, middleX + sway)
       const radius = bubbleRadius(swimmer)
-      const ground = groundUnder(middleX + sway, swimmer.halfWidth) + 14
-      middleY = clamp(middleY, here.top + 5, Math.min(here.bottom - 5, ground - radius))
-      // Out of the sand, or from below when the window doesn't show the sand, and growing slower than it rises, so it never shows through the sand.
-      start = Math.min(ground, world.top + height + radius)
+      const here = roomFor(world, swimmer, middleX + sway)
+      middleY = clamp(middleY, here.top + 5, Math.min(here.bottom - 5, bubbleRest(middleX + sway, radius)))
+      // Out of the sand, or from below when the window doesn't show the sand. It rests on the sand until it rises, and never shows through it.
+      start = Math.min(groundAt(middleX + sway), world.top + height + radius)
+      lowest = Math.max(here.top + 5, bubbleRest(middleX + sway, radius * grownBy(swimmer)) + 4)
     }
     const rise = swimmer.mood === 'held' ? 1 : 1 - Math.pow(1 - clamp(swimmer.moodFor / 1.7, 0, 1), 3)
     swimmer.x = middleX + sway
-    swimmer.y = middleY + (1 - rise) * (start - middleY) + Math.sin(time * 2.1) * 4
+    swimmer.y = Math.min(middleY + (1 - rise) * (start - middleY) + Math.sin(time * 2.1) * 4, lowest)
     swimmer.vx = 0
     swimmer.vy = 0
     swimmer.tilt = Math.sin(time * 1.9) * 0.09
@@ -557,15 +570,18 @@ function stepSwimmer(world: World, slot: number, dt: number) {
   }
   if (behind > 0.5) {
     // Outside its room only the sea itself is in the way. But however fast the window goes, most of the drawing stays in it.
-    const reachUp = surfaceAt + swimmer.halfHeight + 18
-    const swumX = clamp(swimmer.x + swimmer.vx * dt, swimmer.shore, seaWidth - swimmer.halfWidth)
-    const x = clamp(swumX, before.left - swimmer.halfWidth * 0.7, before.right + swimmer.halfWidth * 0.7)
+    const { halfWidth, halfHeight } = swimmer
+    const [slackX, slackY] = [halfWidth * 0.7, halfHeight * 0.7]
+    const [sideX, sideY] = [Math.min(halfWidth + 6, width / 2) - slackX, Math.min(halfHeight + 10, height / 2) - slackY]
+    const swumX = clamp(swimmer.x + swimmer.vx * dt, swimmer.shore, seaWidth - halfWidth)
+    // Held to the window, not to its room: that can end far away all at once, where the window sinks past a shelf.
+    const x = clamp(swumX, world.left + sideX, world.left + width - sideX)
     // Swept along, it swims that way.
     if (x !== swumX && dt > 0) swimmer.vx = clamp((x - swimmer.x) / dt, -cruise * 4, cruise * 4)
     swimmer.x = x
-    const room = roomFor(world, swimmer)
-    const swumY = clamp(swimmer.y + swimmer.vy * dt, reachUp, Math.max(reachUp, groundUnder(x, swimmer.halfWidth) + 14 - swimmer.halfHeight))
-    swimmer.y = clamp(swumY, room.top - swimmer.halfHeight * 0.7, room.bottom + swimmer.halfHeight * 0.7)
+    const reachUp = surfaceAt + halfHeight + 18
+    const y = clamp(swimmer.y + swimmer.vy * dt, world.top + sideY, world.top + height - sideY)
+    swimmer.y = clamp(y, reachUp, Math.max(reachUp, groundUnder(x, halfWidth) + 14 - halfHeight))
   } else {
     swimmer.x = clamp(swimmer.x + swimmer.vx * dt, before.left, before.right)
     const room = roomFor(world, swimmer)

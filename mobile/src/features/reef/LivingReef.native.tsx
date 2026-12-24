@@ -360,8 +360,10 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
         return now
       })
     }
+    // A child's tap may slip this far. Any further is a drag, and never both.
+    const slip = 12
     // A finger on the water holds the window still. Dragging moves it, and a flick sends it gliding.
-    const look = Gesture.Pan().minDistance(8).averageTouches(true).enabled(!preview && !onPage)
+    const look = Gesture.Pan().minDistance(slip).averageTouches(true).enabled(!preview && !onPage)
       .onBegin(() => change((reef) => {
         'worklet'
         holdWindow(reef)
@@ -376,8 +378,7 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
         const flick = moved && !reduceMotion ? 1 / unit : 0
         releaseWindow(reef, reef.time, velocityX * flick, velocityY * flick)
       }))
-    // A quick swipe is not a tap. A child's tap may still slip a little.
-    const touch = Gesture.Tap().maxDuration(400).maxDistance(12).enabled(!preview && moving)
+    const touch = Gesture.Tap().maxDuration(400).maxDistance(slip).enabled(!preview && moving)
       .onEnd(({ x, y }) => change((reef) => {
         'worklet'
         const [atX, atY] = [reef.left + x / unit, reef.top + y / unit]

@@ -418,7 +418,7 @@ title('Every UI-thread function only calls functions written above it')
 title('Every reef shader compiles')
 
 // 11. The sea is a place to explore, and the drawings come along.
-const windows = [[390, 844], [844, 390], [1180, 820], [820, 1180], [1366, 1024], [320, 1180], [320, 568], [375, 667]] as const
+const windows = [[390, 844], [844, 390], [1180, 820], [820, 1180], [1366, 1024], [320, 1180], [320, 568], [375, 667], [744, 1133], [1133, 744]] as const
 const inSea = (width: number, height: number) => {
   const unit = seaScale(width, height)
   return { width: width / unit, height: height / unit, side: reefLayout(width, height, 1).roamSide / unit }
@@ -431,8 +431,7 @@ const shown = (world: World, slot: number) => {
   return Math.max(0, across) * Math.max(0, down) / (halfWidth * halfHeight * 4)
 }
 const inView = (world: World, slot: number) => shown(world, slot) > 0.4
-const shapes = [[1, 1], [1, 0.65], [0.5, 1]]
-const allGround = (x: number, half: number) => Math.min(groundAt(x - half), groundAt(x), groundAt(x + half))
+const shapes = [[1, 1], [1, 0.65], [0.5, 1], [0.3, 1]]
 for (const [across, down] of windows) {
   const { width, height, side } = inSea(across, down)
   const sea = () => reef([[fish, 'roam'], [drawing, 'roam']], { width, height, body: { width: side, height: side * 0.65 } })
@@ -481,8 +480,20 @@ for (const [across, down] of windows) {
   // However fast the window goes, both drawings are in it the whole time: arrows, quick presses, flicks and drags.
   for (const [wide, tall] of shapes) {
     const swept = reef([[fish, 'roam'], [drawing, 'roam']], { width, height, body: { width: side * wide, height: side * tall } })
+    let was = copyWorld(swept)
+    const lost = [0, 0]
     const follows = (what: string) => (now: World) => {
-      for (const slot of [0, 1]) assert.ok(inView(now, slot), `${name}: number ${slot} is still there ${what} (${shown(now, slot).toFixed(2)}, ${wide}x${tall}, t ${now.time.toFixed(2)})`)
+      const swam = Math.hypot(now.left - was.left, now.top - was.top)
+      for (const slot of [0, 1]) {
+        const where = `(${name}, number ${slot} ${what}, ${wide}x${tall}, t ${now.time.toFixed(2)})`
+        // Where the window sinks past a shelf, a drawing may need a moment to swim off it.
+        lost[slot] = inView(now, slot) ? 0 : lost[slot] + 1
+        assert.ok(lost[slot] <= 15, `a drawing is never out of view for more than a moment ${where}`)
+        const [here, there] = [now.swimmers[slot]!, was.swimmers[slot]!]
+        assert.ok(Math.abs(here.x - there.x) <= swam + 50, `it swims and never jumps, by ${Math.round(here.x - there.x)} ${where}`)
+        assert.ok(Math.abs(here.y - there.y) <= swam + 100, `nor up or down, by ${Math.round(here.y - there.y)} ${where}`)
+      }
+      was = copyWorld(now)
     }
     for (const direction of [1, 1, 1, 1, -1, -1, -1, -1]) {
       goToward(swept, swept.time, direction)
@@ -494,6 +505,16 @@ for (const [across, down] of windows) {
       holdWindow(swept)
       releaseWindow(swept, swept.time, vx, vy)
       run(swept, 2.2, follows('after a flick'))
+    }
+    // From every place, in every direction.
+    for (let place = 0; place < places.length; place += 1) for (let turn = 0; turn < 8; turn += 1) for (const speed of [1400, 5200]) {
+      for (let press = 0; press < places.length; press += 1) jumpToward(swept, swept.time, -1)
+      for (let press = 0; press < place; press += 1) jumpToward(swept, swept.time, 1)
+      gather(swept)
+      was = copyWorld(swept)
+      run(swept, 0.5, follows('at rest'))
+      releaseWindow(swept, swept.time, Math.cos(turn * Math.PI / 4) * speed, Math.sin(turn * Math.PI / 4) * speed)
+      run(swept, 1.6, follows(`after a flick, way ${turn}, from the ${places[place].name}`))
     }
     for (let frame = 0; frame < 200; frame += 1) {
       holdWindow(swept)
@@ -514,11 +535,10 @@ for (const [across, down] of windows) {
     const guest = met.swimmers[slot]!
     assert.ok(grownBy(guest) < 0.01, 'it starts as nothing')
     run(met, arriveSeconds - 0.05, () => {
-      const bottom = guest.y + bubbleRadius(guest) * grownBy(guest)
-      const room = roomFor(met, guest)
-      // In water too shallow for a whole bubble, the drawing itself still fits.
-      if (room.bottom - room.top > bubbleRadius(guest) * 2) {
-        assert.ok(bottom <= allGround(guest.x, guest.halfWidth) + 24, `${name}: a bubble is above the sand, not ${Math.round(bottom - allGround(guest.x, guest.halfWidth))} into it (${places[place].name}, ${wide}x${tall}, level ${level}, ${guest.moodFor.toFixed(2)} s)`)
+      const radius = bubbleRadius(guest) * grownBy(guest)
+      for (let angle = 0; angle <= Math.PI; angle += 0.1) {
+        const deep = guest.y + Math.sin(angle) * radius - groundAt(guest.x + Math.cos(angle) * radius)
+        assert.ok(deep <= 10, `${name}: a bubble is above the sand, not ${Math.round(deep)} into it (${places[place].name}, slot ${slot}, ${wide}x${tall}, level ${level}, ${guest.moodFor.toFixed(2)} s)`)
       }
     })
     assert.ok(grownBy(guest) === 1 && inView(met, slot), `${name}: it is whole and in view before it pops`)
