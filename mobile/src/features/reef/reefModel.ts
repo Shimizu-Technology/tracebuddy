@@ -24,6 +24,11 @@ export function withoutCovered(strokes: readonly PracticeStroke[]): PracticeStro
   return strokes.map((stroke) => stroke.kind === 'fill' ? { ...stroke, mode: 'erase' } : stroke)
 }
 
+/** The Fill that is still there, without what was drawn by hand. It hides the shapes under it. */
+export function coveringFill(strokes: readonly PracticeStroke[]): PracticeStroke[] {
+  return strokes.filter(({ kind, mode }) => kind === 'fill' || mode === 'erase')
+}
+
 type ReadLine = (line: PictureLine) => Promise<string | undefined>
 
 export async function reefAppearance(drawing: SavedPracticeSession, hasCoverage: InkCoverage, readLine: ReadLine): Promise<ReefAppearance | null> {

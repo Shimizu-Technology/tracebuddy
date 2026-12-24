@@ -12,7 +12,7 @@ import type { Creature } from '../mobile/src/features/reef/reefCreature.ts'
 import { arriveSeconds, callOver, bubbleRadius, castWorld, companyFor, copyWorld, createSwimmer, createWorld, gather, grownBy, isBubbled, isInSight, resizeWorld, poke, resumeWorld, roomFor, shapeOf, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
 import type { Mood, Start, World } from '../mobile/src/features/reef/reefLife.ts'
 import { forgetGone, readyToSwim } from '../mobile/src/features/reef/cutOuts.ts'
-import { reefLayout, withoutCovered } from '../mobile/src/features/reef/reefModel.ts'
+import { coveringFill, reefLayout, withoutCovered } from '../mobile/src/features/reef/reefModel.ts'
 import { pixelsFor } from '../mobile/src/features/reef/reefResident.ts'
 import { critterAt, critters, critterUnder, dragWindow, farthestFor, goToward, groundAt, headedFor, holdWindow, isFar, jumpToward, lookFrom, pinchWindow, placeIn, places, placeToward, releaseWindow, zoomWindow, seaScale, seaWidth, surfaceAt, tourAfter } from '../mobile/src/features/reef/reefWorld.ts'
 import { artHeight, movers, placePictures, skyPicture } from '../mobile/src/features/reef/seaArt.ts'
@@ -341,6 +341,13 @@ title('Swimmers carry on where they were when a friend joins, and stay in view w
   assert.deepEqual([at(striped, 88), at(striped, 140), at(striped, 150)], [255, 0, 0], 'a small tracing with stripes is its own')
   assert.equal(at(onPicture(stripes), 148), 255, 'the stripes alone are loose marks')
   assert.equal(at(onPicture(arc(0, 1, 17, 80)), 148), 255, 'and so is one traced fin')
+  // Half the size, with stripes, it closes in only a quarter of the picture. But that is as much of its own box as the picture's.
+  const bands = grid()
+  for (let y = 60; y < 140; y += 8) for (let x = 50; x < 112; x += 1) if (Math.hypot(x - 80, y - 100) < 26) mark(bands, x, y)
+  const tiny = add(arc(0, 1, 26, 80), bands)
+  assert.deepEqual([at(onPicture(tiny), 80), at(onPicture(tiny), 148)], [255, 0], 'a whole tracing is its own at half the size')
+  assert.equal(at(onPicture(add(tiny, arc(-0.1, 0.1))), 120), 255, 'one part and some loose lines get the whole picture')
+  assert.equal(at(onPicture(arc(0.25, 0.75)), 148), 255, 'half an outline stays open, and gets the whole picture')
   const faraway = onPicture(arc(0.03, 1, 38, 45))
   assert.deepEqual([at(faraway, 45), at(faraway, 130), at(faraway, 150)], [255, 0, 0], 'nor is one beside it, with a gap')
   const wonky = onPicture(arc(0, 1, 44, 92))
@@ -453,7 +460,12 @@ assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSv
   // An eye the child drew and then filled over is gone, so the picture lends its own.
   const stroke = { path: 'M 0 0', color: '#18243A', opacity: 1, width: 4, mode: 'draw' as const }
   assert.deepEqual(withoutCovered([stroke, { ...stroke, kind: 'fill' }]).map(({ mode }) => mode), ['draw', 'erase'], 'Fill takes away what it covers')
-  assert.match(spriteSource, /readPage\(withStickers\(seen\)/, 'the eyes are looked for in what still shows')
+  // Neither does a shape under Fill, unless the Fill was erased again. The eraser and lines take no shape away.
+  const eraser = { ...stroke, mode: 'erase' as const }
+  assert.deepEqual(coveringFill([stroke, { ...stroke, kind: 'fill' }, eraser]).map(({ kind, mode }) => [kind, mode]), [['fill', 'draw'], [undefined, 'erase']])
+  assert.match(spriteSource, /coveringFill\(strokes\)\)\), BlendMode\.DstOut\)/, 'Fill takes the shapes under it away')
+  assert.match(spriteSource, /drawStickers\(canvas\)\n\s+covering\(canvas\)\n\s+uncovered\(canvas\)/, 'and then come the lines')
+  assert.match(spriteSource, /readPage\(seen, /, 'the eyes are looked for in what still shows')
   assert.match(spriteSource, /drawByHand: inkByHand === ink && !stickers\.length \? null : inkByHand/, 'and shapes are never taken for a tracing')
 }
 title('A colored picture is cut out whole, with its eyes and without its lines')
