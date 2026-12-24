@@ -891,6 +891,14 @@ for (const [across, down] of windows) {
     assert.ok(shown(met, count) > 0.95, `${name}: and in the next place`)
   }
 
+  // Also when everyone lives right below what the window shows.
+  const under = sea(9)
+  for (let press = 0; press < places.length; press += 1) jumpToward(under, 0, 1)
+  under.level = 0
+  for (const swimmer of under.swimmers) [swimmer.homeX, swimmer.homeY] = [places[4].at, 1380]
+  gather(under)
+  assert.ok(seen(under) >= 2, `${name}: someone comes up, ${seen(under)} are here`)
+
   zoomWindow(pinched, 99, 0.5, 0.5)
   assert.equal(pinched.zoom, farthest)
   zoomWindow(pinched, 0.01, 0.5, 0.5)
@@ -976,13 +984,14 @@ for (const [across, down] of windows) {
   assert.equal(pixelsFor(32, 660), 660)
 
   // With Reduce Motion everyone is still, and there is always someone to see.
-  for (const from of [false, true]) for (let left = 0; left <= seaWidth; left += 400) for (const count of [1, 3, 9]) {
+  for (const from of [false, true]) for (let left = 0; left <= seaWidth; left += 400) for (const count of [1, 3, 9]) for (const level of [0, 0.94]) {
     const still = sea(count)
     lookFrom(still, 0, from, true)
     still.left = left
+    still.level = level
     dragWindow(still, 0, 0)
     gather(still)
-    assert.ok(seen(still) >= Math.min(count, 2), `${name}: someone is here at ${still.left}, ${count} drawings, far ${from}`)
+    assert.ok(seen(still) >= Math.min(count, 2), `${name}: someone is here at ${still.left}, ${count} drawings, far ${from}, level ${level}`)
   }
 }
 // No window is wider than the sea.
