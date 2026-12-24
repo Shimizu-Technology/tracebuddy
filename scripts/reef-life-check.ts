@@ -733,6 +733,16 @@ for (const [across, down] of windows) {
     assert.ok(direction > 0 ? far.left + far.width > seaWidth - 400 : far.left < 300, `${name}: to the end of the sea`)
   }
 
+  // Turning the device far away, or on the way there, still ends far away, and no further than the new shape goes.
+  for (const wait of [0.1, 4]) {
+    const turned = sea(3)
+    lookFrom(turned, 0, true, false)
+    run(turned, wait)
+    resizeWorld(turned, height, width)
+    run(turned, 4)
+    assert.ok(isFar(turned) && turned.zoom <= farthestFor(turned) && turned.zoomTo === 0, `${name}: far away after a turn (${turned.zoom})`)
+  }
+
   // What is between two fingers stays there, as long as the sea goes on that way.
   const pinched = sea(3)
   const isDeep = pinched.floor > 0
@@ -749,10 +759,12 @@ for (const [across, down] of windows) {
   const few = sea(7, 5)
   let past = copyWorld(few)
   run(few, 60, (now) => {
+    // Each look from afar needs more of them.
+    if (now.frame % 300 === 0) lookFrom(now, now.time, !isFar(now), false)
     if (now.frame % 420 === 0) goToward(now, now.time, now.frame % 1680 < 840 ? 1 : -1)
     now.swimmers.forEach((swimmer, slot) => {
       const before = past.swimmers[slot]
-      if (!before.along && swimmer.along) assert.ok(Math.hypot(swimmer.x - before.x, swimmer.y - before.y) < 60, `${name}: a drawing swims over, it doesn’t jump`)
+      if (!before.along && swimmer.along && inView(now, slot)) assert.ok(Math.hypot(swimmer.x - before.x, swimmer.y - before.y) < 60, `${name}: a drawing swims over, it doesn’t jump`)
     })
     past = copyWorld(now)
   }, 30)
