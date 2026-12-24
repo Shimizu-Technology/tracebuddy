@@ -3,16 +3,15 @@ import type { SavedPracticeSession } from '../../practiceStorageModel'
 import { previousWorkStorage, readReefFolderInQueue, readStoredReef, readStoredReefInQueue, reefFilesOnDevice, removePostcardFilesInQueue, removeReefLeftoversInQueue, writeLocalSettingInQueue } from './nativeStorage'
 import type { ReefSceneSnapshot } from './reefScenePersistence'
 import type { ReefFolder } from './nativeStorage'
-import { drawingSignature, isRecordReadError } from './previousWork'
-import { emptySlots, keepPostcards, keptReef, matchesReefSource, parseScene, reefSlotIndexes, resolveReefArchive, sameReefDrawing, serializeReefScene, slotPostcard, sourceForReefDrawing } from './reefSceneRecord'
+import { drawingSignature } from './previousWork'
+import { carryReefCrewInQueue } from './reefCrew'
+import { emptySlots, keepPostcards, matchesReefSource, parseScene, reefSlotIndexes, resolveReefArchive, sameReefDrawing, serializeReefScene, slotPostcard, sourceForReefDrawing } from './reefSceneRecord'
 import type { ReefFriend, ReefSlot, ReefSlots, ReefSource, Scene } from './reefSceneRecord'
 import { emptyReefPaper, readPostcard, replacePostcard } from './reefPostcardRecord'
 import type { ReefPaper, ReefPostcard } from './reefPostcardRecord'
-import { readReefSnapshot } from './reefSnapshot'
-import type { ReefSnapshot } from './reefSnapshot'
 import { reefSceneKey } from './storageKeys'
 
-export { keptReef, matchesReefSource, postcardsLocked, reefSlotIndexes, reefWritesLocked, slotPostcard } from './reefSceneRecord'
+export { keptReef, matchesReefSource, postcardsLocked, reefSlotIndexes, slotPostcard } from './reefSceneRecord'
 export { isReefPicture } from './reefPostcardRecord'
 export type { ReefFriend, ReefSlot, ReefSlots, ReefSource } from './reefSceneRecord'
 export type { ReefFolder } from './nativeStorage'
@@ -31,27 +30,6 @@ export async function readReefFriend(source: ReefSource, readDrawing: (id: strin
 }
 
 /**
- * Notices a visit has shown (#248): that a drawing left, or that it changed. A visit never writes the scene, so they are held
- * here for this run, keyed by the friend they belong to, and the next reef save (a send, update, swap or removal) stores them
- * with the scene. After a relaunch an unsaved notice can show once more.
- */
-const heldNotices = new Map<string, string>()
-const noticeKey = (friend: ReefFriend) => JSON.stringify([friend.sessionId, friend.createdAt, friend.updatedAt, friend.revision, friend.recoveryKey ?? null])
-
-function withHeldNotices(scene: Scene): Scene {
-  if (scene.unreadable || !heldNotices.size) return scene
-  const noticed = (friend: ReefFriend | null) => {
-    const notice = friend ? heldNotices.get(noticeKey(friend)) : undefined
-    return friend && notice !== undefined && friend.noticed !== notice ? { ...friend, noticed: notice } : friend
-  }
-  return { ...scene, slots: [noticed(scene.slots[0]), noticed(scene.slots[1])] }
-}
-
-/**
- * The reef as every screen shows it and every save starts from (#248): the stored scene, its hidden places reconciled in
- * memory, and this run's notices. Reading never writes. Run in the library queue.
- */
-/**
  * The stored reef as a scene (#248). A scene file without a pointer that this build can't read marks it `dormant`: the
  * setting still shows, but no postcard change can be saved, so no postcard control is offered (I3).
  */
@@ -63,7 +41,7 @@ function sceneOf({ record, dormant }: ReefSceneSnapshot): Scene {
 async function readSceneInQueue(): Promise<Scene> {
   const snapshot = await readStoredReefInQueue()
   const stored = sceneOf(snapshot)
-  if (!stored.slots.some((friend) => friend?.recoveryKey)) return withHeldNotices(stored)
+  if (!stored.slots.some((friend) => friend?.recoveryKey)) return stored
   try {
     let read: ReefSceneSnapshot = snapshot
     const { slots, paper, damaged, orphaned, unknown } = await previousWorkStorage.reconcileReefInQueue(async () => {
@@ -74,21 +52,21 @@ async function readSceneInQueue(): Promise<Scene> {
     if (scene.unreadable) return scene
     // A damaged recovery copy makes only its own slot unknown, not the whole reef (#248). A postcard whose drawing is gone
     // keeps its place until a grown-up removes it.
-    return withHeldNotices({
+    return {
       slots, ...(paper && { paper }), ...(scene.dormant && { dormant: scene.dormant }), ...(damaged.length && { damagedRecovery: damaged }),
       ...(orphaned.length && { orphanedRecovery: orphaned }), ...(unknown.length && { unknownRecovery: unknown }),
-    })
+    }
   } catch {
     // Reconciliation couldn't run (#248). A readable reef stays readable: only its hidden places are unknown.
     const unknown = stored.slots.flatMap((friend) => friend?.recoveryKey ? [friend.recoveryKey] : [])
-    return withHeldNotices({ ...stored, damagedRecovery: unknown })
+    return { ...stored, damagedRecovery: unknown }
   }
 }
 
 export async function readReefScene(): Promise<Scene> {
   try {
     const scene = sceneOf(await readStoredReef())
-    if (!scene.slots.some((friend) => friend?.recoveryKey)) return withHeldNotices(scene)
+    if (!scene.slots.some((friend) => friend?.recoveryKey)) return scene
     return await previousWorkStorage.queuePreviousWorkWrite(readSceneInQueue)
   } catch {
     return { slots: emptySlots, unreadable: true }
@@ -106,16 +84,12 @@ export function sameReefSlots(left: ReefSlots, right: ReefSlots) {
   })
 }
 
-export function sameReefFriend(source: ReefSource, drawing: SavedPracticeSession) {
-  return sameReefDrawing(source, reefSource(drawing))
-}
-
 /** `dropping`: the one postcard a grown-up's Remove postcard for good takes out of the reef (I1). */
 function writeScene(slots: ReefSlots, isCurrent: OperationGuard, paper?: ReefPaper, request?: string, dropping?: string) {
   return writeLocalSettingInQueue(reefSceneKey, serializeReefScene(slots, paper), isCurrent, request ?? null, dropping ?? null)
 }
 
-export function sameReefPaper(a?: ReefPaper, b?: ReefPaper) {
+function sameReefPaper(a?: ReefPaper, b?: ReefPaper) {
   if (!a || !b) return a === b
   const sameCard = (left: ReefPostcard | null, right: ReefPostcard | null) => left?.id === right?.id && left?.checksum === right?.checksum && left?.kind === right?.kind
   return a.recovery.length === b.recovery.length && reefSlotIndexes.every((slot) => sameCard(a.postcards[slot], b.postcards[slot]))
@@ -125,7 +99,9 @@ export function sameReefPaper(a?: ReefPaper, b?: ReefPaper) {
 export const reefSlotLabels = ['First reef place', 'Second reef place'] as const
 
 export function openPostcardSlot(scene: Scene) {
-  return !scene.unreadable ? reefSlotIndexes.find((slot) => !scene.slots[slot] && !scene.paper?.postcards[slot]) : undefined
+  if (scene.unreadable) return undefined
+  return reefSlotIndexes.find((slot) => !scene.slots[slot] && !slotPostcard(scene, slot))
+    ?? reefSlotIndexes.find((slot) => !slotPostcard(scene, slot))
 }
 
 export function postcardSlotForSource(scene: Scene, source?: ReefSource) {
@@ -235,82 +211,30 @@ export function changeReefPostcard(
       // Either kind of postcard goes to Recently Deleted. A drawing's stays in My drawings (#248, invariant A).
       return writeScene(slots, isCurrent, keepPostcards(scene.slots, slots, replacePostcard(paper, slot, null)))
     }
+    // Before paper takes a legacy friend's place, make its crew membership independent of that place.
+    const carryCrew = () => !slots[slot] || Boolean(slotPostcard(scene, slot))
+      || (!scene.dormant && carryReefCrewInQueue(scene, isCurrent))
     if (action.kind === 'restore') {
       const card = paper.recovery.find(({ id }) => id === action.id)
-      if (!card) return false
+      if (!card || !await carryCrew()) return false
       slots[slot] = null
       // A drawing's postcard in that place goes to Recently Deleted too (invariant A).
       return writeScene(slots, isCurrent, keepPostcards(scene.slots, slots, replacePostcard(paper, slot, card)))
     }
     const card = readPostcard(action.postcard)
     if ([...paper.postcards, ...paper.recovery, ...slots.map((friend) => friend?.postcard)].some((other) => other?.id === card.id)) return false
+    let friend: ReefFriend | null = null
     if (action.source) {
       const saved = await previousWorkStorage.readSessionInQueue(action.source.sessionId)
       const current = saved && reefSource(saved)
       if (!current || !matchesReefSource(current, action.source)) return false
       const existing = postcardSlotForSource(scene, current)
       if (existing !== undefined && existing !== slot) return false
-      slots[slot] = { ...current, postcard: card }
-    } else {
-      slots[slot] = null
+      friend = { ...current, postcard: card }
     }
+    if (!await carryCrew()) return false
+    slots[slot] = friend
     // Whatever postcard held the place, standalone or beside a drawing, goes to Recently Deleted (invariant A).
     return writeScene(slots, isCurrent, keepPostcards(scene.slots, slots, replacePostcard(paper, slot, action.source ? null : card)), card.id)
   })
-}
-
-/**
- * The source check, destination check and single scene write share the library queue with Clear all. Invariant B (#248): a
- * place holding any postcard, standalone or beside a drawing, shown or hidden, is replaced only with a grown-up's approval,
- * and that postcard goes to Recently Deleted. Updating a drawing keeps its own postcard beside it.
- */
-export function saveReefSlot(
-  slot: ReefSlot, expected: ReefSlots, drawing: SavedPracticeSession, snapshot: ReefSnapshot, isCurrent: OperationGuard, hydrated = expected, expectedPaper?: ReefPaper, adultSwap = false,
-) {
-  return previousWorkStorage.queuePreviousWorkWrite(async () => {
-    if (!isCurrent()) return false
-    const saved = await previousWorkStorage.readSessionInQueue(drawing.sessionId)
-    if (!saved || drawingSignature(saved) !== drawingSignature(drawing)) return false
-    const stored = await readSceneInQueue()
-    const { slots, paper } = stored
-    const source = reefSource(saved)
-    const other = slots[1 - slot]
-    const old = slots[slot]
-    const own = old?.postcard && !old.recoveryKey && !old.removing && sameReefDrawing(old, source) ? old.postcard : undefined
-    if (keptReef(stored) || !sameReefPaper(paper, expectedPaper) || (slotPostcard(stored, slot) && !own && !adultSwap) || !sameReefSlots(slots, expected) || (other && !other.recoveryKey && sameReefDrawing(other, source))) return false
-    const friend = { ...source, snapshot: readReefSnapshot(snapshot), ...(own && { postcard: own }) }
-    const next = slot === 0 ? [friend, hydrated[1]] as const : [hydrated[0], friend] as const
-    return writeScene(next, isCurrent, keepPostcards(slots, next, paper?.postcards[slot] ? replacePostcard(paper, slot, null) : paper))
-  })
-}
-
-/**
- * Acknowledge the displayed change once (#248). A visit never writes the scene: the notices are held for this run and saved
- * with the next reef save. This never changes the approved appearance.
- */
-export function saveReefNotices(expected: ReefSlots, next: ReefSlots, isCurrent: OperationGuard) {
-  return previousWorkStorage.queuePreviousWorkWrite(async () => {
-    if (!isCurrent()) return false
-    const scene = await readSceneInQueue()
-    if (keptReef(scene) || scene.unreadable || !sameReefSlots(scene.slots, expected)) return false
-    heldNotices.clear()
-    for (const friend of next) if (friend?.noticed !== undefined) heldNotices.set(noticeKey(friend), friend.noticed)
-    return true
-  }).catch((error: unknown) => {
-    if (!isRecordReadError(error)) throw error
-    return false
-  })
-}
-
-/**
- * Keep the old one: the child's own choice, so this run's held notices are saved with the scene now and the change isn't
- * offered again after a relaunch (#248). Nothing else about the reef changes.
- */
-export function saveHeldReefNotices(expected: Scene, isCurrent: OperationGuard) {
-  return previousWorkStorage.queuePreviousWorkWrite(async () => {
-    if (!isCurrent() || expected.unreadable) return false
-    const scene = await readSceneInQueue()
-    if (keptReef(scene) || scene.unreadable || !sameReefSlots(scene.slots, expected.slots) || !sameReefPaper(scene.paper, expected.paper)) return false
-    return writeScene(scene.slots, isCurrent, scene.paper)
-  }).catch(() => false)
 }

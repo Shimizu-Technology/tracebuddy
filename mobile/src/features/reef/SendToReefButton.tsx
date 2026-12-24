@@ -1,8 +1,7 @@
-import { router } from 'expo-router'
-import { memo, useEffect, useState } from 'react'
+import { router, useFocusEffect } from 'expo-router'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 
 import type { SavedPracticeSession } from '../../../practiceStorageModel'
-import { reefSource } from '../../data/reefScene'
 import { reefEnabled } from '../../devKit'
 import { Button } from '../../ui/Button'
 import { hasVisibleInk } from './inkCoverage'
@@ -20,6 +19,8 @@ const eligibilityDelay = 600
 
 const EnabledSendToReefButton = memo(function EnabledSendToReefButton({ saved, reduceMotion, disabled }: SendToReefProps) {
   const [eligibleStrokes, setEligibleStrokes] = useState<SavedPracticeSession['strokes']>()
+  const sent = useRef(false)
+  useFocusEffect(useCallback(() => { sent.current = false }, []))
   const { strokes } = saved
   useEffect(() => {
     const timer = setTimeout(() => {
@@ -32,7 +33,9 @@ const EnabledSendToReefButton = memo(function EnabledSendToReefButton({ saved, r
   if (eligibleStrokes !== strokes) return null
 
   return <Button label="Send to the reef" variant="secondary" disabled={disabled} onPress={() => {
-    const offer = offerReefDrawing(reefSource(saved))
+    if (sent.current) return
+    sent.current = true
+    const offer = offerReefDrawing(saved)
     router.push({ pathname: '/reef', params: { offer } })
   }} />
 })

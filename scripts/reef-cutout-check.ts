@@ -589,6 +589,7 @@ const sceneWith = (card: postcard.ReefPostcard) => record.serializeReefScene(rec
       removePostcardFilesInQueue: async () => true,
     },
     './previousWork': {},
+    './reefCrew': { carryReefCrewInQueue: async () => true },
     './reefSceneRecord': record,
     './reefPostcardRecord': postcard,
     './reefSnapshot': snapshot,

@@ -1,63 +1,19 @@
-import { FilterMode, MipmapMode, PaintStyle, Picture, Skia, StrokeCap, StrokeJoin, TileMode } from '@shopify/react-native-skia'
-import type { SkImage, SkPath, SkShader } from '@shopify/react-native-skia'
+import { PaintStyle, Picture, Skia, StrokeCap, StrokeJoin } from '@shopify/react-native-skia'
 import { useDerivedValue } from 'react-native-reanimated'
 import type { SharedValue } from 'react-native-reanimated'
 
 import { theme } from '../../ui/theme'
-import type { CreatureSprite } from './creatureSprite.native'
-import type { Creature } from './reefCreature'
-import { bubbleRadius, grownBy, isBubbled, shapeOf } from './reefLife'
+import { grownBy, isBubbled, shapeOf } from './reefLife'
 import type { World } from './reefLife'
 import { bendShader } from './reefShaders'
 import { groundAt } from './reefWorld'
-
-/** Everything the UI thread needs to paint one drawing. In sea units. */
-export type SwimmerArt = {
-  width: number; height: number
-  outerWidth: number; outerHeight: number
-  picture: SkShader
-  facing: number
-  /** 1 for a drawing that swims, 0 for one that floats. */
-  along: number
-  radius: number
-  glass: SkShader
-  glint: SkPath | null
-  stamp: SkPath | null
-}
+import type { SwimmerArt } from './swimmerArt.native'
 
 const bending = Skia.RuntimeEffect.Make(bendShader)!
-/** A small drawing grows to be seen, but a dot stays a dot. */
-const mostGrowth = 2.2
 const color = Object.fromEntries(Object.entries({
   shadow: '#1B4A63', tag: '#FFFFFFB0', tagEdge: theme.colors.surface, stamp: '#A44632', rim: '#FFFFFFE0', glint: '#FFFFFFE6', white: '#FFFFFF',
   drop: '#FFFFFF66', dropEdge: '#FFFFFFE6',
 }).map(([name, value]) => [name, Skia.Color(value)])) as Record<'shadow' | 'tag' | 'tagEdge' | 'stamp' | 'rim' | 'glint' | 'white' | 'drop' | 'dropEdge', Float32Array>
-
-/** `side`: the longest side of a drawing in the sea. */
-export function sizeOf(sprite: CreatureSprite, side: number) {
-  const scale = Math.min(side / Math.max(sprite.width, sprite.height), side / 1000 * mostGrowth)
-  return { width: sprite.width * scale, height: sprite.height * scale }
-}
-
-function pictureShader(image: SkImage, width: number, height: number) {
-  // From afar a drawing is much smaller than its picture, and only smaller copies of it keep thin lines still.
-  return image.makeShaderOptions(TileMode.Decal, TileMode.Decal, FilterMode.Linear, MipmapMode.Linear,
-    Skia.Matrix().scale(width / image.width(), height / image.height()))
-}
-
-export function swimmerArt({ sprite, creature, stamp }: { sprite: CreatureSprite; creature: Creature; stamp?: string }, side: number): SwimmerArt {
-  const { width, height } = sizeOf(sprite, side)
-  const [outerWidth, outerHeight] = [width * sprite.roomX, height * sprite.roomY]
-  const radius = bubbleRadius({ halfWidth: width / 2, halfHeight: height / 2 })
-  return {
-    width, height, outerWidth, outerHeight, picture: pictureShader(sprite.image, outerWidth, outerHeight), facing: creature.facing,
-    along: creature.motion === 'swim' || creature.motion === 'paddle' ? 1 : 0, radius,
-    glass: Skia.Shader.MakeRadialGradient({ x: -radius * 0.25, y: -radius * 0.3 }, radius * 1.25,
-      ['#FFFFFF08', '#FFFFFF14', '#DDF6FF66', '#FFFFFFB0'].map((value) => Skia.Color(value)), [0, 0.55, 0.88, 1], TileMode.Clamp),
-    glint: Skia.Path.MakeFromSVGString(`M${-radius * 0.72} ${-radius * 0.36}A${radius * 0.82} ${radius * 0.82} 0 0 1 ${-radius * 0.3} ${-radius * 0.76}`),
-    stamp: stamp ? Skia.Path.MakeFromSVGString(stamp) : null,
-  }
-}
 
 /**
  * Every drawing in the sea, painted as one picture each frame. Only those in the window are painted, so a sea with many drawings

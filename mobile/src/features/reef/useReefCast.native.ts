@@ -74,8 +74,6 @@ export function useReefCast(residents: readonly ReefResident[], longestSide: num
   useEffect(() => {
     let active = true
     async function cutAll() {
-      const here = new Set(residents.map(({ id }) => id))
-      for (const who of cutOut.keys()) if (!here.has(who)) cutOut.delete(who)
       for (const resident of [...residents].reverse()) {
         if (resident.kind !== 'drawing') continue
         const look = lookOf(resident.appearance, longestSide)
@@ -88,7 +86,15 @@ export function useReefCast(residents: readonly ReefResident[], longestSide: num
       }
     }
     void cutAll()
-    return () => { active = false }
+    // Whoever has left is forgotten, but not while the list is still being read.
+    const forget = setTimeout(() => {
+      const here = new Set(residents.map(({ id }) => id))
+      for (const who of cutOut.keys()) if (!here.has(who)) cutOut.delete(who)
+    }, 8000)
+    return () => {
+      active = false
+      clearTimeout(forget)
+    }
   }, [longestSide, residents])
   useEffect(() => {
     const subscription = AppState.addEventListener('memoryWarning', () => cutOut.clear())
