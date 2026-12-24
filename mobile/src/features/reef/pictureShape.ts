@@ -100,7 +100,7 @@ const otherColor = 180
 
 /**
  * The picture's eyes that a drawing still needs: none off its paper, and none where the child drew their own. `marks`: the
- * child's marks without Fill, premultiplied, on a `pictureGrid` page. `cover`: the paper, in paperBody's grid.
+ * child's marks that no Fill covers, premultiplied, on a `pictureGrid` page. `cover`: the paper, in paperBody's grid.
  */
 export function missingSolids(solids: Uint8Array, marks: Uint8Array, cover: Uint8Array) {
   const kept = solids.slice()
@@ -114,18 +114,6 @@ export function missingSolids(solids: Uint8Array, marks: Uint8Array, cover: Uint
     if (!part.every(onPaper) || hasOwnMark(part, marks)) for (const index of part) kept[index] = 0
   }
   return kept
-}
-
-/** The child's marks that Fill hasn't covered since. Both are premultiplied pixels of the same page. */
-export function stillSeen(byHand: Uint8Array, all: Uint8Array) {
-  const seen = byHand.slice()
-  for (let pixel = 0; pixel < seen.length; pixel += 4) {
-    if (!seen[pixel + 3]) continue
-    let change = 0
-    for (let offset = 0; offset < 3; offset += 1) change += Math.abs(all[pixel + offset] - byHand[pixel + offset])
-    if (change >= otherColor / 2) seen.fill(0, pixel, pixel + 4)
-  }
-  return seen
 }
 
 /** Whether the child put a mark of its own around here: one that starts and ends near this part, and isn't coloring in. */

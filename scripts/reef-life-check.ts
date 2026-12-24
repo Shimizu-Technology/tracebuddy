@@ -6,12 +6,12 @@ import { catalogPictures } from '../mobile/src/data/catalog.ts'
 import { sameSnapshot } from '../mobile/src/data/reefSnapshot.ts'
 import type { ReefSnapshot } from '../mobile/src/data/reefSnapshot.ts'
 import { pageGrid, paperBody, paperBorder } from '../mobile/src/features/reef/paperBody.ts'
-import { missingSolids, pictureGrid, pictureShape, stillSeen } from '../mobile/src/features/reef/pictureShape.ts'
+import { missingSolids, pictureGrid, pictureShape } from '../mobile/src/features/reef/pictureShape.ts'
 import { creatureFor, hasFace } from '../mobile/src/features/reef/reefCreature.ts'
 import type { Creature } from '../mobile/src/features/reef/reefCreature.ts'
 import { arriveSeconds, callOver, bubbleRadius, copyWorld, createSwimmer, createWorld, gather, grownBy, isBubbled, placeSwimmer, resizeWorld, poke, resumeWorld, roomFor, shapeOf, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
 import type { Mood, Start, World } from '../mobile/src/features/reef/reefLife.ts'
-import { reefLayout } from '../mobile/src/features/reef/reefModel.ts'
+import { reefLayout, withoutCovered } from '../mobile/src/features/reef/reefModel.ts'
 import { critterAt, critters, critterUnder, dragWindow, goToward, groundAt, headedFor, holdWindow, jumpToward, placeIn, places, releaseWindow, seaScale, seaWidth, surfaceAt, tourAfter } from '../mobile/src/features/reef/reefWorld.ts'
 import { artHeight, movers, placePictures } from '../mobile/src/features/reef/seaArt.ts'
 import { bendShader, sandShader, waterShader } from '../mobile/src/features/reef/reefShaders.ts'
@@ -329,6 +329,13 @@ title('Swimmers carry on where they were when a friend joins, and stay in view w
   // The same tracing much smaller, far off, or with a gap is still the child's own (#270 review).
   const small = onPicture(arc(0, 1, 34, 88))
   assert.deepEqual([at(small, 88), at(small, 140), at(small, 150)], [255, 0, 0], 'a small tracing is not grown to the picture')
+  // Stripes inside it, as on the app's fish, don't make it loose marks.
+  const stripes = grid()
+  for (let y = 60; y < 140; y += 12) for (let x = 55; x < 122; x += 1) if (Math.hypot(x - 88, y - 100) < 34) mark(stripes, x, y)
+  const striped = onPicture(add(arc(0, 1, 34, 88), stripes))
+  assert.deepEqual([at(striped, 88), at(striped, 140), at(striped, 150)], [255, 0, 0], 'a small tracing with stripes is its own')
+  assert.equal(at(onPicture(stripes), 148), 255, 'the stripes alone are loose marks')
+  assert.equal(at(onPicture(arc(0, 1, 17, 80)), 148), 255, 'and so is one traced fin')
   const faraway = onPicture(arc(0.03, 1, 38, 45))
   assert.deepEqual([at(faraway, 45), at(faraway, 130), at(faraway, 150)], [255, 0, 0], 'nor is one beside it, with a gap')
   const wonky = onPicture(arc(0, 1, 44, 92))
@@ -354,6 +361,7 @@ title('Swimmers carry on where they were when a friend joins, and stay in view w
   const hooked = onPicture(add(picture, arc(0.09, 0.91, 20, 170)))
   assert.deepEqual([at(hooked, 100), at(hooked, 170)], [255, 0], 'water outside the picture stays water')
   assert.equal(at(paperBody(arc(0.04, 1))!, 100), 255, 'a free ring with a gap gets its paper')
+  assert.equal(at(paperBody(arc(0.07, 1, 17))!, 100), 255, 'so does a small one')
   const letters = add(arc(0.05, 0.95, 14, 40), arc(0.05, 0.95, 14, 100), arc(0.05, 0.95, 14, 160))
   assert.deepEqual([40, 70, 100, 130, 160].map((x) => at(paperBody(letters)!, x)), [0, 0, 0, 0, 0], 'a word of open letters doesn’t, inside or between')
 }
@@ -438,9 +446,10 @@ assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSv
   assert.equal(eyeAfter(paint([330, 230, 100, orange], [345, 230, 10, navy])), 0, 'on top of color too')
   assert.equal(eyeAfter(paint(), whole.cover.map(() => 0)), 0, 'no eye floats off the paper')
   // An eye the child drew and then filled over is gone, so the picture lends its own.
-  const own = paint([345, 230, 10, navy])
-  assert.equal(eyeAfter(stillSeen(own, own)), 0)
-  assert.equal(eyeAfter(stillSeen(own, paint([345, 230, 10, navy], [330, 230, 100, orange]))), 255, 'an eye under Fill is not an eye')
+  const stroke = { path: 'M 0 0', color: '#18243A', opacity: 1, width: 4, mode: 'draw' as const }
+  assert.deepEqual(withoutCovered([stroke, { ...stroke, kind: 'fill' }]).map(({ mode }) => mode), ['draw', 'erase'], 'Fill takes away what it covers')
+  assert.match(spriteSource, /readPage\(withStickers\(seen\)/, 'the eyes are looked for in what still shows')
+  assert.match(spriteSource, /drawByHand: inkByHand === ink && !stickers\.length \? null : inkByHand/, 'and shapes are never taken for a tracing')
 }
 title('A colored picture is cut out whole, with its eyes and without its lines')
 

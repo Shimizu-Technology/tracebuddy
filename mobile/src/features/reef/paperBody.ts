@@ -8,14 +8,16 @@ export const paperBorder = 3
 const reaches = [5, 8]
 const reachesOnPicture = [...reaches, 11, 14]
 /**
- * Its inside has to be this many times as wide as half the gap. A body with a gap is; the inside of a letter C, or the water
- * between two letters or under a seahorse's chin, is not.
+ * Its inside has to be this many times as wide as half the gap. A body with a gap is; the inside of a word's letters, or the
+ * water between two of them or under a seahorse's chin, is not.
  */
 const wideness = 3
 /** A drawing this big next to the picture it was made on stands by itself. */
 const standsAlone = 0.65
-/** So does one that closes in this much, counting only what is well away from its marks. A scribble closes in nothing. */
-const closesIn = 0.12
+/** So does one whose lines meet around this much of it, stripes and all. A small whole tracing does, and half a tracing doesn't. */
+const closesIn = 0.33
+/** So does one with a gap that has this much of its inside well away from any mark. */
+const opensUp = 0.12
 const wellInside = 8
 
 /** `cover`: 255 where there is paper. The rest is the box around it. */
@@ -25,18 +27,13 @@ const cells = pageGrid * pageGrid
 
 /** Joins every open cell side to side and up and down with those in `found`, from place `next` on. 1 in `open` is open, and 2 is reached. */
 function flood(open: Uint8Array, found: number[], next = 0) {
-  const visit = (index: number) => {
-    if (open[index] !== 1) return
-    open[index] = 2
-    found.push(index)
-  }
   for (; next < found.length; next += 1) {
     const index = found[next]
     const x = index % pageGrid
-    if (x > 0) visit(index - 1)
-    if (x < pageGrid - 1) visit(index + 1)
-    if (index >= pageGrid) visit(index - pageGrid)
-    if (index < cells - pageGrid) visit(index + pageGrid)
+    if (x > 0 && open[index - 1] === 1) { open[index - 1] = 2; found.push(index - 1) }
+    if (x < pageGrid - 1 && open[index + 1] === 1) { open[index + 1] = 2; found.push(index + 1) }
+    if (index >= pageGrid && open[index - pageGrid] === 1) { open[index - pageGrid] = 2; found.push(index - pageGrid) }
+    if (index < cells - pageGrid && open[index + pageGrid] === 1) { open[index + pageGrid] = 2; found.push(index + pageGrid) }
   }
   return found
 }
@@ -104,6 +101,33 @@ function area(cover: Uint8Array, far?: Float32Array, beyond = 0) {
   return count
 }
 
+/** Whether the child's own marks are a drawing of their own, and not loose marks on the picture. `size`: the picture's area. */
+function isOwnDrawing(drawn: Uint8Array, far: Float32Array, size: number) {
+  if (area(drawn) >= standsAlone * size || area(drawn, far, wellInside) >= opensUp * size) return true
+  const open = new Uint8Array(cells)
+  for (let index = 0; index < cells; index += 1) if (far[index] > 1) open[index] = 1
+  floodFromEdge(open)
+  // With the lines between and around what they close in.
+  const toClosed = distanceFrom((index) => open[index] === 1, pageGrid, pageGrid)
+  let closed = 0
+  for (let index = 0; index < cells; index += 1) if (toClosed[index] <= paperBorder) closed += 1
+  return closed >= closesIn * size
+}
+
+/** The most that marks could cover: their box and its border. */
+function boxArea(far: Float32Array) {
+  let [left, top, right, bottom] = [pageGrid, pageGrid, 0, 0]
+  for (let index = 0; index < cells; index += 1) {
+    if (far[index] > paperBorder) continue
+    const [x, y] = [index % pageGrid, Math.floor(index / pageGrid)]
+    if (x < left) left = x
+    if (x >= right) right = x + 1
+    if (y < top) top = y
+    bottom = y + 1
+  }
+  return Math.max(0, right - left) * Math.max(0, bottom - top)
+}
+
 function boxed(cover: Uint8Array): PaperBody | null {
   let [left, top, right, bottom] = [pageGrid, pageGrid, 0, 0]
   cover.forEach((value, index) => {
@@ -140,10 +164,12 @@ export function paperBody(marks: Uint8Array, picture?: PictureUnder): PaperBody 
   const whole = wholes.get(lines) ?? paperAround(toMarks(lines))
   wholes.set(lines, whole)
   const farByHand = byHand === marks ? far : toMarks(byHand)
-  const drawn = paperAround(farByHand, reachesOnPicture, whole)
   const size = area(whole)
-  if (area(drawn) >= standsAlone * size || area(drawn, farByHand, wellInside) >= closesIn * size) {
-    return boxed(byHand === marks ? drawn : paperAround(far, reachesOnPicture, whole))
+  // A few small marks can't be a drawing of their own.
+  if (boxArea(farByHand) >= opensUp * size) {
+    const drawn = paperAround(farByHand, reachesOnPicture, whole)
+    // Its Fill and shapes come along whole, also where they go over its lines: a child's color is never cut off.
+    if (isOwnDrawing(drawn, farByHand, size)) return boxed(byHand === marks ? drawn : paperAround(far, reachesOnPicture, whole))
   }
   return boxed(paperAround(toMarks(marks.map((value, index) => Math.max(value, lines[index])))))
 }

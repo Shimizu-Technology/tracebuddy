@@ -6,9 +6,10 @@ import { supportsFill } from '../draw/fillGuide'
 import { recordInk } from '../draw/recordInk'
 import { pageGrid, paperBody } from './paperBody'
 import type { PaperBody } from './paperBody'
-import { missingSolids, pictureGrid, pictureShape, stillSeen } from './pictureShape'
+import { missingSolids, pictureGrid, pictureShape } from './pictureShape'
 import type { PictureShape } from './pictureShape'
 import { hasFace } from './reefCreature'
+import { withoutCovered } from './reefModel'
 import type { ReefAppearance } from './reefModel'
 
 /** One drawing, lifted off the page: its marks on their own paper, cut to size with room around it to bend. */
@@ -219,9 +220,8 @@ export function drawingSprite({ document: { strokes, stickers }, guideSvg, pictu
     if (!body) return null
     let eyes: SkImage | null = null
     if (shape && hasFace(pictureId) && shape.solids.some(Boolean)) {
-      const marks = readPage(withStickers(inkByHand), pictureGrid, AlphaType.Premul)
-      const seen = inkByHand === ink ? marks : stillSeen(marks, readPage(draw, pictureGrid, AlphaType.Premul))
-      eyes = keep(maskImage(missingSolids(shape.solids, seen, body.cover), pictureGrid))
+      const seen = inkByHand === ink ? ink : drawInk(keep(recordInk(withoutCovered(strokes))))
+      eyes = keep(maskImage(missingSolids(shape.solids, readPage(withStickers(seen), pictureGrid, AlphaType.Premul), body.cover), pictureGrid))
     }
     return makeSprite((canvas) => {
       draw(canvas)

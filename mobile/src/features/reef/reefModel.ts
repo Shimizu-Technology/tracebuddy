@@ -21,6 +21,11 @@ export function hasReefMarks(drawing: Pick<SavedPracticeSession, 'strokes'>, has
  */
 export type ReefAppearance = ReefSnapshot & { needsPreview: boolean; pictureId?: string }
 
+/** What the child drew that still shows: each Fill takes away what was under it, instead of coloring it. */
+export function withoutCovered(strokes: readonly PracticeStroke[]): PracticeStroke[] {
+  return strokes.map((stroke) => stroke.kind === 'fill' ? { ...stroke, mode: 'erase' } : stroke)
+}
+
 type ReadLine = (line: PictureLine) => Promise<string | undefined>
 
 export async function reefAppearance(drawing: SavedPracticeSession, hasCoverage: InkCoverage, readLine: ReadLine): Promise<ReefAppearance | null> {
