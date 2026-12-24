@@ -145,7 +145,8 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
     [privacyDoc.includes("tries to remove that photo's private file") && privacyDoc.includes('the file can stay on the device'), 'promises a restore always removes an unused photo file'],
     // A skipped restore skips only that drawing (drawingBackupModel.ts).
     [privacyDoc.includes('Other drawings in the backup can still restore'), 'implies one skipped drawing stops the whole restore'],
-    [privacyDoc.includes('The reef has two places for saved drawings and approved paper postcards.')
+    [privacyDoc.includes('TraceBuddy stores a list of drawing IDs and creation times on this device.')
+      && privacyDoc.includes('The reef now has two places for approved paper drawings.')
       && privacyDoc.includes('The camera frame and unapproved previews stay in native memory.')
       && privacyDoc.includes('The saved postcard has no camera metadata, GPS, embedded thumbnail or pixels from outside the crop.'),
       'misstates what the reef stores on the device'],
@@ -153,8 +154,8 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
       && privacyDoc.includes('The reef record holds its ID and checksum.'), 'misstates what the postcard files and reef record hold'],
     [privacyDoc.includes('The grown-up checks the crop and separately confirms the exact postcard shown.')
       && privacyDoc.includes('Making or removing a postcard leaves the original in My drawings alone.'), 'omits the final approval or original photo protection'],
-    [privacyDoc.includes('Clear all and Delete all erase the reef, its postcards and their Recently Deleted copies, even when both reef flags are off.')
-      && privacyDoc.includes('TraceBuddy drawing backups omit postcards and their recovery copies.')
+    [privacyDoc.includes('Clear all and Delete all erase the reef list, the old reef record, the postcards and their Recently Deleted copies, even when both reef flags are off.')
+      && privacyDoc.includes('TraceBuddy drawing backups omit the reef list, postcards and their recovery copies.')
       && privacyDoc.includes('Approved postcards can be included in iCloud or computer backups of the device')
       && privacyDoc.includes('TraceBuddy builds from before reef postcards refuse the postcard reef record and leave it alone.')
       && privacyDoc.includes('Builds that already had postcards, including the build just before paper containment (#248), read it normally')
@@ -187,7 +188,7 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
       && privacyDoc.includes('With VoiceOver, activating the button asks the grown-up question directly; the question is the check.')
       && privacyDoc.includes('a record that wouldn\'t read back is refused with nothing written, so no save can lock the next one')
       && privacyDoc.includes('A postcard is listed and can be removed whichever of its files are still there, even none.')
-      && privacyDoc.includes('when the save can\'t work, the reef or the paper review says so before anything is tried')
+      && privacyDoc.includes('Paper review says when a paper save is blocked.')
       && privacyDoc.includes('A quick second tap on a reef button does nothing.')
       && privacyDoc.includes('Clear local work removes the same local work, the reef included, and takes the same grown-up check first: a hold, then the grown-up question, then its own confirmation.')
       && !privacyDoc.includes('whose pictures are there go to Recently Deleted')
@@ -199,9 +200,11 @@ function checkGuidanceClaims(failures, privacyDoc, kit) {
       && privacyDoc.includes('A control to remove or restore a postcard is shown only when that change can be saved')
       && !/next launch removes|first launch is designed to delete|retries at the next launch/.test(privacyDoc),
       'misstates who can delete a postcard (#248)'],
-    [privacyDoc.includes('It also removes the drawing’s fish and its saved marks from the reef.'), 'omits permanent removal of the reef fish and its marks'],
-    [privacyDoc.includes('A deleted drawing’s fish stays hidden and its marks can stay in the reef record until the drawing is restored, removed for good, or cleared.')
-      && privacyDoc.includes('Reusing the fish’s place also removes those marks.'), 'misstates when hidden reef marks are kept and removed'],
+    [privacyDoc.includes('It also removes any legacy copy of the drawing’s marks from the reef.')
+      && privacyDoc.includes('The drawing is gone from the reef when it is gone from My drawings.'), 'omits the effect of permanent drawing removal on the reef'],
+    [privacyDoc.includes('A drawing that is in Recently Deleted stays offscreen. Restoring it brings it back if it is still on the list.')
+      && privacyDoc.includes('A legacy copy can stay in its place, even while its drawing is in Recently Deleted.')
+      && privacyDoc.includes('Remove for good, Clear all, or using that place for paper removes the legacy copy.'), 'misstates when deleted drawings appear or when legacy copies are removed'],
     // Photo-only Start over is a 2.0 case; 1.x disables Clear drawing there (App.tsx).
     [privacyDoc.includes('In the 2.0 interface, Start over on a page that only has a chosen photo'), 'puts photo-only Start over under both native interfaces'],
     // Pending restore receipt persistence (#185): counts and fixed status messages only, cleared on close, replacement or Clear all.

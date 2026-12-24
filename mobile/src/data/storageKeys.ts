@@ -18,6 +18,7 @@ export const legacyArtFavoritesKey = 'tracebuddy.artFavorites.v1'
 export const artFavoritesKey = 'tracebuddy.artFavorites.v2'
 export const drawingToolsKey = 'tracebuddy.drawingTools.v1'
 export const reefSceneKey = 'tracebuddy.reefScene'
+export const reefCrewKey = 'tracebuddy.reefCrew.v1'
 export const pendingRestoreReceiptKey = 'tracebuddy.pendingRestoreReceipt.v1'
 export { modePreferenceKey }
 
@@ -37,6 +38,7 @@ export const localSettingKeys = [
   artFavoritesKey,
   drawingToolsKey,
   reefSceneKey,
+  reefCrewKey,
   pendingRestoreReceiptKey,
 ] as const
 

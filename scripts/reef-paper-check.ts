@@ -3,7 +3,7 @@ import { readdirSync, readFileSync } from 'node:fs'
 
 import { offerPaperEntry, takePaperEntry } from '../mobile/src/features/reef/paperEntry.ts'
 import * as postcardRecord from '../mobile/src/data/reefPostcardRecord.ts'
-import { keptReef, postcardsLocked } from '../mobile/src/data/reefSceneRecord.ts'
+import { keptReef, postcardsLocked, slotPostcard } from '../mobile/src/data/reefSceneRecord.ts'
 import * as contract from '../mobile/src/features/reef/paperReviewContract.ts'
 import { PaperReviewFlow, defaultQuad, isDeliberate, paperEntryAllowed, paperHoldMs, returnsToPlay, validQuad } from '../mobile/src/features/reef/paperReviewModel.ts'
 import type {
@@ -248,7 +248,7 @@ function showPostcard(flow: PaperReviewFlow, preview?: string) {
   const layout = read('mobile/app/_layout.tsx')
   assert.match(layout, /<Stack\.Protected guard=\{traceBuddy2Enabled && reefPaperEnabled\}>\s*<Stack\.Screen name="reef-paper"/)
   const reef = read('mobile/src/features/reef/ReefScreen.tsx')
-  assert.match(reef, /\{reefPaperEnabled && !proposal && <PaperHold /, 'the reef shows the entry only with the flag')
+  assert.match(reef, /\{reefPaperEnabled && <PaperHold /, 'the reef shows the entry only with the flag')
   assert.equal((reef.match(/reef-paper/g) ?? []).length, 1, 'one way in')
   const screen = read('mobile/src/features/reef/PaperReviewScreen.tsx')
   assert.match(screen, /enabled: reefPaperEnabled/, 'the screen\'s flow is off with the flag')
@@ -835,7 +835,7 @@ for (const { width, height, moving } of reviewCases) {
     '../../data/reefScene': { readReefScene: async () => width === 1600 ? { slots: [null, null], unreadable: true, damaged: true }
       : width === 1366 || width === 1024 ? { slots: [null, null], paper: { postcards: [null, null], recovery: [] }, dormant: width === 1366 ? 'damaged' : 'newer' }
         : { slots: [null, null] },
-      keptReef, postcardsLocked, openPostcardSlot: () => 0, postcardSlotForSource: () => undefined,
+      keptReef, postcardsLocked, slotPostcard, openPostcardSlot: () => 0, postcardSlotForSource: () => undefined,
       changeReefPostcard: async (_expected, _slot, action, current) => {
         if (width === 390) throw new postcardRecord.PostcardSpaceError()
         if (width === 844 && moving) throw new Error('could not publish staged cutout')

@@ -1160,6 +1160,12 @@ export function createPreviousWorkStorage(
     /** Kept for callers of the earlier name: the same durable Delete all. */
     clearSessionFilesInQueue: clearAllSessionsInQueue,
     readPreviousWorkSession: (id: string) => queuePreviousWorkWrite(() => readSessionInQueue(id)),
+    /** Related reads share one library admission and can report each drawing as soon as it opens. */
+    withDrawingReads: <T>(visit: (read: (id: string) => Promise<SavedPracticeSession | null>, listIds: () => Promise<string[]>) => Promise<T>) =>
+      queuePreviousWorkWrite(async () => {
+        const barrier = await settleInQueue()
+        return visit((id) => barrierBlocksId(barrier, id) ? Promise.reject(barrierError(barrier)) : readRecordRawInQueue(id, false), listSessionIdsInQueue)
+      }),
     // Non-legacy IDs are never held by legacy migration, and their readDrawing() already enforces the replay barrier;
     // short-circuit before queueing so DoneSheet never waits behind an unrelated long write.
     isDrawingListedInGallery: (id: string) =>

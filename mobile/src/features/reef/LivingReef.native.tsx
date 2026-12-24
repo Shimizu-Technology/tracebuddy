@@ -211,7 +211,7 @@ function Swimming({ world, slot, cast, side }: { world: SharedValue<World>; slot
   )
 }
 
-export function LivingReef({ width: across, height: down, side: sideOnScreen, residents, greet, go, onPage = false, preview = false, onCutoutFailed, onPlace, onGo }: LivingReefProps) {
+export function LivingReef({ width: across, height: down, side: sideOnScreen, residents, go, onPage = false, onCutoutFailed, onPlace, onGo }: LivingReefProps) {
   // Everything below is in sea units, and the camera turns them into points on the screen.
   const unit = seaScale(across, down)
   const [width, height, side] = [across / unit, down / unit, sideOnScreen / unit]
@@ -223,18 +223,15 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
     return () => subscription.remove()
   }, [])
 
-  const here = [0, 1].map((slot) => residents.find((resident) => resident.slot === slot))
+  // Replaced by #269.
+  const here = residents.slice(-2)
   const first = useCast(here[0])
   const second = useCast(here[1])
   const casts = [first, second]
   const unopened = here.find((resident, slot) => resident?.kind === 'cutout' && casts[slot].failed)?.id
   useEffect(() => { if (unopened !== undefined) onCutoutFailed?.(unopened) }, [onCutoutFailed, unopened])
   const [seed] = useState(() => Date.now() % 100000 + 1)
-  const [opening] = useState(() => {
-    const start = createWorld(width, height, [null, null], seed)
-    // A preview stays put, in open water.
-    return preview ? { ...start, level: 0.8, tourAt: Infinity } : start
-  })
+  const [opening] = useState(() => createWorld(width, height, [null, null], seed))
   const world = useSharedValue<World>(opening)
 
   const moving = focused && awake && !reduceMotion
@@ -245,13 +242,12 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
         'worklet'
         resizeWorld(now as unknown as World, width, height)
         const last = lastWorld.get()
-        if (last && !preview) resizeWorld(last, width, height)
+        if (last) resizeWorld(last, width, height)
         return now
       })
     })
-  }, [height, preview, width, world])
+  }, [height, width, world])
   useEffect(() => {
-    if (preview) return
     scheduleOnUI(() => {
       'worklet'
       const last = lastWorld.get()
@@ -261,18 +257,18 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
         return now
       })
     })
-  }, [preview, world])
+  }, [world])
   // Kept when this reef stops being the one in front, by leaving or by closing. One that is behind another changes nothing.
   useEffect(() => {
-    if (preview || !focused) return
+    if (!focused) return
     return () => {
       scheduleOnUI(() => {
         'worklet'
         lastWorld.set(copyWorld(world.get()))
       })
     }
-  }, [focused, preview, world])
-  const startOf = (slot: number): Start => preview ? 'held' : here[slot]?.entrance && !reduceMotion ? 'arrive' : 'roam'
+  }, [focused, world])
+  const startOf = (slot: number): Start => here[slot]?.entrance && !reduceMotion ? 'arrive' : 'roam'
   useSwimmer(world, 0, here[0]?.id, first.cast, side, startOf(0), reduceMotion, width, height)
   useSwimmer(world, 1, here[1]?.id, second.cast, side, startOf(1), reduceMotion, width, height)
 
@@ -290,19 +286,6 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
     frames.setActive(moving)
     return () => frames.setActive(false)
   }, [frames, moving])
-
-  useEffect(() => {
-    if (greet === undefined || reduceMotion) return
-    scheduleOnUI(() => {
-      'worklet'
-      world.modify((now) => {
-        'worklet'
-        const reef = now as unknown as World
-        callOver(reef, reef.left + reef.width * (greet === 0 ? 0.25 : 0.75), reef.top + reef.height * 0.5)
-        return now
-      })
-    })
-  }, [greet, reduceMotion, world])
 
   // A press on one of the arrows.
   // Each press counts once: not again when Reduce Motion changes, nor when the reef is drawn anew.
@@ -363,7 +346,7 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
     // A child's tap may slip this far. Any further is a drag, and never both.
     const slip = 12
     // A finger on the water holds the window still. Dragging moves it, and a flick sends it gliding.
-    const look = Gesture.Pan().minDistance(slip).averageTouches(true).enabled(!preview && !onPage)
+    const look = Gesture.Pan().minDistance(slip).averageTouches(true).enabled(!onPage)
       .onBegin(() => change((reef) => {
         'worklet'
         holdWindow(reef)
@@ -378,7 +361,7 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
         const flick = moved && !reduceMotion ? 1 / unit : 0
         releaseWindow(reef, reef.time, velocityX * flick, velocityY * flick)
       }))
-    const touch = Gesture.Tap().maxDuration(400).maxDistance(slip).enabled(!preview && moving)
+    const touch = Gesture.Tap().maxDuration(400).maxDistance(slip).enabled(moving)
       .onEnd(({ x, y }) => change((reef) => {
         'worklet'
         const [atX, atY] = [reef.left + x / unit, reef.top + y / unit]
@@ -389,7 +372,7 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
         else callOver(reef, atX, atY)
       }))
     return Gesture.Simultaneous(look, touch)
-  }, [moving, onPage, preview, reduceMotion, unit, world])
+  }, [moving, onPage, reduceMotion, unit, world])
 
   return (
     // VoiceOver reads each drawing's own label, which the screen lays over this. Play by touch needs no words.
@@ -400,10 +383,10 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
           <FarSea world={world} unit={unit} width={width} height={height} />
           <Group transform={camera}>
             <SceneryBehind />
-            {!preview && <Kelp world={world} />}
-            {!preview && <Schools world={world} />}
-            {!preview && <Turtle world={world} alone={!residents.length} />}
-            {!preview && <Critters world={world} />}
+            <Kelp world={world} />
+            <Schools world={world} />
+            <Turtle world={world} alone={!residents.length} />
+            <Critters world={world} />
             <Sand world={world} />
             <SceneryInFront world={world} />
             {casts.map(({ cast }, slot) => cast && <Swimming key={slot} world={world} slot={slot} cast={cast} side={side} />)}
@@ -411,9 +394,9 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
           </Group>
         </Canvas>
         {/* A drawing that can't be lifted off its page is still here, just not swimming. */}
-        {residents.map((resident) => resident.kind === 'drawing' && casts[resident.slot].failed && (
-          <View key={resident.slot} pointerEvents="none" style={{
-            position: 'absolute', top: (down - sideOnScreen) / 2, left: across * (preview ? 0.5 : resident.slot === 0 ? 0.28 : 0.72) - sideOnScreen / 2,
+        {here.map((resident, slot) => resident.kind === 'drawing' && casts[slot].failed && (
+          <View key={resident.id} pointerEvents="none" style={{
+            position: 'absolute', top: (down - sideOnScreen) / 2, left: across * (slot === 0 ? 0.28 : 0.72) - sideOnScreen / 2,
           }}>
             <ReefArtwork appearance={resident.appearance} side={sideOnScreen} />
           </View>

@@ -42,14 +42,6 @@ export function postcardsLocked(scene: Scene) {
   return keptReef(scene) || Boolean(scene.dormant)
 }
 
-/**
- * I3 for every reef write (#248, round 10): send, swap, update and Keep the old one. A scene with paper saves through the
- * scene file, which a dormant file this build can't read refuses, so none is offered. A scene without paper saves only its
- * setting, which still works beside such a file.
- */
-export function reefWritesLocked(scene: Scene) {
-  return keptReef(scene) || Boolean(scene.dormant && scene.paper)
-}
 export const emptySlots = [null, null] as const
 const snapshotVersion = 2
 const recoveryVersion = 3
@@ -69,7 +61,9 @@ export function matchesReefSource(source: ReefSource, drawing: ReefSource) {
 }
 
 /** Lessons reuse one session ID, but Draw again reserves a new creation time and archives the old one under its own ID. */
-export function sameReefDrawing(a: ReefSource, b: Pick<ReefSource, 'sessionId' | 'createdAt'>) {
+type ReefDrawingId = Pick<ReefSource, 'sessionId' | 'createdAt'>
+
+export function sameReefDrawing(a: ReefDrawingId, b: ReefDrawingId) {
   if (a.sessionId === b.sessionId) return !a.sessionId.startsWith('lesson:') || a.createdAt === b.createdAt
   if (a.createdAt !== b.createdAt) return false
   const archive = lessonArchiveParts(a.sessionId) ?? lessonArchiveParts(b.sessionId)
@@ -326,8 +320,8 @@ export function serializeReefScene(slots: ReefSlots, paper?: ReefPaper, onDisk =
 type ReadDrawing = (id: string) => Promise<SavedPracticeSession | null>
 
 export async function resolveReefArchive(
-  source: ReefSource, ids: string[], readDrawing: ReadDrawing,
-  identify: (drawing: SavedPracticeSession, sessionId: string) => ReefSource,
+  source: ReefDrawingId & Partial<ReefSource>, ids: string[], readDrawing: ReadDrawing,
+  identify?: (drawing: SavedPracticeSession, sessionId: string) => ReefSource,
 ): Promise<SavedPracticeSession | 'ambiguous' | null> {
   let archive: SavedPracticeSession | 'ambiguous' | null = null
   for (const id of ids) {
@@ -335,7 +329,8 @@ export async function resolveReefArchive(
     if (parts?.createdAt !== savedTime(source.createdAt) || `lesson:${parts.lesson.id}` !== source.sessionId) continue
     const drawing = await readDrawing(id)
     if (drawing?.createdAt !== source.createdAt) continue
-    if (matchesReefSource(source, identify(drawing, source.sessionId))) return drawing
+    if (identify && source.updatedAt !== undefined && source.revision !== undefined
+      && matchesReefSource({ ...source, updatedAt: source.updatedAt, revision: source.revision }, identify(drawing, source.sessionId))) return drawing
     archive = archive ? 'ambiguous' : drawing
   }
   return archive

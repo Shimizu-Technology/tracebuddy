@@ -86,6 +86,7 @@ export default function RootLayout() {
             </Stack.Protected>
             <Stack.Protected guard={traceBuddy2Enabled && reefEnabled}>
               <Stack.Screen name="reef" options={{ presentation: 'fullScreenModal' }} />
+              <Stack.Screen name="reef-crew" />
             </Stack.Protected>
             <Stack.Protected guard={traceBuddy2Enabled && reefPaperEnabled}>
               <Stack.Screen name="reef-paper" options={{ presentation: 'fullScreenModal', gestureEnabled: false }} />
