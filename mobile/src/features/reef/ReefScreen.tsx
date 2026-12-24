@@ -202,6 +202,8 @@ export default function ReefScreen() {
             <LivingReef width={window.width} height={window.height} side={layout.roamSide} residents={residents}
               onCutoutFailed={cutoutFailed} go={go} onPlace={setPlace} onGo={sayPlace} />
           </View>
+          {view.drawings.size > 0 && <View pointerEvents="none" style={StyleSheet.absoluteFill} accessible accessibilityRole="image"
+            accessibilityLabel={view.drawings.size === 1 ? 'Your drawing swims in the reef' : `${view.drawings.size} drawings swim in the reef`} />}
           {reefSlotIndexes.map((slot) => {
             const card = view.cards[slot]
             const swims = card && residents.some((resident) => resident.id === card.id)
