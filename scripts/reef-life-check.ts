@@ -878,6 +878,19 @@ for (const [across, down] of windows) {
     assert.equal(placeIn(caught), goal)
   }
 
+  // With Reduce Motion a new drawing skips its bubble. It is there at once, up close and whole, and stays with the child.
+  for (const count of [0, 1, 2, 12]) for (const seed of [3, 7, 11]) {
+    const met = sea(count, seed)
+    lookFrom(met, 0, true, true)
+    gather(met)
+    castWorld(met, [...met.swimmers, createSwimmer('new', fish, { width: side, height: side * 0.65 }, 'arrive')], met.swimmers.map(() => true), null)
+    gather(met)
+    assert.ok(met.zoom === 1 && !isBubbled(met.swimmers[count]!) && shown(met, count) > 0.95, `${name}: a new drawing is there at once, ${count} others`)
+    jumpToward(met, 0, -1)
+    gather(met)
+    assert.ok(shown(met, count) > 0.95, `${name}: and in the next place`)
+  }
+
   zoomWindow(pinched, 99, 0.5, 0.5)
   assert.equal(pinched.zoom, farthest)
   zoomWindow(pinched, 0.01, 0.5, 0.5)
@@ -900,7 +913,7 @@ for (const [across, down] of windows) {
   // They keep apart, also when many are in the window.
   const apart = sea(40, 3)
   lookFrom(apart, 0, true, true)
-  let [shown, touching] = [0, 0]
+  let [counted, touching] = [0, 0]
   const turned = apart.swimmers.map(({ heading }) => ({ heading, at: -9 }))
   let dizzy = 0
   run(apart, 60, (now) => {
@@ -911,12 +924,12 @@ for (const [across, down] of windows) {
     })
     if (now.frame % 30 || now.frame < 120) return
     const here = now.swimmers.filter((_, slot) => inView(now, slot))
-    shown += here.length
+    counted += here.length
     here.forEach((one, index) => here.slice(index + 1).forEach((other) => {
       if (Math.abs(one.x - other.x) < (one.halfWidth + other.halfWidth) * 0.8 && Math.abs(one.y - other.y) < (one.halfHeight + other.halfHeight) * 0.8) touching += 1
     }))
   })
-  assert.ok(touching / shown < 0.12, `${name}: a crowd spreads out (${(touching / shown).toFixed(3)})`)
+  assert.ok(touching / counted < 0.12, `${name}: a crowd spreads out (${(touching / counted).toFixed(3)})`)
   assert.ok(dizzy < 40 * 2, `${name}: and a nudge turns nobody around (${dizzy} quick turns)`)
 
   // Fifty drawings live all over the sea, whole and in the water. The window is never empty for long, and nobody jumps in sight.

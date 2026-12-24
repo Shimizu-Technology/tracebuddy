@@ -90,13 +90,12 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
     }
   }, [focused, world])
 
-  // Puts everyone in the sea. With Reduce Motion nobody arrives in a bubble: they are simply there.
+  // Puts everyone in the sea. With Reduce Motion a new one skips its bubble: it is simply there, and seen up close.
   const placed = useRef<ReadonlyMap<string, boolean>>(new Map())
   useEffect(() => {
-    const arrives = ({ entrance }: { entrance: boolean }) => entrance && !reduceMotion
-    const swimmers = cast.map((member) => createSwimmer(member.who, member.creature, sizeOf(member.sprite, side), arrives(member) ? 'arrive' : 'roam'))
-    const again = cast.map((member) => placed.current.get(member.who) === arrives(member))
-    placed.current = new Map(cast.map((member) => [member.who, arrives(member)]))
+    const swimmers = cast.map((member) => createSwimmer(member.who, member.creature, sizeOf(member.sprite, side), member.entrance ? 'arrive' : 'roam'))
+    const again = cast.map((member) => placed.current.get(member.who) === member.entrance)
+    placed.current = new Map(cast.map((member) => [member.who, member.entrance]))
     scheduleOnUI(() => {
       'worklet'
       change((reef) => {

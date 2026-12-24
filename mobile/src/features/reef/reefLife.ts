@@ -546,9 +546,16 @@ export function choose(world: World) {
   }
 }
 
+/** Whether all of a drawing is in the window. */
+function isWhole(world: World, { x, y, halfWidth, halfHeight }: Swimmer) {
+  'worklet'
+  return x - halfWidth >= world.left && x + halfWidth <= world.left + world.width
+    && y - halfHeight >= world.top && y + halfHeight <= world.top + world.height
+}
+
 /**
  * With Reduce Motion nobody swims after the window. Everyone is still at home, and when too few live where the child looks, the
- * nearest are simply there. Nothing stops halfway: no bubble, somersault or ripple is left standing.
+ * nearest are simply there. So is the one the child sent or tapped last. Nothing stops halfway: no bubble, somersault or ripple is left standing.
  */
 export function gather(world: World) {
   'worklet'
@@ -559,7 +566,9 @@ export function gather(world: World) {
   const want = Math.min(companyFor(world), swimmers.length)
   const isAll = swimmers.length <= want
   let company = 0
+  let dearest: Swimmer | null = null
   for (const swimmer of swimmers) {
+    if (swimmer.fondAt > never && (!dearest || swimmer.fondAt > dearest.fondAt)) dearest = swimmer
     swimmer.along = false
     swimmer.inside = false
     if (swimmer.mood !== 'roam') become(swimmer, 'roam', 2)
@@ -573,15 +582,14 @@ export function gather(world: World) {
     swimmer.flip = swimmer.flip < 0 ? -1 : 1
     settleAt(world, swimmer, swimmer.homeX, swimmer.homeY)
     // Whole in the window, or it doesn't count.
-    if (!isAll && swimmer.x - swimmer.halfWidth >= world.left && swimmer.x + swimmer.halfWidth <= world.left + world.width
-      && swimmer.y - swimmer.halfHeight >= world.top && swimmer.y + swimmer.halfHeight <= world.top + world.height) company += 1
+    if (!isAll && isWhole(world, swimmer)) company += 1
   }
   const natives = company
-  while (company < want) {
-    let pick: Swimmer | null = null
-    for (const swimmer of swimmers) {
-      const isShown = Math.abs(swimmer.x - world.left - world.width / 2) < world.width / 2 - swimmer.halfWidth
-      if (swimmer.along || (!isAll && isShown)) continue
+  const isMissed = dearest && !isAll && !isWhole(world, dearest)
+  while (company < want || (isMissed && dearest && !dearest.along)) {
+    let pick: Swimmer | null = isMissed && dearest && !dearest.along ? dearest : null
+    if (!pick) for (const swimmer of swimmers) {
+      if (swimmer.along || (!isAll && isWhole(world, swimmer))) continue
       if (!pick || (!isAll && fromWindow(world, swimmer) < fromWindow(world, pick))) pick = swimmer
     }
     if (!pick) break

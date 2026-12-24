@@ -104,6 +104,10 @@ export function useReefCast(residents: readonly ReefResident[], longestSide: num
       subscription.remove()
     }
   }, [longestSide, residents])
+  // One that couldn't be painted, for example when memory was low, gets another try at the next visit.
+  useEffect(() => () => {
+    for (const [who, { sprite }] of cutOuts) if (!sprite) cutOuts.delete(who)
+  }, [])
 
   const cutouts = residents.filter((resident) => resident.kind === 'cutout')
   const first = useCutout(cutouts[0])
