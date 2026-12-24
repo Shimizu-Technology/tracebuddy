@@ -6,12 +6,12 @@ import { catalogPictures } from '../mobile/src/data/catalog.ts'
 import { sameSnapshot } from '../mobile/src/data/reefSnapshot.ts'
 import type { ReefSnapshot } from '../mobile/src/data/reefSnapshot.ts'
 import { pageGrid, paperBody, paperBorder } from '../mobile/src/features/reef/paperBody.ts'
-import { pictureGrid, pictureShape } from '../mobile/src/features/reef/pictureShape.ts'
+import { missingSolids, pictureGrid, pictureShape } from '../mobile/src/features/reef/pictureShape.ts'
 import { creatureFor, hasFace } from '../mobile/src/features/reef/reefCreature.ts'
 import type { Creature } from '../mobile/src/features/reef/reefCreature.ts'
 import { arriveSeconds, callOver, bubbleRadius, copyWorld, createSwimmer, createWorld, gather, grownBy, isBubbled, placeSwimmer, resizeWorld, poke, resumeWorld, roomFor, shapeOf, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
 import type { Mood, Start, World } from '../mobile/src/features/reef/reefLife.ts'
-import { reefLayout } from '../mobile/src/features/reef/reefModel.ts'
+import { coveringFill, reefLayout, withoutCovered } from '../mobile/src/features/reef/reefModel.ts'
 import { critterAt, critters, critterUnder, dragWindow, goToward, groundAt, headedFor, holdWindow, jumpToward, placeIn, places, releaseWindow, seaScale, seaWidth, surfaceAt, tourAfter } from '../mobile/src/features/reef/reefWorld.ts'
 import { artHeight, movers, placePictures } from '../mobile/src/features/reef/seaArt.ts'
 import { bendShader, sandShader, waterShader } from '../mobile/src/features/reef/reefShaders.ts'
@@ -313,8 +313,97 @@ title('Swimmers carry on where they were when a friend joins, and stay in view w
   mark(edge, pageGrid - 1, pageGrid - 1)
   const edgeBody = paperBody(edge)!
   assert.deepEqual([edgeBody.left, edgeBody.top, edgeBody.right, edgeBody.bottom], [0, 0, pageGrid, pageGrid])
+  // A ring standing in for a picture, 50 cells wide, and what a child might do on it (#267).
+  const arc = (from: number, to: number, radius = 50, x = 100) => {
+    const alpha = grid()
+    for (let step = 0; step < 900; step += 1) {
+      const angle = (from + (to - from) * step / 900) * Math.PI * 2
+      mark(alpha, Math.round(x + radius * Math.cos(angle)), Math.round(100 + radius * Math.sin(angle)))
+    }
+    return alpha
+  }
+  const add = (...layers: Uint8Array[]) => layers.reduce((sum, layer) => sum.map((value, index) => Math.max(value, layer[index])))
+  const picture = arc(0, 1)
+  const at = (body: { cover: Uint8Array }, x: number, y = 100) => body.cover[y * pageGrid + x]
+  const onPicture = (marks: Uint8Array, byHand = marks) => paperBody(marks, { lines: picture, byHand })!
+  // The same tracing much smaller, far off, or with a gap is still the child's own (#270 review).
+  const small = onPicture(arc(0, 1, 34, 88))
+  assert.deepEqual([at(small, 88), at(small, 140), at(small, 150)], [255, 0, 0], 'a small tracing is not grown to the picture')
+  // Stripes inside it, as on the app's fish, don't make it loose marks.
+  const stripes = grid()
+  for (let y = 60; y < 140; y += 12) for (let x = 55; x < 122; x += 1) if (Math.hypot(x - 88, y - 100) < 34) mark(stripes, x, y)
+  const striped = onPicture(add(arc(0, 1, 34, 88), stripes))
+  assert.deepEqual([at(striped, 88), at(striped, 140), at(striped, 150)], [255, 0, 0], 'a small tracing with stripes is its own')
+  assert.equal(at(onPicture(stripes), 148), 255, 'the stripes alone are loose marks')
+  assert.equal(at(onPicture(arc(0, 1, 17, 80)), 148), 255, 'one traced fin is too small, and gets the whole picture')
+  // At half the size, also with a gap, a stray dash or loose lines beside it.
+  assert.deepEqual([small.isOwn, onPicture(stripes).isOwn], [true, undefined], 'and it says so')
+  const tiny = arc(0, 1, 25, 80)
+  for (const [what, marks] of Object.entries({ whole: tiny, 'with a gap': arc(0.06, 1, 25, 80), 'with a dash': add(tiny, arc(0.48, 0.52, 75)), 'with loose lines': add(tiny, arc(-0.1, 0.1)) })) {
+    const body = onPicture(marks)
+    assert.deepEqual([at(body, 80), at(body, 120)], [255, 0], `a small tracing ${what} is its own`)
+  }
+  // The dash gets its own paper, and none between it and the drawing, however near it is.
+  const crab = add(arc(0, 1, 25, 124), arc(0.72, 1.28, 12, 88))
+  const crabAlone = onPicture(crab).cover
+  for (const away of [16, 20, 24, 28]) {
+    const { cover } = onPicture(add(crab, arc(0.47, 0.53, away, 88)))
+    assert.equal(cover.filter((cell, index) => cell && !crabAlone[index]).length < 120, true, `no blank paper by a dash ${away} away`)
+  }
+  // An eye inside an outline that nearly meets is no such dash.
+  const flat = grid()
+  for (let step = 0; step < 900; step += 1) {
+    const angle = (0.29 + 0.92 * step / 900) * Math.PI * 2
+    mark(flat, Math.round(100 + 46 * Math.cos(angle)), Math.round(100 + 21 * Math.sin(angle)))
+  }
+  for (const marks of [flat, add(flat, arc(0, 1, 2, 126))]) assert.deepEqual([onPicture(marks).isOwn, at(onPicture(marks), 110)], [true, 255], 'an eye keeps the paper')
+  // And an outline may be made of short strokes, or finished with a few.
+  const strokes = (count: number, from: number, gap: number) =>
+    Array.from({ length: count }, (_, step) => arc(from + (1 - from) * step / count + gap, from + (1 - from) * (step + 1) / count, 44, 92))
+  for (const marks of [add(...strokes(12, 0, 0.03)), add(arc(0, 0.7, 44, 92), ...strokes(4, 0.7, 0.038))]) {
+    const body = onPicture(marks)
+    assert.deepEqual([body.isOwn, at(body, 92), at(body, 145)], [true, 255, 0], 'an outline of short strokes holds its paper')
+  }
+  // Half a tracing is what the child drew: that half.
+  const halved = onPicture(add(arc(0.25, 0.75), arc(0.25, 0.75, 42), arc(0.25, 0.75, 34)))
+  assert.deepEqual([at(halved, 55), at(halved, 148)], [255, 0], 'half a tracing is cut to that half')
+  const faraway = onPicture(arc(0.03, 1, 38, 45))
+  assert.deepEqual([at(faraway, 45), at(faraway, 130), at(faraway, 150)], [255, 0, 0], 'nor is one beside it, with a gap')
+  const wonky = onPicture(arc(0, 1, 44, 92))
+  assert.deepEqual([at(wonky, 92), at(wonky, 136), at(wonky, 142)], [255, 255, 0], 'a traced picture is cut to the tracing, not to the picture')
+  const gapped = onPicture(arc(0.08, 1, 44, 92))
+  assert.deepEqual([at(gapped, 92), at(gapped, 125), at(gapped, 145)], [255, 255, 0], 'also when the ends don’t meet')
+  const wide = onPicture(arc(0.075, 1, 44, 92))
+  assert.equal(at(wide, 92), 255, 'even a wide gap')
+  const half = add(...Array.from({ length: 16 }, (_, step) => arc(0, 1, step * 2 + 1, 85)))
+  assert.deepEqual([at(onPicture(half), 85), at(onPicture(half), 148)], [255, 0], 'coloring in part of the picture by hand is cut to the color')
+  assert.deepEqual([at(onPicture(add(half, arc(0, 1, 44, 92))), 92), at(onPicture(add(half, arc(0, 1, 44, 92))), 142)], [255, 0], 'but not inside a tracing')
+  const dotted = grid()
+  mark(dotted, 100, 100)
+  const sticker = add(...Array.from({ length: 48 }, (_, step) => arc(0, 1, step + 1)))
+  assert.equal(at(onPicture(add(sticker, dotted), dotted), 50), 255, 'a big shape beside a dot is not a tracing')
+  const loose = onPicture(arc(0, 0.2))
+  assert.deepEqual([at(loose, 100), at(loose, 50)], [255, 255], 'a few loose marks keep the whole picture')
+  const patch = add(...Array.from({ length: 30 }, (_, step) => arc(0, 1, step + 1, 85)))
+  assert.equal(at(onPicture(patch, grid()), 148), 255, 'so do patches of Fill')
+  const both = onPicture(add(patch, arc(0, 1, 44, 92)), arc(0, 1, 44, 92))
+  assert.deepEqual([at(both, 92), at(both, 142)], [255, 0], 'Fill inside a tracing is cut to the tracing')
+  // Fill tapped on the picture itself says this is the picture, whatever else is drawn on it.
+  const withFill = (marks: Uint8Array, filled: Uint8Array) => paperBody(add(marks, filled), { lines: picture, byHand: marks, filled })!
+  const corner = add(...Array.from({ length: 12 }, (_, step) => arc(0, 1, step * 2 + 1, 70)))
+  const colored = add(...Array.from({ length: 30 }, (_, step) => arc(0, 1, step + 1, 112)))
+  assert.equal(at(withFill(corner, grid()), 148), 0)
+  assert.equal(at(withFill(corner, colored), 148), 255, 'Fill on the picture and some coloring keep the whole picture')
+  assert.equal(at(withFill(arc(0, 1, 44, 92), patch), 142), 0, 'Fill inside a tracing doesn’t')
+  // A hook outside the picture is not filled in, though its ends nearly meet. A free drawing of the same ring is.
+  const hooked = onPicture(add(picture, arc(0.09, 0.91, 20, 170)))
+  assert.deepEqual([at(hooked, 100), at(hooked, 170)], [255, 0], 'water outside the picture stays water')
+  assert.equal(at(paperBody(arc(0.04, 1))!, 100), 255, 'a free ring with a gap gets its paper')
+  assert.equal(at(paperBody(arc(0.07, 1, 17))!, 100), 255, 'so does a small one')
+  const letters = add(arc(0.05, 0.95, 14, 40), arc(0.05, 0.95, 14, 100), arc(0.05, 0.95, 14, 160))
+  assert.deepEqual([40, 70, 100, 130, 160].map((x) => at(paperBody(letters)!, x)), [0, 0, 0, 0, 0], 'a word of open letters doesn’t, inside or between')
 }
-title('A drawing’s paper is a border around its own marks and what they close in')
+title('A drawing’s paper is cut to what the child drew, and to the picture only for loose marks and Fill')
 
 // 9. No tracing outline (#261), and no question about one.
 {
@@ -330,8 +419,8 @@ title('A drawing’s paper is a border around its own marks and what they close 
 }
 // The one place that reads the outline takes its shape and solid parts, and paints neither the outline nor its picture.
 const spriteSource = readFileSync(new URL('../mobile/src/features/reef/creatureSprite.native.ts', import.meta.url), 'utf8')
-assert.equal(spriteSource.match(/guideSvg\)/g)?.length, 2, 'the outline is only parsed in readShape')
-assert.equal(spriteSource.match(/guideSvg/g)?.length, 7, 'and used nowhere else')
+assert.equal(spriteSource.match(/MakeFromString\(guideSvg\)/g)?.length, 1, 'the outline is only parsed in readShape')
+assert.equal(spriteSource.slice(spriteSource.indexOf('export function drawingSprite')).match(/guideSvg/g)?.length, 3, 'and only its shape reaches a drawing')
 assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSvg\(svg, page, page\), pictureGrid, AlphaType\.Unpremul\)\)/)
 {
   // A fish like the app's: a thick outline, one stripe joined to it, an eye with a ring, and a faint handwriting rule.
@@ -363,7 +452,7 @@ assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSv
   }
   dab(420, 50, 6)
   for (let x = 20; x < 480; x += 1) dab(x, 450, 2, 77)
-  const { grid, solids } = pictureShape(art)
+  const { grid, solids, dots } = pictureShape(art)
   const at = (x: number, y: number) => solids[y * size + x]
   assert.equal(at(334, 222), 255, 'the pupil stays')
   assert.equal(at(330 + 24, 220), 0, 'its thin ring goes')
@@ -378,6 +467,77 @@ assert.match(spriteSource, /pictureShape\(readPage\(\(canvas\) => canvas\.drawSv
   const whole = paperBody(grid)!
   assert.equal(whole.cover[Math.floor(250 * pageGrid / size) * pageGrid + Math.floor(300 * pageGrid / size)], 255, 'the paper covers the whole picture')
   assert.equal(whole.cover[Math.floor(60 * pageGrid / size) * pageGrid + Math.floor(60 * pageGrid / size)], 0, 'and only the picture')
+  // Which eyes a drawing still needs.
+  const paint = (...dabs: [x: number, y: number, reach: number, color: number[]][]) => {
+    const marks = new Uint8Array(size * size * 4)
+    for (const [x, y, reach, color] of dabs) for (let dy = -reach; dy <= reach; dy += 1) for (let dx = -reach; dx <= reach; dx += 1) {
+      if (dx * dx + dy * dy <= reach * reach) marks.set(color, ((y + dy) * size + x + dx) * 4)
+    }
+    return marks
+  }
+  const [navy, orange, faded, crossed] = [[24, 36, 58, 255], [240, 150, 40, 255], [120, 75, 20, 128], [180, 112, 30, 191]]
+  const eyeAfter = (marks: Uint8Array, cover = whole.cover) => missingSolids(solids, marks, cover)[222 * size + 334]
+  assert.equal(eyeAfter(paint()), 255, 'a fish without an eye gets one')
+  assert.equal(eyeAfter(paint([330, 230, 100, orange])), 255, 'also under a scribble')
+  assert.equal(eyeAfter(paint([330, 230, 100, faded], [340, 226, 9, crossed])), 255, 'and where two strokes of a marker cross')
+  assert.equal(eyeAfter(paint([345, 230, 10, navy])), 0, 'a child’s own eye is the only one')
+  assert.equal(eyeAfter(paint([330, 230, 100, orange], [345, 230, 10, navy])), 0, 'on top of color too')
+  assert.equal(eyeAfter(paint(), whole.cover.map(() => 0)), 0, 'no eye floats off the paper')
+  // On a fish of the child's own, its eye is where they drew it (#270 review).
+  const eyeOnOwn = (marks: Uint8Array) => missingSolids(solids, marks, whole.cover, { marks, dots })[222 * size + 334]
+  assert.equal(eyeAfter(paint([270, 222, 12, navy])), 255, 'a dot further off is not a colored picture’s eye')
+  assert.equal(eyeOnOwn(paint([270, 222, 12, navy])), 0, 'but it is the eye of a child’s own fish')
+  assert.equal(eyeOnOwn(paint([330, 230, 100, orange], [270, 222, 12, navy])), 0, 'on top of color too')
+  assert.equal(eyeOnOwn(paint([270, 222, 14, navy], [270, 222, 9, [0, 0, 0, 0]])), 0, 'and so is a ring')
+  const spots = [...dots, { left: 262, top: 206, width: 22, height: 22 }]
+  const eyeBySpot = (x: number, reach: number) => missingSolids(solids, paint(), whole.cover, { marks: paint([x, 222, reach, navy]), dots: spots })[222 * size + 334]
+  assert.deepEqual([eyeBySpot(270, 12), eyeBySpot(276, 20)], [255, 255], 'a spot of the picture that the child traced is no eye')
+  assert.equal(eyeBySpot(300, 12), 0, 'but a dot beside it is')
+  const spot = (x: number, reach: number) => ({ left: x - reach, top: 222 - reach, width: reach * 2 + 1, height: reach * 2 + 1 })
+  const eyeWith = (parts: ReturnType<typeof spot>[], ...dabs: Parameters<typeof paint>) =>
+    missingSolids(solids, paint(), whole.cover, { marks: paint(...dabs), dots: [spot(334, 12), ...parts] })[222 * size + 334]
+  assert.equal(eyeWith([spot(334, 30)], [334, 222, 30, navy], [334, 222, 27, [0, 0, 0, 0]]), 255, 'a traced ring around the picture’s eye still needs the eye')
+  assert.equal(eyeWith([spot(341, 24)], [341, 222, 24, navy], [341, 222, 21, [0, 0, 0, 0]]), 255, 'a small ring too')
+  assert.equal(eyeWith([spot(334, 30)], [334, 222, 30, navy], [334, 222, 11, [0, 0, 0, 0]]), 255, 'also one traced with a thick marker')
+  assert.equal(eyeWith([spot(334, 30)], [321, 222, 26, navy]), 0, 'a solid dot there is the child’s eye')
+  assert.equal(eyeWith([spot(334, 30)], [321, 222, 26, navy], [315, 214, 4, [0, 0, 0, 0]]), 0, 'also with a sparkle')
+  assert.equal(eyeWith([spot(334, 30)], [318, 222, 22, navy], [318, 222, 10, [0, 0, 0, 0]]), 0, 'and so is a ring the picture’s eye would run into')
+  assert.equal(eyeWith([spot(328, 28)], [310, 222, 22, navy], [310, 222, 14, [0, 0, 0, 0]]), 0, 'or stand beside')
+  assert.equal(eyeWith([], [350, 222, 12, navy]), 0, 'an eye drawn a little beside the picture’s is the child’s')
+  assert.equal(eyeWith([], [352, 222, 14, navy], [352, 222, 10, [0, 0, 0, 0]]), 0, 'also when it is a ring')
+  assert.equal(eyeWith([spot(273, 30)], [273, 222, 10, navy]), 0, 'and so is one inside a big spot')
+  assert.equal(eyeWith([spot(273, 6)], [273, 222, 18, navy]), 0, 'or over a tiny one')
+  // Two eyes in the picture. Each eye of the child's own takes the place of one.
+  const pair = new Uint8Array(size * size)
+  for (const x of [220, 290]) for (let dy = -12; dy <= 12; dy += 1) for (let dx = -12; dx <= 12; dx += 1) pair[(222 + dy) * size + x + dx] = 255
+  const everywhere = new Uint8Array(pageGrid * pageGrid).fill(255)
+  const pairWith = (...dabs: Parameters<typeof paint>) => {
+    const eyes = [220, 290].map((x) => ({ left: x - 12, top: 210, width: 25, height: 25 }))
+    const kept = missingSolids(pair, paint(), everywhere, { marks: paint(...dabs), dots: eyes })
+    return [kept[222 * size + 220], kept[222 * size + 290]]
+  }
+  assert.deepEqual(pairWith([430, 222, 12, navy]), [255, 255], 'a dot far off is no eye')
+  assert.deepEqual(pairWith([190, 260, 12, navy]), [0, 0], 'a child who drew an eye drew all of them')
+  assert.deepEqual(pairWith([205, 235, 20, navy]), [0, 255], 'and one who traced one eye gets the other')
+  assert.deepEqual(pairWith([216, 218, 5, navy]), [0, 255], 'also with a small dab')
+  assert.equal(eyeOnOwn(paint([330, 230, 100, orange])), 255, 'coloring in is no eye')
+  assert.equal(eyeOnOwn(paint([270, 222, 45, navy])), 255, 'nor is a big spot')
+  assert.equal(eyeOnOwn(paint([150, 222, 12, navy])), 255, 'nor a dot on the tail')
+  assert.equal(eyeOnOwn(paint(...Array.from({ length: 30 }, (_, step) => [250 + step, 222, 4, navy] as [number, number, number, number[]]))), 255, 'nor a line')
+  // An eye the child drew and then filled over is gone, so the picture lends its own.
+  const stroke = { path: 'M 0 0', color: '#18243A', opacity: 1, width: 4, mode: 'draw' as const }
+  assert.deepEqual(withoutCovered([stroke, { ...stroke, kind: 'fill' }]).map(({ mode }) => mode), ['draw', 'erase'], 'Fill takes away what it covers')
+  // Neither does a shape under Fill, unless the Fill was erased again. The eraser and lines take no shape away.
+  const eraser = { ...stroke, mode: 'erase' as const }
+  assert.deepEqual(coveringFill([stroke, { ...stroke, kind: 'fill' }, eraser]).map(({ kind, mode }) => [kind, mode]), [['fill', 'draw'], [undefined, 'erase']])
+  assert.match(spriteSource, /const fill = [^\n]*coveringFill\(strokes\)/)
+  assert.match(spriteSource, /drawFill: fill && drawInk\(fill\),/, 'the paper knows what is Fill')
+  assert.match(spriteSource, /const covering = drawInk\(fill, BlendMode\.DstOut\)/, 'Fill takes the shapes under it away')
+  assert.match(spriteSource, /drawStickers\(canvas\)\n\s+covering\(canvas\)\n\s+uncovered\(canvas\)/, 'and then come the lines')
+  assert.match(spriteSource, /const marks = read\(seen\)/, 'the eyes are looked for in what still shows')
+  assert.match(spriteSource, /lines = uncovered\n/, 'and so are the child’s own')
+  assert.match(spriteSource, /const own = body\.isOwn \? \{ marks: stickers\.length \? read\(lines\) : marks, dots: shape\.dots \} : null\n/, 'which no star or heart is')
+  assert.match(spriteSource, /drawByHand: inkByHand === ink && !stickers\.length \? null : inkByHand/, 'and shapes are never taken for a tracing')
 }
 title('A colored picture is cut out whole, with its eyes and without its lines')
 

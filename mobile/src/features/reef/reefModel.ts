@@ -13,11 +13,21 @@ export function hasReefMarks(drawing: Pick<SavedPracticeSession, 'strokes'>, has
 }
 
 /**
- * `guideSvg`: the line art the child drew over, read back only if it is still the same art. The paper is cut to its shape
- * (pictureShape.ts) and its lines are never shown. `pictureId`: which picture that is, which decides how the drawing moves. A
+ * `guideSvg`: the line art the child drew over, read back only if it is still the same art. Its lines are never shown.
+ * Its shape holds loose marks and Fill together (paperBody.ts). `pictureId`: which picture that is, which decides how the drawing moves. A
  * drawing on paper of its own has none, since a child who hid the fish may have drawn an arrow. Not stored.
  */
 export type ReefAppearance = Pick<ReefSnapshot, 'document' | 'guideSvg'> & { pictureId?: string }
+
+/** What the child drew that still shows: each Fill takes away what was under it, instead of coloring it. */
+export function withoutCovered(strokes: readonly PracticeStroke[]): PracticeStroke[] {
+  return strokes.map((stroke) => stroke.kind === 'fill' ? { ...stroke, mode: 'erase' } : stroke)
+}
+
+/** The Fill that is still there, without what was drawn by hand. It hides the shapes under it. */
+export function coveringFill(strokes: readonly PracticeStroke[]): PracticeStroke[] {
+  return strokes.filter(({ kind, mode }) => kind === 'fill' || mode === 'erase')
+}
 
 type ReadLine = (line: PictureLine) => Promise<string | undefined>
 
