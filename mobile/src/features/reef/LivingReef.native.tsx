@@ -1,26 +1,27 @@
 import { Canvas, Circle, Fill, FilterMode, Group, ImageShader, MipmapMode, Oval, Path, RadialGradient, Rect, Shader, Skia, vec } from '@shopify/react-native-skia'
-import type { SkPathBuilder } from '@shopify/react-native-skia'
 import { useIsFocused } from 'expo-router'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { AppState, Pressable, StyleSheet, View } from 'react-native'
-import type { GestureResponderEvent } from 'react-native'
-import { makeMutable, useDerivedValue, useFrameCallback, useSharedValue } from 'react-native-reanimated'
+import { AppState, StyleSheet, View } from 'react-native'
+import { Gesture, GestureDetector } from 'react-native-gesture-handler'
+import { makeMutable, useAnimatedReaction, useDerivedValue, useFrameCallback, useSharedValue } from 'react-native-reanimated'
 import type { FrameInfo, SharedValue } from 'react-native-reanimated'
-import { scheduleOnUI } from 'react-native-worklets'
+import { scheduleOnRN, scheduleOnUI } from 'react-native-worklets'
 
 import { keepsakeStamps } from '../../../../shared/finishFind'
 import { theme } from '../../ui/theme'
 import { useReduceMotion } from '../../ui/useReduceMotion'
-import { artSprite, cutoutSprite, drawingSprite } from './creatureSprite.native'
+import { cutoutSprite, drawingSprite } from './creatureSprite.native'
 import type { CreatureSprite } from './creatureSprite.native'
 import { ReefArtwork } from './ReefArtwork'
 import { creatureFor } from './reefCreature'
 import type { Creature } from './reefCreature'
-import { turtleArt } from './ReefIllustration'
-import { callOver, copyWorld, createSwimmer, createWorld, isBubbled, placeSwimmer, resizeWorld, resumeWorld, shapeOf, stepWorld, swimmerAt, tickle } from './reefLife'
+import { callOver, copyWorld, createSwimmer, createWorld, gather, isBubbled, placeSwimmer, poke, resizeWorld, resumeWorld, shapeOf, stepWorld, swimmerAt, tickle } from './reefLife'
 import type { Start, World } from './reefLife'
 import type { LivingReefProps, ReefResident } from './reefResident'
 import { bendShader, waterShader } from './reefShaders'
+import { critterUnder, dragWindow, goToward, groundAt, holdWindow, jumpToward, placeIn, releaseWindow, seaScale } from './reefWorld'
+import { Critters, FarSea, Kelp, Sand, SceneryBehind, SceneryInFront, Schools, Turtle } from './SeaLife.native'
+import { useScenePath } from './useScenePath.native'
 import { usePostcardPixels } from './usePostcardPixels'
 
 const water = Skia.RuntimeEffect.Make(waterShader)!
@@ -31,16 +32,6 @@ const mostGrowth = 2.2
 
 /** The reef as it was last left. The screen reloads after every send, and the swimmers carry on from here. */
 const lastWorld = makeMutable<World | null>(null)
-
-/** A path drawn from the world. Skia's own usePathValue also listens to its result, so it never stops drawing. */
-function useScenePath(world: SharedValue<World>, draw: (path: SkPathBuilder, now: World) => void) {
-  return useDerivedValue(() => {
-    const path = Skia.PathBuilder.Make()
-    // Read here, not in `draw`: a derived value only follows shared values it names itself.
-    draw(path, world.get())
-    return path.detach()
-  })
-}
 
 type Cast = { sprite: CreatureSprite; creature: Creature; stamp?: string }
 
@@ -111,7 +102,6 @@ function Swimming({ world, slot, cast, side }: { world: SharedValue<World>; slot
   const { sprite, creature, stamp } = cast
   const { width, height } = useMemo(() => sizeOf(sprite, side), [side, sprite])
   const [outerWidth, outerHeight] = [width * sprite.roomX, height * sprite.roomY]
-  const floor = useDerivedValue(() => world.get().height * 0.935)
 
   const transform = useDerivedValue(() => {
     const swimmer = world.get().swimmers[slot]
@@ -136,13 +126,14 @@ function Swimming({ world, slot, cast, side }: { world: SharedValue<World>; slot
 
   const shadow = useDerivedValue(() => {
     const swimmer = world.get().swimmers[slot]
-    const near = swimmer ? Math.max(0, Math.min(1, swimmer.y / floor.get())) : 0
-    const half = width * 0.42 * (0.7 + 0.3 * near) * Math.max(0.35, Math.abs(swimmer?.flip ?? 1))
-    return { x: (swimmer?.x ?? 0) - half, y: floor.get() - 5, width: half * 2, height: 10 }
+    if (!swimmer) return { x: 0, y: 0, width: 0, height: 0 }
+    const floor = groundAt(swimmer.x) + 20
+    const half = width * 0.42 * (0.7 + 0.3 * Math.max(0, 1 - (floor - swimmer.y) / 700)) * Math.max(0.35, Math.abs(swimmer.flip))
+    return { x: swimmer.x - half, y: floor - 6, width: half * 2, height: 12 }
   })
   const shadowOpacity = useDerivedValue(() => {
     const swimmer = world.get().swimmers[slot]
-    return swimmer && swimmer.y < floor.get() ? 0.08 + 0.2 * Math.max(0, swimmer.y / floor.get()) : 0
+    return swimmer ? 0.26 * Math.max(0, 1 - (groundAt(swimmer.x) - swimmer.y) / 620) : 0
   })
 
   const radius = Math.hypot(width, height) * 0.8 / 2 + 12
@@ -219,77 +210,10 @@ function Swimming({ world, slot, cast, side }: { world: SharedValue<World>; slot
   )
 }
 
-/** A clump of plants that leans with the water. Drawn twice, dark then light, for the same inked edge as the other art. */
-function Plants({ world, at, blades, tall, color }: { world: SharedValue<World>; at: number; blades: number; tall: number; color: string }) {
-  const path = useScenePath(world, (builder, { time, width, height }) => {
-    'worklet'
-    const base = height * 0.965
-    for (let blade = 0; blade < blades; blade += 1) {
-      const x = width * at + (blade - (blades - 1) / 2) * 15
-      const reach = height * tall * (0.72 + 0.28 * Math.sin(blade * 2.7 + 1))
-      const lean = Math.sin(time * 1.05 + blade * 0.7 + at * 9) * reach * 0.13
-      const tip = Math.sin(time * 1.05 + blade * 0.7 + at * 9 - 0.9) * reach * 0.24
-      builder.moveTo(x, base)
-      builder.cubicTo(x - 5, base - reach * 0.35, x + lean + 7, base - reach * 0.65, x + tip, base - reach)
-    }
-  })
-  return (
-    <>
-      <Path path={path} color={theme.colors.ink} style="stroke" strokeWidth={11} strokeCap="round" />
-      <Path path={path} color={color} style="stroke" strokeWidth={7} strokeCap="round" />
-    </>
-  )
-}
-
-const coralPath = 'M0 0V-42M0 -14Q-20 -16 -20 -36M0 -22Q18 -24 19 -46M-20 -28Q-31 -30 -32 -42M19 -36Q30 -38 31 -52M0 -42Q-3 -52 -8 -58'
-const rockPath = 'M-74 6-60-22-32-34-12-29 14-46 42-38 66-14 78 8Q0 22-74 6Z'
-
-function Scenery({ width, height }: { width: number; height: number }) {
-  const scale = Math.max(0.62, Math.min(1.25, height / 420))
-  return (
-    <>
-      <Group transform={[{ translateX: width * 0.79 }, { translateY: height * 0.955 }, { scale }]}>
-        <Path path={rockPath} color="#CDB9EA" />
-        <Path path="M-60-22-26-26-12-29M14-46 30-26 58-20" color={theme.colors.ink} style="stroke" strokeWidth={2} opacity={0.35} strokeCap="round" strokeJoin="round" />
-        <Path path={rockPath} color={theme.colors.ink} style="stroke" strokeWidth={2.5} strokeJoin="round" />
-      </Group>
-      <Group transform={[{ translateX: width * 0.2 }, { translateY: height * 0.965 }, { scale: scale * 1.15 }]}>
-        <Path path={coralPath} color={theme.colors.ink} style="stroke" strokeWidth={12} strokeCap="round" />
-        <Path path={coralPath} color={theme.colors.coral} style="stroke" strokeWidth={7.5} strokeCap="round" />
-      </Group>
-    </>
-  )
-}
-
-/** The reef's own turtle, far away and small, so a new reef already has someone in it. */
-function Turtle({ world, sprite, alone }: { world: SharedValue<World>; sprite: CreatureSprite; alone: boolean }) {
-  const { width, height } = useMemo(() => sizeOf({ ...sprite, width: 1000, height: 1000 * sprite.height / sprite.width }, 1), [sprite])
-  const share = useDerivedValue(() => Math.min(alone ? 190 : 104, world.get().width * (alone ? 0.42 : 0.2)) / Math.max(width, height))
-  const transform = useDerivedValue(() => {
-    const { time, width: wide, height: high } = world.get()
-    const around = time * (alone ? 0.2 : 0.13)
-    const size = share.get()
-    const flip = Math.max(-1, Math.min(1, Math.cos(around) * 5))
-    return [
-      { translateX: wide * (0.5 + 0.34 * Math.sin(around)) }, { translateY: high * (alone ? 0.48 : 0.3) + Math.sin(time * 0.6) * high * 0.05 },
-      { rotate: Math.sin(time * 0.6 + 1.2) * 0.1 }, { scaleX: size * (Math.abs(flip) < 0.07 ? 0.07 : flip) }, { scaleY: size },
-      { translateX: -width * sprite.roomX / 2 }, { translateY: -height * sprite.roomY / 2 },
-    ]
-  })
-  const uniforms = useDerivedValue(() => ({
-    size: [width * sprite.roomX, height * sprite.roomY], inner: [width, height], beat: world.get().time * 2.6, bend: 0.55, head: 1, along: 1,
-  }))
-  const rect = { x: 0, y: 0, width: width * sprite.roomX, height: height * sprite.roomY }
-  return (
-    <Group transform={transform} opacity={alone ? 1 : 0.75}>
-      <Rect rect={rect}>
-        <Shader source={bending} uniforms={uniforms}><ImageShader image={sprite.image} fit="fill" tx="decal" ty="decal" sampling={smooth} rect={rect} /></Shader>
-      </Rect>
-    </Group>
-  )
-}
-
-export function LivingReef({ width, height, side, residents, greet, preview = false, onCutoutFailed }: LivingReefProps) {
+export function LivingReef({ width: across, height: down, side: sideOnScreen, residents, greet, go, onPage = false, preview = false, onCutoutFailed, onPlace }: LivingReefProps) {
+  // Everything below is in sea units, and the camera turns them into points on the screen.
+  const unit = seaScale(across, down)
+  const [width, height, side] = [across / unit, down / unit, sideOnScreen / unit]
   const reduceMotion = useReduceMotion(true)
   const focused = useIsFocused()
   const [awake, setAwake] = useState(AppState.currentState !== 'background')
@@ -304,9 +228,13 @@ export function LivingReef({ width, height, side, residents, greet, preview = fa
   const casts = [first, second]
   const unopened = here.find((resident, slot) => resident?.kind === 'cutout' && casts[slot].failed)?.id
   useEffect(() => { if (unopened !== undefined) onCutoutFailed?.(unopened) }, [onCutoutFailed, unopened])
-  const turtle = useMemo(() => preview ? null : paint(() => artSprite(turtleArt, 120, 84)), [preview])
   const [seed] = useState(() => Date.now() % 100000 + 1)
-  const world = useSharedValue<World>(createWorld(width, height, [null, null], seed))
+  const [opening] = useState(() => {
+    const start = createWorld(width, height, [null, null], seed)
+    // A preview stays put, in open water.
+    return preview ? { ...start, level: 0.8, tourAt: Infinity } : start
+  })
+  const world = useSharedValue<World>(opening)
 
   const moving = focused && awake && !reduceMotion
   useEffect(() => {
@@ -369,13 +297,42 @@ export function LivingReef({ width, height, side, residents, greet, preview = fa
       world.modify((now) => {
         'worklet'
         const reef = now as unknown as World
-        callOver(reef, reef.width * (greet === 0 ? 0.25 : 0.75), reef.height * 0.5)
+        callOver(reef, reef.left + reef.width * (greet === 0 ? 0.25 : 0.75), reef.top + reef.height * 0.5)
         return now
       })
     })
   }, [greet, reduceMotion, world])
 
-  const uniforms = useDerivedValue(() => ({ size: [width, height], t: world.get().time + 7 }))
+  // A press on one of the arrows.
+  const direction = go?.direction
+  const asked = go?.count
+  useEffect(() => {
+    if (direction === undefined) return
+    scheduleOnUI(() => {
+      'worklet'
+      world.modify((now) => {
+        'worklet'
+        const reef = now as unknown as World
+        if (reduceMotion) {
+          jumpToward(reef, reef.time, direction)
+          gather(reef)
+        } else goToward(reef, reef.time, direction)
+        return now
+      })
+    })
+  }, [asked, direction, reduceMotion, world])
+  useAnimatedReaction(() => placeIn(world.get()), (place, before) => {
+    if (onPlace && place !== before) scheduleOnRN(onPlace, place)
+  }, [onPlace])
+
+  const uniforms = useDerivedValue(() => {
+    const { left, top, time } = world.get()
+    return { size: [across, down], corner: [left, top], unit, t: time + 7 }
+  })
+  const camera = useDerivedValue(() => {
+    const { left, top } = world.get()
+    return [{ scale: unit }, { translateX: -left }, { translateY: -top }]
+  })
   const calls = useScenePath(world, (path, { time, callAt, callX, callY }) => {
     'worklet'
     for (let index = 0; index < 3; index += 1) {
@@ -390,43 +347,72 @@ export function LivingReef({ width, height, side, residents, greet, preview = fa
     return Math.max(0, 0.9 - (time - callAt) * 0.8)
   })
 
-  const touch = (event: GestureResponderEvent) => {
-    if (!moving) return
-    const { locationX, locationY } = event.nativeEvent
-    scheduleOnUI(() => {
+  const gesture = useMemo(() => {
+    const change = (run: (reef: World) => void) => {
       'worklet'
       world.modify((now) => {
         'worklet'
-        const reef = now as unknown as World
-        const slot = swimmerAt(reef, locationX, locationY)
-        if (slot >= 0) tickle(reef, slot)
-        else callOver(reef, locationX, locationY)
+        run(now as unknown as World)
         return now
       })
-    })
-  }
+    }
+    // A finger on the water holds the window still. Dragging moves it, and a flick sends it gliding.
+    const look = Gesture.Pan().minDistance(8).averageTouches(true).enabled(!preview && !onPage)
+      .onBegin(() => change((reef) => {
+        'worklet'
+        holdWindow(reef)
+      }))
+      .onChange(({ changeX, changeY }) => change((reef) => {
+        'worklet'
+        dragWindow(reef, changeX / unit, changeY / unit)
+        if (reduceMotion) gather(reef)
+      }))
+      .onFinalize(({ velocityX, velocityY }, moved) => change((reef) => {
+        'worklet'
+        const flick = moved && !reduceMotion ? 1 / unit : 0
+        releaseWindow(reef, reef.time, velocityX * flick, velocityY * flick)
+      }))
+    const touch = Gesture.Tap().maxDuration(400).enabled(!preview && moving)
+      .onEnd(({ x, y }) => change((reef) => {
+        'worklet'
+        const [atX, atY] = [reef.left + x / unit, reef.top + y / unit]
+        const slot = swimmerAt(reef, atX, atY)
+        const critter = slot < 0 ? critterUnder(reef.pokes, reef.time, atX, atY) : -1
+        if (slot >= 0) tickle(reef, slot)
+        else if (critter >= 0) poke(reef, critter)
+        else callOver(reef, atX, atY)
+      }))
+    return Gesture.Simultaneous(look, touch)
+  }, [moving, onPage, preview, reduceMotion, unit, world])
 
   return (
     // VoiceOver reads each drawing's own label, which the screen lays over this. Play by touch needs no words.
-    <Pressable accessible={false} disabled={preview} onPress={touch} style={{ width, height }}>
-      <Canvas pointerEvents="none" style={StyleSheet.absoluteFill}>
-        <Fill><Shader source={water} uniforms={uniforms} /></Fill>
-        {turtle && <Turtle world={world} sprite={turtle} alone={!residents.length} />}
-        <Scenery width={width} height={height} />
-        <Plants world={world} at={0.09} blades={4} tall={0.3} color="#6CC5A1" />
-        <Plants world={world} at={0.93} blades={3} tall={0.24} color="#8FD3B6" />
-        {casts.map(({ cast }, slot) => cast && <Swimming key={slot} world={world} slot={slot} cast={cast} side={side} />)}
-        <Path path={calls} opacity={callOpacity} color="#FFFFFF" style="stroke" strokeWidth={2.5} />
-        <Plants world={world} at={0.985} blades={3} tall={0.17} color="#4FB08A" />
-      </Canvas>
-      {/* A drawing that can't be lifted off its page is still here, just not swimming. */}
-      {residents.map((resident) => resident.kind === 'drawing' && casts[resident.slot].failed && (
-        <View key={resident.slot} pointerEvents="none" style={{
-          position: 'absolute', top: (height - side) / 2, left: width * (preview ? 0.5 : resident.slot === 0 ? 0.28 : 0.72) - side / 2,
-        }}>
-          <ReefArtwork appearance={resident.appearance} side={side} />
-        </View>
-      ))}
-    </Pressable>
+    <GestureDetector gesture={gesture}>
+      <View accessible={false} style={{ width: across, height: down }}>
+        <Canvas pointerEvents="none" style={StyleSheet.absoluteFill}>
+          <Fill><Shader source={water} uniforms={uniforms} /></Fill>
+          <FarSea world={world} unit={unit} width={width} height={height} />
+          <Group transform={camera}>
+            <SceneryBehind />
+            {!preview && <Kelp world={world} />}
+            {!preview && <Schools world={world} />}
+            {!preview && <Turtle world={world} alone={!residents.length} />}
+            {!preview && <Critters world={world} />}
+            <Sand world={world} />
+            <SceneryInFront world={world} />
+            {casts.map(({ cast }, slot) => cast && <Swimming key={slot} world={world} slot={slot} cast={cast} side={side} />)}
+            <Path path={calls} opacity={callOpacity} color="#FFFFFF" style="stroke" strokeWidth={3} />
+          </Group>
+        </Canvas>
+        {/* A drawing that can't be lifted off its page is still here, just not swimming. */}
+        {residents.map((resident) => resident.kind === 'drawing' && casts[resident.slot].failed && (
+          <View key={resident.slot} pointerEvents="none" style={{
+            position: 'absolute', top: (down - sideOnScreen) / 2, left: across * (preview ? 0.5 : resident.slot === 0 ? 0.28 : 0.72) - sideOnScreen / 2,
+          }}>
+            <ReefArtwork appearance={resident.appearance} side={sideOnScreen} />
+          </View>
+        ))}
+      </View>
+    </GestureDetector>
   )
 }

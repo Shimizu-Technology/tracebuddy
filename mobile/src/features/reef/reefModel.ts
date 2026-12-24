@@ -93,6 +93,8 @@ export function reefLayout(width: number, height: number, fontScale: number) {
     swimmerSide: Math.min(sceneHeight * 0.4, contentWidth * 0.34),
     previewSide: Math.min(sceneHeight * 0.66, contentWidth * 0.6),
     friendSide: Math.min(sceneHeight * 0.71, contentWidth * 0.39),
+    /** The longest side of a drawing in the full-screen sea: big enough to know it, small enough that the sea is big. */
+    roamSide: Math.min(width, height) * 0.2 + 58,
     stackedHeader: fontScale >= theme.layout.stackedHeaderFontScale,
   }
 }

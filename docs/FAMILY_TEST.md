@@ -65,7 +65,10 @@ The iPhone and the iPad behave differently here. The iPhone (held upright, Lette
 - [ ] **Draw a friend.** In the reef, tap the ripple in the empty spot (VoiceOver: "Tap the ripple"). Good: your fish comes over and **Draw a friend** appears. Tap it, draw something, tap **Done**, then **Send to the reef**. Good: the friend arrives in its own bubble and your fish swims over to say hello. Relaunch the app: **The reef** at the top of **My drawings** opens it again with both.
 - [ ] **No tracing lines.** Pick **Fish** and colour only its head and tail with **Fill**. Tap **Done**, then **Send to the reef**. Good: one whole paper fish with your colours and its eye, and no tracing lines. Parts you left alone are white paper. The fish always faces the way it swims.
 - [ ] **Play.** Tap a drawing, then tap open water. Good: the drawing darts or does a somersault with bubbles, then everyone comes to where you tapped. Write your name with **Just Draw** and send it: it floats and never turns backwards.
-- [ ] **Reduce Motion.** Turn on Settings, Accessibility, Motion, Reduce Motion and open the reef. Good: the fish stay still, and the buttons all work. Turn it off again.
+- [ ] **Explore the sea.** In the reef, drag the water, flick it, and tap the arrows at the sides. Good: the reef fills the screen, and you travel from the **Lagoon** through the **Coral garden**, **Kelp forest** and **Sunken ship** to the **Glowing deep**. Your drawings swim along and turn up a moment after you do. Drag down to see the sky.
+- [ ] **Touch things.** Tap the crab, the big shell, the pink anemone, the seahorse, the pot, the treasure chest and the jellyfish. Good: each does something, and your drawings come to look. Tap near little fish: they scatter.
+- [ ] **Leave it alone.** Put the iPad down for a minute. Good: after about 12 seconds the view drifts slowly to the next place, and touching the water stops it. Write down whether it's smooth, and whether the iPad gets warm.
+- [ ] **Reduce Motion.** Turn on Settings, Accessibility, Motion, Reduce Motion and open the reef. Good: everything stays still, dragging and the arrows still move you around with your drawings in view, and the buttons all work. Turn it off again.
 
 ### Paper drawings in the reef (you only, test sheets, about 15 minutes)
 

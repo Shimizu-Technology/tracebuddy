@@ -16,6 +16,12 @@ export type LivingReefProps = {
   residents: readonly ReefResident[]
   /** The open place the swimmer should visit, once the child taps its ripple. */
   greet?: ReefSlot
+  /** On a page that scrolls, a drag belongs to the page. */
+  onPage?: boolean
+  /** Swims to the next place that way. A new `count` is a new request. */
+  go?: { direction: 1 | -1; count: number }
+  /** The window is now in this place. */
+  onPlace?: (place: number) => void
   /** Shows the one resident waiting in its bubble: what will swim, before it is sent. */
   preview?: boolean
   /** A cutout couldn't open. The screen then shows it still, where VoiceOver can read what happened. */

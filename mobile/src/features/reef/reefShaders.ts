@@ -1,38 +1,68 @@
-/** The water: depth, slow light from the surface, ripples of light on the sand, and bubbles going up. */
+/**
+ * The sky, and the water from the bright surface to the dark deep, with slow light, bubbles going up, and specks that glow
+ * where it is dark. `corner` is the window's corner in the sea and `unit` the points on screen for one sea unit.
+ */
 export const waterShader = `
 uniform float2 size;
+uniform float2 corner;
+uniform float unit;
 uniform float t;
+
+const float surfaceAt = 210.0;
 
 float hash(float n) { return fract(sin(n * 12.9898) * 437.585); }
 
 half4 main(float2 p) {
-  float2 uv = p / size;
-  float3 color = mix(float3(0.80, 0.95, 0.98), float3(0.47, 0.82, 0.92), smoothstep(0.0, 0.5, uv.y));
-  color = mix(color, float3(0.25, 0.63, 0.80), smoothstep(0.42, 1.0, uv.y));
+  float2 sea = corner + p / unit;
+  float wave = surfaceAt + 5.0 * sin(sea.x * 0.013 + t * 0.9) + 3.0 * sin(sea.x * 0.031 - t * 1.3);
+  float3 sky = mix(float3(0.80, 0.93, 1.0), float3(0.97, 0.99, 1.0), clamp(sea.y / surfaceAt, 0.0, 1.0));
+  float d = max(0.0, sea.y - surfaceAt);
 
-  float slant = (p.x + p.y * 0.42) / size.y;
-  float rays = sin(slant * 4.6 + t * 0.21) + sin(slant * 8.7 - t * 0.16) + sin(slant * 13.9 + t * 0.29);
-  color += smoothstep(0.5, 2.5, rays) * pow(1.0 - uv.y, 1.2) * 0.24;
+  float3 color = mix(float3(0.76, 0.95, 0.96), float3(0.40, 0.78, 0.88), smoothstep(0.0, 330.0, d));
+  color = mix(color, float3(0.19, 0.56, 0.76), smoothstep(260.0, 780.0, d));
+  color = mix(color, float3(0.13, 0.23, 0.50), smoothstep(700.0, 1180.0, d));
 
-  float surface = 0.035 + 0.012 * sin(uv.x * 11.0 + t * 0.9) + 0.008 * sin(uv.x * 23.0 - t * 1.3);
-  color = mix(float3(0.94, 0.99, 1.0), color, smoothstep(surface - 0.006, surface + 0.008, uv.y));
+  float slant = sea.x * 0.0062 + sea.y * 0.0034;
+  float rays = sin(slant * 1.7 + t * 0.21) + sin(slant * 3.1 - t * 0.16) + sin(slant * 5.3 + t * 0.29);
+  color += smoothstep(0.4, 2.5, rays) * exp(-d / 420.0) * 0.26;
+  color += float3(1.0) * exp(-d / 9.0) * 0.35;
 
-  float floorAt = 0.885 + 0.020 * sin(uv.x * 5.2 + 0.7) + 0.009 * sin(uv.x * 12.6);
-  float2 q = float2(p.x / size.y * 9.0, uv.y * 26.0);
-  float net = sin(q.x * 1.7 + sin(q.y * 0.9 + t * 0.7) * 1.4) + sin(q.x * 1.1 - q.y * 0.8 - t * 0.5);
-  float3 sand = mix(float3(1.0, 0.925, 0.76), float3(0.93, 0.80, 0.62), smoothstep(floorAt, 1.05, uv.y));
-  sand += smoothstep(1.15, 1.95, net) * 0.10;
-  color = mix(color, sand, smoothstep(floorAt - 0.003, floorAt + 0.004, uv.y));
-
-  for (int i = 0; i < 9; i++) {
-    float n = float(i) + 1.0;
-    float rise = fract(t * (0.035 + 0.03 * hash(n)) + hash(n * 3.1));
-    float2 at = float2(hash(n * 7.7) * size.x + sin(t * 1.2 + n * 2.0) * 6.0, size.y * (0.93 - rise * 0.95));
-    float r = 2.5 + 5.0 * hash(n * 5.3);
-    float d = distance(p, at);
-    float ring = smoothstep(r + 0.8, r, d) * (0.16 + 0.55 * smoothstep(r - 2.2, r - 0.6, d));
-    color = mix(color, float3(1.0), ring * smoothstep(0.0, 0.08, rise) * smoothstep(1.0, 0.86, rise));
+  float dark = smoothstep(560.0, 900.0, d);
+  if (dark > 0.0) {
+    float2 cell = floor(sea / 86.0);
+    float n = hash(cell.x * 1.7 + cell.y * 37.3);
+    float2 at = (cell + 0.2 + 0.6 * float2(hash(n * 91.0), hash(n * 47.0))) * 86.0 + 9.0 * float2(sin(t * 0.4 + n * 20.0), cos(t * 0.33 + n * 31.0));
+    float glow = 0.5 + 0.5 * sin(t * (0.6 + n) + n * 40.0);
+    float reach = distance(sea, at);
+    color += float3(0.55, 0.95, 0.95) * dark * glow * step(0.35, n) * (smoothstep(3.2, 1.2, reach) * 0.75 + smoothstep(17.0, 0.0, reach) * 0.16);
   }
+
+  for (int i = 0; i < 8; i++) {
+    float n = float(i) + 1.0;
+    float rise = fract(t * (0.03 + 0.03 * hash(n)) + hash(n * 3.1));
+    float across = size.x / unit;
+    float2 at = float2(mod(hash(n * 7.7) * across - corner.x, across) + sin(t * 1.2 + n * 2.0) * 7.0, (1.0 - rise) * size.y / unit);
+    float r = 3.0 + 6.0 * hash(n * 5.3);
+    float reach = distance(p / unit, at);
+    float ring = smoothstep(r + 1.0, r, reach) * (0.14 + 0.5 * smoothstep(r - 2.6, r - 0.8, reach));
+    color = mix(color, float3(1.0), ring * smoothstep(0.0, 0.08, rise) * smoothstep(20.0, 60.0, d));
+  }
+  float edge = 1.0 / unit;
+  color = mix(sky, color, smoothstep(wave - edge, wave + edge, sea.y));
+  return half4(half3(clamp(color, 0.0, 1.0)), 1.0);
+}`
+
+/** The sand, warm near the beach and violet in the deep, with ripples of light where the sun still reaches. In sea units. */
+export const sandShader = `
+uniform float t;
+
+half4 main(float2 sea) {
+  float deep = smoothstep(980.0, 1420.0, sea.y);
+  float3 color = mix(float3(0.985, 0.90, 0.72), float3(0.46, 0.44, 0.72), deep);
+  float2 q = float2(sea.x * 0.021, sea.y * 0.052);
+  float net = sin(q.x * 1.7 + sin(q.y * 0.9 + t * 0.7) * 1.4) + sin(q.x * 1.1 - q.y * 0.8 - t * 0.5);
+  color += smoothstep(1.15, 1.95, net) * 0.10 * (1.0 - 0.75 * deep);
+  color -= 0.035 * smoothstep(0.75, 1.0, sin(sea.y * 0.085 + 1.6 * sin(sea.x * 0.012)));
   return half4(half3(clamp(color, 0.0, 1.0)), 1.0);
 }`
 
