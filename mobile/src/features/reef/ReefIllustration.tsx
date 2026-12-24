@@ -48,23 +48,3 @@ export function ReefFishPrompt() {
     </Svg>
   )
 }
-
-export function ReefRipple() {
-  return (
-    <Svg width={60} height={44} viewBox="0 0 60 44">
-      <Ellipse cx={30} cy={24} rx={27} ry={16} fill={surface} stroke={ink} strokeWidth={2} />
-      <Ellipse cx={30} cy={24} rx={17} ry={9} fill="none" stroke={ink} strokeWidth={2} />
-      <Path d="M30 20v8m-4-4h8" stroke={ink} strokeWidth={2} strokeLinecap="round" />
-    </Svg>
-  )
-}
-
-export function ReefRock() {
-  return (
-    <Svg width="100%" height={38} viewBox="0 0 160 38" preserveAspectRatio="none">
-      <Path d="M4 30 19 13 43 7 59 10 89 3 123 9 153 22 157 31Q84 43 4 30Z"
-        fill={lilac} stroke={ink} strokeWidth={2} strokeLinejoin="round" />
-      <Path d="m19 26 21-5 9 2m54-9 21 5" fill="none" stroke={ink} strokeWidth={2} strokeLinecap="round" opacity={0.45} />
-    </Svg>
-  )
-}

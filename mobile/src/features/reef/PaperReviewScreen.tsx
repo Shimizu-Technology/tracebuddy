@@ -12,7 +12,7 @@ import type { PaperReviewPart } from '../../../modules/tracebuddy-ar/src/TraceBu
 import type { GrownUpQuestion } from '../../../../shared/approvalItem'
 import { isReefRecordRefused, PostcardSpaceError, readPostcard, ReefSceneKeptError } from '../../data/reefPostcardRecord'
 import { currentLocalWork, onLocalClear } from '../../data/localClearAdmission'
-import { changeReefPostcard, openPostcardSlot, postcardsLocked, postcardSlotForSource, readReefScene, reefSlotIndexes, reefSlotLabels } from '../../data/reefScene'
+import { changeReefPostcard, openPostcardSlot, postcardsLocked, postcardSlotForSource, readReefScene, reefSlotIndexes, reefSlotLabels, slotPostcard } from '../../data/reefScene'
 import type { ReefSlot, ReefSource } from '../../data/reefScene'
 import type { Scene } from '../../data/reefSceneRecord'
 import { reefCutoutEnabled, reefPaperEnabled } from '../../devKit'
@@ -480,7 +480,7 @@ export default function PaperReviewScreen() {
               {openPostcardSlot(scene) === undefined && existing === undefined && <>
                 <Text>Choose a reef place to swap.</Text>
                 {reefSlotIndexes.map((index) => {
-                  const oldCard = scene.paper?.postcards[index]
+                  const oldCard = slotPostcard(scene, index)
                   return <View key={index} style={styles.place}>
                     {oldCard && <PostcardArtwork card={oldCard} side={80} />}
                     <Button label={reefSlotLabels[index]} target="adult"
@@ -492,7 +492,7 @@ export default function PaperReviewScreen() {
                   </View>
                 })}
               </>}
-              {slot !== undefined && scene.paper?.postcards[slot] && <Text>The previous paper art will go to Recently Deleted.</Text>}
+              {slot !== undefined && slotPostcard(scene, slot) && <Text>The previous paper art will go to Recently Deleted.</Text>}
               {state.recheck ? question(state.recheck, `Answer to keep this ${artName}.`, (id, choice) => flow?.answerRecheck(id, choice),
                 <Button label="Not now" target="adult" variant="quiet" onPress={() => flow?.cancelRecheck()} />) : (
                 <PaperHold label={state.saving ? `Keeping the ${artName}…` : moving ? 'Let it swim' : 'Keep this postcard'} glyph={CheckIcon}

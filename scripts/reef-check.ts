@@ -13,7 +13,7 @@ import { withGuideOpacity } from '../mobile/src/features/draw/guideVisibility.ts
 import type { PracticeStroke, SavedPracticeSession } from '../mobile/practiceStorageModel.ts'
 import * as blankPage from '../mobile/src/data/blankPage.ts'
 import { blankPracticeSource, isUntouchedBlankDrawing } from '../mobile/src/data/blankPage.ts'
-import { resolvePicture, sourceForPicture } from '../mobile/src/data/catalog.ts'
+import { bundledAssetLine, resolvePicture, sourceForPicture } from '../mobile/src/data/catalog.ts'
 import type { PictureLine } from '../mobile/src/data/pictureLineModel.ts'
 import { drawingLessonById } from '../shared/lessons/drawingLessons.ts'
 import type { DrawingLesson } from '../shared/lessons/drawingLessons.ts'
@@ -158,8 +158,25 @@ const pictureLines = new Map([
 const readLine = async (line: PictureLine) => line.kind === 'inline' ? line.xml : pictureLines.get(line)
 const sanitized = (drawing: SavedPracticeSession) => model.reefAppearance(drawing, hasVisibleInk, readLine)
 
-const uploadOnly = { ...photo, strokes: [dot], stickers: [] }
-assert.equal((await sanitized(uploadOnly))?.needsPreview, true, 'upload with only ink still requires a safe-marks preview')
+// Fixtures of old builds still write snapshots to exercise the current reader and recovery.
+function snapshotForAppearance({ document, guideSvg, pictureId }: model.ReefAppearance) {
+  const guideRef = guideSvg && pictureId && bundledAssetLine(pictureId)
+    ? { drawingId: pictureId, revision: libraryReplay.digestReplayPayload(guideSvg) } : undefined
+  return reefSnapshot.newReefSnapshot({ document, guideSvg: guideRef ? undefined : guideSvg, guideRef })
+}
+async function appearanceForSnapshot(snapshot: reefSnapshot.ReefSnapshot, lineReader: typeof readLine, pictureId = snapshot.guideRef?.drawingId) {
+  let { guideSvg } = snapshot
+  if (snapshot.guideRef) {
+    const line = bundledAssetLine(snapshot.guideRef.drawingId)
+    const local = line && await lineReader(line).catch(() => undefined)
+    if (local && libraryReplay.digestReplayPayload(local) === snapshot.guideRef.revision) guideSvg = local
+  }
+  return { ...snapshot, guideSvg, pictureId: guideSvg ? pictureId : undefined }
+}
+const legacyModel = { ...model, appearanceForSnapshot, async prepareReefAppearance(...args: Parameters<typeof model.reefAppearance>) {
+  const appearance = await model.reefAppearance(...args)
+  return appearance ? { kind: 'ready', appearance, snapshot: snapshotForAppearance(appearance) } : { kind: 'unavailable' }
+} }
 
 const paperCopy = { ...fixture({ id: 'tb2-paper-copy', photo: paperPhoto.uri, photoName: 'Fish copy' }, ''), strokes: [dot] }
 assert.equal(paperCopy.source.kind, 'upload')
@@ -179,7 +196,7 @@ assert.equal((await sanitized({ ...newDrawing(sourceForPicture(letter, letterXml
 const tb2Words = fixture({ text: 'Håfa Adai' }, word.line.xml)
 const typedAppearance = await sanitized({ ...tb2Words, strokes: [dot] })
 assert.equal(typedAppearance?.guideSvg, word.line.xml)
-assert.equal(model.snapshotForAppearance(typedAppearance!).guideSvg, word.line.xml, 'a text guide stays inline in storage')
+assert.equal(snapshotForAppearance(typedAppearance!).guideSvg, word.line.xml, 'a text guide stays inline in storage')
 const oldWords = fixture({ text: 'Hello!', legacy: '1' }, legacyWord.line.xml)
 assert.equal((await sanitized({ ...oldWords, strokes: [dot] }))?.guideSvg, legacyWord.line.xml)
 assert.equal((await sanitized({ ...lesson, strokes: [dot] }))?.guideSvg, fishXml, 'lesson uses its saved gallery outline')
@@ -196,27 +213,27 @@ assert.equal((await model.reefAppearance(saved, hasVisibleInk, async () => undef
   assert.equal(shown.guideSvg, fishXml)
   assert.equal(hidden.guideSvg, undefined, 'a hidden outline can be under any drawing')
   assert.deepEqual([shown.pictureId, hidden.pictureId], [saved.source.drawingId, undefined], 'and only what is cut to the fish swims like one')
-  const sent = await model.appearanceForSnapshot(model.snapshotForAppearance(hidden), readLine, saved.source.drawingId)
+  const sent = await appearanceForSnapshot(snapshotForAppearance(hidden), readLine, saved.source.drawingId)
   assert.equal(sent.pictureId, undefined, 'on later visits too')
   assert.ok(reefSnapshot.sameSnapshot(shown, hidden) && reefSnapshot.sameSnapshot(hidden, shown), 'showing or hiding it is no change to ask about')
   assert.ok(reefSnapshot.sameSnapshot(shown, (await look({ strokes: drawn, guideOpacity: 0.9 }))!))
   const whole = (await look({ strokes: filled, guideHidden: true }))!
   assert.equal(whole.guideSvg, fishXml, 'a fish colored with Fill stays whole')
   assert.ok(reefSnapshot.sameSnapshot(whole, (await look({ strokes: filled }))!), 'whether its outline is hidden or not')
-  const stored = model.snapshotForAppearance(whole)
+  const stored = snapshotForAppearance(whole)
   assert.ok(!stored.guideSvg && stored.guideRef, 'only which picture it was is stored')
-  assert.equal((await model.appearanceForSnapshot(stored, readLine)).guideSvg, fishXml, 'the next visit looks the same, even without the drawing')
-  assert.equal((await model.appearanceForSnapshot(stored, async () => detailedXml, saved.source.drawingId)).guideSvg, undefined,
+  assert.equal((await appearanceForSnapshot(stored, readLine)).guideSvg, fishXml, 'the next visit looks the same, even without the drawing')
+  assert.equal((await appearanceForSnapshot(stored, async () => detailedXml, saved.source.drawingId)).guideSvg, undefined,
     'a picture redrawn in an app update is not the one the child colored')
-  assert.equal((await model.appearanceForSnapshot(stored, async () => { throw new Error('unreadable') }, saved.source.drawingId)).guideSvg, undefined)
+  assert.equal((await appearanceForSnapshot(stored, async () => { throw new Error('unreadable') }, saved.source.drawingId)).guideSvg, undefined)
   const page = { ...newDrawing(sourceForPicture(letter, letterXml)), strokes: filled, guideHidden: true }
   const colored = (await sanitized(page))!
-  assert.equal((await model.appearanceForSnapshot(model.snapshotForAppearance(colored), readLine)).guideSvg, letterXml, 'a letter colored with Fill stays whole too')
+  assert.equal((await appearanceForSnapshot(snapshotForAppearance(colored), readLine)).guideSvg, letterXml, 'a letter colored with Fill stays whole too')
 }
 assert.equal(await sanitized({ ...saved, strokes: [] }), null, 'stock outline and decorations never create an occupant')
 
 const projected = await sanitized(mixed)
-assert.ok(projected?.needsPreview)
+assert.ok(projected)
 assert.equal(projected.guideSvg, undefined)
 assert.deepEqual(projected.document.strokes, [dot, fill])
 assert.equal(projected.document.stickers.length, 1)
@@ -301,14 +318,18 @@ const illustration = {
   ReefTurtle: 'ReefTurtle', ReefWater: 'ReefWater', ReefFishPrompt: 'ReefFishPrompt', ReefRipple: 'ReefRipple', ReefRock: 'ReefRock',
 }
 function boot(device = nativeEnv()) {
+  const crew = loadHookModule<typeof import('../mobile/src/data/reefCrew')>('mobile/src/data/reefCrew.ts', {
+    './localClearAdmission': localClearAdmission, './nativeStorage': device.native, './previousWork': previousWork,
+    './reefSceneRecord': reefSceneRecord, './storageKeys': storageKeys,
+  })
   const scene = loadHookModule<typeof import('../mobile/src/data/reefScene')>('mobile/src/data/reefScene.ts', {
     '../../practiceStorageModel': practiceStorageModel, './lessonAttempts': lessonAttempts, './reefSnapshot': reefSnapshot,
-    './libraryReplay': libraryReplay, './nativeStorage': device.native, './reefPostcardRecord': reefPostcardRecord, './reefSceneRecord': reefSceneRecord, './previousWork': previousWork, './storageKeys': storageKeys,
+    './libraryReplay': libraryReplay, './nativeStorage': device.native, './reefPostcardRecord': reefPostcardRecord, './reefSceneRecord': reefSceneRecord, './previousWork': previousWork, './storageKeys': storageKeys, './reefCrew': crew,
   })
   const visit = loadHookModule<typeof import('../mobile/src/features/reef/reefVisit')>('mobile/src/features/reef/reefVisit.ts', {
     '../../data/previousWork': previousWork,
   })
-  return { device, scene, visit }
+  return { device, scene, visit, crew }
 }
 const app = boot()
 const appNav: unknown[] = []
@@ -316,7 +337,7 @@ const router = {
   push: (href: unknown) => appNav.push(href), back: () => appNav.push('back'), canGoBack: () => true,
   replace: (href: unknown) => appNav.splice(-1, 1, href),
 }
-const navModule = { router }
+const navModule = { router, useFocusEffect: () => undefined }
 const readFlag = (value: string | undefined, os = 'ios') =>
   loadHookModule<typeof import('../mobile/src/devKit')>('mobile/src/devKit.ts', { 'react-native': { Platform: { OS: os } } }, {
     __DEV__: false, process: { env: { EXPO_PUBLIC_REEF: value } },
@@ -335,6 +356,8 @@ for (const reefEnabled of [false, true]) {
   assert.equal(entry.type, reefEnabled ? 'ReefScreen' : 'Redirect', 'the reef route itself respects the feature flag')
   if (!reefEnabled) assert.equal(entry.props.href, '/')
 }
+assert.match(read('mobile/app/_layout.tsx'), /<Stack.Protected guard=\{traceBuddy2Enabled && reefEnabled\}>\s*<Stack.Screen name="reef"[^\n]*\n\s*<Stack.Screen name="reef-crew"/)
+assert.match(read('mobile/app/reef-crew.tsx'), /reefEnabled \? <ReefCrewScreen \/> : <Redirect href="\/" \/>/)
 assert.ok(read('mobile/src/features/home/HomeBar.tsx').includes("router.push('/drawings')"))
 const eas = JSON.parse(read('mobile/eas.json')).build
 assert.equal(eas.production.env.EXPO_PUBLIC_REEF, '0')
@@ -346,6 +369,7 @@ for (const build of ['development', 'preview']) {
 }
 
 function mountEntry(reefEnabled: boolean, reduceMotion = false) {
+  const runtime = createHookRuntime()
   const common = { ...ui, 'react/jsx-runtime': jsxRuntime, 'react-native': plain, 'expo-router': navModule, '../../devKit': { reefEnabled } }
   const { ReefTile } = loadHookModule<typeof import('../mobile/src/features/reef/ReefTile')>('mobile/src/features/reef/ReefTile.tsx',
     { ...common, './ReefIllustration': illustration })
@@ -389,9 +413,11 @@ function mountEntry(reefEnabled: boolean, reduceMotion = false) {
     assert.equal(mounted.props.variant, 'secondary')
     assert.equal(mounted.props.label, 'Send to the reef')
     ;(mounted.props.onPress as () => void)()
+    ;(mounted.props.onPress as () => void)()
+    assert.equal(appNav.length, 1, 'a second tap does not open another reef')
     const link = appNav.pop() as { pathname: string; params: { offer: string } }
     assert.equal(link.pathname, '/reef')
-    assert.deepEqual(app.visit.takeReefOffer(link.params.offer), { ...app.scene.reefSource(saved), clearCount: previousWork.libraryClearCount() })
+    assert.deepEqual(app.visit.takeReefOffer(link.params.offer), { sessionId: saved.sessionId, createdAt: saved.createdAt, clearCount: previousWork.libraryClearCount() })
     ;((tile as unknown as Node).props.onPress as () => void)()
     assert.equal(appNav.pop(), '/reef')
     const erased = SendToReefButton({ saved: { ...saved, strokes: [dot, erase] }, reduceMotion }) as unknown as Node
@@ -438,8 +464,8 @@ function mountScreen(booted = app, options: {
     'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ top: 15, bottom: 15, left: 24, right: 24 }) },
     '../../data/blankPage': blankPage, '../../data/drawingLibrary': { readDrawing },
     '../../data/usePictureLine': { readOfflinePictureLine: readGuide }, '../../data/previousWork': previousWork,
-    '../../data/reefScene': booted.scene, '../../data/reefSnapshot': reefSnapshot, '../../data/reefPostcardRecord': reefPostcardRecord,
-    './inkCoverage': { hasVisibleInk }, './reefModel': model, './reefVisit': booted.visit, './ReefIllustration': illustration,
+    '../../data/reefScene': booted.scene, '../../data/reefCrew': booted.crew, '../../data/localClearAdmission': localClearAdmission, '../../data/reefSnapshot': reefSnapshot, '../../data/reefPostcardRecord': reefPostcardRecord,
+    './inkCoverage': { hasVisibleInk }, './reefModel': file === reefFile ? model : legacyModel, './reefVisit': booted.visit, './ReefIllustration': illustration,
     './LivingReef': { LivingReef: 'LivingReef' },
     // The build before #261, in scripts/fixtures.
     './ReefArtwork': { ReefArtwork: 'ReefArtwork', SwimmingArtwork: 'SwimmingArtwork', SwimmingDrawing: 'SwimmingDrawing' },
@@ -463,22 +489,16 @@ const tap = (tree: Node[], label: string) => {
   ;(button.props.onPress as () => void)()
 }
 const message = (tree: Node[], text: string) => tree.some((node) => node.props.children === text)
-type Reef = { residents: { id: string; kind: string; slot: number; entrance: boolean; appearance?: model.ReefAppearance }[]; greet?: number; preview?: boolean }
-/** The screen drawings that swim. A fixture of an older build has one node each; the living reef takes them all at once. */
+type Reef = { residents: { id: string; kind: string; entrance: boolean; appearance?: model.ReefAppearance }[] }
 const swimmers = (tree: Node[]) => tree.flatMap((node): Node[] => {
   if (node.type === 'SwimmingDrawing') return [node]
   if (node.type !== 'LivingReef' || node.props.preview) return []
-  const { residents, greet } = node.props as Reef
-  return residents.filter(({ kind }) => kind === 'drawing').map(({ slot, entrance, appearance }) => ({
-    type: 'resident', props: { slot, entrance, appearance, onRock: slot === 1, greet },
-  }))
+  return (node.props as Reef).residents.filter(({ kind }) => kind === 'drawing').map((props) => ({ type: 'resident', props }))
 })
-/** What a preview shows before a send: the one drawing in its bubble. */
-const previewed = (tree: Node[]) => (tree.find((node) => node.type === 'LivingReef' && node.props.preview)?.props as Reef | undefined)?.residents[0].appearance
 const drawFishHref = { pathname: '/draw/[id]', params: { id: 'fish', level: 'simple' } }
 const drawFriendHref = { pathname: '/draw/[id]', params: { id: 'blank' } }
 const offerDrawing = (booted: ReturnType<typeof boot>, drawing: SavedPracticeSession) =>
-  booted.visit.offerReefDrawing(booted.scene.reefSource(drawing))
+  booted.visit.offerReefDrawing(drawing)
 const { reefSceneKey } = storageKeys
 // Checks that aren't about the quarantine pass an empty list, so adding an entry to the compiled list (the runbook) doesn't break them.
 const unquarantined = { postcardBlocked: (card: reefPostcardRecord.ReefPostcard, enabled: boolean) => paperQuarantine.postcardBlocked(card, enabled, []) }
@@ -490,13 +510,32 @@ function postcardPixels(React: ReturnType<typeof createHookRuntime>['React'], re
   })
 }
 const slots = async (booted = app) => (await booted.scene.readReefScene()).slots
-const sources = async (booted = app) => (await slots(booted)).map((friend) => {
-  if (!friend) return null
-  const { sessionId, createdAt, updatedAt, revision } = friend
-  return { sessionId, createdAt, updatedAt, revision }
-})
-const saveSlot = async (slot: 0 | 1, expected: Awaited<ReturnType<typeof slots>>, drawing: SavedPracticeSession) =>
-  app.scene.saveReefSlot(slot, expected, drawing, model.snapshotForAppearance((await sanitized(drawing))!), () => true)
+// Seed vector places as an older version would have left them. Current child sends use the crew key.
+async function seedLegacyFriend(booted: ReturnType<typeof boot>, slot: 0 | 1, drawing: SavedPracticeSession) {
+  const scene = await booted.scene.readReefScene()
+  const places: [reefSceneRecord.ReefFriend | null, reefSceneRecord.ReefFriend | null] = [...scene.slots]
+  places[slot] = { ...booted.scene.reefSource(drawing), snapshot: snapshotForAppearance((await sanitized(drawing))!) }
+  const raw = reefSceneRecord.serializeReefScene(places, scene.paper)
+  const storage = booted.device.native
+  assert.ok(await storage.queueSettingsOperation(() => storage.writeLocalSettingInQueue(reefSceneKey, raw)))
+}
+const { reefCrewKey } = storageKeys
+const member = ({ sessionId, createdAt }: SavedPracticeSession) => ({ sessionId, createdAt })
+const crewRecord = (drawings: SavedPracticeSession[]) => JSON.stringify({ version: 1, members: drawings.map(member) })
+const swimming = (tree: Node[], position = 0) => swimmers(tree)[position]?.props.appearance as model.ReefAppearance | undefined
+const swimmerStrokes = (tree: Node[], position = 0) => {
+  const strokes = swimming(tree, position)?.document.strokes
+  return strokes && JSON.parse(JSON.stringify(strokes)) as PracticeStroke[]
+}
+const originalMark = (tree: Node[]) => assert.deepEqual(swimmerStrokes(tree), saved.strokes)
+const other = { ...blank, strokes: [scribble] }
+const edited = { ...saved, strokes: [...saved.strokes, shape] }
+
+async function editDrawing(booted: ReturnType<typeof boot>, drawing: SavedPracticeSession) {
+  const { library } = booted.device
+  const lease = library.openDrawingLease(drawing.sessionId, await library.readDrawing(drawing.sessionId))
+  assert.equal(await library.saveDrawing(drawing, lease), 'saved')
+}
 
 const empty = mountScreen()
 appNav.push('/drawings', '/reef')
@@ -505,346 +544,234 @@ assert.deepEqual(appNav, ['/drawings', drawFishHref], 'Draw a fish preserves the
 appNav.length = 0
 empty.unmount()
 
-assert.ok(await app.device.library.saveNewDrawing(saved))
-const firstRead = deferred()
-const cancelledLoad = mountScreen(app, {
-  offer: offerDrawing(app, saved), readDrawing: async () => { await firstRead.promise; return saved },
-})
-assert.ok(findControl(cancelledLoad.render(), 'Opening the reef'))
-await settle()
-cancelledLoad.focus(false)
-firstRead.resolve()
-await settle()
-assert.deepEqual(await slots(), [null, null], 'a read finishing after Back cannot add its drawing')
-cancelledLoad.focus(true)
-assert.ok(findControl(await cancelledLoad.load(), 'Draw a fish'), 'an offer consumed before blur cannot revive')
-cancelledLoad.unmount()
+{
+  const friends = boot()
+  const { device, crew } = friends
+  assert.ok(await device.library.saveNewDrawing(saved))
+  const current = () => true
 
-// Round 9, I2 (#248): a send that couldn't be saved is never replayed by Try again or by storage recovering. The child gets an
-// explicit Send again; the drawing stays in My drawings.
-const one = mountScreen(app, { offer: offerDrawing(app, saved) })
-app.device.faults.setFails = (key) => key === reefSceneKey
-const failedSend = await one.load()
-assert.ok(findControl(failedSend, 'Send again') && !findControl(failedSend, 'Try again'), 'a failed first send offers Send again, not Try again')
-assert.ok(message(failedSend, 'Your fish couldn’t join the reef') && message(failedSend, 'Your drawing is safe in My drawings.'))
-app.device.faults.setFails = undefined
-const unsentRecord = app.device.kv.get(reefSceneKey)
-await one.load()
-assert.equal(app.device.kv.get(reefSceneKey), unsentRecord, 'storage recovering saves nothing on its own')
-assert.ok(await app.device.library.readDrawing(saved.sessionId), 'the drawing is still in My drawings')
-// Round 10 (#248, Codex P2-3): kids double-tap. Both taps reach the same Send again; the second does nothing, and the drawing
-// stays set aside until its send saves, so the fish still joins.
-const sendAgainTree = one.render()
-tap(sendAgainTree, 'Send again')
-tap(sendAgainTree, 'Send again')
-const oneTree = await one.load()
-assert.equal(swimmers(oneTree).length, 1, 'a double-tapped Send again sends the fish once')
-assert.equal(JSON.parse(app.device.kv.get(reefSceneKey)!).version, 2, 'sending a fish writes a v2 record')
-assert.deepEqual(await sources(), [app.scene.reefSource(saved), null])
-assert.equal(swimmers(oneTree)[0].props.entrance, true)
-const ripple = findControl(oneTree, 'Tap the ripple')
-assert.equal(ripple?.props.accessibilityRole, 'button')
-assert.ok(Number((ripple?.props.style as { minHeight: number }).minHeight) >= theme.target.child)
-appNav.push('/drawings', '/reef')
-tap(oneTree, 'Tap the ripple')
-assert.equal(swimmers(one.render())[0].props.greet, 1, 'the first drawing swims to the ripple in the open place')
-tap(one.render(), 'Draw a friend')
-assert.deepEqual(appNav, ['/drawings', drawFriendHref], 'a friend opens a fresh page without stacking another reef')
-appNav.length = 0
-one.unmount()
+  device.faults.setFails = (key) => key === reefCrewKey
+  const failed = mountScreen(friends, { offer: offerDrawing(friends, saved) })
+  const failure = await failed.load()
+  assert.ok(message(failure, 'Your fish couldn’t join the reef') && message(failure, 'Your drawing is safe in My drawings.'))
+  assert.ok(findControl(failure, 'Go back') && !findControl(failure, 'Try again'))
+  device.faults.setFails = undefined
+  await failed.load()
+  assert.equal(device.kv.has(reefCrewKey), false, 'a failed write never retries itself')
+  assert.ok(await device.library.readDrawing(saved.sessionId))
+  tap(failure, 'Send again')
+  tap(failure, 'Send again')
+  const arrival = await failed.load()
+  assert.ok(findControl(arrival, 'Draw a friend'))
+  assert.ok(findControl(arrival, 'Who’s swimming?'))
+  assert.equal(findControl(arrival, 'Tap the ripple'), undefined)
+  assert.equal(swimmers(arrival).length, 1)
+  assert.equal(swimmers(arrival)[0].props.entrance, true)
+  assert.ok(findControl(arrival, 'Your drawing swims in the reef'), 'VoiceOver hears who swims')
+  originalMark(arrival)
+  tap(arrival, 'Draw a friend')
+  assert.deepEqual(appNav.pop(), drawFriendHref)
+  failed.unmount()
+  assert.equal(device.kv.get(reefCrewKey), crewRecord([saved]))
 
-assert.ok(await app.device.library.saveNewDrawing(mixed))
-const preview = mountScreen(app, { offer: offerDrawing(app, mixed) })
-const previewTree = await preview.load()
-assert.ok(previewed(previewTree))
-assert.equal(swimmers(previewTree).length, 1, 'the first fish stays visible during the safe preview')
-tap(previewTree, 'Cancel')
-assert.equal(appNav.pop(), 'back')
-preview.focus(false)
-preview.focus(true)
-const revisited = await preview.load()
-assert.equal(swimmers(revisited).length, 1)
-assert.ok(!previewed(revisited), 'a cancelled preview cannot revive on focus')
-assert.deepEqual(await sources(), [app.scene.reefSource(saved), null])
-preview.unmount()
+  const duplicate = mountScreen(friends, { offer: offerDrawing(friends, saved) })
+  assert.equal(swimmers(await duplicate.load())[0].props.entrance, false)
+  duplicate.unmount()
+  const many = Array.from({ length: 50 }, (_, index) => ({ ...mixed, sessionId: `crew-${index}` }))
+  for (const drawing of many) {
+    assert.ok(await device.library.saveNewDrawing(drawing))
+    assert.equal((await crew.joinReefCrew(drawing, eligible, current)).kind, 'joined')
+  }
+  assert.equal(device.kv.get(reefCrewKey), crewRecord([saved, ...many]))
+  assert.equal(device.kv.has(reefSceneKey), false, 'a join never writes the paper record')
+  await editDrawing(friends, edited)
+  await editDrawing(friends, { ...many[0], strokes: [dot, erase] })
+  assert.equal((await crew.joinReefCrew(many[0], eligible, current)).kind, 'unavailable', 'an erased drawing cannot join')
+  assert.equal((await crew.leaveReefCrew(many[0], current)).kind, 'left')
+  const slow = deferred()
+  const started = deferred()
+  const slowUri = recordRoot + drawingRecordFileName(saved.sessionId)
+  const badUri = recordRoot + drawingRecordFileName(many[1].sessionId)
+  device.faults.readGate = (uri) => {
+    if (uri === slowUri) { started.resolve(); return slow.promise }
+  }
+  device.files.set(badUri, '{torn')
+  const screen = mountScreen(friends)
+  screen.render()
+  await withinTurns(started.promise, 'slow drawing starts to read')
+  await settle()
+  assert.equal(swimmers(screen.render()).length, 48, 'readable neighbors appear while a different drawing is slow')
+  slow.resolve()
+  const loaded = await screen.load()
+  assert.deepEqual(swimmerStrokes(loaded), edited.strokes, 'an edit appears live and in join order')
+  assert.equal(swimmers(loaded).length, 49, 'one unreadable drawing does not hide any others')
+  assert.ok(findControl(loaded, '49 drawings swim in the reef'))
+  const safe = swimming(loaded, 1)!
+  assert.doesNotMatch(JSON.stringify(safe), /file:\/\/|https:\/\/|paperPhoto|uploadedImage/)
+  device.faults.readGate = undefined
+  screen.unmount()
+  const beforeDelete = device.kv.get(reefCrewKey)
+  assert.ok(await device.library.deleteDrawing(saved.sessionId))
+  const deleted = mountScreen(friends)
+  assert.equal(swimmers(await deleted.load()).length, 48)
+  deleted.unmount()
+  const [item] = (await device.library.readRecentlyDeleted()).items
+  assert.equal(await device.library.restoreDeletedDrawing(item.key), 'restored')
+  const restored = mountScreen(boot(nativeEnv(device)))
+  assert.deepEqual(swimmerStrokes(await restored.load()), edited.strokes)
+  assert.equal(swimmers(restored.render()).length, 49)
+  assert.equal(device.kv.get(reefCrewKey), beforeDelete, 'reads, deletion and restoration leave membership alone')
+  restored.unmount()
+}
+title('Crew joins many drawings once per tap, retries only when asked, and shows edits and restored drawings live')
 
-const accepted = mountScreen(app, { offer: offerDrawing(app, mixed) })
-const acceptedChoice = await accepted.load()
-let acceptedWrites = 0
-app.device.faults.setFails = (key) => { if (key === reefSceneKey) acceptedWrites += 1; return false }
-tap(acceptedChoice, 'Send to the reef')
-tap(acceptedChoice, 'Send to the reef')
-const acceptedFish = swimmers(await accepted.load())
-app.device.faults.setFails = undefined
-assert.equal(acceptedWrites, 1, 'a double-tapped Send to the reef saves once (round 10)')
-assert.equal(acceptedFish.length, 2, 'adding a friend keeps both drawings visible')
-assert.equal(acceptedFish[0].props.entrance, false)
-assert.equal(acceptedFish[1].props.entrance, true, 'the friend enters in its own bubble')
-assert.equal(acceptedFish[1].props.onRock, true)
-assert.deepEqual(await sources(), [app.scene.reefSource(saved), app.scene.reefSource(mixed)])
-assert.equal(JSON.parse(app.device.kv.get(reefSceneKey)!).version, 2)
-assert.doesNotMatch(app.device.kv.get(reefSceneKey)!, /file:|data:image|paperPhoto|uploadedImage|kept-/)
-function checkFriends(fish: Node[]) {
-  const displayed = fish.map(({ props }) => (props.appearance as model.ReefAppearance).document.strokes)
-  assert.deepEqual(JSON.parse(JSON.stringify(displayed)), [saved.strokes, mixed.strokes])
-  assert.deepEqual(fish.map(({ props }) => (props.appearance as model.ReefAppearance).guideSvg), [fishXml, undefined])
-  for (const { props } of fish) {
-    const safe = props.appearance as model.ReefAppearance
-    const doc = renderReefArtwork(safe)
-    assert.deepEqual(safe.document.stickers.map(({ svg }) => svg), [star.svg])
-    assert.ok(!nodes(doc).some((node) => node.type === 'Image'))
-    assert.doesNotMatch(JSON.stringify(doc.props.style), /backgroundColor/)
+{
+  const legacy = boot()
+  const { device, crew } = legacy
+  for (const drawing of [saved, other]) assert.ok(await device.library.saveNewDrawing(drawing))
+  const v1 = JSON.stringify({ version: 1, slots: [legacy.scene.reefSource(saved), legacy.scene.reefSource(other)] })
+  device.kv.set(reefSceneKey, v1)
+  const first = mountScreen(legacy)
+  assert.equal(swimmers(await first.load()).length, 2)
+  assert.equal(device.kv.has(reefCrewKey), false, 'a visit carries old friends in memory only')
+  first.unmount()
+  assert.equal((await crew.leaveReefCrew(saved, () => true)).kind, 'left')
+  assert.equal(device.kv.get(reefCrewKey), crewRecord([other]))
+  assert.equal(device.kv.get(reefSceneKey), v1)
+  const after = mountScreen(boot(nativeEnv(device)))
+  assert.deepEqual(swimmerStrokes(await after.load()), other.strokes, 'the taken-out drawing stays out after relaunch')
+  after.unmount()
+  for (const raw of ['{torn', '{"version":1,"members":[{"sessionId":"wrong"}]}', '{"version":1,"members":[],"art":[]}', '{"version":2,"future":true}']) {
+    device.kv.set(reefCrewKey, raw)
+    assert.deepEqual((await crew.readReefCrew()).members, [])
+    assert.equal(device.kv.get(reefCrewKey), raw, 'opening never rewrites an unknown or damaged list')
+    const joining = await crew.joinReefCrew(saved, eligible, () => true)
+    if (raw.includes('future')) {
+      assert.equal(joining.kind, 'unavailable')
+      assert.equal((await crew.leaveReefCrew(other, () => true)).kind, 'unavailable')
+      assert.equal(device.kv.get(reefCrewKey), raw)
+    } else {
+      assert.equal(joining.kind, 'joined')
+      assert.equal(device.kv.get(reefCrewKey), crewRecord([saved]))
+    }
   }
 }
-checkFriends(acceptedFish)
-accepted.unmount()
-title('The ripple calls the swimmer, a friend joins, and both appearances keep their own ink without photos, page color or unapproved stickers')
+{
+  const legacy = boot()
+  assert.ok(await legacy.device.library.saveNewDrawing(saved))
+  assert.ok(await legacy.device.library.saveNewDrawing(other))
+  const friend = legacy.scene.reefSource(saved)
+  legacy.device.kv.set(reefSceneKey, JSON.stringify({
+    version: 3, slots: [{ recoveryKey: 'old-copy.json', friend }, friend],
+  }))
+  assert.equal((await legacy.crew.joinReefCrew(other, eligible, () => true)).kind, 'joined')
+  assert.deepEqual((await legacy.crew.readReefCrew()).members, [member(saved), member(other)], 'legacy duplicate places carry one member')
+}
+title('Crew carries old friends until the first change, replaces damaged lists on purpose and keeps newer lists')
 
-const relaunched = boot(nativeEnv(app.device))
-const reopen = mountScreen(relaunched)
-const reopened = swimmers(await reopen.load())
-assert.equal(reopened.length, 2)
-assert.ok(reopened.every(({ props }) => props.entrance === false))
-checkFriends(reopened)
-assert.ok(findControl(await reopen.load(), 'Draw a friend'), 'a full reef still offers to draw')
-appNav.push('/drawings', '/reef')
-tap(reopen.render(), 'Draw a friend')
-assert.deepEqual(appNav.splice(0), ['/drawings', drawFriendHref], 'a full reef offers another turn with a gallery return path')
-;(reopen.render().find((node) => node.type === 'PageHeader')!.props.onBack as () => void)()
-assert.equal(appNav.pop(), 'back', 'reopening from My drawings keeps its return path')
-reopen.unmount()
-const duplicate = mountScreen(relaunched, { offer: offerDrawing(relaunched, saved) })
-assert.equal(swimmers(await duplicate.load()).length, 2)
-assert.ok(!findControl(duplicate.render(), 'Swap the swimmer'), 'sending an unchanged occupant opens its existing seat')
-duplicate.unmount()
-title('Both references and approved appearances survive an offline relaunch, and an unchanged drawing keeps its seat')
+{
+  const race = boot()
+  const { crew, device } = race
+  const storage = device.native.previousWorkStorage
+  assert.ok(await device.library.saveNewDrawing(saved))
+  const reading = deferred()
+  const release = deferred()
+  const original = recordRoot + drawingRecordFileName(saved.sessionId)
+  device.faults.readGate = (uri) => {
+    if (uri !== original) return
+    reading.resolve()
+    return release.promise
+  }
+  const visit = mountScreen(race, { offer: offerDrawing(race, saved) })
+  visit.render()
+  await withinTurns(reading.promise, 'the child’s offer starts opening the drawing')
+  visit.focus(false)
+  release.resolve()
+  await settle()
+  visit.focus(true)
+  assert.ok(findControl(await visit.load(), 'Draw a fish'), 'going back cancels the offer, including after refocus')
+  assert.ok(!device.kv.has(reefCrewKey))
+  visit.unmount()
+
+  const joiningRead = deferred()
+  const joiningRelease = deferred()
+  device.faults.readGate = (uri) => {
+    if (uri !== original) return
+    joiningRead.resolve()
+    return joiningRelease.promise
+  }
+  const joining = crew.joinReefCrew(saved, eligible, () => true)
+  await withinTurns(joiningRead.promise, 'join is reading its drawing in the library queue')
+  localClearAdmission.closeLocalWork(() => undefined)
+  const clearing = storage.queueLocalClear(storage.clearAllSessionsInQueue)
+  joiningRelease.resolve()
+  try {
+    assert.equal((await joining).kind, 'unavailable')
+    await clearing
+  } finally { localClearAdmission.reopenLocalWork() }
+  assert.ok(!device.kv.has(reefCrewKey))
+  assert.equal(await device.library.readDrawing(saved.sessionId), null)
+  assert.ok(await device.library.saveNewDrawing(saved))
+  assert.equal(await device.library.deleteDrawing(saved.sessionId), true)
+  assert.equal((await crew.joinReefCrew(saved, eligible, () => true)).kind, 'unavailable', 'a join cannot restore a deleted drawing')
+  assert.ok(!device.kv.has(reefCrewKey))
+}
+title('Clear all revokes an in-flight join and a deleted drawing cannot be added')
+
+{
+  const target = boot()
+  const items = Array.from({ length: 200 }, (_, index) => ({ ...saved, sessionId: `switch-${index}` }))
+  assert.ok(await target.device.library.saveNewDrawing(items[0]))
+  const erased = { ...saved, strokes: [dot, erase] }
+  const harness = createHookRuntime()
+  const timers = createFakeTimers()
+  let drawings: SavedPracticeSession[] = []
+  const { default: Screen } = loadHookModule<typeof import('../mobile/src/features/reef/ReefCrewScreen')>('mobile/src/features/reef/ReefCrewScreen.tsx', {
+    ...ui, react: harness.React, 'react/jsx-runtime': jsxRuntime, 'expo-router': {
+      ...navModule, useFocusEffect: (effect: () => void) => harness.React.useEffect(effect, [effect]),
+    },
+    'react-native': { ...plain, FlatList: 'FlatList', useWindowDimensions: () => ({ width: 844, height: 390, fontScale: 3 }) },
+    'react-native-safe-area-context': { SafeAreaView: 'SafeAreaView', useSafeAreaInsets: () => ({ left: 24, right: 24 }) },
+    '../../data/drawingLibrary': { useDrawingLibrary: () => ({ drawings }) },
+    '../../data/localClearAdmission': localClearAdmission, '../../data/reefCrew': target.crew,
+    '../../data/practiceSource': { drawingTitle: (drawing: SavedPracticeSession) => drawing.title },
+    '../drawings/DrawingThumbnail': { DrawingThumbnail: 'DrawingThumbnail' }, '../drawings/drawingsModel': drawingsModel,
+    './inkCoverage': { hasVisibleInk }, './reefModel': model,
+  }, { requestAnimationFrame: (run: () => void) => timers.setTimeout(run, 16), cancelAnimationFrame: timers.clearTimeout })
+  const list = () => nodes(harness.render(Screen)).find((node) => node.type === 'FlatList')!
+  list()
+  timers.advance(16)
+  assert.ok(message(nodes(list().props.ListEmptyComponent), 'Your drawings will show up here after you draw.'))
+  drawings = [erased, ...items]
+  list()
+  timers.advance(500)
+  await settle()
+  assert.equal((list().props.data as SavedPracticeSession[]).length, 200, 'only eligible drawings reach the virtualized list')
+  const tile = () => (list().props.renderItem as (row: { item: SavedPracticeSession }) => Node)({ item: items[0] })
+  assert.equal(tile().props.checked, false)
+  ;(tile().props.onPress as () => void)()
+  await settle()
+  assert.equal(tile().props.checked, true)
+  ;(tile().props.onPress as () => void)()
+  await settle()
+  assert.equal(tile().props.checked, false)
+  assert.match(read('mobile/src/ui/PressTarget.tsx'), /accessibilityRole=\{checked === undefined \? 'button' : 'switch'\}/)
+  harness.unmount()
+}
+title('Who’s swimming uses accessible switches in a virtualized gallery with zero or 200 drawings')
+
 
 for (const [width, height] of [[390, 844], [844, 390], [1024, 1280], [1280, 1024], [1280, 390], [390, 1280]]) {
-  for (const fontScale of [1, 2, 3]) {
-    const screen = mountScreen(relaunched, { width, height, fontScale })
-    const tree = await screen.load()
-    const layout = model.reefLayout(width - 48, height - 30, fontScale)
-    assert.ok(layout.contentWidth + 2 * theme.space.lg <= width - 48)
-    assert.ok(layout.friendSide <= layout.contentWidth / 2 && layout.friendSide <= layout.sceneHeight, 'a still postcard fits its place')
-    assert.ok(2 * layout.swimmerSide <= layout.contentWidth, 'two friends fit side by side')
-    assert.ok(layout.swimmerSide * 2 <= layout.sceneHeight, 'and have room to swim up and down')
-    assert.ok(layout.previewSide < Math.min(layout.sceneHeight, layout.contentWidth), 'the preview fits its scene')
-    assert.equal(tree.find((node) => node.type === 'PageHeader')?.props.stacked, fontScale >= 2)
-    const sea = tree.find((node) => node.type === 'LivingReef')!.props as { width: number; height: number; onPage: boolean }
-    assert.deepEqual([sea.width, sea.height, sea.onPage], [width, height, false], 'the reef fills the screen')
-    const panel = tree.find((node) => node.type === 'ScrollView')!.props as { pointerEvents: string; contentContainerStyle: { pointerEvents?: string } }
-    assert.deepEqual([panel.pointerEvents, panel.contentContainerStyle.pointerEvents], ['box-none', 'box-none'], 'its controls scroll, and the water around and between them can still be touched')
-    assert.ok(findControl(tree, 'Swim left') && findControl(tree, 'Swim right'), 'every place can be reached without a drag')
-    assert.equal(tree.find(({ props }) => props.label === 'Swim right')?.props.accessibilityHint, 'Kelp forest', 'an arrow says where it goes')
-    // VoiceOver hears where the sea is really going, which only the sea knows.
-    ;(tree.find((node) => node.type === 'LivingReef')!.props as { onGo(place: number): void }).onGo(3)
-    assert.equal(screen.announcements.at(-1), 'Sunken ship')
-    // Past the last place there is nothing to swim to.
-    ;(tree.find((node) => node.type === 'LivingReef')!.props as { onPlace(place: number): void }).onPlace(reefWorld.places.length - 1)
-    const end = screen.render()
-    assert.ok(findControl(end, 'Swim left') && !findControl(end, 'Swim right'))
-    assert.equal(end.find((node) => node.type === 'PageHeader')?.props.title, 'Glowing deep', 'the title says where the child is')
-    assert.equal(swimmers(tree).length, 2)
-    assert.ok(findControl(tree, 'The swimmer, your drawing') && findControl(tree, 'The rock friend, your drawing'))
-    screen.unmount()
+  for (const scale of [1, 3]) {
+    const layout = model.reefLayout(width, height, scale)
+    const grid = drawingsModel.drawingsGridLayout(width, scale)
+    assert.ok(layout.contentWidth <= width && layout.roamSide < Math.min(width, height))
+    assert.ok(grid.tileWidth >= theme.target.child)
+    assert.ok(grid.tileWidth * grid.columns + theme.space.md * (grid.columns - 1) <= width)
+    assert.equal(grid.stackedHeader, scale === 3)
   }
 }
-title('390/1280 layout models fit both friends and keep controls scrollable in both orientations with large text')
-
-assert.ok(nodes(renderDocument({ session: paperCopy, side: 270 })).some((node) => node.type === 'Image'),
-  'the regular drawing still renders the paper copy base photo')
-assert.ok(await app.device.library.saveNewDrawing(paperCopy))
-const galleryBefore = await app.device.galleryDrawings()
-const replacement = mountScreen(app, { offer: offerDrawing(app, paperCopy), width: 390, height: 390, fontScale: 3 })
-const replacementTree = await replacement.load()
-assert.ok(findControl(replacementTree, 'Swap the swimmer') && findControl(replacementTree, 'Swap the rock friend'))
-assert.ok(findControl(replacementTree, 'Cancel') && message(replacementTree, 'Which friend should swap?'))
-assert.equal(swimmers(replacementTree).length, 2, 'the originals remain visible while deciding')
-const paperPreview = previewed(replacementTree)
-assert.ok(paperPreview, 'a paper copy must go through the safe-marks preview')
-assert.equal(Object.hasOwn(paperPreview.document, 'source'), false)
-assert.ok(!nodes(renderReefArtwork(paperPreview)).some((node) => node.type === 'Image'))
-tap(replacementTree, 'Cancel')
-assert.equal(appNav.pop(), 'back')
-replacement.unmount()
-assert.deepEqual(await sources(), [app.scene.reefSource(saved), app.scene.reefSource(mixed)])
-
-const failedSwap = mountScreen(app, { offer: offerDrawing(app, paperCopy), width: 1280, height: 390, fontScale: 3 })
-tap(await failedSwap.load(), 'Swap the rock friend')
-app.device.faults.setFails = (key) => key === reefSceneKey
-const error = await failedSwap.load()
-assert.ok(findControl(error, 'Send again') && findControl(error, 'Go back') && !findControl(error, 'Try again'), 'a failed swap is never retried on its own (I2)')
-assert.deepEqual(await sources(), [app.scene.reefSource(saved), app.scene.reefSource(mixed)], 'a failed swap preserves the approved arrangement')
-app.device.faults.setFails = undefined
-tap(error, 'Send again')
-assert.ok(findControl(await failedSwap.load(), 'Swap the rock friend'), 'Send again asks again before replacing either drawing')
-failedSwap.unmount()
-
-const other = { ...blank, strokes: [scribble] }
-assert.ok(await app.device.library.saveNewDrawing(other))
-const staleSwap = mountScreen(app, { offer: offerDrawing(app, paperCopy) })
-const oldChoices = await staleSwap.load()
-const beforeSwap = await slots()
-assert.ok(await saveSlot(0, beforeSwap, other))
-assert.equal(await saveSlot(1, beforeSwap, paperCopy), false,
-  'the storage transaction rejects a stale arrangement')
-tap(oldChoices, 'Swap the rock friend')
-assert.ok(findControl(await staleSwap.load(), 'Swap the rock friend'), 'a stale replacement asks again')
-assert.deepEqual(await sources(), [app.scene.reefSource(other), app.scene.reefSource(mixed)])
-staleSwap.unmount()
-assert.ok(await saveSlot(0, await slots(), saved))
-assert.ok(await app.device.library.deleteDrawing(other.sessionId))
-
-const confirmedSwap = mountScreen(app, { offer: offerDrawing(app, paperCopy) })
-// Round 10: a quick second tap on the other place doesn't change the choice the first tap made.
-const swapChoices = await confirmedSwap.load()
-tap(swapChoices, 'Swap the rock friend')
-tap(swapChoices, 'Swap the swimmer')
-const swapped = swimmers(await confirmedSwap.load())
-assert.equal(swapped.length, 2)
-const paperFriend = swapped[1].props.appearance as model.ReefAppearance
-assert.deepEqual(JSON.parse(JSON.stringify(paperFriend.document.strokes)), paperCopy.strokes)
-assert.ok(!nodes(renderReefArtwork(paperFriend)).some((node) => node.type === 'Image'))
-assert.deepEqual(await sources(), [app.scene.reefSource(saved), app.scene.reefSource(paperCopy)])
-assert.deepEqual(await app.device.galleryDrawings(), galleryBefore, 'replacement never deletes or changes either original')
-confirmedSwap.unmount()
-title('A full reef previews the incoming drawing and requires a chosen seat. Cancel, retry and stale choices preserve the gallery')
-
-const edited = { ...saved, strokes: [...saved.strokes, shape] }
-async function editDrawing(booted: ReturnType<typeof boot>, drawing: SavedPracticeSession) {
-  const { library } = booted.device
-  const lease = library.openDrawingLease(drawing.sessionId, await library.readDrawing(drawing.sessionId))
-  assert.equal(await library.saveDrawing(drawing, lease), 'saved')
-}
-const swimmerStrokes = (tree: Node[], slot = 0) => (swimmers(tree)[slot]?.props.appearance as model.ReefAppearance | undefined)?.document.strokes
-const originalMark = (tree: Node[]) => assert.deepEqual(swimmerStrokes(tree), saved.strokes, 'the approved ink stays on the swimmer')
-
-await editDrawing(app, edited)
-const changedSource = mountScreen(app, { width: 390, height: 844, fontScale: 3 })
-const afterEdit = await changedSource.load()
-assert.equal(swimmers(afterEdit).length, 2, 'editing a picture never frees its place')
-originalMark(afterEdit)
-assert.ok(findControl(afterEdit, 'Update') && findControl(afterEdit, 'Keep the old one'))
-assert.ok(!message(afterEdit, 'Your fish swam away.'))
-const savedLook = (await slots())[0]?.snapshot
-let keepWrites = 0
-app.device.faults.setFails = (key) => { if (key === reefSceneKey) keepWrites += 1; return false }
-tap(afterEdit, 'Keep the old one')
-tap(afterEdit, 'Keep the old one')
-originalMark(await changedSource.load())
-app.device.faults.setFails = undefined
-assert.equal(keepWrites, 1, 'a double-tapped Keep the old one saves its notice once (round 10)')
-assert.deepEqual((await slots())[0]?.snapshot, savedLook)
-changedSource.unmount()
-
-const kept = mountScreen(boot(nativeEnv(app.device)))
-assert.ok(!findControl(await kept.load(), 'Update'), 'an acknowledged edit is not announced each time the reef opens')
-originalMark(kept.render())
-kept.unmount()
-const editedSeat = mountScreen(app, { offer: offerDrawing(app, mixed) })
-assert.ok(findControl(await editedSeat.load(), 'Swap the swimmer'), 'a different friend must still ask before taking the edited fish’s place')
-editedSeat.unmount()
-
-const cancelledEdit = { ...edited, stamp: 'heart' as const }
-await editDrawing(app, cancelledEdit)
-for (const [width, height] of [[390, 844], [844, 390], [1024, 1280], [1280, 1024]]) {
-  const cancelUpdate = mountScreen(app, { offer: offerDrawing(app, cancelledEdit), width, height, fontScale: 3 })
-  assert.ok(message(cancelUpdate.render(), 'Opening the reef…'))
-  assert.deepEqual(cancelUpdate.announcements, [])
-  const cancelTree = await cancelUpdate.load()
-  const choices = cancelTree.filter(({ props }) => ['Update', 'Keep the old one', 'Cancel'].includes(String(props.label)))
-  assert.deepEqual(choices.map(({ props }) => props.label), ['Update', 'Keep the old one', 'Cancel'])
-  assert.deepEqual(cancelUpdate.announcements, ['Your drawing changed. Update your fish?'])
-  cancelUpdate.render()
-  assert.equal(cancelUpdate.announcements.length, 1, 'rerendering does not announce the question again')
-  tap(cancelTree, 'Cancel')
-  assert.equal(appNav.pop(), 'back')
-  cancelUpdate.focus(false)
-  cancelUpdate.focus(true)
-  assert.ok(!findControl(await cancelUpdate.load(), 'Update'), 'a cancelled update cannot revive on focus')
-  assert.equal(cancelUpdate.announcements.length, 1, 'reopening after Cancel is quiet')
-  originalMark(cancelUpdate.render())
-  cancelUpdate.unmount()
-}
-await editDrawing(app, edited)
-
-const failUpdate = mountScreen(app, { offer: offerDrawing(app, edited), width: 1280, height: 390, fontScale: 3 })
-const updateTree = await failUpdate.load()
-const beforeFailure = app.device.kv.get(reefSceneKey)
-app.device.faults.setFails = (key) => key === reefSceneKey
-tap(updateTree, 'Update')
-originalMark(await failUpdate.load())
-assert.ok(message(failUpdate.render(), 'Your fish couldn’t change. Its old look is safe.'))
-assert.equal(app.device.kv.get(reefSceneKey), beforeFailure)
-tap(failUpdate.render(), 'Keep the old one')
-assert.ok(message(await failUpdate.load(), 'Your fish couldn’t change. Its old look is safe.'), 'the reef still says so once the question is gone')
-app.device.faults.setFails = undefined
-failUpdate.unmount()
-
-const update = mountScreen(app, { offer: offerDrawing(app, edited) })
-tap(await update.load(), 'Update')
-assert.deepEqual(swimmerStrokes(await update.load()), edited.strokes)
-assert.deepEqual((await slots())[0]?.snapshot?.document.strokes, edited.strokes, 'Update persists the previewed ink')
-assert.deepEqual((await slots())[1]?.snapshot?.document.strokes, paperCopy.strokes, 'only the chosen fish changes')
-update.unmount()
-const erasedEdit = { ...edited, strokes: [dot, erase], createdAt: new Date(Date.parse(edited.createdAt) + 1000).toISOString() }
-await editDrawing(app, erasedEdit)
-const erasedFish = mountScreen(app)
-const erasedTree = await erasedFish.load()
-assert.deepEqual(swimmerStrokes(erasedTree), edited.strokes, 'erasing all visible ink leaves the last approved look')
-assert.ok(message(erasedTree, 'Your drawing changed. Your fish kept its old look.'), 'an edited fish has different words from a deleted fish')
-assert.ok(!findControl(erasedTree, 'Update'))
-erasedFish.unmount()
-const erasedAgain = mountScreen(app)
-assert.ok(!message(await erasedAgain.load(), 'Your drawing changed. Your fish kept its old look.'), 'a notice shows once in a run')
-erasedAgain.unmount()
-// #248, round 8: a visit never writes the scene, so the notice is held in memory. After a relaunch it can show once more,
-// and the visit still writes nothing.
-const sceneBeforeVisit = [app.device.kv.get(reefSceneKey), app.device.files.get(postcardFile)]
-const writesBeforeVisit = app.device.nativeWrites.length
-const erasedReopen = mountScreen(boot(nativeEnv(app.device)))
-assert.ok(message(await erasedReopen.load(), 'Your drawing changed. Your fish kept its old look.'), 'after a relaunch the unsaved notice shows once more')
-erasedReopen.unmount()
-assert.deepEqual([app.device.kv.get(reefSceneKey), app.device.files.get(postcardFile)], sceneBeforeVisit, 'the visits wrote nothing')
-assert.equal(app.device.nativeWrites.length, writesBeforeVisit, 'and began no scene write')
-
-assert.ok(await app.device.library.deleteDrawing(saved.sessionId))
-const unreadableUri = recordRoot + drawingRecordFileName(paperCopy.sessionId)
-app.device.faults.readFails = (uri) => uri === unreadableUri
-const missing = mountScreen(app)
-const missingTree = await missing.load()
-assert.equal(swimmers(missingTree).length, 1, 'a temporarily unreadable source should keep its approved snapshot')
-assert.equal(swimmers(missingTree)[0].props.onRock, true)
-assert.ok(message(missingTree, 'Your fish swam away.'))
-missing.unmount()
-const deletionAgain = mountScreen(app)
-assert.ok(!message(await deletionAgain.load(), 'Your fish swam away.'), 'a deletion is announced once in a run')
-deletionAgain.unmount()
-const deletionReopen = mountScreen(boot(nativeEnv(app.device)))
-assert.ok(message(await deletionReopen.load(), 'Your fish swam away.'), 'a visit saved nothing, so a relaunch can announce it once more (#248)')
-deletionReopen.unmount()
-app.device.faults.readFails = undefined
-title('Keep, Cancel, failed writes and erased drawings preserve approved ink. Update changes one fish. Notices show once a run, and Keep the old one survives a relaunch')
-
-const guardApp = boot()
-const withPhotoSticker = { ...saved, stickers: [photoSticker, star] }
-assert.ok(await guardApp.device.library.saveNewDrawing(withPhotoSticker))
-let guideAvailable = false
-const guard = mountScreen(guardApp, {
-  offer: offerDrawing(guardApp, withPhotoSticker),
-  readGuide: async (line) => guideAvailable ? readLine(line) : undefined,
-})
-const oldPreview = await guard.load()
-assert.ok(findControl(oldPreview, 'Send to the reef'))
-guideAvailable = true
-tap(oldPreview, 'Send to the reef')
-const newPreview = await guard.load()
-assert.equal(guardApp.device.kv.has(reefSceneKey), false, 'approval for one preview cannot add an appearance that has changed')
-assert.equal(previewed(newPreview)?.guideSvg, fishXml)
-tap(newPreview, 'Send to the reef')
-assert.equal(swimmers(await guard.load()).length, 1)
-guard.unmount()
-title('A guide that becomes available after a preview forces fresh approval')
+title('390/1280 layouts fit the reef controls and crew tiles with large text in both orientations')
 
 {
   const device = nativeEnv()
@@ -905,7 +832,9 @@ title('A guide that becomes available after a preview forces fresh approval')
   title('Legacy repair refuses stale approval, a pending clear and possible postcard data')
 }
 
-const remembered = app.device.kv.get(reefSceneKey)!
+assert.ok(await app.device.library.saveNewDrawing(mixed))
+assert.ok(await app.device.library.saveNewDrawing(paperCopy))
+const remembered = '{"version":2,"slots":[null,null]}'
 // #248, round 8 (P3): a scene this build never replaces (newer, or damaged) gets the same kept classification and Clear all
 // guidance as Recently Deleted, never Try again. A read that failed, or an old setting that can't be read, can be tried again.
 const keptGuidance = 'This version of TraceBuddy keeps it as it is. Clear all local work in Grown-ups removes it.'
@@ -939,21 +868,15 @@ for (const version of [6, 7]) {
   if (version === 6) assert.equal(reefSceneRecord.parseScene(damagedIntent).newer, undefined, 'a damaged v6 record is damaged, not newer (#248)')
 }
 app.device.kv.set(reefSceneKey, newerRecord)
-assert.equal(await saveSlot(0, [null, null], mixed), false,
-  'an older app never writes over a reef record from a newer app')
 const newer = mountScreen(app, { offer: offerDrawing(app, mixed) })
-const newerTree = await newer.load()
-if (findControl(newerTree, 'Send to the reef')) {
-  tap(newerTree, 'Send to the reef')
-  await newer.load()
-}
-assert.equal(app.device.kv.get(reefSceneKey), newerRecord, 'sending from an older app leaves the newer record alone')
+assert.equal(swimmers(await newer.load()).length, 1, 'drawing membership is independent of the newer paper record')
+assert.equal(app.device.kv.get(reefSceneKey), newerRecord)
 newer.unmount()
+app.device.kv.delete(reefCrewKey)
 app.device.kv.set(reefSceneKey, '{broken')
-const repair = mountScreen(app, { offer: offerDrawing(app, mixed) })
+const repair = mountScreen(app)
 const stopped = await repair.load()
-assert.ok(message(stopped, 'The reef couldn’t open') && !findControl(stopped, 'Send to the reef'))
-assert.equal(app.device.kv.get(reefSceneKey), '{broken', 'a send leaves unreadable bytes alone')
+assert.ok(message(stopped, 'The reef couldn’t open'))
 assert.equal(findControl(stopped, 'Start a new reef'), undefined, 'a child cannot reset an unreadable reef')
 {
   const adult = createHookRuntime()
@@ -998,71 +921,23 @@ assert.ok(!findControl(reread, 'Send to the reef') && !app.device.kv.has(reefSce
   'Try again only reads (I2): the send that couldn’t start is neither offered nor saved')
 repair.unmount()
 const sendAfterRead = mountScreen(app, { offer: offerDrawing(app, mixed) })
-tap(await sendAfterRead.load(), 'Send to the reef')
-assert.equal(swimmers(await sendAfterRead.load()).length, 1, 'the child can send it again from My drawings once the reef reads')
+assert.equal(swimmers(await sendAfterRead.load()).length, 1)
 sendAfterRead.unmount()
-const repaired = await slots()
-assert.equal(await saveSlot(1, repaired, mixed), false, 'one drawing never takes both places')
-assert.equal(await saveSlot(1, repaired, { ...paperCopy, strokes: [scribble] }), false,
-  'a drawing that changed after its preview is not saved')
-assert.deepEqual(await slots(), repaired)
-app.device.faults.setFails = (key) => key === reefSceneKey
-const resend = mountScreen(app, { offer: offerDrawing(app, mixed) })
-const resent = await resend.load()
-assert.ok(!findControl(resent, 'Try again') && !findControl(resent, 'Send to the reef') && swimmers(resent).length === 1,
-  'sending a drawing that is already in the reef, unchanged, writes nothing')
-resend.unmount()
-app.device.faults.setFails = undefined
-assert.ok(await saveSlot(1, repaired, paperCopy), 'the free place still takes a different, unchanged drawing')
 title('Invalid, unknown and unreadable scene records fall back inside the reef. The gallery and drawing stay available')
 
-const legacy = boot()
-assert.ok(await legacy.device.library.saveNewDrawing(saved))
-assert.ok(await legacy.device.library.saveNewDrawing(other))
-const v1 = JSON.stringify({ version: 1, slots: [legacy.scene.reefSource(saved), null] })
-legacy.device.kv.set(reefSceneKey, v1)
-const legacyOpen = mountScreen(legacy)
-originalMark(await legacyOpen.load())
-assert.equal(legacy.device.kv.get(reefSceneKey), v1, 'a readable v1 reef opens without upgrading storage')
-legacyOpen.unmount()
-const legacySend = mountScreen(legacy, { offer: offerDrawing(legacy, other) })
-assert.equal(swimmers(await legacySend.load()).length, 2)
-legacySend.unmount()
-const v2 = legacy.device.kv.get(reefSceneKey)!
-assert.equal(JSON.parse(v2).version, 2)
-assert.deepEqual((await slots(legacy))[0]?.snapshot?.document.strokes, saved.strokes, 'the first v2 write also saves the matching v1 appearance')
-
-// The version check and return value from #190's parseScene. An old build rejects all v2 writes at its newer guard.
+// The version check and return value from #190's parseScene.
 function parse190Version(raw: string, newest = 1) {
   const { version } = JSON.parse(raw)
   if (typeof version === 'number' && version > newest) return { slots: [null, null], unreadable: true, newer: true }
   return { newer: false }
 }
-assert.equal(parse190Version(v1).newer, false)
+const v2 = reefSceneRecord.serializeReefScene([{ ...app.scene.reefSource(saved), snapshot: snapshotForAppearance(appearance) }, null])
 assert.deepEqual(parse190Version(v2), { slots: [null, null], unreadable: true, newer: true })
-function sendFrom190() {
-  const { newer } = parse190Version(legacy.device.kv.get(reefSceneKey)!)
-  if (newer) return false
-  legacy.device.kv.set(reefSceneKey, JSON.stringify({ version: 1, slots: [null, legacy.scene.reefSource(other)] }))
-  return true
-}
-assert.equal(sendFrom190(), false)
-assert.equal(legacy.device.kv.get(reefSceneKey), v2)
-
-const sameMarks = { ...saved, updatedAt: new Date(Date.parse(saved.updatedAt) + 1000).toISOString() }
-await editDrawing(legacy, sameMarks)
-for (const offer of [undefined, offerDrawing(legacy, sameMarks)]) {
-  const sameLook = mountScreen(legacy, { offer })
-  originalMark(await sameLook.load())
-  assert.ok(!findControl(sameLook.render(), 'Update'), 'saving the same visible marks again opens the existing fish')
-  assert.equal(legacy.device.kv.get(reefSceneKey), v2, 'a matching appearance leaves the approved record untouched')
-  sameLook.unmount()
-}
-
+assert.deepEqual(reefSceneRecord.parseScene(v2).slots[0]?.snapshot?.document.strokes, saved.strokes)
 const huge = { ...saved, sessionId: 'huge-fish', strokes: [{ ...dot, path: 'M 1 1' + ' L 1 1'.repeat(70_000) }] }
 assert.throws(() => reefSnapshot.readReefSnapshot({ ...appearance, document: { ...appearance.document, strokes: huge.strokes } }), /too large/)
 assert.throws(() => reefSnapshot.readReefSnapshot({ document: appearance.document, guideSvg: '<svg xmlns="http://www.w3.org/2000/svg"><image href="file:///photo.png"/></svg>' }), /Invalid/)
-title('v1 upgrades on write, #190 leaves v2 alone, and serialized vector art is bounded')
+title('Legacy vector records remain readable and bounded, and a v1 reader leaves v2 alone')
 
 const metadata = drawingLessonById('simple/fish')!
 const fishLesson = { ...metadata, steps: Array.from({ length: metadata.stepCount }, () => ({ say: 'Draw', strokes: [], dots: [] })) } as DrawingLesson
@@ -1070,43 +945,45 @@ const attemptId = lessonSessionId(fishLesson)
 const firstAttempt = { ...saved, sessionId: attemptId, lessonFinished: true as const, createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T01:00:00.000Z' }
 const nextAttempt = { ...firstAttempt, strokes: [shape], createdAt: '2026-02-01T00:00:00.000Z', updatedAt: '2026-02-01T01:00:00.000Z' }
 for (const interrupted of [false, true]) {
-  const lessonApp = boot()
-  assert.ok(await lessonApp.device.library.saveNewDrawing(firstAttempt))
-  const firstSend = mountScreen(lessonApp, { offer: offerDrawing(lessonApp, firstAttempt) })
+  const firstRun = boot()
+  const { library, faults } = firstRun.device
+  assert.ok(await library.saveNewDrawing(firstAttempt))
+  const firstSend = mountScreen(firstRun, { offer: offerDrawing(firstRun, firstAttempt) })
   originalMark(await firstSend.load())
   firstSend.unmount()
 
-  const lease = lessonApp.device.library.openDrawingLease(attemptId, await lessonApp.device.library.readDrawing(attemptId))
-  if (interrupted) lessonApp.device.faults.removeFails = (uri) => uri === recordRoot + drawingRecordFileName(attemptId)
-  const restarting = lessonApp.device.lessons.restartSavedLesson(fishLesson, lease, () => true)
-  if (interrupted) await assert.rejects(restarting)
-  else assert.equal(await restarting, 'current')
+  const lease = library.openDrawingLease(attemptId, await library.readDrawing(attemptId))
+  if (interrupted) {
+    faults.removeFails = (uri) => uri === recordRoot + drawingRecordFileName(attemptId)
+    await assert.rejects(firstRun.device.lessons.restartSavedLesson(fishLesson, lease, () => true))
+    faults.removeFails = undefined
+  } else assert.equal(await firstRun.device.lessons.restartSavedLesson(fishLesson, lease, () => true), 'current')
 
-  const afterRestart = boot(nativeEnv(lessonApp.device))
-  assert.equal((await afterRestart.device.lessons.readLessonAttempt(fishLesson)).drawing, null)
-  const archive = (await afterRestart.device.lessons.readDrawingToOpen(lessonArchiveId(firstAttempt)))!
-  assert.equal(drawingsModel.reopenDestination(archive).kind, 'draw', 'the archived tile opens the usual editor')
+  const afterRestart = boot(nativeEnv(firstRun.device))
+  const archive = (await afterRestart.device.library.readDrawing(lessonArchiveId(firstAttempt)))!
   const archivedSend = mountScreen(afterRestart, { offer: offerDrawing(afterRestart, archive) })
   originalMark(await archivedSend.load())
   assert.equal(swimmers(archivedSend.render()).length, 1, 'the archived gallery picture opens the same reef friend')
-  assert.ok(!findControl(archivedSend.render(), 'Update'))
+  assert.equal(swimmers(archivedSend.render())[0].props.entrance, false)
   archivedSend.unmount()
-
+  if (await afterRestart.device.library.readDrawing(attemptId)) {
+    await afterRestart.device.galleryDrawings()
+  }
   assert.ok(await afterRestart.device.library.saveNewDrawing(nextAttempt))
   const nextSend = mountScreen(afterRestart, { offer: offerDrawing(afterRestart, nextAttempt) })
   const both = await nextSend.load()
   originalMark(both)
-  assert.deepEqual(swimmerStrokes(both, 1), nextAttempt.strokes, 'the next lesson attempt adds a separate friend')
+  assert.deepEqual(swimmerStrokes(both, 1), nextAttempt.strokes)
   nextSend.unmount()
-
-  const changedArchive = { ...archive, strokes: [...archive.strokes, shape] }
+  const changedArchive = { ...archive, strokes: [fill, shape] }
   await editDrawing(afterRestart, changedArchive)
-  const editedArchive = mountScreen(boot(nativeEnv(afterRestart.device)))
-  tap(await editedArchive.load(), 'Update')
-  const afterArchiveEdit = await editedArchive.load()
-  assert.deepEqual(swimmerStrokes(afterArchiveEdit), JSON.parse(JSON.stringify(changedArchive.strokes)), 'editing the archived gallery drawing can update its own fish')
+  const nextVisit = mountScreen(afterRestart)
+  const afterArchiveEdit = await nextVisit.load()
+  assert.deepEqual(swimmerStrokes(afterArchiveEdit), changedArchive.strokes, 'an edit to the archive shows live')
   assert.deepEqual(swimmerStrokes(afterArchiveEdit, 1), nextAttempt.strokes)
-  editedArchive.unmount()
+  nextVisit.unmount()
+  assert.equal((await afterRestart.crew.leaveReefCrew(archive, () => true)).kind, 'left')
+  assert.deepEqual((await afterRestart.crew.readReefCrew()).members, [member(nextAttempt)])
 }
 title('Draw again and interrupted Draw again keep the archive linked and give the new attempt its own friend')
 
@@ -1114,9 +991,7 @@ title('Draw again and interrupted Draw again keep the archive linked and give th
   const legacyArchive = boot()
   const { library, kv } = legacyArchive.device
   assert.ok(await library.saveNewDrawing(firstAttempt))
-  const sent = mountScreen(legacyArchive, { offer: offerDrawing(legacyArchive, firstAttempt) })
-  originalMark(await sent.load())
-  sent.unmount()
+  await seedLegacyFriend(legacyArchive, 0, firstAttempt)
   const oldScene = kv.get(reefSceneKey)!
   const lease = library.openDrawingLease(attemptId, await library.readDrawing(attemptId))
   assert.equal(await legacyArchive.device.lessons.restartSavedLesson(fishLesson, lease, () => true), 'current')
@@ -1135,9 +1010,7 @@ title('Draw again and interrupted Draw again keep the archive linked and give th
   const restarting = boot()
   const { library, faults, kv } = restarting.device
   assert.ok(await library.saveNewDrawing(firstAttempt))
-  const sent = mountScreen(restarting, { offer: offerDrawing(restarting, firstAttempt) })
-  originalMark(await sent.load())
-  sent.unmount()
+  await seedLegacyFriend(restarting, 0, firstAttempt)
   const lease = library.openDrawingLease(attemptId, await library.readDrawing(attemptId))
   faults.removeFails = (uri) => uri === recordRoot + drawingRecordFileName(attemptId)
   await assert.rejects(restarting.device.lessons.restartSavedLesson(fishLesson, lease, () => true))
@@ -1155,9 +1028,7 @@ title('Draw again and interrupted Draw again keep the archive linked and give th
   const collision = boot()
   const { library, kv } = collision.device
   assert.ok(await library.saveNewDrawing(firstAttempt))
-  const firstSend = mountScreen(collision, { offer: offerDrawing(collision, firstAttempt) })
-  originalMark(await firstSend.load())
-  firstSend.unmount()
+  await seedLegacyFriend(collision, 0, firstAttempt)
   const lease = library.openDrawingLease(attemptId, await library.readDrawing(attemptId))
   assert.equal(await collision.device.lessons.restartSavedLesson(fishLesson, lease, () => true), 'current')
   const archive = (await library.readDrawing(lessonArchiveId(firstAttempt)))!
@@ -1170,25 +1041,14 @@ title('Draw again and interrupted Draw again keep the archive linked and give th
   const stored = kv.get(reefSceneKey)
   const visit = mountScreen(collision)
   const uncertain = await visit.load()
-  originalMark(uncertain)
-  assert.ok(!message(uncertain, 'Your fish swam away.'), 'ambiguous archives never announce a lost fish')
+  assert.equal(swimmers(uncertain).length, 0, 'a legacy reference matching two archives cannot pick one')
   assert.equal(kv.get(reefSceneKey), stored, 'the visit does not rewrite the approved look or notice')
   assert.ok(await library.readDrawing(archive.sessionId) && await library.readDrawing(secondArchiveId))
   visit.unmount()
   assert.ok(await library.saveNewDrawing(other))
   const secondSend = mountScreen(collision, { offer: offerDrawing(collision, other) })
-  originalMark(await secondSend.load())
-  assert.deepEqual(swimmerStrokes(secondSend.render(), 1), other.strokes)
-  assert.ok(!message(secondSend.render(), 'Your fish swam away.'))
+  assert.deepEqual(swimmerStrokes(await secondSend.load()), other.strokes, 'an ambiguous archive does not hold up other drawings')
   secondSend.unmount()
-  assert.ok(await library.saveNewDrawing(nextAttempt))
-  const thirdSend = mountScreen(collision, { offer: offerDrawing(collision, nextAttempt) })
-  const full = await thirdSend.load()
-  originalMark(full)
-  assert.ok(findControl(full, 'Swap the swimmer'), 'a different drawing needs consent to take the ambiguous place')
-  tap(full, 'Cancel')
-  assert.equal(appNav.pop(), 'back')
-  thirdSend.unmount()
 }
 
 {
@@ -1196,12 +1056,8 @@ title('Draw again and interrupted Draw again keep the archive linked and give th
   const { library, kv } = recovery.device
   assert.ok(await library.saveNewDrawing(saved))
   assert.ok(await library.saveNewDrawing(other))
-  const sent = mountScreen(recovery, { offer: offerDrawing(recovery, saved) })
-  originalMark(await sent.load())
-  sent.unmount()
-  const companion = mountScreen(recovery, { offer: offerDrawing(recovery, other) })
-  assert.equal(swimmers(await companion.load()).length, 2)
-  companion.unmount()
+  await seedLegacyFriend(recovery, 0, saved)
+  await seedLegacyFriend(recovery, 1, other)
   const before = (await slots(recovery))[1]
   const oldBackup = await recovery.device.backupModule('').prepareDrawingBackup({ width: 390, height: 844 })
   assert.ok(await library.deleteDrawing(saved.sessionId))
@@ -1240,10 +1096,7 @@ title('Draw again and interrupted Draw again keep the archive linked and give th
   assert.equal(reopened.scene.sameReefSlots(removing, [{ ...removing[0]!, recoveryDate: undefined }, removing[1]]), false,
     'a stale scene cannot overwrite the deletion time attached to a hidden fish')
   assert.ok(await reopened.device.library.saveNewDrawing(nextAttempt))
-  const reserve = mountScreen(reopened, { offer: offerDrawing(reopened, nextAttempt) })
-  const choice = await reserve.load()
-  assert.ok(findControl(choice, 'Swap the swimmer'), 'pending erasure reserves the place until the family chooses')
-  reserve.unmount()
+  assert.equal((await reopened.scene.readReefScene()).slots[0]?.removing, remove.deletedAt, 'the pending erasure survives a visit')
   const oldIntent = JSON.parse(kv.get(reefSceneKey)!)
   oldIntent.version = 3
   kv.set(reefSceneKey, JSON.stringify(oldIntent))
@@ -1315,9 +1168,10 @@ title('Draw again and interrupted Draw again keep the archive linked and give th
   // #248, round 8: reconciliation only reads. The place shows empty, and the fence stays until the next save ends it.
   assert.equal(kv.get(reefSceneKey), fenced, 'reconciliation writes nothing')
   assert.equal(JSON.parse(kv.get(reefSceneKey)!).version, 6, 'so the rollback fence stays until a save')
-  assert.ok(await reopened.scene.saveReefSlot(0, await slots(reopened), saved,
-    model.snapshotForAppearance((await sanitized(saved))!), () => true), 'sending the drawing again is a save')
-  assert.equal(JSON.parse(kv.get(reefSceneKey)!).version, 2, 'the rollback fence ends with the next save')
+  const rejoin = mountScreen(reopened, { offer: offerDrawing(reopened, saved) })
+  originalMark(await rejoin.load())
+  rejoin.unmount()
+  assert.equal(kv.get(reefSceneKey), fenced, 'a crew join leaves the legacy rollback fence intact')
 }
 
 {
@@ -1381,9 +1235,7 @@ title('Reef read failures write nothing and an uncertain unlink leaves durable e
   const recovery = await sentFish()
   const { library, kv, files, faults } = recovery.device
   assert.ok(await library.saveNewDrawing(other))
-  const companion = mountScreen(recovery, { offer: offerDrawing(recovery, other) })
-  assert.equal(swimmers(await companion.load()).length, 2)
-  companion.unmount()
+  await seedLegacyFriend(recovery, 1, other)
   assert.ok(await library.deleteDrawing(saved.sessionId))
   assert.ok(await library.deleteDrawing(other.sessionId))
   const { items } = await library.readRecentlyDeleted()
@@ -1707,9 +1559,7 @@ title('Pending postcard removals keep v5 bytes under a fence that lets earlier d
   const { library, kv, faults } = occupied.device
   assert.ok(await library.saveNewDrawing(saved))
   assert.ok(await library.saveNewDrawing(other))
-  const send = mountScreen(occupied, { offer: offerDrawing(occupied, saved) })
-  originalMark(await send.load())
-  send.unmount()
+  await seedLegacyFriend(occupied, 0, saved)
   const before = kv.get(reefSceneKey)
   faults.setFails = (key) => key === reefSceneKey
   await assert.rejects(library.deleteDrawing(saved.sessionId))
@@ -1719,10 +1569,8 @@ title('Pending postcard removals keep v5 bytes under a fence that lets earlier d
 
   assert.ok(await library.deleteDrawing(saved.sessionId))
   const [item] = (await library.readRecentlyDeleted()).items
-  const replacement = mountScreen(occupied, { offer: offerDrawing(occupied, other) })
-  assert.deepEqual(swimmerStrokes(await replacement.load()), other.strokes)
+  await seedLegacyFriend(occupied, 0, other)
   const withReplacement = kv.get(reefSceneKey)
-  replacement.unmount()
   assert.equal(await library.restoreDeletedDrawing(item.key), 'restored')
   assert.ok(await library.readDrawing(saved.sessionId))
   assert.equal(kv.get(reefSceneKey), withReplacement, 'restoring a drawing cannot touch its replacement fish')
@@ -1735,9 +1583,7 @@ title('Delete, Restore and Remove for good reconcile the exact place and preserv
 
 async function sentFish(booted = boot(), drawing = saved) {
   assert.ok(await booted.device.library.saveNewDrawing(drawing))
-  const sent = mountScreen(booted, { offer: offerDrawing(booted, drawing) })
-  assert.equal(swimmers(await sent.load()).length, 1)
-  sent.unmount()
+  await seedLegacyFriend(booted, 0, drawing)
   return booted
 }
 
@@ -1773,9 +1619,7 @@ for (const eraseSentFirst of [false, true]) {
   const recovery = await sentFish()
   const { library, kv } = recovery.device
   assert.ok(await library.saveNewDrawing(other))
-  const companion = mountScreen(recovery, { offer: offerDrawing(recovery, other) })
-  assert.equal(swimmers(await companion.load()).length, 2)
-  companion.unmount()
+  await seedLegacyFriend(recovery, 1, other)
   assert.ok(await library.deleteDrawing(saved.sessionId))
   assert.ok(await library.deleteDrawing(other.sessionId))
   const hidden = kv.get(reefSceneKey)!
@@ -2026,7 +1870,7 @@ for (const action of ['restore', 'edited restore', 'purge', 'backup after purge'
   const recovery = await sentFish()
   const { library, kv } = recovery.device
   assert.ok(await library.saveNewDrawing(other))
-  assert.ok(await recovery.scene.saveReefSlot(1, await slots(recovery), other, model.snapshotForAppearance((await sanitized(other))!), () => true))
+  await seedLegacyFriend(recovery, 1, other)
   const before = (await slots(recovery))[1]
   const drawingBackup = action === 'backup after purge'
     ? await recovery.device.backupModule('').prepareDrawingBackup({ width: 390, height: 844 }) : undefined
@@ -2087,9 +1931,10 @@ title('Rollback keeps uncertain marks hidden and backup restore cannot revive a 
   const sent = mountScreen(recovery, { offer: offerDrawing(recovery, newer) })
   assert.deepEqual(swimmerStrokes(await sent.load()), newer.strokes)
   sent.unmount()
-  const before = kv.get(reefSceneKey)
+  const before = kv.get(reefCrewKey)
   assert.equal(await library.permanentlyRemoveDeleted({ kind: 'drawing', item: older }, () => true), 'removed')
-  assert.equal(kv.get(reefSceneKey), before, 'permanent removal of an older version leaves the new fish at the reused ID')
+  assert.equal(kv.get(reefCrewKey), before, 'permanent removal of an older version leaves the new fish at the reused ID')
+  assert.deepEqual(await slots(recovery), [null, null], 'the old snapshot was removed')
 }
 
 {
@@ -2127,17 +1972,14 @@ title('Rollback keeps uncertain marks hidden and backup restore cannot revive a 
   assert.ok((await slots(recovery))[1], 'reading a hidden slot beside an active copy keeps the active one')
   assert.equal(await library.restoreDeletedDrawing(item.key), 'restored')
   assert.deepEqual(JSON.parse(kv.get(reefSceneKey)!).slots, [null, record.slots[1]], 'restore never puts the same drawing in both places')
-  const expected = await slots(recovery)
-  assert.equal(await recovery.scene.saveReefSlot(0, expected, saved, expected[1]!.snapshot!, () => true), false, 'a direct send cannot add a second fish')
+  assert.equal((await recovery.crew.readReefCrew()).members.length, 1, 'a restored drawing has one membership')
 }
 
 for (const legacyRecord of [false, true]) {
   const recovery = boot()
   const { library, kv, faults } = recovery.device
   assert.ok(await library.saveNewDrawing(saved))
-  const sent = mountScreen(recovery, { offer: offerDrawing(recovery, saved) })
-  originalMark(await sent.load())
-  sent.unmount()
+  await seedLegacyFriend(recovery, 0, saved)
   const original = kv.get(reefSceneKey)!
   assert.ok(await library.deleteDrawing(saved.sessionId))
   const [item] = (await library.readRecentlyDeleted()).items
@@ -2168,9 +2010,7 @@ for (const style of ['v1', 'v2', 'rollback', 'rollback v1 collision', 'replay', 
   const recovery = boot()
   const { library } = recovery.device
   assert.ok(await library.saveNewDrawing(firstAttempt))
-  const sent = mountScreen(recovery, { offer: offerDrawing(recovery, firstAttempt) })
-  originalMark(await sent.load())
-  sent.unmount()
+  await seedLegacyFriend(recovery, 0, firstAttempt)
   if (style === 'v1' || style === 'rollback v1 collision') {
     recovery.device.kv.set(reefSceneKey, JSON.stringify({ version: 1, slots: [recovery.scene.reefSource(firstAttempt), null] }))
   }
@@ -2219,7 +2059,8 @@ const fortyFills = Array.from({ length: 40 }, (_, index) => {
 })
 const coloredTreasure = { ...treasure, strokes: fortyFills }
 assert.ok(await busyReef.device.library.saveNewDrawing(coloredTreasure))
-const treasureSend = mountScreen(busyReef, { offer: offerDrawing(busyReef, coloredTreasure) })
+await seedLegacyFriend(busyReef, 0, coloredTreasure)
+const treasureSend = mountScreen(busyReef)
 const sentTreasure = await treasureSend.load()
 assert.equal(swimmerStrokes(sentTreasure)?.length, 40, 'a large bundled guide and forty fills fit in one fish')
 assert.equal((swimmers(sentTreasure)[0].props.appearance as model.ReefAppearance).guideSvg, treasureXml)
@@ -2235,7 +2076,7 @@ for (const missingId of [true, false]) {
   const raw = JSON.stringify(record)
   busyReef.device.kv.set(reefSceneKey, raw)
   const reopen = mountScreen(boot(nativeEnv(busyReef.device)), {
-    readGuide: async (line) => missingId ? readLine(line) : fishXml,
+    readGuide: async () => missingId ? undefined : fishXml,
   })
   const marksOnly = await reopen.load()
   assert.equal(swimmerStrokes(marksOnly)?.length, fortyFills.length, 'an unknown or changed guide leaves its fish’s marks')
@@ -2252,11 +2093,11 @@ const storedTooBig = (await busyReef.device.library.readDrawing(tooBig.sessionId
 assert.equal(busyReef.scene.reefSource(storedTooBig).revision, busyReef.scene.reefSource(tooBig).revision, 'the over-cap fixture was saved whole')
 const candidateTooBig = await sanitized(storedTooBig)
 assert.ok(candidateTooBig, 'the over-cap picture still has visible ink')
-assert.throws(() => model.snapshotForAppearance(candidateTooBig), /Reef snapshot is too large/)
+assert.throws(() => snapshotForAppearance(candidateTooBig), /Reef snapshot is too large/)
 const oversized = mountScreen(busyReef, { offer: offerDrawing(busyReef, tooBig) })
 const oversizedTree = await oversized.load()
-assert.ok(message(oversizedTree, 'This drawing is too big to join the reef.'), 'over-cap art gets an honest explanation: '
-  + oversizedTree.map((node) => node.props.children).filter((value): value is string => typeof value === 'string').join(' | '))
+assert.equal(swimmers(oversizedTree).length, 2, 'an over-cap drawing can join by reference')
+assert.equal(swimmerStrokes(oversizedTree, 1)?.length, tooBig.strokes.length)
 assert.equal(busyReef.device.kv.get(reefSceneKey), treasureRecord)
 oversized.unmount()
 
@@ -2270,6 +2111,7 @@ assert.throws(() => reefSnapshot.readReefSnapshot({
   document: { ...appearance.document, stickers: [badSticker] },
 }), /Invalid reef sticker/, 'the reader rejects a stored SVG outside the shape catalog')
 
+busyReef.device.kv.delete(reefCrewKey)
 for (const badSlot of [0, 1] as const) {
   const brokenSlot = { ...app.scene.reefSource(saved), snapshot: { document: { strokes: 'broken' } } }
   const record = JSON.stringify({ version: 2, slots: badSlot === 0 ? [brokenSlot, treasureSlot] : [treasureSlot, brokenSlot] })
@@ -2278,7 +2120,6 @@ for (const badSlot of [0, 1] as const) {
   const tree = await partial.load()
   assert.equal(swimmerStrokes(tree)?.length, fortyFills.length, 'one damaged slot does not hide its valid neighbor')
   assert.deepEqual(swimmerStrokes(tree), fortyFills)
-  assert.equal(swimmers(tree)[0].props.onRock, badSlot === 0, 'the good fish keeps its seat')
   assert.equal((await slots(busyReef))[badSlot], null)
   assert.equal(busyReef.device.kv.get(reefSceneKey), record, 'a read never repairs the record on disk')
   partial.unmount()
@@ -2290,10 +2131,11 @@ assert.ok(await cleared.device.library.saveNewDrawing(saved))
 const sendBeforeClear = mountScreen(cleared, { offer: offerDrawing(cleared, saved) })
 assert.equal(swimmers(await sendBeforeClear.load()).length, 1)
 sendBeforeClear.unmount()
+await seedLegacyFriend(cleared, 0, saved)
 const clearKey = cleared.device.kv.get(reefSceneKey)
 const backUp = cleared.device.backupModule('')
 const backup = await backUp.prepareDrawingBackup({ width: 390, height: 500 })
-assert.ok(!backup.json.includes(reefSceneKey) && !Object.hasOwn(JSON.parse(backup.json), 'slots'))
+assert.ok(!backup.json.includes(reefCrewKey) && !backup.json.includes(reefSceneKey) && !Object.hasOwn(JSON.parse(backup.json), 'slots'))
 const restore = cleared.device.backupModule(backup.json)
 assert.ok(await restore.pickAndRestoreDrawingBackup(), 'ordinary restore works with an occupied reef')
 assert.equal(cleared.device.kv.get(reefSceneKey), clearKey, 'ordinary restore leaves the scene record alone')
@@ -2311,11 +2153,10 @@ assert.equal((await cleared.device.library.readDrawing(saved.sessionId))?.paperP
 
 const capturedSource = deferred()
 const releaseSource = deferred()
-const readingBeforeClear = mountScreen(cleared, { readDrawing: async (id) => {
-  const drawing = await cleared.device.library.readDrawing(id)
+const readingBeforeClear = mountScreen(cleared, { readGuide: async (line) => {
   capturedSource.resolve()
   await releaseSource.promise
-  return drawing
+  return readLine(line)
 } })
 readingBeforeClear.render()
 await withinTurns(capturedSource.promise, 'reopened reef source read')
@@ -2323,6 +2164,7 @@ const staleOffer = offerDrawing(cleared, saved)
 const storage = cleared.device.native.previousWorkStorage
 await storage.queuePreviousWorkWrite(storage.clearAllSessionsInQueue)
 assert.equal(cleared.device.kv.has(reefSceneKey), false, 'Delete all removed the reef key without visiting the reef')
+assert.equal(cleared.device.kv.has(reefCrewKey), false, 'Delete all removes the crew too')
 assert.ok(await restore.pickAndRestoreDrawingBackup(), 'the original returns from backup in the same app run')
 assert.ok(await cleared.device.library.readDrawing(saved.sessionId))
 releaseSource.resolve()
@@ -2344,9 +2186,8 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
   const disabled = boot()
   assert.equal(readFlag(undefined), false)
   assert.ok(await disabled.device.library.saveNewDrawing(saved))
-  const sent = mountScreen(disabled, { offer: offerDrawing(disabled, saved) })
-  originalMark(await sent.load())
-  sent.unmount()
+  await seedLegacyFriend(disabled, 0, saved)
+  assert.equal((await disabled.crew.joinReefCrew(saved, eligible, () => true)).kind, 'unchanged')
   assert.ok(await disabled.device.library.deleteDrawing(saved.sessionId))
   assert.equal(JSON.parse(disabled.device.kv.get(reefSceneKey)!).version, 3)
   const { runLocalClear } = loadHookModule<typeof import('../mobile/src/data/localClear')>('mobile/src/data/localClear.ts', {
@@ -2355,6 +2196,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
   })
   assert.equal((await runLocalClear('clear')).kind, 'complete')
   assert.equal(disabled.device.kv.has(reefSceneKey), false, 'Clear all removes even a hidden reef when the feature defaults off')
+  assert.equal(disabled.device.kv.has(reefCrewKey), false, 'Clear all removes the crew with reef off')
   assert.deepEqual((await disabled.device.library.readRecentlyDeleted()).items, [])
 }
 
@@ -2499,33 +2341,14 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
   hidden.unmount()
 
   assert.ok(await device.library.saveNewDrawing(saved))
-  const pendingSwap = mountScreen(app, { paper: true, offer: offerDrawing(app, saved) })
-  const swapTree = await pendingSwap.load()
-  const swapFirst = findControl(swapTree, 'Swap the first postcard')
-  assert.ok(swapFirst, 'screen drawings need the adult action before replacing a postcard')
-  ;(swapFirst.props.onConfirm as (isCurrent?: () => boolean) => void)()
-  const stillAtSwap = findControl(await pendingSwap.load(), 'Swap the first postcard')
-  assert.ok(stillAtSwap, 'without adult authority a postcard swap cannot leave the choice screen')
-  ;(stillAtSwap.props.onConfirm as (isCurrent: () => boolean) => void)(current)
-  device.setAppState('background')
-  device.setAppState('active')
-  await pendingSwap.load()
-  assert.equal((await read()).paper?.postcards[0]?.id, card(3).id, 'the adult swap approval cannot survive losing the foreground')
-  // The same foreground journey must work when the grown-up actually confirms.
-  const freshSwap = findControl(await pendingSwap.load(), 'Swap the first postcard')
-  assert.ok(freshSwap)
-  ;(freshSwap.props.onConfirm as (isCurrent: () => boolean) => void)(current)
-  assert.equal(swimmers(await pendingSwap.load()).length, 1)
-  assert.deepEqual((await read()).paper?.recovery, [card(3)])
-  pendingSwap.unmount()
-  assert.ok(await move(3, 0, 'restore'))
-  const stored = await read()
-  const vector = model.snapshotForAppearance((await sanitized(saved))!)
-  assert.equal(await scene.saveReefSlot(0, stored.slots, saved, vector, current, stored.slots, stored.paper), false, 'ordinary swap cannot evict standalone art')
-  assert.ok(await scene.saveReefSlot(0, stored.slots, saved, vector, current, stored.slots, stored.paper, true))
-  assert.deepEqual((await read()).paper?.recovery, [card(3)])
-  assert.ok(await move(3, 0, 'restore'))
-  assert.ok(await device.library.readDrawing(saved.sessionId), 'swapping a gallery fish leaves its source alone')
+  const sceneBeforeSend = await read()
+  const bothHomes = mountScreen(app, { paper: true, offer: offerDrawing(app, saved) })
+  const joined = await bothHomes.load()
+  assert.equal(swimmers(joined).length, 1)
+  assert.ok(findControl(joined, 'Remove the first postcard'))
+  assert.ok(findControl(joined, 'Remove the second postcard'))
+  assert.deepEqual(await read(), sceneBeforeSend, 'a child sending a drawing cannot displace a postcard')
+  bothHomes.unmount()
 
   assert.ok(await scene.changeReefPostcard(await read(), 0, { kind: 'keep', postcard: card(4), source: scene.reefSource(saved) }, current))
   assert.equal((await read()).slots[0]?.postcard?.id, card(4).id)
@@ -2598,9 +2421,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     return scene.changeReefPostcard(await scene.readReefScene(), slot, { kind: 'keep', postcard: card, source: source && scene.reefSource(source) }, current)
   }
   assert.ok(await device.library.saveNewDrawing(saved))
-  const fromDrawing = mountScreen(app, { offer: offerDrawing(app, saved) })
-  originalMark(await fromDrawing.load())
-  fromDrawing.unmount()
+  await seedLegacyFriend(app, 0, saved)
   assert.ok(await keep(recovered, 1))
   assert.ok(await keep(live, 1))
   const paperBefore = (await scene.readReefScene()).paper
@@ -2610,16 +2431,10 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
   const sceneBeforeVisit = device.files.get(postcardFile)
   const writesBeforeVisit = device.nativeWrites.length
   const visited = mountScreen(app, { paper: true })
-  const visitedTree = await visited.load()
-  assert.ok(findControl(visitedTree, 'Update'), 'a reef visit notes the updated drawing')
-  const noticed = await scene.readReefScene()
-  assert.equal(noticed.slots[0]?.noticed, scene.reefSource(edited).revision, 'the notice is held for this run')
-  assert.deepEqual(noticed.paper, paperBefore, 'a notice preserves active and recovered references')
-  // #248, round 8: a visit never writes the scene. The notice is held in memory until the next reef save.
+  assert.deepEqual(swimmerStrokes(await visited.load()), edited.strokes, 'a reef visit shows the edit')
   assert.equal(device.files.get(postcardFile), sceneBeforeVisit, 'the visit leaves the scene file as it was')
   assert.equal(device.nativeWrites.length, writesBeforeVisit, 'and begins no scene write')
-  assert.deepEqual([live, recovered].map(({ id }) => device.files.get(postcardPath(id))), pngsBefore,
-    'a notice leaves both separate PNGs byte-identical')
+  assert.deepEqual([live, recovered].map(({ id }) => device.files.get(postcardPath(id))), pngsBefore)
   visited.unmount()
 
   const valid = device.files.get(postcardFile)!
@@ -2630,16 +2445,12 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
   const parsed = reefSceneRecord.parseScene(bad)
   assert.equal(parsed.damaged, true, 'a semantically damaged v5 record retains the wipe refusal')
   assert.equal(parsed.newer, undefined, 'a damaged record isn’t called newer (#248)')
-  const snapshot = noticed.slots[0]!.snapshot!
-  assert.equal(await scene.saveReefSlot(0, [null, null], edited, snapshot, current), false, 'a direct send refuses damaged postcard data')
+  assert.equal(await keep(linked, 0), false, 'paper cannot write over a damaged scene')
   const blocked = mountScreen(app, { paper: true, offer: offerDrawing(app, edited) })
   const tree = await blocked.load()
-  // #248, round 8 (P3): a torn or damaged v5 gets the kept classification and Clear all guidance, never Try again.
-  assert.ok(message(tree, 'The reef record can’t be read') && !findControl(tree, 'Try again') && findControl(tree, 'Go back'))
-  assert.ok(message(tree, 'This version of TraceBuddy keeps it as it is. Clear all local work in Grown-ups removes it.'))
-  for (const label of ['Send to the reef', 'Draw a fish', 'Draw a friend', 'Add a paper drawing', 'Swap the swimmer']) {
-    assert.equal(findControl(tree, label), undefined, 'unreadable reef must not offer places: ' + label)
-  }
+  assert.equal(swimmers(tree).length, 1, 'the crew still works')
+  assert.ok(message(tree, 'Some reef files can’t be read by this version of TraceBuddy. Clear all local work in Grown-ups removes them.'))
+  assert.equal(findControl(tree, 'Remove the second postcard'), undefined)
   assert.equal(device.files.get(postcardFile), bad)
   assert.deepEqual([live, recovered].map(({ id }) => device.files.get(postcardPath(id))), pngsBefore)
   blocked.unmount()
@@ -2707,7 +2518,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
   assert.deepEqual(purged.paper?.recovery[0], linked, 'its postcard is in Recently Deleted')
   assert.ok(await scene.changeReefPostcard(purged, 0, { kind: 'erase', id: linked.id }, current))
   assert.equal(device.files.has(postcardPath(linked.id)), false, 'Remove postcard for good deletes it')
-  title('Reef visits preserve postcard files, malformed scenes refuse sends, and copied gallery restores keep their postcard')
+  title('Reef visits preserve postcard files, malformed scenes refuse paper changes, and copied gallery restores keep their postcard')
 }
 
 {
@@ -2946,7 +2757,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     const play = mountScreen(app, { offer: offerDrawing(app, other) })
     assert.equal(swimmers(await play.load()).length, 1, 'screen play keeps working with paper off')
     play.unmount()
-    assert.equal((await scene.readReefScene()).slots[0]?.sessionId, other.sessionId)
+    assert.deepEqual((await app.crew.readReefCrew()).members, [member(other)])
 
     // Fill both places with postcards, as a paper-on build could have, then offer a screen drawing with paper off.
     const fresh = boot()
@@ -2954,12 +2765,10 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     for (const [slot, n] of [[0, 3], [1, 4]] as const) {
       assert.ok(await fresh.scene.changeReefPostcard(await fresh.scene.readReefScene(), slot, { kind: 'keep', postcard: card(n) }, current), 'setup: keep')
     }
-    const swap = mountScreen(fresh, { offer: offerDrawing(fresh, other) })
-    const swapTree = await swap.load()
-    confirm(findControl(swapTree, 'Swap the first postcard'))
-    assert.equal(swimmers(await swap.load()).length, 1, 'with paper off a grown-up can still swap a postcard for a screen fish')
-    swap.unmount()
-    assert.deepEqual((await fresh.scene.readReefScene()).paper, { postcards: [null, card(4)], recovery: [card(3)] })
+    const send = mountScreen(fresh, { offer: offerDrawing(fresh, other) })
+    assert.equal(swimmers(await send.load()).length, 1, 'with paper off a screen fish still joins')
+    send.unmount()
+    assert.deepEqual((await fresh.scene.readReefScene()).paper, { postcards: [card(3), card(4)], recovery: [] })
 
     const deleted = recovery(app, false)
     let list = await deleted.load()
@@ -2983,9 +2792,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
   {
     const { scene, device } = writer
     assert.ok(await device.library.saveNewDrawing(saved), 'setup: save')
-    const sent = mountScreen(writer, { offer: offerDrawing(writer, saved) })
-    originalMark(await sent.load())
-    sent.unmount()
+    await seedLegacyFriend(writer, 0, saved)
     for (const n of [5, 6]) assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 1, { kind: 'keep', postcard: card(n) }, current), 'setup: keep')
     assert.deepEqual((await scene.readReefScene()).paper, { postcards: [null, card(6)], recovery: [card(5)] })
   }
@@ -3217,8 +3024,9 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     const app = boot()
     const colored = { ...saved, sessionId: 'colored-fish', strokes: [fill], guideHidden: true }
     assert.ok(await app.device.library.saveNewDrawing(colored), 'setup: save')
-    const { guideRef, ...older } = model.snapshotForAppearance((await sanitized(colored))!)
-    assert.ok(guideRef && await app.scene.saveReefSlot(0, [null, null], colored, older, current), 'setup: an older record')
+    const { guideRef, ...older } = snapshotForAppearance((await sanitized(colored))!)
+    assert.ok(guideRef)
+    app.device.kv.set(reefSceneKey, reefSceneRecord.serializeReefScene([{ ...app.scene.reefSource(colored), snapshot: older }, null]))
     const screen = mountScreen(app)
     const tree = await screen.load()
     const [fish] = (tree.find((node) => node.type === 'LivingReef')!.props as Reef).residents
@@ -3229,38 +3037,25 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     // Moving Guide strength shows a hidden outline again. The marks are the same, so there is nothing to ask.
     const traced = { ...colored, sessionId: 'traced-fish', strokes: [dot, scribble] }
     assert.ok(await app.device.library.saveNewDrawing(traced), 'setup: save')
-    const penOnly = model.snapshotForAppearance((await sanitized(traced))!)
-    const { slots: before } = await app.scene.readReefScene()
-    assert.ok(await app.scene.saveReefSlot(1, before, traced, penOnly, current), 'setup: a pen drawing sent with its outline hidden')
+    await seedLegacyFriend(app, 1, traced)
     for (const drawing of [colored, traced]) await editDrawing(app, withGuideOpacity(drawing, 0.6))
     const stored = await app.scene.readReefScene()
     for (const offer of [undefined, offerDrawing(app, withGuideOpacity(colored, 0.6)), offerDrawing(app, withGuideOpacity(traced, 0.6))]) {
       const visit = mountScreen(app, { offer })
       const seen = await visit.load()
       const looks = (seen.find((node) => node.type === 'LivingReef')!.props as Reef).residents.map(({ appearance }) => appearance)
-      assert.deepEqual(looks.map((look) => [look?.guideSvg, look?.pictureId]), [[fishXml, colored.source.drawingId], [undefined, undefined]], 'each keeps its paper')
+      assert.deepEqual(looks.map((look) => [look?.guideSvg, look?.pictureId]), [[fishXml, colored.source.drawingId], [fishXml, traced.source.drawingId]], 'both use their current guide')
       assert.ok(!findControl(seen, 'Update'), 'without a question')
       visit.unmount()
     }
     assert.deepEqual(await app.scene.readReefScene(), stored, 'and nothing is written')
 
-    // New marks are still a change, and the approved ones stay until the child says so.
     await editDrawing(app, { ...colored, strokes: [fill, shape] })
-    const asked = mountScreen(app)
-    const question = await asked.load()
-    assert.ok(findControl(question, 'Update'))
-    assert.deepEqual(swimmerStrokes(question), [fill])
-    const wholeFish = (tree: Node[]) => (tree.find((node) => node.type === 'LivingReef')!.props as Reef).residents[0].appearance?.guideSvg
-    assert.equal(wholeFish(question), fishXml, 'whole while they decide')
-    tap(question, 'Keep the old one')
-    await settle()
-    asked.unmount()
     const later = mountScreen(boot(nativeEnv(app.device)))
-    const decided = await later.load()
-    assert.ok(!findControl(decided, 'Update'))
-    assert.deepEqual([swimmerStrokes(decided), wholeFish(decided)], [[fill], fishXml], 'and after keeping the old one and opening the app again')
+    const live = await later.load()
+    assert.deepEqual([swimmerStrokes(live), swimming(live)?.guideSvg], [[fill, shape], fishXml], 'the whole fish shows its current marks')
     later.unmount()
-    title('An older fish colored with Fill is whole again on the next visit, and Guide strength never asks to update a fish')
+    title('An older fish colored with Fill is whole again and Guide strength and edits show live')
   }
 
   // A cutout approved on the paper screen swims in like a sent drawing, once, and one that won't open is read out (#261).
@@ -3277,28 +3072,28 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     assert.ok(await device.library.saveNewDrawing(other), 'setup: save')
     const screen = mountScreen(app, { paper: true, cutout: true })
     const living = (tree: Node[]) => tree.find((node) => node.type === 'LivingReef')!.props as Reef & { onCutoutFailed(id: string): void }
-    const entrances = (tree: Node[]) => living(tree).residents.map(({ kind, slot, entrance }) => [kind, slot, entrance])
-    assert.deepEqual(entrances(await screen.load()), [['cutout', 0, false]], 'a cutout that was here before just swims')
+    const entrances = (tree: Node[]) => living(tree).residents.map(({ kind, id, entrance }) => [kind, id, entrance])
+    assert.deepEqual(entrances(await screen.load()), [['cutout', home.id, false]], 'a cutout that was here before just swims')
     screen.focus(false)
     assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 1, { kind: 'keep', postcard: joins }, current), 'setup: approve')
     newCard.announceNewCard(joins.id)
     screen.focus(true)
     let tree = await screen.load()
-    assert.deepEqual(entrances(tree), [['cutout', 0, false], ['cutout', 1, true]], 'the new one arrives')
+    assert.deepEqual(entrances(tree), [['cutout', home.id, false], ['cutout', joins.id, true]], 'the new one arrives')
     const stills = (nodes: Node[]) => nodes.filter((node) => node.type === 'PostcardArtwork').map((node) => (node.props.card as { id: string }).id)
     assert.deepEqual(stills(tree), [])
     living(tree).onCutoutFailed(joins.id)
     tree = screen.render()
-    assert.deepEqual(living(tree).residents.map(({ slot }) => slot), [0])
+    assert.deepEqual(living(tree).residents.map(({ id }) => id), [home.id])
     assert.deepEqual(stills(tree), [joins.id], 'its place says so where VoiceOver can read it')
     screen.focus(false)
     screen.focus(true)
-    assert.deepEqual(entrances(await screen.load()), [['cutout', 0, false], ['cutout', 1, false]], 'the next visit tries again, without another arrival')
+    assert.deepEqual(entrances(await screen.load()), [['cutout', home.id, false], ['cutout', joins.id, false]], 'the next visit tries again, without another arrival')
     screen.unmount()
     // The paper screen can also open from a saved drawing, before the reef has been seen.
     newCard.announceNewCard(home.id)
     const first = mountScreen(app, { paper: true, cutout: true })
-    assert.deepEqual(entrances(await first.load()), [['cutout', 0, true], ['cutout', 1, false]], 'a cutout arrives on the first visit too')
+    assert.deepEqual(entrances(await first.load()), [['cutout', home.id, true], ['cutout', joins.id, false]], 'a cutout arrives on the first visit too')
     first.unmount()
     title('A newly approved cutout arrives once, and one that won’t open is shown where VoiceOver reads it')
   }
@@ -3318,8 +3113,8 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     sent.unmount()
     assert.ok(!message(tree, 'The reef changed or couldn’t save. Try again.'), 'no stale-scene error')
     assert.deepEqual((await scene.readReefScene()).paper, { postcards: [null, null], recovery: [card(10)] }, 'the first try removes it')
-    assert.equal((await scene.readReefScene()).slots[0]?.sessionId, other.sessionId, 'the screen fish stays')
-    title('Removing a postcard right after a send uses the scene just saved')
+    assert.deepEqual((await app.crew.readReefCrew()).members, [member(other)], 'the screen fish stays')
+    title('Removing a postcard right after a send leaves the crew alone')
   }
 
   // Round 7 (#248). A device restore that brings back the reef folder without its pointer keeps every file. Main deleted the
@@ -3721,9 +3516,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     const app = boot()
     const { scene, device } = app
     assert.ok(await device.library.saveNewDrawing(other), 'setup: save')
-    const sent = mountScreen(app, { offer: offerDrawing(app, other) })
-    await sent.load()
-    sent.unmount()
+    await seedLegacyFriend(app, 0, other)
     assert.ok(await device.library.saveNewDrawing(saved), 'setup: save')
     assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 1,
       { kind: 'keep', postcard: card(26), source: scene.reefSource(saved) }, current), 'setup: keep')
@@ -3813,8 +3606,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     const three = boot()
     for (const [drawing, slot] of [[saved, 0], [other, 1]] as const) {
       assert.ok(await three.device.library.saveNewDrawing(drawing), 'setup: save')
-      assert.ok(await three.scene.saveReefSlot(slot, (await three.scene.readReefScene()).slots, drawing,
-        model.snapshotForAppearance((await sanitized(drawing))!), () => true), 'setup: add the fish')
+      await seedLegacyFriend(three, slot, drawing)
       assert.ok(await three.device.library.deleteDrawing(drawing.sessionId), 'setup: delete')
     }
     const plain = (await three.device.library.readRecentlyDeleted()).items.map(({ key }) => [...three.device.files.keys()].find((uri) => uri.endsWith(key))!)
@@ -3823,6 +3615,33 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
     assert.ok((await three.scene.readReefScene()).slots.every(Boolean), 'a postcard-less hidden friend whose copy is gone stays while another copy can’t be read')
     title('A damaged Recently Deleted copy makes only its own slot unknown; every readable postcard stays removable')
   }
+
+  for (const optedOut of [false, true]) {
+    const app = boot()
+    const { scene, crew, device } = app
+    for (const [slot, drawing] of [[0, saved], [1, other]] as const) {
+      assert.ok(await device.library.saveNewDrawing(drawing))
+      await seedLegacyFriend(app, slot, drawing)
+    }
+    if (optedOut) assert.equal((await crew.leaveReefCrew(saved, current)).kind, 'left')
+    const expected = await scene.readReefScene()
+    assert.equal(scene.openPostcardSlot(expected), 0, 'a place with only a screen drawing is open for paper')
+    const before = device.kv.get(reefSceneKey)
+    if (!optedOut) {
+      device.faults.setFails = (key) => key === reefCrewKey
+      await assert.rejects(scene.changeReefPostcard(expected, 0, { kind: 'keep', postcard: card(91) }, current))
+      assert.equal(device.kv.get(reefSceneKey), before, 'a failed carry-over keeps the legacy place')
+      device.faults.setFails = undefined
+    }
+    assert.ok(await scene.changeReefPostcard(expected, 0, { kind: 'keep', postcard: card(91) }, current))
+    assert.deepEqual((await crew.readReefCrew()).members, (optedOut ? [other] : [saved, other]).map(member))
+    const reef = mountScreen(boot(nativeEnv(device)))
+    const tree = await reef.load()
+    assert.equal(swimmers(tree).length, optedOut ? 1 : 2)
+    assert.ok(findControl(tree, 'Remove the first postcard'))
+    reef.unmount()
+  }
+  title('Paper takes a legacy screen place only after carrying the crew and respects a drawing that left')
 
   // Review round 5 (#250). `<id>.<anything>.png` belongs to `<id>`, as #245's cutout sidecar does.
   {
@@ -3937,12 +3756,12 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       assert.deepEqual(list.filter(({ type }) => type === 'PostcardArtwork').map(({ props }) => [(props.card as Card).id, props.hidden]),
         [[card(40).id, true]], 'it is listed as the placeholder')
       assert.ok(message(list, 'Its drawing is no longer on this device.'), 'saying its drawing is gone')
-      // The reef keeps that place taken: a new drawing goes to the other place.
+      // A screen join leaves the occupied paper place untouched.
       assert.ok(await device.library.saveNewDrawing(other), 'setup: save')
       const reef = mountScreen(app, { offer: offerDrawing(app, other) })
       await reef.load()
       reef.unmount()
-      assert.deepEqual(fileScene(device).slots.map((friend) => friend?.sessionId), [saved.sessionId, other.sessionId], 'a send takes the free place')
+      assert.deepEqual(fileScene(device).slots.map((friend) => friend?.sessionId), [saved.sessionId, undefined], 'a send leaves the paper record alone')
       list = await deleted.reload()
       confirm(adultActions(list, 'Remove postcard for good')[0])
       await deleted.load()
@@ -4026,53 +3845,24 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       title('An interrupted removal for good finishes on its own record, keeps its postcard in Recently Deleted, and never hides it')
     }
 
-    // P2-3: with paper off, the ordinary swap button can't replace a place whose (hidden) drawing carries a postcard.
+    // A join cannot replace a postcard, including one whose hidden drawing cannot be read.
     {
       const app = boot()
       const { scene, device } = app
       for (const drawing of [saved, other, third]) assert.ok(await device.library.saveNewDrawing(drawing), 'setup: save')
       assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 0,
         { kind: 'keep', postcard: card(42), source: scene.reefSource(saved) }, current), 'setup: keep')
-      const sent = mountScreen(app, { offer: offerDrawing(app, other) })
-      await sent.load()
-      sent.unmount()
       assert.ok(await device.library.deleteDrawing(saved.sessionId), 'setup: delete')
       const [item] = (await device.library.readRecentlyDeleted()).items
       for (const uri of copiesOf(device, item.key)) device.files.set(uri, '{torn')
-      const swap = mountScreen(app, { offer: offerDrawing(app, third) })
-      const tree = await swap.load()
-      assert.equal(findControl(tree, 'Swap the swimmer'), undefined, 'no ordinary swap over a place holding a postcard')
-      assert.ok(findControl(tree, 'Swap the rock friend'), 'the other place swaps as usual')
-      const stored = await scene.readReefScene()
-      const snapshot = model.snapshotForAppearance((await sanitized(third))!)
-      assert.equal(await scene.saveReefSlot(0, stored.slots, third, snapshot, current, stored.slots, stored.paper), false,
-        'saving over it without a grown-up is refused')
-      confirm(findControl(tree, 'Swap the first postcard'))
-      await swap.load()
-      swap.unmount()
-      const after = fileScene(device)
-      assert.equal(after.slots[0]?.sessionId, third.sessionId, 'a grown-up can swap it')
-      assert.deepEqual(after.paper?.recovery, [card(42)], 'and the postcard goes to Recently Deleted, as the action says')
-      assert.ok(device.files.has(postcardPath(card(42).id)), 'its file stays')
+      const before = device.files.get(postcardFile)
+      const sent = mountScreen(app, { offer: offerDrawing(app, third) })
+      assert.equal(swimmers(await sent.load()).length, 1)
+      assert.equal(device.files.get(postcardFile), before)
+      assert.ok(device.files.has(postcardPath(card(42).id)))
+      sent.unmount()
 
-      // Updating a drawing keeps its own postcard beside it.
-      const own = boot()
-      assert.ok(await own.device.library.saveNewDrawing(other), 'setup: save')
-      assert.ok(await own.scene.changeReefPostcard(await own.scene.readReefScene(), 0,
-        { kind: 'keep', postcard: card(43), source: own.scene.reefSource(other) }, current), 'setup: keep')
-      const changed = { ...other, updatedAt: new Date(Date.parse(other.updatedAt) + 1000).toISOString(), strokes: [shape] }
-      await editDrawing(own, changed)
-      const update = mountScreen(own, { offer: offerDrawing(own, changed) })
-      tap(await update.load(), 'Update')
-      await update.load()
-      update.unmount()
-      const updated = fileScene(own.device).slots[0]
-      assert.equal(updated?.revision, own.scene.reefSource(changed).revision, 'the update lands')
-      assert.deepEqual(updated?.postcard, card(43), 'with the drawing’s postcard still beside it')
-      assert.ok(own.device.files.has(postcardPath(card(43).id)))
-
-      // Every other way a place is replaced keeps a drawing's postcard too: a new postcard for that drawing, restoring a
-      // postcard into its place, a new standalone postcard there, and a notice save that would leave the place out.
+      // A new paper postcard or a restored one keeps the displaced postcard in Recently Deleted.
       const more = boot()
       assert.ok(await more.device.library.saveNewDrawing(other), 'setup: save')
       const keepIn = async (slot: 0 | 1, n: number, source?: SavedPracticeSession) => more.scene.changeReefPostcard(await more.scene.readReefScene(),
@@ -4086,14 +3876,9 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       assert.ok(await keepIn(0, 55, other) && await keepIn(0, 56), 'a new standalone postcard over a drawing’s postcard')
       assert.equal((await recovered())?.[0], card(55).id, 'keeps the drawing’s postcard')
       assert.ok(await keepIn(0, 57, other), 'setup: keep')
-      const noticed = await more.scene.readReefScene()
-      const sceneBeforeNotice = more.device.files.get(postcardFile)
-      assert.ok(await more.scene.saveReefNotices(noticed.slots, [null, noticed.slots[1]], current), 'a notice save without that place')
-      // #248, round 8: notices are held in memory and never write the scene, so nothing can leave the place out.
-      assert.equal(more.device.files.get(postcardFile), sceneBeforeNotice, 'a notice save writes no scene')
       assert.deepEqual((await more.scene.readReefScene()).slots[0]?.postcard, card(57), 'still keeps the postcard in its place')
       assert.ok([51, 52, 53, 54, 55, 56, 57].every((n) => more.device.files.has(postcardPath(card(n).id))), 'and no file was deleted')
-      title('Replacing a place that holds any postcard needs a grown-up and keeps the postcard; an update keeps its own')
+      title('Crew joins leave hidden postcards untouched and paper replacements keep the displaced postcard')
     }
 
     // Round 7 #2 (and round 6 P2-4): a postcard scene JS can't fully read is damaged, never stripped. Codex's fixtures: a
@@ -4931,71 +4716,26 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       title('A postcard control is offered only when its write can pass: a torn scene file leaves Clear all guidance (I3)')
     }
 
-    // Round 10 (#248, Codex P3-4): I3 for every write. Beside that torn scene file, a scene with paper saves through the file,
-    // so a send or a swap is never tried: the guidance shows up front, with no Send again, no proposal and no write. A scene
-    // without paper saves only its setting, which still works, so a screen fish still joins there.
+    // I3 applies to paper changes. A crew join is independent of the unreadable paper file.
     {
       const torn = '{"version":5,"slots":[null,'
-      const lockedReef = async (inline: string, label: string) => {
+      for (const inline of ['{"version":2,"slots":[null,null]}',
+        JSON.stringify({ version: 5, slots: [null, null], paper: { postcards: [card(88), card(89)], recovery: [] } })]) {
         const device = nativeEnv({ kv: new Map([[reefSceneKey, inline]]), files: new Map([[postcardFile, torn],
           [postcardPath(card(88).id), postcardBytes(card(88).id)], [postcardPath(card(89).id), postcardBytes(card(89).id)]]) })
         const app = boot(device)
         assert.ok(await device.library.saveNewDrawing(saved), 'setup: save')
-        assert.ok(app.scene.reefWritesLocked(await app.scene.readReefScene()), `${label}: setup: locked`)
         const reef = mountScreen(app, { offer: offerDrawing(app, saved) })
         const tree = await reef.load()
-        await reef.load()
+        assert.equal(swimmers(tree).length, 1)
+        assert.ok(message(tree, 'Some reef files can’t be read by this version of TraceBuddy. Clear all local work in Grown-ups removes them.'))
+        assert.equal(findControl(tree, 'Remove the first postcard'), undefined)
+        assert.equal(device.kv.get(reefSceneKey), inline)
+        assert.equal(device.files.get(postcardFile), torn)
+        assert.deepEqual(device.nativeWrites, [], 'a join never attempts a paper write')
         reef.unmount()
-        assert.ok(message(tree, 'This drawing can’t join the reef right now. Your drawing is safe in My drawings.'), `${label}: it says so up front`)
-        assert.ok(message(tree, 'Some reef files can’t be read by this version of TraceBuddy. Clear all local work in Grown-ups removes them.'),
-          `${label}: with the Clear all guidance`)
-        for (const control of ['Send again', 'Send to the reef', 'Swap the swimmer', 'Swap the rock friend', 'Swap the first postcard', 'Keep the old one', 'Update']) {
-          assert.equal(findControl(tree, control), undefined, `${label}: no ${control}`)
-        }
-        assert.ok(!message(tree, 'Your fish couldn’t join the reef'), `${label}: nothing failed, because nothing was tried`)
-        assert.equal(device.kv.get(reefSceneKey), inline, `${label}: the setting is unchanged`)
-        assert.deepEqual(device.nativeWrites, [], `${label}: and nothing is written`)
-        assert.ok(await device.library.readDrawing(saved.sessionId), `${label}: the drawing is still in My drawings`)
       }
-      await lockedReef(JSON.stringify({ version: 5, slots: [null, null], paper: { postcards: [card(88), null], recovery: [] } }), 'a send')
-      await lockedReef(JSON.stringify({ version: 5, slots: [null, null], paper: { postcards: [card(88), card(89)], recovery: [] } }), 'a swap')
-      // No paper: the setting alone changes, so the send is offered and lands.
-      const vectorOnly = nativeEnv({ kv: new Map([[reefSceneKey, '{"version":2,"slots":[null,null]}']]), files: new Map([[postcardFile, torn]]) })
-      const plain = boot(vectorOnly)
-      assert.ok(await vectorOnly.library.saveNewDrawing(saved), 'setup: save')
-      assert.equal(plain.scene.reefWritesLocked(await plain.scene.readReefScene()), false, 'a scene without paper isn’t locked')
-      const reef = mountScreen(plain, { offer: offerDrawing(plain, saved) })
-      const sent = await reef.load()
-      reef.unmount()
-      assert.equal(swimmers(sent).length, 1, 'its fish joins')
-      assert.equal(vectorOnly.files.get(postcardFile), torn, 'and the torn file is left as it is')
-      title('A locked reef offers no send or swap and shows why up front; a reef without paper still takes a fish (I3)')
-    }
-
-    // Round 12: a record the gate refuses. Sending again would build the same record, so the reef says the drawing can't join
-    // right now, with no Send again, and the drawing stays in My drawings. Nothing locks: once the record can pass, it joins.
-    {
-      const paperScene = JSON.stringify({ version: 5, slots: [null, null], paper: { postcards: [null, null], recovery: [] } })
-      const device = nativeEnv({ kv: new Map([[reefSceneKey, postcardScenePointer]]), files: new Map([[postcardFile, paperScene]]) })
-      const app = boot(device)
-      assert.ok(await device.library.saveNewDrawing(saved), 'setup: save')
-      device.faults.refuseRecord = () => true
-      const reef = mountScreen(app, { offer: offerDrawing(app, saved) })
-      const tree = await reef.load()
-      reef.unmount()
-      device.faults.refuseRecord = undefined
-      assert.ok(message(tree, 'This drawing can’t join the reef right now. Your drawing is safe in My drawings.'), 'it says the drawing can’t join')
-      assert.equal(findControl(tree, 'Send again'), undefined, 'with no Send again, which would build the same record')
-      assert.ok(!message(tree, 'Your fish couldn’t join the reef'))
-      assert.equal(swimmers(tree).length, 0, 'no fish joined')
-      assert.equal(device.files.get(postcardFile), paperScene, 'the scene file is unchanged')
-      assert.ok(await device.library.readDrawing(saved.sessionId), 'the drawing is still in My drawings')
-      assert.ok(!app.scene.reefWritesLocked(await app.scene.readReefScene()), 'nothing is locked')
-      const again = mountScreen(app, { offer: offerDrawing(app, saved) })
-      const sent = await again.load()
-      again.unmount()
-      assert.equal(swimmers(sent).length, 1, 'offered again once the record can pass, it joins')
-      title('A send whose record the gate refuses says the drawing can’t join right now, with no Send again, and locks nothing')
+      title('A locked paper scene shows Clear all guidance and does not block the crew (I3)')
     }
 
     // Round 7, CodeRabbit r5023253056: a postcard whose drawing's own copy is missing while another copy can't be read
@@ -5071,25 +4811,21 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       title('A damaged gallery drawing marks only itself, and the reef stays readable with the reef off')
     }
 
-    // Round 7, P2-5: updating a drawing keeps its postcard on screen, without reopening the reef.
+    // A linked postcard stays put when its drawing joins the crew and is edited.
     {
       const app = boot()
       const { scene, device } = app
       assert.ok(await device.library.saveNewDrawing(saved), 'setup: save')
       assert.ok(await scene.changeReefPostcard(await scene.readReefScene(), 0, { kind: 'keep', postcard: card(64), source: scene.reefSource(saved) }, current), 'setup: keep')
-      const edited = { ...saved, updatedAt: new Date(Date.parse(saved.updatedAt) + 1000).toISOString(), strokes: [shape] }
+      const before = device.files.get(postcardFile)
       await editDrawing(app, edited)
       const reef = mountScreen(app, { paper: true, offer: offerDrawing(app, edited) })
-      const shownIds = (tree: Node[]) => tree.filter(({ type }) => type === 'PostcardArtwork').map(({ props }) => (props.card as Card).id)
-      let tree = await reef.load()
-      assert.ok(shownIds(tree).includes(card(64).id), 'setup: the postcard shows')
-      tap(tree, 'Update')
-      tree = await reef.load()
-      assert.equal(fileScene(device).slots[0]?.revision, scene.reefSource(edited).revision, 'setup: the update landed')
-      assert.equal(fileScene(device).slots[0]?.postcard?.id, card(64).id, 'the saved scene keeps the postcard')
-      assert.ok(shownIds(tree).includes(card(64).id), 'and the screen still shows it')
+      const tree = await reef.load()
+      assert.deepEqual(swimmerStrokes(tree), edited.strokes)
+      assert.ok(tree.some(({ type, props }) => type === 'PostcardArtwork' && (props.card as Card).id === card(64).id))
+      assert.equal(device.files.get(postcardFile), before)
       reef.unmount()
-      title('Updating a drawing keeps its postcard showing')
+      title('Editing and sending a drawing leaves its postcard showing')
     }
 
     // Round 7, P3: a scene file native can't read behind the pointer is damaged, which only Clear all fixes. A failed read of
@@ -5146,7 +4882,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       './libraryReplay': libraryReplay, './nativeStorage': device.native, './reefPostcardRecord': oldPostcards,
       './reefSceneRecord': oldRecord, './previousWork': previousWork, './storageKeys': storageKeys,
     })
-    const older = { device, scene: oldScene, visit: restored.visit }
+    const older = { device, scene: oldScene, visit: restored.visit, crew: restored.crew }
     await device.native.sweepExpiredHandoffsInQueue()
     const read = await oldScene.readReefScene()
     assert.equal(read.unreadable, undefined, 'the older reader opens the scene this build wrote')
@@ -5156,7 +4892,7 @@ title('Delete all clears the separate record, rejects stale reopened reads and o
       const screen = mountScreen(older, { paper, file: olderReefFixture('ReefScreen.tsx') })
       const tree = await screen.load()
       assert.ok(!message(tree, 'The reef couldn’t open'), 'the older reef opens')
-      assert.equal(swimmers(tree).length, 2, 'both screen fish swim in the older build')
+      assert.equal(swimmers(tree).length, 1, 'the older build shows the friend from its own record')
       screen.unmount()
     }
     const oldRecovery = recovery(older, true, [], olderReefFixture('PostcardRecovery.tsx'))
