@@ -29,3 +29,12 @@ export type LivingReefProps = {
   /** A cutout couldn't open. The screen then shows it still, where VoiceOver can read what happened. */
   onCutoutFailed?: (id: string) => void
 }
+
+/** This many drawings fit in memory as sharp as the screen. */
+const sharpCount = 32
+
+/** The longest side of each drawing's picture, in pixels. `side`: what the screen shows. Twice as many drawings share the same memory. */
+export function pixelsFor(count: number, side: number) {
+  const steps = Math.max(0, Math.ceil(Math.log2(count / sharpCount)))
+  return Math.max(120, Math.ceil(Math.min(720, side) / Math.SQRT2 ** steps))
+}

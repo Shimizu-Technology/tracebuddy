@@ -12,7 +12,8 @@ import type { Creature } from '../mobile/src/features/reef/reefCreature.ts'
 import { arriveSeconds, callOver, bubbleRadius, castWorld, companyFor, copyWorld, createSwimmer, createWorld, gather, grownBy, isBubbled, resizeWorld, poke, resumeWorld, roomFor, shapeOf, stepWorld, swimmerAt, tickle } from '../mobile/src/features/reef/reefLife.ts'
 import type { Mood, Start, World } from '../mobile/src/features/reef/reefLife.ts'
 import { reefLayout } from '../mobile/src/features/reef/reefModel.ts'
-import { critterAt, critters, critterUnder, dragWindow, farthest, goToward, groundAt, headedFor, holdWindow, isFar, jumpToward, lookFrom, placeIn, places, placeToward, releaseWindow, zoomWindow, seaScale, seaWidth, surfaceAt, tourAfter } from '../mobile/src/features/reef/reefWorld.ts'
+import { pixelsFor } from '../mobile/src/features/reef/reefResident.ts'
+import { critterAt, critters, critterUnder, dragWindow, farthestFor, goToward, groundAt, headedFor, holdWindow, isFar, jumpToward, lookFrom, placeIn, places, placeToward, releaseWindow, zoomWindow, seaScale, seaWidth, surfaceAt, tourAfter } from '../mobile/src/features/reef/reefWorld.ts'
 import { artHeight, movers, placePictures, skyPicture } from '../mobile/src/features/reef/seaArt.ts'
 import { bendShader, sandShader, waterShader } from '../mobile/src/features/reef/reefShaders.ts'
 
@@ -666,6 +667,7 @@ for (const [across, down] of windows) {
 
   // From afar the window is `farthest` times as wide, never past the ends of the sea, and full of water.
   const far = sea(12)
+  const farthest = farthestFor(far)
   const middle = far.left + far.width / 2
   lookFrom(far, 0, true, false)
   assert.ok(isFar(far), 'the button changes at once')
@@ -729,7 +731,7 @@ for (const [across, down] of windows) {
       for (const [key, value] of Object.entries(swimmer)) if (typeof value === 'number') assert.ok(Number.isFinite(value), key)
       assert.ok(swimmer.x - swimmer.halfWidth >= -1 && swimmer.x + swimmer.halfWidth <= seaWidth + 1, `${name}: in the sea`)
       assert.ok(swimmer.y - swimmer.halfHeight >= surfaceAt - 1 && swimmer.y + swimmer.halfHeight <= groundAt(swimmer.x) + 40, `${name}: in the water`)
-      if (inView(now, slot) && inView(last, slot)) assert.ok(Math.hypot(swimmer.x - before.x, swimmer.y - before.y) < 130, `${name}: nobody jumps (${Math.round(Math.hypot(swimmer.x - before.x, swimmer.y - before.y))})`)
+      if (inView(now, slot) || inView(last, slot)) assert.ok(Math.hypot(swimmer.x - before.x, swimmer.y - before.y) < 130, `${name}: nobody jumps (${Math.round(Math.hypot(swimmer.x - before.x, swimmer.y - before.y))})`)
     })
     last = copyWorld(now)
     if (now.frame % 900 === 0) lookFrom(now, now.time, !isFar(now), false)
@@ -747,6 +749,13 @@ for (const [across, down] of windows) {
   lookFrom(crowd, crowd.time, false, false)
   run(crowd, 5)
   assert.ok(crowd.swimmers[loner].along && inView(crowd, loner), `${name}: the one a child tapped stays with them`)
+
+  // However many there are, their pictures fit in the same memory, and no picture is ever too small to know.
+  for (const count of [0, 1, 32, 33, 64, 200, 900]) {
+    const pixels = pixelsFor(count, 660)
+    assert.ok(pixels <= 660 && pixels >= 120 && count * pixels ** 2 <= 32 * 662 ** 2, `${count} drawings of ${pixels} pixels`)
+  }
+  assert.equal(pixelsFor(32, 660), 660)
 
   // With Reduce Motion everyone is still, and there is always someone to see.
   for (const from of [false, true]) for (let left = 0; left <= seaWidth; left += 400) for (const count of [1, 3, 9]) {

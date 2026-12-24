@@ -48,7 +48,7 @@ function pieceOf(art: string) {
 const scenery = once(() => placePictures.map(({ left, width, behind, front }) => ({
   behind: pictureOf(behind, width, artHeight, left), front: pictureOf(front, width, artHeight, left),
 })))
-const sky = once(() => pictureOf(skyPicture, seaWidth, skyHeight, 0, -skyHeight))
+const sky = once(() => pictureOf(skyPicture, seaWidth, skyHeight + surfaceAt, 0, -skyHeight))
 const ground = once(() => {
   const shape = (down: number) => {
     const path = Skia.PathBuilder.Make()

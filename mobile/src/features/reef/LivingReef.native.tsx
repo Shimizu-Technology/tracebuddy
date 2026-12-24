@@ -11,6 +11,7 @@ import { useReduceMotion } from '../../ui/useReduceMotion'
 import { room } from './creatureSprite.native'
 import { callOver, castWorld, copyWorld, createSwimmer, createWorld, gather, poke, resizeWorld, resumeWorld, stepWorld, swimmerAt, tickle } from './reefLife'
 import type { World } from './reefLife'
+import { pixelsFor } from './reefResident'
 import type { LivingReefProps } from './reefResident'
 import { waterShader } from './reefShaders'
 import { critterUnder, dragWindow, goToward, headedFor, holdWindow, isFar, jumpToward, lookFrom, placeIn, placeToward, releaseWindow, seaScale, zoomWindow } from './reefWorld'
@@ -37,8 +38,7 @@ export function LivingReef({ width: across, height: down, side: sideOnScreen, re
     return () => subscription.remove()
   }, [])
 
-  // As sharp as the screen up close, and no more: a sea full of drawings has to fit in memory.
-  const { cast, failed } = useReefCast(residents, Math.min(720, Math.ceil(sideOnScreen * PixelRatio.get() * (1 + 2 * room))))
+  const { cast, failed } = useReefCast(residents, pixelsFor(residents.length, sideOnScreen * PixelRatio.get() * (1 + 2 * room)))
   const unopened = failed[0]
   useEffect(() => { if (unopened !== undefined) onCutoutFailed?.(unopened) }, [onCutoutFailed, unopened])
   const art = useMemo(() => Object.fromEntries(cast.map((member) => [member.who, swimmerArt(member, side)])), [cast, side])

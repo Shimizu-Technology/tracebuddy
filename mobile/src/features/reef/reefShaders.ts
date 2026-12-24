@@ -58,7 +58,7 @@ export const sandShader = `
 uniform float t;
 
 half4 main(float2 sea) {
-  float deep = smoothstep(980.0, 1420.0, sea.y);
+  float deep = smoothstep(2300.0, 5000.0, sea.x);
   float3 color = mix(float3(0.985, 0.90, 0.72), float3(0.46, 0.44, 0.72), deep);
   float2 q = float2(sea.x * 0.036, sea.y * 0.085);
   float net = sin(q.x * 1.7 + sin(q.y * 0.9 + t * 0.7) * 1.4) + sin(q.x * 1.1 - q.y * 0.8 - t * 0.5);

@@ -147,10 +147,10 @@ const rainbow = [[coral, 0], [orange, 22], [butter, 44], [mint, 66], ['#6FB7F0',
   `<path d="M${-420 + Number(inside)} 0A${420 - Number(inside)} ${420 - Number(inside)} 0 0 1 ${420 - Number(inside)} 0" fill="none" stroke="${color}" stroke-width="23" opacity="0.55"/>`).join('')
 const gull = `<path d="M-34 0Q-18-20 0 0 18-20 34 0" fill="none" ${line}/>`
 
-/** The sky above, which only shows from afar. */
+/** The sky down to the water. Most of it only shows from afar. */
 export const skyHeight = 1100
-export const skyPicture = `<svg xmlns="http://www.w3.org/2000/svg" width="${seaWidth}" height="${skyHeight}" viewBox="0 ${-skyHeight} ${seaWidth} ${skyHeight}">${[
-  at(rainbow, 2560, -30, 1.15), at(sun, 860, -420), at(sun, 4720, -430, 0.8),
+export const skyPicture = `<svg xmlns="http://www.w3.org/2000/svg" width="${seaWidth}" height="${skyHeight + surfaceAt}" viewBox="0 ${-skyHeight} ${seaWidth} ${skyHeight + surfaceAt}">${[
+  at(rainbow, 2560, surfaceAt, 1.15), at(sun, 860, -420), at(sun, 4720, -430, 0.8),
   ...[[260, -160, 1.7], [1420, -250, 2.1], [1990, -560, 1.5], [3240, -190, 1.9], [3760, -470, 2.2], [4320, -200, 1.5], [5240, -300, 2.2], [5760, -620, 1.6], [700, -760, 1.8], [2700, -780, 2]].map(([x, y, scale]) => at(cloud(), x, y, scale)),
   ...[[1130, -120], [1210, -160], [1050, -170], [3500, -120], [3590, -90], [5010, -140]].map(([x, y]) => at(gull, x, y)),
 ].join('')}</svg>`

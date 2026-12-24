@@ -1,5 +1,5 @@
 import type { Creature, CreatureMotion } from './reefCreature'
-import { createWindow, critterAt, critters, farthest, groundAt, seaWidth, settleWindow, stepWindow, surfaceAt, tourAfter } from './reefWorld'
+import { createWindow, critterAt, critters, farthestFor, groundAt, seaWidth, settleWindow, stepWindow, surfaceAt, tourAfter } from './reefWorld'
 import type { Window } from './reefWorld'
 
 /**
@@ -374,9 +374,9 @@ function hangTag(swimmer: Swimmer) {
 }
 
 /** How many drawings come along with the window: two up close, and more to fill a wide sea. */
-export function companyFor(world: Pick<World, 'zoom' | 'zoomTo'>) {
+export function companyFor(world: Pick<World, 'zoom' | 'zoomTo' | 'nearHeight'>) {
   'worklet'
-  return Math.round(2 + 3 * ((world.zoomTo || world.zoom) - 1) / (farthest - 1))
+  return Math.round(2 + 3 * ((world.zoomTo || world.zoom) - 1) / (farthestFor(world) - 1))
 }
 
 /** The home with the most open water around it, among everyone's homes so far. */

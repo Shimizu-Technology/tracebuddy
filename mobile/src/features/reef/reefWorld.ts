@@ -1,6 +1,6 @@
 /**
  * The shape of the sea, and the window a child looks through. Distances are sea units, the same on every device: a window
- * shows about 900 of them up close, and up to `farthest` times as many. Every function here can run on the UI thread, and only knows the functions above it.
+ * shows about 900 of them up close, and up to `farthestFor` times as many. Every function here can run on the UI thread, and only knows the functions above it.
  */
 export const seaWidth = 6000
 /** Above this is sky. */
@@ -52,8 +52,6 @@ export type Window = {
   tourAt: number; tourStep: number
 }
 
-/** From this far a child's drawing is still about as big as a button. */
-export const farthest = 2.6
 /** Past here the window looks at the sea from afar, and the button offers to come close. */
 const farFrom = 1.6
 
@@ -66,6 +64,15 @@ const restingLevel = 0.94
 function between(value: number, low: number, high: number) {
   'worklet'
   return Math.min(Math.max(value, low), Math.max(low, high))
+}
+
+/**
+ * How far the window goes. A tall window stops sooner, because it fills with sky and sand before it shows much more water. From
+ * the farthest a child's drawing is still about as big as a button.
+ */
+export function farthestFor({ nearHeight }: { nearHeight: number }) {
+  'worklet'
+  return between(2600 / nearHeight, 2.3, 2.8)
 }
 
 /** Points on the screen for one sea unit. */
@@ -108,6 +115,9 @@ function leftFor(middle: number, width: number) {
 /** Keeps the window in the sea and at its level. A window taller than the sea shows as much more sky as it shows sand. */
 export function settleWindow(view: Window) {
   'worklet'
+  // Turning the device changes how far the window goes.
+  view.zoom = between(view.zoom, 1, farthestFor(view))
+  view.zoomTo = Math.min(view.zoomTo, farthestFor(view))
   view.width = view.nearWidth * view.zoom
   view.height = view.nearHeight * view.zoom
   view.left = between(view.left, firstLeft(view.width), seaWidth - view.width)
@@ -132,7 +142,7 @@ export function zoomWindow(view: Window, zoom: number, shareX: number, shareY: n
   'worklet'
   const x = view.left + view.width * shareX
   const y = view.top + view.height * shareY
-  view.zoom = between(zoom, 1, farthest)
+  view.zoom = between(zoom, 1, farthestFor(view))
   view.width = view.nearWidth * view.zoom
   view.height = view.nearHeight * view.zoom
   view.left = between(x - view.width * shareX, firstLeft(view.width), seaWidth - view.width)
@@ -150,7 +160,7 @@ export function isFar(view: Pick<Window, 'zoom' | 'zoomTo'>) {
 /** Goes far away or comes close, slowly, or `atOnce` for Reduce Motion. */
 export function lookFrom(view: Window, time: number, far: boolean, atOnce: boolean) {
   'worklet'
-  const zoom = far ? farthest : 1
+  const zoom = far ? farthestFor(view) : 1
   view.slide = 0
   view.lift = 0
   view.tourAt = time + tourAfter
